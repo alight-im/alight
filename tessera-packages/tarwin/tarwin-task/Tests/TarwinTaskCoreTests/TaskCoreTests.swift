@@ -333,6 +333,17 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     #expect(childUsedAfterRollover == 250)
     #expect(rootUsedAfterRollover == 250)
   }
+
+  try withJobTable { table in
+    let created = table.createRoot(id: 1, policy: policy(cpuPpb: 500_000_000, cpuWindow: 1_000))
+    let fullCharge = table.consumeCPU(in: 1, runtime: 500, now: 10)
+    let beforeFirstWindowEnds = table.consumeCPU(in: 1, runtime: 1, now: 1_000)
+    let nextWindowCharge = table.consumeCPU(in: 1, runtime: 500, now: 1_010)
+    #expect(created)
+    #expect(fullCharge)
+    #expect(!beforeFirstWindowEnds)
+    #expect(nextWindowCharge)
+  }
 }
 
 @Test func jobCpuLimitValidatesEveryAncestorWithoutDepthTruncation() {
