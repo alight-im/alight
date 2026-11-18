@@ -142,5 +142,10 @@ final class TarwinSchedTests: XCTestCase {
         $0, required: 1, job: 8, qos: SchedClass.interactive,
         demand: 0, haveEfficiency: true)
     })
+
+    let critical = PreemptionCriticalSection(kind: .spinlock, enteredAt: 100)
+    XCTAssertEqual(critical.status(exitedAt: 20_100), .withinBudget)
+    XCTAssertEqual(critical.status(exitedAt: 20_101), .exceeded)
+    XCTAssertEqual(critical.status(exitedAt: 99), .nonMonotonicClock)
   }
 }
