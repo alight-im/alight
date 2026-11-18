@@ -75,6 +75,100 @@ private final class QueueContext: WaitCallContext, ObjectWaitParkContext {
   }
 }
 
+private final class ThreadCurrentFixture {
+  final class Caller: CurrentThreadContext {
+    let fixture: ThreadCurrentFixture
+    var thread: UInt64
+    init(fixture: ThreadCurrentFixture, thread: UInt64) {
+      self.fixture = fixture
+      self.thread = thread
+    }
+    func withCaller<R>(
+      _ body: (inout ProcessExecution, borrowing JobTree, UInt64) -> R
+    ) -> R? {
+      body(&fixture.process.pointee, fixture.tree.pointee, thread)
+    }
+  }
+
+  let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 1)
+  let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: 1)
+  let slots = UnsafeMutableBufferPointer<ThreadSlot>.allocate(capacity: 1)
+  let cells: UnsafeMutableBufferPointer<HandleCell>
+  let headers = UnsafeMutableBufferPointer<ObjectHeader>.allocate(capacity: 3)
+  let tree: UnsafeMutablePointer<JobTree>
+  let process: UnsafeMutablePointer<ProcessExecution>
+  let record: UnsafeMutablePointer<ThreadExecution>
+  let threadID: UInt64
+
+  init(cellCount: Int = 2) {
+    cells = .allocate(capacity: cellCount)
+    jobs.initialize(repeating: JobNode())
+    members.initialize(repeating: JobMember())
+    slots.initialize(repeating: ThreadSlot())
+    let ids = KoidSource()
+    headers.baseAddress!.initialize(
+      to: ObjectHeader(source: ids, ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)!)
+    let limits = JobLimits(
+      processes: 1, threadsPerProcess: 1, handlesPerProcess: 32, footprint: 4096, cpuShare: 1,
+      maxQos: 5, jetsamBand: 0, ioRank: 0, entitlements: 0, denials: 0, killOnClose: false)
+    guard let builtTree = JobTree(
+      jobs: jobs, members: members, root: headers[0], limits: limits)
+    else { fatalError("tree setup") }
+    tree = .allocate(capacity: 1)
+    tree.initialize(to: builtTree)
+    (headers.baseAddress! + 1).initialize(
+      to: ObjectHeader(
+        source: ids, ownerJob: headers[0].koid, kind: TarwinKind.process, maximumRights: 0x7ff)!)
+    guard let builtProcess = ProcessExecution(
+      header: .init(headers.baseAddress! + 1), job: tree.pointee.root, tree: tree.pointee,
+      slots: slots, cells: cells, salt: 9)
+    else { fatalError("process setup") }
+    process = .allocate(capacity: 1)
+    process.initialize(to: builtProcess)
+    (headers.baseAddress! + 2).initialize(
+      to: ObjectHeader(
+        source: ids, ownerJob: headers[0].koid, kind: TarwinKind.thread, maximumRights: 0x700)!)
+    guard let builtThread = ThreadExecution(
+      header: .init(headers.baseAddress! + 2), process: process.pointee.member,
+      job: tree.pointee.root)
+    else { fatalError("thread setup") }
+    record = .allocate(capacity: 1)
+    record.initialize(to: builtThread)
+    threadID = headers[2].koid
+    guard process.pointee.join(record, qos: 0, realtimeEntitled: false, tree: tree.pointee) == .added
+    else { fatalError("thread join") }
+  }
+
+  func caller() -> Caller { Caller(fixture: self, thread: threadID) }
+
+  deinit {
+    if process.pointee.threadCount != 0 {
+      _ = process.pointee.requestExit(TaskExit(.exited, code: 0), tree: tree.pointee, stop: { _ in })
+      _ = process.pointee.stopped(
+        threadID, code: 0, tree: tree.pointee, notify: { _ in }, retire: { _ in })
+    }
+    _ = process.pointee.beginCleanup(invalidate: { _ in }, retire: { _ in })
+    _ = process.pointee.finishCleanup(tree: tree.pointee, notify: { _ in })
+    record.deinitialize(count: 1)
+    record.deallocate()
+    process.deinitialize(count: 1)
+    process.deallocate()
+    tree.deinitialize(count: 1)
+    tree.deallocate()
+    for i in headers.indices { _ = headers[i].release() }
+    headers.deinitialize()
+    headers.deallocate()
+    cells.deinitialize()
+    cells.deallocate()
+    slots.deinitialize()
+    slots.deallocate()
+    members.deinitialize()
+    members.deallocate()
+    jobs.deinitialize()
+    jobs.deallocate()
+  }
+}
+
 private final class PairContext: ChannelCreateContext {
   let source = KoidSource()
   let a = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
@@ -330,6 +424,40 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(badUTF8.code, 1)
     XCTAssertEqual(c.events, ["resolve", "read"])
   }
+  func testThreadCurrentReturnsStableBorrowedHandleOrKernelFailure() {
+    let f = ThreadCurrentFixture()
+    let caller = f.caller()
+    var calls = ThreadCurrentCalls(context: caller)
+    let first = [UInt64]().withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.threadCurrent, words: $0)
+    }
+    XCTAssertEqual(first.code, 0)
+    XCTAssertNotEqual(first.first, 0)
+    let again = [UInt64]().withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.threadCurrent, words: $0)
+    }
+    XCTAssertEqual(again.first, first.first)
+    let badArity = [UInt64(1)].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.threadCurrent, words: $0)
+    }
+    XCTAssertEqual(badArity.code, 1)
+    caller.thread = f.threadID + 1
+    let missing = [UInt64]().withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.threadCurrent, words: $0)
+    }
+    XCTAssertEqual(missing.code, 23)
+
+    let full = ThreadCurrentFixture(cellCount: 1)
+    guard case .installed? = full.process.pointee.withHandles(tree: full.tree.pointee, {
+      $0.install(full.process.pointee.header, rights: 0)
+    }) else { return XCTFail("filler handle") }
+    var limited = ThreadCurrentCalls(context: full.caller())
+    let exhausted = [UInt64]().withUnsafeBufferPointer {
+      limited.invoke(number: TarwinCall.threadCurrent, words: $0)
+    }
+    XCTAssertEqual(exhausted.code, 33)
+  }
+
   func testObjectInfoWritesTopicAndReportsRequiredSize() {
     let c = PropertyContext()
     var calls = ObjectPropertyCalls(context: c)

@@ -18,6 +18,7 @@ public struct ThreadExecution: ~Copyable {
   public private(set) var phase: ThreadPhase = .created
   public private(set) var exitCode: Int64 = 0
   public private(set) var requestedQos: UInt8 = 0
+  fileprivate var selfName: UInt64 = 0
   fileprivate var attached = false
   public init?(header: UnsafePointer<ObjectHeader>, process: ProcessKey, job: JobKey) {
     guard header.pointee.kind == TarwinKind.thread, header.pointee.ownerJob == job.id else {
@@ -154,6 +155,21 @@ public struct ProcessExecution: ~Copyable {
     if case .installed(let name) = result { selfName = name }
     return result
   }
+  /// Thread.current borrows one permanent cached name per attached thread.
+  /// The caller supplies the scheduler's current thread identity and holds the
+  /// same locks as currentHandle.
+  public mutating func currentThreadHandle(_ id: UInt64, tree: borrowing JobTree) -> HandleMutation {
+    guard exit == nil, tree.returnGate(member) != .terminate, let limits = tree.policy(job),
+      let t = thread(id), t.pointee.attached, t.pointee.phase != .terminated
+    else { return .invalidHandle }
+    if handles.contains(t.pointee.selfName) { return .installed(t.pointee.selfName) }
+    handles.tighten(to: limits.handlesPerProcess)
+    let rights = TarwinRights.inspect | TarwinRights.setProperty | TarwinRights.manage
+    let result = handles.installBorrowed(t.pointee.header, rights: rights)
+    if case .installed(let name) = result { t.pointee.selfName = name }
+    return result
+  }
+
   /// Privilege/stack/TLS validation and private stack allocation must succeed
   /// before join. A successful join never makes the thread runnable on its own.
   public mutating func join(
