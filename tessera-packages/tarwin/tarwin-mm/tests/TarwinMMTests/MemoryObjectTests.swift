@@ -607,3 +607,80 @@ private func withMemorySpace(
     }
   }
 }
+
+@Test func footprintAccountingCountsPrivateAndDeduplicatesCompressed() {
+  withMemorySpace { space in
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 3)
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+        guard var pool = CompressedSegment(identity: 53, storage: poolStorage, slots: slotBuffer) else {
+          Issue.record("pool")
+          return
+        }
+        guard let object = space.create(kind: .anonymous, pages: 2) else {
+          Issue.record("create")
+          return
+        }
+        let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+        defer { inputMemory.deallocate() }
+        for i in 0..<4096 { inputMemory[i] = 0x33 }
+        let input = UnsafeRawBufferPointer(start: inputMemory, count: 4096)
+        let write0 = space.write(object, offset: 0, from: input)
+        let write1 = space.write(object, offset: 4096, from: input)
+        #expect(write0 && write1)
+        let privateResident = space.residentPrivateBytes(object)
+        #expect(privateResident == 8192)
+
+        // Compress page 0 privately, then clone: the compressed block is shared.
+        let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+        defer { scratchMemory.deallocate() }
+        let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+        var table = TestTable()
+        let compressed = space.compressPage(
+          object, page: 0, tagged: false, scratch: scratch, pool: &pool, table: &table)
+        #expect(compressed)
+        guard let clone = space.clone(object, compressedPool: &pool) else {
+          Issue.record("clone")
+          return
+        }
+        let parentRef = space.compressedReference(object, page: 0)
+        let cloneRef = space.compressedReference(clone, page: 0)
+        #expect(parentRef != nil && parentRef == cloneRef)
+
+        // Deduplicated compressed bytes enter the footprint once, at compressed size.
+        var seen: [CompressedPage] = []
+        var compressedTotal: UInt64 = 0
+        for reference in [parentRef, cloneRef] {
+          if let reference, !seen.contains(reference) {
+            seen.append(reference)
+            compressedTotal += reference.storedBytes
+          }
+        }
+        #expect(seen.count == 1)
+        #expect(compressedTotal == parentRef!.storedBytes)
+        #expect(compressedTotal < 4096)
+
+        // Page 1 is resident but shared through the clone: not private in either.
+        let parentPrivate = space.residentPrivateBytes(object)
+        let clonePrivate = space.residentPrivateBytes(clone)
+        #expect(parentPrivate == 0 && clonePrivate == 0)
+
+        // Copy-on-write makes the parent's page private again.
+        inputMemory[0] = 0x34
+        let cowWrite = space.write(object, offset: 4096, from: UnsafeRawBufferPointer(start: inputMemory, count: 1))
+        let parentPrivateAfterCow = space.residentPrivateBytes(object)
+        #expect(cowWrite && parentPrivateAfterCow == 4096)
+
+        let total = footprint(
+          (parentPrivateAfterCow ?? 0) + (clonePrivate ?? 0), compressedStored: compressedTotal,
+          gpu: 0, kernel: 0)
+        #expect(total == 4096 + compressedTotal)
+
+        let destroyedClone = space.destroy(clone, compressedPool: &pool)
+        let destroyedObject = space.destroy(object, compressedPool: &pool)
+        #expect(destroyedClone && destroyedObject)
+      }
+    }
+  }
+}

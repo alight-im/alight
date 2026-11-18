@@ -754,6 +754,34 @@ public struct MemoryObjectSpace: ~Copyable {
     return entries[entryIndex(object, page: page)].compressed != nil
   }
 
+  /// Opaque identity of one compressed entry, for §13.13 footprint
+  /// accounting. A process integrator deduplicates these references across
+  /// every object it owns and sums each distinct block's `storedBytes` once.
+  /// The reference is valid only while the object entry continues to hold it.
+  public borrowing func compressedReference(
+    _ handle: MemoryObjectHandle, page: Int
+  ) -> CompressedPage? {
+    guard let object = objectIndex(handle), page >= 0, page < objects[object].pages else {
+      return nil
+    }
+    return entries[entryIndex(object, page: page)].compressed
+  }
+
+  /// Resident private bytes of one object: only exclusively owned resident
+  /// frames count. Clone-shared frames are not private memory; swapped and
+  /// compressed pages are not resident.
+  public borrowing func residentPrivateBytes(_ handle: MemoryObjectHandle) -> UInt64? {
+    guard let object = objectIndex(handle), objects[object].kind != .empty else { return nil }
+    var total: UInt64 = 0
+    for page in 0..<objects[object].pages {
+      let resident = entries[entryIndex(object, page: page)].page
+      if resident >= 0, pages[resident].references == 1 {
+        total = addCharge(total, b: UInt64(pageSize))
+      }
+    }
+    return total
+  }
+
   /// §13.5 backing state for one logical page. The fault handler uses this
   /// classification with `faultAction`; a compressed page must be restored
   /// with `decompressPage` before its translation can be published, and a
