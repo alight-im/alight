@@ -154,3 +154,34 @@ the object system routes here.
 
 Each step is one changeset with harness proof. Steps 1–6 are pure
 tarwin-net; step 7 touches tarwin-syscall registration.
+
+## 8. Status at sequence 638
+
+LANDED:
+- step 1: NetWorker loop shape — pump/bridge/endpoint table/operation FIFO,
+  runPass ordering (ingress, timers, operations, loopback in-pass),
+  promotion accept queue. Full handshake+data proven through loopback passes.
+- step 2: bind/listen/connect with §21.3.1 entitlement gates — server for
+  listen, client/server for connect, network.local-only tuples restricted
+  to link-local/multicast (v4 169.254/16 + 224/4, v6 fe80::/10 + ff00::/8).
+- step 3: promotion attribution — accept closures carry (connection,
+  listener); cross-listener consumption impossible by construction.
+- step 4: stream data surface — endpoint koid resolves to pump stream,
+  write/read/finish route data-level when multipath adopted, lazy session
+  adoption propagation.
+- step 5: options + EndpointInfo — NoDelay/KeepAlive/TcpUserTimeout with
+  pre-connect pending accumulation, state mapping with byte counters.
+- step 6: datagram endpoints — bind creates pump mailbox with process
+  attribution, sendDatagramTo forces endpoint source tuple.
+
+REMAINING — step 7, the provider seam. Two inputs are NOT in this
+workspace and must not be invented:
+1. LibTessera §15 endpoint call argument layouts (word order, flag bits,
+   completion result encoding) — the wire contract the provider decodes.
+2. The kernel object-minting seam: how endpoint objects are created and
+   handles installed at accept/connect completion time (the tarwind object
+   allocator's interface to subsystem providers).
+The context-protocol shape is fixed by precedent (tarwin-device
+DeviceConfigCalls: pinCaller + withX + retire); what cannot be written
+without the two inputs is the argument decoding itself.
+
