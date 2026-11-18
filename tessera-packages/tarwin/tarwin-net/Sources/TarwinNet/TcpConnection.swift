@@ -261,6 +261,15 @@ public struct TcpConnection: ~Copyable {
   /// IDSns once negotiation completes.
   private var mpRecvTip: UInt64 = 0, mpSendAcked: UInt64 = 0
   private var mpPeerFin = false
+  /// Subflow-sequence-keyed mapping table: the source of truth for DSS
+  /// emission. First-subflow mode populates it linearly at first emission;
+  /// session mode installs mappings from the scheduler. Retransmissions
+  /// look up by sequence — a mapping, once bound, never changes (RFC 8684
+  /// §3.3.1 first-copy binding).
+  private var mpMappings: [(ssn: UInt32, dsn: UInt64, length: UInt32, fin: Bool)] = []
+  /// Session mode: mappings arrive from the scheduler instead of being
+  /// derived linearly. Set once by composition before data flows.
+  private var mpExternalMappings = false
   private var mpSendIdsn: UInt64 = 0, mpRecvIdsn: UInt64 = 0
   private var mpChecksum = false
   /// The negotiated MP_CAPABLE ACK option is owed once, on the first pure
@@ -469,16 +478,21 @@ public struct TcpConnection: ~Copyable {
   /// plane is not armed.
   private func dssBytes(seq: UInt32, payloadBytes: Int, fin: Bool = false) -> [UInt8]? {
     guard mpSendIdsn != 0 else { return nil }
-    let mapping = payloadBytes > 0
+    // The table is authoritative: first-subflow entries are linear because
+    // start() made them so, not because the wire format cares.
+    let entry = mpMappings.first { $0.ssn == seq }
+    let mapping = payloadBytes > 0 || fin
+    if mapping, entry == nil, mpExternalMappings { return nil }
+    let dsn = entry?.dsn ?? (mapping ? mpDsn(forSubflowSeq: seq) : nil)
     let dss = DssOption(
       dataAck: mpRecvTip,
-      dataSequence: mapping || fin ? mpDsn(forSubflowSeq: seq) : nil,
-      subflowSequence: mapping || fin ? seq : nil,
-      dataLevelLength: mapping || fin ? UInt16(payloadBytes + (fin ? 1 : 0)) : nil,
+      dataSequence: mapping ? dsn : nil,
+      subflowSequence: mapping ? seq : nil,
+      dataLevelLength: mapping ? UInt16(payloadBytes + (fin ? 1 : 0)) : nil,
       checksum: nil, dataFin: fin)
     // 64-bit widths once either space outgrows 32 bits; 32-bit otherwise.
     let ack64 = mpRecvTip > UInt64(UInt32.max)
-    let dsn64 = (mpDsn(forSubflowSeq: seq) ?? 0) > UInt64(UInt32.max)
+    let dsn64 = (dsn ?? 0) > UInt64(UInt32.max)
     let body = dss.encode(ack64: ack64, dsn64: dsn64)
     return [30, UInt8(2 + body.count)] + body
   }
@@ -533,6 +547,28 @@ public struct TcpConnection: ~Copyable {
   /// The handshake's key derivations once negotiated; composition feeds
   /// these to the token/idsn-indexed session layer.
   public var multipathHandshake: MpHandshake? { multipath }
+  /// Install a scheduler-assigned mapping and switch the connection to
+  /// session mode: emission from here on consults the table only. Must
+  /// happen before any data emission; the first subflow never needs this.
+  /// False when the connection is not multipath-capable or data already
+  /// flowed linearly.
+  @discardableResult
+  mutating func installScheduler() -> Bool {
+    guard mpSendIdsn != 0, mpMappings.isEmpty, !mpExternalMappings else { return false }
+    mpExternalMappings = true
+    return true
+  }
+  /// Assign one outbound chunk its connection position. The chunk's
+  /// subflow sequence must be exactly `next` — scheduling is append-only
+  /// per subflow. False on any inconsistency.
+  @discardableResult
+  mutating func assignMapping(dsn: UInt64, payloadBytes: Int, fin: Bool) -> Bool {
+    guard mpExternalMappings, payloadBytes >= 0 else { return false }
+    mpMappings.append(
+      (ssn: next, dsn: dsn, length: UInt32(payloadBytes + (fin ? 1 : 0)), fin: fin))
+    return true
+  }
+
   /// Data-plane counters for composition/tests: connection positions.
   public var multipathDataAckSent: UInt64 { mpRecvTip }
   public var multipathDataAcked: UInt64 { mpSendAcked }
@@ -562,6 +598,13 @@ public struct TcpConnection: ~Copyable {
     flight.deliveredAtFirst = deliveredTotal
     flight.appLimited = output.isEmpty
     flights.append(flight)
+    if mpSendIdsn != 0, (!bytes.isEmpty || flags & 1 != 0), flags & 2 == 0,
+      !mpMappings.contains(where: { $0.ssn == next })
+    {
+      mpMappings.append(
+        (ssn: next, dsn: mpDsn(forSubflowSeq: next) ?? 0,
+         length: UInt32(bytes.count + (flags & 1 != 0 ? 1 : 0)), fin: flags & 1 != 0))
+    }
     next = next &+ UInt32(bytes.count + (flags & 3 != 0 ? 1 : 0))
     ackPending = false
     return true
