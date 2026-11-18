@@ -13,9 +13,15 @@ within each section.
    and ICMP" as kernel-implemented. `Icmp` now provides the mechanism: error
    decode with original-packet tuple extraction both families, echo codec,
    error generation, checksum-validated against independent vectors. Nothing
-   consumes it: no input demux feeds received errors to endpoints, TCP never
-   revises `path.mss` on packet-too-big (no PMTUD), no error generation is
-   wired to UDP port-unreachable or TCP resets, no ping service exists.
+   consumes it at the wire level: there is still no raw input pipeline feeding
+   received errors down. What exists now: `NetPump.inputIcmpError` demuxes a
+   decoded error to the owning connection by embedded tuple, applies PMTUD —
+   `TcpConnection.reduceMtu` tightens an effective-MSS ceiling that only ever
+   decreases (RFC 1191/4443), wiring new — and aborts SYN-SENT connections on
+   unreachables per RFC 1122 §4.2.3.9 while treating them as soft errors once
+   established. Still absent: wire-level decode feeding that entry point,
+   error generation wired to UDP port-unreachable or TCP resets, any ping
+   service.
    Neighbor discovery and group membership emit ICMPv6-family messages but do
    not share this layer.
 2. ~~Urgent data~~ FIXED this pass, pending spec confirmation of the

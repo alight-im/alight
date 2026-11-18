@@ -157,6 +157,10 @@ public struct TcpConnection: ~Copyable {
   private var deferred: DeferredSend?, persist: PersistTimer?
   private var crossed: TcpPeerSyn?
   private var output: ArraySlice<UInt8> = [], corkUntil: UInt64?
+  /// RFC 1191/4443 PMTUD: a discovered ceiling on the effective MSS, only
+  /// ever tightened by ICMP too-big errors. Raising requires fresh probing,
+  /// which is caller policy — nothing here inflates the ceiling back.
+  private var pmtuCap: Int?
   private var readShut = false
   private(set) var writeShut = false
   private let timestampOffset: UInt32?, offeredShift: UInt8
@@ -348,7 +352,7 @@ public struct TcpConnection: ~Copyable {
     }
     let ack = rx.acknowledgement
     let ts = recent.map { tcpTimestamp(localTimestamp, echo: $0) } ?? []
-    let room = min(40, (data.isEmpty ? path.mss : min(peerMss, path.mss)) - data.count)
+    let room = min(40, (data.isEmpty ? path.mss : effectiveMss) - data.count)
     let opts = ts + ack.sackOption(available: (room & ~3) - ts.count)
     // Post-handshake: ACE rides every segment in AccECN mode, and L4S data
     // leaves as ECT(1). Pure control segments carry the field too — CE
@@ -395,7 +399,7 @@ public struct TcpConnection: ~Copyable {
     guard !writeShut, output.isEmpty, state == .established || state == .closeWait,
       deferred == nil, stamp(now)
     else { return 0 }
-    let payload = min(peerMss, path.mss) - (recent == nil ? 0 : 12)
+    let payload = effectiveMss - (recent == nil ? 0 : 12)
     if peerWindow == 0, payload > 0, let byte = bytes.first {
       deferred = .byte(byte)
       updatePersist(now)
@@ -658,7 +662,7 @@ public struct TcpConnection: ~Copyable {
       if len == 0, p.options.sacks.isEmpty {
         let ace = aceValue(ae: p.ae, cwr: p.flags & 0x80 != 0, ece: p.flags & 0x40 != 0)
         if case .some(.ce) = ecnTx.serverHandshake(ace: ace) {
-          pendingCeBytes = Int64(max(1, min(peerMss, path.mss)))
+          pendingCeBytes = Int64(max(1, effectiveMss))
         }
       }
     }
@@ -670,7 +674,7 @@ public struct TcpConnection: ~Copyable {
       }
       if recoveryPoint == 0 {
         // Growth credit in scaled segments for the newly acknowledged bytes.
-        let mss = max(1, min(peerMss, path.mss) - (recent == nil ? 0 : 12))
+        let mss = max(1, effectiveMss - (recent == nil ? 0 : 12))
         if prague != nil {
           // RFC 9768 §3.2.2.2: decode the ACE delta once per non-superseded
           // ACK. Timestamp freshness is not tracked here yet — feedback on
@@ -837,11 +841,28 @@ public struct TcpConnection: ~Copyable {
     deferred = nil
     return true
   }
-  var outputLimit: Int { max(0, min(peerMss, path.mss) - (recent == nil ? 0 : 12)) }
+  /// The effective maximum segment: peer advertisement, path MTU and the
+  /// PMTUD ceiling, whichever is tightest.
+  var effectiveMss: Int {
+    min(peerMss, path.mss, pmtuCap ?? Int.max)
+  }
+  var outputLimit: Int { max(0, effectiveMss - (recent == nil ? 0 : 12)) }
+
+  /// RFC 1191/4443 path-MTU feedback from an ICMP error quoting one of this
+  /// connection's own packets. Only decreases apply; errors quoting ancient
+  /// larger MTUs or garbage are ignored. Returns the new effective ceiling
+  /// when it changed.
+  @discardableResult public mutating func reduceMtu(_ mtu: Int) -> Int? {
+    let candidate = mtu - path.ip - 20
+    guard candidate > 0, candidate < path.mss, pmtuCap == nil || candidate < pmtuCap!
+    else { return nil }
+    pmtuCap = candidate
+    return effectiveMss
+  }
   /// Congestion window in bytes.
   var congestionBytes: Int {
     let segments = prague != nil ? max(1, prague!.cwndSegmentsX1024 / 1024) : max(1, cubic.segments)
-    return segments * max(1, min(peerMss, path.mss) - (recent == nil ? 0 : 12))
+    return segments * max(1, effectiveMss - (recent == nil ? 0 : 12))
   }
   /// Bytes of sequence space sent but not yet cumulatively acknowledged.
   var inFlightBytes: Int { Int(next &- una) }

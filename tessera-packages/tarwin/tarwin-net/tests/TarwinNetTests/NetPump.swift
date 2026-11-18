@@ -150,3 +150,113 @@ final class NetPumpRateTests: XCTestCase {
     XCTAssertEqual(connection().pacingBytesPerSecond, 0)
   }
 }
+
+final class NetPumpIcmpTests: XCTestCase {
+  private func connection() -> TcpConnection {
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
+      mtu: 1500)!
+    return TcpConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 3)!
+  }
+
+  private func established(_ pump: NetPump, _ id: UInt64) {
+    let sink = BoxSink()
+    pump.connect(id, at: 0) { e in sink.publish(e) }
+    let syn = tcpSegment(wire(70, [], flags: 18, ack: 1001, window: 64))!
+    XCTAssertTrue(pump.input(syn, at: 1))
+    XCTAssertEqual(pump.state(of: id), .established)
+  }
+
+  // MARK: - ICMP error demux / PMTUD
+
+  private func icmpError(
+    kind: IcmpErrorKind, proto: UInt8 = 6,
+    src: [UInt8] = [192, 0, 2, 2], dst: [UInt8] = [192, 0, 2, 1],
+    sport: UInt16? = 0x8144, dport: UInt16? = 80
+  ) -> IcmpError {
+    IcmpError(
+      family: .v4, kind: kind, originalFamily: .v4, originalProtocol: proto,
+      originalSource: src, originalDestination: dst,
+      sourcePort: sport, destinationPort: dport)
+  }
+
+  func testFragmentationNeededTightensEffectiveMss() {
+    let pump = NetPump(capacity: 4)
+    let id = pump.add(connection())!
+    established(pump, id)
+    // The peer sent no MSS option, so RFC 9293 clamps transmission to 536
+    // regardless — only ceilings below that are visible. mtu 500 →
+    // candidate 500-20-20 = 460 < 536.
+    let d = pump.inputIcmpError(icmpError(kind: .fragmentationNeeded(mtu: 500)), at: 5)
+    XCTAssertEqual(d, .mtuReduced(460))
+    // A stale larger MTU does not raise the ceiling back.
+    let again = pump.inputIcmpError(icmpError(kind: .fragmentationNeeded(mtu: 1450)), at: 6)
+    XCTAssertEqual(again, .soft)
+    // A further decrease still applies.
+    let lower = pump.inputIcmpError(icmpError(kind: .fragmentationNeeded(mtu: 400)), at: 7)
+    XCTAssertEqual(lower, .mtuReduced(360))
+  }
+
+  func testPmtudCeilingLimitsWireSegments() {
+    let pump = NetPump(capacity: 4)
+    let id = pump.add(connection())!
+    established(pump, id)
+    _ = pump.inputIcmpError(icmpError(kind: .fragmentationNeeded(mtu: 500)), at: 5)
+    let sink = BoxSink()
+    // Write 3000 bytes: ceiling 460 means no segment payload may exceed it.
+    _ = pump.write(id, ArraySlice(repeating: UInt8(7), count: 3000), at: 10) { e in sink.publish(e) }
+    XCTAssertFalse(sink.packets.isEmpty)
+    var sawPayload = false
+    for packet in sink.packets {
+      if let seg = tcpSegment(packet.bytes), !seg.payload.isEmpty {
+        sawPayload = true
+        XCTAssertLessThanOrEqual(seg.payload.count, 460)
+      }
+    }
+    XCTAssertTrue(sawPayload)
+  }
+
+  func testUnreachableDuringSynSentAborts() {
+    let pump = NetPump(capacity: 4)
+    let id = pump.add(connection())!
+    let sink = BoxSink()
+    pump.connect(id, at: 0) { e in sink.publish(e) }
+    XCTAssertEqual(pump.state(of: id), .synSent)
+    let d = pump.inputIcmpError(icmpError(kind: .hostUnreachable), at: 3)
+    XCTAssertEqual(d, .aborted)
+    XCTAssertEqual(pump.state(of: id), .reset)
+  }
+
+  func testUnreachableAgainstEstablishedIsSoft() {
+    let pump = NetPump(capacity: 4)
+    let id = pump.add(connection())!
+    established(pump, id)
+    let d = pump.inputIcmpError(icmpError(kind: .networkUnreachable), at: 5)
+    XCTAssertEqual(d, .soft)
+    XCTAssertEqual(pump.state(of: id), .established)
+  }
+
+  func testNonTcpErrorIgnored() {
+    let pump = NetPump(capacity: 4)
+    let id = pump.add(connection())!
+    established(pump, id)
+    XCTAssertEqual(pump.inputIcmpError(icmpError(kind: .hostUnreachable, proto: 17), at: 5), .notTcp)
+  }
+
+  func testErrorWithoutPortsCannotDemux() {
+    let pump = NetPump(capacity: 4)
+    let id = pump.add(connection())!
+    established(pump, id)
+    XCTAssertEqual(
+      pump.inputIcmpError(icmpError(kind: .hostUnreachable, sport: nil, dport: nil), at: 5),
+      .noTuple)
+  }
+
+  func testErrorForUnknownTupleFindsNothing() {
+    let pump = NetPump(capacity: 4)
+    let id = pump.add(connection())!
+    established(pump, id)
+    XCTAssertEqual(
+      pump.inputIcmpError(icmpError(kind: .hostUnreachable, sport: 9999), at: 5), .noConnection)
+  }
+}
