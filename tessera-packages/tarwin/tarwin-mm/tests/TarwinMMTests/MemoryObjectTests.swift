@@ -405,6 +405,108 @@ private func withMemorySpace(
   }
 }
 
+@Test func objectLevelZstdRecompressionConvertsReferences() {
+  withMemorySpace { space in
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 4)
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+        guard var pool = CompressedSegment(identity: 31, storage: poolStorage, slots: slotBuffer) else {
+          Issue.record("compressed pool")
+          return
+        }
+        guard let object = space.create(kind: .anonymous, pages: 1) else {
+          Issue.record("create")
+          return
+        }
+        // Uniformly compressible data, so zstd fits below one resident page.
+        let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+        defer { inputMemory.deallocate() }
+        for i in 0..<4096 { inputMemory[i] = 0x44 }
+        let written = space.write(
+          object, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 4096))
+        #expect(written)
+
+        let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+        defer { scratchMemory.deallocate() }
+        let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+        var table = TestTable()
+        let compressed = space.compressPage(
+          object, page: 0, tagged: false, scratch: scratch, pool: &pool, table: &table)
+        #expect(compressed)
+        guard let beforeRef = space.compressedReference(object, page: 0) else {
+          Issue.record("compressed reference")
+          return
+        }
+        let lz4Codec = pool.codec(beforeRef)
+        #expect(lz4Codec == .lz4Reclaim)
+
+        // The compactor scan finds the hot block only at the hottest
+        // threshold; cold scans skip it until aging cools it.
+        let coldMiss = space.zstdRecompressionCandidate(pool: pool, coldThreshold: 0)
+        let hotHit = space.zstdRecompressionCandidate(pool: pool, coldThreshold: 255)
+        #expect(coldMiss == nil && hotHit != nil)
+
+        let recompressed = space.recompressCompressedPage(
+          object, page: 0, pool: &pool, scratch: scratch)
+        #expect(recompressed)
+        guard let afterRef = space.compressedReference(object, page: 0) else {
+          Issue.record("converted reference")
+          return
+        }
+        let zstdCodec = pool.codec(afterRef)
+        #expect(zstdCodec == .zstdLevel1Background)
+        #expect(afterRef != beforeRef)
+
+        // The converted block is already zstd: never a recompression
+        // candidate again, and a second conversion attempt fails cleanly.
+        let againCandidate = space.zstdRecompressionCandidate(pool: pool, coldThreshold: 255)
+        let again = space.recompressCompressedPage(object, page: 0, pool: &pool, scratch: scratch)
+        #expect(againCandidate == nil && !again)
+
+        // Data survives the lz4 → zstd conversion intact.
+        let restored = space.decompressPage(object, page: 0, scratch: scratch, pool: &pool)
+        let outputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 16)
+        defer { outputMemory.deallocate() }
+        for i in 0..<16 { outputMemory[i] = 0 }
+        let readBack = space.read(
+          object, offset: 0, into: UnsafeMutableRawBufferPointer(start: outputMemory, count: 16))
+        #expect(restored && readBack && outputMemory[0] == 0x44 && outputMemory[15] == 0x44)
+
+        // Clone-shared blocks: converting one owner's reference leaves the
+        // other owner's reference to the old lz4 block valid.
+        let recompressed2 = space.compressPage(
+          object, page: 0, tagged: false, scratch: scratch, pool: &pool, table: &table)
+        #expect(recompressed2)
+        guard let clone = space.clone(object, compressedPool: &pool) else {
+          Issue.record("clone")
+          return
+        }
+        guard let sharedRef = space.compressedReference(object, page: 0) else {
+          Issue.record("shared reference")
+          return
+        }
+        let sharedConverted = space.recompressCompressedPage(
+          object, page: 0, pool: &pool, scratch: scratch)
+        #expect(sharedConverted)
+        // The clone still holds the original lz4 block and decompresses it.
+        let cloneRef = space.compressedReference(clone, page: 0)
+        let cloneCodec = cloneRef.flatMap { pool.codec($0) }
+        #expect(cloneRef == sharedRef && cloneCodec == .lz4Reclaim)
+        let cloneRestored = space.decompressPage(clone, page: 0, scratch: scratch, pool: &pool)
+        for i in 0..<16 { outputMemory[i] = 0 }
+        let cloneRead = space.read(
+          clone, offset: 0, into: UnsafeMutableRawBufferPointer(start: outputMemory, count: 16))
+        #expect(cloneRestored && cloneRead && outputMemory[0] == 0x44)
+
+        let destroyedClone = space.destroy(clone, compressedPool: &pool)
+        let destroyed = space.destroy(object, compressedPool: &pool)
+        #expect(destroyedClone && destroyed)
+      }
+    }
+  }
+}
+
 @Test func faultBackingReflectsObjectPageState() {
   withMemorySpace { space in
     guard let object = space.create(kind: .anonymous, pages: 2) else {
@@ -797,7 +899,7 @@ private func withMemorySpace(
           Issue.record("pool")
           return
         }
-        #expect(space.swapCandidate(pool: pool) == nil)
+        #expect(space.swapCandidate(pool: pool, coldThreshold: 255) == nil)
         let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
         defer { scratchMemory.deallocate() }
         let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
@@ -805,7 +907,10 @@ private func withMemorySpace(
         let compressed = space.compressPage(
           object, page: 0, tagged: false, scratch: scratch, pool: &pool, table: &table)
         #expect(compressed)
-        guard let swapCandidate = space.swapCandidate(pool: pool) else {
+        // A freshly compressed block is hot: it is a candidate only at the
+        // hottest threshold, never for a genuinely cold scan.
+        #expect(space.swapCandidate(pool: pool, coldThreshold: 254) == nil)
+        guard let swapCandidate = space.swapCandidate(pool: pool, coldThreshold: 255) else {
           Issue.record("swap candidate missing")
           return
         }
@@ -816,10 +921,10 @@ private func withMemorySpace(
           Issue.record("clone")
           return
         }
-        #expect(space.swapCandidate(pool: pool) == nil)
+        #expect(space.swapCandidate(pool: pool, coldThreshold: 255) == nil)
         let destroyedClone = space.destroy(clone, compressedPool: &pool)
         #expect(destroyedClone)
-        #expect(space.swapCandidate(pool: pool) != nil)
+        #expect(space.swapCandidate(pool: pool, coldThreshold: 255) != nil)
 
         let destroyed = space.destroy(object, compressedPool: &pool)
         #expect(destroyed)

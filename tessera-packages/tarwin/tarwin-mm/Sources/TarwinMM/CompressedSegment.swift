@@ -189,6 +189,21 @@ public struct CompressedSegment: ~Copyable {
       storedBytes: UInt64(slots[found.slot].size))
   }
 
+  /// Access age of one live block, for object-space candidate scans that
+  /// order compressed blocks by coldness.
+  public borrowing func accessAge(_ ref: CompressedPage) -> UInt8? {
+    slot(ref)?.accessAge
+  }
+
+  /// Whether one block is a cold reclaim-path block eligible for zstd
+  /// recompression. zstd blocks already carry the background codec.
+  public borrowing func isZstdRecompressCandidate(
+    _ ref: CompressedPage, coldThreshold: UInt8
+  ) -> Bool {
+    guard let s = slot(ref), s.references != 0 else { return false }
+    return s.codec == .lz4Reclaim && s.accessAge <= coldThreshold
+  }
+
   /// Compressed blocks are immutable, so object clones may share one block.
   /// Retention is explicit and bounded; the final discard reclaims storage.
   public mutating func retain(_ ref: CompressedPage) -> Bool {
