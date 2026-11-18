@@ -102,6 +102,22 @@ public struct CompressedSegment: ~Copyable {
     slot(ref)?.codec
   }
 
+  public func references(_ ref: CompressedPage) -> UInt32? {
+    guard let s = slot(ref), s.references != 0 else { return nil }
+    return s.references
+  }
+
+  /// Copy the immutable compressed frame bytes out of the segment, for swap
+  /// write-out. The block stays owned by its referencers; compaction may move
+  /// the bytes later, so callers copy them before dropping the object lock.
+  public func copyStoredBytes(_ ref: CompressedPage, into output: UnsafeMutableBufferPointer<UInt8>)
+    -> Bool
+  {
+    guard let s = slot(ref), s.references != 0, output.count == s.size else { return false }
+    for i in 0..<s.size { output[i] = storage[s.offset + i] }
+    return true
+  }
+
   /// Background recompression of one live reclaim-path block. The old block
   /// remains the only published copy until the zstd block is complete; any
   /// failure leaves it intact. Scratch is the full logical frame plus tags.
