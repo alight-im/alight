@@ -231,3 +231,92 @@ final class NetWorkerPromotionTests: XCTestCase {
     XCTAssertNil(worker.takePromotion(forListener: listener443))
   }
 }
+
+// MARK: - stream data surface (WORKER.md step 4)
+
+final class NetWorkerStreamTests: XCTestCase {
+  private let clientBits: UInt64 = 1 << 1
+
+  private func makeWorker() -> NetWorker {
+    NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) })
+  }
+
+  private func route(_ worker: NetWorker) {
+    for egress in worker.drainDriver() {
+      XCTAssertTrue(worker.pump.publishLoopback(egress.bytes))
+    }
+  }
+
+  /// Establish a client endpoint through loopback against a listener,
+  /// returning the client endpoint koid.
+  private func establishedPair(_ worker: NetWorker) -> UInt64 {
+    _ = worker.createEndpoint(koid: 10)  // listener endpoint
+    _ = worker.listenEndpoint(
+      10, local: [127, 0, 0, 1], port: 80, backlog: 4, receiveBytes: 4096,
+      entitlements: 1 << 2)
+    _ = worker.createEndpoint(koid: 11)  // client endpoint
+    guard
+      case .success = worker.connectEndpoint(
+        11, remote: [127, 0, 0, 1], remotePort: 80, localPort: 9999,
+        initialSequence: 1000, receiveBytes: 4096, retries: 3,
+        entitlements: clientBits, at: 0)
+    else { XCTFail("connect refused"); return 11 }
+    for tick: UInt64 in 1...12 {
+      worker.runPass(at: tick)
+      route(worker)
+    }
+    return 11
+  }
+
+  func testStreamWriteReadRoundtripThroughEndpointSurface() {
+    let worker = makeWorker()
+    let client = establishedPair(worker)
+    guard let connection = worker.streamConnection(of: client) else {
+      return XCTFail("no stream binding")
+    }
+    XCTAssertEqual(worker.pump.state(of: connection), .established)
+
+    // write through the endpoint surface; the server side reads it
+    let payload: [UInt8] = [9, 8, 7, 6]
+    XCTAssertEqual(worker.writeStream(client, payload[...], at: 20), payload.count)
+    for tick: UInt64 in 21...32 {
+      worker.runPass(at: tick)
+      route(worker)
+    }
+    var serverId: UInt64?
+    while let promoted = worker.nextPromotion() { serverId = promoted }
+    guard let serverId else { return XCTFail("no promotion") }
+    var got: [UInt8] = []
+    _ = worker.pump.withConnectionAccess(serverId) { c in
+      _ = c.read(upTo: 64) { slice in
+        got.append(contentsOf: slice)
+        return true
+      }
+    }
+    XCTAssertEqual(got, payload)
+  }
+
+  func testNonStreamEndpointsRejectStreamOperations() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 20)
+    XCTAssertEqual(worker.writeStream(20, [1][...], at: 0), 0)
+    XCTAssertEqual(worker.readStream(20, upTo: 10, at: 0), [])
+    XCTAssertFalse(worker.finishStream(20, at: 0))
+    XCTAssertNil(worker.streamConnection(of: 20))
+  }
+
+  func testFinishStreamHalfCloses() {
+    let worker = makeWorker()
+    let client = establishedPair(worker)
+    XCTAssertTrue(worker.finishStream(client, at: 40))
+    for tick: UInt64 in 41...52 {
+      worker.runPass(at: tick)
+      route(worker)
+    }
+    guard let connection = worker.streamConnection(of: client) else {
+      return XCTFail("no stream binding")
+    }
+    // after FIN the connection leaves plain established state
+    XCTAssertNotEqual(worker.pump.state(of: connection), .established)
+  }
+}

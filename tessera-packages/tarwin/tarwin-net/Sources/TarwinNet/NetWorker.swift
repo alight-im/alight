@@ -248,6 +248,66 @@ public final class NetWorker {
     return .success(id)
   }
 
+  // MARK: - stream data surface (WORKER.md step 4)
+
+  /// Resolve a stream endpoint to its pump connection id. Session-
+  /// carrying streams resolve identically — session traffic still moves
+  /// through writeSession/readSession on the session id.
+  public func streamConnection(of koid: UInt64) -> UInt64? {
+    guard case .stream(let connection, _)? = endpoints[koid] else { return nil }
+    return connection
+  }
+
+  /// Session id of a stream endpoint, when multipath adopted one.
+  public func streamSession(of koid: UInt64) -> UInt64? {
+    guard case .stream(_, let session)? = endpoints[koid] else { return nil }
+    return session ?? nil
+  }
+
+  /// Rebind a stream endpoint to its adopted session. Called when the
+  /// pump's automatic adoption attaches one — the worker learns adoption
+  /// lazily through this surface rather than tracking pump internals.
+  public func adoptSession(for koid: UInt64) {
+    guard case .stream(let connection, let existing)? = endpoints[koid], existing == nil,
+      let adopted = pump.sessionFor(connection: connection)
+    else { return }
+    endpoints[koid] = .stream(connection: connection, session: adopted)
+  }
+
+  /// Write into an endpoint stream: session streams write data-level,
+  /// plain streams write connection-level. Returns bytes accepted.
+  @discardableResult
+  public func writeStream(_ koid: UInt64, _ bytes: ArraySlice<UInt8>, at now: UInt64) -> Int {
+    guard case .stream(let connection, let session)? = endpoints[koid] else { return 0 }
+    if let session {
+      return pump.writeSession(session, bytes) ? bytes.count : 0
+    }
+    return pump.write(connection, bytes, at: now) { self.publishEgress($0) }
+  }
+
+  /// Read from an endpoint stream. Returns empty for unknown or
+  /// non-stream endpoints, never nil: absence of data is ordinary.
+  public func readStream(_ koid: UInt64, upTo limit: Int, at now: UInt64) -> [UInt8] {
+    guard case .stream(let connection, let session)? = endpoints[koid] else { return [] }
+    if let session { return pump.readSession(session, upTo: limit) }
+    var out: [UInt8] = []
+    _ = pump.withConnectionAccess(connection) { c in
+      _ = c.read(upTo: limit) { slice in
+        out.append(contentsOf: slice)
+        return true
+      }
+    }
+    return out
+  }
+
+  /// Finish the sending side of a stream endpoint.
+  @discardableResult
+  public func finishStream(_ koid: UInt64, at now: UInt64) -> Bool {
+    guard case .stream(let connection, let session)? = endpoints[koid] else { return false }
+    if let session { return pump.finishSession(session) }
+    return pump.finish(connection, at: now) { self.publishEgress($0) }
+  }
+
   // MARK: - the loop pass
 
   /// One serialized pass (WORKER.md §4): ingress demux, timer expiry,
