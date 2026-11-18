@@ -46,6 +46,9 @@ public final class NetPump {
   /// UDP pacing state by flow hash: datagrams have no connection object,
   /// but the fair queue still needs per-flow departure spacing.
   private var udpPacers: [UInt64: FlowPacer] = [:]
+  /// Fragment reassembly in front of protocol demux. Bounded; expiry rides
+  /// the input path and the pump's timer cycle.
+  private var reassembler = IpReassembler()!
   private var listeners: [UInt64: ListenerBox] = [:]
   private var nextListenerOrdinal: UInt64 = 0
   /// Listener ids carry the top bit so they can never collide with
@@ -204,6 +207,7 @@ public final class NetPump {
   /// Timer-driven cycle: pump every connection whose deadline passed, in
   /// deadline order.
   public func expire(at now: UInt64, publish: (NetEgress) -> Bool) {
+    _ = reassembler.expire(at: now)
     for id in timers.expire(now: now) {
       if NetPump.isListener(id) {
         pumpListener(id, at: now, publish: publish)
@@ -504,6 +508,10 @@ public final class NetPump {
     case undeliverable
     /// Failed decode or checksum — dropped silently as the wire requires.
     case malformed
+    /// A fragment consumed into the reassembly cache; nothing to demux yet.
+    case fragmentBuffered
+    /// A valid fragment dropped because the bounded cache is full.
+    case reassemblyFull
   }
 
   /// One raw IP packet (no Ethernet) into the demux chain: TCP connections
@@ -518,6 +526,19 @@ public final class NetPump {
     accept: (UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
     publish: (NetEgress) -> Bool
   ) -> WireInput {
+    var packet = packet
+    switch reassembler.input(packet, at: now) {
+    case .notFragment:
+      break
+    case .complete(let datagram):
+      packet = datagram
+    case .fragment:
+      return .fragmentBuffered
+    case .full:
+      return .reassemblyFull
+    case .invalid, .unsupported:
+      return .malformed
+    }
     guard packet.count >= 20 else { return .malformed }
     let v4 = packet[0] == 0x45
     guard v4 || packet[0] >> 4 == 6 else { return .malformed }
