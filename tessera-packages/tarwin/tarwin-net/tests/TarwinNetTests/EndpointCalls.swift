@@ -12,7 +12,14 @@ import TarwinSyscall
 private final class MockContext: EndpointCallContext {
   let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) })
   var entitlements: UInt64 = 0
-  var userMemory: [UInt64: [UInt8]] = [:]
+  let flatMemoryBox = FlatMemoryBox()
+  /// Blob-addressed view over flat memory: writes lay bytes down
+  /// contiguously; reads reconstruct the longest contiguous run. Real
+  /// user memory is flat — writebacks landing inside a previously written
+  /// blob must compose, which a blob-keyed dict cannot express.
+  var userMemory: FlatMemoryView {
+    FlatMemoryView(shared: flatMemoryBox)
+  }
   // object storage: headers pinned for the harness lifetime
   var headers: [UnsafeMutablePointer<ObjectHeader>] = []
   var ids = KoidSource()
@@ -47,12 +54,16 @@ private final class MockContext: EndpointCallContext {
   func callerEntitlements() -> UInt64 { entitlements }
 
   func copyIn(address: UInt64, bytes: Int) -> [UInt8]? {
-    guard let flat = userMemory[address], flat.count >= bytes else { return nil }
-    return Array(flat.prefix(bytes))
+    var out: [UInt8] = []
+    for i in 0..<UInt64(bytes) {
+      guard let b = flatMemoryBox.bytes[address + i] else { return nil }
+      out.append(b)
+    }
+    return out
   }
 
   func copyOut(address: UInt64, bytes: [UInt8]) -> Bool {
-    userMemory[address] = bytes
+    for (i, b) in bytes.enumerated() { flatMemoryBox.bytes[address + UInt64(i)] = b }
     return true
   }
 
@@ -77,6 +88,29 @@ private final class MockContext: EndpointCallContext {
     port: UInt64, key: UInt64, error: UInt64, result0: UInt64, result1: UInt64, aux: UInt64
   ) {
     completions.append((port, key, error, result0))
+  }
+}
+
+final class FlatMemoryBox {
+  var bytes: [UInt64: UInt8] = [:]
+}
+
+struct FlatMemoryView {
+  let shared: FlatMemoryBox
+  subscript(address: UInt64) -> [UInt8]? {
+    get {
+      var out: [UInt8] = []
+      var cursor = address
+      while let b = shared.bytes[cursor] {
+        out.append(b)
+        cursor += 1
+      }
+      return out.isEmpty ? nil : out
+    }
+    nonmutating set {
+      guard let bytes = newValue else { return }
+      for (i, b) in bytes.enumerated() { shared.bytes[address + UInt64(i)] = b }
+    }
   }
 }
 
@@ -874,5 +908,116 @@ final class EndpointDatagramProviderTests: XCTestCase {
     XCTAssertEqual(completion.error, 0)
     XCTAssertEqual(completion.result0, 4)
     XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(4)), Array(payload.prefix(4)))
+  }
+}
+
+// MARK: - batched datagram providers (sendMany/receiveMany)
+
+final class EndpointManyProviderTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  private func vector(_ spans: [(UInt64, Int)]) -> [UInt8] {
+    var out: [UInt8] = []
+    for (address, length) in spans {
+      for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
+      for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
+      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
+    }
+    return out
+  }
+
+  /// Encode one 56-byte Datagram record.
+  private func record(_ buffersPtr: UInt64, _ vectorCount: UInt32, _ address: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 56)
+    for j in 0..<8 { out[j] = UInt8((buffersPtr >> UInt64(j * 8)) & 0xff) }
+    for j in 0..<4 { out[8 + j] = UInt8((UInt64(vectorCount) >> UInt64(j * 8)) & 0xff) }
+    out.replaceSubrange(16..<48, with: address)
+    return out
+  }
+
+  private func u64le(_ bytes: [UInt8], _ at: Int) -> UInt64 {
+    var v: UInt64 = 0
+    for j in 0..<8 { v |= UInt64(bytes[at + j]) << UInt64(j * 8) }
+    return v
+  }
+
+  func testSendManyReceiveManyBatch() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    func pass(_ tick: UInt64) {
+      ctx.worker.runPass(at: tick)
+      for frame in ctx.worker.drainDriver() {
+        _ = ctx.worker.pump.publishLoopback(frame.bytes)
+      }
+    }
+    let receiver = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1000] = netAddress(0, 9100, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [receiver.first, 0x1000])
+    let sender = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1100] = netAddress(0, 9101, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [sender.first, 0x1100])
+
+    // receiveMany with capacity for 3 records before anything is sent
+    for i: UInt64 in 0..<3 {
+      ctx.userMemory[0x5000 + i * 0x100] = [UInt8](repeating: 0, count: 64)
+      ctx.userMemory[0x5800 + i * 0x100] = vector([(0x5000 + i * 0x100, 48)])
+    }
+    let receiveRecords =
+      record(0x5800, 1, [UInt8](repeating: 0, count: 32))
+      + record(0x5900, 1, [UInt8](repeating: 0, count: 32))
+      + record(0x5a00, 1, [UInt8](repeating: 0, count: 32))
+    ctx.userMemory[0x6000] = receiveRecords
+    let rs = invoke(TarwinCall.endpointReceiveMany, [receiver.first, 0x6000, 3, 0, 55, 901])
+    XCTAssertEqual(rs.status, 0)
+
+    // sendMany: two messages in one batch
+    let first = Array("batch one".utf8)
+    let second = Array("batch two!!".utf8)
+    ctx.userMemory[0x7000] = first
+    ctx.userMemory[0x7100] = second
+    ctx.userMemory[0x7800] = vector([(0x7000, first.count)])
+    ctx.userMemory[0x7900] = vector([(0x7100, second.count)])
+    let destination = netAddress(0, 9100, [127, 0, 0, 1])
+    let sendRecords = record(0x7800, 1, destination) + record(0x7900, 1, destination)
+    ctx.userMemory[0x8000] = sendRecords
+    let ss = invoke(TarwinCall.endpointSendMany, [sender.first, 0x8000, 2, 0, 55, 902])
+    XCTAssertEqual(ss.status, 0)
+    for tick: UInt64 in 1...25 { pass(tick) }
+
+    guard let sendCompletion = ctx.completions.first(where: { $0.key == 902 }) else {
+      return XCTFail("no sendMany completion")
+    }
+    XCTAssertEqual(sendCompletion.error, 0)
+    XCTAssertEqual(sendCompletion.result0, 2)
+    // transferred writeback in the send records
+    let writtenSend = ctx.userMemory[0x8000]!
+    XCTAssertEqual(u64le(writtenSend, 48), UInt64(first.count))
+    XCTAssertEqual(u64le(writtenSend, 56 + 48), UInt64(second.count))
+
+    guard let receiveCompletion = ctx.completions.first(where: { $0.key == 901 }) else {
+      return XCTFail("no receiveMany completion")
+    }
+    XCTAssertEqual(receiveCompletion.error, 0)
+    XCTAssertEqual(receiveCompletion.result0, 2)
+    // payloads landed in order, sources filled, transferred written back
+    XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(first.count)), first)
+    XCTAssertEqual(Array(ctx.userMemory[0x5100]!.prefix(second.count)), second)
+    let writtenReceive = ctx.userMemory[0x6000]!
+    XCTAssertEqual(u64le(writtenReceive, 48), UInt64(first.count))
+    XCTAssertEqual(u64le(writtenReceive, 56 + 48), UInt64(second.count))
+    // source @16 of first record: sender port 9101
+    XCTAssertEqual(Int(writtenReceive[20]) | Int(writtenReceive[21]) << 8, 9101)
   }
 }
