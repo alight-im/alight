@@ -210,6 +210,24 @@ final class BootstrapTests: XCTestCase {
     }
   }
 
+  func testPropagatedQoSRaisesOwnerUntilWaitEnds() {
+    var cpu = BootstrapCPU(now: 0)
+    XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.initiated, slice: 1_000_000))
+    XCTAssertTrue(cpu.create(id: 2, qos: SchedClass.background, slice: 1_000_000))
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertTrue(cpu.wake(2, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 1)
+    XCTAssertTrue(cpu.sleepRunning(now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 2)
+    XCTAssertFalse(cpu.propagateQoS(2, to: SchedClass.deadline, now: 0))
+    XCTAssertTrue(cpu.propagateQoS(2, to: SchedClass.interactive, now: 0))
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 2)
+    XCTAssertTrue(cpu.propagateQoS(2, to: nil, now: 1_000))
+    XCTAssertEqual(cpu.select(now: 1_000), 1)
+    XCTAssertFalse(cpu.propagateQoS(99, to: SchedClass.interactive, now: 1_000))
+  }
+
   func testDeadlineAdmissionBudgetExhaustionAndReplenishment() {
     var cpu = BootstrapCPU(now: 0)
     XCTAssertFalse(

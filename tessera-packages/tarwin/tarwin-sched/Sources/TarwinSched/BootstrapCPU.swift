@@ -7,6 +7,7 @@ public struct BootstrapCPU: ~Copyable {
     var id: UInt64 = 0
     var state: State = .free
     var qos: UInt8 = 0
+    var inheritedQos: UInt8 = 0
     var weight: UInt64 = 17
     var slice: UInt64 = 3_000_000
     var served: UInt64 = 0
@@ -115,12 +116,17 @@ public struct BootstrapCPU: ~Copyable {
     return overflow ? .max : sum(whole, runtime % weight * 17 / weight)
   }
 
+  private func effectiveClass(_ i: Int) -> UInt8 {
+    if slots[i].qos == SchedClass.deadline { return SchedClass.deadline }
+    return max(slots[i].qos, slots[i].inheritedQos)
+  }
+
   private mutating func account(_ now: UInt64) -> Bool {
     guard now >= last else { return false }
     defer { last = now }
     guard let i = active else { return true }
     let elapsed = now - last
-    let q = Int(slots[i].qos)
+    let q = Int(effectiveClass(i))
     clocks[q] = Self.sum(clocks[q], Self.scaled(elapsed, weights[q]))
     if slots[i].qos == SchedClass.deadline { chargeDeadline(i, from: last, to: now) }
     slots[i].served = Self.sum(slots[i].served, elapsed)
@@ -174,7 +180,7 @@ public struct BootstrapCPU: ~Copyable {
       }
       replenishDeadline(i, at: now)
     }
-    let q = Int(slots[i].qos)
+    let q = Int(effectiveClass(i))
     request(i, max(clocks[q], slots[i].virtualStart))
     slots[i].state = .ready
     slots[i].readyAt = now
@@ -189,9 +195,28 @@ public struct BootstrapCPU: ~Copyable {
     starvationQuantum = false
   }
 
+  /// Install or clear the temporary class computed by WaitPropagation.
+  /// Virtual service remains comparable across classes; only subsequent
+  /// accounting and ordering move to the inherited class. Passing nil ends
+  /// propagation when the wait ends. Deadline threads already outrank QoS.
+  public mutating func propagateQoS(_ id: UInt64, to inherited: UInt8?, now: UInt64) -> Bool {
+    guard account(now), let i = find(id), slots[i].state != .free else { return false }
+    if let inherited,
+      !(SchedClass.background...SchedClass.interactive).contains(inherited)
+    { return false }
+    let old = effectiveClass(i)
+    slots[i].inheritedQos = inherited ?? 0
+    let new = effectiveClass(i)
+    if old != new, slots[i].state == .ready || slots[i].state == .running {
+      weights[Int(old)] -= slots[i].weight
+      weights[Int(new)] += slots[i].weight
+    }
+    return true
+  }
+
   public mutating func sleepRunning(now: UInt64) -> Bool {
     guard let i = active, slots[i].executor == .max, account(now) else { return false }
-    weights[Int(slots[i].qos)] -= slots[i].weight
+    weights[Int(effectiveClass(i))] -= slots[i].weight
     deschedule(i, now: now)
     slots[i].state = .sleeping
     return true
@@ -201,7 +226,7 @@ public struct BootstrapCPU: ~Copyable {
     guard let i = find(id), slots[i].executor == .max, slots[i].state != .serving, account(now)
     else { return false }
     if slots[i].state == .ready || slots[i].state == .running {
-      weights[Int(slots[i].qos)] -= slots[i].weight
+      weights[Int(effectiveClass(i))] -= slots[i].weight
     }
     if active == i {
       active = nil
@@ -214,9 +239,10 @@ public struct BootstrapCPU: ~Copyable {
 
   private mutating func key(_ i: Int) -> DispatchKey {
     let s = slots[i]
+    let q = effectiveClass(i)
     return DispatchKey(
-      qos: s.qos, readySince: s.readyAt, virtualStart: s.virtualStart,
-      virtualDeadline: s.virtualDeadline, classVirtualTime: clocks[Int(s.qos)],
+      qos: q, readySince: s.readyAt, virtualStart: s.virtualStart,
+      virtualDeadline: s.virtualDeadline, classVirtualTime: clocks[Int(q)],
       absoluteDeadline: s.qos == SchedClass.deadline
         ? Self.sum(s.release, s.relativeDeadline) : 0,
       remainingBudget: s.qos == SchedClass.deadline ? s.remainingBudget : 0,
@@ -247,7 +273,7 @@ public struct BootstrapCPU: ~Copyable {
     active = next
     guard let i = next else { return 0 }
     starvationQuantum = key(i).starvationWait(now) > 0
-    let q = Int(slots[i].qos)
+    let q = Int(effectiveClass(i))
     clocks[q] = max(clocks[q], slots[i].virtualStart)
     slots[i].state = .running
     return running
