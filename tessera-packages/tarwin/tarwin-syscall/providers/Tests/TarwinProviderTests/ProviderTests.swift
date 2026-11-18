@@ -75,6 +75,31 @@ private final class QueueContext: WaitCallContext, ObjectWaitParkContext {
   }
 }
 
+private final class ThreadLookupContext: ThreadObjectContext {
+  let header: UnsafeMutablePointer<ObjectHeader> = .allocate(capacity: 1)
+  var name: UInt64 = 7
+  var kind: UInt32 = TarwinKind.thread
+  var denied = false
+  init() {
+    header.initialize(
+      to: ObjectHeader(
+        source: KoidSource(), ownerJob: 1, kind: TarwinKind.thread, maximumRights: 0x700)!)
+  }
+  deinit {
+    _ = header.pointee.release()
+    header.deinitialize(count: 1)
+    header.deallocate()
+  }
+  func withThread<R>(
+    named: UInt64, need: UInt64, _ body: (UnsafePointer<ObjectHeader>) -> R
+  ) -> ObjectLookup<R> {
+    guard named == name else { return .invalidHandle }
+    guard kind == TarwinKind.thread else { return .wrongType }
+    guard !denied else { return .accessDenied }
+    return .value(body(.init(header)))
+  }
+}
+
 private final class ThreadCurrentFixture {
   final class Caller: CurrentThreadContext {
     let fixture: ThreadCurrentFixture
@@ -424,6 +449,35 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(badUTF8.code, 1)
     XCTAssertEqual(c.events, ["resolve", "read"])
   }
+  func testThreadIdReturnsObjectIdentityAndRejectsBadNames() {
+    let c = ThreadLookupContext()
+    var calls = ThreadCalls(context: c)
+    let good = [UInt64(7)].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.threadId, words: $0)
+    }
+    XCTAssertEqual(good.code, 0)
+    XCTAssertEqual(good.first, c.header.pointee.koid)
+    for words: [UInt64] in [[], [7, 0]] {
+      let bad = words.withUnsafeBufferPointer { calls.invoke(number: TarwinCall.threadId, words: $0) }
+      XCTAssertEqual(bad.code, 1)
+    }
+    let missing = [UInt64(8)].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.threadId, words: $0)
+    }
+    XCTAssertEqual(missing.code, 2)
+    c.kind = TarwinKind.process
+    let wrong = [UInt64(7)].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.threadId, words: $0)
+    }
+    XCTAssertEqual(wrong.code, 3)
+    c.kind = TarwinKind.thread
+    c.denied = true
+    let denied = [UInt64(7)].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.threadId, words: $0)
+    }
+    XCTAssertEqual(denied.code, 4)
+  }
+
   func testThreadCurrentReturnsStableBorrowedHandleOrKernelFailure() {
     let f = ThreadCurrentFixture()
     let caller = f.caller()
