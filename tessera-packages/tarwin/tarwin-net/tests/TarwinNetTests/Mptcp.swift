@@ -122,6 +122,120 @@ final class MptcpTests: XCTestCase {
     XCTAssertEqual(back?.dataAck, 42)
     XCTAssertNil(back?.dataSequence)
   }
+  // MARK: - MP_JOIN
+
+  func testJoinSynRoundTripAndWireShape() {
+    let j = MpJoin(
+      backup: true, addressId: 7, receiverToken: 0xdead_beef, senderNonce: 0x1234_5678,
+      truncatedHmac: [])
+    let body = j.encode(role: .syn)
+    XCTAssertEqual(body.count, 10)
+    XCTAssertEqual(body[0], 0x11)  // subtype 1, backup set
+    XCTAssertEqual(body[1], 7)
+    XCTAssertEqual(Array(body[2..<6]), [0xde, 0xad, 0xbe, 0xef])
+    XCTAssertEqual(Array(body[6..<10]), [0x12, 0x34, 0x56, 0x78])
+    let back = MpJoin.decode(body[...])
+    XCTAssertEqual(back?.backup, true)
+    XCTAssertEqual(back?.addressId, 7)
+    XCTAssertEqual(back?.receiverToken, 0xdead_beef)
+    XCTAssertEqual(back?.senderNonce, 0x1234_5678)
+    XCTAssertEqual(back?.truncatedHmac, [])
+  }
+
+  func testJoinSynAckRoundTrip() {
+    let hmac: [UInt8] = [0x47, 0xea, 0x31, 0x4b, 0x62, 0x43, 0xdc, 0xfb]
+    let j = MpJoin(
+      backup: false, addressId: 3, receiverToken: nil, senderNonce: 0x2222_2222,
+      truncatedHmac: hmac)
+    let body = j.encode(role: .synAck)
+    XCTAssertEqual(body.count, 14)
+    XCTAssertEqual(body[0], 0x10)
+    XCTAssertEqual(Array(body[2..<10]), hmac)
+    let back = MpJoin.decode(body[...])
+    XCTAssertEqual(back?.senderNonce, 0x2222_2222)
+    XCTAssertEqual(back?.truncatedHmac, hmac)
+    XCTAssertNil(back?.receiverToken)
+  }
+
+  func testJoinAckRoundTripHasNoAddressIdOrBackup() {
+    let hmac: [UInt8] = [
+      0x47, 0xea, 0x31, 0x4b, 0x62, 0x43, 0xdc, 0xfb, 0xf0, 0xfb,
+      0xbd, 0xde, 0x7c, 0xde, 0x4b, 0x6a, 0x26, 0x81, 0x6d, 0xbd,
+    ]
+    let j = MpJoin(
+      backup: false, addressId: 0, receiverToken: nil, senderNonce: nil, truncatedHmac: hmac)
+    let body = j.encode(role: .ack)
+    XCTAssertEqual(body.count, 22)
+    XCTAssertEqual(body[0], 0x10)
+    XCTAssertEqual(body[1], 0)
+    let back = MpJoin.decode(body[...])
+    XCTAssertEqual(back?.truncatedHmac, hmac)
+    XCTAssertNil(back?.senderNonce)
+  }
+
+  func testJoinDecodeRejectsWireViolations() {
+    // Wrong lengths for every role.
+    for n in [0, 2, 9, 11, 13, 15, 21, 23] {
+      XCTAssertNil(MpJoin.decode(Array(repeating: 0x10, count: n)[...]), "length \(n)")
+    }
+    // Subtype other than 1.
+    var syn = MpJoin(
+      backup: false, addressId: 1, receiverToken: 1, senderNonce: 1, truncatedHmac: []
+    ).encode(role: .syn)
+    syn[0] = 0x20
+    XCTAssertNil(MpJoin.decode(syn[...]))
+    // Reserved bits in the SYN/SYNACK flags triple.
+    syn = MpJoin(
+      backup: false, addressId: 1, receiverToken: 1, senderNonce: 1, truncatedHmac: []
+    ).encode(role: .syn)
+    syn[0] |= 0x02
+    XCTAssertNil(MpJoin.decode(syn[...]))
+    // ACK form: reserved second octet and low nibble must be zero.
+    var ack = MpJoin(
+      backup: false, addressId: 0, receiverToken: nil, senderNonce: nil,
+      truncatedHmac: [UInt8](repeating: 0, count: 20)
+    ).encode(role: .ack)
+    ack[1] = 1
+    XCTAssertNil(MpJoin.decode(ack[...]))
+    ack[1] = 0
+    ack[0] |= 1
+    XCTAssertNil(MpJoin.decode(ack[...]))
+  }
+
+  func testJoinHmacMatchesIndependentVectors() {
+    // Independently computed with python3 hmac/hashlib per RFC 8684 §3.2:
+    // Key-A 0x0123456789abcdef, Key-B 0xfedcba9876543210,
+    // R-A 0x11111111, R-B 0x22222222.
+    let a = mpJoinHmac(
+      ownKey: 0x0123_4567_89ab_cdef, peerKey: 0xfedc_ba98_7654_3210,
+      ownNonce: 0x1111_1111, peerNonce: 0x2222_2222, sha256: referenceSha256)
+    XCTAssertEqual(
+      a.map { String(format: "%02x", $0) }.joined(),
+      "47ea314b6243dcfbf0fbbdde7cde4b6a26816dbda3f3e599a15cad3e55e0d2d8")
+    let b = mpJoinHmac(
+      ownKey: 0xfedc_ba98_7654_3210, peerKey: 0x0123_4567_89ab_cdef,
+      ownNonce: 0x2222_2222, peerNonce: 0x1111_1111, sha256: referenceSha256)
+    XCTAssertEqual(
+      b.map { String(format: "%02x", $0) }.joined(),
+      "b127f56db7b4d8d3b2916689013ab5ca858c6f33e5d820f760f4172e12c6e168")
+    // Edge keys: zero and all-ones.
+    let a2 = mpJoinHmac(
+      ownKey: 0, peerKey: 0xffff_ffff_ffff_ffff, ownNonce: 0, peerNonce: 0xdead_beef,
+      sha256: referenceSha256)
+    XCTAssertEqual(
+      a2.map { String(format: "%02x", $0) }.joined(),
+      "493e6ebed7e335ac936b29857aa6f64bec4b2fdbb93334a89794380f73e8f960")
+  }
+
+  func testJoinHmacTruncationsAreLeftmost() {
+    let full = mpJoinHmac(
+      ownKey: 0x0123_4567_89ab_cdef, peerKey: 0xfedc_ba98_7654_3210,
+      ownNonce: 0x1111_1111, peerNonce: 0x2222_2222, sha256: referenceSha256)
+    XCTAssertEqual(full.count, 32)
+    // SYN/ACK takes the leftmost 64 bits, the ACK the leftmost 160.
+    XCTAssertEqual(Array(full.prefix(8)).map { String(format: "%02x", $0) }.joined(), "47ea314b6243dcfb")
+    XCTAssertEqual(Array(full.prefix(20)).map { String(format: "%02x", $0) }.joined(), "47ea314b6243dcfbf0fbbdde7cde4b6a26816dbd")
+  }
 }
 
 // Minimal non-allocating SHA-256 (FIPS 180-4) for the payload digest.
@@ -202,4 +316,5 @@ struct Sha256ref {
   }
 
   private func rotr(_ x: UInt32, _ n: UInt32) -> UInt32 { (x >> n) | (x << (32 - n)) }
+
 }
