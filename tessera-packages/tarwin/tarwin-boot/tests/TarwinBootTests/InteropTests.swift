@@ -1,5 +1,8 @@
-import CryptoKit
-import Darwin
+#if os(Linux)
+  import Glibc
+#else
+  import Darwin
+#endif
 import Foundation
 import TarwinBoot
 import Testing
@@ -177,12 +180,18 @@ func treeCPUsRejectAmbiguousIDsAndIncompleteRecords() throws {
   #expect(!stageMemoryBanks(fdt, sink: &sink))
 }
 
+@available(macOS 26, *)
 @Test(.enabled(if: ProcessInfo.processInfo.environment["SWTPM_REPLAY"] == "1"))
 func softwareTPMReplay() throws {
   let dir = try temporaryDirectory()
   defer { try? FileManager.default.removeItem(at: dir) }
   var fds: [Int32] = [-1, -1]
-  guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw WireError() }
+  #if os(Linux)
+    let socketType = Int32(SOCK_STREAM.rawValue)
+  #else
+    let socketType = SOCK_STREAM
+  #endif
+  guard socketpair(AF_UNIX, socketType, 0, &fds) == 0 else { throw WireError() }
   let client = FileHandle(fileDescriptor: fds[0], closeOnDealloc: true)
   let child = FileHandle(fileDescriptor: fds[1], closeOnDealloc: true)
   // Foundation passes the socket as stdin; swtpm requires a descriptor above 2.
@@ -236,6 +245,12 @@ func softwareTPMReplay() throws {
   )
   let response = try send(port.bytes)
   try #require(pcrExtendSucceeded(HostBytes(response)))
-  let replay = SHA256.hash(data: Data(before + event.bytes[14..<46]))
-  #expect(try readPCR() == Array(replay))
+  var previous = InlineArray<32, UInt8>(repeating: 0)
+  var extended = InlineArray<32, UInt8>(repeating: 0)
+  for i in 0..<32 {
+    previous[i] = before[i]
+    extended[i] = event.bytes[14 + i]
+  }
+  let replay = extendSHA256PCR(previous: previous, event: extended)
+  #expect(try readPCR() == (0..<32).map { replay[$0] })
 }
