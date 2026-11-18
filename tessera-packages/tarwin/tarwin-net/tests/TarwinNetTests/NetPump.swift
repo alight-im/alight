@@ -106,3 +106,47 @@ final class NetPumpTests: XCTestCase {
     XCTAssertEqual(sink.packets.first?.background, true)
   }
 }
+
+final class NetPumpRateTests: XCTestCase {
+  private func connection() -> TcpConnection {
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
+      mtu: 1500)!
+    return TcpConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 3)!
+  }
+
+  func testHandshakeSampleYieldsNonzeroRate() {
+    let pump = NetPump(capacity: 4)
+    let id = pump.add(connection())!
+    let sink = BoxSink()
+    pump.connect(id, at: 0) { e in sink.publish(e) }
+    let syn = tcpSegment(wire(70, [], flags: 18, ack: 1001, window: 64))!
+    XCTAssertTrue(pump.input(syn, at: 1_000_000))  // 1 ms after connect
+    // The SYN/ACK round trip produced an RTT sample, so the control law now
+    // has a nonzero pacing rate.
+    let rate = pump.withConnectionAccess(id) { $0.pacingBytesPerSecond }
+    XCTAssertNotNil(rate)
+    XCTAssertGreaterThan(rate ?? 0, 0)
+  }
+
+  func testRatePropagatesIntoDeparturesWithoutManualSetRate() {
+    let pump = NetPump(capacity: 4)
+    let id = pump.add(connection())!
+    let sink = BoxSink()
+    pump.connect(id, at: 0) { e in sink.publish(e) }
+    let syn = tcpSegment(wire(70, [], flags: 18, ack: 1001, window: 64))!
+    XCTAssertTrue(pump.input(syn, at: 1_000_000))
+    // No explicit setRate: rearm after input already synchronized the rate.
+    _ = pump.write(id, [1][...], at: 2_000_000) { e in sink.publish(e) }
+    _ = pump.write(id, [2][...], at: 2_000_000) { e in sink.publish(e) }
+    let dataPackets = sink.packets.filter { tcpSegment($0.bytes)?.payload.isEmpty == false }
+    XCTAssertEqual(dataPackets.count, 2)
+    // Second departure strictly after the first — the finite rate spaces
+    // them even at identical `now`.
+    XCTAssertGreaterThan(dataPackets[1].notBefore, dataPackets[0].notBefore)
+  }
+
+  func testZeroRateBeforeAnySampleMeansUnpaced() {
+    XCTAssertEqual(connection().pacingBytesPerSecond, 0)
+  }
+}

@@ -61,8 +61,12 @@ public final class NetPump {
   /// idempotent: callers should invoke it liberally rather than track
   /// which mutations matter.
   public func rearm(_ id: UInt64) {
-    let deadline = table.withConnection(id) { $0.nextDeadline } ?? nil
-    if let deadline {
+    // One synchronization point for everything the connection knows: the
+    // deadline registry and the control law's current pacing rate both
+    // refresh here, so no caller can update one and forget the other.
+    let state = table.withConnection(id) { ($0.nextDeadline, $0.pacingBytesPerSecond) }
+    if let (_, rate) = state { pacers[id]?.setRate(rate) }
+    if let (deadline, _) = state, let deadline {
       timers.arm(id, at: deadline)
     } else {
       timers.disarm(id)
