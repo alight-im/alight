@@ -64,7 +64,7 @@ final class TcpConnectionTests: XCTestCase {
   func testRetryBudgetAndAbortNeverPublishAfterTerminalState() {
     let path = TcpPath(
       local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 33092, remotePort: 80, mtu: 1500)!
-    var c = TcpConnection(path: path, initialSequence: 4, receiveBytes: 30, retries: 1)!
+    var c = TcpConnection(path: path, initialSequence: 4, receiveBytes: 30, retries: 1, control: .cubic)!
     XCTAssertTrue(c.connect(at: 10) { _ in true })
     XCTAssertFalse(
       c.pump(at: 1_000_000_009) { _ in

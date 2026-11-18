@@ -109,9 +109,8 @@ public enum TcpControlLaw: Equatable {
   case cubic
   case prague
   /// BBRv3 (draft-cardwell-ccwg-bbr): model-based bandwidth×RTT control.
-  /// Requires pacing enforcement — composing without it breaks the model's
-  /// core assumption. Spec default per §21.1 once composition validates it;
-  /// selectable now, cubic remains the constructor default during staging.
+  /// The spec default per §21.1. Requires pacing enforcement — composing
+  /// without it breaks the model's core assumption.
   case bbr
 }
 
@@ -249,7 +248,7 @@ public struct TcpConnection: ~Copyable {
   /// Supply a private per-connection timestamp offset to offer timestamps.
   public init?(
     path: TcpPath, initialSequence: UInt32, receiveBytes: Int, retries: Int = 5,
-    timestampOffset: UInt32? = nil, control: TcpControlLaw = .cubic
+    timestampOffset: UInt32? = nil, control: TcpControlLaw = .bbr
   ) {
     guard (1...1_048_576).contains(receiveBytes), (1...12).contains(retries),
       let window = TcpReceiveWindow(next: 0, capacity: receiveBytes, sackNegotiated: false)
@@ -273,7 +272,7 @@ public struct TcpConnection: ~Copyable {
   // segment. No full-sized receive buffer is allocated for the initial SYN.
   init?(
     accepted path: TcpPath, localNext: UInt32, peer: TcpPeerSyn, capacity: Int,
-    timestampOffset: UInt32?, now: UInt64, control: TcpControlLaw = .cubic
+    timestampOffset: UInt32?, now: UInt64, control: TcpControlLaw = .bbr
   ) {
     if control == .prague { prague = PragueControl(initialCwndSegments: 2) }
     if control == .bbr { bbr = BbrControl(mss: max(1, path.mss)) }

@@ -11,7 +11,7 @@ final class TcpPipelineTests: XCTestCase {
     let path = TcpPath(
       local: syn.destination, remote: syn.source, localPort: syn.destinationPort,
       remotePort: syn.sourcePort, mtu: 1500)!
-    var c = TcpConnection(path: path, initialSequence: 1000, receiveBytes: 4096, retries: 3)!
+    var c = TcpConnection(path: path, initialSequence: 1000, receiveBytes: 4096, retries: 3, control: .cubic)!
     XCTAssertTrue(c.connect(at: 0) { _ in true })
     XCTAssertTrue(c.input(syn, at: 1) { _ in true })
     XCTAssertTrue(c.pump(at: 1) { _ in true })
