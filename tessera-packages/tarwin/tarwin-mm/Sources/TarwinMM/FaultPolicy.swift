@@ -129,3 +129,13 @@ public func resolveFault(
     uniformPermissions: uniformPermissions)
   return FaultResolution(action: action, largePage: large)
 }
+
+/// Translation the architecture layer may publish after the object-level
+/// fault driver runs. Read-only publication is mandatory for shared
+/// copy-on-write frames: a writable translation would bypass the private
+/// copy. Writable publication is correct only for exclusively owned frames.
+public enum ObjectFaultResolution: UInt8, Equatable, Sendable {
+  case exception = 0
+  case mapReadOnly = 1
+  case mapWritable = 2
+}

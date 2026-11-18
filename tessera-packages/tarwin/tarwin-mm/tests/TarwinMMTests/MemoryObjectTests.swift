@@ -710,6 +710,200 @@ private func withMemorySpace(
   }
 }
 
+@Test func faultResolutionDriverRestoresAndClassifies() {
+  withMemorySpace { space in
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 4)
+    var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 4)
+    let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+    let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+    defer {
+      keyMemory.deallocate()
+      nonceMemory.deallocate()
+    }
+    for i in 0..<32 { keyMemory[i] = UInt8(i &* 5 &+ 1) }
+    let keyBuffer = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+    let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+    guard let swapKey = BootSwapKey(key: keyBuffer) else {
+      Issue.record("key")
+      return
+    }
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+        swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+          guard var pool = CompressedSegment(identity: 53, storage: poolStorage, slots: slotBuffer)
+          else {
+            Issue.record("pool")
+            return
+          }
+          var ledger = SwapLedger(slots: swapSlotBuffer)
+          guard let object = space.create(kind: .anonymous, pages: 2) else {
+            Issue.record("create")
+            return
+          }
+          let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+          let secondScratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+          defer {
+            scratchMemory.deallocate()
+            secondScratchMemory.deallocate()
+          }
+          let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4224)
+          let secondScratch = UnsafeMutableBufferPointer(start: secondScratchMemory, count: 4224)
+          var swapImage = [UInt8](repeating: 0, count: 4096)
+
+          // Stale handles and out-of-range pages are exceptions.
+          guard let sacrificial = space.create(kind: .anonymous, pages: 1) else {
+            Issue.record("sacrificial")
+            return
+          }
+          let sacrificialDestroyed = space.destroy(sacrificial)
+          let invalidResolve = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              sacrificial, page: 0, writable: false,
+              frameScratch: scratch, compressedPool: &pool,
+              ledger: &ledger, key: swapKey, swapInput: UnsafeRawBufferPointer(image),
+              compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          }
+          let outOfRange = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              object, page: 9, writable: false,
+              frameScratch: scratch, compressedPool: &pool,
+              ledger: &ledger, key: swapKey, swapInput: UnsafeRawBufferPointer(image),
+              compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          }
+          #expect(sacrificialDestroyed && invalidResolve == .exception && outOfRange == .exception)
+
+          // Demand-zero write fault materializes a writable zeroed frame.
+          let zeroFill = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              object, page: 0, writable: true,
+              frameScratch: scratch, compressedPool: &pool,
+              ledger: &ledger, key: swapKey, swapInput: UnsafeRawBufferPointer(image),
+              compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          }
+          let zeroBacking = space.faultBacking(object, page: 0)
+          #expect(zeroFill == .mapWritable && zeroBacking == .resident)
+
+          // Resident read fault publishes read-only; write fault writable.
+          let residentRead = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              object, page: 0, writable: false,
+              frameScratch: scratch, compressedPool: &pool,
+              ledger: &ledger, key: swapKey, swapInput: UnsafeRawBufferPointer(image),
+              compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          }
+          let residentWrite = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              object, page: 0, writable: true,
+              frameScratch: scratch, compressedPool: &pool,
+              ledger: &ledger, key: swapKey, swapInput: UnsafeRawBufferPointer(image),
+              compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          }
+          #expect(residentRead == .mapReadOnly && residentWrite == .mapWritable)
+
+          // Compressed write fault restores the page with its data.
+          let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+          defer { inputMemory.deallocate() }
+          for i in 0..<4096 { inputMemory[i] = 0x33 }
+          let written = space.write(
+            object, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 4096))
+          #expect(written)
+          let untaggedScratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+          var table = TestTable()
+          let compressed = space.compressPage(
+            object, page: 0, tagged: false, scratch: untaggedScratch, pool: &pool, table: &table)
+          #expect(compressed)
+          let compressedResolve = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              object, page: 0, writable: true,
+              frameScratch: scratch, compressedPool: &pool,
+              ledger: &ledger, key: swapKey, swapInput: UnsafeRawBufferPointer(image),
+              compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          }
+          let compressedBacking = space.faultBacking(object, page: 0)
+          #expect(compressedResolve == .mapWritable && compressedBacking == .resident)
+          let outputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4)
+          defer { outputMemory.deallocate() }
+          outputMemory[0] = 0
+          let output = UnsafeMutableRawBufferPointer(start: outputMemory, count: 1)
+          let dataRead = space.read(object, offset: 0, into: output)
+          #expect(dataRead && outputMemory[0] == 0x33)
+
+          // Copy-on-write: a read fault shares the frame read-only without
+          // copying; a write fault materializes a private copy.
+          guard let clone = space.clone(object) else {
+            Issue.record("clone")
+            return
+          }
+          let cowRead = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              clone, page: 0, writable: false,
+              frameScratch: scratch, compressedPool: &pool,
+              ledger: &ledger, key: swapKey, swapInput: UnsafeRawBufferPointer(image),
+              compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          }
+          let stillShared = space.faultBacking(clone, page: 0)
+          #expect(cowRead == .mapReadOnly && stillShared == .copyOnWrite)
+          let cowWrite = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              clone, page: 0, writable: true,
+              frameScratch: scratch, compressedPool: &pool,
+              ledger: &ledger, key: swapKey, swapInput: UnsafeRawBufferPointer(image),
+              compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          }
+          let privateBacking = space.faultBacking(clone, page: 0)
+          #expect(cowWrite == .mapWritable && privateBacking == .resident)
+
+          // Swapped write fault decrypts and restores through the ledger.
+          let recompressed = space.compressPage(
+            object, page: 0, tagged: false, scratch: untaggedScratch, pool: &pool, table: &table)
+          #expect(recompressed)
+          let swappedOut = swapImage.withUnsafeMutableBufferPointer { image in
+            space.swapOutCompressedPage(
+              object, page: 0, ledger: &ledger, key: swapKey, pool: &pool,
+              compressedScratch: untaggedScratch, swapOutput: image, nonceScratch: nonceScratch)
+          }
+          #expect(swappedOut)
+          let swappedResolve = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              object, page: 0, writable: true,
+              frameScratch: scratch, compressedPool: &pool,
+              ledger: &ledger, key: swapKey, swapInput: UnsafeRawBufferPointer(image),
+              compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          }
+          let swappedBacking = space.faultBacking(object, page: 0)
+          #expect(swappedResolve == .mapWritable && swappedBacking == .resident)
+          outputMemory[0] = 0
+          let swapDataRead = space.read(object, offset: 0, into: output)
+          #expect(swapDataRead && outputMemory[0] == 0x33)
+
+          // A compressed fault with undersized scratch is an exception and
+          // leaves the compressed representation intact.
+          let recompressed2 = space.compressPage(
+            object, page: 0, tagged: false, scratch: untaggedScratch, pool: &pool, table: &table)
+          #expect(recompressed2)
+          let tinyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 16)
+          defer { tinyMemory.deallocate() }
+          let tinyScratch = UnsafeMutableBufferPointer(start: tinyMemory, count: 16)
+          let failedResolve = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              object, page: 0, writable: true,
+              frameScratch: tinyScratch, compressedPool: &pool,
+              ledger: &ledger, key: swapKey, swapInput: UnsafeRawBufferPointer(image),
+              compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          }
+          let intactBacking = space.faultBacking(object, page: 0)
+          #expect(failedResolve == .exception && intactBacking == .compressed)
+
+          let destroyedClone = space.destroy(clone, compressedPool: &pool, swapLedger: &ledger)
+          let destroyed = space.destroy(object, compressedPool: &pool, swapLedger: &ledger)
+          #expect(destroyedClone && destroyed)
+        }
+      }
+    }
+  }
+}
+
 @Test func footprintAccountingCountsPrivateAndDeduplicatesCompressed() {
   withMemorySpace { space in
     var compressedBytes = [UInt8](repeating: 0, count: 4096)
