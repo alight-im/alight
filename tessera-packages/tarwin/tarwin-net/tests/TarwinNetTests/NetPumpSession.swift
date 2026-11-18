@@ -381,3 +381,65 @@ final class NetPumpJoinAdoptionTests: XCTestCase {
     XCTAssertGreaterThan(moved2, 0)
   }
 }
+
+// MARK: - active adoption
+
+final class NetPumpActiveAdoptionTests: XCTestCase {
+  private let clientKey: UInt64 = 0x1111_2222_3333_4444
+  private let serverKey: UInt64 = 0xaaaa_bbbb_cccc_dddd
+
+  func testActiveCapableConnectAdoptsOnEstablishedTransition() {
+    let pump = NetPump(capacity: 4)
+    pump.automaticSessions = true
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
+      mtu: 1500)!
+    let conn = TcpConnection(
+      path: path, initialSequence: 1000, receiveBytes: 65536, retries: 3,
+      multipathKey: clientKey)!
+    let id = pump.add(conn)!
+    let sink = Sink()
+    pump.connect(id, at: 0) { e in sink.publish(e) }
+    // not yet: no negotiation, no adoption
+    XCTAssertNil(pump.sessionFor(connection: id))
+    // SYN/ACK with MP_CAPABLE completes the negotiation
+    let body = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: serverKey, receiverKey: nil,
+      dataLevelLength: nil
+    ).encode(role: .synAck, checksum: false)
+    var options: [UInt8] = [2, 4, 5, 0xb4, 30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let synAck = tcpSegment(wire(70, [], flags: 18, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(pump.input(synAck, at: 1))
+    XCTAssertEqual(pump.state(of: id), .established)
+    // adoption fired on the transition: session exists, carries data
+    guard let session = pump.sessionFor(connection: id) else {
+      return XCTFail("no active adoption")
+    }
+    XCTAssertTrue(pump.writeSession(session, [UInt8](repeating: 6, count: 40)[...]))
+    sink.packets.removeAll()
+    let moved = pump.serviceSession(session, at: 5) { e in sink.publish(e) }
+    XCTAssertEqual(moved, 40)
+    guard let packet = sink.packets.first, let segment = tcpSegment(packet.bytes) else {
+      return XCTFail("nothing on wire")
+    }
+    XCTAssertTrue(segment.options.multipath.contains { $0.subtype == 2 })
+  }
+
+  func testPlainConnectAdoptsNothing() {
+    let pump = NetPump(capacity: 4)
+    pump.automaticSessions = true
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
+      mtu: 1500)!
+    let conn = TcpConnection(
+      path: path, initialSequence: 1000, receiveBytes: 65536, retries: 3)!
+    let id = pump.add(conn)!
+    let sink = Sink()
+    pump.connect(id, at: 0) { e in sink.publish(e) }
+    let synAck = tcpSegment(wire(70, [], flags: 18, ack: 1001, window: 60000))!
+    XCTAssertTrue(pump.input(synAck, at: 1))
+    XCTAssertEqual(pump.state(of: id), .established)
+    XCTAssertNil(pump.sessionFor(connection: id))
+  }
+}
