@@ -1194,7 +1194,20 @@ public final class NetPump {
     switch proto {
     case 6:
       guard let segment = tcpSegment(packet) else { return .malformed }
-      if input(segment, at: now, admit: permit) { return .connection }
+      if input(segment, at: now, admit: permit) {
+        // Owed ACKs — the handshake-completing one above all — emit in
+        // this same pass. nextDeadline deliberately ignores ackPending
+        // (delayed-ack timing is policy, not mechanism), so without this
+        // pump a pure ACK obligation would strand until unrelated timer
+        // pressure fired. pump() is a cheap no-op when nothing is owed.
+        let tuple = TcpTuple(
+          local: segment.destination, remote: segment.source,
+          localPort: segment.destinationPort, remotePort: segment.sourcePort)
+        if let id = table.find(tuple) {
+          pump(id, at: now, publish: publish)
+        }
+        return .connection
+      }
       guard
         let path = TcpPath(
           local: segment.destination, remote: segment.source,
