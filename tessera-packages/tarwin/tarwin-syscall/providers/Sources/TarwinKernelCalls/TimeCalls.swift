@@ -25,3 +25,76 @@ public struct TimeCalls<C: TimeCallClock>: CallProvider {
     return CallResult(first: value)
   }
 }
+
+/// Realtime clock state for Time.realtimeDetails, mirroring the LibTessera
+/// struct field for field.
+public struct RealtimeDetailsState {
+  public let monotonicOffset: Int64
+  public let synchronised: Bool
+  public let lastSet: UInt64
+  public let errorBound: UInt64
+  public init(monotonicOffset: Int64, synchronised: Bool, lastSet: UInt64, errorBound: UInt64) {
+    self.monotonicOffset = monotonicOffset
+    self.synchronised = synchronised
+    self.lastSet = lastSet
+    self.errorBound = errorBound
+  }
+}
+
+/// Kernel boundary for Time.resolution and Time.realtimeDetails. A nil
+/// resolution or state denotes an unavailable clock, never zero.
+public protocol TimeDetailsSource {
+  func resolution(clock: UInt32) -> UInt64?
+  func realtimeDetails() -> RealtimeDetailsState?
+  var userRange: Range<UInt64> { get }
+  /// Copy through the fault-recoverable unprivileged user accessor.
+  mutating func writeBytes(to: UInt64, from: UnsafeRawBufferPointer) -> Bool
+}
+
+public struct TimeDetailsCalls<C: TimeDetailsSource>: CallProvider {
+  public var context: C
+  public init(context: C) { self.context = context }
+  public func argumentCount(for number: UInt64) -> UInt32? {
+    switch number {
+    case TarwinCall.timeResolution: return 1
+    case TarwinCall.timeRealtimeDetails: return 1
+    default: return nil
+    }
+  }
+  public func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool { false }
+
+  private static func error(_ code: UInt32) -> CallResult {
+    CallResult(status: syscallStatus(code, 1))
+  }
+
+  public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    switch number {
+    case TarwinCall.timeResolution:
+      guard words.count == 1, let selector = UInt32(exactly: words[0]), selector <= 4 else {
+        return Self.error(1)
+      }
+      guard let value = context.resolution(clock: selector) else { return Self.error(23) }
+      return CallResult(first: value)
+    case TarwinCall.timeRealtimeDetails:
+      guard words.count == 1 else { return Self.error(1) }
+      let address = words[0]
+      guard userBufferInRange(
+        address, 32, context.userRange.lowerBound, context.userRange.upperBound),
+        address % 8 == 0
+      else { return Self.error(1) }
+      guard let state = context.realtimeDetails() else { return Self.error(23) }
+      var storage: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
+      storage.0 = UInt64(bitPattern: state.monotonicOffset)
+      storage.1 = state.synchronised ? 1 : 0
+      storage.2 = state.lastSet
+      storage.3 = state.errorBound
+      let copied = withUnsafeBytes(of: &storage) { raw in
+        context.writeBytes(to: address, from: raw)
+      }
+      guard copied else { return Self.error(1) }
+      return CallResult()
+    default:
+      return Self.error(10)
+    }
+  }
+}

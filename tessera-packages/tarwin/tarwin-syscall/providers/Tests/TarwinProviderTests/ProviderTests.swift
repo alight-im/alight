@@ -707,4 +707,67 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(denied.code, 4)
   }
 
+  func testTimeResolutionAndRealtimeDetailsValidationAndWire() {
+    final class Source: TimeDetailsSource {
+      var resolutions: [UInt32: UInt64] = [0: 1, 1: 1000]
+      var state: RealtimeDetailsState? = RealtimeDetailsState(
+        monotonicOffset: -42, synchronised: true, lastSet: 777, errorBound: 250)
+      let userRange: Range<UInt64> = 0x1000..<0x2000
+      var memory = [UInt8](repeating: 0, count: 64)
+      var writeLimit = Int.max
+      func resolution(clock: UInt32) -> UInt64? { resolutions[clock] }
+      func realtimeDetails() -> RealtimeDetailsState? { state }
+      func writeBytes(to address: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
+        guard bytes.count <= writeLimit else { return false }
+        let offset = Int(address - userRange.lowerBound)
+        for i in 0..<bytes.count { memory[offset + i] = bytes[i] }
+        return true
+      }
+    }
+    var calls = TimeDetailsCalls(context: Source())
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { calls.invoke(number: number, words: $0) }
+    }
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.timeResolution), 1)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.timeRealtimeDetails), 1)
+    XCTAssertNil(calls.argumentCount(for: TarwinCall.timeRead))
+
+    // resolution: arity, selector range, value pass-through, unavailable clock.
+    XCTAssertEqual(invoke(TarwinCall.timeResolution, []).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.timeResolution, [5]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.timeResolution, [0, 0]).code, 1)
+    let fine = invoke(TarwinCall.timeResolution, [1])
+    XCTAssertEqual(fine.status, 0)
+    XCTAssertEqual(fine.first, 1000)
+    XCTAssertEqual(invoke(TarwinCall.timeResolution, [4]).code, 23)
+
+    // details: arity, range, alignment, availability.
+    XCTAssertEqual(invoke(TarwinCall.timeRealtimeDetails, []).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.timeRealtimeDetails, [0x800]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.timeRealtimeDetails, [0x1FE8]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.timeRealtimeDetails, [0x1004]).code, 1)
+    calls.context.state = nil
+    XCTAssertEqual(invoke(TarwinCall.timeRealtimeDetails, [0x1000]).code, 23)
+    calls.context.state = RealtimeDetailsState(
+      monotonicOffset: -42, synchronised: true, lastSet: 777, errorBound: 250)
+    // A faulting user write is InvalidArgument and reports no success.
+    calls.context.writeLimit = 8
+    XCTAssertEqual(invoke(TarwinCall.timeRealtimeDetails, [0x1000]).code, 1)
+    calls.context.writeLimit = .max
+    XCTAssertEqual(invoke(TarwinCall.timeRealtimeDetails, [0x1000]).status, 0)
+    let m = calls.context.memory
+    func word(_ at: Int) -> UInt64 {
+      var value: UInt64 = 0
+      for i in 0..<8 { value |= UInt64(m[at + i]) << (8 * i) }
+      return value
+    }
+    XCTAssertEqual(word(0), UInt64(bitPattern: -42))
+    XCTAssertEqual(word(8), 1)
+    XCTAssertEqual(word(16), 777)
+    XCTAssertEqual(word(24), 250)
+    for i in 9..<16 { XCTAssertEqual(m[i], 0) }
+    // Unknown numbers never reach the clock.
+    XCTAssertEqual(invoke(TarwinCall.timeRead, [0]).code, 10)
+  }
 }
+
