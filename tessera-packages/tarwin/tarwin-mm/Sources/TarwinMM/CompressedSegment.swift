@@ -11,6 +11,7 @@ public struct CompressedSlot: IntrusiveNode {
   fileprivate var offset = 0, size = 0
   fileprivate var tagged = false
   fileprivate var codec = CompressedCodec.lz4Reclaim
+  fileprivate var references: UInt32 = 0
   public init() {}
 }
 
@@ -65,6 +66,7 @@ public struct CompressedSegment: ~Copyable {
     slots[i].size = Int(result.count)
     slots[i].tagged = tagged
     slots[i].codec = codec
+    slots[i].references = 1
     usedBytes += Int(result.count)
     return CompressedPage(segment: id, serial: serial, slot: i, storedBytes: result.count)
   }
@@ -136,10 +138,21 @@ public struct CompressedSegment: ~Copyable {
     return zstdDecompress(source, stored: UInt64(s.size), output: &frame, logical: logical)
   }
 
-  /// Called after the owner no longer references this block. Move the tail
-  /// down in place; surviving references name slots, not offsets.
+  /// Compressed blocks are immutable, so object clones may share one block.
+  /// Retention is explicit and bounded; the final discard reclaims storage.
+  public mutating func retain(_ ref: CompressedPage) -> Bool {
+    guard let s = slot(ref), s.references != 0, s.references != .max else { return false }
+    slots[ref.slot].references += 1
+    return true
+  }
+
+  /// Drop one reference. Only the final drop moves the tail down in place;
+  /// surviving references name slots, not offsets.
   public mutating func discard(_ ref: CompressedPage) -> Bool {
-    guard let s = slot(ref), free.prepend(ref.slot) else { return false }
+    guard let s = slot(ref), s.references != 0 else { return false }
+    slots[ref.slot].references -= 1
+    guard slots[ref.slot].references == 0 else { return true }
+    guard free.prepend(ref.slot) else { return false }
     for src in (s.offset + s.size)..<usedBytes { storage[src - s.size] = storage[src] }
     let end = usedBytes - s.size
     for i in end..<usedBytes { storage[i] = 0 }

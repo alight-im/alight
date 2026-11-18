@@ -101,3 +101,31 @@ import Testing
   }
 }
 
+@Test func compressedBlocksReclaimOnlyAfterFinalReference() {
+  var backing = [UInt8](repeating: 0, count: 4096)
+  var slots = [CompressedSlot](repeating: .init(), count: 1)
+  backing.withUnsafeMutableBufferPointer { bytes in
+    slots.withUnsafeMutableBufferPointer { meta in
+      guard var pool = CompressedSegment(identity: 19, storage: bytes, slots: meta) else {
+        Issue.record("pool")
+        return
+      }
+      var frame = buffer(4096)
+      var table = TestTable()
+      guard let page = pool.store(frame, tagged: false, table: &table) else {
+        Issue.record("store")
+        return
+      }
+      let retained = pool.retain(page)
+      let firstDrop = pool.discard(page)
+      let stillValid = pool.codec(page)
+      #expect(retained && firstDrop && stillValid == .lz4Reclaim)
+      let finalDrop = pool.discard(page)
+      let invalid = pool.codec(page)
+      let thirdDrop = pool.discard(page)
+      #expect(finalDrop && invalid == nil && !thirdDrop)
+      #expect(pool.usedBytes == 0)
+    }
+  }
+}
+
