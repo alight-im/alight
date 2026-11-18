@@ -268,6 +268,33 @@ final class MpPipeTests: XCTestCase {
     XCTAssertLessThan(pipe.bufferedBytes, bufferedBefore)
   }
 
+  func testAddAddrForgedHmacDropped() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    let forged = MpAddAddr(
+      echoing: false, addressId: 9, address: [10, 0, 0, 1], port: nil,
+      truncatedHmac: [1, 2, 3, 4, 5, 6, 7, 8])
+    feedControl(&c, body: forged.encode(), at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertTrue(pipe.drainControl().isEmpty)
+  }
+
+  func testAddAddrValidHmacSurfaces() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    // the peer (serverKey) proves toward us (clientKey)
+    let hmac = mpAddAddrHmac(
+      ownKey: serverKey, peerKey: clientKey, addressId: 9, address: [10, 0, 0, 1], port: nil,
+      sha256: TarwinNet.sha256)
+    let valid = MpAddAddr(
+      echoing: false, addressId: 9, address: [10, 0, 0, 1], port: nil, truncatedHmac: hmac)
+    feedControl(&c, body: valid.encode(), at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.drainControl(), [.addressAdded(id: 9, address: [10, 0, 0, 1], port: nil, echo: false)])
+  }
+
   func testControlEventsSurfaceTyped() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = makePipe()

@@ -205,6 +205,15 @@ public struct MpPipe {
       switch event.subtype {
       case 3:
         if let decoded = MpAddAddr.decode(event.body[...]) {
+          // The HMAC proof is protocol mechanics, not policy: a forged
+          // address never reaches composition. Echoes carry no proof by
+          // wire definition — they surface unverified by design.
+          if !decoded.echoing {
+            let expect = mpAddAddrHmac(
+              ownKey: session.peerKey, peerKey: session.localKey, addressId: decoded.addressId,
+              address: decoded.address, port: decoded.port, sha256: TarwinNet.sha256)
+            guard decoded.truncatedHmac == expect else { break }
+          }
           controlEvents.append(
             .addressAdded(
               id: decoded.addressId, address: decoded.address, port: decoded.port,
