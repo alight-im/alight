@@ -49,7 +49,7 @@ function tableTail(bytes: [UN8], handles: borrow [BlockHandle], keys: borrow [[U
     for handle in handles { index.appendBlockHandle(handle) }
     let indexAt = (table.count, index.count)
     table.appendChecked(index)
-    table.appendFooter(Footer { filter: filterAt, index: indexAt })
+    table.appendFooter(Footer { filter: filterAt, index: indexAt, dense: false })
     return table
 }
 
@@ -58,10 +58,14 @@ function tableTail(bytes: [UN8], handles: borrow [BlockHandle], keys: borrow [[U
 struct SortedTable {
     /// The file the table is stored in.
     let file: StorageFile
-    /// The handle of each data block, in key order.
+    /// The handle of each data block, in key order. A KIRADB02 index holds a
+    /// separator where a KIRADB01 index holds the block's last key; it sorts
+    /// where the last key did for this lookup.
     let handles: [BlockHandle]
     /// The filter over the table's keys, which answers before any block is read.
     let filter: BloomFilter
+    /// Whether the table's blocks and entries use the KIRADB02 encoding.
+    let dense: Bool
 
     /// The newest version of `key` at or below `snapshot`, if the table has one.
     /// `kept` holds the blocks of the table numbered `table` that earlier
@@ -102,11 +106,18 @@ struct SortedTable {
         table: UNumber
     ) -> Result<Result<Scan, DecodeFailure>, StorageFailure> {
         match kept.kept(table, index) {
-            Some(block) -> return .Ok(newestIn(block.bytes, key, snapshot))
+            Some(block) -> return .Ok(newestIn(block.bytes, key, snapshot, dense))
             None -> {}
         }
-        let block = try readChecked(file, handles[index].offset, handles[index].length)
-        let scan = newestIn(block, key, snapshot)
+        let stored = try readChecked(file, handles[index].offset, handles[index].length)
+        var block = stored
+        if dense {
+            match decodeStoredBlock(block) {
+                Ok(decoded) -> block = decoded
+                Error(failure) -> return .Error(file.corrupt(move failure))
+            }
+        }
+        let scan = newestIn(block, key, snapshot, dense)
         var keeping = kept
         keeping.keep(KeptBlock { table: table, number: index, bytes: move block })
         return .Ok(scan)
@@ -160,12 +171,20 @@ struct SortedTable {
     ///
     /// Returns the failure of the read, or the corruption of a block that does not decode.
     function readBlock(borrow self, handle: borrow BlockHandle) -> Result<[Entry], StorageFailure> {
-        let block = try readChecked(file, handle.offset, handle.length)
-        var cursor = ByteCursor { bytes: block }
-        return match cursor.readEntries() {
-            Ok(entries) -> .Ok(entries)
-            Error(failure) -> .Error(file.corrupt(move failure))
+        let stored = try readChecked(file, handle.offset, handle.length)
+        var block = stored
+        if dense {
+            match decodeStoredBlock(block) {
+                Ok(decoded) -> block = decoded
+                Error(failure) -> return .Error(file.corrupt(move failure))
+            }
         }
+        var cursor = ByteCursor { bytes: block }
+        let entries = match dense ? cursor.readEntriesDense() : cursor.readEntries() {
+            Ok(entries) -> entries
+            Error(failure) -> return .Error(file.corrupt(move failure))
+        }
+        return .Ok(entries)
     }
 
     /// Closes the file the table is stored in.
@@ -185,15 +204,66 @@ enum Scan {
 }
 
 /// The newest version of `key` at or below `snapshot` in `block`, read where
-/// it lies: only the value found is copied out.
+/// it lies: only the value found is copied out. A KIRADB02 block holds
+/// prefix-shared keys and is scanned by `newestInDense`.
 function newestIn(
+    block: borrow [UN8],
+    key: borrow [UN8],
+    snapshot: UNumber,
+    dense: Bool
+) -> Result<Scan, DecodeFailure> {
+    if dense { return newestInDense(block, key, snapshot) }
+    var cursor = ByteCursor { bytes: copy block }
+    while !cursor.atEnd() {
+        let ordering = try cursor.compareLengthPrefixed(key)
+        let sequence = try cursor.readVarint()
+        let start = cursor.offset
+        let kind = try cursor.readByte()
+        let found = match ordering {
+            Less -> false
+            Equal -> sequence <= snapshot
+            Greater -> return .Ok(.Past)
+        }
+        match fromCode<VersionKind>(kind) {
+            Put -> {
+                if !found {
+                    try cursor.skipLengthPrefixed()
+                    continue
+                }
+                let value = try cursor.readLengthPrefixed()
+                return .Ok(.Found(.Put(value)))
+            }
+            Delete -> {
+                if found { return .Ok(.Found(.Delete)) }
+            }
+            else -> return .Error(.UnknownTag(start))
+        }
+    }
+    return .Ok(.Continues)
+}
+
+/// The newest version of `key` at or below `snapshot` in a KIRADB02 `block`,
+/// whose entries store only their key's suffix past the previous key's prefix.
+/// The scan rebuilds each key where the entry lies and keeps the same rules:
+/// a larger key ends the table's versions of `key`, and a block's end without
+/// one lets the scan continue into the next block.
+function newestInDense(
     block: borrow [UN8],
     key: borrow [UN8],
     snapshot: UNumber
 ) -> Result<Scan, DecodeFailure> {
     var cursor = ByteCursor { bytes: copy block }
+    var current: [UN8] = []
     while !cursor.atEnd() {
-        let ordering = try cursor.compareLengthPrefixed(key)
+        let shared = try cursor.readVarint()
+        if shared > current.count { return .Error(.Corrupt(cursor.offset)) }
+        let suffixCount = try cursor.readVarint()
+        if cursor.offset + suffixCount > block.count { return .Error(.Truncated(cursor.offset)) }
+        let ordering = compareDenseKey(current, shared, cursor.bytes, cursor.offset, suffixCount, key)
+        var next = byteRun(current, 0, shared)
+        next.appendAll(byteRun(cursor.bytes, cursor.offset, cursor.offset + suffixCount))
+        current = next
+        cursor.offset += suffixCount
         let sequence = try cursor.readVarint()
         let start = cursor.offset
         let kind = try cursor.readByte()
@@ -277,7 +347,7 @@ function tableAt(file: StorageFile, footer: borrow Footer) -> Result<SortedTable
     let filterBlock = try readChecked(file, filterOffset, filterLength)
     let indexBlock = try readChecked(file, indexOffset, indexLength)
     return match tableParts(move filterBlock, move indexBlock) {
-        Ok(parts) -> .Ok(SortedTable { file: file, handles: parts.handles, filter: parts.filter })
+        Ok(parts) -> .Ok(SortedTable { file: file, handles: parts.handles, filter: parts.filter, dense: footer.dense })
         Error(failure) -> .Error(file.corrupt(move failure))
     }
 }

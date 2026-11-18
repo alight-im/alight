@@ -5,6 +5,11 @@
 
 ## Highlights
 
+## KIRADB02 dense table format
+
+- Documented and implemented the **KIRADB02** sorted-table format (SPEC section 5.5): entries store only their key's suffix past the previous key's shared prefix, data blocks carry a codec tag and may hold an LZ4-compressed block, and block handles index each block's shortest separator instead of its full last key. Tables written as KIRADB01 remain fully readable; every implementation reads both formats.
+- The Kira implementation decodes KIRADB02 tables (`Footer.dense`, `decodeStoredBlock`, `readEntriesDense`, `newestInDense`) while continuing to write KIRADB01, so mixed-version replicas stay compatible.
+
 ## Durable synchronized streams
 
 - Added `Value.Stream(id)` and `ColumnType.Stream` as first-class, non-keyable KiraDB values. Binary encoding uses the additive tag **8**, retaining compatibility with the original seven value tags, and table schemas persist the stream column type.

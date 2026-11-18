@@ -233,13 +233,34 @@ index block
 footer
 ```
 
-A data block holds versions until it passes `Tuning.blockBytes`. A version is
-written as: key length, key bytes, sequence, kind (1 put, 2 delete), and for
-a put value length and value bytes, all lengths and the sequence as
-variable-length numbers.
+Two table formats exist, named by the footer's magic bytes. `KIRADB01` is the
+original encoding; `KIRADB02` is the dense encoding every new table uses. A
+reader accepts either and an old database opens unchanged.
 
-The index block holds, per data block: the block's last key as length and
-bytes, its offset and its length.
+A data block holds versions until it passes `Tuning.blockBytes`. In
+`KIRADB01`, a version is written as: key length, key bytes, sequence, kind
+(1 put, 2 delete), and for a put value length and value bytes, all lengths
+and the sequence as variable-length numbers. In `KIRADB02`, a version keeps
+only the part of its key past the prefix it shares with the block's previous
+version: shared prefix length, suffix length, suffix bytes, then sequence,
+kind, and value as before; the block's first version shares a prefix of zero.
+
+A `KIRADB01` data block is stored as written. A `KIRADB02` data block is
+stored as a codec tag byte and its payload: tag 0 stores the encoded block
+unchanged; tag 1 stores the uncompressed block length as a variable-length
+number followed by the block compressed as one LZ4 raw block. A block whose
+compressed form is no smaller is stored with tag 0.
+
+The index block holds, per data block: a block key as length and bytes, the
+block's offset and its stored length. In `KIRADB01` the block key is the
+block's last key. In `KIRADB02` it is a separator: the shortest byte string at
+or after the block's last key and strictly before the next block's first key,
+found by incrementing the first byte after the shared prefix where that stays
+below the next first key, or the last key itself when no shorter string
+separates; the last block instead shortens its own last key by incrementing
+its first byte below 255 and cutting there. A separator sorts where the last
+key did for the block lookup, and may equal a searched key the block does not
+hold, which only sends the scan one block further.
 
 The filter block is a Bloom filter over every key in the table:
 `Tuning.filterBitsPerKey` bits per key, and never fewer than 64 bits, with
@@ -251,10 +272,10 @@ bits, eight per byte, low bit first.
 
 The footer is 24 bytes: filter offset, filter length, index offset, index
 length, as four-byte high-byte-first numbers, then the magic bytes
-`K I R A D B 0 1`.
+`K I R A D B 0 1` or `K I R A D B 0 2`.
 
 Every block (data, filter, index) is followed by its 4-byte CRC-32C, high
-byte first, which its length does not include.
+byte first, over the stored bytes, which its length does not include.
 
 An open table keeps its filter and index in memory and reads data blocks on
 demand. A store keeps up to `Tuning.cachedBlocks` data blocks its point
