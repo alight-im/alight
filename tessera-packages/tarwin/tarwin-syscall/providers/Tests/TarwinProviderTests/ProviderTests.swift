@@ -1468,7 +1468,105 @@ final class ProviderTests: XCTestCase {
         calls.invoke(number: TarwinCall.threadSpawn, words: $0)
       }.code, 10)
   }
+  func testChannelCallWirePreflightAndOutcomeMapping() {
+    final class Context: ChannelCallContext {
+      let userRange: Range<UInt64> = 0x1000..<0x10000
+      var preflightOutcome: ChannelCallOutcome? = nil
+      var outcome: ChannelCallOutcome = .submitted
+      var preflights = 0
+      var calls: [(UInt64, UInt64, UInt64, UInt64, UInt32, UInt64, UInt64, UInt64, UInt32, UInt64, UInt64, UInt64)] = []
+      func preflight(channel: UInt64, port: UInt64) -> ChannelCallOutcome? {
+        preflights += 1
+        return preflightOutcome
+      }
+      func call(
+        channel: UInt64, request: UInt64, requestCount: UInt64,
+        requestHandles: UInt64, requestHandleCount: UInt32,
+        response: UInt64, responseCount: UInt64,
+        responseHandles: UInt64, responseHandleCapacity: UInt32,
+        deadline: UInt64, port: UInt64, key: UInt64
+      ) -> ChannelCallOutcome {
+        calls.append((channel, request, requestCount, requestHandles, requestHandleCount,
+          response, responseCount, responseHandles, responseHandleCapacity, deadline, port, key))
+        return outcome
+      }
+    }
+    var calls = ChannelCallCalls(context: Context())
+    func invoke(_ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { calls.invoke(number: TarwinCall.channelCall, words: $0) }
+    }
+    // Valid baseline: (channel 11, req 0x2000 len 64, reqHandles 0x3000 count 2,
+    // resp 0x4000 len 128, respHandles 0x5000 cap 4, deadline 99, port 22, key 33).
+    let good: [UInt64] = [11, 0x2000, 64, 0x3000, 2, 0x4000, 128, 0x5000, 4, 99, 22, 33]
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.channelCall), 12)
+    XCTAssertNil(calls.argumentCount(for: TarwinCall.channelCall + 1))
+
+    // Arity.
+    XCTAssertEqual(invoke([]).code, 1)
+
+    // Preflight ordering and mapping.
+    for (failure, code) in [(ChannelCallOutcome.invalidHandle, UInt32(2)), (.wrongType, 3), (.accessDenied, 4)] {
+      calls.context.preflightOutcome = failure
+      XCTAssertEqual(invoke(good).code, code)
+    }
+    calls.context.preflightOutcome = nil
+    XCTAssertEqual(calls.context.preflights, 3)
+    XCTAssertTrue(calls.context.calls.isEmpty)
+
+    // Wire validation: header minimum, count widths, buffer ranges.
+    var bad = good; bad[2] = 23
+    XCTAssertEqual(invoke(bad).code, 1)
+    bad = good; bad[4] = UInt64(UInt32.max) + 1
+    XCTAssertEqual(invoke(bad).code, 1)
+    bad = good; bad[8] = UInt64(UInt32.max) + 1
+    XCTAssertEqual(invoke(bad).code, 1)
+    bad = good; bad[1] = 0x800
+    XCTAssertEqual(invoke(bad).code, 1)
+    bad = good; bad[1] = 0xFFF0
+    XCTAssertEqual(invoke(bad).code, 1)
+    bad = good; bad[3] = 0xFFF8
+    XCTAssertEqual(invoke(bad).code, 1)
+    bad = good; bad[5] = 0xFFF0
+    XCTAssertEqual(invoke(bad).code, 1)
+    bad = good; bad[7] = 0xFFF0
+    XCTAssertEqual(invoke(bad).code, 1)
+    XCTAssertTrue(calls.context.calls.isEmpty)
+
+    // Valid submission passes every word through in order.
+    XCTAssertEqual(invoke(good).status, 0)
+    XCTAssertEqual(calls.context.calls.count, 1)
+    let got = calls.context.calls[0]
+    XCTAssertEqual(got.0, 11)
+    XCTAssertEqual(got.1, 0x2000)
+    XCTAssertEqual(got.2, 64)
+    XCTAssertEqual(got.3, 0x3000)
+    XCTAssertEqual(got.4, 2)
+    XCTAssertEqual(got.5, 0x4000)
+    XCTAssertEqual(got.6, 128)
+    XCTAssertEqual(got.7, 0x5000)
+    XCTAssertEqual(got.8, 4)
+    XCTAssertEqual(got.9, 99)
+    XCTAssertEqual(got.10, 22)
+    XCTAssertEqual(got.11, 33)
+
+    // Zero handle arrays are valid at any pointer.
+    var bare = good; bare[3] = 0; bare[4] = 0; bare[7] = 0; bare[8] = 0
+    XCTAssertEqual(invoke(bare).status, 0)
+
+    // Boundary failure mapping.
+    for (failure, code) in [(ChannelCallOutcome.invalidArgument, UInt32(1)), (.invalidHandle, 2),
+        (.wrongType, 3), (.accessDenied, 4), (.busy, 22), (.outOfMemory, 30)] {
+      calls.context.outcome = failure
+      XCTAssertEqual(invoke(good).code, code)
+    }
+    // Unknown numbers are Unsupported.
+    XCTAssertEqual(
+      [UInt64(0)].withUnsafeBufferPointer {
+        calls.invoke(number: TarwinCall.processLaunch, words: $0)
+      }.code, 10)
+  }
 }
+
 
 
 
