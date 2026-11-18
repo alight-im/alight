@@ -66,6 +66,16 @@ final class ResourceAndEntitlementTests: XCTestCase {
         required: TarwinEntitlement.hypervisor, executable: executable, jobCeiling: ceiling))
     XCTAssertFalse(
       TarwinEntitlement.permits(required: 0, executable: .max, jobCeiling: .max))
+    XCTAssertFalse(
+      TarwinEntitlement.permits(required: 1 << 8, executable: .max, jobCeiling: .max))
+    XCTAssertFalse(
+      TarwinEntitlement.permits(required: 1 << 31, executable: .max, jobCeiling: .max))
+    XCTAssertEqual(
+      TarwinEntitlement.effective(executable: .max, jobCeiling: .max),
+      TarwinEntitlement.validMask)
+    XCTAssertTrue(
+      TarwinEntitlement.permits(
+        required: TarwinEntitlement.ember(31)!, executable: .max, jobCeiling: .max))
     XCTAssertEqual(TarwinEntitlement.ember(0), UInt64(1) << 32)
     XCTAssertEqual(TarwinEntitlement.ember(31), UInt64(1) << 63)
     XCTAssertNil(TarwinEntitlement.ember(32))
