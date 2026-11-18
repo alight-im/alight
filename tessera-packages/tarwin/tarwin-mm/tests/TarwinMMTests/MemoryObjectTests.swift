@@ -462,3 +462,148 @@ private func withMemorySpace(
     }
   }
 }
+
+@Test func swappedMemoryObjectsCloneResolveAndReleaseSafely() {
+  withMemorySpace { space in
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 4)
+    var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 4)
+    let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+    let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+    defer {
+      keyMemory.deallocate()
+      nonceMemory.deallocate()
+    }
+    for i in 0..<32 { keyMemory[i] = UInt8(i &* 3 &+ 1) }
+    let keyBuffer = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+    let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+    guard let swapKey = BootSwapKey(key: keyBuffer) else {
+      Issue.record("key")
+      return
+    }
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+        swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+          guard var pool = CompressedSegment(identity: 41, storage: poolStorage, slots: slotBuffer)
+          else {
+            Issue.record("pool")
+            return
+          }
+          var ledger = SwapLedger(slots: swapSlotBuffer)
+          guard let object = space.create(kind: .anonymous, pages: 2) else {
+            Issue.record("create")
+            return
+          }
+          let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+          defer { inputMemory.deallocate() }
+          for i in 0..<4096 { inputMemory[i] = 0x51 }
+          let written = space.write(
+            object, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 4096))
+          let tagSet = space.setMemoryTag(object, page: 0, granule: 0, tag: 9)
+          #expect(written && tagSet)
+
+          let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+          let secondScratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+          defer {
+            scratchMemory.deallocate()
+            secondScratchMemory.deallocate()
+          }
+          let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4224)
+          let secondScratch = UnsafeMutableBufferPointer(start: secondScratchMemory, count: 4224)
+          var table = TestTable()
+          let compressed = space.compressPage(
+            object, page: 0, tagged: true, scratch: scratch, pool: &pool, table: &table)
+          #expect(compressed)
+
+          var swapImage = [UInt8](repeating: 0, count: 4096)
+          let swappedOut = swapImage.withUnsafeMutableBufferPointer { image in
+            space.swapOutCompressedPage(
+              object, page: 0, ledger: &ledger, key: swapKey, pool: &pool,
+              compressedScratch: scratch, swapOutput: image, nonceScratch: nonceScratch)
+          }
+          let swappedState = space.pageSwapped(object, page: 0)
+          let backing = space.faultBacking(object, page: 0)
+          #expect(swappedOut && swappedState == true)
+          #expect(backing == .swapped)
+          #expect(faultAction(backing, writable: false, executable: false) == .swapIn)
+          #expect(pool.usedBytes == 0)
+
+          // The ciphertext in the swap image is not the plaintext frame.
+          let imageNonzero = swapImage.contains { $0 != 0 }
+          #expect(imageNonzero)
+
+          guard let clone = space.clone(object, compressedPool: &pool, swapLedger: &ledger) else {
+            Issue.record("clone")
+            return
+          }
+          let originalDestroyed = space.destroy(object, compressedPool: &pool, swapLedger: &ledger)
+          let cloneSwapped = space.pageSwapped(clone, page: 0)
+          #expect(originalDestroyed && cloneSwapped == true)
+
+          // Swap-in restores bytes and tags, then retires the final reference.
+          let swappedIn = swapImage.withUnsafeBufferPointer { image in
+            space.swapInPage(
+              clone, page: 0, ledger: &ledger, key: swapKey,
+              swapInput: UnsafeRawBufferPointer(image),
+              frameScratch: scratch, compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          }
+          let residentBacking = space.faultBacking(clone, page: 0)
+          #expect(swappedIn && residentBacking == .resident)
+
+          let outputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4)
+          defer { outputMemory.deallocate() }
+          outputMemory[0] = 0
+          let output = UnsafeMutableRawBufferPointer(start: outputMemory, count: 1)
+          let readBack = space.read(clone, offset: 0, into: output)
+          let restoredTag = space.memoryTag(clone, page: 0, granule: 0)
+          #expect(readBack && outputMemory[0] == 0x51 && restoredTag == 9)
+
+          let destroyedClone = space.destroy(clone, compressedPool: &pool, swapLedger: &ledger)
+          #expect(destroyedClone)
+
+          // Combined decommit drops the swap reference exactly once.
+          guard let second = space.create(kind: .anonymous, pages: 1) else {
+            Issue.record("second")
+            return
+          }
+          let rewritten = space.write(
+            second, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 4096))
+          let untaggedScratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+          let recompressed = space.compressPage(
+            second, page: 0, tagged: false, scratch: untaggedScratch, pool: &pool, table: &table)
+          let reswapped = swapImage.withUnsafeMutableBufferPointer { image in
+            space.swapOutCompressedPage(
+              second, page: 0, ledger: &ledger, key: swapKey, pool: &pool,
+              compressedScratch: scratch, swapOutput: image, nonceScratch: nonceScratch)
+          }
+          #expect(rewritten && recompressed && reswapped)
+          let activeSlotsBefore = (0..<4).filter { ledger.metadata($0) != nil }.count
+          let decommitted = space.decommit(
+            second, pageRange: 0..<1, compressedPool: &pool, swapLedger: &ledger)
+          let activeSlotsAfter = (0..<4).filter { ledger.metadata($0) != nil }.count
+          #expect(decommitted && activeSlotsBefore == 1 && activeSlotsAfter == 0)
+
+          // Volatile discard of a swapped page drops its swap reference.
+          let rewrittenAgain = space.write(
+            second, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 4096))
+          let compressedAgain = space.compressPage(
+            second, page: 0, tagged: false, scratch: untaggedScratch, pool: &pool, table: &table)
+          let swappedAgain = swapImage.withUnsafeMutableBufferPointer { image in
+            space.swapOutCompressedPage(
+              second, page: 0, ledger: &ledger, key: swapKey, pool: &pool,
+              compressedScratch: scratch, swapOutput: image, nonceScratch: nonceScratch)
+          }
+          let volatileMarked = space.markPurgeable(second, volatile: true)
+          let volatileDiscarded = space.discardVolatile(
+            second, compressedPool: &pool, swapLedger: &ledger)
+          let activeSlotsFinal = (0..<4).filter { ledger.metadata($0) != nil }.count
+          #expect(rewrittenAgain && compressedAgain && swappedAgain && volatileMarked == true)
+          #expect(volatileDiscarded == 1 && activeSlotsFinal == 0)
+
+          let destroyedSecond = space.destroy(second, compressedPool: &pool, swapLedger: &ledger)
+          #expect(destroyedSecond)
+        }
+      }
+    }
+  }
+}
