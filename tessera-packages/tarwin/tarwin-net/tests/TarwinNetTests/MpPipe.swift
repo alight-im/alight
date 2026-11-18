@@ -360,6 +360,95 @@ final class MpPipeTests: XCTestCase {
     XCTAssertFalse(pipe.drainControl().contains(.fail))
   }
 
+  /// Checksummed variant of openExternal: SYN/ACK requiring checksums.
+  private func openExternalChecksum() -> TcpConnection? {
+    let synAckBody = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256 | MpCapable.flagChecksum, senderKey: serverKey,
+      receiverKey: nil, dataLevelLength: nil
+    ).encode(role: .synAck, checksum: true)
+    var options: [UInt8] = [2, 4, 5, 0xb4, 30, UInt8(2 + synAckBody.count)] + synAckBody
+    while options.count % 4 != 0 { options.append(1) }
+    let synAckBytes = wire(70, [], flags: 18, options: options, ack: 1001, window: 60000)
+    guard let synAck = tcpSegment(synAckBytes),
+      let path = TcpPath(
+        local: synAck.destination, remote: synAck.source, localPort: synAck.destinationPort,
+        remotePort: synAck.sourcePort, mtu: 1500),
+      var c = TcpConnection(
+        path: path, initialSequence: 1000, receiveBytes: 65536, retries: 3,
+        multipathKey: clientKey)
+    else { return nil }
+    guard (c.connect(at: 0) { _ in true }), (c.input(synAck, at: 1) { _ in true }) else {
+      return nil
+    }
+    _ = c.pump(at: 2) { _ in true }
+    guard c.installScheduler() else { return nil }
+    return c
+  }
+
+  private func feedInboundChecksummed(
+    _ c: inout TcpConnection, seq: UInt32, dsn: UInt64, payload: [UInt8], corrupt: Bool, at: UInt64
+  ) {
+    var sum = mpDssChecksum(
+      dsn: dsn, subflowSequence: seq, dataLevelLength: UInt16(payload.count), payload: payload)
+    if corrupt { sum = sum ^ 0xffff }
+    let dss = DssOption(
+      dataAck: nil, dataSequence: dsn, subflowSequence: seq,
+      dataLevelLength: UInt16(payload.count), checksum: sum, dataFin: false)
+    let body = dss.encode(ack64: false, dsn64: true)
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let segment = tcpSegment(
+      wire(seq, payload, flags: 16, options: options, ack: 1001, window: 60000))!
+    _ = c.input(segment, at: at) { _ in true }
+  }
+
+  func testOutboundMappingCarriesChecksumWhenNegotiated() {
+    guard var c = openExternalChecksum() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    XCTAssertTrue(pipe.write([UInt8](repeating: 7, count: 50)[...]))
+    var frames: [[UInt8]] = []
+    _ = pipe.service(subflow: 1, connection: &c, at: 3, limit: 1000) { frame in
+      frames.append(frame)
+      return true
+    }
+    guard let frame = frames.first, let segment = tcpSegment(frame),
+      let opt = segment.options.multipath.first(where: { $0.subtype == 2 }),
+      let decoded = DssOption.decode(opt.body[...], checksumNegotiated: true),
+      let sum = decoded.checksum, let dsn = decoded.dataSequence,
+      let ssn = decoded.subflowSequence, let length = decoded.dataLevelLength
+    else { return XCTFail("no checksummed mapping on wire") }
+    let expect = mpDssChecksum(
+      dsn: dsn, subflowSequence: ssn, dataLevelLength: length, payload: Array(segment.payload))
+    XCTAssertEqual(sum, expect)
+  }
+
+  func testInboundCorruptChecksumNeverIngests() {
+    guard var c = openExternalChecksum() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    let payload = [UInt8](repeating: 3, count: 40)
+    feedInboundChecksummed(&c, seq: 71, dsn: serverIdsn, payload: payload, corrupt: true, at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    // corrupt data never reaches the stream
+    XCTAssertEqual(pipe.readableBytes, 0)
+    // and the fallback machine decided: single contiguous subflow means
+    // the infinite-mapping fallback surfaces
+    XCTAssertTrue(pipe.drainControl().contains(.fail))
+  }
+
+  func testInboundValidChecksumIngests() {
+    guard var c = openExternalChecksum() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    let payload = [UInt8](repeating: 3, count: 40)
+    feedInboundChecksummed(&c, seq: 71, dsn: serverIdsn, payload: payload, corrupt: false, at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.readableBytes, 40)
+    XCTAssertEqual(pipe.read(upTo: 40), payload)
+    XCTAssertFalse(pipe.drainControl().contains(.fail))
+  }
+
   func testControlEventsSurfaceTyped() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = makePipe()
