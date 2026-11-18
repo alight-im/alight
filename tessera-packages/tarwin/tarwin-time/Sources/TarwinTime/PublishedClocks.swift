@@ -10,18 +10,31 @@ public enum ClockUpdate {
 @available(macOS 15, *)
 public struct PublishedClocks: ~Copyable {
   private let writer: TimePageWriter
+  private let clockResource: UInt64
   public private(set) var snapshot: SystemClocks?
 
-  @unsafe public init?(freshPage: UnsafeMutableRawBufferPointer, clock: SystemClocks) {
-    guard let writer = TimePageWriter(freshPage: freshPage), writer.publish(clock) else { return nil }
+  @unsafe public init?(
+    freshPage: UnsafeMutableRawBufferPointer, clock: SystemClocks, clockResource: UInt64
+  ) {
+    guard clockResource != 0, let writer = TimePageWriter(freshPage: freshPage),
+      writer.publish(clock)
+    else { return nil }
     self.writer = consume writer
+    self.clockResource = clockResource
     snapshot = clock
   }
 
   /// Bad inputs leave both views unchanged. Sequence exhaustion instead
   /// closes both until the page can be replaced after all readers retire.
-  public mutating func update(_ change: ClockUpdate, counter: UInt64) -> Bool {
+  public mutating func update(
+    _ change: ClockUpdate, counter: UInt64, authorizedBy resource: UInt64? = nil
+  ) -> Bool {
     guard var next = snapshot else { return false }
+    switch change {
+    case .stepUTC, .slewUTC, .leap:
+      guard resource == clockResource else { return false }
+    case .suspend, .resume: break
+    }
     let ok = switch change {
     case .stepUTC(let utc): next.stepUTC(to: utc, counter: counter)
     case .slewUTC(let ns): next.slewUTC(by: ns, counter: counter)
