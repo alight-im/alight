@@ -243,9 +243,11 @@ final class PortCallTests: XCTestCase {
     f.fault = true
     XCTAssertEqual(f.call(TarwinCall.portPost, name, addr).code, 1)
     f.fault = false
+    let readsBeforeDenied = f.reads
     for (handle, code): (UInt64, UInt32) in [(other, 2), (wrong, 3), (reduced, 4)] {
       XCTAssertEqual(f.call(TarwinCall.portPost, handle, addr).code, code)
     }
+    XCTAssertEqual(f.reads, readsBeforeDenied)
     XCTAssertEqual(f.queue { $0.available }, 0)
     XCTAssertTrue(f.work.wake.isEmpty)
     for _ in 0..<2 { XCTAssertEqual(f.call(TarwinCall.portPost, name, addr).code, 0) }

@@ -152,6 +152,13 @@ public struct PortCalls<C: PortNamespace>: CallProvider {
     }
     var packet = PortPacket()
     if number == TarwinCall.portPost {
+      // §9.3.2: prove the port's type and Write right before copying the
+      // user packet. authorize runs again under the final locks below.
+      let preflight = context.withPort(named: name) { entry, table, _, _ in
+        let status = entry.authorize(name, need: 8, table: table)
+        return status == 0 ? CallResult() : portError(status)
+      }
+      guard preflight.status == 0 else { return preflight }
       let range = context.userRange
       guard syscallTailInRange(words[1], 64, range.lowerBound, range.upperBound) else {
         return portError(1)
