@@ -99,6 +99,33 @@ public struct SharedVirtualAddressingTable: ~Copyable {
     return true
   }
 
+  /// §13.12 full device fault servicing: like a CPU fault, the binding is
+  /// validated, the mapping permission checked and the backing restored —
+  /// compressed and swapped pages are as transparent to the device as they
+  /// are to the CPU. The result is exactly the translation permission the
+  /// device context may publish; an unbind-able or unresolvable request is an
+  /// exception and never publishes a translation to unbacked memory.
+  public borrowing func serviceFault(
+    _ request: DevicePageRequest,
+    userSpace: borrowing UserAddressSpace,
+    space: borrowing MemoryObjectSpace,
+    frameScratch: UnsafeMutableBufferPointer<UInt8>,
+    compressedPool pool: inout CompressedSegment,
+    ledger: inout SwapLedger, key: borrowing BootSwapKey,
+    swapInput: SwapFrameSource,
+    compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>
+  ) -> ObjectFaultResolution {
+    guard let slot = index(device: request.device, pasid: request.pasid),
+      bindings[slot].process == request.process
+    else { return .exception }
+    return userSpace.resolveFault(
+      space: space, address: request.address, write: request.write, execute: request.execute,
+      frameScratch: frameScratch, compressedPool: &pool,
+      ledger: &ledger, key: key, swapInput: swapInput,
+      compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+  }
+
   /// Service a device page request through the same mapping permission path
   /// used for a CPU fault. The caller supplies the process page tables that
   /// correspond to the process identity in the binding.
