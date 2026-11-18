@@ -13,11 +13,20 @@ The Mac-hosted BlockQTest connects this interface/driver path to two QEMU NICs a
 UDP input accepts IPv6 Hop-by-Hop Options immediately after the base header,
 then optionally Destination Options (also accepted alone). Both may contain
 only Pad1 and zero-filled PadN. The UDP length and checksum exclude these
-headers and link padding. Reassembly, routing headers, other options and
-jumbograms are not implemented here. The Mac tests include a datagram
-captured from Darwin UDP on loopback. Run BlockQTest with `--udp6-padding`
-to exercise both headers across isolated NICs through Endpoint.receiveFrom;
-the link fixture adds the headers, not the Tarwin UDP sender.
+headers and link padding. Routing headers, other options and jumbograms are
+not implemented here. The Mac tests include a datagram captured from Darwin
+UDP on loopback. Run BlockQTest with `--udp6-padding` to exercise both
+headers across isolated NICs through Endpoint.receiveFrom; the link fixture
+adds the headers, not the Tarwin UDP sender.
+
+`IpReassembler` is the bounded pre-demux IPv4/IPv6 fragment cache. It accepts
+out-of-order and atomic fragments, strips the IPv6 fragment header, rebuilds
+the IPv4 header checksum, rejects differing overlaps and expires by the first
+fragment deadline. Exact duplicate fragments are idempotent. IPv4 packets
+with options and IPv6 pre-fragment extension headers outside the padding
+profile remain unsupported rather than being reinterpreted. `UdpInput` owns
+one reassembler per interface generation and calls its delivery closure only
+for a complete datagram, never for retained fragment storage.
 
 NeighborInterface forms ARP and IPv6 Neighbor Solicitations for routed on-link next hops and responds for its assigned address. Each interface/address/driver epoch has its own bounded NeighborTable. Only a live matching request can learn a unicast MAC. Neighbor Advertisements must be solicited, unfragmented, hop-limit 255, checksummed, and carry a matching Ethernet option. Unsolicited replies never replace a reachable entry. Retry and reachability deadlines use the caller's monotonic clock. This handles solicited next-hop resolution, not the full neighbor-unreachability state machine. Neighbor resolution alone does not authenticate peers.
 
