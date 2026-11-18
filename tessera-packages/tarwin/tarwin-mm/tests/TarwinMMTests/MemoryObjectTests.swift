@@ -1694,6 +1694,96 @@ private func withMemorySpace(
   }
 }
 
+@Test func cloneChainsPreserveBackingAcrossGenerations() {
+  withMemorySpace { space in
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 4)
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+        guard var pool = CompressedSegment(identity: 139, storage: poolStorage, slots: slotBuffer)
+        else {
+          Issue.record("pool")
+          return
+        }
+        guard let original = space.create(kind: .anonymous, pages: 2) else {
+          Issue.record("create")
+          return
+        }
+        let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 8192)
+        defer { inputMemory.deallocate() }
+        for i in 0..<4096 { inputMemory[i] = 0x5a }
+        for i in 4096..<8192 { inputMemory[i] = 0x6b }
+        let written = space.write(
+          original, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 8192))
+        #expect(written)
+
+        // Page 0 compressed before cloning; page 1 stays a shared resident
+        // frame. Both backing states cross two clone generations.
+        let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+        defer { scratchMemory.deallocate() }
+        let untaggedScratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+        var table = TestTable()
+        let compressed = space.compressPage(
+          original, page: 0, tagged: false, scratch: untaggedScratch, pool: &pool, table: &table)
+        #expect(compressed)
+
+        guard let first = space.clone(original, compressedPool: &pool),
+          let second = space.clone(first, compressedPool: &pool)
+        else {
+          Issue.record("clone chain")
+          return
+        }
+        // Destroying the middle of the chain must not disturb either backing
+        // state visible to the grandchild.
+        let firstDestroyed = space.destroy(first, compressedPool: &pool)
+        #expect(firstDestroyed)
+
+        let outputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 8192)
+        defer { outputMemory.deallocate() }
+        for i in 0..<8192 { outputMemory[i] = 0 }
+        let output = UnsafeMutableRawBufferPointer(start: outputMemory, count: 8192)
+        let scratch2Memory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+        defer { scratch2Memory.deallocate() }
+        // Read through the compressed-only transparent variant: page 0 needs
+        // decompression, page 1 is a plain shared frame.
+        let chainRead = space.read(
+          second, offset: 0, into: output, scratch: untaggedScratch, compressedPool: &pool)
+        #expect(chainRead)
+        #expect(outputMemory[0] == 0x5a && outputMemory[4095] == 0x5a)
+        #expect(outputMemory[4096] == 0x6b && outputMemory[8191] == 0x6b)
+
+        // A write to the grandchild copy-on-write materializes both pages:
+        // the original object content is unchanged.
+        inputMemory[0] = 0x7c
+        let cowWrite = space.write(
+          second, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 1),
+          scratch: untaggedScratch, compressedPool: &pool)
+        #expect(cowWrite)
+        outputMemory[0] = 0
+        let originalSample = UnsafeMutableRawBufferPointer(start: outputMemory, count: 1)
+        let originalRead = space.read(
+          original, offset: 0, into: originalSample,
+          scratch: untaggedScratch, compressedPool: &pool)
+        #expect(originalRead && outputMemory[0] == 0x5a)
+
+        // Destroying the original leaves the grandchild fully intact.
+        let originalDestroyed = space.destroy(original, compressedPool: &pool)
+        #expect(originalDestroyed)
+        for i in 0..<8192 { outputMemory[i] = 0 }
+        let finalRead = space.read(
+          second, offset: 0, into: output, scratch: untaggedScratch, compressedPool: &pool)
+        #expect(finalRead)
+        #expect(outputMemory[0] == 0x7c && outputMemory[1] == 0x5a)
+        #expect(outputMemory[4096] == 0x6b && outputMemory[8191] == 0x6b)
+
+        let secondDestroyed = space.destroy(second, compressedPool: &pool)
+        #expect(secondDestroyed)
+        #expect(pool.usedBytes == 0)
+      }
+    }
+  }
+}
+
 @Test func reclaimStepFollowsMechanismOrder() {
   withMemorySpace { space in
     var compressedBytes = [UInt8](repeating: 0, count: 4096)
