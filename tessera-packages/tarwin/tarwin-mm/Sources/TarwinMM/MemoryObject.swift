@@ -40,7 +40,7 @@ public struct MemoryObjectRecord {
   fileprivate var pages = 0
   fileprivate var generation: UInt64 = 0
   fileprivate var physicalBase: UInt64 = 0
-  fileprivate var physicalUse = PhysicalMemoryUse.mmioRange
+  fileprivate var physicalUse: PhysicalMemoryUse?
   fileprivate var cachePolicy = MemoryCachePolicy.writeBack
   fileprivate var purge = PurgeState(isVolatile: false, lost: false)
   fileprivate var sealed = false
@@ -184,7 +184,7 @@ public struct MemoryObjectSpace: ~Copyable {
     objects[slot].pages = count
     objects[slot].generation += 1
     objects[slot].physicalBase = physicalBase
-    objects[slot].physicalUse = physicalUse ?? .mmioRange
+    objects[slot].physicalUse = physicalUse
     objects[slot].cachePolicy = kind == .physical ? .device : .writeBack
     objects[slot].purge = PurgeState(isVolatile: false, lost: false)
     objects[slot].sealed = false
