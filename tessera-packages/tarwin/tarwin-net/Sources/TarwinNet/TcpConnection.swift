@@ -245,16 +245,24 @@ public struct TcpConnection: ~Copyable {
   /// Round delimiting for Prague: the round ends when the acknowledgment
   /// passes the sequence space tip recorded at the last round boundary.
   private var roundSeq: UInt32 = 0
+  /// MP_CAPABLE negotiation (RFC 8684 §3.1) when the endpoint asked for
+  /// multipath. Silent fallback leaves this nil-effect: no options emit.
+  private var multipath: MpHandshake?
+  /// The negotiated MP_CAPABLE ACK option is owed once, on the first pure
+  /// ACK after the handshake completes.
+  private var mpAckOwed = false
   /// Supply a private per-connection timestamp offset to offer timestamps.
   public init?(
     path: TcpPath, initialSequence: UInt32, receiveBytes: Int, retries: Int = 5,
-    timestampOffset: UInt32? = nil, control: TcpControlLaw = .bbr
+    timestampOffset: UInt32? = nil, control: TcpControlLaw = .bbr,
+    multipathKey: UInt64? = nil
   ) {
     guard (1...1_048_576).contains(receiveBytes), (1...12).contains(retries),
       let window = TcpReceiveWindow(next: 0, capacity: receiveBytes, sackNegotiated: false)
     else { return nil }
     if control == .prague { prague = PragueControl(initialCwndSegments: 2) }
     if control == .bbr { bbr = BbrControl(mss: max(1, path.mss)) }
+    if let multipathKey { multipath = MpHandshake(key: multipathKey) }
     roundSeq = initialSequence
     self.path = path
     next = initialSequence
@@ -379,15 +387,26 @@ public struct TcpConnection: ~Copyable {
     if flags == 2 {
       // SYN: AccECN-capable openers request with (AE,CWR,ECE) = (1,1,1).
       let ecnFlags: UInt8 = prague != nil ? TcpEcnBit.cwr | TcpEcnBit.ece : 0
+      var options = tcpSynOptions(
+        path, sack: true, shift: offeredShift, timestamp: localTimestamp, echo: 0)
+      if let multipath, multipath.outcome == .proposed {
+        let body = multipath.synOptionBody()
+        options += [30, UInt8(2 + body.count)] + body
+      }
       return path.encode(
-        seq, 0, 2 | ecnFlags, UInt32(min(65535, capacity)),
-        tcpSynOptions(path, sack: true, shift: offeredShift, timestamp: localTimestamp, echo: 0), [],
-        ae: prague != nil)
+        seq, 0, 2 | ecnFlags, UInt32(min(65535, capacity)), options, [], ae: prague != nil)
     }
     let ack = rx.acknowledgement
     let ts = recent.map { tcpTimestamp(localTimestamp, echo: $0) } ?? []
     let room = min(40, (data.isEmpty ? path.mss : effectiveMss) - data.count)
-    let opts = ts + ack.sackOption(available: (room & ~3) - ts.count)
+    var opts = ts + ack.sackOption(available: (room & ~3) - ts.count)
+    // The negotiated MP_CAPABLE rides the first pure ACK of the handshake
+    // (RFC 8684 §3.1: reliably, with both keys).
+    if mpAckOwed, data.isEmpty, flags & 0x3f == 16,
+      let body = multipath?.ackOptionBody()
+    {
+      opts += [30, UInt8(2 + body.count)] + body
+    }
     // Post-handshake: ACE rides every segment in AccECN mode, and L4S data
     // leaves as ECT(1). Pure control segments carry the field too — CE
     // counts them on the way in, so they must be marked on the way out.
@@ -397,6 +416,12 @@ public struct TcpConnection: ~Copyable {
       seq, ack.next, flags | ecnFlags, min(65535, ack.window >> receiveShift), opts, data,
       ae: accurate && ace & 4 != 0, mark: accurate ? .ect1 : nil)
   }
+  /// Negotiated multipath state, nil when the endpoint never asked.
+  public var multipathOutcome: MpHandshake.Outcome? { multipath?.outcome }
+  /// The handshake's key derivations once negotiated; composition feeds
+  /// these to the token/idsn-indexed session layer.
+  public var multipathHandshake: MpHandshake? { multipath }
+
   private var localTimestamp: UInt32? {
     timestampOffset.map { $0 &+ UInt32(truncatingIfNeeded: clock / 1_000_000) }
   }
@@ -408,6 +433,7 @@ public struct TcpConnection: ~Copyable {
     // RFC 9768 §3.2.2.1: the handshake encoding is owed once, on the first
     // pure ACK of the SYN/ACK. Later segments carry the live counter.
     if handshakeAcePending, flags & 0x3f == 16, bytes.isEmpty { handshakeAcePending = false }
+    if mpAckOwed, flags & 0x3f == 16, bytes.isEmpty { mpAckOwed = false }
     return true
   }
   private mutating func start(
@@ -556,6 +582,11 @@ public struct TcpConnection: ~Copyable {
       }
       lastAckSent = p.sequence
       if ack {
+        if multipath != nil {
+          let body = p.options.multipath.first(where: { $0.subtype == 0 })?.body
+          multipath?.receiveSynAck(body)
+          if multipath?.ackOptionBody() != nil { mpAckOwed = true }
+        }
         acknowledged(f, p.options.timestampEcho, now)
         // RFC 9768 Table 2: the SYN/ACK's three flags decide the feedback
         // mode for both half-connections. CE on the SYN/ACK itself counts
