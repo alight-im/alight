@@ -294,11 +294,31 @@ public struct JobTable: ~Copyable {
     }
   }
 
-  private mutating func rollCPUWindow(_ i: Int, now: UInt64) {
-    guard let policy = slots[i].policy, policy.cpuWindowNS != 0 else { return }
+  private func rolledCPUUse(_ i: Int, now: UInt64) -> UInt64 {
+    guard let policy = slots[i].policy, policy.cpuWindowNS != 0 else {
+      return slots[i].cpuUsedInWindow
+    }
     if now < slots[i].cpuWindowStart || now - slots[i].cpuWindowStart >= policy.cpuWindowNS {
-      slots[i].cpuWindowStart = now
-      slots[i].cpuUsedInWindow = 0
+      return 0
+    }
+    return slots[i].cpuUsedInWindow
+  }
+
+  /// Validate every ancestor without changing a window. The job-table lock
+  /// serializes this validation with the application below, so success is
+  /// atomic and failure changes no counter. No fixed-depth scratch array
+  /// truncates a deeper valid ancestry.
+  private func cpuAdmissionChainAllows(_ job: UInt64, runtime: UInt64, now: UInt64) -> Bool {
+    ancestors(of: job) { i in
+      guard let policy = slots[i].policy else { return false }
+      let used = rolledCPUUse(i, now: now)
+      guard runtime <= .max - used else { return false }
+      if policy.cpuLimitPpb != 1_000_000_000 {
+        let permitted = policy.cpuWindowNS / 1_000_000_000 * policy.cpuLimitPpb
+          + policy.cpuWindowNS % 1_000_000_000 * policy.cpuLimitPpb / 1_000_000_000
+        if used > permitted || runtime > permitted - used { return false }
+      }
+      return true
     }
   }
 
@@ -307,32 +327,17 @@ public struct JobTable: ~Copyable {
   /// failed admission changes no window. An unlimited policy still advances
   /// its window so diagnostics never read stale time as current use.
   public mutating func consumeCPU(in job: UInt64, runtime: UInt64, now: UInt64) -> Bool {
-    guard runtime != 0, contains(job) else { return false }
-    var chain = InlineArray<64, Int>(repeating: -1)
-    var count = 0
-    guard ancestors(of: job, body: { i in
-      if count < 64 {
-        chain[count] = i
-        count += 1
+    guard runtime != 0, contains(job), cpuAdmissionChainAllows(job, runtime: runtime, now: now)
+    else { return false }
+    _ = ancestors(of: job) { i in
+      if let policy = slots[i].policy, policy.cpuWindowNS != 0,
+        now < slots[i].cpuWindowStart || now - slots[i].cpuWindowStart >= policy.cpuWindowNS
+      {
+        slots[i].cpuWindowStart = now
+        slots[i].cpuUsedInWindow = 0
       }
-      return true
-    }), count <= 64 else { return false }
-    for n in 0..<count {
-      let i = chain[n]
-      rollCPUWindow(i, now: now)
-      guard let policy = slots[i].policy else { return false }
-      guard runtime <= .max - slots[i].cpuUsedInWindow else { return false }
-      if policy.cpuLimitPpb != 1_000_000_000 {
-        let permitted = policy.cpuWindowNS / 1_000_000_000 * policy.cpuLimitPpb
-          + policy.cpuWindowNS % 1_000_000_000 * policy.cpuLimitPpb / 1_000_000_000
-        if slots[i].cpuUsedInWindow > permitted || runtime > permitted - slots[i].cpuUsedInWindow {
-          return false
-        }
-      }
-    }
-    for n in 0..<count {
-      let i = chain[n]
       slots[i].cpuUsedInWindow += runtime
+      return true
     }
     return true
   }
