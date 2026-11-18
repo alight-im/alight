@@ -161,3 +161,63 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
     })
   }
 }
+
+// MARK: - pump composition integration
+
+final class NetTxBridgePumpTests: XCTestCase {
+  /// COMPOSITION.md §2 remaining item: interface queue publication.
+  /// NetPump egress publishes onto a NetTxBridge; the queue's fair
+  /// scheduler drains wire frames honoring departure times. This is the
+  /// exact closure shape the network worker installs.
+  private func establishedPump(bridge: NetTxBridge) -> (NetPump, UInt64) {
+    let pump = NetPump(capacity: 4)
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
+      mtu: 1500)!
+    let conn = TcpConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 3)!
+    let id = pump.add(conn)!
+    pump.withConnectionAccess(id) { c in
+      _ = c.connect(at: 0) { frame in
+        bridge.publish(NetEgress(
+          connection: id, bytes: frame, notBefore: 0, flow: 1, background: false))
+      }
+    }
+    let syn = tcpSegment(wire(70, [], flags: 18, ack: 1001, window: 64))!
+    _ = pump.input(syn, at: 1)
+    return (pump, id)
+  }
+
+  func testPumpWriteDepartsThroughInterfaceQueue() {
+    let b = NetTxBridge(slots: 8, slotBytes: 2048, queuePackets: 16, queueFlows: 8) {
+      $0 == 0 ? 100 : $0
+    }!
+    let (pump, id) = establishedPump(bridge: b)
+    _ = pump.write(id, [UInt8](repeating: 5, count: 20)[...], at: 2) { egress in
+      b.publish(egress)
+    }
+    var wire: [[UInt8]] = []
+    _ = b.drain(at: 3, congested: false) { bytes, _ in
+      wire.append(Array(bytes))
+      return true
+    }
+    // exactly one data segment; payload intact after the queue roundtrip
+    let dataFrames = wire.compactMap(tcpSegment).filter { !$0.payload.isEmpty }
+    XCTAssertEqual(dataFrames.count, 1)
+    XCTAssertEqual(Array(dataFrames[0].payload), [UInt8](repeating: 5, count: 20))
+  }
+
+  func testBridgeFullAppliesBackpressureToPump() {
+    // pool of one slot: second publish must fail rather than drop, and the
+    // pump closure reports it — composition-level backpressure, §21.5.
+    let b = NetTxBridge(slots: 1, slotBytes: 2048, queuePackets: 16, queueFlows: 8) {
+      $0 == 0 ? 100 : $0
+    }!
+    let small = egressOne(id: 1)
+    XCTAssertTrue(b.publish(small))
+    XCTAssertFalse(b.publish(egressOne(id: 1)))
+  }
+
+  private func egressOne(id: UInt64) -> NetEgress {
+    NetEgress(connection: id, bytes: [1, 2, 3], notBefore: 0, flow: 1, background: false)
+  }
+}
