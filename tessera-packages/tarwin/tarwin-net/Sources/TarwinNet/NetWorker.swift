@@ -314,6 +314,24 @@ public final class NetWorker {
     return out
   }
 
+  /// TCP state of a stream endpoint's connection, nil when unknown or
+  /// session-bound without a leading subflow — providers map it onto the
+  /// §15.2 endpoint states and their error completions.
+  public func streamState(_ koid: UInt64) -> TcpState? {
+    guard case .stream(let connection, _)? = endpoints[koid] else { return nil }
+    return pump.state(of: connection)
+  }
+
+  /// Bytes readable without consuming: the receive window's occupancy for
+  /// a plain connection, the pipe's reassembled depth for a session.
+  /// Readiness polling must never consume — waiters repeat this question
+  /// until the answer or the state changes.
+  public func streamReadable(_ koid: UInt64) -> Int {
+    guard case .stream(let connection, let session)? = endpoints[koid] else { return 0 }
+    if let session { return pump.sessionReadable(session) }
+    return pump.withConnectionAccess(connection) { $0.readable } ?? 0
+  }
+
   /// Finish the sending side of a stream endpoint.
   @discardableResult
   public func finishStream(_ koid: UInt64, at now: UInt64) -> Bool {
