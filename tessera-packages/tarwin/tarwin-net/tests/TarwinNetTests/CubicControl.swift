@@ -6,19 +6,23 @@ final class CubicControlTests: XCTestCase {
   private func ack(_ c: inout CubicControl, _ scaledSegs: UInt64, _ now: UInt64) {
     c.acknowledge(scaledAcked: scaledSegs, rtt: rtt, now: now)
   }
-  func testSlowStartGrowsOneSegmentPerAckedSegment() {
+  func testSlowStartGrowsAtMostOneSegmentPerAcknowledgment() {
     var c = CubicControl()!
     XCTAssertEqual(c.segments, 2)
     XCTAssertTrue(c.slowStart)
-    ack(&c, 2 * 256, 1_000_000_000)
-    XCTAssertEqual(c.segments, 4)
+    ack(&c, 256, 1_000_000_000)
+    XCTAssertEqual(c.segments, 3)
+    // RFC 5681: however much new data one acknowledgment covers, slow start
+    // credits at most one segment for it.
     ack(&c, 4 * 256, 2_000_000_000)
-    XCTAssertEqual(c.segments, 8)
+    XCTAssertEqual(c.segments, 4)
+    ack(&c, 256, 3_000_000_000)
+    XCTAssertEqual(c.segments, 5)
   }
   func testCongestionReducesToBetaAndHalvesOnRepeat() {
     var c = CubicControl()!
-    // Grow into slow start, then force a loss at 20 segments.
-    for i in 0..<8 { ack(&c, 3 * 256, UInt64(i + 1) * rtt) }
+    // Grow into slow start, then force a loss at 26 segments.
+    for i in 0..<24 { ack(&c, 256, UInt64(i + 1) * rtt) }
     XCTAssertEqual(c.segments, 26)
     c.congestion(now: 1_000_000_000)
     // beta = 0.7: 26 * 0.7 = 18.2 -> floor 18 scaled-rounded.
