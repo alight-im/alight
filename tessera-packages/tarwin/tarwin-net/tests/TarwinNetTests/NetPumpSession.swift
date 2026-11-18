@@ -140,3 +140,244 @@ final class NetPumpSessionTests: XCTestCase {
     XCTAssertEqual(pump.readSession(session, upTo: 100), [])
   }
 }
+
+// MARK: - passive adoption
+
+final class NetPumpAdoptionTests: XCTestCase {
+  private let clientKey: UInt64 = 0x1111_2222_3333_4444
+  private let serverKey: UInt64 = 0xaaaa_bbbb_cccc_dddd
+  private var serverToken: UInt32 { mptcpToken(serverKey, sha256: TarwinNet.sha256) }
+
+  private func outPath() -> TcpPath {
+    TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80, mtu: 1500)!
+  }
+
+  private func makeListener() -> TcpListener {
+    TcpListener(
+      serverEntitled: true, local: [192, 0, 2, 2], port: 0x8144, interface: 7, epoch: 9,
+      backlog: 8, receiveBytes: 65536,
+      multipathKeys: { self.serverKey },
+      multipathJoin: (
+        lookup: { token in
+          token == self.serverToken ? (localKey: self.serverKey, peerKey: self.clientKey) : nil
+        },
+        nonce: { 0x1234_5678 },
+        addressId: 1
+      ))!
+  }
+
+  /// SYN seq 500 with an MP_CAPABLE initiator offer.
+  private func capableSyn() -> TcpSegment {
+    let body = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: clientKey, receiverKey: nil,
+      dataLevelLength: nil
+    ).encode(role: .syn, checksum: false)
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    return tcpSegment(wire(500, [], flags: 2, options: options, ack: 0, window: 60000))!
+  }
+
+  /// Completing ACK carrying both keys, echoing the negotiated flags.
+  private func capableAck(ack: UInt32) -> TcpSegment {
+    let body = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: clientKey, receiverKey: serverKey,
+      dataLevelLength: nil
+    ).encode(role: .ack, checksum: false)
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    return tcpSegment(wire(501, [], flags: 16, options: options, ack: ack, window: 60000))!
+  }
+
+  func testCapableAcceptAdoptsSessionAutomatically() {
+    let pump = NetPump(capacity: 8)
+    pump.automaticSessions = true
+    _ = pump.addListener(makeListener())
+    let sink = Sink()
+    var acceptedId: UInt64?
+    _ = pump.inputListening(
+      capableSyn(), path: outPath(), interface: 7, epoch: 9, at: 100,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { acceptedId = $0 }, publish: { e in sink.publish(e) })
+    _ = pump.inputListening(
+      capableAck(ack: 78), path: outPath(), interface: 7, epoch: 9, at: 200,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { acceptedId = $0 }, publish: { e in sink.publish(e) })
+    guard let connectionId = acceptedId else { return XCTFail("no accept") }
+    // adoption: the connection is bound to a session
+    guard let session = pump.sessionFor(connection: connectionId) else {
+      return XCTFail("no session adoption")
+    }
+    // and the session carries data end to end through pump machinery
+    XCTAssertTrue(pump.writeSession(session, [UInt8](repeating: 4, count: 80)[...]))
+    sink.packets.removeAll()
+    let moved = pump.serviceSession(session, at: 300) { e in sink.publish(e) }
+    XCTAssertEqual(moved, 80)
+    guard let packet = sink.packets.first, let segment = tcpSegment(packet.bytes) else {
+      return XCTFail("nothing on wire")
+    }
+    XCTAssertEqual(Array(segment.payload), [UInt8](repeating: 4, count: 80))
+    XCTAssertTrue(segment.options.multipath.contains { $0.subtype == 2 })
+  }
+
+  func testPlainAcceptAdoptsNothing() {
+    let pump = NetPump(capacity: 8)
+    pump.automaticSessions = true
+    _ = pump.addListener(makeListener())
+    let sink = Sink()
+    var acceptedId: UInt64?
+    _ = pump.inputListening(
+      tcpSegment(wire(500, [], flags: 2, ack: 0, window: 60000))!, path: outPath(),
+      interface: 7, epoch: 9, at: 100,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { acceptedId = $0 }, publish: { e in sink.publish(e) })
+    _ = pump.inputListening(
+      tcpSegment(wire(501, [], flags: 16, ack: 78, window: 60000))!, path: outPath(),
+      interface: 7, epoch: 9, at: 200,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { acceptedId = $0 }, publish: { e in sink.publish(e) })
+    guard let connectionId = acceptedId else { return XCTFail("no accept") }
+    XCTAssertNil(pump.sessionFor(connection: connectionId))
+  }
+}
+
+// MARK: - pump-level multi-subflow e2e
+
+final class NetPumpJoinAdoptionTests: XCTestCase {
+  private let clientKey: UInt64 = 0x1111_2222_3333_4444
+  private let serverKey: UInt64 = 0xaaaa_bbbb_cccc_dddd
+  private var serverToken: UInt32 { mptcpToken(serverKey, sha256: TarwinNet.sha256) }
+  private let clientIp: [UInt8] = [192, 0, 2, 1]
+  private let serverIp: [UInt8] = [192, 0, 2, 2]
+
+  /// Full pump-level multi-subflow integration: a real client drives two
+  /// subflows through the server pump's listener; both adopts bind one
+  /// session and server writes spread across both subflows.
+  func testJoinedSubflowAdoptsIntoSameSessionAndSpreadsData() {
+    final class Wire {
+      var clientToServer: [[UInt8]] = []
+      var serverToClient: [[UInt8]] = []
+    }
+    let wirebox = Wire()
+    let pump = NetPump(capacity: 16)
+    pump.automaticSessions = true
+    let listener = TcpListener(
+      serverEntitled: true, local: serverIp, port: 80, interface: 7, epoch: 9,
+      backlog: 8, receiveBytes: 65536,
+      multipathKeys: { self.serverKey },
+      multipathJoin: (
+        lookup: { token in
+          token == self.serverToken ? (localKey: self.serverKey, peerKey: self.clientKey) : nil
+        },
+        nonce: { 0x1234_5678 },
+        addressId: 1
+      ))!
+    _ = pump.addListener(listener)
+
+    // inbound router: wire frames demux into listener or connections
+    var accepted: [UInt64] = []
+    func serverInput(_ at: UInt64) {
+      while !wirebox.clientToServer.isEmpty {
+        let frame = wirebox.clientToServer.removeFirst()
+        guard let segment = tcpSegment(frame) else { continue }
+        let path = TcpPath(
+          local: self.serverIp, remote: self.clientIp, localPort: 80,
+          remotePort: segment.sourcePort, mtu: 1500)!
+        if pump.input(segment, at: at) { continue }
+        _ = pump.inputListening(
+          segment, path: path, interface: 7, epoch: 9, at: at,
+          permit: { _ in true }, initial: { (7000, nil) }, canPromote: { true },
+          accept: { accepted.append($0) },
+          publish: { e in wirebox.serverToClient.append(e.bytes); return true })
+      }
+    }
+    func clientInput(_ c: inout TcpConnection, _ at: UInt64, port: UInt16) {
+      var rest: [[UInt8]] = []
+      for frame in wirebox.serverToClient {
+        guard let segment = tcpSegment(frame) else { continue }
+        if segment.destinationPort == port {
+          XCTAssertTrue(c.input(segment, at: at) { _ in true })
+        } else {
+          rest.append(frame)
+        }
+      }
+      wirebox.serverToClient = rest
+    }
+
+    // subflow 1: MP_CAPABLE handshake
+    var client1 = TcpConnection(
+      path: TcpPath(local: clientIp, remote: serverIp, localPort: 5000, remotePort: 80, mtu: 1500)!,
+      initialSequence: 1000, receiveBytes: 65536, retries: 3, multipathKey: clientKey)!
+    XCTAssertTrue(client1.connect(at: 0) { wirebox.clientToServer.append($0); return true })
+    serverInput(1)
+    clientInput(&client1, 2, port: 5000)
+    _ = client1.pump(at: 3) { wirebox.clientToServer.append($0); return true }
+    serverInput(4)
+    XCTAssertEqual(accepted.count, 1)
+    XCTAssertEqual(client1.state, .established)
+
+    // subflow 2: MP_JOIN
+    var clientSession = MpSession(
+      role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 99)
+    let (joinMachine, _) = clientSession.joinInitiator()
+    var client2 = TcpConnection(
+      path: TcpPath(local: clientIp, remote: serverIp, localPort: 5001, remotePort: 80, mtu: 1500)!,
+      initialSequence: 5000, receiveBytes: 65536, retries: 3, multipathJoin: joinMachine)!
+    XCTAssertTrue(client2.connect(at: 5) { wirebox.clientToServer.append($0); return true })
+    serverInput(6)
+    clientInput(&client2, 7, port: 5001)
+    guard case .joined = client2.multipathJoinOutcome else {
+      return XCTFail("join did not validate")
+    }
+    _ = client2.pump(at: 8) { wirebox.clientToServer.append($0); return true }
+    serverInput(9)
+    XCTAssertEqual(accepted.count, 2)
+
+    // adoption truth: both server connections bind the SAME session
+    guard let first = pump.sessionFor(connection: accepted[0]),
+      let second = pump.sessionFor(connection: accepted[1])
+    else { return XCTFail("adoption missing") }
+    XCTAssertEqual(first, second)
+
+    // server writes 1500 bytes: services spread across both subflows
+    let payload = (0..<1500).map { UInt8($0 % 233) }
+    XCTAssertTrue(pump.writeSession(first, payload[...]))
+    var moved1 = 0, moved2 = 0, rounds = 0
+    while moved1 + moved2 < 1500, rounds < 60 {
+      rounds += 1
+      let before = wirebox.serverToClient.count
+      let moved = pump.serviceSession(first, at: 100 + UInt64(rounds)) { e in
+        wirebox.serverToClient.append(e.bytes)
+        return true
+      }
+      // attribute by destination port of emitted frames
+      let newFrames = wirebox.serverToClient.suffix(wirebox.serverToClient.count - before)
+      var portBytes: [UInt16: Int] = [:]
+      for frame in newFrames {
+        if let segment = tcpSegment(frame), !segment.payload.isEmpty {
+          portBytes[segment.destinationPort, default: 0] += segment.payload.count
+        }
+      }
+      moved1 += portBytes[5000] ?? 0
+      moved2 += portBytes[5001] ?? 0
+      // deliver to clients so windows/acks move
+      for frame in wirebox.serverToClient {
+        guard let segment = tcpSegment(frame) else { continue }
+        if segment.destinationPort == 5000 {
+          _ = client1.input(segment, at: 100 + UInt64(rounds)) { _ in true }
+        } else {
+          _ = client2.input(segment, at: 100 + UInt64(rounds)) { _ in true }
+        }
+      }
+      wirebox.serverToClient.removeAll()
+      _ = client1.pump(at: 100 + UInt64(rounds)) { wirebox.clientToServer.append($0); return true }
+      _ = client2.pump(at: 100 + UInt64(rounds)) { wirebox.clientToServer.append($0); return true }
+      serverInput(101 + UInt64(rounds))
+      if moved == 0 && rounds > 20 { break }
+    }
+    XCTAssertEqual(moved1 + moved2, 1500)
+    // THE multipath proof at pump level: both subflows carried data
+    XCTAssertGreaterThan(moved1, 0)
+    XCTAssertGreaterThan(moved2, 0)
+  }
+}
