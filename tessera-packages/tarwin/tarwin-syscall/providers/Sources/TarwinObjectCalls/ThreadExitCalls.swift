@@ -65,7 +65,8 @@ public struct CrashReporterCalls<C: CrashReporterContext>: CallProvider {
     guard words.count == 1 else { return Self.error(1) }
     switch context.registerCrashReporter(named: words[0]) {
     case .registered: return CallResult()
-    case .notEntitled, .accessDenied: return Self.error(4)
+    case .accessDenied: return Self.error(4)
+    case .notEntitled: return Self.error(5)
     case .invalidHandle: return Self.error(2)
     case .wrongType: return Self.error(3)
     }
