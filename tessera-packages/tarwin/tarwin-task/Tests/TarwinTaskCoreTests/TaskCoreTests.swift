@@ -245,6 +245,12 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     kernelGuardBelow: true, kernelShadowStackBytes: 4096) == nil)
   #expect(ThreadCreateContract(
     isa: isa, entry: good.entry, argument: 0, stackPointer: good.stackPointer, tcb: good.tcb,
+    userStackBase: 32 * 1024, userStackBytes: good.userStackBytes,
+    userGuardBytes: good.userGuardBytes, userGuardBelow: true, shadowStackBytes: good.shadowStackBytes,
+    shadowGuardBelow: true, shadowGuardAbove: true, kernelStackBytes: good.kernelStackBytes,
+    kernelGuardBelow: true, kernelShadowStackBytes: 4096) == nil)
+  #expect(ThreadCreateContract(
+    isa: isa, entry: good.entry, argument: 0, stackPointer: good.stackPointer, tcb: good.tcb,
     userStackBase: good.userStackBase, userStackBytes: good.userStackBytes,
     userGuardBytes: good.userGuardBytes, userGuardBelow: true, shadowStackBytes: good.shadowStackBytes,
     shadowGuardBelow: true, shadowGuardAbove: true, kernelStackBytes: good.kernelStackBytes,

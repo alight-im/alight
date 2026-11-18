@@ -303,6 +303,32 @@ final class LoaderRecordTests: XCTestCase {
     XCTAssertFalse(accepts(), "invalid local landing pad")
   }
 
+  func testKernelProfilePermitsOnlyRelativeRelocations() throws {
+    var kernel = Records()
+    for i in 0..<8 where i != 0 && i != 6 {
+      kernel.tables[i] = []
+      kernel.counts[i] = 0
+    }
+    let baseline = kernel
+    let directory = try XCTUnwrap(readRecords(kernel.serialized()))
+    XCTAssertTrue(loaderRecordsPermitted(profile: 3, records: directory, gpuEntries: 0))
+    for table in [1, 2, 3, 4, 5, 7] {
+      kernel = baseline
+      kernel.tables[table] = Records().tables[table]
+      kernel.counts[table] = Records().counts[table]
+      let prohibited = try XCTUnwrap(readRecords(kernel.serialized()))
+      XCTAssertFalse(
+        loaderRecordsPermitted(profile: 3, records: prohibited, gpuEntries: 0),
+        "kernel table \(table) requires the kernel loader")
+      XCTAssertTrue(
+        loaderRecordsPermitted(profile: 0, records: prohibited, gpuEntries: 0),
+        "profile-independent table \(table)")
+    }
+    XCTAssertFalse(
+      loaderRecordsPermitted(profile: 3, records: directory, gpuEntries: 1),
+      "kernel GPU entries require libtirrt registration")
+  }
+
   func testKernelProfileRefusesV2EvenWithMatchingBuildID() throws {
     var file = Array(try Data(contentsOf: XCTUnwrap(Bundle.module.url(
       forResource: "dispatch-fields-aarch64", withExtension: "elf", subdirectory: "Fixtures"))))

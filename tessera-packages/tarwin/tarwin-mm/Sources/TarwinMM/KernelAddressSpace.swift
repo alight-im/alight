@@ -25,17 +25,26 @@ public struct KernelRegion {
 /// and executable direct-map aliases before any page-table write exists.
 public struct KernelAddressLayout: ~Copyable {
   private let regions: UnsafeMutableBufferPointer<KernelRegion>
+  public let architecture: MemoryArchitecture
+  public let userBits: UInt8
   private var bootFinished = false
 
-  public init(regions: UnsafeMutableBufferPointer<KernelRegion>) {
+  public init?(
+    regions: UnsafeMutableBufferPointer<KernelRegion>, architecture: MemoryArchitecture,
+    userBits: UInt8
+  ) {
+    guard validUserAddressWidth(architecture, userBits: userBits) else { return nil }
     for i in regions.indices { regions[i] = KernelRegion() }
     self.regions = regions
+    self.architecture = architecture
+    self.userBits = userBits
   }
 
   public borrowing func install(
     kind: KernelRegionKind, base: UInt64, size: UInt64, randomSlide: UInt64?
   ) -> Bool {
     guard size != 0, validExtent(base, length: size),
+      kernelAddressRangeContains(architecture, userBits: userBits, address: base, length: size),
       let slot = regions.indices.first(where: { !regions[$0].active })
     else { return false }
     for i in regions.indices where regions[i].active {
