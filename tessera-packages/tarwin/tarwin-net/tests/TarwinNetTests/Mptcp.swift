@@ -236,6 +236,110 @@ final class MptcpTests: XCTestCase {
     XCTAssertEqual(Array(full.prefix(8)).map { String(format: "%02x", $0) }.joined(), "47ea314b6243dcfb")
     XCTAssertEqual(Array(full.prefix(20)).map { String(format: "%02x", $0) }.joined(), "47ea314b6243dcfbf0fbbdde7cde4b6a26816dbd")
   }
+  // MARK: - MP_TCPRST / MP_PRIO / ADD_ADDR / REMOVE_ADDR
+
+  func testTcpRstCodecRoundTripAndValidation() {
+    for transient in [true, false] {
+      for reason: UInt8 in [0, 1, 6, 0xff] {
+        let r = MpTcpRst(transient: transient, reason: reason)
+        XCTAssertEqual(MpTcpRst.decode(r.encode()[...]), r)
+      }
+    }
+    let t = MpTcpRst(transient: true, reason: 3).encode()
+    XCTAssertEqual(t, [0x21, 3])
+    // Wrong length, wrong subtype rejected; reserved flags ignored.
+    XCTAssertNil(MpTcpRst.decode([0x21][...]))
+    XCTAssertNil(MpTcpRst.decode([0x31, 0][...]))
+    var reserved = MpTcpRst(transient: false, reason: 2).encode()
+    reserved[0] |= 0x0e
+    XCTAssertEqual(MpTcpRst.decode(reserved[...]), MpTcpRst(transient: false, reason: 2))
+  }
+
+  func testPrioCodecRoundTripAndValidation() {
+    XCTAssertEqual(MpPrio(backup: true).encode(), [0x51])
+    XCTAssertEqual(MpPrio(backup: false).encode(), [0x50])
+    XCTAssertEqual(MpPrio.decode([0x51][...])?.backup, true)
+    XCTAssertEqual(MpPrio.decode([0x50][...])?.backup, false)
+    XCTAssertNil(MpPrio.decode([0x51, 0][...]))
+    XCTAssertNil(MpPrio.decode([0x52][...]))
+    XCTAssertNil(MpPrio.decode([][...]))
+  }
+
+  func testRemoveAddrRoundTripAndValidation() {
+    let r = MpRemoveAddr(addressIds: [3, 7, 9])
+    XCTAssertEqual(r.encode(), [0x40, 3, 7, 9])
+    XCTAssertEqual(MpRemoveAddr.decode(r.encode()[...])?.addressIds, [3, 7, 9])
+    // At least one ID is mandatory; reserved low nibble must be zero.
+    XCTAssertNil(MpRemoveAddr.decode([0x40][...]))
+    XCTAssertNil(MpRemoveAddr.decode([0x41, 3][...]))
+    XCTAssertNil(MpRemoveAddr.decode([0x30, 3][...]))
+  }
+
+  func testAddAddrShapesRoundTrip() {
+    for address in [[192, 0, 2, 77], [UInt8](repeating: 0, count: 15) + [1]] {
+      for port in [nil, UInt16(8080)] as [UInt16?] {
+        for echoing in [true, false] {
+          let hmac: [UInt8] = echoing ? [] : [UInt8](repeating: 0xab, count: 8)
+          let a = MpAddAddr(
+            echoing: echoing, addressId: 5, address: address, port: port,
+            truncatedHmac: hmac)
+          let back = MpAddAddr.decode(a.encode()[...])
+          XCTAssertEqual(back?.echoing, echoing)
+          XCTAssertEqual(back?.addressId, 5)
+          XCTAssertEqual(back?.address, address)
+          XCTAssertEqual(back?.port, port)
+          XCTAssertEqual(back?.truncatedHmac ?? [], hmac)
+        }
+      }
+    }
+  }
+
+  func testAddAddrRejectsBrokenShapes() {
+    // Truncated anywhere, lengths that fit no combination, bad subtype,
+    // reserved bits.
+    let good = MpAddAddr(
+      echoing: false, addressId: 5, address: [192, 0, 2, 77], port: 8080,
+      truncatedHmac: [UInt8](repeating: 0xab, count: 8)
+    ).encode()
+    XCTAssertEqual(good.count, 2 + 4 + 2 + 8)
+    for n in 0..<good.count {
+      // Length-driven parsing is genuinely ambiguous where a prefix is
+      // itself a valid shape: 14 octets with E=0 is a complete v4
+      // no-port option. Everything else must reject.
+      if n == 14 { continue }
+      XCTAssertNil(MpAddAddr.decode(Array(good[..<n])[...]), "prefix \(n)")
+    }
+    var bad = good
+    bad[0] = 0x40
+    XCTAssertNil(MpAddAddr.decode(bad[...]))
+    bad = good
+    bad[0] |= 0x02
+    XCTAssertNil(MpAddAddr.decode(bad[...]))
+  }
+
+  func testAddAddrHmacMatchesIndependentVectors() {
+    // Independently computed with python3 hmac/hashlib: Key-A
+    // 0x0123456789abcdef first, Key-B 0xfedcba9876543210 second;
+    // message is the wire content with the port zero-filled when absent;
+    // the wire truncation takes the RIGHTMOST 64 bits.
+    let v4port = mpAddAddrHmac(
+      ownKey: 0x0123_4567_89ab_cdef, peerKey: 0xfedc_ba98_7654_3210,
+      addressId: 5, address: [192, 0, 2, 77], port: 8080, sha256: referenceSha256)
+    XCTAssertEqual(
+      v4port.map { String(format: "%02x", $0) }.joined(), "d209e4c81c8acf8f")
+    let v4noport = mpAddAddrHmac(
+      ownKey: 0x0123_4567_89ab_cdef, peerKey: 0xfedc_ba98_7654_3210,
+      addressId: 5, address: [192, 0, 2, 77], port: nil, sha256: referenceSha256)
+    XCTAssertEqual(
+      v4noport.map { String(format: "%02x", $0) }.joined(), "5eb993e4490355ce")
+    let v6 = mpAddAddrHmac(
+      ownKey: 0x0123_4567_89ab_cdef, peerKey: 0xfedc_ba98_7654_3210,
+      addressId: 9, address: [UInt8](repeating: 0, count: 15) + [1], port: nil,
+      sha256: referenceSha256)
+    XCTAssertEqual(
+      v6.map { String(format: "%02x", $0) }.joined(), "4136ae394c1ccabe")
+  }
+
 }
 
 // Minimal non-allocating SHA-256 (FIPS 180-4) for the payload digest.
