@@ -248,6 +248,8 @@ public struct TcpConnection: ~Copyable {
   /// MP_CAPABLE negotiation (RFC 8684 §3.1) when the endpoint asked for
   /// multipath. Silent fallback leaves this nil-effect: no options emit.
   private var multipath: MpHandshake?
+  /// Passive-side negotiation when accepted through a multipath listener.
+  private var mpPassive: MpResponder?
   /// The negotiated MP_CAPABLE ACK option is owed once, on the first pure
   /// ACK after the handshake completes.
   private var mpAckOwed = false
@@ -280,8 +282,10 @@ public struct TcpConnection: ~Copyable {
   // segment. No full-sized receive buffer is allocated for the initial SYN.
   init?(
     accepted path: TcpPath, localNext: UInt32, peer: TcpPeerSyn, capacity: Int,
-    timestampOffset: UInt32?, now: UInt64, control: TcpControlLaw = .bbr
+    timestampOffset: UInt32?, now: UInt64, control: TcpControlLaw = .bbr,
+    multipathResponder: MpResponder? = nil
   ) {
+    mpPassive = multipathResponder
     if control == .prague { prague = PragueControl(initialCwndSegments: 2) }
     if control == .bbr { bbr = BbrControl(mss: max(1, path.mss)) }
     roundSeq = localNext
@@ -417,7 +421,7 @@ public struct TcpConnection: ~Copyable {
       ae: accurate && ace & 4 != 0, mark: accurate ? .ect1 : nil)
   }
   /// Negotiated multipath state, nil when the endpoint never asked.
-  public var multipathOutcome: MpHandshake.Outcome? { multipath?.outcome }
+  public var multipathOutcome: MpHandshake.Outcome? { multipath?.outcome ?? mpPassive?.outcome }
   /// The handshake's key derivations once negotiated; composition feeds
   /// these to the token/idsn-indexed session layer.
   public var multipathHandshake: MpHandshake? { multipath }
