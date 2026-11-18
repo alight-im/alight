@@ -950,7 +950,66 @@ final class ProviderTests: XCTestCase {
         calls.invoke(number: TarwinCall.traceBegin, words: $0)
       }.code, 10)
   }
+  func testThreadExitArityAndCodePassThrough() {
+    final class Context: ThreadExitContext {
+      var exits: [Int64] = []
+      func exitCurrentThread(code: Int64) { exits.append(code) }
+    }
+    var calls = ThreadExitCalls(context: Context())
+    func invoke(_ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { calls.invoke(number: TarwinCall.threadExit, words: $0) }
+    }
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.threadExit), 1)
+    XCTAssertNil(calls.argumentCount(for: TarwinCall.threadKill))
+    XCTAssertEqual(invoke([]).code, 1)
+    XCTAssertEqual(invoke([1, 2]).code, 1)
+    XCTAssertTrue(calls.context.exits.isEmpty)
+    // The code is a bit-pattern pass-through, including negative values.
+    XCTAssertEqual(invoke([UInt64(bitPattern: Int64(-1))]).status, 0)
+    XCTAssertEqual(invoke([42]).status, 0)
+    XCTAssertEqual(calls.context.exits, [-1, 42])
+    XCTAssertEqual(
+      [UInt64(0)].withUnsafeBufferPointer {
+        calls.invoke(number: TarwinCall.threadKill, words: $0)
+      }.code, 10)
+  }
+
+  func testCrashReporterArityAndOutcomeMapping() {
+    final class Context: CrashReporterContext {
+      var names: [UInt64] = []
+      var next: CrashReporterLookup = .registered
+      func registerCrashReporter(named: UInt64) -> CrashReporterLookup {
+        names.append(named)
+        return next
+      }
+    }
+    var calls = CrashReporterCalls(context: Context())
+    func invoke(_ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { calls.invoke(number: TarwinCall.crashSetReporter, words: $0) }
+    }
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.crashSetReporter), 1)
+    XCTAssertNil(calls.argumentCount(for: TarwinCall.debugBreak))
+    XCTAssertEqual(invoke([]).code, 1)
+    XCTAssertEqual(invoke([1, 2]).code, 1)
+    XCTAssertTrue(calls.context.names.isEmpty)
+    XCTAssertEqual(invoke([77]).status, 0)
+    XCTAssertEqual(calls.context.names, [77])
+    for (lookup, code) in [
+      (CrashReporterLookup.notEntitled, UInt32(4)),
+      (.accessDenied, 4),
+      (.invalidHandle, 2),
+      (.wrongType, 3),
+    ] {
+      calls.context.next = lookup
+      XCTAssertEqual(invoke([77]).code, code)
+    }
+    XCTAssertEqual(
+      [UInt64(0)].withUnsafeBufferPointer {
+        calls.invoke(number: TarwinCall.debugBreak, words: $0)
+      }.code, 10)
+  }
 }
+
 
 
 
