@@ -76,6 +76,11 @@ public final class NetWorker {
     return true
   }
 
+  /// §15.2 protocol the endpoint was created with — bind branches on it.
+  public func endpointProtocol(_ koid: UInt64) -> UInt32? {
+    endpointMeta[koid]?.proto
+  }
+
   /// Read-shut endpoints: purely local — TCP carries no read-shutdown
   /// wire signal. Pending and future receives observe end-of-stream.
   public private(set) var readShutEndpoints: Set<UInt64> = []
@@ -577,6 +582,17 @@ public final class NetWorker {
       publish: { self.publishEgress($0) })
     else { return .invalidTuple }
     return nil
+  }
+
+  /// Copy and dequeue the oldest queued datagram, atomically inside the
+  /// worker's serialization — a peek-then-pop pair would admit a race if
+  /// the seam ever split them across passes.
+  public func readMailboxMessage(_ koid: UInt64) -> (bytes: [UInt8], source: [UInt8], sourcePort: UInt16)? {
+    guard let mailbox = pumpMailbox(koid), mailbox.count > 0 else { return nil }
+    let message = mailbox.message(at: 0)
+    let copy = (message.bytes, message.source, message.sourcePort)
+    mailbox.dequeue()
+    return copy
   }
 
   /// Live mailbox accessor for the receive seam — EndpointReceive
