@@ -56,8 +56,11 @@ public struct TcpReceiveWindow: ~Copyable {
   @discardableResult public mutating func receive(_ packet: TcpSegment, admit: (TcpSegment) -> Bool)
     -> Bool
   {
-    // Require ACK, and route urgent data, resets and handshakes to the owner.
-    guard packet.flags & 0x36 == 0x10, admit(packet) else { return false }
+    // Require ACK, and route resets and handshakes to the owner. URG is not
+    // masked out: the composition semantic is in-stream (RFC 9293 urgent
+    // processing with no out-of-band surface), so urgent-marked bytes are
+    // ordinary sequence space and the pointer is advisory only.
+    guard packet.flags & 0x16 == 0x10, admit(packet) else { return false }
     guard fin != ready else { return true }
     let start = Int(Int32(bitPattern: packet.sequence &- base))
     let end = start + packet.payload.count

@@ -18,11 +18,12 @@ within each section.
    wired to UDP port-unreachable or TCP resets, no ping service exists.
    Neighbor discovery and group membership emit ICMPv6-family messages but do
    not share this layer.
-2. **Urgent data is not processed.** RFC 9293 includes the urgent pointer in
-   the base protocol; `TcpReceive` routes it "to the owner" and nothing
-   implements it — no out-of-band indication, no urgent-mode sequencing. TCP
-   in the spec is "RFC 9293 with …", so this is a divergence, not a boundary,
-   unless the spec is amended.
+2. ~~Urgent data~~ FIXED this pass, pending spec confirmation of the
+   semantic: RFC 9293 urgent-pointer processing with in-stream delivery (the
+   only consistent reading — LibTessera §15 exposes no out-of-band surface).
+   Urgent-marked bytes are ordinary sequence space end to end; previously
+   they were silently dropped at two independent masks, losing stream data.
+   Sender-side urgent marking has no §15 surface and does not exist.
 3. **TCP keepalive mechanism exists (fixed this pass) but is not wired to
    options.** `TcpConnection.keepalive` implements RFC 1122 §4.2.3.6 probes
    (bare ACK one octet below SND.UNA, idle/interval/count, peer-death
