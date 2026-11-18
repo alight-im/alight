@@ -813,3 +813,104 @@ final class NetPumpWireTests: XCTestCase {
     XCTAssertEqual(wireInput(pump, corrupted, at: 6), .malformed)
   }
 }
+
+final class NetPumpIcmpGenerationTests: XCTestCase {
+  private func udpWirePacket(
+    sourcePort: UInt16, destinationPort: UInt16, payload: [UInt8]
+  ) -> [UInt8] {
+    // valid v4 UDP packet 10.0.0.2 -> 10.0.0.1 with correct checksum
+    let udp = 8 + payload.count
+    let total = 20 + udp
+    var b = [UInt8](repeating: 0, count: total)
+    b[0] = 0x45
+    b[2] = UInt8(total >> 8); b[3] = UInt8(total & 0xff)
+    b[6] = 0x40; b[8] = 64; b[9] = 17
+    b[12] = 10; b[13] = 0; b[14] = 0; b[15] = 2
+    b[16] = 10; b[17] = 0; b[18] = 0; b[19] = 1
+    b[20] = UInt8(sourcePort >> 8); b[21] = UInt8(sourcePort & 0xff)
+    b[22] = UInt8(destinationPort >> 8); b[23] = UInt8(destinationPort & 0xff)
+    b[24] = UInt8(udp >> 8); b[25] = UInt8(udp & 0xff)
+    for (i, byte) in payload.enumerated() { b[28 + i] = byte }
+    var pseudo = sumBytesHelper(b, 12, 8) + UInt32(udp) + 17
+    var sum = sumBytesHelper(b, 20, udp)
+    sum += (pseudo & 0xffff) + (pseudo >> 16)
+    while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    var check = 0xffff ^ sum
+    if check == 0 { check = 0xffff }
+    b[26] = UInt8(check >> 8)
+    b[27] = UInt8(check & 0xff)
+    var ipSum: UInt32 = sumBytesHelper(b, 0, 20)
+    while ipSum >> 16 != 0 { ipSum = (ipSum & 0xffff) + (ipSum >> 16) }
+    let ipCheck = 0xffff ^ ipSum
+    b[10] = UInt8(ipCheck >> 8)
+    b[11] = UInt8(ipCheck & 0xff)
+    return b
+  }
+  private func sumBytesHelper(_ b: [UInt8], _ at: Int, _ n: Int) -> UInt32 {
+    var sum: UInt32 = 0
+    var i = at
+    while i + 1 < at + n {
+      sum += UInt32(b[i]) << 8 | UInt32(b[i + 1])
+      i += 2
+    }
+    if i < at + n { sum += UInt32(b[i]) << 8 }
+    return sum
+  }
+
+  func testUnclaimedDatagramGetsPortUnreachable() {
+    let p = NetPump(capacity: 64)
+    var emitted: [[UInt8]] = []
+    let result = p.inputWire(
+      udpWirePacket(sourcePort: 1111, destinationPort: 9999, payload: [1, 2]),
+      interface: 1, epoch: 1, mtu: 1500, at: 1000,
+      permit: { _ in true }, initial: { (0, nil) }, canPromote: { false },
+      accept: { _ in }, datagramPermit: { _, _, _ in true },
+      publish: { emitted.append($0.bytes); return true })
+    XCTAssertEqual(result, .undeliverable)
+    XCTAssertEqual(emitted.count, 1)
+    XCTAssertEqual(emitted[0][20], 3)
+    XCTAssertEqual(emitted[0][21], 3)
+    XCTAssertEqual(emitted[0][9], 1)
+    XCTAssertEqual(Array(emitted[0][16..<20]), [10, 0, 0, 2])
+  }
+
+  func testRateLimiterSuppressesBurstBeyondCapacity() {
+    let p = NetPump(capacity: 64)
+    var emitted = 0
+    for i in 0..<12 {
+      _ = p.inputWire(
+        udpWirePacket(sourcePort: 1111, destinationPort: UInt16(9000 + i), payload: [1]),
+        interface: 1, epoch: 1, mtu: 1500, at: 1000,
+        permit: { _ in true }, initial: { (0, nil) }, canPromote: { false },
+        accept: { _ in }, datagramPermit: { _, _, _ in true },
+        publish: { _ in emitted += 1; return true })
+    }
+    XCTAssertEqual(emitted, p.icmpErrorCapacity)
+  }
+
+  func testErrorInResponseToErrorNeverGenerated() {
+    let p = NetPump(capacity: 64)
+    var captured: [UInt8] = []
+    _ = p.inputWire(
+      udpWirePacket(sourcePort: 1111, destinationPort: 9999, payload: [1]),
+      interface: 1, epoch: 1, mtu: 1500, at: 1000,
+      permit: { _ in true }, initial: { (0, nil) }, canPromote: { false },
+      accept: { _ in }, datagramPermit: { _, _, _ in true },
+      publish: { captured = $0.bytes; return true })
+    XCTAssertFalse(captured.isEmpty)
+    XCTAssertNil(icmpErrorPacket(offending: captured, kind: .portUnreachable, hops: 64))
+  }
+
+  func testMalformedUdpDropsSilently() {
+    let p = NetPump(capacity: 64)
+    var bad = udpWirePacket(sourcePort: 1, destinationPort: 2, payload: [1])
+    bad[24] = 0xff
+    var emitted = 0
+    _ = p.inputWire(
+      bad, interface: 1, epoch: 1, mtu: 1500, at: 1000,
+      permit: { _ in true }, initial: { (0, nil) }, canPromote: { false },
+      accept: { _ in }, datagramPermit: { _, _, _ in true },
+      publish: { _ in emitted += 1; return true })
+    XCTAssertEqual(emitted, 0)
+  }
+}
