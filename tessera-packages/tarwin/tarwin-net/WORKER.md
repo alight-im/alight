@@ -170,10 +170,12 @@ handshake-completing one above all) stranded when no unrelated timer
 pressure existed — inputWire now pumps connections in-pass after input.
 
 REMAINING:
-- sendTo/receiveFrom/sendMany/receiveMany datagram providers through the
-  seam (mechanism exists in DatagramSend/DatagramReceive; the seam decode
-  is the missing piece)
+- sendMany/receiveMany batched datagram providers (56-byte Datagram
+  records; mechanism exists in DatagramSend.beginMany)
 - pin/zero-copy upgrade for send/receive (copy-mode is correct; pinning
   is the §2.4 performance path)
 - tarwind/kernel registration of the provider against real process
   execution, handle tables and port rings — integration outside tarwin-net
+
+Update at sequence 654: sendTo/receiveFrom landed with proto-aware bind
+branching and TRUNCATED aux; Peek remains Unsupported throughout.
