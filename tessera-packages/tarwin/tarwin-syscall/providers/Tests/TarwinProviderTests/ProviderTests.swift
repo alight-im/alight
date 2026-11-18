@@ -1181,7 +1181,75 @@ final class ProviderTests: XCTestCase {
     // Unknown numbers are Unsupported.
     XCTAssertEqual(invoke(TarwinCall.powerRead + 99, [0x1000]).code, 10)
   }
+  func testSystemInfoTopicVersionBufferAndWire() {
+    final class Context: SystemInfoContext {
+      let userRange: Range<UInt64> = 0x1000..<0x20000
+      var memory = [UInt8](repeating: 0, count: 0x1F000)
+      var faultAt: UInt64? = nil
+      var copied: [(UInt32, UInt32, Int)] = []
+      func writeBytes(to address: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
+        if let faultAt, address + UInt64(bytes.count) > faultAt { return false }
+        let offset = Int(address - userRange.lowerBound)
+        for i in 0..<bytes.count { memory[offset + i] = bytes[i] }
+        return true
+      }
+      func copyInfo(topic: UInt32, version: UInt32, into bytes: UnsafeMutableRawBufferPointer) {
+        copied.append((topic, version, bytes.count))
+        for i in 0..<bytes.count { bytes[i] = UInt8(truncatingIfNeeded: i &+ Int(topic) &+ 1) }
+      }
+    }
+    var calls = SystemInfoCalls(context: Context())
+    func invoke(_ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { calls.invoke(number: TarwinCall.systemInfo, words: $0) }
+    }
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.systemInfo), 4)
+    XCTAssertNil(calls.argumentCount(for: TarwinCall.systemInfo + 1))
+
+    // Wire validation: arity, topic range, version must be exactly 1.
+    XCTAssertEqual(invoke([]).code, 1)
+    XCTAssertEqual(invoke([6, 1, 0x1000, 32]).code, 1)
+    XCTAssertEqual(invoke([0, 0, 0x1000, 32]).code, 1)
+    XCTAssertEqual(invoke([0, 2, 0x1000, 32]).code, 1)
+    XCTAssertTrue(calls.context.copied.isEmpty)
+
+    // Buffer range validation uses the smaller of available/required.
+    XCTAssertEqual(invoke([0, 1, 0x800, 32]).code, 1)
+    XCTAssertEqual(invoke([1, 1, 0x1FFF0, 64]).code, 1)
+    XCTAssertTrue(calls.context.copied.isEmpty)
+
+    // Undersized buffer: no write, error 7 carrying the required size, and
+    // nothing copied to user memory even though the topic was produced.
+    let small = invoke([1, 1, 0x1000, 32])
+    XCTAssertEqual(small.code, 7)
+    XCTAssertEqual(small.detail, 64)
+    for i in 0..<32 { XCTAssertEqual(calls.context.memory[i], 0) }
+
+    // Each topic reports its spec size and the produced bytes pass through.
+    for (topic, size) in [(UInt64(0), 32), (1, 64), (2, 32), (3, 32), (4, 96), (5, 32)] {
+      let r = invoke([topic, 1, 0x1000, UInt64(size)])
+      XCTAssertEqual(r.status, 0)
+      XCTAssertEqual(r.first, UInt64(size))
+      XCTAssertEqual(calls.context.memory[0], UInt8(truncatingIfNeeded: topic &+ 1))
+    }
+    XCTAssertEqual(calls.context.copied.count, 7)
+    XCTAssertEqual(calls.context.copied[6].0, 5)
+    XCTAssertEqual(calls.context.copied[6].1, 1)
+    XCTAssertEqual(calls.context.copied[6].2, 32)
+
+    // A faulting write is InvalidArgument.
+    calls.context.faultAt = 0x1008
+    XCTAssertEqual(invoke([0, 1, 0x1000, 32]).code, 1)
+    calls.context.faultAt = nil
+    // Exactly-sized buffers at the edge of user memory fit.
+    XCTAssertEqual(invoke([4, 1, 0x20000 - 96, 96]).status, 0)
+    // Unknown numbers are Unsupported.
+    XCTAssertEqual(
+      [UInt64(0)].withUnsafeBufferPointer {
+        calls.invoke(number: TarwinCall.powerRead, words: $0)
+      }.code, 10)
+  }
 }
+
 
 
 
