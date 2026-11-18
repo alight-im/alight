@@ -751,3 +751,79 @@ private func withMemorySpace(
     #expect(destroyed)
   }
 }
+
+@Test func reclaimOrderingAndCandidateScans() {
+  // §13.10.3 order: purge, compression, swap where allowed, then jetsam.
+  #expect(reclaimMechanism(
+    volatileAvailable: true, compressibleAvailable: true, swappableAvailable: true,
+    device: .laptop) == .purgeVolatile)
+  #expect(reclaimMechanism(
+    volatileAvailable: false, compressibleAvailable: true, swappableAvailable: true,
+    device: .laptop) == .compress)
+  #expect(reclaimMechanism(
+    volatileAvailable: false, compressibleAvailable: false, swappableAvailable: true,
+    device: .server) == .swap)
+  #expect(reclaimMechanism(
+    volatileAvailable: false, compressibleAvailable: false, swappableAvailable: true,
+    device: .phone) == .exhausted)
+  #expect(reclaimMechanism(
+    volatileAvailable: false, compressibleAvailable: false, swappableAvailable: false,
+    device: .laptop) == .exhausted)
+
+  withMemorySpace { space in
+    guard let object = space.create(kind: .anonymous, pages: 1) else {
+      Issue.record("create")
+      return
+    }
+    #expect(space.volatileReclaimCandidate() == nil)
+    let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+    defer { inputMemory.deallocate() }
+    for i in 0..<4096 { inputMemory[i] = 0x44 }
+    let written = space.write(
+      object, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 4096))
+    #expect(written)
+
+    // Volatile marking alone does not produce a candidate for empty objects;
+    // this one holds a resident page.
+    let marked = space.markPurgeable(object, volatile: true)
+    #expect(marked == true)
+    #expect(space.volatileReclaimCandidate() != nil)
+
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 2)
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+        guard var pool = CompressedSegment(identity: 67, storage: poolStorage, slots: slotBuffer) else {
+          Issue.record("pool")
+          return
+        }
+        #expect(space.swapCandidate(pool: pool) == nil)
+        let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+        defer { scratchMemory.deallocate() }
+        let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+        var table = TestTable()
+        let compressed = space.compressPage(
+          object, page: 0, tagged: false, scratch: scratch, pool: &pool, table: &table)
+        #expect(compressed)
+        guard let swapCandidate = space.swapCandidate(pool: pool) else {
+          Issue.record("swap candidate missing")
+          return
+        }
+        #expect(swapCandidate.page == 0)
+
+        // Clone-shared compressed blocks are not private, so not swappable.
+        guard let clone = space.clone(object, compressedPool: &pool) else {
+          Issue.record("clone")
+          return
+        }
+        #expect(space.swapCandidate(pool: pool) == nil)
+        let destroyedClone = space.destroy(clone, compressedPool: &pool)
+        #expect(destroyedClone)
+        #expect(space.swapCandidate(pool: pool) != nil)
+
+        let destroyed = space.destroy(object, compressedPool: &pool)
+        #expect(destroyed)
+      }
+    }
+  }
+}
