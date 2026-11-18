@@ -1,0 +1,219 @@
+public enum AllocatorContext: Equatable, Sendable {
+  case sleepable
+  case anyContext
+}
+
+public enum AllocatorObjectKind: UInt8, Equatable, Sendable {
+  case empty = 0
+  case raw = 1
+  case counted = 2
+  case unique = 3
+}
+
+/// Out-of-line object metadata. Payload bytes never carry reference counts,
+/// type keys or ownership links.
+public struct AllocatorObject {
+  fileprivate var kind = AllocatorObjectKind.empty
+  fileprivate var pointer: UInt = 0
+  fileprivate var size = 0
+  fileprivate var typeID: UInt64 = 0
+  fileprivate var descriptor: UInt64 = 0
+  fileprivate var job: UInt64 = 0
+  fileprivate var strong: UInt32 = 0
+  fileprivate var weak: UInt32 = 0
+  fileprivate var generation: UInt64 = 0
+  public init() {}
+}
+
+public struct AllocatorWeakReference: Equatable, Sendable {
+  public let slot: Int
+  fileprivate let generation: UInt64
+}
+
+public enum AllocatorReleaseResult: Equatable {
+  case invalid
+  case alive
+  case destroyed
+}
+
+/// TIR heap-entry semantics over a type-isolated small-object arena. The
+/// arena is the only memory source in this type; large-object mapping,
+/// per-CPU caching and boot contiguous reserves are separate mechanisms.
+/// `reclaim` is invoked only for sleepable allocation after an immediate
+/// failure. It must make progress when it returns true; AnyContext never calls
+/// it and never waits.
+public struct AllocatorObjectTable: ~Copyable {
+  private let objects: UnsafeMutableBufferPointer<AllocatorObject>
+
+  public init(objects: UnsafeMutableBufferPointer<AllocatorObject>) {
+    for i in objects.indices { objects[i] = AllocatorObject() }
+    self.objects = objects
+  }
+
+  private func slotIndex(_ ptr: UnsafeMutableRawPointer) -> Int? {
+    let value = UInt(bitPattern: ptr)
+    return objects.indices.first {
+      objects[$0].kind != .empty && objects[$0].pointer == value
+    }
+  }
+
+  private func emptySlot() -> Int? {
+    objects.indices.first { objects[$0].kind == .empty }
+  }
+
+  private func allocate(
+    kind: AllocatorObjectKind, size: Int, alignment: Int, descriptor: UInt64,
+    typeID: UInt64, job: UInt64, heap: inout HeapArena, context: AllocatorContext,
+    reclaim: () -> Bool
+  ) -> UnsafeMutableRawPointer? {
+    guard typeID != 0, job != 0, size > 0, let slot = emptySlot(),
+      objects[slot].generation != .max
+    else { return nil }
+    while true {
+      if let ptr = heap.allocate(size: size, alignment: alignment, typeID: typeID) {
+        objects[slot].kind = kind
+        objects[slot].pointer = UInt(bitPattern: ptr)
+        objects[slot].size = size
+        objects[slot].typeID = typeID
+        objects[slot].descriptor = descriptor
+        objects[slot].job = job
+        objects[slot].strong = 1
+        objects[slot].weak = 0
+        objects[slot].generation += 1
+        return ptr
+      }
+      if context == .anyContext || !reclaim() { return nil }
+    }
+  }
+
+  public borrowing func allocateRaw(
+    size: Int, alignment: Int, typeID: UInt64, job: UInt64,
+    heap: inout HeapArena, context: AllocatorContext, reclaim: () -> Bool = { false }
+  ) -> UnsafeMutableRawPointer? {
+    allocate(
+      kind: .raw, size: size, alignment: alignment, descriptor: 0, typeID: typeID,
+      job: job, heap: &heap, context: context, reclaim: reclaim)
+  }
+
+  /// `Tarwin.Allocator.allocate`: unmanaged raw memory, zero-filled.
+  public borrowing func allocate(
+    size: Int, alignment: Int, typeID: UInt64, job: UInt64,
+    heap: inout HeapArena, context: AllocatorContext, reclaim: () -> Bool = { false }
+  ) -> UnsafeMutableRawPointer? {
+    allocateRaw(
+      size: size, alignment: alignment, typeID: typeID, job: job, heap: &heap,
+      context: context, reclaim: reclaim)
+  }
+
+  public borrowing func allocateCounted(
+    size: Int, alignment: Int, descriptor: UInt64, typeID: UInt64, job: UInt64,
+    heap: inout HeapArena, context: AllocatorContext, reclaim: () -> Bool = { false }
+  ) -> UnsafeMutableRawPointer? {
+    allocate(
+      kind: .counted, size: size, alignment: alignment, descriptor: descriptor,
+      typeID: typeID, job: job, heap: &heap, context: context, reclaim: reclaim)
+  }
+
+  public borrowing func allocateUnique(
+    size: Int, alignment: Int, descriptor: UInt64, typeID: UInt64, job: UInt64,
+    heap: inout HeapArena, context: AllocatorContext, reclaim: () -> Bool = { false }
+  ) -> UnsafeMutableRawPointer? {
+    allocate(
+      kind: .unique, size: size, alignment: alignment, descriptor: descriptor,
+      typeID: typeID, job: job, heap: &heap, context: context, reclaim: reclaim)
+  }
+
+  public borrowing func objectInfo(_ ptr: UnsafeMutableRawPointer) -> (
+    kind: AllocatorObjectKind, size: Int, typeID: UInt64, job: UInt64, strong: UInt32, weak: UInt32
+  )? {
+    guard let i = slotIndex(ptr) else { return nil }
+    return (objects[i].kind, objects[i].size, objects[i].typeID, objects[i].job,
+      objects[i].strong, objects[i].weak)
+  }
+
+  /// Free raw storage or a consumed unique object. Counted objects are freed
+  /// by the last strong release after their destroy policy runs.
+  public borrowing func free(_ ptr: UnsafeMutableRawPointer, heap: inout HeapArena) -> Bool {
+    guard let i = slotIndex(ptr), objects[i].kind == .raw || objects[i].kind == .unique,
+      objects[i].strong != 0, heap.free(ptr)
+    else { return false }
+    objects[i] = AllocatorObject()
+    return true
+  }
+
+  public borrowing func retain(_ ptr: UnsafeMutableRawPointer) -> Bool {
+    guard let i = slotIndex(ptr), objects[i].kind == .counted,
+      objects[i].strong != 0, objects[i].strong != .max
+    else { return false }
+    objects[i].strong += 1
+    return true
+  }
+
+  /// The caller's destroy closure is the TIR type's policy. It runs exactly
+  /// once, after the last strong count is removed and before the slot bytes
+  /// return to the type's quarantine.
+  public borrowing func release(
+    _ ptr: UnsafeMutableRawPointer, heap: inout HeapArena,
+    destroy: (UnsafeMutableRawPointer) -> Void = { _ in }
+  ) -> AllocatorReleaseResult {
+    guard let i = slotIndex(ptr), objects[i].kind == .counted, objects[i].strong != 0 else {
+      return .invalid
+    }
+    objects[i].strong -= 1
+    guard objects[i].strong == 0 else { return .alive }
+    destroy(ptr)
+    guard heap.free(ptr) else { return .invalid }
+    if objects[i].weak == 0 { objects[i] = AllocatorObject() }
+    return .destroyed
+  }
+
+  public borrowing func weakNew(_ ptr: UnsafeMutableRawPointer) -> AllocatorWeakReference? {
+    guard let i = slotIndex(ptr), objects[i].kind == .counted,
+      objects[i].strong != 0, objects[i].weak != .max
+    else { return nil }
+    objects[i].weak += 1
+    return AllocatorWeakReference(slot: i, generation: objects[i].generation)
+  }
+
+  /// Returns a new strong reference while the object is alive. The caller
+  /// releases it with `release`; nil means the object died before the load.
+  public borrowing func weakLoad(_ reference: AllocatorWeakReference) -> UnsafeMutableRawPointer? {
+    guard objects.indices.contains(reference.slot),
+      objects[reference.slot].generation == reference.generation,
+      objects[reference.slot].kind == .counted,
+      objects[reference.slot].strong != 0,
+      objects[reference.slot].strong != .max
+    else { return nil }
+    objects[reference.slot].strong += 1
+    return UnsafeMutableRawPointer(bitPattern: objects[reference.slot].pointer)
+  }
+
+  public borrowing func weakRelease(_ reference: AllocatorWeakReference) -> Bool {
+    guard objects.indices.contains(reference.slot),
+      objects[reference.slot].generation == reference.generation,
+      objects[reference.slot].weak != 0
+    else { return false }
+    objects[reference.slot].weak -= 1
+    if objects[reference.slot].weak == 0 && objects[reference.slot].strong == 0 {
+      objects[reference.slot] = AllocatorObject()
+    }
+    return true
+  }
+
+  /// Reallocate raw memory without changing its type bucket. The original is
+  /// untouched on failure. Bytes beyond the old size are already zero because
+  /// every arena allocation is zero-filled.
+  public borrowing func reallocate(
+    _ ptr: UnsafeMutableRawPointer, size: Int, alignment: Int,
+    heap: inout HeapArena, context: AllocatorContext, reclaim: () -> Bool = { false }
+  ) -> UnsafeMutableRawPointer? {
+    guard let i = slotIndex(ptr), objects[i].kind == .raw, objects[i].strong != 0,
+      let replacement = allocateRaw(
+        size: size, alignment: alignment, typeID: objects[i].typeID, job: objects[i].job,
+        heap: &heap, context: context, reclaim: reclaim)
+    else { return nil }
+    replacement.copyMemory(from: ptr, byteCount: min(objects[i].size, size))
+    guard free(ptr, heap: &heap) else { return nil }
+    return replacement
+  }
+}
