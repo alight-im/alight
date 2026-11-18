@@ -286,6 +286,10 @@ public struct TcpConnection: ~Copyable {
   /// multipath level. Composition drains and treats the subflow as failed
   /// — data on it unbinds back to the schedulable set per RFC 8684 §3.6.
   private var mpTcpRstEvents: [(transient: Bool, reason: UInt8)] = []
+  /// Inbound control options beyond DSS and handshake subtypes: ADD_ADDR,
+  /// REMOVE_ADDR, MP_PRIO, MP_FAIL, MP_FASTCLOSE. Bodies exactly as wired,
+  /// subtype-tagged; session composition decodes and decides policy.
+  private var mpControlEvents: [(subtype: UInt8, body: [UInt8])] = []
   private var mpSendIdsn: UInt64 = 0, mpRecvIdsn: UInt64 = 0
   private var mpChecksum = false
   /// The negotiated MP_CAPABLE ACK option is owed once, on the first pure
@@ -537,6 +541,9 @@ public struct TcpConnection: ~Copyable {
     {
       mpTcpRstEvents.append((transient: decoded.transient, reason: decoded.reason))
     }
+    for opt in p.options.multipath where [3, 4, 5, 6, 7].contains(opt.subtype) {
+      mpControlEvents.append((subtype: opt.subtype, body: Array(opt.body)))
+    }
     guard let mp = p.options.multipath.first(where: { $0.subtype == 2 }) else { return }
     guard let dss = DssOption.decode(mp.body, checksumNegotiated: mpChecksum) else { return }
     // Widths come from the flags octet; 32-bit values widen against the
@@ -631,6 +638,26 @@ public struct TcpConnection: ~Copyable {
       path.encode(
         una, ack.next, 16, UInt32(min(65535, ack.window >> receiveShift)), opts, [],
         ae: false))
+  }
+  /// Emit one multipath control option on a pure ACK: ADD_ADDR,
+  /// REMOVE_ADDR, MP_PRIO, MP_FASTCLOSE — the session's signaling. The
+  /// body must be the fully encoded subtype content (first octet carries
+  /// the subtype nibble); composition uses the per-option encoders.
+  mutating func sendMultipathControl(body: [UInt8], emit: ([UInt8]) -> Bool) -> Bool {
+    guard mpSendIdsn != 0, body.count + 2 <= 36 else { return false }
+    var opts: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while opts.count % 4 != 0 { opts.append(1) }
+    let ack = rx.acknowledgement
+    return emit(
+      path.encode(
+        una, ack.next, 16, UInt32(min(65535, ack.window >> receiveShift)), opts, [],
+        ae: false))
+  }
+  /// Drain inbound control options (subtypes 3–7) in wire order.
+  mutating func drainMultipathControl() -> [(subtype: UInt8, body: [UInt8])] {
+    let out = mpControlEvents
+    mpControlEvents.removeAll()
+    return out
   }
   /// Drain inbound mapping events (session mode only). Composition feeds
   /// these — with the payload bytes the segment carried — into the
