@@ -57,6 +57,9 @@ public final class NetPump {
   /// token bucket, one error per refill interval, burst of capacity.
   /// Composition tunes both; the interval is in the pump's timebase.
   public var icmpErrorCapacity = 8, icmpErrorRefill: UInt64 = 1_000_000_000
+  /// Whether echo requests are answered (the ping service). Composition's
+  /// policy knob; default on per the ICMP host requirements.
+  public var echoAnswers = true
   private var icmpTokens = 8, icmpLastRefill: UInt64 = 0
   private var listeners: [UInt64: ListenerBox] = [:]
   private var nextListenerOrdinal: UInt64 = 0
@@ -665,6 +668,55 @@ public final class NetPump {
     }
   }
 
+  /// Build the echo reply for a validated request: addresses swap, the
+  /// identifier/sequence/body echo exactly. nil for multicast/broadcast
+  /// destinations and malformed lengths — the smurf rule.
+  private func echoReply(
+    _ packet: [UInt8],
+    echo: (request: Bool, identifier: UInt16, sequence: UInt16, body: ArraySlice<UInt8>),
+    ipHeader: Int, v6: Bool
+  ) -> [UInt8]? {
+    let width = v6 ? 16 : 4
+    let a0 = v6 ? 8 : 12
+    let destination = Array(packet[a0 + width..<a0 + width * 2])
+    // No replies to multicast or the v4 limited broadcast.
+    if v6 {
+      guard destination[0] != 0xff else { return nil }
+    } else {
+      guard destination[0] & 0xf0 != 0xe0, destination != [255, 255, 255, 255] else { return nil }
+    }
+    let icmp = 8 + echo.body.count
+    let total = ipHeader + icmp
+    var bytes = [UInt8](repeating: 0, count: total)
+    if v6 {
+      bytes[0] = 0x60
+      putWord(&bytes, 4, UInt32(icmp))
+      bytes[6] = 58
+      bytes[7] = packet[7] == 255 ? 255 : 64
+    } else {
+      bytes[0] = 0x45
+      putWord(&bytes, 2, UInt32(total))
+      bytes[6] = 0x40
+      bytes[8] = 64
+      bytes[9] = 1
+    }
+    // reply source is the original destination, destination the source
+    for i in 0..<width {
+      bytes[a0 + i] = packet[a0 + width + i]
+      bytes[a0 + width + i] = packet[a0 + i]
+    }
+    var v6Source: [UInt8] = [], v6Destination: [UInt8] = []
+    if v6 {
+      v6Source = Array(bytes[a0..<a0 + width])
+      v6Destination = Array(bytes[a0 + width..<a0 + width * 2])
+    }
+    _ = icmpEchoEncode(
+      &bytes, at: ipHeader, v6: v6, request: false, identifier: echo.identifier,
+      sequence: echo.sequence, body: echo.body, v6Source: v6Source, v6Destination: v6Destination)
+    if !v6 { putWord(&bytes, 10, 0xffff ^ sumBytes(bytes, 0, 20, 0)) }
+    return bytes
+  }
+
   /// UDP port-unreachable generation for the wire path: validates the
   /// datagram header and checksum before spending a rate-limited token.
   /// Returns .undeliverable when a token published the error, nil when the
@@ -799,6 +851,29 @@ public final class NetPump {
         guard packet.count >= 40 else { return .malformed }
         source = Array(packet[8..<24])
         destination = Array(packet[24..<40])
+      }
+      // Echo requests are answered one-for-one, paced — never to a
+      // multicast or broadcast destination (RFC 1122 §3.2.2.6 smurf rule),
+      // which here means: only when the enclosing packet was not a reply
+      // and the reply can be built. Everything else falls to error demux.
+      if let echo = icmpEcho(
+        Array(packet[ipHeader...]), v6: v6, v6Source: source, v6Destination: destination),
+        echo.request, echoAnswers,
+        let reply = echoReply(packet, echo: echo, ipHeader: ipHeader, v6: v6)
+      {
+        let width = v6 ? 16 : 4
+        let a0 = v6 ? 8 : 12
+        let flow = flowKey(
+          family: v6 ? .v6 : .v4,
+          source: Array(packet[a0 + width..<a0 + width * 2]),
+          destination: Array(packet[a0..<a0 + width]),
+          sourcePort: 0, destinationPort: 0, transportProtocol: proto)
+        var pacer = udpPacers[flow] ?? FlowPacer()
+        let notBefore = pacer.schedule(bytes: UInt32(reply.count), now: now)
+        udpPacers[flow] = pacer
+        _ = publish(
+          NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
+        return .undeliverable
       }
       guard
         let (error, _) = icmpError(

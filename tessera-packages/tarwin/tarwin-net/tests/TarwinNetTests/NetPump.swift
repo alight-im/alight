@@ -1024,3 +1024,107 @@ final class NetPumpResetTests: XCTestCase {
     XCTAssertNotNil(tcpSegment(rst))
   }
 }
+
+final class NetPumpEchoTests: XCTestCase {
+  private func echoRequest(
+    identifier: UInt16 = 7, sequence: UInt16 = 3, body: [UInt8] = [1, 2, 3, 4],
+    destination: [UInt8] = [10, 0, 0, 1]
+  ) -> [UInt8] {
+    // v4 echo request 10.0.0.2 -> destination, valid checksums
+    let icmp = 8 + body.count
+    let total = 20 + icmp
+    var b = [UInt8](repeating: 0, count: total)
+    b[0] = 0x45
+    b[2] = UInt8(total >> 8); b[3] = UInt8(total & 0xff)
+    b[6] = 0x40; b[8] = 64; b[9] = 1
+    b[12] = 10; b[13] = 0; b[14] = 0; b[15] = 2
+    b[16] = destination[0]; b[17] = destination[1]; b[18] = destination[2]; b[19] = destination[3]
+    b[20] = 8  // echo request
+    b[24] = UInt8(identifier >> 8); b[25] = UInt8(identifier & 0xff)
+    b[26] = UInt8(sequence >> 8); b[27] = UInt8(sequence & 0xff)
+    for (i, byte) in body.enumerated() { b[28 + i] = byte }
+    func sum16(_ bytes: [UInt8], _ at: Int, _ n: Int) -> UInt32 {
+      var sum: UInt32 = 0
+      var i = at
+      while i + 1 < at + n {
+        sum += UInt32(bytes[i]) << 8 | UInt32(bytes[i + 1])
+        i += 2
+      }
+      if i < at + n { sum += UInt32(bytes[i]) << 8 }
+      while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+      return sum
+    }
+    let icmpCheck = 0xffff ^ sum16(b, 20, icmp)
+    b[22] = UInt8(icmpCheck >> 8); b[23] = UInt8(icmpCheck & 0xff)
+    let ipCheck = 0xffff ^ sum16(b, 0, 20)
+    b[10] = UInt8(ipCheck >> 8); b[11] = UInt8(ipCheck & 0xff)
+    return b
+  }
+  private func feed(_ pump: NetPump, _ packet: [UInt8], emitted: inout [[UInt8]]) {
+    _ = pump.inputWire(
+      packet, interface: 1, epoch: 1, mtu: 1500, at: 1000,
+      permit: { _ in true }, initial: { (0, nil) }, canPromote: { false },
+      accept: { _ in }, datagramPermit: { _, _, _ in true },
+      publish: { emitted.append($0.bytes); return true })
+  }
+
+  func testEchoRequestGetsReply() {
+    let pump = NetPump(capacity: 8)
+    var emitted: [[UInt8]] = []
+    feed(pump, echoRequest(), emitted: &emitted)
+    XCTAssertEqual(emitted.count, 1)
+    let reply = emitted[0]
+    XCTAssertEqual(reply[20], 0)  // echo reply type
+    XCTAssertEqual(reply[9], 1)
+    // addresses swapped: reply to 10.0.0.2 from 10.0.0.1
+    XCTAssertEqual(Array(reply[12..<16]), [10, 0, 0, 1])
+    XCTAssertEqual(Array(reply[16..<20]), [10, 0, 0, 2])
+    // identifier, sequence, body echo exactly
+    XCTAssertEqual(Int(reply[24]) << 8 | Int(reply[25]), 7)
+    XCTAssertEqual(Int(reply[26]) << 8 | Int(reply[27]), 3)
+    XCTAssertEqual(Array(reply[28..<32]), [1, 2, 3, 4])
+  }
+
+  func testMulticastEchoNotAnswered() {
+    let pump = NetPump(capacity: 8)
+    var emitted: [[UInt8]] = []
+    feed(pump, echoRequest(destination: [224, 0, 0, 1]), emitted: &emitted)
+    XCTAssertEqual(emitted.count, 0)
+  }
+
+  func testBroadcastEchoNotAnswered() {
+    let pump = NetPump(capacity: 8)
+    var emitted: [[UInt8]] = []
+    feed(pump, echoRequest(destination: [255, 255, 255, 255]), emitted: &emitted)
+    XCTAssertEqual(emitted.count, 0)
+  }
+
+  func testEchoPolicyKnobOff() {
+    let pump = NetPump(capacity: 8)
+    pump.echoAnswers = false
+    var emitted: [[UInt8]] = []
+    feed(pump, echoRequest(), emitted: &emitted)
+    XCTAssertEqual(emitted.count, 0)
+  }
+
+  func testEchoReplyNotAnswered() {
+    // an echo REPLY as input must not generate another reply (ping-pong rule)
+    let pump = NetPump(capacity: 8)
+    var reply = echoRequest()
+    reply[20] = 0  // make it a reply
+    // recompute icmp checksum: type byte changed 8 -> 0
+    var sum: UInt32 = 0
+    reply[22] = 0; reply[23] = 0
+    var i = 20
+    while i + 1 < reply.count {
+      sum += UInt32(reply[i]) << 8 | UInt32(reply[i + 1])
+      i += 2
+    }
+    while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    let check = 0xffff ^ sum
+    reply[22] = UInt8(check >> 8); reply[23] = UInt8(check & 0xff)
+    var emitted: [[UInt8]] = []
+    feed(pump, reply, emitted: &emitted)
+    XCTAssertEqual(emitted.count, 0)
+  }
+}
