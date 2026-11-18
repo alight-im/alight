@@ -73,6 +73,8 @@ public struct MpPipe {
   public mutating func setBackup(_ id: UInt64, _ isBackup: Bool) {
     scheduler.setBackup(id, isBackup)
   }
+  /// Test/introspection surface: the scheduler's current backup marking.
+  public func isBackup(_ id: UInt64) -> Bool { scheduler.isBackup(id) }
 
   // MARK: endpoint surface
 
@@ -206,6 +208,11 @@ public struct MpPipe {
         }
       case 5:
         if let decoded = MpPrio.decode(event.body[...]) {
+          // MP_PRIO is protocol mechanics, not policy: the peer's marking
+          // of the subflow it arrived on binds this scheduler directly
+          // (RFC 8684 §3.3.4 — absent an address id, the option speaks
+          // for its own subflow). Surfacing stays for observability.
+          scheduler.setBackup(id, decoded.backup)
           controlEvents.append(.priority(backup: decoded.backup))
         }
       case 6: controlEvents.append(.fail)
