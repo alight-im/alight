@@ -105,6 +105,60 @@ final class MpSchedulerTests: XCTestCase {
     XCTAssertEqual(mappingOf(first).1, mappingOf(second).1)
   }
 
+  func testWindowAssignmentFavorsCoupledRoom() {
+    var scheduler = MpScheduler(idsn: clientIdsn)
+    scheduler.addSubflow(1, mss: 1000)
+    scheduler.addSubflow(2, mss: 1000)
+    XCTAssertTrue(scheduler.write([UInt8](repeating: 7, count: 5000)[...]))
+    // both subflows open at 2 segments (2000 bytes) — fill the first
+    guard let first = scheduler.windowAssignment(limit: 2000) else { return XCTFail() }
+    XCTAssertEqual(first.payload.count, 2000)
+    // second fills the other subflow entirely
+    guard let second = scheduler.windowAssignment(limit: 2000) else { return XCTFail() }
+    XCTAssertNotEqual(first.subflow, second.subflow)
+    // both full: no third assignment until acknowledgments
+    XCTAssertNil(scheduler.windowAssignment(limit: 1000))
+    // ack one chunk on subflow of first assignment: room reopens there
+    scheduler.chunkAcknowledged(dsn: first.mapping.dsn, subflow: first.subflow)
+    scheduler.subflowAcknowledged(first.subflow, bytes: 1000)
+    guard let third = scheduler.windowAssignment(limit: 1000) else { return XCTFail() }
+    XCTAssertEqual(third.subflow, first.subflow)
+  }
+
+  func testCoupledIncreaseRespectsRttRatio() {
+    var scheduler = MpScheduler(idsn: clientIdsn)
+    scheduler.addSubflow(1, mss: 1000)
+    scheduler.addSubflow(2, mss: 1000)
+    // subflow 1 fast, subflow 2 slow: alpha couples toward the fast path
+    scheduler.subflowRtt(1, nanoseconds: 10_000_000)
+    scheduler.subflowRtt(2, nanoseconds: 100_000_000)
+    // grow both out of slow start into congestion avoidance
+    for _ in 0..<8 {
+      scheduler.subflowAcknowledged(1, bytes: 1000)
+      scheduler.subflowAcknowledged(2, bytes: 1000)
+    }
+    guard let c1 = scheduler.coupledCwnd(1), let c2 = scheduler.coupledCwnd(2)
+    else { return XCTFail() }
+    // coupled increase: windows grow, and alpha stays positive
+    XCTAssertGreaterThan(c1, 2000)
+    XCTAssertGreaterThan(c2, 2000)
+    XCTAssertGreaterThan(scheduler.scaledAlpha, 0)
+  }
+
+  func testCongestionCollapseThenRecovery() {
+    var scheduler = MpScheduler(idsn: clientIdsn)
+    scheduler.addSubflow(1, mss: 1000)
+    for _ in 0..<8 { scheduler.subflowAcknowledged(1, bytes: 1000) }
+    scheduler.subflowCongestion(1)
+    // inflation on recovery entry: window above the halved threshold
+    guard let inflated = scheduler.coupledCwnd(1) else { return XCTFail() }
+    scheduler.subflowRecoveryEnd(1)
+    guard let deflated = scheduler.coupledCwnd(1) else { return XCTFail() }
+    XCTAssertGreaterThan(inflated, deflated)
+    scheduler.subflowTimeout(1)
+    XCTAssertEqual(scheduler.coupledCwnd(1), 1000)
+  }
+
   func testInboundNonLinearMappingSurfaces() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     // peer schedules nonlinearly: subflow seq 71 carries connection
