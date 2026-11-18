@@ -2,26 +2,32 @@ import TarwinMM
 import Testing
 
 private func withMemorySpace(
-  objectCount: Int = 4, pageCapacity: Int = 4, pageSlots: Int = 8,
+  objectCount: Int = 6, pageCapacity: Int = 4, pageSlots: Int = 8,
   _ body: (borrowing MemoryObjectSpace) -> Void
 ) {
   var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: objectCount)
   var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: objectCount * pageCapacity)
   var pages = [MemoryPageSlot](repeating: MemoryPageSlot(), count: pageSlots)
+  var reserveWords = [UInt64](repeating: 0, count: (pageSlots + 63) / 64)
+  for page in max(0, pageSlots - 2)..<pageSlots {
+    reserveWords[page / 64] |= UInt64(1) << UInt64(page % 64)
+  }
   let backing = UnsafeMutableRawPointer.allocate(byteCount: pageSlots * 4096, alignment: 4096)
   defer { backing.deallocate() }
   objectSlots.withUnsafeMutableBufferPointer { objects in
     entrySlots.withUnsafeMutableBufferPointer { entries in
       pages.withUnsafeMutableBufferPointer { pageBuffer in
-        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: pageSlots * 4096)
-        guard let space = MemoryObjectSpace(
-          objects: objects, entries: entries, pages: pageBuffer, bytes: bytes,
-          pageCapacity: pageCapacity, pageSize: 4096)
-        else {
-          Issue.record("memory object space setup")
-          return
+        reserveWords.withUnsafeBufferPointer { reserve in
+          let bytes = UnsafeMutableRawBufferPointer(start: backing, count: pageSlots * 4096)
+          guard let space = MemoryObjectSpace(
+            objects: objects, entries: entries, pages: pageBuffer, bytes: bytes,
+            pageCapacity: pageCapacity, pageSize: 4096, contiguousReserve: reserve)
+          else {
+            Issue.record("memory object space setup")
+            return
+          }
+          body(space)
         }
-        body(space)
       }
     }
   }
@@ -103,6 +109,22 @@ private func withMemorySpace(
 
 @Test func memoryObjectKindsAndContiguity() {
   withMemorySpace { space in
+    guard let ordinaryFirst = space.create(kind: .anonymous, pages: 3),
+      let ordinarySecond = space.create(kind: .anonymous, pages: 3)
+    else {
+      Issue.record("ordinary reserve pressure")
+      return
+    }
+    let firstCommitted = space.commit(ordinaryFirst, pageRange: 0..<3)
+    let secondCommitted = space.commit(ordinarySecond, pageRange: 0..<3)
+    #expect(firstCommitted && secondCommitted)
+    guard let ordinaryOverflow = space.create(kind: .anonymous, pages: 1) else {
+      Issue.record("ordinary overflow object")
+      return
+    }
+    let overflowCommitted = space.commit(ordinaryOverflow, pageRange: 0..<1)
+    let overflowDestroyed = space.destroy(ordinaryOverflow)
+    #expect(!overflowCommitted && overflowDestroyed)
     let purposelessPhysical = space.create(kind: .physical, pages: 1, physicalBase: 8192)
     #expect(purposelessPhysical == nil)
     let misusedContiguous = space.create(
@@ -129,6 +151,9 @@ private func withMemorySpace(
     #expect(physicalSealed)
     let sealedPolicy = space.setCachePolicy(physical, policy: .device)
     #expect(!sealedPolicy)
+    let ordinaryFirstDestroyed = space.destroy(ordinaryFirst)
+    let ordinarySecondDestroyed = space.destroy(ordinarySecond)
+    #expect(ordinaryFirstDestroyed && ordinarySecondDestroyed)
     let contiguousDestroyed = space.destroy(contiguous)
     #expect(contiguousDestroyed)
     let physicalDestroyed = space.destroy(physical)
