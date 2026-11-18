@@ -261,6 +261,11 @@ public struct TcpConnection: ~Copyable {
   /// IDSns once negotiation completes.
   private var mpRecvTip: UInt64 = 0, mpSendAcked: UInt64 = 0
   private var mpPeerFin = false
+  /// Connection-level receive plane. On the first subflow its input is
+  /// strictly in-order so it is a passthrough, but it is the authoritative
+  /// data-ack position and fin state — the session's reordering across
+  /// subflows plugs into exactly this object.
+  private var mpPlane: MpReceivePlane?
   /// Subflow-sequence-keyed mapping table: the source of truth for DSS
   /// emission. First-subflow mode populates it linearly at first emission;
   /// session mode installs mappings from the scheduler. Retransmissions
@@ -465,6 +470,7 @@ public struct TcpConnection: ~Copyable {
     mpChecksum = checksum
     mpRecvTip = peerIdsn
     mpSendAcked = localIdsn
+    mpPlane = MpReceivePlane(idsn: peerIdsn)
     if multipath != nil { mpRecvBase = p.sequence &+ 1 }
   }
   /// Connection-level sequence of a subflow position, linear on the first
@@ -530,16 +536,25 @@ public struct TcpConnection: ~Copyable {
     let expected = mpRecvIdsn &+ UInt64(ssn &- mpRecvBase)
     let fullDsn = flags & DssOption.flagDsn64 != 0 ? dsn : expandDss32(dsn, reference: expected)
     guard fullDsn == expected else { return }
-    guard let length = dss.dataLevelLength else { return }
-    // The connection tip advances only for bytes the subflow accepted in
+    guard dss.dataLevelLength != nil else { return }
+    // The connection plane ingests only bytes the subflow accepted in
     // order: drops, PAWS rejects and overlaps never data-acknowledge.
     guard delta(p.sequence, rx.acknowledgement.next) == 0 else { return }
-    if expected == mpRecvTip {
-      mpRecvTip = mpRecvTip &+ UInt64(length)
-      // DATA_FIN consumes one connection position beyond the payload,
-      // mirroring the subflow FIN it rides (RFC 8684 §3.3).
-      if dss.dataFin, !mpPeerFin { mpPeerFin = true }
+    guard expected == mpRecvTip, let plane = mpPlane else { return }
+    // First-subflow invariant: the accepted payload is exactly the mapping
+    // payload, the fin its trailing position. The plane's emit is discarded
+    // — the subflow's own rx window delivers these same bytes to the
+    // endpoint, and multi-subflow reordering is the session layer's input
+    // path, not this one.
+    var copy = plane
+    if copy.receive(
+      dsn: expected, payload: p.payload, dataFin: dss.dataFin, capacity: capacity,
+      emit: { _ in })
+    {
+      mpPeerFin = true
     }
+    mpPlane = copy
+    mpRecvTip = copy.dataAck
   }
 
   /// Negotiated multipath state, nil when the endpoint never asked.
