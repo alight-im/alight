@@ -22,7 +22,7 @@ public struct ChannelPair: ~Copyable {
     self.b = b
     self.toA = toA
     self.toB = toB
-    refresh()
+    refresh { _ in }
   }
 
   public func peek(at end: ChannelEnd) -> ChannelSize? {
@@ -115,14 +115,15 @@ public struct ChannelPair: ~Copyable {
       guard table.count == 0, table.freeCount > names.count,
         case .installed(let name) = table.install(b, rights: 1 << 2)
       else { return nil }
+      // Preload happens before either end is published: no waiter can exist.
       let result = send(
         from: .a, bytes, names: names, table: &staging,
-        invalidate: invalidate, retire: retire)
+        invalidate: invalidate, retire: retire, notify: { _ in })
       guard result == .ok else {
         _ = table.close(name, retire: retire)
         return nil
       }
-      close(.a, retire: retire)
+      close(.a, retire: retire, notify: { _ in })
       return ChildBootstrap(
         process: member, initialMap: childMap, endpoint: b.pointee.koid, name: name)
     } ?? nil
@@ -143,11 +144,16 @@ public struct ChannelPair: ~Copyable {
     return token.name
   }
 
+  /// notify runs under the pair lock for every end whose signal bits the
+  /// operation changed, so object waiters observe the mutation in FIFO order
+  /// with respect to registration. It enqueues registry work and never
+  /// re-enters the pair.
   public mutating func send(
     from end: ChannelEnd, _ bytes: UnsafeRawBufferPointer,
     names: UnsafeBufferPointer<UInt64>, table: inout HandleTable,
     invalidate: (UInt64) -> Void,
-    retire: (UnsafePointer<ObjectHeader>) -> Void
+    retire: (UnsafePointer<ObjectHeader>) -> Void,
+    notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> ChannelStatus {
     let result: ChannelStatus
     switch end {
@@ -156,24 +162,28 @@ public struct ChannelPair: ~Copyable {
     case .b:
       result = toA.write(bytes, names: names, from: &table, invalidate: invalidate, retire: retire)
     }
-    refresh()
+    refresh(notify)
     return result
   }
 
   public mutating func receive(
     at end: ChannelEnd, into bytes: UnsafeMutableRawBufferPointer,
-    names: UnsafeMutableBufferPointer<UInt64>, table: inout HandleTable, size: inout ChannelSize
+    names: UnsafeMutableBufferPointer<UInt64>, table: inout HandleTable, size: inout ChannelSize,
+    notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> ChannelStatus {
     let result: ChannelStatus
     switch end {
     case .a: result = toA.read(into: bytes, names: names, to: &table, size: &size)
     case .b: result = toB.read(into: bytes, names: names, to: &table, size: &size)
     }
-    refresh()
+    refresh(notify)
     return result
   }
 
-  public mutating func close(_ end: ChannelEnd, retire: (UnsafePointer<ObjectHeader>) -> Void) {
+  public mutating func close(
+    _ end: ChannelEnd, retire: (UnsafePointer<ObjectHeader>) -> Void,
+    notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) {
     switch end {
     case .a:
       toA.closeReceiver(retire: retire)
@@ -182,22 +192,23 @@ public struct ChannelPair: ~Copyable {
       toB.closeReceiver(retire: retire)
       toA.closeSender()
     }
-    refresh()
+    refresh(notify)
   }
 
-  private func refresh() {
-    set(a, incoming: toA, outgoing: toB)
-    set(b, incoming: toB, outgoing: toA)
+  private func refresh(_ notify: (UnsafePointer<ObjectHeader>) -> Void) {
+    set(a, incoming: toA, outgoing: toB, notify: notify)
+    set(b, incoming: toB, outgoing: toA, notify: notify)
   }
 
   private func set(
     _ header: UnsafePointer<ObjectHeader>, incoming: borrowing ChannelQueue,
-    outgoing: borrowing ChannelQueue
+    outgoing: borrowing ChannelQueue, notify: (UnsafePointer<ObjectHeader>) -> Void
   ) {
     let state: UInt32 =
       (incoming.readable ? 1 : 0) | (outgoing.writable ? 2 : 0) | (incoming.senderClosed ? 4 : 0)
     if header.pointee.signals & 7 != state {
       _ = header.pointee.updateSignals(clear: 7, set: state)
+      notify(header)
     }
   }
 }

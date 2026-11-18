@@ -133,9 +133,11 @@ private func selfHandle(_ process: inout ProcessExecution, tree: borrowing JobTr
 private struct PrivatePair: ChannelNamespace {
   let pair: UnsafeMutablePointer<ChannelPair>, table: UnsafeMutablePointer<HandleTable>
   mutating func withPair(
-    named: UInt64, _ body: (inout ChannelPair, inout HandleTable) -> CallResult
+    named: UInt64,
+    _ body: (inout ChannelPair, inout HandleTable, (UnsafePointer<ObjectHeader>) -> Void) ->
+      CallResult
   ) -> CallResult {
-    body(&pair.pointee, &table.pointee)
+    body(&pair.pointee, &table.pointee, { _ in })
   }
 }
 
@@ -195,7 +197,8 @@ private func queuedWrite(
   return sent && table.close(writer) { _ in }
     && withUnsafeMutablePointer(to: &name) {
       pair.receive(
-        at: .b, into: scratch, names: .init(start: $0, count: 1), table: &table, size: &size)
+        at: .b, into: scratch, names: .init(start: $0, count: 1), table: &table, size: &size,
+        notify: { _ in })
     } == .ok && size.handles == 1 && size.bytes == 1 && scratch[0] == 71 && name != old
 }
 
@@ -306,7 +309,7 @@ private func bootstrapChannel(
       == true,
     pair.entryName(token, child: process, tree: tree, initialMap: process.initialMap) == nil
   else { return false }
-  pair.close(.b, retire: { _ in })
+  pair.close(.b, retire: { _ in }, notify: { _ in })
   return heads.baseAddress!.pointee.release() == .destroy
     && (heads.baseAddress! + 1).pointee.release() == .destroy
 }
