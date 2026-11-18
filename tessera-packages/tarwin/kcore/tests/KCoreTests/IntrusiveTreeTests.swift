@@ -76,3 +76,55 @@ private struct TreeRecord: IntrusiveTreeNode {
     #expect(valid)
   }
 }
+
+@Test func intrusiveAVLSurvivesHostileRandomOperations() {
+  var nodes = (0..<96).map {
+    TreeRecord(treeKey: UInt64(($0 * 37) % 67) << 32, payload: UInt64($0))
+  }
+  nodes.withUnsafeMutableBufferPointer { storage in
+    guard var tree = IntrusiveTree(nodes: storage) else { Issue.record(); return }
+    var present = Set<Int>()
+    var ownerByKey: [UInt64: Int] = [:]
+    var state = UInt64(0x9e37_79b9_7f4a_7c15)
+    for step in 0..<2_000 {
+      state ^= state << 13
+      state ^= state >> 7
+      state ^= state << 17
+      let index = Int(state % UInt64(storage.count))
+      let key = storage[index].treeKey
+      if (state >> 8) & 1 == 0 {
+        let expected = !present.contains(index) && ownerByKey[key] == nil
+        let inserted = tree.insert(index)
+        #expect(inserted == expected, "insert step \(step) index \(index)")
+        if expected {
+          present.insert(index)
+          ownerByKey[key] = index
+        }
+      } else {
+        let expected = present.contains(index)
+        let removed = tree.remove(index)
+        #expect(removed == expected, "remove step \(step) index \(index)")
+        if expected {
+          present.remove(index)
+          ownerByKey[key] = nil
+        }
+      }
+      let valid = tree.validate()
+      #expect(valid, "validate step \(step)")
+      if step % 199 == 0 {
+        for (key, owner) in ownerByKey {
+          let found = tree.find(key)
+          #expect(found == owner, "find step \(step) key \(key)")
+        }
+      }
+    }
+    for index in present.sorted().reversed() {
+      let drained = tree.remove(index)
+      #expect(drained, "drain index \(index)")
+      let valid = tree.validate()
+      #expect(valid, "validate drain index \(index)")
+    }
+    let empty = tree.isEmpty
+    #expect(empty)
+  }
+}
