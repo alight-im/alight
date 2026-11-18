@@ -56,7 +56,8 @@ internal struct KeptBlocks {
     return entries
   }
 
-  private static func decode(_ bytes: Data, format: TableCodec.Format) throws -> [Entry] {
+  /// Decodes a checked, decompressed data block into its entries.
+  static func decode(_ bytes: Data, format: TableCodec.Format) throws -> [Entry] {
     var reader = BinaryReader(bytes)
     var entries: [Entry] = []
     while !reader.isAtEnd {
