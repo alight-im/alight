@@ -159,6 +159,27 @@ final class MpSchedulerTests: XCTestCase {
     XCTAssertEqual(scheduler.coupledCwnd(1), 1000)
   }
 
+  func testBackupSubflowYieldsToPrimary() {
+    var scheduler = MpScheduler(idsn: clientIdsn)
+    scheduler.addSubflow(1, mss: 1000)
+    scheduler.addSubflow(2, mss: 1000)
+    scheduler.setBackup(2, true)
+    XCTAssertTrue(scheduler.write([UInt8](repeating: 7, count: 5000)[...]))
+    // primary preferred even though backup has identical room
+    guard let first = scheduler.windowAssignment(limit: 2000) else { return XCTFail() }
+    XCTAssertEqual(first.subflow, 1)
+    // fill the primary; only then does the backup carry data
+    guard let second = scheduler.windowAssignment(limit: 2000) else { return XCTFail() }
+    XCTAssertEqual(second.subflow, 2)
+    // both full: nothing more
+    XCTAssertNil(scheduler.windowAssignment(limit: 1000))
+    // unmarking backup re-admits it to parity
+    scheduler.chunkAcknowledged(dsn: first.mapping.dsn, subflow: 1)
+    scheduler.subflowAcknowledged(1, bytes: 2000)
+    scheduler.setBackup(2, false)
+    XCTAssertFalse(scheduler.isBackup(2))
+  }
+
   func testInboundNonLinearMappingSurfaces() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     // peer schedules nonlinearly: subflow seq 71 carries connection

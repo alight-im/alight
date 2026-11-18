@@ -26,6 +26,11 @@ public struct MpScheduler {
   private var lia = LiaControl()
   private var inflight: [UInt64: UInt64] = [:]
   private var chunkBytes: [UInt64: UInt64] = [:]  // dsn → payload, for inflight release
+  /// Backup marking per RFC 8684 §3.3.8: backup subflows carry data only
+  /// when every non-backup subflow is unavailable (no coupled room). The
+  /// peer signals its own priority with MP_PRIO; the local marking comes
+  /// from the join exchange or policy.
+  private var backup: Set<UInt64> = []
   public init(idsn: UInt64) {
     plane = MpSendPlane(idsn: idsn)
   }
@@ -38,7 +43,13 @@ public struct MpScheduler {
   public mutating func removeSubflow(_ id: UInt64) {
     lia.removeSubflow(id)
     inflight.removeValue(forKey: id)
+    backup.remove(id)
   }
+  /// Mark a subflow backup or primary — MP_PRIO input or join flags.
+  public mutating func setBackup(_ id: UInt64, _ isBackup: Bool) {
+    if isBackup { backup.insert(id) } else { backup.remove(id) }
+  }
+  public func isBackup(_ id: UInt64) -> Bool { backup.contains(id) }
   /// Subflow congestion events: composition forwards the subflow TCP's
   /// own loss/timeout/recovery signals. Slow start, fast recovery and
   /// decrease stay standard per RFC 6356 — only the increase couples.
@@ -62,12 +73,18 @@ public struct MpScheduler {
   public mutating func windowAssignment(limit: Int)
     -> (subflow: UInt64, mapping: MpMapping, payload: ArraySlice<UInt8>)?
   {
-    var best: (id: UInt64, room: UInt64)?
-    for (id, pending) in inflight {
-      guard let cwnd = lia.cwnd(id) else { continue }
-      let room = cwnd > pending ? cwnd - pending : 0
-      if room > 0, best == nil || room > best!.room { best = (id, room) }
+    func candidates(backupOnly: Bool) -> (id: UInt64, room: UInt64)? {
+      var best: (id: UInt64, room: UInt64)?
+      for (id, pending) in inflight where backup.contains(id) == backupOnly {
+        guard let cwnd = lia.cwnd(id) else { continue }
+        let room = cwnd > pending ? cwnd - pending : 0
+        if room > 0, best == nil || room > best!.room { best = (id, room) }
+      }
+      return best
     }
+    // Primaries first: backup subflows carry data only when no primary
+    // has coupled room (RFC 8684 §3.3.8).
+    let best = candidates(backupOnly: false) ?? candidates(backupOnly: true)
     guard let best, best.room > 0 else { return nil }
     let grant = min(limit, Int(best.room))
     guard let (mapping, payload) = plane.schedule(subflow: best.id, limit: grant)
