@@ -67,6 +67,7 @@ public struct MappingInfo: Equatable, Sendable {
   public let size: UInt64
   public let objectOffset: UInt64
   public let protection: MemoryProtection
+  public let object: MemoryObjectHandle
 }
 
 /// Fixed-capacity user address-space map. The records are policy and fault
@@ -231,10 +232,36 @@ public struct UserAddressSpace: ~Copyable {
         if !execute && protection == .readExecute && write { return nil }
         return MappingInfo(
           base: mappings[i].base, size: mappings[i].size,
-          objectOffset: mappings[i].objectOffset + offset, protection: protection)
+          objectOffset: mappings[i].objectOffset + offset, protection: protection,
+          object: mappings[i].object)
       }
     }
     return nil
+  }
+
+  /// §13.5 end-to-end user fault composition: the architecture layer supplies
+  /// the faulting address and access type; the mapping lookup validates the
+  /// protection, the object fault driver restores compressed or swapped
+  /// backing, and the result is exactly the translation permission that may
+  /// be published. An unmapped or protection-violating access is an
+  /// exception; no backing state ever falls back to zero-filled data.
+  public borrowing func resolveFault(
+    space: borrowing MemoryObjectSpace, address: UInt64, write: Bool, execute: Bool,
+    frameScratch: UnsafeMutableBufferPointer<UInt8>,
+    compressedPool pool: inout CompressedSegment,
+    ledger: inout SwapLedger, key: borrowing BootSwapKey,
+    swapInput: UnsafeRawBufferPointer,
+    compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>
+  ) -> ObjectFaultResolution {
+    guard let info = lookup(address, write: write, execute: execute) else { return .exception }
+    let page = Int(info.objectOffset / UInt64(space.pageSize))
+    let writable = write && info.protection == .readWrite
+    return space.resolveFault(
+      info.object, page: page, writable: writable,
+      frameScratch: frameScratch, compressedPool: &pool,
+      ledger: &ledger, key: key, swapInput: swapInput,
+      compressedScratch: compressedScratch, nonceScratch: nonceScratch)
   }
 
   /// Unmap a whole mapping. Partial unmap is rejected because it would split
