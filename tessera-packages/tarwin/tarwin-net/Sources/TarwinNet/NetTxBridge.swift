@@ -26,6 +26,9 @@ public final class NetTxBridge {
   private var slotOfPin: [UInt64: Int] = [:]
   /// flow identity per pin, for the transmit handoff.
   private var flowOfPin: [UInt64: UInt64] = [:]
+  /// release callbacks for referenced (zero-copy) pins, keyed by pin token.
+  private var pins: [UInt64: (UInt64, TxDisposition) -> Void] = [:]
+  private var packetFlowOfPin: [UInt64: UInt64] = [:]
   private var nextPin: UInt64 = 0
   /// QoS/policy attribution for enqueued packets: composition maps the pump
   /// connection id (zero for datagrams) to the owning process koid.
@@ -85,15 +88,49 @@ public final class NetTxBridge {
     return true
   }
 
+  /// Zero-copy publish: the caller owns pinned memory holding exactly the
+  /// wire bytes and hands over a reference — nothing copies. `pin` is the
+  /// caller's memory pin (endpoint write memory, granted and locked per the
+  /// endpoint contract); the bridge never copies and never frees it — on
+  /// completion the retire callback reports the pin back to the owner
+  /// through `released`. Pool capacity is untouched: referenced packets
+  /// consume only queue slots, which backpressure correctly bounds.
+  /// This is the reference half of §21 zero-copy TX; the endpoint-side
+  /// contract (writes pinned at the source) consumes it.
+  public func publishReferenced(
+    _ packet: TxPacket, pin: UInt64,
+    released: @escaping (UInt64, TxDisposition) -> Void
+  ) -> Bool {
+    guard pin != 0 else { return false }
+    pins[pin] = released
+    packetFlowOfPin[pin] = packet.flow
+    let key = box.queue.enqueue(
+      packet,
+      allowed: { _, _ in true },
+      pin: { _, _, _, _ in pin })
+    if key == 0 {
+      pins.removeValue(forKey: pin)
+      packetFlowOfPin.removeValue(forKey: pin)
+      return false
+    }
+    return true
+  }
+
   /// Transmit everything due: the fair scheduler picks in finish-time
   /// order, departure times gate eligibility, background yields under
   /// congestion. Synchronous completion model — a successful transmit
   /// completes immediately and returns its pool slot. `transmit` receives
   /// the wire bytes and flow identity; false means retry later (ring full).
   /// Returns the number of packets transmitted.
+  /// `read` resolves a referenced pin's bytes at dispatch time; composition
+  /// with wired memory supplies the mapping. Referenced packets without a
+  /// reader stay queued (the publish closure declines, preserving order).
   @discardableResult
-  public func drain(at now: UInt64, congested: Bool, transmit: (ArraySlice<UInt8>, UInt64) -> Bool)
-    -> Int
+  public func drain(
+    at now: UInt64, congested: Bool,
+    read: ((UInt64) -> ArraySlice<UInt8>?)? = nil,
+    transmit: (ArraySlice<UInt8>, UInt64) -> Bool
+  ) -> Int
   {
     var sent = 0
     while true {
@@ -103,9 +140,16 @@ public final class NetTxBridge {
       // published, so ring backpressure leaves the packet queued for retry
       // rather than stuck in the published-but-incomplete state.
       let dispatched = box.queue.dispatch(now: now, congested: congested) { e, k, pin, n in
-        guard let slot = slotOfPin[pin], let flow = flowOfPin[pin] else { return false }
-        let copy = Array(
-          UnsafeRawBufferPointer(rebasing: pool[slot * slotBytes..<slot * slotBytes + Int(n)]))
+        let copy: [UInt8]
+        let flow: UInt64
+        if let slot = slotOfPin[pin], let f = flowOfPin[pin] {
+          copy = Array(
+            UnsafeRawBufferPointer(rebasing: pool[slot * slotBytes..<slot * slotBytes + Int(n)]))
+          flow = f
+        } else if pins[pin] != nil, let bytes = read?(pin) {
+          copy = Array(bytes)
+          flow = packetFlowOfPin[pin] ?? 0
+        } else { return false }
         guard transmit(copy[...], flow) else { return false }
         key = k
         epoch = e
@@ -113,11 +157,15 @@ public final class NetTxBridge {
       }
       guard dispatched else { break }
       sent += 1
-      _ = box.queue.complete(epoch: epoch, key: key) { _, pin, _ in
+      _ = box.queue.complete(epoch: epoch, key: key) { _, pin, disposition in
         if let slot = self.slotOfPin.removeValue(forKey: pin) {
           self.free.append(slot)
         }
         self.flowOfPin.removeValue(forKey: pin)
+        if let release = self.pins.removeValue(forKey: pin) {
+          release(pin, disposition)
+        }
+        self.packetFlowOfPin.removeValue(forKey: pin)
       }
     }
     return sent
