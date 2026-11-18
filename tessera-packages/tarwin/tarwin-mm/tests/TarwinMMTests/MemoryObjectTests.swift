@@ -684,3 +684,70 @@ private func withMemorySpace(
     }
   }
 }
+
+@Test func compressionCandidatesReflectColdnessAndExclusions() {
+  withMemorySpace { space in
+    guard let object = space.create(kind: .anonymous, pages: 2) else {
+      Issue.record("create")
+      return
+    }
+    let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+    defer { inputMemory.deallocate() }
+    for i in 0..<4096 { inputMemory[i] = 0x22 }
+    let written = space.write(
+      object, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 4096))
+    #expect(written)
+
+    // Freshly written pages are hot.
+    let hotCandidate = space.compressionCandidate(coldThreshold: 31)
+    #expect(hotCandidate == nil)
+
+    // Three aging epochs cool the page: 255 -> 127 -> 63 -> 31.
+    space.ageResidentPages()
+    space.ageResidentPages()
+    space.ageResidentPages()
+    guard let candidate = space.compressionCandidate(coldThreshold: 31) else {
+      Issue.record("cold candidate missing")
+      return
+    }
+    #expect(candidate.page == 0)
+
+    // An access makes it hot again.
+    let accessed = space.noteAccess(candidate.handle, page: candidate.page)
+    #expect(accessed)
+    #expect(space.compressionCandidate(coldThreshold: 31) == nil)
+
+    // Pinned pages are never candidates, however cold.
+    space.ageResidentPages()
+    space.ageResidentPages()
+    space.ageResidentPages()
+    let pinned = space.pin(object, pageRange: 0..<1)
+    #expect(pinned)
+    #expect(space.compressionCandidate(coldThreshold: 255) == nil)
+    let unpinned = space.unpin(object, pageRange: 0..<1)
+    #expect(unpinned)
+
+    // Clone-shared pages are never candidates.
+    guard let clone = space.clone(object) else {
+      Issue.record("clone")
+      return
+    }
+    #expect(space.compressionCandidate(coldThreshold: 255) == nil)
+    let destroyedClone = space.destroy(clone)
+    #expect(destroyedClone)
+
+    // After unsharing and further aging, the page is a candidate again.
+    // (Pinning legitimately accessed it through the materialization path.)
+    space.ageResidentPages()
+    space.ageResidentPages()
+    space.ageResidentPages()
+    guard let coldAgain = space.compressionCandidate(coldThreshold: 31) else {
+      Issue.record("unshared cold candidate missing")
+      return
+    }
+    #expect(coldAgain.page == 0)
+
+    let destroyed = space.destroy(object)
+    #expect(destroyed)
+  }
+}

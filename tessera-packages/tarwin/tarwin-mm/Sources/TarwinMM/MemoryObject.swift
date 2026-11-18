@@ -67,6 +67,7 @@ public struct MemoryPageSlot {
   fileprivate var references = 0
   fileprivate var pins = 0
   fileprivate var dirty = false
+  fileprivate var accessAge: UInt8 = 0
   fileprivate var tags = InlineArray<512, UInt8>(repeating: 0)
   public init() {}
 }
@@ -211,6 +212,7 @@ public struct MemoryObjectSpace: ~Copyable {
     pages[page].references = 1
     pages[page].pins = 0
     pages[page].dirty = false
+    pages[page].accessAge = 255
     clearTags(page)
     zeroPage(page)
     return page
@@ -497,6 +499,10 @@ public struct MemoryObjectSpace: ~Copyable {
     )
   }
 
+  private func touch(_ page: Int) {
+    if page >= 0 { pages[page].accessAge = 255 }
+  }
+
   private func materialize(_ object: Int, page: Int) -> Int? {
     let entry = entryIndex(object, page: page)
     let old = entries[entry].page
@@ -506,7 +512,10 @@ public struct MemoryObjectSpace: ~Copyable {
       entries[entry].page = allocated
       return allocated
     }
-    if pages[old].references == 1 { return old }
+    if pages[old].references == 1 {
+      touch(old)
+      return old
+    }
     guard let copy = allocatePage() else { return nil }
     pagePointer(copy).copyMemory(from: pagePointer(old), byteCount: pageSize)
     pages[copy].tags = pages[old].tags
@@ -754,6 +763,55 @@ public struct MemoryObjectSpace: ~Copyable {
     return entries[entryIndex(object, page: page)].compressed != nil
   }
 
+  /// §13.6 coldness aging. The pressure monitor runs this scan on its aging
+  /// epoch; every access saturates a frame's age to 255 and each scan halves
+  /// it, so a frame turns cold after a bounded number of epochs without
+  /// access. Physical frames are never aged out of their fixed backing.
+  public borrowing func ageResidentPages() {
+    for i in pages.indices where pages[i].references != 0 {
+      pages[i].accessAge >>= 1
+    }
+  }
+
+  /// The fault handler and mapping installation paths report accesses the
+  /// kernel copy routines do not see.
+  public borrowing func noteAccess(_ handle: MemoryObjectHandle, page: Int) -> Bool {
+    guard let object = objectIndex(handle), page >= 0, page < objects[object].pages else {
+      return false
+    }
+    let resident = entries[entryIndex(object, page: page)].page
+    guard resident >= 0 else { return false }
+    touch(resident)
+    return true
+  }
+
+  /// Coldest compression candidate across the space: an exclusively owned,
+  /// unpinned resident page of an anonymous or clone object whose access age
+  /// is at most `coldThreshold`. Shared, pinned, compressed, swapped,
+  /// contiguous and physical pages are never candidates. Returns the object
+  /// handle and page index so the reclaim path can call `compressPage`.
+  public borrowing func compressionCandidate(coldThreshold: UInt8) -> (
+    handle: MemoryObjectHandle, page: Int
+  )? {
+    var best: (object: Int, page: Int, age: UInt8)? = nil
+    for object in objects.indices {
+      if objects[object].kind != .anonymous && objects[object].kind != .clone { continue }
+      for page in 0..<objects[object].pages {
+        let entry = entries[entryIndex(object, page: page)]
+        guard entry.page >= 0, entry.compressed == nil, entry.swapSlot < 0,
+          pages[entry.page].references == 1, pages[entry.page].pins == 0,
+          pages[entry.page].accessAge <= coldThreshold
+        else { continue }
+        if best == nil || pages[entry.page].accessAge < best!.age {
+          best = (object, page, pages[entry.page].accessAge)
+        }
+      }
+    }
+    guard let found = best else { return nil }
+    return (MemoryObjectHandle(slot: found.object, generation: objects[found.object].generation),
+      found.page)
+  }
+
   /// Opaque identity of one compressed entry, for §13.13 footprint
   /// accounting. A process integrator deduplicates these references across
   /// every object it owns and sums each distinct block's `storedBytes` once.
@@ -812,6 +870,7 @@ public struct MemoryObjectSpace: ~Copyable {
       let position = offset + index
       let page = position / pageSize
       let entry = entries[entryIndex(object, page: page)]
+      if entry.page >= 0 { touch(entry.page) }
       output[index] = entry.page < 0
         ? 0 : pagePointer(entry.page).load(fromByteOffset: position % pageSize, as: UInt8.self)
     }
