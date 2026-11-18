@@ -246,10 +246,10 @@ final class MptcpTests: XCTestCase {
       }
     }
     let t = MpTcpRst(transient: true, reason: 3).encode()
-    XCTAssertEqual(t, [0x21, 3])
+    XCTAssertEqual(t, [0x81, 3])
     // Wrong length, wrong subtype rejected; reserved flags ignored.
-    XCTAssertNil(MpTcpRst.decode([0x21][...]))
-    XCTAssertNil(MpTcpRst.decode([0x31, 0][...]))
+    XCTAssertNil(MpTcpRst.decode([0x81][...]))
+    XCTAssertNil(MpTcpRst.decode([0x20, 0][...]))
     var reserved = MpTcpRst(transient: false, reason: 2).encode()
     reserved[0] |= 0x0e
     XCTAssertEqual(MpTcpRst.decode(reserved[...]), MpTcpRst(transient: false, reason: 2))
@@ -338,6 +338,105 @@ final class MptcpTests: XCTestCase {
       sha256: referenceSha256)
     XCTAssertEqual(
       v6.map { String(format: "%02x", $0) }.joined(), "4136ae394c1ccabe")
+  }
+
+  // MARK: - MP_FAIL / MP_FASTCLOSE / fallback integrity
+
+  func testFailCodecRoundTripAndValidation() {
+    let f = MpFail(dataSequence: 0x0102_0304_0506_0708)
+    let body = f.encode()
+    XCTAssertEqual(body.count, 10)
+    XCTAssertEqual(body[0], 0x60)
+    XCTAssertEqual(body[1], 0)
+    XCTAssertEqual(Array(body[2..<10]), [1, 2, 3, 4, 5, 6, 7, 8])
+    XCTAssertEqual(MpFail.decode(body[...]), f)
+    // The DSN is always full width — no 32-bit form exists.
+    XCTAssertNil(MpFail.decode(Array(body[..<6])[...]))
+    var reserved = body
+    reserved[1] = 1
+    XCTAssertNil(MpFail.decode(reserved[...]))
+    reserved = body
+    reserved[0] = 0x61
+    XCTAssertNil(MpFail.decode(reserved[...]))
+  }
+
+  func testFastCloseCodecRoundTripAndValidation() {
+    let c = MpFastClose(receiverKey: 0xfedc_ba98_7654_3210)
+    let body = c.encode()
+    XCTAssertEqual(body.count, 10)
+    XCTAssertEqual(body[0], 0x70)
+    XCTAssertEqual(MpFastClose.decode(body[...]), c)
+    XCTAssertNil(MpFastClose.decode(Array(body[..<9])[...]))
+    var reserved = body
+    reserved[0] = 0x71
+    XCTAssertNil(MpFastClose.decode(reserved[...]))
+  }
+
+  func testDssChecksumMatchesIndependentComputation() {
+    // Independently computed with python3 struct over the Figure 10
+    // pseudo-header plus payload.
+    XCTAssertEqual(
+      mpDssChecksum(
+        dsn: 1000, subflowSequence: 0, dataLevelLength: 10,
+        payload: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+      0xe7f4)
+    XCTAssertEqual(
+      mpDssChecksum(
+        dsn: 0xffff_ffff_ffff_ffff, subflowSequence: 4_000_000_000, dataLevelLength: 1,
+        payload: [0xff]),
+      0xea91)
+    // Length zero — the infinite mapping — checksums the pseudo-header alone.
+    XCTAssertEqual(
+      mpDssChecksum(dsn: 1000, subflowSequence: 0, dataLevelLength: 0, payload: []),
+      0xfc17)
+  }
+
+  func testIntegrityHandshakeConfirmationLiftsDssMandate() {
+    var integrity = MpSubflowIntegrity(role: .initial)
+    XCTAssertTrue(integrity.dssMandatory)
+    // Handshake-only acks never confirm.
+    XCTAssertEqual(integrity.acknowledgment(hasDataAck: false, forData: false), .none)
+    XCTAssertTrue(integrity.dssMandatory)
+    XCTAssertEqual(integrity.acknowledgment(hasDataAck: true, forData: true), .dssConfirmed)
+    XCTAssertFalse(integrity.dssMandatory)
+    // After confirmation, missing DSS is no longer evidence.
+    XCTAssertEqual(integrity.acknowledgment(hasDataAck: false, forData: true), .none)
+  }
+
+  func testIntegrityMiddleboxStripDecisions() {
+    var initial = MpSubflowIntegrity(role: .initial)
+    // Data acked but no DSS data ack before confirmation: the initial
+    // subflow falls back to regular TCP behind an infinite mapping.
+    XCTAssertEqual(
+      initial.acknowledgment(hasDataAck: false, forData: true), .infiniteMappingFallback)
+    var joined = MpSubflowIntegrity(role: .joined)
+    // The same evidence on a joined subflow kills it with MP_TCPRST.
+    XCTAssertEqual(
+      joined.acknowledgment(hasDataAck: false, forData: true), .resetMiddleboxInterference)
+    // After either decision the machine is closed: no double decisions.
+    XCTAssertEqual(initial.acknowledgment(hasDataAck: false, forData: true), .none)
+    XCTAssertEqual(joined.unmappedDataExhausted(), .none)
+  }
+
+  func testIntegrityChecksumFailurePaths() {
+    var multi = MpSubflowIntegrity(role: .joined)
+    XCTAssertEqual(
+      multi.checksumFailure(at: 5000, singleSubflowContiguous: false),
+      .sendFail(dataSequence: 5000))
+    var single = MpSubflowIntegrity(role: .initial)
+    // Single subflow, contiguous in flight: infinite mapping fallback.
+    XCTAssertEqual(
+      single.checksumFailure(at: 5000, singleSubflowContiguous: true),
+      .infiniteMappingFallback)
+    var singleNonContiguous = MpSubflowIntegrity(role: .initial)
+    XCTAssertEqual(
+      singleNonContiguous.checksumFailure(at: 5000, singleSubflowContiguous: false),
+      .sendFail(dataSequence: 5000))
+  }
+
+  func testIntegrityUnmappedExhaustionResets() {
+    var integrity = MpSubflowIntegrity(role: .initial)
+    XCTAssertEqual(integrity.unmappedDataExhausted(), .resetMiddleboxInterference)
   }
 
 }
