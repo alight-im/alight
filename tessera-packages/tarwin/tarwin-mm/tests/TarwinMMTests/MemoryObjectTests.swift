@@ -1277,6 +1277,8 @@ private func withMemorySpace(
           // Uniform-byte pages keep verification exact: expected[p] is the
           // byte every sample of page p must hold, zero for a hole.
           var expected: [UInt8] = [0, 0, 0, 0]
+          var volatileOn = false
+          var purgeLost = false
           var rngState: UInt64 = 0x853c49e6748fea9b
           func nextRandom() -> UInt64 {
             rngState = rngState &* 6364136223846793005 &+ 1442695040888963407
@@ -1285,7 +1287,7 @@ private func withMemorySpace(
 
           var stepsRun = 0
           for step in 0..<400 {
-            let choice = nextRandom() % 9
+            let choice = nextRandom() % 10
             let page = Int(nextRandom() % 4)
             switch choice {
             case 0:
@@ -1329,11 +1331,17 @@ private func withMemorySpace(
                 #expect(destroyedClone)
               }
             case 5:
-              _ = space.reclaimStep(
+              let mechanism = space.reclaimStep(
                 compressedPool: &pool, ledger: &ledger, key: swapKey,
                 device: .laptop, coldThreshold: 200,
                 frameScratch: frameScratch, compressedScratch: compressedScratch,
                 swapOutput: sink, nonceScratch: nonceScratch, table: &table)
+              // A purge reverts every volatile page to a demand-zero hole in
+              // every backing state; the survival cross-check observes it.
+              if mechanism == .purgeVolatile && volatileOn {
+                for i in 0..<4 { expected[i] = 0 }
+                purgeLost = true
+              }
             case 6:
               // Backing-transparent pin cycle: restoration, pin and unpin
               // must leave the content model untouched.
@@ -1351,6 +1359,19 @@ private func withMemorySpace(
               // lz4: ownership converts in place, content is invariant.
               _ = space.recompressCompressedPage(
                 object, page: page, pool: &pool, scratch: untaggedScratch)
+            case 8:
+              if volatileOn {
+                // Survival must exactly match whether a purge was observed
+                // since the object was marked volatile.
+                let survived = space.markPurgeable(object, volatile: false)
+                #expect(survived == !purgeLost)
+                volatileOn = false
+                purgeLost = false
+              } else {
+                let marked = space.markPurgeable(object, volatile: true)
+                #expect(marked == true)
+                volatileOn = true
+              }
             default:
               space.ageResidentPages()
               pool.ageCompressedBlocks()

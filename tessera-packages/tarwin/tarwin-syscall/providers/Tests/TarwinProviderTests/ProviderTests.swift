@@ -824,6 +824,63 @@ final class ProviderTests: XCTestCase {
     // Unknown numbers are Unsupported.
     XCTAssertEqual(invoke(TarwinCall.threadKill, []).code, 10)
   }
+  func testThreadManagementWireValidationRightsAndOutcomeMapping() {
+    final class Context: ThreadManagementContext {
+      var operations: [(UInt64, UInt64, ThreadOperation)] = []
+      var next: ThreadApplyLookup = .applied(.ok)
+      func applyThread(named: UInt64, need: UInt64, operation: ThreadOperation) -> ThreadApplyLookup {
+        operations.append((named, need, operation))
+        return next
+      }
+    }
+    var calls = ThreadManagementCalls(context: Context())
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { calls.invoke(number: number, words: $0) }
+    }
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.threadSetQos), 2)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.threadSetRealtime), 4)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.threadKill), 1)
+    XCTAssertNil(calls.argumentCount(for: TarwinCall.threadId))
+
+    // Wire shape and value validation happen before any delegation.
+    XCTAssertEqual(invoke(TarwinCall.threadSetQos, [7]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.threadSetQos, [7, 6]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.threadSetQos, [7, UInt64(UInt32.max) + 1]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.threadSetRealtime, [7, 1, 1]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.threadSetRealtime, [7, 0, 0, 0]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.threadSetRealtime, [7, 10, 11, 11]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.threadSetRealtime, [7, 10, 9, 11]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.threadKill, []).code, 1)
+    XCTAssertTrue(calls.context.operations.isEmpty)
+
+    // Valid shapes pass through with Manage required, verbatim.
+    XCTAssertEqual(invoke(TarwinCall.threadSetQos, [7, 5]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.threadSetRealtime, [9, 100, 40, 60]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.threadSetRealtime, [9, 100, 0, 100]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.threadKill, [11]).status, 0)
+    XCTAssertEqual(calls.context.operations.count, 4)
+    XCTAssertEqual(calls.context.operations[0].0, 7)
+    XCTAssertEqual(calls.context.operations[0].1, TarwinRights.manage)
+    XCTAssertEqual(calls.context.operations[0].2, .setQos(5))
+    XCTAssertEqual(calls.context.operations[1].2, .setRealtime(period: 100, computation: 40, constraint: 60))
+    XCTAssertEqual(calls.context.operations[2].2, .setRealtime(period: 100, computation: 0, constraint: 100))
+    XCTAssertEqual(calls.context.operations[3].2, .kill)
+
+    // Every boundary outcome maps to its wire error.
+    for (lookup, code) in [
+      (ThreadApplyLookup.applied(.denied), UInt32(4)),
+      (.applied(.badState), 23),
+      (.invalidHandle, 2),
+      (.wrongType, 3),
+      (.accessDenied, 4),
+    ] {
+      calls.context.next = lookup
+      XCTAssertEqual(invoke(TarwinCall.threadKill, [11]).code, code)
+    }
+    // Unknown numbers are Unsupported.
+    XCTAssertEqual(invoke(TarwinCall.threadId, [7]).code, 10)
+  }
 }
+
 
 
