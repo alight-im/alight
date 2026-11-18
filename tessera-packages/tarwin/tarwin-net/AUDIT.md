@@ -23,9 +23,11 @@ within each section.
    implements it — no out-of-band indication, no urgent-mode sequencing. TCP
    in the spec is "RFC 9293 with …", so this is a divergence, not a boundary,
    unless the spec is amended.
-3. **TCP keepalive is absent.** RFC 9293 does not mandate it, but the §15
-   endpoint options (KeepAlive/Idle/Interval/Count) are spec surface with no
-   backing mechanism.
+3. **TCP keepalive mechanism exists (fixed this pass) but is not wired to
+   options.** `TcpConnection.keepalive` implements RFC 1122 §4.2.3.6 probes
+   (bare ACK one octet below SND.UNA, idle/interval/count, peer-death
+   timeout); it defaults off as the RFC requires. The §15 KeepAlive/Idle/
+   Interval/Count options have no composition path to it yet.
 4. **BBRv3 is not the default congestion control.** Spec: "BBRv3 by default,
    CUBIC selectable." Reality: cubic is the default and only wired control
    law beside opt-in Prague; `BbrControl` exists as a model but drives
