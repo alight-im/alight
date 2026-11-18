@@ -77,6 +77,11 @@ public struct ProcessLaunchContract: Equatable, Sendable {
   public let syscallRange: SyscallRange
   public let bootstrapChannel: UInt64
   public let startupHandles: UInt32
+  public let launchResource: UInt64
+  public let addressSpace: UInt64
+  public let handleTable: UInt64
+  public let processHandle: UInt64
+  public let launcherChannel: UInt64
 
   public init?(
     isa: TaskISA,
@@ -88,9 +93,14 @@ public struct ProcessLaunchContract: Equatable, Sendable {
     vscale: UInt16,
     syscallRange: SyscallRange,
     bootstrapChannel: UInt64,
-    startupHandles: UInt32
+    startupHandles: UInt32,
+    launchResource: UInt64,
+    addressSpace: UInt64,
+    handleTable: UInt64,
+    processHandle: UInt64,
+    launcherChannel: UInt64
   ) {
-    guard identity.process != 0, bootstrapChannel != 0,
+    guard identity.process != 0, bootstrapChannel != 0, launchResource != 0, addressSpace != 0, handleTable != 0, processHandle != 0, launcherChannel != 0,
       entitlements & ~entitlementCeiling == 0
     else { return nil }
     if memoryTagging != .disabled {
@@ -105,5 +115,10 @@ public struct ProcessLaunchContract: Equatable, Sendable {
     self.syscallRange = syscallRange
     self.bootstrapChannel = bootstrapChannel
     self.startupHandles = startupHandles
+    self.launchResource = launchResource
+    self.addressSpace = addressSpace
+    self.handleTable = handleTable
+    self.processHandle = processHandle
+    self.launcherChannel = launcherChannel
   }
 }
