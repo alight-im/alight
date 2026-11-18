@@ -136,7 +136,7 @@ public struct SwapSlot {
   fileprivate var counter: UInt32 = 0
   fileprivate var compressedBytes = 0
   fileprivate var logicalBytes = 0
-  fileprivate var tag: UInt8 = 0
+  fileprivate var tagged = false
   public init() {}
 }
 
@@ -152,7 +152,7 @@ public struct SwapLedger: ~Copyable {
     self.slots = slots
   }
 
-  public mutating func publish(compressedBytes: Int, logicalBytes: Int, tag: UInt8) -> Int? {
+  public mutating func publish(compressedBytes: Int, logicalBytes: Int, tagged: Bool) -> Int? {
     guard compressedBytes > 0, logicalBytes > 0, nextNonce != 0,
       let slot = slots.indices.first(where: { !slots[$0].active })
     else { return nil }
@@ -161,7 +161,7 @@ public struct SwapLedger: ~Copyable {
     slots[slot].counter = 1
     slots[slot].compressedBytes = compressedBytes
     slots[slot].logicalBytes = logicalBytes
-    slots[slot].tag = tag & 15
+    slots[slot].tagged = tagged
     nextNonce &+= 1
     return slot
   }
@@ -169,6 +169,16 @@ public struct SwapLedger: ~Copyable {
   public borrowing func nonce(_ slot: Int) -> UInt64? {
     guard slots.indices.contains(slot), slots[slot].active else { return nil }
     return slots[slot].nonce
+  }
+
+  /// Logical bytes include the packed per-granule tags when `tagged` is true.
+  /// The encrypted payload is the compressed frame itself; no separate or
+  /// truncated tag copy exists in swap metadata.
+  public borrowing func metadata(_ slot: Int) -> (
+    compressedBytes: Int, logicalBytes: Int, tagged: Bool
+  )? {
+    guard slots.indices.contains(slot), slots[slot].active else { return nil }
+    return (slots[slot].compressedBytes, slots[slot].logicalBytes, slots[slot].tagged)
   }
 
   public borrowing func retire(_ slot: Int) -> Bool {
