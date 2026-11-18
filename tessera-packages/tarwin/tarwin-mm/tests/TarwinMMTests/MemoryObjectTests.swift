@@ -1048,6 +1048,139 @@ private func withMemorySpace(
   }
 }
 
+@Test func reclaimStepFollowsMechanismOrder() {
+  withMemorySpace { space in
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 4)
+    var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 4)
+    let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+    let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+    let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+    let compressedScratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+    let swapOutputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+    defer {
+      keyMemory.deallocate()
+      nonceMemory.deallocate()
+      scratchMemory.deallocate()
+      compressedScratchMemory.deallocate()
+      swapOutputMemory.deallocate()
+    }
+    for i in 0..<32 { keyMemory[i] = UInt8(i &* 7 &+ 1) }
+    let keyBuffer = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+    guard let swapKey = BootSwapKey(key: keyBuffer) else {
+      Issue.record("key")
+      return
+    }
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+        swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+          guard var pool = CompressedSegment(identity: 71, storage: poolStorage, slots: slotBuffer)
+          else {
+            Issue.record("pool")
+            return
+          }
+          var ledger = SwapLedger(slots: swapSlotBuffer)
+          let frameScratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4224)
+          let compressedScratch = UnsafeMutableBufferPointer(
+            start: compressedScratchMemory, count: 4224)
+          let swapOutput = UnsafeMutableBufferPointer(start: swapOutputMemory, count: 4224)
+          let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+          var table = TestTable()
+
+          // Nothing to reclaim: exhausted is the jetsam precondition.
+          #expect(space.reclaimStep(
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              device: .laptop, coldThreshold: 255,
+              frameScratch: frameScratch, compressedScratch: compressedScratch,
+              swapOutput: swapOutput, nonceScratch: nonceScratch, table: &table) == .exhausted)
+
+          let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+          defer { inputMemory.deallocate() }
+          for i in 0..<4096 { inputMemory[i] = 0x71 }
+          let input = UnsafeRawBufferPointer(start: inputMemory, count: 4096)
+
+          // Volatile purge beats compression and swap.
+          guard let volatileObject = space.create(kind: .anonymous, pages: 1),
+            let ordinary = space.create(kind: .anonymous, pages: 1)
+          else {
+            Issue.record("create")
+            return
+          }
+          let volatileWrite = space.write(volatileObject, offset: 0, from: input)
+          let ordinaryWrite = space.write(ordinary, offset: 0, from: input)
+          let volatileMarked = space.markPurgeable(volatileObject, volatile: true)
+          #expect(volatileWrite && ordinaryWrite && volatileMarked == true)
+
+          // Age the ordinary page cold so it is a compression candidate.
+          space.ageResidentPages()
+          let purged = space.reclaimStep(
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              device: .laptop, coldThreshold: 127,
+              frameScratch: frameScratch, compressedScratch: compressedScratch,
+              swapOutput: swapOutput, nonceScratch: nonceScratch, table: &table)
+          #expect(purged == .purgeVolatile)
+
+          // Compression beats swap even when a cold compressed block exists:
+          // first compress the ordinary page, then cool it in the pool, then
+          // add a second cold resident page.
+          let compressedFirst = space.reclaimStep(
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              device: .laptop, coldThreshold: 127,
+              frameScratch: frameScratch, compressedScratch: compressedScratch,
+              swapOutput: swapOutput, nonceScratch: nonceScratch, table: &table)
+          let ordinaryBacking = space.faultBacking(ordinary, page: 0)
+          #expect(compressedFirst == .compress && ordinaryBacking == .compressed)
+
+          pool.ageCompressedBlocks()
+          guard let second = space.create(kind: .anonymous, pages: 1) else {
+            Issue.record("create second")
+            return
+          }
+          let secondWrite = space.write(second, offset: 0, from: input)
+          #expect(secondWrite)
+          space.ageResidentPages()
+          let compressedSecond = space.reclaimStep(
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              device: .laptop, coldThreshold: 127,
+              frameScratch: frameScratch, compressedScratch: compressedScratch,
+              swapOutput: swapOutput, nonceScratch: nonceScratch, table: &table)
+          #expect(compressedSecond == .compress)
+
+          // Only cold compressed blocks remain: swap on a laptop, never on a
+          // phone.
+          pool.ageCompressedBlocks()
+          let phoneStep = space.reclaimStep(
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              device: .phone, coldThreshold: 127,
+              frameScratch: frameScratch, compressedScratch: compressedScratch,
+              swapOutput: swapOutput, nonceScratch: nonceScratch, table: &table)
+          #expect(phoneStep == .exhausted)
+          let swapped = space.reclaimStep(
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              device: .laptop, coldThreshold: 127,
+              frameScratch: frameScratch, compressedScratch: compressedScratch,
+              swapOutput: swapOutput, nonceScratch: nonceScratch, table: &table)
+          #expect(swapped == .swap)
+
+          // After everything swapped or compressed-cold, the pool warms the
+          // remaining block? No: swap does not refresh age, so further steps
+          // keep swapping until no private compressed candidates remain.
+          let final = space.reclaimStep(
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              device: .laptop, coldThreshold: 127,
+              frameScratch: frameScratch, compressedScratch: compressedScratch,
+              swapOutput: swapOutput, nonceScratch: nonceScratch, table: &table)
+          #expect(final == .swap || final == .exhausted)
+
+          _ = space.destroy(volatileObject, compressedPool: &pool, swapLedger: &ledger)
+          _ = space.destroy(ordinary, compressedPool: &pool, swapLedger: &ledger)
+          _ = space.destroy(second, compressedPool: &pool, swapLedger: &ledger)
+        }
+      }
+    }
+  }
+}
+
 @Test func reclaimOrderingAndCandidateScans() {
   // §13.10.3 order: purge, compression, swap where allowed, then jetsam.
   #expect(reclaimMechanism(
