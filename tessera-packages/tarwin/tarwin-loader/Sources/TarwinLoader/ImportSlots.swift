@@ -40,6 +40,21 @@ extension ELFReader {
     } else {
       guard tls.count == 0 else { return false }
     }
+    let features = directory[.features]
+    switch findSection(".tirfeat", programs: image.programHeaders, use: .relro) {
+    case .invalid: return false
+    case .absent:
+      guard features.count == 0 else { return false }
+    case .found(let featureBytes):
+      guard UInt64(featureBytes.file.count) == UInt64(features.count),
+        imageContains(UInt64.max, featureBytes.address, UInt64(featureBytes.file.count))
+      else { return false }
+      var c = cursor(features)
+      for i in 0..<featureBytes.file.count {
+        guard let h = c.take(8), u64(h) == featureBytes.address + UInt64(i), c.text() != nil
+        else { return false }
+      }
+    }
     let area: ELFSection
     switch findSection(".tirimport", programs: image.programHeaders, use: .relro) {
     case .invalid: return false
