@@ -40,6 +40,12 @@ public final class NetPump {
   /// composition's rendering of these transitions.
   private var states: [UInt64: TcpState] = [:]
   private var transitions: [(id: UInt64, from: TcpState, to: TcpState)] = []
+  /// Registered UDP mailboxes by koid, scanned in input-demux order.
+  private var mailboxes: [UInt64: UdpMailbox] = [:]
+  private var mailboxOrder: [UInt64] = []
+  /// UDP pacing state by flow hash: datagrams have no connection object,
+  /// but the fair queue still needs per-flow departure spacing.
+  private var udpPacers: [UInt64: FlowPacer] = [:]
   private var listeners: [UInt64: ListenerBox] = [:]
   private var nextListenerOrdinal: UInt64 = 0
   /// Listener ids carry the top bit so they can never collide with
@@ -381,4 +387,74 @@ public final class NetPump {
     rearm(id)
     return disposition
   }
+  // MARK: - UDP integration
+
+  /// Register a mailbox for input demux. Keyed by koid; order of
+  /// registration is demux order.
+  public func addMailbox(_ mailbox: UdpMailbox) {
+    if mailboxes[mailbox.koid] == nil { mailboxOrder.append(mailbox.koid) }
+    mailboxes[mailbox.koid] = mailbox
+  }
+
+  public func removeMailbox(_ koid: UInt64) {
+    mailboxes[koid] = nil
+    mailboxOrder.removeAll { $0 == koid }
+  }
+
+  /// Inbound UDP demux: offer the validated wire packet to each mailbox in
+  /// registration order. The first non-ignored admission ends the scan.
+  @discardableResult
+  public func inputDatagram(
+    _ ip: [UInt8], interface: UInt32, epoch: UInt64, at now: UInt64,
+    permit: (UInt64, UInt32, [UInt8]) -> Bool
+  ) -> DatagramAdmission {
+    for koid in mailboxOrder {
+      guard let mailbox = mailboxes[koid] else { continue }
+      let result = mailbox.input(ip, interface: interface, epoch: epoch, at: now, permit: permit)
+      if result != .ignored { return result }
+    }
+    return .ignored
+  }
+
+  /// Paced UDP egress: encode and publish through the same departure-time
+  /// machinery as TCP. The flow key carries pacing state across datagrams
+  /// of the same 5-tuple even though no connection object exists.
+  /// `NetEgress.connection` is zero: no owning connection.
+  @discardableResult
+  public func sendDatagram(
+    _ route: UdpRoute, _ payload: [UInt8], at now: UInt64, background: Bool = false,
+    publish: (NetEgress) -> Bool
+  ) -> OutputResult {
+    let result = udpOutput(route, payload)
+    guard case .packet(let bytes) = result else { return result }
+    let flow = flowKey(
+      family: route.family, source: route.source, destination: route.destination,
+      sourcePort: route.sourcePort, destinationPort: route.destinationPort,
+      transportProtocol: 17)
+    var pacer = udpPacers[flow] ?? FlowPacer()
+    let notBefore = pacer.schedule(bytes: UInt32(bytes.count), now: now)
+    udpPacers[flow] = pacer
+    // A refused publication drops the datagram — legitimate UDP semantics:
+    // datagrams are unreliable by contract and the caller cannot act on the
+    // loss, so the encoded packet stands as the result either way.
+    _ = publish(
+      NetEgress(connection: 0, bytes: bytes, notBefore: notBefore, flow: flow, background: background))
+    return .packet(bytes)
+  }
+
+  /// Shape a UDP flow's departure spacing (bytes per second). Zero — the
+  /// default — means unpaced. Composition policy decides which flows earn
+  /// shaping; the transport offers none on its own.
+  public func setDatagramRate(
+    source: [UInt8], destination: [UInt8], sourcePort: UInt16, destinationPort: UInt16,
+    bytesPerSecond: UInt64
+  ) {
+    let flow = flowKey(
+      family: source.count == 4 ? .v4 : .v6, source: source, destination: destination,
+      sourcePort: sourcePort, destinationPort: destinationPort, transportProtocol: 17)
+    var pacer = udpPacers[flow] ?? FlowPacer()
+    pacer.setRate(bytesPerSecond)
+    udpPacers[flow] = pacer
+  }
+
 }

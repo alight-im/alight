@@ -89,7 +89,7 @@ wiring new) and PMTUD feeding `path.mss` downward.
    listeners integrate into the same cycle — registration, paced SYN/ACK
    egress, deadline-driven retransmission through the shared timer queue,
    promotion inserting established connections into the table with accept
-   notification. Remaining: UDP integration, interface queue publication.
+   notification. UDP integrated: mailbox registration and input demux, paced datagram egress with per-flow shaping. Remaining: interface queue publication.
 3. Endpoint connect plumbing + option map
 4. ~~ICMP error demux + PMTUD~~ done (NetPump.inputIcmpError, reduceMtu)
 5. UDP offload integration (capabilities-gated)
