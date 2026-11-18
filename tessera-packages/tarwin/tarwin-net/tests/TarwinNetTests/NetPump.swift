@@ -510,3 +510,119 @@ final class NetPumpUdpTests: XCTestCase {
     XCTAssertEqual(pump.inputDatagram(ip, interface: 5, epoch: 1, at: 21) { _, _, _ in true }, .ignored)
   }
 }
+
+final class NetPumpWireTests: XCTestCase {
+  private let local: [UInt8] = [192, 0, 2, 2], peer: [UInt8] = [192, 0, 2, 1]
+
+  private func connection() -> TcpConnection {
+    let path = TcpPath(
+      local: local, remote: peer, localPort: 0x8144, remotePort: 80, mtu: 1500)!
+    return TcpConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 3)!
+  }
+
+  private func wireInput(
+    _ pump: NetPump, _ packet: [UInt8], at now: UInt64
+  ) -> NetPump.WireInput {
+    let sink = BoxSink()
+    return pump.inputWire(
+      packet, interface: 5, epoch: 9, mtu: 1500, at: now,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { _ in }, datagramPermit: { _, _, _ in true }, publish: { e in sink.publish(e) })
+  }
+
+  /// Wrap a payload in a v4 header with correct checksum.
+  private func v4Wrap(_ proto: UInt8, _ payload: [UInt8], src: [UInt8], dst: [UInt8]) -> [UInt8] {
+    let total = 20 + payload.count
+    var ip: [UInt8] = [
+      0x45, 0, UInt8(total >> 8), UInt8(total & 0xff), 0, 0, 0x40, 0, 64, proto, 0, 0,
+    ]
+    ip += src + dst
+    // IPv4 header checksum: ones-complement sum of the 20-byte header.
+    var sum: UInt32 = 0
+    for i in stride(from: 0, to: 20, by: 2) {
+      sum += UInt32(ip[i]) << 8 | UInt32(ip[i + 1])
+    }
+    while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    let check = 0xffff ^ sum
+    ip[10] = UInt8(check >> 8)
+    ip[11] = UInt8(check & 0xff)
+    return ip + payload
+  }
+
+  func testTcpToEstablishedConnection() {
+    let pump = NetPump(capacity: 4)
+    let id = pump.add(connection())!
+    let sink = BoxSink()
+    pump.connect(id, at: 0) { e in sink.publish(e) }
+    let syn = tcpSegment(wire(70, [], flags: 18, ack: 1001, window: 64))!
+    XCTAssertTrue(pump.input(syn, at: 1))
+    // A bare wire ACK packet for the connection routes as .connection.
+    let ack = wire(71, [], flags: 16, ack: 1001, window: 64)
+    XCTAssertEqual(wireInput(pump, ack, at: 2), .connection)
+  }
+
+  func testSynToListenerViaWire() {
+    let pump = NetPump(capacity: 4)
+    _ = pump.addListener(
+      TcpListener(
+        serverEntitled: true, local: local, port: 80, interface: 5, epoch: 9, backlog: 4,
+        receiveBytes: 64)!)
+    // wire() emits 192.0.2.1:80 → 192.0.2.2:0x8144 — not our listener. Build
+    // a SYN directly for port 80 instead.
+    // SYN from peer:0x9000 to local:80 — the listener's port.
+    let back = TcpPath(local: peer, remote: local, localPort: 0x9000, remotePort: 80, mtu: 1500)!
+    let synPacket = back.encode(500, 0, 2, 4, [], [])
+    XCTAssertEqual(wireInput(pump, synPacket, at: 3), .listener)
+  }
+
+  func testTcpToNothingIsUndeliverable() {
+    let pump = NetPump(capacity: 4)
+    let ack = wire(71, [], flags: 16, ack: 1001, window: 64)
+    XCTAssertEqual(wireInput(pump, ack, at: 2), .undeliverable)
+  }
+
+  func testUdpDatagramViaWire() {
+    let pump = NetPump(capacity: 4)
+    var binding = UdpEndpoint(process: 7, family: .v4, port: 9, limit: 1)
+    binding.local = local
+    let box = UdpMailbox(koid: 99, binding: binding, interface: 5, epoch: 9, packets: 2, bytes: 4096)!
+    pump.addMailbox(box)
+    let inbound = UdpRoute(
+      family: .v4, source: peer, destination: local, sourcePort: 0x1234, destinationPort: 9,
+      hops: 64, mtu: 1500)
+    guard case .packet(let ip) = udpOutput(inbound, [1, 2]) else { return XCTFail() }
+    XCTAssertEqual(wireInput(pump, ip, at: 4), .datagram(.queued))
+  }
+
+  func testIcmpErrorViaWire() {
+    let pump = NetPump(capacity: 4)
+    let id = pump.add(connection())!
+    let sink = BoxSink()
+    pump.connect(id, at: 0) { e in sink.publish(e) }
+    let syn = tcpSegment(wire(70, [], flags: 18, ack: 1001, window: 64))!
+    XCTAssertTrue(pump.input(syn, at: 1))
+    // Build an ICMP frag-needed error quoting one of our own sent packets.
+    let original = wire(1001, [1, 2, 3], flags: 24, ack: 71, window: 64)
+    // The original must be from OUR tuple perspective: source local:0x8144.
+    // wire() is peer→local, so flip it: encode directly instead.
+    let ours = TcpPath(local: local, remote: peer, localPort: 0x8144, remotePort: 80, mtu: 1500)!
+    let originalPacket = ours.encode(1001, 71, 24, 64, [], [1, 2, 3])
+    var body = [UInt8](repeating: 0, count: 8 + originalPacket.count)
+    XCTAssertNotNil(
+      icmpErrorEncode(&body, at: 0, v6: false, kind: .fragmentationNeeded(mtu: 500), original: originalPacket[...]))
+    let packet = v4Wrap(1, body, src: peer, dst: local)
+    _ = original
+    XCTAssertEqual(wireInput(pump, packet, at: 5), .icmpError(.mtuReduced(460)))
+  }
+
+  func testUnknownProtocolUndeliverableGarbageMalformed() {
+    let pump = NetPump(capacity: 4)
+    let gre = v4Wrap(47, [0, 0, 0, 0], src: peer, dst: local)
+    XCTAssertEqual(wireInput(pump, gre, at: 6), .undeliverable)
+    XCTAssertEqual(wireInput(pump, [1, 2, 3], at: 6), .malformed)
+    // TCP packet with corrupted checksum is malformed, not undeliverable.
+    var corrupted = wire(71, [], flags: 16, ack: 1001, window: 64)
+    corrupted[30] ^= 0xff  // flip a TCP header byte past the IP header
+    XCTAssertEqual(wireInput(pump, corrupted, at: 6), .malformed)
+  }
+}
