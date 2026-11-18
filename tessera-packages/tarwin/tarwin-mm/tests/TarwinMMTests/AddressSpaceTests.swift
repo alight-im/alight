@@ -223,6 +223,53 @@ import Testing
   }
 }
 
+@Test func pageSizeMismatchedSpacesNeverMap() {
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 1)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 4)
+  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 4)
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: 4 * 4096, alignment: 4096)
+  defer { backing.deallocate() }
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageSlots.withUnsafeMutableBufferPointer { pages in
+        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 4 * 4096)
+        // 4 KiB object space against a 16 KiB aarch64 address space: one
+        // architecture has one page size, so mapping must fail closed. The
+        // object extent is exactly 16 KiB, so alignment and extent checks
+        // alone would pass; only the page-size consistency guard rejects it.
+        guard let memory = MemoryObjectSpace(
+          objects: objects, entries: entries, pages: pages, bytes: bytes,
+          pageCapacity: 4, pageSize: 4096),
+          let data = memory.create(kind: .anonymous, pages: 4)
+        else {
+          Issue.record("objects")
+          return
+        }
+        var mappingSlots = [MappingRecord](repeating: MappingRecord(), count: 1)
+        var reservationSlots = [ReservationRecord](repeating: ReservationRecord(), count: 1)
+        mappingSlots.withUnsafeMutableBufferPointer { mappings in
+          reservationSlots.withUnsafeMutableBufferPointer { reservations in
+            guard let user = UserAddressSpace(
+              mappings: mappings, reservations: reservations, architecture: .aarch64,
+              userBits: 47)
+            else {
+              Issue.record("user space")
+              return
+            }
+            let mapped = user.map(
+              space: memory, object: data, objectOffset: 0, size: 16384,
+              fixedBase: nil, dynamicBase: UInt64(1) << 42, protection: .readWrite,
+              executeRight: false)
+            #expect(mapped == nil)
+            let destroyed = memory.destroy(data)
+            #expect(destroyed)
+          }
+        }
+      }
+    }
+  }
+}
+
 @Test func largePagePromotionRules() {
   let twoMiB = UInt64(2 * 1024 * 1024)
   #expect(canPromoteLargePage(
