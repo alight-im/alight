@@ -1,0 +1,81 @@
+# tarwin-net composition layer — skeleton design
+
+Lane ownership granted seq 442. This document fixes the object model before
+code; each section names the mechanism modules it composes. Spec sources:
+Tarwin.md §21.2/§21.4/§21.5, DeviceKit.md §11.2, LibTessera.md §15.
+
+## 1. Interface object model
+
+`NetInterface` — kernel object per registered driver interface. State:
+- identity: hardware address, MTU range, interface index, epoch counter
+  (increments on driver restart; every dependent object keys off it —
+  NeighborTable, reassembler, listener bindings already epoch-aware)
+- capabilities: checksum/TSO/GRO/VLAN offloads as declared by the driver
+  (DeviceKit §11.2 registration); **new**: offload enumeration struct, since
+  today checksum is software-always and `UdpOffload` is unwired
+- queues: one TX/RX ring pair per hardware queue (`InterfaceTx`, `RxRing`
+  mechanism exists); RSS hashing/steering is composition-new
+- addresses: assigned v4/v6 addresses with lifetimes from `RouterDiscovery`
+  (SLAAC) and DHCP (user space, arrives via service)
+- link state and speed, statistics counters
+
+Composition decisions:
+1. One `NetInterface` object per driver registration; the network service
+   (policy owner) references interfaces by index.
+2. Epoch discipline is already the mechanism convention — composition only
+   serializes epoch bump + dependent-state discard.
+3. Loopback is a `NetInterface` with no driver rings — required for the
+   ≤ 8 µs TCP target (§21.6) and `tessera.network.local` enforcement.
+
+## 2. Endpoint plumbing
+
+`Endpoint` objects per LibTessera §15: create/bind/listen/accept/connect/
+send/receive/sendTo/receiveFrom/sendMany/receiveMany/shutdown/options.
+Composition wiring over existing mechanism:
+- accept: `TcpListener` + `TcpService` + `EndpointAccept` (exists)
+- stream I/O: `EndpointSend`/`EndpointReceive`/`EndpointShutdown` (exists)
+- datagram: `DatagramSend`/`DatagramReceive`/batch (exists)
+- connect: `TcpConnection` active open + UDP default-peer binding
+  (mechanism exists; connect completion plumbing is new)
+- options → mechanism map (AUDIT.md finding 13): NoDelay controls cork,
+  KeepAlive×4 → `TcpConnection.keepalive` (landed), Ttl/HopLimit → egress,
+  Multicast* exist, ReceiveTimestamps exist, TcpUserTimeout → retry budget,
+  BindToInterface → route constraint, Broadcast → UDP flag + route check,
+  DualStack/IpV6Only/ReuseAddress → binding table policy
+- entitlement checks at create/bind/listen per §21.3
+- `EndpointInfo` topic: state enum + byte counters (new per-connection fields)
+
+## 3. Pacing enforcement
+
+The reason this lane owns composition: BBRv3/Prague/fair-queuing all gate on
+departure-time enforcement. Design:
+- `InterfaceTx` already honors `notBefore` per packet and fair-queues per
+  flow with background yield (mechanism, tested)
+- composition supplies departure times: congestion control produces a rate
+  → per-packet `notBefore = max(now, lastDeparture + len/rate)`; cubic
+  derives pacing from cwnd/srtt (Linux-style 1.25x headroom decision TBD),
+  Prague from its control law, BBRv3 from its model pacing_gain
+- flow identity for fair queuing: 5-tuple hash, composition-owned
+- QUIC per-packet transmit time passes through unchanged (§21.5)
+- enforcement point: the pump loop composition drives — interface objects
+  serialize connection pumps, timer wheel feeds RTO/persist/TLP/keepalive/
+  cork deadlines
+
+## 4. Composition runtime shape
+
+Single serialized network task per interface generation (matches the
+mechanism layer's caller-serializes convention). Input path: RX ring →
+checksum/protocol demux → reassembly (`IpReassembler`) → ICMP (`Icmp`) /
+TCP (`TcpConnection.input`) / UDP (`UdpInput`) / ICMPv6-ND (`Neighbors`) —
+with ICMP errors demuxed to endpoints by embedded tuple (mechanism landed,
+wiring new) and PMTUD feeding `path.mss` downward.
+
+## 5. Implementation order
+
+1. Interface object + loopback + offload capability struct
+2. Pump/timer runtime + pacing enforcement (unblocks BBRv3 wiring)
+3. Endpoint connect plumbing + option map
+4. ICMP error demux + PMTUD
+5. UDP offload integration (capabilities-gated)
+6. RSS input steering
+7. MPTCP composition (largest; has its own design round)
