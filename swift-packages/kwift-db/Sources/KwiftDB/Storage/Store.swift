@@ -34,6 +34,15 @@ public actor Store {
   var maintenanceWake: AsyncStream<Void>.Continuation?
   /// Where each level's next compaction starts, so levels compact round-robin.
   var compactionPointers: [Int: [UInt8]] = [:]
+  /// Damaged tables by file number, found when opening, compacting or
+  /// scrubbing (``StorageDamage``).
+  var damage: [String: StorageDamage] = [:]
+  /// Damage found while opening, published to the first events subscriber.
+  var openingDamage: [StorageDamage] = []
+  /// Where ``storageEvents()`` delivers; nil until someone subscribes.
+  var eventContinuation: AsyncStream<StorageEvent>.Continuation?
+  /// The last table number a scrub read, so the scrub walks every table.
+  var scrubCursor: DatabaseUInt?
 
   /// Opens an existing database directory or creates a new one.
   ///
@@ -98,11 +107,27 @@ public actor Store {
 
     var recoveredManifest = try ManifestFile.load(from: directory)
     var recoveredTables: [SortedTable] = []
+    var foundDamage: [StorageDamage] = []
     do {
+      // A damaged table must not stop the database opening: one with an
+      // unreadable filter is read without it, and one that cannot be read at
+      // all stays in place as unavailable, so reads reaching its keys fail.
       for record in recoveredManifest.tables {
-        recoveredTables.append(
-          try SortedTable.open(record: record, at: Self.tableURL(directory, number: record.number))
-        )
+        let url = Self.tableURL(directory, number: record.number)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+          let reason = "table file \(url.lastPathComponent) is missing"
+          recoveredTables.append(.unavailable(record: record, reason: reason))
+          foundDamage.append(StorageDamage(record, kind: .unavailable, reason: reason))
+          continue
+        }
+        do {
+          let table = try SortedTable.open(record: record, at: url, toleratingFilter: true)
+          if let failure = table.filterFailure { foundDamage.append(StorageDamage(record, kind: .filter, reason: failure)) }
+          recoveredTables.append(table)
+        } catch KwiftDBError.corruptStorage(let reason) {
+          recoveredTables.append(.unavailable(record: record, reason: reason))
+          foundDamage.append(StorageDamage(record, kind: .unavailable, reason: reason))
+        }
       }
     } catch {
       for table in recoveredTables { try? table.close() }
@@ -153,6 +178,8 @@ public actor Store {
     memory = recoveredMemory
     memoryLogs = logNumbers.isEmpty ? [recoveredManifest.log] : logNumbers
     tables = Self.newestFirst(recoveredTables)
+    damage = Dictionary(foundDamage.map { ($0.table, $0) }, uniquingKeysWith: { first, _ in first })
+    openingDamage = foundDamage
   }
 
   /// Reads the value visible for `key` at the current store sequence.

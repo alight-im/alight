@@ -13,17 +13,60 @@ extension Store {
     maintenanceWake = wake
     defer { maintenanceWake = nil }
     wake.yield()
+    // A failed job must not end upkeep, and with it the service that runs
+    // it: corrupt inputs are found and left alone from then on, and any
+    // other failure is reported and retried after a growing pause.
+    var pause = Duration.seconds(30)
     for await _ in wakes {
       while let job = try nextJob() {
-        let written = try await job.runConcurrently()
-        try install(job, written: written)
+        do {
+          let written = try await job.runConcurrently()
+          try install(job, written: written)
+          pause = .seconds(30)
+        } catch is CancellationError {
+          throw CancellationError()
+        } catch {
+          try discardOutputs(of: job)
+          if case .compact(let inputs, _) = job.work, case KwiftDBError.corruptStorage = error,
+             !locateDamage(in: inputs).isEmpty {
+            continue
+          }
+          reportMaintenanceFailure(operation: job.operationName, error: error, retryAfterSeconds: Int(pause.components.seconds))
+          try await Task.sleep(for: pause)
+          pause = min(pause * 2, .seconds(600))
+        }
       }
     }
   }
 
+  /// Removes whatever files a failed job wrote under its reserved numbers;
+  /// none of them is in the manifest.
+  private func discardOutputs(of job: MaintenanceJob) throws {
+    let installed = Set(manifest.tables.map(\.number))
+    for number in job.numbers where !installed.contains(number) {
+      try removeFile(Self.tableURL(directory, number: number))
+    }
+  }
+
   /// Runs every pending job on the actor, for a store no `maintain()` serves.
+  ///
+  /// A failing job never fails the write that triggered it: corrupt inputs
+  /// are found and left alone, and any other failure is reported and left
+  /// for the next write to retry.
   func maintainHere() throws {
-    while let job = try nextJob() { try install(job, written: try job.run()) }
+    while let job = try nextJob() {
+      do {
+        try install(job, written: try job.run())
+      } catch {
+        try discardOutputs(of: job)
+        if case .compact(let inputs, _) = job.work, case KwiftDBError.corruptStorage = error,
+           !locateDamage(in: inputs).isEmpty {
+          continue
+        }
+        reportMaintenanceFailure(operation: job.operationName, error: error, retryAfterSeconds: 0)
+        return
+      }
+    }
   }
 
   /// The next upkeep: the oldest frozen memory table, else the most crowded
@@ -35,6 +78,7 @@ extension Store {
     }
     guard let level = crowdedLevel() else { return nil }
     let inputs = compactionInputs(level: level)
+    guard !inputs.contains(where: compactionBlocked) else { return nil }
     guard !inputs.isEmpty else { return nil }
     let target = level + 1
     let selected = Set(inputs.map(\.record.number))
@@ -111,7 +155,12 @@ extension Store {
     if level == 0 {
       sources = tables.filter { $0.record.level == 0 }
     } else {
-      let candidates = tables.filter { $0.record.level == level }
+      // A damaged table, or one whose merge would read a damaged table,
+      // waits for its salvage; the level's other tables still compact.
+      let candidates = tables.filter { $0.record.level == level && !compactionBlocked($0) }
+        .filter { candidate in
+          !tables.contains { $0.record.level == level + 1 && compactionBlocked($0) && $0.record.overlaps(candidate.record.smallest, candidate.record.largest) }
+        }
         .sorted { $0.record.smallest.lexicographicallyPrecedes($1.record.smallest) }
       let after = compactionPointers[level]
       guard let next = candidates.first(where: { after.map($0.record.smallest.lexicographicallyPrecedes) == false && $0.record.smallest != after })
