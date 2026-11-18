@@ -1551,6 +1551,128 @@ private func withMemorySpace(
   }
 }
 
+@Test func sixteenKiBPageObjectsCompressSwapAndCloneEndToEnd() {
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 3)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 6)
+  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 4)
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: 4 * 16384, alignment: 16384)
+  defer { backing.deallocate() }
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageSlots.withUnsafeMutableBufferPointer { pageBuffer in
+        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 4 * 16384)
+        guard let space = MemoryObjectSpace(
+          objects: objects, entries: entries, pages: pageBuffer, bytes: bytes,
+          pageCapacity: 2, pageSize: 16384)
+        else {
+          Issue.record("16 KiB space")
+          return
+        }
+        guard let object = space.create(kind: .anonymous, pages: 1) else {
+          Issue.record("create")
+          return
+        }
+        let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 16384)
+        defer { inputMemory.deallocate() }
+        for i in 0..<16384 { inputMemory[i] = 0x2e }
+        let written = space.write(
+          object, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 16384))
+        var tagsOk = written
+        for granule in [0, 511, 1023] {
+          tagsOk = space.setMemoryTag(object, page: 0, granule: granule, tag: 11) && tagsOk
+        }
+        #expect(tagsOk)
+
+        var compressedBytes = [UInt8](repeating: 0, count: 16384)
+        var compressedSlots = [CompressedSlot](repeating: .init(), count: 3)
+        var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 3)
+        let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+        let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+        let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 16896)
+        let secondScratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 16896)
+        let storeMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 3 * 16896)
+        defer {
+          keyMemory.deallocate()
+          nonceMemory.deallocate()
+          scratchMemory.deallocate()
+          secondScratchMemory.deallocate()
+          storeMemory.deallocate()
+        }
+        for i in 0..<32 { keyMemory[i] = UInt8(truncatingIfNeeded: i &* 3 &+ 5) }
+        for i in 0..<(3 * 16896) { storeMemory[i] = 0 }
+        let keyBuffer = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+        guard let swapKey = BootSwapKey(key: keyBuffer) else {
+          Issue.record("key")
+          return
+        }
+        compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+          compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+            swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+              guard var pool = CompressedSegment(
+                identity: 131, storage: poolStorage, slots: slotBuffer)
+              else {
+                Issue.record("16 KiB pool")
+                return
+              }
+              var ledger = SwapLedger(slots: swapSlotBuffer)
+              let frameScratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 16896)
+              let compressedScratch = UnsafeMutableBufferPointer(
+                start: secondScratchMemory, count: 16896)
+              let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+              let sink: SwapFrameSink = { slot in
+                slot >= 0 && slot < 3
+                  ? UnsafeMutableBufferPointer(start: storeMemory + slot * 16896, count: 16896)
+                  : nil
+              }
+              let source: SwapFrameSource = { slot in
+                slot >= 0 && slot < 3
+                  ? UnsafeRawBufferPointer(start: storeMemory + slot * 16896, count: 16896) : nil
+              }
+
+              var table = TestTable()
+              let compressed = space.compressPage(
+                object, page: 0, tagged: true, scratch: frameScratch, pool: &pool, table: &table)
+              #expect(compressed)
+
+              // Clone survival after owner destruction, then swap the clone
+              // page out and restore it through the transparent read.
+              guard let clone = space.clone(object, compressedPool: &pool) else {
+                Issue.record("clone")
+                return
+              }
+              let originalDestroyed = space.destroy(object, compressedPool: &pool)
+              #expect(originalDestroyed)
+              let swappedOut = space.swapOutCompressedPage(
+                clone, page: 0, ledger: &ledger, key: swapKey, pool: &pool,
+                compressedScratch: compressedScratch, swapOutput: sink,
+                nonceScratch: nonceScratch)
+              #expect(swappedOut)
+
+              let outputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 16384)
+              defer { outputMemory.deallocate() }
+              for i in 0..<16384 { outputMemory[i] = 0 }
+              let output = UnsafeMutableRawBufferPointer(start: outputMemory, count: 16384)
+              let fullRead = space.read(
+                clone, offset: 0, into: output,
+                frameScratch: frameScratch, compressedPool: &pool,
+                ledger: &ledger, key: swapKey, swapInput: source,
+                compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+              #expect(fullRead)
+              #expect(outputMemory[0] == 0x2e && outputMemory[16383] == 0x2e)
+              for granule in [0, 511, 1023] {
+                let tag = space.memoryTag(clone, page: 0, granule: granule)
+                #expect(tag == 11)
+              }
+              let destroyedClone = space.destroy(clone, compressedPool: &pool, swapLedger: &ledger)
+              #expect(destroyedClone)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 @Test func reclaimStepFollowsMechanismOrder() {
   withMemorySpace { space in
     var compressedBytes = [UInt8](repeating: 0, count: 4096)
