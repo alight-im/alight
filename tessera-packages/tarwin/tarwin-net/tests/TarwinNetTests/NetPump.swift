@@ -509,6 +509,63 @@ final class NetPumpUdpTests: XCTestCase {
     pump.removeMailbox(99)
     XCTAssertEqual(pump.inputDatagram(ip, interface: 5, epoch: 1, at: 21) { _, _, _ in true }, .ignored)
   }
+
+  // MARK: - UDP train egress
+
+  func testTrainExpandsIntoValidPacedSegments() {
+    let pump = NetPump(capacity: 4)
+    let sink = BoxSink()
+    // 3000 bytes over segmentSize 1000 → three segments, each its own
+    // checksummed wire packet.
+    guard
+      case .packets(let packets) = pump.sendDatagramTrain(
+        route(), [UInt8](repeating: 5, count: 3000), segmentSize: 1000, at: 50,
+        publish: { e in sink.publish(e) })
+    else { return XCTFail() }
+    XCTAssertEqual(packets.count, 3)
+    XCTAssertEqual(sink.packets.count, 3)
+    for (i, egress) in sink.packets.enumerated() {
+      XCTAssertNotEqual(egress.flow, 0)
+      XCTAssertEqual(egress.notBefore, 50)  // unpaced: all depart immediately
+      // Each segment decodes as an independent valid UDP packet.
+      guard case .accepted = decodeUdp(egress.bytes) else {
+        return XCTFail("segment \(i) does not decode")
+      }
+    }
+  }
+
+  func testTrainPacingIsContiguousPerFlow() {
+    let pump = NetPump(capacity: 4)
+    pump.setDatagramRate(
+      source: local, destination: peer, sourcePort: 5000, destinationPort: 9,
+      bytesPerSecond: 1_000_000_000)
+    let sink = BoxSink()
+    _ = pump.sendDatagramTrain(
+      route(), [UInt8](repeating: 5, count: 2000), segmentSize: 1000, at: 100,
+      publish: { e in sink.publish(e) })
+    XCTAssertEqual(sink.packets.count, 2)
+    // Interior pacing: the second segment departs after the first's
+    // wire-time, not both at once — burst control is the point.
+    let first = sink.packets[0], second = sink.packets[1]
+    XCTAssertEqual(first.notBefore, 100)
+    XCTAssertEqual(second.notBefore, 100 + UInt64(first.bytes.count))
+    // And a singleton behind the train continues the same flow schedule.
+    _ = pump.sendDatagram(route(), [9], at: 100) { e in sink.publish(e) }
+    let third = sink.packets[2]
+    XCTAssertEqual(third.notBefore, second.notBefore + UInt64(second.bytes.count))
+  }
+
+  func testTrainRejectsInvalidShape() {
+    let pump = NetPump(capacity: 4)
+    let sink = BoxSink()
+    // Segment size exceeding the path MTU minus headers is invalid.
+    let result = pump.sendDatagramTrain(
+      route(), [UInt8](repeating: 5, count: 100), segmentSize: 2000, at: 100,
+      publish: { e in sink.publish(e) })
+    XCTAssertEqual(result, .invalid)
+    XCTAssertTrue(sink.packets.isEmpty)
+  }
+
 }
 
 final class NetPumpWireTests: XCTestCase {
