@@ -964,7 +964,11 @@ public struct MemoryObjectSpace: ~Copyable {
     case .exception, .filePage:
       return .exception
     case .zeroFill, .privateCopy:
-      return materialize(object, page: page) != nil ? .mapWritable : .exception
+      // Publication matches the fault: a read fault never publishes a
+      // writable translation, or a later write would bypass the write fault
+      // and its dirty accounting even though the frame is privately owned.
+      guard materialize(object, page: page) != nil else { return .exception }
+      return writable ? .mapWritable : .mapReadOnly
     case .mapResident:
       let entry = entries[entryIndex(object, page: page)]
       guard entry.page >= 0 else { return .exception }
