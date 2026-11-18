@@ -296,7 +296,8 @@ internal final class SortedTable {
   /// Closes the table's read handle after it leaves the manifest.
   func close() throws { try file?.close() }
 
-  private func firstBlock(whoseLastKeyIsAtLeast key: [UInt8]) -> Int {
+  /// The first data block that can hold `key` or anything after it.
+  func firstBlock(whoseLastKeyIsAtLeast key: [UInt8]) -> Int {
     var lower = 0
     var upper = handles.count
     while lower < upper {

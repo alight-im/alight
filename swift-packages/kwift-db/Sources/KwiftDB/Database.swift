@@ -42,6 +42,31 @@ public actor Database: DatabaseSession {
     try await store.scanEach(from: start, to: end, visit)
   }
 
+  /// Visits visible pairs in `[start, end)` in key order until `visit`
+  /// answers false (``Store/scan(from:to:visitingWhile:)``).
+  public func scan(from start: [UInt8], to end: [UInt8], visitingWhile visit: sending (KeyValue) throws -> Bool) async throws {
+    try await store.scan(from: start, to: end, visitingWhile: visit)
+  }
+
+  /// Rewrites the database in bulk: the pairs of `ranges` go through
+  /// `rewriter`, every other pair is kept, and the result replaces every
+  /// table at once (``Store/rewrite(_:with:reportingEvery:progress:)``).
+  public func rewrite<R: StoreRewriter>(
+    _ ranges: [KeyRange], with rewriter: R, reportingEvery interval: Duration = .seconds(3),
+    progress: @Sendable (StoreRewriteProgress) -> Void = { _ in }
+  ) async throws -> (rewriter: R, summary: StoreRewriteSummary) {
+    try await store.rewrite(ranges, with: rewriter, reportingEvery: interval, progress: progress)
+  }
+
+  /// Runs a bulk rewrite's merge and decisions without writing anything
+  /// (``Store/surveyRewrite(_:with:reportingEvery:progress:)``).
+  public func surveyRewrite<R: StoreRewriter>(
+    _ ranges: [KeyRange], with rewriter: R, reportingEvery interval: Duration = .seconds(3),
+    progress: @Sendable (StoreRewriteProgress) -> Void = { _ in }
+  ) async throws -> (rewriter: R, summary: StoreRewriteSummary) {
+    try await store.surveyRewrite(ranges, with: rewriter, reportingEvery: interval, progress: progress)
+  }
+
   /// Scans the encoded-key range `[start, end)` in byte order.
   public func scanKeys(from start: [UInt8], to end: [UInt8]) async throws -> [KeyValue] {
     try await store.scan(from: start, to: end)

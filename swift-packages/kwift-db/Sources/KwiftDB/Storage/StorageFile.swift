@@ -55,9 +55,11 @@ internal final class StorageFile {
   func append(_ data: Data) throws -> UInt64 {
     guard writable, !closed else { throw KwiftDBError.io("file is not open for writing") }
     do {
-      let offset = try handle.seekToEnd()
-      try handle.write(contentsOf: data)
-      return offset
+      return try Self.draining {
+        let offset = try handle.seekToEnd()
+        try handle.write(contentsOf: data)
+        return offset
+      }
     } catch {
       throw KwiftDBError.io("\(url.path): \(error)")
     }
@@ -69,7 +71,7 @@ internal final class StorageFile {
     guard count >= 0 else { throw KwiftDBError.io("negative read length") }
     do {
       try handle.seek(toOffset: offset)
-      let data = try handle.read(upToCount: count) ?? Data()
+      let data = try Self.draining { try handle.read(upToCount: count) } ?? Data()
       guard data.count == count else { throw KwiftDBError.corruptStorage("truncated file read") }
       return data
     } catch let error as KwiftDBError {
@@ -77,6 +79,19 @@ internal final class StorageFile {
     } catch {
       throw KwiftDBError.io("\(url.path): \(error)")
     }
+  }
+
+  /// Runs `body` in its own autorelease pool where Foundation hands file
+  /// reads and writes autoreleased objects (Darwin). A scan or compaction reads
+  /// thousands of blocks inside one actor job, whose pool otherwise drains
+  /// only when the job ends, so every block read would stay resident until
+  /// then. The returned `Data` keeps its bytes alive on its own.
+  private static func draining<Result>(_ body: () throws -> Result) rethrows -> Result {
+    #if canImport(ObjectiveC)
+    try autoreleasepool(invoking: body)
+    #else
+    try body()
+    #endif
   }
 
   /// Reads the entire file. Used for the small manifest and recovery log.

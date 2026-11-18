@@ -113,6 +113,20 @@ public struct DatabaseMigrator: Sendable {
     }
   }
 
+  /// Writes a checkpoint of the database, which no one may have open, into
+  /// `destination`: tables are hard-linked where the file system allows, so
+  /// it takes seconds and the database can be served again at once, while
+  /// ``rehearse(log:)`` or a survey works on the copy.
+  ///
+  /// - Throws: ``MigrationError/interrupted(_:)`` while a restore or a
+  ///   migration run is unfinished (the copy would not be the database the
+  ///   server serves), and `KwiftDBError.io` when the directory is open
+  ///   elsewhere or `destination` exists.
+  public func checkpoint(into destination: URL) throws {
+    try refuseInterruptedRun()
+    try Store.checkpoint(closedDirectory: directory, into: destination)
+  }
+
   /// Applies the pending migrations to a checkpoint copy of the database and
   /// throws away the copy: a full dress rehearsal that never changes the
   /// database itself.
@@ -242,6 +256,52 @@ public struct DatabaseMigrator: Sendable {
     }
     try removePartialCheckpoints()
     try pruneCheckpoints(log: log)
+  }
+
+  /// Ends an interrupted run without restoring its checkpoint: the database
+  /// stays exactly as it is now and the run marker goes away, so the next
+  /// ``open(log:)`` starts a fresh run with a fresh checkpoint.
+  ///
+  /// This is for an operator who knows the interrupted run changed nothing,
+  /// such as a run stopped while its first migration was still only reading,
+  /// after which the server went on writing to the database. Restoring the
+  /// checkpoint then would throw those writes away. The interrupted run's
+  /// checkpoint is kept and pruned with the others.
+  ///
+  /// - Returns: The checkpoint the interrupted run took, or nil when no run
+  ///   was interrupted.
+  /// - Throws: ``MigrationError/interrupted(_:)`` while a restore is
+  ///   unfinished, which only finishing it resolves.
+  @discardableResult
+  public func abandonInterruptedRun(log: @Sendable (String) -> Void) throws -> URL? {
+    if let checkpoint = try Store.unfinishedRestore(in: directory) {
+      throw MigrationError.interrupted("a restore of \(checkpoint.path) is unfinished; starting the server finishes it")
+    }
+    guard let checkpoint = try runMarkerCheckpoint() else { return nil }
+    try removeRunMarker()
+    log("abandoned the interrupted run; the database is kept as it is and \(checkpoint.path) is no longer restored")
+    return checkpoint
+  }
+
+  /// Puts `checkpoint` back as the database, moving the current files aside
+  /// into a displaced directory beside the checkpoints (pruned with them),
+  /// so the restore itself can be undone. For a stopped server: the
+  /// database's directory lock refuses while anyone has it open.
+  ///
+  /// - Throws: ``MigrationError/interrupted(_:)`` while a run or restore is
+  ///   unfinished, and `KwiftDBError` when the database is open elsewhere or
+  ///   `checkpoint` is not a complete database.
+  public func restore(_ checkpoint: URL, log: @Sendable (String) -> Void) async throws {
+    try refuseInterruptedRun()
+    guard FileManager.default.fileExists(atPath: checkpoint.appending(path: "MANIFEST").path) else {
+      throw KwiftDBError.io("\(checkpoint.path) holds no database (no MANIFEST)")
+    }
+    // Opening takes the directory lock, so a running server refuses this.
+    let database = try Database(directory: directory)
+    try await database.close()
+    let displaced = displacedDirectory()
+    try Store.restoreCheckpoint(checkpoint, into: directory, displacingInto: displaced)
+    log("restored \(checkpoint.path); the database it replaced is in \(displaced.path)")
   }
 
   /// Status and rehearsals never change the database, so they refuse to run
