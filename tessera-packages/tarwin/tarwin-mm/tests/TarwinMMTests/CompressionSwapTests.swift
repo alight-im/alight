@@ -83,3 +83,105 @@ import Testing
   #expect(faultAction(.file, writable: false, executable: true) == .filePage)
   #expect(faultAction(nil, writable: false, executable: true) == .exception)
 }
+
+@Test func swapFrameWriteReadRoundTripAndValidation() {
+  var slotStorage = [SwapSlot](repeating: SwapSlot(), count: 3)
+  let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+  let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+  defer {
+    keyMemory.deallocate()
+    nonceMemory.deallocate()
+  }
+  for i in 0..<32 { keyMemory[i] = UInt8(i &* 5 &+ 1) }
+  let keyBuffer = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+  let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+  guard let swapKey = BootSwapKey(key: keyBuffer) else {
+    Issue.record("key")
+    return
+  }
+
+  slotStorage.withUnsafeMutableBufferPointer { slots in
+    var ledger = SwapLedger(slots: slots)
+    var plaintext = [UInt8](repeating: 0, count: 100)
+    for i in 0..<100 { plaintext[i] = UInt8((i * 11) & 255) }
+    var swapImage = [UInt8](repeating: 0, count: 100)
+    var readBack = [UInt8](repeating: 0, count: 100)
+
+    let written = plaintext.withUnsafeBufferPointer { plain in
+      swapImage.withUnsafeMutableBufferPointer { image in
+        swapWriteFrame(
+          ledger: &ledger, key: swapKey, compressed: UnsafeRawBufferPointer(plain),
+          logicalBytes: 4096 + 128, tagged: true, swapOutput: image,
+          nonceScratch: nonceScratch)
+      }
+    }
+    guard let slot = written else {
+      Issue.record("write")
+      return
+    }
+    let ciphertextDiffers = !(0..<100).allSatisfy { swapImage[$0] == plaintext[$0] }
+    #expect(ciphertextDiffers)
+
+    let metadata = swapImage.withUnsafeBufferPointer { image in
+      readBack.withUnsafeMutableBufferPointer { output in
+        swapReadFrame(
+          ledger: ledger, key: swapKey, slot: slot,
+          swapInput: UnsafeRawBufferPointer(image), output: output,
+          nonceScratch: nonceScratch)
+      }
+    }
+    #expect(metadata?.logicalBytes == 4096 + 128)
+    #expect(metadata?.tagged == true)
+    #expect((0..<100).allSatisfy { readBack[$0] == plaintext[$0] })
+
+    // Reading never retires: the frame survives until re-publication succeeds.
+    let stillActive = ledger.metadata(slot) != nil
+    let retired = ledger.retire(slot)
+    let readAfterRetire = swapImage.withUnsafeBufferPointer { image in
+      readBack.withUnsafeMutableBufferPointer { output in
+        swapReadFrame(
+          ledger: ledger, key: swapKey, slot: slot,
+          swapInput: UnsafeRawBufferPointer(image), output: output,
+          nonceScratch: nonceScratch)
+      }
+    }
+    #expect(stillActive && retired && readAfterRetire == nil)
+
+    // Identical plaintexts publish distinct ciphertext under distinct nonces.
+    var imageA = [UInt8](repeating: 0, count: 100)
+    var imageB = [UInt8](repeating: 0, count: 100)
+    let pairWritten = plaintext.withUnsafeBufferPointer { plain in
+      imageA.withUnsafeMutableBufferPointer { a in
+        imageB.withUnsafeMutableBufferPointer { b in
+          let first = swapWriteFrame(
+            ledger: &ledger, key: swapKey, compressed: UnsafeRawBufferPointer(plain),
+            logicalBytes: 4096, tagged: false, swapOutput: a, nonceScratch: nonceScratch)
+          let second = swapWriteFrame(
+            ledger: &ledger, key: swapKey, compressed: UnsafeRawBufferPointer(plain),
+            logicalBytes: 4096, tagged: false, swapOutput: b, nonceScratch: nonceScratch)
+          return first != nil && second != nil
+        }
+      }
+    }
+    let imagesDiffer = !(0..<100).allSatisfy { imageA[$0] == imageB[$0] }
+    #expect(pairWritten && imagesDiffer)
+
+    // Validation rejects garbage logical sizes and mismatched buffers.
+    var tiny = [UInt8](repeating: 0, count: 99)
+    let badLogical = plaintext.withUnsafeBufferPointer { plain in
+      swapImage.withUnsafeMutableBufferPointer { image in
+        swapWriteFrame(
+          ledger: &ledger, key: swapKey, compressed: UnsafeRawBufferPointer(plain),
+          logicalBytes: 4000, tagged: false, swapOutput: image, nonceScratch: nonceScratch)
+      }
+    }
+    let badLength = plaintext.withUnsafeBufferPointer { plain in
+      tiny.withUnsafeMutableBufferPointer { image in
+        swapWriteFrame(
+          ledger: &ledger, key: swapKey, compressed: UnsafeRawBufferPointer(plain),
+          logicalBytes: 4096, tagged: false, swapOutput: image, nonceScratch: nonceScratch)
+      }
+    }
+    #expect(badLogical == nil && badLength == nil)
+  }
+}
