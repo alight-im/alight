@@ -29,8 +29,12 @@ public struct TcpPath: Equatable {
       && p.destinationPort == localPort
   }
   /// The caller has already bounded data and options to the path MTU.
+  /// `ae` sets the RFC 9768 AE flag in byte 12; `mark` writes the IP-ECN
+  /// field (nil leaves it Not-ECT, which is correct for SYNs and for
+  /// connections where ECN negotiation did not complete).
   func encode(
-    _ seq: UInt32, _ ack: UInt32, _ flags: UInt8, _ win: UInt32, _ options: [UInt8], _ data: [UInt8]
+    _ seq: UInt32, _ ack: UInt32, _ flags: UInt8, _ win: UInt32, _ options: [UInt8], _ data: [UInt8],
+    ae: Bool = false, mark: IpEcn? = nil
   ) -> [UInt8] {
     let opt = (options.count + 3) & ~3
     let header = 20 + opt
@@ -44,12 +48,14 @@ public struct TcpPath: Equatable {
       b[6] = 0x40
       b[8] = hops
       b[9] = 6
+      if let mark { b[1] = mark.rawValue }
     } else {
       addr = 8
       b[0] = 0x60
       putWord(&b, 4, UInt32(tcp))
       b[6] = 6
       b[7] = hops
+      if let mark { b[1] = mark.rawValue << 4 }
     }
     b.replaceSubrange(addr..<addr + local.count, with: local)
     b.replaceSubrange(addr + local.count..<addr + 2 * local.count, with: remote)
@@ -60,7 +66,7 @@ public struct TcpPath: Equatable {
     putWord(&b, ip + 6, seq)
     putWord(&b, ip + 8, ack >> 16)
     putWord(&b, ip + 10, ack)
-    b[ip + 12] = UInt8(header / 4) << 4
+    b[ip + 12] = UInt8(header / 4) << 4 | (ae ? TcpEcnBit.ae : 0)
     b[ip + 13] = flags
     putWord(&b, ip + 14, win)
     b.replaceSubrange(ip + 20..<ip + 20 + options.count, with: options)
@@ -94,6 +100,14 @@ func tcpSynOptions(_ path: TcpPath, sack: Bool, shift: UInt8?, timestamp: UInt32
   if sack { opts += [4, 2] }
   if let shift { opts += [3, 3, shift] }
   return opts + tcpTimestamp(timestamp, echo: echo)
+}
+
+/// Congestion control selection. Prague implies L4S: AccECN negotiation on
+/// the handshake, ECT(1) on data, and CE-driven window control. Cubic is
+/// the classic loss-driven default with no ECN.
+public enum TcpControlLaw: Equatable {
+  case cubic
+  case prague
 }
 
 public enum TcpState: Equatable {
@@ -166,14 +180,36 @@ public struct TcpConnection: ~Copyable {
   private var recoveryPoint: UInt32 = 0
   /// Fast retransmit scheduled for the next pump.
   private var retransmitNeeded = false
+  /// RFC 9768 feedback state and the L4S control law. `prague` non-nil
+  /// selects the law at construction; `accurate` flips true only when the
+  /// handshake confirms AccECN on both half-connections.
+  private var prague: PragueControl?
+  private var accurate = false
+  private var ecnRx = AccEcnReceiver()
+  private var ecnTx = AccEcnSender()
+  /// The IP-ECN field that arrived on the SYN/ACK, for the Table 3
+  /// handshake encoding on its pure ACK.
+  private var synAckMark: IpEcn = .notEct
+  private var handshakeAcePending = false
+  /// Server side of Table 4: the first pure ACK after promotion carries
+  /// the handshake encoding, not a counter. Internal for test inspection.
+  var expectHandshakeAce = false
+  /// CE experience inferred from the handshake encoding, merged into the
+  /// next acknowledgment's control-law feedback.
+  private var pendingCeBytes: Int64 = 0
+  /// Round delimiting for Prague: the round ends when the acknowledgment
+  /// passes the sequence space tip recorded at the last round boundary.
+  private var roundSeq: UInt32 = 0
   /// Supply a private per-connection timestamp offset to offer timestamps.
   public init?(
     path: TcpPath, initialSequence: UInt32, receiveBytes: Int, retries: Int = 5,
-    timestampOffset: UInt32? = nil
+    timestampOffset: UInt32? = nil, control: TcpControlLaw = .cubic
   ) {
     guard (1...1_048_576).contains(receiveBytes), (1...12).contains(retries),
       let window = TcpReceiveWindow(next: 0, capacity: receiveBytes, sackNegotiated: false)
     else { return nil }
+    if control == .prague { prague = PragueControl(initialCwndSegments: 2) }
+    roundSeq = initialSequence
     self.path = path
     next = initialSequence
     una = initialSequence
@@ -190,8 +226,17 @@ public struct TcpConnection: ~Copyable {
   // segment. No full-sized receive buffer is allocated for the initial SYN.
   init?(
     accepted path: TcpPath, localNext: UInt32, peer: TcpPeerSyn, capacity: Int,
-    timestampOffset: UInt32?, now: UInt64
+    timestampOffset: UInt32?, now: UInt64, control: TcpControlLaw = .cubic
   ) {
+    if control == .prague { prague = PragueControl(initialCwndSegments: 2) }
+    roundSeq = localNext
+    // Server side of Table 2: an AccECN SYN (1,1,1) answered in kind puts
+    // both half-connections in AccECN mode. CE on the SYN never counts
+    // toward r.cep — it is fed back reliably in the SYN/ACK itself.
+    if control == .prague, peer.ace == 0b111 {
+      accurate = true
+      expectHandshakeAce = true
+    }
     guard
       let window = TcpReceiveWindow(
         next: peer.sequence &+ 1,
@@ -247,21 +292,36 @@ public struct TcpConnection: ~Copyable {
     clock = now
     return true
   }
+  /// The ACE field for the next outgoing segment with SYN=0: the handshake
+  /// encoding while it is owed, the receiver counter afterwards. Only
+  /// consulted in AccECN mode.
+  private func aceBits() -> UInt8 {
+    handshakeAcePending ? accEcnHandshakeAce(synAckMark) : ecnRx.ace
+  }
   private func packet(_ seq: UInt32, _ flags: UInt8, _ data: [UInt8]) -> [UInt8] {
     if flags == 18, let peer = crossed {
       return peer.reply(path: path, sequence: seq, capacity: capacity, stamp: localTimestamp)
     }
     if flags == 2 {
+      // SYN: AccECN-capable openers request with (AE,CWR,ECE) = (1,1,1).
+      let ecnFlags: UInt8 = prague != nil ? TcpEcnBit.cwr | TcpEcnBit.ece : 0
       return path.encode(
-        seq, 0, 2, UInt32(min(65535, capacity)),
-        tcpSynOptions(path, sack: true, shift: offeredShift, timestamp: localTimestamp, echo: 0), []
-      )
+        seq, 0, 2 | ecnFlags, UInt32(min(65535, capacity)),
+        tcpSynOptions(path, sack: true, shift: offeredShift, timestamp: localTimestamp, echo: 0), [],
+        ae: prague != nil)
     }
     let ack = rx.acknowledgement
     let ts = recent.map { tcpTimestamp(localTimestamp, echo: $0) } ?? []
     let room = min(40, (data.isEmpty ? path.mss : min(peerMss, path.mss)) - data.count)
     let opts = ts + ack.sackOption(available: (room & ~3) - ts.count)
-    return path.encode(seq, ack.next, flags, min(65535, ack.window >> receiveShift), opts, data)
+    // Post-handshake: ACE rides every segment in AccECN mode, and L4S data
+    // leaves as ECT(1). Pure control segments carry the field too — CE
+    // counts them on the way in, so they must be marked on the way out.
+    let ace = accurate ? aceBits() : 0
+    let ecnFlags: UInt8 = accurate ? (ace & 2 != 0 ? TcpEcnBit.cwr : 0) | (ace & 1 != 0 ? TcpEcnBit.ece : 0) : 0
+    return path.encode(
+      seq, ack.next, flags | ecnFlags, min(65535, ack.window >> receiveShift), opts, data,
+      ae: accurate && ace & 4 != 0, mark: accurate ? .ect1 : nil)
   }
   private var localTimestamp: UInt32? {
     timestampOffset.map { $0 &+ UInt32(truncatingIfNeeded: clock / 1_000_000) }
@@ -271,6 +331,9 @@ public struct TcpConnection: ~Copyable {
   ) -> Bool {
     guard emit(packet(seq, flags, bytes)) else { return false }
     if flags & 16 != 0 { lastAckSent = rx.acknowledgement.next }
+    // RFC 9768 §3.2.2.1: the handshake encoding is owed once, on the first
+    // pure ACK of the SYN/ACK. Later segments carry the live counter.
+    if handshakeAcePending, flags & 0x3f == 16, bytes.isEmpty { handshakeAcePending = false }
     return true
   }
   private mutating func start(
@@ -411,6 +474,18 @@ public struct TcpConnection: ~Copyable {
       lastAckSent = p.sequence
       if ack {
         acknowledged(f, p.options.timestampEcho, now)
+        // RFC 9768 Table 2: the SYN/ACK's three flags decide the feedback
+        // mode for both half-connections. CE on the SYN/ACK itself counts
+        // once; the pure ACK of it owes the Table 3 handshake encoding.
+        if prague != nil {
+          let synAckAce = aceValue(ae: p.ae, cwr: p.flags & 0x80 != 0, ece: p.flags & 0x40 != 0)
+          if case .accurate = AccEcnNegotiation.clientMode(synAckAce: synAckAce) {
+            accurate = true
+            synAckMark = p.ecn
+            if p.ecn == .ce { ecnRx.ceSynAck() }
+            handshakeAcePending = true
+          }
+        }
         establish(p)
       } else {
         crossed = TcpPeerSyn(p)
@@ -494,6 +569,10 @@ public struct TcpConnection: ~Copyable {
       return true
     }
     guard p.flags & 0x30 == 0x10 else { return false }
+    // RFC 9768 §3.2: every CE-marked Acceptable segment counts, control
+    // packets and retransmissions included. SYN-bearing segments returned
+    // above, so everything reaching here is countable.
+    if accurate, p.ecn == .ce { ecnRx.cePacket() }
     let advance = delta(p.ack, una)
     if advance > Int(unacknowledged) || advance < -maxPeerWindow {
       ackPending = true
@@ -517,9 +596,27 @@ public struct TcpConnection: ~Copyable {
       // the persist timer owns retransmission while the window is closed.
       dupAcks += 1
       if dupAcks == 3, recoveryPoint == 0 {
-        cubic.congestion(now: now)
+        if prague != nil {
+          prague?.onLoss()
+        } else {
+          cubic.congestion(now: now)
+        }
         recoveryPoint = next
         retransmitNeeded = true
+      }
+    }
+    // RFC 9768 Table 4: the handshake-completing ACK never advances una —
+    // establish() already accounts the SYN — so this inference cannot live
+    // inside the advance-positive branch. It fires exactly once, on the
+    // first ACK the established connection validates; anything but a pure
+    // ACK is undecodable and conservatively drops the inference.
+    if accurate, expectHandshakeAce {
+      expectHandshakeAce = false
+      if len == 0, p.options.sacks.isEmpty {
+        let ace = aceValue(ae: p.ae, cwr: p.flags & 0x80 != 0, ece: p.flags & 0x40 != 0)
+        if case .some(.ce) = ecnTx.serverHandshake(ace: ace) {
+          pendingCeBytes = Int64(max(1, min(peerMss, path.mss)))
+        }
       }
     }
     if advance > 0 {
@@ -531,9 +628,30 @@ public struct TcpConnection: ~Copyable {
       if recoveryPoint == 0 {
         // Growth credit in scaled segments for the newly acknowledged bytes.
         let mss = max(1, min(peerMss, path.mss) - (recent == nil ? 0 : 12))
-        cubic.acknowledge(
-          scaledAcked: UInt64(advance) * CubicControl.scale / UInt64(mss),
-          rtt: srtt ?? 1_000_000_000, now: now)
+        if prague != nil {
+          // RFC 9768 §3.2.2.2: decode the ACE delta once per non-superseded
+          // ACK. Timestamp freshness is not tracked here yet — feedback on
+          // pure duplicate ACKs is conservatively ignored.
+          var ceBytes = pendingCeBytes
+          pendingCeBytes = 0
+          if accurate {
+            let ace = aceValue(ae: p.ae, cwr: p.flags & 0x80 != 0, ece: p.flags & 0x40 != 0)
+            if let delta = ecnTx.decode(
+              ace: ace, newlyAckedBytes: advance, newlyAckedTime: false, mss: mss)
+            {
+              ceBytes += Int64(delta) * Int64(mss)
+            }
+          }
+          let roundEnd = delta(p.ack, roundSeq) >= 0
+          if roundEnd { roundSeq = next }
+          prague?.onAck(
+            ackedBytes: Int64(advance), ceBytes: ceBytes, mss: Int64(mss),
+            srtt: (srtt ?? 1_000_000_000) / 1_000_000, roundEnd: roundEnd)
+        } else {
+          cubic.acknowledge(
+            scaledAcked: UInt64(advance) * CubicControl.scale / UInt64(mss),
+            rtt: srtt ?? 1_000_000_000, now: now)
+        }
         dupAcks = 0
       }
     }
@@ -649,7 +767,11 @@ public struct TcpConnection: ~Copyable {
       guard before, now >= f.lastSent, now - f.lastSent > reoWnd else { continue }
       flights[i].lost = true
       if recoveryPoint == 0 {
-        cubic.congestion(now: now)
+        if prague != nil {
+          prague?.onLoss()
+        } else {
+          cubic.congestion(now: now)
+        }
         recoveryPoint = next
       }
     }
@@ -675,7 +797,8 @@ public struct TcpConnection: ~Copyable {
   var outputLimit: Int { max(0, min(peerMss, path.mss) - (recent == nil ? 0 : 12)) }
   /// Congestion window in bytes.
   var congestionBytes: Int {
-    max(1, cubic.segments) * max(1, min(peerMss, path.mss) - (recent == nil ? 0 : 12))
+    let segments = prague != nil ? max(1, prague!.cwndSegmentsX1024 / 1024) : max(1, cubic.segments)
+    return segments * max(1, min(peerMss, path.mss) - (recent == nil ? 0 : 12))
   }
   /// Bytes of sequence space sent but not yet cumulatively acknowledged.
   var inFlightBytes: Int { Int(next &- una) }
@@ -816,7 +939,11 @@ public struct TcpConnection: ~Copyable {
       rto = min(60_000_000_000, rto * 2)
       f.deadline = tcpLater(now, rto)
       flights[0] = f
-      cubic.timeout(now: now)
+      if prague != nil {
+        prague?.onTimeout()
+      } else {
+        cubic.timeout(now: now)
+      }
       probeDeadline = nil
       ackPending = false
       return true

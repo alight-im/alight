@@ -128,10 +128,12 @@ final class AccEcnTests: XCTestCase {
     XCTAssertEqual(ipEcn(v4), .notEct)
     var v6 = [UInt8](repeating: 0, count: 40)
     v6[0] = 0x60
-    v6[1] = 0xc0  // traffic class low bits: CE
+    v6[1] = 0x30  // traffic class bits 6-7 set: CE
     XCTAssertEqual(ipEcn(v6), .ce)
-    v6[1] = 0x80
+    v6[1] = 0x20  // bit 6 only: ECT(0)
     XCTAssertEqual(ipEcn(v6), .ect0)
+    v6[1] = 0xc0  // top bits are diffserv, not ECN
+    XCTAssertEqual(ipEcn(v6), .notEct)
     XCTAssertNil(ipEcn([]))
     XCTAssertNil(ipEcn([0x45]))
   }

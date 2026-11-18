@@ -17,6 +17,10 @@ public struct TcpSegment {
     destinationPort: UInt16
   public let sequence: UInt32, ack: UInt32, flags: UInt8, window: UInt16, options: TcpOptions
   public let payload: ArraySlice<UInt8>
+  /// IP-ECN field of the enclosing packet and the AE flag (TCP header byte
+  /// 12, low bit — RFC 9768). flags already carries CWR/ECE in 0x80/0x40.
+  public let ecn: IpEcn
+  public let ae: Bool
 }
 private func tcpLong(_ b: [UInt8], _ at: Int) -> UInt32 { word(b, at) << 16 | word(b, at + 2) }
 /// Complete IP packet, without Ethernet. No checksum-offload exemption:
@@ -54,6 +58,8 @@ public func tcpSegment(_ b: [UInt8]) -> TcpSegment? {
   var sum = sumBytes(b, start, width * 2, 0) + UInt32(end - ip) + 6
   sum = (sum & 0xffff) + (sum >> 16)
   guard sumBytes(b, ip, end - ip, sum) == 0xffff else { return nil }
+  let ae = b[ip + 12] & 1 != 0
+  let ecn = ipEcn(b) ?? .notEct
   let syn = flags & 2 != 0
   var opt = TcpOptions()
   var at = ip + 20
@@ -108,5 +114,6 @@ public func tcpSegment(_ b: [UInt8]) -> TcpSegment? {
     destination: Array(b[start + width..<start + 2 * width]),
     sourcePort: UInt16(word(b, ip)), destinationPort: UInt16(word(b, ip + 2)),
     sequence: tcpLong(b, ip + 4), ack: tcpLong(b, ip + 8),
-    flags: flags, window: UInt16(word(b, ip + 14)), options: opt, payload: b[ip + header..<end])
+    flags: flags, window: UInt16(word(b, ip + 14)), options: opt, payload: b[ip + header..<end],
+    ecn: ecn, ae: ae)
 }
