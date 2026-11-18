@@ -185,6 +185,36 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   #expect(frame?.fsBase == thread.tcb)
 }
 
+@Test func startupAuthorityRequiresChannelAndStartupMessage() {
+  let contract = launchContract(.x64)
+  #expect(ProcessLaunchValidation.validateStartupAuthority(
+    contract: contract, channelInHandleTable: contract.bootstrapChannel,
+    startupMessagePresent: true, handlesInMessage: 2))
+  #expect(!ProcessLaunchValidation.validateStartupAuthority(
+    contract: contract, channelInHandleTable: 0,
+    startupMessagePresent: true, handlesInMessage: 2))
+  #expect(!ProcessLaunchValidation.validateStartupAuthority(
+    contract: contract, channelInHandleTable: contract.bootstrapChannel,
+    startupMessagePresent: false, handlesInMessage: 2))
+  #expect(!ProcessLaunchValidation.validateStartupAuthority(
+    contract: contract, channelInHandleTable: contract.bootstrapChannel,
+    startupMessagePresent: true, handlesInMessage: 1))
+  #expect(!ProcessLaunchValidation.validateStartupAuthority(
+    contract: contract, channelInHandleTable: contract.bootstrapChannel,
+    startupMessagePresent: true, handlesInMessage: 65))
+
+  let range = SyscallRange(first: 1, last: 200)!
+  let empty = ProcessLaunchContract(
+    isa: .x64, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
+    keys: keys(), memoryTagging: .disabled, vscale: 0, syscallRange: range,
+    bootstrapChannel: 55, startupHandles: 0,
+    launchResource: 77, addressSpace: 61, handleTable: 62,
+    processHandle: 63, launcherChannel: 64)!
+  #expect(ProcessLaunchValidation.validateStartupAuthority(
+    contract: empty, channelInHandleTable: 55,
+    startupMessagePresent: false, handlesInMessage: 0))
+}
+
 @Test func threadCreateEnforcesStacksGuardsAlignmentAndSuspendedStart() {
   for isa in [TaskISA.aarch64, .x64, .rv64] {
     var thread = threadContract(isa)
