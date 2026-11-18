@@ -1,0 +1,143 @@
+import Foundation
+
+// Bind groups are the CPU-side resource lists shared by every backend. Vulkan
+// materializes a descriptor set only when a pipeline layout is known, during a
+// draw; the list itself therefore needs no device handle here.
+
+public function vulkanNewBindGroup(label: borrow String) -> BindGroup {
+    return BindGroup { storage: nativeState(BindGroupState { label: label }), id: BindGroupId(1) }
+}
+
+public function vulkanCreateBindGroup(
+    context: RawPtr,
+    descriptor: borrow BindGroupDescriptor
+) -> BindGroupResult {
+    if !vulkanRequireDevice(context, "vulkanCreateBindGroup") {
+        return .Error(.DeviceRefused)
+    }
+    let group = vulkanNewBindGroup(descriptor.label)
+    for entry in descriptor.uniformEntries {
+        vulkanBindGroupAddUniform(group, entry.uniformSlot, entry.uniform)
+    }
+    for entry in descriptor.textureEntries {
+        vulkanBindGroupAddTexture(group, entry.textureSlot, entry.texture)
+    }
+    for entry in descriptor.samplerEntries {
+        vulkanBindGroupAddSampler(group, entry.samplerSlot, entry.sampler)
+    }
+    return .Ok(group)
+}
+
+public function vulkanCreateUniformBindGroup(
+    label: borrow String,
+    uniformSlot: UN32,
+    uniform: borrow GraphicsUniform
+) -> BindGroupResult {
+    let group = vulkanNewBindGroup(label)
+    vulkanBindGroupAddUniform(group, uniformSlot, uniform)
+    return .Ok(group)
+}
+
+public function vulkanCreateStorageBufferBindGroup(
+    label: borrow String,
+    slot: UN32,
+    bufferId: U32
+) -> BindGroupResult {
+    unsafe {
+        if slot < 0 || bufferId == 0 {
+            return .Error(.DeviceRefused)
+        }
+        let group = vulkanNewBindGroup(label)
+        var state = nativeRecover<BindGroupState>(group.storage)
+        state.storageEntries.append(
+            StorageBindEntry { storageSlot: slot, bufferId: BufferId(bufferId) }
+        )
+        state.revision = state.revision + 1
+        return .Ok(group)
+    }
+}
+
+public function vulkanBindGroupAddStorageBuffer(
+    group: borrow BindGroup,
+    slot: UN32,
+    bufferId: U32
+) {
+    unsafe {
+        if group.id == 0 || slot < 0 || bufferId == 0 {
+            return
+        }
+        var state = nativeRecover<BindGroupState>(group.storage)
+        state.storageEntries.append(
+            StorageBindEntry { storageSlot: slot, bufferId: BufferId(bufferId) }
+        )
+        state.revision = state.revision + 1
+    }
+}
+
+public function vulkanBeginBindGroup(label: borrow String) -> BindGroupResult {
+    return .Ok(vulkanNewBindGroup(label))
+}
+
+public function vulkanBindGroupAddUniform(
+    group: borrow BindGroup,
+    slot: UN32,
+    uniform: borrow GraphicsUniform
+) {
+    unsafe {
+        if group.id == 0 || slot < 0 || uniform.id == 0 {
+            return
+        }
+        var state = nativeRecover<BindGroupState>(group.storage)
+        state.uniformEntries.append(
+            StoredUniformBindEntry {
+                uniformSlot: slot,
+                uniformId: uniform.id,
+                storage: nativeUserData(uniform.storage)
+            }
+        )
+        state.revision = state.revision + 1
+    }
+}
+
+public function vulkanBindGroupAddTexture(
+    group: borrow BindGroup,
+    slot: UN32,
+    texture: borrow GraphicsTexture
+) {
+    unsafe {
+        if slot < 0 || texture.viewId == 0 {
+            return
+        }
+        var state = nativeRecover<BindGroupState>(group.storage)
+        state.textureEntries.append(TextureBindEntry { textureSlot: slot, texture: texture })
+        state.revision = state.revision + 1
+    }
+}
+
+public function vulkanBindGroupAddSampler(
+    group: borrow BindGroup,
+    slot: UN32,
+    sampler: borrow GraphicsSampler
+) {
+    unsafe {
+        if slot < 0 || sampler.id == 0 {
+            return
+        }
+        var state = nativeRecover<BindGroupState>(group.storage)
+        state.samplerEntries.append(SamplerBindEntry { samplerSlot: slot, sampler: sampler })
+        state.revision = state.revision + 1
+    }
+}
+
+public function vulkanCreateTextureSamplerBindGroup(
+    binding: borrow TextureSamplerBinding
+) -> BindGroupResult {
+    let group = vulkanNewBindGroup(binding.label)
+    vulkanBindGroupAddTexture(group, binding.textureSlot, binding.texture)
+    vulkanBindGroupAddSampler(group, binding.samplerSlot, binding.sampler)
+    return .Ok(group)
+}
+
+// Descriptor sets belong to the pipeline's descriptor pool, not to the public
+// group value. Graphics releases the CPU state box after this member returns.
+public function vulkanDestroyBindGroup(group: borrow BindGroup) {}

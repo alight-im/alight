@@ -1,0 +1,357 @@
+import Foundation
+import Heap
+
+// Vulkan consumes binary SPIR-V as a stream of 32-bit words. An inline `ksl!`
+// artifact already carries that stream as `[U32]`, so it uploads with no
+// decode. The on-disk form `kira shader build --target spirv` writes keeps
+// generated files textual — eight hexadecimal characters per word — so the
+// file path decodes it back to words through `vulkanSpirvWords` before upload.
+
+public function vulkanHexDigit(value: borrow String) -> Number {
+    if value == "0" { return 0 }
+    if value == "1" { return 1 }
+    if value == "2" { return 2 }
+    if value == "3" { return 3 }
+    if value == "4" { return 4 }
+    if value == "5" { return 5 }
+    if value == "6" { return 6 }
+    if value == "7" { return 7 }
+    if value == "8" { return 8 }
+    if value == "9" { return 9 }
+    if value == "a" || value == "A" { return 10 }
+    if value == "b" || value == "B" { return 11 }
+    if value == "c" || value == "C" { return 12 }
+    if value == "d" || value == "D" { return 13 }
+    if value == "e" || value == "E" { return 14 }
+    if value == "f" || value == "F" { return 15 }
+    return 0 - 1
+}
+
+// How many hexadecimal characters make one 32-bit SPIR-V word.
+public namespace SpirvWord {
+    let characters: UNumber = 8
+}
+
+public function vulkanSpirvWords(hex: borrow String) -> [UN32] {
+    var words: [UN32] = []
+    if hex.count == 0 || hex.count % SpirvWord.characters != 0 {
+        log fault(
+            "SPIR-V text is not whole 32-bit words; was the shader built for SPIR-V?",
+            count: hex.count
+        )
+        return words
+    }
+    for wordIndex in 0..hex.count / SpirvWord.characters {
+        let offset = wordIndex * SpirvWord.characters
+        var word = U32(0)
+        var valid = true
+        // Eight characters per word, and the position is part of what is read
+        // rather than a counter the loop keeps.
+        for digit in 0..SpirvWord.characters {
+            let value = vulkanHexDigit(hex.substring(offset + digit, offset + digit + 1))
+            if value < 0 {
+                valid = false
+            }
+            word = word * U32(16) + U32(value < 0 ? 0 : value)
+        }
+        if !valid {
+            log fault(
+                "SPIR-V text has a character that is not hexadecimal at offset",
+                offset: offset
+            )
+            return[]
+        }
+        words.append(UN32(word))
+    }
+    return words
+}
+
+public function vulkanCreateShaderModule(
+    state: borrow VulkanState,
+    label: borrow String,
+    words: borrow[U32]
+) -> RawPtr {
+    unsafe {
+        if words.count == 0 {
+            log fault("a shader has no valid SPIR-V words", label: label)
+            return nullPointer()
+        }
+        let code = allocateZeroed(memoryLayout(words.count * sizeOf<U32>(), alignOf<U64>()))
+        for index in 0..words.count {
+            heapStore<U32>(code, index * sizeOf<U32>(), words[index])
+        }
+        let info = VkShaderModuleCreateInfo {
+            sType: VulkanVocabulary.structureShaderModuleCreateInfo,
+            codeSize: U64(words.count * sizeOf<U32>()),
+            pCode: code
+        }
+        let moduleSlot = boxed<RawPtr>(nullPointer())
+        let result = vulkanResultOf(
+            vkCreateShaderModule(state.device, info, nullPointer(), moduleSlot.pointer())
+        )
+        let module = boxedValue<RawPtr>(moduleSlot)
+        deallocate(code)
+        if result != .Success || isNull(module) {
+            log fault("rejected shader", label: label, result: result)
+            return nullPointer()
+        }
+        return module
+    }
+}
+
+public function vulkanUniformBlocks(
+    reflection: borrow KslResourceReflection
+) -> [UniformBlockDescriptor] {
+    var blocks: [UniformBlockDescriptor] = []
+    for block in reflection.uniforms {
+        blocks.append(UniformBlockDescriptor { binding: block.binding, size: block.size })
+    }
+    return blocks
+}
+
+public function vulkanRecordShader(
+    state: borrow mut VulkanState,
+    record: VulkanShaderRecord
+) -> GraphicsShader {
+    for index in 0..state.shaders.count {
+        if !state.shaders[index].live {
+            state.shaders[index] = record
+            return GraphicsShader {
+                id: ShaderId(U32(index + 1)),
+                uniformBlocks: vulkanUniformBlocks(record.reflection)
+            }
+        }
+    }
+    state.shaders.append(record)
+    return GraphicsShader {
+        id: ShaderId(U32(state.shaders.count)),
+        uniformBlocks: vulkanUniformBlocks(record.reflection)
+    }
+}
+
+// The SPIR-V a graphics shader is made from, the entry each stage runs, and
+// the KSL reflection digest, empty for SPIR-V no KSL compile produced.
+public struct VulkanGraphicsSource {
+    var label: String = ""
+    var vertex: [UN32] = []
+    var fragment: [UN32] = []
+    var vertexEntry: String = KslEntry.vertex
+    var fragmentEntry: String = KslEntry.fragment
+    var reflection: String = ""
+}
+
+// The SPIR-V a compute shader is made from, its kernel's entry, and its KSL
+// reflection digest.
+public struct VulkanComputeSource {
+    var label: String = ""
+    var compute: [UN32] = []
+    var entry: String = KslEntry.compute
+    var reflection: String = ""
+}
+
+public function vulkanCreateGraphicsShader(
+    context: RawPtr,
+    source: borrow VulkanGraphicsSource
+) -> ShaderResult {
+    unsafe {
+        if !vulkanRequireDevice(context, "vulkanCreateGraphicsShader") {
+            return .Error(.DeviceRefused)
+        }
+        var state = nativeRecover<GraphicsRuntimeState>(context)
+        let vertex = vulkanCreateShaderModule(
+            state.vulkan,
+            source.label + " vertex",
+            narrowWords(source.vertex)
+        )
+        let fragment = vulkanCreateShaderModule(
+            state.vulkan,
+            source.label + " fragment",
+            narrowWords(source.fragment)
+        )
+        if isNull(vertex) || isNull(fragment) {
+            if !isNull(vertex) {
+                vkDestroyShaderModule(state.vulkan.device, vertex, nullPointer())
+            }
+            if !isNull(fragment) {
+                vkDestroyShaderModule(state.vulkan.device, fragment, nullPointer())
+            }
+            return .Error(.ShaderRejected)
+        }
+        return .Ok(
+            vulkanRecordShader(
+                state.vulkan,
+                VulkanShaderRecord {
+                    vertexModule: vertex,
+                    fragmentModule: fragment,
+                    computeModule: nullPointer(),
+                    vertexEntry: source.vertexEntry,
+                    fragmentEntry: source.fragmentEntry,
+                    reflection: kslParseResourceReflection(source.reflection),
+                    live: true
+                }
+            )
+        )
+    }
+}
+
+public function vulkanCreateComputeShader(
+    context: RawPtr,
+    source: borrow VulkanComputeSource
+) -> ShaderResult {
+    unsafe {
+        if !vulkanRequireDevice(context, "vulkanCreateComputeShader") {
+            return .Error(.DeviceRefused)
+        }
+        var state = nativeRecover<GraphicsRuntimeState>(context)
+        let module = vulkanCreateShaderModule(
+            state.vulkan,
+            source.label + " compute",
+            narrowWords(source.compute)
+        )
+        if isNull(module) {
+            return .Error(.ShaderRejected)
+        }
+        return .Ok(
+            vulkanRecordShader(
+                state.vulkan,
+                VulkanShaderRecord {
+                    vertexModule: nullPointer(),
+                    fragmentModule: nullPointer(),
+                    computeModule: module,
+                    computeEntry: source.entry,
+                    reflection: kslParseResourceReflection(source.reflection),
+                    live: true
+                }
+            )
+        )
+    }
+}
+
+public function vulkanCreateShaderFromArtifact(
+    context: RawPtr,
+    label: borrow String,
+    artifact: borrow KslArtifact
+) -> ShaderResult {
+    if artifact.computeEntry.count > 0 {
+        return vulkanCreateComputeShader(
+            context,
+            VulkanComputeSource {
+                label: label,
+                compute: artifact.computeSpirv,
+                entry: artifact.computeEntry,
+                reflection: artifact.resourceReflection
+            }
+        )
+    }
+    return vulkanCreateGraphicsShader(
+        context,
+        VulkanGraphicsSource {
+            label: label,
+            vertex: artifact.vertexSpirv,
+            fragment: artifact.fragmentSpirv,
+            vertexEntry: artifact.vertexEntry,
+            fragmentEntry: artifact.fragmentEntry,
+            reflection: artifact.resourceReflection
+        }
+    )
+}
+
+public function vulkanCreateShaderFromKsl(
+    context: RawPtr,
+    descriptor: borrow KslShaderDescriptor
+) -> ShaderResult {
+    let base = descriptor.directory + "/" + descriptor.asset
+    let compute = try readShaderAsset(
+        base + ".comp.spv",
+        "run `kira shader build --target spirv`"
+    ) otherwise return vulkanReadGraphicsSpirv(context, descriptor)
+    return vulkanCreateComputeShader(
+        context,
+        VulkanComputeSource {
+            label: descriptor.label,
+            compute: vulkanSpirvWords(compute),
+            reflection: readShaderResourceDigest(base + ".resources")
+        }
+    )
+}
+
+// The graphics pair, for a shader with no compute entry. Split out because the
+// probe above has to fall through to it: one function that both probes and
+// reads names the wrong stage in the failure a probe's own miss produces.
+public function vulkanReadGraphicsSpirv(
+    context: RawPtr,
+    descriptor: borrow KslShaderDescriptor
+) -> ShaderResult {
+    let base = descriptor.directory + "/" + descriptor.asset
+    let vertex = try readShaderAsset(
+        base + ".vert.spv",
+        "run `kira shader build --target spirv`"
+    ) otherwise return .Error(.AssetUnreadable)
+    let fragment = try readShaderAsset(
+        base + ".frag.spv",
+        "run `kira shader build --target spirv`"
+    ) otherwise return .Error(.AssetUnreadable)
+    return vulkanCreateGraphicsShader(
+        context,
+        VulkanGraphicsSource {
+            label: descriptor.label,
+            vertex: vulkanSpirvWords(vertex),
+            fragment: vulkanSpirvWords(fragment),
+            reflection: readShaderResourceDigest(base + ".resources")
+        }
+    )
+}
+
+public function vulkanCreateShaderFromSources(
+    context: RawPtr,
+    descriptor: borrow ShaderDescriptor
+) -> ShaderResult {
+    var vertex = descriptor.vertexSource
+    var fragment = descriptor.fragmentSource
+    if vertex.count == 0 && descriptor.vertexPath.count > 0 {
+        let contents = try readShaderAsset(
+            descriptor.vertexPath,
+            "point vertexPath at SPIR-V text"
+        ) otherwise return .Error(.AssetUnreadable)
+        vertex = contents
+    }
+    if fragment.count == 0 && descriptor.fragmentPath.count > 0 {
+        let contents = try readShaderAsset(
+            descriptor.fragmentPath,
+            "point fragmentPath at SPIR-V text"
+        ) otherwise return .Error(.AssetUnreadable)
+        fragment = contents
+    }
+    return vulkanCreateGraphicsShader(
+        context,
+        VulkanGraphicsSource {
+            label: descriptor.label,
+            vertex: vulkanSpirvWords(vertex),
+            fragment: vulkanSpirvWords(fragment)
+        }
+    )
+}
+
+public function vulkanDestroyShader(context: RawPtr, shader: borrow GraphicsShader) {
+    unsafe {
+        if !vulkanHasDevice(context) || shader.id == 0 {
+            return
+        }
+        var state = nativeRecover<GraphicsRuntimeState>(context)
+        let index = Number(shader.id.raw) - 1
+        if index < 0 || index >= state.vulkan.shaders.count || !state.vulkan.shaders[index].live {
+            return
+        }
+        let record = state.vulkan.shaders[index]
+        if !isNull(record.vertexModule) {
+            vkDestroyShaderModule(state.vulkan.device, record.vertexModule, nullPointer())
+        }
+        if !isNull(record.fragmentModule) {
+            vkDestroyShaderModule(state.vulkan.device, record.fragmentModule, nullPointer())
+        }
+        if !isNull(record.computeModule) {
+            vkDestroyShaderModule(state.vulkan.device, record.computeModule, nullPointer())
+        }
+        state.vulkan.shaders[index] = VulkanShaderRecord()
+    }
+}

@@ -1,0 +1,293 @@
+import Heap
+
+// Frame pacing: how far the CPU may run ahead of the GPU, and where data written
+// for the next frame goes so it does not land in memory the current one is still
+// reading.
+//
+// GraphicsUniform and dynamic vertex buffers are `StorageModeShared` and used to be
+// rewritten in place every frame. Presenting a drawable sequences the GPU's own work
+// but says nothing about the CPU's next write, so with a scene big enough that a
+// frame is still running when the next one starts writing, a shader could read a
+// matrix — or a vertex — halfway through being replaced. On uniforms that is geometry
+// shifted slightly, and only once there is enough of it; on the UI's shared vertex
+// stream it is part of the window drawn from one frame and part from the next.
+// Measured on the 24-dragon editor scene: 25 of 25 uniform writes per frame landed
+// while the previous frame was still in flight.
+//
+// The fix is the standard one, in two halves that only work together:
+//
+//   1. Each CPU-rewritten buffer owns a ring of `metalRingSlots()` slots inside one
+//      allocation. A write advances to the next slot and binds read that offset, so
+//      the frame being built never writes the bytes an earlier frame bound.
+//   2. A pass waits for the command buffer from `MetalPacing.framesInFlight` commits
+//      ago before recording. That bounds how far ahead the CPU can get — without
+//      it, a CPU far enough ahead would lap the ring and reintroduce the tear.
+//
+// Three is the usual number of frames in flight and matches what CAMetalLayer hands
+// out by default, so on-screen the wait almost never fires: the drawable pool blocks
+// first.
+
+// One MORE slot than there can be frames in flight, because a frame's buffers are
+// written BEFORE its first pass — and therefore before that pass's wait. At that
+// moment up to `MetalPacing.framesInFlight` earlier frames are still running, and the
+// frame being written needs a slot none of them holds. Equal counts would hand it
+// the oldest running frame's slot in the worst case (one commit per frame), which is
+// the tear again.
+public function metalRingSlots() -> U64 { return MetalPacing.framesInFlight + U64(1) }
+
+// Slot stride alignment. Buffer offsets bound to a shader must satisfy the device's
+// constant-buffer alignment: 32 bytes on Apple silicon, 256 on Intel Macs. 256
+// covers both, and rounding up costs bytes nobody counts.
+
+// The ring table packs stride and current offset into one U64 — `stride * 2^32 +
+// offset` — so the table stays one word per resource id, parallel to the registry.
+// Both halves fit: a UI vertex stream is megabytes at most, not gigabytes.
+// Multiplication rather than shifts keeps it readable and the two halves independent.
+
+// Bytes one slot occupies: the buffer's size rounded up to the binding alignment.
+public function metalRingSlotStride(byteCount: U64) -> U64 {
+    let align = MetalPacing.ringSlotAlignment
+    return ((byteCount + align - U64(1)) / align) * align
+}
+
+// Bytes a whole ring occupies — what the MTLBuffer is allocated with.
+public function metalRingBytes(byteCount: U64) -> U64 {
+    return metalRingSlotStride(byteCount) * metalRingSlots()
+}
+
+// Record a newly created buffer's slot stride, starting on the LAST slot so the
+// first write advances onto slot 0. Called for every ringed buffer at creation,
+// which is also what keeps a REUSED id honest: the free list hands ids back out, and
+// the entry a released resource left behind would otherwise describe a wrong stride.
+public function metalRingInit(ctx: RawPtr, id: U64, stride: U64) {
+    unsafe {
+        let table = metalMemReadPtr(ctx, MetalContext.offsetSlotRing)
+        let lastSlot = stride * (metalRingSlots() - U64(1))
+        metalMemWriteU64(
+            table,
+            id * MetalRegistry.slotBytes,
+            stride * MetalPacing.ringPackScale + lastSlot
+        )
+    }
+}
+
+// Move a buffer to its next slot and return the byte offset to write at. A buffer
+// written more than once in a frame simply consumes more of its ring; every write is
+// still a slot no in-flight frame bound.
+public function metalRingAdvance(ctx: RawPtr, id: U64) -> U64 {
+    unsafe {
+        let table = metalMemReadPtr(ctx, MetalContext.offsetSlotRing)
+        let packed = metalMemReadU64(table, id * MetalRegistry.slotBytes)
+        let stride = packed / MetalPacing.ringPackScale
+        // Stride 0 means no ring was ever recorded for this id — a static vertex or index
+        // buffer, uploaded once and never rewritten. Offset 0 is the whole resource, so
+        // those keep working rather than being handed an offset past their allocation.
+        if stride == U64(0) {
+            return U64(0)
+        }
+        var offset = packed % MetalPacing.ringPackScale + stride
+        if offset >= stride * metalRingSlots() {
+            offset = U64(0)
+        }
+        metalMemWriteU64(
+            table,
+            id * MetalRegistry.slotBytes,
+            stride * MetalPacing.ringPackScale + offset
+        )
+        return offset
+    }
+}
+
+// The offset a bind should use: the slot the most recent write went to. A buffer not
+// written this frame keeps pointing at the slot it last wrote, which is exactly right
+// — nothing is overwriting it. An unringed resource answers 0, its whole allocation.
+public function metalRingOffset(ctx: RawPtr, id: U64) -> U64 {
+    unsafe {
+        let table = metalMemReadPtr(ctx, MetalContext.offsetSlotRing)
+        return metalMemReadU64(table, id * MetalRegistry.slotBytes) % MetalPacing.ringPackScale
+    }
+}
+
+// Allocate the pacing state: the per-id ring table (parallel to the registry, grown
+// with it) and the ring of in-flight command buffers.
+public function metalPacingInit(ctx: RawPtr) {
+    unsafe {
+        let table = metalMemAlloc(MetalRegistry.registryInitialCapacity * MetalRegistry.slotBytes)
+        metalMemWritePtr(ctx, MetalContext.offsetSlotRing, table)
+        // Two words per slot: retained command-buffer pointer, then the logical app
+        // frame serial it belongs to. The serial lets the HUD combine a multi-pass
+        // frame's asynchronous GPU timestamps into one honest GPU-time sample.
+        let ring = metalMemAlloc(MetalPacing.framesInFlight * MetalPacing.ringEntryBytes)
+        metalMemWritePtr(ctx, MetalContext.offsetFrameRing, ring)
+        metalMemWriteU64(ctx, MetalContext.offsetFrameIndex, 0)
+    }
+}
+
+// Fold one completed command buffer into its logical frame's GPU busy time.
+// MTLCommandBuffer exposes seconds as scalar doubles; metalMsgSendPoint's `.x`
+// reads the shared v0 return register used by that scalar on arm64.
+public function metalPacingCollectGpuTime(ctx: RawPtr, commandBuffer: RawPtr, serial: U64) {
+    unsafe {
+        if serial == 0 {
+            return
+        }
+        // The shape is named by the value it lands in, and the field is read from
+        // that: a `.x` on the call itself would leave the message with nothing to
+        // say which of `objc_msgSend`'s shapes it meant.
+        let startedPoint: MetalNSPoint = metalMsgSend(commandBuffer, metalSel("GPUStartTime"))
+        let endedPoint: MetalNSPoint = metalMsgSend(commandBuffer, metalSel("GPUEndTime"))
+        let started = startedPoint.x
+        let ended = endedPoint.x
+        if ended <= started {
+            return
+        }
+        let durationNs = nanosecondsFromSeconds(Number(ended - started))
+        let accumulating = metalMemReadU64(ctx, MetalContext.offsetGpuAccumSerial)
+        if accumulating != serial {
+            if accumulating != 0 {
+                metalMemWriteU64(
+                    ctx,
+                    MetalContext.offsetGpuFrameDurationNs,
+                    metalMemReadU64(ctx, MetalContext.offsetGpuAccumDurationNs)
+                )
+            }
+            metalMemWriteU64(ctx, MetalContext.offsetGpuAccumSerial, serial)
+            metalMemWriteU64(ctx, MetalContext.offsetGpuAccumDurationNs, 0)
+        }
+        metalMemWriteU64(
+            ctx,
+            MetalContext.offsetGpuAccumDurationNs,
+            metalMemReadU64(ctx, MetalContext.offsetGpuAccumDurationNs) + durationNs
+        )
+    }
+}
+
+// Before recording a pass: wait out the command buffer committed
+// `MetalPacing.framesInFlight` commits ago, so no more than that many are ever running
+// and the uniform ring can never be lapped. Nothing to wait for until the ring has
+// filled once, so the first frames pay nothing.
+public function metalPacingBeginPass(ctx: RawPtr) {
+    unsafe {
+        let ring = metalMemReadPtr(ctx, MetalContext.offsetFrameRing)
+        if isNull(ring) {
+            return
+        }
+        let slot = metalMemReadU64(ctx, MetalContext.offsetFrameIndex) % MetalPacing.framesInFlight
+        let pending = metalMemReadPtr(ring, slot * MetalPacing.ringEntryBytes)
+        if isNull(pending) {
+            return
+        }
+        metalMsgSend(pending, metalSel("waitUntilCompleted"))
+        metalPacingCollectGpuTime(
+            ctx,
+            pending,
+            metalMemReadU64(ring, slot * MetalPacing.ringEntryBytes + MetalPacing.ringSerialOffset)
+        )
+        metalMsgSend(pending, metalSel("release"))
+        metalMemWritePtr(ring, slot * MetalPacing.ringEntryBytes, nullPointer())
+        metalMemWriteU64(ring, slot * MetalPacing.ringEntryBytes + MetalPacing.ringSerialOffset, 0)
+    }
+}
+
+// After committing: take the slot the wait above just cleared. Retained, because a
+// command buffer comes back autoreleased and the per-frame pool would free it long
+// before the frame that has to wait for it runs.
+public function metalPacingEndPass(ctx: RawPtr, commandBuffer: RawPtr) {
+    unsafe {
+        let ring = metalMemReadPtr(ctx, MetalContext.offsetFrameRing)
+        if isNull(ring) {
+            return
+        }
+        let index = metalMemReadU64(ctx, MetalContext.offsetFrameIndex)
+        metalMsgSend(commandBuffer, metalSel("retain"))
+        let slot = (index % MetalPacing.framesInFlight) * MetalPacing.ringEntryBytes
+        metalMemWritePtr(ring, slot, commandBuffer)
+        metalMemWriteU64(
+            ring,
+            slot + MetalPacing.ringSerialOffset,
+            metalMemReadU64(ctx, MetalContext.offsetLogicalFrameSerial)
+        )
+        metalMemWriteU64(ctx, MetalContext.offsetFrameIndex, index + U64(1))
+    }
+}
+
+// Teardown: every buffer still in the ring is waited out before release, so nothing
+// the GPU is reading is freed underneath it, and freed after the registry's own
+// resources for the same reason.
+public function metalPacingFree(ctx: RawPtr) {
+    unsafe {
+        let ring = metalMemReadPtr(ctx, MetalContext.offsetFrameRing)
+        if !isNull(ring) {
+            for slot in U64(0)..MetalPacing.framesInFlight {
+                let pending = metalMemReadPtr(ring, slot * MetalPacing.ringEntryBytes)
+                if !isNull(pending) {
+                    metalMsgSend(pending, metalSel("waitUntilCompleted"))
+                    metalPacingCollectGpuTime(
+                        ctx,
+                        pending,
+                        metalMemReadU64(
+                            ring,
+                            slot * MetalPacing.ringEntryBytes + MetalPacing.ringSerialOffset
+                        )
+                    )
+                    metalMsgSend(pending, metalSel("release"))
+                }
+            }
+            metalMemFree(ring)
+            metalMemWritePtr(ctx, MetalContext.offsetFrameRing, nullPointer())
+        }
+        let table = metalMemReadPtr(ctx, MetalContext.offsetSlotRing)
+        if !isNull(table) {
+            metalMemFree(table)
+            metalMemWritePtr(ctx, MetalContext.offsetSlotRing, nullPointer())
+        }
+    }
+}
+
+// `KIRA_METAL_RACE_PROBE=1` counts, per frame, how many uniform writes happened
+// while the previously committed frame was still running on the GPU. Before the
+// ring above existed that count WAS the bug — every one of those writes could tear
+// a matrix a shader was reading. With the ring it is a pipelining meter instead:
+// overlap is expected and healthy, because the write lands in a slot no running
+// frame bound, and a count that drops to zero means the CPU and GPU have stopped
+// overlapping at all.
+public function metalRaceProbeUniformWrite(ctx: RawPtr) {
+    unsafe {
+        if metalMemReadU64(ctx, MetalContext.offsetRaceProbe) == U64(0) {
+            return
+        }
+        metalMemWriteU64(
+            ctx,
+            MetalContext.offsetRaceWrites,
+            metalMemReadU64(ctx, MetalContext.offsetRaceWrites) + U64(1)
+        )
+        let commandBuffer = metalMemReadPtr(ctx, MetalContext.offsetCommandBuffer)
+        if isNull(commandBuffer) {
+            return
+        }
+        // The stash holds the last COMMITTED buffer — the frame before this one — and
+        // retains it, so this status is safe to ask for right up until it is replaced.
+        // Annotated because `metalMsgSend` carries a shape per selector prototype
+        // and `status` is one of the six that take a receiver and a selector: an
+        // operand of `<` is told nothing about what it should be, so the shape is
+        // named here rather than guessed at.
+        let status: U64 = metalMsgSend(commandBuffer, metalSel("status"))
+        if status < MetalRegistry.commandBufferStatusCompleted {
+            metalMemWriteU64(
+                ctx,
+                MetalContext.offsetRaceOverlaps,
+                metalMemReadU64(ctx, MetalContext.offsetRaceOverlaps) + U64(1)
+            )
+        }
+    }
+}
+
+public namespace MetalPacing {
+    let framesInFlight: U64 = 3
+    let ringSlotAlignment: U64 = 256
+    let ringPackScale: U64 = 4294967296
+    // A frame-ring entry: the command buffer it committed, then the logical
+    // frame serial that buffer belongs to.
+    let ringEntryBytes: U64 = 16
+    let ringSerialOffset: U64 = 8
+}

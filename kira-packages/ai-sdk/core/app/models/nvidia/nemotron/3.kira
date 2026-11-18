@@ -1,0 +1,58 @@
+//! NVIDIA: Nemotron 3 Super and Ultra (free endpoints through OpenRouter)
+//!
+//! The model's constant, with its identity, capabilities and endpoint, as the SDK catalogue declares it.
+import Foundation
+
+/// NVIDIA: Nemotron 3 Super 120B A12B (nvidia/nemotron-3-super-120b-a12b:free)
+let Nemotron3Super: Model = Model {
+    identity: ModelIdentity {
+        provider: .Nvidia,
+        family: .Nemotron,
+        variant: .Some(.Small),
+        version: "3-super"
+    },
+    capabilities: ModelCapabilities {
+        input: [.Text],
+        output: [.Text],
+        streaming: true,
+        toolCalling: true,
+        structuredOutput: true,
+        reasoning: true,
+        promptCaching: false
+    },
+    remoteIDs: [
+        RemoteModelID {
+            service: .OpenRouter,
+            protocol: .OpenAI,
+            region: .Some(.Global),
+            id: "nvidia/nemotron-3-super-120b-a12b:free"
+        }
+    ]
+}
+
+/// NVIDIA: Nemotron 3 Ultra 550B A55B (nvidia/nemotron-3-ultra-550b-a55b:free)
+let Nemotron3Ultra: Model = Model {
+    identity: ModelIdentity {
+        provider: .Nvidia,
+        family: .Nemotron,
+        variant: .Some(.Ultra),
+        version: "3"
+    },
+    capabilities: ModelCapabilities {
+        input: [.Text],
+        output: [.Text],
+        streaming: true,
+        toolCalling: true,
+        structuredOutput: true,
+        reasoning: true,
+        promptCaching: false
+    },
+    remoteIDs: [
+        RemoteModelID {
+            service: .OpenRouter,
+            protocol: .OpenAI,
+            region: .Some(.Global),
+            id: "nvidia/nemotron-3-ultra-550b-a55b:free"
+        }
+    ]
+}

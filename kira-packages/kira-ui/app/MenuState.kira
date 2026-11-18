@@ -1,0 +1,468 @@
+import Foundation
+import Ember
+import KiraLayout
+import KCoreAnimation
+
+// --- which submenu is open ---------------------------------------------------
+
+// One submenu at a time, as on the platform, and how far the menu behind it has
+// receded.
+//
+// The recession is held HERE rather than on the menu that is receding because it
+// is one motion shared by everything that is not the open submenu. A card that
+// sprang its own would have to be told when a submenu three rows down opened,
+// which is the wiring this avoids.
+public struct MenuState {
+    // The key of the expanded `Menu`, or 0 when none is.
+    var openKey: Number = 0
+    // The key of the `Menu` presented from a bar, whose card floats under
+    // its button, or 0 when none is.
+    var presentedKey: Number = 0
+    // How far the menu behind has dimmed, on a spring of its own.
+    var recede: MotionSpringState = MotionSpringState {}
+    var receded: Number = 0.0
+    // How far it has shrunk, on a spring of its own.
+    var shrink: MotionSpringState = MotionSpringState {}
+    var shrunk: Number = 0.0
+    // Where across the screen the row that opened the submenu stood, its
+    // center at the press. The menu gives way toward the side it stands on;
+    // see `menuRecessionAnchor`.
+    var sideX: Number = 0.0
+    // Seconds still to wait before the recession starts moving. See
+    // `recedeHold`: the menu stands at full strength while the submenu
+    // arrives, and a spring has no way to say that — it leaves the instant it is
+    // retargeted.
+    var holdRemaining: Number = 0.0
+    // The point on the screen the receding menu shrinks toward, and whether a
+    // menu has said where it is. A submenu open in it rides its shrink about
+    // the same point; see `menuRecedesFrom`.
+    var pivot: Point = Point {}
+    var pivoted: Bool = false
+    // The last frame the recession was advanced on. Several cards may read it in
+    // one build and each would otherwise advance it again, integrating the
+    // spring two or three times per frame — which is a transition that runs at
+    // triple speed on exactly the layouts that nest menus.
+    var advancedOn: Number = 0
+    // The last frame a submenu was out, opening, open or closing: the menu
+    // it is out of takes no press on any frame one is.
+    var outOn: Number = -1
+}
+
+// The slot, made the first time it is asked for. A writer recovers it in
+// place after this: a recovered value handed back out of a function is a
+// copy, and what was written to it would be lost.
+public function menuEnsure() {
+    if !ambientStateHas(StateSlot.menu) {
+        ambientStatePut(StateSlot.menu, nativeUserData(nativeState(MenuState {})))
+    }
+}
+
+// A submenu is out this frame.
+public function menuSubmenuOut(context: borrow BuildContext) {
+    unsafe {
+        menuEnsure()
+        var state = nativeRecover<MenuState>(ambientStateGet(StateSlot.menu))
+        state.outOn = context.frameCount
+    }
+}
+
+// Whether a submenu is out this frame, as far as the menu built so far has
+// said. A menu asks once its rows are built, which is where its submenus say
+// so: while one is out, or still going back, the menu behind is only there to
+// be seen -- nothing in it is pressed, slid onto or pulled until it is gone.
+public function menuSubmenuIsOut(context: borrow BuildContext) -> Bool {
+    return menuState().outOn == context.frameCount
+}
+
+// The state as it stands, to read.
+public function menuState() -> MenuState {
+    unsafe {
+        menuEnsure()
+        return nativeRecover<MenuState>(ambientStateGet(StateSlot.menu))
+    }
+}
+
+public function openMenuKey() -> Number {
+    return menuState().openKey
+}
+
+// Points a spring at a new end from wherever it currently is, on a named curve.
+//
+// The sample-then-restart rather than `motionSpringRetarget` is what allows the
+// CURVE to change with the direction: a submenu closed while it is still opening
+// continues from where it is, at the speed it has, but on the closing curve.
+public function menuRetarget(
+    state: borrow mut MotionSpringState,
+    target: Number,
+    spring: MotionSpring,
+    launch: Number = 0.0
+) {
+    let now = motionSpringSample(state, state.elapsed)
+    var curve = spring
+    if prefersReducedMotion() {
+        curve = motionCurveReduced(spring)
+    }
+    let started = motionSpringStart(move curve, now.value, now.velocity + launch)
+    state.spring = started.spring
+    state.origin = started.origin
+    state.velocity = started.velocity
+    state.elapsed = started.elapsed
+}
+
+// Choosing an item dismisses the menu it was in.
+//
+// A menu is a question, and picking an answer ends it — a submenu that stayed
+// open after its item was chosen would leave the user to close a panel they have
+// already finished with. The action runs first: what it does is the point, and
+// the dismissal is what happens to the menu afterwards.
+public function menuChooseFn(action: () -> Void, dismiss: Bool = true) -> () -> Void {
+    unsafe {
+        let chosen = action
+        let shouldDismiss = dismiss
+        let press: () -> Void = { in
+            unsafe {
+                chosen()
+                // A repeating menu action still runs through the exact same
+                // action router, but it leaves the presented menu and its
+                // keyboard/pointer focus intact for the next selection.
+                if !shouldDismiss { return }
+                menuEnsure()
+                var state = nativeRecover<MenuState>(ambientStateGet(StateSlot.menu))
+                if state.openKey != 0 {
+                    menuRevealRetarget(state.openKey, false)
+                    state.openKey = 0
+                    menuRecessionRetarget(state, false)
+                }
+                if state.presentedKey != 0 {
+                    menuMorphRetarget(state.presentedKey, false)
+                    state.presentedKey = 0
+                }
+                menuBarSetOpen(-1)
+                return
+            }
+        }
+        return press
+    }
+}
+
+// Presents a bar's menu under its button, or puts it away if it is the one
+// already out. Whatever other menu was out goes.
+public function presentMenuFn(key: Number) -> () -> Void {
+    unsafe {
+        let target = key
+        let press: () -> Void = { in
+            unsafe {
+                menuEnsure()
+                var state = nativeRecover<MenuState>(ambientStateGet(StateSlot.menu))
+                let presented = state.presentedKey
+                if presented != 0 {
+                    menuMorphRetarget(presented, false)
+                    state.presentedKey = 0
+                }
+                if presented != target {
+                    state.presentedKey = target
+                    menuMorphRetarget(target, true)
+                }
+                return
+            }
+        }
+        return press
+    }
+}
+
+// Puts away whichever bar menu is out: a press anywhere off its card.
+public function dismissMenuFn() -> () -> Void {
+    unsafe {
+        let press: () -> Void = { in
+            unsafe {
+                menuEnsure()
+                var state = nativeRecover<MenuState>(ambientStateGet(StateSlot.menu))
+                if state.presentedKey != 0 {
+                    menuMorphRetarget(state.presentedKey, false)
+                    state.presentedKey = 0
+                }
+                return
+            }
+        }
+        return press
+    }
+}
+
+// Every menu out is put away at once, with no motion home: what it came out
+// of is gone, as when the path is replaced with one that starts elsewhere.
+// Its keys name controls of the new views now, which must not find it open.
+public function menuDismissAll() {
+    unsafe {
+        menuEnsure()
+        var state = nativeRecover<MenuState>(ambientStateGet(StateSlot.menu))
+        if state.openKey != 0 {
+            menuRevealPutAway(state.openKey)
+            state.openKey = 0
+        }
+        if state.presentedKey != 0 {
+            menuRevealPutAway(state.presentedKey)
+            state.presentedKey = 0
+        }
+        state.recede = MotionSpringState {}
+        state.receded = 0.0
+        state.shrink = MotionSpringState {}
+        state.shrunk = 0.0
+        state.holdRemaining = 0.0
+        state.pivoted = false
+        menuBarPutAway()
+    }
+}
+
+public function menuRevealPutAway(key: Number) {
+    unsafe {
+        menuRevealEnsure(key)
+        var reveal = nativeRecover<MenuReveal>(ambientStateGetView(menuRevealSlotKey(key)))
+        reveal.progress = MotionSpringState {}
+        reveal.amount = 0.0
+        reveal.widthAmount = 0.0
+        reveal.height = MotionSpringState {}
+        reveal.heightAmount = 0.0
+        reveal.across = MotionSpringState {}
+        reveal.acrossAmount = 0.0
+        reveal.fall = MotionSpringState {}
+        reveal.fallen = 0.0
+        reveal.corner = MotionSpringState {}
+        reveal.cornered = 0.0
+        reveal.homeward = 0.0
+        reveal.rise = MotionSpringState {}
+        reveal.risen = 0.0
+        reveal.opening = false
+    }
+}
+
+// Pressing a submenu's row opens it, or closes it if it is the one already
+// open -- unless the press was held there until it already had.
+public function toggleMenuFn(key: Number) -> () -> Void {
+    let target = key
+    let press: () -> Void = { in
+        if menuRevealState(target).dwelt {
+            return
+        }
+        menuToggle(target)
+        return
+    }
+    return press
+}
+
+// Opens a submenu, or closes it if it is the one already open.
+public function menuToggle(target: Number) {
+    unsafe {
+        menuEnsure()
+        var state = nativeRecover<MenuState>(ambientStateGet(StateSlot.menu))
+        var opening = true
+        // Whichever was open is told to close, whatever happens next.
+        //
+        // `openKey` names one submenu, but each one's growth is its OWN spring —
+        // so a menu that lost the open slot without being retargeted keeps the
+        // value it had and its card stands there for good. Opening a second
+        // submenu left the first floating over the menu permanently, which is
+        // the whole of "panels everywhere": nothing ever told them to leave.
+        if state.openKey != 0 && state.openKey != target {
+            menuRevealRetarget(state.openKey, false)
+        }
+        if state.openKey == target {
+            state.openKey = 0
+            opening = false
+        } else {
+            state.openKey = target
+        }
+        menuRecessionRetarget(state, opening)
+        menuRevealRetarget(target, opening)
+    }
+}
+
+// Where a held press is resting, as far as a submenu is concerned.
+public enum MenuRest {
+    // Anywhere else, or not held.
+    Away
+    // On the submenu's header: its row, or the top of its open card.
+    Header
+    // Off the open submenu's card, over the menu behind it, which takes no
+    // press while the submenu is out.
+    Behind
+}
+
+// A held press resting on a submenu's header opens it, or closes it when it
+// is open, as pressing it would -- after a moment, so a finger passing over
+// on its way to another row does neither. Resting on the menu behind an open
+// submenu closes it the same way. Each rest does it once: the finger leaves
+// and comes back to do it again, and letting go where it rested does nothing
+// more.
+public function menuDwellAdvance(context: borrow BuildContext, key: Number, away: Number) {
+    unsafe {
+        var rest: MenuRest = .Away
+        if context.heldControl == key {
+            rest = .Header
+        } else if context.heldSlides && openMenuKey() == key && context.hoveredKey == away {
+            rest = .Behind
+        }
+        menuRevealEnsure(key)
+        var reveal = nativeRecover<MenuReveal>(ambientStateGetView(menuRevealSlotKey(key)))
+        if rest != reveal.rest {
+            reveal.rest = move rest
+            reveal.dwell = 0.0
+            reveal.dwelt = false
+        }
+        if reveal.rest == .Away || reveal.dwelt {
+            return
+        }
+        reveal.dwell = reveal.dwell + clockDelta()
+        if reveal.dwell < menuSubmenuMetrics().dwell {
+            clockStillMoving()
+            return
+        }
+        reveal.dwelt = true
+        menuToggle(key)
+    }
+}
+
+// Sends the menu behind a submenu back, or brings it forward. Its size eases
+// out and back on one spring of its own, starting with the submenu and
+// settling well after it; its ink waits out the hold going and comes straight
+// back returning -- the swap described at the top of this file.
+public function menuRecessionRetarget(state: borrow mut MenuState, opening: Bool) {
+    let metrics = menuSubmenuMetrics()
+    menuRetarget(
+        state.shrink,
+        opening ? 1.0 : 0.0,
+        MotionSpring {
+            response: metrics.shrinkResponse,
+            damping: metrics.shrinkDamping,
+            target: opening ? 1.0 : 0.0
+        }
+    )
+    if opening {
+        state.sideX = pressBoundsX() + pressBoundsW() / 2.0
+        menuRetarget(state.recede, 1.0, menuRecedeInSpring())
+        state.holdRemaining = menuSubmenuMetrics().recedeHold
+        return
+    }
+    menuRetarget(state.recede, 0.0, menuRecedeOutSpring())
+    // No hold coming back. Whatever was still to run of one is dropped, so a
+    // submenu shut during the hold brings the menu straight back instead of
+    // finishing a wait for a dim that never began.
+    state.holdRemaining = 0.0
+}
+
+// --- one submenu's own reveal ------------------------------------------------
+
+// How far this submenu's card has grown. Per-menu, because a menu closing while
+// another opens are two motions at once and one value cannot hold both.
+public struct MenuReveal {
+    var progress: MotionSpringState = MotionSpringState {}
+    var amount: Number = 0.0
+    // Where the row was when it was pressed.
+    //
+    // Captured at the press and kept, because `foundationPressBounds…` describes
+    // the LAST press wherever it landed — read again on any later frame it is
+    // whatever was clicked since, and the card would jump to it. Kept here it is
+    // the rectangle of the row that owns this submenu, for as long as the
+    // submenu is open.
+    var anchorX: Number = 0.0
+    var anchorY: Number = 0.0
+    var anchorW: Number = 0.0
+    var anchorH: Number = 0.0
+    // A bar's menu only: whether it is on its way out or home, how far its
+    // height has grown, how far its center has gone across and fallen from
+    // the button toward the card's, and how far it has gone toward squaring
+    // off. Each rides a spring of its own: out, the growth carries the width
+    // and the center across, and the fall, looser than either, drops the
+    // glass past the card before it spreads back up into it; home, the
+    // width and height shrink together and the center flies on one spring.
+    // The growth's own value rides beside `amount` unclamped: the box takes
+    // the spring as it is, overshoot and all, since cutting it off at either
+    // end is a corner in the motion.
+    var opening: Bool = false
+    var widthAmount: Number = 0.0
+    var height: MotionSpringState = MotionSpringState {}
+    var heightAmount: Number = 0.0
+    var across: MotionSpringState = MotionSpringState {}
+    var acrossAmount: Number = 0.0
+    var fall: MotionSpringState = MotionSpringState {}
+    var fallen: Number = 0.0
+    var corner: MotionSpringState = MotionSpringState {}
+    var cornered: Number = 0.0
+    // How long, in seconds, it has been on its way home: what the button's
+    // own glass, leading it there, is timed by.
+    var homeward: Number = 0.0
+    // A submenu only: how far its card has risen off its row. It is thrown
+    // up as it opens, past where it rests, and settles back down onto it.
+    var rise: MotionSpringState = MotionSpringState {}
+    var risen: Number = 0.0
+    // Where a held press is resting, how long it has rested there, and
+    // whether resting there has already opened or closed the submenu.
+    var rest: MenuRest = .Away
+    var dwell: Number = 0.0
+    var dwelt: Bool = false
+}
+
+public function menuRevealSlotKey(key: Number) -> ViewStateKey {
+    return slotKey("kiraui.menu.", key)
+}
+
+// The slot, made the first time it is asked for. A writer recovers it in
+// place after this: a recovered value handed back out of a function is a
+// copy, and what was written to it would be lost.
+public function menuRevealEnsure(key: Number) {
+    let slot = menuRevealSlotKey(key)
+    if !ambientStateHasView(slot) {
+        ambientStatePutView(copy slot, nativeUserData(nativeState(MenuReveal {})))
+    }
+}
+
+// The state as it stands, to read.
+public function menuRevealState(key: Number) -> MenuReveal {
+    unsafe {
+        menuRevealEnsure(key)
+        return nativeRecover<MenuReveal>(ambientStateGetView(menuRevealSlotKey(key)))
+    }
+}
+
+// The rectangle this submenu hangs from, and the view slot to fill in.
+public function menuAnchor(key: Number) -> Overlay {
+    let reveal = menuRevealState(key)
+    return Overlay {
+        anchorX: reveal.anchorX,
+        anchorY: reveal.anchorY,
+        anchorW: reveal.anchorW,
+        anchorH: reveal.anchorH
+    }
+}
+
+public function menuRevealRetarget(key: Number, opening: Bool) {
+    unsafe {
+        menuRevealEnsure(key)
+        var reveal = nativeRecover<MenuReveal>(ambientStateGetView(menuRevealSlotKey(key)))
+        // The row's own bounds, recorded just before this handler ran — but only
+        // when the submenu is opening from FULLY CLOSED.
+        //
+        // The row is in two places depending on this value: in the menu when the
+        // card is shut, and inside the card when it is not. Re-opening while the
+        // card is still on its way out therefore records the row's position INSIDE
+        // the card, which is the anchor plus the card's padding — so the anchor
+        // moves by that much, the card opens lower, and the next re-open moves it
+        // again. Clicking open and shut quickly walks the panel down the screen.
+        //
+        // A submenu that is still visible already knows where it belongs. Only one
+        // that is completely gone has to ask.
+        if opening && reveal.amount <= 0.0 {
+            reveal.anchorX = pressBoundsX()
+            reveal.anchorY = pressBoundsY()
+            reveal.anchorW = pressBoundsW()
+            reveal.anchorH = pressBoundsH()
+        }
+        reveal.opening = opening
+        menuRetarget(reveal.progress, opening ? 1.0 : 0.0, menuSubmenuSpring(opening))
+        menuRetarget(
+            reveal.rise,
+            opening ? 1.0 : 0.0,
+            menuSubmenuSpring(opening),
+            opening ? menuSubmenuMetrics().riseLaunch : 0.0
+        )
+    }
+}

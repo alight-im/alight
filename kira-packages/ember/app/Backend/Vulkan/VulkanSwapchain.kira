@@ -1,0 +1,342 @@
+import Foundation
+import Heap
+
+// The window-facing swapchain. The presentable images are owned by Vulkan's
+// swapchain, so only their views live in the run state; application textures use
+// the normal object table.
+
+// Why a swapchain could not be built for the window's surface.
+public enum VulkanSwapchainFailure {
+    CapabilitiesUnreadable(VulkanResult)
+    FormatsUnreadable(VulkanResult)
+    NoFormats
+    Refused(VulkanResult)
+    ImagesUnreadable(VulkanResult)
+    ViewRefused(VulkanResult)
+    SemaphoreRefused(VulkanResult)
+}
+
+namespace VulkanSwapchain {
+    // `VkCompositeAlphaFlagBitsKHR`, in the order a window prefers them:
+    // opaque, then pre-multiplied, post-multiplied, and inherited.
+    let compositeAlphaPreference: [U32] = [U32(1), U32(2), U32(4), U32(8)]
+    let compositeAlphaInherit: U32 = U32(8)
+    // `currentExtent` holds this in both fields when the surface takes its
+    // size from the swapchain rather than the other way round.
+    let extentFromSwapchain: U32 = U32(4294967295)
+    // `VK_PRESENT_MODE_FIFO_KHR`, the one mode every driver offers.
+    let presentModeFifo: I32 = I32(2)
+    // One image beyond the minimum, so the application is never waiting on
+    // the compositor to give one back.
+    let extraImages: U32 = U32(1)
+}
+
+// The composite alpha mode a window uses: the first of the preference the
+// surface supports.
+public function vulkanCompositeAlpha(capabilities: borrow VkSurfaceCapabilitiesKHR) -> I32 {
+    for bit in VulkanSwapchain.compositeAlphaPreference {
+        if (capabilities.supportedCompositeAlpha & bit) == bit {
+            return I32(bit)
+        }
+    }
+    return I32(VulkanSwapchain.compositeAlphaInherit)
+}
+
+// The size the swapchain's images take: the surface's own, or, where the
+// surface leaves it to the swapchain, the window's, kept within the surface's
+// limits.
+function vulkanSurfaceExtent(
+    state: borrow VulkanState,
+    capabilities: borrow VkSurfaceCapabilitiesKHR
+) -> VkExtent2D {
+    if capabilities.currentExtent.width != VulkanSwapchain.extentFromSwapchain {
+        return capabilities.currentExtent
+    }
+    let window = vulkanWindowFor(vulkanWindowPlatformForHost())
+    let width = clamp(
+        max(window.clientWidth(state.window), 1),
+        Number(capabilities.minImageExtent.width),
+        Number(capabilities.maxImageExtent.width)
+    )
+    let height = clamp(
+        max(window.clientHeight(state.window), 1),
+        Number(capabilities.minImageExtent.height),
+        Number(capabilities.maxImageExtent.height)
+    )
+    return VkExtent2D { width: U32(width), height: U32(height) }
+}
+
+// An 8-bit RGBA or BGRA format where the surface offers one, else the first it
+// offers.
+function vulkanChooseSurfaceFormat(formats: borrow[VkSurfaceFormatKHR]) -> VkSurfaceFormatKHR {
+    for format in formats {
+        if vulkanFormatIsEightBit(format.format) {
+            return format
+        }
+    }
+    return formats[0]
+}
+
+function vulkanFormatIsEightBit(format: I32) -> Bool {
+    return format == VulkanVocabulary.formatBgra8 || format == VulkanVocabulary.formatRgba8
+}
+
+function vulkanSurfaceCapabilities(
+    state: borrow VulkanState
+) -> Result<VkSurfaceCapabilitiesKHR, VulkanSwapchainFailure> {
+    unsafe {
+        let capabilities = boxed<VkSurfaceCapabilitiesKHR>(VkSurfaceCapabilitiesKHR())
+        let result = vulkanResultOf(
+            vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+                state.physicalDevice,
+                state.surface,
+                capabilities.pointer()
+            )
+        )
+        if result != .Success {
+            return .Error(.CapabilitiesUnreadable(result))
+        }
+        return .Ok(boxedValue<VkSurfaceCapabilitiesKHR>(capabilities))
+    }
+}
+
+function vulkanSurfaceFormats(
+    state: borrow VulkanState
+) -> Result<[VkSurfaceFormatKHR], VulkanSwapchainFailure> {
+    unsafe {
+        let count = boxed<U32>(U32(0))
+        let countResult = vulkanResultOf(
+            vkGetPhysicalDeviceSurfaceFormatsKHR(
+                state.physicalDevice,
+                state.surface,
+                count.pointer(),
+                nullPointer()
+            )
+        )
+        if countResult != .Success {
+            return .Error(.FormatsUnreadable(countResult))
+        }
+        let listed = Number(boxedValue<U32>(count))
+        if listed == 0 {
+            return .Error(.NoFormats)
+        }
+        let block = zeroedBlock(listed * sizeOf<VkSurfaceFormatKHR>(), alignOf<VkSurfaceFormatKHR>())
+        let result = vulkanResultOf(
+            vkGetPhysicalDeviceSurfaceFormatsKHR(
+                state.physicalDevice,
+                state.surface,
+                count.pointer(),
+                block.pointer()
+            )
+        )
+        if result != .Success {
+            return .Error(.FormatsUnreadable(result))
+        }
+        var formats: [VkSurfaceFormatKHR] = []
+        for index in 0..Number(boxedValue<U32>(count)) {
+            formats.append(viewElement<VkSurfaceFormatKHR>(block.view(), index))
+        }
+        return .Ok(formats)
+    }
+}
+
+function vulkanSwapchainImageCount(capabilities: borrow VkSurfaceCapabilitiesKHR) -> U32 {
+    let wanted = capabilities.minImageCount + VulkanSwapchain.extraImages
+    // A maximum of zero means the surface sets none.
+    if capabilities.maxImageCount > U32(0) {
+        return min(wanted, capabilities.maxImageCount)
+    }
+    return wanted
+}
+
+// A frame can be captured only where the surface lets its images be copied
+// out and their bytes are a format the capture writes.
+function vulkanSurfaceCapturable(
+    capabilities: borrow VkSurfaceCapabilitiesKHR,
+    format: I32
+) -> Bool {
+    let copyable = (
+        capabilities.supportedUsageFlags & VulkanVocabulary.imageUsageTransferSource
+    ) == VulkanVocabulary.imageUsageTransferSource
+    return copyable && vulkanFormatIsEightBit(format)
+}
+
+function vulkanSwapchainInfo(
+    state: borrow VulkanState,
+    capabilities: borrow VkSurfaceCapabilitiesKHR,
+    chosen: borrow VkSurfaceFormatKHR,
+    extent: borrow VkExtent2D
+) -> VkSwapchainCreateInfoKHR {
+    let imageUsage = match state.captureSupported {
+        true -> VulkanVocabulary.imageUsageColorAttachment | VulkanVocabulary.imageUsageTransferSource
+        false -> VulkanVocabulary.imageUsageColorAttachment
+    }
+    return VkSwapchainCreateInfoKHR {
+        sType: VulkanVocabulary.structureSwapchainCreateInfo,
+        surface: state.surface,
+        minImageCount: vulkanSwapchainImageCount(capabilities),
+        imageFormat: chosen.format,
+        imageColorSpace: chosen.colorSpace,
+        imageExtent: extent,
+        imageArrayLayers: U32(1),
+        imageUsage: imageUsage,
+        imageSharingMode: VulkanVocabulary.sharingExclusive,
+        preTransform: capabilities.currentTransform,
+        compositeAlpha: vulkanCompositeAlpha(capabilities),
+        presentMode: VulkanSwapchain.presentModeFifo,
+        clipped: U32(1)
+    }
+}
+
+public function vulkanCreateSwapchain(
+    state: borrow mut VulkanState
+) -> Result<Void, VulkanSwapchainFailure> {
+    unsafe {
+        let capabilities = match vulkanSurfaceCapabilities(state) {
+            Ok(capabilities) -> capabilities
+            Error(failure) -> return .Error(failure)
+        }
+        let formats = match vulkanSurfaceFormats(state) {
+            Ok(formats) -> formats
+            Error(failure) -> return .Error(failure)
+        }
+        let chosen = vulkanChooseSurfaceFormat(formats)
+        let extent = vulkanSurfaceExtent(state, capabilities)
+        state.captureSupported = vulkanSurfaceCapturable(capabilities, chosen.format)
+        let info = vulkanSwapchainInfo(state, capabilities, chosen, extent)
+        let swapchain = boxed<RawPtr>(nullPointer())
+        let result = vulkanResultOf(
+            vkCreateSwapchainKHR(state.device, info, nullPointer(), swapchain.pointer())
+        )
+        if result != .Success {
+            return .Error(.Refused(result))
+        }
+        state.swapchain = boxedValue<RawPtr>(swapchain)
+        state.swapchainWidth = Number(extent.width)
+        state.swapchainHeight = Number(extent.height)
+        state.swapchainFormat = chosen.format
+        return vulkanAdoptSwapchainImages(state)
+    }
+}
+
+function vulkanSwapchainImages(
+    state: borrow VulkanState
+) -> Result<[RawPtr], VulkanSwapchainFailure> {
+    unsafe {
+        let count = boxed<U32>(U32(0))
+        let countResult = vulkanResultOf(
+            vkGetSwapchainImagesKHR(state.device, state.swapchain, count.pointer(), nullPointer())
+        )
+        if countResult != .Success {
+            return .Error(.ImagesUnreadable(countResult))
+        }
+        let listed = Number(boxedValue<U32>(count))
+        let block = zeroedBlock(max(listed, 1) * sizeOf<RawPtr>(), alignOf<RawPtr>())
+        let result = vulkanResultOf(
+            vkGetSwapchainImagesKHR(state.device, state.swapchain, count.pointer(), block.pointer())
+        )
+        if result != .Success {
+            return .Error(.ImagesUnreadable(result))
+        }
+        var images: [RawPtr] = []
+        for index in 0..Number(boxedValue<U32>(count)) {
+            images.append(viewElement<RawPtr>(block.view(), index))
+        }
+        return .Ok(images)
+    }
+}
+
+// The swapchain's images, a view of each to render into, and a semaphore
+// each signals when the frame drawn into it may be presented.
+function vulkanAdoptSwapchainImages(
+    state: borrow mut VulkanState
+) -> Result<Void, VulkanSwapchainFailure> {
+    unsafe {
+        let images = match vulkanSwapchainImages(state) {
+            Ok(images) -> images
+            Error(failure) -> return .Error(failure)
+        }
+        state.swapchainImages = []
+        state.swapchainViews = []
+        state.swapchainPresentSemaphores = []
+        state.swapchainLayouts = []
+        for image in images {
+            let view = match vulkanSwapchainView(state, image) {
+                Ok(view) -> view
+                Error(failure) -> return .Error(failure)
+            }
+            let semaphore = boxed<RawPtr>(nullPointer())
+            let semaphoreResult = vulkanResultOf(
+                vkCreateSemaphore(
+                    state.device,
+                    VkSemaphoreCreateInfo { sType: VulkanVocabulary.structureSemaphoreCreateInfo },
+                    nullPointer(),
+                    semaphore.pointer()
+                )
+            )
+            if semaphoreResult != .Success {
+                return .Error(.SemaphoreRefused(semaphoreResult))
+            }
+            state.swapchainImages.append(image)
+            state.swapchainViews.append(view)
+            state.swapchainPresentSemaphores.append(boxedValue<RawPtr>(semaphore))
+            state.swapchainLayouts.append(.Undefined)
+        }
+        return .Ok
+    }
+}
+
+function vulkanSwapchainView(
+    state: borrow VulkanState,
+    image: RawPtr
+) -> Result<RawPtr, VulkanSwapchainFailure> {
+    unsafe {
+        let viewInfo = VkImageViewCreateInfo {
+            sType: VulkanVocabulary.structureImageViewCreateInfo,
+            image: image,
+            viewType: VulkanVocabulary.imageViewType2d,
+            format: state.swapchainFormat,
+            components: VkComponentMapping {},
+            subresourceRange: VkImageSubresourceRange {
+                aspectMask: VulkanVocabulary.aspectColor,
+                levelCount: U32(1),
+                layerCount: U32(1)
+            }
+        }
+        let view = boxed<RawPtr>(nullPointer())
+        let result = vulkanResultOf(
+            vkCreateImageView(state.device, viewInfo, nullPointer(), view.pointer())
+        )
+        if result != .Success {
+            return .Error(.ViewRefused(result))
+        }
+        return .Ok(boxedValue<RawPtr>(view))
+    }
+}
+
+public function vulkanDestroySwapchain(state: borrow mut VulkanState) {
+    unsafe {
+        for semaphore in state.swapchainPresentSemaphores {
+            vkDestroySemaphore(state.device, semaphore, nullPointer())
+        }
+        state.swapchainPresentSemaphores = []
+        for view in state.swapchainViews {
+            vkDestroyImageView(state.device, view, nullPointer())
+        }
+        state.swapchainViews = []
+        state.swapchainImages = []
+        state.swapchainLayouts = []
+        if !isNull(state.swapchain) {
+            vkDestroySwapchainKHR(state.device, state.swapchain, nullPointer())
+            state.swapchain = nullPointer()
+        }
+    }
+}
+
+public function vulkanRecreateSwapchain(
+    state: borrow mut VulkanState
+) -> Result<Void, VulkanSwapchainFailure> {
+    vulkanSettleDevice(state, "the swapchain")
+    vulkanDestroySwapchain(state)
+    return vulkanCreateSwapchain(state)
+}

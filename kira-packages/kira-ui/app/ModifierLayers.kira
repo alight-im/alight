@@ -1,0 +1,696 @@
+import KiraLayout
+import Ember
+import Foundation
+import KCoreAnimation
+
+// A view with a handful of fields replaced, and every other field carried.
+//
+// ONE list of the fields, because seven of them was seven chances to forget.
+// Each of the modifiers below used to rebuild the view field by field, and every
+// field added to `FoundationView` after those were written was dropped by all of
+// them -- silently, because a dropped field reads as its default rather than as
+// an error.
+//
+// What that cost: a TextureView lost the texture it was crossfading TOWARDS the
+// moment anything gave it a width, so a swipe between two components' sidebars
+// ran the whole transition and showed nothing move. A gradient lost its end
+// color, glass lost its material and its blur, a scroll region lost the fact
+// that it scrolls. All the same bug, and none of them visible in the modifier
+// that caused it.
+public construct SurfacePaddingLayer(value: Number) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        return insetDescription(
+            content.describe(context, modifierContextInset(modifiers, value)),
+            value
+        )
+    }
+}
+
+public construct ContentMarginsLayer(value: ContentMargins) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let inset = contentMarginsInset(value, modifiers)
+        return insetDescription(
+            content.describe(context, modifierContextInset(modifiers, inset)),
+            inset
+        )
+    }
+}
+
+public construct WidthLayer(value: Number) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let described = content.describe(context, modifierContextForChildren(modifiers))
+        var frame = fixedAxisFrame(move described)
+        frame.layout.fixedWidth = value
+        frame.layout.widthFill = false
+        frame.layout.expandsWidth = false
+        frame.layout.flex = 0
+        return frame
+    }
+}
+
+// SwiftUI's `.frame(width:)` and `.frame(height:)`: a box of that length on
+// one axis, the content centered in it, and the box taking the content's own
+// size on the other axis. The length is the box's, not the content's, so a
+// content that hugs, or holds its own content off its edges, is centered in
+// the box rather than stretched from its top-leading corner.
+function fixedAxisFrame(described: CALayerDescription) -> CALayerDescription {
+    let layout = copy described.layout
+    return CALayerDescription {
+        layout: CALayoutIntent {
+            widthFill: layout.widthFill,
+            heightFill: layout.heightFill,
+            flex: layout.flex,
+            expandsWidth: layout.expandsWidth,
+            expandsHeight: layout.expandsHeight,
+            fixedWidth: layout.fixedWidth,
+            fixedHeight: layout.fixedHeight,
+            aspectRatio: layout.aspectRatio,
+            aspectFills: layout.aspectFills,
+            alignment: Point { x: 0.5, y: 0.5 }
+        },
+        sublayers: [described]
+    }
+}
+
+public construct FillWidthLayer() extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        var described = content.describe(context, modifierContextForChildren(modifiers))
+        described.layout.widthFill = true
+        described.layout.fixedWidth = -1.0
+        described.layout.expandsWidth = true
+        return described
+    }
+}
+
+// On iOS/macOS/tvOS the only supported public ScenePadding value is
+// `.minimum`. The alternative `.navigationBar` belongs to watchOS only.
+public enum ScenePadding {
+    Minimum
+}
+
+public construct ScenePaddingLayer(edges: EdgeSet = EdgeSet.all) extends Widget {
+    let content: some Widget
+
+    function isSection() -> Bool { return content.isSection() }
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let margin = resolvedContentMargin(modifiers)
+        let described = content.describe(context, modifierContextInset(modifiers, margin))
+        let section = described.groupedSection
+        var padded = insetDescription(move described, margin)
+        if !edges.has(EdgeSet.top) { padded.layout.paddingTop = 0.0 }
+        if !edges.has(EdgeSet.bottom) { padded.layout.paddingBottom = 0.0 }
+        if !edges.has(EdgeSet.leading) { padded.layout.paddingLeading = 0.0 }
+        if !edges.has(EdgeSet.trailing) { padded.layout.paddingTrailing = 0.0 }
+        padded.groupedSection = section
+        return padded
+    }
+}
+
+public construct FillHeightLayer() extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        var described = content.describe(context, modifierContextForChildren(modifiers))
+        described.layout.heightFill = true
+        described.layout.fixedHeight = -1.0
+        described.layout.expandsHeight = true
+        return described
+    }
+}
+
+public construct HeightLayer(value: Number) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let described = content.describe(context, modifierContextForChildren(modifiers))
+        var frame = fixedAxisFrame(move described)
+        frame.layout.fixedHeight = value
+        frame.layout.heightFill = false
+        frame.layout.expandsHeight = false
+        return frame
+    }
+}
+
+// Fill and Fixed both had a modifier; Hug did not, so a widget that fills by
+// default could never be told to shrink to its content without exposing its own
+// SizeMode argument.
+public construct HugWidthLayer() extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        var described = content.describe(context, modifierContextForChildren(modifiers))
+        described.layout.widthFill = false
+        described.layout.expandsWidth = false
+        return described
+    }
+}
+
+public construct HugHeightLayer() extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        var described = content.describe(context, modifierContextForChildren(modifiers))
+        described.layout.heightFill = false
+        described.layout.expandsHeight = false
+        return described
+    }
+}
+
+// Semantic modifiers contribute a typed delta and then lower the receiving
+// widget with the resolved context. No FoundationView has been built yet, so
+// the value can be consumed by the widget itself and its own child traversal
+// can decide which fields continue downstream.
+public construct ThemeLayer(theme: Any Theme) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let delta = modifierDeltaTheme(move theme)
+        let resolved = modifierContextApply(modifiers, move delta)
+        return content.describe(context, resolved)
+    }
+}
+
+public construct BackgroundStyleLayer(style: BackgroundStyle) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let delta = modifierDeltaBackgroundStyle(style)
+        let resolved = modifierContextApply(modifiers, move delta)
+        return content.describe(context, resolved)
+    }
+}
+
+public construct ThemeBorderLayer(border: ThemeBorder) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let delta = modifierDeltaThemeBorder(border)
+        let resolved = modifierContextApply(modifiers, move delta)
+        return content.describe(context, resolved)
+    }
+}
+
+public construct ForegroundColorLayer(color: PrimaryColor) extends Widget {
+    let content: some Widget
+
+    function isSection() -> Bool { return content.isSection() }
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let delta = modifierDeltaForegroundColor(color)
+        let resolved = modifierContextApply(modifiers, move delta)
+        return content.describe(context, resolved)
+    }
+}
+
+// `.backgroundColor(...)` paints a hug-sized wash behind exactly the widget it
+// wraps — it never becomes the subtree's surface role, mirroring how a
+// background sits behind one view and not its descendants.
+public construct BackgroundColorLayer(color: PrimaryColor) extends Widget {
+    let content: some Widget
+
+    function isSection() -> Bool { return content.isSection() }
+
+    // A wash behind the content: a filled layer carrying the content as its
+    // sublayer.
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let resolved = modifierColor(modifierPrimaryColor(color, modifiers), modifiers)
+        let described = content.describe(context, modifierContextForChildren(modifiers))
+        return CALayerDescription {
+            layout: surfaceFootprint(described.layout),
+            content: .Solid(CASolid { fill: colorFromFoundation(resolved) }),
+            sublayers: [described]
+        }
+    }
+}
+
+public construct MaterialLayer(value: Material) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let delta = modifierDeltaMaterial(value)
+        let resolved = modifierContextApply(modifiers, move delta)
+        return content.describe(context, resolved)
+    }
+}
+
+public construct DisabledLayer(value: Bool) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let delta = modifierDeltaDisabled(value)
+        let resolved = modifierContextApply(modifiers, move delta)
+        return content.describe(context, resolved)
+    }
+}
+
+public construct FrameLayer(
+    width: Number,
+    height: Number,
+    alignment: StackAlignment = .Center
+) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        return CALayerDescription {
+            layout: CALayoutIntent {
+                widthFill: false,
+                heightFill: false,
+                fixedWidth: width,
+                fixedHeight: height,
+                alignment: stackAlignmentUnitPoint(alignment)
+            },
+            sublayers: [content.describe(context, modifierContextForChildren(modifiers))]
+        }
+    }
+}
+
+public construct ZIndexLayer(value: Number) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        var described = content.describe(context, modifiers)
+        described.layout.zIndex = value
+        return described
+    }
+}
+
+public construct BackgroundLayer(fill: Any Widget) extends Widget {
+    let content: some Widget
+
+    function isSection() -> Bool { return content.isSection() }
+
+    // The fill is the surface the modifiers describe, drawn behind the content;
+    // both share this layer's bounds, fill first so it sits underneath.
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let described = content.describe(context, modifierContextForChildren(modifiers))
+        var behind = fill.describe(context, modifiers)
+        // Only a two-axis expanding view covers the page itself. Registering
+        // a card/row background here would wrongly tint the entire toolbar.
+        if described.layout.expandsWidth && described.layout.expandsHeight {
+            navigationRegisterPageBackground(behind)
+        }
+        behind.layout.decorates = true
+        return CALayerDescription {
+            layout: surfaceFootprint(described.layout),
+            sublayers: [move behind, described]
+        }
+    }
+}
+
+// SwiftUI's `.overlay(_:alignment:)`: a view drawn over the content, offered
+// the content's size and placed in it where `alignment` says. It takes no room
+// of its own, so the content is as large as it was.
+public construct OverlayLayer(overlay: Any Widget, alignment: StackAlignment) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let described = content.describe(context, modifierContextForChildren(modifiers))
+        var over = overlay.describe(context, modifiers)
+        over.layout.decorates = true
+        var layout = surfaceFootprint(described.layout)
+        layout.alignment = stackAlignmentUnitPoint(alignment)
+        return CALayerDescription { layout: layout, sublayers: [described, move over] }
+    }
+}
+
+public construct CornerRadiusLayer(radius: Number) extends Widget {
+    let content: some Widget
+
+    // A clipping surface around the content: its own layer carrying the radius
+    // and the clip, with the content as its sublayer.
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let described = content.describe(context, modifierContextForChildren(modifiers))
+        return CALayerDescription {
+            layout: surfaceFootprint(described.layout),
+            cornerRadius: radius,
+            clipsChildren: true,
+            sublayers: [described]
+        }
+    }
+}
+
+public construct ClipShapeLayer(shape: ContainerShape) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let radius = containerShapeRadius(copy shape, modifiers)
+        let described = content.describe(context, modifierContextContained(modifiers, radius))
+        return CALayerDescription {
+            layout: surfaceFootprint(described.layout),
+            cornerRadius: radius,
+            clipsChildren: true,
+            sublayers: [described]
+        }
+    }
+}
+
+public construct OpacityLayer(value: Number) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        var described = content.describe(context, modifierContextForChildren(modifiers))
+        // Compose, so nested `.opacity` multiplies as the cascade does rather
+        // than the outer one replacing the inner.
+        described.opacity = described.opacity * value
+        return described
+    }
+}
+
+// `.shadow(...)`: cast by the view's own layer, so it takes that layer's
+// outline -- a card's continuous corner, a capsule's ends -- rather than the box
+// around it, and a layer under glass casts it only past its edge.
+public construct ShadowLayer(
+    color: RGBAColor,
+    radius: Number,
+    x: Number,
+    y: Number
+) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        var described = content.describe(context, modifierContextForChildren(modifiers))
+        let shadow = CAShadow {
+            color: colorFromFoundation(modifierColor(foundationColor(color), modifiers)),
+            radius: radius,
+            offset: Point { x: x, y: y }
+        }
+        // A stack draws nothing of its own, so its box is no outline: it
+        // casts the shape at its back, as SwiftUI's shadow of a shape with a
+        // label over it follows the shape's corners.
+        if !castsFromBack(described, shadow) { described.shadow = move shadow }
+        return described
+    }
+}
+
+// Gives `shadow` to the shape at the back of `layer`, through every layer
+// that only holds others; false when there is none, and `layer` casts it.
+function castsFromBack(layer: borrow mut CALayerDescription, shadow: borrow CAShadow) -> Bool {
+    if layer.sublayers.count == 0 { return false }
+    let holds = match layer.content {
+        Empty -> true
+        Solid, Texture, Icon, Glass, Gradient, Text -> false
+    }
+    if !holds { return false }
+    let back = match layer.sublayers[0].content {
+        Solid -> true
+        Empty, Texture, Icon, Glass, Gradient, Text -> false
+    }
+    if back {
+        layer.sublayers[0].shadow = copy shadow
+        return true
+    }
+    return castsFromBack(layer.sublayers[0], shadow)
+}
+
+// `.scaleEffect(...)`: the subtree drawn larger or smaller than it was laid out.
+//
+// A DEFORMATION rather than a resize, which is the whole distinction. The view
+// keeps exactly the space layout gave it and only its pixels move, so scaling a
+// row inside a menu cannot reflow the menu — and the transform descends, so the
+// row's label and glyph go with it instead of being scaled one by one.
+//
+// It scales about `anchor`, the subtree's own center unless it names another
+// point, as SwiftUI's `scaleEffect(_:anchor:)` does.
+// `.rotationEffect(...)`: the subtree's leaves drawn turned about their centers.
+//
+// Drawing state, so a turning glyph keeps the space layout gave it and cannot
+// reflow the row it is in — which is the whole reason a chevron can be animated
+// at all. A chevron that resized its row as it turned would move every label
+// beside it, and that is what swapping one glyph for another did.
+public construct RotationLayer(radians: Number) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        var described = content.describe(context, modifierContextForChildren(modifiers))
+        described.rotation = radians
+        return described
+    }
+}
+
+public construct ScaleLayer(value: Number, anchor: StackAlignment = .Center) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        var described = content.describe(context, modifierContextForChildren(modifiers))
+        described.scaleX = value
+        described.scaleY = value
+        described.anchorPoint = stackAlignmentUnitPoint(anchor)
+        return described
+    }
+}
+
+public construct MinHeightLayer(value: Number) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        var described = content.describe(context, modifierContextForChildren(modifiers))
+        described.layout.minHeight = value
+        return described
+    }
+}
+
+public construct MinWidthLayer(value: Number) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        var described = content.describe(context, modifierContextForChildren(modifiers))
+        described.layout.minWidth = value
+        return described
+    }
+}
+
+public construct MaxWidthLayer(value: Number) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        var described = content.describe(context, modifierContextForChildren(modifiers))
+        described.layout.maxWidth = value
+        return described
+    }
+}
+
+public construct SizeLayer(value: Number) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        var described = content.describe(context, modifierContextForChildren(modifiers))
+        described.layout.fixedWidth = value
+        described.layout.fixedHeight = value
+        described.layout.widthFill = false
+        described.layout.heightFill = false
+        described.layout.expandsWidth = false
+        return described
+    }
+}
+
+public construct FillLayer(color: RGBAColor) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let delta = modifierDeltaFill(move color)
+        let resolved = modifierContextApply(modifiers, move delta)
+        return content.describe(context, resolved)
+    }
+}
+
+public construct StrokeLayer(width: Number) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        return content.describe(
+            context,
+            modifierContextApply(modifiers, modifierDeltaStroke(width))
+        )
+    }
+}
+
+public construct StrokeColorLayer(color: RGBAColor, width: Number) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let delta = modifierDeltaStrokeColor(move color, width)
+        return content.describe(context, modifierContextApply(modifiers, move delta))
+    }
+}
+
+public construct TextColorLayer(color: RGBAColor) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let delta = modifierDeltaTextColor(move color)
+        let resolved = modifierContextApply(modifiers, move delta)
+        return content.describe(context, resolved)
+    }
+}
+
+public construct BorderLayer(color: PrimaryColor, width: Number) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let ink = primaryColorAsColor(color, modifierTokens(modifiers))
+        return SurfaceBorderLayer(color: move ink, width: width) {
+            content
+        }
+        .describe(context, modifiers)
+    }
+}
+
+public construct SurfaceBorderLayer(color: RGBAColor, width: Number) extends Widget {
+    let content: some Widget
+
+    // A line around the content's edge: a clear layer stroked in `color`,
+    // carrying the content as its sublayer, as a background does.
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let described = content.describe(context, modifierContextForChildren(modifiers))
+        return CALayerDescription {
+            layout: surfaceFootprint(described.layout),
+            content: .Solid(
+                CASolid {
+                    fill: CAColor { a: 0.0 },
+                    border: colorFromFoundation(foundationColor(move color)),
+                    borderWidth: width
+                }
+            ),
+            sublayers: [described]
+        }
+    }
+}
+
+// A modifier that sets one value for its subtree and nothing more.
+public construct ModifierDeltaLayer(delta: ModifierDelta) extends Widget {
+    let content: some Widget
+
+    function isSection() -> Bool { return content.isSection() }
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        // View modifier precedence is outermost-first, including explicit
+        // nil/false resets. The inner modifier is still structurally present
+        // but may not replace an already resolved value on the SAME view.
+        if (delta.hasLineHeight && modifiers.hasLineHeight)
+            || (delta.hasUnderline && modifiers.hasUnderline)
+            || (delta.hasStrikethrough && modifiers.hasStrikethrough) {
+            return content.describe(context, modifiers)
+        }
+        return content.describe(context, modifierContextApply(modifiers, copy delta))
+    }
+}

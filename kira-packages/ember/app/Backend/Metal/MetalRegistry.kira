@@ -1,0 +1,278 @@
+import Heap
+
+// The Metal context's handle registry, and the Metal enum constants the rest of
+// the backend passes to Objective-C.
+//
+// Every Objective-C object and raw block the backend creates is handed out as a
+// small integer id rather than a pointer: a Kira value that crosses the FFI seam
+// is a number, and a number cannot be dereferenced by mistake. The registry is
+// the table those ids index, and it records what each one *is* — a +1-owned
+// object to release or a `metalMemAlloc` block to free — because the untyped
+// pointer it stores cannot say.
+
+// MTLCommandBufferStatus.Completed. Anything below it — NotEnqueued, Enqueued,
+// Committed, Scheduled — is a buffer whose GPU work may still be running.
+
+// Registry entry kinds (parallel `registryKinds` table). An entry is either a
+// +1-owned Objective-C object (released at teardown) or a raw metalMemAlloc block
+// such as a bind group (freed at teardown); the untyped pointer registry cannot
+// tell them apart, so the kind is recorded when the handle is registered.
+// A slot whose resource was released. Its pointer word holds the next free id
+// rather than a resource, so nothing may release or free what it points at.
+
+// Stash the frame's command buffer for the DEFERRED readback wait (the GPU wait was
+// moved out of endAndCommit into metalContextReadPixel so offscreen frames pipeline).
+// `[queue commandBuffer]` returns an AUTORELEASED buffer, so the enclosing per-frame
+// autorelease pool would free it at frame end — before the post-loop readback runs.
+// Retain it here (releasing the previous frame's committed buffer) so it survives the
+// pool pop; metalContextFree releases the last one.
+public function metalStashCommandBuffer(ctx: RawPtr, commandBuffer: RawPtr) {
+    unsafe {
+        let previous = metalMemReadPtr(ctx, MetalContext.offsetCommandBuffer)
+        if !isNull(previous) {
+            metalMsgSend(previous, metalSel("release"))
+        }
+        metalMsgSend(commandBuffer, metalSel("retain"))
+        metalMemWritePtr(ctx, MetalContext.offsetCommandBuffer, commandBuffer)
+    }
+}
+
+// Allocate one command buffer for the whole logical application frame. Render-pass
+// boundaries still end their encoders (so texture writes are visible to later
+// encoders), but capture/blur/composite no longer pay a commit and pacing wait per
+// pass. The frame submission hook commits this buffer once.
+public function metalContextActiveCommandBuffer(ctx: RawPtr) -> RawPtr {
+    unsafe {
+        var commandBuffer = metalMemReadPtr(ctx, MetalContext.offsetActiveCommandBuffer)
+        if !isNull(commandBuffer) {
+            return commandBuffer
+        }
+        metalPacingBeginPass(ctx)
+        let queue = metalMemReadPtr(ctx, MetalContext.offsetQueue)
+        commandBuffer = metalMsgSend(queue, metalSel("commandBuffer"))
+        metalMemWritePtr(ctx, MetalContext.offsetActiveCommandBuffer, commandBuffer)
+        return commandBuffer
+    }
+}
+
+// The resource registry maps small integer handle ids (stored as U32 in the public
+// handle types) to the Objective-C resource pointers (MTLBuffer / MTLLibrary /
+// MTLRenderPipelineState / ...). Ids start at 1 so 0 stays a sentinel, and they are
+// never reused — nothing unregisters — so the table has to grow with the scene.
+//
+// It used to be a fixed 1024 with no bounds check, which is not a limit but a
+// silent heap corruption: id 1024 wrote one word past the table and one byte past
+// the kinds block, into whatever the allocator had put there. A scene that built
+// enough resources — a lot of entities, each with its own buffers — would start
+// finding its own data changed underneath it, which reads as geometry shifting
+// slightly for no reason.
+
+// Make room for id `needed`, doubling until it fits.
+//
+// Copies both parallel blocks and frees the old ones. Growth is amortised, so a
+// scene that registers n resources copies O(n) entries in total rather than per
+// registration.
+public function metalRegistryReserve(ctx: RawPtr, needed: U64) {
+    unsafe {
+        let cap = metalMemReadU64(ctx, MetalContext.offsetRegistryCap)
+        if needed < cap {
+            return
+        }
+        var grown = cap
+        if grown == 0 {
+            grown = MetalRegistry.registryInitialCapacity
+        }
+        while needed >= grown {
+            grown = grown * U64(2)
+        }
+        let oldRegistry = metalMemReadPtr(ctx, MetalContext.offsetRegistry)
+        let oldKinds = metalMemReadPtr(ctx, MetalContext.offsetRegistryKinds)
+        let oldRings = metalMemReadPtr(ctx, MetalContext.offsetSlotRing)
+        let registry = metalMemAlloc(grown * MetalRegistry.slotBytes)
+        let kinds = metalMemAlloc(grown)
+        let rings = metalMemAlloc(grown * MetalRegistry.slotBytes)
+        for id in U64(0)..cap {
+            metalMemWritePtr(
+                registry,
+                id * MetalRegistry.slotBytes,
+                metalMemReadPtr(oldRegistry, id * MetalRegistry.slotBytes)
+            )
+            metalMemWriteU8(kinds, id, metalMemReadU8(oldKinds, id))
+            metalMemWriteU64(
+                rings,
+                id * MetalRegistry.slotBytes,
+                metalMemReadU64(oldRings, id * MetalRegistry.slotBytes)
+            )
+        }
+        metalMemFree(oldRegistry)
+        metalMemFree(oldKinds)
+        metalMemFree(oldRings)
+        metalMemWritePtr(ctx, MetalContext.offsetRegistry, registry)
+        metalMemWritePtr(ctx, MetalContext.offsetRegistryKinds, kinds)
+        metalMemWritePtr(ctx, MetalContext.offsetSlotRing, rings)
+        metalMemWriteU64(ctx, MetalContext.offsetRegistryCap, grown)
+    }
+}
+
+// Register a +1-owned Objective-C resource pointer and return its handle id. The
+// entry is tagged as an object so teardown releases it.
+public function metalRegister(ctx: RawPtr, object: RawPtr) -> Number {
+    unsafe {
+        let id = metalTakeId(ctx)
+        let registry = metalMemReadPtr(ctx, MetalContext.offsetRegistry)
+        metalMemWritePtr(registry, id * MetalRegistry.slotBytes, object)
+        let kinds = metalMemReadPtr(ctx, MetalContext.offsetRegistryKinds)
+        metalMemWriteU8(kinds, id, MetalRegistry.registryKindObject)
+        return id
+    }
+}
+
+// Registers what a `new…` message answered, or nothing where Metal answered
+// nil: an id handed out always names a live object.
+public function metalRegisterNew(ctx: RawPtr, object: RawPtr) -> Number? {
+    if isNull(object) {
+        return .None
+    }
+    return .Some(metalRegister(ctx, object))
+}
+
+// Register a raw metalMemAlloc block (e.g. a bind group) and return its handle id.
+// The entry is tagged as a raw block so teardown frees it with metalMemFree rather
+// than sending it an Objective-C `release` (which would crash on a non-object).
+public function metalRegisterRawBlock(ctx: RawPtr, block: RawPtr) -> Number {
+    unsafe {
+        let id = metalTakeId(ctx)
+        let registry = metalMemReadPtr(ctx, MetalContext.offsetRegistry)
+        metalMemWritePtr(registry, id * MetalRegistry.slotBytes, block)
+        let kinds = metalMemReadPtr(ctx, MetalContext.offsetRegistryKinds)
+        metalMemWriteU8(kinds, id, MetalRegistry.registryKindRawBlock)
+        return id
+    }
+}
+
+// The id a new resource takes: a released one if any are waiting, otherwise the
+// next never-used one, growing the table to fit it.
+//
+// Reuse is what keeps a long session bounded. Ids are handed out per resource and
+// a scene rebuilds its per-entity uniforms whenever the entity count changes, so
+// without reuse the table grows by the whole scene every rebuild and never
+// shrinks — which is a leak of both ids and the memory they index.
+// Reuse also means the ring entry a released resource left behind must not describe
+// the id's next occupant: every bind asks this table for its offset, so a static
+// vertex buffer handed a dead uniform's slot would be bound part-way into itself.
+// Clearing on the way OUT (rather than trusting each creator to overwrite it) keeps
+// that true for every resource kind, ringed or not.
+public function metalTakeId(ctx: RawPtr) -> U64 {
+    unsafe {
+        let free = metalMemReadU64(ctx, MetalContext.offsetFreeId)
+        if free != 0 {
+            let registry = metalMemReadPtr(ctx, MetalContext.offsetRegistry)
+            metalMemWriteU64(
+                ctx,
+                MetalContext.offsetFreeId,
+                metalMemReadU64(registry, free * MetalRegistry.slotBytes)
+            )
+            metalMemWriteU64(
+                metalMemReadPtr(ctx, MetalContext.offsetSlotRing),
+                free * MetalRegistry.slotBytes,
+                0
+            )
+            return free
+        }
+        let id = metalMemReadU64(ctx, MetalContext.offsetNextId)
+        metalRegistryReserve(ctx, id)
+        metalMemWriteU64(
+            metalMemReadPtr(ctx, MetalContext.offsetSlotRing),
+            id * MetalRegistry.slotBytes,
+            0
+        )
+        metalMemWriteU64(ctx, MetalContext.offsetNextId, id + U64(1))
+        return id
+    }
+}
+
+// Release the resource behind a handle id and put the id back in circulation.
+//
+// Releasing twice, or releasing an id that was never registered, does nothing:
+// the kind tag says what a slot holds, and a freed slot holds neither an object
+// nor a block. That matters because a caller cannot see the difference — a
+// double `destroyUniform` would otherwise over-release an Objective-C object and
+// take the process down some frames later.
+public function metalUnregister(ctx: RawPtr, id: Number) {
+    unsafe {
+        if id <= 0 {
+            return
+        }
+        let slot = U64(id)
+        if slot >= metalMemReadU64(ctx, MetalContext.offsetNextId) {
+            return
+        }
+        let kinds = metalMemReadPtr(ctx, MetalContext.offsetRegistryKinds)
+        let kind = metalMemReadU8(kinds, slot)
+        if kind == MetalRegistry.registryKindFree {
+            return
+        }
+        let registry = metalMemReadPtr(ctx, MetalContext.offsetRegistry)
+        let entry = metalMemReadPtr(registry, slot * MetalRegistry.slotBytes)
+        if !isNull(entry) {
+            if kind == MetalRegistry.registryKindRawBlock {
+                metalMemFree(entry)
+            } else {
+                metalMsgSend(entry, metalSel("release"))
+            }
+        }
+        // The slot's pointer word becomes the link to the next free id, which is why
+        // the kind has to say "free" before anything reads it as a resource again.
+        metalMemWriteU8(kinds, slot, MetalRegistry.registryKindFree)
+        metalMemWriteU64(
+            registry,
+            slot * MetalRegistry.slotBytes,
+            metalMemReadU64(ctx, MetalContext.offsetFreeId)
+        )
+        metalMemWriteU64(ctx, MetalContext.offsetFreeId, slot)
+    }
+}
+
+// Resolve a handle id back to its Objective-C resource pointer.
+public function metalLookup(ctx: RawPtr, id: Number) -> RawPtr {
+    unsafe {
+        let registry = metalMemReadPtr(ctx, MetalContext.offsetRegistry)
+        return metalMemReadPtr(registry, id * MetalRegistry.slotBytes)
+    }
+}
+
+// Resolve a handle id (as U64) to its Objective-C resource pointer. Used by the
+// bind-group apply loop, which carries ids as U64 in its raw entry block.
+public function metalLookupU64(ctx: RawPtr, id: U64) -> RawPtr {
+    unsafe {
+        let registry = metalMemReadPtr(ctx, MetalContext.offsetRegistry)
+        return metalMemReadPtr(registry, id * MetalRegistry.slotBytes)
+    }
+}
+
+// Metal enum constants we reference (kept local and explicit, not magic numbers
+// at the call sites).
+
+public namespace MetalRegistry {
+    let commandBufferStatusCompleted: U64 = 4
+    let registryKindObject: U8 = 1
+    let registryKindRawBlock: U8 = 2
+    let registryKindFree: U8 = 0
+    let registryInitialCapacity: U64 = 1024
+    // One registry or ring slot: a pointer, or a packed word, per id.
+    let slotBytes: U64 = 8
+    let pixelFormatBGRA8Unorm: U64 = 80
+    // MTLMathModeRelaxed: no reassociation or contraction, so a value a
+    // shader narrows to a half stays narrowed, as Apple's shaders are built.
+    let mathModeRelaxed: U64 = 1
+    let textureUsageRenderTarget: U64 = 4
+    let storageModeShared: U64 = 0
+    let loadActionClear: U64 = 2
+    let loadActionLoad: U64 = 1
+    let loadActionDontCare: U64 = 0
+    let storeActionStore: U64 = 1
+    let storeActionDontCare: U64 = 0
+    let pixelFormatDepth32Float: U64 = 252
+    let storageModePrivate: U64 = 2
+    let compareFunctionLess: U64 = 1
+}

@@ -1,0 +1,227 @@
+// The C seam (KLF section 26) against kira's FFI fixture: every program
+// links the fixture archive its package names and prints what kira prints.
+// Almost every case runs on the VM as well as natively, which is what proves
+// the VM needs no C compiler of its own; `ffi-variadic` says why one does not.
+construct Ffi() extends Corpus {
+    let compare: [String] = ["accept", "stdout", "exit"]
+    let cases: [CorpusCase] = [
+        CorpusCase {
+            name = "ffi-all",
+            sources = ["ffi/ffi-all"],
+            cArchives = ["ffi/native/ffifixture.c"],
+            engine = "vm",
+            stdout = "42\n-5\n200\n-9\n40000\n4000000000\n1975\n5000000000\nfalse\n3.75\n1.75\n4\n42\n0\n7\nhello from C\nround trip\n|\nhello from C!\n1\n2\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-aggregate",
+            sources = ["ffi/ffi-aggregate"],
+            cArchives = ["ffi/native/ffifixture.c"],
+            engine = "vm",
+            stdout = "4\n3\n5\n10\n5\n8\n12\n11\n22\n33\n9\n7\n8\n9\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-array",
+            sources = ["ffi/ffi-array"],
+            cArchives = ["ffi/native/ffifixture.c"],
+            engine = "vm",
+            stdout = "20\n11\n3\n7\n10\n4\n70\n27\n5\n2\n300\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-array-argument",
+            sources = ["ffi/ffi-array-argument"],
+            cArchives = ["ffi/native/ffifixture.c"],
+            engine = "vm",
+            stdout = "6.75\n100\n0\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-array-member",
+            sources = ["ffi/ffi-array-member"],
+            cArchives = ["ffi/native/ffifixture.c"],
+            engine = "vm",
+            stdout = "6.75\n100\n-1\n24\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-callback",
+            sources = ["ffi/ffi-callback"],
+            cArchives = ["ffi/native/ffifixture.c"],
+            engine = "vm",
+            stdout = "-1\n21\n42\n6\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-chained",
+            sources = ["ffi/ffi-chained"],
+            cArchives = ["ffi/native/ffifixture.c"],
+            engine = "vm",
+            stdout = "7\n21\n105\n7\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-cstring",
+            sources = ["ffi/ffi-cstring"],
+            cArchives = ["ffi/native/ffifixture.c"],
+            engine = "vm",
+            stdout = "7\n29\n28\n15\n26\n24\n23\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-distinct",
+            sources = ["ffi/ffi-distinct"],
+            cArchives = ["ffi/native/ffifixture.c"],
+            engine = "vm",
+            stdout = "4000000000\n4000000000\ntrue\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-handle",
+            sources = ["ffi/ffi-handle"],
+            cArchives = ["ffi/native/ffifixture.c"],
+            engine = "vm",
+            stdout = "7\n8\n8\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-item-list",
+            sources = ["ffi/ffi-item-list"],
+            cArchives = ["ffi/native/ffifixture.c"],
+            engine = "vm",
+            stdout = "6040\n4005\n2003\n12014\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-kira-callback",
+            sources = ["ffi/ffi-kira-callback"],
+            cArchives = ["ffi/native/ffifixture.c"],
+            engine = "vm",
+            stdout = "34\n344\n112\nkira!\n407\n!\n9\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-named-shapes",
+            sources = ["ffi/ffi-named-shapes"],
+            cArchives = ["ffi/native/ffifixture.c"],
+            engine = "vm",
+            stdout = "24\n4\n16\n6.75\n42\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-pointer-read",
+            sources = ["ffi/ffi-pointer-read"],
+            cArchives = ["ffi/native/ffifixture.c"],
+            engine = "vm",
+            stdout = "200\n-1234\n-7\n1.5\n9\n20.5\n80.5\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-klffi",
+            sources = ["ffi/ffi-klffi"],
+            cArchives = ["ffi/native/ffifixture.c"],
+            engine = "vm",
+            stdout = "42\n1.75\n9\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-scalar",
+            sources = ["ffi/ffi-scalar"],
+            cArchives = ["ffi/native/ffifixture.c"],
+            engine = "vm",
+            stdout = "42\n-5\n200\n-9\n40000\n4000000000\n1975\n5000000000\nfalse\n3.75\n1.75\n42\n0\n7\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-state-callback",
+            sources = ["ffi/ffi-state-callback"],
+            cArchives = ["ffi/native/ffifixture.c"],
+            engine = "vm",
+            stdout = "307\n2\nkept\n2\n7\n107\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-struct-callback",
+            sources = ["ffi/ffi-struct-callback"],
+            cArchives = ["ffi/native/ffifixture.c"],
+            engine = "vm",
+            stdout = "704\n300\n504\n6.25\n5.75\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-bit-fields",
+            sources = ["ffi/ffi-bit-fields"],
+            cArchives = ["ffi/seam-native/klfseam.c"],
+            engine = "vm",
+            hosts = ["linux", "macos"],
+            stdout = "16\n4752279617\n4752279617\n12\n5\n-12\n1000000\n200\n1099511627775\n-64\n3299534882883\n",
+            exit = 0
+        },
+        // Microsoft's rule gives `mode`, `big` and `tail` units of their own,
+        // so the struct C reports is twice the System V one; every member
+        // still reads back where C put it.
+        CorpusCase {
+            name = "ffi-bit-fields-microsoft",
+            sources = ["ffi/ffi-bit-fields"],
+            cArchives = ["ffi/seam-native/klfseam.c"],
+            engine = "vm",
+            hosts = ["windows"],
+            stdout = "32\n4752279617\n4752279617\n12\n5\n-12\n1000000\n200\n1099511627775\n-64\n3299534882883\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-context-callback",
+            sources = ["ffi/ffi-context-callback"],
+            cArchives = ["ffi/seam-native/klfseam.c"],
+            engine = "vm",
+            stdout = "318\n130\n5\n8\n16\n81\n42\n8\n9\n7\n7\n0\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-owned-pointer",
+            sources = ["ffi/ffi-owned-pointer"],
+            cArchives = ["ffi/seam-native/klfseam.c"],
+            engine = "vm",
+            stdout = "9\n2\n1\n6\n3\n0\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-syscall",
+            sources = ["ffi/ffi-syscall"],
+            accept = false,
+            diagnostics = ["3409:5", "3409:8", "3409:11", "3409:14"]
+        },
+        CorpusCase {
+            name = "ffi-syscall-system",
+            sources = ["ffi/ffi-syscall-system"],
+            hosts = ["linux"],
+            stdout = "hello from write\n17\n8\n-9\ntrue\ntrue\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-union-alias",
+            sources = ["ffi/ffi-union-alias"],
+            cArchives = ["ffi/seam-native/klfseam.c"],
+            engine = "vm",
+            stdout = "1065353216\n1073741824\n7\n0\n1\n1056964608\n15\n6000000000\n-42\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-variadic",
+            sources = ["ffi/ffi-variadic"],
+            cArchives = ["ffi/seam-native/klfseam.c"],
+            engine = "vm",
+            stdout = "0\n59997\n5000000006\n27\n11\n1\n43\n52\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "ffi-wasm-string",
+            sources = ["ffi/ffi-wasm-string"],
+            cArchives = ["ffi/native/ffifixture.c"],
+            engine = "vm",
+            stdout = "catdog\n6\n99\natd\nSome(3)\n42!\n5\n6\nhello from C\nround trip\n",
+            exit = 0
+        }
+    ]
+}

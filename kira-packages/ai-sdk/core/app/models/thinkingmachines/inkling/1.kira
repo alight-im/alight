@@ -1,0 +1,31 @@
+//! Thinking Machines: Inkling Small (thinkingmachines/inkling-small:free)
+//!
+//! The model's constant, with its identity, capabilities and endpoint, as the SDK catalogue declares it.
+import Foundation
+
+/// Thinking Machines: Inkling Small (thinkingmachines/inkling-small:free)
+let InklingSmall: Model = Model {
+    identity: ModelIdentity {
+        provider: .ThinkingMachines,
+        family: .Inkling,
+        variant: .Some(.Small),
+        version: "1"
+    },
+    capabilities: ModelCapabilities {
+        input: [.Text],
+        output: [.Text],
+        streaming: true,
+        toolCalling: true,
+        structuredOutput: true,
+        reasoning: false,
+        promptCaching: false
+    },
+    remoteIDs: [
+        RemoteModelID {
+            service: .OpenRouter,
+            protocol: .OpenAI,
+            region: .Some(.Global),
+            id: "thinkingmachines/inkling-small:free"
+        }
+    ]
+}

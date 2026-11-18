@@ -1,0 +1,7 @@
+//! The thinkingmachines model names, mapped to the SDK's canonical model constants.
+/// The models of ThinkingMachines Inkling, each a constant the SDK catalogue names, with its identity and endpoints.
+namespace AI.Providers.ThinkingMachines.Inkling {
+    let Small = InklingSmall
+    let SmallFree = InklingSmallFree
+    let Free = InklingFree
+}

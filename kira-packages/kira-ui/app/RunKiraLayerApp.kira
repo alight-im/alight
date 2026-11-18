@@ -1,0 +1,691 @@
+import Ember
+import KiraLayout
+import Foundation
+import ArgumentParser
+import Heap
+import KCoreAnimation
+
+// The retained run loop: a window that reconciles a description tree each time
+// state changes and lets the compositor animate the difference.
+//
+// This is the new spine beside `RunFoundationInteractiveApp`. Where that one
+// builds a `FoundationView` every frame and walks it, this one builds the widget
+// tree, lowers it to a `CALayerDescription`, lays that out against the window,
+// and reconciles it into the retained `CALayerTree`. Reconciliation is what
+// makes a state change ANIMATE: the same layers are still there, so a changed
+// property moves from where it was rather than snapping.
+//
+// The chain is `describe` -> `CALayerDescription.layoutTree` -> `CALayerTree.reconcile` -> advance ->
+// `Compositor.encode` -> present, and hit testing reads the same retained tree
+// the frame was drawn from.
+
+public namespace ScrollWheel {
+    // How far one line of a wheel moves the content: AppKit's line scroll.
+    let line: Number = 10.0
+}
+
+// The state a running retained app carries between frames: the compositor and
+// its retained tree, and the input the window has forwarded.
+public function kiraLayerViewportPointer(
+    state: borrow mut KiraLayerAppState,
+    event: borrow AppEvent
+) {
+    let hit = state.compositor.tree.hitTestTree(event.pointerX, event.pointerY)
+    if event.kind == .PointerDown {
+        state.viewportCapturedKey = 0
+        state.viewportFocusKey = 0
+        if hit.hit && layerViewportHas(hit.hitKey) {
+            state.viewportCapturedKey = hit.hitKey
+            state.viewportFocusKey = hit.hitKey
+            state.viewportRect = Rect {
+                x: hit.boundsX, y: hit.boundsY,
+                width: hit.boundsWidth, height: hit.boundsHeight
+            }
+        }
+    }
+    let key = state.viewportCapturedKey
+    if key != 0 {
+        let rect = state.viewportRect
+        let scale = interfaceScale()
+        let point = Point {
+            x: (event.pointerX - rect.x) / scale,
+            y: (event.pointerY - rect.y) / scale
+        }
+        let extent = Size { width: rect.width / scale, height: rect.height / scale }
+        let ignored = layerViewportDispatch(key, copy event, move point, move extent)
+    }
+    if event.kind == .PointerUp { state.viewportCapturedKey = 0 }
+}
+
+public function kiraLayerViewportScroll(
+    state: borrow KiraLayerAppState,
+    event: borrow AppEvent
+) -> Bool {
+    let hit = state.compositor.tree.hitTestTree(event.pointerX, event.pointerY)
+    if !hit.hit || !layerViewportHas(hit.hitKey) { return false }
+    let scale = interfaceScale()
+    return layerViewportDispatch(
+        hit.hitKey,
+        copy event,
+        Point { x: (event.pointerX - hit.boundsX) / scale, y: (event.pointerY - hit.boundsY) / scale },
+        Size { width: hit.boundsWidth / scale, height: hit.boundsHeight / scale }
+    )
+}
+
+public function kiraLayerViewport(
+    frame: borrow RenderFrame,
+    fallbackWidth: Number,
+    fallbackHeight: Number
+) -> Size {
+    var width = frame.viewportWidth()
+    var height = frame.viewportHeight()
+    if width <= 0.0 {
+        width = Number(fallbackWidth)
+    }
+    if height <= 0.0 {
+        height = Number(fallbackHeight)
+    }
+    let renderScale = foundationRenderScale(frame.backingScale())
+    if renderScale > 0.0 {
+        width = Number(frame.drawableWidth()) / renderScale
+        height = Number(frame.drawableHeight()) / renderScale
+    }
+    if width <= 0.0 || height <= 0.0 {
+        return Size { width: 1280.0, height: 720.0 }
+    }
+    return Size { width: width, height: height }
+}
+
+// Forward a pointer event into the retained input state: what the window points
+// at is decided against the tree the last frame drew, exactly as a window's own
+// runner decides it.
+//
+// A press is the platform's: going down on a control holds it, and the control
+// acts when the pointer comes back up ON it. Sliding off before letting go
+// cancels, which is how a press is taken back.
+public function kiraLayerDispatch(
+    state: borrow mut KiraLayerAppState,
+    x: Number,
+    y: Number,
+    kind: AppEventKind
+) {
+    state.ui.pointerX = x
+    state.ui.pointerY = y
+    state.pointerInsideWindow = kind != .PointerExited
+    // A pointer that left the window is over nothing in it, wherever it was
+    // last seen.
+    let hit = kind == .PointerExited ? CAHitResult {} : state.compositor.tree.hitTestTree(x, y)
+    let hoveredBefore = state.ui.hoveredKey
+    let hoverRegionChanged = kiraLayerUpdateHoverRegions(state, hit.hoverKeys)
+    let pointerVisibilityChanged = kiraLayerUpdatePointerVisibility(state, hit.hoverKeys)
+    let continuousHoverChanged = kiraLayerUpdateContinuousHover(state, hit.hoverRegions)
+    state.ui.hoveredKey = hit.hit ? hit.hitKey : 0
+    state.compositor.tree.setHovered(hit.hit ? hit.layer : Layers.none)
+    if kind == .PointerDown {
+        state.ui.pressedKey = state.ui.hoveredKey
+        state.pressOriginControl = state.ui.pressedKey
+        state.compositor.tree.setPressed(hit.hit ? hit.layer : Layers.none)
+        kiraLayerHoldSurface(state, hit, x, y)
+        state.pressSlides = hit.surfaceSlides
+        state.pressedPanelLayer = hit.surfaceLayer
+        // A press focuses the field it lands on, and anywhere else ends the
+        // editing, as a tap outside a field does.
+        let inputFocus = layerTextInputAccepts(state.ui.hoveredKey)
+            ? state.ui.hoveredKey : hit.focusKey
+        kiraLayerFocus(state, inputFocus)
+        // Where the control stood when it was pressed, before a press could
+        // move or grow it.
+        state.pressBounds = Rect {
+            x: hit.boundsX,
+            y: hit.boundsY,
+            width: hit.boundsWidth,
+            height: hit.boundsHeight
+        }
+    }
+    // Held on a surface the press slides on -- a menu -- the press goes with
+    // the pointer from control to control in it, so the one it lifts on is the
+    // one chosen. Within one card its platter travels to the control; into
+    // another card of the menu -- a submenu, or back out of one -- it lights
+    // there afresh. Off the menu, or on its bare glass, it stays where it was,
+    // unlit, until the pointer comes back over a control.
+    //
+    // The press is a gesture over the whole menu, not over the card it went
+    // down on: that card may close under it -- a submenu shut by resting on
+    // the menu behind -- and the press goes on in whichever card is left.
+    if kind == .PointerMoved && state.pressSlides {
+        let onControl = hit.hit && hit.hitKey != hit.surfaceKey
+        let crossed = hit.surfaceSlides && hit.surfaceLayer != state.pressSurfaceLayer
+        let landing = workspaceSliderLandingKey(state.pressOriginControl, hit.hitKey)
+        if onControl && hit.surfaceSlides && landing != state.ui.pressedKey
+            && (!layerActionRequiresDirectPress(hit.hitKey) || landing != hit.hitKey) {
+            state.ui.pressedKey = landing
+            if hit.surfaceLayer == state.pressedPanelLayer {
+                state.compositor.tree.slidePress(hit.layer)
+            } else {
+                state.compositor.tree.setPressed(hit.layer)
+            }
+            state.pressedPanelLayer = hit.surfaceLayer
+            if crossed {
+                kiraLayerHoldSurface(state, hit, x, y)
+            }
+            // Where the control stands, for whatever opens from it while it
+            // is still held: its box at rest, not where the card pulled under
+            // the finger has taken it.
+            state.pressBounds = state.compositor.tree.restBounds(hit.layer)
+            foundationWritePressBounds(state.ui, state.pressBounds)
+        } else if crossed {
+            // Onto another card's bare glass: that card takes the pull, and
+            // the press stays with the control it was last on.
+            kiraLayerHoldSurface(state, hit, x, y)
+        }
+    }
+    if kind == .PointerUp {
+        let original = state.pressOriginControl
+        let hover = state.pressSlides
+            ? workspaceSliderLandingKey(original, state.ui.hoveredKey)
+            : state.ui.hoveredKey
+        // On a Workspace lens, pointer-up is authoritative: the tab being
+        // released over wins even if a clipped/animated lens copy retained the
+        // previously pressed layer through the last KCA reconciliation.
+        let released = state.pressSlides && hit.surfaceSlides && hover != 0
+            && hit.hit && hit.hitKey != hit.surfaceKey
+            ? hover
+            : workspaceSliderLandingKey(original, state.ui.pressedKey)
+        state.ui.pressedKey = 0
+        state.pressOriginControl = 0
+        state.compositor.tree.setPressed(Layers.none)
+        state.pressSurfaceLayer = Layers.none
+        state.pressSurface = 0
+        state.pressSlides = false
+        state.pressedPanelLayer = Layers.none
+        if released != 0 && released == hover {
+            state.ui.clickedKey = released
+            // Where the control is, for an action that opens something from it.
+            foundationWritePressBounds(state.ui, state.pressBounds)
+            // The release runs the action the pressed key was bound to during
+            // the last rebuild's `describe`: its secondary one for a
+            // secondary click.
+            if state.ui.pressButton == 2 {
+                layerSecondaryActionInvoke(released)
+            } else if !buttonRepeatConsumed(released, state.pressSerial) {
+                layerActionInvokeFromPress(released, original)
+            }
+        }
+    }
+    // A pointer that only passes over the window changes nothing drawn until
+    // it crosses onto another control or carries a press with it.
+    let held = state.ui.pressedKey != 0 || state.pressSurface != 0
+    if kind != .PointerMoved || state.ui.hoveredKey != hoveredBefore
+        || hoverRegionChanged || pointerVisibilityChanged
+        || continuousHoverChanged || held {
+        state.ui.eventCount++
+    }
+    foundationWriteInputSnapshot(state.ui)
+}
+
+// A pointer can cover more than one nested hover observer. Notify leaves
+// before entrances (a move off one control and onto another), preserve the
+// declaration's individual closure identity and never synthesize a press.
+public function hoverRegionsContain(keys: borrow [Number], key: Number) -> Bool {
+    for existing in keys {
+        if existing == key { return true }
+    }
+    return false
+}
+
+public function kiraLayerUpdateHoverRegions(
+    state: borrow mut KiraLayerAppState,
+    next: borrow [Number]
+) -> Bool {
+    var changed = false
+    for key in state.hoverRegionKeys {
+        if !hoverRegionsContain(next, key) {
+            layerHoverChanged(key, false)
+            changed = true
+        }
+    }
+    for key in next {
+        if !hoverRegionsContain(state.hoverRegionKeys, key) {
+            layerHoverChanged(key, true)
+            changed = true
+        }
+    }
+    state.hoverRegionKeys = copy next
+    return changed
+}
+
+public function hoverRegionByKey(
+    regions: borrow [CAHoverRegion],
+    key: Number
+) -> CAHoverRegion? {
+    for region in regions {
+        if region.key == key { return .Some(copy region) }
+    }
+    return .None
+}
+
+// Report active phase on entry and whenever the pointer's local position
+// actually changes; report Ended once on exit. Nested observers have their
+// own local coordinate spaces, so a transformed child doesn't inherit its
+// parent's point or receive the wrong motion delta.
+public function kiraLayerUpdateContinuousHover(
+    state: borrow mut KiraLayerAppState,
+    next: borrow [CAHoverRegion]
+) -> Bool {
+    var changed = false
+    for previous in state.continuousHoverRegions {
+        match hoverRegionByKey(next, previous.key) {
+            None -> {
+                layerContinuousHoverChanged(previous.key, false, previous)
+                changed = true
+            }
+            Some(value) -> {}
+        }
+    }
+    for region in next {
+        var shouldSend = true
+        match hoverRegionByKey(state.continuousHoverRegions, region.key) {
+            Some(previous) -> {
+                shouldSend = previous.localX != region.localX
+                    || previous.localY != region.localY
+                    || previous.globalX != region.globalX
+                    || previous.globalY != region.globalY
+            }
+            None -> {}
+        }
+        if shouldSend {
+            layerContinuousHoverChanged(region.key, true, region)
+            changed = true
+        }
+    }
+    state.continuousHoverRegions = copy next
+    return changed
+}
+
+// How many presses in quick succession the one going down at (x, y) ends: the
+// next after one on the same control within the double-click interval, or the
+// first. A press without a time counts as the first.
+public function kiraLayerCountClick(state: borrow mut KiraLayerAppState, x: Number, y: Number, timestamp: Number) {
+    let hit = state.compositor.tree.hitTestTree(x, y)
+    let key = hit.hit ? hit.hitKey : 0
+    let quick = timestamp >= 0.0 && state.lastClickTime >= 0.0 && timestamp - state.lastClickTime <= 0.5
+    if key != 0 && key == state.lastClickKey && quick {
+        state.ui.clickCount = state.ui.clickCount + 1
+    } else {
+        state.ui.clickCount = 1
+    }
+    state.lastClickKey = key
+    state.lastClickTime = timestamp
+}
+
+// Every event but a bare pointer move is input the interface may answer, so it
+// counts toward the next rebuild whether or not anything handles it here. One
+// that moves the scene's phase moves the environment's first.
+public function kiraLayerNoteEvent(state: borrow mut KiraLayerAppState, kind: AppEventKind) {
+    environmentNoteEvent(kind)
+    if kind == .PointerMoved {
+        return
+    }
+    state.ui.eventCount++
+}
+
+// Gives the keyboard to the field under `key`, or to none with zero. The field
+// that had it and the field that takes it both hear, so the focus state bound
+// to each follows.
+public function kiraLayerFocus(state: borrow mut KiraLayerAppState, key: Number) {
+    let before = state.ui.focusedKey
+    if before == key {
+        return
+    }
+    state.ui.focusedKey = key
+    layerFocusChanged(before, false)
+    layerFocusChanged(key, true)
+    state.ui.eventCount++
+}
+
+// Moves the keyboard where the last build's focus state asked: to the field it
+// named, or off the one it stopped naming.
+public function kiraLayerFocusRequested(state: borrow mut KiraLayerAppState) {
+    let claimed = layerFocusClaimed()
+    if claimed != 0 {
+        kiraLayerFocus(state, claimed)
+    } else if layerFocusReleased() == state.ui.focusedKey {
+        kiraLayerFocus(state, 0)
+    }
+}
+
+// Forward the keyboard: a focused field's Select All, Copy, Cut and Paste
+// first; a key that is a button's shortcut presses the button, and Escape
+// puts the menu bar's menu away. Anything else goes to the focused field: a
+// typed character as text, any other key as a command. Escape ends the
+// editing instead.
+public function kiraLayerDispatchKeyboard(
+    state: borrow mut KiraLayerAppState,
+    event: borrow AppEvent
+) {
+    // Release events update the platform's held-key state, but must never
+    // execute an editing command a second time. In particular an arrow key
+    // used to move the insertion point used to fire on both down and up.
+    if event.kind == .KeyUp { return }
+    let focused = state.ui.focusedKey
+    // A focused field takes Select All, Copy, Cut and Paste before any
+    // shortcut, as a Mac's field answers them before the Edit menu.
+    if event.kind == .KeyDown && focused != 0 {
+        match textEditCommandFor(event.key, event.modifiers) {
+            Some(command) -> {
+                layerTextInputEdit(focused, command)
+                state.ui.eventCount++
+                foundationWriteInputSnapshot(state.ui)
+                return
+            }
+            None -> {}
+        }
+    }
+    if event.kind == .KeyDown {
+        let pressed = shortcutPerform(
+            event.key, event.modifiers, focused != 0, event.keyRepeat
+        )
+        if pressed || (event.key == .Escape && menuBarDismiss()) {
+            state.ui.eventCount++
+            return
+        }
+        if event.key == .Tab && !event.modifiers.control
+            && !event.modifiers.alt && !event.modifiers.superKey {
+            let target = layerFocusableNextKey(focused, event.modifiers.shift)
+            if target != 0 {
+                kiraLayerFocus(state, target)
+                return
+            }
+        }
+        // A focused activation-style control may invoke its own underlying
+        // Button action through Space, but editing views retain their keys.
+        if event.key == .Space && !event.keyRepeat && !event.modifiers.control
+            && !event.modifiers.alt && !event.modifiers.superKey
+            && !layerTextInputAccepts(focused) && layerFocusableActivate(focused) {
+            state.ui.eventCount++
+            return
+        }
+        if event.key == .Escape && layerKeyboardCommandDispatch(
+            focused, .Exit
+        ) {
+            state.ui.eventCount++
+            return
+        }
+        // Editing fields own their arrow keys and Delete by default. A
+        // focus-scoped command only handles these keys for a non-text editor,
+        // and never overrides a system Command/Control/Option shortcut.
+        if focused != 0 && !layerTextInputAccepts(focused)
+            && !event.modifiers.control && !event.modifiers.alt
+            && !event.modifiers.superKey {
+            match layerKeyboardCommandMoveForKey(event.key) {
+                Some(direction) -> {
+                    if layerKeyboardCommandDispatch(focused, .Move, direction) {
+                        state.ui.eventCount++
+                        return
+                    }
+                }
+                None -> {}
+            }
+            if (event.key == .Backspace || event.key == .Delete)
+                && layerKeyboardCommandDispatch(focused, .Delete) {
+                state.ui.eventCount++
+                return
+            }
+            if event.key == .Space && !event.keyRepeat
+                && layerKeyboardCommandDispatch(focused, .PlayPause) {
+                state.ui.eventCount++
+                return
+            }
+        }
+    }
+    if focused == 0 {
+        return
+    }
+    if event.kind == .TextInput {
+        layerTextInputType(focused, event.textCodepoint)
+    } else if event.key == .Escape {
+        kiraLayerFocus(state, 0)
+    } else {
+        layerTextInputCommand(focused, event.key, copy event.modifiers)
+    }
+    state.ui.eventCount++
+    foundationWriteInputSnapshot(state.ui)
+}
+
+// Forward a trackpad's scroll to the scroll view under the pointer and to the
+// stack's swipe back. Only a gesture's own phases count -- the glide after the
+// fingers lift is not the fingers, and the scroll view coasts on its own --
+// and a swipe starts only off the controls. Once the fingers are swiping back,
+// the scroll view lets them go. A wheel reports no phases: its notches step
+// the scroll view under the pointer.
+public function kiraLayerDispatchScroll(state: borrow mut KiraLayerAppState, event: borrow AppEvent) {
+    let scale = interfaceScale()
+    let logicalX = event.pointerX / scale
+    let logicalY = event.pointerY / scale
+    if !event.scrollPrecise {
+        let hit = state.compositor.tree.hitTestTree(event.pointerX, event.pointerY)
+        scrollWheel(hit.scrollKey, -event.scrollY / scale * ScrollWheel.line)
+        if state.ui.focusedKey != 0 && scrollShouldDismissKeyboard(hit.scrollKey, false) {
+            kiraLayerFocus(state, 0)
+        }
+        return
+    }
+    if event.scrollMomentum != .None {
+        return
+    }
+    if event.scrollPhase == .Began {
+        let hit = state.compositor.tree.hitTestTree(event.pointerX, event.pointerY)
+        navigationSwipeBegin(logicalX, logicalY, hit.hit)
+        scrollDragBegin(hit.scrollKey, MotionDecay.rubberBandConstantTrackpad, event.timestamp)
+        if state.ui.focusedKey != 0 && scrollShouldDismissKeyboard(hit.scrollKey, false) {
+            kiraLayerFocus(state, 0)
+        }
+    }
+    if event.scrollPhase == .Began || event.scrollPhase == .Changed {
+        // The deltas follow the fingers under natural scrolling and run
+        // against them otherwise; the swipe wants the fingers, and the
+        // content goes the way the deltas do either way.
+        let across = event.scrollInverted ? event.scrollX / scale : -event.scrollX / scale
+        let down = event.scrollY / scale
+        if navigationSwipeMove(across, down) {
+            scrollDragCancel()
+        } else {
+            scrollDragMove(down, event.timestamp)
+            if state.ui.focusedKey != 0 && down != 0.0
+                && scrollShouldDismissKeyboard(scrollDragTarget(), true) {
+                kiraLayerFocus(state, 0)
+            }
+        }
+    }
+    if event.scrollPhase == .Ended || event.scrollPhase == .Cancelled {
+        navigationSwipeEnd()
+        scrollDragEnd()
+    }
+}
+
+// Forward a touch to the stack's swipe back, as a trackpad's fingers are.
+// The press is held on this surface from here, the pointer at this point on
+// it. A surface it leaves while still held -- a menu's card it slid out of --
+// lets go as it would on release and goes home on its own spring; this one
+// takes the press up where the pointer came onto it.
+public function kiraLayerHoldSurface(
+    state: borrow mut KiraLayerAppState,
+    hit: borrow CAHitResult,
+    x: Number,
+    y: Number
+) {
+    state.pressSerial++
+    state.pressSurfaceLayer = hit.surfaceLayer
+    state.pressSurface = hit.surfaceKey
+    let scale = interfaceScale()
+    state.pressWindow = Point { x: x / scale, y: y / scale }
+    state.pressLocal = Point { x: hit.surfaceX, y: hit.surfaceY }
+    state.pressSize = Size { width: hit.surfaceWidth, height: hit.surfaceHeight }
+    state.pressOnControl = hit.hit && hit.hitKey != hit.surfaceKey
+}
+
+// Hands a build the press held on an interactive surface: its key, the
+// pointer in the surface's own points, and the surface's size, as a slider
+// or a drag gesture reads them.
+public function kiraLayerHeldContext(
+    state: borrow mut KiraLayerAppState,
+    context: borrow mut BuildContext
+) {
+    context.heldKey = state.pressSurface
+    let scale = interfaceScale()
+    context.heldPoint = Point {
+        x: state.pressLocal.x + state.ui.pointerX / scale - state.pressWindow.x,
+        y: state.pressLocal.y + state.ui.pointerY / scale - state.pressWindow.y
+    }
+    context.heldSize = state.pressSize
+    context.heldOnControl = state.pressOnControl
+    context.heldControl = state.ui.pressedKey
+    context.heldStartedControl = state.pressOriginControl
+    context.heldSlides = state.pressSlides
+    context.heldPress = state.pressSerial
+    context.heldOrigin = Point {
+        x: state.pressWindow.x - state.pressLocal.x,
+        y: state.pressWindow.y - state.pressLocal.y
+    }
+}
+
+// A touch has one owner: a control press until motion claims scrolling or
+// navigation. The winner cancels the press, and lifting cannot also tap a control.
+public function kiraLayerDispatchTouch(
+    state: borrow mut KiraLayerAppState,
+    event: borrow AppEvent
+) {
+    let scale = interfaceScale()
+    let x = event.pointerX
+    let y = event.pointerY
+    let logicalX = x / scale
+    let logicalY = y / scale
+    if event.kind == .TouchesBegan {
+        kiraLayerDispatch(state, x, y, .PointerDown)
+        let hit = state.compositor.tree.hitTestTree(x, y)
+        state.touchOrigin = Point { x: logicalX, y: logicalY }
+        state.touchPosition = Point { x: logicalX, y: logicalY }
+        state.touchScrollTarget = hit.scrollKey
+        state.touchScrolling = false
+        state.touchNavigating = false
+        // An edge back gesture can begin on a control; it takes the press only
+        // after moving horizontally, just as an ordinary page swipe does.
+        navigationSwipeBegin(
+            logicalX,
+            logicalY,
+            hit.hit && logicalX > navigationTransitionMetrics().swipeSlop * 2.0
+        )
+        return
+    }
+    if event.kind == .TouchesMoved {
+        kiraLayerDispatch(state, x, y, .PointerMoved)
+        let across = logicalX - state.touchOrigin.x
+        let down = logicalY - state.touchOrigin.y
+        let deltaY = logicalY - state.touchPosition.y
+        if !state.touchScrolling && navigationSwipeTouchMove(logicalX, logicalY) {
+            state.touchNavigating = true
+        }
+        var scrollDistance = deltaY
+        if !state.touchNavigating && !state.touchScrolling && !state.pressSlides && state.touchScrollTarget != 0 {
+            if abs(down) > navigationTransitionMetrics().swipeSlop && abs(down) > abs(across) {
+                state.touchScrolling = true
+                scrollDistance = down
+                scrollDragBegin(
+                    state.touchScrollTarget,
+                    MotionDecay.rubberBandConstantTrackpad,
+                    event.timestamp
+                )
+            }
+        }
+        if state.touchScrolling || state.touchNavigating {
+            state.ui.pressedKey = 0
+            state.compositor.tree.setPressed(Layers.none)
+            state.pressSurface = 0
+            state.pressSurfaceLayer = Layers.none
+            state.pressedPanelLayer = Layers.none
+            state.pressSlides = false
+            foundationWriteInputSnapshot(state.ui)
+        }
+        if state.touchScrolling {
+            scrollDragMove(scrollDistance, event.timestamp)
+            if state.ui.focusedKey != 0 && scrollShouldDismissKeyboard(
+                state.touchScrollTarget, true
+            ) {
+                kiraLayerFocus(state, 0)
+            }
+        }
+        state.touchPosition = Point { x: logicalX, y: logicalY }
+        return
+    }
+    if event.kind == .TouchesEnded || event.kind == .TouchesCancelled {
+        navigationSwipeEnd()
+        if state.touchScrolling {
+            if event.kind == .TouchesCancelled { scrollDragCancel() }
+            else { scrollDragEnd() }
+        }
+        if event.kind == .TouchesCancelled { state.ui.pressedKey = 0 }
+        kiraLayerDispatch(state, x, y, .PointerUp)
+        state.touchScrolling = false
+        state.touchNavigating = false
+        state.touchScrollTarget = 0
+    }
+}
+
+// Whether a press at this point moves the window: it is on the chrome's band and
+// on none of the controls drawn there, decided against the tree the last frame
+// drew, as a press on a control is.
+// Whether (`x`, `y`) is on the window's bar, clear of its controls. `inset`
+// is how far into the surface the window starts, where it draws its own
+// shadow round itself.
+public function kiraLayerWindowDragRegion(
+    state: borrow KiraLayerAppState,
+    x: Number,
+    y: Number,
+    inset: Number = 0
+) -> Bool {
+    let scale = interfaceScale()
+    if !toolbarWindowDragRegion(x / scale - inset / scale, y / scale - inset / scale) {
+        return false
+    }
+    return !state.compositor.tree.hitTestTree(x, y).hit
+}
+public function RunKiraLayerApp(
+    title: String,
+    width: Number,
+    height: Number,
+    rootBuilder: borrow () -> Any Widget,
+    transparent: Bool = false,
+    // Host hook run first every frame, before the UI pass — where an engine
+    // ticks its simulation and renders its offscreen viewport for a TextureView
+    // to show this same frame. Default is a no-op.
+    engineFrame: borrow (borrow mut RenderFrame) -> Void = noopEngineFrame,
+    // Rebuild every frame rather than when something changed, for a host whose
+    // interface follows state that moves on its own schedule -- an engine's,
+    // not the person's -- with nothing to say when it does.
+    rebuildsEveryFrame: Bool = false,
+    // The identifier the app's Info.klist names it by, which its
+    // `@AppStorage` values are kept under; see AppStorage.kira.
+    bundleIdentifier: String = "",
+    // The command line, which every application reads the options in
+    // LaunchOptions.kira from. An application that parses its own passes what
+    // it left over, or none.
+    arguments: [String] = commandLineArguments(),
+    // Draw the retained tree every frame when its content can change without
+    // changing the widget description, such as a live viewport texture.
+    redrawsEveryFrame: Bool = false,
+) {
+    appStorageIdentify(move bundleIdentifier)
+    // `KIRA_UI_WINDOW_WIDTH` and `KIRA_UI_WINDOW_HEIGHT` size the window for a
+    // run, in points: a phone's 428 by 926 shows any app as a phone shows it.
+    kiraLayerPlatformRun(
+        move title,
+        environmentNumber("KIRA_UI_WINDOW_WIDTH", width),
+        environmentNumber("KIRA_UI_WINDOW_HEIGHT", height),
+        rootBuilder,
+        transparent,
+        engineFrame,
+        rebuildsEveryFrame,
+        arguments,
+        redrawsEveryFrame
+    )
+}

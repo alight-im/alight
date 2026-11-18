@@ -1,0 +1,76 @@
+import Foundation
+import KCoreAnimation
+
+// How a menu written with a label draws it: SwiftUI's `.menuStyle(_:)` and
+// `.menuIndicator(_:)`.
+
+// SwiftUI's `MenuStyle`. KiraUI keeps its iPadOS-style menu interaction and
+// morphing glass at every window size. The style controls only whether the
+// trigger has a bezel; it does not select an AppKit/macOS menu presentation.
+public enum MenuStyle {
+    Automatic
+    Button
+    BorderlessButton
+}
+
+// The default indicator belongs to a bezeled trigger, not to a custom plain
+// label. This is independent of window size: a plain menu's authored
+// `HStack { title; chevron.down }` must never gain a second chevron. The
+// iPadOS-style morphing glass menu remains the presentation in every case.
+function menuShowsIndicator(modifiers: borrow ModifierContext) -> Bool {
+    match modifiers.menuIndicator {
+        Automatic -> return menuLabelBezeled(modifiers)
+        Visible -> return true
+        Hidden -> return false
+    }
+}
+
+// Whether a menu's label stands on a control's bezel.
+function menuLabelBezeled(modifiers: borrow ModifierContext) -> Bool {
+    if interfaceMode() != .AdaptiveDesktop || modifiers.menuStyle == .BorderlessButton {
+        return false
+    }
+    return modifiers.buttonStyle != .Plain && modifiers.buttonStyle != .Borderless
+}
+
+// The label as the menu's button: as large as it is, with the indicator after
+// it, taking the press.
+function menuLabelButtonDescription(
+    context: borrow BuildContext,
+    modifiers: borrow ModifierContext,
+    key: Number,
+    label: borrow Any Widget
+) -> CALayerDescription {
+    let popUp = popUpMetrics(modifiers.controlSize)
+    var shown: Any Widget = copy label
+    if menuShowsIndicator(modifiers) {
+        shown = HStack(spacing: .Length(popUp.chevronSpacing), alignment: .Center) {
+            label
+
+            Icon(symbol: .ChevronDown)
+            .font(size: resolvedLength(popUp.chevronSize))
+        }
+    }
+    if menuLabelBezeled(modifiers) {
+        shown = shown
+        .height(resolvedLength(popUp.height))
+        .edgePadding(edges: EdgeSet.leading, length: resolvedLength(popUp.leadingInset))
+        .edgePadding(edges: EdgeSet.trailing, length: resolvedLength(popUp.trailingInset))
+        .background(
+            RoundedRectangle(
+                cornerRadius: resolvedControlSizeMetrics(modifiers).cornerRadius,
+                style: .Continuous
+            ).backgroundStyle(.Control)
+        )
+    }
+    var described = shown.describe(context, modifiers)
+    described.layout.widthFill = false
+    described.layout.heightFill = false
+    return CALayerDescription {
+        hittable: !modifiers.disabled,
+        hitKey: key,
+        opacity: modifiers.disabled ? 0.4 : 1.0,
+        layout: CALayoutIntent { widthFill: false, heightFill: false },
+        sublayers: [described]
+    }
+}

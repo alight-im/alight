@@ -1,0 +1,6 @@
+construct Knvm extends Package {
+    let version: String = "26.11.1"
+    let dependencies: [Dependency] = [
+        Dependency { name: "KnvmCore", path: "../knvm-core" }
+    ]
+}

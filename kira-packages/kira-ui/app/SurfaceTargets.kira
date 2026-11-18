@@ -1,0 +1,176 @@
+import Foundation
+import Ember
+import KiraLayout
+import KCoreAnimation
+
+// Rendering part of a view into a texture somebody else composites.
+//
+// A window draws into its swapchain. An application whose pixels belong to
+// ANOTHER PROCESS does not have one: it renders each of its regions into a
+// shared GPU texture and tells that process where each one goes. This is how a
+// view says which texture it belongs in.
+//
+//     TextureTarget(handle = pageHandle, zLevel = 0) { PageContent() }
+//     TextureTarget(handle = sidebarHandle, zLevel = 0) { Sidebar() }
+//     OverlayTarget(handle = overlayHandle)
+//
+// # Several targets, not one
+//
+// Each region is its own texture, because each changes on its own schedule: a
+// sidebar does not repaint when the content beside it scrolls, and the
+// compositor can move or resize one region without disturbing the others. One
+// texture per process would tie all of that together for no gain.
+//
+// # Except the overlay, which is one and covers everything
+//
+// Everything a view FLOATS -- a menu, a dialog, a popover -- goes into a single
+// target the size of the whole canvas, declared once for the application rather
+// than per region. A menu opened from the sidebar runs across the content beside
+// it, and a menu clipped to the sidebar's rectangle is a menu with its bottom
+// half missing. That is what `zLevel` above zero means, and it is why the
+// overlay target takes no z of its own: it IS the z.
+//
+// # The z is declared, not inferred
+//
+// The compositor beneath this cuts a frame into streams of its own so a
+// backdrop-blurred surface can photograph what is behind it. Those are not
+// these. A glass layer is an implementation detail of one visual effect; a
+// zLevel is a contract with another process about what draws over what.
+
+// What one view declared it wants captured.
+//
+// The rectangle is filled in by LAYOUT, not by the declaration: a view does not
+// know where it is until it has been placed, and the whole point of reporting
+// geometry to a compositor is to report where things actually landed.
+public struct SurfaceTarget {
+    // The shared texture this region renders into, as this process names it.
+    var handle: Number = 0
+    // 0 is content, at the region's own rectangle. Above 0 is overlay, which
+    // covers the canvas.
+    var zLevel: Number = 0
+    var x: Number = 0.0
+    var y: Number = 0.0
+    var width: Number = 0.0
+    var height: Number = 0.0
+}
+
+public struct SurfaceSink {
+    var targets: [SurfaceTarget] = []
+    var collecting: Bool = false
+}
+
+public function surfaceSinkEnsure() {
+    if !ambientStateHas(StateSlot.surfaceSink) {
+        ambientStatePut(StateSlot.surfaceSink, nativeUserData(nativeState(SurfaceSink {})))
+    }
+}
+
+// Open collection for the frame about to be built, discarding what the last one
+// left. The tree is rebuilt every frame and its targets are rebuilt with it.
+public function surfaceCollect() {
+    unsafe {
+        surfaceSinkEnsure()
+        var sink = nativeRecover<SurfaceSink>(ambientStateGet(StateSlot.surfaceSink))
+        var empty: [SurfaceTarget] = []
+        sink.targets = move empty
+        sink.collecting = true
+    }
+}
+
+public function surfaceStopCollecting() {
+    unsafe {
+        surfaceSinkEnsure()
+        var sink = nativeRecover<SurfaceSink>(ambientStateGet(StateSlot.surfaceSink))
+        sink.collecting = false
+    }
+}
+
+public function surfaceDeclare(target: SurfaceTarget) {
+    unsafe {
+        surfaceSinkEnsure()
+        var sink = nativeRecover<SurfaceSink>(ambientStateGet(StateSlot.surfaceSink))
+        if !sink.collecting {
+            // Declared with no frame collecting. It has nowhere to go, and is
+            // dropped rather than kept for whatever frame is built next.
+            return
+        }
+        sink.targets.append(move target)
+    }
+}
+
+// Everything this frame declared, for the application to publish.
+//
+// Read once, after the tree is built, by whatever owns the channel to the
+// compositor. Nothing in the widget layer sends anything: a widget that talked
+// to another process would be a widget that could not be drawn in a window.
+public function surfaceTargets() -> [SurfaceTarget] {
+    unsafe {
+        surfaceSinkEnsure()
+        let sink = nativeRecover<SurfaceSink>(ambientStateGet(StateSlot.surfaceSink))
+        return copy sink.targets
+    }
+}
+
+// How many targets this frame declared.
+public function surfaceTargetCount() -> Number {
+    return surfaceTargets().count
+}
+
+// A region of the view that renders into a shared texture.
+//
+// It lowers its content exactly as if it were not here -- same layout, same
+// modifiers, same size -- and records the texture the region belongs to. What
+// is inside is unaware: a sidebar written for a window is the same sidebar
+// written for a compositor, which is the property that makes this worth having
+// as a wrapper rather than as a different way to write a view.
+public construct TextureTarget(handle: Number, zLevel: Number = 0) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        surfaceDeclare(
+            SurfaceTarget {
+                handle: handle,
+                    zLevel: zLevel,
+                    x: 0.0,
+                    y: 0.0,
+                    width: context.viewportWidth,
+                    height: context.viewportHeight
+            }
+        )
+        return content.describe(context, modifiers)
+    }
+}
+
+// The one target every floating thing in the application is drawn into.
+//
+// It has no content block and no z of its own. What goes in it is whatever the
+// views declared with `.overlay(...)`, from anywhere in the tree, exactly as
+// `.toolbar(...)` items travel to the one bar -- and it covers the whole canvas
+// because a floating thing is not confined to the region that opened it.
+public construct OverlayTarget(handle: Number) extends Widget {
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        surfaceDeclare(
+            SurfaceTarget {
+                handle: handle,
+                    zLevel: OverlayLevel.overlay,
+                    x: 0.0,
+                    y: 0.0,
+                    width: context.viewportWidth,
+                    height: context.viewportHeight
+            }
+        )
+        return CALayerDescription {}
+    }
+}
+
+// Whether a target is the overlay rather than a content region.
+public function surfaceIsOverlay(target: borrow SurfaceTarget) -> Bool {
+    return target.zLevel >= OverlayLevel.overlay
+}
