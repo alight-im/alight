@@ -91,10 +91,12 @@ private struct Capture: ChannelUserInput {
   let userRange: Range<UInt64> = 1..<0x4000
   var names: [UInt64] = [], data: [UInt8] = [3, 7]
   var fault = false
+  var calls = 0
   mutating func withCaptured(
     names h: Range<UInt64>, bytes b: Range<UInt64>?,
     _ body: (UnsafeBufferPointer<UInt64>, UnsafeRawBufferPointer?) -> CallResult
   ) -> CallResult? {
+    calls += 1
     guard h.count == names.count * 8, h.isEmpty || h.lowerBound == 0x2000 else { return nil }
     return names.withUnsafeBufferPointer { handles in
       guard !fault, let b, b.count == data.count else { return body(handles, nil) }
@@ -113,7 +115,6 @@ final class WriteTests: XCTestCase {
   func testMoveOrDropOnlyAfterTransferAndEndpointPreflight() {
     let owner = PairOwner()
     let writer = owner.install(0, rights: 8)
-    let alias = owner.install(0, rights: 2)
     let readOnly = owner.install(1, rights: 4)
     let denied = owner.install(2, rights: 4)
     var calls = ChannelWriteCalls(space: owner, memory: Capture(), lifecycle: Events())
@@ -127,8 +128,8 @@ final class WriteTests: XCTestCase {
     }
     let first = owner.install(2, rights: 6)
     XCTAssertEqual(send(readOnly, [first]), 4)
+    XCTAssertEqual(calls.memory.calls, 0)
     XCTAssertEqual(send(writer, [first, denied]), 4)
-    XCTAssertEqual(send(writer, [first, alias]), 1)
     XCTAssertEqual(send(writer, [first, first]), 2)
     XCTAssertEqual(send(writer, [first], address: 0x2008), 1)
     XCTAssertTrue(calls.lifecycle.removed.isEmpty)
@@ -147,6 +148,39 @@ final class WriteTests: XCTestCase {
     XCTAssertEqual(send(writer, [closed]), 27)
     XCTAssertEqual(calls.lifecycle.removed, [first, second, accepted, full, closed])
   }
+
+  func testSendingEndpointItselfTransfersLikeAnyTransferableHandle() {
+    let owner = PairOwner()
+    let writer = owner.install(0, rights: 8)
+    let endpoint = owner.install(0, rights: 2)
+    var calls = ChannelWriteCalls(space: owner, memory: Capture(), lifecycle: Events())
+    calls.memory.names = [endpoint]
+    let sent = [writer, 0x1000, 2, 0x2000, 1].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.channelWrite, words: $0)
+    }
+    XCTAssertEqual(sent.status, 0)
+    XCTAssertEqual(calls.lifecycle.removed, [endpoint])
+    XCTAssertEqual(owner.pair.peek(at: .b)?.handles, 1)
+    if case .invalidHandle = owner.table.reader.pinWithinEpoch(endpoint, kind: 0, need: 0) {
+    } else {
+      XCTFail("sent endpoint name remained valid")
+    }
+
+    let reader = owner.install(1, rights: 4)
+    let memory = Output()
+    var reads = ChannelReceiveCalls(space: owner, memory: memory)
+    let got = [reader, 0x1000, 8, 0x2000, 1].withUnsafeBufferPointer {
+      reads.invoke(number: TarwinCall.channelRead, words: $0)
+    }
+    XCTAssertEqual(got.status, 0)
+    guard
+      case .found(let received) = owner.table.reader.pinWithinEpoch(
+        memory.names[0], kind: TarwinKind.channel, need: 2)
+    else { return XCTFail() }
+    XCTAssertEqual(received.header, .init(owner.heads))
+    XCTAssertEqual(received.rights, 2)
+    received.drop { _ in XCTFail() }
+  }
 }
 
 final class ReceiveTests: XCTestCase {
@@ -163,6 +197,12 @@ final class ReceiveTests: XCTestCase {
     XCTAssertEqual(peek(owner.install(3, rights: 4)), 3)
     XCTAssertEqual(peek(owner.install(1, rights: 2)), 4)
     XCTAssertEqual(peek(owner.install(2, rights: 4)), 2)
+    let unprivileged = owner.install(1, rights: 2)
+    let deniedRead = [unprivileged, 0x1000, 8, 0x2000, 1].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.channelRead, words: $0)
+    }
+    XCTAssertEqual(deniedRead.code, 4)
+    XCTAssertEqual(memory.calls, 0)
     let name = owner.install(1, rights: 4)
     XCTAssertEqual(peek(name), 24)
     owner.pair.close(.a) { _ in XCTFail() }
