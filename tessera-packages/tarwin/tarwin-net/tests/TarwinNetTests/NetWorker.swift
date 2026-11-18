@@ -100,3 +100,134 @@ final class NetWorkerTests: XCTestCase {
     XCTAssertEqual(polls, 3)  // dropped after completion — no fourth poll
   }
 }
+
+// MARK: - endpoint lifecycle (WORKER.md step 2)
+
+final class NetWorkerEndpointTests: XCTestCase {
+  private let server: UInt64 = 1 << 2, client: UInt64 = 1 << 1, local: UInt64 = 1 << 3
+
+  private func makeWorker() -> NetWorker {
+    NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) })
+  }
+
+  func testListenRequiresServerEntitlement() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 1)
+    XCTAssertEqual(
+      worker.listenEndpoint(
+        1, local: [10, 0, 0, 1], port: 80, backlog: 4, receiveBytes: 4096, entitlements: client),
+      .denied)
+    XCTAssertNil(
+      worker.listenEndpoint(
+        1, local: [10, 0, 0, 1], port: 80, backlog: 4, receiveBytes: 4096, entitlements: server))
+    guard case .listener? = worker.binding(of: 1) else {
+      return XCTFail("not bound as listener")
+    }
+  }
+
+  func testConnectRequiresClientEntitlement() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 2)
+    guard
+      case .failure(let error) = worker.connectEndpoint(
+        2, remote: [10, 0, 0, 2], remotePort: 80, localPort: 9999, initialSequence: 1000,
+        receiveBytes: 4096, retries: 3, entitlements: local, at: 0)
+    else { return XCTFail("local-only connect admitted") }
+    XCTAssertEqual(error, .denied)
+    guard
+      case .success(let id) = worker.connectEndpoint(
+        2, remote: [10, 0, 0, 2], remotePort: 80, localPort: 9999, initialSequence: 1000,
+        receiveBytes: 4096, retries: 3, entitlements: client, at: 0)
+    else { return XCTFail("entitled connect refused") }
+    guard case .stream(let connection, _)? = worker.binding(of: 2) else {
+      return XCTFail("not bound as stream")
+    }
+    XCTAssertEqual(connection, id)
+    // the SYN went out through the worker's egress seam
+    XCTAssertFalse(worker.drainDriver().isEmpty)
+  }
+
+  func testLocalOnlyBindRestrictedToLocalTuples() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 3)
+    // link-local v4 admitted for local-only holders
+    XCTAssertNil(
+      worker.bindEndpoint(3, local: [169, 254, 1, 1], port: 5000, entitlements: local))
+    // global tuple refused for the same holder on a fresh endpoint
+    _ = worker.createEndpoint(koid: 4)
+    XCTAssertEqual(
+      worker.bindEndpoint(4, local: [8, 8, 8, 8], port: 5000, entitlements: local), .denied)
+    // client holders bind anything
+    _ = worker.createEndpoint(koid: 5)
+    XCTAssertNil(
+      worker.bindEndpoint(5, local: [8, 8, 8, 8], port: 5000, entitlements: client))
+  }
+
+  func testMulticastTuplesAreLocalOnly() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 6)
+    XCTAssertNil(
+      worker.bindEndpoint(6, local: [239, 1, 2, 3], port: 5000, entitlements: local))
+    _ = worker.createEndpoint(koid: 7)
+    // v6 link-local fe80::/10
+    XCTAssertNil(
+      worker.bindEndpoint(
+        7, local: [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], port: 5000,
+        entitlements: local))
+  }
+
+  func testDoubleListenIsWrongState() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 8)
+    _ = worker.listenEndpoint(
+      8, local: [10, 0, 0, 1], port: 80, backlog: 4, receiveBytes: 4096, entitlements: server)
+    XCTAssertEqual(
+      worker.listenEndpoint(
+        8, local: [10, 0, 0, 1], port: 80, backlog: 4, receiveBytes: 4096, entitlements: server),
+      .wrongState)
+  }
+}
+
+// MARK: - promotion attribution (WORKER.md step 3)
+
+final class NetWorkerPromotionTests: XCTestCase {
+  /// Two listeners on different ports; a promotion on one must not be
+  /// consumable through the other — accept operations match their own
+  /// listener's promotions only (WORKER.md §3).
+  func testPromotionsAreAttributedToTheirListener() {
+    let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) })
+    _ = worker.createEndpoint(koid: 1)
+    _ = worker.createEndpoint(koid: 2)
+    XCTAssertNil(
+      worker.listenEndpoint(
+        1, local: [127, 0, 0, 1], port: 80, backlog: 4, receiveBytes: 4096,
+        entitlements: 1 << 2))
+    XCTAssertNil(
+      worker.listenEndpoint(
+        2, local: [127, 0, 0, 1], port: 443, backlog: 4, receiveBytes: 4096,
+        entitlements: 1 << 2))
+    guard case .listener(let listener80)? = worker.binding(of: 1),
+      case .listener(let listener443)? = worker.binding(of: 2)
+    else { return XCTFail("listeners not bound") }
+    XCTAssertNotEqual(listener80, listener443)
+
+    // SYN to port 443 completes a handshake: SYN then completing ACK.
+    let path = TcpPath(
+      local: [127, 0, 0, 1], remote: [127, 0, 0, 1], localPort: 0x9000, remotePort: 443,
+      mtu: 1500)!
+    worker.deliver(path.encode(500, 0, 2, 4, [], []))
+    worker.runPass(at: 1)
+    // listener ISS 77 → SYN/ACK acks 501; completing ACK seq 501 ack 78
+    worker.deliver(path.encode(501, 78, 16, 4, [], []))
+    worker.runPass(at: 2)
+
+    // the promotion is 443's — never consumable through 80's accept
+    XCTAssertNil(worker.takePromotion(forListener: listener80))
+    guard let promoted = worker.takePromotion(forListener: listener443) else {
+      return XCTFail("no promotion attributed to listener 443")
+    }
+    XCTAssertEqual(worker.pump.state(of: promoted), .established)
+    // consumed exactly once
+    XCTAssertNil(worker.takePromotion(forListener: listener443))
+  }
+}
