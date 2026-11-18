@@ -213,6 +213,17 @@ private func withArenaAndTable(
     #expect(validGuard)
     let firstFreed = large.free(first)
     #expect(firstFreed)
+    let earlyReuse = large.allocate(size: 65537, alignment: 4096, typeID: 91)
+    #expect(earlyReuse != nil && earlyReuse != first)
+    guard let batch = large.beginQuarantine() else {
+      Issue.record("large quarantine batch")
+      return
+    }
+    let nested = large.beginQuarantine()
+    #expect(nested == nil)
+    let completed = large.completeQuarantine(batch)
+    let stale = large.completeQuarantine(batch)
+    #expect(completed && !stale)
     guard let sameType = large.allocate(size: 65537, alignment: 4096, typeID: 91),
       let otherType = large.allocate(size: 65537, alignment: 4096, typeID: 92)
     else {
@@ -227,3 +238,43 @@ private func withArenaAndTable(
     #expect(otherTypeFreed)
   }
 }
+
+@Test func largeMteAllocationsAreTaggedAndRetagged() {
+  let memory = UnsafeMutableRawPointer.allocate(byteCount: 160 * 1024, alignment: 4096)
+  defer { memory.deallocate() }
+  var slotStorage = [LargeAllocationSlot](repeating: LargeAllocationSlot(), count: 1)
+  slotStorage.withUnsafeMutableBufferPointer { slots in
+    let raw = UnsafeMutableRawBufferPointer(start: memory, count: 160 * 1024)
+    let draws: [UInt8] = [4, 6]
+    var index = 0
+    guard var large = LargeObjectAllocator(
+      memory: raw, slots: slots, pageSize: 4096, policy: .synchronousMTE,
+      randomTag: {
+        defer { index += 1 }
+        return draws[min(index, draws.count - 1)]
+      })
+    else {
+      Issue.record("tagged large allocator setup")
+      return
+    }
+    guard let first = large.allocate(size: 65537, alignment: 4096, typeID: 91) else {
+      Issue.record("tagged large allocation")
+      return
+    }
+    #expect(HeapTags.tagOf(UInt(bitPattern: first)) == 4)
+    let validGuard = large.guardsValidate(first)
+    let firstFree = large.free(first)
+    let repeatedFree = large.free(first)
+    #expect(validGuard && firstFree && !repeatedFree)
+    guard let second = large.allocate(size: 65537, alignment: 4096, typeID: 91) else {
+      Issue.record("tagged large reuse")
+      return
+    }
+    #expect(HeapTags.untag(UInt(bitPattern: second)) == HeapTags.untag(UInt(bitPattern: first)))
+    #expect(HeapTags.tagOf(UInt(bitPattern: second)) == 6)
+    let staleFree = large.free(first)
+    let currentFree = large.free(second)
+    #expect(!staleFree && currentFree)
+  }
+}
+
