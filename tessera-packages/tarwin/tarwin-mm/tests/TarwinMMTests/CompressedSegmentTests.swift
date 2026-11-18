@@ -54,3 +54,50 @@ import Testing
     }
   }
 }
+
+@Test func backgroundRecompressionPublishesZstdOrKeepsLz4() {
+  var backing = [UInt8](repeating: 0, count: 4096)
+  var slots = [CompressedSlot](repeating: .init(), count: 3)
+  backing.withUnsafeMutableBufferPointer { bytes in
+    slots.withUnsafeMutableBufferPointer { meta in
+      guard var pool = CompressedSegment(identity: 11, storage: bytes, slots: meta) else {
+        Issue.record("pool")
+        return
+      }
+      var frame = buffer(4096)
+      for i in frame.data.indices { frame.data[i] = 0x31 }
+      var table = TestTable()
+      guard let lz4 = pool.store(frame, tagged: false, table: &table) else {
+        Issue.record("lz4")
+        return
+      }
+      #expect(pool.codec(lz4) == .lz4Reclaim)
+      var scratch = buffer(4096)
+      guard let zstd = pool.recompressZstd(lz4, scratch: &scratch) else {
+        Issue.record("recompress")
+        return
+      }
+      #expect(pool.codec(zstd) == .zstdLevel1Background)
+      #expect(pool.codec(lz4) == nil)
+      var restored = buffer(4096)
+      let restoredOK = pool.restore(zstd, into: &restored, tagged: false)
+      #expect(restoredOK)
+      #expect(restored.data == frame.data)
+      let missing = pool.recompressZstd(lz4, scratch: &scratch)
+      #expect(missing == nil)
+      var sparse = buffer(4096)
+      for i in stride(from: 0, to: 4096, by: 16) { sparse.data[i] = 0x62 }
+      guard let sparseLz4 = pool.store(sparse, tagged: false, table: &table) else {
+        Issue.record("sparse lz4")
+        return
+      }
+      let sparseRecompressed = pool.recompressZstd(sparseLz4, scratch: &scratch)
+      #expect(sparseRecompressed == nil)
+      #expect(pool.codec(sparseLz4) == .lz4Reclaim)
+      var sparseRestored = buffer(4096)
+      let sparseOK = pool.restore(sparseLz4, into: &sparseRestored, tagged: false)
+      #expect(sparseOK && sparseRestored.data == sparse.data)
+    }
+  }
+}
+

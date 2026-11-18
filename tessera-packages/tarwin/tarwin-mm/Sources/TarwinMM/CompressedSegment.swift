@@ -100,6 +100,22 @@ public struct CompressedSegment: ~Copyable {
     slot(ref)?.codec
   }
 
+  /// Background recompression of one live reclaim-path block. The old block
+  /// remains the only published copy until the zstd block is complete; any
+  /// failure leaves it intact. Scratch is the full logical frame plus tags.
+  public mutating func recompressZstd<D: ByteBuffer>(
+    _ ref: CompressedPage, scratch: inout D
+  ) -> CompressedPage? {
+    guard let old = slot(ref), old.codec == .lz4Reclaim,
+      scratch.byteCount() == frameBytes(UInt64(storage.count), tagged: old.tagged),
+      restore(ref, into: &scratch, tagged: old.tagged),
+      let replacement = storeZstd(scratch, tagged: old.tagged)
+    else { return nil }
+    if discard(ref) { return replacement }
+    _ = discard(replacement)
+    return nil
+  }
+
   private func slot(_ ref: CompressedPage) -> CompressedSlot? {
     guard ref.segment == id, slots.indices.contains(ref.slot),
       slots[ref.slot].serial == ref.serial else { return nil }
