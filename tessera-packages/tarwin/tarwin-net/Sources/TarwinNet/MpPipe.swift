@@ -45,6 +45,10 @@ public struct MpPipe {
     case fastClose
     /// Infinite-mapping fallback signal (RFC 8684 §3.7).
     case fail
+    /// Peer reset one subflow at multipath level (RFC 8684 §3.6). The
+    /// pipe drops non-transient resets from scheduling immediately;
+    /// transient ones surface for composition policy.
+    case subflowReset(id: UInt64, transient: Bool, reason: UInt8)
   }
   private(set) var controlEvents: [ControlEvent] = []
 
@@ -213,6 +217,15 @@ public struct MpPipe {
           controlEvents.append(.fastClose)
         }
       default: break
+      }
+    }
+    for rst in connection.drainTcpRst() {
+      controlEvents.append(.subflowReset(id: id, transient: rst.transient, reason: rst.reason))
+      if !rst.transient {
+        // Dead at multipath level: stop scheduling onto it. Any pending
+        // assignment is invalid — the peer will never map it.
+        pending.removeValue(forKey: id)
+        removeSubflow(id)
       }
     }
     connection.overrideDataAck(plane.dataAck)

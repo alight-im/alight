@@ -105,7 +105,12 @@ public struct MpScheduler {
   public mutating func assignment(subflow: UInt64, limit: Int)
     -> (mapping: MpMapping, payload: ArraySlice<UInt8>)?
   {
-    plane.schedule(subflow: subflow, limit: limit).map { ($0.0, $0.1) }
+    // Membership is scheduler-level truth: the plane grants positions
+    // for whatever id it is handed, so an unregistered or removed
+    // subflow must never reach it — a dead subflow holding mappings is
+    // exactly the corruption MP_TCPRST teardown exists to prevent.
+    guard inflight[subflow] != nil else { return nil }
+    return plane.schedule(subflow: subflow, limit: limit).map { ($0.0, $0.1) }
   }
   public mutating func chunkAcknowledged(dsn: UInt64, subflow: UInt64) {
     plane.chunkSubflowAcknowledged(dsn: dsn, subflow: subflow)

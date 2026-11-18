@@ -196,6 +196,41 @@ final class MpPipeTests: XCTestCase {
     XCTAssertTrue(pipe.write([1][...]))
   }
 
+  func testNonTransientTcpRstDropsSubflowFromScheduling() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    feedControl(&c, body: MpTcpRst(transient: false, reason: 2).encode(), at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.drainControl(), [.subflowReset(id: 1, transient: false, reason: 2)])
+    // subflow dead at multipath level: scheduling grants nothing on it
+    XCTAssertTrue(pipe.write([UInt8](repeating: 1, count: 100)[...]))
+    var moved = 0
+    _ = pipe.service(subflow: 1, connection: &c, at: 6, limit: 1000) { _ in
+      moved += 1
+      return true
+    }
+    XCTAssertEqual(moved, 0)
+  }
+
+  func testTransientTcpRstKeepsSubflow() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    feedControl(&c, body: MpTcpRst(transient: true, reason: 1).encode(), at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.drainControl(), [.subflowReset(id: 1, transient: true, reason: 1)])
+    // transient: still schedulable
+    XCTAssertTrue(pipe.write([UInt8](repeating: 1, count: 100)[...]))
+    var emitted = 0
+    let moved = pipe.service(subflow: 1, connection: &c, at: 6, limit: 1000) { _ in
+      emitted += 1
+      return true
+    }
+    XCTAssertGreaterThan(moved, 0)
+    XCTAssertEqual(emitted, 1)
+  }
+
   func testControlEventsSurfaceTyped() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = makePipe()
