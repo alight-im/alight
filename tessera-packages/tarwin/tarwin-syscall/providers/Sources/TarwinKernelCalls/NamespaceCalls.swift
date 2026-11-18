@@ -1,0 +1,204 @@
+import TarwinABI
+import TarwinSyscall
+
+public enum NamespaceOutcome {
+  case submitted
+  case invalidArgument
+  case invalidHandle
+  case wrongType
+  case accessDenied
+  case notEntitled
+  case notFound
+  case invalidPath
+  case notDirectory
+  case alreadyExists
+  case unsupported
+  case noSpace
+  case quotaExceeded
+  case protectedNode
+  case overrun
+  case internalError
+}
+
+/// Kernel boundary for the namespace surface (§13). Asynchronous operations
+/// are routed to the Namespace service over its channel; the boundary copies
+/// paths, buffers and attribute structs through fault-recoverable accessors,
+/// validates path syntax (§13.2), enforces per-component Traverse and rights
+/// capping, and completes on the port with kind Namespace. Node.watch mints
+/// the kernel Watch object synchronously; the service subscription is set up
+/// lazily behind it. Watch.read drains packed WatchEvents from the object
+/// synchronously. The provider validates the wire shape and nothing else.
+public protocol NamespaceContext {
+  /// §9.3.2 ordering: prove the node handle's type and required right, plus
+  /// the completion port, before any user memory is inspected. `need` is the
+  /// exact rights mask; a zero port means the call is synchronous. Returns
+  /// nil when usable.
+  mutating func preflight(handle: UInt64, kind: UInt64, need: UInt64, port: UInt64)
+    -> NamespaceOutcome?
+  /// Asynchronous namespace operations routed to the service: lookup, list,
+  /// create, delete, rename, info, setAttributes, displayPath,
+  /// sharedContainerOpen, fileOpen. `number` is the exact call number.
+  mutating func forward(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> NamespaceOutcome
+  /// Synchronous Node.watch. On success the second element is the new Watch
+  /// handle.
+  mutating func watch(node: UInt64, mask: UInt64) -> (NamespaceOutcome?, UInt64)
+  /// Synchronous non-blocking Watch.read. On success the second element is
+  /// the bytes written.
+  mutating func watchRead(watch: UInt64, out: UInt64, outBytes: UInt64) -> (NamespaceOutcome?, UInt64)
+  /// Validate one user span.
+  mutating func spanInRange(_ address: UInt64, _ count: UInt64) -> Bool
+}
+
+public struct NamespaceCalls<C: NamespaceContext>: CallProvider {
+  /// §13.2: a path is at most 4 KiB; a single component at most 255 bytes.
+  /// The byte-level syntax is the boundary's because it requires copying user
+  /// memory.
+  public static var maximumPathBytes: UInt64 { 4096 }
+  /// Node kind values for preflight: Node = 11, Watch = 12 (§3.2).
+  public static var nodeKind: UInt64 { 11 }
+  public static var watchKind: UInt64 { 12 }
+
+  public var context: C
+  public init(context: C) { self.context = context }
+  public func argumentCount(for number: UInt64) -> UInt32? {
+    switch number {
+    case TarwinCall.nodeLookup, TarwinCall.nodeList, TarwinCall.nodeDelete: return 6
+    case TarwinCall.nodeCreate: return 8
+    case TarwinCall.nodeRename: return 9
+    case TarwinCall.nodeInfo, TarwinCall.nodeDisplayPath, TarwinCall.sharedContainerOpen: return 5
+    case TarwinCall.nodeSetAttributes, TarwinCall.fileOpen: return 4
+    case TarwinCall.nodeWatch: return 2
+    case TarwinCall.watchRead: return 3
+    default: return nil
+    }
+  }
+  public func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool { false }
+
+  private static func error(_ code: UInt32) -> CallResult {
+    CallResult(status: syscallStatus(code, 1))
+  }
+
+  private static func map(_ outcome: NamespaceOutcome) -> CallResult {
+    switch outcome {
+    case .submitted: return CallResult()
+    case .invalidArgument: return error(1)
+    case .invalidHandle: return error(2)
+    case .wrongType: return error(3)
+    case .accessDenied: return error(4)
+    case .notEntitled: return error(5)
+    case .notFound: return error(20)
+    case .invalidPath: return error(9)
+    case .notDirectory: return error(40)
+    case .alreadyExists: return error(21)
+    case .unsupported: return error(10)
+    case .noSpace: return error(31)
+    case .quotaExceeded: return error(32)
+    case .protectedNode: return error(43)
+    case .overrun: return error(73)
+    case .internalError: return error(90)
+    }
+  }
+
+  private mutating func preflightResult(
+    _ handle: UInt64, _ kind: UInt64, _ need: UInt64, _ port: UInt64
+  ) -> CallResult? {
+    guard let failure = context.preflight(handle: handle, kind: kind, need: need, port: port)
+    else { return nil }
+    return Self.map(failure)
+  }
+
+  private mutating func pathChecked(
+    _ pointer: UInt64, _ length: UInt64, singleComponent: Bool
+  ) -> CallResult? {
+    let cap = singleComponent ? UInt64(255) : Self.maximumPathBytes
+    guard length <= cap, length == 0 || context.spanInRange(pointer, length) else {
+      return Self.error(1)
+    }
+    return nil
+  }
+
+  public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    guard let count = argumentCount(for: number), words.count == Int(count) else {
+      return Self.error(argumentCount(for: number) == nil ? 10 : 1)
+    }
+    switch number {
+    case TarwinCall.nodeLookup:
+      // Traverse cannot be preflighted statically: whether the path descends
+      // is content. The boundary enforces it per component; the handle's
+      // type and the port are still proved before any user memory is read.
+      if let failure = preflightResult(words[0], Self.nodeKind, 0, words[4]) { return failure }
+      if let failure = pathChecked(words[1], words[2], singleComponent: false) { return failure }
+      return Self.map(context.forward(number: number, words: words))
+    case TarwinCall.nodeList:
+      if let failure = preflightResult(words[0], Self.nodeKind, 2048, words[4]) { return failure }
+      guard words[3] <= UInt64(UInt32.max), words[3] == 0 || context.spanInRange(words[2], words[3])
+      else { return Self.error(1) }
+      return Self.map(context.forward(number: number, words: words))
+    case TarwinCall.nodeCreate:
+      if let failure = preflightResult(words[0], Self.nodeKind, 4096, words[6]) { return failure }
+      guard words[3] <= 1, words[4] & ~3 == 0 else { return Self.error(1) }
+      if let failure = pathChecked(words[1], words[2], singleComponent: true) { return failure }
+      return Self.map(context.forward(number: number, words: words))
+    case TarwinCall.nodeDelete:
+      if let failure = preflightResult(words[0], Self.nodeKind, 8192, words[4]) { return failure }
+      guard words[3] & ~3 == 0 else { return Self.error(1) }
+      if let failure = pathChecked(words[1], words[2], singleComponent: true) { return failure }
+      return Self.map(context.forward(number: number, words: words))
+    case TarwinCall.nodeRename:
+      // Both directories are proved before user memory: Delete on the
+      // source, Create on the destination.
+      if let failure = preflightResult(words[0], Self.nodeKind, 8192, words[7]) { return failure }
+      if let failure = preflightResult(words[3], Self.nodeKind, 4096, words[7]) { return failure }
+      guard words[6] & ~3 == 0 else { return Self.error(1) }
+      if let failure = pathChecked(words[1], words[2], singleComponent: true) { return failure }
+      if let failure = pathChecked(words[4], words[5], singleComponent: true) { return failure }
+      return Self.map(context.forward(number: number, words: words))
+    case TarwinCall.nodeInfo, TarwinCall.nodeDisplayPath:
+      if let failure = preflightResult(words[0], Self.nodeKind, 256, words[3]) { return failure }
+      guard words[2] <= UInt64(UInt32.max), words[2] == 0 || context.spanInRange(words[1], words[2])
+      else { return Self.error(1) }
+      return Self.map(context.forward(number: number, words: words))
+    case TarwinCall.nodeSetAttributes:
+      // SetProperty | Write, per spec.
+      if let failure = preflightResult(words[0], Self.nodeKind, 1024 + 8, words[2]) {
+        return failure
+      }
+      guard context.spanInRange(words[1], 32) else { return Self.error(1) }
+      return Self.map(context.forward(number: number, words: words))
+    case TarwinCall.sharedContainerOpen:
+      // The id buffer names the container; the entitlement check is the
+      // boundary's because it depends on the caller's entitlement set. A zero
+      // handle with a zero kind preflights the completion port only.
+      if let failure = preflightResult(0, 0, 0, words[3]) { return failure }
+      guard words[1] <= 4096, words[1] == 0 || context.spanInRange(words[0], words[1])
+      else { return Self.error(1) }
+      return Self.map(context.forward(number: number, words: words))
+    case TarwinCall.fileOpen:
+      // OpenMode bits 0-5; rights derive from the mode: Read mode needs Read,
+      // Write/Append/Truncate need Write.
+      guard words[1] & ~0x3F == 0 else { return Self.error(1) }
+      var need: UInt64 = 0
+      if words[1] & 1 != 0 { need |= 4 }
+      if words[1] & 0xE != 0 { need |= 8 }
+      if let failure = preflightResult(words[0], Self.nodeKind, need, words[2]) { return failure }
+      return Self.map(context.forward(number: number, words: words))
+    case TarwinCall.nodeWatch:
+      // WatchMask bits 0-4 and 8. Whether Recursive's Traverse or the
+      // Enumerate/Read requirement applies is type-dependent and so the
+      // boundary's; the object type is still proved here.
+      guard words[1] & ~0x11F == 0 else { return Self.error(1) }
+      if let failure = preflightResult(words[0], Self.nodeKind, 0, 0) { return failure }
+      let (outcome, handle) = context.watch(node: words[0], mask: words[1])
+      if let outcome { return Self.map(outcome) }
+      return CallResult(first: handle)
+    default:
+      // Watch.read: synchronous non-blocking drain into validated memory.
+      if let failure = preflightResult(words[0], Self.watchKind, 4, 0) { return failure }
+      guard words[2] <= UInt64(UInt32.max), words[2] == 0 || context.spanInRange(words[1], words[2])
+      else { return Self.error(1) }
+      let (outcome, size) = context.watchRead(watch: words[0], out: words[1], outBytes: words[2])
+      if let outcome { return Self.map(outcome) }
+      return CallResult(first: size)
+    }
+  }
+}
