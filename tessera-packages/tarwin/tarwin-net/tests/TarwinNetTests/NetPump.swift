@@ -1128,3 +1128,51 @@ final class NetPumpEchoTests: XCTestCase {
     XCTAssertEqual(emitted.count, 0)
   }
 }
+
+// MARK: - loopback reinjection
+
+final class NetPumpLoopbackTests: XCTestCase {
+  /// wire() emits source 192.0.2.1:80 -> destination 192.0.2.2:0x8144.
+  /// For loopback the frame returns exactly as transmitted: a connection
+  /// bound to the destination tuple receives it.
+  func testLoopbackFrameReinjectsAsInput() {
+    let pump = NetPump(capacity: 4)
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
+      mtu: 1500)!
+    let conn = TcpConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 3)!
+    let id = pump.add(conn)!
+    pump.withConnectionAccess(id) { c in _ = c.connect(at: 0) { _ in true } }
+    // establish, then loop a data segment back
+    let syn = tcpSegment(wire(70, [], flags: 18, ack: 1001, window: 64))!
+    XCTAssertTrue(pump.input(syn, at: 1))
+    XCTAssertTrue(pump.publishLoopback(wire(71, [9, 9, 9], flags: 16, ack: 1001, window: 64)))
+    let sink = BoxSink()
+    let n = pump.drainLoopback(
+      interface: 0, epoch: 1, mtu: 1500, at: 5,
+      permit: { _ in true }, initial: { (1, nil) }, canPromote: { true },
+      accept: { _ in }, datagramPermit: { _, _, _ in true },
+      publish: { e in sink.publish(e) })
+    XCTAssertEqual(n, 1)
+    // the connection accepted the looped data: readable through the table
+    var count = 0
+    _ = pump.withConnectionAccess(id) { c in
+      c.read(upTo: 64) { slice in
+        count += slice.count
+        return true
+      }
+    }
+    XCTAssertEqual(count, 3)
+  }
+
+  func testLoopbackDrainEmptyIsZero() {
+    let pump = NetPump(capacity: 4)
+    let sink = BoxSink()
+    let n = pump.drainLoopback(
+      interface: 0, epoch: 1, mtu: 1500, at: 5,
+      permit: { _ in true }, initial: { (1, nil) }, canPromote: { true },
+      accept: { _ in }, datagramPermit: { _, _, _ in true },
+      publish: { e in sink.publish(e) })
+    XCTAssertEqual(n, 0)
+  }
+}
