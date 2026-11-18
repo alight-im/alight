@@ -180,6 +180,36 @@ final class MpSchedulerTests: XCTestCase {
     XCTAssertFalse(scheduler.isBackup(2))
   }
 
+  func testTcpRstEmissionCarriesReason() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var emitted: TcpSegment?
+    XCTAssertTrue(c.sendTcpRst(transient: true, reason: MpTcpRst.reasonLackOfResources, at: 3) {
+      emitted = tcpSegment($0)
+      return true
+    })
+    guard let emitted,
+      let mp = emitted.options.multipath.first(where: { $0.subtype == 8 }),
+      let rst = MpTcpRst.decode(mp.body)
+    else { return XCTFail("no mp_tcprst on wire") }
+    XCTAssertTrue(rst.transient)
+    XCTAssertEqual(rst.reason, MpTcpRst.reasonLackOfResources)
+  }
+
+  func testInboundTcpRstSurfaces() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    let body = MpTcpRst(transient: false, reason: MpTcpRst.reasonAdministrativelyProhibited).encode()
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let segment = tcpSegment(
+      wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(segment, at: 5) { _ in true })
+    let events = c.drainTcpRst()
+    XCTAssertEqual(events.count, 1)
+    XCTAssertFalse(events[0].transient)
+    XCTAssertEqual(events[0].reason, MpTcpRst.reasonAdministrativelyProhibited)
+    XCTAssertTrue(c.drainTcpRst().isEmpty)
+  }
+
   func testInboundNonLinearMappingSurfaces() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     // peer schedules nonlinearly: subflow seq 71 carries connection

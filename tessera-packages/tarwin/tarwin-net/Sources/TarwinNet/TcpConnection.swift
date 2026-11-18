@@ -282,6 +282,10 @@ public struct TcpConnection: ~Copyable {
   /// Session-plane acknowledgment position overriding the connection's
   /// own when the session reassembles across subflows.
   private var mpDataAckOverride: UInt64?
+  /// Inbound MP_TCPRST events: the peer tore this subflow down at the
+  /// multipath level. Composition drains and treats the subflow as failed
+  /// — data on it unbinds back to the schedulable set per RFC 8684 §3.6.
+  private var mpTcpRstEvents: [(transient: Bool, reason: UInt8)] = []
   private var mpSendIdsn: UInt64 = 0, mpRecvIdsn: UInt64 = 0
   private var mpChecksum = false
   /// The negotiated MP_CAPABLE ACK option is owed once, on the first pure
@@ -528,6 +532,11 @@ public struct TcpConnection: ~Copyable {
   }
   private mutating func inputDss(_ p: TcpSegment) {
     guard mpSendIdsn != 0 else { return }
+    if let rst = p.options.multipath.first(where: { $0.subtype == 8 }),
+      let decoded = MpTcpRst.decode(rst.body)
+    {
+      mpTcpRstEvents.append((transient: decoded.transient, reason: decoded.reason))
+    }
     guard let mp = p.options.multipath.first(where: { $0.subtype == 2 }) else { return }
     guard let dss = DssOption.decode(mp.body, checksumNegotiated: mpChecksum) else { return }
     // Widths come from the flags octet; 32-bit values widen against the
@@ -602,6 +611,27 @@ public struct TcpConnection: ~Copyable {
     return true
   }
 
+  /// Drain inbound MP_TCPRST events.
+  mutating func drainTcpRst() -> [(transient: Bool, reason: UInt8)] {
+    let out = mpTcpRstEvents
+    mpTcpRstEvents.removeAll()
+    return out
+  }
+  /// Emit one MP_TCPRST on this subflow, carrying the DSS data ack along
+  /// when capable. Reason codes per RFC 8684 §3.6. The subflow itself
+  /// stays open at TCP level — composition closes it; the option is the
+  /// multipath-level teardown signal, not a TCP reset.
+  mutating func sendTcpRst(transient: Bool, reason: UInt8, at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
+    guard mpSendIdsn != 0 else { return false }
+    let body = MpTcpRst(transient: transient, reason: reason).encode()
+    var opts: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while opts.count % 4 != 0 { opts.append(1) }
+    let ack = rx.acknowledgement
+    return emit(
+      path.encode(
+        una, ack.next, 16, UInt32(min(65535, ack.window >> receiveShift)), opts, [],
+        ae: false))
+  }
   /// Drain inbound mapping events (session mode only). Composition feeds
   /// these — with the payload bytes the segment carried — into the
   /// session's receive plane.
