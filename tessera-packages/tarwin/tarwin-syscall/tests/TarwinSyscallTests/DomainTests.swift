@@ -25,4 +25,12 @@ final class TarwinSyscallTests: XCTestCase {
     XCTAssertEqual(syscallStatus(0, 9), 0)
     XCTAssertEqual(syscallStatus(4, 1), 0x1_0000_0004)
   }
+  func testUserBufferRangeIsByteGranular() {
+    XCTAssertTrue(userBufferInRange(0x1001, 3, 0x1000, 0x2000))
+    XCTAssertTrue(userBufferInRange(0, 0, 0x1000, 0x2000))
+    XCTAssertFalse(userBufferInRange(0x1001, 0x1000, 0x1000, 0x2000))
+    XCTAssertFalse(userBufferInRange(0xfff, 1, 0x1000, 0x2000))
+    XCTAssertFalse(userBufferInRange(0x2000, 1, 0x1000, 0x2000))
+  }
+
 }

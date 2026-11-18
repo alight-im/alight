@@ -15,6 +15,7 @@ public struct KoidSource: ~Copyable, Sendable {
     }
     return nil
   }
+
 }
 
 public enum ReleaseAction { case stillLive, destroy, alreadyReleased }
@@ -28,11 +29,22 @@ public struct ObjectHeader: ~Copyable, Sendable {
   public let maximumRights: UInt64
   private let references = Atomic<UInt64>(1)
   private let signalBits = Atomic<UInt32>(0)
+  private let nameLock = Atomic<UInt32>(0)
+  private let nameVersion = Atomic<UInt64>(0)
+  private let nameLength = Atomic<UInt64>(0)
+  private let nameWord0 = Atomic<UInt64>(0)
+  private let nameWord1 = Atomic<UInt64>(0)
+  private let nameWord2 = Atomic<UInt64>(0)
+  private let nameWord3 = Atomic<UInt64>(0)
+  private let nameWord4 = Atomic<UInt64>(0)
+  private let nameWord5 = Atomic<UInt64>(0)
+  private let nameWord6 = Atomic<UInt64>(0)
+  private let nameWord7 = Atomic<UInt64>(0)
 
   public init?(source: borrowing KoidSource, ownerJob: UInt64, kind: UInt32, maximumRights: UInt64)
   {
     guard objectKindAllocated(kind), maximumRights >> 32 == 0,
-      kind != TarwinKind.presence || maximumRights & 3 == 0,
+      kind != TarwinKind.presence || maximumRights & (TarwinRights.duplicate | TarwinRights.transfer) == 0,
       let koid = source.issue()
     else { return nil }
     self.koid = koid
@@ -78,4 +90,51 @@ public struct ObjectHeader: ~Copyable, Sendable {
       old = update.original
     }
   }
+
+  /// Store a validated diagnostic name (at most 64 bytes). The seqlock keeps
+  /// concurrent tooling readers data-race-free while writers are serialized.
+  public borrowing func setDiagnosticName(_ bytes: UnsafeRawBufferPointer) {
+    precondition(bytes.count <= 64)
+    while !nameLock.compareExchange(expected: 0, desired: 1, ordering: .acquiring).exchanged {}
+    var words: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
+      (0, 0, 0, 0, 0, 0, 0, 0)
+    withUnsafeMutableBytes(of: &words) { raw in
+      for i in 0..<64 { raw[i] = i < bytes.count ? bytes[i] : 0 }
+    }
+    nameVersion.wrappingAdd(1, ordering: .releasing)
+    nameWord0.store(words.0, ordering: .releasing)
+    nameWord1.store(words.1, ordering: .releasing)
+    nameWord2.store(words.2, ordering: .releasing)
+    nameWord3.store(words.3, ordering: .releasing)
+    nameWord4.store(words.4, ordering: .releasing)
+    nameWord5.store(words.5, ordering: .releasing)
+    nameWord6.store(words.6, ordering: .releasing)
+    nameWord7.store(words.7, ordering: .releasing)
+    nameLength.store(UInt64(bytes.count), ordering: .releasing)
+    nameVersion.wrappingAdd(1, ordering: .releasing)
+    nameLock.store(0, ordering: .releasing)
+  }
+
+  /// Copy a consistent diagnostic-name snapshot. Returns the full name size;
+  /// when larger than dest, only dest.count bytes are copied.
+  public borrowing func copyDiagnosticName(into dest: UnsafeMutableRawBufferPointer) -> UInt64 {
+    while true {
+      let first = nameVersion.load(ordering: .acquiring)
+      if first & 1 != 0 { continue }
+      let length = nameLength.load(ordering: .acquiring)
+      let words = (
+        nameWord0.load(ordering: .acquiring), nameWord1.load(ordering: .acquiring),
+        nameWord2.load(ordering: .acquiring), nameWord3.load(ordering: .acquiring),
+        nameWord4.load(ordering: .acquiring), nameWord5.load(ordering: .acquiring),
+        nameWord6.load(ordering: .acquiring), nameWord7.load(ordering: .acquiring)
+      )
+      if nameVersion.load(ordering: .acquiring) != first { continue }
+      let count = min(dest.count, Int(length))
+      withUnsafeBytes(of: words) { raw in
+        for i in 0..<count { dest[i] = raw[i] }
+      }
+      return length
+    }
+  }
+
 }

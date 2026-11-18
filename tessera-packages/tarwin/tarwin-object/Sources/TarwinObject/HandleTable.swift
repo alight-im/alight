@@ -196,7 +196,7 @@ public struct HandleTable: ~Copyable {
     guard names.count <= 64 else { return .invalidHandle }
     for i in names.indices {
       guard let c = live(names[i]) else { return .invalidHandle }
-      guard c.pointee.rights.load(ordering: .sequentiallyConsistent) & 2 != 0 else {
+      guard c.pointee.rights.load(ordering: .sequentiallyConsistent) & TarwinRights.transfer != 0 else {
         return .accessDenied
       }
       for j in 0..<i where names[i] == names[j] { return .invalidHandle }

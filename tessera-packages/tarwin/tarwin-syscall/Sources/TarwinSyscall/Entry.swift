@@ -27,3 +27,13 @@ public func syscallStatus(_ code: UInt32, _ subsystem: UInt16) -> UInt64 {
   if code == 0 { return 0 }
   return UInt64(code) | (UInt64(subsystem) << 32)
 }
+
+// Arbitrary user buffers are byte granular, unlike syscall argument blocks.
+// A zero-length buffer performs no access, so its address need not be valid.
+public func userBufferInRange(_ address: UInt64, _ bytes: UInt64, _ first: UInt64, _ end: UInt64)
+  -> Bool
+{
+  if bytes == 0 { return true }
+  guard first < end, address >= first, address < end else { return false }
+  return bytes <= end - address
+}

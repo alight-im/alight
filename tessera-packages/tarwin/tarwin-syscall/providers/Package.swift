@@ -13,6 +13,7 @@ let package = Package(
     .package(name: "TarwinSyscall", path: ".."),
     .package(path: "../../tarwin-object"),
     .package(path: "../../tarwin-sync"),
+    .package(path: "../../kcore"),
   ],
   targets: [
     .target(name: "TarwinKernelCalls", dependencies: [
@@ -29,6 +30,7 @@ let package = Package(
         .product(name: "TarwinABI", package: "TarwinSyscall"),
         .product(name: "TarwinSyscall", package: "TarwinSyscall"),
         .product(name: "TarwinObject", package: "tarwin-object"),
+        .product(name: "KCore", package: "kcore"),
       ]),
     .target(
       name: "TarwinSyncCalls",
