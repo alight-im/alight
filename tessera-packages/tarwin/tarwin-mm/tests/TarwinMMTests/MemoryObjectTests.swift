@@ -404,3 +404,61 @@ private func withMemorySpace(
     }
   }
 }
+
+@Test func faultBackingReflectsObjectPageState() {
+  withMemorySpace { space in
+    guard let object = space.create(kind: .anonymous, pages: 2) else {
+      Issue.record("create")
+      return
+    }
+    let holeBacking = space.faultBacking(object, page: 0)
+    #expect(holeBacking == .demandZero)
+    #expect(faultAction(holeBacking, writable: false, executable: false) == .zeroFill)
+
+    let byte = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+    defer { byte.deallocate() }
+    byte[0] = 1
+    let written = space.write(object, offset: 0, from: UnsafeRawBufferPointer(start: byte, count: 1))
+    let residentBacking = space.faultBacking(object, page: 0)
+    #expect(written && residentBacking == .resident)
+    #expect(faultAction(residentBacking, writable: false, executable: false) == .mapResident)
+
+    guard let clone = space.clone(object) else {
+      Issue.record("clone")
+      return
+    }
+    let sharedBacking = space.faultBacking(clone, page: 0)
+    #expect(sharedBacking == .copyOnWrite)
+    #expect(faultAction(sharedBacking, writable: true, executable: false) == .privateCopy)
+    #expect(faultAction(sharedBacking, writable: false, executable: false) == .mapResident)
+
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 2)
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+        guard var pool = CompressedSegment(identity: 31, storage: poolStorage, slots: slotBuffer) else {
+          Issue.record("pool")
+          return
+        }
+        // Compress a private page of the original object: page 1 is written
+        // only in the parent, so it is exclusively owned there.
+        byte[0] = 7
+        let secondWrite = space.write(
+          object, offset: 4096, from: UnsafeRawBufferPointer(start: byte, count: 1))
+        let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+        defer { scratchMemory.deallocate() }
+        let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+        var table = TestTable()
+        let compressed = space.compressPage(
+          object, page: 1, tagged: false, scratch: scratch, pool: &pool, table: &table)
+        let compressedBacking = space.faultBacking(object, page: 1)
+        #expect(secondWrite && compressed && compressedBacking == .compressed)
+        #expect(faultAction(compressedBacking, writable: false, executable: false) == .decompress)
+
+        let restored = space.decompressPage(object, page: 1, scratch: scratch, pool: &pool)
+        let restoredBacking = space.faultBacking(object, page: 1)
+        #expect(restored && restoredBacking == .resident)
+      }
+    }
+  }
+}

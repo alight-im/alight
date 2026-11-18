@@ -78,7 +78,7 @@ func faultTests() -> Bool {
     architecture: .x64, largePageKind: .none,
     mappingBase: 0, mappingSize: 0, largeBase: 0,
     populatedBytes: 0, uniformPermissions: false)
-  if cowRead != FaultResolution(action: .exception, largePage: false) { ok = false }
+  if cowRead != FaultResolution(action: .mapResident, largePage: false) { ok = false }
   if !demandZero(&dst, pageSize: 4096, tagged: true) || dst.byteAt(3) != 0 || dst.byteAt(4223) != 0
     || src.byteAt(3) != 93
   {

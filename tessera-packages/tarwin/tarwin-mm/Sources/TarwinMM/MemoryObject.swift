@@ -559,6 +559,21 @@ public struct MemoryObjectSpace: ~Copyable {
     return entries[entryIndex(object, page: page)].compressed != nil
   }
 
+  /// §13.5 backing state for one logical page. The fault handler uses this
+  /// classification with `faultAction`; a compressed page must be restored
+  /// with `decompressPage` before its translation can be published, and a
+  /// copy-on-write page requires the private-copy materialization path on
+  /// write faults.
+  public borrowing func faultBacking(_ handle: MemoryObjectHandle, page: Int) -> FaultBacking? {
+    guard let object = objectIndex(handle), page >= 0, page < objects[object].pages else {
+      return nil
+    }
+    let entry = entries[entryIndex(object, page: page)]
+    if entry.compressed != nil { return .compressed }
+    guard entry.page >= 0 else { return .demandZero }
+    return pages[entry.page].references > 1 ? .copyOnWrite : .resident
+  }
+
   /// Read object bytes without installing a user mapping. Missing pages read
   /// as zero. Compressed or swapped pages must be made resident by the fault
   /// path before the kernel copy routine reaches this operation.
