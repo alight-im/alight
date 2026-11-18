@@ -1,0 +1,201 @@
+/// Timer-driven connection pump core (COMPOSITION.md §4): the serialized
+/// coordination point between the connection table, the deadline registry
+/// and per-connection pacing. Owns no rings and no endpoints — the owner
+/// publishes egress into the interface queue with the `notBefore` this
+/// computes, feeds input segments in, and drives cycles on timers, writable
+/// notifications and inbound traffic.
+///
+/// Pacing model: a paced packet is never delayed here. It is published
+/// immediately into the interface queue carrying its departure time, and
+/// the queue's fair scheduler holds it until due (§21.5). Congestion-
+/// control rate computation is the control law's integration problem —
+/// this layer only applies rates it is given.
+
+/// One published packet with its scheduling metadata.
+public struct NetEgress: Equatable {
+  public let connection: UInt64
+  public let bytes: [UInt8]
+  public let notBefore: UInt64
+  /// 5-tuple flow identity for the fair queue.
+  public let flow: UInt64
+  /// QoS background marking (§21.5): flows created by background threads
+  /// yield on congested links. Attribution is composition policy, plumbed
+  /// through at connection insertion.
+  public let background: Bool
+}
+
+public final class NetPump {
+  public let table: ConnectionTable
+  private var timers = TimerQueue()
+  private var pacers: [UInt64: FlowPacer] = [:]
+  private var background: Set<UInt64> = []
+
+  public init(capacity: Int) {
+    table = ConnectionTable(capacity: capacity)
+  }
+
+  /// Insert a connection and arm its first timer. `background` is the QoS
+  /// attribution of the thread that created the endpoint.
+  public func add(_ connection: consuming TcpConnection, background: Bool = false) -> UInt64? {
+    guard let id = table.insert(consume connection) else { return nil }
+    pacers[id] = FlowPacer()
+    if background { self.background.insert(id) }
+    rearm(id)
+    return id
+  }
+
+  /// Remove and discard a connection: pacing state and timer die with it.
+  public func remove(_ id: UInt64) {
+    _ = table.remove(id)
+    pacers[id] = nil
+    background.remove(id)
+    timers.disarm(id)
+  }
+
+  /// Set the pacing rate the control law computed (bytes per second).
+  public func setRate(_ id: UInt64, bytesPerSecond: UInt64) {
+    pacers[id]?.setRate(bytesPerSecond)
+  }
+
+  /// Re-arm the connection's deadline after any mutation. Cheap and
+  /// idempotent: callers should invoke it liberally rather than track
+  /// which mutations matter.
+  public func rearm(_ id: UInt64) {
+    let deadline = table.withConnection(id) { $0.nextDeadline } ?? nil
+    if let deadline {
+      timers.arm(id, at: deadline)
+    } else {
+      timers.disarm(id)
+    }
+  }
+
+  /// The earliest deadline across all connections — the runtime's next
+  /// wakeup, or nil when nothing is pending.
+  public func nextDeadline() -> UInt64? { timers.nextDeadline() }
+
+  private func tuple(of id: UInt64) -> TcpTuple? {
+    table.withConnection(id) { TcpTuple(path: $0.path) }
+  }
+
+  private func flow(of tuple: TcpTuple) -> UInt64 {
+    flowKey(
+      family: tuple.local.count == 4 ? .v4 : .v6, source: tuple.local,
+      destination: tuple.remote, sourcePort: tuple.localPort,
+      destinationPort: tuple.remotePort, transportProtocol: 6)
+  }
+
+  /// Flow identity and QoS for one connection's egress. Pacing only works
+  /// if ALL emission routes through the paced closures built on this —
+  /// connect, write, finish and pump alike — so composition never hands a
+  /// connection a bare emit closure.
+  private func egressContext(_ id: UInt64) -> (flow: UInt64, background: Bool)? {
+    guard let tuple = tuple(of: id) else { return nil }
+    return (flow(of: tuple), background.contains(id))
+  }
+
+  private func emitPacket(
+    _ id: UInt64, _ now: UInt64, _ flow: UInt64, _ isBackground: Bool, _ bytes: [UInt8],
+    _ publish: (NetEgress) -> Bool
+  ) -> Bool {
+    let notBefore = pacers[id]?.schedule(bytes: UInt32(bytes.count), now: now) ?? now
+    return publish(
+      NetEgress(
+        connection: id, bytes: bytes, notBefore: notBefore, flow: flow,
+        background: isBackground))
+  }
+
+  /// Pump one connection, tagging every emitted packet with departure-time
+  /// pacing and flow identity. Returns false when the connection is gone
+  /// or a packet could not be published (the publish closure's refusal —
+  /// the connection keeps its output retryable).
+  @discardableResult
+  public func pump(_ id: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Bool {
+    guard let ctx = egressContext(id) else { return false }
+    let progressed = table.withConnection(id) { conn in
+      conn.pump(at: now) { bytes in
+        self.emitPacket(id, now, ctx.flow, ctx.background, bytes, publish)
+      }
+    } ?? false
+    rearm(id)
+    return progressed
+  }
+
+  /// Application-driven operations, routed through the same paced egress as
+  /// pump output. These are the only correct connect/write/finish paths in
+  /// composition — never hand a connection a bare emit closure.
+  @discardableResult
+  public func connect(_ id: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Bool {
+    guard let ctx = egressContext(id) else { return false }
+    defer { rearm(id) }
+    return table.withConnection(id) { conn in
+      conn.connect(at: now) { bytes in
+        self.emitPacket(id, now, ctx.flow, ctx.background, bytes, publish)
+      }
+    } ?? false
+  }
+
+  @discardableResult
+  public func write(
+    _ id: UInt64, _ bytes: ArraySlice<UInt8>, at now: UInt64, publish: (NetEgress) -> Bool
+  ) -> Int {
+    guard let ctx = egressContext(id) else { return 0 }
+    defer { rearm(id) }
+    return table.withConnection(id) { conn in
+      conn.write(bytes, at: now) { wire in
+        self.emitPacket(id, now, ctx.flow, ctx.background, wire, publish)
+      }
+    } ?? 0
+  }
+
+  @discardableResult
+  public func finish(_ id: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Bool {
+    guard let ctx = egressContext(id) else { return false }
+    defer { rearm(id) }
+    return table.withConnection(id) { conn in
+      conn.finish(at: now) { bytes in
+        self.emitPacket(id, now, ctx.flow, ctx.background, bytes, publish)
+      }
+    } ?? false
+  }
+
+  /// Timer-driven cycle: pump every connection whose deadline passed, in
+  /// deadline order.
+  public func expire(at now: UInt64, publish: (NetEgress) -> Bool) {
+    for id in timers.expire(now: now) {
+      pump(id, at: now, publish: publish)
+    }
+  }
+
+  /// Mutating access for application-driven operations (connect, write,
+  /// read, shutdown): the borrow is the table's, the timer re-arm is
+  /// automatic afterwards. Composition uses this instead of touching the
+  /// table directly.
+  @discardableResult
+  public func withConnectionAccess<T>(_ id: UInt64, _ body: (inout TcpConnection) -> T) -> T? {
+    let result = table.withConnection(id, body)
+    rearm(id)
+    return result
+  }
+
+  public func state(of id: UInt64) -> TcpState? {
+    table.withConnection(id) { $0.state }
+  }
+
+  /// Inbound segment demux: route by reversed tuple, then re-arm. The
+  /// segment belongs to a connection when source matches the connection's
+  /// remote and vice versa — exactly TcpPath.matches inverted into a key.
+  @discardableResult
+  public func input(
+    _ segment: TcpSegment, at now: UInt64, admit: (TcpSegment) -> Bool = { _ in true }
+  ) -> Bool {
+    let tuple = TcpTuple(
+      local: segment.destination, remote: segment.source, localPort: segment.destinationPort,
+      remotePort: segment.sourcePort)
+    guard let id = table.find(tuple) else { return false }
+    let result = table.withConnection(id) { conn in
+      conn.input(segment, at: now, admit: admit)
+    } ?? false
+    rearm(id)
+    return result
+  }
+}
