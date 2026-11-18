@@ -49,7 +49,16 @@ public struct MemoryObjectRecord {
 
 public struct MemoryObjectPage {
   fileprivate var page = -1
+  fileprivate var compressed: CompressedPage?
+  fileprivate var compressedTagged = false
   public init() {}
+}
+
+private struct ScratchFrameBuffer: ByteBuffer {
+  let bytes: UnsafeMutableBufferPointer<UInt8>
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+  mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
 }
 
 public struct MemoryPageSlot {
@@ -157,6 +166,23 @@ public struct MemoryObjectSpace: ~Copyable {
 
   private func clearTags(_ page: Int) {
     for byte in 0..<(pageSize / 32) { pages[page].tags[byte] = 0 }
+  }
+
+  private func copyTagsToScratch(_ page: Int, scratch: UnsafeMutableBufferPointer<UInt8>) {
+    for byte in 0..<(pageSize / 32) {
+      scratch[pageSize + byte] = pages[page].tags[byte]
+    }
+  }
+
+  private func copyTagsFromScratch(_ page: Int, scratch: UnsafeMutableBufferPointer<UInt8>) {
+    for byte in 0..<(pageSize / 32) {
+      pages[page].tags[byte] = scratch[pageSize + byte]
+    }
+  }
+
+  private func tagsZero(_ page: Int) -> Bool {
+    for byte in 0..<(pageSize / 32) where pages[page].tags[byte] != 0 { return false }
+    return true
   }
 
   private func pageReserved(_ page: Int) -> Bool {
@@ -281,22 +307,45 @@ public struct MemoryObjectSpace: ~Copyable {
     return MemoryObjectHandle(slot: slot, generation: objects[slot].generation)
   }
 
-  public borrowing func destroy(_ handle: MemoryObjectHandle) -> Bool {
+  private func destroyInternal(
+    _ handle: MemoryObjectHandle,
+    validateCompressed: (CompressedPage) -> Bool,
+    dropCompressed: (CompressedPage) -> Bool
+  ) -> Bool {
     guard let object = objectIndex(handle), objects[object].kind != .empty else { return false }
     for page in 0..<objects[object].pages {
-      let entry = entryIndex(object, page: page)
-      if entries[entry].page >= 0 && pages[entries[entry].page].pins != 0 { return false }
+      let entry = entries[entryIndex(object, page: page)]
+      if entry.page >= 0 && pages[entry.page].pins != 0 { return false }
+      if let compressed = entry.compressed, !validateCompressed(compressed) { return false }
     }
     for page in 0..<objects[object].pages {
-      let entry = entryIndex(object, page: page)
-      if entries[entry].page >= 0 { releasePage(entries[entry].page) }
-      entries[entry] = MemoryObjectPage()
+      let entry = entries[entryIndex(object, page: page)]
+      if entry.page >= 0 { releasePage(entry.page) }
+      if let compressed = entry.compressed { _ = dropCompressed(compressed) }
+      entries[entryIndex(object, page: page)] = MemoryObjectPage()
     }
     objects[object].kind = .empty
     objects[object].pages = 0
     objects[object].physicalBase = 0
     objects[object].sealed = false
     return true
+  }
+
+  /// Destroy an object that does not reference compressed storage. Compressed
+  /// objects must use the pool-aware overload so their final block reference
+  /// is dropped rather than leaked.
+  public borrowing func destroy(_ handle: MemoryObjectHandle) -> Bool {
+    destroyInternal(handle, validateCompressed: { _ in false }, dropCompressed: { _ in false })
+  }
+
+  public borrowing func destroy(
+    _ handle: MemoryObjectHandle, compressedPool pool: inout CompressedSegment
+  ) -> Bool {
+    destroyInternal(
+      handle,
+      validateCompressed: { pool.codec($0) != nil },
+      dropCompressed: { pool.discard($0) }
+    )
   }
 
   public borrowing func info(_ handle: MemoryObjectHandle) -> (
@@ -315,7 +364,23 @@ public struct MemoryObjectSpace: ~Copyable {
     return objects[object].physicalUse
   }
 
-  public borrowing func clone(_ parent: MemoryObjectHandle) -> MemoryObjectHandle? {
+  private func rollbackClone(
+    _ slot: Int, before limit: Int, dropCompressed: (CompressedPage) -> Bool
+  ) {
+    for page in 0..<limit {
+      let index = entryIndex(slot, page: page)
+      let entry = entries[index]
+      if entry.page >= 0 { releasePage(entry.page) }
+      if let compressed = entry.compressed { _ = dropCompressed(compressed) }
+      entries[index] = MemoryObjectPage()
+    }
+  }
+
+  private func cloneInternal(
+    _ parent: MemoryObjectHandle,
+    retainCompressed: (CompressedPage) -> Bool,
+    dropCompressed: (CompressedPage) -> Bool
+  ) -> MemoryObjectHandle? {
     guard let source = objectIndex(parent),
       objects[source].kind != .physical, objects[source].kind != .contiguous,
       let slot = objects.indices.first(where: { objects[$0].kind == .empty }),
@@ -323,19 +388,26 @@ public struct MemoryObjectSpace: ~Copyable {
     else { return nil }
     let count = objects[source].pages
     for page in 0..<count {
-      let old = entries[entryIndex(source, page: page)].page
-      entries[entryIndex(slot, page: page)].page = old
-      if old >= 0 {
-        guard pages[old].references != .max else {
-          for earlier in 0..<page {
-            let prior = entries[entryIndex(slot, page: earlier)].page
-            if prior >= 0 { releasePage(prior) }
-            entries[entryIndex(slot, page: earlier)] = MemoryObjectPage()
-          }
+      let sourceEntry = entries[entryIndex(source, page: page)]
+      let destination = entryIndex(slot, page: page)
+      entries[destination] = MemoryObjectPage()
+      var retainedCompressed: CompressedPage?
+      if let compressed = sourceEntry.compressed {
+        guard retainCompressed(compressed) else {
+          rollbackClone(slot, before: page, dropCompressed: dropCompressed)
           return nil
         }
-        pages[old].references += 1
+        retainedCompressed = compressed
       }
+      if sourceEntry.page >= 0 {
+        guard pages[sourceEntry.page].references != .max else {
+          if let compressed = retainedCompressed { _ = dropCompressed(compressed) }
+          rollbackClone(slot, before: page, dropCompressed: dropCompressed)
+          return nil
+        }
+        pages[sourceEntry.page].references += 1
+      }
+      entries[destination] = sourceEntry
     }
     objects[slot].kind = .clone
     objects[slot].pages = count
@@ -347,10 +419,28 @@ public struct MemoryObjectSpace: ~Copyable {
     return MemoryObjectHandle(slot: slot, generation: objects[slot].generation)
   }
 
+  /// Clone an object without compressed pages. The pool-aware overload is the
+  /// general operation; this entry point deliberately fails rather than
+  /// silently aliasing or dropping compressed-block ownership.
+  public borrowing func clone(_ parent: MemoryObjectHandle) -> MemoryObjectHandle? {
+    cloneInternal(parent, retainCompressed: { _ in false }, dropCompressed: { _ in false })
+  }
+
+  public borrowing func clone(
+    _ parent: MemoryObjectHandle, compressedPool pool: inout CompressedSegment
+  ) -> MemoryObjectHandle? {
+    cloneInternal(
+      parent,
+      retainCompressed: { pool.retain($0) },
+      dropCompressed: { pool.discard($0) }
+    )
+  }
+
   private func materialize(_ object: Int, page: Int) -> Int? {
     let entry = entryIndex(object, page: page)
     let old = entries[entry].page
     if old < 0 {
+      guard entries[entry].compressed == nil else { return nil }
       guard let allocated = allocatePage() else { return nil }
       entries[entry].page = allocated
       return allocated
@@ -371,13 +461,112 @@ public struct MemoryObjectSpace: ~Copyable {
       && count <= objects[object].pages * pageSize - offset
   }
 
+  private func compressedInRange(_ object: Int, pageRange: Range<Int>) -> Bool {
+    for page in pageRange where entries[entryIndex(object, page: page)].compressed != nil {
+      return true
+    }
+    return false
+  }
+
+  private func compressedInByteRange(_ object: Int, offset: Int, count: Int) -> Bool {
+    if count == 0 { return false }
+    let first = offset / pageSize
+    let last = (offset + count - 1) / pageSize
+    return compressedInRange(object, pageRange: first..<(last + 1))
+  }
+
+  private func hasCompressed(_ object: Int) -> Bool {
+    compressedInRange(object, pageRange: 0..<objects[object].pages)
+  }
+
+  private func resolveCompressedPages(
+    _ object: Int, pageRange: Range<Int>, scratch: UnsafeMutableBufferPointer<UInt8>,
+    pool: inout CompressedSegment
+  ) -> Bool {
+    for page in pageRange where entries[entryIndex(object, page: page)].compressed != nil {
+      let handle = MemoryObjectHandle(slot: object, generation: objects[object].generation)
+      guard decompressPage(handle, page: page, scratch: scratch, pool: &pool) else { return false }
+    }
+    return true
+  }
+
+  /// Compress one private, unpinned anonymous/clone page into the reclaim
+  /// pool. The caller owns scratch for the logical frame. Tagged frames carry
+  /// the complete packed granule-tag area immediately after the page bytes.
+  public borrowing func compressPage<H: MatchTable>(
+    _ handle: MemoryObjectHandle, page: Int, tagged: Bool,
+    scratch: UnsafeMutableBufferPointer<UInt8>, pool: inout CompressedSegment,
+    table: inout H
+  ) -> Bool {
+    guard let object = objectIndex(handle), page >= 0, page < objects[object].pages,
+      objects[object].kind == .anonymous || objects[object].kind == .clone,
+      scratch.count == Int(frameBytes(UInt64(pageSize), tagged: tagged))
+    else { return false }
+    let entry = entryIndex(object, page: page)
+    let resident = entries[entry].page
+    guard resident >= 0, entries[entry].compressed == nil,
+      pages[resident].references == 1, pages[resident].pins == 0,
+      tagged || tagsZero(resident)
+    else { return false }
+    UnsafeMutableRawPointer(scratch.baseAddress!).copyMemory(from: pagePointer(resident), byteCount: pageSize)
+    if tagged { copyTagsToScratch(resident, scratch: scratch) }
+    let frame = ScratchFrameBuffer(bytes: scratch)
+    guard let compressed = pool.store(frame, tagged: tagged, table: &table) else { return false }
+    entries[entry].compressed = compressed
+    entries[entry].compressedTagged = tagged
+    entries[entry].page = -1
+    releasePage(resident)
+    return true
+  }
+
+  /// Restore one compressed page to residency and drop this object's reference
+  /// to the compressed block. Failure leaves the compressed representation
+  /// intact and does not publish a partially restored page.
+  public borrowing func decompressPage(
+    _ handle: MemoryObjectHandle, page: Int,
+    scratch: UnsafeMutableBufferPointer<UInt8>, pool: inout CompressedSegment
+  ) -> Bool {
+    guard let object = objectIndex(handle), page >= 0, page < objects[object].pages else {
+      return false
+    }
+    let entry = entryIndex(object, page: page)
+    guard let compressed = entries[entry].compressed, entries[entry].page < 0 else { return false }
+    let tagged = entries[entry].compressedTagged
+    guard scratch.count == Int(frameBytes(UInt64(pageSize), tagged: tagged)),
+      let resident = allocatePage()
+    else { return false }
+    var frame = ScratchFrameBuffer(bytes: scratch)
+    guard pool.restore(compressed, into: &frame, tagged: tagged) else {
+      releasePage(resident)
+      return false
+    }
+    pagePointer(resident).copyMemory(from: UnsafeRawPointer(scratch.baseAddress!), byteCount: pageSize)
+    if tagged { copyTagsFromScratch(resident, scratch: scratch) }
+    guard pool.discard(compressed) else {
+      releasePage(resident)
+      return false
+    }
+    entries[entry].page = resident
+    entries[entry].compressed = nil
+    entries[entry].compressedTagged = false
+    return true
+  }
+
+  public borrowing func pageCompressed(_ handle: MemoryObjectHandle, page: Int) -> Bool? {
+    guard let object = objectIndex(handle), page >= 0, page < objects[object].pages else {
+      return nil
+    }
+    return entries[entryIndex(object, page: page)].compressed != nil
+  }
+
   /// Read object bytes without installing a user mapping. Missing pages read
   /// as zero. Compressed or swapped pages must be made resident by the fault
   /// path before the kernel copy routine reaches this operation.
   public borrowing func read(
     _ handle: MemoryObjectHandle, offset: Int, into output: UnsafeMutableRawBufferPointer
   ) -> Bool {
-    guard let object = objectIndex(handle), validRange(object, offset: offset, count: output.count)
+    guard let object = objectIndex(handle), validRange(object, offset: offset, count: output.count),
+      !compressedInByteRange(object, offset: offset, count: output.count)
     else { return false }
     for index in output.indices {
       let position = offset + index
@@ -411,6 +600,42 @@ public struct MemoryObjectSpace: ~Copyable {
     return true
   }
 
+  /// Fault-transparent kernel read: restore compressed pages in the byte
+  /// range first, then perform the ordinary resident-page copy. Restoration
+  /// itself is representation-only; failure copies nothing.
+  public borrowing func read(
+    _ handle: MemoryObjectHandle, offset: Int, into output: UnsafeMutableRawBufferPointer,
+    scratch: UnsafeMutableBufferPointer<UInt8>, compressedPool pool: inout CompressedSegment
+  ) -> Bool {
+    guard let object = objectIndex(handle), validRange(object, offset: offset, count: output.count)
+    else { return false }
+    if output.count != 0 {
+      let first = offset / pageSize
+      let last = (offset + output.count - 1) / pageSize
+      guard resolveCompressedPages(object, pageRange: first..<(last + 1), scratch: scratch, pool: &pool)
+      else { return false }
+    }
+    return read(handle, offset: offset, into: output)
+  }
+
+  /// Fault-transparent kernel write. Compressed pages are restored before
+  /// copy-on-write materialization, so compressed data is never mistaken for
+  /// a demand-zero hole.
+  public borrowing func write(
+    _ handle: MemoryObjectHandle, offset: Int, from input: UnsafeRawBufferPointer,
+    scratch: UnsafeMutableBufferPointer<UInt8>, compressedPool pool: inout CompressedSegment
+  ) -> Bool {
+    guard let object = objectIndex(handle), validRange(object, offset: offset, count: input.count)
+    else { return false }
+    if input.count != 0 {
+      let first = offset / pageSize
+      let last = (offset + input.count - 1) / pageSize
+      guard resolveCompressedPages(object, pageRange: first..<(last + 1), scratch: scratch, pool: &pool)
+      else { return false }
+    }
+    return write(handle, offset: offset, from: input)
+  }
+
   public borrowing func resize(_ handle: MemoryObjectHandle, pages count: Int) -> Bool {
     guard let object = objectIndex(handle), !objects[object].sealed,
       count >= 0, count <= pageCapacity,
@@ -419,6 +644,7 @@ public struct MemoryObjectSpace: ~Copyable {
     if count < objects[object].pages {
       for page in count..<objects[object].pages {
         let entry = entryIndex(object, page: page)
+        if entries[entry].compressed != nil { return false }
         if entries[entry].page >= 0 {
           if pages[entries[entry].page].pins != 0 { return false }
         }
@@ -433,17 +659,51 @@ public struct MemoryObjectSpace: ~Copyable {
     return true
   }
 
+  /// Resize an object that may own compressed pages. Compressed references in
+  /// the truncated tail are validated before any resident page is released,
+  /// then dropped exactly once.
+  public borrowing func resize(
+    _ handle: MemoryObjectHandle, pages count: Int, compressedPool pool: inout CompressedSegment
+  ) -> Bool {
+    guard let object = objectIndex(handle), !objects[object].sealed,
+      count >= 0, count <= pageCapacity,
+      objects[object].kind != .contiguous, objects[object].kind != .physical
+    else { return false }
+    if count < objects[object].pages {
+      for page in count..<objects[object].pages {
+        let entry = entries[entryIndex(object, page: page)]
+        if let compressed = entry.compressed, pool.codec(compressed) == nil { return false }
+        if entry.page >= 0 && pages[entry.page].pins != 0 { return false }
+      }
+      for page in count..<objects[object].pages {
+        let index = entryIndex(object, page: page)
+        let entry = entries[index]
+        if entry.page >= 0 { releasePage(entry.page) }
+        if let compressed = entry.compressed { _ = pool.discard(compressed) }
+        entries[index] = MemoryObjectPage()
+      }
+    }
+    objects[object].pages = count
+    return true
+  }
+
   public borrowing func commit(_ handle: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
     guard let object = objectIndex(handle), !objects[object].sealed, pageRange.lowerBound >= 0,
       pageRange.upperBound <= objects[object].pages, pageRange.lowerBound < pageRange.upperBound
     else { return false }
     var needed = 0
-    for page in pageRange where entries[entryIndex(object, page: page)].page < 0 {
+    for page in pageRange
+    where entries[entryIndex(object, page: page)].page < 0
+      && entries[entryIndex(object, page: page)].compressed == nil
+    {
       needed += 1
     }
     let free = ordinaryFreeCount()
     guard free >= needed else { return false }
-    for page in pageRange where entries[entryIndex(object, page: page)].page < 0 {
+    for page in pageRange
+    where entries[entryIndex(object, page: page)].page < 0
+      && entries[entryIndex(object, page: page)].compressed == nil
+    {
       guard let allocated = allocatePage() else { return false }
       entries[entryIndex(object, page: page)].page = allocated
     }
@@ -458,6 +718,7 @@ public struct MemoryObjectSpace: ~Copyable {
     else { return false }
     for page in pageRange {
       let entry = entryIndex(object, page: page)
+      if entries[entry].compressed != nil { return false }
       if entries[entry].page >= 0 && pages[entries[entry].page].pins != 0 { return false }
     }
     for page in pageRange {
@@ -468,10 +729,37 @@ public struct MemoryObjectSpace: ~Copyable {
     return true
   }
 
+  /// Decommit a range that may contain compressed pages. Every compressed
+  /// reference is first validated; only after validation are resident pages
+  /// and compressed references released.
+  public borrowing func decommit(
+    _ handle: MemoryObjectHandle, pageRange: Range<Int>, compressedPool pool: inout CompressedSegment
+  ) -> Bool {
+    guard let object = objectIndex(handle), !objects[object].sealed,
+      objects[object].kind != .contiguous, objects[object].kind != .physical,
+      pageRange.lowerBound >= 0, pageRange.upperBound <= objects[object].pages,
+      pageRange.lowerBound < pageRange.upperBound
+    else { return false }
+    for page in pageRange {
+      let entry = entries[entryIndex(object, page: page)]
+      if let compressed = entry.compressed, pool.codec(compressed) == nil { return false }
+      if entry.page >= 0 && pages[entry.page].pins != 0 { return false }
+    }
+    for page in pageRange {
+      let index = entryIndex(object, page: page)
+      let entry = entries[index]
+      if entry.page >= 0 { releasePage(entry.page) }
+      if let compressed = entry.compressed { _ = pool.discard(compressed) }
+      entries[index] = MemoryObjectPage()
+    }
+    return true
+  }
+
   public borrowing func pin(_ handle: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
     guard let object = objectIndex(handle), pageRange.lowerBound >= 0,
       pageRange.upperBound <= objects[object].pages, pageRange.lowerBound < pageRange.upperBound
     else { return false }
+    if compressedInRange(object, pageRange: pageRange) { return false }
     var needed = 0
     for page in pageRange {
       let entry = entries[entryIndex(object, page: page)].page
@@ -491,6 +779,19 @@ public struct MemoryObjectSpace: ~Copyable {
       pages[slot].pins += 1
     }
     return true
+  }
+
+  /// Pinning requires DMA-visible resident frames. Restore compressed pages
+  /// in the range before applying the ordinary atomic pin accounting.
+  public borrowing func pin(
+    _ handle: MemoryObjectHandle, pageRange: Range<Int>,
+    scratch: UnsafeMutableBufferPointer<UInt8>, compressedPool pool: inout CompressedSegment
+  ) -> Bool {
+    guard let object = objectIndex(handle), pageRange.lowerBound >= 0,
+      pageRange.upperBound <= objects[object].pages, pageRange.lowerBound < pageRange.upperBound,
+      resolveCompressedPages(object, pageRange: pageRange, scratch: scratch, pool: &pool)
+    else { return false }
+    return pin(handle, pageRange: pageRange)
   }
 
   public borrowing func unpin(_ handle: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
@@ -527,23 +828,53 @@ public struct MemoryObjectSpace: ~Copyable {
     return makeNonvolatile(&objects[object].purge)
   }
 
-  /// Discard every unpinned volatile page. The next transition to nonvolatile
-  /// reports false even when some pinned pages survived.
-  public borrowing func discardVolatile(_ handle: MemoryObjectHandle) -> Int {
+  private func discardVolatileInternal(
+    _ handle: MemoryObjectHandle,
+    validateCompressed: (CompressedPage) -> Bool,
+    dropCompressed: (CompressedPage) -> Bool
+  ) -> Int {
     guard let object = objectIndex(handle), mayDiscard(objects[object].purge, pinCount: 0) else {
       return 0
     }
+    for page in 0..<objects[object].pages {
+      if let compressed = entries[entryIndex(object, page: page)].compressed,
+        !validateCompressed(compressed)
+      { return 0 }
+    }
     var discarded = 0
     for page in 0..<objects[object].pages {
-      let entry = entryIndex(object, page: page)
-      if entries[entry].page >= 0 && pages[entries[entry].page].pins == 0 {
-        releasePage(entries[entry].page)
-        entries[entry] = MemoryObjectPage()
+      let index = entryIndex(object, page: page)
+      let entry = entries[index]
+      if entry.page >= 0 && pages[entry.page].pins == 0 {
+        releasePage(entry.page)
+        entries[index] = MemoryObjectPage()
+        discarded += 1
+      } else if entry.page < 0, let compressed = entry.compressed {
+        _ = dropCompressed(compressed)
+        entries[index] = MemoryObjectPage()
         discarded += 1
       }
     }
     if discarded != 0 { noteDiscard(&objects[object].purge) }
     return discarded
+  }
+
+  /// Discard every unpinned volatile resident page. Objects containing
+  /// compressed pages require the pool-aware overload; this conservative entry
+  /// point does nothing rather than discarding only part of the volatile data.
+  public borrowing func discardVolatile(_ handle: MemoryObjectHandle) -> Int {
+    guard let object = objectIndex(handle), !hasCompressed(object) else { return 0 }
+    return discardVolatileInternal(handle, validateCompressed: { _ in false }, dropCompressed: { _ in false })
+  }
+
+  public borrowing func discardVolatile(
+    _ handle: MemoryObjectHandle, compressedPool pool: inout CompressedSegment
+  ) -> Int {
+    discardVolatileInternal(
+      handle,
+      validateCompressed: { pool.codec($0) != nil },
+      dropCompressed: { pool.discard($0) }
+    )
   }
 
 
