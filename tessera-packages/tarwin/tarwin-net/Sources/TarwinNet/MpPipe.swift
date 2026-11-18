@@ -20,6 +20,21 @@ public struct MpPipe {
   /// Ordered reassembly output waiting for the endpoint.
   private var readable: [UInt8] = []
   private var finDelivered = false
+  /// Typed control events drained from subflows, in wire order.
+  public enum ControlEvent: Equatable {
+    /// Peer advertises an address (HMAC-validated shape — composition
+    /// still verifies the proof against session keys before use).
+    case addressAdded(id: UInt8, address: [UInt8], port: UInt16?, echo: Bool)
+    case addressRemoved(ids: [UInt8])
+    /// Peer re-marked the subflow backup/primary.
+    case priority(backup: Bool)
+    /// Peer asks to close the session fast — the pipe is finished once
+    /// composition acts; surfacing is the pipe's whole policy.
+    case fastClose
+    /// Infinite-mapping fallback signal (RFC 8684 §3.7).
+    case fail
+  }
+  private(set) var controlEvents: [ControlEvent] = []
 
   public init(session: MpSession) {
     self.session = session
@@ -118,7 +133,37 @@ public struct MpPipe {
       readable.append(contentsOf: emitted)
       if completed { finDelivered = true }
     }
+    for event in connection.drainMultipathControl() {
+      switch event.subtype {
+      case 3:
+        if let decoded = MpAddAddr.decode(event.body[...]) {
+          controlEvents.append(
+            .addressAdded(
+              id: decoded.addressId, address: decoded.address, port: decoded.port,
+              echo: decoded.echoing))
+        }
+      case 4:
+        if let decoded = MpRemoveAddr.decode(event.body[...]) {
+          controlEvents.append(.addressRemoved(ids: decoded.addressIds))
+        }
+      case 5:
+        if let decoded = MpPrio.decode(event.body[...]) {
+          controlEvents.append(.priority(backup: decoded.backup))
+        }
+      case 6: controlEvents.append(.fail)
+      case 7: controlEvents.append(.fastClose)
+      default: break
+      }
+    }
     connection.overrideDataAck(plane.dataAck)
+  }
+
+  /// Drain typed control events. Composition decides policy — joining
+  /// new addresses, acting on fast-close — the pipe only surfaces truth.
+  public mutating func drainControl() -> [ControlEvent] {
+    let out = controlEvents
+    controlEvents.removeAll()
+    return out
   }
 
   /// Acknowledgment progress reported by any subflow's inbound DSS.

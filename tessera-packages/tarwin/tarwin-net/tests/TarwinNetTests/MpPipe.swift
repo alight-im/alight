@@ -102,6 +102,25 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(dss.dataAck, serverIdsn &+ 50)
   }
 
+  func testControlEventsSurfaceTyped() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    let prio = MpPrio(backup: true).encode()
+    let remove = MpRemoveAddr(addressIds: [3]).encode()
+    var options: [UInt8] = []
+    for body in [prio, remove] {
+      options += [30, UInt8(2 + body.count)] + body
+    }
+    while options.count % 4 != 0 { options.append(1) }
+    let segment = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(segment, at: 5) { _ in true })
+    pipe.input(subflow: 1, connection: &c)
+    let events = pipe.drainControl()
+    XCTAssertEqual(events, [.priority(backup: true), .addressRemoved(ids: [3])])
+    XCTAssertTrue(pipe.drainControl().isEmpty)
+  }
+
   func testPipeFinCompletes() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = makePipe()
