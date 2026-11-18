@@ -117,7 +117,7 @@ import Testing
       swapImage.withUnsafeMutableBufferPointer { image in
         swapWriteFrame(
           ledger: &ledger, key: swapKey, compressed: UnsafeRawBufferPointer(plain),
-          logicalBytes: 4096 + 128, tagged: true, codec: .lz4Reclaim, swapOutput: image,
+          logicalBytes: 4096 + 128, tagged: true, codec: .lz4Reclaim, swapOutput: { _ in image },
           nonceScratch: nonceScratch)
       }
     }
@@ -162,11 +162,11 @@ import Testing
         imageB.withUnsafeMutableBufferPointer { b in
           let first = swapWriteFrame(
             ledger: &ledger, key: swapKey, compressed: UnsafeRawBufferPointer(plain),
-            logicalBytes: 4096, tagged: false, codec: .lz4Reclaim, swapOutput: a,
+            logicalBytes: 4096, tagged: false, codec: .lz4Reclaim, swapOutput: { _ in a },
             nonceScratch: nonceScratch)
           let second = swapWriteFrame(
             ledger: &ledger, key: swapKey, compressed: UnsafeRawBufferPointer(plain),
-            logicalBytes: 4096, tagged: false, codec: .lz4Reclaim, swapOutput: b,
+            logicalBytes: 4096, tagged: false, codec: .lz4Reclaim, swapOutput: { _ in b },
             nonceScratch: nonceScratch)
           return first != nil && second != nil
         }
@@ -181,7 +181,7 @@ import Testing
       swapImage.withUnsafeMutableBufferPointer { image in
         swapWriteFrame(
           ledger: &ledger, key: swapKey, compressed: UnsafeRawBufferPointer(plain),
-          logicalBytes: 4000, tagged: false, codec: .lz4Reclaim, swapOutput: image,
+          logicalBytes: 4000, tagged: false, codec: .lz4Reclaim, swapOutput: { _ in image },
           nonceScratch: nonceScratch)
       }
     }
@@ -189,7 +189,7 @@ import Testing
       tiny.withUnsafeMutableBufferPointer { image in
         swapWriteFrame(
           ledger: &ledger, key: swapKey, compressed: UnsafeRawBufferPointer(plain),
-          logicalBytes: 4096, tagged: false, codec: .lz4Reclaim, swapOutput: image,
+          logicalBytes: 4096, tagged: false, codec: .lz4Reclaim, swapOutput: { _ in image },
           nonceScratch: nonceScratch)
       }
     }

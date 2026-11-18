@@ -170,7 +170,7 @@ import Testing
                       space: memory, address: base, write: true, execute: false,
                       frameScratch: scratch, compressedPool: &pool,
                       ledger: &ledger, key: swapKey,
-                      swapInput: UnsafeRawBufferPointer(image),
+                      swapInput: { _ in UnsafeRawBufferPointer(image) },
                       compressedScratch: secondScratch, nonceScratch: nonceScratch)
                   }
                   let backing = memory.faultBacking(data, page: 0)
@@ -188,7 +188,7 @@ import Testing
                       space: memory, address: base + 128, write: false, execute: false,
                       frameScratch: scratch, compressedPool: &pool,
                       ledger: &ledger, key: swapKey,
-                      swapInput: UnsafeRawBufferPointer(image),
+                      swapInput: { _ in UnsafeRawBufferPointer(image) },
                       compressedScratch: secondScratch, nonceScratch: nonceScratch)
                   }
                   #expect(readFault == .mapReadOnly)
@@ -201,7 +201,7 @@ import Testing
                       space: memory, address: base + 8192, write: false, execute: false,
                       frameScratch: scratch, compressedPool: &pool,
                       ledger: &ledger, key: swapKey,
-                      swapInput: UnsafeRawBufferPointer(image),
+                      swapInput: { _ in UnsafeRawBufferPointer(image) },
                       compressedScratch: secondScratch, nonceScratch: nonceScratch)
                   }
                   let executeFault = swapImage.withUnsafeBufferPointer { image in
@@ -209,7 +209,7 @@ import Testing
                       space: memory, address: base, write: false, execute: true,
                       frameScratch: scratch, compressedPool: &pool,
                       ledger: &ledger, key: swapKey,
-                      swapInput: UnsafeRawBufferPointer(image),
+                      swapInput: { _ in UnsafeRawBufferPointer(image) },
                       compressedScratch: secondScratch, nonceScratch: nonceScratch)
                   }
                   #expect(unmappedFault == .exception && executeFault == .exception)
