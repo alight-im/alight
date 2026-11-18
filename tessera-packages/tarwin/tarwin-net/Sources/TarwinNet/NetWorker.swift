@@ -180,11 +180,17 @@ public final class NetWorker {
   /// networkClient/networkServer bit positions matching TarwinEntitlement —
   /// duplicated as literals so tarwin-net keeps no dependency on
   /// tarwin-object (the package layering stays mechanism-clean).
-  static var networkClient: UInt64 { 1 << 1 }
-  static var networkServer: UInt64 { 1 << 2 }
+  public static var networkClient: UInt64 { 1 << 1 }
+  public static var networkServer: UInt64 { 1 << 2 }
+  public static var networkLocal: UInt64 { 1 << 3 }
 
   /// Bound local tuple per endpoint koid, fixed by bindEndpoint.
   private var boundTuples: [UInt64: (local: [UInt8], port: UInt16)] = [:]
+
+  /// The bound tuple of one endpoint, for the listen composition.
+  public func boundTuple(of koid: UInt64) -> (local: [UInt8], port: UInt16)? {
+    boundTuples[koid]
+  }
 
   /// endpointListen: register the endpoint as a pump listener. Requires
   /// networkServer; the endpoint must be unbound or bound — a bound tuple
