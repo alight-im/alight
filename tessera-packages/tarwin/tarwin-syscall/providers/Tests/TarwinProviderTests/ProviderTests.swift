@@ -1094,7 +1094,95 @@ final class ProviderTests: XCTestCase {
     // Unknown numbers are Unsupported.
     XCTAssertEqual(invoke(TarwinCall.logWrite, [0x1000, 2]).code, 10)
   }
+  func testPowerCallsValidationWireAndOutcomeMapping() {
+    final class Context: PowerCallContext {
+      let userRange: Range<UInt64> = 0x1000..<0x20000
+      var memory = [UInt8](repeating: 0, count: 0x10000)
+      var faultAt: UInt64? = nil
+      var outcome: PowerOutcome = .ok(0)
+      var acquisitions: [(UInt32, Range<UInt64>, UInt64, UInt64, UInt64)] = []
+      var wakes: [(UInt64, UInt64, UInt64, UInt64)] = []
+      func writeBytes(to address: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
+        let offset = Int(address - userRange.lowerBound)
+        for i in 0..<bytes.count { memory[offset + i] = bytes[i] }
+        return true
+      }
+      func copyPowerInfo(into bytes: UnsafeMutableRawBufferPointer) {
+        XCTAssertEqual(bytes.count, 64)
+        for i in 0..<64 { bytes[i] = UInt8(i) }
+      }
+      func acquireWakeLock(
+        kind: UInt32, reason: Range<UInt64>, timeout: UInt64, port: UInt64, key: UInt64
+      ) -> PowerOutcome {
+        acquisitions.append((kind, reason, timeout, port, key))
+        return outcome
+      }
+      func scheduleWake(deadline: UInt64, tolerance: UInt64, port: UInt64, key: UInt64) -> PowerOutcome {
+        wakes.append((deadline, tolerance, port, key))
+        return outcome
+      }
+    }
+    var calls = PowerCalls(context: Context())
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { calls.invoke(number: number, words: $0) }
+    }
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.powerRead), 1)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.wakeLockAcquire), 6)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.powerScheduleWake), 4)
+    XCTAssertNil(calls.argumentCount(for: TarwinCall.powerRead + 99))
+
+    // powerRead: range, alignment, then a verbatim 64-byte snapshot.
+    XCTAssertEqual(invoke(TarwinCall.powerRead, []).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.powerRead, [0x800]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.powerRead, [0x1004]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.powerRead, [0x1FFC0 + 8]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.powerRead, [0x1000]).status, 0)
+    for i in 0..<64 { XCTAssertEqual(calls.context.memory[i], UInt8(i)) }
+
+    // wakeLockAcquire: kind range, reason cap and range, fault handling.
+    XCTAssertEqual(invoke(TarwinCall.wakeLockAcquire, [4, 0x1000, 2, 0, 9, 5]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.wakeLockAcquire, [0, 0x1000, 65, 0, 9, 5]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.wakeLockAcquire, [0, 0x800, 2, 0, 9, 5]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.wakeLockAcquire, [0, 0x1000]).code, 1)
+    calls.context.memory.replaceSubrange(0..<2, with: [82, 76])
+    // The reason span reaches the boundary verbatim: copying it is the
+    // boundary's job, after port and entitlement validation.
+    XCTAssertTrue(calls.context.acquisitions.isEmpty)
+    calls.context.outcome = .ok(42)
+    XCTAssertEqual(invoke(TarwinCall.wakeLockAcquire, [1, 0x1000, 2, 100, 9, 5]).first, 42)
+    XCTAssertEqual(invoke(TarwinCall.wakeLockAcquire, [3, 0x1000, 0, 0, 9, 5]).status, 0)
+    XCTAssertEqual(calls.context.acquisitions.count, 2)
+    XCTAssertEqual(calls.context.acquisitions[0].0, 1)
+    XCTAssertEqual(calls.context.acquisitions[0].1, 0x1000..<0x1002)
+    XCTAssertEqual(calls.context.acquisitions[0].2, 100)
+    XCTAssertEqual(calls.context.acquisitions[0].3, 9)
+    XCTAssertEqual(calls.context.acquisitions[0].4, 5)
+    XCTAssertEqual(calls.context.acquisitions[1].1, 0x1000..<0x1000)
+
+    // scheduleWake passes through verbatim; every outcome maps.
+    XCTAssertEqual(invoke(TarwinCall.powerScheduleWake, [1, 2]).code, 1)
+    calls.context.outcome = .ok(0)
+    XCTAssertEqual(invoke(TarwinCall.powerScheduleWake, [1000, 50, 9, 7]).status, 0)
+    XCTAssertEqual(calls.context.wakes.count, 1)
+    XCTAssertEqual(calls.context.wakes[0].0, 1000)
+    XCTAssertEqual(calls.context.wakes[0].1, 50)
+    XCTAssertEqual(calls.context.wakes[0].2, 9)
+    XCTAssertEqual(calls.context.wakes[0].3, 7)
+    for (outcome, code) in [
+      (PowerOutcome.notEntitled, UInt32(4)),
+      (.accessDenied, 4),
+      (.invalidHandle, 2),
+      (.wrongType, 3),
+      (.limit, 33),
+    ] {
+      calls.context.outcome = outcome
+      XCTAssertEqual(invoke(TarwinCall.powerScheduleWake, [1000, 50, 9, 7]).code, code)
+    }
+    // Unknown numbers are Unsupported.
+    XCTAssertEqual(invoke(TarwinCall.powerRead + 99, [0x1000]).code, 10)
+  }
 }
+
 
 
 
