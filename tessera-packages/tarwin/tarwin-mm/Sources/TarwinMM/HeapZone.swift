@@ -11,6 +11,7 @@ public struct HeapSlab {
   fileprivate var live: UInt64 = 0
   fileprivate var pending: UInt64 = 0
   fileprivate var draining: UInt64 = 0
+  fileprivate var cached: UInt64 = 0
   fileprivate var tagged: UInt64 = 0
   fileprivate var tags0: UInt64 = 0
   fileprivate var tags1: UInt64 = 0
@@ -189,6 +190,110 @@ public struct HeapArena: ~Copyable {
   private func clear(_ p: UnsafeMutableRawPointer, count: Int) {
     // Exact, exclusively owned slot, with no live/bound object.
     for i in 0..<count { p.storeBytes(of: UInt8(0), toByteOffset: i, as: UInt8.self) }
+  }
+
+  private func allocationStride(size: Int, alignment: Int) -> UInt? {
+    guard size > 0, size <= 65536, alignment > 0, alignment <= 65536,
+      isPowerOfTwo(UInt64(alignment))
+    else { return nil }
+    var stride = UInt(max(16, alignment))
+    while stride < UInt(size) { stride <<= 1 }
+    return stride
+  }
+
+  private func cachedLocation(_ word: UInt, typeID: UInt64, sizeClass: Int) -> (slab: Int, slot: Int, bit: UInt64)? {
+    let presented = word
+    let p = policy == .synchronousMTE ? HeapTags.untag(presented) : presented
+    for i in 0..<used where slabs[i].typeID == typeID && slabs[i].sizeClass == UInt(sizeClass) {
+      let stride = slabs[i].sizeClass
+      guard p >= slabs[i].start else { continue }
+      let offset = p - slabs[i].start
+      guard offset < UInt(slabs[i].slots) * stride, offset & (stride - 1) == 0 else { continue }
+      let slot = Int(offset / stride)
+      let bit = UInt64(1) << slot
+      guard slabs[i].cached & bit != 0 else { return nil }
+      if policy == .synchronousMTE,
+        !HeapTags.check(presented, expected: readTag(i, slot: slot), mode: .synchronousMTE)
+      {
+        return nil
+      }
+      return (i, slot, bit)
+    }
+    return nil
+  }
+
+  private func presentedSlot(_ slab: Int, slot: Int) -> UInt? {
+    let stride = slabs[slab].sizeClass
+    let untagged = slabs[slab].start + UInt(slot) * stride
+    if policy == .synchronousMTE {
+      guard let randomTag else { return nil }
+      let bit = UInt64(1) << slot
+      if slabs[slab].tagged & bit == 0 {
+        writeTag(slab, slot: slot, tag: randomTag() & 15)
+        slabs[slab].tagged |= bit
+      }
+      return HeapTags.tag(untagged, tag: readTag(slab, slot: slot), mode: .synchronousMTE)
+    }
+    return untagged
+  }
+
+  /// Move ready slots of one exact type/size zone behind the per-CPU cache.
+  /// Cached slots are neither ready nor live inside the arena, so the zone can
+  /// never issue the same bytes through a cache miss while the cache owns them.
+  /// Non-MTE callers invoke this only after the owning quarantine batch has
+  /// completed; MTE slots are already retagged when they become ready.
+  @unsafe public mutating func refillCache(
+    cpu: Int, typeID: UInt64, sizeClass: Int, cache: inout PerCPUCaches
+  ) -> Int {
+    guard typeID != 0, sizeClass > 0 else { return 0 }
+    var moved = 0
+    for i in 0..<used where slabs[i].typeID == typeID && slabs[i].sizeClass == UInt(sizeClass) {
+      var bits = slabs[i].ready
+      while bits != 0 {
+        let slot = bits.trailingZeroBitCount
+        let bit = UInt64(1) << slot
+        bits &= ~bit
+        guard let word = presentedSlot(i, slot: slot),
+          cache.push(cpu: cpu, typeID: typeID, sizeClass: sizeClass, pointer: word)
+        else { return moved }
+        slabs[i].ready &= ~bit
+        slabs[i].cached |= bit
+        moved += 1
+      }
+    }
+    return moved
+  }
+
+  private mutating func activateCached(_ word: UInt, typeID: UInt64, sizeClass: Int)
+    -> UnsafeMutableRawPointer?
+  {
+    guard let found = cachedLocation(word, typeID: typeID, sizeClass: sizeClass) else { return nil }
+    slabs[found.slab].cached &= ~found.bit
+    slabs[found.slab].live |= found.bit
+    let untagged = policy == .synchronousMTE ? HeapTags.untag(word) : word
+    guard let pointer = UnsafeMutableRawPointer(bitPattern: untagged) else { return nil }
+    clear(pointer, count: Int(slabs[found.slab].sizeClass))
+    return UnsafeMutableRawPointer(bitPattern: word)
+  }
+
+  /// Small-allocation front end required by §14.4. A cache hit is activated
+  /// without changing its type bucket; a miss first refills from quarantine-
+  /// released ready slots and only then falls back to the owning zone.
+  @unsafe public mutating func allocateCached(
+    size: Int, alignment: Int, typeID: UInt64, cpu: Int, cache: inout PerCPUCaches
+  ) -> UnsafeMutableRawPointer? {
+    guard let stride = allocationStride(size: size, alignment: alignment), typeID != 0 else {
+      return nil
+    }
+    let sizeClass = Int(stride)
+    if let word = cache.pop(cpu: cpu, typeID: typeID, sizeClass: sizeClass) {
+      return activateCached(word, typeID: typeID, sizeClass: sizeClass)
+    }
+    _ = refillCache(cpu: cpu, typeID: typeID, sizeClass: sizeClass, cache: &cache)
+    if let word = cache.pop(cpu: cpu, typeID: typeID, sizeClass: sizeClass) {
+      return activateCached(word, typeID: typeID, sizeClass: sizeClass)
+    }
+    return allocate(size: size, alignment: alignment, typeID: typeID)
   }
 
   /// Freeze a batch before starting its external quarantine/grace interval.

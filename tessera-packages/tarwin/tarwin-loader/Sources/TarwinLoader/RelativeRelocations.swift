@@ -97,3 +97,39 @@ public func applyRelativeRelocations(
   }
   return pass(false) && pass(true)
 }
+
+/// Apply a validated plain authenticated relative table on x64 or RV64. Each valid
+/// slot's original word is the target RVA; the stored result is that RVA plus
+/// the load bias. AArch64 uses process-key signing instead and is refused for
+/// nonempty tables here. Validation and arithmetic complete before any write.
+public func applyPlainAuthenticatedRelocations(
+  _ directory: LoaderDirectory, section: UnsafeRawBufferPointer,
+  memory: UnsafeMutableRawBufferPointer, imageBase: UInt64, machine: UInt16
+) -> Bool {
+  let table = directory[.authenticated]
+  guard table.bytes.upperBound <= section.count, table.bytes.count == Int(table.count) * 12,
+    machine == ElfMachine.x64 || machine == ElfMachine.rv64 || machine == ElfMachine.aarch64,
+    machine != ElfMachine.aarch64 || table.count == 0
+  else { return false }
+  let reader = ELFReader(bytes: section)
+  func pass(_ write: Bool) -> Bool {
+    var cursor = WireCursor(reader: reader, pos: table.bytes.lowerBound, end: table.bytes.upperBound)
+    for _ in 0..<table.count {
+      guard let h = cursor.take(8), let tag = cursor.take(4), WireCursor.functionTag(reader.u32(tag))
+      else { return false }
+      let slot = reader.u64(h)
+      guard imageContains(UInt64(memory.count), slot, 8) else { return false }
+      let at = Int(slot)
+      let current = UInt64(littleEndian: memory.loadUnaligned(fromByteOffset: at, as: UInt64.self))
+      guard current <= UInt64.max - imageBase else { return false }
+      if write {
+        let relocated = current + imageBase
+        for byte in 0..<8 {
+          memory[at + byte] = UInt8(truncatingIfNeeded: relocated >> UInt64(byte * 8))
+        }
+      }
+    }
+    return cursor.pos == cursor.end
+  }
+  return pass(false) && pass(true)
+}

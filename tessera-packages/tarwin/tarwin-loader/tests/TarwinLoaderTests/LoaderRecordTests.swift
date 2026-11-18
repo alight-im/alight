@@ -577,6 +577,44 @@ final class LoaderRecordTests: XCTestCase {
     XCTAssertFalse(outOfRange)
   }
 
+  func testApplyPlainAuthenticatedRelocationsIsRebasedAtomicAndMachineExact() throws {
+    var records = Records()
+    for i in 0..<8 where i != 6 {
+      records.tables[i] = []
+      records.counts[i] = 0
+    }
+    records.tables[1] = le(0x40, 8) + le(0xabcd_0001, 4)
+    records.counts[1] = 1
+    let serialized = records.serialized()
+    let directory = try XCTUnwrap(serialized.withUnsafeBytes {
+      inspectLoaderRecords($0, addressLimit: 0x100)
+    })
+    var memory = [UInt8](repeating: 0, count: 0x100)
+    memory[0x40..<0x48] = le(0x20, 8)[...]
+    func word() -> UInt64 {
+      var value: UInt64 = 0
+      for i in 0..<8 { value |= UInt64(memory[0x40 + i]) << UInt64(i * 8) }
+      return value
+    }
+    func apply(_ machine: UInt16, base: UInt64 = 0x1000) -> Bool {
+      serialized.withUnsafeBytes { section in
+        memory.withUnsafeMutableBytes {
+          applyPlainAuthenticatedRelocations(
+            directory, section: section, memory: $0, imageBase: base, machine: machine)
+        }
+      }
+    }
+    XCTAssertTrue(apply(ElfMachine.x64))
+    XCTAssertEqual(word(), 0x1020)
+    memory[0x40..<0x48] = le(UInt64.max, 8)[...]
+    XCTAssertFalse(apply(ElfMachine.rv64), "overflow is rejected")
+    XCTAssertEqual(word(), UInt64.max, "overflow leaves no partial write")
+    memory[0x40..<0x48] = le(0x20, 8)[...]
+    XCTAssertFalse(apply(ElfMachine.aarch64), "AArch64 requires process-key signing")
+    XCTAssertEqual(word(), 0x20)
+    XCTAssertFalse(apply(0), "unknown machine")
+  }
+
   func testTruncatedOrExtendedRecords() {
     for i in 0..<8 {
       let original = Records()
