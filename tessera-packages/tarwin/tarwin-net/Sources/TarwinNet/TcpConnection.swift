@@ -738,6 +738,13 @@ public struct TcpConnection: ~Copyable {
     return true
   }
 
+  private var mpAckFacts: [(hasDataAck: Bool, forData: Bool)] = []
+  /// Drain acknowledgment facts for the fallback integrity machine.
+  mutating func drainMultipathAckFacts() -> [(hasDataAck: Bool, forData: Bool)] {
+    let out = mpAckFacts
+    mpAckFacts.removeAll()
+    return out
+  }
   /// Drain inbound MP_TCPRST events.
   mutating func drainTcpRst() -> [(transient: Bool, reason: UInt8)] {
     let out = mpTcpRstEvents
@@ -1125,6 +1132,14 @@ public struct TcpConnection: ~Copyable {
       recentAt = now
     }
     inputDss(p)
+    // Fallback detection facts (RFC 8684 §3.7): an acknowledgment of new
+    // data that carried no DSS is evidence of a middlebox stripping
+    // options — but only the session composition can judge, so the facts
+    // surface raw.
+    if mpSendIdsn != 0, advance > 0 {
+      mpAckFacts.append(
+        (hasDataAck: p.options.multipath.contains { $0.subtype == 2 }, forData: true))
+    }
     if advance == 0, len == 0, p.ack == una, una != next, !flights.isEmpty, peerWindow > 0 {
       // RFC 5681 duplicate acknowledgment. The third one fast-retransmits
       // the oldest outstanding flight at the next pump and opens recovery.

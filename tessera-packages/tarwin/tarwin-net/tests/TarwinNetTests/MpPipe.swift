@@ -295,6 +295,71 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(pipe.drainControl(), [.addressAdded(id: 9, address: [10, 0, 0, 1], port: nil, echo: false)])
   }
 
+  func testSubflowDeathRetransmitsOnSurvivor() {
+    guard var c1 = openExternal() else { return XCTFail("no connection") }
+    guard var c2 = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    pipe.addSubflow(2, mss: 1000)
+    let payload = [UInt8](repeating: 11, count: 300)
+    XCTAssertTrue(pipe.write(payload[...]))
+    // subflow 1 takes the first chunk onto the wire but the peer never
+    // acknowledges: the subflow dies with data in flight
+    var wire1 = 0
+    _ = pipe.service(subflow: 1, connection: &c1, at: 3, limit: 200) { _ in
+      wire1 += 1
+      return true
+    }
+    XCTAssertGreaterThan(wire1, 0)
+    pipe.removeSubflow(1)
+    // everything — including what subflow 1 carried — must now move on
+    // subflow 2: the resilience promise of the mapping layer
+    var bytes2: [UInt8] = []
+    var rounds = 0
+    while rounds < 20 {
+      rounds += 1
+      _ = pipe.service(subflow: 2, connection: &c2, at: 10 + UInt64(rounds), limit: 1000) { frame in
+        if let segment = tcpSegment(frame) { bytes2.append(contentsOf: segment.payload) }
+        return true
+      }
+      if bytes2.count >= payload.count { break }
+    }
+    XCTAssertEqual(Array(bytes2.prefix(payload.count)), payload)
+  }
+
+  func testAckWithoutDssTriggersFallbackOnInitialSubflow() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    XCTAssertTrue(pipe.write([UInt8](repeating: 7, count: 100)[...]))
+    _ = pipe.service(subflow: 1, connection: &c, at: 3, limit: 1000) { _ in true }
+    // peer acknowledges the data with NO multipath option at all — the
+    // middlebox-stripping signature of RFC 8684 §3.7
+    let stripped = tcpSegment(wire(71, [], flags: 16, ack: 1101, window: 60000))!
+    XCTAssertTrue(c.input(stripped, at: 5) { _ in true })
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertTrue(pipe.drainControl().contains(.fail))
+  }
+
+  func testAckWithDssConfirmsWithoutFallback() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    XCTAssertTrue(pipe.write([UInt8](repeating: 7, count: 100)[...]))
+    _ = pipe.service(subflow: 1, connection: &c, at: 3, limit: 1000) { _ in true }
+    let clientIdsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256)
+    let dss = DssOption(
+      dataAck: clientIdsn &+ 100, dataSequence: nil, subflowSequence: nil,
+      dataLevelLength: nil, checksum: nil, dataFin: false)
+    let body = dss.encode(ack64: true, dsn64: true)
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let clean = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1101, window: 60000))!
+    XCTAssertTrue(c.input(clean, at: 5) { _ in true })
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertFalse(pipe.drainControl().contains(.fail))
+  }
+
   func testControlEventsSurfaceTyped() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = makePipe()

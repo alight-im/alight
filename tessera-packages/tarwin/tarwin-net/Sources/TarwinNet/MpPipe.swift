@@ -32,6 +32,10 @@ public struct MpPipe {
   /// composition's connections; teardown of the subflows themselves is
   /// the composition's close machinery.
   public private(set) var fastClosed = false
+  /// Middlebox fallback detection per subflow (RFC 8684 §3.7): acknowledg-
+  /// ment facts feed the machines on every input; decisions surface as
+  /// control events and act where the action is protocol mechanics.
+  private var integrity: [UInt64: MpSubflowIntegrity] = [:]
   /// Typed control events drained from subflows, in wire order.
   public enum ControlEvent: Equatable {
     /// Peer advertises an address (HMAC-validated shape — composition
@@ -63,12 +67,14 @@ public struct MpPipe {
   /// first subflow, whose linear plane is wire-equivalent; register it
   /// with `first: true` and the pipe treats its events as session input
   /// anyway once it converts.
-  public mutating func addSubflow(_ id: UInt64, mss: UInt64) {
+  public mutating func addSubflow(_ id: UInt64, mss: UInt64, first: Bool = false) {
     scheduler.addSubflow(id, mss: mss)
+    integrity[id] = MpSubflowIntegrity(role: first ? .initial : .joined)
   }
   public mutating func removeSubflow(_ id: UInt64) {
     scheduler.removeSubflow(id)
     scheduler.subflowFailed(id)
+    integrity[id] = nil
   }
   public mutating func setBackup(_ id: UInt64, _ isBackup: Bool) {
     scheduler.setBackup(id, isBackup)
@@ -242,6 +248,28 @@ public struct MpPipe {
         }
       default: break
       }
+    }
+    if var machine = integrity[id] {
+      for fact in connection.drainMultipathAckFacts() {
+        switch machine.acknowledgment(hasDataAck: fact.hasDataAck, forData: fact.forData) {
+        case .none, .dssConfirmed:
+          break
+        case .infiniteMappingFallback:
+          // The initial subflow drops to plain TCP: the multipath session
+          // is over as such. Surfacing is the pipe's whole policy — the
+          // composition decides whether to close the other subflows.
+          controlEvents.append(.fail)
+        case .resetMiddleboxInterference:
+          controlEvents.append(.subflowReset(id: id, transient: false, reason: 1))
+          pending.removeValue(forKey: id)
+          removeSubflow(id)
+        case .sendFail:
+          controlEvents.append(.fail)
+        }
+      }
+      integrity[id] = machine
+    } else {
+      _ = connection.drainMultipathAckFacts()
     }
     for rst in connection.drainTcpRst() {
       controlEvents.append(.subflowReset(id: id, transient: rst.transient, reason: rst.reason))

@@ -340,7 +340,7 @@ public final class NetPump {
     guard let box = sessions[session], table.withConnection(id, { _ in true }) == true,
       connectionSession[id] == nil
     else { return false }
-    box.pipe.addSubflow(subflow, mss: mss)
+    box.pipe.addSubflow(subflow, mss: mss, first: subflow == 1)
     box.subflows.append((subflow: subflow, connection: id))
     connectionSession[id] = (session: session, subflow: subflow)
     return true
