@@ -205,6 +205,13 @@ public final class NetPump {
       }
     } ?? false
     rearm(id)
+    // Session subflows: every pump cycle services the session too.
+    // Acknowledgments just opened windows and retransmission state just
+    // settled — waiting for composition to notice would strand data the
+    // scheduler already holds. Cheap when nothing is pending.
+    if let binding = connectionSession[id] {
+      _ = serviceSession(binding.session, at: now, publish: publish)
+    }
     return progressed
   }
 
@@ -256,6 +263,13 @@ public final class NetPump {
       } else {
         pump(id, at: now, publish: publish)
       }
+    }
+    // Sessions carry their own pending state: bytes written to the pipe
+    // arm no connection timer, so a pure deadline scan would strand them
+    // on an otherwise-idle subflow. Service is a cheap no-op when the
+    // scheduler holds nothing — correctness beats precision here.
+    for sessionId in sessions.keys {
+      _ = serviceSession(sessionId, at: now, publish: publish)
     }
   }
 
