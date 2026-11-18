@@ -1285,7 +1285,7 @@ private func withMemorySpace(
 
           var stepsRun = 0
           for step in 0..<400 {
-            let choice = nextRandom() % 7
+            let choice = nextRandom() % 9
             let page = Int(nextRandom() % 4)
             switch choice {
             case 0:
@@ -1334,6 +1334,23 @@ private func withMemorySpace(
                 device: .laptop, coldThreshold: 200,
                 frameScratch: frameScratch, compressedScratch: compressedScratch,
                 swapOutput: sink, nonceScratch: nonceScratch, table: &table)
+            case 6:
+              // Backing-transparent pin cycle: restoration, pin and unpin
+              // must leave the content model untouched.
+              let pinned = space.pin(
+                object, pageRange: page..<(page + 1),
+                frameScratch: frameScratch, compressedPool: &pool,
+                ledger: &ledger, key: swapKey, swapInput: source,
+                compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+              if pinned {
+                let unpinned = space.unpin(object, pageRange: page..<(page + 1))
+                #expect(unpinned)
+              }
+            case 7:
+              // zstd conversion of this page compressed block, when cold and
+              // lz4: ownership converts in place, content is invariant.
+              _ = space.recompressCompressedPage(
+                object, page: page, pool: &pool, scratch: untaggedScratch)
             default:
               space.ageResidentPages()
               pool.ageCompressedBlocks()

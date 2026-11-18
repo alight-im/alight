@@ -769,5 +769,61 @@ final class ProviderTests: XCTestCase {
     // Unknown numbers never reach the clock.
     XCTAssertEqual(invoke(TarwinCall.timeRead, [0]).code, 10)
   }
+  func testThreadControlArityDelegationAndCancellation() {
+    final class Context: ThreadControlContext {
+      var yields = 0
+      var sleeps: [UInt64] = []
+      var sleepResult = true
+      var base: UInt64 = 0x777000
+      func yieldNow() { yields += 1 }
+      func sleep(until deadline: UInt64) -> Bool {
+        sleeps.append(deadline)
+        return sleepResult
+      }
+      func tlsBase() -> UInt64 { base }
+      func setTlsBase(_ value: UInt64) { base = value }
+    }
+    var calls = ThreadControlCalls(context: Context())
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { calls.invoke(number: number, words: $0) }
+    }
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.threadYield), 0)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.threadSleep), 1)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.threadTlsBase), 0)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.threadSetTlsBase), 1)
+    XCTAssertNil(calls.argumentCount(for: TarwinCall.threadKill))
+
+    // Extra words are rejected everywhere; nothing reaches the context.
+    XCTAssertEqual(invoke(TarwinCall.threadYield, [1]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.threadTlsBase, [1]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.threadSleep, []).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.threadSetTlsBase, []).code, 1)
+    XCTAssertEqual(calls.context.yields, 0)
+    XCTAssertTrue(calls.context.sleeps.isEmpty)
+
+    // yield delegates and returns success.
+    XCTAssertEqual(invoke(TarwinCall.threadYield, []).status, 0)
+    XCTAssertEqual(calls.context.yields, 1)
+
+    // sleep passes the deadline through; a cancelled sleep is Cancelled.
+    XCTAssertEqual(invoke(TarwinCall.threadSleep, [.max]).status, 0)
+    XCTAssertEqual(calls.context.sleeps, [.max])
+    calls.context.sleepResult = false
+    XCTAssertEqual(invoke(TarwinCall.threadSleep, [50]).code, 26)
+
+    // tlsBase reads, setTlsBase writes, and the value is never interpreted:
+    // zero and unaligned values pass straight through.
+    let read = invoke(TarwinCall.threadTlsBase, [])
+    XCTAssertEqual(read.status, 0)
+    XCTAssertEqual(read.first, 0x777000)
+    XCTAssertEqual(invoke(TarwinCall.threadSetTlsBase, [3]).status, 0)
+    XCTAssertEqual(calls.context.base, 3)
+    XCTAssertEqual(invoke(TarwinCall.threadSetTlsBase, [0]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.threadTlsBase, []).first, 0)
+
+    // Unknown numbers are Unsupported.
+    XCTAssertEqual(invoke(TarwinCall.threadKill, []).code, 10)
+  }
 }
+
 
