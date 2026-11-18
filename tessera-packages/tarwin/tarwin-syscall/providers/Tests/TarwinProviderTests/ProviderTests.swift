@@ -1008,7 +1008,94 @@ final class ProviderTests: XCTestCase {
         calls.invoke(number: TarwinCall.debugBreak, words: $0)
       }.code, 10)
   }
+  func testTraceCallsValidationCapsEnabledGatingAndPassThrough() {
+    final class Context: TraceCallContext {
+      let userRange: Range<UInt64> = 0x1000..<0x20000
+      var memory = [UInt8](repeating: 0, count: 0x10000)
+      var faultAt: UInt64? = nil
+      var enabled = true
+      var events: [String] = []
+      func readBytes(from address: UInt64, into bytes: UnsafeMutableRawBufferPointer) -> Bool {
+        if let faultAt, address + UInt64(bytes.count) > faultAt { return false }
+        let offset = Int(address - userRange.lowerBound)
+        for i in 0..<bytes.count { bytes[i] = memory[offset + i] }
+        return true
+      }
+      func categoryEnabled(_ category: UnsafeRawBufferPointer) -> Bool { enabled }
+      func recordBegin(category: UnsafeRawBufferPointer, name: UnsafeRawBufferPointer, args: UnsafeRawBufferPointer) {
+        events.append("begin:\(Array(category)):\(Array(name)):\(Array(args))")
+      }
+      func recordEnd(category: UnsafeRawBufferPointer) {
+        events.append("end:\(Array(category))")
+      }
+      func recordInstant(category: UnsafeRawBufferPointer, name: UnsafeRawBufferPointer, args: UnsafeRawBufferPointer) {
+        events.append("instant:\(Array(category)):\(Array(name)):\(Array(args))")
+      }
+      func recordCounter(category: UnsafeRawBufferPointer, name: UnsafeRawBufferPointer, value: Int64) {
+        events.append("counter:\(Array(category)):\(Array(name)):\(value)")
+      }
+      func recordFlow(category: UnsafeRawBufferPointer, name: UnsafeRawBufferPointer, flowId: UInt64, phase: UInt32) {
+        events.append("flow:\(Array(category)):\(Array(name)):\(flowId):\(phase)")
+      }
+    }
+    var calls = TraceCalls(context: Context())
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { calls.invoke(number: number, words: $0) }
+    }
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.traceEnabled), 2)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.traceBegin), 6)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.traceEnd), 2)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.traceInstant), 6)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.traceCounter), 5)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.traceFlow), 6)
+    XCTAssertNil(calls.argumentCount(for: TarwinCall.traceEnabled + 99))
+    // Seed: category "ca" at 0x1000, name "nm" at 0x1100, args at 0x1200.
+    calls.context.memory.replaceSubrange(0..<2, with: [99, 97])
+    calls.context.memory.replaceSubrange(0x100..<0x102, with: [110, 109])
+    calls.context.memory.replaceSubrange(0x200..<0x203, with: [1, 2, 3])
+
+    // Arity and field validation before copies.
+    XCTAssertEqual(invoke(TarwinCall.traceEnabled, [0x1000]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.traceEnabled, [0x1000, 65]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.traceEnabled, [0x800, 2]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.traceBegin, [0x1000, 2, 0x1100, 129, 0x1200, 3]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.traceBegin, [0x1000, 2, 0x1100, 2, 0x1200, 4097]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.traceFlow, [0x1000, 2, 0x1100, 2, 7, 3]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.traceCounter, [0x1000, 2, 0x1100]).code, 1)
+    XCTAssertTrue(calls.context.events.isEmpty)
+
+    // Faulting copies are invalid even for events that would be dropped.
+    calls.context.enabled = false
+    calls.context.faultAt = 0x1202
+    XCTAssertEqual(invoke(TarwinCall.traceBegin, [0x1000, 2, 0x1100, 2, 0x1200, 3]).code, 1)
+    calls.context.faultAt = nil
+    // Disabled categories drop every event without error.
+    XCTAssertEqual(invoke(TarwinCall.traceBegin, [0x1000, 2, 0x1100, 2, 0x1200, 3]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.traceEnd, [0x1000, 2]).status, 0)
+    XCTAssertTrue(calls.context.events.isEmpty)
+    // Enabled probe reports the bitmap.
+    XCTAssertEqual(invoke(TarwinCall.traceEnabled, [0x1000, 2]).first, 0)
+    calls.context.enabled = true
+    XCTAssertEqual(invoke(TarwinCall.traceEnabled, [0x1000, 2]).first, 1)
+
+    // Enabled events pass through verbatim.
+    XCTAssertEqual(invoke(TarwinCall.traceBegin, [0x1000, 2, 0x1100, 2, 0x1200, 3]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.traceEnd, [0x1000, 2]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.traceInstant, [0x1000, 2, 0x1100, 2, 0x1200, 0]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.traceCounter, [0x1000, 2, 0x1100, 2, UInt64(bitPattern: Int64(-5))]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.traceFlow, [0x1000, 2, 0x1100, 2, 7, 2]).status, 0)
+    XCTAssertEqual(calls.context.events, [
+      "begin:[99, 97]:[110, 109]:[1, 2, 3]",
+      "end:[99, 97]",
+      "instant:[99, 97]:[110, 109]:[]",
+      "counter:[99, 97]:[110, 109]:-5",
+      "flow:[99, 97]:[110, 109]:7:2",
+    ])
+    // Unknown numbers are Unsupported.
+    XCTAssertEqual(invoke(TarwinCall.logWrite, [0x1000, 2]).code, 10)
+  }
 }
+
 
 
 
