@@ -1,6 +1,6 @@
 // Offsets are relative to the IP header, not Ethernet. Fragments belong to
 // reassembly and never reach an endpoint via this path.
-public enum IpFamily: Equatable {
+public enum IpFamily: Equatable, Sendable {
   case v4
   case v6
 }
