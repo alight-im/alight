@@ -373,6 +373,17 @@ public final class NetPump {
   public func sessionReadable(_ session: UInt64) -> Int {
     sessions[session]?.pipe.readableBytes ?? 0
   }
+  /// Peer finished the connection-level stream (DATA_FIN fully
+  /// reassembled). Endpoint close semantics build on this.
+  public func sessionFinished(_ session: UInt64) -> Bool {
+    sessions[session]?.pipe.finished ?? false
+  }
+  /// Close the sending side of the session: the fin rides the scheduler
+  /// as a DATA_FIN mapping like ordinary data.
+  @discardableResult
+  public func finishSession(_ session: UInt64) -> Bool {
+    sessions[session]?.pipe.writeFin() ?? false
+  }
 
   /// Drive session data onto every subflow: each grant moves through the
   /// owning connection's paced egress exactly like connection-level
@@ -385,15 +396,19 @@ public final class NetPump {
     var moved = 0
     for entry in box.subflows {
       guard let ctx = egressContext(entry.connection) else { continue }
-      let n = table.withConnection(entry.connection) { conn in
-        box.pipe.service(subflow: entry.subflow, connection: &conn, at: now, limit: 1 << 20) { wire in
-          self.emitPacket(entry.connection, now, ctx.flow, ctx.background, wire, publish)
-        }
-      } ?? 0
-      if n > 0 {
+      // Drain per subflow until the pipe stalls: one service call moves
+      // one chunk (cork semantics), so a multi-chunk backlog needs the
+      // loop. Zero means corked or finished — never spin.
+      while true {
+        let n = table.withConnection(entry.connection) { conn in
+          box.pipe.service(subflow: entry.subflow, connection: &conn, at: now, limit: 1 << 20) { wire in
+            self.emitPacket(entry.connection, now, ctx.flow, ctx.background, wire, publish)
+          }
+        } ?? 0
+        if n == 0 { break }
         moved += n
-        rearm(entry.connection)
       }
+      rearm(entry.connection)
     }
     return moved
   }

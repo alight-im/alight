@@ -239,7 +239,10 @@ public struct MpReceivePlane {
       remainingDsn = remainingDsn &+ UInt64(min(settled, remaining.count))
       remaining = Array(remaining.dropFirst(min(settled, remaining.count)))
     }
-    if remaining.isEmpty, dsnDelta(remainingDsn, tip) <= 0 { fin = false }
+    // A fin strictly behind the tip is a retransmitted duplicate and
+    // drops; a fin exactly AT the tip is new — the fin position itself
+    // is the next unconsumed connection position.
+    if remaining.isEmpty, dsnDelta(remainingDsn, tip) < 0 { fin = false }
     if !remaining.isEmpty || fin {
       pieces.append((remainingDsn, remaining, fin))
     }
