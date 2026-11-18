@@ -245,6 +245,22 @@ private func withMemorySpace(
   }
 }
 
+@Test func fileKindCreationFailsClosedWithoutPager() {
+  withMemorySpace { space in
+    // No pager binding exists in this package, so file-kind creation must
+    // fail rather than produce a demand-zero object serving zeros as file
+    // content. Other kinds are unaffected.
+    let file = space.create(kind: .file, pages: 1)
+    #expect(file == nil)
+    let anonymous = space.create(kind: .anonymous, pages: 1)
+    #expect(anonymous != nil)
+    if let anonymous {
+      let destroyed = space.destroy(anonymous)
+      #expect(destroyed)
+    }
+  }
+}
+
 @Test func memoryObjectBitmapsAreValidated() {
   var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 1)
   var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 4)

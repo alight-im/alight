@@ -256,7 +256,10 @@ public struct MemoryObjectSpace: ~Copyable {
     kind: MemoryObjectKind, pages count: Int, physicalBase: UInt64? = nil,
     physicalUse: PhysicalMemoryUse? = nil
   ) -> MemoryObjectHandle? {
-    guard kind != .empty && kind != .clone, count >= 0, count <= pageCapacity,
+    // File objects are rejected here, not zero-filled: §13.3 binds their
+    // pages to the TRFS pager (§20.3), and until that integration exists a
+    // demand-zero file object would silently serve zeros as file content.
+    guard kind != .empty && kind != .clone && kind != .file, count >= 0, count <= pageCapacity,
       let slot = objects.indices.first(where: { objects[$0].kind == .empty }),
       objects[slot].generation != .max
     else { return nil }
