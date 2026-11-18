@@ -643,3 +643,117 @@ final class EndpointInfoTests: XCTestCase {
     XCTAssertEqual(u32(serverInfo, 8), 4)
   }
 }
+
+// MARK: - shutdown provider
+
+final class EndpointShutdownProviderTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  private func pair(
+    _ provider: inout EndpointSyncCalls<MockContext>, _ ctx: MockContext
+  ) -> (client: UInt64, server: UInt64) {
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let listener = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x1000] = netAddress(0, 80, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [listener.first, 0x1000])
+    _ = invoke(TarwinCall.endpointListen, [listener.first, 8])
+    ctx.userMemory[0x3000] = [UInt8](repeating: 0, count: 32)
+    _ = invoke(TarwinCall.endpointAccept, [listener.first, 0x3000, 55, 77])
+    let client = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x2000] = netAddress(0, 80, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointConnect, [client.first, 0x2000, 55, 98])
+    for tick: UInt64 in 1...15 {
+      ctx.worker.runPass(at: tick)
+      for frame in ctx.worker.drainDriver() {
+        _ = ctx.worker.pump.publishLoopback(frame.bytes)
+      }
+    }
+    return (client.first, ctx.lastChildHandle)
+  }
+
+  func testWriteShutdownPropagatesFin() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    let endpoints = pair(&provider, ctx)
+    ctx.completions.removeAll()
+    // server posts a receive; client write-shutdown completes it with zero
+    ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 32)
+    var vector: [UInt8] = []
+    for j in 0..<8 { vector.append(UInt8((UInt64(0x5000) >> UInt64(j * 8)) & 0xff)) }
+    for j in 0..<8 { vector.append(UInt8((UInt64(16) >> UInt64(j * 8)) & 0xff)) }
+    vector.append(contentsOf: [UInt8](repeating: 0, count: 8))
+    ctx.userMemory[0x6000] = vector
+    _ = [endpoints.server, 0x6000, 1, 0, 55, 601].withUnsafeBufferPointer {
+      provider.invoke(number: TarwinCall.endpointReceive, words: $0)
+    }
+    let result = [endpoints.client, 1].withUnsafeBufferPointer {
+      provider.invoke(number: TarwinCall.endpointShutdown, words: $0)
+    }
+    XCTAssertEqual(result.status, 0)
+    for tick: UInt64 in 20...40 {
+      ctx.worker.runPass(at: tick)
+      for frame in ctx.worker.drainDriver() {
+        _ = ctx.worker.pump.publishLoopback(frame.bytes)
+      }
+    }
+    guard let completion = ctx.completions.first(where: { $0.key == 601 }) else {
+      return XCTFail("receive never completed after write shutdown")
+    }
+    XCTAssertEqual(completion.error, 0)
+    XCTAssertEqual(completion.result0, 0)
+  }
+
+  func testReadShutdownCompletesReceiveLocally() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    let endpoints = pair(&provider, ctx)
+    ctx.completions.removeAll()
+    // client posts a receive, then read-shuts: completion without wire traffic
+    ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 32)
+    var vector: [UInt8] = []
+    for j in 0..<8 { vector.append(UInt8((UInt64(0x5000) >> UInt64(j * 8)) & 0xff)) }
+    for j in 0..<8 { vector.append(UInt8((UInt64(16) >> UInt64(j * 8)) & 0xff)) }
+    vector.append(contentsOf: [UInt8](repeating: 0, count: 8))
+    ctx.userMemory[0x6000] = vector
+    _ = [endpoints.client, 0x6000, 1, 0, 55, 602].withUnsafeBufferPointer {
+      provider.invoke(number: TarwinCall.endpointReceive, words: $0)
+    }
+    let result = [endpoints.client, 0].withUnsafeBufferPointer {
+      provider.invoke(number: TarwinCall.endpointShutdown, words: $0)
+    }
+    XCTAssertEqual(result.status, 0)
+    for tick: UInt64 in 20...30 {
+      ctx.worker.runPass(at: tick)
+    }
+    guard let completion = ctx.completions.first(where: { $0.key == 602 }) else {
+      return XCTFail("receive never completed after read shutdown")
+    }
+    XCTAssertEqual(completion.error, 0)
+    XCTAssertEqual(completion.result0, 0)
+  }
+
+  func testShutdownBadHowRejected() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    let endpoints = pair(&provider, ctx)
+    let result = [endpoints.client, 3].withUnsafeBufferPointer {
+      provider.invoke(number: TarwinCall.endpointShutdown, words: $0)
+    }
+    XCTAssertNotEqual(result.status, 0)
+  }
+}

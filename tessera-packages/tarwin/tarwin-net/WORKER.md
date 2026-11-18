@@ -155,33 +155,25 @@ the object system routes here.
 Each step is one changeset with harness proof. Steps 1–6 are pure
 tarwin-net; step 7 touches tarwin-syscall registration.
 
-## 8. Status at sequence 638
+## 8. Status at sequence 649
 
-LANDED:
-- step 1: NetWorker loop shape — pump/bridge/endpoint table/operation FIFO,
-  runPass ordering (ingress, timers, operations, loopback in-pass),
-  promotion accept queue. Full handshake+data proven through loopback passes.
-- step 2: bind/listen/connect with §21.3.1 entitlement gates — server for
-  listen, client/server for connect, network.local-only tuples restricted
-  to link-local/multicast (v4 169.254/16 + 224/4, v6 fe80::/10 + ff00::/8).
-- step 3: promotion attribution — accept closures carry (connection,
-  listener); cross-listener consumption impossible by construction.
-- step 4: stream data surface — endpoint koid resolves to pump stream,
-  write/read/finish route data-level when multipath adopted, lazy session
-  adoption propagation.
-- step 5: options + EndpointInfo — NoDelay/KeepAlive/TcpUserTimeout with
-  pre-connect pending accumulation, state mapping with byte counters.
-- step 6: datagram endpoints — bind creates pump mailbox with process
-  attribution, sendDatagramTo forces endpoint source tuple.
+Steps 1–7 landed. The provider seam is real: EndpointSyncCalls decodes the
+§15.3 wire contract for create/bind/listen/setOption/getOption
+(synchronous) and connect/accept/send/receive (asynchronous, completion
+through the caller's port), plus shutdown (synchronous, write emits FIN,
+read is local end-of-stream). Copy-mode v1: send copies buffer contents at
+submission, receive scatters into the vector at completion — both stricter
+than §2.4 requires, never observable. Peek is honestly Unsupported.
+EndpointInfo produces the §15.2 96-byte topic from binding + TCP state.
+A real protocol bug fell out of the accept debugging: owed ACKs (the
+handshake-completing one above all) stranded when no unrelated timer
+pressure existed — inputWire now pumps connections in-pass after input.
 
-REMAINING — step 7, the provider seam. Two inputs are NOT in this
-workspace and must not be invented:
-1. LibTessera §15 endpoint call argument layouts (word order, flag bits,
-   completion result encoding) — the wire contract the provider decodes.
-2. The kernel object-minting seam: how endpoint objects are created and
-   handles installed at accept/connect completion time (the tarwind object
-   allocator's interface to subsystem providers).
-The context-protocol shape is fixed by precedent (tarwin-device
-DeviceConfigCalls: pinCaller + withX + retire); what cannot be written
-without the two inputs is the argument decoding itself.
-
+REMAINING:
+- sendTo/receiveFrom/sendMany/receiveMany datagram providers through the
+  seam (mechanism exists in DatagramSend/DatagramReceive; the seam decode
+  is the missing piece)
+- pin/zero-copy upgrade for send/receive (copy-mode is correct; pinning
+  is the §2.4 performance path)
+- tarwind/kernel registration of the provider against real process
+  execution, handle tables and port rings — integration outside tarwin-net

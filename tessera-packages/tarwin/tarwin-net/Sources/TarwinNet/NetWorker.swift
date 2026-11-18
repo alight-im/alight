@@ -76,9 +76,21 @@ public final class NetWorker {
     return true
   }
 
+  /// Read-shut endpoints: purely local — TCP carries no read-shutdown
+  /// wire signal. Pending and future receives observe end-of-stream.
+  public private(set) var readShutEndpoints: Set<UInt64> = []
+
+  /// Mark the endpoint's read side shut (endpointShutdown how=Read).
+  public func shutRead(_ koid: UInt64) {
+    readShutEndpoints.insert(koid)
+  }
+
   /// Drop the binding when the endpoint object is destroyed.
   public func destroyEndpoint(koid: UInt64) {
     endpoints[koid] = nil
+    endpointMeta[koid] = nil
+    boundTuples[koid] = nil
+    readShutEndpoints.remove(koid)
   }
 
   /// Current binding of one endpoint object.
@@ -644,11 +656,15 @@ public final class NetWorker {
   ///
   /// `permit`/`datagramPermit` are the packet-filter probes of §21.3.2;
   /// the worker itself is policy-free.
+  /// Time of the latest pass — providers time their emissions from it.
+  public private(set) var clock: UInt64 = 0
+
   public func runPass(
     at now: UInt64,
     permit: (TcpSegment) -> Bool = { _ in true },
     datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool = { _, _, _ in true }
   ) {
+    clock = now
     let publish = publishEgress
 
     // 1. ingress: every queued frame through the wire chain.

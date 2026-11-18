@@ -69,6 +69,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     case TarwinCall.endpointConnect: return 4
     case TarwinCall.endpointAccept: return 4
     case TarwinCall.endpointSend, TarwinCall.endpointReceive: return 6
+    case TarwinCall.endpointShutdown: return 2
     default: return nil
     }
   }
@@ -106,6 +107,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     case TarwinCall.endpointAccept: return accept(words)
     case TarwinCall.endpointSend: return send(words)
     case TarwinCall.endpointReceive: return receive(words)
+    case TarwinCall.endpointShutdown: return shutdown(words)
     default: return endpointCallError(10)
     }
   }
@@ -356,6 +358,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       worker.submit(NetWorker.Operation(poll: { now in
         let readable = worker.streamReadable(koid)
         let state = worker.streamState(koid)
+        let readShut = worker.readShutEndpoints.contains(koid)
         let closedQuietly: Bool
         switch state {
         case .reset, .timedOut:
@@ -367,7 +370,12 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           closedQuietly = false
         }
         let enough = waitAll ? readable >= capacity : readable > 0
-        guard enough || closedQuietly else { return false }
+        guard enough || closedQuietly || readShut else { return false }
+        if readShut, !enough {
+          // local read shutdown: end-of-stream regardless of wire state.
+          ctx.postCompletion(port: port, key: key, error: 0, result0: 0, result1: 0)
+          return true
+        }
         let bytes = worker.readStream(koid, upTo: capacity, at: now)
         // scatter into the vector in order, skipping zero-length spans.
         var offset = 0
@@ -388,6 +396,25 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         }
         return true
       }))
+      return CallResult()
+    }
+  }
+
+  /// Endpoint.shutdown(endpoint, how) — synchronous per §15.3. Write
+  /// shutdown emits the stream's FIN through the worker; read shutdown is
+  /// purely local state (TCP has no wire signal for it) tracked so pending
+  /// and future receives complete zero. Rights follow the EndpointShutdown
+  /// precedent: read shutdown needs read (4), write needs write (8).
+  private mutating func shutdown(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    let how = words[1]
+    guard how <= 2 else { return endpointCallError(1) }
+    let need: UInt64 = how == 0 ? 4 : how == 1 ? 8 : 12
+    let ctx = context
+    let worker = ctx.worker
+    return withEndpoint(words[0], need: need) { koid in
+      guard case .stream? = worker.binding(of: koid) else { return endpointCallError(23) }
+      if how != 0 { worker.finishStream(koid, at: worker.clock) }
+      if how != 1 { worker.shutRead(koid) }
       return CallResult()
     }
   }
