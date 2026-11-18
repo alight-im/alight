@@ -258,3 +258,90 @@ public struct MpJoinHandshake {
     ).encode(role: .ack)
   }
 }
+
+/// Passive side of MP_JOIN (RFC 8684 §3.2): the listener half of a new
+/// subflow for a session this host already holds. The composition resolves
+/// the SYN's receiver token against its session registry and hands the
+/// keys here; everything cryptographic is validated before the subflow
+/// may carry data. Like MpResponder, failure never resets the subflow —
+/// it is simply never admitted.
+public struct MpJoinResponder {
+  public enum Outcome: Equatable {
+    case proposed
+    /// The peer proved possession of the session keys: the subflow is up.
+    case joined
+    /// Validation failed: token unknown to composition, malformed option,
+    /// or HMAC mismatch. The listener treats the SYN as plain noise.
+    case failed
+  }
+  public private(set) var outcome = Outcome.proposed
+  public let localKey: UInt64, peerKey: UInt64
+  private let nonce: UInt32, addressId: UInt8, backup: Bool
+  private var peerNonce: UInt32?
+  private var peerAddressId: UInt8 = 0
+
+  /// Keys come from the session registry entry the receiver token resolved
+  /// to — composition validates token/key consistency at lookup time, so
+  /// here the token check is purely wire-level. `nonce` must be fresh
+  /// unpredictable material per subflow (same entropy class as ISS).
+  public init(localKey: UInt64, peerKey: UInt64, nonce: UInt32, addressId: UInt8, backup: Bool = false) {
+    self.localKey = localKey
+    self.peerKey = peerKey
+    self.nonce = nonce
+    self.addressId = addressId
+    self.backup = backup
+  }
+
+  /// Capture the SYN's MP_JOIN. Must be the SYN form exactly: token present,
+  /// nonce present, and matching this session's token.
+  public mutating func receiveSyn(_ body: ArraySlice<UInt8>?) {
+    guard outcome == .proposed else { return }
+    guard let body, let join = MpJoin.decode(body),
+      let token = join.receiverToken, let peerNonce = join.senderNonce,
+      token == TarwinNet.mptcpToken(localKey, sha256: TarwinNet.sha256)
+    else {
+      outcome = .failed
+      return
+    }
+    self.peerNonce = peerNonce
+    peerAddressId = join.addressId
+  }
+
+  /// MP_JOIN body for the SYN/ACK: this host's truncated HMAC proof and
+  /// nonce. nil before a valid SYN — no answer to noise.
+  public func synAckOptionBody() -> [UInt8]? {
+    guard outcome == .proposed, let peerNonce else { return nil }
+    let hmac = mpJoinHmac(
+      ownKey: localKey, peerKey: peerKey, ownNonce: nonce, peerNonce: peerNonce,
+      sha256: TarwinNet.sha256)
+    guard hmac.count >= 8 else { return nil }
+    return MpJoin(
+      backup: backup, addressId: addressId, receiverToken: nil, senderNonce: nonce,
+      truncatedHmac: Array(hmac[0..<8])
+    ).encode(role: .synAck)
+  }
+
+  /// Validate the final ACK's 160-bit proof: HMAC over the initiator's key
+  /// order and nonces. Mismatch fails closed — the subflow never admits.
+  public mutating func receiveAck(_ body: ArraySlice<UInt8>?) {
+    guard outcome == .proposed, peerNonce != nil else { return }
+    guard let body, let join = MpJoin.decode(body), join.truncatedHmac.count == 20,
+      let peerNonce
+    else {
+      outcome = .failed
+      return
+    }
+    let expect = mpJoinHmac(
+      ownKey: peerKey, peerKey: localKey, ownNonce: peerNonce, peerNonce: nonce,
+      sha256: TarwinNet.sha256)
+    guard expect.count >= 20, Array(expect[0..<20]) == join.truncatedHmac else {
+      outcome = .failed
+      return
+    }
+    outcome = .joined
+  }
+
+  /// The initiator's advertised address id, for the session's removal
+  /// signalling once MP_RST/ADD_ADDR composition lands.
+  public var initiatorAddressId: UInt8 { peerAddressId }
+}
