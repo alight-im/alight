@@ -49,6 +49,10 @@ public final class NetPump {
   /// Fragment reassembly in front of protocol demux. Bounded; expiry rides
   /// the input path and the pump's timer cycle.
   private var reassembler = IpReassembler()!
+  /// IGMP/MLD host state per interface, keyed by interface number. Created
+  /// lazily on first join; reports and leaves emit paced like all egress.
+  private var memberships: [UInt64: GroupMembership] = [:]
+  private var membershipFamily: [UInt64: IpFamily] = [:]
   /// ICMP error generation rate limiter (RFC 1122/4443 both require one):
   /// token bucket, one error per refill interval, burst of capacity.
   /// Composition tunes both; the interval is in the pump's timebase.
@@ -575,6 +579,92 @@ public final class NetPump {
     case reassemblyFull
   }
 
+  /// Join a multicast group on a mailbox: endpoint state first, then the
+  /// interface's IGMP/MLD host state, whose report emits paced. The source
+  /// is the interface's primary address for the group family. False when
+  /// the endpoint rejects (non-multicast, capacity, wrong family) — the
+  /// wire side only moves when the endpoint did.
+  @discardableResult
+  public func joinGroup(
+    _ koid: UInt64, _ group: [UInt8], source: [UInt8], interface: UInt64, at now: UInt64,
+    random: (UInt64) -> UInt64, publish: (NetEgress) -> Bool
+  ) -> Bool {
+    guard let mailbox = mailboxes[koid], mailbox.joinGroup(group) else { return false }
+    let family: IpFamily = group.count == 4 ? .v4 : .v6
+    if memberships[interface] == nil {
+      memberships[interface] = GroupMembership(family: family, source: source)
+      membershipFamily[interface] = family
+    }
+    guard let messages = memberships[interface]?.join(group, at: now) as [GroupMembership.Message]?
+    else { return true }
+    emitGroupMessages(messages, interface: interface, family: family, at: now, publish: publish)
+    return true
+  }
+  @discardableResult
+  public func leaveGroup(
+    _ koid: UInt64, _ group: [UInt8], interface: UInt64, at now: UInt64,
+    publish: (NetEgress) -> Bool
+  ) -> Bool {
+    guard let mailbox = mailboxes[koid], mailbox.leaveGroup(group) else { return false }
+    guard let membership = memberships[interface] else { return true }
+    var m = membership
+    let messages = m.leave(group)
+    memberships[interface] = m
+    emitGroupMessages(messages, interface: interface, family: group.count == 4 ? .v4 : .v6, at: now, publish: publish)
+    return true
+  }
+  /// Feed one IGMP or MLD packet (full IP packet) to the interface's host
+  /// state; any reports due in reply emit paced.
+  public func inputGroupProtocol(
+    _ packet: [UInt8], interface: UInt64, at now: UInt64,
+    random: (UInt64) -> UInt64, publish: (NetEgress) -> Bool
+  ) {
+    guard var membership = memberships[interface] else { return }
+    let messages = membership.input(packet, at: now, random: random)
+    memberships[interface] = membership
+    emitGroupMessages(messages, interface: interface, family: packet[0] == 0x45 ? .v4 : .v6, at: now, publish: publish)
+  }
+  /// Membership timer service: retransmissions and query-deferred reports.
+  /// Returns emitted-packet count; composition calls this from its timer
+  /// scan alongside rearm.
+  @discardableResult
+  public func serviceMemberships(
+    at now: UInt64, publish: (NetEgress) -> Bool
+  ) -> Int {
+    var emitted = 0
+    for interface in memberships.keys {
+      guard var membership = memberships[interface] else { continue }
+      let messages = membership.timer(at: now)
+      memberships[interface] = membership
+      let before = emitted
+      emitGroupMessages(messages, interface: interface, family: membershipFamily[interface] ?? .v4, at: now) { e in
+        if publish(e) { emitted += 1; return true }
+        return false
+      }
+      _ = before
+    }
+    return emitted
+  }
+  private func emitGroupMessages(
+    _ messages: [GroupMembership.Message], interface: UInt64, family: IpFamily, at now: UInt64,
+    publish: (NetEgress) -> Bool
+  ) {
+    for message in messages {
+      let packet: [UInt8], group: [UInt8]
+      switch message {
+      case .report(let g, let p): group = g; packet = p
+      case .leave(let g, let p): group = g; packet = p
+      }
+      let flow = flowKey(
+        family: family, source: [], destination: group, sourcePort: 0, destinationPort: 0,
+        transportProtocol: family == .v4 ? 2 : 58)
+      var pacer = udpPacers[flow] ?? FlowPacer()
+      let notBefore = pacer.schedule(bytes: UInt32(packet.count), now: now)
+      udpPacers[flow] = pacer
+      _ = publish(NetEgress(connection: 0, bytes: packet, notBefore: notBefore, flow: flow, background: false))
+    }
+  }
+
   /// UDP port-unreachable generation for the wire path: validates the
   /// datagram header and checksum before spending a rate-limited token.
   /// Returns .undeliverable when a token published the error, nil when the
@@ -694,9 +784,16 @@ public final class NetPump {
         return error
       }
       return .datagram(admission)
+    case 2:
+      inputGroupProtocol(packet, interface: UInt64(interface), at: now, random: { $0 &* 0x9e3779b97f4a7c15 }, publish: publish)
+      return .undeliverable
     case 1, 58:
       guard packet.count > ipHeader else { return .malformed }
       let v6 = proto == 58
+      if v6, packet.count > ipHeader, [130, 131, 132].contains(packet[ipHeader]) {
+        inputGroupProtocol(packet, interface: UInt64(interface), at: now, random: { $0 &* 0x9e3779b97f4a7c15 }, publish: publish)
+        return .undeliverable
+      }
       var source: [UInt8] = [], destination: [UInt8] = []
       if v6 {
         guard packet.count >= 40 else { return .malformed }

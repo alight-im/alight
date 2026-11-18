@@ -8,7 +8,7 @@ struct UdpMessage {
 /// is bound to one authorized interface generation, not just an address.
 public final class UdpMailbox: EndpointPayload {
   public let koid: UInt64, epoch: UInt64, interface: UInt32
-  let binding: UdpEndpoint
+  var binding: UdpEndpoint
   private let byteLimit: Int
   var egress: DatagramEgress
   public var receiveTimestamps = false
@@ -50,6 +50,12 @@ public final class UdpMailbox: EndpointPayload {
     while count != 0 { dequeue() }
     egress.clear()
   }
+  /// Endpoint multicast membership mutation. The pump owns the wire-side
+  /// IGMP/MLD reporting these imply; this is only the endpoint state.
+  @discardableResult
+  public func joinGroup(_ group: [UInt8]) -> Bool { binding.join(group) }
+  @discardableResult
+  public func leaveGroup(_ group: [UInt8]) -> Bool { binding.leave(group) }
   /// Admit only whole, validated messages; a zero-length payload still costs
   /// one queue slot. Never retain padding or the input driver's frame storage.
   public func input(
