@@ -1,0 +1,114 @@
+import XCTest
+
+@testable import TarwinNet
+
+final class MpPipeTests: XCTestCase {
+  private let clientKey: UInt64 = 0x1111_2222_3333_4444
+  private let serverKey: UInt64 = 0xaaaa_bbbb_cccc_dddd
+  private var clientIdsn: UInt64 { mptcpIdsn(clientKey, sha256: TarwinNet.sha256) }
+  private var serverIdsn: UInt64 { mptcpIdsn(serverKey, sha256: TarwinNet.sha256) }
+
+  private func openExternal() -> TcpConnection? {
+    let synAckBody = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: serverKey, receiverKey: nil,
+      dataLevelLength: nil
+    ).encode(role: .synAck, checksum: false)
+    var options: [UInt8] = [2, 4, 5, 0xb4, 30, UInt8(2 + synAckBody.count)] + synAckBody
+    while options.count % 4 != 0 { options.append(1) }
+    let synAckBytes = wire(70, [], flags: 18, options: options, ack: 1001, window: 60000)
+    guard let synAck = tcpSegment(synAckBytes),
+      let path = TcpPath(
+        local: synAck.destination, remote: synAck.source, localPort: synAck.destinationPort,
+        remotePort: synAck.sourcePort, mtu: 1500),
+      var c = TcpConnection(
+        path: path, initialSequence: 1000, receiveBytes: 65536, retries: 3,
+        multipathKey: clientKey)
+    else { return nil }
+    guard (c.connect(at: 0) { _ in true }), (c.input(synAck, at: 1) { _ in true }) else {
+      return nil
+    }
+    _ = c.pump(at: 2) { _ in true }
+    guard c.installScheduler() else { return nil }
+    return c
+  }
+
+  private func makePipe() -> MpPipe {
+    MpPipe(session: MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 1))
+  }
+
+  /// Feed the connection an inbound data segment with a DSS mapping.
+  private func feedInbound(
+    _ c: inout TcpConnection, seq: UInt32, dsn: UInt64, payload: [UInt8], fin: Bool = false, at: UInt64
+  ) {
+    let dss = DssOption(
+      dataAck: nil, dataSequence: dsn, subflowSequence: seq,
+      dataLevelLength: UInt16(payload.count + (fin ? 1 : 0)), checksum: nil, dataFin: fin)
+    let body = dss.encode(ack64: false, dsn64: true)
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let segment = tcpSegment(
+      wire(seq, payload, flags: fin ? 17 : 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(segment, at: at) { _ in true })
+  }
+
+  func testPipeWriteAssignsOntoWire() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    XCTAssertTrue(pipe.write([UInt8](repeating: 7, count: 50)[...]))
+    var segments: [TcpSegment] = []
+    let moved = pipe.service(subflow: 1, connection: &c, at: 3, limit: 1000) {
+      segments.append(tcpSegment($0)!)
+      return true
+    }
+    XCTAssertEqual(moved, 50)
+    guard let first = segments.first,
+      let mp = first.options.multipath.first(where: { $0.subtype == 2 }),
+      let dss = DssOption.decode(mp.body, checksumNegotiated: false)
+    else { return XCTFail("no dss") }
+    XCTAssertEqual(dss.dataSequence, clientIdsn)
+    XCTAssertEqual(dss.dataLevelLength, 50)
+  }
+
+  func testPipeReassemblesInOrder() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    let payload = [UInt8](repeating: 9, count: 50)
+    feedInbound(&c, seq: 71, dsn: serverIdsn, payload: payload, at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.readableBytes, 50)
+    XCTAssertEqual(pipe.read(upTo: 100), payload)
+    XCTAssertEqual(pipe.dataAckPosition, serverIdsn &+ 50)
+  }
+
+  func testPipeDataAckFlowsBackToWire() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    feedInbound(&c, seq: 71, dsn: serverIdsn, payload: [UInt8](repeating: 9, count: 50), at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    // the next outbound segment carries the session ack position
+    XCTAssertTrue(pipe.write([UInt8](repeating: 7, count: 10)[...]))
+    var emitted: TcpSegment?
+    _ = pipe.service(subflow: 1, connection: &c, at: 6, limit: 1000) {
+      emitted = tcpSegment($0)
+      return true
+    }
+    guard let emitted,
+      let mp = emitted.options.multipath.first(where: { $0.subtype == 2 }),
+      let dss = DssOption.decode(mp.body, checksumNegotiated: false)
+    else { return XCTFail() }
+    XCTAssertEqual(dss.dataAck, serverIdsn &+ 50)
+  }
+
+  func testPipeFinCompletes() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    feedInbound(&c, seq: 71, dsn: serverIdsn, payload: [UInt8](repeating: 9, count: 50), fin: true, at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertTrue(pipe.finished)
+    XCTAssertEqual(pipe.dataAckPosition, serverIdsn &+ 51)
+  }
+}
