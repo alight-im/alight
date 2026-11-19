@@ -530,6 +530,7 @@ final class NetWorkerDatagramTests: XCTestCase {
     let packet = egress[0].bytes
     XCTAssertEqual(Array(packet[12..<16]), [10, 0, 0, 1])  // v4 source
     XCTAssertEqual(Array(packet[16..<20]), [10, 0, 0, 2])  // destination
+    XCTAssertEqual(worker.endpointInfo(of: 30)?.bytesSent, 3)
   }
 
   func testDatagramLocalOnlyEntitlement() {
@@ -579,6 +580,9 @@ final class NetWorkerDatagramTests: XCTestCase {
     worker.deliver(frame)
     worker.runPass(at: 1)
     XCTAssertEqual(worker.pumpMailbox(33)?.count, 1)
+    // Admission alone is not application delivery; EndpointInfo stays zero
+    // until a receive operation copies the datagram out.
+    XCTAssertEqual(worker.endpointInfo(of: 33)?.bytesReceived, 0)
   }
 }
 
