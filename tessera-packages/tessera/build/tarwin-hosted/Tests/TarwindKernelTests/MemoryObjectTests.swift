@@ -41,10 +41,12 @@ final class MemoryObjectTests: XCTestCase {
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryCreate, [0, 0]).code, 1)
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryCreate, [4096, 0]).code, 1)
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryCreate, [page, 0x20]).code, 1)
-    // Every non-contiguous option bit is valid; contiguous backing is honestly
-    // Unsupported in the hosted harness, which wires no contiguous reserve.
+    // Every non-contiguous option bit is valid. Contiguous backing composes
+    // through the lane now, but the hosted harness wires no contiguous
+    // reserve, so the honest answer is the backing failure (30), never a
+    // fabricated object.
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryCreate, [page, 0x1d]).code, 0)
-    XCTAssertEqual(call(kernel, process, TarwinCall.memoryCreate, [page, 0x2]).code, 10)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryCreate, [page, 0x2]).code, 30)
     let created = call(kernel, process, TarwinCall.memoryCreate, [page, 0])
     XCTAssertEqual(created.code, 0)
     XCTAssertNotEqual(created.first, 0)
@@ -136,14 +138,36 @@ final class MemoryObjectTests: XCTestCase {
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryResize, [fixed, page * 2]).code, 1)
   }
 
-  func testSharedSliceIsHonestlyUnsupported() throws {
+  func testSharedSliceWritesThroughBothWays() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
     let process = kernel.createKernelProcess(name: "memory-shared")
-    let parent = call(kernel, process, TarwinCall.memoryCreate, [page, 0]).first
-    // Shared windows alias without copy-on-write; the lane mechanism carries
-    // no true aliasing entries yet, so the honest answer is Unsupported.
-    XCTAssertEqual(call(kernel, process, TarwinCall.memorySlice, [parent, 0, page, 0]).code, 10)
+    let parent = call(kernel, process, TarwinCall.memoryCreate, [page * 2, 0]).first
+    // Shared windows alias the parent's pages exactly: a write through either
+    // handle is visible through the other, with no copy-on-write divergence.
+    let slice = call(kernel, process, TarwinCall.memorySlice, [parent, page, page, 0])
+    XCTAssertEqual(slice.code, 0)
+    XCTAssertNotEqual(slice.first, 0)
+    let write = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 64))
+    let read = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 64))
+    write.withUnsafeMutableBytes { bytes in for i in 0..<64 { bytes[i] = 0x41 } }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite,
+      [parent, page, write.address, 64]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead,
+      [slice.first, 0, read.address, 64]).code, 0)
+    read.withUnsafeMutableBytes { bytes in
+      for i in 0..<64 { XCTAssertEqual(bytes[i], 0x41) }
+      for i in 0..<64 { bytes[i] = 0x42 }
+    }
+    // And the reverse direction: writes through the slice alias the parent.
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite,
+      [slice.first, 0, read.address, 64]).code, 0)
+    write.withUnsafeMutableBytes { bytes in for i in 0..<64 { bytes[i] = 0 } }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead,
+      [parent, page, write.address, 64]).code, 0)
+    write.withUnsafeMutableBytes { bytes in
+      for i in 0..<64 { XCTAssertEqual(bytes[i], 0x42) }
+    }
   }
 
   func testCopyOnWriteSliceDivergesFromParent() throws {

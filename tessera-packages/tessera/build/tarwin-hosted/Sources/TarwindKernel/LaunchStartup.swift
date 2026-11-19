@@ -97,7 +97,10 @@ func withStartupEntryStaging<R>(
 
   // The assembler mints its own launcher entries (parent channel, job,
   // executable) into this same table, so the cells must cover both.
-  let capacity = max(1, wire.count) + 4
+  // Parent entries plus every launcher-minted entry: the private channel
+  // end, job, executable (12/13/14), the Entitlements and Launch memory
+  // objects (7/8), and the container/bundle nodes (3-6).
+  let capacity = max(1, wire.count) + 16
   let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: capacity)
   guard var staging = HandleTable(storage: cells, salt: salt) else {
     cells.deallocate()
