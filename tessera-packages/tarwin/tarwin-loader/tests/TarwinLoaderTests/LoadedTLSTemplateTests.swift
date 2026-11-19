@@ -64,6 +64,26 @@ final class LoadedTLSTemplateTests: XCTestCase {
       }
     }
     XCTAssertEqual(file, originalFile)
+    var combined = [UInt8](repeating: 0xa5, count: 32) + staged
+    let originalCombined = combined
+    var firstLate = [UInt8](repeating: 0xa5, count: 20)
+    try file.withUnsafeBytes { bytes in
+      guard case .template(let template) = try XCTUnwrap(inspectImageTLS(image, file: bytes))
+      else { XCTFail("missing TLS template"); return }
+      combined.withUnsafeMutableBytes { shared in
+        let loaded = UnsafeRawBufferPointer(rebasing: UnsafeRawBufferPointer(shared)[32...])
+        let overlappingTail = UnsafeMutableRawBufferPointer(rebasing: shared[..<4144])
+        firstLate.withUnsafeMutableBytes { first in
+          let destinations = [first, overlappingTail]
+          XCTAssertFalse(destinations.withUnsafeBufferPointer {
+            initializeLateTLSBlocks(
+              template, image: image, file: bytes, relocatedImage: loaded, destinations: $0)
+          })
+        }
+      }
+    }
+    XCTAssertEqual(firstLate, [UInt8](repeating: 0xa5, count: 20))
+    XCTAssertEqual(combined, originalCombined)
     var first = [UInt8](repeating: 0xa5, count: 20)
     var second = [UInt8](repeating: 0xa5, count: 20)
     try file.withUnsafeBytes { bytes in
