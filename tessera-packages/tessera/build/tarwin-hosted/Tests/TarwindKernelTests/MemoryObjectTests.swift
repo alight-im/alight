@@ -309,6 +309,68 @@ final class MemoryObjectTests: XCTestCase {
     }
   }
 
+
+  func testObjectInfoProducesMemoryTopic() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-info")
+    let options: UInt64 = 1 | 4 | 8 | 16
+    let memory = call(kernel, process, TarwinCall.memoryCreate, [page * 2, options]).first
+    XCTAssertNotEqual(memory, 0)
+    let out = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 64))
+    func readInfo() -> (size: UInt64, committed: UInt64, options: UInt32, policy: UInt32, object: UInt64, parent: UInt64, reserved: UInt64)? {
+      out.withUnsafeMutableBytes { bytes in for i in 0..<64 { bytes[i] = 0xff } }
+      let result = call(kernel, process, TarwinCall.objectInfo,
+        [memory, UInt64(TarwinKind.memory), 1, out.address, 48])
+      guard result.code == 0, result.first == 48 else { return nil }
+      return out.withUnsafeMutableBytes { bytes in
+        (bytes.load(fromByteOffset: 0, as: UInt64.self),
+          bytes.load(fromByteOffset: 8, as: UInt64.self),
+          bytes.load(fromByteOffset: 16, as: UInt32.self),
+          bytes.load(fromByteOffset: 20, as: UInt32.self),
+          bytes.load(fromByteOffset: 24, as: UInt64.self),
+          bytes.load(fromByteOffset: 32, as: UInt64.self),
+          bytes.load(fromByteOffset: 40, as: UInt64.self))
+      }
+    }
+    let initial = try XCTUnwrap(readInfo())
+    XCTAssertEqual(initial.size, page * 2)
+    XCTAssertEqual(initial.committed, 0)
+    XCTAssertEqual(initial.options, UInt32(options))
+    XCTAssertEqual(initial.policy, 0)
+    XCTAssertNotEqual(initial.object, 0)
+    XCTAssertEqual(initial.parent, 0)
+    XCTAssertEqual(initial.reserved, 0)
+
+    let input = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 1))
+    input.withUnsafeMutableBytes { $0[0] = 42 }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite, [memory, 0, input.address, 1]).code, 0)
+    let committed = try XCTUnwrap(readInfo())
+    XCTAssertEqual(committed.committed, page)
+    XCTAssertEqual(committed.object, initial.object)
+
+    let slice = call(kernel, process, TarwinCall.memorySlice, [memory, 0, page, 1])
+    XCTAssertEqual(slice.code, 0)
+    let childOut = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 48))
+    let childResult = call(kernel, process, TarwinCall.objectInfo,
+      [slice.first, UInt64(TarwinKind.memory), 1, childOut.address, 48])
+    XCTAssertEqual(childResult.code, 0)
+    childOut.withUnsafeMutableBytes { bytes in
+      XCTAssertEqual(bytes.load(fromByteOffset: 0, as: UInt64.self), page)
+      XCTAssertEqual(bytes.load(fromByteOffset: 16, as: UInt32.self), 4 | 16)
+      XCTAssertEqual(bytes.load(fromByteOffset: 32, as: UInt64.self), initial.object)
+    }
+
+    let small = call(kernel, process, TarwinCall.objectInfo,
+      [memory, UInt64(TarwinKind.memory), 1, out.address, 47])
+    XCTAssertEqual(small.code, 7)
+    XCTAssertEqual(small.detail, 48)
+    XCTAssertEqual(call(kernel, process, TarwinCall.objectInfo,
+      [memory, UInt64(TarwinKind.thread), 1, out.address, 48]).code, 10)
+    XCTAssertEqual(call(kernel, process, TarwinCall.objectInfo,
+      [memory, UInt64(TarwinKind.memory), 2, out.address, 48]).code, 10)
+  }
+
   func testMapValidationAndRights() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
