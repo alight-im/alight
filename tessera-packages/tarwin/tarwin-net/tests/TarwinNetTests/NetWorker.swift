@@ -617,3 +617,34 @@ final class NetWorkerSignalTests: XCTestCase {
     XCTAssertEqual(reports.count, count)
   }
 }
+
+// MARK: - stream IP emission options
+
+final class NetWorkerStreamEmissionOptionTests: XCTestCase {
+  private let clientBits: UInt64 = 1 << 1
+
+  func testStreamHopLimitAndDscpReachInitialSynAndLivePath() {
+    let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) })
+    _ = worker.createEndpoint(koid: 70)
+    worker.setHopLimit(70, 9)
+    worker.setDscp(70, 46)
+    guard
+      case .success(let connection) = worker.connectEndpoint(
+        70, remote: [10, 0, 0, 2], remotePort: 80, localPort: 9996,
+        initialSequence: 1000, receiveBytes: 4096, retries: 3,
+        entitlements: clientBits, at: 0)
+    else { return XCTFail("connect refused") }
+    let frames = worker.drainDriver()
+    guard let syn = frames.first else { return XCTFail("connect emitted no SYN") }
+    XCTAssertEqual(syn.bytes[8], 9)
+    XCTAssertEqual(syn.bytes[1], 46 << 2)
+    // Live mutation reaches the connection path every later encode uses.
+    worker.setHopLimit(70, 5)
+    worker.setDscp(70, 1)
+    let observed = worker.pump.withConnectionAccess(connection) { ($0.path.hops, $0.path.dscp) }
+    XCTAssertEqual(observed?.0, 5)
+    XCTAssertEqual(observed?.1, 1)
+    XCTAssertEqual(worker.hopLimit(70), 5)
+    XCTAssertEqual(worker.dscp(70), 1)
+  }
+}

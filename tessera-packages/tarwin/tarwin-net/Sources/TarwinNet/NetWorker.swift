@@ -423,7 +423,8 @@ public final class NetWorker {
     guard !portConflict(koid, local: local, port: localPort) else { return .failure(.addressInUse) }
     guard
       let path = TcpPath(
-        local: local, remote: remote, localPort: localPort, remotePort: remotePort, mtu: 1500)
+        local: local, remote: remote, localPort: localPort, remotePort: remotePort, mtu: 1500,
+        hops: hopLimits[koid] ?? 64, dscp: dscpMarks[koid] ?? 0)
     else { return .failure(.invalidTuple) }
     guard
       let connection = TcpConnection(
@@ -1071,6 +1072,7 @@ public final class NetWorker {
 
   public func setDscp(_ koid: UInt64, _ dscp: UInt8) {
     dscpMarks[koid] = dscp
+    applyPathEmission(koid)
   }
 
   public func dscp(_ koid: UInt64) -> UInt8 {
@@ -1083,6 +1085,23 @@ public final class NetWorker {
 
   public func setHopLimit(_ koid: UInt64, _ hops: UInt8) {
     hopLimits[koid] = hops
+    applyPathEmission(koid)
+  }
+
+  /// Live stream mutation for Ttl/HopLimit and TypeOfService. Multipath
+  /// sessions apply the endpoint's marking to every attached subflow; a
+  /// single-path stream is exactly its one connection. Unbound endpoints
+  /// use the stored values when connect constructs the path.
+  private func applyPathEmission(_ koid: UInt64) {
+    guard case .stream(let connection, let session)? = endpoints[koid] else { return }
+    let hops = hopLimits[koid] ?? 64
+    let dscp = dscpMarks[koid] ?? 0
+    let connections = session.map { pump.sessionConnections($0) } ?? [connection]
+    for id in connections {
+      _ = pump.withConnectionAccess(id) { connection in
+        connection.setPathEmission(hops: hops, dscp: dscp)
+      }
+    }
   }
 
   public func hopLimit(_ koid: UInt64) -> UInt8 {
