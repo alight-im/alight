@@ -54,7 +54,9 @@ quiet-time policy across worker generations remains a composition concern.
    active and passive opens with silent fallback; the DSS data plane runs
    on the first subflow with table-driven mappings (retransmissions
    rebind), SYN-relative subflow sequence numbers, DATA_FIN lifecycle,
-   and windowed 32/64-bit expansion. The MP_CAPABLE SYN occupies the
+   and windowed 32/64-bit expansion. Standalone DATA_FIN uses subflow
+   sequence zero in both the wire mapping and its checksum, and invalid
+   nonzero standalone mappings are rejected. The MP_CAPABLE SYN occupies the
    initial data sequence position. A one-segment initial MP_CAPABLE data
    mapping is validated and transferred during passive session adoption;
    its Data ACK is emitted at promotion and retried after egress rejection.

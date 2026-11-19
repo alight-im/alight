@@ -54,7 +54,7 @@ final class MpPipeTests: XCTestCase {
     _ c: inout TcpConnection, seq: UInt32, dsn: UInt64, payload: [UInt8], fin: Bool = false, at: UInt64
   ) {
     let dss = DssOption(
-      dataAck: nil, dataSequence: dsn, subflowSequence: seq &- 70,
+      dataAck: nil, dataSequence: dsn, subflowSequence: fin && payload.isEmpty ? 0 : seq &- 70,
       dataLevelLength: UInt16(payload.count + (fin ? 1 : 0)), checksum: nil, dataFin: fin)
     let body = dss.encode(ack64: false, dsn64: true)
     var options: [UInt8] = [30, UInt8(2 + body.count)] + body
@@ -110,6 +110,7 @@ final class MpPipeTests: XCTestCase {
     XCTAssertTrue(fin.dataFin)
     XCTAssertEqual(fin.dataSequence, clientIdsn &+ 3)
     XCTAssertEqual(fin.dataLevelLength, 1)
+    XCTAssertEqual(fin.subflowSequence, 0)
   }
 
   func testInitialMappingWaitsForFirstSubflowUnderBackpressure() {
