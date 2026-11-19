@@ -9,6 +9,29 @@ import Testing
   nonisolated(unsafe) private var failAt: UInt8 = 0
   nonisolated(unsafe) private var calls: [UInt8] = []
 
+  @Test func firmwareLogStorageRejectsScratchAliasingAndOverflow() {
+    let pointer = UnsafeRawPointer(bitPattern: 0x2000)
+    #expect(disjointFirmwareStorage(0x1000, 0x1000, pointer, 32))
+    #expect(!disjointFirmwareStorage(0x1000, 0x1001, pointer, 32))
+    #expect(!disjointFirmwareStorage(0x1000, 0x1000, .init(bitPattern: 0x0fff), 2))
+    #expect(!disjointFirmwareStorage(UInt64.max - 3, 4, pointer, 32))
+    #expect(!disjointFirmwareStorage(0x1000, 0x1000, .init(bitPattern: UInt.max - 3), 4))
+    #expect(disjointFirmwareStorage(0x1000, 0x1000, nil, 0))
+    var mapBytes = [UInt8](repeating: 0, count: 64)
+    let regions = [FirmwareRegion.empty]
+    mapBytes.withUnsafeMutableBytes { map in
+      regions.withUnsafeBufferPointer { regionView in
+        let mapBase = UInt64(UInt(bitPattern: map.baseAddress!))
+        let regionBase = UInt64(UInt(bitPattern: regionView.baseAddress!))
+        #expect(!disjointFirmwareLogBuffers(base: mapBase, length: 64, map: map, regions: regionView))
+        #expect(!disjointFirmwareLogBuffers(
+          base: regionBase, length: UInt64(MemoryLayout<FirmwareRegion>.stride),
+          map: map, regions: regionView))
+        #expect(disjointFirmwareLogBuffers(base: 0x1000, length: 64, map: map, regions: regionView))
+      }
+    }
+  }
+
   @Test func firmwareLogViewIsBoundedByTheReservedOutput() {
     let length = (16 << 20) + 4096
     let memory = UnsafeMutableRawPointer.allocate(byteCount: length, alignment: 4096)
