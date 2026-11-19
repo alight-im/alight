@@ -1,8 +1,10 @@
 import Foundation
 import XCTest
 import TarwinArchHosted
+import TarwinObjectCalls
 import TarwinSched
 import TarwinSyscall
+import TarwinTaskProtocol
 import TarwinTime
 @testable import TarwindKernel
 
@@ -68,6 +70,50 @@ final class KernelTests: XCTestCase {
     guard case .userInitiated = hostedThreadSchedulingPolicy(3, threadID: 1) else { return XCTFail() }
     guard case .interactive = hostedThreadSchedulingPolicy(4, threadID: 1) else { return XCTFail() }
     guard case .interactive = hostedThreadSchedulingPolicy(5, threadID: 1) else { return XCTFail() }
+  }
+  func testLiveSchedulingPreflightsAndCommitsOnlyAfterHostAcceptance() {
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: HostedSchedulerMachine())
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
+    XCTAssertNotNil(heart.wake(1, now: 0))
+    let tooLarge = ThreadOperation.setRealtime(period: 1_000, computation: 950, constraint: 1_000)
+    var calls = 0
+    XCTAssertEqual(applyHostedThreadScheduling(
+      &heart, threadID: 1, now: 0, operation: tooLarge
+    ) { _ in calls += 1; return true }, .denied)
+    XCTAssertEqual(calls, 0)
+    XCTAssertEqual(heart.cpu.deadlineUsedPpb, 0)
+
+    let realtime = ThreadOperation.setRealtime(period: 1_000, computation: 200, constraint: 500)
+    XCTAssertEqual(applyHostedThreadScheduling(
+      &heart, threadID: 1, now: 0, operation: realtime
+    ) { command in
+      guard case .setThreadPolicy(id: 1, policy: 1, periodNanos: 1_000,
+        computationNanos: 200, constraintNanos: 500) = command else {
+        XCTFail("realtime parameters were not forwarded")
+        return false
+      }
+      return false
+    }, .denied)
+    XCTAssertEqual(heart.cpu.deadlineUsedPpb, 0)
+    XCTAssertEqual(applyHostedThreadScheduling(
+      &heart, threadID: 1, now: 0, operation: realtime
+    ) { _ in true }, .ok)
+    XCTAssertEqual(heart.cpu.deadlineUsedPpb, 200_000_000)
+    XCTAssertEqual(applyHostedThreadScheduling(
+      &heart, threadID: 1, now: 0, operation: .setQos(1)
+    ) { _ in false }, .denied)
+    XCTAssertEqual(heart.cpu.deadlineUsedPpb, 200_000_000)
+    XCTAssertEqual(applyHostedThreadScheduling(
+      &heart, threadID: 1, now: 0, operation: .setQos(1)
+    ) { command in
+      guard case .setThreadPolicy(id: 1, policy: 5, periodNanos: 0,
+        computationNanos: 0, constraintNanos: 0) = command else {
+        XCTFail("utility policy was not forwarded")
+        return false
+      }
+      return true
+    }, .ok)
+    XCTAssertEqual(heart.cpu.deadlineUsedPpb, 0)
   }
   func testEmptyRegistryUnknownCallAndInvalidMemory() throws {
     let kernel = try boot(RecordingHost())

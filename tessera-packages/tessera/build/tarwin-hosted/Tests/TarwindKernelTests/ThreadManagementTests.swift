@@ -161,6 +161,61 @@ final class ThreadManagementTests: XCTestCase {
     }
   }
 
+  func testIndeterminateHostPolicyStopsAndRetiresProcessThreads() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "policy-failure")
+    let first = try XCTUnwrap(seedThread(kernel, process))
+    let second = try XCTUnwrap(seedThread(kernel, process))
+    let firstRecord = try XCTUnwrap(registration(kernel, first.thread))
+    let secondRecord = try XCTUnwrap(registration(kernel, second.thread))
+    kernel.state.lock.withLock {
+      let state = kernel.state
+      state.failHostedPolicyTransport(process, error: .unsupported) { .success(()) }
+      XCTAssertTrue(firstRecord.terminated)
+      XCTAssertTrue(secondRecord.terminated)
+      XCTAssertNil(state.processes[process])
+      XCTAssertNil(state.schedulerHeart.serviceTime(first.thread, now: state.now().monotonic))
+      XCTAssertNil(state.schedulerHeart.serviceTime(second.thread, now: state.now().monotonic))
+    }
+  }
+
+  func testFailedHostTerminationStopsKernel() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "policy-failure-stop")
+    let seeded = try XCTUnwrap(seedThread(kernel, process))
+    let record = try XCTUnwrap(registration(kernel, seeded.thread))
+    kernel.state.lock.withLock {
+      kernel.state.failHostedPolicyTransport(process, error: .unsupported) {
+        .failure(.unsupported)
+      }
+      XCTAssertTrue(kernel.state.stopped)
+      XCTAssertFalse(record.terminated)
+    }
+  }
+
+  func testIndeterminateHostPolicyCancelsPendingThreadSleep() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "policy-failure-wait")
+    let seeded = try XCTUnwrap(seedThread(kernel, process))
+    var registers = TarwinCallRegisters(
+      number: TarwinCall.threadSleep, arguments: CallRegisters(.max),
+      threadID: seeded.thread)
+    guard case .blocked = kernel.gate.call(process: process, registers: &registers) else {
+      return XCTFail("sleep did not block")
+    }
+    kernel.state.lock.withLock {
+      let state = kernel.state
+      XCTAssertEqual(state.pending.count, 1)
+      state.failHostedPolicyTransport(process, error: .unsupported) { .success(()) }
+      XCTAssertTrue(state.pending.isEmpty)
+      XCTAssertNil(state.processes[process])
+      XCTAssertNil(state.schedulerHeart.serviceTime(seeded.thread, now: state.now().monotonic))
+    }
+  }
+
   func testSetQosRealtimeRequiresEntitlement() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
@@ -195,6 +250,29 @@ final class ThreadManagementTests: XCTestCase {
     XCTAssertEqual(policy?.period, 1_000_000)
     XCTAssertEqual(policy?.computation, 100_000)
     XCTAssertEqual(policy?.constraint, 500_000)
+  }
+
+  func testRealtimePolicyRespectsJobQosCeiling() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "realtime-ceiling")
+    setRealtimeGrant(kernel, process, true)
+    let seeded = try XCTUnwrap(seedThread(kernel, process))
+    let tightened = kernel.state.lock.withLock {
+      let tree = kernel.state.jobTree
+      guard var limits = tree.pointee.policy(tree.pointee.root) else { return false }
+      limits.maxQos = 4
+      return tree.pointee.tighten(tree.pointee.root, to: limits)
+    }
+    XCTAssertTrue(tightened)
+    XCTAssertEqual(call(kernel, process, 0, TarwinCall.threadSetRealtime,
+      [seeded.handle, 1_000_000, 100_000, 500_000]).code, 4)
+    let record = try XCTUnwrap(registration(kernel, seeded.thread))
+    XCTAssertEqual(record.qos, 2)
+    XCTAssertNil(record.realtimePolicy)
+    XCTAssertEqual(kernel.state.lock.withLock {
+      kernel.state.schedulerHeart.cpu.deadlineUsedPpb
+    }, 0)
   }
 
   func testManagementRejectsWrongRightsAndUnknownThreads() throws {
