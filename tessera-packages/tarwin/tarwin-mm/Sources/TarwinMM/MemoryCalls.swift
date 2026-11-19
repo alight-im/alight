@@ -1144,21 +1144,17 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     guard length != 0, length % pageSize == 0, alignment != 0,
       alignment % pageSize == 0, alignment & (alignment - 1) == 0
     else { return memoryCallError(1) }
-    // Scanning for length + alignment - pageSize guarantees an aligned
-    // length-window inside the gap; the reservation records exactly the
-    // window, leaving the rest of the gap free.
-    guard length <= UInt64.max - alignment else { return memoryCallError(1) }
-    let scan = length + alignment - pageSize
     let remainder = hint % alignment
     let increment = remainder == 0 ? 0 : alignment - remainder
     let (floor, overflow) = hint.addingReportingOverflow(increment)
     guard !overflow else { return memoryCallError(1) }
-    guard let fit = context.withCallerSpace({ $0.firstFit(size: scan, floor: floor) })
+    guard let fit = context.withCallerSpace({
+      $0.firstFit(size: length, floor: floor, alignment: alignment)
+    })
     else { return memoryCallError(30) }
-    let aligned = fit % alignment == 0 ? fit : fit + alignment - fit % alignment
-    let reserved = context.withCallerSpace { $0.reserve(base: aligned, size: length) }
+    let reserved = context.withCallerSpace { $0.reserve(base: fit, size: length) }
     guard reserved else { return memoryCallError(30) }
-    return CallResult(status: 0, first: aligned)
+    return CallResult(status: 0, first: fit)
   }
 
   private func query(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {

@@ -563,6 +563,36 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(reused.first, first.first)
   }
 
+  func testReserveUsesExactAlignedGaps() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    let page: UInt64 = 4096
+    let base = UInt64(1) << 43
+    context.withCallerSpace { space in
+      XCTAssertTrue(space.reserve(base: base + page, size: page))
+      XCTAssertTrue(space.reserve(base: base + 3 * page, size: page))
+    }
+    var provider = MemorySyncCalls(context)
+    let first = invoke(&provider, TarwinCall.memoryReserve, [page, 2 * page, base])
+    let second = invoke(&provider, TarwinCall.memoryReserve, [page, 2 * page, base])
+    XCTAssertEqual(first.status, 0)
+    XCTAssertEqual(first.first, base)
+    XCTAssertEqual(second.status, 0)
+    XCTAssertEqual(second.first, base + 2 * page)
+    context.withCallerSpace { space in
+      XCTAssertEqual(space.queryReservation(base)?.size, page)
+      XCTAssertEqual(space.queryReservation(base + 2 * page)?.size, page)
+      XCTAssertEqual(space.queryReservation(base + 3 * page)?.size, page)
+      XCTAssertEqual(
+        space.firstFit(
+          size: page, floor: base + 4 * page, guardBefore: page, guardAfter: page, alignment: 4 * page),
+        base + 8 * page)
+    }
+  }
+
   func testUnmapReleasesOnlyCoveredReservationAndCountsMappingsBehindGaps() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext() else {

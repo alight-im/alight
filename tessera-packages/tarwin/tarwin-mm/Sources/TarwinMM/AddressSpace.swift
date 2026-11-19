@@ -632,19 +632,30 @@ public struct UserAddressSpace: ~Copyable {
   }
 
   /// Find a gap for the mapping and its guards at or above `floor`. The
-  /// returned address identifies the mapping, not the lower guard.
+  /// returned mapping base, rather than the lower guard, is aligned.
   public borrowing func firstFit(
-    size: UInt64, floor: UInt64, guardBefore: UInt64 = 0, guardAfter: UInt64 = 0
+    size: UInt64, floor: UInt64, guardBefore: UInt64 = 0, guardAfter: UInt64 = 0,
+    alignment: UInt64? = nil
   ) -> UInt64? {
     let (sizeWithBefore, beforeOverflow) = size.addingReportingOverflow(guardBefore)
     let (guardedSize, afterOverflow) = sizeWithBefore.addingReportingOverflow(guardAfter)
+    let alignment = alignment ?? pageSize
     guard size != 0, !beforeOverflow, !afterOverflow,
+      alignment >= pageSize, alignment & (alignment - 1) == 0,
       alignedTo(floor, alignment: pageSize), alignedTo(size, alignment: pageSize),
       alignedTo(guardBefore, alignment: pageSize), alignedTo(guardAfter, alignment: pageSize),
       validExtent(floor, length: guardedSize),
       userRegion(floor, length: guardedSize, pageSize: pageSize, userBits: userBits) != 0
     else { return nil }
-    var candidate = floor
+    func alignedCandidate(_ start: UInt64) -> UInt64? {
+      let (mappingBase, baseOverflow) = start.addingReportingOverflow(guardBefore)
+      guard !baseOverflow else { return nil }
+      let remainder = mappingBase % alignment
+      let increment = remainder == 0 ? 0 : alignment - remainder
+      let (result, overflow) = start.addingReportingOverflow(increment)
+      return overflow ? nil : result
+    }
+    guard var candidate = alignedCandidate(floor) else { return nil }
     while validExtent(candidate, length: guardedSize)
       && userRegion(candidate, length: guardedSize, pageSize: pageSize, userBits: userBits) != 0
     {
@@ -666,11 +677,8 @@ public struct UserAddressSpace: ~Copyable {
         }
       }
       if !blocked { return candidate + guardBefore }
-      // Every mapping and reservation extent ends page-aligned, so the skip
-      // target is already aligned; a non-advancing scan means the extent is
-      // unrepresentable and the guard above has already rejected it.
-      if skip <= candidate { return nil }
-      candidate = skip
+      guard skip > candidate, let next = alignedCandidate(skip) else { return nil }
+      candidate = next
     }
     return nil
   }
