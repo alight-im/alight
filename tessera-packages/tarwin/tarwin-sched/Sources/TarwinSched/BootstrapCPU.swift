@@ -626,10 +626,6 @@ extension BootstrapCPU {
     }
   }
 
-  mutating func blocked(_ loan: Donation) -> Bool {
-    outstanding(loan) && slots[loan.source].state == .sleeping
-  }
-
   public mutating func reply(_ loan: Donation, now: UInt64, deliver: () -> Bool) -> Bool {
     guard active == loan.source, outstanding(loan), account(now), deliver() else { return false }
     restore(loan, now: now)
