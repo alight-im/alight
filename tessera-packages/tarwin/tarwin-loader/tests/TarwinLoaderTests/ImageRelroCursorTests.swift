@@ -2,6 +2,29 @@ import XCTest
 @testable import TarwinLoader
 
 final class ImageRelroCursorTests: XCTestCase {
+  func testRealELFLoadAndRelroGeometry() throws {
+    let url = try XCTUnwrap(Bundle.module.url(
+      forResource: "dispatch-fields-aarch64", withExtension: "elf", subdirectory: "Fixtures"))
+    let file = Array(try Data(contentsOf: url))
+    try file.withUnsafeBytes { bytes in
+      let image = try XCTUnwrap(inspectLayout(
+        bytes, target: ElfMachine.aarch64, addressLimit: 1 << 32,
+        finalized: false, requiresEntry: true, requiresLoaderRecords: true))
+      var loads = try XCTUnwrap(ImageLoadCursor(image, file: bytes, addressLimit: 1 << 32))
+      XCTAssertEqual(loads.next()?.virtualAddress, 0x4000)
+      XCTAssertEqual(loads.next()?.virtualAddress, 0x8000)
+      XCTAssertEqual(loads.next()?.virtualAddress, 0xc000)
+      XCTAssertNil(loads.next())
+      var relro = try XCTUnwrap(ImageRelroCursor(image, file: bytes, addressLimit: 1 << 32))
+      let range = try XCTUnwrap(relro.next())
+      XCTAssertEqual(range.address, 0x8000)
+      XCTAssertEqual(range.fileOffset, 0x8000)
+      XCTAssertEqual(range.memoryBytes, 0x38)
+      XCTAssertEqual(range.fileBytes, 0x38)
+      XCTAssertNil(relro.next())
+    }
+  }
+
   func testValidatesEveryRelroRangeAgainstLoadMappings() throws {
     var file = [UInt8](repeating: 0, count: 12_288)
     func put(_ value: UInt64, at: Int, count: Int) {
