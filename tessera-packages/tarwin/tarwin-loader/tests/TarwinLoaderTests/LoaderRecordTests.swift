@@ -56,6 +56,65 @@ private struct TestStorageSigner: StoragePointerSigner {
 }
 
 final class LoaderRecordTests: XCTestCase {
+  func testPlainRelocationsAndBindingsRejectAliasedInputs() throws {
+    let text = recordText(Array("symbol".utf8))
+    var records = Records()
+    records.tables = [
+      le(0, 8), le(8, 8) + le(0x1234_5678, 4),
+      le(16, 8) + [0, 0] + [UInt8](repeating: 1, count: 16) + le(0x1234_5678, 4) + text + text,
+      le(24, 8) + le(7, 2), [], le(32, 8) + le(0, 8), le(0, 4), [],
+    ]
+    records.counts = [1, 1, 1, 1, 0, 1, 1, 0]
+    let section = records.serialized()
+    let directory = try XCTUnwrap(readRecords(section))
+    let values: [UInt64] = [0x4000]
+    let bindings = [ResolvedRuntimeBinding(identifier: 7, address: 0x4000)]
+    func rejects(_ operation: (UnsafeRawBufferPointer, UnsafeMutableRawBufferPointer) -> Bool) {
+      var storage = section + [UInt8](repeating: 0, count: 512)
+      let before = storage
+      let result = storage.withUnsafeMutableBytes { memory in
+        operation(.init(rebasing: memory[..<section.count]), memory)
+      }
+      XCTAssertFalse(result)
+      XCTAssertEqual(storage, before)
+    }
+    rejects { applyRelativeRelocations(directory, section: $0, memory: $1, imageBase: 0) }
+    rejects { applyPlainAuthenticatedRelocations(
+      directory, section: $0, memory: $1, imageBase: 0, machine: ElfMachine.x64) }
+    rejects { applyTLSOffsets(directory, section: $0, memory: $1, blockOffset: 0) }
+    rejects { bytes, memory in
+      values.withUnsafeBufferPointer {
+        applyPlainImportBindings(
+          directory, section: bytes, memory: memory, machine: ElfMachine.x64, addresses: $0)
+      }
+    }
+    rejects { bytes, memory in
+      bindings.withUnsafeBufferPointer {
+        applyPlainRuntimeBindings(
+          directory, section: bytes, memory: memory, machine: ElfMachine.x64, bindings: $0)
+      }
+    }
+    var words = [UInt64](repeating: 0x4000, count: 16)
+    XCTAssertFalse(section.withUnsafeBytes { bytes in
+      words.withUnsafeMutableBufferPointer { buffer in
+        applyPlainImportBindings(
+          directory, section: bytes, memory: .init(buffer), machine: ElfMachine.x64,
+          addresses: .init(start: buffer.baseAddress, count: 1))
+      }
+    })
+    XCTAssertEqual(words, [UInt64](repeating: 0x4000, count: 16))
+    var runtimeStorage = [ResolvedRuntimeBinding](
+      repeating: .init(identifier: 7, address: 0x4000), count: 8)
+    XCTAssertFalse(section.withUnsafeBytes { bytes in
+      runtimeStorage.withUnsafeMutableBufferPointer { buffer in
+        applyPlainRuntimeBindings(
+          directory, section: bytes, memory: .init(buffer), machine: ElfMachine.x64,
+          bindings: .init(start: buffer.baseAddress, count: 1))
+      }
+    })
+    XCTAssertEqual(runtimeStorage.map(\.address), [UInt64](repeating: 0x4000, count: 8))
+  }
+
   func testArmAuthenticatedRelocationsStageBeforeWriting() throws {
     var records = Records()
     records.tables = [[], le(8, 8) + le(0x1234_5678, 4) + le(24, 8) + le(0x1234_5678, 4),
