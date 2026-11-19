@@ -228,6 +228,17 @@ final class TarwinSchedTests: XCTestCase {
         demand: 0, haveEfficiency: true)
     })
 
+    var utilization = ClusterUtilization()
+    XCTAssertEqual(utilization.charge(busyNS: 400, elapsedNS: 1_000), 400_000_000)
+    XCTAssertEqual(utilization.charge(busyNS: 400, elapsedNS: 1_000), 400_000_000)
+    XCTAssertEqual(utilization.charge(busyNS: 0, elapsedNS: 1_000), 300_000_000)
+    XCTAssertEqual(utilization.charge(busyNS: 1_000, elapsedNS: 1_000), 475_000_000)
+    var longWindow = ClusterUtilization()
+    XCTAssertEqual(longWindow.charge(busyNS: .max / 2, elapsedNS: .max / 2 + 1), 999_999_999)
+    XCTAssertNil(utilization.charge(busyNS: 2, elapsedNS: 1))
+    XCTAssertNil(utilization.charge(busyNS: 0, elapsedNS: 0))
+    XCTAssertEqual(utilization.ppb, 475_000_000)
+
     let critical = PreemptionCriticalSection(kind: .spinlock, enteredAt: 100)
     XCTAssertEqual(critical.status(exitedAt: 20_100), .withinBudget)
     XCTAssertEqual(critical.status(exitedAt: 20_101), .exceeded)
