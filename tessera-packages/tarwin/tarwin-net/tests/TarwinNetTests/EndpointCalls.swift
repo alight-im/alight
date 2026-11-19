@@ -913,6 +913,103 @@ final class EndpointDatagramProviderTests: XCTestCase {
     XCTAssertEqual(Int(source[4]) | Int(source[5]) << 8, 9091)
   }
 
+  func testSendToMoreCorksIntoOneDatagram() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    func pass(_ tick: UInt64) {
+      ctx.worker.runPass(at: tick)
+      for frame in ctx.worker.drainDriver() {
+        _ = ctx.worker.pump.publishLoopback(frame.bytes)
+      }
+    }
+    let receiver = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1000] = netAddress(0, 9094, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [receiver.first, 0x1000])
+    let sender = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1100] = netAddress(0, 9095, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [sender.first, 0x1100])
+    ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 64)
+    ctx.userMemory[0x5100] = [UInt8](repeating: 0, count: 32)
+    ctx.userMemory[0x6000] = vector([(0x5000, 48)])
+    _ = invoke(TarwinCall.endpointReceiveFrom, [receiver.first, 0x6000, 1, 0x5100, 0, 55, 811])
+    ctx.userMemory[0x7000] = Array("cork-".utf8)
+    ctx.userMemory[0x7100] = Array("joined".utf8)
+    ctx.userMemory[0x7200] = vector([(0x7000, 5)])
+    ctx.userMemory[0x7300] = vector([(0x7100, 6)])
+    ctx.userMemory[0x2000] = netAddress(0, 9094, [127, 0, 0, 1])
+    XCTAssertEqual(
+      invoke(TarwinCall.endpointSendTo, [sender.first, 0x7200, 1, 0x2000, 2, 55, 812]).status, 0)
+    for tick: UInt64 in 1...5 { pass(tick) }
+    guard let firstCompletion = ctx.completions.first(where: { $0.key == 812 }) else {
+      return XCTFail("no corked send completion")
+    }
+    XCTAssertEqual(firstCompletion.error, 0)
+    XCTAssertEqual(firstCompletion.result0, 5)
+    XCTAssertNil(ctx.completions.first(where: { $0.key == 811 }))
+    XCTAssertEqual(
+      invoke(TarwinCall.endpointSendTo, [sender.first, 0x7300, 1, 0x2000, 0, 55, 813]).status, 0)
+    for tick: UInt64 in 6...25 { pass(tick) }
+    guard let receiveCompletion = ctx.completions.first(where: { $0.key == 811 }) else {
+      return XCTFail("no corked receive completion")
+    }
+    XCTAssertEqual(receiveCompletion.error, 0)
+    XCTAssertEqual(receiveCompletion.result0, 11)
+    XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(11)), Array("cork-joined".utf8))
+  }
+
+  func testSendToMoreRejectsDestinationChangeAndPreservesCork() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    func pass(_ tick: UInt64) {
+      ctx.worker.runPass(at: tick)
+      for frame in ctx.worker.drainDriver() {
+        _ = ctx.worker.pump.publishLoopback(frame.bytes)
+      }
+    }
+    let receiver = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1000] = netAddress(0, 9096, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [receiver.first, 0x1000])
+    let sender = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1100] = netAddress(0, 9097, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [sender.first, 0x1100])
+    ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 64)
+    ctx.userMemory[0x5100] = [UInt8](repeating: 0, count: 32)
+    ctx.userMemory[0x6000] = vector([(0x5000, 32)])
+    _ = invoke(TarwinCall.endpointReceiveFrom, [receiver.first, 0x6000, 1, 0x5100, 0, 55, 821])
+    ctx.userMemory[0x7000] = Array("abc".utf8)
+    ctx.userMemory[0x7100] = Array("bad".utf8)
+    ctx.userMemory[0x7200] = Array("def".utf8)
+    ctx.userMemory[0x7800] = vector([(0x7000, 3)])
+    ctx.userMemory[0x7900] = vector([(0x7100, 3)])
+    ctx.userMemory[0x7a00] = vector([(0x7200, 3)])
+    ctx.userMemory[0x2000] = netAddress(0, 9096, [127, 0, 0, 1])
+    ctx.userMemory[0x2100] = netAddress(0, 9098, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointSendTo, [sender.first, 0x7800, 1, 0x2000, 2, 55, 822])
+    _ = invoke(TarwinCall.endpointSendTo, [sender.first, 0x7900, 1, 0x2100, 2, 55, 823])
+    _ = invoke(TarwinCall.endpointSendTo, [sender.first, 0x7a00, 1, 0x2000, 0, 55, 824])
+    for tick: UInt64 in 1...25 { pass(tick) }
+    guard let rejected = ctx.completions.first(where: { $0.key == 823 }) else {
+      return XCTFail("no mismatched cork completion")
+    }
+    XCTAssertNotEqual(rejected.error, 0)
+    guard let received = ctx.completions.first(where: { $0.key == 821 }) else {
+      return XCTFail("no preserved cork receive")
+    }
+    XCTAssertEqual(received.error, 0)
+    XCTAssertEqual(received.result0, 6)
+    XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(6)), Array("abcdef".utf8))
+  }
+
   func testReceiveTruncationSetsAux() {
     let ctx = MockContext()
     ctx.setup()
@@ -1061,6 +1158,65 @@ final class EndpointManyProviderTests: XCTestCase {
     XCTAssertEqual(u64le(writtenReceive, 56 + 48), UInt64(second.count))
     // source @16 of first record: sender port 9101
     XCTAssertEqual(Int(writtenReceive[20]) | Int(writtenReceive[21]) << 8, 9101)
+  }
+}
+
+extension EndpointManyProviderTests {
+  func testSendManyMoreCorksBatchIntoOneDatagram() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    func pass(_ tick: UInt64) {
+      ctx.worker.runPass(at: tick)
+      for frame in ctx.worker.drainDriver() {
+        _ = ctx.worker.pump.publishLoopback(frame.bytes)
+      }
+    }
+    let receiver = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1000] = netAddress(0, 9102, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [receiver.first, 0x1000])
+    let sender = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1100] = netAddress(0, 9103, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [sender.first, 0x1100])
+    ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 64)
+    ctx.userMemory[0x5100] = [UInt8](repeating: 0, count: 32)
+    ctx.userMemory[0x6000] = vector([(0x5000, 48)])
+    _ = invoke(TarwinCall.endpointReceiveFrom, [receiver.first, 0x6000, 1, 0x5100, 0, 55, 911])
+    let first = Array("many-".utf8), second = Array("cork".utf8), third = Array("!".utf8)
+    ctx.userMemory[0x7000] = first
+    ctx.userMemory[0x7100] = second
+    ctx.userMemory[0x7200] = third
+    ctx.userMemory[0x7800] = vector([(0x7000, first.count)])
+    ctx.userMemory[0x7900] = vector([(0x7100, second.count)])
+    ctx.userMemory[0x7a00] = vector([(0x7200, third.count)])
+    let destination = netAddress(0, 9102, [127, 0, 0, 1])
+    ctx.userMemory[0x8000] = record(0x7800, 1, destination) + record(0x7900, 1, destination)
+    XCTAssertEqual(
+      invoke(TarwinCall.endpointSendMany, [sender.first, 0x8000, 2, 2, 55, 912]).status, 0)
+    for tick: UInt64 in 1...5 { pass(tick) }
+    guard let batch = ctx.completions.first(where: { $0.key == 912 }) else {
+      return XCTFail("no corked batch completion")
+    }
+    XCTAssertEqual(batch.error, 0)
+    XCTAssertEqual(batch.result0, 2)
+    XCTAssertNil(ctx.completions.first(where: { $0.key == 911 }))
+    // The final fragment uses the same destination through sendTo.
+    ctx.userMemory[0x2000] = destination
+    XCTAssertEqual(
+      invoke(TarwinCall.endpointSendTo, [sender.first, 0x7a00, 1, 0x2000, 0, 55, 913]).status, 0)
+    for tick: UInt64 in 6...25 { pass(tick) }
+    guard let completion = ctx.completions.first(where: { $0.key == 911 }) else {
+      return XCTFail("no corked batch receive")
+    }
+    XCTAssertEqual(completion.error, 0)
+    XCTAssertEqual(completion.result0, UInt64(first.count + second.count + third.count))
+    XCTAssertEqual(
+      Array(ctx.userMemory[0x5000]!.prefix(first.count + second.count + third.count)),
+      first + second + third)
   }
 }
 
