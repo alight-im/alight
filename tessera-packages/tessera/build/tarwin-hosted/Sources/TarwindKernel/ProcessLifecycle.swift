@@ -83,11 +83,7 @@ extension KernelState {
     }
     _ = record.execution.pointee.requestExit(
       TaskExit(.crashed, code: 0), tree: jobTree.pointee, stop: { _ in })
-    let waits = pending.values.filter { $0.process == process }
-    for wait in waits {
-      _ = queue(for: wait).pointee.finish(
-        wait.ticket, reason: .cancelled, change: { changed($0) })
-    }
+    guard cancelProcessWaits(process) else { return }
     let threads = threadObjects.filter { $0.value.process == process }.map { ($0.key, $0.value) }
     for (thread, registration) in threads where !registration.terminated {
       if record.hosted == nil, let service = schedulerHeart.serviceTime(thread, now: now().monotonic) {
@@ -106,6 +102,21 @@ extension KernelState {
     }
     synchronizeFootprint(record)
     cleanupProcessIfReady(process, terminateHosted: false)
+  }
+
+  @discardableResult
+  func cancelProcessWaits(_ process: TarwindProcessID) -> Bool {
+    let waits = pending.values.filter { $0.process == process }
+    for wait in waits {
+      guard queue(for: wait).pointee.finish(
+        wait.ticket, reason: .cancelled, change: { changed($0) })
+      else {
+        host.console("unable to cancel wait for process \(process.value)")
+        stopped = true
+        return false
+      }
+    }
+    return true
   }
 
   /// A successful task suspension freezes every guest thread before sampling;

@@ -46,7 +46,81 @@ private func readRecords(_ bytes: [UInt8]) -> LoaderDirectory? {
   bytes.withUnsafeBytes { inspectLoaderRecords($0, addressLimit: 4096) }
 }
 
+private struct TestStorageSigner: StoragePointerSigner {
+  var calls: [(UInt64, UInt64)] = []
+  var failAt: Int?
+  mutating func sign(target: UInt64, modifier: UInt64) -> UInt64? {
+    calls.append((target, modifier))
+    return calls.count == failAt ? nil : target ^ modifier
+  }
+}
+
 final class LoaderRecordTests: XCTestCase {
+  func testArmAuthenticatedRelocationsStageBeforeWriting() throws {
+    var records = Records()
+    records.tables = [[], le(8, 8) + le(0x1234_5678, 4) + le(24, 8) + le(0x1234_5678, 4),
+      [], [], [], [], le(0, 4), []]
+    records.counts = [0, 2, 0, 0, 0, 0, 1, 0]
+    let section = records.serialized()
+    let directory = try XCTUnwrap(readRecords(section))
+    var image = [UInt8](repeating: 0, count: 64)
+    image[8..<16] = le(16, 8)[...]
+    image[24..<32] = le(48, 8)[...]
+    let original = image
+    var work = [UInt8](repeating: 0, count: 16)
+    var signer = TestStorageSigner(failAt: 2)
+    func apply() -> Bool {
+      section.withUnsafeBytes { input in
+        image.withUnsafeMutableBytes { memory in
+          work.withUnsafeMutableBytes {
+            applyArmAuthenticatedRelocations(
+              directory, section: input, memory: memory, imageBase: 0x1000,
+              scratch: $0, signer: &signer)
+          }
+        }
+      }
+    }
+    XCTAssertFalse(apply())
+    XCTAssertEqual(image, original)
+    XCTAssertEqual(signer.calls.count, 2)
+    signer = TestStorageSigner()
+    XCTAssertTrue(apply())
+    XCTAssertEqual(signer.calls.map(\.0), [0x1010, 0x1030])
+    XCTAssertEqual(signer.calls.map(\.1), [0x5678_0000_0000_1008, 0x5678_0000_0000_1018])
+    XCTAssertEqual(Array(image[8..<16]), le(0x1010 ^ 0x5678_0000_0000_1008, 8))
+    XCTAssertEqual(Array(image[24..<32]), le(0x1030 ^ 0x5678_0000_0000_1018, 8))
+    image = original
+    image[24..<32] = le(.max, 8)[...]
+    let overflow = image
+    signer = TestStorageSigner()
+    XCTAssertFalse(apply())
+    XCTAssertTrue(signer.calls.isEmpty)
+    XCTAssertEqual(image, overflow)
+    image = original
+    var invalid = section
+    let tag = directory[.authenticated].bytes.lowerBound + 8
+    invalid[tag..<tag + 4] = [0, 0, 0, 0]
+    XCTAssertFalse(invalid.withUnsafeBytes { input in
+      image.withUnsafeMutableBytes { memory in
+        work.withUnsafeMutableBytes {
+          applyArmAuthenticatedRelocations(
+            directory, section: input, memory: memory, imageBase: 0x1000,
+            scratch: $0, signer: &signer)
+        }
+      }
+    })
+    XCTAssertTrue(signer.calls.isEmpty)
+    XCTAssertEqual(image, original)
+    XCTAssertFalse(section.withUnsafeBytes { input in
+      image.withUnsafeMutableBytes { memory in
+        applyArmAuthenticatedRelocations(
+          directory, section: input, memory: memory, imageBase: 0x1000,
+          scratch: .init(rebasing: memory[32..<48]), signer: &signer)
+      }
+    })
+    XCTAssertEqual(image, original)
+  }
+
   func testRuntimeCursorPreservesIdentifiersAndSlots() throws {
     var records = Records()
     records.tables = [[], [], [], le(8, 8) + le(1, 2) + le(16, 8) + le(0xffff, 2),
