@@ -463,6 +463,17 @@ final class NetWorkerOptionTests: XCTestCase {
     XCTAssertNil(worker.endpointOption(2, matching: "TcpUserTimeout"))
   }
 
+
+  func testFastOpenPendingLastSetWins() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 5)
+    XCTAssertNil(worker.setEndpointOption(5, .tcpFastOpen(true)))
+    XCTAssertNil(worker.setEndpointOption(5, .tcpFastOpen(false)))
+    XCTAssertEqual(worker.endpointOption(5, matching: "TcpFastOpen"), .tcpFastOpen(false))
+    XCTAssertNil(worker.setEndpointOption(5, .tcpFastOpen(true)))
+    XCTAssertEqual(worker.endpointOption(5, matching: "TcpFastOpen"), .tcpFastOpen(true))
+  }
+
   func testListenerRejectsStreamOptions() {
     let worker = makeWorker()
     _ = worker.createEndpoint(koid: 3)
