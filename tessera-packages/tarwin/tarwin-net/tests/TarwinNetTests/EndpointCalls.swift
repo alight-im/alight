@@ -1149,3 +1149,54 @@ final class EndpointDispatchTests: XCTestCase {
     XCTAssertNotEqual(result.status, 0)
   }
 }
+
+// MARK: - multicast options through the seam
+
+final class EndpointMulticastTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  func testJoinLeaveThroughSetOption() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let udp = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1000] = netAddress(0, 9300, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [udp.first, 0x1000])
+    // join 224.0.0.1: NetAddress + interface u32
+    ctx.userMemory[0x2000] = netAddress(0, 0, [224, 0, 0, 1]) + [1, 0, 0, 0]
+    let join = invoke(TarwinCall.endpointSetOption, [udp.first, 10, 0x2000, 36])
+    XCTAssertEqual(join.status, 0)
+    // membership visible in the mailbox binding
+    let koid = ctx.koidByHandle[udp.first]!
+    XCTAssertTrue(ctx.worker.pumpMailbox(koid)?.binding.groups.contains([224, 0, 0, 1]) ?? false)
+    // leave
+    let leave = invoke(TarwinCall.endpointSetOption, [udp.first, 11, 0x2000, 36])
+    XCTAssertEqual(leave.status, 0)
+    XCTAssertFalse(ctx.worker.pumpMailbox(koid)?.binding.groups.contains([224, 0, 0, 1]) ?? true)
+  }
+
+  func testJoinOnStreamEndpointRejected() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let tcp = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x2000] = netAddress(0, 0, [224, 0, 0, 1]) + [1, 0, 0, 0]
+    let result = invoke(TarwinCall.endpointSetOption, [tcp.first, 10, 0x2000, 36])
+    XCTAssertNotEqual(result.status, 0)
+  }
+}

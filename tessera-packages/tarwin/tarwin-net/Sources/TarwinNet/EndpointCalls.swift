@@ -697,6 +697,22 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   /// per §15.3 unless the option is an address or string; the composed
   /// subset (NoDelay/KeepAlive family/TcpUserTimeout) is u32-shaped.
   private mutating func setOption(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    // MulticastJoin(10)/MulticastLeave(11): address-shaped, NetAddress +
+    // interface u32 per §15.3. Datagram endpoints only.
+    if words[1] == 10 || words[1] == 11 {
+      guard let raw = context.copyIn(address: words[2], bytes: 36),
+        let address = decodeNetAddress(Array(raw.prefix(32)))
+      else { return endpointCallError(1) }
+      let ctx = context
+      let worker = ctx.worker
+      return withEndpoint(words[0], need: 8) { koid in
+        guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
+        let joined =
+          words[1] == 10
+          ? worker.joinGroup(koid, address.address) : worker.leaveGroup(koid, address.address)
+        return joined ? CallResult() : endpointCallError(1)
+      }
+    }
     guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])) else {
       return endpointCallError(1)
     }
