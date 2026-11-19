@@ -287,11 +287,31 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
   }
 
   private func slice(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
-    // Ranged slices need offset-window support in the object entries, which
-    // the mechanism layer does not yet carry. Unsupported is the honest
-    // answer; a whole-object copy-on-write clone is never a silent substitute
-    // for a windowed slice.
-    memoryCallError(10)
+    let offset = words[1], length = words[2], options = words[3]
+    // Shared windows alias the parent without copy-on-write; the write path
+    // never drops that discipline silently, so Shared stays Unsupported
+    // until the mechanism carries true aliasing entries.
+    guard options == 1 else { return memoryCallError(options == 0 ? 10 : 1) }
+    return withMemory(words[0], need: TarwinRights.duplicate) { _, parent in
+      let pageSize = UInt64(self.context.memory.objects.pageSize)
+      guard length != 0, offset % pageSize == 0, length % pageSize == 0,
+        offset <= UInt64(Int.max), length <= UInt64(Int.max)
+      else { return memoryCallError(1) }
+      guard let info = self.context.memory.objects.info(parent),
+        offset <= UInt64(info.pages) * pageSize,
+        length <= UInt64(info.pages) * pageSize - offset
+      else { return memoryCallError(6) }
+      guard let child = self.context.memory.objects.sliceCopyOnWrite(
+        parent, offset: Int(offset / pageSize), count: Int(length / pageSize))
+      else { return memoryCallError(30) }
+      guard let minted = self.context.mintMemory(rights: TarwinRights.defaultCreated | TarwinRights.map),
+        self.context.memory.bind(koid: minted.koid, object: child, resizable: false)
+      else {
+        _ = self.context.memory.objects.destroy(child)
+        return memoryCallError(32)
+      }
+      return CallResult(status: 0, first: minted.handle)
+    }
   }
 
   private func readObject(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {

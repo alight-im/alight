@@ -246,9 +246,45 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(unmapped.status, 0)
     let freePolicy = invoke(&provider, TarwinCall.memorySetCachePolicy, [handle, 0])
     XCTAssertEqual(freePolicy.status, 0)
-    // Ranged slices are honestly unsupported until the mechanism carries
-    // offset windows.
-    let sliced = invoke(&provider, TarwinCall.memorySlice, [handle, 0, 4096, 0])
-    XCTAssertEqual(sliced.status, syscallStatus(10, 1))
+    // Shared-window slices stay honestly unsupported; CopyOnWrite works.
+    let shared = invoke(&provider, TarwinCall.memorySlice, [handle, 0, 4096, 0])
+    XCTAssertEqual(shared.status, syscallStatus(10, 1))
+  }
+
+  func testCopyOnWriteSliceSnapshotsWindow() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let created = invoke(&provider, TarwinCall.memoryCreate, [4 * 4096, 0])
+    XCTAssertEqual(created.status, 0)
+    let parent = created.first
+    // Write distinct bytes into parent page 1.
+    context.flatMemoryBox.bytes[0x100] = 42
+    let written = invoke(&provider, TarwinCall.memoryWrite, [parent, 4096, 0x100, 1])
+    XCTAssertEqual(written.status, 0)
+    // Slice pages 1...3 copy-on-write.
+    let sliced = invoke(&provider, TarwinCall.memorySlice, [parent, 4096, 2 * 4096, 1])
+    XCTAssertEqual(sliced.status, 0)
+    let child = sliced.first
+    XCTAssertNotEqual(child, parent)
+    // The child reads the parent's content at slice time.
+    let read = invoke(&provider, TarwinCall.memoryRead, [child, 0, 0x200, 1])
+    XCTAssertEqual(read.status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x200], 42)
+    // Writing the child does not dirty the parent.
+    context.flatMemoryBox.bytes[0x108] = 99
+    let childWrite = invoke(&provider, TarwinCall.memoryWrite, [child, 0, 0x108, 1])
+    XCTAssertEqual(childWrite.status, 0)
+    let parentRead = invoke(&provider, TarwinCall.memoryRead, [parent, 4096, 0x208, 1])
+    XCTAssertEqual(parentRead.status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x208], 42)
+    // Out-of-range windows are rejected.
+    let beyond = invoke(&provider, TarwinCall.memorySlice, [parent, 3 * 4096, 2 * 4096, 1])
+    XCTAssertEqual(beyond.status, syscallStatus(6, 1))
+    let misaligned = invoke(&provider, TarwinCall.memorySlice, [parent, 1, 4096, 1])
+    XCTAssertEqual(misaligned.status, syscallStatus(1, 1))
   }
 }
