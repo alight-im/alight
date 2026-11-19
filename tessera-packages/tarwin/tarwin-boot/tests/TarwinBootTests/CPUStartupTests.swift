@@ -14,7 +14,6 @@ private func localAPIC(_ id: UInt8) -> [UInt8] {
   [0, 8, id, id, 1, 0, 0, 0]
 }
 
-
 private func startupFeatures(_ features: [CPUStartupSecurityFeature]) -> CPUStartupSecurityFeatureSet {
   var set = CPUStartupSecurityFeatureSet()
   for feature in features { set.insert(feature) }
@@ -31,7 +30,6 @@ private func x64Inventory(_ ids: [UInt8]) -> [FirmwareProcessor]? {
   }
 }
 
-
 @Test func requiredSecurityFeatureSetsMatchArchitecture() {
   let arm = CPUStartupSecurityFeatureSet.required(for: .arm64)
   #expect(arm.contains(.pan) && arm.contains(.bti) && arm.contains(.pacKeys))
@@ -45,6 +43,16 @@ private func x64Inventory(_ ids: [UInt8]) -> [FirmwareProcessor]? {
   let rv64 = CPUStartupSecurityFeatureSet.required(for: .rv64)
   #expect(rv64.contains(.zicfiss) && rv64.contains(.zicfilp))
   #expect(!rv64.contains(.pacKeys) && !rv64.contains(.smap))
+}
+
+@Test func psciVersionRequiresTheTarwinFloor() {
+  #expect(validTarwinPSCIVersion(0x0001_0001))
+  #expect(validTarwinPSCIVersion(0x0001_0002))
+  #expect(validTarwinPSCIVersion(0x0002_0000))
+  #expect(!validTarwinPSCIVersion(0x0001_0000))
+  #expect(!validTarwinPSCIVersion(0x0000_ffff))
+  #expect(!validTarwinPSCIVersion(0x8000_0000))
+  #expect(!validTarwinPSCIVersion(0xffff_ffff))
 }
 
 @Test func secondaryStartupRequiresSecurityBeforeKernelEntry() throws {
