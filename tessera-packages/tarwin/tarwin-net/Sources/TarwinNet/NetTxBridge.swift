@@ -122,14 +122,20 @@ public final class NetTxBridge {
   /// completes immediately and returns its pool slot. `transmit` receives
   /// the wire bytes and flow identity; false means retry later (ring full).
   /// Returns the number of packets transmitted.
-  /// `read` resolves a referenced pin's bytes at dispatch time; composition
-  /// with wired memory supplies the mapping. Referenced packets without a
-  /// reader stay queued (the publish closure declines, preserving order).
+  ///
+  /// The byte pointer is borrowed only for the synchronous `transmit` call.
+  /// Copy-mode packets point into the frame pool; referenced packets point
+  /// into the caller-pinned memory resolved by `read`. Neither path copies
+  /// the frame here — copying a referenced packet at dispatch would defeat
+  /// the pin contract. `read` must return exactly the enqueued byte count
+  /// and memory that remains valid while its pin is outstanding. Referenced
+  /// packets without a reader stay queued (the publish closure declines,
+  /// preserving order).
   @discardableResult
   public func drain(
     at now: UInt64, congested: Bool,
-    read: ((UInt64) -> ArraySlice<UInt8>?)? = nil,
-    transmit: (ArraySlice<UInt8>, UInt64) -> Bool
+    read: ((UInt64) -> UnsafeRawBufferPointer?)? = nil,
+    transmit: (UnsafeRawBufferPointer, UInt64) -> Bool
   ) -> Int
   {
     var sent = 0
@@ -140,17 +146,17 @@ public final class NetTxBridge {
       // published, so ring backpressure leaves the packet queued for retry
       // rather than stuck in the published-but-incomplete state.
       let dispatched = box.queue.dispatch(now: now, congested: congested) { e, k, pin, n in
-        let copy: [UInt8]
+        let bytes: UnsafeRawBufferPointer
         let flow: UInt64
         if let slot = slotOfPin[pin], let f = flowOfPin[pin] {
-          copy = Array(
-            UnsafeRawBufferPointer(rebasing: pool[slot * slotBytes..<slot * slotBytes + Int(n)]))
+          bytes = UnsafeRawBufferPointer(
+            rebasing: pool[slot * slotBytes..<slot * slotBytes + Int(n)])
           flow = f
-        } else if pins[pin] != nil, let bytes = read?(pin) {
-          copy = Array(bytes)
+        } else if pins[pin] != nil, let referenced = read?(pin), referenced.count == Int(n) {
+          bytes = referenced
           flow = packetFlowOfPin[pin] ?? 0
         } else { return false }
-        guard transmit(copy[...], flow) else { return false }
+        guard transmit(bytes, flow) else { return false }
         key = k
         epoch = e
         return true
