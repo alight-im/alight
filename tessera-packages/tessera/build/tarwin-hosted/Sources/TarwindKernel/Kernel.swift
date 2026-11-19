@@ -439,7 +439,7 @@ final class KernelState: @unchecked Sendable {
 
   func fault(process: TarwindProcessID, kind: HostException.Kind, code: UInt64, address: UInt64, pc: UInt64) {
     let stoppedTask = lock.withLock { () -> Bool in
-      guard let record = processes[process] else { return false }
+      guard !stopped, let record = processes[process] else { return false }
       guard let hosted = record.hosted else { return true }
       hosted.faultPending = true
       captureHostedFinalCpu(process, hosted: hosted)

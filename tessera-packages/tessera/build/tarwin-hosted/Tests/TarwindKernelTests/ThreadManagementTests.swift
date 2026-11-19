@@ -311,6 +311,20 @@ final class ThreadManagementTests: XCTestCase {
     XCTAssertNil(kernel.state.lock.withLock { kernel.state.processes[process] })
   }
 
+  func testInjectedFaultDoesNotRetireStoppedKernelState() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "fault-after-stop")
+    let victim = try XCTUnwrap(seedThread(kernel, process))
+    let registration = try XCTUnwrap(registration(kernel, victim.thread))
+    kernel.state.lock.withLock { kernel.state.stopped = true }
+    kernel.injectException(process: process, kind: .badAccess)
+    kernel.state.lock.withLock {
+      XCTAssertNotNil(kernel.state.processes[process])
+      XCTAssertFalse(registration.terminated)
+    }
+  }
+
   func testFatalExceptionRetiresOnlyAfterHostTermination() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
