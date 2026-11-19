@@ -724,12 +724,46 @@ public final class NetPump {
     case noTuple
     /// No connection owns the quoted tuple.
     case noConnection
+    /// The error matched a UDP mailbox; the endpoint consumes it at its
+    /// next operation (take semantics on the mailbox).
+    case udpNotified
+    /// The error quoted UDP no mailbox owns.
+    case noMailbox
   }
 
   /// ICMP error demux: the quoted datagram is one this stack sent, so its
   /// source/destination ARE the connection's local/remote — no reversal.
   @discardableResult
   public func inputIcmpError(_ error: IcmpError, at now: UInt64) -> IcmpErrorDisposition {
+    if error.originalProtocol == 17 {
+      guard let sourcePort = error.sourcePort, let destinationPort = error.destinationPort
+      else { return .noTuple }
+      var matched = false
+      for koid in mailboxOrder {
+        guard let mailbox = mailboxes[koid], !mailbox.closed else { continue }
+        let binding = mailbox.binding
+        guard binding.port == sourcePort else { continue }
+        // The quoted packet is one this endpoint sent: its source is the
+        // mailbox's local, its destination the peer. A fixed peer must
+        // match exactly; an unbound local matches any source address.
+        if !binding.local.isEmpty, binding.local != error.originalSource { continue }
+        if !binding.peer.isEmpty || binding.peerPort != 0 {
+          guard binding.peerPort == destinationPort,
+            binding.peer.isEmpty || binding.peer == error.originalDestination
+          else { continue }
+        }
+        switch error.kind {
+        case .networkUnreachable, .hostUnreachable, .protocolUnreachable, .portUnreachable,
+          .administrativelyProhibited:
+          mailbox.recordIcmpError(error.kind, at: now)
+          matched = true
+        case .fragmentationNeeded, .timeExceeded, .other:
+          // soft errors never surface to datagram endpoints here
+          break
+        }
+      }
+      return matched ? .udpNotified : .noMailbox
+    }
     guard error.originalProtocol == 6 else { return .notTcp }
     guard let sourcePort = error.sourcePort, let destinationPort = error.destinationPort
     else { return .noTuple }
@@ -759,6 +793,12 @@ public final class NetPump {
     return disposition
   }
   // MARK: - UDP integration
+
+  /// Consume a mailbox's pending ICMP error (take semantics) for the
+  /// endpoint operation surface.
+  public func mailboxError(_ koid: UInt64) -> IcmpErrorKind? {
+    mailboxes[koid]?.takeIcmpError()
+  }
 
   /// Register a mailbox for input demux. Keyed by koid; order of
   /// registration is demux order.
