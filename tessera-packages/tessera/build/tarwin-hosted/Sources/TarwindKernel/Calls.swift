@@ -65,11 +65,11 @@ final class CallContext: HandleCallContext, EventNamespace, ChannelCreateContext
   }
   func withWriter<R>(_ body: (inout HandleTable, inout Retirement) -> R) -> R {
     var retirement = Retirement(state: state, process: id)
-    return body(&process.table.pointee, &retirement)
+    return process.withHandlesWriter { table in body(&table, &retirement) }
   }
   func withRead<R>(_ body: (HandleReadView, inout Retirement) -> R) -> R {
     var retirement = Retirement(state: state, process: id)
-    return body(process.table.pointee.reader, &retirement)
+    return body(process.handleReader, &retirement)
   }
   func readWords(from address: UInt64, into dest: UnsafeMutableBufferPointer<UInt64>) -> Bool {
     guard address & 7 == 0 else { return false }
@@ -127,13 +127,13 @@ final class CallContext: HandleCallContext, EventNamespace, ChannelCreateContext
     let endpoints = state.arena.store(EventEndpoints(first: UnsafePointer(a), second: b.map { UnsafePointer($0) })!)
     state.eventObjects[a.pointee.koid] = endpoints
     if let b { state.eventObjects[b.pointee.koid] = endpoints }
-    let result = body(&endpoints.pointee, &process.table.pointee)
+    let result = process.withHandlesWriter { table in body(&endpoints.pointee, &table) }
     dropCreator(a); if let b { dropCreator(b) }
     return result
   }
   func withEvent(named name: UInt64,
     _ body: (borrowing EventEndpoints, borrowing HandleTable, (UnsafePointer<ObjectHeader>) -> Void) -> CallResult) -> CallResult {
-    switch process.table.pointee.reader.pinWithinEpoch(name, kind: 0, need: 0) {
+    switch process.handleReader.pinWithinEpoch(name, kind: 0, need: 0) {
     case .invalidHandle: return failure(2)
     case .wrongType: return failure(3)
     case .accessDenied: return failure(4)
@@ -142,7 +142,7 @@ final class CallContext: HandleCallContext, EventNamespace, ChannelCreateContext
       grant.drop { state.retired.append($0) }
       guard object.pointee.kind == TarwinKind.event || object.pointee.kind == TarwinKind.eventPair else { return failure(3) }
       guard let endpoints = state.eventObjects[object.pointee.koid] else { return failure(2) }
-      return body(endpoints.pointee, process.table.pointee, { self.state.notify($0) })
+      return process.withHandlesWriter { table in body(endpoints.pointee, table, { self.state.notify($0) }) }
     }
   }
   func queue() -> ChannelQueue {
@@ -156,7 +156,7 @@ final class CallContext: HandleCallContext, EventNamespace, ChannelCreateContext
     guard let b = newHeader(kind: TarwinKind.channel, rights: 0x7cf) else { dropCreator(a); return failure(33) }
     let pair = state.arena.store(ChannelPair(a: UnsafePointer(a), b: UnsafePointer(b), toA: queue(), toB: queue())!)
     state.channelObjects[a.pointee.koid] = pair; state.channelObjects[b.pointee.koid] = pair
-    let result = body(UnsafePointer(a), UnsafePointer(b), &process.table.pointee)
+    let result = process.withHandlesWriter { table in body(UnsafePointer(a), UnsafePointer(b), &table) }
     dropCreator(a); dropCreator(b)
     return result
   }
@@ -164,7 +164,7 @@ final class CallContext: HandleCallContext, EventNamespace, ChannelCreateContext
     named name: UInt64,
     _ body: (inout ChannelPair, inout HandleTable, (UnsafePointer<ObjectHeader>) -> Void) -> CallResult
   ) -> CallResult {
-    switch process.table.pointee.reader.pinWithinEpoch(name, kind: TarwinKind.channel, need: 0) {
+    switch process.handleReader.pinWithinEpoch(name, kind: TarwinKind.channel, need: 0) {
     case .invalidHandle: return failure(2)
     case .wrongType: return failure(3)
     case .accessDenied: return failure(4)
@@ -172,7 +172,7 @@ final class CallContext: HandleCallContext, EventNamespace, ChannelCreateContext
       let header = grant.header
       grant.drop { state.retired.append($0) }
       guard let pair = state.channelObjects[header.pointee.koid] else { return failure(2) }
-      return body(&pair.pointee, &process.table.pointee) { state.notify($0) }
+      return process.withHandlesWriter { table in body(&pair.pointee, &table) { state.notify($0) } }
     }
   }
   func withCaptured(names: Range<UInt64>, bytes: Range<UInt64>?,
@@ -226,7 +226,7 @@ final class CallContext: HandleCallContext, EventNamespace, ChannelCreateContext
   }
   func withWaitObject(name: UInt64, mask: UInt32,
     _ body: (UnsafePointer<ObjectHeader>) -> SplitWaitResult) -> SplitWaitResult {
-    switch process.table.pointee.reader.pinWithinEpoch(name, kind: 0, need: 128) {
+    switch process.handleReader.pinWithinEpoch(name, kind: 0, need: 128) {
     case .invalidHandle: return .completed(failure(2))
     case .wrongType: return .completed(failure(3))
     case .accessDenied: return .completed(failure(4))

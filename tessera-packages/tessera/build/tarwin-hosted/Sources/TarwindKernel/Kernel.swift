@@ -311,7 +311,7 @@ final class KernelState: @unchecked Sendable {
       for process in processes.values {
         process.network.policy.removeApp(process.networkAppID)
         process.networkDecisions.removeAll()
-        process.table.pointee.drain(retire: { retired.append($0) })
+        _ = process.withHandlesWriter { table in table.drain(retire: { retired.append($0) }) }
       }
       processes.removeAll()
       drainRetired()

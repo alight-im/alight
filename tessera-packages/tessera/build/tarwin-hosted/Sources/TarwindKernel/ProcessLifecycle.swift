@@ -22,9 +22,9 @@ extension KernelState {
     _ = requestProcessExit(process, cause: TaskExit(.jobKilled, code: 0))
   }
 
-  /// The lifecycle table is the spec authority for thread count and process
-  /// phase. When it reaches cleanup, drain the hosted public table as well,
-  /// publish TERMINATED once, detach job accounting and drop the kernel's
+  /// The lifecycle table is the sole handle namespace and the spec authority
+  /// for thread count and process phase. When it reaches cleanup, publish
+  /// TERMINATED once, detach job accounting and drop the kernel's
   /// process-object reference. User handles keep the object alive beyond this.
   func cleanupProcessIfReady(_ process: TarwindProcessID) {
     guard let record = processes[process], record.execution.pointee.exit != nil,
@@ -34,9 +34,6 @@ extension KernelState {
       invalidate: { invalidate($0, process: process) },
       retire: { retired.append($0) })
     else { return }
-    record.table.pointee.drain(
-      invalidate: { invalidate($0, process: process) },
-      retire: { retired.append($0) })
     record.hosted?.terminateTask()
     guard record.execution.pointee.finishCleanup(
       tree: jobTree.pointee, notify: { notify($0) })
@@ -97,7 +94,7 @@ extension CallContext: ProcessControlContext {
     named: UInt64, need: UInt64,
     _ body: (inout ProcessExecution, borrowing JobTree, (UInt64) -> Void) -> R
   ) -> ObjectLookup<R> {
-    switch process.table.pointee.reader.pinWithinEpoch(named, kind: TarwinKind.process, need: need) {
+    switch process.handleReader.pinWithinEpoch(named, kind: TarwinKind.process, need: need) {
     case .invalidHandle: return .invalidHandle
     case .wrongType: return .wrongType
     case .accessDenied: return .accessDenied
@@ -130,7 +127,7 @@ extension CallContext: JobControlContext {
     named: UInt64, need: UInt64,
     _ body: (JobKey, inout JobTree, inout HandleTable, (ProcessKey) -> Void) -> R
   ) -> ObjectLookup<R> {
-    switch process.table.pointee.reader.pinWithinEpoch(named, kind: TarwinKind.job, need: need) {
+    switch process.handleReader.pinWithinEpoch(named, kind: TarwinKind.job, need: need) {
     case .invalidHandle: return .invalidHandle
     case .wrongType: return .wrongType
     case .accessDenied: return .accessDenied
@@ -139,7 +136,9 @@ extension CallContext: JobControlContext {
       grant.drop { state.retired.append($0) }
       guard let key = state.jobTree.pointee.key(ofKoid: koid) else { return .invalidHandle }
       var members: [ProcessKey] = []
-      let value = body(key, &state.jobTree.pointee, &process.table.pointee) { members.append($0) }
+      let value = process.withHandlesWriter { table in
+        body(key, &state.jobTree.pointee, &table) { members.append($0) }
+      }
       for member in members { state.stopProcessMember(member) }
       return .value(value)
     }
