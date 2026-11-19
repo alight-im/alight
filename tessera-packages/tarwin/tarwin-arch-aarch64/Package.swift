@@ -5,9 +5,9 @@ let package = Package(
   name: "TarwinArchAarch64",
   platforms: [.macOS(.v13)],
   products: [.library(name: "TarwinArchAarch64", targets: ["TarwinArchAarch64"])],
-  dependencies: [],
+  dependencies: [.package(path: "../kcore")],
   targets: [
-    .target(name: "TarwinArchAarch64", dependencies: []),
+    .target(name: "TarwinArchAarch64", dependencies: [.product(name: "KCore", package: "kcore")]),
     .testTarget(
       name: "TarwinArchAarch64Tests", dependencies: ["TarwinArchAarch64"],
       path: "tests/TarwinArchAarch64Tests"),

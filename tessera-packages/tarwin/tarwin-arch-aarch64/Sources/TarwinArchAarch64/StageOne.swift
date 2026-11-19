@@ -1,11 +1,38 @@
+import KCore
+
+// MAIR index assignment for object cache policies: 0 = normal WB (0xff),
+// 1 = Device-nGnRnE (0x00), 2 = normal non-cacheable (0x44) for write
+// combining, 3 = Device-nGnRE (0x04) for uncached. Write combining has no
+// architected arm64 memory type; non-cacheable normal memory is the weakest
+// normal type and the only merger-tolerant encoding short of device memory.
+public let armCacheMair: UInt64 = 0x0000_0000_0444_00ff
+
+public func armCacheAttrIndex(_ policy: MemoryCachePolicy) -> UInt64 {
+  switch policy {
+  case .writeBack: return 0
+  case .device: return 1
+  case .writeCombining: return 2
+  case .uncached: return 3
+  }
+}
+
 // EL1&0 stage-1 final-level user page, 16 KiB granule, 48-bit output
-// addresses, MAIR index 0 = normal WB. Reject LPA2 rather than ignoring
-// descriptor bits repurposed by that translation regime.
-public func armUserPage(_ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool) -> UInt64 {
+// addresses. Reject LPA2 rather than ignoring descriptor bits repurposed by
+// that translation regime. The cache policy selects the MAIR index in
+// descriptor bits [4:2].
+public func armUserPageCached(
+  _ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool, cachePolicy: MemoryCachePolicy
+) -> UInt64 {
   if lpa2 || (write && execute) || (pa & 0x3fff) != 0 || pa >= (UInt64(1) << 48) { return 0 }
   let ap: UInt64 = write ? 0x40 : 0xc0
   let uxn: UInt64 = execute ? 0 : (UInt64(1) << 54)
-  return pa | 3 | ap | 0x300 | 0x400 | 0x800 | (UInt64(1) << 53) | uxn
+  let attr = armCacheAttrIndex(cachePolicy) << 2
+  return pa | 3 | ap | 0x300 | 0x400 | 0x800 | attr | (UInt64(1) << 53) | uxn
+}
+
+// MAIR index 0 = normal WB form of armUserPageCached.
+public func armUserPage(_ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool) -> UInt64 {
+  armUserPageCached(pa, write: write, execute: execute, lpa2: lpa2, cachePolicy: .writeBack)
 }
 
 // 48-bit VA: the first level has one index bit, not the sign-extension bits.
