@@ -55,6 +55,17 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
     }
   }
   #expect(short == nil)
+  var shared = efi
+  let before = shared.map { ($0.base, $0.length, $0.type, $0.attributes) }
+  shared.withUnsafeMutableBufferPointer { regions in
+    let output = UnsafeMutableRawBufferPointer(regions)
+    #expect(writeHandoffMap(
+      UnsafeBufferPointer(regions), archive: archive, handoff: handoff, into: output) == nil)
+  }
+  for i in shared.indices {
+    #expect(shared[i].base == before[i].0 && shared[i].length == before[i].1
+      && shared[i].type == before[i].2 && shared[i].attributes == before[i].3)
+  }
 }
 
 @Test func handoffReaderChecksEveryDescriptorAndExternalOwner() {
