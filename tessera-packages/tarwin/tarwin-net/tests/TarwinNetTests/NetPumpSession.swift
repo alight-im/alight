@@ -1038,7 +1038,9 @@ final class NetPumpDuplexE2ETests: XCTestCase {
     _ = clientPump.pump(clientConn2, at: 203) { e in wirebox.clientToServer.append(e); return true }
     deliverClientToServer(204)
     var joinRounds: UInt64 = 0
-    while serverAccepted.count < 2, joinRounds < 40 {
+    while (serverAccepted.count < 2 || clientPump.sessionFor(connection: clientConn2) != clientSession),
+      joinRounds < 40
+    {
       joinRounds += 1
       clientPump.expire(at: 300 + joinRounds * 1000) { e in wirebox.clientToServer.append(e); return true }
       serverPump.expire(at: 300 + joinRounds * 1000) { e in wirebox.serverToClient.append(e); return true }

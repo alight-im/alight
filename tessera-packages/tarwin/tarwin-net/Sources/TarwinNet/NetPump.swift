@@ -153,6 +153,10 @@ public final class NetPump {
       transitions.append((id, previous, current))
       states[id] = current
       if current == .established, automaticSessions { adoptMultipath(connectionId: id) }
+    } else if let (_, _, current) = state, current == .established, automaticSessions,
+      table.withConnection(id, { !$0.multipathIsPassive && $0.multipathJoinSessionKeys != nil }) == true
+    {
+      adoptMultipath(connectionId: id)
     }
     if let binding = connectionSession[id], let box = sessions[binding.session] {
       let terminal = state.map { $0.2 == .closed || $0.2 == .reset || $0.2 == .timedOut } ?? true
