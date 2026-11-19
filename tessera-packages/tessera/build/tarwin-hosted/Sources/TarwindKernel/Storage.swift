@@ -47,6 +47,11 @@ final class KernelProcess {
   var hasNetworkGrant = false
   var deviceGrants: Set<String> = []
   var namespaces: [UInt64: NamespaceGrant] = [:]
+  /// Per-thread TLS base register values, keyed by the logical thread id the
+  /// gate carries. The architectural register install itself is trap/host
+  /// machinery; these records are the kernel's ownership of the value exactly
+  /// like address-space decision records are its ownership of mappings.
+  var tlsBases: [UInt64: UInt64] = [:]
   var networkDecisions: [TarwindNetDecision] = []
   var hosted: HostedTaskInstance?
   var hasRealtimeSchedulingGrant = false
@@ -121,6 +126,9 @@ final class PendingCall {
   let completionAddress: UInt64?
   let completionCapacity: UInt32?
   var isPortWait: Bool { completionAddress != nil }
+  /// Thread.sleep waits ride the address queue on a private never-woken key;
+  /// their timeout is the success path, unlike every other wait.
+  var isSleep = false
   var timer: TimerKey?
   init(id: TarwindContinuationID, process: TarwindProcessID, threadID: TarwinThreadID,
     ticket: SleepTicket, object: UnsafePointer<ObjectHeader>?, mask: UInt32, name: UInt64,

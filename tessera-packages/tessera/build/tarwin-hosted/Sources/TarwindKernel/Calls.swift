@@ -284,6 +284,48 @@ private extension Range where Bound == UInt64 {
 /// The lane-owned synchronous memory provider over the kernel's per-call
 /// context. MemorySyncCalls is a struct; the class context is constructed
 /// per dispatch exactly as the lane's serialization expects.
+extension CallContext {
+  /// Thread.sleep as a split wait: the sleeper arms the address queue on a
+  /// private key nothing ever wakes, so the only completions are the deadline
+  /// itself (success) and cancellation (killed). Immediate expiry is success
+  /// without blocking, exactly like a wake that lands before the park.
+  func beginThreadSleep(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    guard words.count == 1 else { return failure(1) }
+    let deadline = words[0]
+    let key = WaitAddress(frame: (UInt64(1) << 63) | UInt64(threadSlot), offset: 0)
+    let result = state.waits.pointee.arm(
+      slot: threadSlot, key: key, width: 4, expected: 0, deadline: deadline,
+      load: { 0 }, now: { state.now().monotonic },
+      change: { change($0, deadline: deadline) })
+    switch result {
+    case .blocked:
+      if let continuation = blocked,
+        let wait = state.pending[continuation] { wait.isSleep = true }
+      return CallResult() // The gate publishes the saved ticket, never this placeholder.
+    case .timeout: return CallResult()
+    case .badState, .invalidArgument, .fault: return failure(1)
+    }
+  }
+}
+
+extension CallContext: ThreadControlContext {
+  /// A yield inside the serialized harness has no peer to switch to within
+  /// the kernel lock; the scheduler heart still accounts the voluntary
+  /// preemption exactly as it would with real competitors.
+  func yieldNow() {
+    if threadID != 0 { _ = state.schedulerHeart.dispatch(now: state.now().monotonic, yield: true) }
+  }
+  /// Sleeping is interception-dispatched: the provider shape is synchronous
+  /// and cannot express the harness's continuation parking, so KernelCalls
+  /// handles threadSleep before consulting providers. This entry point is
+  /// unreachable and fails loudly rather than silently miscompleting.
+  func sleep(until deadline: UInt64) -> Bool {
+    fatalError("threadSleep must be interception-dispatched")
+  }
+  func tlsBase() -> UInt64 { process.tlsBases[threadID] ?? 0 }
+  func setTlsBase(_ base: UInt64) { process.tlsBases[threadID] = base }
+}
+
 private func memoryCalls(for context: CallContext) -> MemorySyncCalls<HostedMemoryCallContext> {
   MemorySyncCalls(HostedMemoryCallContext(state: context.state, process: context.process, owner: context.id))
 }
@@ -303,6 +345,8 @@ struct KernelCalls: CallProvider {
     if let count = TimeCalls(clock: context).argumentCount(for: n) { return count }
     if let count = ObjectWaitCalls(context: context).argumentCount(for: n) { return count }
     if let count = SplitWaitCalls(context: context).argumentCount(for: n) { return count }
+    if n == TarwinCall.threadSleep { return 1 }
+    if let count = ThreadControlCalls(context: context).argumentCount(for: n) { return count }
     if let count = ThreadSpawnCalls(context: context).argumentCount(for: n) { return count }
     if let count = ThreadExitCalls(context: context).argumentCount(for: n) { return count }
     if let count = ProcessExitCalls(context: context).argumentCount(for: n) { return count }
@@ -338,6 +382,11 @@ struct KernelCalls: CallProvider {
     if endpoints.argumentCount(for: n) != nil { return endpoints.invoke(number: n, words: words) }
     let time = TimeCalls(clock: context)
     if time.argumentCount(for: n) != nil { return time.invoke(number: n, words: words) }
+    if n == TarwinCall.threadSleep {
+      return context.beginThreadSleep(words)
+    }
+    var control = ThreadControlCalls(context: context)
+    if control.argumentCount(for: n) != nil { return control.invoke(number: n, words: words) }
     var spawn = ThreadSpawnCalls(context: context)
     if spawn.argumentCount(for: n) != nil { return spawn.invoke(number: n, words: words) }
     var exit = ThreadExitCalls(context: context)
