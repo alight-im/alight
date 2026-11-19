@@ -88,9 +88,9 @@ public struct MpSendPlane {
   }
   /// Assign the lowest schedulable connection space to a subflow,
   /// bounded to `limit` payload bytes. The fin attaches to the chunk
-  /// that reaches its position; when nothing but the fin remains it maps
-  /// standalone with zero payload.
-  public mutating func schedule(subflow: UInt64, limit: Int)
+  /// that reaches its position unless `allowFinOnPayload` is false; when
+  /// nothing but the fin remains it maps standalone with zero payload.
+  public mutating func schedule(subflow: UInt64, limit: Int, allowFinOnPayload: Bool = true)
     -> (MpMapping, ArraySlice<UInt8>)?
   {
     if let first = schedulable.first, limit > 0 {
@@ -98,7 +98,7 @@ public struct MpSendPlane {
       if payload >= first.length { schedulable.removeFirst() }
       else { schedulable[0] = (first.offset + payload, first.length - payload) }
       let end = base &+ UInt64(first.offset + payload)
-      let fin = finAt == end && !finScheduled
+      let fin = allowFinOnPayload && finAt == end && !finScheduled
       if fin { finScheduled = true }
       let mapping = MpMapping(
         dsn: base &+ UInt64(first.offset), subflow: subflow, payloadBytes: payload,

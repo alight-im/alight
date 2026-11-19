@@ -28,6 +28,14 @@ final class ImageInstallationTests: XCTestCase {
     file[0x2000..<0x2003] = [6, 7, 8]
     let image = InspectedImage(entry: 0, notes: ImageNotes(), programHeaders: 64..<176,
       loaderRecords: nil)
+    var shared = file + [UInt8](repeating: 0xa5, count: 0x4000)
+    let original = shared
+    XCTAssertFalse(shared.withUnsafeMutableBytes { bytes in
+      installImageSegments(
+        image, file: UnsafeRawBufferPointer(rebasing: bytes[..<0x3000]),
+        memory: .init(rebasing: bytes[0x1000..<0x5000]))
+    })
+    XCTAssertEqual(shared, original)
     var memory = [UInt8](repeating: 0xa5, count: 0x4000)
     func install() -> Bool {
       file.withUnsafeBytes { bytes in

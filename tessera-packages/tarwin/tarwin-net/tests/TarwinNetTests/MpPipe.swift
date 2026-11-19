@@ -8,7 +8,19 @@ final class MpPipeTests: XCTestCase {
   private var clientIdsn: UInt64 { mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1 }
   private var serverIdsn: UInt64 { mptcpIdsn(serverKey, sha256: TarwinNet.sha256) &+ 1 }
 
-  private func openExternal() -> TcpConnection? {
+  private func confirmCapable(_ connection: inout TcpConnection) -> Bool {
+    let body = DssOption(
+      dataAck: clientIdsn, dataSequence: nil, subflowSequence: nil,
+      dataLevelLength: nil, checksum: nil, dataFin: false
+    ).encode(ack64: true, dsn64: false)
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    guard let segment = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))
+    else { return false }
+    return connection.input(segment, at: 2) { _ in true }
+  }
+
+  private func openExternal(confirmed: Bool = true) -> TcpConnection? {
     let synAckBody = MpCapable(
       version: 1, flags: MpCapable.flagHmacSha256, senderKey: serverKey, receiverKey: nil,
       dataLevelLength: nil
@@ -28,6 +40,7 @@ final class MpPipeTests: XCTestCase {
       return nil
     }
     _ = c.pump(at: 2) { _ in true }
+    guard !confirmed || confirmCapable(&c) else { return nil }
     guard c.installScheduler() else { return nil }
     return c
   }
@@ -68,6 +81,35 @@ final class MpPipeTests: XCTestCase {
     else { return XCTFail("no dss") }
     XCTAssertEqual(dss.dataSequence, clientIdsn)
     XCTAssertEqual(dss.dataLevelLength, 50)
+  }
+
+  func testFirstCapableDataDoesNotConsumeDataFin() {
+    guard var connection = openExternal(confirmed: false) else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    XCTAssertTrue(pipe.write([1, 2, 3][...]))
+    XCTAssertTrue(pipe.writeFin())
+    var segments: [TcpSegment] = []
+    XCTAssertEqual(pipe.service(subflow: 1, connection: &connection, at: 3, limit: 1000) {
+      segments.append(tcpSegment($0)!)
+      return true
+    }, 3)
+    guard let first = segments.first,
+      let option = first.options.multipath.first(where: { $0.subtype == 0 }),
+      let capable = MpCapable.decode(option.body)
+    else { return XCTFail("no MP_CAPABLE first mapping") }
+    XCTAssertEqual(capable.dataLevelLength, 3)
+    _ = pipe.service(subflow: 1, connection: &connection, at: 4, limit: 1000) {
+      segments.append(tcpSegment($0)!)
+      return true
+    }
+    guard let last = segments.last,
+      let option = last.options.multipath.first(where: { $0.subtype == 2 }),
+      let fin = DssOption.decode(option.body, checksumNegotiated: false)
+    else { return XCTFail("no DATA_FIN mapping") }
+    XCTAssertTrue(fin.dataFin)
+    XCTAssertEqual(fin.dataSequence, clientIdsn &+ 3)
+    XCTAssertEqual(fin.dataLevelLength, 1)
   }
 
   func testPipeReassemblesInOrder() {
@@ -652,6 +694,7 @@ final class MpPipeTests: XCTestCase {
       return nil
     }
     _ = c.pump(at: 2) { _ in true }
+    guard confirmCapable(&c) else { return nil }
     guard c.installScheduler() else { return nil }
     return c
   }

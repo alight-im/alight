@@ -404,6 +404,22 @@ final class LoaderRecordTests: XCTestCase {
     records.tables = [le(0x2000, 8) + le(3, 8), [], [], [], [], [], le(0, 4), []]
     records.counts = [2, 0, 0, 0, 0, 0, 1, 0]
     var memory = [UInt8](repeating: 0xa5, count: 0x3000)
+    let aliasSection = records.serialized()
+    let aliasDirectory = try XCTUnwrap(aliasSection.withUnsafeBytes {
+      inspectLoaderRecords($0, addressLimit: 0x10000)
+    })
+    memory[0..<aliasSection.count] = aliasSection[...]
+    let aliasBefore = memory
+    XCTAssertFalse(file.withUnsafeBytes { bytes in
+      memory.withUnsafeMutableBytes { destination in
+        installImageWithRelativeRelocations(
+          image, directory: aliasDirectory, file: bytes,
+          section: UnsafeRawBufferPointer(rebasing: destination[..<aliasSection.count]),
+          memory: destination, imageBase: 0x4000_0000)
+      }
+    })
+    XCTAssertEqual(memory, aliasBefore)
+    memory = [UInt8](repeating: 0xa5, count: 0x3000)
     func install(base: UInt64 = 0x4000_0000) throws -> Bool {
       let section = records.serialized()
       let directory = try XCTUnwrap(section.withUnsafeBytes {

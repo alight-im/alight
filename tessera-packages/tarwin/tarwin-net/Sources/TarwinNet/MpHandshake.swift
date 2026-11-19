@@ -66,6 +66,17 @@ public struct MpHandshake {
     ).encode(role: .ack, checksum: false)
   }
 
+  /// Repeat the key confirmation with the first data mapping.
+  func firstDataOptionBody(length: UInt16, checksum: UInt16?) -> [UInt8]? {
+    guard case .capable(let required) = outcome, let peerKey, let ackFlags,
+      required == (checksum != nil)
+    else { return nil }
+    return MpCapable(
+      version: 1, flags: ackFlags, senderKey: localKey, receiverKey: peerKey,
+      dataLevelLength: length, dataChecksum: checksum
+    ).encode(role: .ackWithData, checksum: required)
+  }
+
   /// Key derivations, meaningful only once negotiated.
   public var localIdsn: UInt64? {
     guard case .capable = outcome else { return nil }

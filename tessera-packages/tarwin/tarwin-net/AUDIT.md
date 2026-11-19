@@ -51,8 +51,11 @@ within each section.
    and windowed 32/64-bit expansion. The MP_CAPABLE SYN occupies the
    initial data sequence position. A one-segment initial MP_CAPABLE data
    mapping is validated and transferred during passive session adoption.
-   Reliable outbound MP_CAPABLE on first data, mapping-spanning input and
-   interaction with TCP Fast Open remain open. MP_JOIN
+   The initiator repeats MP_CAPABLE with the initial subflow's first data
+   when it carries the initial DSN, until a valid Data ACK confirms it,
+   including TCP retransmission and DATA_FIN separation. Initial-DSN
+   scheduling onto a joined subflow, empty-stream close after a lost third
+   ACK, mapping-spanning input and TCP Fast Open remain open. MP_JOIN
    handshakes validate HMAC both directions on active and passive sides;
    a missing or invalid active SYN/ACK proof schedules a retryable
    MPTCP-specific RST. Active joins wait for confirmation and retransmit
