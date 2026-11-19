@@ -1,0 +1,194 @@
+/// Caller-owned backing-provider wiring for one serialized memory
+/// composition. Every pointer and buffer must remain pinned and exclusively
+/// owned by that composition for the composition's lifetime. The providers
+/// are intentionally grouped here because object lifetime, copy, resize,
+/// commit, read/write and decommit all need the same compressed/swap/pager
+/// ownership; passing a different subset at each operation would let backing
+/// references escape their owner.
+public struct MemoryBackingProviders {
+  public let compressedPool: UnsafeMutablePointer<CompressedSegment>
+  public let swapLedger: UnsafeMutablePointer<SwapLedger>
+  public let swapKey: UnsafePointer<BootSwapKey>
+  public let frameScratch: UnsafeMutableBufferPointer<UInt8>
+  public let compressedScratch: UnsafeMutableBufferPointer<UInt8>
+  public let nonceScratch: UnsafeMutableBufferPointer<UInt8>
+  public let swapInput: SwapFrameSource
+  public let swapOutput: SwapFrameSink
+  public let matchTable: UnsafeMutablePointer<PageMatchTable>
+  public let pinFilePage: FilePagePin?
+  public let unpinFilePage: FilePageUnpin?
+  public let upgradeFilePage: FilePageUpgrade?
+
+  public init(
+    compressedPool: UnsafeMutablePointer<CompressedSegment>,
+    swapLedger: UnsafeMutablePointer<SwapLedger>,
+    swapKey: UnsafePointer<BootSwapKey>,
+    frameScratch: UnsafeMutableBufferPointer<UInt8>,
+    compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+    swapInput: @escaping SwapFrameSource,
+    swapOutput: @escaping SwapFrameSink,
+    matchTable: UnsafeMutablePointer<PageMatchTable>,
+    pinFilePage: FilePagePin? = nil,
+    unpinFilePage: FilePageUnpin? = nil,
+    upgradeFilePage: FilePageUpgrade? = nil
+  ) {
+    self.compressedPool = compressedPool
+    self.swapLedger = swapLedger
+    self.swapKey = swapKey
+    self.frameScratch = frameScratch
+    self.compressedScratch = compressedScratch
+    self.nonceScratch = nonceScratch
+    self.swapInput = swapInput
+    self.swapOutput = swapOutput
+    self.matchTable = matchTable
+    self.pinFilePage = pinFilePage
+    self.unpinFilePage = unpinFilePage
+    self.upgradeFilePage = upgradeFilePage
+  }
+}
+
+extension MemoryComposition {
+  private func backingRead(
+    _ providers: MemoryBackingProviders, _ object: MemoryObjectHandle, offset: Int,
+    into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    objects.read(
+      object, offset: offset, into: output, frameScratch: providers.frameScratch,
+      compressedPool: &providers.compressedPool.pointee,
+      ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
+      swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
+      nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
+      unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage)
+  }
+
+  public func cloneObject(_ object: MemoryObjectHandle) -> MemoryObjectHandle? {
+    guard let providers = backingProviders else { return objects.clone(object) }
+    return objects.clone(
+      object, compressedPool: &providers.compressedPool.pointee,
+      swapLedger: &providers.swapLedger.pointee)
+  }
+
+  public func sliceObjectCopyOnWrite(
+    _ object: MemoryObjectHandle, offset: Int, count: Int
+  ) -> MemoryObjectHandle? {
+    guard let providers = backingProviders else {
+      return objects.sliceCopyOnWrite(object, offset: offset, count: count)
+    }
+    return objects.sliceCopyOnWrite(
+      object, offset: offset, count: count,
+      compressedPool: &providers.compressedPool.pointee,
+      swapLedger: &providers.swapLedger.pointee)
+  }
+
+  public func resizeObject(_ object: MemoryObjectHandle, pages: Int) -> Bool {
+    guard let providers = backingProviders else { return objects.resize(object, pages: pages) }
+    return objects.resize(
+      object, pages: pages, compressedPool: &providers.compressedPool.pointee,
+      swapLedger: &providers.swapLedger.pointee, unpinFilePage: providers.unpinFilePage)
+  }
+
+  public func destroyObject(_ object: MemoryObjectHandle) -> Bool {
+    guard let providers = backingProviders else { return objects.destroy(object) }
+    return objects.destroy(
+      object, compressedPool: &providers.compressedPool.pointee,
+      swapLedger: &providers.swapLedger.pointee, unpinFilePage: providers.unpinFilePage)
+  }
+
+  public func commitObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
+    guard let providers = backingProviders else { return objects.commit(object, pageRange: pageRange) }
+    return objects.commit(
+      object, pageRange: pageRange, frameScratch: providers.frameScratch,
+      compressedPool: &providers.compressedPool.pointee,
+      ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
+      swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
+      nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
+      unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage)
+  }
+
+  public func readObject(
+    _ object: MemoryObjectHandle, offset: Int, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard let providers = backingProviders else { return objects.read(object, offset: offset, into: output) }
+    return backingRead(providers, object, offset: offset, into: output)
+  }
+
+  public func writeObject(
+    _ object: MemoryObjectHandle, offset: Int, from input: UnsafeRawBufferPointer
+  ) -> Bool {
+    guard let providers = backingProviders else { return objects.write(object, offset: offset, from: input) }
+    return objects.write(
+      object, offset: offset, from: input, frameScratch: providers.frameScratch,
+      compressedPool: &providers.compressedPool.pointee,
+      ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
+      swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
+      nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
+      unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage)
+  }
+
+  public func decommitObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
+    guard let providers = backingProviders else { return objects.decommit(object, pageRange: pageRange) }
+    if let pinFilePage = providers.pinFilePage, let unpinFilePage = providers.unpinFilePage,
+      let upgradeFilePage = providers.upgradeFilePage
+    {
+      return objects.decommit(
+        object, pageRange: pageRange, compressedPool: &providers.compressedPool.pointee,
+        swapLedger: &providers.swapLedger.pointee, pinFilePage: pinFilePage,
+        unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
+    }
+    return objects.decommit(
+      object, pageRange: pageRange, compressedPool: &providers.compressedPool.pointee,
+      swapLedger: &providers.swapLedger.pointee)
+  }
+
+  /// Resolve one object fault through the composition's complete backing
+  /// ownership. nil means backing ownership was never wired; unlike
+  /// ObjectFaultResolution.exception it describes a composition error rather
+  /// than a caller fault.
+  public func resolveFault(
+    _ object: MemoryObjectHandle, page: Int, writable: Bool,
+    fileReadAhead: FileReadAheadContext? = nil
+  ) -> ObjectFaultResolution? {
+    guard let providers = backingProviders else { return nil }
+    return objects.resolveFault(
+      object, page: page, writable: writable, frameScratch: providers.frameScratch,
+      compressedPool: &providers.compressedPool.pointee,
+      ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
+      swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
+      nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
+      unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
+      fileReadAhead: fileReadAhead)
+  }
+
+  /// Pin pages for device access after restoring and privately materializing
+  /// any compressed, swapped or file backing through composition ownership.
+  public func pinObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
+    guard let providers = backingProviders else { return objects.pin(object, pageRange: pageRange) }
+    return objects.pin(
+      object, pageRange: pageRange, frameScratch: providers.frameScratch,
+      compressedPool: &providers.compressedPool.pointee,
+      ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
+      swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
+      nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
+      unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage)
+  }
+
+  /// One pressure-reclamation step using the composition's providers. nil
+  /// means backing ownership was never wired; the caller must not interpret
+  /// that as reclamation exhaustion.
+  public func reclaimStep(
+    device: SwapDeviceClass, coldThreshold: UInt8
+  ) -> ReclaimMechanism? {
+    guard let providers = backingProviders else { return nil }
+    return objects.reclaimStep(
+      compressedPool: &providers.compressedPool.pointee,
+      ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
+      device: device, coldThreshold: coldThreshold,
+      frameScratch: providers.frameScratch,
+      compressedScratch: providers.compressedScratch,
+      swapOutput: providers.swapOutput,
+      nonceScratch: providers.nonceScratch,
+      table: &providers.matchTable.pointee,
+      unpinFilePage: providers.unpinFilePage)
+  }
+}
