@@ -67,7 +67,6 @@ final class KernelState: @unchecked Sendable {
   var sockets: [UInt64: TarwindSocket] = [:]
   var socketEvents: [HostEventToken: (TarwindSocket, UInt32)] = [:]
   var nextProcess: UInt64 = 0
-  var nextThread: UInt64 = 2
   var nextContinuation: UInt64 = 0
   let workerKey = DispatchKey(qos: SchedClass.normal, readySince: 0, virtualStart: 0,
     virtualDeadline: 0, classVirtualTime: 0, absoluteDeadline: 0, remainingBudget: 0, threadId: 1)

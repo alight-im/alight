@@ -109,6 +109,11 @@ final class HostedThreadRegistration {
   let process: TarwindProcessID
   var terminated = false
   var exitCode: Int64?
+  /// Current scheduling decision records, mirroring what the heart enforces:
+  /// the base class and, for realtime threads, the admitted policy. Thread.info
+  /// reports these once the objectInfo topic is wired.
+  var qos: UInt32 = 0
+  var realtimePolicy: (period: UInt64, computation: UInt64, constraint: UInt64)?
   init(header: UnsafeMutablePointer<ObjectHeader>, process: TarwindProcessID) {
     self.header = header
     self.process = process
