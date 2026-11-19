@@ -75,22 +75,23 @@ public struct IdleState {
 }
 
 /// Choose the deepest idle state predicted to pay back its entry cost without
-/// exceeding the tolerated wake latency. An unrepresentable latency is rejected.
+/// exceeding the tolerated exit latency. An unrepresentable latency is rejected.
 public func selectIdleState(
   _ states: UnsafeBufferPointer<IdleState>, predictedIdleNS: UInt64, wakeLatencyToleranceNS: UInt64
 ) -> Int? {
   var best: Int?
   for i in states.indices {
     let state = states[i]
-    let (latency, overflow) = state.entryLatency.addingReportingOverflow(state.exitLatency)
-    guard !overflow, latency <= wakeLatencyToleranceNS, state.targetResidency <= predictedIdleNS
+    let (_, overflow) = state.entryLatency.addingReportingOverflow(state.exitLatency)
+    guard !overflow, state.exitLatency <= wakeLatencyToleranceNS,
+      state.entryLatency <= predictedIdleNS, state.targetResidency <= predictedIdleNS
     else { continue }
     if let oldIndex = best {
       let old = states[oldIndex]
       if state.power != old.power {
         if state.power < old.power { best = i }
-      } else if latency < (old.entryLatency > .max - old.exitLatency
-        ? UInt64.max : old.entryLatency + old.exitLatency) {
+      } else if state.exitLatency < old.exitLatency
+        || (state.exitLatency == old.exitLatency && state.entryLatency < old.entryLatency) {
         best = i
       }
     } else {
