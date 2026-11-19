@@ -156,6 +156,26 @@ private struct SequencePort: TpmPort {
       let event = log.withUnsafeBytes { EventLogFormat($0)?.event($0, at: header.count) }
       #expect(event?.pcr == 10 && event?.payload.upperBound == Int(state.used))
       if let e = event { #expect(Array(log[e.sha256..<e.sha256 + 32]) == expectedDigest) }
+
+      var unaligned = [UInt8](repeating: 0xa5, count: header.count + 104)
+      var secondPort = SequencePort(fault: 0)
+      var secondState = MeasurementLog(used: UInt64(header.count), stopped: false)
+      let unalignedOK = image.withUnsafeBytes { im in
+        unaligned.withUnsafeMutableBytes { buffer in
+          guard let base = buffer.baseAddress else { return false }
+          let offset = Int((4 - (UInt(bitPattern: base) + UInt(header.count)) % 4) % 4) + 1
+          let target = UnsafeMutableRawBufferPointer(rebasing: buffer[offset..<buffer.count])
+          for i in header.indices { target[i] = header[i] }
+          guard measureEarlyProcess(
+            im, expected: trusted, port: &secondPort, state: &secondState,
+            log: target, label: "init probe") else { return false }
+          let bytes = UnsafeRawBufferPointer(target)
+          guard let event = EventLogFormat(bytes)?.event(bytes, at: header.count) else { return false }
+          return event.pcr == 10 && event.payload.upperBound == Int(secondState.used)
+            && Array(bytes[event.sha256..<event.sha256 + 32]) == expectedDigest
+        }
+      }
+      #expect(unalignedOK)
     } else {
       #expect(state.stopped && state.used == header.count)
       let operations = port.codes
