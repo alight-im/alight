@@ -78,11 +78,11 @@ import TarwinBoot
       guard storage.base == storageBase, UInt64(length) <= storage.length,
         let p = UnsafeMutableRawPointer(bitPattern: UInt(storageBase)),
         storage.length <= UInt64.max - 16,
-        let table = logView(final, map: regions, maximum: storage.length + 16),
         regions.count <= Int.max / MemoryLayout<FirmwareRegion>.stride,
-        disjointFirmwareStorage(storage.base, storage.length, table.baseAddress, table.count),
         disjointFirmwareStorage(storage.base, storage.length, UnsafeRawPointer(regions.baseAddress),
           regions.count * MemoryLayout<FirmwareRegion>.stride),
+        let table = logView(final, map: regions, maximum: storage.length + 16),
+        disjointFirmwareStorage(storage.base, storage.length, table.baseAddress, table.count),
         let suffix = format.finalSuffix(
           table, baseline: baseline,
           primary: UnsafeRawBufferPointer(start: p, count: length)),
