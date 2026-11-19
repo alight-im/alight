@@ -460,7 +460,53 @@ public final class NetWorker {
     return pump.withConnectionAccess(connection) { $0.readable } ?? 0
   }
 
-  /// The §15.2 EndpointInfo topic, 96 bytes little-endian: family u32 @0,
+  /// §3.4 readiness signals for the endpoint object, computed from live
+  /// state. The object-layer integration renders these onto the object
+  /// header with updateSignals — the worker never touches headers itself.
+  /// READABLE: bytes or a datagram or a promotion are waiting, or the
+  /// stream is at end-of-stream (a read completes either way). WRITABLE:
+  /// the stream accepts bytes right now; datagram endpoints always.
+  /// peerClosed: reset/timeout/close observed on the endpoint.
+  public func endpointSignals(_ koid: UInt64) -> UInt32 {
+    let readable: UInt32 = 1 << 0, writable: UInt32 = 1 << 1, peerClosed: UInt32 = 1 << 2
+    guard let binding = endpoints[koid] else { return peerClosed }
+    switch binding {
+    case .unbound:
+      return 0
+    case .listener(let id):
+      return promotions.contains(where: { $0.listener == id }) ? readable : 0
+    case .datagram:
+      var bits: UInt32 = writable
+      if let mailbox = pumpMailbox(koid), mailbox.count > 0 { bits |= readable }
+      return bits
+    case .stream(let connection, let session):
+      var bits: UInt32 = 0
+      if streamReadable(koid) > 0 { bits |= readable }
+      switch pump.state(of: connection) {
+      case .established, .closeWait:
+        // closeWait still accepts writes — the peer closed ITS side only.
+        // WRITABLE is write-acceptance, not emission capacity: exactly
+        // the guard write() itself applies.
+        if session != nil
+          || pump.withConnectionAccess(connection, { $0.writableBytes > 0 }) == true
+        {
+          bits |= writable
+        }
+        // end-of-stream: a read completes zero — readability in the
+        // waitAsync sense (a waiting reader never blocks again).
+        if session == nil, pump.withConnectionAccess(connection, { $0.endOfInput }) == true {
+          bits |= readable
+        }
+      case .finWait2, .closing, .lastAck, .timeWait, .closed, .reset, .timedOut:
+        bits |= peerClosed | readable
+      case .synSent, .synReceived, .finWait1, .idle, .none:
+        break
+      }
+      return bits
+    }
+  }
+
+  /// The §15.2 EndpointInfo topic, 96 bytes little-endian: family u32 @0,  /// The §15.2 EndpointInfo topic, 96 bytes little-endian: family u32 @0,
   /// protocol u32 @4, state u32 @8, reserved @12, local NetAddress @16,
   /// peer NetAddress @48, bytesSent u64 @80, bytesReceived u64 @88.
   /// State maps the composition's binding plus the connection's TCP state:
