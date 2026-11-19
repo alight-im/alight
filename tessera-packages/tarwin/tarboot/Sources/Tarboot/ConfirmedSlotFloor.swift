@@ -4,7 +4,9 @@ import TarwinBoot
 ///
 /// The caller must obtain `slot` from protected persistent state and must
 /// authenticate the same slot's boot set and security version under the
-/// active policy. The TPM, its command buffer and authorization must remain
+/// active policy. The confirmation must apply to that exact boot set; a
+/// replacement must not inherit a previous boot set's success flag.
+/// The TPM, its command buffer and authorization must remain
 /// exclusive and protected as required by `advanceTPMSecurityFloor`.
 ///
 /// A false result after an attempted increment does not prove that the TPM
