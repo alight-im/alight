@@ -20,6 +20,11 @@ private final class MockMemoryContext: MemoryCallContext {
   var tablePtr: UnsafeMutablePointer<HandleTable>?
   var objects: [UInt64: UnsafePointer<ObjectHeader>] = [:]
   var koidByHandle: [UInt64: UInt64] = [:]
+  var fileBackings: [UInt64: MemoryFileBacking] = [:]
+  var acquiredBackings: [MemoryFileBacking] = []
+  var releasedBackings: [MemoryFileBacking] = []
+  var destroyedObjects: [MemoryObjectHandle] = []
+  var destroyFailuresRemaining = 0
 
   func setup() {
     let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 16)
@@ -71,6 +76,43 @@ private final class MockMemoryContext: MemoryCallContext {
     return (header.pointee.koid, name)
   }
 
+  func mintFile(backing: MemoryFileBacking, rights: UInt64) -> UInt64? {
+    let header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+    header.initialize(
+      to: ObjectHeader(
+        source: ids, ownerJob: 0, kind: TarwinKind.file,
+        maximumRights: TarwinRights.defaultCreated | TarwinRights.map | TarwinRights.execute)!)
+    headers.append(header)
+    objects[header.pointee.koid] = UnsafePointer(header)
+    fileBackings[header.pointee.koid] = backing
+    guard let name = installHandle(UnsafePointer(header), rights: rights) else { return nil }
+    koidByHandle[name] = header.pointee.koid
+    return name
+  }
+
+  func acquireFileBacking(_ header: UnsafePointer<ObjectHeader>) -> MemoryFileBacking? {
+    guard let backing = fileBackings[header.pointee.koid] else { return nil }
+    acquiredBackings.append(backing)
+    return backing
+  }
+
+  func releaseFileBacking(_ backing: MemoryFileBacking) {
+    releasedBackings.append(backing)
+  }
+
+  func cloneMemoryObject(_ object: MemoryObjectHandle) -> MemoryObjectHandle? {
+    memory.objects.clone(object)
+  }
+
+  func destroyMemoryObject(_ object: MemoryObjectHandle) -> Bool {
+    destroyedObjects.append(object)
+    if destroyFailuresRemaining != 0 {
+      destroyFailuresRemaining -= 1
+      return false
+    }
+    return memory.objects.destroy(object)
+  }
+
   func retire(_ object: UnsafePointer<ObjectHeader>) {}
 
   func withCallerSpace<R>(_ body: (borrowing UserAddressSpace) -> R) -> R {
@@ -92,6 +134,7 @@ private struct HarnessStorage {
   let mappings = UnsafeMutableBufferPointer<MappingRecord>.allocate(capacity: 16)
   let reservations = UnsafeMutableBufferPointer<ReservationRecord>.allocate(capacity: 4)
   let bindings = UnsafeMutableBufferPointer<MemoryComposition.Binding>.allocate(capacity: 16)
+  let internalObjects = UnsafeMutableBufferPointer<MemoryComposition.InternalObject>.allocate(capacity: 8)
   let reserveWords = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1)
 
   func makeContext() -> MockMemoryContext? {
@@ -103,7 +146,8 @@ private struct HarnessStorage {
       let space = UserAddressSpace(
         mappings: mappings, reservations: reservations, architecture: .x64, userBits: 47)
     else { return nil }
-    let composition = MemoryComposition(objects: objects, bindings: bindings)
+    let composition = MemoryComposition(
+      objects: objects, bindings: bindings, internalObjects: internalObjects)
     let cp = UnsafeMutablePointer<MemoryComposition>.allocate(capacity: 1)
     cp.initialize(to: composition)
     let sp = UnsafeMutablePointer<UserAddressSpace>.allocate(capacity: 1)
@@ -201,12 +245,36 @@ final class MemoryCallTests: XCTestCase {
       &provider, TarwinCall.memoryMap, [handle, 0, 4 * 4096, 3, 0, floor])
     XCTAssertEqual(mapped.status, 0)
     XCTAssertEqual(mapped.first, floor)
-    // Query the mapping: 56-byte struct copied out.
+    // Query the mapping: 56-byte struct copied out. No page is physically
+    // backed before commit; committing two pages reports exactly those bytes
+    // for the whole mapping, and decommitting one lowers the count again.
     let queried = invoke(&provider, TarwinCall.memoryQuery, [floor, 0x300, 56])
     XCTAssertEqual(queried.status, 0)
     var base: UInt64 = 0
-    for i in 0..<8 { base |= UInt64(context.flatMemoryBox.bytes[0x300 + UInt64(i)] ?? 0) << UInt64(8 * i) }
+    var committedBytes: UInt64 = 0
+    for i in 0..<8 {
+      base |= UInt64(context.flatMemoryBox.bytes[0x300 + UInt64(i)] ?? 0) << UInt64(8 * i)
+      committedBytes |= UInt64(context.flatMemoryBox.bytes[0x300 + 40 + UInt64(i)] ?? 0) << UInt64(8 * i)
+    }
     XCTAssertEqual(base, floor)
+    XCTAssertEqual(committedBytes, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryCommit, [floor, 2 * 4096]).status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryQuery, [floor, 0x300, 56]).status, 0)
+    committedBytes = 0
+    for i in 0..<8 {
+      committedBytes |= UInt64(context.flatMemoryBox.bytes[0x300 + 40 + UInt64(i)] ?? 0) << UInt64(8 * i)
+    }
+    XCTAssertEqual(committedBytes, 8192)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryDecommit, [floor, 4096]).status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryQuery, [floor, 0x300, 56]).status, 0)
+    committedBytes = 0
+    for i in 0..<8 {
+      committedBytes |= UInt64(context.flatMemoryBox.bytes[0x300 + 40 + UInt64(i)] ?? 0) << UInt64(8 * i)
+    }
+    XCTAssertEqual(committedBytes, 4096)
+    // Write+Execute is rejected outright in protect as it is in map.
+    let wxProtect = invoke(&provider, TarwinCall.memoryProtect, [floor, 4096, 7])
+    XCTAssertEqual(wxProtect.status, syscallStatus(5, 1))
     // Protect the middle two pages read-only.
     let narrowed = invoke(&provider, TarwinCall.memoryProtect, [floor + 4096, 2 * 4096, 1])
     XCTAssertEqual(narrowed.status, 0)
@@ -247,18 +315,29 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(locked.first, 1)
     let unlocked = invoke(&provider, TarwinCall.memoryUnlock, [handle])
     XCTAssertEqual(unlocked.status, 0)
+    // Lock/unlock are not a way to make an ordinary object purgeable.
+    let ordinary = invoke(&provider, TarwinCall.memoryCreate, [4096, 0])
+    XCTAssertEqual(ordinary.status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryLock, [ordinary.first]).status, syscallStatus(23, 1))
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnlock, [ordinary.first]).status, syscallStatus(23, 1))
     // Cache policy change succeeds before any mapping.
     let policy = invoke(&provider, TarwinCall.memorySetCachePolicy, [handle, 1])
     XCTAssertEqual(policy.status, 0)
-    // After mapping, both resize-shrink and cache-policy change are Busy.
+    // After mapping the second page, cache-policy change is Busy because any
+    // mapping exists. Resize itself is range-exact: growth and removal of an
+    // unmapped tail remain valid, while removing the mapped second page is Busy.
     let floor = UInt64(1) << 43
-    let mapped = invoke(&provider, TarwinCall.memoryMap, [handle, 0, 4096, 3, 0, floor])
+    let mapped = invoke(&provider, TarwinCall.memoryMap, [handle, 4096, 4096, 3, 0, floor])
     XCTAssertEqual(mapped.status, 0)
     let busyPolicy = invoke(&provider, TarwinCall.memorySetCachePolicy, [handle, 0])
     XCTAssertEqual(busyPolicy.status, syscallStatus(22, 1))
+    let growWhileMapped = invoke(&provider, TarwinCall.memoryResize, [handle, 3 * 4096])
+    XCTAssertEqual(growWhileMapped.status, 0)
+    let shrinkUnmappedTail = invoke(&provider, TarwinCall.memoryResize, [handle, 2 * 4096])
+    XCTAssertEqual(shrinkUnmappedTail.status, 0)
     let busyResize = invoke(&provider, TarwinCall.memoryResize, [handle, 4096])
     XCTAssertEqual(busyResize.status, syscallStatus(22, 1))
-    // Unmapping releases the gate.
+    // Unmapping releases the cache-policy gate.
     let unmapped = invoke(&provider, TarwinCall.memoryUnmap, [floor, 4096])
     XCTAssertEqual(unmapped.status, 0)
     let freePolicy = invoke(&provider, TarwinCall.memorySetCachePolicy, [handle, 0])
@@ -390,4 +469,274 @@ final class MemoryCallTests: XCTestCase {
     let sliceCommit = invoke(&provider, TarwinCall.memoryCommit, [floor3, 4096])
     XCTAssertEqual(sliceCommit.status, syscallStatus(23, 1))
   }
+
+  func testPrivateMapUsesInternalCopyOnWriteClone() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let created = invoke(&provider, TarwinCall.memoryCreate, [4096, 0])
+    XCTAssertEqual(created.status, 0)
+    let parent = created.first
+    context.flatMemoryBox.bytes[0x100] = 42
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryWrite, [parent, 0, 0x100, 1]).status, 0)
+
+    let floor = UInt64(1) << 43
+    let mapped = invoke(&provider, TarwinCall.memoryMap, [parent, 0, 4096, 3, 2, floor])
+    XCTAssertEqual(mapped.status, 0)
+    XCTAssertEqual(mapped.first, floor)
+    guard let state = context.memory.internalObjectStates().first else {
+      XCTFail("internal clone")
+      return
+    }
+    XCTAssertNil(state.backing)
+    XCTAssertEqual(state.mappedBytes, 4096)
+
+    // The clone is a snapshot. A parent write copy-on-writes instead of
+    // dirtying the frame the private view still reads.
+    context.flatMemoryBox.bytes[0x108] = 43
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryWrite, [parent, 0, 0x108, 1]).status, 0)
+    let outputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+    defer { outputMemory.deallocate() }
+    outputMemory[0] = 0
+    let output = UnsafeMutableRawBufferPointer(start: outputMemory, count: 1)
+    XCTAssertTrue(context.memory.objects.read(state.object, offset: 0, into: output))
+    XCTAssertEqual(outputMemory[0], 42)
+
+    // Writes through the private clone never reach the source object.
+    let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+    defer { inputMemory.deallocate() }
+    inputMemory[0] = 99
+    XCTAssertTrue(context.memory.objects.write(
+      state.object, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 1)))
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [parent, 0, 0x200, 1]).status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x200], 43)
+
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [floor, 4096]).status, 0)
+    XCTAssertTrue(context.memory.internalObjectStates().isEmpty)
+    XCTAssertTrue(context.destroyedObjects.contains(state.object))
+  }
+
+  func testFileMapSharedLifecycleAndRights() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    guard let backing = MemoryFileBacking(object: 77, size: 8192) else {
+      XCTFail("backing")
+      return
+    }
+    let rights = TarwinRights.defaultCreated | TarwinRights.map
+    guard let file = context.mintFile(backing: backing, rights: rights) else {
+      XCTFail("file")
+      return
+    }
+
+    // Beyond the rounded file extent is OutOfRange and releases that failed
+    // acquisition immediately.
+    let floor = UInt64(1) << 43
+    let beyond = invoke(&provider, TarwinCall.memoryMap, [file, 8192, 4096, 1, 0, floor])
+    XCTAssertEqual(beyond.status, syscallStatus(6, 1))
+    XCTAssertEqual(context.releasedBackings, [backing])
+
+    let mapped = invoke(&provider, TarwinCall.memoryMap, [file, 4096, 4096, 3, 0, floor])
+    XCTAssertEqual(mapped.status, 0)
+    XCTAssertEqual(mapped.first, floor)
+    guard let state = context.memory.internalObjectStates().first else {
+      XCTFail("internal file object")
+      return
+    }
+    XCTAssertEqual(state.backing, backing)
+    XCTAssertEqual(state.mappedBytes, 4096)
+    guard let info = context.memory.objects.info(state.object) else {
+      XCTFail("object info")
+      return
+    }
+    XCTAssertEqual(info.kind, .file)
+    XCTAssertEqual(info.pages, 2)
+
+    // The mapping offset is the file offset supplied by the caller.
+    let queryAddress = floor
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryQuery, [queryAddress, 0x300, 56]).status, 0)
+    var objectId: UInt64 = 0
+    var objectOffset: UInt64 = 0
+    for i in 0..<8 {
+      objectId |= UInt64(context.flatMemoryBox.bytes[0x300 + 24 + UInt64(i)] ?? 0) << UInt64(8 * i)
+      objectOffset |= UInt64(context.flatMemoryBox.bytes[0x300 + 32 + UInt64(i)] ?? 0) << UInt64(8 * i)
+    }
+    XCTAssertEqual(objectId, context.koidByHandle[file])
+    XCTAssertEqual(objectOffset, 4096)
+
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [floor, 4096]).status, 0)
+    XCTAssertTrue(context.memory.internalObjectStates().isEmpty)
+    XCTAssertEqual(context.acquiredBackings.count, 2)
+    XCTAssertEqual(context.releasedBackings.count, 2)
+    XCTAssertEqual(context.releasedBackings.last, backing)
+    XCTAssertTrue(context.destroyedObjects.contains(state.object))
+  }
+
+  func testEmptyFileMapIsOutOfRangeAndReleasesBacking() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    guard let backing = MemoryFileBacking(object: 76, size: 0) else {
+      XCTFail("backing")
+      return
+    }
+    let rights = TarwinRights.defaultCreated | TarwinRights.map
+    guard let file = context.mintFile(backing: backing, rights: rights) else {
+      XCTFail("file")
+      return
+    }
+    let mapped = invoke(
+      &provider, TarwinCall.memoryMap, [file, 0, 4096, 1, 0, UInt64(1) << 43])
+    XCTAssertEqual(mapped.status, syscallStatus(6, 1))
+    XCTAssertEqual(context.acquiredBackings, [backing])
+    XCTAssertEqual(context.releasedBackings, [backing])
+    XCTAssertTrue(context.memory.internalObjectStates().isEmpty)
+
+    // A one-byte file still owns one rounded object page; the pager owns the
+    // zero-filled tail inside that final page.
+    guard let partialBacking = MemoryFileBacking(object: 75, size: 1),
+      let partialFile = context.mintFile(backing: partialBacking, rights: rights)
+    else {
+      XCTFail("partial file")
+      return
+    }
+    let partialBase = UInt64(1) << 43
+    let partial = invoke(
+      &provider, TarwinCall.memoryMap, [partialFile, 0, 4096, 1, 0, partialBase])
+    XCTAssertEqual(partial.status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [partialBase, 4096]).status, 0)
+    XCTAssertEqual(context.releasedBackings, [backing, partialBacking])
+  }
+
+  func testFailedUnpublishedCloneDestroyIsRetriedFromZeroByteRecord() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let created = invoke(&provider, TarwinCall.memoryCreate, [4096, 0])
+    XCTAssertEqual(created.status, 0)
+    let parent = created.first
+    let floor = UInt64(1) << 43
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryMap, [parent, 0, 4096, 3, 0, floor]).status, 0)
+
+    // The fixed private map clones before placement discovers the collision.
+    // When destruction of that unpublished clone fails, ownership stays in a
+    // zero-byte internal record rather than disappearing with its references.
+    context.destroyFailuresRemaining = 1
+    let collided = invoke(&provider, TarwinCall.memoryMap, [parent, 0, 4096, 3, 1 | 2, floor])
+    XCTAssertEqual(collided.status, syscallStatus(21, 1))
+    guard let zombie = context.memory.internalObjectStates().first else {
+      XCTFail("zero-byte internal object")
+      return
+    }
+    XCTAssertEqual(zombie.mappedBytes, 0)
+    XCTAssertNil(zombie.backing)
+
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [floor + 0x20000, 4096]).status, 0)
+    XCTAssertTrue(context.memory.internalObjectStates().isEmpty)
+    XCTAssertGreaterThanOrEqual(
+      context.destroyedObjects.filter({ $0 == zombie.object }).count, 2)
+  }
+
+  func testFileMapPrivateNeedsNoWriteRightAndPartialUnmapReleasesAtZero() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    guard let backing = MemoryFileBacking(object: 78, size: 8192) else {
+      XCTFail("backing")
+      return
+    }
+    let noWriteRights = (TarwinRights.defaultCreated & ~TarwinRights.write) | TarwinRights.map
+    guard let file = context.mintFile(backing: backing, rights: noWriteRights) else {
+      XCTFail("file")
+      return
+    }
+    let floor = UInt64(1) << 43
+
+    // A shared writable mapping requires Write on the File handle.
+    let shared = invoke(&provider, TarwinCall.memoryMap, [file, 0, 8192, 3, 0, floor])
+    XCTAssertEqual(shared.status, syscallStatus(4, 1))
+
+    // Private omits that right and creates a copy-on-write clone of the whole
+    // file object, while the caller's offset still selects the mapped window.
+    let mapped = invoke(&provider, TarwinCall.memoryMap, [file, 0, 8192, 3, 2, floor])
+    XCTAssertEqual(mapped.status, 0)
+    XCTAssertEqual(mapped.first, floor)
+    guard let state = context.memory.internalObjectStates().first else {
+      XCTFail("private file clone")
+      return
+    }
+    XCTAssertEqual(state.backing, backing)
+    XCTAssertEqual(state.mappedBytes, 8192)
+    XCTAssertEqual(context.memory.objects.info(state.object)?.kind, .clone)
+
+    // Partial unmaps erode byte ownership. The backing and object survive
+    // until the final byte disappears, then are released exactly once.
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [floor, 4096]).status, 0)
+    XCTAssertEqual(context.releasedBackings.count, 0) // the denied shared attempt acquired nothing
+    var states = context.memory.internalObjectStates()
+    XCTAssertEqual(states.count, 1)
+    XCTAssertEqual(states[0].mappedBytes, 4096)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [floor + 4096, 4096]).status, 0)
+    states = context.memory.internalObjectStates()
+    XCTAssertTrue(states.isEmpty)
+    XCTAssertEqual(context.acquiredBackings.count, 1)
+    XCTAssertEqual(context.releasedBackings, [backing])
+    XCTAssertTrue(context.destroyedObjects.contains(state.object))
+  }
+
+
+  func testProtectUsesMappingRightsStoredAtMap() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    guard let backing = MemoryFileBacking(object: 79, size: 4096) else {
+      XCTFail("backing")
+      return
+    }
+    let noWriteRights = (TarwinRights.defaultCreated & ~TarwinRights.write) | TarwinRights.map
+    guard let file = context.mintFile(backing: backing, rights: noWriteRights) else {
+      XCTFail("file")
+      return
+    }
+    let floor = UInt64(1) << 43
+    // A read-only shared File mapping is valid without Write, but it must not
+    // become writable later: protect applies the same right check as map.
+    let mapped = invoke(&provider, TarwinCall.memoryMap, [file, 0, 4096, 1, 0, floor])
+    XCTAssertEqual(mapped.status, 0)
+    let widened = invoke(&provider, TarwinCall.memoryProtect, [floor, 4096, 3])
+    XCTAssertEqual(widened.status, syscallStatus(4, 1))
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [floor, 4096]).status, 0)
+    XCTAssertEqual(context.releasedBackings, [backing])
+
+    // The same File without Write may be mapped writable when Private: those
+    // writes never reach the file, so the effective mapping right is present.
+    let privateBase = floor + 0x10000
+    let privateMapped = invoke(
+      &provider, TarwinCall.memoryMap, [file, 0, 4096, 3, 2, privateBase])
+    XCTAssertEqual(privateMapped.status, 0)
+    let stillWritable = invoke(&provider, TarwinCall.memoryProtect, [privateBase, 4096, 3])
+    XCTAssertEqual(stillWritable.status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [privateBase, 4096]).status, 0)
+    XCTAssertEqual(context.releasedBackings.count, 2)
+  }
+
 }

@@ -1704,6 +1704,26 @@ public struct MemoryObjectSpace: ~Copyable {
     return pages[entry.page].references > 1 ? .copyOnWrite : .resident
   }
 
+  /// Bytes in the range whose current backing is a resident physical frame.
+  /// File leases and copy-on-write frames count because their bytes are in
+  /// RAM now; file holes, demand-zero holes, compressed blocks and swap slots
+  /// do not. Shared slices resolve to their backing entries through
+  /// faultBacking, so the result is the caller-visible window exactly.
+  public borrowing func committedBytes(_ handle: MemoryObjectHandle, pageRange: Range<Int>) -> UInt64? {
+    guard let object = objectIndex(handle), pageRange.lowerBound >= 0,
+      pageRange.upperBound >= pageRange.lowerBound,
+      pageRange.upperBound <= objects[object].pages
+    else { return nil }
+    var total: UInt64 = 0
+    for page in pageRange {
+      guard let backing = faultBacking(handle, page: page) else { return nil }
+      if backing == .resident || backing == .copyOnWrite {
+        total = addCharge(total, b: UInt64(pageSize))
+      }
+    }
+    return total
+  }
+
   /// Read object bytes without installing a user mapping. Missing pages read
   /// as zero. Compressed or swapped pages must be made resident by the fault
   /// path before the kernel copy routine reaches this operation.
