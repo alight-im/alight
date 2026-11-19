@@ -586,6 +586,28 @@ final class ThreadManagementTests: XCTestCase {
     XCTAssertEqual(call(kernel, process, 0, TarwinCall.threadSetQos, [seeded.handle, 6]).code, 1)
   }
 
+  func testRealtimeQosRequiresAndPreservesReservation() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "qos-requires-reservation")
+    let seeded = try XCTUnwrap(seedThread(kernel, process))
+    setRealtimeGrant(kernel, process, true)
+    let record = try XCTUnwrap(registration(kernel, seeded.thread))
+    XCTAssertEqual(call(kernel, process, 0, TarwinCall.threadSetQos, [seeded.handle, 5]).code, 10)
+    XCTAssertEqual(record.qos, 2)
+    XCTAssertNil(record.realtimePolicy)
+    XCTAssertEqual(kernel.state.lock.withLock { kernel.state.schedulerHeart.cpu.deadlineUsedPpb }, 0)
+
+    XCTAssertEqual(call(kernel, process, 0, TarwinCall.threadSetRealtime,
+      [seeded.handle, 1_000_000_000, 500_000_000, 500_000_000]).code, 0)
+    let reserved = kernel.state.lock.withLock { kernel.state.schedulerHeart.cpu.deadlineUsedPpb }
+    XCTAssertEqual(reserved, 500_000_000)
+    XCTAssertEqual(call(kernel, process, 0, TarwinCall.threadSetQos, [seeded.handle, 5]).code, 0)
+    XCTAssertEqual(record.qos, 5)
+    XCTAssertEqual(record.realtimePolicy?.computation, 500_000_000)
+    XCTAssertEqual(kernel.state.lock.withLock { kernel.state.schedulerHeart.cpu.deadlineUsedPpb }, reserved)
+  }
+
   func testSetRealtimeAdmitsAndValidates() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
