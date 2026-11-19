@@ -158,12 +158,12 @@ struct TaskRuntime {
         gate.unregister(index: index)
       }
       return status
-    case .setThreadPolicy(let id, let policy, let period, let computation):
+    case .setThreadPolicy(let id, let policy, let period, let computation, let constraint):
       guard let index = threadIndex(id), let pthread = threads[index].pthread else {
         return KERN_INVALID_ARGUMENT
       }
       return tarwin_task_apply_policy(
-        pthread, &threads[index].scheduling, policy, period, computation)
+        pthread, &threads[index].scheduling, policy, period, computation, constraint)
     case .terminate:
       return KERN_SUCCESS
     case .snapshot, .threadIdentity, .readMemory, .writeMemory:
