@@ -144,9 +144,11 @@ quiet-time policy across worker generations remains a composition concern.
    subflow, or initial subflow
    after any join, whose data is acknowledged without DSS is removed from
    scheduling and closed with a retryable middlebox-interference MP_TCPRST.
-9. RACK-TLP is integrated, but timestamp freshness is not tracked when
-   feeding AccECN feedback (conservative: feedback on pure duplicate ACKs is
-   ignored). Prague alpha may lag on dupack-heavy loss patterns.
+9. RACK-TLP is integrated. AccECN feedback now tracks freshness through
+   strictly advancing echoed send timestamps: fresh duplicate ACKs feed
+   Prague with zero newly acknowledged bytes, while same/older echoes remain
+   superseded and are ignored. The AccECN byte-counter TCP option remains
+   absent, so feedback is per-packet exact but per-byte approximate.
 10. ~~No SYN-data / TCP Fast Open~~ FIXED. RFC 7413 wire handling,
     passive and active promotion/fallback behavior, composition-owned key
     rotation, exact remote cookie caching, endpoint option 20 and

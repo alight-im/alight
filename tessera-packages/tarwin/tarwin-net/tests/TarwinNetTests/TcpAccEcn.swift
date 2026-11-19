@@ -91,6 +91,47 @@ final class TcpAccEcnTests: XCTestCase {
     XCTAssertEqual(ace, 0)
   }
 
+  func testFreshTimestampEnablesCeFeedbackOnDuplicateAck() {
+    let synAckOptions = [2, 4, 5, 0xb4] + tcpTimestamp(50, echo: 100)
+    let syn = tcpSegment(
+      wire(70, [], flags: 18, options: synAckOptions, ack: 1001, window: 60000))!
+    let path = TcpPath(
+      local: syn.destination, remote: syn.source, localPort: syn.destinationPort,
+      remotePort: syn.sourcePort, mtu: 1500)!
+    var c = TcpConnection(
+      path: path, initialSequence: 1000, receiveBytes: 4096, retries: 3,
+      timestampOffset: 100, control: .prague)!
+    XCTAssertTrue(c.connect(at: 0) { _ in true })
+    // No ECN bits on the SYN/ACK would disable AccECN; use the Table 2
+    // Not-ECT reflection (CWR alone) with timestamps negotiated.
+    let flags: UInt8 = 18 | 0x80
+    let stampedSyn = tcpSegment(
+      wire(70, [], flags: flags, options: synAckOptions, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(stampedSyn, at: 1) { _ in true })
+    _ = c.pump(at: 2) { _ in true }
+
+    var emitted = 0
+    func emitCounting(_ b: [UInt8]) -> Bool { emitted += 1; return true }
+    XCTAssertEqual(
+      c.write([UInt8](repeating: 7, count: 1448)[...], at: 2_000_000, emit: emitCounting), 1448)
+    XCTAssertEqual(
+      c.write([UInt8](repeating: 7, count: 1448)[...], at: 3_000_000, emit: emitCounting), 1448)
+
+    func ack(_ echo: UInt32, ace: UInt8) -> TcpSegment {
+      let flags: UInt8 = 16 | (ace & 2 != 0 ? 0x80 : 0) | (ace & 1 != 0 ? 0x40 : 0)
+      return tcpSegment(
+        wire(
+          71, [], flags: flags, options: tcpTimestamp(200, echo: echo), ack: 1001 + 1448,
+          window: 60000, ae: ace & 4 != 0))!
+    }
+    XCTAssertTrue(c.input(ack(102, ace: 5), at: 3_000_000) { _ in true })
+    let before = c.congestionBytes
+    XCTAssertTrue(c.input(ack(102, ace: 6), at: 4_000_000) { _ in true })
+    XCTAssertEqual(c.congestionBytes, before)
+    XCTAssertTrue(c.input(ack(103, ace: 6), at: 5_000_000) { _ in true })
+    XCTAssertLessThan(c.congestionBytes, before)
+  }
+
   func testCeFeedbackShrinksPragueWindow() {
     var c = pragueOpened()
     _ = c.pump(at: 2) { _ in true }
