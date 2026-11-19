@@ -160,19 +160,23 @@ public enum FirmwareExit {
       public consuming func takePages() -> LoaderPages { pages }
     }
 
-    /// Choose separate virtual/physical positions with fresh firmware RNG words.
+    /// Choose separate virtual/physical positions with fresh firmware DRBG words.
+    /// Platform admission must independently establish that every firmware
+    /// RNG provider this discovery can select is trustworthy and seeded from
+    /// a hardware entropy source. RAW support alone does not prove that fact.
     /// This acquires only uninitialized data pages. It neither establishes a
     /// page-table mapping nor grants authority to relocate or execute an image.
     @unsafe public func reserveImage(count: UInt, alignment: UInt64, virtualRegion: Range<UInt64>,
       map: UnsafeMutableRawBufferPointer, into regions: inout UnsafeMutableBufferPointer<FirmwareRegion>
     ) -> Placement? {
-      guard count > 0, count <= UInt.max >> 12, let locate, let rng = FirmwareRNG(locate),
-        let allocate, let release, let sample = rng.word(),
+      guard count > 0, count <= UInt.max >> 12, let allocate, let release,
+        let sample = FirmwareRNG.readWord(locate, handles: handles, protocolFor: protocolFor),
         let va = virtualBase(region: virtualRegion, bytes: UInt64(count) << 12, alignment: alignment, word: sample)
       else { return nil }
       let bytes = UInt64(count) << 12
       for _ in 0..<8 {
-        guard let sample = rng.word(), let (n, _) = snapshot(map: map, into: &regions) else { return nil }
+        guard let sample = FirmwareRNG.readWord(locate, handles: handles, protocolFor: protocolFor),
+          let (n, _) = snapshot(map: map, into: &regions) else { return nil }
         guard let base = physicalBase(UnsafeBufferPointer(rebasing: regions[..<n]), bytes: bytes,
           alignment: alignment, word: sample) else { continue }
         var actual = base

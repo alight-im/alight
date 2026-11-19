@@ -4,8 +4,8 @@
     UInt32, UnsafeRawPointer, UnsafeRawPointer?, UnsafeMutablePointer<UInt>, UnsafeMutableRawPointer
   ) -> UInt
 
-  // Only live EFI RNG_PROTOCOL tables in the identity mapping. No software
-  // fallback, timing-derived data, or firmware addresses as a source of entropy.
+  // Only live EFI RNG_PROTOCOL tables in the identity mapping. Seeds request
+  // RAW entropy; placement requests a named DRBG, never an unspecified default.
   struct FirmwareRNG {
     let table: UnsafeRawPointer
     let generate: RandomBytes
@@ -22,14 +22,40 @@
 
     static func readSeed(_ locate: LocateProtocol?, handles: LocateHandles? = nil,
       protocolFor: HandleProtocol? = nil, into bytes: UnsafeMutableRawBufferPointer) -> Bool {
-      guard bytes.count == 64, let p = bytes.baseAddress else { return false }
-      var rawAlgorithm = (UInt64(0x4827_b6e8_e431_76d7), UInt64(0x6185_b6c4_fd7f_84b7))
+      guard bytes.count == 64 else { return false }
+      return read(
+        (0x4827_b6e8_e431_76d7, 0x6185_b6c4_fd7f_84b7),
+        locate: locate, handles: handles, protocolFor: protocolFor, into: bytes)
+    }
+
+    static func readWord(_ locate: LocateProtocol?, handles: LocateHandles? = nil,
+      protocolFor: HandleProtocol? = nil) -> UInt64? {
+      var word: UInt64 = 0
+      let ok = withUnsafeMutableBytes(of: &word) {
+        // UEFI GUIDs for SP 800-90 CTR-256, HMAC-256 and HASH-256, respectively.
+        read((0x4045_4d8c_44f0_de6e, 0x9e6b_8568_d14d_c7a8),
+          locate: locate, handles: handles, protocolFor: protocolFor, into: $0)
+          || read((0x4f53_ae85_c514_9b43, 0xe7a9_d335_43b9_8299),
+            locate: locate, handles: handles, protocolFor: protocolFor, into: $0)
+          || read((0x4d42_603b_a7af_67cb, 0x963f_29b6_bf70_21ba),
+            locate: locate, handles: handles, protocolFor: protocolFor, into: $0)
+      }
+      return ok ? word : nil
+    }
+
+    private static func read(_ requested: (UInt64, UInt64), locate: LocateProtocol?,
+      handles: LocateHandles?, protocolFor: HandleProtocol?,
+      into bytes: UnsafeMutableRawBufferPointer) -> Bool {
+      guard bytes.count > 0, let p = bytes.baseAddress else { return false }
+      var algorithm = requested
       if let locate, let rng = FirmwareRNG(locate),
-        withUnsafeBytes(of: &rawAlgorithm, { rng.generate(rng.table, $0.baseAddress, 64, p) }) == 0 {
+        withUnsafeBytes(of: &algorithm, {
+          rng.generate(rng.table, $0.baseAddress, UInt(bytes.count), p)
+        }) == 0 {
         return true
       }
-      // The first registered RNG may offer only a DRBG even when a separate
-      // virtio or board RNG implements RAW. Never silently substitute its default.
+      // The first registered RNG may not support the requested algorithm,
+      // even when another provider does. Never silently use a default.
       if #available(macOS 26, *), let handles, let protocolFor {
         var id = (UInt64(0x433d_eade_3152_bca5), UInt64(0x441f_29dc_1cc0_2e86))
         var found = InlineArray<32, UInt>(repeating: 0)
@@ -43,7 +69,9 @@
               guard let handle = UnsafeRawPointer(bitPattern: list.load(fromByteOffset: 8*i, as: UInt.self)),
                 protocolFor(handle, guid.baseAddress!, &table) == 0, let table,
                 let get = table.load(fromByteOffset: 8, as: RandomBytes?.self) else { continue }
-              if withUnsafeBytes(of: &rawAlgorithm, { get(table, $0.baseAddress, 64, p) }) == 0 {
+              if withUnsafeBytes(of: &algorithm, {
+                get(table, $0.baseAddress, UInt(bytes.count), p)
+              }) == 0 {
                 return true
               }
             }
@@ -54,11 +82,6 @@
       }
       for i in bytes.indices { bytes[i] = 0 }
       return false
-    }
-
-    func word() -> UInt64? {
-      var word: UInt64 = 0
-      return generate(table, nil, 8, &word) == 0 ? word : nil
     }
   }
 #endif
