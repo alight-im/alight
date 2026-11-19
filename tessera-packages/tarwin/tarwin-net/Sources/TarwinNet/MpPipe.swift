@@ -224,7 +224,7 @@ public struct MpPipe {
           if !decoded.echoing {
             let expect = mpAddAddrHmac(
               ownKey: session.peerKey, peerKey: session.localKey, addressId: decoded.addressId,
-              address: decoded.address, port: decoded.port, sha256: TarwinNet.sha256)
+              address: decoded.address, port: decoded.port, sha256: sha256)
             guard decoded.truncatedHmac == expect else { break }
           }
           controlEvents.append(

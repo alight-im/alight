@@ -492,7 +492,7 @@ public final class NetPump {
     let keys = (localKey: box.pipe.session.localKey, peerKey: box.pipe.session.peerKey)
     let hmac = mpAddAddrHmac(
       ownKey: keys.localKey, peerKey: keys.peerKey, addressId: id, address: address, port: port,
-      sha256: TarwinNet.sha256)
+      sha256: sha256)
     let body = MpAddAddr(
       echoing: false, addressId: id, address: address, port: port, truncatedHmac: hmac
     ).encode()
