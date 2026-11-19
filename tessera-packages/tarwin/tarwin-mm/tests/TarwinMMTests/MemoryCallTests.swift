@@ -838,6 +838,34 @@ final class MemoryCallTests: XCTestCase {
   }
 
 
+  func testProtectAcrossMappingsInReverseSlotOrder() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page: UInt64 = 4096
+    let floor: UInt64 = 1 << 43
+    let memory = invoke(&provider, TarwinCall.memoryCreate, [4 * page, 0])
+    XCTAssertEqual(memory.status, 0)
+    // The higher mapping occupies the first record, so record order is the
+    // opposite of address order. Protect splits both mapping edges.
+    let high = invoke(
+      &provider, TarwinCall.memoryMap, [memory.first, 2 * page, 2 * page, 3, 0, floor + 2 * page])
+    let low = invoke(
+      &provider, TarwinCall.memoryMap, [memory.first, 0, 2 * page, 3, 0, floor])
+    XCTAssertEqual(high.status, 0)
+    XCTAssertEqual(low.status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryProtect, [floor + page, 2 * page, 1]).status, 0)
+    context.withCallerSpace { space in
+      XCTAssertEqual(space.queryMapping(floor)?.protection, .readWrite)
+      XCTAssertEqual(space.queryMapping(floor + page)?.protection, .read)
+      XCTAssertEqual(space.queryMapping(floor + 2 * page)?.protection, .read)
+      XCTAssertEqual(space.queryMapping(floor + 3 * page)?.protection, .readWrite)
+    }
+  }
+
   func testNoAccessMappingsRetainAuthorityForProtectionChanges() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext(),

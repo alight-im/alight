@@ -361,6 +361,7 @@ public struct UserAddressSpace: ~Copyable {
         result.append(i)
       }
     }
+    result.sort { mappings[$0].base < mappings[$1].base }
     return result
   }
 
