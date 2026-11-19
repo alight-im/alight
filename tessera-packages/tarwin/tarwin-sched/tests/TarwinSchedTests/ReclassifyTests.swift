@@ -109,4 +109,75 @@ final class ReclassifyTests: XCTestCase {
     XCTAssertTrue(cpu.reclassify(1, qos: SchedClass.interactive, now: 10))
     XCTAssertEqual(cpu.select(now: 10, yield: true), 1)
   }
+
+  func testClassChangeUsesDestinationClock() {
+    for inherited in [false, true] {
+      var cpu = BootstrapCPU(now: 0)
+      XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.background, slice: 1_000_000))
+      XCTAssertTrue(cpu.wake(1, now: 0))
+      XCTAssertEqual(cpu.select(now: 0), 1)
+      for step in 1...20 {
+        XCTAssertEqual(cpu.select(now: UInt64(step) * 1_000_000), 1)
+      }
+      XCTAssertTrue(cpu.create(id: 2, qos: SchedClass.interactive, slice: 1_000_000))
+      XCTAssertTrue(cpu.wake(2, now: 20_000_000))
+      XCTAssertEqual(cpu.select(now: 20_000_000), 2)
+      if inherited {
+        XCTAssertTrue(cpu.propagateQoS(1, to: SchedClass.interactive, now: 20_000_000))
+      } else {
+        XCTAssertTrue(cpu.reclassify(1, qos: SchedClass.interactive, now: 20_000_000))
+      }
+      XCTAssertEqual(cpu.select(now: 20_000_000), 1)
+    }
+  }
+
+  func testClassChangeDoesNotGrantAStaleClockWindfall() {
+    var cpu = BootstrapCPU(now: 0)
+    XCTAssertTrue(cpu.create(id: 2, qos: SchedClass.interactive, slice: 1_000_000))
+    XCTAssertTrue(cpu.wake(2, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 2)
+    for step in 1...20 {
+      XCTAssertEqual(cpu.select(now: UInt64(step) * 1_000_000), 2)
+    }
+    XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.background, slice: 1_000_000))
+    XCTAssertTrue(cpu.wake(1, now: 20_000_000))
+    XCTAssertTrue(cpu.reclassify(1, qos: SchedClass.interactive, now: 20_000_000))
+    XCTAssertEqual(cpu.select(now: 20_000_000), 1)
+    XCTAssertEqual(cpu.select(now: 21_000_000), 2)
+  }
+
+  func testSleepingThreadChangesClockBeforeWake() {
+    var cpu = BootstrapCPU(now: 0)
+    XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.background, slice: 1_000_000))
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 1)
+    for step in 1...20 {
+      XCTAssertEqual(cpu.select(now: UInt64(step) * 1_000_000), 1)
+    }
+    XCTAssertTrue(cpu.sleep(1, now: 20_000_000))
+    XCTAssertTrue(cpu.create(id: 2, qos: SchedClass.interactive, slice: 1_000_000))
+    XCTAssertTrue(cpu.wake(2, now: 20_000_000))
+    XCTAssertEqual(cpu.select(now: 20_000_000), 2)
+    XCTAssertTrue(cpu.reclassify(1, qos: SchedClass.interactive, now: 20_000_000))
+    XCTAssertTrue(cpu.wake(1, now: 20_000_000))
+    XCTAssertEqual(cpu.select(now: 20_000_000), 1)
+  }
+
+  func testDeadlineRoundTripRebasesBothClassTransitions() {
+    var cpu = BootstrapCPU(now: 0)
+    XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.normal, slice: 1_000_000))
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 1)
+    for step in 1...20 {
+      XCTAssertEqual(cpu.select(now: UInt64(step) * 1_000_000), 1)
+    }
+    XCTAssertTrue(cpu.reclassifyDeadline(
+      1, budget: 2_000_000, period: 10_000_000, deadline: 8_000_000, now: 20_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(cpu.create(id: 2, qos: SchedClass.normal, slice: 1_000_000))
+    XCTAssertTrue(cpu.wake(2, now: 20_000_000))
+    XCTAssertEqual(cpu.select(now: 20_000_000), 1)
+    XCTAssertTrue(cpu.reclassify(1, qos: SchedClass.normal, now: 21_000_000))
+    XCTAssertEqual(cpu.select(now: 21_000_000), 1)
+  }
 }

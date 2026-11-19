@@ -77,8 +77,12 @@ within each section.
    endpoint writes move through the scheduler, joined subflows attach, and
    session counters are endpoint-surface totals. The worker enables
    automatic adoption, refreshes endpoint bindings before operations, and
-   immediately services accepted session writes and closes. Joined subflows inherit
-   the MP_CAPABLE checksum decision in both directions. Multi-subflow checksum
+   immediately services accepted session writes and closes. A backpressured
+   mapping arms a retry deadline while its full slice is writable; a
+   smaller window does not cause a partial mapping write. Session
+   zero-window probing and resegmentation after an MSS decrease remain
+   open. Joined subflows inherit the MP_CAPABLE checksum decision in both
+   directions. Multi-subflow checksum
    failure now closes the affected subflow with a TCP RST carrying MP_FAIL
    at the exact failing DSN. A checksum failure stops further payload on
    that subflow and discards buffered connection-level data from the failed

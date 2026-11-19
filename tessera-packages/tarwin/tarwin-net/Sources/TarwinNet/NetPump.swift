@@ -166,10 +166,10 @@ public final class NetPump {
     }
     var deadline = state?.0
     if let binding = connectionSession[id], let box = sessions[binding.session],
-      box.pipe.hasPendingControl(binding.subflow),
-      let controlTime = table.withConnection(id, { $0.serviceClock })
+      let retry = table.withConnection(id, { ($0.serviceClock, $0.writableBytes) }),
+      box.pipe.hasPendingService(binding.subflow, writableBytes: retry.1)
     {
-      deadline = deadline.map { min($0, controlTime) } ?? controlTime
+      deadline = deadline.map { min($0, retry.0) } ?? retry.0
     }
     if let deadline {
       timers.arm(id, at: deadline)
