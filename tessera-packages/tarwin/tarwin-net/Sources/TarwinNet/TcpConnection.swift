@@ -1075,29 +1075,24 @@ public struct TcpConnection: ~Copyable {
     mpInbound.removeAll()
     return out
   }
-  /// Reported-once set for drainMultipathSubflowAcked.
-  private var mpSubflowAckedReported: Set<UInt32> = []
   /// Mappings whose subflow sequence span the peer's TCP acknowledgment
   /// now fully covers, reported once each. The pipe feeds these to the
   /// scheduler's per-chunk subflow acknowledgment — the send plane's
-  /// both-levels freeing rule depends on them. Positions are subflow
-  /// truth: the DSS fin position is connection-level only and does not
-  /// count toward the span.
+  /// both-levels freeing rule depends on them. A standalone DATA_FIN
+  /// rides a TCP FIN, which does consume one subflow sequence position;
+  /// a DATA_FIN attached to payload consumes no additional TCP position.
   mutating func drainMultipathSubflowAcked() -> [UInt64] {
     var out: [UInt64] = []
     var keep: [(ssn: UInt32, dsn: UInt64, length: UInt32, fin: Bool)] = []
     for entry in mpMappings {
-      let span = entry.length - (entry.fin ? 1 : 0)
+      let span = entry.fin && entry.length > 1 ? entry.length - 1 : entry.length
       let covered = delta(una, entry.ssn &+ UInt32(span)) >= 0
-      if covered, !mpSubflowAckedReported.contains(entry.ssn) {
-        mpSubflowAckedReported.insert(entry.ssn)
-        out.append(entry.dsn)
-      }
       // Fully acknowledged entries never retransmit — the subflow owes
       // nothing more for those positions, so the table entry is dead
       // weight. Dropping it here is what bounds the table across a long
       // session.
-      if !covered { keep.append(entry) }
+      if covered { out.append(entry.dsn) }
+      else { keep.append(entry) }
     }
     mpMappings = keep
     return out
