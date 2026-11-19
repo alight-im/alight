@@ -677,6 +677,10 @@ final class MemoryCallTests: XCTestCase {
       dynamicBases.append(mapping.first)
     }
     XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryProtect, [base + page, page, 3]).status,
+      syscallStatus(30, 1))
+    XCTAssertEqual(context.withCallerSpace { $0.queryMapping(base + page)?.protection }, .read)
+    XCTAssertEqual(
       invoke(&provider, TarwinCall.memoryUnmap, [base + page, page]).status,
       syscallStatus(1, 1))
     context.withCallerSpace { space in
@@ -1290,6 +1294,45 @@ final class MemoryCallTests: XCTestCase {
       XCTAssertEqual(space.queryMapping(floor + 2 * page)?.protection, .read)
       XCTAssertEqual(space.queryMapping(floor + 3 * page)?.protection, .readWrite)
     }
+  }
+
+  func testSealedObjectProtectionDenialIsNotAnAddressFailure() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page: UInt64 = 4096
+    let floor = UInt64(1) << 43
+    let source = invoke(&provider, TarwinCall.memoryCreate, [page, 0])
+    let mapped = invoke(&provider, TarwinCall.memoryMap, [source.first, 0, page, 1, 0, floor])
+    XCTAssertEqual(source.status, 0)
+    XCTAssertEqual(mapped.status, 0)
+    guard let koid = context.koidByHandle[source.first],
+      let object = context.memory.object(forKoid: koid)
+    else {
+      XCTFail("source")
+      return
+    }
+    XCTAssertTrue(context.memory.objects.seal(object))
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryProtect, [mapped.first, page, 3]).status,
+      syscallStatus(4, 1))
+    XCTAssertEqual(context.withCallerSpace { $0.queryMapping(mapped.first)?.protection }, .read)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryMap, [source.first, 0, page, 3, 0, floor + 8 * page]).status,
+      syscallStatus(4, 1))
+    let reserved = invoke(&provider, TarwinCall.memoryReserve, [page, page, floor + 16 * page])
+    XCTAssertEqual(reserved.status, 0)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryMap, [source.first, 0, page, 3, 1, reserved.first]).status,
+      syscallStatus(4, 1))
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryMap, [source.first, 0, page, 3, 2, floor + 24 * page]).status, 0)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryProtect, [floor + 40 * page, page, 1]).status,
+      syscallStatus(20, 1))
   }
 
   func testNoAccessMappingsRetainAuthorityForProtectionChanges() {
