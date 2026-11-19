@@ -61,6 +61,14 @@ final class KernelTests: XCTestCase {
     guard case .realtime(let period, let budget) = hostedSchedulingPolicy(key(SchedClass.deadline, budget: 10), periodNanos: 100) else { return XCTFail() }
     XCTAssertEqual(period, 100); XCTAssertEqual(budget, 10)
   }
+  func testSpawnPolicyMapsWireQoS() {
+    guard case .background = hostedThreadSchedulingPolicy(0, threadID: 1) else { return XCTFail() }
+    guard case .utility = hostedThreadSchedulingPolicy(1, threadID: 1) else { return XCTFail() }
+    guard case .default = hostedThreadSchedulingPolicy(2, threadID: 1) else { return XCTFail() }
+    guard case .userInitiated = hostedThreadSchedulingPolicy(3, threadID: 1) else { return XCTFail() }
+    guard case .interactive = hostedThreadSchedulingPolicy(4, threadID: 1) else { return XCTFail() }
+    guard case .interactive = hostedThreadSchedulingPolicy(5, threadID: 1) else { return XCTFail() }
+  }
   func testEmptyRegistryUnknownCallAndInvalidMemory() throws {
     let kernel = try boot(RecordingHost())
     defer { kernel.shutdown() }

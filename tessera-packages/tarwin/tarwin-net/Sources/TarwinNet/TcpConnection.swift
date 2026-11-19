@@ -940,6 +940,24 @@ public struct TcpConnection: ~Copyable {
     return true
   }
 
+  /// A required fast-close response remains pending on publication failure.
+  mutating func resetForMultipathFastClose(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
+    switch state {
+    case .idle, .closed, .reset, .timedOut:
+      return false
+    case .synSent, .synReceived, .established, .closeWait, .finWait1, .finWait2,
+      .closing, .lastAck, .timeWait:
+      break
+    }
+    guard stamp(now) else { return false }
+    let ack = rx.acknowledgement
+    let frame = path.encode(
+      next, ack.next, 0x04, UInt32(min(65535, ack.window >> receiveShift)), [], [], ae: false)
+    guard emit(frame) else { return false }
+    abort()
+    return true
+  }
+
   /// Drain inbound control options (subtypes 3–7) in wire order.
   mutating func drainMultipathControl() -> [(subtype: UInt8, body: [UInt8])] {
     let out = mpControlEvents
@@ -1333,6 +1351,8 @@ public struct TcpConnection: ~Copyable {
           for option in p.options.multipath {
             if option.subtype == 6, MpFail.decode(option.body) != nil {
               mpControlEvents.append((subtype: 6, body: Array(option.body)))
+            } else if option.subtype == 7, MpFastClose.decode(option.body) != nil {
+              mpControlEvents.append((subtype: 7, body: Array(option.body)))
             } else if option.subtype == 8, let rst = MpTcpRst.decode(option.body) {
               mpTcpRstEvents.append((transient: rst.transient, reason: rst.reason))
             }

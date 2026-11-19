@@ -40,6 +40,8 @@ public struct MpPipe {
   /// The emission needs the service cycle's wire closure, so input records
   /// the exact failing DSN here and service performs the close first.
   private var failResets: [UInt64: UInt64] = [:]
+  /// Live subflows still owing a TCP RST after a peer's MP_FASTCLOSE.
+  private var fastCloseResets: Set<UInt64> = []
   /// Typed control events drained from subflows, in wire order.
   public enum ControlEvent: Equatable {
     /// Peer advertises an address (HMAC-validated shape — composition
@@ -48,8 +50,7 @@ public struct MpPipe {
     case addressRemoved(ids: [UInt8])
     /// Peer re-marked the subflow backup/primary.
     case priority(backup: Bool)
-    /// Peer asks to close the session fast — the pipe is finished once
-    /// composition acts; surfacing is the pipe's whole policy.
+    /// Peer closed the session fast; subflow resets remain service-owned.
     case fastClose
     /// Infinite-mapping fallback signal (RFC 8684 §3.7).
     case fail
@@ -85,6 +86,7 @@ public struct MpPipe {
   public mutating func removeSubflow(_ id: UInt64) {
     pending.removeValue(forKey: id)
     failResets.removeValue(forKey: id)
+    fastCloseResets.remove(id)
     scheduler.removeSubflow(id)
     scheduler.subflowFailed(id)
     integrity[id] = nil
@@ -94,7 +96,9 @@ public struct MpPipe {
   }
   /// Test/introspection surface: the scheduler's current backup marking.
   public func isBackup(_ id: UInt64) -> Bool { scheduler.isBackup(id) }
-  func hasPendingFailureReset(_ id: UInt64) -> Bool { failResets[id] != nil }
+  func hasPendingReset(_ id: UInt64) -> Bool {
+    failResets[id] != nil || fastCloseResets.contains(id)
+  }
   func hasSubflow(_ id: UInt64) -> Bool { integrity[id] != nil }
 
   // MARK: endpoint surface
@@ -144,6 +148,11 @@ public struct MpPipe {
     subflow id: UInt64, connection: inout TcpConnection, at now: UInt64,
     limit: Int, emit: ([UInt8]) -> Bool
   ) -> Int {
+    if fastCloseResets.contains(id) {
+      guard connection.resetForMultipathFastClose(at: now, emit: emit) else { return 0 }
+      removeSubflow(id)
+      return 0
+    }
     if let failure = failResets[id] {
       guard connection.resetWithMultipathFail(dataSequence: failure, at: now, emit: emit)
       else { return 0 }
@@ -152,6 +161,7 @@ public struct MpPipe {
       removeSubflow(id)
       return 0
     }
+    guard !fastClosed else { return 0 }
     if pending[id] == nil {
       // Size by what the connection can fully take this cycle: partial
       // writes corrupt the mapping binding, so the grant never exceeds
@@ -208,6 +218,15 @@ public struct MpPipe {
   /// the subflow receive window is correct ownership, not a shortcut.
   /// Call after every `connection.input` on a session subflow.
   public mutating func input(subflow id: UInt64, connection: inout TcpConnection) {
+    if fastClosed {
+      _ = connection.drainMultipathInbound()
+      _ = connection.drainMultipathControl()
+      _ = connection.drainMultipathChecksumFailures()
+      _ = connection.drainMultipathAckFacts()
+      _ = connection.drainTcpRst()
+      _ = connection.drainMultipathSubflowAcked()
+      return
+    }
     for event in connection.drainMultipathInbound() {
       let payloadLength = max(0, Int(event.length) - (event.fin ? 1 : 0))
       var bytes: [UInt8] = []
@@ -266,8 +285,12 @@ public struct MpPipe {
       case 7:
         // The option carries the key WE declared — a forged key never
         // closes the session (RFC 8684 §3.5).
-        if let decoded = MpFastClose.decode(event.body[...]), decoded.receiverKey == session.localKey {
+        if !fastClosed, let decoded = MpFastClose.decode(event.body[...]),
+          decoded.receiverKey == session.localKey
+        {
           fastClosed = true
+          readable.removeAll()
+          fastCloseResets = Set(integrity.keys)
           controlEvents.append(.fastClose)
         }
       default: break

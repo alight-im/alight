@@ -280,6 +280,35 @@ final class NetPumpSessionTests: XCTestCase {
     XCTAssertFalse(pump.writeSession(session, [1][...]))
   }
 
+  func testReceivedFastcloseTerminatesEndpointAndRetriesReset() {
+    let worker = NetWorker(capacity: 4, interface: 1, epoch: 1, entropy: { (1, nil) })
+    guard let id = multipathConnection(worker.pump) else { return XCTFail("no connection") }
+    let session = sessionOne(worker.pump, connection: id)
+    XCTAssertTrue(worker.createEndpoint(koid: 42))
+    worker.rebind(42, to: .stream(connection: id, session: session))
+    let body = MpFastClose(receiverKey: clientKey).encode()
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let segment = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(worker.pump.input(segment, at: 5))
+    XCTAssertEqual(worker.streamState(42), .reset)
+    XCTAssertEqual(worker.endpointSignals(42) & 6, 4)
+    XCTAssertEqual(worker.endpointInfo(42)?[8], 5)
+    XCTAssertEqual(worker.writeStream(42, [1][...], at: 5), 0)
+    var attempts: [[UInt8]] = []
+    XCTAssertFalse(worker.pump.pump(id, at: 6) {
+      attempts.append($0.bytes)
+      return false
+    })
+    XCTAssertEqual(attempts.count, 1)
+    XCTAssertTrue(tcpSegment(attempts[0])!.flags & 4 != 0)
+    XCTAssertEqual(worker.pump.state(of: id), .established)
+    let sink = Sink()
+    XCTAssertTrue(worker.pump.pump(id, at: 7) { sink.publish($0) })
+    XCTAssertEqual(worker.pump.state(of: id), .reset)
+    XCTAssertEqual(worker.pump.sessionInfo(session)?.subflows, 0)
+  }
+
   func testRemoveSessionUnbindsConnection() {
     let pump = NetPump(capacity: 4)
     guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
