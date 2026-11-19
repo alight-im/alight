@@ -290,17 +290,8 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> 
           info.logAddress = logPages.base
           info.logSize = UInt64(logSize)
         #endif
-        withUnsafeBytes(of: &seed) { s in
-          func word(_ i: Int) -> UInt64 { s.loadUnaligned(fromByteOffset: i * 8, as: UInt64.self) }
-          info.entropy0 = word(0)
-          info.entropy1 = word(1)
-          info.entropy2 = word(2)
-          info.entropy3 = word(3)
-          info.entropy4 = word(4)
-          info.entropy5 = word(5)
-          info.entropy6 = word(6)
-          info.entropy7 = word(7)
-        }
+        guard withUnsafeMutableBytes(of: &seed, { transferBootEntropy(&info, seed: $0) })
+        else { return false }
         #if TARBOOT_TEST_DISPLAY
           info.framebuffer = display.base
           info.width = UInt32(display.mode.width)
