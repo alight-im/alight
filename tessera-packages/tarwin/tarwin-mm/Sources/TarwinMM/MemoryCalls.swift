@@ -1,3 +1,4 @@
+import KCore
 import TarwinABI
 import TarwinObject
 import TarwinSyscall
@@ -81,11 +82,24 @@ public protocol MemoryCallContext: AnyObject {
   /// Check every process address space, not only the caller's, before
   /// truncating an object that may have been shared.
   func objectRangeIsMapped(_ object: MemoryObjectHandle, offset: UInt64, length: UInt64) -> Bool
+  /// Revoke every published caller translation in the exact page-aligned
+  /// range and complete the corresponding TLB shootdown before returning.
+  /// The implementation owns the architecture page-table edit and the
+  /// MemoryTranslationRevocation composition; this call surface never emits
+  /// ISA instructions. Returning false leaves metadata and backing ownership
+  /// unchanged. The default below is correct only for compositions such as
+  /// the hosted harness where no guest translations are ever published.
+  func revokeCallerTranslations(base: UInt64, size: UInt64) -> Bool
   /// The serialized memory composition state.
   var memory: MemoryComposition { get }
 }
 
 extension MemoryCallContext {
+  public func revokeCallerTranslations(base: UInt64, size: UInt64) -> Bool {
+    validExtent(base, length: size) && alignedTo(base, alignment: UInt64(memory.objects.pageSize))
+      && alignedTo(size, alignment: UInt64(memory.objects.pageSize))
+  }
+
   public func resizeMemoryObject(_ object: MemoryObjectHandle, pages: Int) -> Bool {
     memory.resizeObject(object, pages: pages)
   }
@@ -1104,6 +1118,9 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         }
       }
     }
+    guard context.revokeCallerTranslations(base: base, size: length) else {
+      return memoryCallError(30)
+    }
     let unmapped = context.withCallerSpace { $0.unmapAndReleaseRange(base: base, size: length) }
     guard unmapped else { return memoryCallError(1) }
     for item in ordinaryBytes {
@@ -1166,6 +1183,9 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       }
     }
     if failure != 0 { return memoryCallError(failure) }
+    guard context.revokeCallerTranslations(base: base, size: length) else {
+      return memoryCallError(30)
+    }
     let changed = context.withCallerSpace {
       $0.protectRange(
         base: base, size: length, protection: protection,
@@ -1220,6 +1240,11 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       }
     }
     if failure != 0 { return memoryCallError(failure) }
+    if !commit {
+      guard context.revokeCallerTranslations(base: base, size: length) else {
+        return memoryCallError(30)
+      }
+    }
     context.withCallerSpace { space in
       var cursor = base
       while cursor < end && failure == 0 {
