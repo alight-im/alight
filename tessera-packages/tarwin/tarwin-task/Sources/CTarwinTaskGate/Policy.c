@@ -32,8 +32,11 @@ int tarwin_task_apply_policy(pthread_t thread, tarwin_task_scheduling_state *sta
     int invalid = scaled_nanos(period, &scaled_period);
     if (!invalid) invalid = scaled_nanos(computation, &scaled_computation);
     if (!invalid) invalid = scaled_nanos(constraint, &scaled_constraint);
-    if (invalid || !scaled_computation || computation > constraint || constraint > period
-        || scaled_computation > scaled_constraint || scaled_constraint > scaled_period) return EINVAL;
+    if (computation > constraint || constraint > period) return EINVAL;
+    if (invalid || !scaled_computation) return KERN_NOT_SUPPORTED;
+    if (scaled_computation > scaled_constraint || scaled_constraint > scaled_period) return EINVAL;
+    // XNU otherwise silently increases computation to half the constraint.
+    if (scaled_computation < scaled_constraint / 2) return KERN_NOT_SUPPORTED;
   }
   mach_port_t port = pthread_mach_thread_np(thread);
   qos_class_t qos = policy == 0 ? QOS_CLASS_USER_INTERACTIVE :

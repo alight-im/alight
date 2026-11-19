@@ -79,7 +79,7 @@ final class KernelTests: XCTestCase {
     var calls = 0
     XCTAssertEqual(applyHostedThreadScheduling(
       &heart, threadID: 1, now: 0, operation: tooLarge
-    ) { _ in calls += 1; return true }, .denied)
+    ) { _ in calls += 1; return .ok }, .denied)
     XCTAssertEqual(calls, 0)
     XCTAssertEqual(heart.cpu.deadlineUsedPpb, 0)
 
@@ -90,18 +90,18 @@ final class KernelTests: XCTestCase {
       guard case .setThreadPolicy(id: 1, policy: 1, periodNanos: 1_000,
         computationNanos: 200, constraintNanos: 500) = command else {
         XCTFail("realtime parameters were not forwarded")
-        return false
+        return .denied
       }
-      return false
-    }, .denied)
+      return .unsupported
+    }, .unsupported)
     XCTAssertEqual(heart.cpu.deadlineUsedPpb, 0)
     XCTAssertEqual(applyHostedThreadScheduling(
       &heart, threadID: 1, now: 0, operation: realtime
-    ) { _ in true }, .ok)
+    ) { _ in .ok }, .ok)
     XCTAssertEqual(heart.cpu.deadlineUsedPpb, 200_000_000)
     XCTAssertEqual(applyHostedThreadScheduling(
       &heart, threadID: 1, now: 0, operation: .setQos(1)
-    ) { _ in false }, .denied)
+    ) { _ in .denied }, .denied)
     XCTAssertEqual(heart.cpu.deadlineUsedPpb, 200_000_000)
     XCTAssertEqual(applyHostedThreadScheduling(
       &heart, threadID: 1, now: 0, operation: .setQos(1)
@@ -109,9 +109,9 @@ final class KernelTests: XCTestCase {
       guard case .setThreadPolicy(id: 1, policy: 5, periodNanos: 0,
         computationNanos: 0, constraintNanos: 0) = command else {
         XCTFail("utility policy was not forwarded")
-        return false
+        return .denied
       }
-      return true
+      return .ok
     }, .ok)
     XCTAssertEqual(heart.cpu.deadlineUsedPpb, 0)
   }
