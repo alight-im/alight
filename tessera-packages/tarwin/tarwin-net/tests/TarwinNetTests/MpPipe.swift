@@ -41,7 +41,7 @@ final class MpPipeTests: XCTestCase {
     _ c: inout TcpConnection, seq: UInt32, dsn: UInt64, payload: [UInt8], fin: Bool = false, at: UInt64
   ) {
     let dss = DssOption(
-      dataAck: nil, dataSequence: dsn, subflowSequence: seq,
+      dataAck: nil, dataSequence: dsn, subflowSequence: seq &- 70,
       dataLevelLength: UInt16(payload.count + (fin ? 1 : 0)), checksum: nil, dataFin: fin)
     let body = dss.encode(ack64: false, dsn64: true)
     var options: [UInt8] = [30, UInt8(2 + body.count)] + body
@@ -612,7 +612,7 @@ final class MpPipeTests: XCTestCase {
 
   func testDssWithoutValidDataAckDoesNotConfirmSubflow() {
     let mapping = DssOption(
-      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 71,
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 1,
       dataLevelLength: 0, checksum: nil, dataFin: false)
       .encode(ack64: false, dsn64: true)
     let truncatedAck: [UInt8] = [0x20, DssOption.flagAckPresent]
@@ -660,10 +660,10 @@ final class MpPipeTests: XCTestCase {
     _ c: inout TcpConnection, seq: UInt32, dsn: UInt64, payload: [UInt8], corrupt: Bool, at: UInt64
   ) {
     var sum = mpDssChecksum(
-      dsn: dsn, subflowSequence: seq, dataLevelLength: UInt16(payload.count), payload: payload)
+      dsn: dsn, subflowSequence: seq &- 70, dataLevelLength: UInt16(payload.count), payload: payload)
     if corrupt { sum = sum ^ 0xffff }
     let dss = DssOption(
-      dataAck: nil, dataSequence: dsn, subflowSequence: seq,
+      dataAck: nil, dataSequence: dsn, subflowSequence: seq &- 70,
       dataLevelLength: UInt16(payload.count), checksum: sum, dataFin: false)
     let body = dss.encode(ack64: false, dsn64: true)
     var options: [UInt8] = [30, UInt8(2 + body.count)] + body
@@ -729,7 +729,7 @@ final class MpPipeTests: XCTestCase {
       XCTAssertEqual(pipe.service(subflow: 1, connection: &failed, at: 3, limit: 1000) { _ in true }, 3)
       let payload: [UInt8] = [1, 2, 3]
       let body = DssOption(
-        dataAck: nil, dataSequence: serverIdsn, subflowSequence: 71, dataLevelLength: 3,
+        dataAck: nil, dataSequence: serverIdsn, subflowSequence: 1, dataLevelLength: 3,
         checksum: required ? nil : 0x1234, dataFin: false
       ).encode(ack64: false, dsn64: true)
       var options: [UInt8] = [30, UInt8(2 + body.count)] + body
@@ -768,7 +768,7 @@ final class MpPipeTests: XCTestCase {
     for payload in [[], [UInt8](arrayLiteral: 1, 2, 3)] {
       guard var connection = openExternalChecksum() else { return XCTFail("no connection") }
       let body = DssOption(
-        dataAck: nil, dataSequence: serverIdsn, subflowSequence: 71, dataLevelLength: 3,
+        dataAck: nil, dataSequence: serverIdsn, subflowSequence: 1, dataLevelLength: 3,
         checksum: nil, dataFin: false
       ).encode(ack64: false, dsn64: true)
       var options: [UInt8] = [30, UInt8(2 + body.count)] + body
@@ -915,9 +915,9 @@ final class MpPipeTests: XCTestCase {
     c.overrideDataAck(dsn)
     let payload: [UInt8] = [3, 4]
     let checksum = mpDssChecksum(
-      dsn: dsn, subflowSequence: 71, dataLevelLength: 2, payload: payload) ^ 0xffff
+      dsn: dsn, subflowSequence: 1, dataLevelLength: 2, payload: payload) ^ 0xffff
     let body = DssOption(
-      dataAck: nil, dataSequence: dsn, subflowSequence: 71,
+      dataAck: nil, dataSequence: dsn, subflowSequence: 1,
       dataLevelLength: 2, checksum: checksum, dataFin: false
     ).encode(ack64: false, dsn64: false)
     var options: [UInt8] = [30, UInt8(2 + body.count)] + body

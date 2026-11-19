@@ -47,7 +47,8 @@ within each section.
 8. MPTCP v1: composed through the session layer. MP_CAPABLE negotiates on
    active and passive opens with silent fallback; the DSS data plane runs
    on the first subflow with table-driven mappings (retransmissions
-   rebind), DATA_FIN lifecycle, and windowed 32/64-bit expansion. MP_JOIN
+   rebind), SYN-relative subflow sequence numbers, DATA_FIN lifecycle,
+   and windowed 32/64-bit expansion. MP_JOIN
    handshakes validate HMAC both directions on active and passive sides;
    a missing or invalid active SYN/ACK proof schedules a retryable
    MPTCP-specific RST. Active joins wait for confirmation and retransmit
