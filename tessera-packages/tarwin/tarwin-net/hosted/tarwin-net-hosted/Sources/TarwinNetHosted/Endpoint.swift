@@ -1,5 +1,83 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Synchronization
+
+
+private func systemClose(_ fd: Int32) -> Int32 {
+  #if canImport(Darwin)
+  Darwin.close(fd)
+  #else
+  Glibc.close(fd)
+  #endif
+}
+private func systemSend(_ fd: Int32, _ bytes: UnsafeRawPointer?, _ count: Int, _ flags: Int32) -> Int {
+  #if canImport(Darwin)
+  Darwin.send(fd, bytes, count, flags)
+  #else
+  Glibc.send(fd, bytes, count, flags)
+  #endif
+}
+private func systemShutdown(_ fd: Int32, _ how: Int32) -> Int32 {
+  #if canImport(Darwin)
+  Darwin.shutdown(fd, how)
+  #else
+  Glibc.shutdown(fd, how)
+  #endif
+}
+private func systemAccept(
+  _ fd: Int32, _ address: UnsafeMutablePointer<sockaddr>?, _ length: UnsafeMutablePointer<socklen_t>?
+) -> Int32 {
+  #if canImport(Darwin)
+  Darwin.accept(fd, address, length)
+  #else
+  Glibc.accept(fd, address, length)
+  #endif
+}
+private func systemSocket(_ family: Int32, _ type: Int32, _ proto: Int32) -> Int32 {
+  #if canImport(Darwin)
+  Darwin.socket(family, type, proto)
+  #else
+  Glibc.socket(family, type, proto)
+  #endif
+}
+private func systemConnect(_ fd: Int32, _ address: UnsafePointer<sockaddr>?, _ length: socklen_t) -> Int32 {
+  #if canImport(Darwin)
+  Darwin.connect(fd, address, length)
+  #else
+  Glibc.connect(fd, address, length)
+  #endif
+}
+private func systemListen(_ fd: Int32, _ backlog: Int32) -> Int32 {
+  #if canImport(Darwin)
+  Darwin.listen(fd, backlog)
+  #else
+  Glibc.listen(fd, backlog)
+  #endif
+}
+private var streamSocketType: Int32 {
+  #if os(Linux)
+  Int32(SOCK_STREAM.rawValue)
+  #else
+  SOCK_STREAM
+  #endif
+}
+private var datagramSocketType: Int32 {
+  #if os(Linux)
+  Int32(SOCK_DGRAM.rawValue)
+  #else
+  SOCK_DGRAM
+  #endif
+}
+private var noSignalSendFlags: Int32 {
+  #if os(macOS)
+  0
+  #else
+  Int32(MSG_NOSIGNAL)
+  #endif
+}
 
 public enum NetError: Error, Equatable {
   case denied(String), limit, closed, wouldBlock, host(Int32)
@@ -34,7 +112,7 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
 
   public func close() {
     guard !closed.exchange(true, ordering: .acquiringAndReleasing) else { return }
-    Darwin.close(fd)
+    _ = systemClose(fd)
     network.release(app)
   }
   public var isClosed: Bool { closed.load(ordering: .acquiring) }
@@ -72,7 +150,7 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
   public func send(_ bytes: UnsafeRawBufferPointer) -> NetIO {
     guard kind == .stream, !isClosed else { return .closed }
     if bytes.isEmpty { return .bytes(0) }
-    return Self.io(Darwin.send(fd, bytes.baseAddress, bytes.count, 0))
+    return Self.io(systemSend(fd, bytes.baseAddress, bytes.count, noSignalSendFlags))
   }
   public func receive(into buf: UnsafeMutableRawBufferPointer) -> NetIO {
     guard kind == .stream, !isClosed, !buf.isEmpty else { return .closed }
@@ -80,7 +158,7 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
   }
   public func shutdown(read: Bool, write: Bool) {
     guard read || write else { return }
-    _ = Darwin.shutdown(fd, read && write ? SHUT_RDWR : read ? SHUT_RD : SHUT_WR)
+    _ = systemShutdown(fd, Int32(read && write ? SHUT_RDWR : read ? SHUT_RD : SHUT_WR))
   }
 
   /// Accepts one peer. Peers the filter denies are closed before the app
@@ -91,7 +169,7 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
       var ss = sockaddr_storage()
       var len = socklen_t(MemoryLayout<sockaddr_storage>.size)
       let c = withUnsafeMutablePointer(to: &ss) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.accept(fd, $0, &len) }
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { systemAccept(fd, $0, &len) }
       }
       if c < 0 {
         if errno == EINTR || errno == ECONNABORTED { continue }
@@ -101,12 +179,12 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
         network.policy.check(NetFlow(app: app, proto: .tcp, direction: .inbound, address: peer))
           == .allow
       else {
-        Darwin.close(c)
+        _ = systemClose(c)
         network.count(denied: true)
         continue
       }
       guard network.reserve(app) else {
-        Darwin.close(c)
+        _ = systemClose(c)
         throw NetError.limit
       }
       HostedNetwork.configure(c)
@@ -125,7 +203,9 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
       throw NetError.denied("")
     }
     network.remember(app, peer)
-    let n = peer.withSockaddr { sa, len in sendto(fd, bytes.baseAddress, bytes.count, 0, sa, len) }
+    let n = peer.withSockaddr { sa, len in
+      sendto(fd, bytes.baseAddress, bytes.count, noSignalSendFlags, sa, len)
+    }
     return n >= 0 ? .bytes(n) : Self.io(n)
   }
 
@@ -204,8 +284,10 @@ public final class HostedNetwork: @unchecked Sendable {
   }
 
   static func configure(_ fd: Int32) {
+    #if os(macOS)
     var one: Int32 = 1
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, 4)
+    #endif
     _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
     _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
   }
@@ -220,7 +302,7 @@ public final class HostedNetwork: @unchecked Sendable {
     guard reserve(f.app) else { throw NetError.limit }
   }
   private func socket(_ family: NetAddress.Family, _ type: Int32, _ app: String) throws -> Int32 {
-    let fd = Darwin.socket(family == .v4 ? AF_INET : AF_INET6, type, 0)
+    let fd = systemSocket(family == .v4 ? AF_INET : AF_INET6, type, 0)
     guard fd >= 0 else {
       release(app)
       throw NetError.host(errno)
@@ -232,13 +314,13 @@ public final class HostedNetwork: @unchecked Sendable {
   /// Starts a non-blocking TCP connect; poll `connectResult()` on writability.
   public func connect(app: String, to peer: NetAddress) throws -> HostedSocketEndpoint {
     try gate(NetFlow(app: app, proto: .tcp, direction: .outbound, address: peer))
-    let fd = try socket(peer.family, SOCK_STREAM, app)
+    let fd = try socket(peer.family, streamSocketType, app)
     var one: Int32 = 1
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, 4)
-    let rc = peer.withSockaddr { Darwin.connect(fd, $0, $1) }
+    setsockopt(fd, Int32(IPPROTO_TCP), TCP_NODELAY, &one, 4)
+    let rc = peer.withSockaddr { systemConnect(fd, $0, $1) }
     guard rc == 0 || errno == EINPROGRESS else {
       let e = errno
-      Darwin.close(fd)
+      _ = systemClose(fd)
       release(app)
       throw NetError.host(e)
     }
@@ -249,12 +331,12 @@ public final class HostedNetwork: @unchecked Sendable {
     -> HostedSocketEndpoint
   {
     try gate(NetFlow(app: app, proto: .tcp, direction: .listen, address: local))
-    let fd = try socket(local.family, SOCK_STREAM, app)
+    let fd = try socket(local.family, streamSocketType, app)
     var one: Int32 = 1
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, 4)
-    guard local.withSockaddr({ bind(fd, $0, $1) }) == 0, Darwin.listen(fd, backlog) == 0 else {
+    guard local.withSockaddr({ bind(fd, $0, $1) }) == 0, systemListen(fd, backlog) == 0 else {
       let e = errno
-      Darwin.close(fd)
+      _ = systemClose(fd)
       release(app)
       throw NetError.host(e)
     }
@@ -270,10 +352,10 @@ public final class HostedNetwork: @unchecked Sendable {
     } else {
       guard reserve(app) else { throw NetError.limit }
     }
-    let fd = try socket(local.family, SOCK_DGRAM, app)
+    let fd = try socket(local.family, datagramSocketType, app)
     guard local.withSockaddr({ bind(fd, $0, $1) }) == 0 else {
       let e = errno
-      Darwin.close(fd)
+      _ = systemClose(fd)
       release(app)
       throw NetError.host(e)
     }
