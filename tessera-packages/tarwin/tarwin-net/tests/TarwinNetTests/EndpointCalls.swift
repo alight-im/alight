@@ -2417,3 +2417,55 @@ final class EndpointSignalTests: XCTestCase {
     XCTAssertEqual(initial & 2, 2)  // datagrams always writable
   }
 }
+
+// MARK: - accept of a died pending connection (§15.3)
+
+final class EndpointAcceptDeadTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  func testAcceptCompletesConnectionResetWhenPendingDied() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    func drive(_ ticks: ClosedRange<UInt64>) {
+      for tick in ticks {
+        ctx.worker.runPass(at: tick)
+        for frame in ctx.worker.drainDriver() { _ = ctx.worker.pump.publishLoopback(frame.bytes) }
+      }
+    }
+    let listener = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x1000] = netAddress(0, 80, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [listener.first, 0x1000])
+    _ = invoke(TarwinCall.endpointListen, [listener.first, 8])
+    let client = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x2000] = netAddress(0, 80, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointConnect, [client.first, 0x2000, 55, 98])
+    // handshake completes with no accept posted: the promotion queues.
+    drive(1...15)
+    // the pending connection dies before any accept consumes it.
+    let promotions = ctx.worker.promotions
+    XCTAssertEqual(promotions.count, 1)
+    _ = ctx.worker.pump.withConnectionAccess(promotions[0].connection) { c in c.abort() }
+    // now the accept posts — the spec's answer is ConnectionReset, no child.
+    ctx.userMemory[0x3000] = [UInt8](repeating: 0, count: 32)
+    ctx.completions.removeAll()
+    _ = invoke(TarwinCall.endpointAccept, [listener.first, 0x3000, 55, 77])
+    drive(16...20)
+    guard let completion = ctx.completions.first(where: { $0.key == 77 }) else {
+      return XCTFail("accept never completed")
+    }
+    XCTAssertEqual(completion.error, 61 | (6 << 32))
+    XCTAssertEqual(completion.result0, 0)
+  }
+}

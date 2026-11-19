@@ -322,6 +322,16 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         guard let connection = worker.takePromotion(forListener: pumpListener) else {
           return false
         }
+        // §15.3: a pending connection that died between promotion and
+        // accept completes the accept with ConnectionReset — no child
+        // mints, the dead connection is consumed.
+        if let state = worker.pump.state(of: connection),
+          state == .reset || state == .timedOut || state == .closed
+        {
+          ctx.postCompletion(
+            port: port, key: key, error: syscallStatus(61, 6), result0: 0, result1: 0, aux: 0)
+          return true
+        }
         // child object carries the stream binding; rights mirror the
         // listener's stream needs (read+write+manage).
         guard let minted = ctx.mintEndpoint(rights: 15) else {
