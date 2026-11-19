@@ -57,6 +57,12 @@ public struct DispatchKey {
 // Strict ordering on runnable candidates on one CPU. The selected thread's
 // readySince resets after its quantum. Class clocks come from the run queue.
 public func dispatchBefore(_ a: DispatchKey, _ b: DispatchKey, _ now: UInt64) -> Bool {
+  dispatchBefore(a, b, now, highestClass: max(a.effective(), b.effective()))
+}
+
+func dispatchBefore(
+  _ a: DispatchKey, _ b: DispatchKey, _ now: UInt64, highestClass: UInt8
+) -> Bool {
   let aq = a.effective()
   let bq = b.effective()
   if aq == SchedClass.deadline || bq == SchedClass.deadline {
@@ -64,8 +70,8 @@ public func dispatchBefore(_ a: DispatchKey, _ b: DispatchKey, _ now: UInt64) ->
     if a.absoluteDeadline != b.absoluteDeadline { return a.absoluteDeadline < b.absoluteDeadline }
     return a.threadId < b.threadId
   }
-  let aw = a.starvationWait(now)
-  let bw = b.starvationWait(now)
+  let aw = aq < highestClass ? a.starvationWait(now) : 0
+  let bw = bq < highestClass ? b.starvationWait(now) : 0
   if aw != bw { return aw > bw }
   if aq != bq { return aq > bq }
   let ae = a.virtualStart <= a.classVirtualTime

@@ -410,4 +410,19 @@ final class BootstrapTests: XCTestCase {
     XCTAssertTrue(cpu.remove(1, now: 0))
     XCTAssertTrue(cpu.create(id: 65, qos: SchedClass.normal))
   }
+
+  func testStarvationBoostAppliesOnlyBelowRunnableClass() {
+    for higherBlocks in [false, true] {
+      var cpu = BootstrapCPU(now: 0)
+      XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.normal, priority: -16, slice: 20_000_000))
+      XCTAssertTrue(cpu.create(id: 2, qos: SchedClass.normal, priority: 15, slice: 1_000_000))
+      XCTAssertTrue(cpu.create(id: 3, qos: SchedClass.interactive))
+      XCTAssertTrue(cpu.wake(3, now: 0))
+      XCTAssertEqual(cpu.select(now: 0), 3)
+      XCTAssertTrue(cpu.wake(1, now: 0))
+      XCTAssertTrue(cpu.wake(2, now: 10_000_000))
+      if higherBlocks { XCTAssertTrue(cpu.sleep(3, now: 200_000_000)) }
+      XCTAssertEqual(cpu.select(now: 200_000_000), higherBlocks ? 2 : 1)
+    }
+  }
 }
