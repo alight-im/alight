@@ -48,19 +48,7 @@ public func installW0KernelImage(
     sawLoad = sawLoad || memoryBytes != 0
   }
   guard sawLoad, imageContains(UInt64(memory.count), kernel.image.entry, 4) else { return nil }
-  for i in 0..<memory.count { memory[i] = 0 }
-  for at in stride(
-    from: kernel.image.programHeaders.lowerBound, to: kernel.image.programHeaders.upperBound,
-    by: 56)
-  where elf32(file, at) == 1 {
-    let fileOffset = Int(elf64(file, at + 8))
-    let address = Int(elf64(file, at + 16))
-    let bytes = Int(elf64(file, at + 32))
-    guard bytes != 0, let source = file.baseAddress, let target = memory.baseAddress else {
-      continue
-    }
-    target.advanced(by: address).copyMemory(from: source.advanced(by: fileOffset), byteCount: bytes)
-  }
+  guard installImageSegments(kernel.image, file: file, memory: memory) else { return nil }
   return physicalBase + kernel.image.entry
 }
 
