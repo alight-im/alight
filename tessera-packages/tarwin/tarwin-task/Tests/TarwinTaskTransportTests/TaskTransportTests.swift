@@ -442,6 +442,31 @@ private func builtExecutable(_ name: String) throws -> String {
   try child.terminateUnresponsive().get()
 }
 
+@Test func taskControlFreezesThreadsBeforeFinalAccounting() throws {
+  let child = try TaskSpawner.spawn(executable: builtExecutable("tarwin-task"))
+  var reaped = false
+  defer {
+    if !reaped, case .failure(let error) = child.terminateUnresponsive() {
+      Issue.record("unable to terminate test task: \(error)")
+    }
+  }
+  let start = TaskWindow.base
+  let stack = start + TaskWindow.pageSize - 16
+  try #require(try child.command(
+    .createThread(id: 1, entry: start, argument: 0, stack: stack, tls: 0)).get().status == KERN_SUCCESS)
+  let identity = try child.threadIdentity(id: 1).get()
+  try child.suspendForTermination().get()
+  let snapshot = try child.threadCpuTime(kernelThreadID: identity).get()
+  if case .failure(.mach(let status)) = child.command(.resumeThread(id: 1), timeout: 50) {
+    #expect(status == MACH_RCV_TIMED_OUT)
+  } else {
+    Issue.record("suspended task unexpectedly answered a command")
+  }
+  #expect(try child.threadCpuTime(kernelThreadID: identity).get() == snapshot)
+  try child.terminateUnresponsive().get()
+  reaped = true
+}
+
 @Test func spawnedTaskChecksInAfterBootstrapTraffic() throws {
   let child = try TaskSpawner.spawn(executable: builtExecutable("TaskCheckInExample"))
   var reaped = false
