@@ -654,6 +654,54 @@ final class NetPumpSessionTests: XCTestCase {
     pump.removeSession(one)
     XCTAssertNil(pump.sessionKeys(forToken: token))
   }
+
+  func testWorkerJoinRepliesUseSessionAddressIdsAndUniqueNonces() {
+    let worker = NetWorker(capacity: 8, interface: 7, epoch: 9, entropy: { (77, nil) })
+    let firstAddress: [UInt8] = [192, 0, 2, 2]
+    let secondAddress: [UInt8] = [192, 0, 2, 3]
+    let remote: [UInt8] = [192, 0, 2, 1]
+    for (koid, address) in [(UInt64(1), firstAddress), (UInt64(2), secondAddress)] {
+      XCTAssertTrue(worker.createEndpoint(koid: koid))
+      XCTAssertNil(worker.listenEndpoint(
+        koid, local: address, port: 80, backlog: 8, receiveBytes: 4096,
+        entitlements: NetWorker.networkServer))
+    }
+    let initialPath = TcpPath(
+      local: firstAddress, remote: remote, localPort: 80, remotePort: 5000, mtu: 1500)!
+    let connection = worker.pump.add(
+      TcpConnection(path: initialPath, initialSequence: 100, receiveBytes: 4096)!)!
+    let session = worker.pump.addSession(MpSession(
+      role: .responder, localKey: serverKey, peerKey: clientKey, entropy: 42))
+    XCTAssertTrue(worker.pump.attachSubflow(
+      session: session, connection: connection, subflow: 1, mss: 1000))
+    let token = mptcpToken(serverKey, sha256: TarwinNet.sha256)
+    var nonces: Set<UInt32> = []
+    for (index, address) in [firstAddress, secondAddress, secondAddress].enumerated() {
+      let sourcePort = UInt16(5100 + index)
+      let clientPath = TcpPath(
+        local: remote, remote: address, localPort: sourcePort, remotePort: 80, mtu: 1500)!
+      let serverPath = TcpPath(
+        local: address, remote: remote, localPort: 80, remotePort: sourcePort, mtu: 1500)!
+      let body = MpJoin(
+        backup: false, addressId: 0, receiverToken: token, senderNonce: UInt32(index + 1),
+        truncatedHmac: []).encode(role: .syn)
+      var options = [UInt8(30), UInt8(body.count + 2)] + body
+      while options.count % 4 != 0 { options.append(1) }
+      guard let syn = tcpSegment(clientPath.encode(100, 0, 2, 4096, options, []))
+      else { return XCTFail("invalid SYN") }
+      let sink = Sink()
+      XCTAssertTrue(worker.pump.inputListening(
+        syn, path: serverPath, interface: 7, epoch: 9, at: UInt64(index + 1),
+        permit: { _ in true }, initial: { (200, nil) }, canPromote: { true },
+        accept: { _, _ in XCTFail("unexpected accept") }, publish: { sink.publish($0) }))
+      guard let reply = sink.packets.first.flatMap({ tcpSegment($0.bytes) }),
+        let option = reply.options.multipath.first(where: { $0.subtype == 1 }),
+        let join = MpJoin.decode(option.body), let nonce = join.senderNonce
+      else { return XCTFail("missing MP_JOIN SYN/ACK") }
+      XCTAssertEqual(join.addressId, index == 0 ? 0 : 1)
+      XCTAssertTrue(nonces.insert(nonce).inserted)
+    }
+  }
 }
 
 // MARK: - passive adoption
@@ -942,7 +990,10 @@ final class NetPumpAdoptionTests: XCTestCase {
     guard let first = accepted.first, let session = pump.sessionFor(connection: first)
     else { return XCTFail("no session") }
     var origin = MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 9)
-    guard let (join, _) = origin.joinInitiator() else { return XCTFail("no join nonce") }
+    let localAddress: [UInt8] = [192, 0, 2, 1]
+    XCTAssertTrue(origin.setInitialLocalAddress(localAddress))
+    guard let (join, _) = origin.joinInitiator(localAddress: localAddress)
+    else { return XCTFail("no join nonce") }
     let clientPath = TcpPath(
       local: [192, 0, 2, 1], remote: [192, 0, 2, 2],
       localPort: 81, remotePort: 0x8144, mtu: 1500)!
@@ -1060,7 +1111,8 @@ final class NetPumpJoinAdoptionTests: XCTestCase {
     var clientSession = MpSession(
       role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 99,
       checksumRequired: true)
-    guard let (joinMachine, _) = clientSession.joinInitiator()
+    XCTAssertTrue(clientSession.setInitialLocalAddress(clientIp))
+    guard let (joinMachine, _) = clientSession.joinInitiator(localAddress: clientIp)
     else { return XCTFail("no join nonce") }
     var client2 = TcpConnection(
       path: TcpPath(local: clientIp, remote: serverIp, localPort: 5001, remotePort: 80, mtu: 1500)!,
@@ -1193,8 +1245,25 @@ final class NetPumpActiveAdoptionTests: XCTestCase {
     let data = tcpSegment(wire(71, [7, 8, 9], flags: 16, options: options, ack: 1001, window: 60000))!
     XCTAssertTrue(pump.input(data, at: 4))
     XCTAssertEqual(pump.readSession(session, upTo: 10), [7, 8, 9])
-    XCTAssertNotNil(pump.joinSubflow(
-      session: session, path: joinPath, initialSequence: 2000, receiveBytes: 65536))
+    let secondAddress = [UInt8(192), 0, 2, 3]
+    let alternate = TcpPath(
+      local: secondAddress, remote: path.remote, localPort: 0x8146,
+      remotePort: 80, mtu: 1500)!
+    let alternateAgain = TcpPath(
+      local: secondAddress, remote: path.remote, localPort: 0x8147,
+      remotePort: 80, mtu: 1500)!
+    for (joinPath, expectedId) in [(joinPath, UInt8(0)), (alternate, 1), (alternateAgain, 1)] {
+      guard let joined = pump.joinSubflow(
+        session: session, path: joinPath, initialSequence: 2000, receiveBytes: 65536)
+      else { return XCTFail("could not mint join") }
+      let sink = Sink()
+      XCTAssertTrue(pump.connect(joined, at: 5) { sink.publish($0) })
+      guard let segment = sink.packets.first.flatMap({ tcpSegment($0.bytes) }),
+        let option = segment.options.multipath.first(where: { $0.subtype == 1 }),
+        let join = MpJoin.decode(option.body)
+      else { return XCTFail("missing MP_JOIN SYN") }
+      XCTAssertEqual(join.addressId, expectedId)
+    }
   }
 
   func testActiveCapableConnectAdoptsOnEstablishedTransition() {
@@ -1449,6 +1518,13 @@ final class NetPumpAddressTests: XCTestCase {
       ownKey: clientKey, peerKey: serverKey, addressId: 3, address: [192, 0, 2, 99], port: nil,
       sha256: TarwinNet.sha256)
     XCTAssertEqual(decoded.truncatedHmac, expect)
+    XCTAssertFalse(pump.advertiseAddress(
+      session: session, id: 3, address: [192, 0, 2, 98], port: nil, at: 6) { sink.publish($0) })
+    XCTAssertFalse(pump.advertiseAddress(
+      session: session, id: 4, address: [192, 0, 2, 99], port: nil, at: 6) { sink.publish($0) })
+    XCTAssertFalse(pump.advertiseAddress(
+      session: session, id: 0, address: [192, 0, 2, 98], port: nil, at: 6) { sink.publish($0) })
+    XCTAssertEqual(sink.packets.count, 1)
   }
 
   func testRemoveAddressEmitsIds() {

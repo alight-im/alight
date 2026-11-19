@@ -411,7 +411,11 @@ public final class NetWorker {
         serverEntitled: true, local: local, port: port, interface: UInt64(interface),
         epoch: epoch, backlog: backlog, receiveBytes: receiveBytes, control: control,
         fastOpen: fastOpenAuthority,
-        multipathKeys: multipathKeys ?? sessionEntropy, multipathJoin: join)
+        multipathKeys: multipathKeys ?? sessionEntropy, multipathJoin: join,
+        multipathJoinParameters: multipathJoin == nil
+          ? { [weak pump] token, address in
+            pump?.joinParameters(forToken: token, localAddress: address)
+          } : nil)
     else { return .invalidTuple }
     let id = pump.addListener(consume listener)
     endpoints[koid] = .listener(id)
