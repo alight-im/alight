@@ -4,21 +4,21 @@ import PackageDescription
 var products: [Product] = [
   .library(name: "TarwinTaskProtocol", targets: ["TarwinTaskProtocol"]),
   .library(name: "TarwinTaskCore", targets: ["TarwinTaskCore"]),
+  .library(name: "TarwinTaskTransport", targets: ["TarwinTaskTransport"]),
 ]
 var targets: [Target] = [
   .target(name: "TarwinTaskProtocol"),
   .target(name: "TarwinTaskCore"),
+  .target(name: "TarwinTaskTransport", dependencies: ["TarwinTaskProtocol"]),
   .testTarget(name: "TarwinTaskProtocolTests", dependencies: ["TarwinTaskProtocol"]),
   .testTarget(name: "TarwinTaskCoreTests", dependencies: ["TarwinTaskCore"]),
 ]
 
 #if os(macOS)
 products += [
-  .library(name: "TarwinTaskTransport", targets: ["TarwinTaskTransport"]),
   .executable(name: "tarwin-task", targets: ["TarwinTaskHost"]),
 ]
 targets += [
-  .target(name: "TarwinTaskTransport", dependencies: ["TarwinTaskProtocol"]),
   .target(name: "CTarwinTaskGate"),
   .executableTarget(name: "TarwinTaskHost", dependencies: [
     "TarwinTaskProtocol", "TarwinTaskTransport", "CTarwinTaskGate",
@@ -27,9 +27,18 @@ targets += [
   .executableTarget(
     name: "TaskCheckInExample", dependencies: ["TarwinTaskTransport"],
     path: "Tests/TaskCheckInExample"),
+]
+#endif
+
+#if os(macOS)
+targets += [
   .testTarget(
     name: "TarwinTaskTransportTests",
     dependencies: ["TarwinTaskTransport", "TarwinTaskHost", "TaskCheckInExample"]),
+]
+#else
+targets += [
+  .testTarget(name: "TarwinTaskTransportTests", dependencies: ["TarwinTaskTransport"]),
 ]
 #endif
 
