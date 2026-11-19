@@ -26,6 +26,7 @@ final class CallContext: HandleCallContext, EventNamespace, ChannelCreateContext
   let state: KernelState
   let process: KernelProcess
   let id: TarwindProcessID
+  let threadID: TarwinThreadID
   let threadSlot: Int
   var blocked: TarwindContinuationID?
   var waitObject: UnsafePointer<ObjectHeader>?
@@ -58,8 +59,9 @@ final class CallContext: HandleCallContext, EventNamespace, ChannelCreateContext
   }
   var waits: UnsafePointer<AddressQueue> { UnsafePointer(state.waits) }
   var objectWaits: UnsafePointer<AddressQueue> { UnsafePointer(state.objectWaits) }
-  init(state: KernelState, process: KernelProcess, id: TarwindProcessID, slot: Int) {
-    self.state = state; self.process = process; self.id = id; threadSlot = slot
+  init(state: KernelState, process: KernelProcess, id: TarwindProcessID, threadID: TarwinThreadID, slot: Int) {
+    self.state = state; self.process = process; self.id = id
+    self.threadID = threadID; threadSlot = slot
   }
   func withWriter<R>(_ body: (inout HandleTable, inout Retirement) -> R) -> R {
     var retirement = Retirement(state: state, process: id)
@@ -259,6 +261,7 @@ struct KernelCalls: CallProvider {
       ?? ObjectWaitCalls(context: context).argumentCount(for: n)
       ?? SplitWaitCalls(context: context).argumentCount(for: n)
       ?? ThreadSpawnCalls(context: context).argumentCount(for: n)
+      ?? ThreadExitCalls(context: context).argumentCount(for: n)
   }
   func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool {
     context.readWords(from: from, into: into)
@@ -289,6 +292,8 @@ struct KernelCalls: CallProvider {
     if time.argumentCount(for: n) != nil { return time.invoke(number: n, words: words) }
     var spawn = ThreadSpawnCalls(context: context)
     if spawn.argumentCount(for: n) != nil { return spawn.invoke(number: n, words: words) }
+    var exit = ThreadExitCalls(context: context)
+    if exit.argumentCount(for: n) != nil { return exit.invoke(number: n, words: words) }
     let result: SplitWaitResult
     if n == TarwinCall.portWait { result = context.beginHostedPortWait(words) }
     else if n == TarwinCall.objectWait { result = ObjectWaitCalls(context: context).begin(number: n, words: words) }
@@ -309,7 +314,7 @@ extension KernelState {
     guard let slot = (0..<64).first(where: { !usedSlots.contains($0) }),
       nextContinuation < UInt64.max, pending.count + completions.count < 4096 else { return finish(failure(33)) }
     usedSlots.insert(slot)
-    let context = CallContext(state: self, process: process, id: id, slot: slot)
+    let context = CallContext(state: self, process: process, id: id, threadID: registers.threadID, slot: slot)
     var provider = KernelCalls(context: context)
     var words = [UInt64](repeating: 0, count: 16)
     let result = words.withUnsafeMutableBufferPointer {
