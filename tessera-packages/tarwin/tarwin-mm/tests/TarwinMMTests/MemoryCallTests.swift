@@ -287,4 +287,35 @@ final class MemoryCallTests: XCTestCase {
     let misaligned = invoke(&provider, TarwinCall.memorySlice, [parent, 1, 4096, 1])
     XCTAssertEqual(misaligned.status, syscallStatus(1, 1))
   }
+
+  func testCommitDecommitAndNoCommitGate() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let created = invoke(&provider, TarwinCall.memoryCreate, [2 * 4096, 16])
+    XCTAssertEqual(created.status, 0)
+    let noCommitHandle = created.first
+    let floor = UInt64(1) << 43
+    let mapped = invoke(&provider, TarwinCall.memoryMap, [noCommitHandle, 0, 8192, 3, 0, floor])
+    XCTAssertEqual(mapped.status, 0)
+    // NoCommit forbids pre-commit; decommit remains valid.
+    let rejected = invoke(&provider, TarwinCall.memoryCommit, [floor, 4096])
+    XCTAssertEqual(rejected.status, syscallStatus(23, 1))
+    let decommitted = invoke(&provider, TarwinCall.memoryDecommit, [floor, 4096])
+    XCTAssertEqual(decommitted.status, 0)
+    // An ordinary object commits fine.
+    let ordinary = invoke(&provider, TarwinCall.memoryCreate, [4096, 0])
+    XCTAssertEqual(ordinary.status, 0)
+    let floor2 = floor + 0x10000
+    let mapped2 = invoke(&provider, TarwinCall.memoryMap, [ordinary.first, 0, 4096, 3, 0, floor2])
+    XCTAssertEqual(mapped2.status, 0)
+    let committed = invoke(&provider, TarwinCall.memoryCommit, [floor2, 4096])
+    XCTAssertEqual(committed.status, 0)
+    // A hole in coverage is NotFound.
+    let hole = invoke(&provider, TarwinCall.memoryCommit, [floor2 + 0x8000, 4096])
+    XCTAssertEqual(hole.status, syscallStatus(20, 1))
+  }
 }

@@ -42,6 +42,7 @@ public final class MemoryComposition {
     fileprivate var koid: UInt64 = 0
     fileprivate var object = MemoryObjectHandle(slot: -1, generation: 0)
     fileprivate var resizable = false
+    fileprivate var noCommit = false
     fileprivate var mappedCount = 0
     public init() {}
   }
@@ -58,14 +59,27 @@ public final class MemoryComposition {
   /// Bind a fresh MM object to its kernel object identity. nil when the
   /// binding table is full — the caller must then destroy the MM object and
   /// report QuotaExceeded.
-  public func bind(koid: UInt64, object: MemoryObjectHandle, resizable: Bool) -> Bool {
+  public func bind(koid: UInt64, object: MemoryObjectHandle, resizable: Bool, noCommit: Bool = false) -> Bool {
     guard koid != 0, let slot = bindings.indices.first(where: { bindings[$0].koid == 0 })
     else { return false }
     bindings[slot].koid = koid
     bindings[slot].object = object
     bindings[slot].resizable = resizable
+    bindings[slot].noCommit = noCommit
     bindings[slot].mappedCount = 0
     return true
+  }
+
+  /// Whether the object was created NoCommit: pre-committing its pages is
+  /// forbidden exactly as LibTessera specifies.
+  public func noCommit(_ koid: UInt64) -> Bool {
+    guard let slot = binding(forKoid: koid) else { return false }
+    return bindings[slot].noCommit
+  }
+
+  /// The koid binding one MM object, for commit-path option lookup.
+  public func bindingKoid(forObject object: MemoryObjectHandle) -> UInt64? {
+    koid(forObject: object)
   }
 
   public func object(forKoid koid: UInt64) -> MemoryObjectHandle? {
@@ -263,7 +277,8 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     }
     guard let minted = context.mintMemory(rights: TarwinRights.defaultCreated | TarwinRights.map),
       context.memory.bind(koid: minted.koid, object: object, resizable:
-        options & MemoryCallConstants.optionResizable != 0)
+        options & MemoryCallConstants.optionResizable != 0,
+        noCommit: options & MemoryCallConstants.optionNoCommit != 0)
     else {
       _ = context.memory.objects.destroy(object)
       return memoryCallError(32)
@@ -483,6 +498,14 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         let firstPage = Int((cursor - info.base + info.objectOffset) / pageSize)
         let lastPage = Int((overlapEnd - info.base + info.objectOffset) / pageSize)
         let object = info.object
+        // NoCommit forbids pre-commit exactly; decommit stays valid because
+        // releasing backing never violates a reserve-only contract.
+        if commit, let koid = self.context.memory.bindingKoid(forObject: object),
+          self.context.memory.noCommit(koid)
+        {
+          failure = 23
+          return
+        }
         let ok: Bool
         if commit {
           ok = self.context.memory.objects.commit(object, pageRange: firstPage..<lastPage)
