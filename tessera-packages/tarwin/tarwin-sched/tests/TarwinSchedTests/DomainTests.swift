@@ -228,6 +228,31 @@ final class TarwinSchedTests: XCTestCase {
         demand: 0, haveEfficiency: true)
     })
 
+    var governor = ClusterFrequencyGovernor()
+    let governorPoints = [
+      FrequencyPoint(hz: 100, capacity: 250_000_000, energy: 4),
+      FrequencyPoint(hz: 200, capacity: 600_000_000, energy: 6),
+      FrequencyPoint(hz: 300, capacity: 1_000_000_000, energy: 9),
+    ]
+    governorPoints.withUnsafeBufferPointer { points in
+      XCTAssertEqual(governor.update(
+        busyNS: 200, elapsedNS: 1_000, qosBoostPpb: 0, workIntervalPpb: 0,
+        points: points, thermalCeilingHz: 300), 0)
+      XCTAssertEqual(governor.update(
+        busyNS: 900, elapsedNS: 1_000, qosBoostPpb: 0, workIntervalPpb: 0,
+        points: points, thermalCeilingHz: 300), 1)
+      XCTAssertEqual(governor.update(
+        busyNS: 900, elapsedNS: 1_000, qosBoostPpb: 0, workIntervalPpb: 900_000_000,
+        points: points, thermalCeilingHz: 300), 2)
+      XCTAssertEqual(governor.update(
+        busyNS: 900, elapsedNS: 1_000, qosBoostPpb: 0, workIntervalPpb: 900_000_000,
+        points: points, thermalCeilingHz: 200), 1)
+      XCTAssertNil(governor.update(
+        busyNS: 2, elapsedNS: 1, qosBoostPpb: 0, workIntervalPpb: 0,
+        points: points, thermalCeilingHz: 300))
+      XCTAssertEqual(governor.selectedPoint, 1)
+    }
+
     var utilization = ClusterUtilization()
     XCTAssertEqual(utilization.charge(busyNS: 400, elapsedNS: 1_000), 400_000_000)
     XCTAssertEqual(utilization.charge(busyNS: 400, elapsedNS: 1_000), 400_000_000)
