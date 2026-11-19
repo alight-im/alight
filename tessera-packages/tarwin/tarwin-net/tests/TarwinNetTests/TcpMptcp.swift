@@ -121,7 +121,8 @@ final class TcpMptcpTests: XCTestCase {
         remotePort: synAck.sourcePort, mtu: 1500)!
       var session = MpSession(
         role: .initiator, localKey: localKey, peerKey: responderKey, entropy: 99)
-      let (join, _) = session.joinInitiator()
+      guard let (join, _) = session.joinInitiator()
+      else { return XCTFail("no join nonce") }
       var c = TcpConnection(
         path: path, initialSequence: 1000, receiveBytes: 4096, retries: 3,
         multipathJoin: join)!
@@ -148,7 +149,7 @@ final class TcpMptcpTests: XCTestCase {
   func testJoinProofIsRetriedUntilPeerConfirms() {
     let localKey: UInt64 = 0x1111_2222_3333_4444
     var session = MpSession(role: .initiator, localKey: localKey, peerKey: responderKey, entropy: 99)
-    let (join, _) = session.joinInitiator()
+    guard let (join, _) = session.joinInitiator() else { return XCTFail("no join nonce") }
     var responder = MpJoinResponder(
       localKey: responderKey, peerKey: localKey, nonce: 0x1234_5678, addressId: 1)
     responder.receiveSyn(join.synOptionBody()[...])
@@ -217,7 +218,7 @@ final class TcpMptcpTests: XCTestCase {
   func testJoinProofTimesOutAfterRetryBudget() {
     let localKey: UInt64 = 0x1111_2222_3333_4444
     var session = MpSession(role: .initiator, localKey: localKey, peerKey: responderKey, entropy: 99)
-    let (join, _) = session.joinInitiator()
+    guard let (join, _) = session.joinInitiator() else { return XCTFail("no join nonce") }
     var responder = MpJoinResponder(
       localKey: responderKey, peerKey: localKey, nonce: 0x1234_5678, addressId: 1)
     responder.receiveSyn(join.synOptionBody()[...])
@@ -470,7 +471,8 @@ final class TcpMptcpPassiveTests: XCTestCase {
     let (out, back) = paths()
     var session = MpSession(
       role: .initiator, localKey: initiatorKey, peerKey: responderKey, entropy: 99)
-    var (join, _) = session.joinInitiator()
+    guard let (machine, _) = session.joinInitiator() else { return XCTFail("no join nonce") }
+    var join = machine
     let syn = tcpSegment(back.encode(10, 0, 2, 4096, mpOption(join.synOptionBody()), []))!
     var frames: [[UInt8]] = []
     guard case .pending = listener.input(

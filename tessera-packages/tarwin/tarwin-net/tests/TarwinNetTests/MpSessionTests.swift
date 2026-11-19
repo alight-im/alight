@@ -27,20 +27,34 @@ final class MpSessionTests: XCTestCase {
 
   func testJoinInitiatorMintsDistinctNoncesAndIds() {
     var s = MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 42)
-    let a = s.joinInitiator()
-    let b = s.joinInitiator()
+    guard let a = s.joinInitiator(), let b = s.joinInitiator()
+    else { return XCTFail("no join nonce") }
     XCTAssertNotEqual(a.addressId, b.addressId)
     XCTAssertNotEqual(a.handshake.synOptionBody(), b.handshake.synOptionBody())
+  }
+
+  func testJoinNonceUsesKeyedPrfAndNeverRepeats() {
+    var session = MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 42)
+    XCTAssertEqual(session.drawNonce(), 0xf38f_d8a1)
+    XCTAssertEqual(session.drawNonce(), 0xc34a_9797)
+    var differentSeed = MpSession(
+      role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 43)
+    XCTAssertNotEqual(differentSeed.drawNonce(), 0xf38f_d8a1)
+    var issued: Set<UInt32> = [0xf38f_d8a1, 0xc34a_9797]
+    for _ in 0..<1024 {
+      guard let nonce = session.drawNonce() else { return XCTFail("nonce stream exhausted") }
+      XCTAssertTrue(issued.insert(nonce).inserted)
+    }
   }
 
   func testActiveAndPassiveJoinsCompleteThroughSession() {
     // the server session answers what the client session's initiator mints
     var client = MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 1)
     let server = MpSession(role: .responder, localKey: serverKey, peerKey: clientKey, entropy: 2)
-    let (initiator, _) = {
+    guard let (initiator, _) = ({
       var c = client
       return c.joinInitiator()
-    }()
+    }()) else { return XCTFail("no join nonce") }
     var initiatorMachine = initiator
     // passive side: registry lookup resolves, responder validates
     var registry = MpSessionRegistry()
