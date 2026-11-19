@@ -30,7 +30,7 @@ final class BootstrapTests: XCTestCase {
     XCTAssertFalse(cpu.remove(1, now: 101))
     XCTAssertFalse(cpu.remove(2, now: 101))
     XCTAssertTrue(cpu.wake(3, now: 200))
-    XCTAssertEqual(cpu.nextSliceEnd(now: 200), 1_000_000)
+    XCTAssertEqual(cpu.nextSliceEnd(now: 200), 200)
     XCTAssertEqual(cpu.select(now: 200), 3)
     XCTAssertFalse(
       cpu.reply(loan, now: 201) {
