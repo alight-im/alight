@@ -78,9 +78,23 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     }
   }
 
+  /// Tail-copy for calls whose arguments spill past the ISA's register
+  /// capacity (sendTo/receiveFrom on x64: 7 words, 6 registers). Bytes
+  /// come through the context's fault-recoverable copy like every other
+  /// user-memory read — no direct pointer construction, §10.3 holds.
   public mutating func copyUserWords(
     from address: UInt64, into words: UnsafeMutableBufferPointer<UInt64>
-  ) -> Bool { false }
+  ) -> Bool {
+    guard let bytes = context.copyIn(address: address, bytes: words.count * 8) else {
+      return false
+    }
+    for i in 0..<words.count {
+      var value: UInt64 = 0
+      for j in 0..<8 { value |= UInt64(bytes[i * 8 + j]) << UInt64(j * 8) }
+      words[i] = value
+    }
+    return true
+  }
 
   /// Pin the endpoint object of words[0] with the needed rights, run the
   /// body against its koid, drop the pin.
