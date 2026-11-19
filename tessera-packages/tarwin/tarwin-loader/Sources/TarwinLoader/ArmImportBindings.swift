@@ -16,7 +16,7 @@
 ) -> Bool {
   let table = directory[.imports]
   let count = Int(table.count)
-  guard table.bytes.lowerBound >= 0, table.bytes.upperBound <= section.count,
+  guard imageBase & 7 == 0, table.bytes.lowerBound >= 0, table.bytes.upperBound <= section.count,
     addresses.count == count, scratch.count >= count * 8,
     let sectionRange = relocationExtent(section.baseAddress, section.count),
     let addressRange = relocationExtent(UnsafeRawPointer(addresses.baseAddress), count * 8),

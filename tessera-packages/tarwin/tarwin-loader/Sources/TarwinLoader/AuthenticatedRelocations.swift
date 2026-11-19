@@ -30,7 +30,7 @@ func relocationExtent(_ base: UnsafeRawPointer?, _ count: Int) -> Range<UInt>? {
 ) -> Bool {
   let table = directory[.authenticated]
   let count = Int(table.count)
-  guard table.bytes.lowerBound >= 0, table.bytes.upperBound <= section.count,
+  guard imageBase & 7 == 0, table.bytes.lowerBound >= 0, table.bytes.upperBound <= section.count,
     table.bytes.count == count * 12, scratch.count >= count * 8,
     let sectionRange = relocationExtent(section.baseAddress, section.count),
     let memoryRange = relocationExtent(UnsafeRawPointer(memory.baseAddress), memory.count),

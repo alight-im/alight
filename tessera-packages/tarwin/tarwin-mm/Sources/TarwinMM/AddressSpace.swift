@@ -188,7 +188,8 @@ public struct UserAddressSpace: ~Copyable {
     case .read:
       return readRight
     case .readWrite:
-      return readRight && writeRight && !info.sealed
+      return readRight && writeRight && space.permitsWriting(
+        object, pageRange: Int(offset / pageSize)..<Int((offset + size) / pageSize))
     case .readExecute:
       return readRight && executeRight && info.kind == .code && info.sealed
     }
