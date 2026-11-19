@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import TarwinMM
 import TarwinObject
 import TarwinSyscall
 @testable import TarwindKernel
@@ -560,6 +561,62 @@ final class MemoryObjectTests: XCTestCase {
     XCTAssertEqual(first.first, base)
     XCTAssertEqual(second.code, 0)
     XCTAssertEqual(second.first, base + 2 * page)
+  }
+
+  func testCommitDoesNotClaimCompressedPagesAreResident() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-commit-compressed")
+    let memory = call(kernel, process, TarwinCall.memoryCreate, [2 * page, 0])
+    let mapped = call(kernel, process, TarwinCall.memoryMap, [memory.first, 0, 2 * page, 1, 0, UInt64(1) << 43])
+    XCTAssertEqual(memory.code, 0)
+    XCTAssertEqual(mapped.code, 0)
+    let info = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 48))
+    XCTAssertEqual(call(kernel, process, TarwinCall.objectInfo,
+      [memory.first, UInt64(TarwinKind.memory), 1, info.address, 48]).code, 0)
+    let koid = info.withUnsafeMutableBytes { $0.load(fromByteOffset: 24, as: UInt64.self) }
+    let object = try XCTUnwrap(kernel.state.lock.withLock {
+      kernel.state.memoryComposition.object(forKoid: koid)
+    })
+    let input = [UInt8](repeating: 0x61, count: Int(page))
+    let written = kernel.state.lock.withLock {
+      input.withUnsafeBytes { kernel.state.memoryComposition.objects.write(object, offset: 0, from: $0) }
+    }
+    XCTAssertTrue(written)
+    var poolBytes = [UInt8](repeating: 0, count: Int(page))
+    var slots = [CompressedSlot](repeating: CompressedSlot(), count: 4)
+    var scratchBytes = [UInt8](repeating: 0, count: Int(page))
+    var matches = [UInt16](repeating: 0, count: 4096)
+    poolBytes.withUnsafeMutableBufferPointer { poolStorage in
+      slots.withUnsafeMutableBufferPointer { slotStorage in
+        scratchBytes.withUnsafeMutableBufferPointer { scratch in
+          matches.withUnsafeMutableBufferPointer { matchStorage in
+            guard var pool = CompressedSegment(identity: 99, storage: poolStorage, slots: slotStorage),
+              var table = PageMatchTable(matchStorage)
+            else {
+              XCTFail("compression setup")
+              return
+            }
+            let compressed = kernel.state.lock.withLock {
+              kernel.state.memoryComposition.objects.compressPage(
+                object, page: 0, tagged: false, scratch: scratch, pool: &pool, table: &table)
+            }
+            XCTAssertTrue(compressed)
+            guard compressed else { return }
+            XCTAssertEqual(call(kernel, process, TarwinCall.memoryCommit, [mapped.first, 2 * page]).code, 30)
+            let bytes = kernel.state.lock.withLock {
+              kernel.state.memoryComposition.objects.committedBytes(object, pageRange: 0..<2)
+            }
+            XCTAssertEqual(bytes, 0)
+            let restored = kernel.state.lock.withLock {
+              kernel.state.memoryComposition.objects.decompressPage(object, page: 0, scratch: scratch, pool: &pool)
+            }
+            XCTAssertTrue(restored)
+            XCTAssertEqual(call(kernel, process, TarwinCall.memoryCommit, [mapped.first, 2 * page]).code, 0)
+          }
+        }
+      }
+    }
   }
 
   func testCommitAndDecommitPreflightRange() throws {

@@ -817,6 +817,55 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertNil(context.memory.object(forKoid: koid))
   }
 
+  func testCommitDoesNotClaimCompressedPagesAreResident() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page: UInt64 = 4096
+    let memory = invoke(&provider, TarwinCall.memoryCreate, [2 * page, 0])
+    let mapping = invoke(
+      &provider, TarwinCall.memoryMap, [memory.first, 0, 2 * page, 1, 0, UInt64(1) << 43])
+    XCTAssertEqual(memory.status, 0)
+    XCTAssertEqual(mapping.status, 0)
+    guard let koid = context.koidByHandle[memory.first],
+      let object = context.memory.object(forKoid: koid)
+    else {
+      XCTFail("object")
+      return
+    }
+    let input = [UInt8](repeating: 0x61, count: Int(page))
+    let written = input.withUnsafeBytes {
+      context.memory.objects.write(object, offset: 0, from: $0)
+    }
+    XCTAssertTrue(written)
+    var poolBytes = [UInt8](repeating: 0, count: Int(page))
+    var slots = [CompressedSlot](repeating: CompressedSlot(), count: 4)
+    var scratchBytes = [UInt8](repeating: 0, count: Int(page))
+    poolBytes.withUnsafeMutableBufferPointer { poolStorage in
+      slots.withUnsafeMutableBufferPointer { slotStorage in
+        scratchBytes.withUnsafeMutableBufferPointer { scratch in
+          guard var pool = CompressedSegment(identity: 99, storage: poolStorage, slots: slotStorage) else {
+            XCTFail("pool")
+            return
+          }
+          var table = TestTable()
+          XCTAssertTrue(context.memory.objects.compressPage(
+            object, page: 0, tagged: false, scratch: scratch, pool: &pool, table: &table))
+          XCTAssertEqual(
+            invoke(&provider, TarwinCall.memoryCommit, [mapping.first, 2 * page]).status,
+            syscallStatus(30, 1))
+          XCTAssertEqual(context.memory.objects.committedBytes(object, pageRange: 0..<2), 0)
+          XCTAssertTrue(context.memory.objects.decompressPage(object, page: 0, scratch: scratch, pool: &pool))
+          XCTAssertEqual(invoke(&provider, TarwinCall.memoryCommit, [mapping.first, 2 * page]).status, 0)
+          XCTAssertEqual(context.memory.objects.committedBytes(object, pageRange: 0..<2), 2 * page)
+        }
+      }
+    }
+  }
+
   func testCommitPreflightsCoverageAndBackingDenials() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext() else {
