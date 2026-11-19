@@ -10,6 +10,9 @@ let package = Package(
     .target(name: "Tarboot", dependencies: [
       .product(name: "KCore", package: "kcore"), .product(name: "TarwinBoot", package: "tarwin-boot"),
     ]),
-    .testTarget(name: "TarbootTests", dependencies: ["Tarboot"], path: "tests/TarbootTests"),
+    .testTarget(
+      name: "TarbootTests",
+      dependencies: ["Tarboot", .product(name: "TarwinBoot", package: "tarwin-boot")],
+      path: "tests/TarbootTests"),
   ]
 )
