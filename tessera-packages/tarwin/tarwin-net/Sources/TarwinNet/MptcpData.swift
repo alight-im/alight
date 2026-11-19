@@ -44,6 +44,8 @@ public struct MpSendPlane {
   private(set) var base: UInt64
   /// Highest data-acknowledged position seen so far.
   private var dataAcked: UInt64
+  /// Highest position ever assigned to a subflow, including DATA_FIN.
+  private var assignedEnd: UInt64
   /// Payload-only schedulable ranges as offsets into bytes, ordered and
   /// disjoint, lowest first.
   private var schedulable: [(offset: Int, length: Int)] = []
@@ -59,6 +61,7 @@ public struct MpSendPlane {
   public init(idsn: UInt64) {
     base = idsn
     dataAcked = idsn
+    assignedEnd = idsn
   }
   /// Unfreed connection-level payload bytes.
   public var bufferedBytes: Int { bytes.count }
@@ -101,6 +104,7 @@ public struct MpSendPlane {
         dsn: base &+ UInt64(first.offset), subflow: subflow, payloadBytes: payload,
         dataFin: fin)
       chunks.append(Chunk(dsn: mapping.dsn, subflow: subflow, payload: payload, fin: fin))
+      if dsnDelta(mapping.end, assignedEnd) > 0 { assignedEnd = mapping.end }
       return (mapping, bytes[first.offset..<first.offset + payload])
     }
     // Standalone fin: everything written is scheduled and the fin is not.
@@ -108,6 +112,7 @@ public struct MpSendPlane {
       finScheduled = true
       let mapping = MpMapping(dsn: finPosition, subflow: subflow, payloadBytes: 0, dataFin: true)
       chunks.append(Chunk(dsn: finPosition, subflow: subflow, payload: 0, fin: true))
+      if dsnDelta(mapping.end, assignedEnd) > 0 { assignedEnd = mapping.end }
       return (mapping, bytes[bytes.count..<bytes.count])
     }
     return nil
@@ -120,12 +125,10 @@ public struct MpSendPlane {
     trim()
   }
   /// Advance the connection-level cumulative acknowledgment. Returns
-  /// false on a wire violation: acknowledging never-written space.
+  /// false when it acknowledges space never assigned to a subflow.
   @discardableResult
   public mutating func dataAck(_ value: UInt64) -> Bool {
-    var end = base &+ UInt64(bytes.count)
-    if finAt != nil { end = end &+ 1 }
-    guard dsnDelta(value, dataAcked) >= 0, dsnDelta(value, end) <= 0 else { return false }
+    guard dsnDelta(value, dataAcked) >= 0, dsnDelta(value, assignedEnd) <= 0 else { return false }
     dataAcked = value
     trim()
     return true

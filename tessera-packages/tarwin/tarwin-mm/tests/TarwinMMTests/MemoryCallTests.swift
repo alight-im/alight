@@ -310,6 +310,40 @@ final class MemoryCallTests: XCTestCase {
       &provider, TarwinCall.memoryMap, [handle, 0, 4096, 1, 1, fixedBase])
     XCTAssertEqual(fixed.status, 0)
     XCTAssertEqual(fixed.first, fixedBase)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryQuery, [fixedBase, 0x300, 56]).status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x314], 1)
+  }
+
+  func testMappingInfoOptionsFollowSplitGuardEdges() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page: UInt64 = 4096
+    let floor: UInt64 = 1 << 43
+    let memory = invoke(&provider, TarwinCall.memoryCreate, [3 * page, 0])
+    XCTAssertEqual(memory.status, 0)
+    let mapped = invoke(
+      &provider, TarwinCall.memoryMap, [memory.first, 0, 3 * page, 3, 2 | 4 | 8 | 16, floor])
+    XCTAssertEqual(mapped.status, 0)
+    func queryOptions(_ address: UInt64) -> UInt32? {
+      guard invoke(&provider, TarwinCall.memoryQuery, [address, 0x300, 56]).status == 0 else {
+        return nil
+      }
+      var value: UInt32 = 0
+      for i in 0..<4 {
+        guard let byte = context.flatMemoryBox.bytes[0x314 + UInt64(i)] else { return nil }
+        value |= UInt32(byte) << (8 * i)
+      }
+      return value
+    }
+    XCTAssertEqual(queryOptions(mapped.first), 30)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryProtect, [mapped.first + page, page, 1]).status, 0)
+    XCTAssertEqual(queryOptions(mapped.first), 22)
+    XCTAssertEqual(queryOptions(mapped.first + page), 18)
+    XCTAssertEqual(queryOptions(mapped.first + 2 * page), 26)
   }
 
   func testDynamicMappingsPlaceGuardsOutsideMappingsAndReservations() {

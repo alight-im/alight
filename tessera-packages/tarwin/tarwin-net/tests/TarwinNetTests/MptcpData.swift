@@ -41,6 +41,8 @@ final class MptcpDataTests: XCTestCase {
     _ = plane.write(Array(repeating: 1, count: 10)[...])
     XCTAssertFalse(plane.dataAck(1011))  // beyond written
     XCTAssertFalse(plane.dataAck(999))  // backwards
+    XCTAssertFalse(plane.dataAck(1010))  // written but not assigned
+    XCTAssertEqual(plane.bufferedBytes, 10)
     _ = plane.schedule(subflow: 1, limit: 10)
     plane.chunkSubflowAcknowledged(dsn: 1000, subflow: 1)
     XCTAssertTrue(plane.dataAck(1010))
