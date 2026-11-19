@@ -44,6 +44,8 @@ public struct MemoryObjectRecord {
   fileprivate var cachePolicy = MemoryCachePolicy.writeBack
   fileprivate var purge = PurgeState(isVolatile: false, lost: false)
   fileprivate var sealed = false
+  fileprivate var fileObject: UInt64 = 0
+  fileprivate var fileSize: UInt64 = 0
   public init() {}
 }
 
@@ -53,6 +55,10 @@ public struct MemoryObjectPage {
   fileprivate var compressedTagged = false
   fileprivate var swapSlot = -1
   fileprivate var swapNonce: UInt64 = 0
+  fileprivate var fileLease: UInt64 = 0
+  fileprivate var leasePhysical: UInt64 = 0
+  fileprivate var leaseDirty = false
+  fileprivate var leaseWritable = false
   public init() {}
 }
 
@@ -62,6 +68,25 @@ private struct ScratchFrameBuffer: ByteBuffer {
   func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
   mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
 }
+
+/// Caller-injected file pager binding: pin one file-cache page lease for a
+/// file object identity at a page-aligned offset, valid byte count, page size
+/// and access type. The closure owns all TRFS interaction; the memory manager
+/// only validates and holds the lease. A lease with token zero is a pin
+/// failure.
+public typealias FilePagePin = (
+  _ object: UInt64, _ offset: UInt64, _ validBytes: UInt64, _ pageSize: UInt64, _ write: Bool
+) -> FilePageLease
+
+/// Release one file-cache lease. `dirty` reports whether the page was written
+/// while leased, which is exactly the pager's writeback discipline.
+public typealias FilePageUnpin = (_ token: UInt64, _ dirty: Bool) -> Void
+
+/// Atomically upgrade one read lease to the pager's exclusive writable lease.
+/// The token and frame identity are preserved. This is a distinct operation
+/// because unpinning before unmapping/TLB invalidation would violate lease
+/// lifetime; write access must never be implemented as release-plus-repin.
+public typealias FilePageUpgrade = (_ token: UInt64) -> FilePageLease
 
 public struct MemoryPageSlot {
   fileprivate var references = 0
@@ -254,15 +279,24 @@ public struct MemoryObjectSpace: ~Copyable {
 
   public borrowing func create(
     kind: MemoryObjectKind, pages count: Int, physicalBase: UInt64? = nil,
-    physicalUse: PhysicalMemoryUse? = nil
+    physicalUse: PhysicalMemoryUse? = nil, fileObject: UInt64 = 0, fileSize: UInt64 = 0
   ) -> MemoryObjectHandle? {
-    // File objects are rejected here, not zero-filled: §13.3 binds their
-    // pages to the TRFS pager (§20.3), and until that integration exists a
-    // demand-zero file object would silently serve zeros as file content.
-    guard kind != .empty && kind != .clone && kind != .file, count >= 0, count <= pageCapacity,
+    // File objects must bind the TRFS pager object identity and byte size at
+    // creation: a file object without its binding would silently serve
+    // demand-zero pages as file content. The page count is exactly the size
+    // rounding; the pager zeroes the final partial page tail.
+    guard kind != .empty && kind != .clone, count >= 0, count <= pageCapacity,
       let slot = objects.indices.first(where: { objects[$0].kind == .empty }),
       objects[slot].generation != .max
     else { return nil }
+    if kind == .file {
+      guard fileObject != 0, fileSize != 0, physicalBase == nil, physicalUse == nil,
+        count != 0, fileSize <= UInt64(count) * UInt64(pageSize),
+        fileSize > UInt64(count - 1) * UInt64(pageSize)
+      else { return nil }
+    } else {
+      guard fileObject == 0, fileSize == 0 else { return nil }
+    }
     var physicalFirstPage = -1
     if kind == .physical || kind == .contiguous {
       guard let physicalBase, alignedTo(physicalBase, alignment: UInt64(pageSize)) else { return nil }
@@ -294,6 +328,8 @@ public struct MemoryObjectSpace: ~Copyable {
     objects[slot].cachePolicy = kind == .physical ? .device : .writeBack
     objects[slot].purge = PurgeState(isVolatile: false, lost: false)
     objects[slot].sealed = false
+    objects[slot].fileObject = kind == .file ? fileObject : 0
+    objects[slot].fileSize = kind == .file ? fileSize : 0
     if kind == .contiguous {
       guard let base = allocateContiguousPages(count) else {
         objects[slot] = MemoryObjectRecord()
@@ -319,7 +355,8 @@ public struct MemoryObjectSpace: ~Copyable {
     validateCompressed: (CompressedPage) -> Bool,
     dropCompressed: (CompressedPage) -> Bool,
     validateSwap: (Int, UInt64) -> Bool,
-    dropSwap: (Int) -> Bool
+    dropSwap: (Int) -> Bool,
+    unpinFilePage: FilePageUnpin? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), objects[object].kind != .empty else { return false }
     for page in 0..<objects[object].pages {
@@ -327,6 +364,12 @@ public struct MemoryObjectSpace: ~Copyable {
       if entry.page >= 0 && pages[entry.page].pins != 0 { return false }
       if let compressed = entry.compressed, !validateCompressed(compressed) { return false }
       if entry.swapSlot >= 0, !validateSwap(entry.swapSlot, entry.swapNonce) { return false }
+    }
+    if leaseBlocking(object, pageRange: 0..<objects[object].pages, unpinFilePage: unpinFilePage) {
+      return false
+    }
+    if let unpinFilePage {
+      releaseLeases(object, pageRange: 0..<objects[object].pages, unpinFilePage: unpinFilePage)
     }
     for page in 0..<objects[object].pages {
       let entry = entries[entryIndex(object, page: page)]
@@ -345,21 +388,25 @@ public struct MemoryObjectSpace: ~Copyable {
   /// Destroy an object that does not reference compressed storage. Compressed
   /// objects must use the pool-aware overload so their final block reference
   /// is dropped rather than leaked.
-  public borrowing func destroy(_ handle: MemoryObjectHandle) -> Bool {
+  public borrowing func destroy(
+    _ handle: MemoryObjectHandle, unpinFilePage: FilePageUnpin? = nil
+  ) -> Bool {
     destroyInternal(
       handle, validateCompressed: { _ in false }, dropCompressed: { _ in false },
-      validateSwap: { _, _ in false }, dropSwap: { _ in false })
+      validateSwap: { _, _ in false }, dropSwap: { _ in false }, unpinFilePage: unpinFilePage)
   }
 
   public borrowing func destroy(
-    _ handle: MemoryObjectHandle, compressedPool pool: inout CompressedSegment
+    _ handle: MemoryObjectHandle, compressedPool pool: inout CompressedSegment,
+    unpinFilePage: FilePageUnpin? = nil
   ) -> Bool {
     destroyInternal(
       handle,
       validateCompressed: { pool.codec($0) != nil },
       dropCompressed: { pool.discard($0) },
       validateSwap: { _, _ in false },
-      dropSwap: { _ in false }
+      dropSwap: { _ in false },
+      unpinFilePage: unpinFilePage
     )
   }
 
@@ -368,7 +415,7 @@ public struct MemoryObjectSpace: ~Copyable {
   /// is dropped, so a stale or reused slot can never be retired by mistake.
   public borrowing func destroy(
     _ handle: MemoryObjectHandle, compressedPool pool: inout CompressedSegment,
-    swapLedger ledger: inout SwapLedger
+    swapLedger ledger: inout SwapLedger, unpinFilePage: FilePageUnpin? = nil
   ) -> Bool {
     destroyInternal(
       handle,
@@ -377,7 +424,8 @@ public struct MemoryObjectSpace: ~Copyable {
       validateSwap: { slot, nonce in
         ledger.nonce(slot) == nonce && ledger.metadata(slot) != nil
       },
-      dropSwap: { ledger.retire($0) }
+      dropSwap: { ledger.retire($0) },
+      unpinFilePage: unpinFilePage
     )
   }
 
@@ -418,6 +466,11 @@ public struct MemoryObjectSpace: ~Copyable {
     retainSwap: (Int) -> Bool,
     dropSwap: (Int) -> Bool
   ) -> MemoryObjectHandle? {
+    // File-backed clones are private file mappings. Cache leases themselves
+    // are not copied: doing so would hand two owners one lease token. A hole
+    // in the clone names the same immutable file object and faults back
+    // through the pager, while write faults snapshot the cache page into a
+    // private anonymous frame.
     guard let source = objectIndex(parent),
       objects[source].kind != .physical, objects[source].kind != .contiguous,
       let slot = objects.indices.first(where: { objects[$0].kind == .empty }),
@@ -425,7 +478,7 @@ public struct MemoryObjectSpace: ~Copyable {
     else { return nil }
     let count = objects[source].pages
     for page in 0..<count {
-      let sourceEntry = entries[entryIndex(source, page: page)]
+      var sourceEntry = entries[entryIndex(source, page: page)]
       let destination = entryIndex(slot, page: page)
       entries[destination] = MemoryObjectPage()
       var retainedCompressed: CompressedPage?
@@ -460,12 +513,18 @@ public struct MemoryObjectSpace: ~Copyable {
         }
         pages[sourceEntry.page].references += 1
       }
+      sourceEntry.fileLease = 0
+      sourceEntry.leasePhysical = 0
+      sourceEntry.leaseDirty = false
+      sourceEntry.leaseWritable = false
       entries[destination] = sourceEntry
     }
     objects[slot].kind = .clone
     objects[slot].pages = count
     objects[slot].generation += 1
     objects[slot].physicalBase = objects[source].physicalBase
+    objects[slot].fileObject = objects[source].fileObject
+    objects[slot].fileSize = objects[source].fileSize
     objects[slot].cachePolicy = objects[source].cachePolicy
     objects[slot].purge = PurgeState(isVolatile: false, lost: false)
     objects[slot].sealed = false
@@ -517,6 +576,9 @@ public struct MemoryObjectSpace: ~Copyable {
     let old = entries[entry].page
     if old < 0 {
       guard entries[entry].compressed == nil, entries[entry].swapSlot < 0 else { return nil }
+      // File holes are file-cache content; zero-filling one would fabricate
+      // file data. They become resident only through a pager lease.
+      guard !fileBacked(object), entries[entry].fileLease == 0 else { return nil }
       guard let allocated = allocatePage() else { return nil }
       entries[entry].page = allocated
       return allocated
@@ -539,6 +601,141 @@ public struct MemoryObjectSpace: ~Copyable {
   /// Demand-zero holes stay holes: restoration never materializes zero pages
   /// the caller did not ask for. Frame scratch is sliced per page because tag
   /// state — and therefore exact logical frame size — varies across entries.
+  /// File-cache frame memory of a leased entry. In the host representation
+  /// the lease's physical identity is the frame address itself: the kernel
+  /// reads and writes frame memory directly, exactly like the hardware it
+  /// models. The pager owns the frame and never reuses it while leased.
+  private func leasePointer(_ physical: UInt64) -> UnsafeMutableRawPointer {
+    UnsafeMutableRawPointer(bitPattern: UInt(physical))!
+  }
+
+  /// Lease validation for lifecycle operations: an entry holding a file-cache
+  /// lease can only be released through the pager's unpin, so the operation
+  /// fails closed when the caller supplies none. Unpinning cannot fail, so
+  /// validation is the only gate.
+  private func leaseBlocking(_ object: Int, pageRange: Range<Int>, unpinFilePage: FilePageUnpin?) -> Bool {
+    if unpinFilePage != nil { return false }
+    for page in pageRange where entries[entryIndex(object, page: page)].fileLease != 0 {
+      return true
+    }
+    return false
+  }
+
+  private func releaseLeases(_ object: Int, pageRange: Range<Int>, unpinFilePage: FilePageUnpin) {
+    for page in pageRange {
+      let index = entryIndex(object, page: page)
+      if entries[index].fileLease != 0 {
+        unpinFilePage(entries[index].fileLease, entries[index].leaseDirty)
+        entries[index].fileLease = 0
+        entries[index].leasePhysical = 0
+        entries[index].leaseDirty = false
+        entries[index].leaseWritable = false
+      }
+    }
+  }
+
+  private func fileBacked(_ object: Int) -> Bool {
+    objects[object].kind == .file || objects[object].fileObject != 0
+  }
+
+  private func fileValidBytes(_ object: Int, page: Int) -> UInt64 {
+    let offset = UInt64(page) * UInt64(pageSize)
+    return min(UInt64(pageSize), objects[object].fileSize - offset)
+  }
+
+  /// Install or upgrade the lease for a shared file-cache page. A read lease
+  /// is never written through; write access atomically upgrades it in the pager.
+  /// The lease token and frame stay owned across the write-fault gate; they
+  /// are never release-plus-repinned before unmapping or TLB invalidation.
+  private func installFileLease(
+    _ object: Int, page: Int, write: Bool,
+    pinFilePage: FilePagePin?, unpinFilePage: FilePageUnpin?,
+    upgradeFilePage: FilePageUpgrade?
+  ) -> Bool {
+    let index = entryIndex(object, page: page)
+    if entries[index].fileLease != 0 {
+      guard !write || entries[index].leaseWritable else {
+        guard let upgradeFilePage else { return false }
+        let token = entries[index].fileLease
+        let physical = entries[index].leasePhysical
+        let upgraded = upgradeFilePage(token)
+        guard upgraded.token == token, upgraded.physical == physical,
+          alignedTo(upgraded.physical, alignment: UInt64(pageSize)),
+          validExtent(upgraded.physical, length: UInt64(pageSize))
+        else { return false }
+        entries[index].leaseWritable = true
+        return true
+      }
+      return true
+    }
+    guard let pinFilePage, let unpinFilePage else { return false }
+    let offset = UInt64(page) * UInt64(pageSize)
+    guard offset < objects[object].fileSize else { return false }
+    let validBytes = fileValidBytes(object, page: page)
+    let lease = pinFilePage(
+      objects[object].fileObject, offset, validBytes, UInt64(pageSize), write)
+    guard lease.token != 0 else { return false }
+    guard alignedTo(lease.physical, alignment: UInt64(pageSize)),
+      validExtent(lease.physical, length: UInt64(pageSize))
+    else {
+      unpinFilePage(lease.token, false)
+      return false
+    }
+    entries[index].fileLease = lease.token
+    entries[index].leasePhysical = lease.physical
+    entries[index].leaseDirty = false
+    entries[index].leaseWritable = write
+    return true
+  }
+
+  /// A write to a private file mapping snapshots the cache page into an
+  /// anonymous frame and drops the cache lease. The cache frame itself is
+  /// never made writable for a clone.
+  private func privatizeFilePage(
+    _ object: Int, page: Int,
+    pinFilePage: FilePagePin?, unpinFilePage: FilePageUnpin?,
+    upgradeFilePage: FilePageUpgrade?
+  ) -> Bool {
+    let index = entryIndex(object, page: page)
+    guard entries[index].page < 0, entries[index].compressed == nil,
+      entries[index].swapSlot < 0
+    else { return entries[index].fileLease == 0 }
+    if entries[index].fileLease == 0 {
+      guard installFileLease(
+        object, page: page, write: false, pinFilePage: pinFilePage,
+        unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
+      else { return false }
+    }
+    guard let unpinFilePage, let copy = allocatePage() else { return false }
+    pagePointer(copy).copyMemory(
+      from: UnsafeRawPointer(leasePointer(entries[index].leasePhysical)), byteCount: pageSize)
+    unpinFilePage(entries[index].fileLease, entries[index].leaseDirty)
+    entries[index].fileLease = 0
+    entries[index].leasePhysical = 0
+    entries[index].leaseDirty = false
+    entries[index].leaseWritable = false
+    entries[index].page = copy
+    return true
+  }
+
+  /// Prepare file-backed access. Shared file objects use the pager lease for
+  /// both reads and writes; clones pin read-only for reads and copy on write.
+  private func prepareFileAccess(
+    _ object: Int, page: Int, write: Bool,
+    pinFilePage: FilePagePin?, unpinFilePage: FilePageUnpin?,
+    upgradeFilePage: FilePageUpgrade?
+  ) -> Bool {
+    guard fileBacked(object) else { return false }
+    if objects[object].kind == .clone, write {
+      return privatizeFilePage(
+        object, page: page, pinFilePage: pinFilePage, unpinFilePage: unpinFilePage,
+        upgradeFilePage: upgradeFilePage)
+    }
+    return installFileLease(
+      object, page: page, write: write, pinFilePage: pinFilePage,
+      unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
+  }
+
   private func resolveBackingPages(
     _ object: Int, pageRange: Range<Int>,
     frameScratch: UnsafeMutableBufferPointer<UInt8>,
@@ -546,7 +743,11 @@ public struct MemoryObjectSpace: ~Copyable {
     ledger: inout SwapLedger, key: borrowing BootSwapKey,
     swapInput: SwapFrameSource,
     compressedScratch: UnsafeMutableBufferPointer<UInt8>,
-    nonceScratch: UnsafeMutableBufferPointer<UInt8>
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+    writable: Bool = false,
+    pinFilePage: FilePagePin? = nil,
+    unpinFilePage: FilePageUnpin? = nil,
+    upgradeFilePage: FilePageUpgrade? = nil
   ) -> Bool {
     let handle = MemoryObjectHandle(slot: object, generation: objects[object].generation)
     for page in pageRange {
@@ -562,6 +763,15 @@ public struct MemoryObjectSpace: ~Copyable {
           handle, page: page, ledger: &ledger, key: key, swapInput: backing,
           frameScratch: frameScratch, compressedScratch: compressedScratch,
           nonceScratch: nonceScratch)
+        else { return false }
+      } else if entry.fileLease != 0
+        || (entry.page < 0 && fileBacked(object))
+      {
+        // File holes restore through the pager, never through zero-fill. A
+        // clone write restores into a private copy rather than the cache.
+        guard prepareFileAccess(
+          object, page: page, write: writable, pinFilePage: pinFilePage,
+          unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
         else { return false }
       }
     }
@@ -607,6 +817,28 @@ public struct MemoryObjectSpace: ~Copyable {
 
   private func hasSwapped(_ object: Int) -> Bool {
     swappedInRange(object, pageRange: 0..<objects[object].pages)
+  }
+
+  /// File-backed holes that have no lease yet. Their content lives in the
+  /// file cache; reading them as zero or zero-filling them on write would
+  /// fabricate file data, so every kernel operation must either restore them
+  /// through the pager or fail.
+  private func unrestoredFileHoleInRange(_ object: Int, pageRange: Range<Int>) -> Bool {
+    guard fileBacked(object) else { return false }
+    for page in pageRange {
+      let entry = entries[entryIndex(object, page: page)]
+      if entry.page < 0, entry.compressed == nil, entry.swapSlot < 0, entry.fileLease == 0 {
+        return true
+      }
+    }
+    return false
+  }
+
+  private func unrestoredFileHoleInByteRange(_ object: Int, offset: Int, count: Int) -> Bool {
+    if count == 0 { return false }
+    let first = offset / pageSize
+    let last = (offset + count - 1) / pageSize
+    return unrestoredFileHoleInRange(object, pageRange: first..<(last + 1))
   }
 
   private func resolveCompressedPages(
@@ -764,7 +996,7 @@ public struct MemoryObjectSpace: ~Copyable {
       output: cipherOut, nonceScratch: nonceScratch) != nil
     else { return false }
     guard let resident = allocatePage() else { return false }
-    var source = ScratchFrameBuffer(bytes: cipherOut)
+    let source = ScratchFrameBuffer(bytes: cipherOut)
     let logical = UInt64(metadata.logicalBytes)
     let frame = UnsafeMutableBufferPointer(
       start: frameScratch.baseAddress, count: metadata.logicalBytes)
@@ -955,14 +1187,39 @@ public struct MemoryObjectSpace: ~Copyable {
     ledger: inout SwapLedger, key: borrowing BootSwapKey,
     swapInput: SwapFrameSource,
     compressedScratch: UnsafeMutableBufferPointer<UInt8>,
-    nonceScratch: UnsafeMutableBufferPointer<UInt8>
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+    pinFilePage: FilePagePin? = nil,
+    unpinFilePage: FilePageUnpin? = nil,
+    upgradeFilePage: FilePageUpgrade? = nil
   ) -> ObjectFaultResolution {
     guard let object = objectIndex(handle), page >= 0, page < objects[object].pages,
       let backing = faultBacking(handle, page: page)
     else { return .exception }
     switch faultAction(backing, writable: writable, executable: false) {
-    case .exception, .filePage:
+    case .exception:
       return .exception
+    case .filePage:
+      // §13.3/§20.3: a file page faults through the pager, never through
+      // fabricated zero-filled memory. Shared file objects publish the
+      // pager lease with exactly the fault's access; a private file mapping
+      // reads through a shared lease but copies it into an anonymous frame
+      // before a writable translation may be published.
+      guard prepareFileAccess(
+        object, page: page, write: writable, pinFilePage: pinFilePage,
+        unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
+      else { return .exception }
+      if writable {
+        let index = entryIndex(object, page: page)
+        if entries[index].fileLease != 0 {
+          // Writable publication means the user may write without another
+          // kernel copy operation. Conservatively carry dirty state from the
+          // write fault itself so lease release can never drop a writeback.
+          entries[index].leaseDirty = true
+        } else if entries[index].page >= 0 {
+          pages[entries[index].page].dirty = true
+        }
+      }
+      return writable ? .mapWritable : .mapReadOnly
     case .zeroFill, .privateCopy:
       // Publication matches the fault: a read fault never publishes a
       // writable translation, or a later write would bypass the write fault
@@ -970,7 +1227,27 @@ public struct MemoryObjectSpace: ~Copyable {
       guard materialize(object, page: page) != nil else { return .exception }
       return writable ? .mapWritable : .mapReadOnly
     case .mapResident:
-      let entry = entries[entryIndex(object, page: page)]
+      let entryPosition = entryIndex(object, page: page)
+      let entry = entries[entryPosition]
+      if entry.fileLease != 0 {
+        // A present read lease is still only read-only backing. Writable
+        // publication must be gated by a new write fault: shared mappings
+        // upgrade through the pager's exclusive write lease, while private
+        // file mappings copy the cache page first.
+        guard prepareFileAccess(
+          object, page: page, write: writable, pinFilePage: pinFilePage,
+          unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
+        else { return .exception }
+        if writable {
+          let current = entries[entryIndex(object, page: page)]
+          if current.fileLease != 0 {
+            entries[entryIndex(object, page: page)].leaseDirty = true
+          } else if current.page >= 0 {
+            pages[current.page].dirty = true
+          }
+        }
+        return writable ? .mapWritable : .mapReadOnly
+      }
       guard entry.page >= 0 else { return .exception }
       touch(entry.page)
       if backing == .copyOnWrite || !writable { return .mapReadOnly }
@@ -1091,7 +1368,10 @@ public struct MemoryObjectSpace: ~Copyable {
     let entry = entries[entryIndex(object, page: page)]
     if entry.compressed != nil { return .compressed }
     if entry.swapSlot >= 0 { return .swapped }
-    guard entry.page >= 0 else { return .demandZero }
+    if entry.fileLease != 0 { return .resident }
+    guard entry.page >= 0 else {
+      return fileBacked(object) ? .file : .demandZero
+    }
     return pages[entry.page].references > 1 ? .copyOnWrite : .resident
   }
 
@@ -1103,15 +1383,21 @@ public struct MemoryObjectSpace: ~Copyable {
   ) -> Bool {
     guard let object = objectIndex(handle), validRange(object, offset: offset, count: output.count),
       !compressedInByteRange(object, offset: offset, count: output.count),
-      !swappedInByteRange(object, offset: offset, count: output.count)
+      !swappedInByteRange(object, offset: offset, count: output.count),
+      !unrestoredFileHoleInByteRange(object, offset: offset, count: output.count)
     else { return false }
     for index in output.indices {
       let position = offset + index
       let page = position / pageSize
       let entry = entries[entryIndex(object, page: page)]
-      if entry.page >= 0 { touch(entry.page) }
-      output[index] = entry.page < 0
-        ? 0 : pagePointer(entry.page).load(fromByteOffset: position % pageSize, as: UInt8.self)
+      if entry.fileLease != 0 {
+        output[index] = leasePointer(entry.leasePhysical)
+          .load(fromByteOffset: position % pageSize, as: UInt8.self)
+      } else {
+        if entry.page >= 0 { touch(entry.page) }
+        output[index] = entry.page < 0
+          ? 0 : pagePointer(entry.page).load(fromByteOffset: position % pageSize, as: UInt8.self)
+      }
     }
     return true
   }
@@ -1128,10 +1414,25 @@ public struct MemoryObjectSpace: ~Copyable {
     while index < input.count {
       let position = offset + index
       let pageNumber = position / pageSize
-      guard let page = materialize(object, page: pageNumber) else { return false }
+      let entryIndex = self.entryIndex(object, page: pageNumber)
       let interior = position % pageSize
       let amount = min(pageSize - interior, input.count - index)
-      pagePointer(page).copyMemory(from: input.baseAddress! + index, byteCount: amount)
+      if entries[entryIndex].fileLease != 0 {
+        // Shared file mapping writes require the pager's writable lease. A
+        // read lease is never silently dirtied; the backing-transparent write
+        // or a write fault must upgrade it first.
+        guard entries[entryIndex].leaseWritable else { return false }
+        leasePointer(entries[entryIndex].leasePhysical).advanced(by: interior)
+          .copyMemory(from: input.baseAddress! + index, byteCount: amount)
+        if amount != 0 { entries[entryIndex].leaseDirty = true }
+        index += amount
+        continue
+      }
+      // A file hole without a lease is file content, not a demand-zero hole;
+      // materializing it would silently fabricate zeros over the file.
+      if fileBacked(object), entries[entryIndex].page < 0 { return false }
+      guard let page = materialize(object, page: pageNumber) else { return false }
+      pagePointer(page).advanced(by: interior).copyMemory(from: input.baseAddress! + index, byteCount: amount)
       if amount != 0 { pages[page].dirty = true }
       index += amount
     }
@@ -1149,7 +1450,10 @@ public struct MemoryObjectSpace: ~Copyable {
     ledger: inout SwapLedger, key: borrowing BootSwapKey,
     swapInput: SwapFrameSource,
     compressedScratch: UnsafeMutableBufferPointer<UInt8>,
-    nonceScratch: UnsafeMutableBufferPointer<UInt8>
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+    pinFilePage: FilePagePin? = nil,
+    unpinFilePage: FilePageUnpin? = nil,
+    upgradeFilePage: FilePageUpgrade? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), validRange(object, offset: offset, count: output.count)
     else { return false }
@@ -1159,7 +1463,9 @@ public struct MemoryObjectSpace: ~Copyable {
       guard resolveBackingPages(
         object, pageRange: first..<(last + 1), frameScratch: frameScratch, pool: &pool,
         ledger: &ledger, key: key, swapInput: swapInput,
-        compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+        compressedScratch: compressedScratch, nonceScratch: nonceScratch,
+        pinFilePage: pinFilePage, unpinFilePage: unpinFilePage,
+        upgradeFilePage: upgradeFilePage)
       else { return false }
     }
     return read(handle, offset: offset, into: output)
@@ -1175,7 +1481,10 @@ public struct MemoryObjectSpace: ~Copyable {
     ledger: inout SwapLedger, key: borrowing BootSwapKey,
     swapInput: SwapFrameSource,
     compressedScratch: UnsafeMutableBufferPointer<UInt8>,
-    nonceScratch: UnsafeMutableBufferPointer<UInt8>
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+    pinFilePage: FilePagePin? = nil,
+    unpinFilePage: FilePageUnpin? = nil,
+    upgradeFilePage: FilePageUpgrade? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), validRange(object, offset: offset, count: input.count)
     else { return false }
@@ -1185,7 +1494,9 @@ public struct MemoryObjectSpace: ~Copyable {
       guard resolveBackingPages(
         object, pageRange: first..<(last + 1), frameScratch: frameScratch, pool: &pool,
         ledger: &ledger, key: key, swapInput: swapInput,
-        compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+        compressedScratch: compressedScratch, nonceScratch: nonceScratch,
+        writable: true, pinFilePage: pinFilePage, unpinFilePage: unpinFilePage,
+        upgradeFilePage: upgradeFilePage)
       else { return false }
     }
     return write(handle, offset: offset, from: input)
@@ -1249,9 +1560,11 @@ public struct MemoryObjectSpace: ~Copyable {
     return write(handle, offset: offset, from: input)
   }
 
-  public borrowing func resize(_ handle: MemoryObjectHandle, pages count: Int) -> Bool {
+  public borrowing func resize(
+    _ handle: MemoryObjectHandle, pages count: Int, unpinFilePage: FilePageUnpin? = nil
+  ) -> Bool {
     guard let object = objectIndex(handle), !objects[object].sealed,
-      count >= 0, count <= pageCapacity,
+      count >= 0, count <= pageCapacity, !fileBacked(object),
       objects[object].kind != .contiguous, objects[object].kind != .physical
     else { return false }
     if count < objects[object].pages {
@@ -1261,6 +1574,12 @@ public struct MemoryObjectSpace: ~Copyable {
         if entries[entry].page >= 0 {
           if pages[entries[entry].page].pins != 0 { return false }
         }
+      }
+      if leaseBlocking(object, pageRange: count..<objects[object].pages, unpinFilePage: unpinFilePage) {
+        return false
+      }
+      if let unpinFilePage {
+        releaseLeases(object, pageRange: count..<objects[object].pages, unpinFilePage: unpinFilePage)
       }
       for page in count..<objects[object].pages {
         let entry = entryIndex(object, page: page)
@@ -1276,10 +1595,11 @@ public struct MemoryObjectSpace: ~Copyable {
   /// the truncated tail are validated before any resident page is released,
   /// then dropped exactly once.
   public borrowing func resize(
-    _ handle: MemoryObjectHandle, pages count: Int, compressedPool pool: inout CompressedSegment
+    _ handle: MemoryObjectHandle, pages count: Int, compressedPool pool: inout CompressedSegment,
+    unpinFilePage: FilePageUnpin? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), !objects[object].sealed,
-      count >= 0, count <= pageCapacity,
+      count >= 0, count <= pageCapacity, !fileBacked(object),
       objects[object].kind != .contiguous, objects[object].kind != .physical
     else { return false }
     if count < objects[object].pages {
@@ -1288,6 +1608,12 @@ public struct MemoryObjectSpace: ~Copyable {
         if entry.swapSlot >= 0 { return false }
         if let compressed = entry.compressed, pool.codec(compressed) == nil { return false }
         if entry.page >= 0 && pages[entry.page].pins != 0 { return false }
+      }
+      if leaseBlocking(object, pageRange: count..<objects[object].pages, unpinFilePage: unpinFilePage) {
+        return false
+      }
+      if let unpinFilePage {
+        releaseLeases(object, pageRange: count..<objects[object].pages, unpinFilePage: unpinFilePage)
       }
       for page in count..<objects[object].pages {
         let index = entryIndex(object, page: page)
@@ -1306,10 +1632,10 @@ public struct MemoryObjectSpace: ~Copyable {
   /// resident page is released and dropped exactly once.
   public borrowing func resize(
     _ handle: MemoryObjectHandle, pages count: Int, compressedPool pool: inout CompressedSegment,
-    swapLedger ledger: inout SwapLedger
+    swapLedger ledger: inout SwapLedger, unpinFilePage: FilePageUnpin? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), !objects[object].sealed,
-      count >= 0, count <= pageCapacity,
+      count >= 0, count <= pageCapacity, !fileBacked(object),
       objects[object].kind != .contiguous, objects[object].kind != .physical
     else { return false }
     if count < objects[object].pages {
@@ -1320,6 +1646,12 @@ public struct MemoryObjectSpace: ~Copyable {
           ledger.nonce(entry.swapSlot) != entry.swapNonce || ledger.metadata(entry.swapSlot) == nil
         { return false }
         if entry.page >= 0 && pages[entry.page].pins != 0 { return false }
+      }
+      if leaseBlocking(object, pageRange: count..<objects[object].pages, unpinFilePage: unpinFilePage) {
+        return false
+      }
+      if let unpinFilePage {
+        releaseLeases(object, pageRange: count..<objects[object].pages, unpinFilePage: unpinFilePage)
       }
       for page in count..<objects[object].pages {
         let index = entryIndex(object, page: page)
@@ -1335,7 +1667,11 @@ public struct MemoryObjectSpace: ~Copyable {
   }
 
   public borrowing func commit(_ handle: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
-    guard let object = objectIndex(handle), !objects[object].sealed, pageRange.lowerBound >= 0,
+    // File pages are backed by the file cache, never by committed anonymous
+    // frames; committing them would fabricate demand-zero content over the
+    // file, so the kind is rejected exactly like contiguous and physical.
+    guard let object = objectIndex(handle), !objects[object].sealed,
+      !fileBacked(object), pageRange.lowerBound >= 0,
       pageRange.upperBound <= objects[object].pages, pageRange.lowerBound < pageRange.upperBound
     else { return false }
     var needed = 0
@@ -1359,7 +1695,10 @@ public struct MemoryObjectSpace: ~Copyable {
     return true
   }
 
-  public borrowing func decommit(_ handle: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
+  public borrowing func decommit(
+    _ handle: MemoryObjectHandle, pageRange: Range<Int>,
+    unpinFilePage: FilePageUnpin? = nil
+  ) -> Bool {
     guard let object = objectIndex(handle), !objects[object].sealed,
       objects[object].kind != .contiguous, objects[object].kind != .physical,
       pageRange.lowerBound >= 0, pageRange.upperBound <= objects[object].pages,
@@ -1370,6 +1709,8 @@ public struct MemoryObjectSpace: ~Copyable {
       if entries[entry].compressed != nil || entries[entry].swapSlot >= 0 { return false }
       if entries[entry].page >= 0 && pages[entries[entry].page].pins != 0 { return false }
     }
+    if leaseBlocking(object, pageRange: pageRange, unpinFilePage: unpinFilePage) { return false }
+    if let unpinFilePage { releaseLeases(object, pageRange: pageRange, unpinFilePage: unpinFilePage) }
     for page in pageRange {
       let entry = entryIndex(object, page: page)
       if entries[entry].page >= 0 { releasePage(entries[entry].page) }
@@ -1382,7 +1723,8 @@ public struct MemoryObjectSpace: ~Copyable {
   /// reference is first validated; only after validation are resident pages
   /// and compressed references released.
   public borrowing func decommit(
-    _ handle: MemoryObjectHandle, pageRange: Range<Int>, compressedPool pool: inout CompressedSegment
+    _ handle: MemoryObjectHandle, pageRange: Range<Int>, compressedPool pool: inout CompressedSegment,
+    unpinFilePage: FilePageUnpin? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), !objects[object].sealed,
       objects[object].kind != .contiguous, objects[object].kind != .physical,
@@ -1395,6 +1737,8 @@ public struct MemoryObjectSpace: ~Copyable {
       if let compressed = entry.compressed, pool.codec(compressed) == nil { return false }
       if entry.page >= 0 && pages[entry.page].pins != 0 { return false }
     }
+    if leaseBlocking(object, pageRange: pageRange, unpinFilePage: unpinFilePage) { return false }
+    if let unpinFilePage { releaseLeases(object, pageRange: pageRange, unpinFilePage: unpinFilePage) }
     for page in pageRange {
       let index = entryIndex(object, page: page)
       let entry = entries[index]
@@ -1410,7 +1754,8 @@ public struct MemoryObjectSpace: ~Copyable {
   /// dropped exactly once.
   public borrowing func decommit(
     _ handle: MemoryObjectHandle, pageRange: Range<Int>,
-    compressedPool pool: inout CompressedSegment, swapLedger ledger: inout SwapLedger
+    compressedPool pool: inout CompressedSegment, swapLedger ledger: inout SwapLedger,
+    unpinFilePage: FilePageUnpin? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), !objects[object].sealed,
       objects[object].kind != .contiguous, objects[object].kind != .physical,
@@ -1425,6 +1770,8 @@ public struct MemoryObjectSpace: ~Copyable {
       { return false }
       if entry.page >= 0 && pages[entry.page].pins != 0 { return false }
     }
+    if leaseBlocking(object, pageRange: pageRange, unpinFilePage: unpinFilePage) { return false }
+    if let unpinFilePage { releaseLeases(object, pageRange: pageRange, unpinFilePage: unpinFilePage) }
     for page in pageRange {
       let index = entryIndex(object, page: page)
       let entry = entries[index]
@@ -1437,7 +1784,10 @@ public struct MemoryObjectSpace: ~Copyable {
   }
 
   public borrowing func pin(_ handle: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
-    guard let object = objectIndex(handle), pageRange.lowerBound >= 0,
+    // File-cache frames are pinned through the pager's lease, never through
+    // the object frame machinery: a DMA pin of file content is the pager's
+    // ownership decision.
+    guard let object = objectIndex(handle), !fileBacked(object), pageRange.lowerBound >= 0,
       pageRange.upperBound <= objects[object].pages, pageRange.lowerBound < pageRange.upperBound
     else { return false }
     if compressedInRange(object, pageRange: pageRange) || swappedInRange(object, pageRange: pageRange) {
