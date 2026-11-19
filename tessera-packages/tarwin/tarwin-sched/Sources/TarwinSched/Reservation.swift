@@ -64,3 +64,101 @@ public struct PeriodBudget {
     self.capacity = capacity
   }
 }
+
+public struct DeadlineClusterSlot {
+  fileprivate var cluster: UInt32 = .max
+  fileprivate var capacityPpb: UInt64 = 0
+  fileprivate var usedPpb: UInt64 = 0
+
+  public init() {}
+}
+
+/// Cluster-wide deadline admission accounting required by section 12.3: the
+/// total utilization of admitted deadline threads on a CPU cluster stays at
+/// or below 90% of the cluster's normalized capacity. One slot per cluster;
+/// cluster identity .max is the empty sentinel, so no real cluster may use
+/// it. Every failure leaves the ledger unchanged.
+public struct DeadlineClusterLedger: ~Copyable {
+  private let slots: UnsafeMutableBufferPointer<DeadlineClusterSlot>
+
+  @unsafe public init(storage: UnsafeMutableBufferPointer<DeadlineClusterSlot>) {
+    slots = storage
+    for i in slots.indices { slots[i] = DeadlineClusterSlot() }
+  }
+
+  private func index(of cluster: UInt32) -> Int? {
+    guard cluster != .max else { return nil }
+    for i in slots.indices where slots[i].cluster == cluster { return i }
+    return nil
+  }
+
+  public func capacityPpb(of cluster: UInt32) -> UInt64? {
+    guard let i = index(of: cluster) else { return nil }
+    return slots[i].capacityPpb
+  }
+
+  public func usedPpb(of cluster: UInt32) -> UInt64? {
+    guard let i = index(of: cluster) else { return nil }
+    return slots[i].usedPpb
+  }
+
+  /// Cluster capacity is normalized available capacity, 1e9 per full core,
+  /// and is fixed while the ledger lives. Zero capacity admits nothing, so
+  /// it is rejected rather than carried as a dead slot.
+  public mutating func addCluster(_ cluster: UInt32, capacityPpb: UInt64) -> Bool {
+    guard cluster != .max, capacityPpb != 0, index(of: cluster) == nil else { return false }
+    for i in slots.indices where slots[i].cluster == .max {
+      slots[i].cluster = cluster
+      slots[i].capacityPpb = capacityPpb
+      slots[i].usedPpb = 0
+      return true
+    }
+    return false
+  }
+
+  /// Admit one thread's reservation. `request` is reservationPpb(budget,
+  /// period, deadline); the job inputs are the job's current total and its
+  /// tightest inherited cap. Success charges the cluster exactly once.
+  @discardableResult
+  public mutating func admit(
+    _ request: UInt64, into cluster: UInt32,
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+  ) -> Bool {
+    guard let i = index(of: cluster) else { return false }
+    guard canAdmit(
+      request, slots[i].usedPpb, slots[i].capacityPpb,
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+    else { return false }
+    slots[i].usedPpb += request
+    return true
+  }
+
+  /// Exact release of a previously admitted reservation. Releasing more than
+  /// the cluster holds fails closed without a partial decrement.
+  @discardableResult
+  public mutating func release(_ request: UInt64, from cluster: UInt32) -> Bool {
+    guard request != 0, let i = index(of: cluster), slots[i].usedPpb >= request
+    else { return false }
+    slots[i].usedPpb -= request
+    return true
+  }
+
+  /// Move one admitted reservation between clusters for run-queue migration.
+  /// The job cap is not rechecked: the job's total reservation does not
+  /// change when a thread migrates, and rechecking would double-count the
+  /// moving reservation itself. The destination cluster capacity check runs
+  /// before the source debit; failure changes nothing. Moving within one
+  /// cluster is admission-neutral and only validates the reservation.
+  @discardableResult
+  public mutating func move(_ request: UInt64, from source: UInt32, to destination: UInt32) -> Bool {
+    guard request != 0, let s = index(of: source), slots[s].usedPpb >= request
+    else { return false }
+    if source == destination { return true }
+    guard let d = index(of: destination) else { return false }
+    let limit = slots[d].capacityPpb / 10 * 9 + slots[d].capacityPpb % 10 * 9 / 10
+    guard slots[d].usedPpb <= limit, request <= limit - slots[d].usedPpb else { return false }
+    slots[s].usedPpb -= request
+    slots[d].usedPpb += request
+    return true
+  }
+}
