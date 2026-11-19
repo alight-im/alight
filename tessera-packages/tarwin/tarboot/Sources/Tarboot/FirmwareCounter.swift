@@ -34,5 +34,24 @@
         }
       }
     }
+
+    @available(macOS 26, *)
+    func advanceConfirmedFloor(
+      slot: SlotState, authenticated: Bool, version: UInt64, index: UInt32,
+      name: UnsafeRawBufferPointer, authorization: UnsafeRawBufferPointer, budget: UInt64
+    ) -> Bool {
+      guard slot.confirmed, slot.tries <= 3, authenticated,
+        let send = instance.load(fromByteOffset: 24, as: TPMSubmit?.self) else { return false }
+      var command = InlineArray<95, UInt8>(repeating: 0)
+      var reply = InlineArray<95, UInt8>(repeating: 0)
+      return withUnsafeMutableBytes(of: &command) { c in
+        withUnsafeMutableBytes(of: &reply) { r in
+          var port = FirmwareCounterPort(instance: instance, send: send, command: c, reply: r)
+          return advanceConfirmedSlotSecurityFloor(
+            &port, slot: slot, authenticated: authenticated, version: version, index: index,
+            name: name, platformAuthorization: authorization, incrementBudget: budget)
+        }
+      }
+    }
   }
 #endif

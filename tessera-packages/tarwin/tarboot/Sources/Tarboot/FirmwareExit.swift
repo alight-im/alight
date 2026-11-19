@@ -153,6 +153,23 @@ public enum FirmwareExit {
       return tcg.securityFloor(index:index,name:name)
     }
 
+    /// Advance only for the independently authenticated, confirmed boot set.
+    /// Use before firmware exit while the TPM and its complete transport path
+    /// are protected and exclusively held. A false result after a command may
+    /// mean the counter advanced; reread and reauthorize before retrying.
+    @available(macOS 26, *)
+    @unsafe public func advanceConfirmedSecurityFloor(
+      slot: SlotState, authenticated: Bool, version: UInt64, index: UInt32,
+      name: UnsafeRawBufferPointer, platformAuthorization: UnsafeRawBufferPointer,
+      incrementBudget: UInt64
+    ) -> Bool {
+      guard slot.confirmed, slot.tries <= 3, authenticated,
+        let locate, let tcg = FirmwareTCG.open(locate) else { return false }
+      return tcg.advanceConfirmedFloor(
+        slot: slot, authenticated: authenticated, version: version, index: index,
+        name: name, authorization: platformAuthorization, budget: incrementBudget)
+    }
+
     public struct Placement: ~Copyable {
       public let virtual: UInt64
       public let pages: LoaderPages
