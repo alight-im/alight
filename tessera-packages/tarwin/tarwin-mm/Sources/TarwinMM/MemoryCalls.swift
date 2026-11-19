@@ -303,11 +303,8 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
 
   private func slice(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let offset = words[1], length = words[2], options = words[3]
-    // Shared windows alias the parent without copy-on-write; the write path
-    // never drops that discipline silently, so Shared stays Unsupported
-    // until the mechanism carries true aliasing entries.
-    guard options == 1 else { return memoryCallError(options == 0 ? 10 : 1) }
-    return withMemory(words[0], need: TarwinRights.duplicate) { _, parent in
+    guard options == 0 || options == 1 else { return memoryCallError(1) }
+    return withMemory(words[0], need: TarwinRights.duplicate) { parentKoid, parent in
       let pageSize = UInt64(self.context.memory.objects.pageSize)
       guard length != 0, offset % pageSize == 0, length % pageSize == 0,
         offset <= UInt64(Int.max), length <= UInt64(Int.max)
@@ -316,11 +313,16 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         offset <= UInt64(info.pages) * pageSize,
         length <= UInt64(info.pages) * pageSize - offset
       else { return memoryCallError(6) }
-      guard let child = self.context.memory.objects.sliceCopyOnWrite(
-        parent, offset: Int(offset / pageSize), count: Int(length / pageSize))
-      else { return memoryCallError(30) }
+      let child = options == 0
+        ? self.context.memory.objects.sliceShared(
+          parent, offset: Int(offset / pageSize), count: Int(length / pageSize))
+        : self.context.memory.objects.sliceCopyOnWrite(
+          parent, offset: Int(offset / pageSize), count: Int(length / pageSize))
+      guard let child else { return memoryCallError(30) }
       guard let minted = self.context.mintMemory(rights: TarwinRights.defaultCreated | TarwinRights.map),
-        self.context.memory.bind(koid: minted.koid, object: child, resizable: false)
+        self.context.memory.bind(
+          koid: minted.koid, object: child, resizable: false,
+          noCommit: self.context.memory.noCommit(parentKoid))
       else {
         _ = self.context.memory.objects.destroy(child)
         return memoryCallError(32)
@@ -430,7 +432,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     let end = base + length
     var covered: [MemoryObjectHandle] = []
     var reservationBase: UInt64? = nil
-    _ = context.withCallerSpace { space in
+    context.withCallerSpace { space in
       var cursor = base
       while cursor < end {
         if let info = space.queryMapping(cursor) {
@@ -487,7 +489,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     // exactly as the spec's best-effort ordering implies.
     var failure: UInt32 = 0
     let end = base + length
-    _ = context.withCallerSpace { space in
+    context.withCallerSpace { space in
       var cursor = base
       while cursor < end && failure == 0 {
         guard let info = space.queryMapping(cursor) else {
