@@ -2725,15 +2725,18 @@ public struct MemoryObjectSpace: ~Copyable {
   /// Architecture memory tags belong to the resident backing page, not to an
   /// object entry. They are packed four bits per 16-byte granule, even granule
   /// low nibble first; only the first `pageSize / 32` bytes are meaningful.
+  /// Retagging follows the same seal and copy-on-write rules as byte writes.
   public borrowing func setMemoryTag(
     _ handle: MemoryObjectHandle, page: Int, granule: Int, tag: UInt8
   ) -> Bool {
     guard let object = objectIndex(handle), page >= 0, page < objects[object].pages,
       granule >= 0, granule < pageSize / 16
     else { return false }
-    guard let location = backingLocation(object, page: page) else { return false }
-    let slot = entries[location.index].page
-    guard slot >= 0 else { return false }
+    guard permitsWriting(handle, pageRange: page..<(page + 1)),
+      let location = backingLocation(object, page: page),
+      entries[location.index].page >= 0,
+      let slot = materialize(location.object, page: location.page)
+    else { return false }
     let byte = granule / 2
     let low = granule % 2 == 0
     let masked = tag & 15
