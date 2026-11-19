@@ -53,7 +53,7 @@ final class HostedTaskInstance {
     return nil
   }
 
-  private func command(_ command: TaskCommand) -> kern_return_t {
+  func command(_ command: TaskCommand) -> kern_return_t {
     switch task.command(command, timeout: 2_000) {
     case .success(let reply): return reply.status
     case .failure(let error):
@@ -224,31 +224,82 @@ extension CallContext: ThreadSpawnContext {
     case .userInitiated: taskPolicy = (4, 0, 0)
     case .utility: taskPolicy = (5, 0, 0)
     }
+    guard let layout = ThreadSpawnLayout(isa: .aarch64, stackSize: stackSize, guardSize: guardSize),
+      let mappedBytes = layout.mappedBytes
+    else {
+      unwindObject()
+      return .invalidArgument
+    }
+    guard let executionValue = ThreadExecution(
+      header: UnsafePointer(header), process: process.execution.pointee.member,
+      job: process.execution.pointee.job)
+    else {
+      unwindObject()
+      return .invalidArgument
+    }
+    let threadExecution = state.arena.store(consume executionValue)
+    switch process.execution.pointee.join(
+      threadExecution, qos: UInt8(qos), realtimeEntitled: process.hasRealtimeSchedulingGrant,
+      tree: state.jobTree.pointee)
+    {
+    case .added: break
+    case .invalid:
+      unwindObject()
+      return .invalidArgument
+    case .denied:
+      unwindObject()
+      return .notEntitled
+    case .quota, .noSpace:
+      unwindObject()
+      return .quotaExceeded
+    }
+    var lifecycleJoined = true
     var schedulerReady = false
+    func unwindExecutionObject() {
+      if schedulerReady { _ = state.schedulerHeart.remove(threadID, now: state.now().monotonic) }
+      if lifecycleJoined {
+        _ = process.execution.pointee.cancelJoin(threadID) { state.retired.append($0) }
+        lifecycleJoined = false
+      }
+      state.synchronizeFootprint(process)
+      unwindObject()
+    }
+    schedulerReady = state.schedulerHeart.create(id: threadID, qos: UInt8(qos))
+    guard schedulerReady,
+      state.schedulerHeart.wake(threadID, now: state.now().monotonic) != nil
+    else {
+      unwindExecutionObject()
+      return .quotaExceeded
+    }
+    let oldFootprint = hosted.space.footprint
+    guard mappedBytes <= UInt64.max - oldFootprint,
+      state.jobTree.pointee.resizeFootprint(
+        process.execution.pointee.member, to: oldFootprint + mappedBytes)
+    else {
+      unwindExecutionObject()
+      return .quotaExceeded
+    }
     let outcome = hosted.spawnThread(
       threadID: threadID, entry: entry, argument: argument,
       stackSize: stackSize, guardSize: guardSize, schedulingPolicy: taskPolicy,
       enroll: { sites, threads in state.hooks?.enroll(id, sites, threads) },
-      beforeResume: {
-        schedulerReady = state.schedulerHeart.create(id: threadID, qos: UInt8(qos))
-        guard schedulerReady else { return .quotaExceeded }
-        guard state.schedulerHeart.wake(threadID, now: state.now().monotonic) != nil else {
-          _ = state.schedulerHeart.remove(threadID, now: state.now().monotonic)
-          schedulerReady = false
-          return .quotaExceeded
-        }
-        return nil
-      })
+      beforeResume: { nil })
     guard case .spawned = outcome else {
-      if schedulerReady { _ = state.schedulerHeart.remove(threadID, now: state.now().monotonic) }
-      unwindObject()
+      unwindExecutionObject()
       return outcome
     }
+    state.synchronizeFootprint(process)
+    guard process.execution.pointee.start(threadID, tree: state.jobTree.pointee) else {
+      _ = hosted.terminateThread(threadID: threadID) { sites, threads in
+        state.hooks?.enroll(id, sites, threads)
+      }
+      unwindExecutionObject()
+      return .invalidArgument
+    }
 
-    // The execution object itself is kernel-pinned independently of any user
-    // handle. Thread exit releases this reference after the machine thread has
-    // stopped; handles only borrow observer authority.
-    _ = header.pointee.retainIfLive()
+    // ProcessExecution.join owns the kernel reference that keeps the thread
+    // object alive until the machine thread has stopped. User handles only
+    // borrow observer authority.
     state.threadObjects[threadID] = HostedThreadRegistration(header: header, process: id)
     dropCreator(header)
     return .spawned(detached ? 0 : installedHandle ?? 0)

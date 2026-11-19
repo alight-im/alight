@@ -32,6 +32,7 @@ public struct ThreadExecution: ~Copyable {
     requestedQos = qos
   }
   fileprivate mutating func set(_ state: ThreadPhase) { phase = state }
+  fileprivate mutating func cancelJoin() { attached = false }
   fileprivate mutating func finish(_ code: Int64) {
     phase = .terminated
     exitCode = code
@@ -198,6 +199,27 @@ public struct ProcessExecution: ~Copyable {
     threadCount += 1
     return .added
   }
+  /// Reverse admission of a thread that was never started. This is rollback,
+  /// not termination: no TERMINATED signal is published and a failed first
+  /// spawn cannot accidentally exit the process.
+  @discardableResult
+  public mutating func cancelJoin(
+    _ id: UInt64, retire: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> Bool {
+    for i in slots.indices {
+      guard let t = slots[i].thread, t.pointee.header.pointee.koid == id,
+        t.pointee.phase == .created
+      else { continue }
+      let h = t.pointee.header
+      slots[i].thread = nil
+      t.pointee.cancelJoin()
+      threadCount -= 1
+      if h.pointee.release() == .destroy { retire(h) }
+      return true
+    }
+    return false
+  }
+
   public mutating func start(_ id: UInt64, tree: borrowing JobTree) -> Bool {
     guard exit == nil, tree.returnGate(member) != .terminate, let t = thread(id),
       t.pointee.phase == .created
