@@ -1,0 +1,76 @@
+/// Static TLS offsets relative to equally aligned thread pointers.
+///
+/// The caller creates initial blocks in image load order, reserves the
+/// surplus, then adds late-loaded blocks in load order. Every thread pointer
+/// must be aligned to `threadPointerAlignment`, and every block alignment
+/// must fit that guarantee. This computes offsets only; it does not allocate
+/// thread memory, initialize templates or synchronize running threads.
+public struct StaticTLSLayout: Sendable {
+  private let above: Bool
+  private let alignment: UInt64
+  private var used: UInt64
+  private var surplusEnd: UInt64?
+
+  public init?(machine: UInt16, threadPointerAlignment: UInt64) {
+    guard (machine == ElfMachine.aarch64 || machine == ElfMachine.x64 || machine == ElfMachine.rv64),
+      threadPointerAlignment >= 64, threadPointerAlignment.nonzeroBitCount == 1
+    else { return nil }
+    above = machine != ElfMachine.x64
+    alignment = threadPointerAlignment
+    used = above ? 64 : 0
+    surplusEnd = nil
+  }
+
+  /// Storage required below the thread pointer, including reserved surplus.
+  public var bytesBelowThreadPointer: UInt64 { above ? 0 : (surplusEnd ?? used) }
+  /// Storage required above the thread pointer, including the 64-byte TCB.
+  public var bytesAboveThreadPointer: UInt64 { above ? (surplusEnd ?? used) : 64 }
+
+  /// Add an image present at process start. Failure leaves the layout unchanged.
+  public mutating func appendInitial(_ template: ImageTLSTemplate) -> Int64? {
+    guard surplusEnd == nil else { return nil }
+    return append(template, limit: UInt64(1) << 63)
+  }
+
+  /// Reserve the 64 KiB required for later images.
+  public mutating func reserveSurplus() -> Bool {
+    let limit = UInt64(1) << 63
+    guard surplusEnd == nil, used <= limit - 65536 else { return false }
+    surplusEnd = used + 65536
+    return true
+  }
+
+  /// Add a later image, including any alignment padding in the surplus.
+  /// Failure leaves the layout unchanged.
+  public mutating func appendLate(_ template: ImageTLSTemplate) -> Int64? {
+    guard let limit = surplusEnd else { return nil }
+    return append(template, limit: limit)
+  }
+
+  private mutating func append(_ template: ImageTLSTemplate, limit: UInt64) -> Int64? {
+    let a = template.alignment
+    guard a != 0, a.nonzeroBitCount == 1, a <= alignment, template.memoryBytes > 0 else { return nil }
+    guard used <= limit else { return nil }
+    let offset: Int64
+    let end: UInt64
+    if above {
+      let pad = (0 &- used) & (a - 1)
+      guard pad <= limit - used else { return nil }
+      let aligned = used + pad
+      guard template.memoryBytes <= limit - aligned else { return nil }
+      guard aligned <= UInt64(Int64.max) else { return nil }
+      offset = Int64(aligned)
+      end = aligned + template.memoryBytes
+    } else {
+      // Pad the negative-side extent so the template's start stays aligned.
+      guard template.memoryBytes <= limit - used else { return nil }
+      let unaligned = used + template.memoryBytes
+      let pad = (0 &- unaligned) & (a - 1)
+      guard pad <= limit - unaligned else { return nil }
+      end = unaligned + pad
+      offset = end == UInt64(1) << 63 ? Int64.min : -Int64(end)
+    }
+    used = end
+    return offset
+  }
+}
