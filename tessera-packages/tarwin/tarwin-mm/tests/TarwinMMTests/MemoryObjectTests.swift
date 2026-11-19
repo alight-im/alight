@@ -204,8 +204,6 @@ private func withMemorySpace(
     #expect(physicalCommit)
     let contiguousInfo = space.info(contiguous)
     #expect(contiguousInfo?.physicalBase == UInt64(7 * 4096))
-    let contiguousClone = space.clone(contiguous)
-    #expect(contiguousClone == nil)
     let physicalByte = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
     defer { physicalByte.deallocate() }
     physicalByte[0] = 0x5a
@@ -254,6 +252,142 @@ private func withMemorySpace(
   }
 }
 
+
+
+@Test func contiguousCopyOnWritePreservesSnapshotAndParentPlacement() {
+  withMemorySpace { space in
+    guard let parent = space.create(kind: .contiguous, pages: 2) else {
+      Issue.record("create contiguous")
+      return
+    }
+    let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+    let outputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+    defer {
+      inputMemory.deallocate()
+      outputMemory.deallocate()
+    }
+    inputMemory[0] = 11
+    let initialWrite = space.write(parent, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 1))
+    #expect(initialWrite)
+    guard let clone = space.clone(parent), let secondClone = space.clone(parent) else {
+      Issue.record("clone contiguous")
+      return
+    }
+    #expect(space.info(clone)?.kind == .clone)
+    #expect(space.info(clone)?.physicalBase == 0)
+    #expect(space.info(secondClone)?.physicalBase == 0)
+
+    inputMemory[0] = 22
+    let parentOverwrite = space.write(parent, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 1))
+    #expect(parentOverwrite)
+    outputMemory[0] = 0
+    let parentFirstRead = space.read(parent, offset: 0, into: UnsafeMutableRawBufferPointer(start: outputMemory, count: 1))
+    #expect(parentFirstRead)
+    #expect(outputMemory[0] == 22)
+    outputMemory[0] = 0
+    let cloneRead = space.read(clone, offset: 0, into: UnsafeMutableRawBufferPointer(start: outputMemory, count: 1))
+    #expect(cloneRead)
+    #expect(outputMemory[0] == 11)
+    outputMemory[0] = 0
+    let secondCloneRead = space.read(secondClone, offset: 0, into: UnsafeMutableRawBufferPointer(start: outputMemory, count: 1))
+    #expect(secondCloneRead)
+    #expect(outputMemory[0] == 11)
+    #expect(space.info(parent)?.physicalBase == UInt64(7 * 4096))
+
+    inputMemory[0] = 33
+    let cloneWrite = space.write(clone, offset: 4096, from: UnsafeRawBufferPointer(start: inputMemory, count: 1))
+    #expect(cloneWrite)
+    outputMemory[0] = 99
+    let parentSecondRead = space.read(parent, offset: 4096, into: UnsafeMutableRawBufferPointer(start: outputMemory, count: 1))
+    #expect(parentSecondRead)
+    #expect(outputMemory[0] == 0)
+    outputMemory[0] = 0
+    let cloneSecondRead = space.read(clone, offset: 4096, into: UnsafeMutableRawBufferPointer(start: outputMemory, count: 1))
+    #expect(cloneSecondRead)
+    #expect(outputMemory[0] == 33)
+
+    let pinned = space.pin(parent, pageRange: 0..<1)
+    #expect(pinned)
+    let unpinned = space.unpin(parent, pageRange: 0..<1)
+    #expect(unpinned)
+    let parentDestroyed = space.destroy(parent)
+    #expect(parentDestroyed)
+    outputMemory[0] = 0
+    let cloneFinalRead = space.read(clone, offset: 0, into: UnsafeMutableRawBufferPointer(start: outputMemory, count: 1))
+    #expect(cloneFinalRead)
+    #expect(outputMemory[0] == 11)
+    let cloneDestroyed = space.destroy(clone)
+    let secondCloneDestroyed = space.destroy(secondClone)
+    #expect(cloneDestroyed && secondCloneDestroyed)
+  }
+}
+
+
+@Test func contiguousDiscardIsWholeObjectAndRematerializesContiguously() {
+  withMemorySpace(pageSlots: 12, reserveCount: 4) { space in
+    guard let parent = space.create(kind: .contiguous, pages: 2) else {
+      Issue.record("create contiguous")
+      return
+    }
+    let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+    let outputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+    defer {
+      inputMemory.deallocate()
+      outputMemory.deallocate()
+    }
+    inputMemory[0] = 77
+    let initialWrite = space.write(parent, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 1))
+    #expect(initialWrite)
+    guard let clone = space.clone(parent) else {
+      Issue.record("clone contiguous")
+      return
+    }
+    let volatileMarked = space.markPurgeable(parent, volatile: true)
+    #expect(volatileMarked == true)
+    let discarded = space.discardVolatile(parent)
+    #expect(discarded == 2)
+    #expect(space.info(parent)?.physicalBase == 0)
+
+    outputMemory[0] = 0
+    let discardedRead = space.read(parent, offset: 0, into: UnsafeMutableRawBufferPointer(start: outputMemory, count: 1))
+    #expect(discardedRead)
+    #expect(outputMemory[0] == 0)
+    outputMemory[0] = 0
+    let cloneSnapshotRead = space.read(clone, offset: 0, into: UnsafeMutableRawBufferPointer(start: outputMemory, count: 1))
+    #expect(cloneSnapshotRead)
+    #expect(outputMemory[0] == 77)
+
+    inputMemory[0] = 88
+    let rewrite = space.write(parent, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 1))
+    #expect(rewrite)
+    #expect(space.info(parent)?.physicalBase == UInt64(10 * 4096))
+    outputMemory[0] = 0
+    let rewrittenRead = space.read(parent, offset: 0, into: UnsafeMutableRawBufferPointer(start: outputMemory, count: 1))
+    #expect(rewrittenRead)
+    #expect(outputMemory[0] == 88)
+
+    let nonvolatile = space.markPurgeable(parent, volatile: false)
+    #expect(nonvolatile == false)
+    let volatileAgain = space.markPurgeable(parent, volatile: true)
+    #expect(volatileAgain == true)
+    let pinned = space.pin(parent, pageRange: 0..<1)
+    #expect(pinned)
+    let pinnedDiscard = space.discardVolatile(parent)
+    #expect(pinnedDiscard == 0)
+    let unpinned = space.unpin(parent, pageRange: 0..<1)
+    #expect(unpinned)
+    let secondDiscard = space.discardVolatile(parent)
+    #expect(secondDiscard == 2)
+    let repinned = space.pin(parent, pageRange: 0..<1)
+    #expect(repinned)
+    #expect(space.info(parent)?.physicalBase == UInt64(10 * 4096))
+    let repinReleased = space.unpin(parent, pageRange: 0..<1)
+    #expect(repinReleased)
+    let cloneDestroyed = space.destroy(clone)
+    let parentDestroyed = space.destroy(parent)
+    #expect(cloneDestroyed && parentDestroyed)
+  }
+}
 
 @Test func contiguousResizeExtendsInPlaceAndReleasesReserveTail() {
   withMemorySpace(pageSlots: 12, reserveCount: 5) { space in
