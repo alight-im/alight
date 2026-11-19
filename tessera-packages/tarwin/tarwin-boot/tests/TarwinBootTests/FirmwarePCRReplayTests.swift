@@ -161,3 +161,18 @@ private func logEvent(_ pcr: UInt32, _ label: String, _ digest: UInt8, type: UIn
     }
   }
 }
+
+@available(macOS 26, *)
+@Test func processExpectationAcceptsImagesLargerThanEightMiB() throws {
+  let image = [UInt8](repeating: 0x61, count: (8 << 20) + 1)
+  let log = firmwareLog([])
+  let expected = "c92697f4cc3b569dff3d484285d22487e523d4b439ae7c9a6747dc258e35b275"
+  try image.withUnsafeBytes { input in
+    try log.withUnsafeBytes { events in
+      let result = try #require(processMeasurementExpectation(
+        image: input, log: events, initialPCR: .init(repeating: 0)))
+      let digest = (0..<32).map { String(format: "%02x", result.image[$0]) }.joined()
+      #expect(digest == expected)
+    }
+  }
+}
