@@ -126,4 +126,22 @@ final class SchedulerHeartTests: XCTestCase {
     XCTAssertEqual(heart.nextSliceEnd(now: 1_000_000), 3_000_000)
     XCTAssertEqual(heart.dispatch(now: 3_000_000), .switched(from: 1, to: 2))
   }
+
+  func testDeadlineAccountingAcrossManyPeriods() {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.createDeadline(
+      id: 2, budget: 4, period: 10, deadline: 10,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.interactive))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    XCTAssertEqual(heart.wake(1, now: 0), .unchanged(thread: 2))
+
+    let now: UInt64 = 1_000_000_000_007
+    XCTAssertEqual(heart.serviceTime(2, now: now), now)
+    XCTAssertEqual(heart.dispatch(now: now), .switched(from: 2, to: 1))
+    XCTAssertEqual(heart.nextSliceEnd(now: now), now + 3)
+    XCTAssertEqual(heart.dispatch(now: now + 3), .switched(from: 1, to: 2))
+    XCTAssertEqual(heart.nextSliceEnd(now: now + 3), now + 7)
+  }
 }

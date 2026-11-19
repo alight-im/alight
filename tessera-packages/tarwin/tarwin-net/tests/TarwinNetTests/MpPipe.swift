@@ -360,6 +360,27 @@ final class MpPipeTests: XCTestCase {
     XCTAssertFalse(pipe.drainControl().contains(.fail))
   }
 
+  func testDssWithoutValidDataAckDoesNotConfirmSubflow() {
+    let mapping = DssOption(
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 71,
+      dataLevelLength: 0, checksum: nil, dataFin: false)
+      .encode(ack64: false, dsn64: true)
+    let truncatedAck: [UInt8] = [0x20, DssOption.flagAckPresent]
+    for body in [mapping, truncatedAck] {
+      guard var c = openExternal() else { return XCTFail("no connection") }
+      var pipe = makePipe()
+      pipe.addSubflow(1, mss: 1000, first: true)
+      XCTAssertTrue(pipe.write([UInt8](repeating: 7, count: 100)[...]))
+      _ = pipe.service(subflow: 1, connection: &c, at: 3, limit: 1000) { _ in true }
+      var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+      while options.count % 4 != 0 { options.append(1) }
+      let ack = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1101, window: 60000))!
+      XCTAssertTrue(c.input(ack, at: 5) { _ in true })
+      pipe.input(subflow: 1, connection: &c)
+      XCTAssertTrue(pipe.drainControl().contains(.fail))
+    }
+  }
+
   /// Checksummed variant of openExternal: SYN/ACK requiring checksums.
   private func openExternalChecksum() -> TcpConnection? {
     let synAckBody = MpCapable(

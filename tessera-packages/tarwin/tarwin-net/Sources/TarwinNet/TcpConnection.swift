@@ -1365,8 +1365,12 @@ public struct TcpConnection: ~Copyable {
     // options — but only the session composition can judge, so the facts
     // surface raw.
     if mpSendIdsn != 0, advance > 0 {
+      let hasDataAck = p.options.multipath.contains {
+        $0.subtype == 2
+          && DssOption.decode($0.body, checksumNegotiated: mpChecksum)?.dataAck != nil
+      }
       mpAckFacts.append(
-        (hasDataAck: p.options.multipath.contains { $0.subtype == 2 }, forData: true))
+        (hasDataAck: hasDataAck, forData: true))
     }
     if advance == 0, len == 0, p.ack == una, una != next, !flights.isEmpty, peerWindow > 0 {
       // RFC 5681 duplicate acknowledgment. The third one fast-retransmits

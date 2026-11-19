@@ -915,7 +915,9 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
   private func commit(_ words: UnsafeBufferPointer<UInt64>, commit: Bool) -> CallResult {
     let base = words[0], length = words[1]
     let pageSize = UInt64(context.memory.objects.pageSize)
-    guard length != 0, base % pageSize == 0, length % pageSize == 0 else {
+    guard length != 0, base % pageSize == 0, length % pageSize == 0,
+      base <= UInt64.max - length
+    else {
       return memoryCallError(1)
     }
     // Address-range commit walks the covered mappings and commits each
@@ -967,7 +969,10 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     // window, leaving the rest of the gap free.
     guard length <= UInt64.max - alignment else { return memoryCallError(1) }
     let scan = length + alignment - pageSize
-    let floor = hint % alignment == 0 ? hint : hint + alignment - hint % alignment
+    let remainder = hint % alignment
+    let increment = remainder == 0 ? 0 : alignment - remainder
+    let (floor, overflow) = hint.addingReportingOverflow(increment)
+    guard !overflow else { return memoryCallError(1) }
     guard let fit = context.withCallerSpace({ $0.firstFit(size: scan, floor: floor) })
     else { return memoryCallError(30) }
     let aligned = fit % alignment == 0 ? fit : fit + alignment - fit % alignment

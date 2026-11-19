@@ -146,15 +146,23 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   private mutating func chargeDeadline(_ i: Int, from start: UInt64, to end: UInt64) {
-    var time = start
-    while time < end {
-      replenishDeadline(i, at: time)
-      let boundary = slots[i].release > .max - slots[i].period
-        ? .max : slots[i].release + slots[i].period
-      let step = boundary > time ? min(end - time, boundary - time) : end - time
+    guard start < end, slots[i].period != 0 else { return }
+    replenishDeadline(i, at: start)
+    let boundary = Self.sum(slots[i].release, slots[i].period)
+    if end <= boundary {
+      let elapsed = end - start
       let remaining = slots[i].remainingBudget
-      slots[i].remainingBudget = step >= remaining ? 0 : remaining - step
-      time += step
+      slots[i].remainingBudget = elapsed >= remaining ? 0 : remaining - elapsed
+    } else {
+      // Complete periods before the last one cannot affect its budget.
+      // Use end - 1 so a charge ending exactly at a release leaves that
+      // release for the next replenishment, as with a split interval.
+      let finalInstant = end - 1
+      let elapsed = finalInstant - slots[i].release
+      slots[i].release = finalInstant - elapsed % slots[i].period
+      let served = end - slots[i].release
+      let capacity = slots[i].budgetCapacity
+      slots[i].remainingBudget = served >= capacity ? 0 : capacity - served
     }
   }
 

@@ -362,6 +362,23 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(reused.first, first.first)
   }
 
+  func testOverflowingMemoryRangesAreRejected() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page: UInt64 = 4096
+    let lastPage = UInt64.max - (page - 1)
+    for number in [TarwinCall.memoryCommit, TarwinCall.memoryDecommit] {
+      XCTAssertEqual(invoke(&provider, number, [lastPage, page]).status, syscallStatus(1, 1))
+    }
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryReserve, [page, page, UInt64.max]).status,
+      syscallStatus(1, 1))
+  }
+
   func testResizeLockUnlockAndCachePolicyGates() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext() else {
