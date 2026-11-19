@@ -477,11 +477,17 @@ public final class NetWorker {
         local: local, remote: remote, localPort: localPort, remotePort: remotePort, mtu: 1500,
         hops: hopLimits[koid] ?? 64, dscp: dscpMarks[koid] ?? 0)
     else { return .failure(.invalidTuple) }
+    let key: UInt64?
+    if let multipathKey {
+      key = pump.multipathTokenInUse(mptcpToken(multipathKey, sha256: sha256)) ? nil : multipathKey
+    } else {
+      key = pump.freshMultipathKey(draw: pump.sessionEntropy)
+    }
     guard
       let connection = TcpConnection(
         path: path, initialSequence: initialSequence ?? self.initialSequence(for: path, at: now),
         receiveBytes: receiveBytes,
-        retries: retries, multipathKey: multipathKey ?? pump.sessionEntropy())
+        retries: retries, multipathKey: key)
     else { return .failure(.invalidTuple) }
     guard let id = pump.add(consume connection) else { return .failure(.tableFull) }
     let fastOpen = fastOpenStart(

@@ -643,6 +643,62 @@ public final class NetPump {
     return match
   }
 
+  /// Whether any live multipath connection, half-open listener exchange or
+  /// session already uses this receiver token. Sessions count even with no
+  /// currently attached subflow: break-before-make may still rejoin them.
+  func multipathTokenInUse(_ token: UInt32) -> Bool {
+    for box in sessions.values where box.pipe.session.receiverToken == token { return true }
+    for id in table.liveIds() {
+      let used = table.withConnection(id) { conn in
+        switch conn.state {
+        case .idle, .closed, .reset, .timedOut:
+          return false
+        case .synSent, .synReceived, .established, .closeWait, .finWait1, .finWait2, .closing,
+          .lastAck, .timeWait:
+          break
+        }
+        guard let key = conn.multipathLocalKey else { return false }
+        return mptcpToken(key, sha256: sha256) == token
+      } ?? false
+      if used { return true }
+    }
+    for box in listeners.values where box.listener.hasMultipathToken(token) { return true }
+    return false
+  }
+
+  /// Snapshot every token currently reserved by sessions, connections and
+  /// half-open listener exchanges. inputListening computes this before
+  /// mutating a listener, avoiding re-entrant access during key generation.
+  private func multipathTokenSnapshot() -> Set<UInt32> {
+    var tokens: Set<UInt32> = []
+    for box in sessions.values { tokens.insert(box.pipe.session.receiverToken) }
+    for id in table.liveIds() {
+      let key = table.withConnection(id, { conn -> UInt64? in
+        switch conn.state {
+        case .idle, .closed, .reset, .timedOut:
+          return nil
+        case .synSent, .synReceived, .established, .closeWait, .finWait1, .finWait2, .closing,
+          .lastAck, .timeWait:
+          return conn.multipathLocalKey
+        }
+      }).flatMap { $0 }
+      if let key { tokens.insert(mptcpToken(key, sha256: sha256)) }
+    }
+    for box in listeners.values { tokens.formUnion(box.listener.multipathTokens()) }
+    return tokens
+  }
+
+  /// Draw a replacement until the token is unique. The bounded budget keeps
+  /// a broken entropy source from suspending input processing; nil is the
+  /// RFC 8684 no-alternative case and composition answers with plain TCP.
+  func freshMultipathKey(draw: () -> UInt64) -> UInt64? {
+    for _ in 0..<16 {
+      let key = draw()
+      if !multipathTokenInUse(mptcpToken(key, sha256: sha256)) { return key }
+    }
+    return nil
+  }
+
   func joinParameters(forToken token: UInt32, localAddress: [UInt8])
     -> (nonce: UInt32, addressId: UInt8)?
   {
@@ -881,13 +937,15 @@ public final class NetPump {
     initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
     accept: (UInt64, UInt64) -> Void, publish: (NetEgress) -> Bool
   ) -> Bool {
+    let reservedMultipathTokens = multipathTokenSnapshot()
     for (id, box) in listeners.sorted(by: { $0.key < $1.key }) {
       let result = box.listener.input(
         segment, path: path, interface: interface, epoch: epoch, at: now,
         permit: permit, initial: { initialForPath?(path) ?? initial() }, canPromote: canPromote,
         emit: { p, bytes in
           self.emitPacket(id, now, self.flow(of: p), false, bytes, publish)
-        })
+        },
+        multipathTokenInUse: { reservedMultipathTokens.contains($0) })
       rearmListener(id)
       switch consume result {
       case .ignored:
