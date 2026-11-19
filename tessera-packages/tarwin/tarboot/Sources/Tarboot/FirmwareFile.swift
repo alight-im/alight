@@ -23,7 +23,10 @@
   // Boot policy supplies an absolute, terminated path on the image's own volume.
   // Reject aliases for the root/parent/current directory; never search other devices.
   func absoluteFilePath(_ path: UnsafeBufferPointer<UInt16>) -> Bool {
-    guard path.count >= 3, path[0] == 92, path[path.count - 1] == 0 else { return false }
+    guard path.count >= 3, path.count <= Int.max / MemoryLayout<UInt16>.stride,
+      let base = path.baseAddress,
+      UInt(path.count * MemoryLayout<UInt16>.stride) <= UInt.max - UInt(bitPattern: base),
+      path[0] == 92, path[path.count - 1] == 0 else { return false }
     var start = 1
     for i in 1..<path.count {
       let ch = path[i]
@@ -38,6 +41,11 @@
       }
     }
     return true
+  }
+
+  private func validFileOutput(_ bytes: UnsafeMutableRawBufferPointer) -> Bool {
+    guard !bytes.isEmpty, let base = bytes.baseAddress else { return false }
+    return UInt(bytes.count) <= UInt.max - UInt(bitPattern: base)
   }
 
   private func lookup(
@@ -55,7 +63,7 @@
     _ image: UnsafeRawPointer, protocolFor: HandleProtocol,
     path: UnsafeBufferPointer<UInt16>, into output: UnsafeMutableRawBufferPointer
   ) -> Int? {
-    guard absoluteFilePath(path), let filename = path.baseAddress, output.count > 0,
+    guard absoluteFilePath(path), let filename = path.baseAddress, validFileOutput(output),
       let loaded = lookup(protocolFor, image, 0x11d2_9562_5b1b_31a1, 0x3b72_69c9_a000_3f8e),
       loaded.load(as: UInt32.self) >= 0x1000,
       let device = loaded.load(fromByteOffset: 24, as: UnsafeRawPointer?.self),
@@ -87,7 +95,7 @@
   }
 
   func readRegular(_ file: UnsafeRawPointer, into output: UnsafeMutableRawBufferPointer) -> Int? {
-    guard file.load(as: UInt64.self) >= 0x10000, let base = output.baseAddress,
+    guard validFileOutput(output), let base = output.baseAddress, file.load(as: UInt64.self) >= 0x10000,
       let read = file.load(fromByteOffset: 32, as: Read?.self),
       let tell = file.load(fromByteOffset: 48, as: Tell?.self),
       let seek = file.load(fromByteOffset: 56, as: Position?.self)
