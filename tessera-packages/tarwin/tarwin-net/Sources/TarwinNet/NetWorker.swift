@@ -110,8 +110,33 @@ public final class NetWorker {
 
   /// Drop the binding when the endpoint object is destroyed. §2.4: its
   /// in-flight operations complete with Cancelled — the cancel hook posts
-  /// exactly that completion, once per operation.
+  /// exactly that completion, once per operation. Object destruction is the
+  /// endpoint close: datagram mailboxes and listeners die with the object,
+  /// while streams enter endpoint-independent close so accepted bytes can
+  /// drain under TCP's normal timers.
   public func destroyEndpoint(koid: UInt64) {
+    let binding = endpoints[koid]
+    let linger = lingerEndpoints[koid] ?? 0
+    switch binding {
+    case .stream(let connection, let session)?:
+      let deadline = linger == 0 ? 0 : clock &+ UInt64(linger) &* 1_000_000_000
+      if let session {
+        _ = pump.finishSession(session)
+        for subflow in pump.sessionConnections(session) {
+          closingStreams[subflow] = deadline
+        }
+      } else {
+        _ = pump.closeGracefully(connection, at: clock, publish: { self.publishEgress($0) })
+        closingStreams[connection] = deadline
+      }
+    case .listener(let listener)?:
+      pump.removeListener(listener)
+    case .datagram?:
+      pumpMailbox(koid)?.close()
+      pump.removeMailbox(koid)
+    case .unbound?, .none:
+      break
+    }
     endpoints[koid] = nil
     endpointMeta[koid] = nil
     boundTuples[koid] = nil
@@ -125,6 +150,7 @@ public final class NetWorker {
     datagramReceiveBuffers[koid] = nil
     datagramSendBuffers[koid] = nil
     receiveErrorQueueEndpoints.remove(koid)
+    lingerEndpoints[koid] = nil
     broadcastEndpoints.remove(koid)
     reuseEndpoints.remove(koid)
     for (key, holder) in boundPorts where holder == koid {
@@ -990,6 +1016,64 @@ public final class NetWorker {
     timestampEndpoints.contains(koid)
   }
 
+  /// Endpoint-independent stream closes. Value 0 means no abort deadline:
+  /// ordinary TCP retransmission/user-timeout machinery owns the rest. A
+  /// nonzero value is the Linger deadline in monotonic nanoseconds.
+  private var closingStreams: [UInt64: UInt64] = [:]
+
+  private func serviceClosingStreams(at now: UInt64) {
+    let pending = closingStreams
+    for (connection, deadline) in pending {
+      guard pump.state(of: connection) != nil else {
+        closingStreams[connection] = nil
+        continue
+      }
+      // Orphans no longer have write/shutdown owners. Immediate output
+      // drain and the write-shut FIN are event-driven inside TCP, so close
+      // servicing is the event source until the connection reaches a
+      // terminal state or the Linger deadline aborts it.
+      _ = pump.serviceConnection(connection, at: now, publish: { self.publishEgress($0) })
+      guard let state = pump.state(of: connection) else {
+        closingStreams[connection] = nil
+        continue
+      }
+      // FIN-WAIT-2 means our FIN — hence every earlier byte — was
+      // acknowledged; TIME_WAIT is even later. Linger governs that drain,
+      // never the peer's own close or the standardized quiet interval.
+      // Keep tracking only so the orphan is reclaimed at closed.
+      if state == .finWait2 || state == .timeWait, deadline != 0 {
+        closingStreams[connection] = 0
+      }
+      if state != .finWait2, state != .timeWait, deadline != 0, now >= deadline {
+        _ = pump.reset(connection, at: now, publish: { self.publishEgress($0) })
+        pump.remove(connection)
+        closingStreams[connection] = nil
+        continue
+      }
+      if state == .closed || state == .reset || state == .timedOut {
+        pump.remove(connection)
+        closingStreams[connection] = nil
+      }
+    }
+  }
+
+  /// §15.2 Linger as a u32 close deadline in seconds. Zero is the socket
+  /// default: close remains graceful in the background. A positive deadline
+  /// preserves graceful draining until it expires, then aborts the orphan.
+  private var lingerEndpoints: [UInt64: UInt32] = [:]
+
+  @discardableResult
+  public func setLinger(_ koid: UInt64, seconds: UInt32) -> Bool {
+    guard endpoints[koid] != nil, endpointProtocol(koid) == 0 else { return false }
+    lingerEndpoints[koid] = seconds
+    return true
+  }
+
+  public func linger(_ koid: UInt64) -> UInt32? {
+    guard endpoints[koid] != nil, endpointProtocol(koid) == 0 else { return nil }
+    return lingerEndpoints[koid] ?? 0
+  }
+
   /// §15.2 datagram queue byte budgets. They are endpoint state from
   /// creation onward, so setting them before bind survives the bind; a live
   /// shrink never drops already queued traffic, it only refuses new admission
@@ -1149,6 +1233,7 @@ public final class NetWorker {
 
     // 2. timers: retransmission, persist, TLP, keepalive, cork, sessions.
     pump.expire(at: now, publish: publish)
+    serviceClosingStreams(at: now)
 
     // 3. operations: poll each once; drop the completed.
     var remaining: [Operation] = []
