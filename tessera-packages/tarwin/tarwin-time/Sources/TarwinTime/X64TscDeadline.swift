@@ -1,3 +1,8 @@
+// Zero disarms IA32_TSC_DEADLINE, so the earliest encodable deadline is 1.
+func x64TscDeadlineValue(_ target: UInt64) -> UInt64 {
+  max(target, 1)
+}
+
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_extern(c, "tarwin_x64_tsc_ticks")
   private func ticks() -> UInt64
@@ -23,8 +28,7 @@
   public func setX64TscCompare(_ target: UInt64?) -> Bool {
     disarm()
     guard let target else { return true }
-    guard target != .max else { return false }
-    deadline(target)
+    deadline(x64TscDeadlineValue(target))
     return true
   }
 #endif

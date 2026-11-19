@@ -177,6 +177,21 @@ public struct OneShotTimers: ~Copyable {
     return cookie
   }
 
+
+  /// Drain one bounded batch of coalesced due timers. A short output leaves
+  /// the remaining timers armed; the owner calls again after posting this
+  /// batch. Delivery order remains earliest deadline first.
+  @unsafe public mutating func takeDueBatch(
+    at now: SystemTime, into output: UnsafeMutableBufferPointer<UInt64>
+  ) -> Int {
+    var delivered = 0
+    while delivered < output.count, let cookie = takeDue(at: now) {
+      output[delivered] = cookie
+      delivered += 1
+    }
+    return delivered
+  }
+
   /// Greedy interval coalescing: by the earliest closing window all timers
   /// whose windows intersect it can be delivered together, never earlier
   /// than their own deadlines. Any earlier unrelated IRQ may drain them too.

@@ -2,12 +2,13 @@
 /// online. The boot CPU owns all mutations with interrupts masked. Returns
 /// a thread ID for the architecture switch; zero selects the idle context.
 public struct BootstrapCPU: ~Copyable {
-  private enum State { case free, suspended, ready, running, sleeping, receiving, serving }
+  fileprivate enum State { case free, suspended, ready, running, sleeping, receiving, serving }
   private struct Slot {
     var id: UInt64 = 0
     var state: State = .free
     var qos: UInt8 = 0
     var inheritedQos: UInt8 = 0
+    var workIntervalQos: UInt8 = 0
     var weight: UInt64 = 17
     var slice: UInt64 = 3_000_000
     var served: UInt64 = 0
@@ -122,7 +123,7 @@ public struct BootstrapCPU: ~Copyable {
     if slots[i].qos == SchedClass.deadline {
       return slots[i].remainingBudget == 0 ? SchedClass.interactive : SchedClass.deadline
     }
-    return max(slots[i].qos, slots[i].inheritedQos)
+    return max(max(slots[i].qos, slots[i].inheritedQos), slots[i].workIntervalQos)
   }
 
   private mutating func account(_ now: UInt64) -> Bool {
@@ -303,6 +304,19 @@ public struct BootstrapCPU: ~Copyable {
     slots[i].virtualStart = rebased
     slots[i].virtualDeadline = Self.sum(
       rebased, virtualSlice(slots[i].slice, Int(slots[i].weight) - 17))
+  }
+
+  /// Install or clear a work-interval miss boost. This state is independent
+  /// of synchronous-IPC and wait donation so one cannot erase the other.
+  /// A boost targets UserInteractive, the highest non-realtime class; an
+  /// active deadline thread already outranks it.
+  public mutating func propagateWorkIntervalBoost(_ id: UInt64, enabled: Bool, now: UInt64) -> Bool {
+    guard account(now), let i = find(id), slots[i].state != .free else { return false }
+    let old = effectiveClass(i)
+    slots[i].workIntervalQos = enabled ? SchedClass.interactive : 0
+    let new = effectiveClass(i)
+    moveClass(i, from: old, to: new)
+    return true
   }
 
   /// Install or clear the temporary class computed by WaitPropagation.
@@ -576,12 +590,13 @@ public struct BootstrapCPU: ~Copyable {
     return running
   }
 
-  /// A lone runnable thread is tickless. Additional wakes trigger select.
+  /// A lone ordinary thread is tickless. Deadline state changes still need
+  /// one-shot budget and replenishment events without a competing thread.
   public mutating func nextSliceEnd(now: UInt64) -> UInt64? {
     guard account(now), let i = active else { return nil }
     replenishDeadline(i, at: now)
     var hasCompetitor = false
-    var end = Self.sum(now, slots[i].slice - min(slots[i].slice, slots[i].served))
+    var end = UInt64.max
     if slots[i].qos == SchedClass.deadline {
       if slots[i].remainingBudget != 0 {
         end = min(end, Self.sum(now, slots[i].remainingBudget))
@@ -592,7 +607,264 @@ public struct BootstrapCPU: ~Copyable {
       hasCompetitor = true
       end = min(end, readyEvent(j, running: i, now: now))
     }
-    return hasCompetitor ? end : nil
+    if hasCompetitor {
+      end = min(end, Self.sum(now, slots[i].slice - min(slots[i].slice, slots[i].served)))
+      return end
+    }
+    return slots[i].qos == SchedClass.deadline && end > now ? end : nil
+  }
+}
+
+
+extension BootstrapCPU {
+  /// A quiesced thread's complete run-queue state. The value is valid only
+  /// for the exact state it snapshots; export revalidates it before removing
+  /// the source slot, so a stale or mutated snapshot fails closed.
+  public struct Migration {
+    public let thread: UInt64
+    fileprivate let state: State
+    fileprivate let qos: UInt8
+    fileprivate let inheritedQos: UInt8
+    fileprivate let workIntervalQos: UInt8
+    fileprivate let weight: UInt64
+    fileprivate let slice: UInt64
+    fileprivate let served: UInt64
+    fileprivate let totalService: UInt64
+    fileprivate let readyAt: UInt64
+    fileprivate let virtualBehind: UInt64
+    fileprivate let virtualAhead: UInt64
+    fileprivate let virtualLength: UInt64
+    fileprivate let relativeDeadline: UInt64
+    fileprivate let period: UInt64
+    fileprivate let budgetCapacity: UInt64
+    fileprivate let release: UInt64
+    fileprivate let remainingBudget: UInt64
+    fileprivate let periodService: UInt64
+    fileprivate let reservation: UInt64
+    fileprivate let deadlineArmed: Bool
+
+    /// Whether importing this migration makes the thread runnable. Sleeping
+    /// and suspended transfers never dispatch by themselves.
+    public var isReady: Bool { state == .ready }
+
+    /// Base scheduling class used by the composition's placement filter.
+    public var schedulingClass: UInt8 { qos }
+
+    /// Realtime reservation in parts per billion. This is accounting
+    /// metadata, not authority: import still performs admission preflight.
+    public var realtimeReservationPpb: UInt64 { reservation }
+  }
+
+  private static func migrationClass(
+    qos: UInt8, inherited: UInt8, workInterval: UInt8, remainingBudget: UInt64
+  ) -> UInt8 {
+    if qos == SchedClass.deadline {
+      return remainingBudget == 0 ? SchedClass.interactive : SchedClass.deadline
+    }
+    return max(max(qos, inherited), workInterval)
+  }
+
+  private static func migratable(_ state: State) -> Bool {
+    state == .suspended || state == .ready || state == .sleeping
+  }
+
+  private func migrationAdmissionValid(_ migration: Migration) -> Bool {
+    guard migration.inheritedQos == 0
+      || (SchedClass.background...SchedClass.interactive).contains(migration.inheritedQos),
+      migration.workIntervalQos == 0 || migration.workIntervalQos == SchedClass.interactive,
+      (1...32).contains(migration.weight), migration.slice != 0,
+      migration.state != .ready || migration.virtualLength != 0,
+      migration.virtualBehind == 0 || migration.virtualAhead == 0
+    else { return false }
+    if migration.qos == SchedClass.deadline {
+      return migration.reservation == reservationPpb(
+        migration.budgetCapacity, migration.period, migration.relativeDeadline)
+    }
+    return (SchedClass.background...SchedClass.interactive).contains(migration.qos)
+      && migration.reservation == 0 && migration.relativeDeadline == 0
+      && migration.period == 0 && migration.budgetCapacity == 0
+      && migration.remainingBudget == 0 && migration.periodService == 0
+      && !migration.deadlineArmed
+  }
+
+  private func hasMigrationSlot() -> Bool {
+    for i in slots.indices where slots[i].state == .free { return true }
+    return false
+  }
+
+  /// Choose the donor's first migratable ready thread in the same order the
+  /// dispatcher would consider it. Sleeping and suspended threads are not
+  /// work for an idle puller; running threads require machine-level quiescing.
+  public mutating func readyMigrationCandidate(now: UInt64) -> UInt64? {
+    guard account(now) else { return nil }
+    for i in slots.indices where slots[i].state == .ready {
+      replenishDeadline(i, at: now)
+    }
+    var highest: UInt8 = SchedClass.idle
+    for i in slots.indices where slots[i].state == .ready {
+      highest = max(highest, effectiveClass(i))
+    }
+    var best: Int?
+    for i in slots.indices where slots[i].state == .ready && slots[i].executor == .max {
+      if let old = best, !dispatchBefore(key(i), key(old), now, highestClass: highest) { continue }
+      best = i
+    }
+    guard let i = best else { return nil }
+    return slots[i].id
+  }
+
+  /// Capture a non-running, non-donated thread for migration. Running threads
+  /// must first be quiesced by the owning CPU; receiving and serving threads
+  /// cannot move because their synchronous-IPC donation is CPU-local.
+  public mutating func migrationSnapshot(_ id: UInt64, now: UInt64) -> Migration? {
+    guard account(now), let i = find(id), slots[i].executor == .max,
+      Self.migratable(slots[i].state)
+    else { return nil }
+    let q = effectiveClass(i)
+    let start = slots[i].virtualStart
+    let clock = clocks[Int(q)]
+    return Migration(
+      thread: slots[i].id,
+      state: slots[i].state,
+      qos: slots[i].qos,
+      inheritedQos: slots[i].inheritedQos,
+      workIntervalQos: slots[i].workIntervalQos,
+      weight: slots[i].weight,
+      slice: slots[i].slice,
+      served: slots[i].served,
+      totalService: slots[i].totalService,
+      readyAt: slots[i].readyAt,
+      virtualBehind: start < clock ? clock - start : 0,
+      virtualAhead: start > clock ? start - clock : 0,
+      virtualLength: slots[i].virtualDeadline >= start ? slots[i].virtualDeadline - start : 0,
+      relativeDeadline: slots[i].relativeDeadline,
+      period: slots[i].period,
+      budgetCapacity: slots[i].budgetCapacity,
+      release: slots[i].release,
+      remainingBudget: slots[i].remainingBudget,
+      periodService: slots[i].periodService,
+      reservation: slots[i].reservation,
+      deadlineArmed: slots[i].deadlineArmed)
+  }
+
+  private mutating func matches(_ migration: Migration, _ i: Int) -> Bool {
+    let start = slots[i].virtualStart
+    let q = effectiveClass(i)
+    let clock = clocks[Int(q)]
+    return slots[i].id == migration.thread && slots[i].state == migration.state
+      && slots[i].qos == migration.qos && slots[i].inheritedQos == migration.inheritedQos
+      && slots[i].workIntervalQos == migration.workIntervalQos
+      && slots[i].weight == migration.weight && slots[i].slice == migration.slice
+      && slots[i].served == migration.served && slots[i].totalService == migration.totalService
+      && slots[i].readyAt == migration.readyAt
+      && (start < clock ? clock - start : 0) == migration.virtualBehind
+      && (start > clock ? start - clock : 0) == migration.virtualAhead
+      && (slots[i].virtualDeadline >= start ? slots[i].virtualDeadline - start : 0)
+        == migration.virtualLength
+      && slots[i].relativeDeadline == migration.relativeDeadline
+      && slots[i].period == migration.period && slots[i].budgetCapacity == migration.budgetCapacity
+      && slots[i].release == migration.release && slots[i].remainingBudget == migration.remainingBudget
+      && slots[i].periodService == migration.periodService
+      && slots[i].reservation == migration.reservation
+      && slots[i].deadlineArmed == migration.deadlineArmed
+  }
+
+  /// Preflight destination capacity and realtime admission. The caller holds
+  /// source, destination, cluster and job locks across preflight, export and
+  /// import; `jobUsedPpb` excludes the reservation being migrated.
+  public mutating func canImportMigration(
+    _ migration: Migration, now: UInt64,
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+  ) -> Bool {
+    guard now >= last, Self.migratable(migration.state), migration.thread != 0,
+      find(migration.thread) == nil, hasMigrationSlot(), migrationAdmissionValid(migration),
+      virtualSlice(migration.slice, Int(migration.weight) - 17) != 0
+    else { return false }
+    if migration.reservation == 0 { return true }
+    return canAdmit(
+      migration.reservation, deadlineUsedPpb, 1_000_000_000,
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+  }
+
+  /// Remove exactly the preflighted source state. Failure leaves the source
+  /// queue unchanged; the caller retains the snapshot and can retry or keep
+  /// the thread on its original CPU.
+  @discardableResult
+  public mutating func exportMigration(_ migration: Migration, now: UInt64) -> Bool {
+    guard account(now), let i = find(migration.thread), slots[i].executor == .max,
+      matches(migration, i)
+    else { return false }
+    if slots[i].state == .ready {
+      weights[Int(effectiveClass(i))] -= slots[i].weight
+    }
+    deadlineUsedPpb -= min(deadlineUsedPpb, slots[i].reservation)
+    slots[i] = Slot()
+    return true
+  }
+
+  /// Install a preflighted migration. EEVDF lag is rebased onto the
+  /// destination class clock rather than copying an absolute virtual time
+  /// across independently advancing run queues. Deadline releases use the
+  /// system-wide monotonic clock and are caught up before insertion.
+  @discardableResult
+  public mutating func importMigration(
+    _ migration: Migration, now: UInt64,
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+  ) -> Bool {
+    guard account(now), canImportMigration(
+      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+    else { return false }
+    var slot = Slot(
+      id: migration.thread, state: migration.state, qos: migration.qos,
+      inheritedQos: migration.inheritedQos, workIntervalQos: migration.workIntervalQos,
+      weight: migration.weight,
+      slice: migration.slice, served: migration.served,
+      totalService: migration.totalService, readyAt: migration.readyAt,
+      relativeDeadline: migration.relativeDeadline, period: migration.period,
+      budgetCapacity: migration.budgetCapacity, release: migration.release,
+      remainingBudget: migration.remainingBudget, periodService: migration.periodService,
+      reservation: migration.reservation, deadlineArmed: migration.deadlineArmed)
+
+    let oldClass = Self.migrationClass(
+      qos: slot.qos, inherited: slot.inheritedQos, workInterval: slot.workIntervalQos,
+      remainingBudget: slot.remainingBudget)
+    var crossedDeadlineRelease = false
+    if slot.qos == SchedClass.deadline, slot.deadlineArmed, slot.period != 0,
+      now >= slot.release
+    {
+      let elapsed = now - slot.release
+      if elapsed >= slot.period {
+        slot.release += elapsed / slot.period * slot.period
+        slot.remainingBudget = slot.budgetCapacity
+        slot.periodService = 0
+        crossedDeadlineRelease = true
+      }
+    }
+    let q = Self.migrationClass(
+      qos: slot.qos, inherited: slot.inheritedQos, workInterval: slot.workIntervalQos,
+      remainingBudget: slot.remainingBudget)
+    let clock = clocks[Int(q)]
+    if crossedDeadlineRelease, oldClass != q, slot.state == .ready {
+      slot.virtualStart = clock
+      slot.virtualDeadline = Self.sum(
+        clock, virtualSlice(slot.slice, Int(slot.weight) - 17))
+      slot.served = 0
+    } else {
+      slot.virtualStart = migration.virtualAhead != 0
+        ? Self.sum(clock, migration.virtualAhead)
+        : clock - min(clock, migration.virtualBehind)
+      slot.virtualDeadline = Self.sum(slot.virtualStart, migration.virtualLength)
+    }
+
+    for i in slots.indices where slots[i].state == .free {
+      if slot.state == .ready {
+        weights[Int(q)] += slot.weight
+      }
+      deadlineUsedPpb += slot.reservation
+      slots[i] = slot
+      return true
+    }
+    return false
   }
 }
 

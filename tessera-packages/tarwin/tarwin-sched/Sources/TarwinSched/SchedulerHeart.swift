@@ -125,6 +125,76 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     return performSwitch(from: old, to: next)
   }
 
+  /// First donor-side ready thread in dispatcher order, or nil when no
+  /// quiesced runnable work can migrate.
+  public mutating func readyMigrationCandidate(now: UInt64) -> UInt64? {
+    cpu.readyMigrationCandidate(now: now)
+  }
+
+  /// Capture a quiesced thread for migration to another CPU. The migration
+  /// itself carries no machine frame; the architecture remains the owner of
+  /// frame lifetime and must move or recreate it under its own locks.
+  public mutating func migrationSnapshot(_ id: UInt64, now: UInt64) -> BootstrapCPU.Migration? {
+    cpu.migrationSnapshot(id, now: now)
+  }
+
+  public mutating func canImportMigration(
+    _ migration: BootstrapCPU.Migration, now: UInt64,
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+  ) -> Bool {
+    cpu.canImportMigration(
+      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+  }
+
+  /// Remove exactly the preflighted source queue state. A ready migration is
+  /// not running on this CPU, so removal itself never switches the machine.
+  @discardableResult
+  public mutating func exportMigration(_ migration: BootstrapCPU.Migration, now: UInt64) -> Bool {
+    cpu.exportMigration(migration, now: now)
+  }
+
+  /// Pull one ready thread from a donor into this idle CPU. The architecture
+  /// must already have arranged ownership of the thread's machine frame for
+  /// the destination; the migration moves only run-queue state. Admission is
+  /// preflighted before source export. If a later import unexpectedly fails,
+  /// the same snapshot is reimported into the donor before reporting failure.
+  @discardableResult
+  public mutating func pullReadyMigration(
+    from source: inout SchedulerHeart, now: UInt64,
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+  ) -> SchedulerSwitch? {
+    guard cpu.running == 0, let id = source.readyMigrationCandidate(now: now),
+      let migration = source.migrationSnapshot(id, now: now),
+      canImportMigration(
+        migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb,
+        entitled: entitled),
+      source.exportMigration(migration, now: now)
+    else { return nil }
+    if let transition = importMigration(
+      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+    {
+      return transition
+    }
+    _ = source.importMigration(
+      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+    return nil
+  }
+
+  /// Import a preflighted migration and dispatch when it is runnable. The
+  /// destination machine switch follows the same accounting-then-save-then-
+  /// restore order as every other scheduler transition.
+  @discardableResult
+  public mutating func importMigration(
+    _ migration: BootstrapCPU.Migration, now: UInt64,
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+  ) -> SchedulerSwitch? {
+    guard cpu.importMigration(
+      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+    else { return nil }
+    guard migration.isReady else { return steady() }
+    return dispatch(now: now)
+  }
+
   /// Park the running receiver and switch to the next runnable thread.
   public mutating func waitForService(
     _ service: UInt64, now: UInt64
@@ -203,6 +273,12 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     cpu.canReclassifyDeadline(
       id, budget: budget, period: period, deadline: deadline, now: now,
       jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+  }
+
+  /// Install or clear this thread's independent work-interval miss boost.
+  @discardableResult
+  public mutating func propagateWorkIntervalBoost(_ id: UInt64, enabled: Bool, now: UInt64) -> Bool {
+    cpu.propagateWorkIntervalBoost(id, enabled: enabled, now: now)
   }
 
   /// Mutate the queue without switching. After committing related policy

@@ -82,6 +82,7 @@ final class WorkIntervalTests: XCTestCase {
       XCTAssertFalse(group.charge(0, epoch: a, from: 0, to: 50, capacity: 100))
       XCTAssertTrue(group.charge(3, epoch: a, from: 0, to: 40, capacity: 50))
       XCTAssertTrue(group.charge(4, epoch: a, from: 0, to: 30, capacity: 100))
+      XCTAssertTrue(group.charge(4, epoch: a, from: 30, to: 35, capacity: 200))
       XCTAssertFalse(group.complete(by: 1, epoch: a, now: 39))
       XCTAssertTrue(group.complete(by: 1, epoch: a, now: 40))
       XCTAssertNil(group.begin(by: 1, start: 20, deadline: 60))
@@ -89,17 +90,25 @@ final class WorkIntervalTests: XCTestCase {
       XCTAssertFalse(group.complete(by: 1, epoch: a, now: 150))
       XCTAssertFalse(group.charge(3, epoch: a, from: 100, to: 150, capacity: 100))
       XCTAssertEqual(group.demand(3, now: 99), 0)
-      XCTAssertEqual(group.demand(3, now: 100), 50)
+      XCTAssertEqual(group.demand(3, now: 100), 60)
       XCTAssertTrue(group.charge(3, epoch: b, from: 100, to: 120, capacity: 100))
-      XCTAssertEqual(group.demand(4, now: 150), 60)
+      XCTAssertEqual(group.demand(4, now: 150), 80)
+      XCTAssertFalse(group.boostNeeded(4, now: 150))
       XCTAssertEqual(group.demand(4, now: 171), 100)
+      XCTAssertTrue(group.boostNeeded(4, now: 171))
+      var visited: [UInt64] = []
+      group.forEachMember { visited.append($0) }
+      XCTAssertEqual(visited, [3, 4])
       XCTAssertTrue(group.leave(4))
       XCTAssertEqual(group.demand(4, now: 201), 0)
       XCTAssertEqual(group.demand(3, now: 201), 100)
+      XCTAssertTrue(group.boostNeeded(3, now: 201))
       XCTAssertTrue(group.complete(by: 1, epoch: b, now: 202))
+      XCTAssertFalse(group.boostNeeded(3, now: 202))
       XCTAssertEqual(group.demand(3, now: 202), 0)
       guard group.begin(by: 1, start: 202, deadline: 302) != nil else { return XCTFail() }
-      XCTAssertEqual(group.demand(3, now: 202), 43)
+      XCTAssertEqual(group.demand(3, now: 202), 50)
+      XCTAssertFalse(group.boostNeeded(3, now: 202))
     }
   }
 }
