@@ -1,7 +1,7 @@
 /// Byte count needed by `applyPlainDispatchSelections` for each dispatch set.
 ///
 /// The workspace records each set's slot RVA and the one selected candidate.
-/// It must be disjoint from the image memory being written.
+/// It must be disjoint from the image memory and both immutable inputs.
 public func plainDispatchScratchByteCount(_ directory: LoaderDirectory) -> Int {
   Int(directory[.dispatch].count) * 16
 }
@@ -17,7 +17,10 @@ public func plainDispatchScratchByteCount(_ directory: LoaderDirectory) -> Int {
 /// selected code pointers must be signed with process-key information that is
 /// not represented by this interface; unknown machines are refused. The table
 /// must already have passed the image validator: it guarantees that all output
-/// words are complete, file-backed and non-overlapping.
+/// words are complete, file-backed and non-overlapping. `section` must be the
+/// same immutable TLD1 bytes that produced `directory`. `trustedFeatures`
+/// must also remain immutable. Both are disjoint from `memory` and `scratch`,
+/// and `scratch` is disjoint from the exclusive image `memory`.
 public func applyPlainDispatchSelections(
   _ directory: LoaderDirectory, section: UnsafeRawBufferPointer,
   memory: UnsafeMutableRawBufferPointer, imageBase: UInt64, machine: UInt16,

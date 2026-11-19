@@ -38,6 +38,8 @@ public struct MpPipe {
   /// The emission needs the service cycle's wire closure, so input records
   /// the exact failing DSN here and service performs the close first.
   private var failResets: [UInt64: UInt64] = [:]
+  /// Single-subflow checksum failures awaiting an MP_FAIL ACK.
+  private var failAcks: [UInt64: UInt64] = [:]
   /// Live subflows still owing a TCP RST after a peer's MP_FASTCLOSE.
   private var fastCloseResets: Set<UInt64> = []
   /// Subflows still owing the locally initiated MP_FASTCLOSE RST.
@@ -86,6 +88,7 @@ public struct MpPipe {
   public mutating func removeSubflow(_ id: UInt64) {
     pending.removeValue(forKey: id)
     failResets.removeValue(forKey: id)
+    failAcks.removeValue(forKey: id)
     fastCloseResets.remove(id)
     outboundFastCloseResets.remove(id)
     scheduler.removeSubflow(id)
@@ -97,8 +100,9 @@ public struct MpPipe {
   }
   /// Test/introspection surface: the scheduler's current backup marking.
   public func isBackup(_ id: UInt64) -> Bool { scheduler.isBackup(id) }
-  func hasPendingReset(_ id: UInt64) -> Bool {
-    failResets[id] != nil || fastCloseResets.contains(id) || outboundFastCloseResets.contains(id)
+  func hasPendingControl(_ id: UInt64) -> Bool {
+    failResets[id] != nil || failAcks[id] != nil || fastCloseResets.contains(id)
+      || outboundFastCloseResets.contains(id)
   }
   func hasSubflow(_ id: UInt64) -> Bool { integrity[id] != nil }
 
@@ -176,6 +180,11 @@ public struct MpPipe {
       return 0
     }
     guard !fastClosed else { return 0 }
+    if let failure = failAcks[id] {
+      guard connection.sendMultipathFail(dataSequence: failure, at: now, emit: emit) else { return 0 }
+      failAcks.removeValue(forKey: id)
+      return 0
+    }
     if pending[id] == nil {
       // Size by what the connection can fully take this cycle: partial
       // writes corrupt the mapping binding, so the grant never exceeds
@@ -313,15 +322,15 @@ public struct MpPipe {
     if var machine = integrity[id] {
       for failure in connection.drainMultipathChecksumFailures() {
         plane.discardHeld(from: failure)
-        // RFC 8684 §3.7: contiguous single-subflow failure enters the
-        // infinite-mapping fallback exchange; multi-subflow failure must
-        // close the affected subflow with a RST carrying MP_FAIL at the
-        // exact failing DSN.
+        // RFC 8684 §3.7: request fallback on the sole subflow; the sender
+        // must decide whether its outstanding data is contiguous. With
+        // multiple subflows, close the affected one with MP_FAIL on RST.
         switch machine.checksumFailure(at: failure, singleSubflowContiguous: integrity.count == 1) {
         case .none, .dssConfirmed:
           break
         case .infiniteMappingFallback:
           controlEvents.append(.fail)
+          failAcks[id] = failure
         case .sendFail(let dataSequence):
           controlEvents.append(.fail)
           failResets[id] = dataSequence
