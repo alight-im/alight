@@ -45,6 +45,14 @@ struct TaskGateRuntime {
     slot[0] = UInt64(thread)
   }
 
+  func unregister(index: Int) {
+    let slot = writable + (Self.slotsWord + index * Self.wordsPerSlot)
+    slot[0] = 0
+    slot[1] = 0
+    slot[2] = 0
+    slot[3] = 0
+  }
+
   fileprivate static func current() -> (id: UInt64, tls: UInt64, gate: mach_port_t, reply: mach_port_t)? {
     let thread = mach_thread_self()
     guard thread != 0 else { return nil }

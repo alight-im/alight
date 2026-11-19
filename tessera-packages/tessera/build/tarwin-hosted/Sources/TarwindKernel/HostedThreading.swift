@@ -53,7 +53,9 @@ final class HostedTaskInstance {
   /// installation is rolled back in reverse order before the error escapes.
   func spawnThread(
     threadID: UInt64, entry: UInt64, argument: UInt64,
-    stackSize: UInt64, guardSize: UInt64, enroll: ([UInt64: UInt64], [UInt64: UInt64]) -> Void,
+    stackSize: UInt64, guardSize: UInt64,
+    schedulingPolicy: (kind: UInt32, periodNanos: UInt64, computationNanos: UInt64),
+    enroll: ([UInt64: UInt64], [UInt64: UInt64]) -> Void,
     beforeResume: () -> ThreadSpawnOutcome?
   ) -> ThreadSpawnOutcome {
     guard let layout = ThreadSpawnLayout(isa: .aarch64, stackSize: stackSize, guardSize: guardSize),
@@ -102,6 +104,15 @@ final class HostedTaskInstance {
         _ = command(.terminateThread(id: threadID))
         rollbackMapping()
         return failure
+      }
+      guard command(.setThreadPolicy(
+        id: threadID, policy: schedulingPolicy.kind,
+        periodNanos: schedulingPolicy.periodNanos,
+        computationNanos: schedulingPolicy.computationNanos)) == KERN_SUCCESS
+      else {
+        _ = command(.terminateThread(id: threadID))
+        rollbackMapping()
+        return .outOfMemory
       }
       guard command(.resumeThread(id: threadID)) == KERN_SUCCESS else {
         _ = command(.terminateThread(id: threadID))
@@ -163,10 +174,22 @@ extension CallContext: ThreadSpawnContext {
     }
     let threadID = state.nextThread
     state.nextThread &+= 1
+    let dispatchKey = DispatchKey(qos: UInt8(qos), readySince: 0, virtualStart: 0,
+      virtualDeadline: 0, classVirtualTime: 0, absoluteDeadline: 0, remainingBudget: 0,
+      threadId: threadID)
+    let taskPolicy: (kind: UInt32, periodNanos: UInt64, computationNanos: UInt64)
+    switch hostedSchedulingPolicy(dispatchKey) {
+    case .interactive: taskPolicy = (0, 0, 0)
+    case .realtime(let period, let computation): taskPolicy = (1, period, computation)
+    case .default: taskPolicy = (2, 0, 0)
+    case .background: taskPolicy = (3, 0, 0)
+    case .userInitiated: taskPolicy = (4, 0, 0)
+    case .utility: taskPolicy = (5, 0, 0)
+    }
     var schedulerReady = false
     let outcome = hosted.spawnThread(
       threadID: threadID, entry: entry, argument: argument,
-      stackSize: stackSize, guardSize: guardSize,
+      stackSize: stackSize, guardSize: guardSize, schedulingPolicy: taskPolicy,
       enroll: { sites, threads in state.hooks?.enroll(id, sites, threads) },
       beforeResume: {
         schedulerReady = state.scheduler.create(id: threadID, qos: UInt8(qos))

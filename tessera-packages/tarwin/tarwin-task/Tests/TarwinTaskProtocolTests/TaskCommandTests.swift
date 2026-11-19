@@ -16,6 +16,8 @@ import Testing
     (.suspendThread(id: 17), header(6) + word(17)),
     (.resumeThread(id: 18), header(7) + word(18)),
     (.terminateThread(id: 24), header(13) + word(24)),
+    (.setThreadPolicy(id: 25, policy: 1, periodNanos: 26, computationNanos: 13),
+      header(14) + word(25) + word(1) + word(26) + word(13)),
     (.terminate, header(8)),
     (.snapshot(address: 19, size: 20), header(9) + word(19) + word(20)),
     (.threadIdentity(id: 21), header(10) + word(21)),
@@ -57,6 +59,13 @@ import Testing
   #expect(tryDecode(header(11) + word(1) + word(TaskMemoryTransfer.maximumSize + 1)) == nil)
   #expect(tryDecode(header(12) + word(1) + word(3)) == nil)
   #expect(tryDecode(header(12) + word(1) + word(3) + [1, 2, 3, 4]) == nil)
+  #expect(tryDecode(header(14) + word(1) + word(6) + word(0) + word(0)) == nil)
+  #expect(tryDecode(header(14) + word(1) + word(0) + word(1) + word(0)) == nil)
+  #expect(tryDecode(header(14) + word(1) + word(1) + word(10) + word(0)) == nil)
+  #expect(tryDecode(header(14) + word(1) + word(1) + word(10) + word(11)) == nil)
+  var reserved = header(14) + word(1) + word(1) + word(10) + word(1)
+  reserved[20] = 1
+  #expect(tryDecode(reserved) == nil)
 }
 
 @Test func signedStatusWireBytes() {

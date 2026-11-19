@@ -4,12 +4,15 @@ import Foundation
 
 /// Tarwin scheduling intent translated to host QoS or time constraints.
 public enum HostSchedulingPolicy: Sendable {
-  case interactive, realtime(periodNanos: UInt64, computationNanos: UInt64), `default`, background
+  case interactive, userInitiated, `default`, utility, background,
+    realtime(periodNanos: UInt64, computationNanos: UInt64)
 
   func apply(to thread: pthread_t, state: inout th_scheduling_state) throws {
     let result: Int32
     switch self {
     case .interactive: result = th_apply_policy(thread, &state, 0, 0, 0)
+    case .userInitiated: result = th_apply_policy(thread, &state, 4, 0, 0)
+    case .utility: result = th_apply_policy(thread, &state, 5, 0, 0)
     case .realtime(let period, let computation):
       guard computation > 0, computation <= period else { throw HostError("realtime budget", code: EINVAL) }
       result = th_apply_policy(thread, &state, 1, period, computation)

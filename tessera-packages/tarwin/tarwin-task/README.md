@@ -26,6 +26,8 @@ Tarwin thread IDs and register values are u64 unless otherwise noted.
 | 10 | Thread identity | thread ID |
 | 11 | Read memory | address, size |
 | 12 | Write memory | address, size, inline bytes (if not staged) |
+| 13 | Terminate thread | thread ID |
+| 14 | Set thread policy | thread ID, policy (u32), reserved zero (u32), period nanoseconds, computation nanoseconds |
 
 The TLS field is a Tarwin virtual address, not a host register selector.
 On macOS 26.6.2, the task-side probe could write `TPIDR_EL0` but did not
@@ -52,6 +54,13 @@ thread ID (u64); failures have only the status payload. Pass the logical
 Tarwin thread ID to `SpawnedTask.threadIdentity(id:)` after creating the
 thread and before its first resume.
 `terminate` acknowledges before exiting; process exit is observed separately.
+Thread policy values are 0 user-interactive, 1 realtime time constraint,
+2 default, 3 background, 4 user-initiated and 5 utility. Non-realtime
+policies carry zero period and computation. A realtime policy requires a
+nonzero computation no larger than the period; both are scaled to Mach
+absolute-time units by the task host. Terminating a thread unregisters its
+gate slot and destroys its per-thread reply receive right, so rollback cannot
+exhaust the fixed thread table or leak a port per attempt.
 
 Live-memory transfers accept byte-aligned ranges of 1–1,048,576 bytes below
 the gate page in the task window. They follow the task map's current

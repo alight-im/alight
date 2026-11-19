@@ -6,7 +6,9 @@ public func hostedSchedulingPolicy(_ key: DispatchKey, periodNanos: UInt64 = 0) 
   switch key.effective() {
   case SchedClass.deadline:
     return .realtime(periodNanos: periodNanos, computationNanos: key.remainingBudget)
-  case SchedClass.interactive, SchedClass.initiated: return .interactive
+  case SchedClass.interactive: return .interactive
+  case SchedClass.initiated: return .userInitiated
+  case SchedClass.utility: return .utility
   case SchedClass.background, SchedClass.idle: return .background
   default: return .default
   }
