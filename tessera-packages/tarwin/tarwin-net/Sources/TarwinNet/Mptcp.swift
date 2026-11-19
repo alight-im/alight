@@ -45,15 +45,18 @@ public struct MpCapable: Equatable {
   public let senderKey: UInt64?
   public let receiverKey: UInt64?
   public let dataLevelLength: UInt16?
+  /// First-data checksum, present only when the wire option carries it.
+  public let dataChecksum: UInt16?
 
   public init(version: UInt8, flags: UInt8, senderKey: UInt64?, receiverKey: UInt64?,
-    dataLevelLength: UInt16?)
+    dataLevelLength: UInt16?, dataChecksum: UInt16? = nil)
   {
     self.version = version
     self.flags = flags
     self.senderKey = senderKey
     self.receiverKey = receiverKey
     self.dataLevelLength = dataLevelLength
+    self.dataChecksum = dataChecksum
   }
 
   /// Encode the option body (excluding kind/length) for the given packet
@@ -76,7 +79,11 @@ public struct MpCapable: Equatable {
       if role == .ackWithData, let dataLevelLength {
         body.append(UInt8(dataLevelLength >> 8))
         body.append(UInt8(truncatingIfNeeded: dataLevelLength))
-        if checksum { body += [0, 0] }
+        if checksum {
+          let sum = dataChecksum ?? 0
+          body.append(UInt8(sum >> 8))
+          body.append(UInt8(truncatingIfNeeded: sum))
+        }
       }
     }
     return body
@@ -102,18 +109,18 @@ public struct MpCapable: Equatable {
     var sender: UInt64?
     var receiver: UInt64?
     var length: UInt16?
+    var checksum: UInt16?
     if b.count >= 10 { sender = key(2) }
     if b.count >= 18 { receiver = key(10) }
     if b.count >= 20 {
       length = UInt16(b[18]) << 8 | UInt16(b[19])
       if b.count == 22 {
-        // Checksum octets: any value is wire-valid; integrity is the
-        // receiver's comparison, not a parse concern.
+        checksum = UInt16(b[20]) << 8 | UInt16(b[21])
       }
     }
     return MpCapable(
       version: version, flags: flags, senderKey: sender, receiverKey: receiver,
-      dataLevelLength: length)
+      dataLevelLength: length, dataChecksum: checksum)
   }
 }
 public enum MpCapableRole {

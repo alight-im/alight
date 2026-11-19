@@ -455,9 +455,10 @@ final class NetPumpAdoptionTests: XCTestCase {
   }
 
   /// SYN seq 500 with an MP_CAPABLE initiator offer.
-  private func capableSyn() -> TcpSegment {
+  private func capableSyn(checksum: Bool = false) -> TcpSegment {
     let body = MpCapable(
-      version: 1, flags: MpCapable.flagHmacSha256, senderKey: clientKey, receiverKey: nil,
+      version: 1, flags: MpCapable.flagHmacSha256 | (checksum ? MpCapable.flagChecksum : 0),
+      senderKey: clientKey, receiverKey: nil,
       dataLevelLength: nil
     ).encode(role: .syn, checksum: false)
     var options: [UInt8] = [30, UInt8(2 + body.count)] + body
@@ -505,6 +506,127 @@ final class NetPumpAdoptionTests: XCTestCase {
     }
     XCTAssertEqual(Array(segment.payload), [UInt8](repeating: 4, count: 80))
     XCTAssertTrue(segment.options.multipath.contains { $0.subtype == 2 })
+  }
+
+  func testCapableFirstDataTransfersToAdoptedSession() {
+    for checksum in [false, true] {
+      let pump = NetPump(capacity: 8)
+      pump.automaticSessions = true
+      _ = pump.addListener(makeListener())
+      let sink = Sink()
+      var accepted: UInt64?
+      XCTAssertTrue(pump.inputListening(
+        capableSyn(checksum: checksum), path: outPath(), interface: 7, epoch: 9, at: 100,
+        permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+        accept: { first, _ in accepted = first }, publish: { sink.publish($0) }))
+      let payload: [UInt8] = [1, 2, 3, 4, 5]
+      let firstDsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1
+      let sum = checksum
+        ? mpDssChecksum(dsn: firstDsn, subflowSequence: 1, dataLevelLength: 5, payload: payload)
+        : nil
+      let body = MpCapable(
+        version: 1, flags: MpCapable.flagHmacSha256 | (checksum ? MpCapable.flagChecksum : 0),
+        senderKey: clientKey, receiverKey: serverKey, dataLevelLength: 5, dataChecksum: sum
+      ).encode(role: .ackWithData, checksum: checksum)
+      var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+      while options.count % 4 != 0 { options.append(1) }
+      let firstData = tcpSegment(wire(501, payload, flags: 16, options: options, ack: 78, window: 60000))!
+      XCTAssertTrue(pump.inputListening(
+        firstData, path: outPath(), interface: 7, epoch: 9, at: 200,
+        permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+        accept: { first, _ in accepted = first }, publish: { sink.publish($0) }))
+      guard let connection = accepted, let session = pump.sessionFor(connection: connection)
+      else { return XCTFail("no session adoption") }
+      XCTAssertEqual(pump.sessionReadable(session), payload.count)
+      XCTAssertEqual(pump.readSession(session, upTo: 100), payload)
+      XCTAssertTrue(pump.input(firstData, at: 201))
+      XCTAssertEqual(pump.sessionReadable(session), 0)
+      sink.packets.removeAll()
+      XCTAssertTrue(pump.pump(connection, at: 202) { sink.publish($0) })
+      guard let ack = sink.packets.last.flatMap({ tcpSegment($0.bytes) }),
+        let option = ack.options.multipath.first(where: { $0.subtype == 2 }),
+        let dss = DssOption.decode(option.body, checksumNegotiated: checksum)
+      else { return XCTFail("no Data ACK") }
+      XCTAssertEqual(dss.dataAck, firstDsn &+ UInt64(payload.count))
+    }
+  }
+
+  func testCapableIncompleteFirstMappingDoesNotAdvanceTcp() {
+    let pump = NetPump(capacity: 8)
+    pump.automaticSessions = true
+    _ = pump.addListener(makeListener())
+    var accepted: UInt64?
+    XCTAssertTrue(pump.inputListening(
+      capableSyn(), path: outPath(), interface: 7, epoch: 9, at: 100,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { first, _ in accepted = first }, publish: { _ in true }))
+    let body = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: clientKey,
+      receiverKey: serverKey, dataLevelLength: 3
+    ).encode(role: .ackWithData, checksum: false)
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let partial = tcpSegment(wire(501, [1, 2], flags: 16, options: options, ack: 78, window: 60000))!
+    XCTAssertTrue(pump.inputListening(
+      partial, path: outPath(), interface: 7, epoch: 9, at: 200,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { first, _ in accepted = first }, publish: { _ in true }))
+    guard let connection = accepted, let session = pump.sessionFor(connection: connection)
+    else { return XCTFail("no session adoption") }
+    XCTAssertEqual(pump.sessionReadable(session), 0)
+    let complete = tcpSegment(wire(501, [1, 2, 3], flags: 16, options: options, ack: 78, window: 60000))!
+    XCTAssertTrue(pump.input(complete, at: 201))
+    XCTAssertEqual(pump.readSession(session, upTo: 10), [1, 2, 3])
+  }
+
+  func testCapableFirstDataChecksumFailuresDoNotDeliver() {
+    for missing in [false, true] {
+      let pump = NetPump(capacity: 8)
+      pump.automaticSessions = true
+      _ = pump.addListener(makeListener())
+      var accepted: UInt64?
+      XCTAssertTrue(pump.inputListening(
+        capableSyn(checksum: true), path: outPath(), interface: 7, epoch: 9, at: 100,
+        permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+        accept: { first, _ in accepted = first }, publish: { _ in true }))
+      let payload: [UInt8] = [1, 2, 3]
+      let firstDsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1
+      let wrong = mpDssChecksum(
+        dsn: firstDsn, subflowSequence: 1, dataLevelLength: 3, payload: payload) ^ 1
+      let body = MpCapable(
+        version: 1, flags: MpCapable.flagHmacSha256 | MpCapable.flagChecksum,
+        senderKey: clientKey, receiverKey: serverKey, dataLevelLength: 3,
+        dataChecksum: missing ? nil : wrong
+      ).encode(role: .ackWithData, checksum: !missing)
+      var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+      while options.count % 4 != 0 { options.append(1) }
+      let bad = tcpSegment(wire(501, payload, flags: 16, options: options, ack: 78, window: 60000))!
+      XCTAssertTrue(pump.inputListening(
+        bad, path: outPath(), interface: 7, epoch: 9, at: 200,
+        permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+        accept: { first, _ in accepted = first }, publish: { _ in true }))
+      guard let connection = accepted, let session = pump.sessionFor(connection: connection)
+      else { return XCTFail("no session adoption") }
+      XCTAssertEqual(pump.sessionReadable(session), 0)
+      XCTAssertFalse(pump.pump(connection, at: 201) { _ in false })
+      let sink = Sink()
+      XCTAssertTrue(pump.pump(connection, at: 202) { sink.publish($0) })
+      guard let response = sink.packets.first.flatMap({ tcpSegment($0.bytes) })
+      else { return XCTFail("no error response") }
+      if missing {
+        guard let option = response.options.multipath.first(where: { $0.subtype == 8 }),
+          let reset = MpTcpRst.decode(option.body)
+        else { return XCTFail("missing protocol reset") }
+        XCTAssertEqual(response.flags & 4, 4)
+        XCTAssertEqual(reset.reason, 1)
+      } else {
+        guard let option = response.options.multipath.first(where: { $0.subtype == 6 }),
+          let failure = MpFail.decode(option.body)
+        else { return XCTFail("missing MP_FAIL") }
+        XCTAssertEqual(response.flags & 4, 0)
+        XCTAssertEqual(failure.dataSequence, firstDsn)
+      }
+    }
   }
 
   func testPlainAcceptAdoptsNothing() {
