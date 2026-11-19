@@ -280,6 +280,7 @@ public final class MemoryComposition {
   public func noteMapped(_ koid: UInt64, bytes: UInt64) {
     guard let slot = binding(forKoid: koid) else { return }
     bindings[slot].everMapped = true
+    objects.noteMapping(bindings[slot].object)
     bindings[slot].mappedBytes = bindings[slot].mappedBytes > UInt64.max - bytes
       ? UInt64.max : bindings[slot].mappedBytes + bytes
   }
@@ -288,12 +289,13 @@ public final class MemoryComposition {
   public func notePrivateMapping(_ koid: UInt64) {
     guard let slot = binding(forKoid: koid) else { return }
     bindings[slot].everMapped = true
+    objects.noteMapping(bindings[slot].object)
   }
 
   /// Whether a mapping of this source has ever been published.
   public func hasEverBeenMapped(_ koid: UInt64) -> Bool {
     guard let slot = binding(forKoid: koid) else { return false }
-    return bindings[slot].everMapped
+    return bindings[slot].everMapped || objects.hasEverBeenMapped(bindings[slot].object)
   }
 
   public func noteUnmapped(_ koid: UInt64, bytes: UInt64) {

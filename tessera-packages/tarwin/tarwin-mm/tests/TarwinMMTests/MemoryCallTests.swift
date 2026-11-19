@@ -1004,6 +1004,57 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(shared.status, 0)
   }
 
+  func testCachePolicyFollowsSharedBackingAndSeparatesCowFrames() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page: UInt64 = 4096
+    let source = invoke(&provider, TarwinCall.memoryCreate, [page, 0])
+    context.flatMemoryBox.bytes[0x100] = 0x5a
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryWrite, [source.first, 0, 0x100, 1]).status, 0)
+    let shared = invoke(&provider, TarwinCall.memorySlice, [source.first, 0, page, 0])
+    let copy = invoke(&provider, TarwinCall.memorySlice, [source.first, 0, page, 1])
+    XCTAssertEqual(shared.status, 0)
+    XCTAssertEqual(copy.status, 0)
+    guard let sourceKoid = context.koidByHandle[source.first],
+      let sharedKoid = context.koidByHandle[shared.first],
+      let copyKoid = context.koidByHandle[copy.first],
+      let sourceObject = context.memory.object(forKoid: sourceKoid),
+      let sharedObject = context.memory.object(forKoid: sharedKoid),
+      let copyObject = context.memory.object(forKoid: copyKoid)
+    else {
+      XCTFail("objects")
+      return
+    }
+    XCTAssertTrue(context.memory.objects.setMemoryTag(sourceObject, page: 0, granule: 0, tag: 5))
+    XCTAssertEqual(context.memory.objects.pageDebugState(sourceObject, page: 0)?.shared, true)
+    let copyMap = invoke(&provider, TarwinCall.memoryMap, [copy.first, 0, page, 1, 0, (UInt64(1) << 43) + 8 * page])
+    XCTAssertEqual(copyMap.status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memorySetCachePolicy, [shared.first, 1]).status, 0)
+    XCTAssertEqual(context.memory.objects.info(sourceObject)?.cachePolicy, .writeCombining)
+    XCTAssertEqual(context.memory.objects.info(sharedObject)?.cachePolicy, .writeCombining)
+    XCTAssertEqual(context.memory.objects.info(copyObject)?.cachePolicy, .writeBack)
+    XCTAssertEqual(context.memory.objects.pageDebugState(sourceObject, page: 0)?.shared, false)
+    XCTAssertEqual(context.memory.objects.memoryTag(sourceObject, page: 0, granule: 0), 5)
+    XCTAssertEqual(context.memory.objects.memoryTag(copyObject, page: 0, granule: 0), 5)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [copy.first, 0, 0x200, 1]).status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x200], 0x5a)
+    let mapped = invoke(&provider, TarwinCall.memoryMap, [shared.first, 0, page, 1, 0, UInt64(1) << 43])
+    XCTAssertEqual(mapped.status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [mapped.first, page]).status, 0)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memorySetCachePolicy, [source.first, 0]).status,
+      syscallStatus(22, 1))
+    let later = invoke(&provider, TarwinCall.memorySlice, [source.first, 0, page, 0])
+    XCTAssertEqual(later.status, 0)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memorySetCachePolicy, [later.first, 0]).status,
+      syscallStatus(22, 1))
+  }
+
   func testPrivateMappingPermanentlyClosesCachePolicyGate() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext() else {
