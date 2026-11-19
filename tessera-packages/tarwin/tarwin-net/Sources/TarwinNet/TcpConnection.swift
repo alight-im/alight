@@ -381,6 +381,10 @@ public struct TcpConnection: ~Copyable {
     state = .established
     clock = now
     cubic = CubicControl(initialSegments: 2)!
+    if peer.fastOpenAcceptedBytes > 0 {
+      rx.acceptInitialContiguous(Array(peer.payload.prefix(peer.fastOpenAcceptedBytes)))
+    }
+    lastAckSent = rx.acknowledgement.next
     armPassiveMultipath()
   }
   public var readable: Int { state == .reset || state == .timedOut ? 0 : rx.readable }
