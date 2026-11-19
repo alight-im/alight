@@ -70,6 +70,13 @@ private struct ImageFixture {
 }
 
 final class ELFTests: XCTestCase {
+  func testRejectsWrappingImageSnapshot() {
+    let wrapping = UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: 4096)
+    XCTAssertNil(inspectELF(
+      wrapping, target: ElfMachine.x64, addressLimit: 0x10000,
+      finalized: false, requiresEntry: true))
+  }
+
   func testSigningMessagePreflightsOutputAndAliasing() throws {
     var file = ImageFixture(ElfMachine.x64, finalizer: false)
     let image = try XCTUnwrap(file.inspect(ElfMachine.x64))
