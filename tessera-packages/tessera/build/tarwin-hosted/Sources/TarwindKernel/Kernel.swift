@@ -41,6 +41,17 @@ final class KernelState: @unchecked Sendable {
   /// suspend, so one fire clock serves both honestly.
   let timerTable: UnsafeMutablePointer<TarwinIPCObservers.TimerTable>
   var timerClocks: [UInt64: UInt64] = [:]
+  /// Async object-signal waiters, one small FIFO per observed object, vended
+  /// lazily by the lane registry (TarwinIPCObservers). Rearm events are
+  /// deferred here because re-evaluation takes port locks and must not run
+  /// inside the withQueue scope that produced the event.
+  let signalRegistry: UnsafeMutablePointer<TarwinIPCObservers.SignalRegistry>
+  var pendingRearms: [(UInt64, TarwinIPC.PortOperation)] = []
+  var pendingObserverCancels: [(UInt64, UInt64, TarwinIPC.PortOperation)] = []
+  var pendingSignalNotifications: [UInt64] = []
+  /// (port koid, object koid, operation) — observers disarmed by a closing
+  /// destination port, deferred out of the close's queue scope.
+  var pendingPortDisarms: [(UInt64, UInt64, TarwinIPC.PortOperation)] = []
   var schedulerHeart: SchedulerHeart<HostedSchedulerMachine>
   var worker: HostThread?
   var tick: HostEventToken?
@@ -92,6 +103,10 @@ final class KernelState: @unchecked Sendable {
       identity: 1, domain: .monotonic, wakesSystem: false)!)
     timerTable = arena.store(TarwinIPCObservers.TimerTable(
       storage: arena.initialized(TarwinIPCObservers.TimerSlot(), count: 64)))
+    signalRegistry = arena.store(TarwinIPCObservers.SignalRegistry(
+      entries: arena.initialized(TarwinIPCObservers.ObserverSlot(), count: 64 * 8),
+      index: arena.initialized(TarwinIPCObservers.SignalRegistry.Entry(), count: 64),
+      observers: arena.uninitialized(TarwinIPCObservers.SignalObservers.self, count: 64))!)
     networkWorker = NetWorker(capacity: 1024, interface: 1, epoch: 1) {
       (UInt32.random(in: UInt32.min...UInt32.max), nil)
     }
@@ -199,6 +214,7 @@ final class KernelState: @unchecked Sendable {
     var ports = KernelSignalPorts(state: self)
     timerTable.pointee.fireDue(time.monotonic, ports: &ports)
     _ = schedulerHeart.dispatch(now: time.monotonic)
+    drainRearmEvents()
     drainRetired()
   }
 
@@ -257,6 +273,43 @@ final class KernelState: @unchecked Sendable {
     for wait in matches {
       _ = objectWaits.pointee.finish(wait.ticket, reason: .woken, change: { changed($0) })
     }
+    var ports = KernelSignalPorts(state: self)
+    signalRegistry.pointee.changed(object.pointee.koid, at: now().monotonic, ports: &ports)
+  }
+
+  /// Replay deferred rearm events outside every port scope: each re-evaluates
+  /// one repeating observer after its MORE packet was consumed.
+  func drainRearmEvents() {
+    while !pendingSignalNotifications.isEmpty || !pendingObserverCancels.isEmpty
+      || !pendingRearms.isEmpty || !pendingPortDisarms.isEmpty
+    {
+      while !pendingSignalNotifications.isEmpty {
+        let koid = pendingSignalNotifications.removeFirst()
+        if let header = headers.first(where: { $0.pointee.koid == koid }) {
+          notify(UnsafePointer(header))
+        }
+      }
+      while !pendingPortDisarms.isEmpty {
+        let (port, source, op) = pendingPortDisarms.removeFirst()
+        signalRegistry.pointee.portClosed(source, op: op, port: port)
+      }
+      while !pendingObserverCancels.isEmpty {
+        let (port, source, op) = pendingObserverCancels.removeFirst()
+        var ports = KernelSignalPorts(state: self)
+        signalRegistry.pointee.cancelled(source, op: op, port: port, at: now().monotonic, ports: &ports)
+      }
+      while !pendingRearms.isEmpty {
+      let (portKoid, op) = pendingRearms.removeFirst()
+      guard let port = portObjects[portKoid] else { continue }
+      var notifications = KernelPortNotifications(state: self)
+      let source = port.pointee.withQueue(notify: { notifications.portEvent($0) }) {
+        $0.source(of: op)
+      }
+      guard let koid = source else { continue }
+      var ports = KernelSignalPorts(state: self)
+      signalRegistry.pointee.consumed(koid, op: op, port: portKoid, at: now().monotonic, ports: &ports)
+      }
+    }
   }
 
   func invalidate(_ name: UInt64, process: TarwindProcessID) {
@@ -269,6 +322,8 @@ final class KernelState: @unchecked Sendable {
   func drainRetired() {
     while !retired.isEmpty {
       let object = retired.removeLast()
+      var observerPorts = KernelSignalPorts(state: self)
+      signalRegistry.pointee.destroy(object.pointee.koid, at: now().monotonic, ports: &observerPorts)
       if let event = eventObjects[object.pointee.koid] {
         event.pointee.destroy(object, notify: { notify($0) })
       }
@@ -279,7 +334,12 @@ final class KernelState: @unchecked Sendable {
         networkWorker.destroyEndpoint(koid: object.pointee.koid)
       }
       if let port = portObjects.removeValue(forKey: object.pointee.koid) {
-        port.pointee.withQueue(notify: { _ in }) { $0.close() }
+        let portKoid = object.pointee.koid
+        port.pointee.withQueue(notify: { _ in }) {
+          $0.close(disarmSignal: { source, op in
+            pendingPortDisarms.append((portKoid, source, op))
+          })
+        }
       }
       if object.pointee.kind == TarwinKind.timer {
         var ports = KernelSignalPorts(state: self)
@@ -294,6 +354,7 @@ final class KernelState: @unchecked Sendable {
       }.map { $0.key }
       for thread in deadThreads { threadObjects.removeValue(forKey: thread) }
     }
+    drainRearmEvents()
   }
 
   /// Complete a safe-thread-exit transition while the kernel lock is already

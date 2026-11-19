@@ -11,12 +11,17 @@ struct KernelPortNotifications: PortNotifications {
   mutating func portEvent(_ event: PortQueueEvent) {
     switch event {
     case .readiness(let koid, _):
-      if let header = state.headers.first(where: { $0.pointee.koid == koid }) {
-        state.notify(UnsafePointer(header))
-      }
+      // This event is delivered inside the producing port's queue scope, and
+      // notify can now evaluate async observers — which take destination port
+      // locks, possibly this same port's. Defer by koid; the drain re-resolves
+      // the header so a retired object is skipped rather than dereferenced.
+      state.pendingSignalNotifications.append(koid)
     case .ringFailed(let koid, let code):
       state.host.console("port \(koid) completion ring failed: \(code)")
-    case .rearm, .notifyPeer, .scheduleTurn:
+    case .rearm(let port, let op):
+      // Re-evaluation takes port locks; defer it past the producing scope.
+      state.pendingRearms.append((port, op))
+    case .notifyPeer, .scheduleTurn:
       break
     }
   }
@@ -26,9 +31,14 @@ struct KernelPortNotifications: PortNotifications {
     }
   }
   mutating func scheduleCancel(port: UInt64, source: UInt64, operation: PortOperation) {
-    // Reserved in-port operations are cancelled by CompletionPort itself. The
-    // endpoint worker's non-reserved operations are cancelled through
-    // NetWorker.cancelOperations by the port-cancel composition path.
+    // Async observers reserve their operations in the destination port: a
+    // user-initiated portCancel must withdraw the waiter, not just complete
+    // the operation. Endpoint operations route to the network worker instead
+    // (NetWorker.cancelOperations in the port-cancel composition path). This
+    // callback runs inside the cancelled port's queue scope, so the observer
+    // withdrawal — which takes port locks — is deferred like rearm events.
+    guard state.signalRegistry.pointee.lookup(source) != nil else { return }
+    state.pendingObserverCancels.append((port, source, operation))
   }
 }
 
