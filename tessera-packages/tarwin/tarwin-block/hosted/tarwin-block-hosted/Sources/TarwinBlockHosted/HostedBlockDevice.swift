@@ -1,4 +1,9 @@
+#if os(macOS)
 import Darwin
+#else
+import CHostBlockLinux
+import Glibc
+#endif
 
 public enum HostedDiskError: Error, Equatable {
   case exists, notFound, locked, badGeometry, io(Int32)
@@ -36,7 +41,11 @@ public final class HostedBlockDevice: @unchecked Sendable {
     guard blocks >= 4, blocks <= UInt64(Int64.max) / UInt64(blockBytes) else {
       throw HostedDiskError.badGeometry
     }
+    #if os(macOS)
     let fd = Darwin.open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
+    #else
+    let fd = Glibc.open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
+    #endif
     guard fd >= 0 else { throw errno == EEXIST ? HostedDiskError.exists : .io(errno) }
     guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
       close(fd)
@@ -55,7 +64,11 @@ public final class HostedBlockDevice: @unchecked Sendable {
 
   /// Opens an existing image. Its size must be a whole number of blocks.
   public static func open(path: String, readOnly: Bool = false) throws -> HostedBlockDevice {
+    #if os(macOS)
     let fd = Darwin.open(path, (readOnly ? O_RDONLY : O_RDWR) | O_CLOEXEC | O_NOFOLLOW)
+    #else
+    let fd = Glibc.open(path, (readOnly ? O_RDONLY : O_RDWR) | O_CLOEXEC | O_NOFOLLOW)
+    #endif
     guard fd >= 0 else { throw errno == ENOENT ? HostedDiskError.notFound : .io(errno) }
     guard flock(fd, (readOnly ? LOCK_SH : LOCK_EX) | LOCK_NB) == 0 else {
       close(fd)
@@ -114,9 +127,13 @@ public final class HostedBlockDevice: @unchecked Sendable {
     guard !readOnly, count > 0, count <= UInt64(Int.max / Self.blockBytes),
       let off = range(block, Int(count) * Self.blockBytes)
     else { return false }
+    #if os(macOS)
     var arg = fpunchhole_t(fp_flags: 0, reserved: 0, fp_offset: off,
       fp_length: off_t(count) * off_t(Self.blockBytes))
     if fcntl(fd, F_PUNCHHOLE, &arg) == 0 { return true }
+    #else
+    if tarwin_punch_hole(fd, off, off_t(count) * off_t(Self.blockBytes)) == 0 { return true }
+    #endif
     return zeroFill(block, count: count)
   }
 
@@ -131,14 +148,20 @@ public final class HostedBlockDevice: @unchecked Sendable {
   }
 
   static func fullSync(_ fd: Int32) -> Bool {
+    #if os(macOS)
     if fcntl(fd, F_FULLFSYNC) == 0 { return true }
+    #endif
     return fsync(fd) == 0
   }
 
   private static func syncDirectory(of path: String) {
     guard let slash = path.lastIndex(of: "/") else { return }
     let dir = slash == path.startIndex ? "/" : String(path[..<slash])
+    #if os(macOS)
     let d = Darwin.open(dir, O_RDONLY | O_CLOEXEC)
+    #else
+    let d = Glibc.open(dir, O_RDONLY | O_CLOEXEC)
+    #endif
     if d >= 0 {
       _ = fullSync(d)
       close(d)

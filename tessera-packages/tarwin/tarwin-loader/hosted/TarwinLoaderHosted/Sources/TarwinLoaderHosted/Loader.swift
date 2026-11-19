@@ -1,4 +1,6 @@
+#if os(macOS)
 import CryptoKit
+#endif
 import Foundation
 import TarwinLoader
 import TarwinMMHosted

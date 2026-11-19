@@ -1,4 +1,8 @@
+#if os(macOS)
 import Darwin
+#else
+import Glibc
+#endif
 import Synchronization
 import TarwinFsWire
 import TarwinReadOnlyFS
@@ -156,7 +160,14 @@ public final class HostFolderVolume: @unchecked Sendable {
     defer { closedir(d) }
     var out: [[UInt8]] = []
     while let e = readdir(d) {
+      #if os(macOS)
       let n = withUnsafeBytes(of: e.pointee.d_name) { Array($0.prefix(Int(e.pointee.d_namlen))) }
+      #else
+      let name = withUnsafeBytes(of: e.pointee.d_name) {
+        String(cString: $0.bindMemory(to: CChar.self).baseAddress!)
+      }
+      let n = Array(name.utf8)
+      #endif
       guard Self.validName(n), e.pointee.d_type != DT_LNK else { continue }
       out.append(n)
     }
@@ -312,14 +323,17 @@ public final class HostFolderVolume: @unchecked Sendable {
       let fd = r.op == .sync || path.isEmpty ? dup(rootFD) : openFile(path, O_RDONLY)
       guard fd >= 0 else { return (Self.status(errno), 0) }
       defer { close(fd) }
-      return fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 ? (.ok, 0) : (.io, 0)
+      #if os(macOS)
+      if fcntl(fd, F_FULLFSYNC) == 0 { return (.ok, 0) }
+      #endif
+      return fsync(fd) == 0 ? (.ok, 0) : (.io, 0)
 
     case .statFileSystem:
       guard r.input == 0, r.offset == 0, r.outputBytes >= 16 else { return (.invalid, 0) }
-      var s = statfs()
-      guard fstatfs(rootFD, &s) == 0 else { return (.io, 0) }
-      let bs = UInt64(s.f_bsize)
-      return reply(le(s.f_blocks * bs) + le(s.f_bavail * bs))
+      var s = statvfs()
+      guard fstatvfs(rootFD, &s) == 0 else { return (.io, 0) }
+      let bs = UInt64(s.f_frsize != 0 ? s.f_frsize : s.f_bsize)
+      return reply(le(UInt64(s.f_blocks) * bs) + le(UInt64(s.f_bavail) * bs))
 
     default:
       return (.unsupported, 0)

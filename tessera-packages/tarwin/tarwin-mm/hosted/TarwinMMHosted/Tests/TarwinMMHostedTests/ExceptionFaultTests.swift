@@ -1,3 +1,4 @@
+#if os(macOS)
 import Darwin
 import Dispatch
 import Foundation
@@ -159,3 +160,4 @@ private final class FaultSink: HostExceptionSink, @unchecked Sendable {
   } while DispatchTime.now() < deadline
   #expect(value == 42)
 }
+#endif

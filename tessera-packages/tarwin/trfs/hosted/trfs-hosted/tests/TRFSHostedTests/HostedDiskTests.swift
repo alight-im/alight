@@ -1,4 +1,8 @@
+#if os(macOS)
 import Darwin
+#else
+import Glibc
+#endif
 import TRFS
 import TarwinBlockHosted
 import XCTest
