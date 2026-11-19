@@ -200,9 +200,35 @@ Update at sequence 683 — the copy-mode ceiling is reached, deliberately:
   mechanism the backend lacks; Linger, BindToInterface, TcpFastOpen,
   ReceiveErrorQueue, DualStack likewise (no mechanism).
 
+Update at sequence 699 — readiness and cancellation closed:
+
+- endpointSignals(koid) computes §3.4 READABLE/WRITABLE/peerClosed from
+  live state: listeners readable on queued promotions (proven to queue
+  before any accept posts), streams readable on data or end-of-stream,
+  writable exactly when write() would accept, datagrams readable on
+  queued messages; terminal stream states raise peerClosed.
+- the pass loop renders transitions automatically through the
+  signalSink hook — object-layer integration applies them to headers
+  with updateSignals; the worker never touches object headers.
+  waitAsync consumers are thereby served: the signal model is the
+  spec's entire readiness mechanism.
+- Port.cancel(port, key) integration surface: operations carry their
+  (port, key), cancelOperations matches exactly and completes
+  Cancelled once, non-matching keys untouched.
+- ephemeral connect tuples are real claims with scanning allocation;
+  conflicts return AddressInUse.
+- MulticastLoop enforced on looped copies (the looped signal threaded
+  through demux — wire frames never suppressed); multicast datagrams
+  replicate to every joined endpoint; ICMP errors never answer
+  multicast or broadcast destinations per RFC 1122 §3.2.2.
+- send after write shutdown completes PeerClosed instead of pending
+  forever (data after FIN is forbidden).
+- UDP-connected endpoints expose the peer tuple and Connected state
+  in EndpointInfo.
+
 REMAINING:
 - tarwind/kernel registration of the provider against real process
-  execution, handle tables and port rings — integration outside tarwin-net
-- waitAsync readiness (READABLE/WRITABLE) is tarwin-object territory:
-  endpoint objects must participate in the object-level signal model,
-  spec-level design needed before wiring.
+  execution, handle tables and port rings — integration outside
+  tarwin-net. Everything the registration needs is now composed:
+  the provider seam, the signal sink, the cancellation surface and
+  the pass loop are the complete integration surface.
