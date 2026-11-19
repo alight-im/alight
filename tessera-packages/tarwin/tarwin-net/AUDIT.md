@@ -49,6 +49,10 @@ within each section.
    on the first subflow with table-driven mappings (retransmissions
    rebind), DATA_FIN lifecycle, and windowed 32/64-bit expansion. MP_JOIN
    handshakes validate HMAC both directions on active and passive sides;
+   a missing or invalid active SYN/ACK proof schedules a retryable
+   MPTCP-specific RST. MP_JOIN still lacks reliable third-ACK
+   confirmation and retransmission, and passive rejection does not yet
+   send the required RST for unknown tokens or invalid proofs.
    `MpSession`/`MpSessionRegistry` correlate tokens to keys. `MpScheduler`
    binds the send plane to subflows with scheduler-assigned nonlinear
    mappings verified on wire, RFC 6356 LIA coupled windows driving
