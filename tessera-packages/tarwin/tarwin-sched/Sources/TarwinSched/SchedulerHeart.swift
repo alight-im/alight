@@ -169,12 +169,14 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     return true
   }
 
-  /// Revoke a loan, switching only when its receiver is still running.
+  /// Revoke a loan; a blocked receiver returns the now-runnable caller.
   @discardableResult
   public mutating func revoke(_ loan: BootstrapCPU.Donation, now: UInt64) -> Bool {
     let old = cpu.running
+    let blocked = cpu.blocked(loan)
     guard cpu.revoke(loan, now: now) else { return false }
-    _ = performSwitch(from: old, to: cpu.running)
+    let next = blocked ? cpu.select(now: now) : cpu.running
+    _ = performSwitch(from: old, to: next)
     return true
   }
 

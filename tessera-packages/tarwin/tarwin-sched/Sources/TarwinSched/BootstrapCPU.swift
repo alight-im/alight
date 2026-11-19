@@ -237,11 +237,22 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   public mutating func wake(_ id: UInt64, now: UInt64) -> Bool {
-    guard let i = find(id), slots[i].state == .suspended || slots[i].state == .sleeping,
+    guard let i = executorSlot(id), slots[i].state == .suspended || slots[i].state == .sleeping,
       account(now)
     else { return false }
     makeReady(i, now: now)
     return true
+  }
+
+  private mutating func executorSlot(_ id: UInt64) -> Int? {
+    guard let i = find(id) else { return nil }
+    if slots[i].state == .serving {
+      for source in slots.indices where slots[source].executor == UInt8(i) {
+        return source
+      }
+      return nil
+    }
+    return slots[i].executor == .max ? i : nil
   }
 
   private mutating func makeReady(_ i: Int, now: UInt64) {
@@ -400,7 +411,7 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   public mutating func sleepRunning(now: UInt64) -> Bool {
-    guard let i = active, slots[i].executor == .max, account(now) else { return false }
+    guard let i = active, account(now) else { return false }
     weights[Int(effectiveClass(i))] -= slots[i].weight
     deschedule(i, now: now)
     slots[i].state = .sleeping
@@ -411,7 +422,7 @@ public struct BootstrapCPU: ~Copyable {
   /// while another logical thread is the incumbent; native CPUs use this with
   /// their running thread and get exactly sleepRunning's transition.
   public mutating func sleep(_ id: UInt64, now: UInt64) -> Bool {
-    guard let i = find(id), slots[i].executor == .max,
+    guard let i = executorSlot(id),
       slots[i].state == .ready || slots[i].state == .running, account(now)
     else { return false }
     weights[Int(effectiveClass(i))] -= slots[i].weight
@@ -536,6 +547,7 @@ extension BootstrapCPU {
 
   public mutating func waitForService(_ service: UInt64, now: UInt64) -> Receiver? {
     guard identity != 0, service != 0, receiveEpoch != .max, let i = active,
+      slots[i].executor == .max,
       sleepRunning(now: now)
     else { return nil }
     receiveEpoch += 1
@@ -580,7 +592,16 @@ extension BootstrapCPU {
 
   private mutating func restore(_ loan: Donation, now: UInt64) {
     slots[loan.source].executor = .max
-    makeReady(loan.receiver.slot, now: now)
+    if slots[loan.source].state == .sleeping {
+      slots[loan.receiver.slot].state = .sleeping
+      makeReady(loan.source, now: now)
+    } else {
+      makeReady(loan.receiver.slot, now: now)
+    }
+  }
+
+  mutating func blocked(_ loan: Donation) -> Bool {
+    outstanding(loan) && slots[loan.source].state == .sleeping
   }
 
   public mutating func reply(_ loan: Donation, now: UInt64, deliver: () -> Bool) -> Bool {
