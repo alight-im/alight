@@ -600,6 +600,56 @@ final class MemoryObjectTests: XCTestCase {
     XCTAssertEqual(call(kernel, process, TarwinCall.memorySetCachePolicy, [later.first, 0]).code, 22)
   }
 
+  func testDiscardableLockReportsWholeObjectLoss() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-discardable")
+    let memory = call(kernel, process, TarwinCall.memoryCreate, [2 * page, 8])
+    XCTAssertEqual(memory.code, 0)
+    let data = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 1))
+    data.withUnsafeMutableBytes { $0[0] = 0x5a }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite, [memory.first, 0, data.address, 1]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite, [memory.first, page, data.address, 1]).code, 0)
+    let info = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 48))
+    XCTAssertEqual(call(kernel, process, TarwinCall.objectInfo,
+      [memory.first, UInt64(TarwinKind.memory), 1, info.address, 48]).code, 0)
+    let koid = info.withUnsafeMutableBytes { $0.load(fromByteOffset: 24, as: UInt64.self) }
+    let object = try XCTUnwrap(kernel.state.lock.withLock {
+      kernel.state.memoryComposition.object(forKoid: koid)
+    })
+    let pinned = kernel.state.lock.withLock {
+      kernel.state.memoryComposition.objects.pin(object, pageRange: 0..<1)
+    }
+    XCTAssertTrue(pinned)
+    let pinnedDiscard = kernel.state.lock.withLock {
+      kernel.state.memoryComposition.objects.discardVolatile(object)
+    }
+    XCTAssertEqual(pinnedDiscard, 0)
+    let survived = call(kernel, process, TarwinCall.memoryLock, [memory.first])
+    XCTAssertEqual(survived.code, 0)
+    XCTAssertEqual(survived.first, 1)
+    data.withUnsafeMutableBytes { $0[0] = 0 }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [memory.first, page, data.address, 1]).code, 0)
+    data.withUnsafeMutableBytes { XCTAssertEqual($0[0], 0x5a) }
+    let unpinned = kernel.state.lock.withLock {
+      kernel.state.memoryComposition.objects.unpin(object, pageRange: 0..<1)
+    }
+    XCTAssertTrue(unpinned)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryUnlock, [memory.first]).code, 0)
+    let discarded = kernel.state.lock.withLock {
+      kernel.state.memoryComposition.objects.discardVolatile(object)
+    }
+    XCTAssertEqual(discarded, 2)
+    let lost = call(kernel, process, TarwinCall.memoryLock, [memory.first])
+    XCTAssertEqual(lost.code, 0)
+    XCTAssertEqual(lost.first, 0)
+    for offset in [UInt64(0), page] {
+      data.withUnsafeMutableBytes { $0[0] = 0xff }
+      XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [memory.first, offset, data.address, 1]).code, 0)
+      data.withUnsafeMutableBytes { XCTAssertEqual($0[0], 0) }
+    }
+  }
+
   func testDecommitRequiresBackingWriteAuthority() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }

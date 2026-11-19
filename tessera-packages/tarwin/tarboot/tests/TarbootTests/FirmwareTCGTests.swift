@@ -10,6 +10,24 @@ import Testing
   nonisolated(unsafe) private var failAt: UInt8 = 0
   nonisolated(unsafe) private var calls: [UInt8] = []
 
+  @Test func firmwareConfigurationTablesUseCheckedExtents() {
+    let count = 4097
+    var tables = [UInt64](repeating: 0, count: count * 3)
+    tables[(count - 1) * 3] = 0x41a5_f19c_b1b6_21d5
+    tables[(count - 1) * 3 + 1] = 0xe0aa_692c_15d9_0b83
+    tables[(count - 1) * 3 + 2] = 0x8000
+    var system = [UInt64](repeating: 0, count: 15)
+    tables.withUnsafeBytes { entries in
+      system.withUnsafeMutableBytes { header in
+        header.storeBytes(of: entries.baseAddress!, toByteOffset: 112, as: UnsafeRawPointer.self)
+        header.storeBytes(of: UInt(count), toByteOffset: 104, as: UInt.self)
+        #expect(tableLocations(header.baseAddress!)?.deviceTree == 0x8000)
+        header.storeBytes(of: UInt(Int.max / 24) + 1, toByteOffset: 104, as: UInt.self)
+        #expect(tableLocations(header.baseAddress!) == nil)
+      }
+    }
+  }
+
   private struct CaptureFixture {
     let protocolTable: UnsafeRawPointer
     let firmwareLog: UnsafeMutableRawPointer

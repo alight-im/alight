@@ -68,8 +68,8 @@ private func view(_ address: UInt64, acpi: Bool, in map: UnsafeBufferPointer<Fir
       r.type == 9 || r.type == 10 || r.type == 6
         || (!acpi && (r.type == 2 || r.type == 4))
     else { return nil }
-      let remaining = r.length - (address - r.base)
-      return TableBytes(data: p, length: min(min(remaining, UInt64(Int.max)), UInt64.max - address))
+    let remaining = r.length - (address - r.base)
+    return TableBytes(data: p, length: min(min(remaining, UInt64(Int.max)), UInt64.max - address))
   }
   return nil
 }
@@ -177,7 +177,7 @@ func fadtPSCI<S: ByteSource>(_ s: S) -> PSCIConduit? {
   // Only for the EFI entry system table after its full header was validated.
   func tableLocations(_ system: UnsafeRawPointer) -> FirmwareTableLocations? {
     let count = system.load(fromByteOffset: 104, as: UInt.self)
-    guard count > 0, count <= 4096,
+    guard count > 0, count <= UInt(Int.max / 24),
       let tables = system.load(fromByteOffset: 112, as: UnsafeRawPointer?.self),
       UInt(bitPattern: tables) & 7 == 0,
       validExtent(UInt64(UInt(bitPattern: tables)), length: UInt64(count) * 24)

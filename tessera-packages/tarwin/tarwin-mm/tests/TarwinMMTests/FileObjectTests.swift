@@ -434,6 +434,20 @@ private func withFileMemorySpace(
             device: .laptop, coldThreshold: 255,
             frameScratch: scratch, compressedScratch: secondScratch,
             swapOutput: { _ in swapOutput }, nonceScratch: nonceScratch, table: &table)
+          guard let anonymous = space.create(kind: .anonymous, pages: 1) else {
+            Issue.record("anonymous reclaim candidate")
+            return
+          }
+          let byte = [UInt8](repeating: 0x42, count: 1)
+          let anonymousWritten = byte.withUnsafeBytes { space.write(anonymous, offset: 0, from: $0) }
+          let anonymousVolatile = space.markPurgeable(anonymous, volatile: true)
+          let laterReclaim = space.reclaimStep(
+            compressedPool: &pool, ledger: &ledger, key: swapKey,
+            device: .laptop, coldThreshold: 255,
+            frameScratch: scratch, compressedScratch: secondScratch,
+            swapOutput: { _ in swapOutput }, nonceScratch: nonceScratch, table: &table)
+          let anonymousSurvived = space.markPurgeable(anonymous, volatile: false)
+          let anonymousDestroyed = space.destroy(anonymous)
           let pagerReclaim = space.reclaimStep(
             compressedPool: &pool, ledger: &ledger, key: swapKey,
             device: .laptop, coldThreshold: 255,
@@ -441,6 +455,8 @@ private func withFileMemorySpace(
             swapOutput: { _ in swapOutput }, nonceScratch: nonceScratch, table: &table,
             unpinFilePage: unpin)
           #expect(blockedReclaim == .exhausted)
+          #expect(anonymousWritten && anonymousVolatile == true && laterReclaim == .purgeVolatile)
+          #expect(anonymousSurvived == false && anonymousDestroyed)
           #expect(pagerReclaim == .purgeVolatile)
           #expect(space.markPurgeable(file, volatile: false) == true)
           #expect(space.faultBacking(file, page: 0) == .file)

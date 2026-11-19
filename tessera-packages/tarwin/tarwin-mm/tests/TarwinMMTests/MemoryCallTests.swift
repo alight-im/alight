@@ -817,6 +817,45 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertNil(context.memory.object(forKoid: koid))
   }
 
+  func testDiscardableLockReportsWholeObjectLoss() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page: UInt64 = 4096
+    let memory = invoke(&provider, TarwinCall.memoryCreate, [2 * page, 8])
+    XCTAssertEqual(memory.status, 0)
+    context.flatMemoryBox.bytes[0x100] = 0x5a
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryWrite, [memory.first, 0, 0x100, 1]).status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryWrite, [memory.first, page, 0x100, 1]).status, 0)
+    guard let koid = context.koidByHandle[memory.first],
+      let object = context.memory.object(forKoid: koid)
+    else {
+      XCTFail("object")
+      return
+    }
+    XCTAssertTrue(context.memory.objects.pin(object, pageRange: 0..<1))
+    XCTAssertEqual(context.memory.objects.discardVolatile(object), 0)
+    let survived = invoke(&provider, TarwinCall.memoryLock, [memory.first])
+    XCTAssertEqual(survived.status, 0)
+    XCTAssertEqual(survived.first, 1)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [memory.first, page, 0x200, 1]).status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x200], 0x5a)
+    XCTAssertTrue(context.memory.objects.unpin(object, pageRange: 0..<1))
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnlock, [memory.first]).status, 0)
+    XCTAssertEqual(context.memory.objects.discardVolatile(object), 2)
+    let lost = invoke(&provider, TarwinCall.memoryLock, [memory.first])
+    XCTAssertEqual(lost.status, 0)
+    XCTAssertEqual(lost.first, 0)
+    for offset in [UInt64(0), page] {
+      context.flatMemoryBox.bytes[0x200] = 0xff
+      XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [memory.first, offset, 0x200, 1]).status, 0)
+      XCTAssertEqual(context.flatMemoryBox.bytes[0x200], 0)
+    }
+  }
+
   func testDecommitRequiresBackingWriteAuthority() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext(), let table = context.tablePtr else {
