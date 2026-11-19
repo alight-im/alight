@@ -282,6 +282,7 @@ final class LoaderRecordTests: XCTestCase {
     memory = [UInt8](repeating: 0xa5, count: memory.count)
     let before = memory
     XCTAssertNil(try install(virtualBase: virtual + 1, physicalBase: physical))
+    XCTAssertNil(try install(virtualBase: 0x4000_0000, physicalBase: physical))
     XCTAssertNil(try install(virtualBase: virtual, physicalBase: physical + 1))
     XCTAssertEqual(memory, before)
     file[profileOffset] = 0
