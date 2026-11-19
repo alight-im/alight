@@ -30,12 +30,14 @@ public struct PCR10Expectation {
   }
 }
 
+/// Compare one live measured-boot PCR against an independently replayed value.
+/// The caller protects and serializes the TPM access path and validates events.
 @available(macOS 26, *)
 public func matchesBootPCR<P: TpmPort>(_ port: inout P, index: UInt8,
   expected: borrowing InlineArray<32, UInt8>)
   -> Bool
 {
-  guard index >= 8, index <= 10, port.byteCount() >= 62 else { return false }
+  guard index >= 8, index <= 12, port.byteCount() >= 62 else { return false }
   let mask = UInt8(1) << (index - 8)
   var command: InlineArray<20, UInt8> = [
     128, 1, 0, 0, 0, 20, 0, 0, 1, 126, 0, 0, 0, 1, 0, 11, 3, 0, 4, 0,

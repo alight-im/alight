@@ -67,7 +67,9 @@ within each section.
    failure now closes the affected subflow with a TCP RST carrying MP_FAIL
    at the exact failing DSN. A checksum failure stops further payload on
    that subflow and discards buffered connection-level data from the failed
-   DSN onward. Checksum validation still assumes each mapping is contained
+   DSN onward. Missing or unexpected mapping checksums cause a retryable
+   MPTCP-specific TCP reset and reinjection on surviving subflows.
+   Checksum validation still assumes each mapping is contained
    in one segment; mapping-spanning reassembly remains open.
    A valid inbound MP_FASTCLOSE terminates the endpoint and schedules
    retryable TCP resets on the remaining subflows; outbound fast close uses

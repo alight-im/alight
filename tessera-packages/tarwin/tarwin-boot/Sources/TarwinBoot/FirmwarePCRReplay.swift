@@ -108,6 +108,31 @@ public func extendSHA256PCR(
   return withUnsafeBytes(of: &block) { firmwareSHA256($0) }
 }
 
+/// Replay one measured-boot SHA-256 PCR from its trusted initial value.
+///
+/// The caller supplies the complete immutable applicable log, including final
+/// events, and protects the log and TPM access path. Replay alone does not
+/// authenticate event contents or prove the live PCR matches this result.
+@available(macOS 26, *)
+public func replayMeasuredPCR(
+  _ bytes: UnsafeRawBufferPointer, index: UInt8, initial: borrowing InlineArray<32, UInt8>
+) -> InlineArray<32, UInt8>? {
+  guard (8...12).contains(index), let format = EventLogFormat(bytes) else { return nil }
+  var result = InlineArray<32, UInt8>(repeating: 0)
+  for i in 0..<32 { result[i] = initial[i] }
+  var pos = format.firstEvent
+  while pos < bytes.count {
+    guard let event = format.event(bytes, at: pos) else { return nil }
+    if event.pcr == UInt32(index) && event.type != 3 {
+      var digest = InlineArray<32, UInt8>(repeating: 0)
+      for i in 0..<32 { digest[i] = bytes[event.sha256 + i] }
+      result = extendSHA256PCR(previous: result, event: digest)
+    }
+    pos = event.payload.upperBound
+  }
+  return pos == bytes.count ? result : nil
+}
+
 /// Replay the complete copied firmware log for the fixed cold PC Client profile.
 /// Static PCRs 8 and 9 start at zero. The exact archive and configuration
 /// measurements must occur once, in order, before the successful exit event.
