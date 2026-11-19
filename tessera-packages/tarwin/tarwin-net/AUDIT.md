@@ -1,7 +1,8 @@
 # tarwin-net adversarial audit vs Tarwin.md §21 and LibTessera.md §15
 
-Audited at workspace seq 432, suite 186/186. Verdicts are against the spec
-text; "gap" means absent or partial in tarwin-net, "boundary" means a
+Originally audited at workspace seq 432, suite 186/186; adversarially
+re-swept through workspace seq 886, suite 564/564. Verdicts are against the
+spec text; "gap" means absent or partial in tarwin-net, "boundary" means a
 deliberately documented mechanism/composition split. Ordered by severity
 within each section.
 
@@ -9,32 +10,25 @@ within each section.
 
 ### Real divergences from the spec text
 
-1. **ICMP mechanism exists but is not integrated.** The spec lists "ICMPv6
-   and ICMP" as kernel-implemented. `Icmp` now provides the mechanism: error
-   decode with original-packet tuple extraction both families, echo codec,
-   error generation, checksum-validated against independent vectors. Nothing
-   consumes it at the wire level: there is still no raw input pipeline feeding
-   received errors down. What exists now: `NetPump.inputIcmpError` demuxes a
-   decoded error to the owning connection by embedded tuple, applies PMTUD —
-   `TcpConnection.reduceMtu` tightens an effective-MSS ceiling that only ever
-   decreases (RFC 1191/4443), wiring new — and aborts SYN-SENT connections on
-   unreachables per RFC 1122 §4.2.3.9 while treating them as soft errors once
-   established. Still absent: wire-level decode feeding that entry point,
-   error generation wired to UDP port-unreachable or TCP resets, any ping
-   service.
-   Neighbor discovery and group membership emit ICMPv6-family messages but do
-   not share this layer.
+1. **ICMP wire integration now exists; the remaining gap is service shape,
+   not mechanism.** `NetPump.input` decodes ICMP/ICMPv6 errors from the wire
+   and feeds `inputIcmpError`: embedded-tuple demux applies PMTUD, hardens
+   SYN-SENT unreachables into connect failure, and records UDP fatal or
+   extended errors. Generation is wired for UDP port-unreachable, TCP reset
+   generation answers unclaimed TCP input, and echo requests receive paced
+   replies subject to the anti-smurf rules. Remaining absent pieces are a
+   dedicated ping client/service surface and Raw/ICMP endpoint objects; the
+   kernel packet mechanism itself is integrated.
 2. ~~Urgent data~~ FIXED this pass, pending spec confirmation of the
    semantic: RFC 9293 urgent-pointer processing with in-stream delivery (the
    only consistent reading — LibTessera §15 exposes no out-of-band surface).
    Urgent-marked bytes are ordinary sequence space end to end; previously
    they were silently dropped at two independent masks, losing stream data.
    Sender-side urgent marking has no §15 surface and does not exist.
-3. **TCP keepalive mechanism exists (fixed this pass) but is not wired to
-   options.** `TcpConnection.keepalive` implements RFC 1122 §4.2.3.6 probes
-   (bare ACK one octet below SND.UNA, idle/interval/count, peer-death
-   timeout); it defaults off as the RFC requires. The §15 KeepAlive/Idle/
-   Interval/Count options have no composition path to it yet.
+3. ~~TCP keepalive not wired to options~~ FIXED. The §15 KeepAlive,
+   KeepAliveIdle, KeepAliveInterval and KeepAliveCount options compose into
+   `TcpConnection.keepalive` with socket units and persistent parameter
+   state; readback is symmetric and boundary-tested.
 4. **BBRv3 is not the default congestion control.** Spec: "BBRv3 by default,
    CUBIC selectable." Reality: cubic is the default and only wired control
    law beside opt-in Prague; `BbrControl` exists as a model but drives
@@ -67,9 +61,13 @@ within each section.
 9. RACK-TLP is integrated, but timestamp freshness is not tracked when
    feeding AccECN feedback (conservative: feedback on pure duplicate ACKs is
    ignored). Prague alpha may lag on dupack-heavy loss patterns.
-10. No SYN-data / TCP Fast Open. No packetdrill conformance. Loopback target
-    (≤ 8 µs round trip) unmeasured — no loopback interface exists in the
-    package at all.
+10. ~~No SYN-data / TCP Fast Open~~ FIXED. RFC 7413 wire handling,
+    passive and active promotion/fallback behavior, composition-owned key
+    rotation, exact remote cookie caching, endpoint option 20 and
+    pre-handshake mutation rules are implemented and tested. Packetdrill
+    conformance remains absent. The loopback target (≤ 8 µs round trip)
+    remains unmeasured, and the package still has no separate real loopback
+    interface object beyond worker-loopback reinjection.
 
 ## §21.2 Endpoints — zero copy
 
@@ -88,16 +86,23 @@ within each section.
 
 ## §21.3 Policy / LibTessera §15 surface
 
-13. Endpoint options with no mechanism behind them (spec §15.2 enum):
-    NoDelay (cork exists but is not option-controlled), KeepAlive×4,
-    ReceiveBuffer/SendBuffer sizing, Ttl/HopLimit on streams, Broadcast,
-    Linger, TcpUserTimeout, TypeOfService, BindToInterface, ReceiveErrorQueue,
-    TcpFastOpen, IpV6Only/DualStack (no IPv4-mapped support anywhere),
-    ReuseAddress. Multicast options, receive timestamps and UDP cork exist.
-14. UDP broadcast send is not implemented (no Broadcast option, no
-    limited-broadcast route handling).
-15. `EndpointInfo` topic (state, byte counters) not implemented; byte
-    counters do not exist in the connection.
+13. Endpoint option coverage is now mostly wired. Implemented and
+    boundary-tested: NoDelay, KeepAlive×4, datagram ReceiveBuffer/SendBuffer
+    budgets, Ttl/HopLimit including live stream mutation, Broadcast, Linger,
+    TcpUserTimeout, TypeOfService/DSCP including live stream mutation,
+    BindToInterface, ReceiveErrorQueue, TcpFastOpen, ReuseAddress, multicast
+    options and receive timestamps. Deliberate `Unsupported` results rather
+    than silent no-ops remain where the backend lacks the mechanism: stream
+    buffer resizing (fixed handshake window scaling), IpV6Only/DualStack
+    (no IPv4-mapped backend), and Raw/ICMP endpoint objects.
+14. ~~UDP broadcast send absent~~ FIXED. Broadcast is a datagram-only u32
+    gate; limited-broadcast egress rejects unless enabled, while multicast
+    is never miscounted as broadcast.
+15. `EndpointInfo` exists in the 96-byte topic shape with state, local and
+    peer tuples. Stream byte counters count accepted application payload and
+    delivered application payload. Remaining gap: datagram endpoints still
+    report zero byte counters, and MPTCP counters are leading-subflow rather
+    than session aggregates.
 16. Entitlement checks are per-operation in the syscall layer that exists
     (accept); the full client/server/local/raw matrix is composition-layer.
     VPN tunnel endpoints and packet-filter probes are out of scope for this
