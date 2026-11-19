@@ -144,4 +144,31 @@ final class SchedulerHeartTests: XCTestCase {
     XCTAssertEqual(heart.dispatch(now: now + 3), .switched(from: 1, to: 2))
     XCTAssertEqual(heart.nextSliceEnd(now: now + 3), now + 7)
   }
+
+  func testStarvationBoundInterruptsAnUnexpiredSlice() {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.interactive, slice: 20_000_000))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(heart.wake(2, now: 5_000_000), .unchanged(thread: 1))
+    for tick: UInt64 in [20, 40, 60, 80, 100] {
+      XCTAssertEqual(heart.dispatch(now: tick * 1_000_000), .unchanged(thread: 1))
+    }
+    XCTAssertEqual(heart.nextSliceEnd(now: 100_000_000), 105_000_000)
+    XCTAssertEqual(heart.dispatch(now: 105_000_000), .switched(from: 1, to: 2))
+  }
+
+  func testStarvationTimerDoesNotPreemptDeadlineBudget() {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.createDeadline(
+      id: 1, budget: 500_000_000, period: 1_000_000_000, deadline: 1_000_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(heart.wake(2, now: 0), .unchanged(thread: 1))
+    XCTAssertEqual(heart.dispatch(now: 100_000_000), .unchanged(thread: 1))
+    XCTAssertEqual(heart.nextSliceEnd(now: 100_000_000), 103_000_000)
+  }
 }
