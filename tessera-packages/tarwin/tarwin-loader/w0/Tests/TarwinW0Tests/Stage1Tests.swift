@@ -27,6 +27,8 @@ final class Stage1Tests: XCTestCase {
     archive.append(0)
     XCTAssertEqual(try digest(0..<archive.count), Data(SHA256.hash(data: archive)))
     XCTAssertNil(firmwareMeasurementSHA256(.init(start: nil, count: 0)))
+    XCTAssertNil(firmwareMeasurementSHA256(
+      .init(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: 8)))
   }
 
   func testBankDigestAgainstSystemSHA256() {
