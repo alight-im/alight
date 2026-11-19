@@ -639,6 +639,27 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(mappedSlice.status, 0)
     let sliceCommit = invoke(&provider, TarwinCall.memoryCommit, [floor3, 4096])
     XCTAssertEqual(sliceCommit.status, syscallStatus(23, 1))
+
+    let privateBase = floor + 0x30000
+    let privateMap = invoke(
+      &provider, TarwinCall.memoryMap, [noCommitHandle, 0, 4096, 3, 2, privateBase])
+    XCTAssertEqual(privateMap.status, 0)
+    guard let sourceKoid = context.koidByHandle[noCommitHandle],
+      let sliceKoid = context.koidByHandle[sliced.first]
+    else {
+      XCTFail("memory binding")
+      return
+    }
+    context.memory.retireBinding(sliceKoid)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [floor3, 4096]).status, 0)
+    context.memory.retireBinding(sourceKoid)
+    // The shared mapping above retains the source until it is unmapped.
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [floor, 8192]).status, 0)
+    XCTAssertNil(context.memory.object(forKoid: sourceKoid))
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryCommit, [privateBase, 4096]).status,
+      syscallStatus(23, 1))
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryDecommit, [privateBase, 4096]).status, 0)
   }
 
   func testPrivateMapUsesInternalCopyOnWriteClone() {
