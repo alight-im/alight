@@ -96,6 +96,23 @@ private func withArenaAndTable(
       })
       #expect(!wrongBackingFree)
       #expect(uniqueDestroyed == 0)
+
+      guard let countedForWrongBacking = table.allocateCounted(
+        size: 24, alignment: 8, descriptor: 102, typeID: 77, job: 12,
+        heap: &heap, cpu: 0, cache: &cache, context: .anyContext)
+      else {
+        Issue.record("counted wrong-backing allocation")
+        return
+      }
+      var wrongCountedDestroyed = 0
+      let wrongCountedRelease = table.release(
+        countedForWrongBacking, heap: &foreignHeap, destroy: { _ in wrongCountedDestroyed += 1 })
+      #expect(wrongCountedRelease == .invalid)
+      #expect(wrongCountedDestroyed == 0)
+      let countedRelease = table.release(
+        countedForWrongBacking, heap: &heap, destroy: { _ in wrongCountedDestroyed += 1 })
+      #expect(countedRelease == .destroyed)
+      #expect(wrongCountedDestroyed == 1)
     }
     let uniqueFreed = table.free(unique, heap: &heap, destroy: { pointer in
       if pointer == unique { uniqueDestroyed += 1 }
@@ -107,6 +124,38 @@ private func withArenaAndTable(
     #expect(uniqueDestroyed == 1)
     let freedUniqueCanFree = heap.canFree(unique)
     #expect(!freedUniqueCanFree)
+  }
+}
+
+@Test func allocatorWeakGenerationNeverReincarnatesAfterSlotReuse() {
+  withArenaAndTable { heap, cache, table in
+    guard let first = table.allocateCounted(
+      size: 24, alignment: 8, descriptor: 99, typeID: 77, job: 12,
+      heap: &heap, cpu: 0, cache: &cache, context: .anyContext)
+    else {
+      Issue.record("first counted allocation")
+      return
+    }
+    guard let weak = table.weakNew(first) else {
+      Issue.record("weak new")
+      return
+    }
+    let staleWeak = weak
+    let destroyed = table.release(first, heap: &heap)
+    #expect(destroyed == .destroyed)
+    let weakReleased = table.weakRelease(weak)
+    #expect(weakReleased)
+    guard let second = table.allocateCounted(
+      size: 24, alignment: 8, descriptor: 100, typeID: 77, job: 12,
+      heap: &heap, cpu: 0, cache: &cache, context: .anyContext)
+    else {
+      Issue.record("second counted allocation")
+      return
+    }
+    let staleLoad = table.weakLoad(staleWeak)
+    #expect(staleLoad == nil)
+    let secondDestroyed = table.release(second, heap: &heap)
+    #expect(secondDestroyed == .destroyed)
   }
 }
 
