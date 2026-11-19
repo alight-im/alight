@@ -68,6 +68,8 @@ final class NetPumpSessionTests: XCTestCase {
     guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
     let session = sessionOne(pump, connection: id)
     XCTAssertTrue(pump.writeSession(session, [UInt8](repeating: 7, count: 100)[...]))
+    XCTAssertEqual(pump.sessionInfo(session)?.bytesSent, 100)
+    XCTAssertEqual(pump.sessionInfo(session)?.subflows, 1)
     let sink = Sink()
     let moved = pump.serviceSession(session, at: 5) { e in sink.publish(e) }
     XCTAssertEqual(moved, 100)
@@ -88,7 +90,9 @@ final class NetPumpSessionTests: XCTestCase {
     feedInbound(pump, seq: 71, dsn: serverIdsn, payload: payload, at: 5)
     // input demux drove the pipe: bytes surfaced at session level
     XCTAssertEqual(pump.sessionReadable(session), 60)
+    XCTAssertEqual(pump.sessionInfo(session)?.bytesReceived, 0)
     XCTAssertEqual(pump.readSession(session, upTo: 100), payload)
+    XCTAssertEqual(pump.sessionInfo(session)?.bytesReceived, 60)
     XCTAssertEqual(pump.sessionReadable(session), 0)
   }
 
