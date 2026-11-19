@@ -58,6 +58,20 @@ func checkExecutablePages(_ kernel: W0Kernel, machine: UInt16) throws {
       XCTAssertGreaterThan(used, 0)
       XCTAssertNil(emit(offset, used - 1))
       XCTAssertEqual(emit(offset, used), used)
+      var unaligned = [UInt8](repeating: 0, count: used + 4)
+      var scratchOffset = 0
+      let unalignedUsed = nodes.withUnsafeBufferPointer { n in
+        unaligned.withUnsafeMutableBytes { buffer in
+          guard let base = buffer.baseAddress else { return nil as Int? }
+          scratchOffset = Int((4 - UInt(bitPattern: base) % 4) % 4) + 1
+          return index.witnesses(
+            offset: offset, pageSize: size, nodes: n,
+            into: .init(rebasing: buffer[scratchOffset..<(scratchOffset + used)]))
+        }
+      }
+      XCTAssertEqual(unalignedUsed, used)
+      XCTAssertEqual(
+        Array(unaligned[scratchOffset..<(scratchOffset + used)]), Array(output.prefix(used)))
       var frame = Array(k[Int(offset)..<Int(offset + size)])
       func verify() -> Bool {
         frame.withUnsafeBufferPointer { f in

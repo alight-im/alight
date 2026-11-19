@@ -92,6 +92,7 @@ public struct MpPipe {
   }
   /// Test/introspection surface: the scheduler's current backup marking.
   public func isBackup(_ id: UInt64) -> Bool { scheduler.isBackup(id) }
+  func hasPendingFailureReset(_ id: UInt64) -> Bool { failResets[id] != nil }
 
   // MARK: endpoint surface
 
