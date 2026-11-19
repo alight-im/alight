@@ -47,6 +47,77 @@ private func readRecords(_ bytes: [UInt8]) -> LoaderDirectory? {
 }
 
 final class LoaderRecordTests: XCTestCase {
+  func testApplyPlainImportBindingsUsesResolvedAddressesAndFailsAtomically() throws {
+    let text = recordText(Array("symbol".utf8))
+    let function = le(0, 8) + [0, 0] + [UInt8](repeating: 1, count: 16)
+      + le(0x1234_5678, 4) + text + text
+    let data = le(8, 8) + [1, 1] + [UInt8](repeating: 0, count: 16)
+      + le(0, 4) + text + text
+    var records = Records()
+    records.tables = [[], [], function + data, [], [], [], le(0, 4), []]
+    records.counts = [0, 0, 2, 0, 0, 0, 1, 0]
+    let section = records.serialized()
+    let directory = try XCTUnwrap(readRecords(section))
+    let values: [UInt64] = [0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210]
+    var memory = [UInt8](repeating: 0xa5, count: 16)
+    func apply(_ machine: UInt16, _ resolved: [UInt64]) -> Bool {
+      section.withUnsafeBytes { bytes in
+        resolved.withUnsafeBufferPointer { addresses in
+          memory.withUnsafeMutableBytes {
+            applyPlainImportBindings(
+              directory, section: bytes, memory: $0, machine: machine, addresses: addresses)
+          }
+        }
+      }
+    }
+    for machine in [ElfMachine.x64, ElfMachine.rv64] {
+      memory = [UInt8](repeating: 0xa5, count: 16)
+      XCTAssertTrue(apply(machine, values))
+      XCTAssertEqual(memory, le(values[0], 8) + le(values[1], 8))
+    }
+    let before = memory
+    XCTAssertFalse(apply(ElfMachine.aarch64, values))
+    XCTAssertFalse(apply(0, values))
+    XCTAssertFalse(apply(ElfMachine.x64, [values[0]]))
+    XCTAssertEqual(memory, before)
+    var small = [UInt8](repeating: 0xa5, count: 8)
+    XCTAssertFalse(section.withUnsafeBytes { bytes in
+      values.withUnsafeBufferPointer { addresses in
+        small.withUnsafeMutableBytes {
+          applyPlainImportBindings(
+            directory, section: bytes, memory: $0, machine: ElfMachine.x64, addresses: addresses)
+        }
+      }
+    })
+    XCTAssertEqual(small, [UInt8](repeating: 0xa5, count: 8))
+
+    records.tables[2] = data
+    records.counts[2] = 1
+    let dataSection = records.serialized()
+    let dataDirectory = try XCTUnwrap(readRecords(dataSection))
+    XCTAssertTrue(dataSection.withUnsafeBytes { bytes in
+      [values[0]].withUnsafeBufferPointer { addresses in
+        memory.withUnsafeMutableBytes {
+          applyPlainImportBindings(
+            dataDirectory, section: bytes, memory: $0, machine: ElfMachine.aarch64,
+            addresses: addresses)
+        }
+      }
+    })
+    XCTAssertEqual(memory, le(values[0], 8) + le(values[0], 8))
+    memory = before
+    XCTAssertFalse(section.withUnsafeBytes { bytes in
+      values.withUnsafeBufferPointer { addresses in
+        memory.withUnsafeMutableBytes {
+          applyPlainImportBindings(
+            directory, section: .init(rebasing: bytes[..<(directory[.imports].bytes.upperBound - 1)]),
+            memory: $0, machine: ElfMachine.x64, addresses: addresses)
+        }
+      }
+    })
+    XCTAssertEqual(memory, before)
+  }
+
   func testApplyTLSOffsetsUsesSignedBlockBaseAndFailsAtomically() throws {
     var records = Records()
     records.tables = [[], [], [], [], [], le(0, 8) + le(0, 8)
