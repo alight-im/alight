@@ -205,6 +205,38 @@ final class MemoryObjectTests: XCTestCase {
     }
   }
 
+  func testResizeChecksMappingsInOtherProcesses() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let owner = kernel.createKernelProcess(name: "memory-owner")
+    let peer = kernel.createKernelProcess(name: "memory-peer")
+    let parent = call(kernel, owner, TarwinCall.memoryCreate, [3 * page, 1]).first
+    XCTAssertNotEqual(parent, 0)
+    let peerHandle: UInt64 = kernel.state.lock.withLock {
+      guard let ownerRecord = kernel.state.processes[owner],
+        let peerRecord = kernel.state.processes[peer]
+      else { return 0 }
+      guard case .found(let grant) = ownerRecord.handleReader.pinWithinEpoch(
+        parent, kind: TarwinKind.memory, need: TarwinRights.duplicate)
+      else { return 0 }
+      let result = peerRecord.withHandlesWriter { table in
+        table.install(grant.header, rights: grant.rights)
+      }
+      grant.drop { kernel.state.retired.append($0) }
+      if case .installed(let name) = result { return name }
+      return 0
+    }
+    XCTAssertNotEqual(peerHandle, 0)
+    let mapped = call(kernel, peer, TarwinCall.memoryMap,
+      [peerHandle, page, page, 3, 0, UInt64(1) << 43])
+    XCTAssertEqual(mapped.code, 0)
+    // The unmapped last page may go, but the peer's mapped page may not.
+    XCTAssertEqual(call(kernel, owner, TarwinCall.memoryResize, [parent, 2 * page]).code, 0)
+    XCTAssertEqual(call(kernel, owner, TarwinCall.memoryResize, [parent, page]).code, 22)
+    XCTAssertEqual(call(kernel, peer, TarwinCall.memoryUnmap, [mapped.first, page]).code, 0)
+    XCTAssertEqual(call(kernel, owner, TarwinCall.memoryResize, [parent, page]).code, 0)
+  }
+
   func testResizeGrowsAndShrinks() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
