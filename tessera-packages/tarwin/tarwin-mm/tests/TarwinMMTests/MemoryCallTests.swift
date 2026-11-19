@@ -838,6 +838,37 @@ final class MemoryCallTests: XCTestCase {
   }
 
 
+  func testNoAccessMappingsRetainAuthorityForProtectionChanges() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext(),
+      let backing = MemoryFileBacking(object: 80, size: 4096),
+      let mapOnly = context.mintFile(backing: backing, rights: TarwinRights.map)
+    else {
+      XCTFail("context or backing")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let floor: UInt64 = 1 << 43
+    let noAccess = invoke(&provider, TarwinCall.memoryMap, [mapOnly, 0, 4096, 0, 0, floor])
+    XCTAssertEqual(noAccess.status, 0)
+    XCTAssertNil(context.withCallerSpace { $0.lookup(floor, write: false, execute: false) })
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryQuery, [floor, 0x300, 56]).status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x310], 0)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryProtect, [floor, 4096, 1]).status,
+      syscallStatus(4, 1))
+
+    let memory = invoke(&provider, TarwinCall.memoryCreate, [4096, 0])
+    let readable = invoke(
+      &provider, TarwinCall.memoryMap, [memory.first, 0, 4096, 0, 0, floor + 4096])
+    XCTAssertEqual(readable.status, 0)
+    XCTAssertNil(context.withCallerSpace { $0.lookup(readable.first, write: false, execute: false) })
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryProtect, [readable.first, 4096, 1]).status, 0)
+    XCTAssertNotNil(context.withCallerSpace { $0.lookup(readable.first, write: false, execute: false) })
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryProtect, [readable.first, 4096, 0]).status, 0)
+    XCTAssertNil(context.withCallerSpace { $0.lookup(readable.first, write: false, execute: false) })
+  }
+
   func testProtectUsesMappingRightsStoredAtMap() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext() else {

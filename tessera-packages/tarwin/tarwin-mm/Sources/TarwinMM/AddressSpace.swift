@@ -1,6 +1,7 @@
 import KCore
 
 public enum MemoryProtection: UInt8, Equatable, Sendable {
+  case none = 0
   case read = 1
   case readWrite = 3
   case readExecute = 5
@@ -50,6 +51,7 @@ public struct MappingRecord {
   fileprivate var object = MemoryObjectHandle(slot: -1, generation: 0)
   fileprivate var objectOffset: UInt64 = 0
   fileprivate var protection = MemoryProtection.read
+  fileprivate var readRight = false
   fileprivate var writeRight = false
   fileprivate var executeRight = false
   fileprivate var guardBefore: UInt64 = 0
@@ -69,6 +71,7 @@ public struct MappingInfo: Equatable, Sendable {
   public let size: UInt64
   public let objectOffset: UInt64
   public let protection: MemoryProtection
+  public let readRight: Bool
   public let writeRight: Bool
   public let executeRight: Bool
   public let object: MemoryObjectHandle
@@ -168,7 +171,7 @@ public struct UserAddressSpace: ~Copyable {
 
   private func validateObject(
     _ space: borrowing MemoryObjectSpace, object: MemoryObjectHandle, offset: UInt64,
-    size: UInt64, protection: MemoryProtection, writeRight: Bool, executeRight: Bool
+    size: UInt64, protection: MemoryProtection, readRight: Bool, writeRight: Bool, executeRight: Bool
   ) -> Bool {
     // One architecture has exactly one page size: object and address space
     // must agree, or offset and alignment arithmetic diverges silently.
@@ -178,12 +181,14 @@ public struct UserAddressSpace: ~Copyable {
       size <= UInt64(info.pages * space.pageSize) - offset
     else { return false }
     switch protection {
-    case .read:
+    case .none:
       return true
+    case .read:
+      return readRight
     case .readWrite:
-      return writeRight && !info.sealed
+      return readRight && writeRight && !info.sealed
     case .readExecute:
-      return executeRight && info.kind == .code && info.sealed
+      return readRight && executeRight && info.kind == .code && info.sealed
     }
   }
 
@@ -193,7 +198,8 @@ public struct UserAddressSpace: ~Copyable {
   public borrowing func map(
     space: borrowing MemoryObjectSpace, object: MemoryObjectHandle, objectOffset: UInt64,
     size: UInt64, fixedBase: UInt64?, dynamicBase: UInt64, protection: MemoryProtection,
-    writeRight: Bool, executeRight: Bool, guardBefore: UInt64 = 0, guardAfter: UInt64 = 0
+    writeRight: Bool, executeRight: Bool, readRight: Bool = true,
+    guardBefore: UInt64 = 0, guardAfter: UInt64 = 0
   ) -> UInt64? {
     let (sizeWithBefore, beforeOverflow) = size.addingReportingOverflow(guardBefore)
     let (guardedSize, afterOverflow) = sizeWithBefore.addingReportingOverflow(guardAfter)
@@ -202,7 +208,7 @@ public struct UserAddressSpace: ~Copyable {
       alignedTo(guardBefore, alignment: pageSize), alignedTo(guardAfter, alignment: pageSize),
       validateObject(
         space, object: object, offset: objectOffset, size: size, protection: protection,
-        writeRight: writeRight, executeRight: executeRight),
+        readRight: readRight, writeRight: writeRight, executeRight: executeRight),
       let slot = mappings.indices.first(where: { !mappings[$0].active })
     else { return nil }
     let base: UInt64
@@ -228,6 +234,7 @@ public struct UserAddressSpace: ~Copyable {
     mappings[slot].object = object
     mappings[slot].objectOffset = objectOffset
     mappings[slot].protection = protection
+    mappings[slot].readRight = readRight
     mappings[slot].writeRight = writeRight
     mappings[slot].executeRight = executeRight
     mappings[slot].guardBefore = guardBefore
@@ -240,13 +247,15 @@ public struct UserAddressSpace: ~Copyable {
       if address >= mappings[i].base && address < mappings[i].base + mappings[i].size {
         let offset = address - mappings[i].base
         let protection = mappings[i].protection
+        if protection == .none { return nil }
         if execute && protection != .readExecute { return nil }
         if write && protection != .readWrite { return nil }
         if !execute && protection == .readExecute && write { return nil }
         return MappingInfo(
           base: mappings[i].base, size: mappings[i].size,
           objectOffset: mappings[i].objectOffset + offset, protection: protection,
-          writeRight: mappings[i].writeRight, executeRight: mappings[i].executeRight,
+          readRight: mappings[i].readRight, writeRight: mappings[i].writeRight,
+          executeRight: mappings[i].executeRight,
           object: mappings[i].object)
       }
     }
@@ -448,7 +457,8 @@ public struct UserAddressSpace: ~Copyable {
       else if coversHead || coversTail { extra += 1 }
       guard validateObject(
         space, object: m.object, offset: m.objectOffset, size: m.size,
-        protection: protection, writeRight: m.writeRight, executeRight: m.executeRight)
+        protection: protection, readRight: m.readRight,
+        writeRight: m.writeRight, executeRight: m.executeRight)
       else { return false }
     }
     guard extra <= freeMappingSlots() else { return false }
@@ -496,7 +506,8 @@ public struct UserAddressSpace: ~Copyable {
         return MappingInfo(
           base: mappings[i].base, size: mappings[i].size,
           objectOffset: mappings[i].objectOffset, protection: mappings[i].protection,
-          writeRight: mappings[i].writeRight, executeRight: mappings[i].executeRight,
+          readRight: mappings[i].readRight, writeRight: mappings[i].writeRight,
+          executeRight: mappings[i].executeRight,
           object: mappings[i].object)
       }
     }
