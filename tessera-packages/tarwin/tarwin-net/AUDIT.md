@@ -1,7 +1,7 @@
 # tarwin-net adversarial audit vs Tarwin.md §21 and LibTessera.md §15
 
 Originally audited at workspace seq 432, suite 186/186; adversarially
-re-swept through workspace seq 886, suite 564/564. Verdicts are against the
+re-swept through workspace seq 913, suite 564/564. Verdicts are against the
 spec text; "gap" means absent or partial in tarwin-net, "boundary" means a
 deliberately documented mechanism/composition split. Ordered by severity
 within each section.
@@ -29,11 +29,11 @@ within each section.
    KeepAliveIdle, KeepAliveInterval and KeepAliveCount options compose into
    `TcpConnection.keepalive` with socket units and persistent parameter
    state; readback is symmetric and boundary-tested.
-4. **BBRv3 is not the default congestion control.** Spec: "BBRv3 by default,
-   CUBIC selectable." Reality: cubic is the default and only wired control
-   law beside opt-in Prague; `BbrControl` exists as a model but drives
-   nothing — it is not wired to pacing enforcement and cannot be selected
-   through `TcpControlLaw`. This inverts the spec's default.
+4. ~~BBRv3 is not the default congestion control~~ FIXED. `TcpConnection`,
+   `TcpListener` and worker listener composition default to `.bbr`; cubic
+   and Prague remain selectable mechanism laws. BBR receives per-ACK rate
+   samples, loss and timeout signals, produces pacing rate and congestion
+   window, and NetPump feeds that rate into departure-time pacing.
 
 ### Boundaries that stand (documented, deliberate)
 
@@ -54,10 +54,11 @@ within each section.
    mappings verified on wire, RFC 6356 LIA coupled windows driving
    window-aware subflow selection, and MP_PRIO backup enforcement.
    MP_TCPRST and the subtype 3–7 control surface (ADD_ADDR HMAC,
-   REMOVE_ADDR, MP_PRIO, MP_FAIL, MP_FASTCLOSE) emit and drain. Remaining:
-   pump-level session wiring (endpoint writes through the scheduler,
-   joined-subflow attachment), MP_FAIL/MP_FASTCLOSE policy semantics, and
-   infinite-mapping fallback.
+   REMOVE_ADDR, MP_PRIO, MP_FAIL, MP_FASTCLOSE) emit and drain. Pump-level
+   session wiring now exists: capable first subflows adopt sessions,
+   endpoint writes move through the scheduler, joined subflows attach, and
+   session counters are endpoint-surface totals. Remaining: MP_FAIL and
+   MP_FASTCLOSE policy semantics, plus infinite-mapping fallback.
 9. RACK-TLP is integrated, but timestamp freshness is not tracked when
    feeding AccECN feedback (conservative: feedback on pure duplicate ACKs is
    ignored). Prague alpha may lag on dupack-heavy loss patterns.
@@ -65,9 +66,10 @@ within each section.
     passive and active promotion/fallback behavior, composition-owned key
     rotation, exact remote cookie caching, endpoint option 20 and
     pre-handshake mutation rules are implemented and tested. Packetdrill
-    conformance remains absent. The loopback target (≤ 8 µs round trip)
-    remains unmeasured, and the package still has no separate real loopback
-    interface object beyond worker-loopback reinjection.
+    conformance remains absent. Loopback now exists as a driverless
+    `NetInterface` kind, but the ≤ 8 µs round-trip target remains
+    unmeasured and the worker still uses direct loopback reinjection rather
+    than a fully composed loopback interface data path.
 
 ## §21.2 Endpoints — zero copy
 
@@ -110,22 +112,26 @@ within each section.
 
 ## §21.4 Interfaces and drivers
 
-17. Ring-pair-per-hardware-queue exists; RSS is structural (multiple pairs)
-    but no RSS hash/steering logic exists — input demux is single-stream.
-18. Hardware offload negotiation (checksum, TSO, receive coalescing, VLAN)
-    is not enumerated in the interface capability model; checksum is
-    software-always in the wire codecs, TSO/GRO mechanism (`UdpOffload`) is
-    disconnected from driver capabilities.
+17. Ring-pair-per-hardware-queue exists and `RssKey` implements the
+    Toeplitz hash used for queue selection. Remaining gap: no multi-queue
+    input composition consumes the hash for steering — input demux is still
+    single-stream.
+18. `InterfaceOffloads` now enumerates checksum, TCP segmentation, UDP
+    segmentation, receive coalescing and VLAN capabilities, and loopback is
+    a first-class driverless interface kind. Remaining gap: the endpoint and
+    ring data paths do not yet negotiate or consume those capabilities —
+    checksum is software-always in the wire codecs, and UDP GSO/GRO remains
+    disconnected from interface offload state.
 
 ## §21.5 Queueing
 
 19. Fair queuing per flow with virtual-time finish tags, `notBefore`
     pacing, and background-yields-on-congestion all exist and are tested.
-    **But congestion control does not set departure times**: cubic/prague
-    produce a window, not a pacing rate, and BBRv3 (the control law whose
-    model includes rate) is unwired — so pacing enforcement is caller-policy
-    with no in-stack source of departure times. QUIC's per-packet transmit
-    time maps onto `notBefore` and needs nothing further.
+    Congestion control now supplies departure rates: BBRv3 uses its model
+    pacing rate, cubic/Prague derive window-over-SRTT rates, NetPump
+    synchronizes those rates into per-connection pacers, and all connection
+    emission routes through paced egress. QUIC's per-packet transmit time
+    maps onto `notBefore` and needs nothing further.
 20. QoS is a boolean background flag per packet; "carries the QoS of the
     thread that created it" is composition-layer attribution, correctly out
     of scope here.
