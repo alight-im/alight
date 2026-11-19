@@ -4,7 +4,7 @@ public protocol StoragePointerSigner {
   mutating func sign(target: UInt64, modifier: UInt64) -> UInt64?
 }
 
-private func relocationExtent(_ base: UnsafeRawPointer?, _ count: Int) -> Range<UInt>? {
+func relocationExtent(_ base: UnsafeRawPointer?, _ count: Int) -> Range<UInt>? {
   guard count >= 0 else { return nil }
   if count == 0 { return 0..<0 }
   guard let base else { return nil }

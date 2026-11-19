@@ -574,6 +574,60 @@ final class LoaderRecordTests: XCTestCase {
     XCTAssertEqual(memory, before)
   }
 
+  func testArmImportsSignFunctionsAndStageAllBindings() throws {
+    let text = recordText(Array("symbol".utf8))
+    func function(_ slot: UInt64) -> [UInt8] {
+      le(slot, 8) + [0, 0] + [UInt8](repeating: 1, count: 16)
+        + le(0x1234_5678, 4) + text + text
+    }
+    let data = le(8, 8) + [1, 1] + [UInt8](repeating: 0, count: 16)
+      + le(0, 4) + text + text
+    var records = Records()
+    records.tables = [[], [], function(0) + data + function(16), [], [], [], le(0, 4), []]
+    records.counts = [0, 0, 3, 0, 0, 0, 1, 0]
+    let section = records.serialized()
+    let directory = try XCTUnwrap(readRecords(section))
+    let values: [UInt64] = [0x1200, 0x3400, 0x5600]
+    var memory = [UInt8](repeating: 0xa5, count: 24)
+    var scratch = [UInt8](repeating: 0, count: 24)
+    var signer = TestStorageSigner(failAt: 2)
+    func apply(_ base: UInt64) -> Bool {
+      section.withUnsafeBytes { bytes in
+        values.withUnsafeBufferPointer { addresses in
+          memory.withUnsafeMutableBytes { destination in
+            scratch.withUnsafeMutableBytes {
+              applyArmImportBindings(
+                directory, section: bytes, memory: destination, imageBase: base,
+                addresses: addresses, scratch: $0, signer: &signer)
+            }
+          }
+        }
+      }
+    }
+    XCTAssertFalse(apply(0x1000))
+    XCTAssertEqual(memory, [UInt8](repeating: 0xa5, count: 24))
+    XCTAssertEqual(signer.calls.count, 2)
+    signer = TestStorageSigner()
+    XCTAssertFalse(apply(.max - 8))
+    XCTAssertTrue(signer.calls.isEmpty)
+    XCTAssertEqual(memory, [UInt8](repeating: 0xa5, count: 24))
+    XCTAssertFalse(section.withUnsafeBytes { bytes in
+      values.withUnsafeBufferPointer { addresses in
+        memory.withUnsafeMutableBytes {
+          applyArmImportBindings(
+            directory, section: bytes, memory: $0, imageBase: 0x1000,
+            addresses: addresses, scratch: $0, signer: &signer)
+        }
+      }
+    })
+    XCTAssertTrue(signer.calls.isEmpty)
+    XCTAssertTrue(apply(0x1000))
+    XCTAssertEqual(signer.calls.map(\.0), [0x1200, 0x5600])
+    XCTAssertEqual(signer.calls.map(\.1), [0x5678_0000_0000_1000, 0x5678_0000_0000_1010])
+    XCTAssertEqual(memory, le(0x1200 ^ 0x5678_0000_0000_1000, 8)
+      + le(0x3400, 8) + le(0x5600 ^ 0x5678_0000_0000_1010, 8))
+  }
+
   func testApplyTLSOffsetsUsesSignedBlockBaseAndFailsAtomically() throws {
     var records = Records()
     records.tables = [[], [], [], [], [], le(0, 8) + le(0, 8)
