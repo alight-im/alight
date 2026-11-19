@@ -383,6 +383,19 @@ import Testing
               }
             }
           }
+          let wrapping = UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: 8)
+          for invalidArchive in [false, true] {
+            calls = []
+            failAt = 0
+            guard var fw = FirmwareBootServices(image: s.baseAddress!, system: s.baseAddress!)
+            else { Issue.record("invalid firmware fixture"); return }
+            var value: UInt8 = 8
+            let result = withUnsafeBytes(of: &value) { valid in
+              fw.measureBootSet(
+                invalidArchive ? wrapping : valid, configuration: invalidArchive ? valid : wrapping)
+            }
+            #expect(!result && calls.isEmpty)
+          }
         }
       }
     }

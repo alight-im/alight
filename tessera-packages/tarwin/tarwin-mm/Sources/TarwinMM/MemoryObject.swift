@@ -334,19 +334,22 @@ public struct MemoryObjectSpace: ~Copyable {
     return page
   }
 
-  private func allocateContiguousPages(_ count: Int) -> Int? {
+  private func availableContiguousPages(_ count: Int) -> Int? {
     guard count > 0, count <= pages.count else { return nil }
     var start = 0
     while start <= pages.count - count {
       var end = start
       while end < start + count && pages[end].references == 0 && pageReserved(end) && !pagePhysical(end) { end += 1 }
-      if end == start + count {
-        for page in start..<start + count { claimContiguousPage(page) }
-        return start
-      }
+      if end == start + count { return start }
       start = end + 1
     }
     return nil
+  }
+
+  private func allocateContiguousPages(_ count: Int) -> Int? {
+    guard let start = availableContiguousPages(count) else { return nil }
+    for page in start..<start + count { claimContiguousPage(page) }
+    return start
   }
 
   private func claimContiguousPage(_ page: Int) {
@@ -2266,14 +2269,14 @@ public struct MemoryObjectSpace: ~Copyable {
   }
 
   public borrowing func commit(_ handle: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
-    // File pages are backed by the file cache, never by committed anonymous
-    // frames; committing them would fabricate demand-zero content over the
-    // file, so the kind is rejected exactly like contiguous and physical.
+    // File pages are backed by the file cache, never by anonymous frames.
+    // This entry point has no pager to restore them.
     guard let object = objectIndex(handle), permitsWriting(handle, pageRange: pageRange),
       pageRange.lowerBound >= 0,
       pageRange.upperBound <= objects[object].pages, pageRange.lowerBound < pageRange.upperBound
     else { return false }
     var needed = 0
+    var contiguousOwner: Int?
     for page in pageRange {
       guard let location = backingLocation(object, page: page) else { return false }
       if fileBacked(location.object) { return false }
@@ -2281,7 +2284,19 @@ public struct MemoryObjectSpace: ~Copyable {
       // This entry point has no pool or swap provider with which to restore
       // nonresident data; claiming success would violate commit's guarantee.
       guard entry.compressed == nil, entry.swapSlot < 0 else { return false }
-      if entry.page < 0 && entry.fileLease == 0 {
+      if entry.page < 0 && objects[location.object].kind == .contiguous {
+        if let owner = contiguousOwner, owner != location.object { return false }
+        if contiguousOwner == nil {
+          for index in 0..<objects[location.object].pages {
+            let backing = entries[entryIndex(location.object, page: index)]
+            guard backing.page < 0, backing.compressed == nil, backing.swapSlot < 0,
+              backing.fileLease == 0
+            else { return false }
+          }
+          guard availableContiguousPages(objects[location.object].pages) != nil else { return false }
+          contiguousOwner = location.object
+        }
+      } else if entry.page < 0 && entry.fileLease == 0 {
         needed += 1
       }
     }
@@ -2292,8 +2307,12 @@ public struct MemoryObjectSpace: ~Copyable {
       if entries[location.index].page < 0 && entries[location.index].compressed == nil
         && entries[location.index].swapSlot < 0 && entries[location.index].fileLease == 0
       {
-        guard let allocated = allocatePage() else { return false }
-        entries[location.index].page = allocated
+        if objects[location.object].kind == .contiguous {
+          guard materialize(location.object, page: location.page) != nil else { return false }
+        } else {
+          guard let allocated = allocatePage() else { return false }
+          entries[location.index].page = allocated
+        }
       }
     }
     return true

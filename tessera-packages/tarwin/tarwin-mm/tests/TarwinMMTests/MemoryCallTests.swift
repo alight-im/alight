@@ -817,6 +817,38 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertNil(context.memory.object(forKoid: koid))
   }
 
+  func testCommitRestoresDiscardedContiguousBackingAsOneRun() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page: UInt64 = 4096
+    let base = UInt64(1) << 43
+    let memory = invoke(&provider, TarwinCall.memoryCreate, [2 * page, 2 | 8])
+    XCTAssertEqual(memory.status, 0)
+    guard let koid = context.koidByHandle[memory.first],
+      let object = context.memory.object(forKoid: koid),
+      let snapshot = context.memory.objects.clone(object)
+    else {
+      XCTFail("contiguous object and snapshot")
+      return
+    }
+    let mapped = invoke(&provider, TarwinCall.memoryMap, [memory.first, 0, 2 * page, 1, 0, base])
+    XCTAssertEqual(mapped.status, 0)
+    XCTAssertEqual(context.memory.objects.discardVolatile(object), 2)
+    // The snapshot still owns the only reserve run, so commit must not use
+    // ordinary pages or leave behind partial backing.
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryCommit, [base, page]).status, syscallStatus(30, 1))
+    XCTAssertEqual(context.memory.objects.committedBytes(object, pageRange: 0..<2), 0)
+    XCTAssertEqual(context.memory.objects.info(object)?.physicalBase, 0)
+    XCTAssertTrue(context.memory.objects.destroy(snapshot))
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryCommit, [base, page]).status, 0)
+    XCTAssertEqual(context.memory.objects.committedBytes(object, pageRange: 0..<2), 2 * page)
+    XCTAssertEqual(context.memory.objects.info(object)?.physicalBase, 6 * page)
+  }
+
   func testDiscardableLockReportsWholeObjectLoss() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext() else {
