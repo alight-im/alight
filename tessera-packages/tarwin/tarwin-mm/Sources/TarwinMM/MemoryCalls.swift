@@ -723,7 +723,9 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     let fixed = options & MemoryCallConstants.mapFixed != 0 ? hint : nil
     let dynamicBase: UInt64
     if fixed == nil {
-      guard let fit = context.withCallerSpace({ $0.firstFit(size: length, floor: hint) })
+      guard let fit = context.withCallerSpace({
+        $0.firstFit(size: length, floor: hint, guardBefore: guardBelow, guardAfter: guardAbove)
+      })
       else { return memoryCallError(30) }
       dynamicBase = fit
     } else {
