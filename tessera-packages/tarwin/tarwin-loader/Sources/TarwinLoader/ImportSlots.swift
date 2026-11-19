@@ -55,25 +55,39 @@ extension ELFReader {
         else { return false }
       }
     }
-    let area: ELFSection
+    let area: ELFSection?
+    let slots: UInt64
+    let functions: UInt64
+    let data: UInt64
+    let reserved: Range<UInt64>
     switch findSection(".tirimport", programs: image.programHeaders, use: .relro) {
     case .invalid: return false
-    case .absent: return total == 0
-    case .found(let located): area = located
+    case .absent:
+      guard total == 0 else { return false }
+      area = nil
+      slots = 0
+      functions = 0
+      data = 0
+      reserved = 0..<0
+    case .found(let located):
+      let start = located.file.lowerBound
+      guard !located.file.overlaps(section), located.address & 7 == 0,
+        UInt64(located.file.count) == 16 + total * 8
+      else { return false }
+      let functionCount = UInt64(u32(start))
+      let dataCount = UInt64(u32(start + 4))
+      guard functionCount + dataCount == UInt64(imports.count), u32(start + 8) == runtime.count,
+        u32(start + 12) == dispatch.count
+      else { return false }
+      for p in stride(from: start + 16, to: located.file.upperBound, by: 8) where u64(p) != 0 {
+        return false
+      }
+      area = located
+      slots = located.address + 16
+      functions = functionCount
+      data = dataCount
+      reserved = located.address..<(located.address + UInt64(located.file.count))
     }
-    let start = area.file.lowerBound
-    guard !area.file.overlaps(section), area.address & 7 == 0,
-      UInt64(area.file.count) == 16 + total * 8
-    else { return false }
-    let functions = UInt64(u32(start))
-    let data = UInt64(u32(start + 4))
-    guard functions + data == UInt64(imports.count), u32(start + 8) == runtime.count,
-      u32(start + 12) == dispatch.count
-    else { return false }
-    for p in stride(from: start + 16, to: area.file.upperBound, by: 8) where u64(p) != 0 {
-      return false
-    }
-    let slots = area.address + 16
     let run = slots + 8 * functions
     let choices = run + 8 * UInt64(runtime.count)
     let values = choices + 8 * UInt64(dispatch.count)
@@ -132,7 +146,8 @@ extension ELFReader {
       slot += 8
     }
     if hasFields {
-      guard case .found(let data) = findSection(".data.rel.ro", programs: image.programHeaders, use: .relro),
+      guard let area,
+        case .found(let data) = findSection(".data.rel.ro", programs: image.programHeaders, use: .relro),
         !data.file.overlaps(area.file), !data.file.overlaps(section),
         privateDispatchData(data, programs: image.programHeaders)
       else { return false }
@@ -145,7 +160,6 @@ extension ELFReader {
         guard u64(data.file.lowerBound + Int(field - data.address)) == fallback else { return false }
       }
     }
-    let reserved = area.address..<(area.address + UInt64(area.file.count))
     var writeCount = 0
     func authorized(_ address: UInt64) -> Bool {
       for h in stride(

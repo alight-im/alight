@@ -630,7 +630,7 @@ final class LoaderRecordTests: XCTestCase {
         }
         let i = InspectedImage(
           entry: 0, notes: ImageNotes(), programHeaders: 64..<176, loaderRecords: s)
-        var work = [UInt8](repeating: 0, count: 8)
+        var work = [UInt8](repeating: 0, count: 16)
         return work.withUnsafeMutableBytes {
           r.validImportSlots(i, directory: dir, section: s, machine: ElfMachine.aarch64,
             scratch: $0)
@@ -638,6 +638,30 @@ final class LoaderRecordTests: XCTestCase {
       }
     }
     XCTAssertTrue(check())
+
+    // An absent import section must not bypass other relocation checks.
+    file[0x4101] = 88
+    records.tables[2] = Records().tables[2]
+    records.counts[2] = 1
+    XCTAssertFalse(check(), "imports require an import section")
+    records.tables[2] = []
+    records.counts[2] = 0
+    records.tables[0] = le(0x8020, 8)
+    records.counts[0] = 1
+    XCTAssertTrue(check())
+    records.tables[0] = le(0x9000, 8)
+    XCTAssertFalse(check(), "relative destination is outside writable file-backed data")
+    records.tables[0] = le(0x8010, 8)
+    XCTAssertFalse(check(), "relative destination overlaps feature bytes")
+    records.tables[0] = le(0x8020, 8)
+    records.tables[1] = le(0x8020, 8) + le(0xabcd_0001, 4)
+    records.counts[1] = 1
+    XCTAssertFalse(check(), "relative and authenticated destinations overlap")
+    records.tables[0] = []
+    records.counts[0] = 0
+    records.tables[1] = []
+    records.counts[1] = 0
+    file[0x4101] = 46
 
     records.tables[7] = le(0x8011, 8) + recordText([66]) + le(0x8010, 8) + recordText([65])
     XCTAssertFalse(check(), "records are not in .tirfeat byte order")

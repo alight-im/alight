@@ -257,7 +257,8 @@ public struct MpPipe {
           scheduler.setBackup(id, decoded.backup)
           controlEvents.append(.priority(backup: decoded.backup))
         }
-      case 6: controlEvents.append(.fail)
+      case 6:
+        if MpFail.decode(event.body[...]) != nil { controlEvents.append(.fail) }
       case 7:
         // The option carries the key WE declared — a forged key never
         // closes the session (RFC 8684 §3.5).
@@ -317,6 +318,15 @@ public struct MpPipe {
         pending.removeValue(forKey: id)
         removeSubflow(id)
       }
+    }
+    if connection.state == .reset {
+      // abort() advances SND.UNA to SND.NXT; do not mistake that local
+      // cleanup for acknowledgments from the peer.
+      pending.removeValue(forKey: id)
+      failResets.removeValue(forKey: id)
+      removeSubflow(id)
+      _ = connection.drainMultipathSubflowAcked()
+      return
     }
     // Send-plane acknowledgment: the subflow's DSS processing already
     // tracked the peer's data-ack position — the scheduler frees send
