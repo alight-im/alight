@@ -53,9 +53,12 @@ public final class NetWorker {
   public let pump: NetPump
   /// nil until composition attaches one — loopback-only workers need none.
   public var bridge: NetTxBridge?
-  /// Interface index and epoch this generation serves.
+  /// Interface index, epoch and composition-assigned UTF-8 name this
+  /// generation serves. The name is the exact BindToInterface identity;
+  /// nil means composition has not named the interface.
   public let interface: UInt32
   public let epoch: UInt64
+  public let interfaceName: [UInt8]?
   /// Endpoint object koid → binding.
   private(set) var endpoints: [UInt64: Binding] = [:]
   /// Outstanding operations in submission order. FIFO polling is fair
@@ -68,13 +71,14 @@ public final class NetWorker {
 
   public init(
     capacity: Int, interface: UInt32, epoch: UInt64, bridge: NetTxBridge? = nil,
-    entropy: @escaping () -> (UInt32, UInt32?)
+    entropy: @escaping () -> (UInt32, UInt32?), interfaceName: [UInt8]? = nil
   ) {
     pump = NetPump(capacity: capacity)
     self.interface = interface
     self.epoch = epoch
     self.bridge = bridge
     self.entropy = entropy
+    self.interfaceName = interfaceName
   }
 
   // MARK: - submission seam (syscall-handler side)
@@ -151,6 +155,7 @@ public final class NetWorker {
     datagramSendBuffers[koid] = nil
     receiveErrorQueueEndpoints.remove(koid)
     lingerEndpoints[koid] = nil
+    bindToInterfaces[koid] = nil
     broadcastEndpoints.remove(koid)
     reuseEndpoints.remove(koid)
     for (key, holder) in boundPorts where holder == koid {
@@ -1072,6 +1077,31 @@ public final class NetWorker {
   public func linger(_ koid: UInt64) -> UInt32? {
     guard endpoints[koid] != nil, endpointProtocol(koid) == 0 else { return nil }
     return lingerEndpoints[koid] ?? 0
+  }
+
+  /// §15.2 BindToInterface endpoint state. The worker is the serialized
+  /// generation of exactly one interface, so an exact name match is the
+  /// route constraint itself: every bind, listener, connection and datagram
+  /// egress of this worker is already confined to that interface. Unknown
+  /// names are rejected rather than silently becoming unconstrained.
+  private var bindToInterfaces: [UInt64: [UInt8]] = [:]
+
+  @discardableResult
+  public func setBindToInterface(_ koid: UInt64, name: [UInt8]) -> EndpointError? {
+    guard endpoints[koid] != nil else { return .unknownEndpoint }
+    if name.isEmpty {
+      bindToInterfaces[koid] = nil
+      return nil
+    }
+    guard let interfaceName, interfaceName == name else { return .invalidTuple }
+    bindToInterfaces[koid] = name
+    return nil
+  }
+
+  /// Empty means unbound. nil means the endpoint object is unknown.
+  public func bindToInterface(_ koid: UInt64) -> [UInt8]? {
+    guard endpoints[koid] != nil else { return nil }
+    return bindToInterfaces[koid] ?? []
   }
 
   /// §15.2 datagram queue byte budgets. They are endpoint state from

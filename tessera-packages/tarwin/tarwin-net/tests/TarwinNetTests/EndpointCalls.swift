@@ -10,7 +10,9 @@ import TarwinSyscall
 /// decodes arguments, gates entitlements and drives the worker exactly as
 /// the kernel composition will.
 private final class MockContext: EndpointCallContext {
-  let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) })
+  let worker = NetWorker(
+    capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) },
+    interfaceName: Array("test0".utf8))
   var entitlements: UInt64 = 0
   let flatMemoryBox = FlatMemoryBox()
   /// Blob-addressed view over flat memory: writes lay bytes down
@@ -1017,6 +1019,55 @@ final class EndpointDatagramProviderTests: XCTestCase {
     }
     XCTAssertEqual(received.error, 0)
     XCTAssertEqual(received.result0, UInt64(payload.count))
+  }
+
+  func testUtf8ValidationRejectsOverlongSurrogateAndOutOfRange() {
+    for valid: [UInt8] in [
+      [], [0x24], [0xc2, 0xa2], [0xe0, 0xa0, 0x80], [0xed, 0x9f, 0xbf],
+      [0xf0, 0x90, 0x80, 0x80], [0xf4, 0x8f, 0xbf, 0xbf],
+    ] {
+      XCTAssertTrue(validUtf8(valid))
+    }
+    for invalid: [UInt8] in [
+      [0x80], [0xc0, 0x80], [0xc2], [0xe0, 0x80, 0x80], [0xed, 0xa0, 0x80],
+      [0xf0, 0x80, 0x80, 0x80], [0xf4, 0x90, 0x80, 0x80], [0xf5, 0x80, 0x80, 0x80],
+    ] {
+      XCTAssertFalse(validUtf8(invalid))
+    }
+  }
+
+  func testBindToInterfaceReadbackValidationAndClear() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    func setInterface(_ endpoint: UInt64, _ name: [UInt8]) -> UInt64 {
+      if !name.isEmpty { ctx.userMemory[0x1200] = name }
+      return invoke(TarwinCall.endpointSetOption, [endpoint, 18, 0x1200, UInt64(name.count)]).status
+    }
+    func interfaceName(_ endpoint: UInt64) -> [UInt8]? {
+      let result = invoke(TarwinCall.endpointGetOption, [endpoint, 18, 0x1300, 64])
+      guard result.status == 0 else { return nil }
+      return (0..<Int(result.first)).map { ctx.flatMemoryBox.bytes[0x1300 + UInt64($0)] ?? 0 }
+    }
+
+    let stream = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+    XCTAssertEqual(interfaceName(stream.first), [])
+    XCTAssertEqual(setInterface(stream.first, Array("test0".utf8)), 0)
+    XCTAssertEqual(interfaceName(stream.first), Array("test0".utf8))
+    XCTAssertEqual(setInterface(stream.first, Array("other0".utf8)), 1 | (6 << 32))
+    XCTAssertEqual(interfaceName(stream.first), Array("test0".utf8))
+    XCTAssertEqual(setInterface(stream.first, [0xff]), 1 | (6 << 32))
+    XCTAssertEqual(interfaceName(stream.first), Array("test0".utf8))
+    XCTAssertEqual(setInterface(stream.first, []), 0)
+    XCTAssertEqual(interfaceName(stream.first), [])
+
+    let datagram = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    XCTAssertEqual(setInterface(datagram.first, Array("test0".utf8)), 0)
+    XCTAssertEqual(interfaceName(datagram.first), Array("test0".utf8))
   }
 
   func testLingerOptionReadbackAndDatagramRejection() {
