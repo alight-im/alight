@@ -13,7 +13,7 @@ private final class Sink {
 final class NetPumpSessionTests: XCTestCase {
   private let clientKey: UInt64 = 0x1111_2222_3333_4444
   private let serverKey: UInt64 = 0xaaaa_bbbb_cccc_dddd
-  private var serverIdsn: UInt64 { mptcpIdsn(serverKey, sha256: TarwinNet.sha256) }
+  private var serverIdsn: UInt64 { mptcpIdsn(serverKey, sha256: TarwinNet.sha256) &+ 1 }
 
   /// An established multipath-capable connection inside the pump, with
   /// its scheduler installed. Mirrors the wire() tuple direction.
@@ -813,7 +813,7 @@ final class NetPumpAutoServiceTests: XCTestCase {
 final class NetPumpSessionFinTests: XCTestCase {
   private let clientKey: UInt64 = 0x1111_2222_3333_4444
   private let serverKey: UInt64 = 0xaaaa_bbbb_cccc_dddd
-  private var serverIdsn: UInt64 { mptcpIdsn(serverKey, sha256: TarwinNet.sha256) }
+  private var serverIdsn: UInt64 { mptcpIdsn(serverKey, sha256: TarwinNet.sha256) &+ 1 }
 
   private func boundSession(_ pump: NetPump) -> (id: UInt64, session: UInt64)? {
     let path = TcpPath(
@@ -1154,7 +1154,7 @@ final class NetPumpDuplexE2ETests: XCTestCase {
 
     // A corrupt mapping on the joined path must be checked too, not
     // delivered or silently treated as checksum-free.
-    let failureDsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ UInt64(up.count)
+    let failureDsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1 &+ UInt64(up.count)
     let badPayload: [UInt8] = [7, 8, 9]
     let checksum = mpDssChecksum(
       dsn: failureDsn, subflowSequence: clientJoinNext &- 5000,
