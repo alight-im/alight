@@ -58,3 +58,36 @@ public func selectProtectedBootSlot<S: ProtectedSlotStore>(
   }
   return .slot(slot)
 }
+
+/// Result of recording that the booted system reached its services.
+public enum ProtectedBootConfirmation: Equatable, Sendable {
+  case confirmed
+  case rejected
+  case persistenceUncertain
+}
+
+/// Mark the active slot successful after init has brought up the system services.
+///
+/// The caller must have selected, authenticated and booted the same active slot,
+/// and must invoke this only after the required services are running. The
+/// protected store is exclusively held for the operation. An already confirmed
+/// matching slot needs no write. Malformed or mismatched state is rejected;
+/// an uncertain write or readback is never treated as confirmed.
+public func confirmProtectedBootSuccess<S: ProtectedSlotStore>(
+  _ store: inout S, slot: BootSlot
+) -> ProtectedBootConfirmation {
+  guard let current = store.read(), current.active == slot.rawValue,
+    current.a.tries <= 3, current.b.tries <= 3
+  else { return .rejected }
+  var next = current
+  switch slot {
+  case .a:
+    if current.a.confirmed { return .confirmed }
+    next.a.confirmed = true
+  case .b:
+    if current.b.confirmed { return .confirmed }
+    next.b.confirmed = true
+  }
+  guard store.write(next), store.read() == next else { return .persistenceUncertain }
+  return .confirmed
+}
