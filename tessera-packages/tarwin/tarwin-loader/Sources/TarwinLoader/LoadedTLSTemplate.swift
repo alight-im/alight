@@ -10,31 +10,40 @@ public func initializeTLSBlockFromLoadedImage(
   _ template: ImageTLSTemplate, image: InspectedImage, file: UnsafeRawBufferPointer,
   relocatedImage: UnsafeRawBufferPointer, memory: UnsafeMutableRawBufferPointer
 ) -> Bool {
+  guard let initializer = loadedTLSInitializer(
+    template, image: image, file: file, relocatedImage: relocatedImage)
+  else { return false }
+  return initializeTLSBlock(template, initializer: initializer, memory: memory)
+}
+
+func loadedTLSInitializer(
+  _ template: ImageTLSTemplate, image: InspectedImage, file: UnsafeRawBufferPointer,
+  relocatedImage: UnsafeRawBufferPointer
+) -> UnsafeRawBufferPointer? {
   guard case .template(let actual) = inspectImageTLS(image, file: file),
     actual.fileRange == template.fileRange, actual.imageAddress == template.imageAddress,
     actual.memoryBytes == template.memoryBytes, actual.alignment == template.alignment,
     var loads = ImageLoadCursor(image, file: file, addressLimit: UInt64(relocatedImage.count))
-  else { return false }
+  else { return nil }
   let size = UInt64(template.fileRange.count)
   if size == 0 {
-    return initializeTLSBlock(template, initializer: .init(start: nil, count: 0), memory: memory)
+    return .init(start: nil, count: 0)
   }
-  guard imageContains(UInt64(relocatedImage.count), template.imageAddress, size) else { return false }
+  guard imageContains(UInt64(relocatedImage.count), template.imageAddress, size) else { return nil }
   var covered: UInt64 = 0
   while let load = loads.next(), covered < size {
     if load.memoryBytes == 0 { continue }
     let position = template.imageAddress + covered
-    guard position >= load.virtualAddress else { return false }
+    guard position >= load.virtualAddress else { return nil }
     let offset = position - load.virtualAddress
     if offset >= load.memoryBytes { continue }
     let length = min(load.memoryBytes - offset, size - covered)
     guard imageContains(load.fileBytes, offset, length),
       load.fileOffset + offset == UInt64(template.fileRange.lowerBound) + covered
-    else { return false }
+    else { return nil }
     covered += length
   }
-  guard covered == size else { return false }
+  guard covered == size else { return nil }
   let start = Int(template.imageAddress)
-  return initializeTLSBlock(
-    template, initializer: .init(rebasing: relocatedImage[start..<start + Int(size)]), memory: memory)
+  return .init(rebasing: relocatedImage[start..<start + Int(size)])
 }
