@@ -97,6 +97,7 @@ public final class NetWorker {
     boundTuples[koid] = nil
     readShutEndpoints.remove(koid)
     timestampEndpoints.remove(koid)
+    hopLimits[koid] = nil
   }
 
   /// Current binding of one endpoint object.
@@ -609,6 +610,18 @@ public final class NetWorker {
     let copy = (message.bytes, message.source, message.sourcePort, message.receivedAt)
     mailbox.dequeue()
     return copy
+  }
+
+  /// §15.2 Ttl/HopLimit per endpoint — the datagram send path reads it
+  /// instead of baking a constant. 64 default matches socket convention.
+  private var hopLimits: [UInt64: UInt8] = [:]
+
+  public func setHopLimit(_ koid: UInt64, _ hops: UInt8) {
+    hopLimits[koid] = hops
+  }
+
+  public func hopLimit(_ koid: UInt64) -> UInt8 {
+    hopLimits[koid] ?? 64
   }
 
   /// §15.2 ReceiveTimestamps toggle per endpoint. When set, datagram
