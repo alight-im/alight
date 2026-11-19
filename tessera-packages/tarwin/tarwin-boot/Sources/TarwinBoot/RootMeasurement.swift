@@ -1,0 +1,73 @@
+import KCore
+
+/// The measured input for a system mount or a soft reboot.
+public enum RootMeasurement {
+  case systemSnapshot
+  case softReboot
+
+  var pcr: UInt8 {
+    switch self {
+    case .systemSnapshot: return 11
+    case .softReboot: return 12
+    }
+  }
+}
+
+private struct MeasurementBytes: ByteSource {
+  let bytes: UnsafeRawBufferPointer
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+}
+
+private struct MeasurementBuffer: ByteBuffer {
+  let bytes: UnsafeMutableRawBufferPointer
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+  mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
+}
+
+/// Extend the SHA-256 bank's PCR 11 or 12 with an independently authenticated hash.
+///
+/// `initialPCR` is the trusted initial state for the complete log, including
+/// final events. The caller protects that log and TPM path, serializes access,
+/// authenticates the snapshot root or boot-set hash, and holds the log
+/// exclusive and disjoint from the TPM buffer. This supports a single SHA-256
+/// bank only; it does not authorize a mount or reboot.
+///
+/// The old log prefix and published end remain unchanged on failure. Failure
+/// stops this log permanently because an attempted extension may have committed.
+@available(macOS 26, *)
+@unsafe public func measureRoot<P: TpmPort>(
+  _ measurement: RootMeasurement, digest: borrowing InlineArray<32, UInt8>,
+  initialPCR: borrowing InlineArray<32, UInt8>, port: inout P,
+  state: inout MeasurementLog, log: UnsafeMutableRawBufferPointer, label: StaticString
+) -> Bool {
+  guard !state.stopped else { return false }
+  state.stopped = true
+  guard state.used <= UInt64(log.count), port.byteCount() >= 65 else { return false }
+  let prefix = UnsafeRawBufferPointer(rebasing: UnsafeRawBufferPointer(log)[..<Int(state.used)])
+  guard let format = EventLogFormat(prefix), format.banks == 2,
+    let before = replayMeasuredPCR(prefix, index: measurement.pcr, initial: initialPCR),
+    matchesBootPCR(&port, index: measurement.pcr, expected: before)
+  else { return false }
+  let after = extendSHA256PCR(previous: before, event: digest)
+  var digestCopy = InlineArray<32, UInt8>(repeating: 0)
+  for i in 0..<32 { digestCopy[i] = digest[i] }
+  return withUnsafeBytes(of: &digestCopy) { hash in
+    let hashSource = MeasurementBytes(bytes: hash)
+    let event = MeasurementBytes(bytes: .init(start: label.utf8Start, count: label.utf8CodeUnitCount))
+    var buffer = MeasurementBuffer(bytes: log)
+    let end = stagePcrEvent(UInt32(measurement.pcr), digest: hashSource, event: event,
+      log: &buffer, pos: state.used)
+    guard end != 0 else { return false }
+    let size = encodePcrExtend(UInt32(measurement.pcr), digest: hashSource, command: &port)
+    guard size != 0 else { return false }
+    let received = port.submit(size)
+    guard validResponse(port, received: received),
+      matchesBootPCR(&port, index: measurement.pcr, expected: after)
+    else { return false }
+    state.used = end
+    state.stopped = false
+    return true
+  }
+}
