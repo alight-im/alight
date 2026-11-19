@@ -68,7 +68,8 @@ private func view(_ address: UInt64, acpi: Bool, in map: UnsafeBufferPointer<Fir
       r.type == 9 || r.type == 10 || r.type == 6
         || (!acpi && (r.type == 2 || r.type == 4))
     else { return nil }
-    return TableBytes(data: p, length: min(32 << 20, r.length - (address - r.base)))
+      let remaining = r.length - (address - r.base)
+      return TableBytes(data: p, length: min(min(remaining, UInt64(Int.max)), UInt64.max - address))
   }
   return nil
 }
@@ -103,7 +104,6 @@ private func childTable(_ rsdp: UInt64, signature: UInt64, in map: UnsafeBufferP
   -> TableBytes? {
   guard let root = rootDirectory(rsdp, in: map) else { return nil }
   let n = little(root, at: 4, bytes: 4)
-  guard (n - 36) / 8 <= 4096 else { return nil }
   var result: TableBytes?
   var p: UInt64 = 36
   while p < n {

@@ -156,8 +156,8 @@ final class MemoryObjectTests: XCTestCase {
       [memory, page - 4096, buffer.address, 4096]).code, 0)
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead,
       [memory, page, buffer.address, 1]).code, 6)
-    // Zero-length copies are invalid on the wire.
-    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [memory, page, buffer.address, 0]).code, 1)
+    // An empty copy at the object end succeeds.
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [memory, page, buffer.address, 0]).code, 0)
     // A port handle is the wrong type.
     let port = call(kernel, process, TarwinCall.portCreate, [0]).first
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [port, 0, buffer.address, 1]).code, 3)
