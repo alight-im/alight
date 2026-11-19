@@ -70,6 +70,41 @@ private struct ImageFixture {
 }
 
 final class ELFTests: XCTestCase {
+  func testSigningMessagePreflightsOutputAndAliasing() throws {
+    var file = ImageFixture(ElfMachine.x64, finalizer: false)
+    let image = try XCTUnwrap(file.inspect(ElfMachine.x64))
+    let original = file.bytes
+    var short = [UInt8](repeating: 0xa5, count: 60)
+    file.bytes.withUnsafeMutableBytes { raw in
+      let source = UnsafeRawBufferPointer(raw)
+      let overlapping = UnsafeMutableRawBufferPointer(rebasing: raw.prefix(128))
+      XCTAssertNil(nativeSigningMessage(source, notes: image.notes, into: overlapping))
+      XCTAssertNil(short.withUnsafeMutableBytes {
+        nativeSigningMessage(source, notes: image.notes, into: $0)
+      })
+    }
+    XCTAssertEqual(file.bytes, original)
+    XCTAssertEqual(short, [UInt8](repeating: 0xa5, count: 60))
+    var output = [UInt8](repeating: 0xa5, count: 128)
+    let count = try file.bytes.withUnsafeBytes { source in
+      try output.withUnsafeMutableBytes {
+        try XCTUnwrap(nativeSigningMessage(source, notes: image.notes, into: $0))
+      }
+    }
+    var expected = Array("Tarwin native image v1".utf8) + [0]
+    expected += Array(original[try XCTUnwrap(image.notes.buildID)])
+    let ranges = try [XCTUnwrap(image.notes.train), XCTUnwrap(image.notes.target),
+      XCTUnwrap(image.notes.entitlements)]
+    for range in ranges {
+      let n = UInt32(range.count)
+      expected += (0..<4).map { UInt8(truncatingIfNeeded: n >> (8 * $0)) }
+      expected += Array(original[range])
+    }
+    XCTAssertEqual(count, expected.count)
+    XCTAssertEqual(Array(output.prefix(count)), expected)
+    XCTAssertTrue(output.dropFirst(count).allSatisfy { $0 == 0xa5 })
+  }
+
   func testUnsignedLinkInterchangeIsNotASignedImage() throws {
     var file = ImageFixture(ElfMachine.x64, finalizer: false)
     file.addSections()
