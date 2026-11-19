@@ -728,6 +728,23 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         return CallResult()
       }
     }
+    if words[1] == 12 || words[1] == 13 {
+      // MulticastTtl(12): u32 hop count 0...255. MulticastLoop(13): u32
+      // boolean. Both datagram-only, both live on the mailbox binding.
+      guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])), raw.count >= 4
+      else { return endpointCallError(1) }
+      let value = UInt32(raw[0]) | UInt32(raw[1]) << 8 | UInt32(raw[2]) << 16
+        | UInt32(raw[3]) << 24
+      if words[1] == 12, value > 255 { return endpointCallError(1) }
+      let worker = context.worker
+      return withEndpoint(words[0], need: 8) { koid in
+        guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
+        let applied =
+          words[1] == 12
+          ? worker.setMulticastTtl(koid, UInt8(value)) : worker.setMulticastLoop(koid, value != 0)
+        return applied ? CallResult() : endpointCallError(2)
+      }
+    }
     if words[1] == 15 {
       // ReceiveTimestamps: u32 boolean, both endpoint kinds.
       guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])), raw.count >= 4

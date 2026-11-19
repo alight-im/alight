@@ -624,6 +624,21 @@ public final class NetWorker {
     hopLimits[koid] ?? 64
   }
 
+  /// §15.2 MulticastTtl/MulticastLoop mutation on the endpoint's binding.
+  @discardableResult
+  public func setMulticastTtl(_ koid: UInt64, _ ttl: UInt8) -> Bool {
+    guard let mailbox = pumpMailbox(koid) else { return false }
+    mailbox.binding.multicastTtl = ttl
+    return true
+  }
+
+  @discardableResult
+  public func setMulticastLoop(_ koid: UInt64, _ loop: Bool) -> Bool {
+    guard let mailbox = pumpMailbox(koid) else { return false }
+    mailbox.binding.multicastLoop = loop
+    return true
+  }
+
   /// §15.2 ReceiveTimestamps toggle per endpoint. When set, datagram
   /// receive completions carry the admission instant in result1.
   private var timestampEndpoints: Set<UInt64> = []

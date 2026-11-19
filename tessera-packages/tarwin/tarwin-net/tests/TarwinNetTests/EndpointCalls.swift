@@ -1352,3 +1352,47 @@ final class EndpointHopLimitTests: XCTestCase {
     XCTAssertNotEqual(invoke(TarwinCall.endpointSetOption, [sender.first, 7, 0x1100, 4]).status, 0)
   }
 }
+
+// MARK: - multicast transmission options
+
+final class EndpointMulticastTtlTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  func testMulticastTtlAndLoop() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let udp = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1000] = netAddress(0, 9600, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [udp.first, 0x1000])
+    let koid = ctx.koidByHandle[udp.first]!
+    XCTAssertEqual(ctx.worker.pumpMailbox(koid)?.binding.multicastTtl, 1)  // default
+    XCTAssertEqual(ctx.worker.pumpMailbox(koid)?.binding.multicastLoop, true)
+    // widen multicast ttl to 8
+    ctx.userMemory[0x1100] = [8, 0, 0, 0]
+    XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [udp.first, 12, 0x1100, 4]).status, 0)
+    XCTAssertEqual(ctx.worker.pumpMailbox(koid)?.binding.multicastTtl, 8)
+    // disable loop
+    ctx.userMemory[0x1100] = [0, 0, 0, 0]
+    XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [udp.first, 13, 0x1100, 4]).status, 0)
+    XCTAssertEqual(ctx.worker.pumpMailbox(koid)?.binding.multicastLoop, false)
+    // out-of-range ttl rejected
+    ctx.userMemory[0x1100] = [0, 1, 0, 0]  // 256
+    XCTAssertNotEqual(invoke(TarwinCall.endpointSetOption, [udp.first, 12, 0x1100, 4]).status, 0)
+    // stream endpoints rejected
+    let tcp = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x1100] = [1, 0, 0, 0]
+    XCTAssertNotEqual(invoke(TarwinCall.endpointSetOption, [tcp.first, 12, 0x1100, 4]).status, 0)
+  }
+}
