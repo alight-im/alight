@@ -99,6 +99,7 @@ public final class NetWorker {
     timestampEndpoints.remove(koid)
     hopLimits[koid] = nil
     keepAliveParams[koid] = nil
+    dscpMarks[koid] = nil
   }
 
   /// Current binding of one endpoint object.
@@ -616,7 +617,8 @@ public final class NetWorker {
     guard !local.isEmpty else { return .invalidTuple }
     let route = UdpRoute(
       family: local.count == 4 ? .v4 : .v6, source: local, destination: destination,
-      sourcePort: mailbox.binding.port, destinationPort: destinationPort, hops: hops, mtu: 1500)
+      sourcePort: mailbox.binding.port, destinationPort: destinationPort, hops: hops, mtu: 1500,
+      dscp: dscpMarks[koid] ?? 0)
     guard case .packet = pump.sendDatagram(route, payload, at: now, background: background,
       publish: { self.publishEgress($0) })
     else { return .invalidTuple }
@@ -647,6 +649,17 @@ public final class NetWorker {
     let copy = (message.bytes, message.source, message.sourcePort, message.receivedAt)
     mailbox.dequeue()
     return copy
+  }
+
+  /// §15.2 TypeOfService per endpoint — DSCP marking for datagram egress.
+  private var dscpMarks: [UInt64: UInt8] = [:]
+
+  public func setDscp(_ koid: UInt64, _ dscp: UInt8) {
+    dscpMarks[koid] = dscp
+  }
+
+  public func dscp(_ koid: UInt64) -> UInt8 {
+    dscpMarks[koid] ?? 0
   }
 
   /// §15.2 Ttl/HopLimit per endpoint — the datagram send path reads it

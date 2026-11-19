@@ -745,6 +745,20 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         return applied ? CallResult() : endpointCallError(2)
       }
     }
+    if words[1] == 17 {
+      // TypeOfService: u32 DSCP 0...63 — the two ECN bits are the
+      // congestion machinery's business, not a socket option's.
+      guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])), raw.count >= 4
+      else { return endpointCallError(1) }
+      let value = UInt32(raw[0]) | UInt32(raw[1]) << 8 | UInt32(raw[2]) << 16
+        | UInt32(raw[3]) << 24
+      guard value <= 63 else { return endpointCallError(1) }
+      let worker = context.worker
+      return withEndpoint(words[0], need: 8) { koid in
+        worker.setDscp(koid, UInt8(value))
+        return CallResult()
+      }
+    }
     if words[1] == 15 {
       // ReceiveTimestamps: u32 boolean, both endpoint kinds.
       guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])), raw.count >= 4
@@ -814,6 +828,8 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         encoded = u32le(mailbox.binding.multicastLoop ? 1 : 0)
       case 15:
         encoded = u32le(worker.receiveTimestamps(koid) ? 1 : 0)
+      case 17:
+        encoded = u32le(UInt32(worker.dscp(koid)))
       default:
         guard let key = optionKey(UInt32(words[1])),
           let current = worker.endpointOption(koid, matching: key)
