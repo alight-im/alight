@@ -56,6 +56,28 @@ public struct ChannelQueue: ~Copyable {
     from table: inout HandleTable, invalidate: (UInt64) -> Void,
     retire: (UnsafePointer<ObjectHeader>) -> Void
   ) -> ChannelStatus {
+    write(bytes, names: names, from: &table, kernelAuthority: false,
+      invalidate: invalidate, retire: retire)
+  }
+
+  /// Launcher-internal startup write. Kernel authority moves the already
+  /// narrowed grants; the child's lack of Transfer must not make the
+  /// Launcher's own installation fail.
+  mutating func writeKernel(
+    _ bytes: UnsafeRawBufferPointer, names: UnsafeBufferPointer<UInt64>,
+    from table: inout HandleTable, invalidate: (UInt64) -> Void,
+    retire: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> ChannelStatus {
+    write(bytes, names: names, from: &table, kernelAuthority: true,
+      invalidate: invalidate, retire: retire)
+  }
+
+  private mutating func write(
+    _ bytes: UnsafeRawBufferPointer, names: UnsafeBufferPointer<UInt64>,
+    from table: inout HandleTable, kernelAuthority: Bool,
+    invalidate: (UInt64) -> Void,
+    retire: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> ChannelStatus {
     // The syscall boundary rejects an oversized handle list before copying it.
     guard names.count <= 64 else { return .outOfRange }
     let status: ChannelStatus
@@ -70,14 +92,23 @@ public struct ChannelQueue: ~Copyable {
     }
     let slot = (first + count) % lengths.count
     var n = 0
-    let result = table.moveForChannel(names, invalidate: invalidate) { (g: consuming ObjectGrant) in
-      if status == .ok {
-        (grants.baseAddress! + slot * 64 + n).initialize(to: g)
-        n += 1
-      } else {
-        g.drop(retire: retire)
+    let result = kernelAuthority
+      ? table.moveForKernel(names, invalidate: invalidate) { (g: consuming ObjectGrant) in
+        if status == .ok {
+          (grants.baseAddress! + slot * 64 + n).initialize(to: g)
+          n += 1
+        } else {
+          g.drop(retire: retire)
+        }
       }
-    }
+      : table.moveForChannel(names, invalidate: invalidate) { (g: consuming ObjectGrant) in
+        if status == .ok {
+          (grants.baseAddress! + slot * 64 + n).initialize(to: g)
+          n += 1
+        } else {
+          g.drop(retire: retire)
+        }
+      }
     switch result {
     case .accessDenied: return .accessDenied
     case .invalidHandle, .wrongType: return .invalidHandle

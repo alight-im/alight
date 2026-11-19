@@ -24,7 +24,7 @@ public struct DatagramPeer: Equatable {
 public enum DatagramPublish { case empty, blocked, denied, published }
 struct DatagramEgress {
   struct Packet { let route: UdpRoute, ip: [UInt8] }
-  let byteLimit: Int
+  var byteLimit: Int
   private var storage: [Packet?], head = 0
   private(set) var count = 0, bytes = 0
   var room: Int { storage.count - count }

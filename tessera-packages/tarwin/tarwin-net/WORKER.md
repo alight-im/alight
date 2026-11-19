@@ -198,10 +198,15 @@ Update at sequence 683 — the copy-mode ceiling is reached, deliberately:
 - option surface complete as the backend allows: NoDelay, KeepAlive
   (+idle/interval/count), ReuseAddress, Ttl/HopLimit, Broadcast gate,
   MulticastJoin/Leave/Ttl/Loop, ReceiveTimestamps, TcpUserTimeout,
-  TypeOfService, ReceiveErrorQueue, UDP connect. ReceiveBuffer/SendBuffer
-  stay Unsupported honestly — window scaling is fixed at handshake,
-  resizing is mechanism the backend lacks; Linger, BindToInterface,
-  TcpFastOpen, DualStack likewise (no mechanism).
+  TypeOfService, ReceiveErrorQueue, datagram ReceiveBuffer/SendBuffer,
+  UDP connect. Datagram buffer options are byte budgets (default 1 MiB,
+  at most 16 MiB) owned by the endpoint from creation, so pre-bind values
+  persist through bind; ReceiveErrorQueue has the same lifecycle. Receive
+  counts payload bytes; send counts wire
+  bytes held in egress or cork state. Stream buffer resizing stays
+  Unsupported honestly — window scaling is fixed at handshake and resizing
+  is mechanism the backend lacks; Linger, BindToInterface, TcpFastOpen,
+  DualStack likewise (no mechanism).
 
 Update at sequence 699 — readiness and cancellation closed:
 
