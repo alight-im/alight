@@ -25,7 +25,7 @@ final class Stage1Tests: XCTestCase {
     XCTAssertNotEqual(try digest(0..<limit), full)
     XCTAssertEqual(try digest(limit - 1..<limit), end)
     archive.append(0)
-    XCTAssertNil(archive.withUnsafeBytes(firmwareMeasurementSHA256))
+    XCTAssertEqual(try digest(0..<archive.count), Data(SHA256.hash(data: archive)))
     XCTAssertNil(firmwareMeasurementSHA256(.init(start: nil, count: 0)))
   }
 
