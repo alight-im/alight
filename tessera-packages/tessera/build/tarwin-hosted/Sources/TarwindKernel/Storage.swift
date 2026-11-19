@@ -83,6 +83,7 @@ final class HostedThreadRegistration {
 final class PendingCall {
   let id: TarwindContinuationID
   let process: TarwindProcessID
+  let threadID: TarwinThreadID
   let ticket: SleepTicket
   let object: UnsafePointer<ObjectHeader>?
   let mask: UInt32
@@ -91,10 +92,10 @@ final class PendingCall {
   let completionCapacity: UInt32?
   var isPortWait: Bool { completionAddress != nil }
   var timer: TimerKey?
-  init(id: TarwindContinuationID, process: TarwindProcessID, ticket: SleepTicket,
-    object: UnsafePointer<ObjectHeader>?, mask: UInt32, name: UInt64,
+  init(id: TarwindContinuationID, process: TarwindProcessID, threadID: TarwinThreadID,
+    ticket: SleepTicket, object: UnsafePointer<ObjectHeader>?, mask: UInt32, name: UInt64,
     completionAddress: UInt64? = nil, completionCapacity: UInt32? = nil) {
-    self.id = id; self.process = process; self.ticket = ticket
+    self.id = id; self.process = process; self.threadID = threadID; self.ticket = ticket
     self.object = object; self.mask = mask; self.name = name
     self.completionAddress = completionAddress; self.completionCapacity = completionCapacity
   }

@@ -266,6 +266,8 @@ final class BootstrapTests: XCTestCase {
     var cpu = BootstrapCPU(now: 0)
     XCTAssertFalse(cpu.create(id: 0, qos: SchedClass.normal))
     XCTAssertFalse(cpu.create(id: 1, qos: SchedClass.deadline))
+    XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.idle))
+    XCTAssertTrue(cpu.remove(1, now: 0))
     for i in 1...64 { XCTAssertTrue(cpu.create(id: UInt64(i), qos: SchedClass.normal)) }
     XCTAssertFalse(cpu.create(id: 65, qos: SchedClass.normal))
     XCTAssertTrue(cpu.remove(1, now: 0))

@@ -34,7 +34,7 @@ final class KernelState: @unchecked Sendable {
   let page: UnsafeMutableRawBufferPointer
   let writer: UnsafeMutablePointer<TimePageWriter>
   let timers: UnsafeMutablePointer<OneShotTimers>
-  var scheduler = BootstrapCPU(now: 0, identity: 1)
+  var schedulerHeart: SchedulerHeart<HostedSchedulerMachine>
   var worker: HostThread?
   var tick: HostEventToken?
   var exceptionService: HostExceptionPort?
@@ -79,6 +79,7 @@ final class KernelState: @unchecked Sendable {
     networkWorker = NetWorker(capacity: 1024, interface: 1, epoch: 1) {
       (UInt32.random(in: UInt32.min...UInt32.max), nil)
     }
+    schedulerHeart = SchedulerHeart(now: 0, identity: 1, machine: HostedSchedulerMachine())
     host.bootStage("objects")
     host.bootStage("syscalls")
     host.bootStage("storage")
@@ -96,10 +97,6 @@ final class KernelState: @unchecked Sendable {
       _ = header.pointee.updateSignals(clear: 7, set: bits & 7)
       notify(UnsafePointer(header))
     }
-    guard scheduler.create(id: 1, qos: workerKey.qos), scheduler.wake(1, now: now().monotonic) else {
-      throw TarwindError.unavailable
-    }
-    _ = scheduler.select(now: now().monotonic)
     exceptionService = try HostExceptionPort(sink: ExceptionSink(state: self, process: nil))
     tick = try events.registerTimer(deadlineNanos: clock.absoluteNanos() + 1_000_000,
       repeatingNanos: 1_000_000)
@@ -150,7 +147,7 @@ final class KernelState: @unchecked Sendable {
         _ = queue(for: wait).pointee.finish(wait.ticket, reason: .timeout, change: { changed($0) })
       }
     }
-    _ = scheduler.select(now: time.monotonic)
+    _ = schedulerHeart.dispatch(now: time.monotonic)
     drainRetired()
   }
 
@@ -179,6 +176,7 @@ final class KernelState: @unchecked Sendable {
     }
     if let object = wait.object, object.pointee.release() == .destroy { retired.append(object) }
     usedSlots.remove(ticket.slot)
+    if wait.threadID != 0 { _ = schedulerHeart.wake(wait.threadID, now: now().monotonic) }
   }
 
   func notify(_ object: UnsafePointer<ObjectHeader>) {
@@ -227,11 +225,11 @@ final class KernelState: @unchecked Sendable {
     guard thread != 0, let registration = threadObjects[thread], !registration.terminated,
       let process = processes[registration.process], let hosted = process.hosted
     else { return }
+    _ = schedulerHeart.remove(thread, now: now().monotonic)
     let stopped = hosted.terminateThread(threadID: thread) { sites, threads in
       hooks?.enroll(registration.process, sites, threads)
     }
     guard stopped else { return }
-    _ = scheduler.remove(thread, now: now().monotonic)
     registration.terminated = true
     registration.exitCode = code
     let header = registration.header

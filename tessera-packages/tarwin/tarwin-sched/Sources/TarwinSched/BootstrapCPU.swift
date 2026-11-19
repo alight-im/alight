@@ -64,7 +64,7 @@ public struct BootstrapCPU: ~Copyable {
   public mutating func create(id: UInt64, qos: UInt8, priority: Int = 0, slice: UInt64 = 3_000_000)
     -> Bool
   {
-    guard id != 0, find(id) == nil, (SchedClass.background...SchedClass.interactive).contains(qos),
+    guard id != 0, find(id) == nil, (SchedClass.idle...SchedClass.interactive).contains(qos),
       virtualSlice(slice, priority) != 0
     else { return false }
     for i in slots.indices where slots[i].state == .free {
@@ -218,6 +218,19 @@ public struct BootstrapCPU: ~Copyable {
     guard let i = active, slots[i].executor == .max, account(now) else { return false }
     weights[Int(effectiveClass(i))] -= slots[i].weight
     deschedule(i, now: now)
+    slots[i].state = .sleeping
+    return true
+  }
+
+  /// Block any runnable thread. Hosted dispatchers can observe a thread block
+  /// while another logical thread is the incumbent; native CPUs use this with
+  /// their running thread and get exactly sleepRunning's transition.
+  public mutating func sleep(_ id: UInt64, now: UInt64) -> Bool {
+    guard let i = find(id), slots[i].executor == .max,
+      slots[i].state == .ready || slots[i].state == .running, account(now)
+    else { return false }
+    weights[Int(effectiveClass(i))] -= slots[i].weight
+    if active == i { deschedule(i, now: now) }
     slots[i].state = .sleeping
     return true
   }
