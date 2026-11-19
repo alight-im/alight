@@ -1,7 +1,7 @@
 # tarwin-net adversarial audit vs Tarwin.md §21 and LibTessera.md §15
 
 Originally audited at workspace seq 432, suite 186/186; adversarially
-re-swept through workspace seq 913, suite 564/564. Verdicts are against the
+re-swept through workspace seq 923, suite 567/567. Verdicts are against the
 spec text; "gap" means absent or partial in tarwin-net, "boundary" means a
 deliberately documented mechanism/composition split. Ordered by severity
 within each section.
@@ -57,8 +57,11 @@ within each section.
    REMOVE_ADDR, MP_PRIO, MP_FAIL, MP_FASTCLOSE) emit and drain. Pump-level
    session wiring now exists: capable first subflows adopt sessions,
    endpoint writes move through the scheduler, joined subflows attach, and
-   session counters are endpoint-surface totals. Remaining: MP_FAIL and
-   MP_FASTCLOSE policy semantics, plus infinite-mapping fallback.
+   session counters are endpoint-surface totals. Multi-subflow checksum
+   failure now closes the affected subflow with a TCP RST carrying MP_FAIL
+   at the exact failing DSN. Remaining: the single-subflow MP_FAIL /
+   infinite-mapping exchange, reverse-direction MP_FAIL handling, and
+   composition teardown policy after MP_FASTCLOSE.
 9. RACK-TLP is integrated, but timestamp freshness is not tracked when
    feeding AccECN feedback (conservative: feedback on pure duplicate ACKs is
    ignored). Prague alpha may lag on dupack-heavy loss patterns.

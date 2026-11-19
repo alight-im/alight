@@ -437,6 +437,54 @@ final class MpPipeTests: XCTestCase {
     XCTAssertTrue(pipe.drainControl().contains(.fail))
   }
 
+  func testMultiSubflowChecksumFailureResetsWithExactMpFail() {
+    guard var c = openExternalChecksum() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    pipe.addSubflow(2, mss: 1000)
+    let payload = [UInt8](repeating: 3, count: 40)
+    feedInboundChecksummed(&c, seq: 71, dsn: serverIdsn, payload: payload, corrupt: true, at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.readableBytes, 0)
+    XCTAssertTrue(pipe.drainControl().contains(.fail))
+
+    var frames: [[UInt8]] = []
+    XCTAssertEqual(pipe.service(subflow: 1, connection: &c, at: 6, limit: 1000) { frame in
+      frames.append(frame)
+      return true
+    }, 0)
+    XCTAssertEqual(c.state, .reset)
+    guard let frame = frames.first, let segment = tcpSegment(frame) else {
+      return XCTFail("no reset frame")
+    }
+    XCTAssertTrue(segment.flags & 0x04 != 0)
+    guard let opt = segment.options.multipath.first(where: { $0.subtype == 6 }),
+      let decoded = MpFail.decode(opt.body[...])
+    else { return XCTFail("reset lacks MP_FAIL") }
+    XCTAssertEqual(decoded.dataSequence, serverIdsn)
+  }
+
+  func testMpFailResetBackpressureRetriesBeforeLocalClose() {
+    guard var c = openExternalChecksum() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    pipe.addSubflow(2, mss: 1000)
+    feedInboundChecksummed(
+      &c, seq: 71, dsn: serverIdsn, payload: [UInt8](repeating: 3, count: 40), corrupt: true, at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(
+      pipe.service(subflow: 1, connection: &c, at: 6, limit: 1000) { _ in false }, 0)
+    XCTAssertNotEqual(c.state, .reset)
+    var emitted = false
+    XCTAssertEqual(
+      pipe.service(subflow: 1, connection: &c, at: 7, limit: 1000) { _ in
+        emitted = true
+        return true
+      }, 0)
+    XCTAssertTrue(emitted)
+    XCTAssertEqual(c.state, .reset)
+  }
+
   func testInboundValidChecksumIngests() {
     guard var c = openExternalChecksum() else { return XCTFail("no connection") }
     var pipe = makePipe()
