@@ -1,0 +1,254 @@
+import TarwinABI
+import TarwinObject
+import TarwinSyscall
+@testable import TarwinMM
+import XCTest
+
+/// Harness context: real object headers and a real handle table, user
+/// memory emulated by a flat byte dictionary, exactly the EndpointCalls
+/// test pattern. The provider under test decodes arguments, gates rights
+/// and entitlements, and drives the composition state as the kernel will.
+private final class MockMemoryContext: MemoryCallContext {
+  var memory: MemoryComposition { compositionPtr!.pointee }
+  var compositionPtr: UnsafeMutablePointer<MemoryComposition>?
+  var spacePtr: UnsafeMutablePointer<UserAddressSpace>?
+  var entitlements: UInt64 = 0xff
+  let flatMemoryBox = FlatMemoryBox()
+  var headers: [UnsafeMutablePointer<ObjectHeader>] = []
+  var ids = KoidSource()
+  var cellStorage: UnsafeMutableBufferPointer<HandleCell>?
+  var tablePtr: UnsafeMutablePointer<HandleTable>?
+  var objects: [UInt64: UnsafePointer<ObjectHeader>] = [:]
+  var koidByHandle: [UInt64: UInt64] = [:]
+
+  func setup() {
+    let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 16)
+    cellStorage = cells
+    guard let table = HandleTable(storage: cells, salt: 11) else { return }
+    let p = UnsafeMutablePointer<HandleTable>.allocate(capacity: 1)
+    p.initialize(to: consume table)
+    tablePtr = p
+  }
+
+  func pinCaller(_ visit: (HandleReadView) -> PinResult) -> PinResult {
+    guard let table = tablePtr else { fatalError("no table") }
+    return visit(table.pointee.reader)
+  }
+
+  func installHandle(_ header: UnsafePointer<ObjectHeader>, rights: UInt64) -> UInt64? {
+    guard let table = tablePtr,
+      case .installed(let name) = table.pointee.install(header, rights: rights)
+    else { return nil }
+    return name
+  }
+
+  func callerEntitlements() -> UInt64 { entitlements }
+
+  func copyIn(address: UInt64, bytes: Int) -> [UInt8]? {
+    var out: [UInt8] = []
+    for i in 0..<UInt64(bytes) {
+      guard let b = flatMemoryBox.bytes[address + i] else { return nil }
+      out.append(b)
+    }
+    return out
+  }
+
+  func copyOut(address: UInt64, bytes: [UInt8]) -> Bool {
+    for (i, b) in bytes.enumerated() { flatMemoryBox.bytes[address + UInt64(i)] = b }
+    return true
+  }
+
+  func mintMemory(rights: UInt64) -> (koid: UInt64, handle: UInt64)? {
+    let header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+    header.initialize(
+      to: ObjectHeader(
+        source: ids, ownerJob: 0, kind: TarwinKind.memory,
+        maximumRights: TarwinRights.defaultCreated | TarwinRights.map)!)
+    headers.append(header)
+    objects[header.pointee.koid] = UnsafePointer(header)
+    guard let name = installHandle(UnsafePointer(header), rights: rights) else { return nil }
+    koidByHandle[name] = header.pointee.koid
+    return (header.pointee.koid, name)
+  }
+
+  func retire(_ object: UnsafePointer<ObjectHeader>) {}
+
+  func withCallerSpace<R>(_ body: (borrowing UserAddressSpace) -> R) -> R {
+    body(spacePtr!.pointee)
+  }
+}
+
+final class FlatMemoryBox {
+  var bytes: [UInt64: UInt8] = [:]
+}
+
+/// Fixed harness storage: every caller-owned buffer heap-allocated for the
+/// test lifetime.
+private struct HarnessStorage {
+  let objects = UnsafeMutableBufferPointer<MemoryObjectRecord>.allocate(capacity: 8)
+  let entries = UnsafeMutableBufferPointer<MemoryObjectPage>.allocate(capacity: 64)
+  let pages = UnsafeMutableBufferPointer<MemoryPageSlot>.allocate(capacity: 8)
+  let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 8 * 4096, alignment: 4096)
+  let mappings = UnsafeMutableBufferPointer<MappingRecord>.allocate(capacity: 16)
+  let reservations = UnsafeMutableBufferPointer<ReservationRecord>.allocate(capacity: 4)
+  let bindings = UnsafeMutableBufferPointer<MemoryComposition.Binding>.allocate(capacity: 16)
+
+  func makeContext() -> MockMemoryContext? {
+    guard let objects = MemoryObjectSpace(
+      objects: objects, entries: entries, pages: pages, bytes: bytes,
+      pageCapacity: 8, pageSize: 4096),
+      let space = UserAddressSpace(
+        mappings: mappings, reservations: reservations, architecture: .x64, userBits: 47)
+    else { return nil }
+    let composition = MemoryComposition(objects: objects, bindings: bindings)
+    let cp = UnsafeMutablePointer<MemoryComposition>.allocate(capacity: 1)
+    cp.initialize(to: composition)
+    let sp = UnsafeMutablePointer<UserAddressSpace>.allocate(capacity: 1)
+    sp.initialize(to: consume space)
+    let context = MockMemoryContext()
+    context.compositionPtr = cp
+    context.spacePtr = sp
+    context.setup()
+    return context
+  }
+}
+
+final class MemoryCallTests: XCTestCase {
+  private func invoke(
+    _ provider: inout MemorySyncCalls<MockMemoryContext>, _ number: UInt64, _ args: [UInt64]
+  ) -> CallResult {
+    args.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+  }
+
+  func testCreateValidatesAndMints() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let created = invoke(&provider, TarwinCall.memoryCreate, [4096, 1])
+    XCTAssertEqual(created.status, 0)
+    XCTAssertNotEqual(created.first, 0)
+    let zero = invoke(&provider, TarwinCall.memoryCreate, [0, 0])
+    XCTAssertEqual(zero.status, syscallStatus(1, 1))
+    let misaligned = invoke(&provider, TarwinCall.memoryCreate, [4097, 0])
+    XCTAssertEqual(misaligned.status, syscallStatus(1, 1))
+    let unknownOption = invoke(&provider, TarwinCall.memoryCreate, [4096, 1 << 12])
+    XCTAssertEqual(unknownOption.status, syscallStatus(1, 1))
+    // Contiguous requires the driver entitlement path and is unsupported
+    // until the contiguous-reserve composition wires the physical supply.
+    let contiguous = invoke(&provider, TarwinCall.memoryCreate, [4096, 2])
+    XCTAssertEqual(contiguous.status, syscallStatus(10, 1))
+  }
+
+  func testWriteReadRoundTripThroughHandleRights() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let created = invoke(&provider, TarwinCall.memoryCreate, [4096, 0])
+    XCTAssertEqual(created.status, 0)
+    let handle = created.first
+    // Write four bytes at object offset 8 through user memory at 0x100.
+    for (i, b) in [UInt8]([1, 2, 3, 4]).enumerated() {
+      context.flatMemoryBox.bytes[0x100 + UInt64(i)] = b
+    }
+    let written = invoke(&provider, TarwinCall.memoryWrite, [handle, 8, 0x100, 4])
+    XCTAssertEqual(written.status, 0)
+    let read = invoke(&provider, TarwinCall.memoryRead, [handle, 8, 0x200, 4])
+    XCTAssertEqual(read.status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x200], 1)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x203], 4)
+    // Out-of-range offsets are rejected.
+    let beyond = invoke(&provider, TarwinCall.memoryRead, [handle, 4096, 0x200, 4])
+    XCTAssertEqual(beyond.status, syscallStatus(6, 1))
+    let wrongType = invoke(&provider, TarwinCall.memoryRead, [handle + 999, 0, 0x200, 4])
+    XCTAssertEqual(wrongType.status, syscallStatus(2, 1))
+  }
+
+  func testMapUnmapProtectQueryAndReserve() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let created = invoke(&provider, TarwinCall.memoryCreate, [4 * 4096, 0])
+    XCTAssertEqual(created.status, 0)
+    let handle = created.first
+    let floor = UInt64(1) << 43
+    let mapped = invoke(
+      &provider, TarwinCall.memoryMap, [handle, 0, 4 * 4096, 3, 0, floor])
+    XCTAssertEqual(mapped.status, 0)
+    XCTAssertEqual(mapped.first, floor)
+    // Query the mapping: 56-byte struct copied out.
+    let queried = invoke(&provider, TarwinCall.memoryQuery, [floor, 0x300, 56])
+    XCTAssertEqual(queried.status, 0)
+    var base: UInt64 = 0
+    for i in 0..<8 { base |= UInt64(context.flatMemoryBox.bytes[0x300 + UInt64(i)] ?? 0) << UInt64(8 * i) }
+    XCTAssertEqual(base, floor)
+    // Protect the middle two pages read-only.
+    let narrowed = invoke(&provider, TarwinCall.memoryProtect, [floor + 4096, 2 * 4096, 1])
+    XCTAssertEqual(narrowed.status, 0)
+    // Unmap one page; the mapping splits.
+    let unmapped = invoke(&provider, TarwinCall.memoryUnmap, [floor + 4096, 4096])
+    XCTAssertEqual(unmapped.status, 0)
+    let hole = invoke(&provider, TarwinCall.memoryQuery, [floor + 4096, 0x300, 56])
+    XCTAssertEqual(hole.status, syscallStatus(20, 1))
+    // Write+Execute is rejected outright: no JIT entitlement path exists.
+    let wx = invoke(&provider, TarwinCall.memoryMap, [handle, 0, 4096, 7, 0, floor + 0x8000])
+    XCTAssertEqual(wx.status, syscallStatus(5, 1))
+    // Reserve then map fixed inside it.
+    let reserved = invoke(&provider, TarwinCall.memoryReserve, [8192, 4096, floor + 0x10000])
+    XCTAssertEqual(reserved.status, 0)
+    let fixedBase = reserved.first
+    let fixed = invoke(
+      &provider, TarwinCall.memoryMap, [handle, 0, 4096, 1, 1, fixedBase])
+    XCTAssertEqual(fixed.status, 0)
+    XCTAssertEqual(fixed.first, fixedBase)
+  }
+
+  func testResizeLockUnlockAndCachePolicyGates() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let created = invoke(&provider, TarwinCall.memoryCreate, [4096, 1 | 8])
+    XCTAssertEqual(created.status, 0)
+    let handle = created.first
+    // Resizable object grows.
+    let grown = invoke(&provider, TarwinCall.memoryResize, [handle, 2 * 4096])
+    XCTAssertEqual(grown.status, 0)
+    // Discardable object locks with contents surviving (never discarded).
+    let locked = invoke(&provider, TarwinCall.memoryLock, [handle])
+    XCTAssertEqual(locked.status, 0)
+    XCTAssertEqual(locked.first, 1)
+    let unlocked = invoke(&provider, TarwinCall.memoryUnlock, [handle])
+    XCTAssertEqual(unlocked.status, 0)
+    // Cache policy change succeeds before any mapping.
+    let policy = invoke(&provider, TarwinCall.memorySetCachePolicy, [handle, 1])
+    XCTAssertEqual(policy.status, 0)
+    // After mapping, both resize-shrink and cache-policy change are Busy.
+    let floor = UInt64(1) << 43
+    let mapped = invoke(&provider, TarwinCall.memoryMap, [handle, 0, 4096, 3, 0, floor])
+    XCTAssertEqual(mapped.status, 0)
+    let busyPolicy = invoke(&provider, TarwinCall.memorySetCachePolicy, [handle, 0])
+    XCTAssertEqual(busyPolicy.status, syscallStatus(22, 1))
+    let busyResize = invoke(&provider, TarwinCall.memoryResize, [handle, 4096])
+    XCTAssertEqual(busyResize.status, syscallStatus(22, 1))
+    // Unmapping releases the gate.
+    let unmapped = invoke(&provider, TarwinCall.memoryUnmap, [floor, 4096])
+    XCTAssertEqual(unmapped.status, 0)
+    let freePolicy = invoke(&provider, TarwinCall.memorySetCachePolicy, [handle, 0])
+    XCTAssertEqual(freePolicy.status, 0)
+    // Ranged slices are honestly unsupported until the mechanism carries
+    // offset windows.
+    let sliced = invoke(&provider, TarwinCall.memorySlice, [handle, 0, 4096, 0])
+    XCTAssertEqual(sliced.status, syscallStatus(10, 1))
+  }
+}
