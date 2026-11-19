@@ -2193,8 +2193,86 @@ private func withMemorySpace(
 
           let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
           defer { inputMemory.deallocate() }
-          for i in 0..<4096 { inputMemory[i] = 0x71 }
+          guard let incompressible = space.create(kind: .anonymous, pages: 1),
+            let compressible = space.create(kind: .anonymous, pages: 1)
+          else {
+            Issue.record("compression candidates")
+            return
+          }
+          var random: UInt32 = 0x1234_5678
+          for i in 0..<4096 {
+            random = random &* 1_664_525 &+ 1_013_904_223
+            inputMemory[i] = UInt8(truncatingIfNeeded: random >> 24)
+          }
           let input = UnsafeRawBufferPointer(start: inputMemory, count: 4096)
+          let wroteIncompressible = space.write(incompressible, offset: 0, from: input)
+          space.ageResidentPages()
+          space.ageResidentPages()
+          for i in 0..<4096 { inputMemory[i] = 0x71 }
+          let wroteCompressible = space.write(compressible, offset: 0, from: input)
+          space.ageResidentPages()
+          let firstCandidate = space.compressionCandidate(coldThreshold: 127)
+          #expect(wroteIncompressible && wroteCompressible && firstCandidate?.handle == incompressible)
+          let fallback = space.reclaimStep(
+            compressedPool: &pool, ledger: &ledger, key: swapKey,
+            device: .phone, coldThreshold: 127,
+            frameScratch: frameScratch, compressedScratch: compressedScratch,
+            swapOutput: { _ in swapOutput }, nonceScratch: nonceScratch, table: &table)
+          let firstBacking = space.faultBacking(incompressible, page: 0)
+          let secondBacking = space.faultBacking(compressible, page: 0)
+          #expect(fallback == .compress && firstBacking == .resident && secondBacking == .compressed)
+          let exhausted = space.reclaimStep(
+            compressedPool: &pool, ledger: &ledger, key: swapKey,
+            device: .phone, coldThreshold: 127,
+            frameScratch: frameScratch, compressedScratch: compressedScratch,
+            swapOutput: { _ in swapOutput }, nonceScratch: nonceScratch, table: &table)
+          #expect(exhausted == .exhausted)
+          let firstDestroyed = space.destroy(incompressible, compressedPool: &pool, swapLedger: &ledger)
+          let secondDestroyed = space.destroy(compressible, compressedPool: &pool, swapLedger: &ledger)
+          #expect(firstDestroyed && secondDestroyed)
+
+          guard let larger = space.create(kind: .anonymous, pages: 1),
+            let smaller = space.create(kind: .anonymous, pages: 1)
+          else {
+            Issue.record("swap candidates")
+            return
+          }
+          for i in 0..<4096 {
+            random = random &* 1_664_525 &+ 1_013_904_223
+            inputMemory[i] = i < 1024 ? UInt8(truncatingIfNeeded: random >> 24) : 0
+          }
+          let wroteLarger = space.write(larger, offset: 0, from: input)
+          let pageScratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+          let compressedLarger = space.compressPage(
+            larger, page: 0, tagged: false, scratch: pageScratch, pool: &pool, table: &table)
+          pool.ageCompressedBlocks()
+          for i in 0..<4096 { inputMemory[i] = 0x71 }
+          let wroteSmaller = space.write(smaller, offset: 0, from: input)
+          let compressedSmaller = space.compressPage(
+            smaller, page: 0, tagged: false, scratch: pageScratch, pool: &pool, table: &table)
+          guard let largeBlock = space.compressedReference(larger, page: 0),
+            let smallBlock = space.compressedReference(smaller, page: 0),
+            smallBlock.storedBytes < largeBlock.storedBytes
+          else {
+            Issue.record("compressed block sizes")
+            return
+          }
+          #expect(wroteLarger && compressedLarger && wroteSmaller && compressedSmaller)
+          let firstSwapCandidate = space.swapCandidate(pool: pool, coldThreshold: 255)
+          #expect(firstSwapCandidate?.handle == larger)
+          let shortSwapOutput = UnsafeMutableBufferPointer(
+            start: swapOutputMemory, count: Int(smallBlock.storedBytes))
+          let swapFallback = space.reclaimStep(
+            compressedPool: &pool, ledger: &ledger, key: swapKey,
+            device: .laptop, coldThreshold: 255,
+            frameScratch: frameScratch, compressedScratch: compressedScratch,
+            swapOutput: { _ in shortSwapOutput }, nonceScratch: nonceScratch, table: &table)
+          let largeBacking = space.faultBacking(larger, page: 0)
+          let smallBacking = space.faultBacking(smaller, page: 0)
+          #expect(swapFallback == .swap && largeBacking == .compressed && smallBacking == .swapped)
+          let largerDestroyed = space.destroy(larger, compressedPool: &pool, swapLedger: &ledger)
+          let smallerDestroyed = space.destroy(smaller, compressedPool: &pool, swapLedger: &ledger)
+          #expect(largerDestroyed && smallerDestroyed)
 
           // Volatile purge beats compression and swap.
           guard let volatileObject = space.create(kind: .anonymous, pages: 1),
