@@ -117,10 +117,9 @@ final class HostedThreadRegistration {
   /// reports these once the objectInfo topic is wired.
   var qos: UInt32 = 0
   var realtimePolicy: (period: UInt64, computation: UInt64, constraint: UInt64)?
-  /// CPU nanoseconds frozen at termination. Live threads read the heart's
-  /// cumulative accounting instead; once the slot is removed this is the only
-  /// honest total left to report.
-  var finalCpuTime: UInt64 = 0
+  /// CPU nanoseconds frozen after the machine thread stops. A missing sample
+  /// means the host died before its final accounting could be captured.
+  var finalCpuTime: UInt64?
   /// The owning process object's koid, captured at registration: the process
   /// record can be reaped while thread handles still borrow observer
   /// authority, and Thread.info keeps reporting the identity regardless.

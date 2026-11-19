@@ -21,6 +21,12 @@ struct HostedThreadResources {
   let kernelThreadID: UInt64
 }
 
+enum HostedThreadTerminationError: Error {
+  case unknownThread(UInt64)
+  case suspend(kern_return_t)
+  case terminate(kern_return_t)
+}
+
 /// Live hosted task plus its kernel-tracked address space. The task host owns
 /// XNU thread lifetimes; this object owns Tarwin layout, rollback and the
 /// logical thread identities shared with the scheduler and trap registry.
@@ -152,20 +158,48 @@ final class HostedTaskInstance {
   /// after the task host has acknowledged destruction of the machine thread.
   func terminateThread(
     threadID: UInt64, enroll: ([UInt64: UInt64], [UInt64: UInt64]) -> Void
-  ) -> Bool {
-    guard let resources = threads[threadID] else { return false }
+  ) -> Result<Void, any Error> {
+    guard let resources = threads[threadID] else {
+      return .failure(HostedThreadTerminationError.unknownThread(threadID))
+    }
     _ = command(.suspendThread(id: threadID))
-    guard command(.terminateThread(id: threadID)) == KERN_SUCCESS else { return false }
+    return finishThreadTermination(threadID: threadID, resources: resources, enroll: enroll)
+  }
+
+  /// Suspend first so the final machine CPU sample cannot change during teardown.
+  func terminateThreadAndMeasure(
+    threadID: UInt64, enroll: ([UInt64: UInt64], [UInt64: UInt64]) -> Void
+  ) -> Result<UInt64, any Error> {
+    guard let resources = threads[threadID] else {
+      return .failure(HostedThreadTerminationError.unknownThread(threadID))
+    }
+    let status = command(.suspendThread(id: threadID))
+    guard status == KERN_SUCCESS else {
+      return .failure(HostedThreadTerminationError.suspend(status))
+    }
+    switch task.threadCpuTime(kernelThreadID: resources.kernelThreadID) {
+    case .failure(let error): return .failure(error)
+    case .success(let cpuTime):
+      return finishThreadTermination(threadID: threadID, resources: resources, enroll: enroll)
+        .map { cpuTime }
+    }
+  }
+
+  private func finishThreadTermination(
+    threadID: UInt64, resources: HostedThreadResources,
+    enroll: ([UInt64: UInt64], [UInt64: UInt64]) -> Void
+  ) -> Result<Void, any Error> {
+    let status = command(.terminateThread(id: threadID))
+    guard status == KERN_SUCCESS else {
+      return .failure(HostedThreadTerminationError.terminate(status))
+    }
     threads.removeValue(forKey: threadID)
     gateThreads.removeValue(forKey: resources.kernelThreadID)
     enroll(trapSites, gateThreads)
-    do {
+    return Result {
       try space.unmap(address: resources.mapAddress, size: resources.mapBytes)
       try space.unmap(address: resources.region, size: resources.guardBytes)
-    } catch {
-      return false
     }
-    return true
   }
 }
 
@@ -294,8 +328,13 @@ extension CallContext: ThreadSpawnContext {
     }
     state.synchronizeFootprint(process)
     guard process.execution.pointee.start(threadID, tree: state.jobTree.pointee) else {
-      _ = hosted.terminateThread(threadID: threadID) { sites, threads in
+      let termination = hosted.terminateThread(threadID: threadID) { sites, threads in
         state.hooks?.enroll(id, sites, threads)
+      }
+      if case .failure(let error) = termination {
+        state.host.console("unable to stop unstarted thread \(threadID): \(error)")
+        state.stopped = true
+        return .invalidArgument
       }
       unwindExecutionObject()
       return .invalidArgument

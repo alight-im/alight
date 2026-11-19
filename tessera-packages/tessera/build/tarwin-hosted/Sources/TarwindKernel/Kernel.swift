@@ -365,9 +365,16 @@ final class KernelState: @unchecked Sendable {
   func exitThread(_ thread: UInt64, code: Int64) -> Bool {
     completeThreadExit(thread, code: code) { process, registration in
       guard let hosted = process.hosted else { return true }
-      if hosted.terminateThread(threadID: thread, enroll: { sites, threads in
+      let termination = hosted.terminateThreadAndMeasure(threadID: thread, enroll: { sites, threads in
         self.hooks?.enroll(registration.process, sites, threads)
-      }) { return true }
+      })
+      switch termination {
+      case .success(let cpuTime):
+        registration.finalCpuTime = cpuTime
+        return true
+      case .failure(let error):
+        self.host.console("unable to stop thread \(thread): \(error)")
+      }
       self.failHostedProcess(registration.process, reason: "thread termination failed") {
         hosted.task.terminateUnresponsive()
       }
@@ -386,7 +393,7 @@ final class KernelState: @unchecked Sendable {
     guard stop(process, registration) else { return false }
     // Capture accounting and cancel the stopped thread's waits before
     // removing its scheduler slot. Cancellation can wake that slot.
-    if let service = schedulerHeart.serviceTime(thread, now: now().monotonic) {
+    if process.hosted == nil, let service = schedulerHeart.serviceTime(thread, now: now().monotonic) {
       registration.finalCpuTime = service
     }
     let waits = pending.values.filter { $0.process == registration.process && $0.threadID == thread }
@@ -429,6 +436,9 @@ final class KernelState: @unchecked Sendable {
       // teardown is neither possible nor required before task termination.
       let crashedThreads = threadObjects.filter { $0.value.process == process }.map { ($0.key, $0.value) }
       for (thread, registration) in crashedThreads where !registration.terminated {
+        if record.hosted == nil, let service = schedulerHeart.serviceTime(thread, now: now().monotonic) {
+          registration.finalCpuTime = service
+        }
         _ = schedulerHeart.remove(thread, now: now().monotonic)
         registration.terminated = true
         registration.exitCode = Int64(bitPattern: code)

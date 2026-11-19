@@ -478,23 +478,39 @@ extension CallContext: ObjectPropertyContext {
   }
 
   /// §7.2 ThreadInfo v1, 48 bytes little-endian. State is the lane phase; qos
-  /// and the realtime-era class record live in the registration; cpuTime is
-  /// the heart's cumulative accounting for live threads and the frozen final
-  /// total once the slot is retired.
+  /// and the realtime-era class record live in the registration. Hosted CPU
+  /// time comes from the machine thread; logical kernel threads use the heart.
   private func threadInfo(_ koid: UInt64) -> [UInt8]? {
-    guard let registration = state.threadObjects[koid],
-      let record = state.processes[registration.process]
-    else { return nil }
-    let phase = record.execution.pointee.threadPhase(koid)
+    guard let registration = state.threadObjects[koid] else { return nil }
+    let record = state.processes[registration.process]
+    guard registration.terminated || record != nil else { return nil }
+    let phase = record?.execution.pointee.threadPhase(koid)
     let state32: UInt32 = switch phase {
     case .created: 0
     case .runnable: 1
     case .blocked: 2
     case .terminated, nil: 3
     }
-    let cpuTime = registration.terminated
-      ? registration.finalCpuTime
-      : (state.schedulerHeart.serviceTime(koid, now: state.now().monotonic) ?? registration.finalCpuTime)
+    let cpuTime: UInt64
+    if registration.terminated {
+      guard let final = registration.finalCpuTime else { return nil }
+      cpuTime = final
+    } else if let hosted = record?.hosted {
+      guard let resources = hosted.threads[koid] else {
+        state.host.console("missing host thread for CPU time \(koid)")
+        return nil
+      }
+      switch hosted.task.threadCpuTime(kernelThreadID: resources.kernelThreadID) {
+      case .success(let service): cpuTime = service
+      case .failure(let error):
+        state.host.console("unable to read CPU time for thread \(koid): \(error)")
+        return nil
+      }
+    } else {
+      guard let service = state.schedulerHeart.serviceTime(koid, now: state.now().monotonic)
+      else { return nil }
+      cpuTime = service
+    }
     var bytes = [UInt8](repeating: 0, count: 48)
     func put32(_ value: UInt32, _ at: Int) {
       for i in 0..<4 { bytes[at + i] = UInt8((value >> UInt32(8 * i)) & 0xff) }
