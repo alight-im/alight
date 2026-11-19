@@ -2279,3 +2279,56 @@ final class EndpointMulticastReplicationTests: XCTestCase {
     }
   }
 }
+
+// MARK: - Port.cancel integration surface
+
+final class EndpointCancelTests: XCTestCase {
+  func testCancelOperationsCompletesCancelled() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let pair = { () -> (UInt64, UInt64) in
+      let listener = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+      var na = [UInt8](repeating: 0, count: 32)
+      na[4] = 80
+      na[8] = 127; na[11] = 1
+      ctx.userMemory[0x1000] = na
+      _ = invoke(TarwinCall.endpointBind, [listener.first, 0x1000])
+      _ = invoke(TarwinCall.endpointListen, [listener.first, 8])
+      ctx.userMemory[0x3000] = [UInt8](repeating: 0, count: 32)
+      _ = invoke(TarwinCall.endpointAccept, [listener.first, 0x3000, 55, 77])
+      let client = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+      ctx.userMemory[0x2000] = na
+      _ = invoke(TarwinCall.endpointConnect, [client.first, 0x2000, 55, 98])
+      for tick: UInt64 in 1...15 {
+        ctx.worker.runPass(at: tick)
+        for frame in ctx.worker.drainDriver() { _ = ctx.worker.pump.publishLoopback(frame.bytes) }
+      }
+      return (client.first, ctx.lastChildHandle)
+    }()
+    ctx.completions.removeAll()
+    // server posts a receive that will never be satisfied
+    ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 64)
+    var vector: [UInt8] = []
+    for j in 0..<8 { vector.append(UInt8((UInt64(0x5000) >> UInt64(j * 8)) & 0xff)) }
+    for j in 0..<8 { vector.append(UInt8((UInt64(32) >> UInt64(j * 8)) & 0xff)) }
+    vector.append(contentsOf: [UInt8](repeating: 0, count: 8))
+    ctx.userMemory[0x6000] = vector
+    _ = invoke(TarwinCall.endpointReceive, [pair.1, 0x6000, 1, 0, 55, 555])
+    // a non-matching key cancels nothing
+    ctx.worker.cancelOperations(port: 55, key: 556)
+    ctx.worker.runPass(at: 20)
+    XCTAssertTrue(ctx.completions.isEmpty)
+    // the matching (port, key) cancels: completion carries Cancelled 26
+    ctx.worker.cancelOperations(port: 55, key: 555)
+    XCTAssertEqual(ctx.completions.count, 1)
+    XCTAssertEqual(ctx.completions.first?.error, 26 | (6 << 32))
+    // and the operation is gone — no repeat completion on later passes
+    ctx.worker.runPass(at: 21)
+    XCTAssertEqual(ctx.completions.count, 1)
+  }
+}

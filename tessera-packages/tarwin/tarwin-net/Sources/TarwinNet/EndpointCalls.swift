@@ -231,7 +231,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         case .addressInUse: return endpointCallError(63)
         case .tableFull, .none: break
         }
-        worker.submit(NetWorker.Operation(endpoint: koid, cancel: {
+        worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
           ctx.postCompletion(
             port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
         }, poll: { _ in
@@ -269,7 +269,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       case .success(let connection):
         // asynchronous completion: poll handshake state per pass until
         // established (success) or closed/reset/timedOut (failure).
-        worker.submit(NetWorker.Operation(endpoint: koid, cancel: {
+        worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
           ctx.postCompletion(
             port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
         }, poll: { _ in
@@ -315,7 +315,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       guard case .listener(let pumpListener)? = worker.binding(of: koid) else {
         return endpointCallError(23)
       }
-      worker.submit(NetWorker.Operation(endpoint: koid, cancel: {
+      worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
           ctx.postCompletion(
             port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
         }, poll: { _ in
@@ -380,7 +380,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         // datagram send must copy at submission: the packet assembles in
         // one pass, so just-in-time copying buys nothing here.
         // Payload assembly reads memory in the first poll below.
-        worker.submit(NetWorker.Operation(endpoint: koid, cancel: {
+        worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
           ctx.postCompletion(
             port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
         }, poll: { _ in
@@ -424,7 +424,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       // exercised for real: a fault or tear mid-operation surfaces as an
       // error completion, exactly like a pin invalidation would.
       let box = SendSpans(spans: spans)
-      worker.submit(NetWorker.Operation(endpoint: koid, cancel: {
+      worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
           ctx.postCompletion(
             port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
         }, poll: { now in
@@ -488,7 +488,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     let port = words[4], key = words[5]
     return withEndpoint(words[0], need: 4) { koid in
       guard case .stream? = worker.binding(of: koid) else { return endpointCallError(23) }
-      worker.submit(NetWorker.Operation(endpoint: koid, cancel: {
+      worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
           ctx.postCompletion(
             port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
         }, poll: { now in
@@ -581,7 +581,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     let port = words[5], key = words[6]
     return withEndpoint(words[0], need: 8) { koid in
       guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
-      worker.submit(NetWorker.Operation(endpoint: koid, cancel: {
+      worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
           ctx.postCompletion(
             port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
         }, poll: { _ in
@@ -628,7 +628,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     let sourceOut = words[3], port = words[5], key = words[6]
     return withEndpoint(words[0], need: 4) { koid in
       guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
-      worker.submit(NetWorker.Operation(endpoint: koid, cancel: {
+      worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
           ctx.postCompletion(
             port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
         }, poll: { _ in
@@ -714,7 +714,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     let recordsAddress = words[1], port = words[4], key = words[5]
     return withEndpoint(words[0], need: 8) { koid in
       guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
-      worker.submit(NetWorker.Operation(endpoint: koid, cancel: {
+      worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
           ctx.postCompletion(
             port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
         }, poll: { _ in
@@ -772,7 +772,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     let recordsAddress = words[1], port = words[4], key = words[5]
     return withEndpoint(words[0], need: 4) { koid in
       guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
-      worker.submit(NetWorker.Operation(endpoint: koid, cancel: {
+      worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
           ctx.postCompletion(
             port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
         }, poll: { _ in

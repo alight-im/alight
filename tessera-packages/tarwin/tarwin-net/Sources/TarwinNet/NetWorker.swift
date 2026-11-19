@@ -32,14 +32,20 @@ public final class NetWorker {
     /// Endpoint koid the operation belongs to — close cancellation keys
     /// off it. nil for worker-internal operations.
     public var endpoint: UInt64?
+    /// Completion target, when the operation serves a syscall — §2.4
+    /// Port.cancel(port, key) cancellation keys off these.
+    public var port: UInt64?, key: UInt64?
     /// Invoked once when the endpoint object closes mid-flight: posts the
     /// Cancelled completion §2.4 mandates. nil for uncancellable work.
     public var cancel: (() -> Void)?
     public init(
-      endpoint: UInt64? = nil, cancel: (() -> Void)? = nil, poll: @escaping (UInt64) -> Bool
+      endpoint: UInt64? = nil, port: UInt64? = nil, key: UInt64? = nil,
+      cancel: (() -> Void)? = nil, poll: @escaping (UInt64) -> Bool
     ) {
       self.poll = poll
       self.endpoint = endpoint
+      self.port = port
+      self.key = key
       self.cancel = cancel
     }
   }
@@ -122,6 +128,22 @@ public final class NetWorker {
     var remaining: [Operation] = []
     for operation in operations {
       if operation.endpoint == koid {
+        operation.cancel?()
+      } else {
+        remaining.append(operation)
+      }
+    }
+    operations = remaining
+  }
+
+  /// §2.4 Port.cancel(port, key): every in-flight operation submitted
+  /// against that port with that key cancels, completing Cancelled. The
+  /// port-ring integration calls this when the cancel syscall arrives —
+  /// matching is exact on both fields.
+  public func cancelOperations(port: UInt64, key: UInt64) {
+    var remaining: [Operation] = []
+    for operation in operations {
+      if operation.port == port, operation.key == key {
         operation.cancel?()
       } else {
         remaining.append(operation)
