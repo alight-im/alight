@@ -37,6 +37,10 @@ final class Arena {
 final class KernelProcess {
   let networkIdentity = UUID().uuidString
   var verifiedAppID: String?
+  /// nil means unrestricted kernel authority; a launched child carries the
+  /// derived set (parent intersection executable-declared) and can never
+  /// exceed its parent.
+  var launchEntitlements: Set<String>?
   var networkEntitlements = NetEntitlements()
   var networkAppID: String { verifiedAppID ?? networkIdentity }
   var network = HostedNetwork(policy: NetPolicy(rules: [NetRule(.deny)]))
