@@ -323,6 +323,209 @@ public struct UserAddressSpace: ~Copyable {
     mappings[slot] = MappingRecord()
     return true
   }
+
+  /// The mapping record holding a bisected fragment, for range operations.
+  private func freeMappingSlots() -> Int {
+    var count = 0
+    for i in mappings.indices where !mappings[i].active { count += 1 }
+    return count
+  }
+
+  /// Every mapping overlapping [base, base+size), as slot indices in base
+  /// order. Only the first and last can be partially covered.
+  private func overlapping(_ base: UInt64, size: UInt64) -> [Int] {
+    var result: [Int] = []
+    let end = base + size
+    for i in mappings.indices where mappings[i].active {
+      if base < mappings[i].base + mappings[i].size && end > mappings[i].base {
+        result.append(i)
+      }
+    }
+    return result
+  }
+
+  /// Split the mapping in slot at the interior boundary `at`, keeping the
+  /// head in place and moving the tail into a free slot. Returns the tail
+  /// slot or nil when no capacity remains. No aliases: the tail's object
+  /// offset advances exactly by the head length.
+  private func splitMapping(_ slot: Int, at boundary: UInt64) -> Int? {
+    let headLength = boundary - mappings[slot].base
+    guard headLength != 0, headLength < mappings[slot].size,
+      let tail = mappings.indices.first(where: { !mappings[$0].active })
+    else { return nil }
+    mappings[tail] = mappings[slot]
+    mappings[tail].base = boundary
+    mappings[tail].size = mappings[slot].size - headLength
+    mappings[tail].objectOffset = mappings[slot].objectOffset + headLength
+    mappings[slot].size = headLength
+    // Guards belong to the outer edges of the original extent only: the
+    // interior boundary the split creates is never guarded.
+    mappings[slot].guardAfter = 0
+    mappings[tail].guardBefore = 0
+    return tail
+  }
+
+  /// Unmap every page of [base, base+size), splitting partial edge mappings
+  /// exactly once each. Atomic: capacity and alignment are validated before
+  /// any record changes, so false leaves every record untouched. The page
+  /// tables and TLB are the composition layer's concern after success.
+  public borrowing func unmapRange(base: UInt64, size: UInt64) -> Bool {
+    guard size != 0, alignedTo(base, alignment: pageSize), alignedTo(size, alignment: pageSize),
+      validExtent(base, length: size)
+    else { return false }
+    let hits = overlapping(base, size: size)
+    if hits.isEmpty { return true }
+    let end = base + size
+    // A straddling mapping (both edges inside) needs two records: the
+    // existing slot plus two free slots. Interior-edge mappings need one.
+    var extra = 0
+    for slot in hits {
+      let m = mappings[slot]
+      let coversHead = m.base < base
+      let coversTail = m.base + m.size > end
+      if coversHead && coversTail { extra += 2 }
+      else if coversHead || coversTail { extra += 1 }
+    }
+    guard extra <= freeMappingSlots() else { return false }
+    // Split straddlers and edge mappings first so removal is exact.
+    for slot in overlapping(base, size: size) {
+      guard mappings[slot].active else { continue }
+      if mappings[slot].base < base && mappings[slot].base + mappings[slot].size > end {
+        guard let tailSlot = splitMapping(slot, at: base) else { return false }
+        guard splitMapping(tailSlot, at: end) != nil else { return false }
+      } else if mappings[slot].base < base {
+        guard splitMapping(slot, at: base) != nil else { return false }
+      } else if mappings[slot].base + mappings[slot].size > end {
+        guard splitMapping(slot, at: end) != nil else { return false }
+      }
+    }
+    for slot in mappings.indices where mappings[slot].active {
+      if mappings[slot].base >= base && mappings[slot].base + mappings[slot].size <= end {
+        mappings[slot] = MappingRecord()
+      }
+    }
+    return true
+  }
+
+  /// Change protection on every page of [base, base+size), splitting partial
+  /// edge mappings as unmapRange does. Every fragment must satisfy the same
+  /// object-state validation as a fresh map with the new protection; any
+  /// failure leaves all records unchanged.
+  public borrowing func protectRange(
+    base: UInt64, size: UInt64, protection: MemoryProtection,
+    space: borrowing MemoryObjectSpace, executeRight: Bool
+  ) -> Bool {
+    guard size != 0, alignedTo(base, alignment: pageSize), alignedTo(size, alignment: pageSize),
+      validExtent(base, length: size)
+    else { return false }
+    let end = base + size
+    let hits = overlapping(base, size: size)
+    // The whole range must be covered: protecting an unmapped page is never
+    // a silent partial success.
+    var cursor = base
+    for slot in hits {
+      guard mappings[slot].base <= cursor else { return false }
+      cursor = max(cursor, mappings[slot].base + mappings[slot].size)
+    }
+    guard cursor >= end, !hits.isEmpty else { return false }
+    var extra = 0
+    for slot in hits {
+      let m = mappings[slot]
+      let coversHead = m.base < base
+      let coversTail = m.base + m.size > end
+      if coversHead && coversTail { extra += 2 }
+      else if coversHead || coversTail { extra += 1 }
+      guard validateObject(
+        space, object: m.object, offset: m.objectOffset, size: m.size,
+        protection: protection, executeRight: executeRight)
+      else { return false }
+    }
+    guard extra <= freeMappingSlots() else { return false }
+    for slot in overlapping(base, size: size) {
+      guard mappings[slot].active else { continue }
+      if mappings[slot].base < base && mappings[slot].base + mappings[slot].size > end {
+        guard let tailSlot = splitMapping(slot, at: base) else { return false }
+        guard splitMapping(tailSlot, at: end) != nil else { return false }
+      } else if mappings[slot].base < base {
+        guard splitMapping(slot, at: base) != nil else { return false }
+      } else if mappings[slot].base + mappings[slot].size > end {
+        guard splitMapping(slot, at: end) != nil else { return false }
+      }
+    }
+    for slot in overlapping(base, size: size) {
+      if mappings[slot].active && mappings[slot].base >= base
+        && mappings[slot].base + mappings[slot].size <= end
+      {
+        mappings[slot].protection = protection
+      }
+    }
+    return true
+  }
+
+  /// Describe the mapping or reservation containing `address` without
+  /// access-type filtering: nil when nothing covers it.
+  public borrowing func queryMapping(_ address: UInt64) -> MappingInfo? {
+    for i in mappings.indices where mappings[i].active {
+      if address >= mappings[i].base && address < mappings[i].base + mappings[i].size {
+        return MappingInfo(
+          base: mappings[i].base, size: mappings[i].size,
+          objectOffset: mappings[i].objectOffset, protection: mappings[i].protection,
+          object: mappings[i].object)
+      }
+    }
+    return nil
+  }
+
+  /// The reservation extent containing `address`, for query and release
+  /// composition. nil when no active reservation covers it.
+  public borrowing func queryReservation(_ address: UInt64) -> (base: UInt64, size: UInt64)? {
+    for i in reservations.indices where reservations[i].active {
+      if address >= reservations[i].base && address < reservations[i].base + reservations[i].size {
+        return (reservations[i].base, reservations[i].size)
+      }
+    }
+    return nil
+  }
+
+  /// Dynamic placement scan: the lowest aligned gap of `size` at or above
+  /// `floor` that collides with nothing — mappings (including guards) and
+  /// reservations alike. The address-space randomization policy supplies
+  /// the floor; this scan never invents one.
+  public borrowing func firstFit(size: UInt64, floor: UInt64) -> UInt64? {
+    guard size != 0, alignedTo(floor, alignment: pageSize), alignedTo(size, alignment: pageSize),
+      validExtent(floor, length: size),
+      userRegion(floor, length: size, pageSize: pageSize, userBits: userBits) != 0
+    else { return nil }
+    var candidate = floor
+    while validExtent(candidate, length: size)
+      && userRegion(candidate, length: size, pageSize: pageSize, userBits: userBits) != 0
+    {
+      var blocked = false
+      var skip = candidate
+      for i in mappings.indices where mappings[i].active {
+        let first = mappings[i].base - mappings[i].guardBefore
+        let last = mappings[i].base + mappings[i].size + mappings[i].guardAfter
+        if candidate < last && candidate + size > first {
+          blocked = true
+          skip = max(skip, last)
+        }
+      }
+      for i in reservations.indices where reservations[i].active {
+        let rEnd = reservations[i].base + reservations[i].size
+        if candidate < rEnd && candidate + size > reservations[i].base {
+          blocked = true
+          skip = max(skip, rEnd)
+        }
+      }
+      if !blocked { return candidate }
+      // Every mapping and reservation extent ends page-aligned, so the skip
+      // target is already aligned; a non-advancing scan means the extent is
+      // unrepresentable and the guard above has already rejected it.
+      if skip <= candidate { return nil }
+      candidate = skip
+    }
+    return nil
+  }
 }
 
 /// Random slide within the requested entropy, page aligned. The caller mixes
