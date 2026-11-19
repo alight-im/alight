@@ -209,6 +209,12 @@ final class HostedMemoryCallContext: MemoryCallContext {
     return (stored.pointee.koid, name)
   }
 
+  func discardMintedMemory(_ handle: UInt64) -> Bool {
+    process.withHandlesWriter { table in
+      table.close(handle) { state.retired.append($0) }
+    }
+  }
+
   func retire(_ object: UnsafePointer<ObjectHeader>) {
     state.retired.append(object)
   }

@@ -134,6 +134,139 @@ final class BootstrapTests: XCTestCase {
     XCTAssertTrue((199...201).contains(share), "double weight got \(share)/300")
   }
 
+  func testExhaustedDeadlineSharesInteractiveQueue() {
+    var cpu = BootstrapCPU(now: 0)
+    for id: UInt64 in [1, 2] {
+      XCTAssertTrue(cpu.create(id: id, qos: SchedClass.interactive, slice: 1_000_000))
+      XCTAssertTrue(cpu.wake(id, now: 0))
+    }
+    XCTAssertTrue(cpu.createDeadline(
+      id: 3, budget: 1_000_000, period: 10_000_000_000, deadline: 10_000_000_000,
+      slice: 1_000_000, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(cpu.wake(3, now: 0))
+    var counts = [Int](repeating: 0, count: 4)
+    for tick in 0..<300 {
+      let selected = cpu.select(now: UInt64(tick) * 1_000_000)
+      XCTAssertTrue((1...3).contains(selected))
+      counts[Int(selected)] += 1
+    }
+    for id in 1...3 {
+      XCTAssertTrue((98...102).contains(counts[id]), "thread \(id) got \(counts[id])/300")
+    }
+  }
+
+  func testExhaustedDeadlineJoinsCurrentInteractiveVirtualTime() {
+    var cpu = BootstrapCPU(now: 0)
+    XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.interactive, slice: 1_000_000))
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 1)
+    XCTAssertEqual(cpu.select(now: 30_000_000), 1)
+    XCTAssertTrue(cpu.createDeadline(
+      id: 2, budget: 1_000_000, period: 1_000_000_000, deadline: 1_000_000_000,
+      slice: 1_000_000, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(cpu.wake(2, now: 30_000_000))
+    XCTAssertEqual(cpu.select(now: 30_000_000), 2)
+    var interactiveQuanta = 0
+    for tick in 31..<51 {
+      if cpu.select(now: UInt64(tick) * 1_000_000) == 1 {
+        interactiveQuanta += 1
+      }
+    }
+    XCTAssertTrue((8...12).contains(interactiveQuanta), "interactive got \(interactiveQuanta)/20")
+  }
+
+  func testExhaustedDeadlineKeepsItsInteractiveWeight() {
+    var cpu = BootstrapCPU(now: 0)
+    for id: UInt64 in [1, 2] {
+      XCTAssertTrue(cpu.create(
+        id: id, qos: SchedClass.interactive, priority: -1, slice: 1_000_000))
+      XCTAssertTrue(cpu.wake(id, now: 0))
+    }
+    XCTAssertTrue(cpu.createDeadline(
+      id: 3, budget: 1_000_000, period: 10_000_000_000, deadline: 10_000_000_000,
+      priority: 15, slice: 1_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(cpu.wake(3, now: 0))
+    var counts = [Int](repeating: 0, count: 4)
+    for tick in 0..<300 {
+      let selected = cpu.select(now: UInt64(tick) * 1_000_000)
+      XCTAssertTrue((1...3).contains(selected))
+      counts[Int(selected)] += 1
+    }
+    XCTAssertTrue((148...152).contains(counts[3]), "deadline got \(counts[3])/300")
+    XCTAssertTrue((73...77).contains(counts[1]), "first peer got \(counts[1])/300")
+    XCTAssertTrue((73...77).contains(counts[2]), "second peer got \(counts[2])/300")
+  }
+
+  func testDeadlineAccountingMatchesRegularObservationAcrossPeriods() {
+    func makeCPU() -> BootstrapCPU {
+      var cpu = BootstrapCPU(now: 0)
+      XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.interactive, slice: 1_000_000))
+      XCTAssertTrue(cpu.createDeadline(
+        id: 2, budget: 1_000_000, period: 4_000_000, deadline: 4_000_000,
+        slice: 1_000_000, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+      XCTAssertTrue(cpu.wake(1, now: 0))
+      XCTAssertTrue(cpu.wake(2, now: 0))
+      XCTAssertEqual(cpu.select(now: 0), 2)
+      return cpu
+    }
+    var incremental = makeCPU()
+    var delayed = makeCPU()
+    for step in 1...47 {
+      let now = UInt64(step) * 500_000
+      XCTAssertEqual(incremental.serviceTime(2, now: now), now)
+    }
+    let now: UInt64 = 23_500_000
+    XCTAssertEqual(delayed.serviceTime(2, now: now), now)
+    for step in 0...20 {
+      let instant = now + UInt64(step) * 500_000
+      XCTAssertEqual(delayed.select(now: instant), incremental.select(now: instant))
+      XCTAssertEqual(delayed.nextSliceEnd(now: instant), incremental.nextSliceEnd(now: instant))
+    }
+  }
+
+  func testLateAccountingReplenishesWaitingDeadlineWeightsAtTheirReleases() {
+    func makeCPU() -> BootstrapCPU {
+      var cpu = BootstrapCPU(now: 0)
+      XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.interactive, slice: 1_000_000))
+      for (id, period): (UInt64, UInt64) in [(2, 8_000_000), (3, 12_000_000)] {
+        XCTAssertTrue(cpu.createDeadline(
+          id: id, budget: 1_000_000, period: period, deadline: period,
+          slice: 1_000_000, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+      }
+      for id: UInt64 in [1, 2, 3] { XCTAssertTrue(cpu.wake(id, now: 0)) }
+      XCTAssertEqual(cpu.select(now: 0), 2)
+      XCTAssertEqual(cpu.select(now: 1_000_000), 3)
+      XCTAssertEqual(cpu.select(now: 2_000_000), 1)
+      return cpu
+    }
+    var incremental = makeCPU()
+    var delayed = makeCPU()
+    for step in 5...40 {
+      let instant = UInt64(step) * 500_000
+      XCTAssertEqual(incremental.serviceTime(1, now: instant), instant - 2_000_000)
+    }
+    let now: UInt64 = 20_000_000
+    XCTAssertEqual(delayed.serviceTime(1, now: now), now - 2_000_000)
+    for step in 0...20 {
+      let instant = now + UInt64(step) * 500_000
+      XCTAssertEqual(delayed.select(now: instant), incremental.select(now: instant))
+      XCTAssertEqual(delayed.nextSliceEnd(now: instant), incremental.nextSliceEnd(now: instant))
+    }
+  }
+
+  func testDeadlineAccountingAtMaximumTimestamp() {
+    var cpu = BootstrapCPU(now: 0)
+    XCTAssertTrue(cpu.createDeadline(
+      id: 1, budget: 4, period: 10, deadline: 10,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 1)
+    XCTAssertEqual(cpu.serviceTime(1, now: .max), .max)
+    XCTAssertEqual(cpu.select(now: .max), 1)
+    XCTAssertNil(cpu.nextSliceEnd(now: .max))
+  }
+
   func testStarvedDefaultGetsAQuantumDespiteInterveningWake() {
     var cpu = BootstrapCPU(now: 0)
     for (id, qos) in [
