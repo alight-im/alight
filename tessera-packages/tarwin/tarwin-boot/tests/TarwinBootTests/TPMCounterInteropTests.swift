@@ -181,7 +181,7 @@ func softwareTPMConfirmedCounterAdvancement() throws {
     0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad,
   ]
   #expect(log.withUnsafeMutableBytes {
-    measureRoot(.systemSnapshot, digest: snapshot, initialPCR: initial,
+    measureSystemSnapshotRoot(expected: snapshot, observed: snapshot, initialPCR: initial,
       port: &port, state: &state, log: $0, label: "snapshot")
   })
   #expect(reboot.withUnsafeBytes { archive in
