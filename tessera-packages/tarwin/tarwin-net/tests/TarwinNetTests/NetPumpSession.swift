@@ -1493,3 +1493,128 @@ final class NetPumpDuplexE2ETests: XCTestCase {
     XCTAssertEqual(failure.dataSequence, failureDsn)
   }
 }
+
+final class NetPumpMultipathFastOpenTests: XCTestCase {
+  private let clientKey: UInt64 = 0x1111_2222_3333_4444
+  private let serverKey: UInt64 = 0xaaaa_bbbb_cccc_dddd
+  private let clientIp: [UInt8] = [192, 0, 2, 1]
+  private let serverIp: [UInt8] = [192, 0, 2, 2]
+
+  func testFastOpenPrefixesAndRetransmittedSuffixUseSeparateDataSpace() {
+    for accepted in [0, 2, 3] {
+      for checksum in [false, true] {
+        for earlyRead in (accepted == 0 ? [0] : (accepted == 2 ? [1, 2] : [0, 1, 3])) {
+          verifyFastOpen(accepted: accepted, checksum: checksum, earlyRead: earlyRead)
+        }
+      }
+    }
+  }
+
+  private func verifyFastOpen(accepted: Int, checksum: Bool, earlyRead: Int) {
+    let client = NetPump(capacity: 8)
+    let server = NetPump(capacity: 8)
+    client.automaticSessions = true
+    server.automaticSessions = true
+    let authority = TcpFastOpenCookieAuthority(lifetime: 10_000) {
+      ([UInt8](repeating: 7, count: 32), nil)
+    }!
+    let cookie = authority.issue(client: clientIp, at: 0)!
+    let listener = TcpListener(
+      serverEntitled: true, local: serverIp, port: 80, interface: 7, epoch: 9,
+      backlog: 4, receiveBytes: accepted == 2 ? 2 : 65536,
+      fastOpen: accepted == 0 ? nil : authority, multipathKeys: { self.serverKey })!
+    _ = server.addListener(listener)
+    let clientPath = TcpPath(
+      local: clientIp, remote: serverIp, localPort: 5000, remotePort: 80, mtu: 1500)!
+    let serverPath = TcpPath(
+      local: serverIp, remote: clientIp, localPort: 80, remotePort: 5000, mtu: 1500)!
+    let connection = client.add(TcpConnection(
+      path: clientPath, initialSequence: 1000, receiveBytes: 65536,
+      multipathKey: clientKey, multipathRequireChecksum: checksum)!)!
+    let outbound = Sink(), replies = Sink()
+    XCTAssertTrue(client.connect(
+      connection, at: 0, fastOpen: .cookie(cookie), data: [1, 2, 3][...]
+    ) { outbound.publish($0) })
+    guard let syn = outbound.packets.first.flatMap({ tcpSegment($0.bytes) })
+    else { return XCTFail("missing SYN") }
+    outbound.packets.removeAll()
+    var peer: UInt64?
+    XCTAssertTrue(server.inputListening(
+      syn, path: serverPath, interface: 7, epoch: 9, at: 1, permit: { _ in true },
+      initial: { (7000, nil) }, canPromote: { true }, accept: { first, _ in peer = first },
+      publish: { replies.publish($0) }))
+    guard let synAck = replies.packets.first.flatMap({ tcpSegment($0.bytes) })
+    else { return XCTFail("missing SYN/ACK") }
+    replies.packets.removeAll()
+    XCTAssertEqual(synAck.ack, 1001 + UInt32(accepted))
+    if accepted > 0 {
+      guard let early = peer else { return XCTFail("no early accept") }
+      let prefix = server.withConnectionAccess(early) { conn -> [UInt8] in
+        var bytes: [UInt8] = []
+        _ = conn.read(upTo: earlyRead) { bytes.append(contentsOf: $0); return true }
+        return bytes
+      }
+      XCTAssertEqual(prefix, Array([UInt8(1), 2, 3].prefix(earlyRead)))
+      XCTAssertNil(server.sessionFor(connection: early))
+    }
+    XCTAssertTrue(client.input(synAck, at: 2))
+    guard let clientSession = client.sessionFor(connection: connection)
+    else { return XCTFail("no client session") }
+    XCTAssertEqual(client.sessionInfo(clientSession)?.bytesSent, 3)
+    XCTAssertTrue(client.pump(connection, at: 3) { outbound.publish($0) })
+
+    if accepted == 3 {
+      // Lose the bare third ACK: first non-TFO data must carry the key.
+      outbound.packets.removeAll()
+      XCTAssertTrue(client.writeSession(clientSession, [4, 5][...]))
+      XCTAssertEqual(client.serviceSession(clientSession, at: 4) { outbound.publish($0) }, 2)
+    }
+    guard let first = outbound.packets.first.flatMap({ tcpSegment($0.bytes) }),
+      let option = first.options.multipath.first(where: { $0.subtype == 0 }),
+      let capable = MpCapable.decode(option.body)
+    else { return XCTFail("no first-data MP_CAPABLE") }
+    let mapped = accepted == 3 ? [UInt8(4), 5] : Array([UInt8(1), 2, 3].dropFirst(accepted))
+    XCTAssertEqual(Array(first.payload), mapped)
+    XCTAssertEqual(first.sequence, 1001 + UInt32(accepted))
+    XCTAssertEqual(capable.dataLevelLength, UInt16(mapped.count))
+    if checksum {
+      XCTAssertEqual(capable.dataChecksum, mpDssChecksum(
+        dsn: mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1,
+        subflowSequence: 1, dataLevelLength: UInt16(mapped.count), payload: mapped))
+    }
+    if accepted == 0 {
+      XCTAssertTrue(server.inputListening(
+        first, path: serverPath, interface: 7, epoch: 9, at: 5, permit: { _ in true },
+        initial: { (7000, nil) }, canPromote: { true }, accept: { first, _ in peer = first },
+        publish: { replies.publish($0) }))
+    } else {
+      XCTAssertTrue(server.input(first, at: 5))
+    }
+    guard let serverConnection = peer, let serverSession = server.sessionFor(connection: serverConnection)
+    else { return XCTFail("no server session") }
+    let expected = Array([UInt8(1), 2, 3][earlyRead..<accepted]) + mapped
+    XCTAssertEqual(server.readSession(serverSession, upTo: 100), expected)
+    XCTAssertEqual(server.sessionInfo(serverSession)?.bytesReceived, UInt64(expected.count + earlyRead))
+    if accepted > 0 {
+      XCTAssertTrue(server.pump(serverConnection, at: 6) { replies.publish($0) })
+    }
+    guard let ack = replies.packets.last.flatMap({ tcpSegment($0.bytes) }),
+      let ackOption = ack.options.multipath.first(where: { $0.subtype == 2 }),
+      let dssAck = DssOption.decode(ackOption.body, checksumNegotiated: checksum)
+    else { return XCTFail("no Data ACK") }
+    let firstDsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1
+    XCTAssertEqual(dssAck.dataAck, firstDsn &+ UInt64(mapped.count))
+    XCTAssertTrue(client.input(ack, at: 7))
+    outbound.packets.removeAll()
+    XCTAssertTrue(client.writeSession(clientSession, [6][...]))
+    XCTAssertEqual(client.serviceSession(clientSession, at: 8) { outbound.publish($0) }, 1)
+    guard let next = outbound.packets.first.flatMap({ tcpSegment($0.bytes) }),
+      let nextOption = next.options.multipath.first(where: { $0.subtype == 2 }),
+      let mapping = DssOption.decode(nextOption.body, checksumNegotiated: checksum)
+    else { return XCTFail("no next DSS mapping") }
+    XCTAssertEqual(mapping.dataSequence, firstDsn &+ UInt64(mapped.count))
+    XCTAssertEqual(mapping.subflowSequence, 1 + UInt32(mapped.count))
+    XCTAssertTrue(server.input(next, at: 9))
+    XCTAssertEqual(server.readSession(serverSession, upTo: 10), [6])
+  }
+}

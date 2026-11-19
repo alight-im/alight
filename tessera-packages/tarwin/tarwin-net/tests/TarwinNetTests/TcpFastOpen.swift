@@ -301,11 +301,14 @@ final class TcpFastOpenActiveTests: XCTestCase {
   func testValidCookieSynDataFullyAcknowledged() {
     var c = connection()
     var emitted: [TcpSegment] = []
+    XCTAssertFalse(c.connect(at: 0, fastOpen: .cookie(cookie), data: [1, 2, 3][...]) { _ in false })
+    XCTAssertEqual(c.bytesSent, 0)
     XCTAssertTrue(
       c.connect(at: 0, fastOpen: .cookie(cookie), data: [1, 2, 3][...]) { bytes in
         emitted.append(tcpSegment(bytes)!)
         return true
       })
+    XCTAssertEqual(c.bytesSent, 3)
     XCTAssertEqual(emitted.count, 1)
     XCTAssertEqual(emitted[0].options.fastOpenCookie, cookie)
     XCTAssertEqual(Array(emitted[0].payload), [1, 2, 3])
@@ -313,6 +316,7 @@ final class TcpFastOpenActiveTests: XCTestCase {
     input(&c, synAck(104))
     XCTAssertEqual(c.state, .established)
     XCTAssertEqual(c.fastOpenAcceptedBytes, 3)
+    XCTAssertEqual(c.bytesSent, 3)
     XCTAssertEqual(c.unacknowledged, 0)
     XCTAssertTrue(
       c.pump(at: 1) { bytes in
