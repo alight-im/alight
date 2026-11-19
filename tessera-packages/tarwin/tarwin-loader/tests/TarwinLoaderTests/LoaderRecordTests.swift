@@ -301,6 +301,35 @@ final class LoaderRecordTests: XCTestCase {
     })
     XCTAssertTrue(provider.names.isEmpty)
     XCTAssertEqual(memory, before)
+    XCTAssertFalse(section.withUnsafeBytes { bytes in
+      memory.withUnsafeMutableBytes { output in
+        applyCPUFeatureBytes(
+          directory, section: bytes, memory: output, scratch: output, provider: &provider)
+      }
+    })
+    XCTAssertTrue(provider.names.isEmpty)
+    XCTAssertEqual(memory, before)
+    var shared = section + [UInt8](repeating: 0xcc, count: 12)
+    let sharedBefore = shared
+    XCTAssertFalse(shared.withUnsafeMutableBytes { buffer in
+      scratch.withUnsafeMutableBytes {
+        applyCPUFeatureBytes(
+          directory, section: .init(rebasing: buffer[..<section.count]),
+          memory: .init(rebasing: buffer[0..<12]), scratch: $0, provider: &provider)
+      }
+    })
+    XCTAssertTrue(provider.names.isEmpty)
+    XCTAssertEqual(shared, sharedBefore)
+    XCTAssertFalse(shared.withUnsafeMutableBytes { buffer in
+      memory.withUnsafeMutableBytes { output in
+        applyCPUFeatureBytes(
+          directory, section: .init(rebasing: buffer[..<section.count]), memory: output,
+          scratch: .init(rebasing: buffer[0..<2]), provider: &provider)
+      }
+    })
+    XCTAssertTrue(provider.names.isEmpty)
+    XCTAssertEqual(shared, sharedBefore)
+    XCTAssertEqual(memory, before)
     var shortMemory = [UInt8](repeating: 0xcc, count: 8)
     XCTAssertFalse(section.withUnsafeBytes { bytes in
       shortMemory.withUnsafeMutableBytes { output in
