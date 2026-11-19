@@ -546,6 +546,11 @@ final class NetPumpAdoptionTests: XCTestCase {
         accept: { first, _ in accepted = first }, publish: { sink.publish($0) }))
       guard let connection = accepted, let session = pump.sessionFor(connection: connection)
       else { return XCTFail("no session adoption") }
+      guard let promotionAck = sink.packets.last.flatMap({ tcpSegment($0.bytes) }),
+        let promotionOption = promotionAck.options.multipath.first(where: { $0.subtype == 2 }),
+        let promotionDss = DssOption.decode(promotionOption.body, checksumNegotiated: checksum)
+      else { return XCTFail("no Data ACK during promotion") }
+      XCTAssertEqual(promotionDss.dataAck, firstDsn &+ UInt64(payload.count))
       XCTAssertEqual(pump.sessionReadable(session), payload.count)
       XCTAssertEqual(pump.readSession(session, upTo: 100), payload)
       XCTAssertTrue(pump.input(firstData, at: 201))
@@ -588,6 +593,47 @@ final class NetPumpAdoptionTests: XCTestCase {
     XCTAssertEqual(pump.readSession(session, upTo: 10), [1, 2, 3])
   }
 
+  func testWireInputRetriesFirstDataAckAfterBackpressure() {
+    let pump = NetPump(capacity: 8)
+    pump.automaticSessions = true
+    _ = pump.addListener(makeListener())
+    let sink = Sink()
+    var accepted: UInt64?
+    let synBody = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: nil,
+      receiverKey: nil, dataLevelLength: nil
+    ).encode(role: .syn, checksum: false)
+    var options: [UInt8] = [30, UInt8(2 + synBody.count)] + synBody
+    while options.count % 4 != 0 { options.append(1) }
+    XCTAssertEqual(pump.inputWire(
+      wire(500, [], flags: 2, options: options, ack: 0, window: 60000),
+      interface: 7, epoch: 9, mtu: 1500, at: 100, permit: { _ in true },
+      initial: { (77, nil) }, canPromote: { true }, accept: { first, _ in accepted = first },
+      datagramPermit: { _, _, _ in true }, publish: { sink.publish($0) }), .listener)
+    sink.packets.removeAll()
+    let body = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: clientKey,
+      receiverKey: serverKey, dataLevelLength: 3
+    ).encode(role: .ackWithData, checksum: false)
+    options = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    XCTAssertEqual(pump.inputWire(
+      wire(501, [1, 2, 3], flags: 16, options: options, ack: 78, window: 60000),
+      interface: 7, epoch: 9, mtu: 1500, at: 200, permit: { _ in true },
+      initial: { (77, nil) }, canPromote: { true }, accept: { first, _ in accepted = first },
+      datagramPermit: { _, _, _ in true }, publish: { _ in false }), .listener)
+    XCTAssertTrue(sink.packets.isEmpty)
+    XCTAssertEqual(pump.nextDeadline(), 200)
+    pump.expire(at: 201) { sink.publish($0) }
+    guard let connection = accepted, let session = pump.sessionFor(connection: connection),
+      let response = sink.packets.last.flatMap({ tcpSegment($0.bytes) }),
+      let option = response.options.multipath.first(where: { $0.subtype == 2 }),
+      let dss = DssOption.decode(option.body, checksumNegotiated: false)
+    else { return XCTFail("no adopted session or immediate Data ACK") }
+    XCTAssertEqual(pump.readSession(session, upTo: 10), [1, 2, 3])
+    XCTAssertEqual(dss.dataAck, mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 4)
+  }
+
   func testCapableFirstDataChecksumFailuresDoNotDeliver() {
     for missing in [false, true] {
       let pump = NetPump(capacity: 8)
@@ -613,7 +659,7 @@ final class NetPumpAdoptionTests: XCTestCase {
       XCTAssertTrue(pump.inputListening(
         bad, path: outPath(), interface: 7, epoch: 9, at: 200,
         permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
-        accept: { first, _ in accepted = first }, publish: { _ in true }))
+        accept: { first, _ in accepted = first }, publish: { _ in false }))
       guard let connection = accepted, let session = pump.sessionFor(connection: connection)
       else { return XCTFail("no session adoption") }
       XCTAssertEqual(pump.sessionReadable(session), 0)
@@ -1219,7 +1265,6 @@ final class NetPumpDuplexE2ETests: XCTestCase {
     XCTAssertEqual(server.readSession(peerSession, upTo: 100), payload)
     XCTAssertNil(server.joinSubflow(
       session: peerSession, path: serverJoinPath, initialSequence: 8000, receiveBytes: 65536))
-    XCTAssertTrue(server.pump(peer, at: 6) { replies.publish($0) })
     guard let ack = replies.packets.last.flatMap({ tcpSegment($0.bytes) })
     else { return XCTFail("no Data ACK") }
     XCTAssertTrue(client.input(ack, at: 7))

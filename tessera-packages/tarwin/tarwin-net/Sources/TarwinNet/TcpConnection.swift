@@ -180,6 +180,8 @@ public struct TcpConnection: ~Copyable {
     peerMss = 0
   private var rx: TcpReceiveWindow, flights: [Flight] = [], ackPending = false, clock: UInt64 = 0,
     expires: UInt64 = 0
+  /// A previously attempted ACK was rejected by the egress queue.
+  private var ackRetryPending = false
   private var rto: UInt64 = 1_000_000_000, srtt: UInt64?, rttvar: UInt64 = 0
   private var deferred: DeferredSend?, persist: PersistTimer?
   private var crossed: TcpPeerSyn?
@@ -480,6 +482,7 @@ public struct TcpConnection: ~Copyable {
       if best == nil || t < best! { best = t }
     }
     if state == .timeWait { consider(expires) }
+    if ackPending && ackRetryPending { consider(clock) }
     if mpJoinRejectPending || multipathProtocolResetPending { consider(clock) }
     if joinReplyPending { consider(clock) }
     switch joinConfirmation {
@@ -532,6 +535,7 @@ public struct TcpConnection: ~Copyable {
     deferred = nil
     persist = nil
     ackPending = false
+    ackRetryPending = false
     mpJoinRejectPending = false
     multipathProtocolResetPending = false
     joinConfirmation = .inactive
@@ -1264,6 +1268,7 @@ public struct TcpConnection: ~Copyable {
     }
     next = next &+ UInt32(bytes.count + (flags & 3 != 0 ? 1 : 0))
     ackPending = firstCapable
+    if !ackPending { ackRetryPending = false }
     return true
   }
   public mutating func connect(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
@@ -2193,8 +2198,13 @@ public struct TcpConnection: ~Copyable {
       return finish(at: now, emit: emit)
     }
     if let r = keepaliveProbe(at: now, emit: emit) { return r }
-    guard ackPending, publish(next, 16, [], emit) else { return false }
+    guard ackPending else { return false }
+    guard publish(next, 16, [], emit) else {
+      ackRetryPending = true
+      return false
+    }
     ackPending = false
+    ackRetryPending = false
     return true
   }
   /// Reentered when a scheduled fast retransmit finds nothing outstanding.
