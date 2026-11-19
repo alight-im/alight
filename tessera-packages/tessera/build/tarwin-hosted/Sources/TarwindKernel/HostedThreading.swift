@@ -304,6 +304,7 @@ extension CallContext: ThreadSpawnContext {
     // borrow observer authority.
     let registration = HostedThreadRegistration(header: header, process: id)
     registration.qos = qos
+    registration.processKoid = process.processHeader.pointee.koid
     state.threadObjects[threadID] = registration
     dropCreator(header)
     return .spawned(detached ? 0 : installedHandle ?? 0)

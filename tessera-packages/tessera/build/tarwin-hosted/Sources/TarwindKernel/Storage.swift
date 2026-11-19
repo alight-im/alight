@@ -114,6 +114,14 @@ final class HostedThreadRegistration {
   /// reports these once the objectInfo topic is wired.
   var qos: UInt32 = 0
   var realtimePolicy: (period: UInt64, computation: UInt64, constraint: UInt64)?
+  /// CPU nanoseconds frozen at termination. Live threads read the heart's
+  /// cumulative accounting instead; once the slot is removed this is the only
+  /// honest total left to report.
+  var finalCpuTime: UInt64 = 0
+  /// The owning process object's koid, captured at registration: the process
+  /// record can be reaped while thread handles still borrow observer
+  /// authority, and Thread.info keeps reporting the identity regardless.
+  var processKoid: UInt64 = 0
   init(header: UnsafeMutablePointer<ObjectHeader>, process: TarwindProcessID) {
     self.header = header
     self.process = process
