@@ -171,6 +171,45 @@ final class MpPipeTests: XCTestCase {
       let decoded = MpFastClose.decode(opt.body[...])
     else { return XCTFail("no fastclose on wire") }
     XCTAssertEqual(decoded.receiverKey, serverKey)
+    XCTAssertTrue(segment.flags & 4 != 0)
+    XCTAssertEqual(c.state, .reset)
+  }
+
+  func testOutboundFastcloseRetriesEverySubflowWithPeerKey() {
+    guard var first = openExternal(), var second = openExternal() else {
+      return XCTFail("no connection")
+    }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    pipe.addSubflow(2, mss: 1000)
+    XCTAssertTrue(pipe.write([1, 2, 3]))
+    XCTAssertFalse(pipe.fastclose(subflow: 3, connection: &first) { _ in true })
+    XCTAssertFalse(pipe.fastClosed)
+    XCTAssertFalse(pipe.fastclose(subflow: 1, connection: &first) { _ in false })
+    XCTAssertTrue(pipe.fastClosed)
+    XCTAssertFalse(pipe.write([4]))
+    XCTAssertFalse(pipe.writeFin())
+    XCTAssertEqual(first.state, .established)
+    var frames: [[UInt8]] = []
+    _ = pipe.service(subflow: 2, connection: &second, at: 5, limit: 1000) {
+      frames.append($0)
+      return true
+    }
+    _ = pipe.service(subflow: 1, connection: &first, at: 5, limit: 1000) {
+      frames.append($0)
+      return true
+    }
+    XCTAssertEqual(frames.count, 2)
+    for frame in frames {
+      guard let segment = tcpSegment(frame),
+        let option = segment.options.multipath.first(where: { $0.subtype == 7 }),
+        let decoded = MpFastClose.decode(option.body[...])
+      else { return XCTFail("missing MP_FASTCLOSE reset") }
+      XCTAssertTrue(segment.flags & 4 != 0)
+      XCTAssertEqual(decoded.receiverKey, serverKey)
+    }
+    XCTAssertEqual(first.state, .reset)
+    XCTAssertEqual(second.state, .reset)
   }
 
   func testInboundFastcloseWithCorrectKeyClosesPipe() {
