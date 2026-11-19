@@ -503,12 +503,26 @@ public final class NetWorker {
     return out
   }
 
-  /// TCP state of a stream endpoint's connection, nil when unknown or
-  /// session-bound without a leading subflow — providers map it onto the
-  /// §15.2 endpoint states and their error completions.
+  /// TCP-shaped endpoint state for the provider. A multipath endpoint can
+  /// outlive its initial subflow; its DATA_FIN, not a subflow FIN, marks
+  /// the end of the connection-level receive stream.
   public func streamState(_ koid: UInt64) -> TcpState? {
-    guard case .stream(let connection, _)? = endpoints[koid] else { return nil }
-    return pump.state(of: connection)
+    guard case .stream(let connection, let session)? = endpoints[koid] else { return nil }
+    let initial = pump.state(of: connection)
+    guard let session else { return initial }
+    if pump.sessionFinished(session) { return .closeWait }
+    if initial == .closeWait { return .established }
+    switch initial {
+    case .closed, .reset, .timedOut, .none:
+      for id in pump.sessionConnections(session) {
+        if pump.state(of: id) == .established || pump.state(of: id) == .closeWait {
+          return .established
+        }
+      }
+      return initial ?? .reset
+    default:
+      return initial
+    }
   }
 
   /// Bytes readable without consuming: the receive window's occupancy for
@@ -543,7 +557,7 @@ public final class NetWorker {
     case .stream(let connection, let session):
       var bits: UInt32 = 0
       if streamReadable(koid) > 0 { bits |= readable }
-      switch pump.state(of: connection) {
+      switch streamState(koid) {
       case .established, .closeWait:
         // closeWait still accepts writes — the peer closed ITS side only.
         // WRITABLE is write-acceptance, not emission capacity: exactly
@@ -555,7 +569,9 @@ public final class NetWorker {
         }
         // end-of-stream: a read completes zero — readability in the
         // waitAsync sense (a waiting reader never blocks again).
-        if session == nil, pump.withConnectionAccess(connection, { $0.endOfInput }) == true {
+        if (session.map { pump.sessionFinished($0) } ?? false)
+          || (session == nil && pump.withConnectionAccess(connection, { $0.endOfInput }) == true)
+        {
           bits |= readable
         }
       case .finWait2, .closing, .lastAck, .timeWait, .closed, .reset, .timedOut:
@@ -608,7 +624,7 @@ public final class NetWorker {
         }
       }
     case .stream(let connection, let session):
-      switch pump.state(of: connection) {
+      switch streamState(koid) {
       case .synSent, .synReceived: state = 3
       case .established, .closeWait, .finWait1, .finWait2, .closing, .lastAck, .timeWait: state = 4
       case .closed, .reset, .timedOut, .idle, .none: state = 5
@@ -1322,8 +1338,8 @@ public final class NetWorker {
 
   /// EndpointInfo composition. Plain-stream counters come from the
   /// connection mechanism; multipath counters come from the session
-  /// endpoint surface. State maps the leading connection's TcpState onto
-  /// the endpoint enum.
+  /// endpoint surface. State uses the live session when the leading
+  /// connection has failed.
   public func endpointInfo(of koid: UInt64) -> EndpointInfoSnapshot? {
     guard let binding = endpoints[koid] else { return nil }
     switch binding {
@@ -1339,15 +1355,11 @@ public final class NetWorker {
         state: .bound, bytesSent: mailbox?.bytesSent ?? 0,
         bytesReceived: mailbox?.bytesReceived ?? 0, subflows: 0)
     case .stream(let connection, let session):
-      guard
-        let (tcpState, sent, received) = pump.withConnectionAccess(connection, { c in
-          (c.state, c.bytesSent, c.bytesReceived)
-        })
-      else {
-        return EndpointInfoSnapshot(state: .closed, bytesSent: 0, bytesReceived: 0, subflows: 0)
-      }
+      let (sent, received) = pump.withConnectionAccess(connection, { c in
+        (c.bytesSent, c.bytesReceived)
+      }) ?? (0, 0)
       let state: EndpointState
-      switch tcpState {
+      switch streamState(koid) {
       case .synSent, .synReceived:
         state = .connecting
       case .established:
@@ -1358,6 +1370,8 @@ public final class NetWorker {
         state = .closed
       case .idle:
         state = .connecting
+      case .none:
+        state = .closed
       }
       if let session, let info = pump.sessionInfo(session) {
         return EndpointInfoSnapshot(

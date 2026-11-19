@@ -266,7 +266,7 @@ extension CallContext: ThreadSpawnContext {
       state.synchronizeFootprint(process)
       unwindObject()
     }
-    schedulerReady = state.schedulerHeart.create(id: threadID, qos: UInt8(qos))
+    schedulerReady = state.schedulerHeart.create(id: threadID, qos: hostedBaseSchedulingClass(qos))
     guard schedulerReady,
       state.schedulerHeart.wake(threadID, now: state.now().monotonic) != nil
     else {

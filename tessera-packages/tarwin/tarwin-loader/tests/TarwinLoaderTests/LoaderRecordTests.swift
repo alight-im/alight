@@ -326,7 +326,18 @@ final class LoaderRecordTests: XCTestCase {
     }
     records.tables[1] = le(0xc000, 8) + tag
     records.counts[1] = 1
+    let targetSlot = file.withUnsafeBytes { Int(ELFReader(bytes: $0).u64(tls + 8)) }
+    let originalWord = Array(file[targetSlot..<targetSlot + 8])
+    file[targetSlot..<targetSlot + 8] = le(0x4030, 8)[...]
     XCTAssertTrue(accepts(), "writable file-backed data is a relocation destination")
+    for target: UInt64 in [0, 0x4031, 0x8000, 0xffff_ffff] {
+      file[targetSlot..<targetSlot + 8] = le(target, 8)[...]
+      XCTAssertFalse(accepts(), "authenticated target must be a typed local entry")
+    }
+    file[targetSlot..<targetSlot + 8] = le(0x4030, 8)[...]
+    records.tables[1] = le(0xc000, 8) + le(0xabcd_0002, 4)
+    XCTAssertFalse(accepts(), "authenticated target must match the relocation tag")
+    records.tables[1] = le(0xc000, 8) + tag
     records.tables[0] = le(0xc000, 8)
     records.counts[0] = 1
     XCTAssertFalse(accepts(16), "relative and authenticated writes overlap")
@@ -336,6 +347,7 @@ final class LoaderRecordTests: XCTestCase {
     XCTAssertFalse(accepts(), "executable memory is not relocatable data")
     records.tables[1] = le(0xc008, 8) + tag
     XCTAssertFalse(accepts(), "relocation needs a complete file-backed slot")
+    file[targetSlot..<targetSlot + 8] = originalWord[...]
     records = pristine
     for dest: UInt64 in [0x4000, 0x8010, 0x8028, 0xc000] {
       records.tables[8] = le(dest, 8) + slot

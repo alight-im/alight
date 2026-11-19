@@ -387,7 +387,8 @@ extension CallContext: ThreadManagementContext {
           qos <= UInt32(limits.maxQos)
         else { return .applied(.denied) }
         if qos == 5, !target.hasRealtimeSchedulingGrant { return .applied(.notEntitled) }
-        guard state.schedulerHeart.reclassify(koid, qos: UInt8(qos), now: state.now().monotonic)
+        guard state.schedulerHeart.reclassify(
+          koid, qos: hostedBaseSchedulingClass(qos), now: state.now().monotonic)
         else { return .applied(.badState) }
         registration.qos = qos
         registration.realtimePolicy = nil
