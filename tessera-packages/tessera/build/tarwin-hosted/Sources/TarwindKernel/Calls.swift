@@ -2,14 +2,16 @@ import Foundation
 import TarwinABI
 import TarwinChannelCalls
 import TarwinIPCChannels
+import TarwinIPCObservers
 import TarwinKernelCalls
+import TarwinNet
 import TarwinObject
 import TarwinObjectCalls
 import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
 
-private func failure(_ code: UInt32) -> CallResult { CallResult(status: syscallStatus(code, 1)) }
+func failure(_ code: UInt32) -> CallResult { CallResult(status: syscallStatus(code, 1)) }
 
 struct Retirement: HandleRetirement {
   let state: KernelState
@@ -29,6 +31,8 @@ final class CallContext: HandleCallContext, EventNamespace, ChannelCreateContext
   var waitObject: UnsafePointer<ObjectHeader>?
   var waitMask: UInt32 = 0
   var waitName: UInt64 = 0
+  var waitCompletionAddress: UInt64?
+  var waitCompletionCapacity: UInt32?
   var userRange: Range<UInt64> { 1..<UInt64.max }
   var waits: UnsafePointer<AddressQueue> { UnsafePointer(state.waits) }
   var objectWaits: UnsafePointer<AddressQueue> { UnsafePointer(state.objectWaits) }
@@ -165,7 +169,8 @@ final class CallContext: HandleCallContext, EventNamespace, ChannelCreateContext
       state.nextContinuation += 1
       let continuation = TarwindContinuationID(value: state.nextContinuation)
       let pending = PendingCall(id: continuation, process: id, ticket: ticket,
-        object: waitObject, mask: waitMask, name: waitName)
+        object: waitObject, mask: waitMask, name: waitName,
+        completionAddress: waitCompletionAddress, completionCapacity: waitCompletionCapacity)
       if deadline != .max {
         pending.timer = state.timers.pointee.arm(deadline: deadline, at: state.now(), tolerance: .strict, cookie: continuation.value)
       }
@@ -200,11 +205,14 @@ private extension Range where Bound == UInt64 {
 struct KernelCalls: CallProvider {
   let context: CallContext
   func argumentCount(for n: UInt64) -> UInt32? {
-    HandleCalls(context: context).argumentCount(for: n)
+    if n == TarwinCall.portWait { return 4 }
+    return HandleCalls(context: context).argumentCount(for: n)
       ?? EventCalls(context: context).argumentCount(for: n)
       ?? ChannelCreateCalls(context: context).argumentCount(for: n)
       ?? ChannelWriteCalls(space: context, memory: context, lifecycle: Retirement(state: context.state, process: context.id)).argumentCount(for: n)
       ?? ChannelReceiveCalls(space: context, memory: context).argumentCount(for: n)
+      ?? PortCalls(context: context).argumentCount(for: n)
+      ?? EndpointSyncCalls(context).argumentCount(for: n)
       ?? TimeCalls(clock: context).argumentCount(for: n)
       ?? ObjectWaitCalls(context: context).argumentCount(for: n)
       ?? SplitWaitCalls(context: context).argumentCount(for: n)
@@ -223,10 +231,22 @@ struct KernelCalls: CallProvider {
     if write.argumentCount(for: n) != nil { return write.invoke(number: n, words: words) }
     var read = ChannelReceiveCalls(space: context, memory: context)
     if read.argumentCount(for: n) != nil { return read.invoke(number: n, words: words) }
+    var ports = PortCalls(context: context)
+    if ports.argumentCount(for: n) != nil {
+      var result = ports.invoke(number: n, words: words)
+      if n == TarwinCall.portCancel, words.count == 2, result.status == 0 {
+        let endpoints = context.state.networkWorker.cancelOperations(port: words[0], key: words[1])
+        result = CallResult(first: result.first + UInt64(endpoints))
+      }
+      return result
+    }
+    var endpoints = EndpointSyncCalls(context)
+    if endpoints.argumentCount(for: n) != nil { return endpoints.invoke(number: n, words: words) }
     let time = TimeCalls(clock: context)
     if time.argumentCount(for: n) != nil { return time.invoke(number: n, words: words) }
     let result: SplitWaitResult
-    if n == TarwinCall.objectWait { result = ObjectWaitCalls(context: context).begin(number: n, words: words) }
+    if n == TarwinCall.portWait { result = context.beginHostedPortWait(words) }
+    else if n == TarwinCall.objectWait { result = ObjectWaitCalls(context: context).begin(number: n, words: words) }
     else { result = SplitWaitCalls(context: context).begin(number: n, words: words) }
     switch result {
     case .completed(let result): return result

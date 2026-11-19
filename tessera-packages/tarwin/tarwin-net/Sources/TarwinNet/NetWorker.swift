@@ -141,16 +141,20 @@ public final class NetWorker {
   /// against that port with that key cancels, completing Cancelled. The
   /// port-ring integration calls this when the cancel syscall arrives —
   /// matching is exact on both fields.
-  public func cancelOperations(port: UInt64, key: UInt64) {
+  @discardableResult
+  public func cancelOperations(port: UInt64, key: UInt64) -> Int {
     var remaining: [Operation] = []
+    var cancelled = 0
     for operation in operations {
       if operation.port == port, operation.key == key {
+        cancelled += 1
         operation.cancel?()
       } else {
         remaining.append(operation)
       }
     }
     operations = remaining
+    return cancelled
   }
 
   /// Current binding of one endpoint object.
