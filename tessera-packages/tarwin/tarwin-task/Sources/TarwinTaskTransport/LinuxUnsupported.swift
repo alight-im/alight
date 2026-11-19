@@ -39,6 +39,7 @@ public struct TaskHostPorts: Sendable {
 struct KernelTaskPorts: Sendable {
   let commandSend: mach_port_t
   let gateReceive: mach_port_t
+  let taskControl: mach_port_t
 }
 
 public enum TaskCheckIn {
@@ -67,6 +68,10 @@ public final class SpawnedTask: Sendable {
     self.pid = pid
     commandSend = ports.commandSend
     gateReceive = ports.gateReceive
+  }
+
+  public func terminateUnresponsive() -> Result<Void, TaskTransportError> {
+    .failure(.unsupported)
   }
 
   public func command(
