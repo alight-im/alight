@@ -700,8 +700,9 @@ event to each binding, which answers whether the event was its own.
 `hostSync` listens on `address` with `identity`. The host:
 
 - takes a connection its listener accepted, and opens a server session for
-  the first bidirectional stream the client opens on it; the connection's
-  other streams are stopped with code 0;
+  the first bidirectional stream the client opens on it; other streams are
+  stopped with code 0 unless the host enables transient streams (section
+  8.7);
 - feeds that stream's bytes through a `FrameReader` to the server session;
 - after every event it takes, writes each outgoing message as a frame on
   its session's stream. A server session that has ended gets its stream
@@ -728,6 +729,30 @@ The link:
 `connected()` answers whether the link's stream is open. A program
 reconnects by calling `start` again; a `start` while connected first closes
 the connection it had with code 0.
+
+### 8.7 Transient streams
+
+A host may opt in to transient, bidirectional byte streams alongside its
+sync session on the same authenticated QUIC connection. They are separate
+from the durable `Value.Stream` of section 4.1: their bytes are never written
+to the database, replicated, replayed after reconnect, or interpreted as
+sync frames.
+
+Only the client opens a transient stream, and only after the sync session
+has been welcomed. The host gives its application handler the identity and
+client number authenticated by that same session; the application authorizes
+and interprets each stream. The host stops streams opened before authentication,
+after the session ends, or beyond its per-connection limit. When the session
+is replaced or ends, every transient stream on its connection ends too.
+Reading and writing respect transport backpressure; a stream is a byte stream,
+not a promise that writes and reads have matching boundaries. The application
+defines its own framing and limits.
+
+This is optional and adds no fields or messages to section 8.3. An application
+negotiates whether it can use transient streams using ordinary sync functions
+before opening one. A host without a transient-stream handler continues to stop
+every additional stream, as older hosts do; older clients never open one.
+Failing or closing an additional stream does not itself end sync.
 
 ## 9. Replication
 
