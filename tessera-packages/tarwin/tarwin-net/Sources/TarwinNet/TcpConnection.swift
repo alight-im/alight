@@ -348,6 +348,14 @@ public struct TcpConnection: ~Copyable {
   /// The negotiated MP_CAPABLE ACK option is owed once, on the first pure
   /// ACK after the handshake completes.
   private var mpAckOwed = false
+  private struct EmptyCloseProof {
+    let started: UInt64
+    var deadline: UInt64
+    var interval: UInt64
+    var retries: Int
+    var probePending: Bool
+  }
+  private var emptyCloseProof: EmptyCloseProof?
   /// Supply a private per-connection timestamp offset to offer timestamps.
   public init?(
     path: TcpPath, initialSequence: UInt32, receiveBytes: Int, retries: Int = 5,
@@ -466,7 +474,7 @@ public struct TcpConnection: ~Copyable {
   /// assignments by this so writes always consume their full slice —
   /// partial writes corrupt DSS mapping bindings.
   public var writableBytes: Int {
-    guard joinCanSend, !mpJoinRejectPending, !multipathProtocolResetPending,
+    guard joinCanSend, !mpJoinRejectPending, !multipathProtocolResetPending, emptyCloseProof == nil,
       !writeShut, output.isEmpty,
       state == .established || state == .closeWait,
       deferred == nil, !retransmitNeeded
@@ -477,7 +485,7 @@ public struct TcpConnection: ~Copyable {
   /// One byte can be retained for a zero-window probe without publishing
   /// it yet. The ordinary persist timer owns subsequent retransmissions.
   var canQueuePersistByte: Bool {
-    joinCanSend && !mpJoinRejectPending && !multipathProtocolResetPending
+    joinCanSend && !mpJoinRejectPending && !multipathProtocolResetPending && emptyCloseProof == nil
       && !writeShut && output.isEmpty && (state == .established || state == .closeWait)
       && deferred == nil && flights.isEmpty && !retransmitNeeded && peerWindow == 0 && outputLimit > 0
   }
@@ -497,6 +505,10 @@ public struct TcpConnection: ~Copyable {
     if ackPending && ackRetryPending { consider(clock) }
     if mpJoinRejectPending || multipathProtocolResetPending { consider(clock) }
     if joinReplyPending { consider(clock) }
+    consider(emptyCloseProof?.deadline)
+    if let proof = emptyCloseProof, let timeout = userTimeout {
+      consider(tcpLater(proof.started, timeout))
+    }
     switch joinConfirmation {
     case .proofOwed: consider(clock)
     case .awaiting(let deadline, _, _): consider(deadline)
@@ -552,6 +564,7 @@ public struct TcpConnection: ~Copyable {
     multipathProtocolResetPending = false
     joinConfirmation = .inactive
     joinReplyPending = false
+    emptyCloseProof = nil
     una = next
     state = .reset
   }
@@ -609,7 +622,7 @@ public struct TcpConnection: ~Copyable {
   }
   private func packet(
     _ seq: UInt32, _ flags: UInt8, _ data: [UInt8], omitFastOpen: Bool = false,
-    joinProof: Bool = false
+    joinProof: Bool = false, capableProof: Bool = false
   ) -> [UInt8] {
     if flags == 18, let peer = crossed {
       return peer.reply(
@@ -630,14 +643,16 @@ public struct TcpConnection: ~Copyable {
     let ts = recent.map { tcpTimestamp(localTimestamp, echo: $0) } ?? []
     let room = min(40, (data.isEmpty ? path.mss : effectiveMss) - data.count)
     var opts = ts + ack.sackOption(available: (room & ~3) - ts.count)
-    // The negotiated MP_CAPABLE rides the first pure ACK of the handshake
-    // (RFC 8684 §3.1: reliably, with both keys).
+    // Repeat the negotiated keys on pure ACKs while their delivery is
+    // unconfirmed, including the response to a retransmitted SYN/ACK.
     if let body = firstCapableData(seq: seq, data: data) {
       if opts.count + body.count + 2 > min(40, room & ~3) { opts = ts }
       opts += [30, UInt8(2 + body.count)] + body
-    } else if mpAckOwed, data.isEmpty, flags & 0x3f == 16,
+    } else if (mpAckOwed || capableProof || (needsInitialCapableData && seq == next)),
+      data.isEmpty, flags & 0x3f == 16,
       let body = multipath?.ackOptionBody()
     {
+      if opts.count + body.count + 2 > min(40, room & ~3) { opts = ts }
       opts += [30, UInt8(2 + body.count)] + body
     } else if (joinProofOwed || joinProof), data.isEmpty, flags & 0x3f == 16,
       let body = mpJoin?.ackOptionBody()
@@ -1055,6 +1070,7 @@ public struct TcpConnection: ~Copyable {
     multipathDssValidated = true
     if multipath != nil, Int64(bitPattern: value &- (mpSendIdsn &+ 1)) >= 0 {
       mpCapableConfirmed = true
+      emptyCloseProof = nil
     }
   }
   /// Full data sequence numbers of inbound DSS checksum failures since the
@@ -1292,9 +1308,10 @@ public struct TcpConnection: ~Copyable {
   }
   private mutating func publish(
     _ seq: UInt32, _ flags: UInt8, _ bytes: [UInt8], _ emit: ([UInt8]) -> Bool,
-    omitFastOpen: Bool = false, joinProof: Bool = false
+    omitFastOpen: Bool = false, joinProof: Bool = false, capableProof: Bool = false
   ) -> Bool {
-    guard emit(packet(seq, flags, bytes, omitFastOpen: omitFastOpen, joinProof: joinProof))
+    guard emit(packet(
+      seq, flags, bytes, omitFastOpen: omitFastOpen, joinProof: joinProof, capableProof: capableProof))
     else { return false }
     if flags & 16 != 0 { lastAckSent = rx.acknowledgement.next }
     // RFC 9768 §3.2.2.1: the handshake encoding is owed once, on the first
@@ -1374,7 +1391,7 @@ public struct TcpConnection: ~Copyable {
   public mutating func write(_ bytes: ArraySlice<UInt8>, at now: UInt64, emit: ([UInt8]) -> Bool)
     -> Int
   {
-    guard joinCanSend, !mpJoinRejectPending, !multipathProtocolResetPending,
+    guard joinCanSend, !mpJoinRejectPending, !multipathProtocolResetPending, emptyCloseProof == nil,
       !writeShut, output.isEmpty,
       state == .established || state == .closeWait,
       deferred == nil, !retransmitNeeded, stamp(now)
@@ -1400,6 +1417,13 @@ public struct TcpConnection: ~Copyable {
       state == .established || state == .closeWait,
       deferred == nil, stamp(now)
     else { return false }
+    if needsInitialCapableData {
+      if emptyCloseProof == nil {
+        emptyCloseProof = EmptyCloseProof(
+          started: now, deadline: now, interval: rto, retries: 0, probePending: false)
+      }
+      return false
+    }
     if peerWindow == 0 {
       deferred = .fin
       updatePersist(now)
@@ -2043,7 +2067,8 @@ public struct TcpConnection: ~Copyable {
   }
   var outputRoom: Int {
     // Once publication starts, drain this backing store before extending it.
-    joinCanSend && !mpJoinRejectPending && !multipathProtocolResetPending && output.startIndex == 0
+    joinCanSend && !mpJoinRejectPending && !multipathProtocolResetPending
+      && emptyCloseProof == nil && output.startIndex == 0
       ? max(0, outputLimit - output.count) : 0
   }
   /// Called only at send commit under the stream lock. No transport callback
@@ -2105,6 +2130,42 @@ public struct TcpConnection: ~Copyable {
       guard publish(next, 16, [], emit) else { return false }
       joinReplyPending = false
       ackPending = false
+      return true
+    }
+    if let proof = emptyCloseProof, let timeout = userTimeout,
+      now >= tcpLater(proof.started, timeout)
+    {
+      abort()
+      state = .timedOut
+      return false
+    }
+    if var proof = emptyCloseProof, now >= proof.deadline {
+      if proof.retries >= retryLimit {
+        abort()
+        state = .timedOut
+        return false
+      }
+      if !proof.probePending {
+        // The proof establishes the listener; the out-of-window probe
+        // requests a DSS ACK without consuming TCP or data sequence space.
+        guard publish(next, 16, [], emit, capableProof: true) else {
+          proof.deadline = tcpLater(now, 1)
+          emptyCloseProof = proof
+          return false
+        }
+        proof.probePending = true
+      }
+      guard publish(una &- 1, 16, [], emit) else {
+        proof.deadline = tcpLater(now, 1)
+        emptyCloseProof = proof
+        return false
+      }
+      ackPending = false
+      proof.probePending = false
+      proof.retries += 1
+      proof.deadline = tcpLater(now, proof.interval)
+      proof.interval = min(60_000_000_000, proof.interval * 2)
+      emptyCloseProof = proof
       return true
     }
     // RFC 5482: unacknowledged output outlived the user timeout. Checked

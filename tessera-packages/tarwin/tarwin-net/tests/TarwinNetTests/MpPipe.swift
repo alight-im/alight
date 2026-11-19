@@ -113,6 +113,92 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(fin.subflowSequence, 0)
   }
 
+  func testEmptyCloseRetriesConfirmationAfterEgressBackpressure() {
+    guard var connection = openExternal(confirmed: false) else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    XCTAssertTrue(pipe.writeFin())
+    _ = pipe.service(subflow: 1, connection: &connection, at: 3, limit: 1000) { _ in
+      XCTFail("FIN sent before confirmation")
+      return true
+    }
+    XCTAssertEqual(connection.nextDeadline, 3)
+    XCTAssertFalse(connection.pump(at: 3) { _ in false })
+    XCTAssertEqual(connection.nextDeadline, 4)
+    XCTAssertEqual(connection.write([4][...], at: 4) { _ in true }, 0)
+    XCTAssertEqual(connection.outputRoom, 0)
+    var proof: TcpSegment?
+    var calls = 0
+    XCTAssertFalse(connection.pump(at: 4) { bytes in
+      calls += 1
+      if calls == 1 { proof = tcpSegment(bytes); return true }
+      return false
+    })
+    XCTAssertEqual(calls, 2)
+    XCTAssertTrue(proof?.options.multipath.contains { $0.subtype == 0 } == true)
+    XCTAssertEqual(connection.nextDeadline, 5)
+    var probe: TcpSegment?
+    XCTAssertTrue(connection.pump(at: 5) { bytes in
+      probe = tcpSegment(bytes)
+      return true
+    })
+    XCTAssertEqual(probe?.sequence, 1000)
+    XCTAssertEqual(connection.nextDeadline, 1_000_000_005)
+    guard let retransmittedSynAck = tcpSegment(wire(70, [], flags: 18, ack: 1001, window: 60000))
+    else { return XCTFail("invalid SYN/ACK") }
+    XCTAssertTrue(connection.input(retransmittedSynAck, at: 6) { _ in true })
+    var reply: TcpSegment?
+    XCTAssertTrue(connection.pump(at: 6) { bytes in
+      reply = tcpSegment(bytes)
+      return true
+    })
+    XCTAssertTrue(reply?.options.multipath.contains { $0.subtype == 0 } == true)
+    let body = DssOption(
+      dataAck: clientIdsn, dataSequence: nil, subflowSequence: nil,
+      dataLevelLength: nil, checksum: nil, dataFin: false
+    ).encode(ack64: true, dsn64: false)
+    var options = [UInt8(30), UInt8(body.count + 2)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    guard let ack = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))
+    else { return XCTFail("invalid acknowledgment") }
+    XCTAssertTrue(connection.input(ack, at: 7) { _ in true })
+    pipe.input(subflow: 1, connection: &connection)
+    var fin: TcpSegment?
+    _ = pipe.service(subflow: 1, connection: &connection, at: 8, limit: 1000) {
+      fin = tcpSegment($0)
+      return true
+    }
+    XCTAssertTrue((fin?.flags ?? 0) & 1 != 0)
+    XCTAssertTrue(fin?.options.multipath.contains { $0.subtype == 2 } == true)
+  }
+
+  func testUnconfirmedCapableIsRepeatedOnSynAckRetransmission() {
+    guard var connection = openExternal(confirmed: false),
+      let synAck = tcpSegment(wire(70, [], flags: 18, ack: 1001, window: 60000))
+    else { return XCTFail("no connection") }
+    XCTAssertTrue(connection.input(synAck, at: 3) { _ in true })
+    var reply: TcpSegment?
+    XCTAssertTrue(connection.pump(at: 3) { bytes in
+      reply = tcpSegment(bytes)
+      return true
+    })
+    XCTAssertTrue(reply?.options.multipath.contains { $0.subtype == 0 } == true)
+  }
+
+  func testEmptyCloseConfirmationHonorsUserTimeout() {
+    guard var connection = openExternal(confirmed: false) else { return XCTFail("no connection") }
+    connection.userTimeout = 10
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    XCTAssertTrue(pipe.writeFin())
+    _ = pipe.service(subflow: 1, connection: &connection, at: 3, limit: 1000) { _ in true }
+    XCTAssertTrue(connection.pump(at: 3) { _ in true })
+    XCTAssertEqual(connection.nextDeadline, 13)
+    XCTAssertFalse(connection.pump(at: 13) { _ in true })
+    XCTAssertEqual(connection.state, .timedOut)
+    XCTAssertNil(connection.nextDeadline)
+  }
+
   func testInitialMappingWaitsForFirstSubflowUnderBackpressure() {
     guard var first = openExternal(confirmed: false),
       var joined = openExternal(confirmed: false)
