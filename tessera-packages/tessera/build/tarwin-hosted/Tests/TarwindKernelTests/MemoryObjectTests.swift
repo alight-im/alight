@@ -563,6 +563,38 @@ final class MemoryObjectTests: XCTestCase {
     XCTAssertEqual(second.first, base + 2 * page)
   }
 
+  func testDecommitRequiresBackingWriteAuthority() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-decommit-rights")
+    let base = UInt64(1) << 43
+    let memory = call(kernel, process, TarwinCall.memoryCreate, [page, 0])
+    XCTAssertEqual(memory.code, 0)
+    let data = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 1))
+    data.withUnsafeMutableBytes { $0[0] = 0x5a }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite, [memory.first, 0, data.address, 1]).code, 0)
+    let readOnly = call(kernel, process, TarwinCall.handleDuplicate,
+      [memory.first, TarwinRights.map | TarwinRights.read])
+    XCTAssertEqual(readOnly.code, 0)
+    let writableGrant = call(kernel, process, TarwinCall.memoryMap, [memory.first, 0, page, 1, 0, base])
+    let readGrant = call(kernel, process, TarwinCall.memoryMap, [readOnly.first, 0, page, 1, 0, base + page])
+    XCTAssertEqual(writableGrant.code, 0)
+    XCTAssertEqual(readGrant.code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryDecommit, [base, 2 * page]).code, 4)
+    data.withUnsafeMutableBytes { $0[0] = 0 }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [memory.first, 0, data.address, 1]).code, 0)
+    data.withUnsafeMutableBytes { XCTAssertEqual($0[0], 0x5a) }
+    let privateMap = call(kernel, process, TarwinCall.memoryMap, [readOnly.first, 0, page, 1, 2, base + 4 * page])
+    XCTAssertEqual(privateMap.code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryDecommit, [privateMap.first, page]).code, 0)
+    data.withUnsafeMutableBytes { $0[0] = 0 }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [memory.first, 0, data.address, 1]).code, 0)
+    data.withUnsafeMutableBytes { XCTAssertEqual($0[0], 0x5a) }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryDecommit, [writableGrant.first, page]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [memory.first, 0, data.address, 1]).code, 0)
+    data.withUnsafeMutableBytes { XCTAssertEqual($0[0], 0) }
+  }
+
   func testCommitDoesNotClaimCompressedPagesAreResident() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }

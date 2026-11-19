@@ -64,7 +64,11 @@ extension KernelState {
     else { return }
     guard record.execution.pointee.finishCleanup(
       tree: jobTree.pointee, notify: { notify($0) })
-    else { return }
+    else {
+      host.console("unable to finish cleanup for process \(process.value)")
+      stopped = true
+      return
+    }
     retireMemoryMappings(of: record)
     record.network.policy.removeApp(record.networkAppID)
     record.networkDecisions.removeAll()
