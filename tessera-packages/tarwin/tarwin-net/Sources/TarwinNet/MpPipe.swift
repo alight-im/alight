@@ -55,10 +55,23 @@ public struct MpPipe {
   private var fastCloseResets: Set<UInt64> = []
   /// Subflows still owing the locally initiated MP_FASTCLOSE RST.
   private var outboundFastCloseResets: Set<UInt64> = []
+  /// Valid peer advertisements awaiting their ADD_ADDR echo.
+  private var addressEchoes: [[UInt8]] = []
+  /// Peer IDs associated with attached subflows, and paths awaiting probes.
+  private var subflowPeerIds: [UInt64: UInt8] = [:]
+  private enum RemovalProbe {
+    case owed
+    case awaiting(deadline: UInt64, interval: UInt64, attempts: UInt8, activity: UInt64)
+    /// The probe exchange finished unanswered; the courtesy RST still owes
+    /// emission. The activity generation stays attached so a valid response
+    /// arriving before publication cancels closure as RFC 8684 requires.
+    case closing(activity: UInt64)
+  }
+  private var removalProbes: [UInt64: RemovalProbe] = [:]
   /// Typed control events drained from subflows, in wire order.
   public enum ControlEvent: Equatable {
-    /// Peer advertises an address (HMAC-validated shape — composition
-    /// still verifies the proof against session keys before use).
+    /// Peer advertises an address with a validated HMAC, or echoes one
+    /// of our advertisements without a proof.
     case addressAdded(id: UInt8, address: [UInt8], port: UInt16?, echo: Bool)
     case addressRemoved(ids: [UInt8])
     /// Peer re-marked the subflow backup/primary.
@@ -87,11 +100,23 @@ public struct MpPipe {
   mutating func setInitialLocalAddress(_ address: [UInt8]) -> Bool {
     session.setInitialLocalAddress(address)
   }
+  mutating func restrictPeerSourceJoins(address: [UInt8], port: UInt16) {
+    session.restrictPeerSourceJoins(address: address, port: port)
+  }
   mutating func reserveLocalAddress(_ address: [UInt8], id: UInt8) -> Bool {
     session.reserveLocalAddress(address, id: id)
   }
   mutating func joinParameters(localAddress: [UInt8]) -> (nonce: UInt32, addressId: UInt8)? {
     session.joinParameters(localAddress: localAddress)
+  }
+  mutating func attachSessionSubflow(_ subflow: MpSession.Subflow, id: UInt64) -> Bool {
+    guard session.attach(subflow) else { return false }
+    if let peerId = subflow.remoteAddressId { subflowPeerIds[id] = peerId }
+    return true
+  }
+  mutating func detachSessionSubflow(path: TcpPath) {
+    _ = session.detach(
+      local: path.local, remote: path.remote, localPort: path.localPort, remotePort: path.remotePort)
   }
   /// Mint a join using the pipe-owned session's address and nonce state.
   public mutating func mintJoin(localAddress: [UInt8], backup: Bool = false) -> MpJoinHandshake? {
@@ -117,6 +142,8 @@ public struct MpPipe {
     protocolResets.remove(id)
     fastCloseResets.remove(id)
     outboundFastCloseResets.remove(id)
+    subflowPeerIds.removeValue(forKey: id)
+    removalProbes.removeValue(forKey: id)
     scheduler.removeSubflow(id)
     scheduler.subflowFailed(id)
     integrity[id] = nil
@@ -131,6 +158,29 @@ public struct MpPipe {
       || protocolResets.contains(id)
       || fastCloseResets.contains(id)
       || outboundFastCloseResets.contains(id)
+      || isRemovalProbeOwed(id)
+      || isRemovalResetOwed(id)
+      || !addressEchoes.isEmpty
+  }
+  private func isRemovalProbeOwed(_ id: UInt64) -> Bool {
+    if case .owed = removalProbes[id] { return true }
+    return false
+  }
+  private func isRemovalResetOwed(_ id: UInt64) -> Bool {
+    if case .closing = removalProbes[id] { return true }
+    return false
+  }
+  private func removalProbeActivity(_ id: UInt64) -> UInt64? {
+    switch removalProbes[id] {
+    case .awaiting(_, _, _, let activity), .closing(let activity):
+      return activity
+    default:
+      return nil
+    }
+  }
+  func removalProbeDeadline(_ id: UInt64) -> UInt64? {
+    if case .awaiting(let deadline, _, _, _) = removalProbes[id] { return deadline }
+    return nil
   }
   func hasPendingService(_ id: UInt64, writableBytes: Int, canPersist: Bool) -> Bool {
     if hasPendingControl(id) { return true }
@@ -225,7 +275,7 @@ public struct MpPipe {
       return 0
     }
     if fastCloseResets.contains(id) {
-      guard connection.resetForMultipathFastClose(at: now, emit: emit) else { return 0 }
+      guard connection.resetForSubflow(at: now, emit: emit) else { return 0 }
       removeSubflow(id)
       return 0
     }
@@ -251,6 +301,46 @@ public struct MpPipe {
     if let failure = failAcks[id] {
       guard connection.sendMultipathFail(dataSequence: failure, at: now, emit: emit) else { return 0 }
       failAcks.removeValue(forKey: id)
+      return 0
+    }
+    if let probe = removalProbes[id] {
+      if !connection.canProbeRemovalPath {
+        removalProbes.removeValue(forKey: id)
+      } else {
+        var nextProbe: (interval: UInt64, attempts: UInt8)?
+        var closeDeadPath = false
+        switch probe {
+        case .owed:
+          nextProbe = (connection.removalProbeInterval, 0)
+        case .awaiting(let deadline, let previous, let count, let activity):
+          if now < deadline { break }
+          if count >= 3 {
+            removalProbes[id] = .closing(activity: activity)
+            closeDeadPath = true
+            break
+          }
+          nextProbe = (min(60_000_000_000, previous * 2), count)
+        case .closing:
+          closeDeadPath = true
+        }
+        if closeDeadPath {
+          guard connection.resetForSubflow(at: now, emit: emit) else { return 0 }
+          removeSubflow(id)
+          return 0
+        }
+        if let nextProbe {
+          guard connection.sendRemovalProbe(at: now, emit: emit) else { return 0 }
+          removalProbes[id] = .awaiting(
+            deadline: tcpLater(now, nextProbe.interval), interval: nextProbe.interval,
+            attempts: nextProbe.attempts + 1,
+            activity: connection.peerActivityGeneration)
+          return 0
+        }
+      }
+    }
+    if let echo = addressEchoes.first {
+      guard connection.sendMultipathControl(body: echo, at: now, emit: emit) else { return 0 }
+      addressEchoes.removeFirst()
       return 0
     }
     if initialSubflow == id, !connection.needsInitialCapableData {
@@ -331,6 +421,9 @@ public struct MpPipe {
   /// the subflow receive window is correct ownership, not a shortcut.
   /// Call after every `connection.input` on a session subflow.
   public mutating func input(subflow id: UInt64, connection: inout TcpConnection) {
+    if let activity = removalProbeActivity(id), activity != connection.peerActivityGeneration {
+      removalProbes.removeValue(forKey: id)
+    }
     if fastClosed {
       _ = connection.drainMultipathInbound()
       _ = connection.drainMultipathControl()
@@ -394,6 +487,14 @@ public struct MpPipe {
               ownKey: session.peerKey, peerKey: session.localKey, addressId: decoded.addressId,
               address: decoded.address, port: decoded.port, sha256: sha256)
             guard decoded.truncatedHmac == expect else { break }
+            let echo = MpAddAddr(
+              echoing: true, addressId: decoded.addressId, address: decoded.address,
+              port: decoded.port, truncatedHmac: []).encode()
+            if !addressEchoes.contains(echo) { addressEchoes.append(echo) }
+            guard session.recordPeerAdvertisement(
+              id: decoded.addressId, address: decoded.address, port: decoded.port,
+              sourcePort: connection.path.remotePort)
+            else { break }
           }
           controlEvents.append(
             .addressAdded(
@@ -402,7 +503,14 @@ public struct MpPipe {
         }
       case 4:
         if let decoded = MpRemoveAddr.decode(event.body[...]) {
-          controlEvents.append(.addressRemoved(ids: decoded.addressIds))
+          let removed = decoded.addressIds.filter { session.withdrawPeerAddress(id: $0) }
+          if !removed.isEmpty {
+            let ids = Set(removed)
+            for (subflow, peerId) in subflowPeerIds where ids.contains(peerId) {
+              removalProbes[subflow] = .owed
+            }
+            controlEvents.append(.addressRemoved(ids: removed))
+          }
         }
       case 5:
         if let decoded = MpPrio.decode(event.body[...]) {

@@ -58,6 +58,21 @@ final class MpHandshakeTests: XCTestCase {
     XCTAssertNotNil(h.peerIdsn)
   }
 
+  func testResponderRetainsPeerSourceJoinRestrictionAfterConfirmation() {
+    guard var responder = MpResponder(key: 2) else { return XCTFail("no responder") }
+    let flags = MpCapable.flagHmacSha256 | MpCapable.flagNoSubflowsToSource
+    let syn = MpCapable(
+      version: 1, flags: flags, senderKey: nil, receiverKey: nil, dataLevelLength: nil
+    ).encode(role: .syn, checksum: false)
+    responder.receiveSyn(syn[...])
+    XCTAssertFalse(responder.peerProhibitsSourceJoins)
+    let ack = MpCapable(
+      version: 1, flags: flags, senderKey: 1, receiverKey: 2, dataLevelLength: nil
+    ).encode(role: .ack, checksum: false)
+    responder.receiveAck(ack[...])
+    XCTAssertTrue(responder.peerProhibitsSourceJoins)
+  }
+
   func testMissingOptionFallsBack() {
     var h = MpHandshake(key: 1)
     h.receiveSynAck(nil)

@@ -101,6 +101,8 @@ public final class NetPump {
   private var sessions: [UInt64: SessionBox] = [:]
   /// connectionId → (session, subflow) for input post-processing.
   private var connectionSession: [UInt64: (session: UInt64, subflow: UInt64)] = [:]
+  /// Active joins minted but not yet sent must recheck session path policy.
+  private var pendingJoinSessions: [UInt64: UInt64] = [:]
   private var nextSessionOrdinal: UInt64 = 0
   /// Listener ids carry the top bit so they can never collide with
   /// connection-table ids (generation occupies at most bits 32...62).
@@ -127,6 +129,7 @@ public final class NetPump {
       _ = detachSubflow(session: binding.session, connection: id)
     }
     _ = table.remove(id)
+    pendingJoinSessions.removeValue(forKey: id)
     pacers[id] = nil
     background.remove(id)
     states[id] = nil
@@ -165,6 +168,11 @@ public final class NetPump {
       }
     }
     var deadline = state?.0
+    if let binding = connectionSession[id], let box = sessions[binding.session],
+      let probe = box.pipe.removalProbeDeadline(binding.subflow)
+    {
+      deadline = deadline.map { min($0, probe) } ?? probe
+    }
     if let binding = connectionSession[id], let box = sessions[binding.session],
       let retry = table.withConnection(id, { ($0.serviceClock, $0.writableBytes, $0.canQueuePersistByte) }),
       box.pipe.hasPendingService(binding.subflow, writableBytes: retry.1, canPersist: retry.2)
@@ -265,12 +273,21 @@ public final class NetPump {
     data: ArraySlice<UInt8> = [], publish: (NetEgress) -> Bool
   ) -> Bool {
     guard let ctx = egressContext(id) else { return false }
+    if let session = pendingJoinSessions[id] {
+      guard let box = sessions[session], !box.pipe.fastClosed,
+        table.withConnection(id, {
+          box.pipe.session.permitsPeerJoin(address: $0.path.remote, port: $0.path.remotePort)
+        }) == true
+      else { return false }
+    }
     defer { rearm(id) }
-    return table.withConnection(id) { conn in
+    let connected = table.withConnection(id) { conn in
       conn.connect(at: now, fastOpen: fastOpen, data: data) { bytes in
         self.emitPacket(id, now, ctx.flow, ctx.background, bytes, publish)
       }
     } ?? false
+    if connected { pendingJoinSessions.removeValue(forKey: id) }
+    return connected
   }
 
   @discardableResult
@@ -428,6 +445,18 @@ public final class NetPump {
   public func sessionConnections(_ session: UInt64) -> [UInt64] {
     sessions[session]?.subflows.map { $0.connection } ?? []
   }
+  /// Address identities and tuples of the session's attached subflows.
+  public func sessionSubflows(_ session: UInt64) -> [MpSession.Subflow] {
+    sessions[session]?.pipe.session.subflows ?? []
+  }
+  /// Source addresses observed on the wire for a peer address ID.
+  public func sessionPeerAddresses(_ session: UInt64, id: UInt8) -> [[UInt8]] {
+    sessions[session]?.pipe.session.observedPeerAddresses(for: id) ?? []
+  }
+  /// Authenticated peer advertisements retained for one address ID.
+  public func sessionPeerAdvertisements(_ session: UInt64, id: UInt8) -> [MpSession.PeerAdvertisement] {
+    sessions[session]?.pipe.session.advertisedPeerAddresses(for: id) ?? []
+  }
 
   /// Bind one established, scheduler-armed connection as a session
   /// subflow. The connection must already be in the table and armed
@@ -439,6 +468,18 @@ public final class NetPump {
       !box.pipe.fastClosed, connectionSession[id] == nil,
       !box.subflows.contains(where: { $0.subflow == subflow })
     else { return false }
+    guard let identity = table.withConnection(id, { conn in
+      let ids = conn.multipathJoinAddressIds
+      return MpSession.Subflow(
+        local: conn.path.local, remote: conn.path.remote,
+        localPort: conn.path.localPort, remotePort: conn.path.remotePort,
+        localAddressId: subflow == 1 ? 0 : ids?.local,
+        remoteAddressId: subflow == 1 ? 0 : ids?.remote,
+        active: !conn.multipathIsPassive)
+    }), !box.pipe.session.subflows.contains(where: {
+      $0.local == identity.local && $0.remote == identity.remote
+        && $0.localPort == identity.localPort && $0.remotePort == identity.remotePort
+    }) else { return false }
     box.pipe.addSubflow(subflow, mss: mss, first: subflow == 1)
     box.subflows.append((subflow: subflow, connection: id))
     connectionSession[id] = (session: session, subflow: subflow)
@@ -447,11 +488,15 @@ public final class NetPump {
     let adopted = table.withConnection(id) { conn in
       if subflow == 1 {
         guard box.pipe.setInitialLocalAddress(conn.path.local) else { return false }
+        if conn.multipathPeerProhibitsSourceJoins {
+          box.pipe.restrictPeerSourceJoins(address: conn.path.remote, port: conn.path.remotePort)
+        }
         let sent = conn.bytesSent, received = conn.bytesReceived
         guard box.pipe.adoptFastOpen(subflow: subflow, connection: &conn) else { return false }
         box.bytesSent += sent
         box.bytesReceived += received
       }
+      guard box.pipe.attachSessionSubflow(identity, id: subflow) else { return false }
       box.pipe.input(subflow: subflow, connection: &conn)
       return true
     } ?? false
@@ -469,6 +514,7 @@ public final class NetPump {
     guard let box = sessions[session], let binding = connectionSession[id],
       binding.session == session
     else { return false }
+    _ = table.withConnection(id) { box.pipe.detachSessionSubflow(path: $0.path) }
     box.pipe.removeSubflow(binding.subflow)
     box.subflows.removeAll { $0.connection == id }
     connectionSession[id] = nil
@@ -558,14 +604,17 @@ public final class NetPump {
     session: UInt64, path: TcpPath, initialSequence: UInt32, receiveBytes: Int,
     backup: Bool = false
   ) -> UInt64? {
-    guard let box = sessions[session], !box.pipe.fastClosed, box.pipe.dssPathValidated
+    guard let box = sessions[session], !box.pipe.fastClosed, box.pipe.dssPathValidated,
+      box.pipe.session.permitsPeerJoin(address: path.remote, port: path.remotePort)
     else { return nil }
     guard let machine = box.pipe.mintJoin(localAddress: path.local, backup: backup),
       let conn = TcpConnection(
       path: path, initialSequence: initialSequence, receiveBytes: receiveBytes, retries: 5,
       multipathJoin: machine)
     else { return nil }
-    return add(consume conn)
+    guard let id = add(consume conn) else { return nil }
+    pendingJoinSessions[id] = session
+    return id
   }
 
   /// Typed session control events (fast-close, resets, address
@@ -618,7 +667,7 @@ public final class NetPump {
     for entry in box.subflows {
       guard let ctx = egressContext(entry.connection) else { continue }
       let sent = table.withConnection(entry.connection) { conn in
-        conn.sendMultipathControl(body: body) { wire in
+        conn.sendMultipathControl(body: body, at: now) { wire in
           self.emitPacket(entry.connection, now, ctx.flow, ctx.background, wire, publish)
         }
       } ?? false
@@ -663,7 +712,7 @@ public final class NetPump {
     else { return false }
     let body = MpPrio(backup: backup).encode()
     let sent = table.withConnection(entry.connection) { conn in
-      conn.sendMultipathControl(body: body) { wire in
+      conn.sendMultipathControl(body: body, at: now) { wire in
         self.emitPacket(entry.connection, now, ctx.flow, ctx.background, wire, publish)
       }
     } ?? false

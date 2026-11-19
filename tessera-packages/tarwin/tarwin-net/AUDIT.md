@@ -28,7 +28,8 @@ within each section.
 3. ~~TCP keepalive not wired to options~~ FIXED. The §15 KeepAlive,
    KeepAliveIdle, KeepAliveInterval and KeepAliveCount options compose into
    `TcpConnection.keepalive` with socket units and persistent parameter
-   state; readback is symmetric and boundary-tested.
+   state; readback is symmetric and boundary-tested. Rejected sequence,
+   timestamp and ACK values do not reset the peer-activity clock.
 4. ~~BBRv3 is not the default congestion control~~ FIXED. `TcpConnection`,
    `TcpListener` and worker listener composition default to `.bbr`; cubic
    and Prague remain selectable mechanism laws. BBR receives per-ACK rate
@@ -63,8 +64,10 @@ quiet-time policy across worker generations remains a composition concern.
    The initiator repeats MP_CAPABLE with the initial subflow's first data
    when it carries the initial DSN, until a valid Data ACK confirms it,
    including TCP retransmission and DATA_FIN separation. New outgoing
-   subflows wait for a valid DSS on the initial path, and an unconfirmed
-   initial mapping stays on that path even under publication backpressure.
+   subflows wait for a valid DSS on the initial path; the peer's MP_CAPABLE
+   C flag prohibits joins to its initial source address and port. An
+   unconfirmed initial mapping stays on that path even under publication
+   backpressure.
    TCP Fast Open adoption preserves the accepted prefix outside DSS space
    and maps an unaccepted SYN suffix as the first session flight. An
    empty-stream close retries MP_CAPABLE and probes for a Data ACK before
@@ -97,7 +100,17 @@ quiet-time policy across worker generations remains a composition concern.
    single-use PRF nonces on both sides and stable source-address IDs;
    the initial address has ID zero, ADD_ADDR uses the same local bindings,
    and exhaustion rejects new addresses. IDs remain reserved after
-   REMOVE_ADDR; peer address-ID tracking and removal handling remain open.
+   REMOVE_ADDR. Initial and joined subflows retain both wire address IDs
+   and observed peer addresses, including distinct NAT-visible addresses;
+   ADD_ADDR reserved flags are ignored on receipt; valid advertisements
+   are retained by peer ID and receive retryable echoes. REMOVE_ADDR ignores
+   unknown IDs, withdraws known addresses without closing live paths, and
+   blocks new joins unless a live ID confirms the exact target. Retryable
+   TCP probes validate activity on affected paths. Three unanswered probes
+   lead to a retryable ordinary TCP RST and local subflow cleanup; valid
+   peer activity before that publication cancels closure. Sender-side
+   withdrawal still emits the option without terminating affected local
+   subflows.
    Lower-level listeners with custom join policy must supply their
    own nonce and address-ID discipline. A backpressured
    mapping arms a retry deadline; if its unpublished slice no longer fits
