@@ -1832,3 +1832,33 @@ final class EndpointBindConflictTests: XCTestCase {
     XCTAssertEqual(invoke(TarwinCall.endpointBind, [second.first, 0x1000]).status, 0)
   }
 }
+
+// MARK: - listener conflict
+
+final class EndpointListenerConflictTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  func testTwoListenersSameTupleConflict() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    ctx.userMemory[0x1000] = netAddress(0, 81, [127, 0, 0, 1])
+    let first = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+    _ = invoke(TarwinCall.endpointBind, [first.first, 0x1000])
+    XCTAssertEqual(invoke(TarwinCall.endpointListen, [first.first, 8]).status, 0)
+    // second listener on the same tuple: bind itself conflicts first
+    let second = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [second.first, 0x1000]).status, 63 | (6 << 32))
+  }
+}
