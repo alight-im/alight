@@ -1,3 +1,4 @@
+#if os(macOS)
 import Darwin
 
 /// A failed host operation, preserving its POSIX or Mach status.
@@ -74,3 +75,4 @@ public struct HostClock: Sendable {
     numerator.dividingFullWidth(ns.multipliedFullWidth(by: denominator)).quotient
   }
 }
+#endif

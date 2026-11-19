@@ -1,3 +1,4 @@
+#if os(macOS)
 import CHostDarwin
 import Darwin
 import Foundation
@@ -120,3 +121,4 @@ public struct HostCPU: Sendable {
     return sysctlbyname(name, &value, &size, nil, 0) == 0 ? max(1, Int(value)) : fallback
   }
 }
+#endif
