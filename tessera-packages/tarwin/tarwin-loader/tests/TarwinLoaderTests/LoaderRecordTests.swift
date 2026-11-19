@@ -264,18 +264,23 @@ final class LoaderRecordTests: XCTestCase {
     XCTAssertEqual(records.tables[8], field + slot)
     let pristine = records
     // Exercise semantic refusals independently of the file's build ID.
-    func accepts(_ scratchBytes: Int = 8) -> Bool {
+    func accepts(_ scratchBytes: Int = 8, unaligned: Bool = false) -> Bool {
       let bytes = file + records.serialized()
       return bytes.withUnsafeBytes { b in
         let s = file.count..<b.count
         guard let d = inspectLoaderRecords(.init(rebasing: b[s]), addressLimit: 1 << 32) else { return false }
-        var work = [UInt8](repeating: 0, count: scratchBytes)
-        return work.withUnsafeMutableBytes {
-          ELFReader(bytes: b).validImportSlots(image, directory: d, section: s, machine: arm, scratch: $0)
+        var work = [UInt8](repeating: 0, count: scratchBytes + 8)
+        return work.withUnsafeMutableBytes { buffer in
+          guard let base = buffer.baseAddress else { return false }
+          let offset = unaligned ? Int((8 - UInt(bitPattern: base) % 8) % 8) + 1 : 0
+          return ELFReader(bytes: b).validImportSlots(
+            image, directory: d, section: s, machine: arm,
+            scratch: .init(rebasing: buffer[offset..<(offset + scratchBytes)]))
         }
       }
     }
     XCTAssertTrue(accepts())
+    XCTAssertTrue(accepts(8, unaligned: true))
     XCTAssertFalse(accepts(7))
     // In v1 the set still needs a default, despite there being no fields.
     records.tables.removeLast()
@@ -630,10 +635,12 @@ final class LoaderRecordTests: XCTestCase {
         }
         let i = InspectedImage(
           entry: 0, notes: ImageNotes(), programHeaders: 64..<176, loaderRecords: s)
-        var work = [UInt8](repeating: 0, count: 16)
-        return work.withUnsafeMutableBytes {
-          r.validImportSlots(i, directory: dir, section: s, machine: ElfMachine.aarch64,
-            scratch: $0)
+        var work = [UInt8](repeating: 0, count: 24)
+        return work.withUnsafeMutableBytes { buffer in
+          guard let base = buffer.baseAddress else { return false }
+          let offset = Int((8 - UInt(bitPattern: base) % 8) % 8) + 1
+          return r.validImportSlots(i, directory: dir, section: s, machine: ElfMachine.aarch64,
+            scratch: .init(rebasing: buffer[offset..<(offset + 16)]))
         }
       }
     }
