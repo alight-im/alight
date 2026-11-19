@@ -835,6 +835,13 @@ final class MemoryObjectTests: XCTestCase {
     defer { kernel.shutdown() }
     let process = kernel.createKernelProcess(name: "memory-maprights")
     let memory = call(kernel, process, TarwinCall.memoryCreate, [page, 0]).first
+    // A placement failure must not mask a bad source or out-of-range window.
+    let impossibleHint = UInt64.max - (page - 1)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryMap, [0, 0, page, 1, 0, impossibleHint]).code, 2)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryMap,
+      [memory, page, page, 1, 0, impossibleHint]).code, 6)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryMap,
+      [memory, 0, page, 1, 0, impossibleHint]).code, 30)
     // Write|Execute is never satisfiable: NotEntitled.
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryMap, [memory, 0, page, 7, 0, UInt64(1) << 43]).code, 5)
     // Execute without the Execute right is AccessDenied.
