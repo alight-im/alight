@@ -2469,3 +2469,82 @@ final class EndpointAcceptDeadTests: XCTestCase {
     XCTAssertEqual(completion.result0, 0)
   }
 }
+
+// MARK: - multicast ttl wire emission
+
+final class EndpointMulticastTtlWireTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  private func vector(_ spans: [(UInt64, Int)]) -> [UInt8] {
+    var out: [UInt8] = []
+    for (address, length) in spans {
+      for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
+      for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
+      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
+    }
+    return out
+  }
+
+  private func u32le(_ value: UInt32) -> [UInt8] {
+    [UInt8(value & 0xff), UInt8((value >> 8) & 0xff), UInt8((value >> 16) & 0xff), UInt8((value >> 24) & 0xff)]
+  }
+
+  func testMulticastEgressCarriesMulticastTtlNotUnicastHops() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let endpoint = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1100] = netAddress(0, 9700, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [endpoint.first, 0x1100])
+    // unicast hop limit 64, multicast ttl 5 — the wire must show 5.
+    ctx.userMemory[0x2100] = u32le(5)
+    XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [endpoint.first, 12, 0x2100, 4]).status, 0)
+    let payload = Array("ttl proof".utf8)
+    ctx.userMemory[0x7000] = payload
+    ctx.userMemory[0x7200] = vector([(0x7000, payload.count)])
+    ctx.userMemory[0x3000] = netAddress(0, 9701, [239, 9, 9, 9])
+    _ = invoke(TarwinCall.endpointSendTo, [endpoint.first, 0x7200, 1, 0x3000, 0, 55, 975])
+    ctx.worker.runPass(at: 1)
+    let frames = ctx.worker.drainDriver()
+    XCTAssertFalse(frames.isEmpty)
+    // v4 TTL is byte 8 of the IP header.
+    XCTAssertEqual(frames.first?.bytes[8], 5)
+  }
+
+  func testUnicastEgressStillCarriesUnicastHops() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let endpoint = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1100] = netAddress(0, 9702, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [endpoint.first, 0x1100])
+    ctx.userMemory[0x2100] = u32le(5)
+    _ = invoke(TarwinCall.endpointSetOption, [endpoint.first, 12, 0x2100, 4])
+    ctx.userMemory[0x2200] = u32le(42)
+    _ = invoke(TarwinCall.endpointSetOption, [endpoint.first, 7, 0x2200, 4])
+    let payload = Array("ttl proof".utf8)
+    ctx.userMemory[0x7000] = payload
+    ctx.userMemory[0x7200] = vector([(0x7000, payload.count)])
+    ctx.userMemory[0x3000] = netAddress(0, 9703, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointSendTo, [endpoint.first, 0x7200, 1, 0x3000, 0, 55, 976])
+    ctx.worker.runPass(at: 1)
+    let frames = ctx.worker.drainDriver()
+    XCTAssertFalse(frames.isEmpty)
+    XCTAssertEqual(frames.first?.bytes[8], 42)
+  }
+}
