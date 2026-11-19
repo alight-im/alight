@@ -384,8 +384,9 @@ final class NetPumpSessionTests: XCTestCase {
     XCTAssertTrue(pump.fastcloseSession(session, at: 5) { _ in false })
     XCTAssertTrue(pump.sessionFastClosed(session))
     XCTAssertEqual(pump.state(of: id), .established)
+    XCTAssertNotNil(pump.nextDeadline())
     let sink = Sink()
-    XCTAssertTrue(pump.pump(id, at: 6) { sink.publish($0) })
+    pump.expire(at: 6) { sink.publish($0) }
     guard let packet = sink.packets.first, let segment = tcpSegment(packet.bytes),
       let option = segment.options.multipath.first(where: { $0.subtype == 7 }),
       let decoded = MpFastClose.decode(option.body[...])
@@ -663,9 +664,11 @@ final class NetPumpAdoptionTests: XCTestCase {
       guard let connection = accepted, let session = pump.sessionFor(connection: connection)
       else { return XCTFail("no session adoption") }
       XCTAssertEqual(pump.sessionReadable(session), 0)
-      XCTAssertFalse(pump.pump(connection, at: 201) { _ in false })
+      XCTAssertNotNil(pump.nextDeadline())
+      pump.expire(at: 201) { _ in false }
+      XCTAssertNotNil(pump.nextDeadline())
       let sink = Sink()
-      XCTAssertTrue(pump.pump(connection, at: 202) { sink.publish($0) })
+      pump.expire(at: 202) { sink.publish($0) }
       guard let response = sink.packets.first.flatMap({ tcpSegment($0.bytes) })
       else { return XCTFail("no error response") }
       if missing {
