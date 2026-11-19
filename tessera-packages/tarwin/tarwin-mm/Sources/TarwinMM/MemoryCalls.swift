@@ -99,6 +99,7 @@ public final class MemoryComposition {
     fileprivate var queryKoid: UInt64 = 0
     fileprivate var mappedBytes: UInt64 = 0
     fileprivate var noCommit = false
+    fileprivate var cleanupAfter: MemoryObjectHandle?
     public init() {}
   }
 
@@ -324,7 +325,18 @@ public final class MemoryComposition {
   }
 
   public func hasInternalObjectSlot() -> Bool {
-    internalObjects.indices.contains(where: { !internalObjects[$0].active })
+    hasInternalObjectSlots(1)
+  }
+
+  public func hasInternalObjectSlots(_ count: Int) -> Bool {
+    guard count >= 0 else { return false }
+    if count == 0 { return true }
+    var remaining = count
+    for i in internalObjects.indices where !internalObjects[i].active {
+      remaining -= 1
+      if remaining == 0 { return true }
+    }
+    return false
   }
 
   /// Record ownership of one internal object. The caller has already checked
@@ -333,7 +345,7 @@ public final class MemoryComposition {
   /// cleanup before its backing can be released.
   public func addInternalObject(
     _ object: MemoryObjectHandle, backing: MemoryFileBacking?, queryKoid: UInt64,
-    mappedBytes: UInt64, noCommit: Bool = false
+    mappedBytes: UInt64, noCommit: Bool = false, cleanupAfter: MemoryObjectHandle? = nil
   ) -> Bool {
     guard let slot = internalObjects.indices.first(where: { !internalObjects[$0].active })
     else { return false }
@@ -343,6 +355,7 @@ public final class MemoryComposition {
     internalObjects[slot].queryKoid = queryKoid
     internalObjects[slot].mappedBytes = mappedBytes
     internalObjects[slot].noCommit = noCommit
+    internalObjects[slot].cleanupAfter = cleanupAfter
     return true
   }
 
@@ -392,6 +405,7 @@ public final class MemoryComposition {
     var result: [(MemoryObjectHandle, MemoryFileBacking?)] = []
     for i in internalObjects.indices
     where internalObjects[i].active && internalObjects[i].mappedBytes == 0 {
+      if let dependency = internalObjects[i].cleanupAfter, isInternalObject(dependency) { continue }
       result.append((internalObjects[i].object, internalObjects[i].backing))
     }
     return result
@@ -742,10 +756,15 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
   }
 
   private func cleanupInternalObjects() {
-    for candidate in context.memory.internalCleanupCandidates() {
-      guard context.destroyMemoryObject(candidate.object) else { continue }
-      if let backing = candidate.backing { context.releaseFileBacking(backing) }
-      context.memory.clearInternalObject(candidate.object)
+    var madeProgress = true
+    while madeProgress {
+      madeProgress = false
+      for candidate in context.memory.internalCleanupCandidates() {
+        guard context.destroyMemoryObject(candidate.object) else { continue }
+        if let backing = candidate.backing { context.releaseFileBacking(backing) }
+        context.memory.clearInternalObject(candidate.object)
+        madeProgress = true
+      }
     }
     context.memory.reclaimRetiredBindings { context.destroyMemoryObject($0) }
   }
@@ -914,7 +933,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         context.releaseFileBacking(backing)
         return memoryCallError(6)
       }
-      guard context.memory.hasInternalObjectSlot() else {
+      guard context.memory.hasInternalObjectSlots(isPrivate ? 2 : 1) else {
         context.releaseFileBacking(backing)
         return memoryCallError(30)
       }
@@ -934,11 +953,14 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
           return memoryCallError(30)
         }
         guard context.destroyMemoryObject(fileObject) else {
-          // The unreachable parent still names the backing, so the acquisition
-          // must stay retained with it. Only the already-created clone can be
-          // destroyed here; releasing the backing would leave the zombie
-          // parent pointing at storage identity the owner may reuse.
-          _ = context.destroyMemoryObject(clone)
+          // Both objects can still name the same file backing. Keep the
+          // acquisition with the parent until the clone is destroyed too.
+          guard context.memory.addInternalObject(
+            fileObject, backing: backing, queryKoid: fileKoid, mappedBytes: 0, cleanupAfter: clone),
+            context.memory.addInternalObject(
+              clone, backing: nil, queryKoid: fileKoid, mappedBytes: 0)
+          else { return memoryCallError(90) }
+          cleanupInternalObjects()
           return memoryCallError(90)
         }
         mappedObject = clone
