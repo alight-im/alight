@@ -150,6 +150,13 @@ private enum DeferredSend {
 private struct PersistTimer {
   var deadline: UInt64, interval: UInt64, unanswered = 0
 }
+/// Active-open Fast Open intent. `requestCookie` is the empty-cookie RFC 7413
+/// request; `cookie` is a previously issued server cookie. The mechanism does
+/// not cache cookies itself — composition owns the cache keyed by peer.
+public enum TcpFastOpenStart: Equatable {
+  case disabled, requestCookie, cookie([UInt8])
+}
+
 /// Conservative active opener: one unacknowledged segment. Serialize on
 /// one lock; callbacks never reenter. The caller authorizes the interface
 /// and epoch at ingress and on *every* egress, including retransmissions.
@@ -166,6 +173,11 @@ public struct TcpConnection: ~Copyable {
   private var deferred: DeferredSend?, persist: PersistTimer?
   private var crossed: TcpPeerSyn?
   private var output: ArraySlice<UInt8> = [], corkUntil: UInt64?
+  private var fastOpenStart: TcpFastOpenStart = .disabled
+  /// Cookie learned from the SYN/ACK, for the composition-owned cache.
+  public private(set) var fastOpenCookieReceived: [UInt8]?
+  /// SYN payload bytes cumulatively acknowledged by the SYN/ACK.
+  public private(set) var fastOpenAcceptedBytes = 0
   /// RFC 1191/4443 PMTUD: a discovered ceiling on the effective MSS, only
   /// ever tightened by ICMP too-big errors. Raising requires fresh probing,
   /// which is caller policy — nothing here inflates the ceiling back.
@@ -337,7 +349,8 @@ public struct TcpConnection: ~Copyable {
     accepted path: TcpPath, localNext: UInt32, peer: TcpPeerSyn, capacity: Int,
     timestampOffset: UInt32?, now: UInt64, control: TcpControlLaw = .bbr,
     multipathResponder: MpResponder? = nil,
-    multipathJoinResponder: MpJoinResponder? = nil
+    multipathJoinResponder: MpJoinResponder? = nil,
+    earlySynReceived: Bool = false
   ) {
     mpPassive = multipathResponder
     mpJoinPassive = multipathJoinResponder
@@ -364,7 +377,7 @@ public struct TcpConnection: ~Copyable {
     retryLimit = 5
     offeredShift = tcpWindowShift(capacity)
     rx = window
-    una = localNext
+    una = earlySynReceived ? localNext &- 1 : localNext
     next = localNext
     lastAckSent = peer.sequence &+ 1
     wl1 = peer.sequence
@@ -378,14 +391,23 @@ public struct TcpConnection: ~Copyable {
     }
     recent = timestampOffset == nil ? nil : peer.timestamp
     recentAt = now
-    state = .established
+    state = earlySynReceived ? .synReceived : .established
     clock = now
     cubic = CubicControl(initialSegments: 2)!
     if peer.fastOpenAcceptedBytes > 0 {
       rx.acceptInitialContiguous(Array(peer.payload.prefix(peer.fastOpenAcceptedBytes)))
     }
     lastAckSent = rx.acknowledgement.next
-    armPassiveMultipath()
+    if earlySynReceived {
+      crossed = peer
+      var synAck = Flight(
+        sequence: una, data: [], flags: 18, deadline: tcpLater(now, rto), first: now,
+        lastSent: now, stamp: localTimestamp)
+      synAck.deliveredAtFirst = deliveredTotal
+      flights.append(synAck)
+    } else {
+      armPassiveMultipath()
+    }
   }
   public var readable: Int { state == .reset || state == .timedOut ? 0 : rx.readable }
   public var endOfInput: Bool { readShut || rx.atEnd }
@@ -402,7 +424,7 @@ public struct TcpConnection: ~Copyable {
   /// partial writes corrupt DSS mapping bindings.
   public var writableBytes: Int {
     guard !writeShut, output.isEmpty, state == .established || state == .closeWait,
-      deferred == nil
+      deferred == nil, !retransmitNeeded
     else { return 0 }
     let payload = effectiveMss - (recent == nil ? 0 : 12)
     return max(0, min(sendAllowance, payload))
@@ -479,25 +501,43 @@ public struct TcpConnection: ~Copyable {
   private func aceBits() -> UInt8 {
     handshakeAcePending ? accEcnHandshakeAce(synAckMark) : ecnRx.ace
   }
-  private func packet(_ seq: UInt32, _ flags: UInt8, _ data: [UInt8]) -> [UInt8] {
+  private func synBaseOptions() -> [UInt8] {
+    var options = tcpSynOptions(
+      path, sack: true, shift: offeredShift, timestamp: localTimestamp, echo: 0)
+    if let multipath, multipath.outcome == .proposed {
+      let body = multipath.synOptionBody()
+      options += [30, UInt8(2 + body.count)] + body
+    }
+    if let mpJoin, mpJoin.outcome == .proposed {
+      let body = mpJoin.synOptionBody()
+      options += [30, UInt8(2 + body.count)] + body
+    }
+    return options
+  }
+  private func fastOpenSynOption() -> [UInt8]? {
+    switch fastOpenStart {
+    case .disabled: return nil
+    case .requestCookie: return tcpFastOpenOption(cookie: nil)
+    case .cookie(let cookie): return tcpFastOpenOption(cookie: cookie)
+    }
+  }
+  private func packet(
+    _ seq: UInt32, _ flags: UInt8, _ data: [UInt8], omitFastOpen: Bool = false
+  ) -> [UInt8] {
     if flags == 18, let peer = crossed {
-      return peer.reply(path: path, sequence: seq, capacity: capacity, stamp: localTimestamp)
+      return peer.reply(
+        path: path, sequence: seq, capacity: capacity, stamp: localTimestamp,
+        accurate: accurate,
+        mpBody: mpPassive?.synAckOptionBody() ?? mpJoinPassive?.synAckOptionBody(),
+        omitFastOpen: true)
     }
     if flags == 2 {
       // SYN: AccECN-capable openers request with (AE,CWR,ECE) = (1,1,1).
       let ecnFlags: UInt8 = prague != nil ? TcpEcnBit.cwr | TcpEcnBit.ece : 0
-      var options = tcpSynOptions(
-        path, sack: true, shift: offeredShift, timestamp: localTimestamp, echo: 0)
-      if let multipath, multipath.outcome == .proposed {
-        let body = multipath.synOptionBody()
-        options += [30, UInt8(2 + body.count)] + body
-      }
-      if let mpJoin, mpJoin.outcome == .proposed {
-        let body = mpJoin.synOptionBody()
-        options += [30, UInt8(2 + body.count)] + body
-      }
+      var options = synBaseOptions()
+      if !omitFastOpen, let fastOpen = fastOpenSynOption() { options += fastOpen }
       return path.encode(
-        seq, 0, 2 | ecnFlags, UInt32(min(65535, capacity)), options, [], ae: prague != nil)
+        seq, 0, 2 | ecnFlags, UInt32(min(65535, capacity)), options, data, ae: prague != nil)
     }
     let ack = rx.acknowledgement
     let ts = recent.map { tcpTimestamp(localTimestamp, echo: $0) } ?? []
@@ -897,9 +937,10 @@ public struct TcpConnection: ~Copyable {
     timestampOffset.map { $0 &+ UInt32(truncatingIfNeeded: clock / 1_000_000) }
   }
   private mutating func publish(
-    _ seq: UInt32, _ flags: UInt8, _ bytes: [UInt8], _ emit: ([UInt8]) -> Bool
+    _ seq: UInt32, _ flags: UInt8, _ bytes: [UInt8], _ emit: ([UInt8]) -> Bool,
+    omitFastOpen: Bool = false
   ) -> Bool {
-    guard emit(packet(seq, flags, bytes)) else { return false }
+    guard emit(packet(seq, flags, bytes, omitFastOpen: omitFastOpen)) else { return false }
     if flags & 16 != 0 { lastAckSent = rx.acknowledgement.next }
     // RFC 9768 §3.2.2.1: the handshake encoding is owed once, on the first
     // pure ACK of the SYN/ACK. Later segments carry the live counter.
@@ -930,7 +971,36 @@ public struct TcpConnection: ~Copyable {
     return true
   }
   public mutating func connect(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
-    guard state == .idle, stamp(now), start(2, [], now, emit) else { return false }
+    connect(at: now, fastOpen: .disabled, data: ArraySlice<UInt8>(), emit: emit)
+  }
+  /// Active open. Fast Open data is bounded by the conservative pre-MSS RFC
+  /// limit and is sequence-space committed even if a SYN retransmission omits
+  /// it. If the SYN/ACK does not cumulatively acknowledge it, the suffix is
+  /// retransmitted as ordinary data in the first post-handshake segment.
+  public mutating func connect(
+    at now: UInt64, fastOpen startKind: TcpFastOpenStart, data: ArraySlice<UInt8>,
+    emit: ([UInt8]) -> Bool
+  ) -> Bool {
+    guard state == .idle else { return false }
+    let limit = path.ip == 20 ? 536 : 1220
+    guard data.count <= limit else { return false }
+    switch startKind {
+    case .disabled, .requestCookie:
+      guard data.isEmpty else { return false }
+    case .cookie(let cookie):
+      guard tcpFastOpenOption(cookie: cookie) != nil else { return false }
+    }
+    fastOpenStart = startKind
+    if let fastOpen = fastOpenSynOption() {
+      guard synBaseOptions().count + fastOpen.count <= 40 else {
+        fastOpenStart = .disabled
+        return false
+      }
+    }
+    guard stamp(now), start(2, Array(data), now, emit) else {
+      fastOpenStart = .disabled
+      return false
+    }
     state = .synSent
     return true
   }
@@ -939,7 +1009,7 @@ public struct TcpConnection: ~Copyable {
     -> Int
   {
     guard !writeShut, output.isEmpty, state == .established || state == .closeWait,
-      deferred == nil, stamp(now)
+      deferred == nil, !retransmitNeeded, stamp(now)
     else { return 0 }
     let payload = effectiveMss - (recent == nil ? 0 : 12)
     if peerWindow == 0, payload > 0, let byte = bytes.first {
@@ -1015,13 +1085,21 @@ public struct TcpConnection: ~Copyable {
       sample(now - f.first)
     }
   }
-  private mutating func establish(_ p: TcpSegment) {
+  private mutating func establish(
+    _ p: TcpSegment, una acknowledged: UInt32? = nil, retainedFlight: Flight? = nil,
+    fastOpenDelivered: Int = 0
+  ) {
     if let f = flights.first, f.retries > 0 { rto = max(rto, 3_000_000_000) }
     armMultipath(p)
-    una = next
+    una = acknowledged ?? next
     wl1 = p.sequence
     wl2 = p.ack
     flights.removeAll()
+    if let retainedFlight {
+      flights.append(retainedFlight)
+      retransmitNeeded = true
+    }
+    deliveredTotal &+= UInt64(fastOpenDelivered)
     crossed = nil
     state = .established
     ackPending = p.flags & 2 != 0
@@ -1037,7 +1115,12 @@ public struct TcpConnection: ~Copyable {
     keepaliveProbeDue = nil
     if state == .synSent {
       let ack = p.flags & 16 != 0
-      guard !ack || p.ack == next else { return false }
+      let ackAdvance = delta(p.ack, una)
+      // Fast Open permits the SYN/ACK to acknowledge the SYN alone, a
+      // prefix of SYN data, or the whole data flight. Sequence wrap uses
+      // the same signed delta arithmetic as established ACK processing.
+      guard !ack || (ackAdvance >= 1 && ackAdvance <= delta(next, una))
+      else { return false }
       if p.flags & 4 != 0 {
         guard ack else { return false }
         abort()
@@ -1073,6 +1156,24 @@ public struct TcpConnection: ~Copyable {
           if mpJoin?.ackOptionBody() != nil { mpJoinAckOwed = true }
         }
         acknowledged(f, p.options.timestampEcho, now)
+        var retained: Flight?
+        var fastOpenDelivered = 0
+        if f.flags & 2 != 0 {
+          let dataStart = f.sequence &+ 1
+          fastOpenDelivered = max(0, min(f.data.count, delta(p.ack, dataStart)))
+          fastOpenAcceptedBytes = fastOpenDelivered
+          if fastOpenDelivered < f.data.count {
+            var g = f
+            g.sequence = p.ack
+            g.data = Array(f.data.dropFirst(fastOpenDelivered))
+            g.flags = 0x18
+            g.deadline = tcpLater(now, rto)
+            g.lost = false
+            g.sacked = false
+            retained = g
+          }
+        }
+        fastOpenCookieReceived = p.options.fastOpenCookie
         // RFC 9768 Table 2: the SYN/ACK's three flags decide the feedback
         // mode for both half-connections. CE on the SYN/ACK itself counts
         // once; the pure ACK of it owes the Table 3 handshake encoding.
@@ -1085,7 +1186,8 @@ public struct TcpConnection: ~Copyable {
             handshakeAcePending = true
           }
         }
-        establish(p)
+        establish(
+          p, una: p.ack, retainedFlight: retained, fastOpenDelivered: fastOpenDelivered)
       } else {
         crossed = TcpPeerSyn(p)
         state = .synReceived
@@ -1094,7 +1196,7 @@ public struct TcpConnection: ~Copyable {
     }
     if state == .synReceived {
       guard let peer = crossed, let f = flights.first else { return false }
-      let seq = peer.sequence &+ 1
+      let seq = peer.sequence &+ 1 &+ UInt32(peer.fastOpenAcceptedBytes)
       if p.flags & 4 != 0 {
         guard p.sequence == seq, p.flags & 16 == 0 || p.ack == next else { return false }
         abort()
@@ -1124,9 +1226,20 @@ public struct TcpConnection: ~Copyable {
       guard f.flags == 18, p.flags & 0x10 == 0x10, p.sequence == seq,
         p.payload.count + (p.flags & 1 != 0 ? 1 : 0) <= min(capacity, 65535)
       else { return false }
+      if mpPassive != nil {
+        mpPassive?.receiveAck(p.options.multipath.first(where: { $0.subtype == 0 })?.body)
+      }
+      if mpJoinPassive != nil {
+        mpJoinPassive?.receiveAck(p.options.multipath.first(where: { $0.subtype == 1 })?.body)
+        if mpJoinPassive?.outcome == .failed {
+          abort()
+          return true
+        }
+      }
       // The peer may have established on our SYN-ACK. Its final ACK can
       // carry data and FIN; process those below in synchronized state.
       establish(p)
+      armPassiveMultipath()
     }
     let rc = rx.acknowledgement
     let offset = delta(p.sequence, rc.next)
@@ -1639,7 +1752,13 @@ public struct TcpConnection: ~Copyable {
         state = .timedOut
         return false
       }
-      guard publish(f.sequence, f.flags, f.data, emit) else { return false }
+      let synResend = f.flags & 2 != 0
+      // RFC 7413 compatibility: SYN retransmissions omit Fast Open data and
+      // cookie options. The original data remains sequence-space committed
+      // in the flight and falls back to post-handshake retransmission.
+      guard publish(
+        f.sequence, f.flags, synResend ? [] : f.data, emit, omitFastOpen: synResend)
+      else { return false }
       let stamp = localTimestamp
       f.stamp = stamp == f.stamp ? nil : stamp
       f.lastSent = now
