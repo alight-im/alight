@@ -47,6 +47,30 @@ private func readRecords(_ bytes: [UInt8]) -> LoaderDirectory? {
 }
 
 final class LoaderRecordTests: XCTestCase {
+  func testRuntimeCursorPreservesIdentifiersAndSlots() throws {
+    var records = Records()
+    records.tables = [[], [], [], le(8, 8) + le(1, 2) + le(16, 8) + le(0xffff, 2),
+      [], [], le(0, 4), []]
+    records.counts = [0, 0, 0, 2, 0, 0, 1, 0]
+    let section = records.serialized()
+    let directory = try XCTUnwrap(readRecords(section))
+    try section.withUnsafeBytes { bytes in
+      var cursor = try XCTUnwrap(LoaderRuntimeCursor(directory, section: bytes))
+      let first = try XCTUnwrap(cursor.next())
+      XCTAssertEqual(first.slot, 8)
+      XCTAssertEqual(first.identifier, 1)
+      let second = try XCTUnwrap(cursor.next())
+      XCTAssertEqual(second.slot, 16)
+      XCTAssertEqual(second.identifier, 0xffff)
+      XCTAssertNil(cursor.next())
+      XCTAssertNil(LoaderRuntimeCursor(
+        directory, section: .init(rebasing: bytes[..<(directory[.runtime].bytes.upperBound - 1)])))
+    }
+    var malformed = section
+    malformed[directory[.runtime].bytes.lowerBound] = 9
+    XCTAssertFalse(malformed.withUnsafeBytes { LoaderRuntimeCursor(directory, section: $0) != nil })
+  }
+
   func testImportCursorPreservesBindingIdentities() throws {
     let uuid = (1...16).map(UInt8.init)
     let first = le(8, 8) + [0, 0] + uuid + le(0x1234_5678, 4)
