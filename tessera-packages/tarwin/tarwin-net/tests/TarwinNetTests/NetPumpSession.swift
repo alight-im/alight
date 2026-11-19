@@ -176,6 +176,40 @@ final class NetPumpSessionTests: XCTestCase {
     XCTAssertEqual(segments.first.map { Array($0.payload) }, [1, 2, 3])
   }
 
+  func testSessionZeroWindowProbeMapsOneByteAndResumes() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
+    let session = sessionOne(pump, connection: id)
+    let closed = tcpSegment(wire(71, [], flags: 16, ack: 1001, window: 0))!
+    XCTAssertTrue(pump.input(closed, at: 5))
+    XCTAssertTrue(pump.writeSession(session, [1, 2, 3][...]))
+    let sink = Sink()
+    XCTAssertEqual(pump.serviceSession(session, at: 6) { sink.publish($0) }, 1)
+    XCTAssertTrue(sink.packets.isEmpty)
+    guard let deadline = pump.nextDeadline() else { return XCTFail("no persist timer") }
+    pump.expire(at: deadline) { sink.publish($0) }
+    guard let probe = sink.packets.first.flatMap({ tcpSegment($0.bytes) }),
+      let option = probe.options.multipath.first(where: { $0.subtype == 2 }),
+      let mapping = DssOption.decode(option.body, checksumNegotiated: false)
+    else { return XCTFail("no mapped probe") }
+    XCTAssertEqual(Array(probe.payload), [1])
+    XCTAssertEqual(mapping.dataSequence, mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1)
+    XCTAssertEqual(mapping.dataLevelLength, 1)
+    guard let retry = pump.nextDeadline() else { return XCTFail("no next persist timer") }
+    sink.packets.removeAll()
+    pump.expire(at: retry) { sink.publish($0) }
+    let repeated = sink.packets.compactMap { tcpSegment($0.bytes) }
+      .filter { !$0.payload.isEmpty }.map { Array($0.payload) }
+    XCTAssertEqual(repeated, [[1]])
+    let reopened = tcpSegment(wire(71, [], flags: 16, ack: 1001, window: 60000))!
+    XCTAssertTrue(pump.input(reopened, at: retry + 1))
+    sink.packets.removeAll()
+    pump.expire(at: retry + 2) { sink.publish($0) }
+    let payloads = sink.packets.compactMap { tcpSegment($0.bytes) }
+      .filter { !$0.payload.isEmpty }.map { Array($0.payload) }
+    XCTAssertEqual(payloads, [[1], [2, 3]])
+  }
+
   func testSessionInputReassemblesIntoSessionReadable() {
     let pump = NetPump(capacity: 4)
     guard let id = multipathConnection(pump) else { return XCTFail("no connection") }

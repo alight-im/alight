@@ -85,9 +85,12 @@ within each section.
    retryable reset. Generating a replacement key on a token collision
    remains open. A backpressured
    mapping arms a retry deadline while its full slice is writable; a
-   smaller window does not cause a partial mapping write. Session
-   zero-window probing and resegmentation after an MSS decrease remain
-   open. Joined subflows inherit the MP_CAPABLE checksum decision in both
+   smaller window does not cause a partial mapping write. When a zero
+   window blocks unscheduled session data, one mapped byte enters TCP's
+   persist machinery and is retransmitted until the window opens. Probing
+   an already-published multi-byte mapping, a previously assigned larger
+   pending mapping at zero window, and resegmentation after an MSS
+   decrease remain open. Joined subflows inherit the MP_CAPABLE checksum decision in both
    directions. Multi-subflow checksum
    failure now closes the affected subflow with a TCP RST carrying MP_FAIL
    at the exact failing DSN. A checksum failure stops further payload on

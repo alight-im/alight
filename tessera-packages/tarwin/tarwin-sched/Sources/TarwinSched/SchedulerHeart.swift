@@ -203,14 +203,15 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
       jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
   }
 
-  /// Base-class mutation never dispatches on its own: selection observes the
-  /// new class at the next natural decision point, exactly like a priority
-  /// change arriving between quanta.
+  /// Mutate the queue without switching. After committing related policy
+  /// metadata, the caller must dispatch before releasing the scheduler lock.
   @discardableResult
   public mutating func reclassify(_ id: UInt64, qos: UInt8, now: UInt64) -> Bool {
     cpu.reclassify(id, qos: qos, now: now)
   }
 
+  /// Mutate the reservation without switching; dispatch after committing
+  /// related policy metadata and before releasing the scheduler lock.
   @discardableResult
   public mutating func reclassifyDeadline(
     _ id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
