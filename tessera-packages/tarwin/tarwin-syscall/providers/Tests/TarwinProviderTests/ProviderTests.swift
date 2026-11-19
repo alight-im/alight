@@ -1343,6 +1343,8 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(invoke([0x4000, 0, 0x1000]).code, 30)
     calls.context.outcome = .notEntitled
     XCTAssertEqual(invoke([0x4000, 0, 0x1000]).code, 5)
+    calls.context.outcome = .unsupported
+    XCTAssertEqual(invoke([0x4000, 0, 0x1000]).code, 10)
     calls.context.outcome = .invalidArgument
     XCTAssertEqual(invoke([0x4000, 0, 0x1000]).code, 1)
     // Unknown numbers are Unsupported.

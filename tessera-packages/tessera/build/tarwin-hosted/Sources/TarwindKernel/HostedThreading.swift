@@ -222,6 +222,9 @@ extension CallContext: ThreadSpawnContext {
     guard let hosted = process.hosted else { return .invalidArgument }
     guard qos <= 5 else { return .invalidArgument }
     if qos == 5, !process.hasRealtimeSchedulingGrant { return .notEntitled }
+    // A Realtime QoS thread has no budget in ThreadOptions. Do not report it
+    // as realtime while running it as interactive without an admitted policy.
+    if qos == 5 { return .unsupported }
     guard let header = newHeader(kind: TarwinKind.thread, rights: TarwinRights.defaultCreated)
     else { return .outOfMemory }
     header.pointee.setDiagnosticName(name)
