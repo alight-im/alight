@@ -1698,3 +1698,66 @@ final class EndpointUdpConnectTests: XCTestCase {
     XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(payload.count)), payload)
   }
 }
+
+// MARK: - close cancellation (§2.4)
+
+final class EndpointCloseCancellationTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  func testDestroyCancelsInflightReceive() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    func pass(_ tick: UInt64) {
+      ctx.worker.runPass(at: tick)
+      for frame in ctx.worker.drainDriver() {
+        _ = ctx.worker.pump.publishLoopback(frame.bytes)
+      }
+    }
+    // establish a pair, post a receive that never satisfies, destroy the endpoint
+    let listener = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x1000] = netAddress(0, 80, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [listener.first, 0x1000])
+    _ = invoke(TarwinCall.endpointListen, [listener.first, 8])
+    ctx.userMemory[0x3000] = [UInt8](repeating: 0, count: 32)
+    _ = invoke(TarwinCall.endpointAccept, [listener.first, 0x3000, 55, 77])
+    let client = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x2000] = netAddress(0, 80, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointConnect, [client.first, 0x2000, 55, 98])
+    for tick: UInt64 in 1...15 { pass(tick) }
+    ctx.completions.removeAll()
+    // receive on the client that never satisfies (nobody sends)
+    var vector: [UInt8] = []
+    for j in 0..<8 { vector.append(UInt8((UInt64(0x5000) >> UInt64(j * 8)) & 0xff)) }
+    for j in 0..<8 { vector.append(UInt8((UInt64(16) >> UInt64(j * 8)) & 0xff)) }
+    vector.append(contentsOf: [UInt8](repeating: 0, count: 8))
+    ctx.userMemory[0x6000] = vector
+    ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 32)
+    _ = invoke(TarwinCall.endpointReceive, [client.first, 0x6000, 1, 0, 55, 777])
+    pass(20)
+    XCTAssertTrue(ctx.completions.isEmpty)  // still waiting
+    // close the endpoint object: §2.4 — in-flight completes Cancelled
+    let clientKoid = ctx.koidByHandle[client.first]!
+    ctx.worker.destroyEndpoint(koid: clientKoid)
+    guard let completion = ctx.completions.first(where: { $0.key == 777 }) else {
+      return XCTFail("no cancellation completion")
+    }
+    // Cancelled = 26, subsystem 6
+    XCTAssertEqual(completion.error, 26 | (6 << 32))
+    // the operation is gone: further passes post nothing more
+    ctx.completions.removeAll()
+    for tick: UInt64 in 21...30 { pass(tick) }
+    XCTAssertTrue(ctx.completions.isEmpty)
+  }
+}

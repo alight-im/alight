@@ -29,7 +29,19 @@ public final class NetWorker {
   /// inside the closure: the port ring types stay at the submission seam.
   public struct Operation {
     public var poll: (UInt64) -> Bool
-    public init(poll: @escaping (UInt64) -> Bool) { self.poll = poll }
+    /// Endpoint koid the operation belongs to — close cancellation keys
+    /// off it. nil for worker-internal operations.
+    public var endpoint: UInt64?
+    /// Invoked once when the endpoint object closes mid-flight: posts the
+    /// Cancelled completion §2.4 mandates. nil for uncancellable work.
+    public var cancel: (() -> Void)?
+    public init(
+      endpoint: UInt64? = nil, cancel: (() -> Void)? = nil, poll: @escaping (UInt64) -> Bool
+    ) {
+      self.poll = poll
+      self.endpoint = endpoint
+      self.cancel = cancel
+    }
   }
 
   public let pump: NetPump
@@ -90,7 +102,9 @@ public final class NetWorker {
     readShutEndpoints.insert(koid)
   }
 
-  /// Drop the binding when the endpoint object is destroyed.
+  /// Drop the binding when the endpoint object is destroyed. §2.4: its
+  /// in-flight operations complete with Cancelled — the cancel hook posts
+  /// exactly that completion, once per operation.
   public func destroyEndpoint(koid: UInt64) {
     endpoints[koid] = nil
     endpointMeta[koid] = nil
@@ -101,6 +115,15 @@ public final class NetWorker {
     keepAliveParams[koid] = nil
     dscpMarks[koid] = nil
     broadcastEndpoints.remove(koid)
+    var remaining: [Operation] = []
+    for operation in operations {
+      if operation.endpoint == koid {
+        operation.cancel?()
+      } else {
+        remaining.append(operation)
+      }
+    }
+    operations = remaining
   }
 
   /// Current binding of one endpoint object.
