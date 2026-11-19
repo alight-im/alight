@@ -1186,7 +1186,8 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
 
   private func query(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let address = words[0], out = words[1], outLength = words[2]
-    guard outLength == 56 else { return memoryCallError(7) }
+    guard outLength >= 56 else { return CallResult(status: syscallStatus(7, 1), detail: 56) }
+    guard out <= UInt64.max - 55 else { return memoryCallError(1) }
     let result = context.withCallerSpace { space -> (found: Bool, bytes: [UInt8]) in
       if let info = space.queryMapping(address) {
         var bytes = [UInt8](repeating: 0, count: 56)

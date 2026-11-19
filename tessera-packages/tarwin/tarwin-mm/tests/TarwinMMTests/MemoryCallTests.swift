@@ -467,6 +467,18 @@ final class MemoryCallTests: XCTestCase {
     // for the whole mapping, and decommitting one lowers the count again.
     let queried = invoke(&provider, TarwinCall.memoryQuery, [floor, 0x300, 56])
     XCTAssertEqual(queried.status, 0)
+    context.flatMemoryBox.bytes[0x438] = 0xa5
+    let bigger = invoke(&provider, TarwinCall.memoryQuery, [floor, 0x400, 64])
+    XCTAssertEqual(bigger.status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x438], 0xa5)
+    context.flatMemoryBox.bytes[0x500] = 0xa5
+    let tooSmall = invoke(&provider, TarwinCall.memoryQuery, [floor, 0x500, 55])
+    XCTAssertEqual(tooSmall.status, syscallStatus(7, 1))
+    XCTAssertEqual(tooSmall.detail, 56)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x500], 0xa5)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryQuery, [floor, UInt64.max, 56]).status,
+      syscallStatus(1, 1))
     var base: UInt64 = 0
     var committedBytes: UInt64 = 0
     for i in 0..<8 {
