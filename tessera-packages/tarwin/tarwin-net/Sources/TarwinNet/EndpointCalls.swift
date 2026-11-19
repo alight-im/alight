@@ -215,6 +215,22 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     let worker = ctx.worker, entitlements = ctx.callerEntitlements()
     let port = words[2], key = words[3]
     return withEndpoint(words[0], need: 8) { koid in
+      // UDP connect: fixes the peer tuple, no handshake. Completion posts
+      // on the first pass — asynchronous shape, immediate resolution.
+      if case .datagram? = worker.binding(of: koid) {
+        switch worker.connectDatagram(koid, peer: address.address, peerPort: address.port) {
+        case .invalidTuple: return endpointCallError(1)
+        case .wrongState: return endpointCallError(23)
+        case .unknownEndpoint: return endpointCallError(2)
+        case .denied: return endpointCallError(4)
+        case .tableFull, .none: break
+        }
+        worker.submit(NetWorker.Operation(poll: { _ in
+          ctx.postCompletion(port: port, key: key, error: 0, result0: 0, result1: 0, aux: 0)
+          return true
+        }))
+        return CallResult()
+      }
       // local port: ephemeral selection is composition policy — the worker
       // picks deterministically from the koid for now; a real ephemeral
       // allocator is the network service's business.
@@ -322,6 +338,44 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     let worker = ctx.worker
     let port = words[4], key = words[5]
     return withEndpoint(words[0], need: 8) { koid in
+      // connected datagram endpoints send through the fixed peer — the
+      // same buffer-vector contract, datagram delivery semantics.
+      if case .datagram? = worker.binding(of: koid) {
+        guard let peer = worker.datagramPeer(koid) else { return endpointCallError(23) }
+        guard spans.count <= 64 else { return endpointCallError(1) }
+        var payload: [UInt8] = []
+        // datagram send must copy at submission: the packet assembles in
+        // one pass, so just-in-time copying buys nothing here.
+        // Payload assembly reads memory in the first poll below.
+        worker.submit(NetWorker.Operation(poll: { _ in
+          for span in spans where span.length > 0 {
+            guard let bytes = ctx.copyIn(address: span.address, bytes: span.length) else {
+              ctx.postCompletion(
+                port: port, key: key, error: syscallStatus(1, 6), result0: 0, result1: 0, aux: 0)
+              return true
+            }
+            payload.append(contentsOf: bytes)
+          }
+          guard payload.count <= 65527 else {
+            ctx.postCompletion(
+              port: port, key: key, error: syscallStatus(1, 6), result0: 0, result1: 0, aux: 0)
+            return true
+          }
+          let failure = worker.sendDatagramTo(
+            koid, destination: peer.peer, destinationPort: peer.port,
+            payload: payload, hops: worker.hopLimit(koid), at: worker.clock)
+          if let failure {
+            let code: UInt32 = failure == .denied ? 4 : 1
+            ctx.postCompletion(
+              port: port, key: key, error: syscallStatus(code, 6), result0: 0, result1: 0, aux: 0)
+          } else {
+            ctx.postCompletion(
+              port: port, key: key, error: 0, result0: UInt64(payload.count), result1: 0, aux: 0)
+          }
+          return true
+        }))
+        return CallResult()
+      }
       guard case .stream? = worker.binding(of: koid) else { return endpointCallError(23) }
       if total == 0 {
         // an all-empty vector owns zero bytes trivially.

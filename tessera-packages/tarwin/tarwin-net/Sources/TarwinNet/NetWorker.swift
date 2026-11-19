@@ -629,6 +629,32 @@ public final class NetWorker {
     return nil
   }
 
+  /// UDP connect: fixes the peer tuple on the endpoint's binding so plain
+  /// endpointSend works without a per-call destination — §15.1 connect is
+  /// not TCP-specific. No handshake, no wire traffic; the completion is
+  /// immediate in the provider.
+  @discardableResult
+  public func connectDatagram(_ koid: UInt64, peer: [UInt8], peerPort: UInt16) -> EndpointError? {
+    guard case .datagram? = endpoints[koid] else {
+      return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
+    }
+    guard let mailbox = pumpMailbox(koid) else { return .unknownEndpoint }
+    guard peerPort != 0, peer.count == (mailbox.binding.family == .v4 ? 4 : 16) else {
+      return .invalidTuple
+    }
+    mailbox.binding.peer = peer
+    mailbox.binding.peerPort = peerPort
+    return nil
+  }
+
+  /// The fixed peer of a connected datagram endpoint, nil when unconnected.
+  public func datagramPeer(_ koid: UInt64) -> (peer: [UInt8], port: UInt16)? {
+    guard let mailbox = pumpMailbox(koid),
+      !mailbox.binding.peer.isEmpty, mailbox.binding.peerPort != 0
+    else { return nil }
+    return (mailbox.binding.peer, mailbox.binding.peerPort)
+  }
+
   /// Endpoint multicast membership: the pump owns wire-side IGMP/MLD
   /// reporting; this composes the endpoint state the §15.2 MulticastJoin/
   /// MulticastLeave options mutate.
