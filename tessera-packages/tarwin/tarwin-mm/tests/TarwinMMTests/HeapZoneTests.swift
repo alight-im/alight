@@ -224,3 +224,21 @@ import Testing
     }
   }
 }
+@Test func typeZeroZonesAndAllocationsFailClosed() {
+  let memory = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+  defer { memory.deallocate() }
+  let raw = UnsafeMutableRawBufferPointer(start: memory, count: 4096)
+  var slabs = [HeapSlab](repeating: HeapSlab(), count: 2)
+  slabs.withUnsafeMutableBufferPointer { buffer in
+    guard var arena = HeapArena(storage: raw, metadata: buffer, policy: .noHardwareTags) else {
+      Issue.record("arena setup")
+      return
+    }
+    let zeroProvision = arena.provision(typeID: 0, sizeClass: 32, slots: 2)
+    #expect(!zeroProvision)
+    let validProvision = arena.provision(typeID: 77, sizeClass: 32, slots: 2)
+    #expect(validProvision)
+    let zeroAllocation = arena.allocate(size: 24, alignment: 8, typeID: 0)
+    #expect(zeroAllocation == nil)
+  }
+}
