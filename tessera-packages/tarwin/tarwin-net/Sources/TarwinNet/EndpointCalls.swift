@@ -745,6 +745,18 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         return applied ? CallResult() : endpointCallError(2)
       }
     }
+    if words[1] == 9 {
+      // Broadcast: u32 boolean gate on limited-broadcast egress.
+      guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])), raw.count >= 4
+      else { return endpointCallError(1) }
+      let enabled = raw[0] != 0 || raw[1] != 0 || raw[2] != 0 || raw[3] != 0
+      let worker = context.worker
+      return withEndpoint(words[0], need: 8) { koid in
+        guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
+        worker.setBroadcastAllowed(koid, enabled)
+        return CallResult()
+      }
+    }
     if words[1] == 17 {
       // TypeOfService: u32 DSCP 0...63 — the two ECN bits are the
       // congestion machinery's business, not a socket option's.
@@ -828,6 +840,8 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         encoded = u32le(mailbox.binding.multicastLoop ? 1 : 0)
       case 15:
         encoded = u32le(worker.receiveTimestamps(koid) ? 1 : 0)
+      case 9:
+        encoded = u32le(worker.broadcastAllowed(koid) ? 1 : 0)
       case 17:
         encoded = u32le(UInt32(worker.dscp(koid)))
       default:
