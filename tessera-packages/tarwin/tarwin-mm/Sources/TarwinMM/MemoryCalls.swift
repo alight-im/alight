@@ -1129,10 +1129,8 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     else {
       return memoryCallError(1)
     }
-    // Address-range commit walks the covered mappings and commits each
-    // object's overlapping page range. A hole in coverage is NotFound; a
-    // backing failure is OutOfMemory, with earlier objects already committed
-    // exactly as the spec's best-effort ordering implies.
+    // Validate the complete range before any backing is changed. Resource
+    // failures during the subsequent walk can still leave earlier work done.
     var failure: UInt32 = 0
     let end = base + length
     context.withCallerSpace { space in
@@ -1146,12 +1144,34 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         let firstPage = Int((cursor - info.base + info.objectOffset) / pageSize)
         let lastPage = Int((overlapEnd - info.base + info.objectOffset) / pageSize)
         let object = info.object
-        // NoCommit forbids pre-commit exactly; decommit stays valid because
-        // releasing backing never violates a reserve-only contract.
         if commit && self.context.memory.forbidsCommit(object) {
           failure = 23
           return
         }
+        guard self.context.memory.objects.info(object) != nil else {
+          failure = 90
+          return
+        }
+        guard self.context.memory.objects.permitsWriting(object, pageRange: firstPage..<lastPage)
+        else {
+          failure = 4
+          return
+        }
+        cursor = overlapEnd
+      }
+    }
+    if failure != 0 { return memoryCallError(failure) }
+    context.withCallerSpace { space in
+      var cursor = base
+      while cursor < end && failure == 0 {
+        guard let info = space.queryMapping(cursor) else {
+          failure = 90
+          return
+        }
+        let overlapEnd = min(end, info.base + info.size)
+        let firstPage = Int((cursor - info.base + info.objectOffset) / pageSize)
+        let lastPage = Int((overlapEnd - info.base + info.objectOffset) / pageSize)
+        let object = info.object
         let ok: Bool
         if commit {
           ok = self.context.memory.objects.commit(object, pageRange: firstPage..<lastPage)
@@ -1159,7 +1179,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
           ok = self.context.memory.objects.decommit(object, pageRange: firstPage..<lastPage)
         }
         if !ok { failure = commit ? 30 : 1 }
-        cursor = info.base + info.size
+        cursor = overlapEnd
       }
     }
     return failure == 0 ? CallResult(status: 0) : memoryCallError(failure)
