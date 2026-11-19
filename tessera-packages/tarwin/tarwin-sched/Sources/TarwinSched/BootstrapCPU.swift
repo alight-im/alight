@@ -368,7 +368,9 @@ public struct BootstrapCPU: ~Copyable {
           }
           if !deadlineReady { return running }
         }
-        slots[i].readyAt = now
+        // A deadline may interrupt a starvation grant, but the remaining
+        // quantum stays owed and keeps its original waiting age.
+        if !starvationQuantum { slots[i].readyAt = now }
       }
       slots[i].state = .ready
     }

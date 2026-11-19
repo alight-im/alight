@@ -98,6 +98,11 @@ final class SchedulerHeartTests: XCTestCase {
     heart.machine.events.removeAll()
     XCTAssertEqual(heart.wake(3, now: 101_000_000), .switched(from: 1, to: 3))
     XCTAssertEqual(heart.machine.events, [.save(1), .restore(3)])
+    // Deadline precedence interrupts, rather than cancels, the owed quantum.
+    XCTAssertEqual(heart.dispatch(now: 102_000_000), .switched(from: 3, to: 1))
+    guard case .switched(from: 1, to: _) = heart.dispatch(now: 104_000_000) else {
+      return XCTFail("the completed starvation quantum must yield to a higher class")
+    }
   }
 
   func testDeadlineTimerChargesElapsedService() {
