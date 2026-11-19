@@ -781,6 +781,47 @@ final class EndpointShutdownProviderTests: XCTestCase {
     XCTAssertEqual(completion.result0, 0)
   }
 
+  func testSendAfterWriteShutdownCompletesPeerClosed() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    let endpoints = pair(&provider, ctx)
+    ctx.completions.removeAll()
+    // write-shutdown the client, drive the FIN out, then send: the bytes
+    // can never be written — data after FIN is forbidden — so the
+    // operation completes PeerClosed (27) instead of pending forever.
+    _ = [endpoints.client, 1].withUnsafeBufferPointer {
+      provider.invoke(number: TarwinCall.endpointShutdown, words: $0)
+    }
+    for tick: UInt64 in 20...30 {
+      ctx.worker.runPass(at: tick)
+      for frame in ctx.worker.drainDriver() {
+        _ = ctx.worker.pump.publishLoopback(frame.bytes)
+      }
+    }
+    let payload = Array("too late".utf8)
+    ctx.userMemory[0x7000] = payload
+    var vector: [UInt8] = []
+    for j in 0..<8 { vector.append(UInt8((UInt64(0x7000) >> UInt64(j * 8)) & 0xff)) }
+    for j in 0..<8 { vector.append(UInt8((UInt64(payload.count) >> UInt64(j * 8)) & 0xff)) }
+    vector.append(contentsOf: [UInt8](repeating: 0, count: 8))
+    ctx.userMemory[0x7200] = vector
+    _ = [endpoints.client, 0x7200, 1, 0, 55, 603].withUnsafeBufferPointer {
+      provider.invoke(number: TarwinCall.endpointSend, words: $0)
+    }
+    for tick: UInt64 in 31...45 {
+      ctx.worker.runPass(at: tick)
+      for frame in ctx.worker.drainDriver() {
+        _ = ctx.worker.pump.publishLoopback(frame.bytes)
+      }
+    }
+    guard let completion = ctx.completions.first(where: { $0.key == 603 }) else {
+      return XCTFail("send after write shutdown pended forever")
+    }
+    XCTAssertEqual(completion.error, 27 | (6 << 32))
+  }
+
   func testShutdownBadHowRejected() {
     let ctx = MockContext()
     ctx.setup()
