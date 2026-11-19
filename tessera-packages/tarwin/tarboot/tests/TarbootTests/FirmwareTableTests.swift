@@ -1,7 +1,126 @@
 import KCore
+import TarwinBoot
 import Testing
 
 @testable import Tarboot
+
+@Test func treeProcessorScratchDoesNotOverlapTree() {
+  var structure: [UInt8] = []
+  func word(_ value: UInt32) {
+    for i in 0..<4 { structure.append(UInt8(truncatingIfNeeded: value >> (24 - 8 * i))) }
+  }
+  func node(_ name: String) {
+    word(1)
+    structure.append(contentsOf: name.utf8)
+    structure.append(0)
+    while structure.count % 4 != 0 { structure.append(0) }
+  }
+  func property(_ name: Int, _ value: [UInt8]) {
+    word(3); word(UInt32(value.count)); word(UInt32(name))
+    structure.append(contentsOf: value)
+    while structure.count % 4 != 0 { structure.append(0) }
+  }
+  let addressName = "#address-cells", sizeName = "#size-cells", typeName = "device_type"
+  let sizeOffset = addressName.utf8.count + 1
+  let typeOffset = sizeOffset + sizeName.utf8.count + 1
+  let regOffset = typeOffset + typeName.utf8.count + 1
+  let names = Array((addressName + "\0" + sizeName + "\0" + typeName + "\0reg\0").utf8)
+  node(""); node("cpus")
+  property(0, [0, 0, 0, 1]); property(sizeOffset, [0, 0, 0, 0])
+  node("cpu@0")
+  property(typeOffset, [99, 112, 117, 0]); property(regOffset, [0, 0, 0, 0])
+  word(2); word(2); word(2); word(9)
+  var blob = [UInt8](repeating: 0, count: 56)
+  blob.append(contentsOf: structure)
+  blob.append(contentsOf: names)
+  func header(_ value: UInt32, _ offset: Int) {
+    for i in 0..<4 { blob[offset + i] = UInt8(truncatingIfNeeded: value >> (24 - 8 * i)) }
+  }
+  header(0xd00d_feed, 0); header(UInt32(blob.count), 4)
+  header(56, 8); header(UInt32(56 + structure.count), 12); header(40, 16)
+  header(17, 20); header(16, 24); header(UInt32(names.count), 32)
+  header(UInt32(structure.count), 36)
+  let memory = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+  defer { memory.deallocate() }
+  blob.withUnsafeBytes { memory.copyMemory(from: $0.baseAddress!, byteCount: blob.count) }
+  let base = UInt64(UInt(bitPattern: memory))
+  let locations = FirmwareTableLocations(rsdp: 0, deviceTree: base, finalEvents: 0)
+  let regions = [FirmwareRegion(base: base, length: 4096, type: 4, attributes: 0)]
+  var scratch = [FirmwareProcessor.empty]
+  regions.withUnsafeBufferPointer { map in
+    scratch.withUnsafeMutableBufferPointer {
+      #expect(firmwareProcessors(locations, family: .arm64, in: map, into: $0) == 1)
+    }
+    let alias = memory.advanced(by: 64).assumingMemoryBound(to: FirmwareProcessor.self)
+    #expect(firmwareProcessors(locations, family: .arm64, in: map,
+      into: .init(start: alias, count: 1)) == nil)
+    #expect(Array(UnsafeRawBufferPointer(start: memory, count: blob.count)) == blob)
+    let adjacentOffset = (blob.count + 7) & ~7
+    let adjacent = memory.advanced(by: adjacentOffset).bindMemory(to: FirmwareProcessor.self, capacity: 1)
+    adjacent.initialize(to: .empty)
+    defer { adjacent.deinitialize(count: 1) }
+    #expect(firmwareProcessors(locations, family: .arm64, in: map,
+      into: .init(start: adjacent, count: 1)) == 1)
+  }
+}
+
+@Test func processorDiscoveryRejectsAliasedScratch() {
+  let memory = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+  defer { memory.deallocate() }
+  memory.initializeMemory(as: UInt8.self, repeating: 0, count: 4096)
+  let bytes = UnsafeMutableRawBufferPointer(start: memory, count: 4096)
+  let base = UInt64(UInt(bitPattern: memory))
+  let xsdt = 40
+  let madt = 96
+  func put(_ value: UInt64, at offset: Int, size: Int) {
+    for i in 0..<size { bytes[offset + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+  }
+  func seal(_ offset: Int, length: Int, checksum: Int) {
+    bytes[offset + checksum] = 0
+    var sum: UInt8 = 0
+    for i in 0..<length { sum &+= bytes[offset + i] }
+    bytes[offset + checksum] = 0 &- sum
+  }
+  for (i, byte) in "RSD PTR ".utf8.enumerated() { bytes[i] = byte }
+  bytes[15] = 2
+  put(36, at: 20, size: 4)
+  put(base + UInt64(xsdt), at: 24, size: 8)
+  seal(0, length: 20, checksum: 8)
+  seal(0, length: 36, checksum: 32)
+  for (i, byte) in "XSDT".utf8.enumerated() { bytes[xsdt + i] = byte }
+  put(44, at: xsdt + 4, size: 4)
+  put(base + UInt64(madt), at: xsdt + 36, size: 8)
+  seal(xsdt, length: 44, checksum: 9)
+  for (i, byte) in "APIC".utf8.enumerated() { bytes[madt + i] = byte }
+  put(52, at: madt + 4, size: 4)
+  bytes[madt + 44] = 0
+  bytes[madt + 45] = 8
+  bytes[madt + 46] = 1
+  bytes[madt + 47] = 2
+  bytes[madt + 48] = 1
+  seal(madt, length: 52, checksum: 9)
+  let locations = FirmwareTableLocations(rsdp: base, deviceTree: 0, finalEvents: 0)
+  var regions = [FirmwareRegion(base: base, length: 4096, type: 9, attributes: 0)]
+  var scratch = [FirmwareProcessor.empty]
+  regions.withUnsafeMutableBufferPointer { map in
+    scratch.withUnsafeMutableBufferPointer { output in
+      #expect(firmwareProcessors(locations, family: .x64, in: .init(map), into: output) == 1)
+      #expect(output[0].hardwareID == 2)
+    }
+    let before = Array(UnsafeRawBufferPointer(bytes))
+    for offset in [0, xsdt, madt] {
+      let output = UnsafeMutableBufferPointer(
+        start: memory.advanced(by: offset).assumingMemoryBound(to: FirmwareProcessor.self), count: 1)
+      #expect(firmwareProcessors(locations, family: .x64, in: .init(map), into: output) == nil)
+    }
+    #expect(Array(UnsafeRawBufferPointer(bytes)) == before)
+    let mapBefore = Array(UnsafeRawBufferPointer(map))
+    let mapAlias = UnsafeMutableRawPointer(map.baseAddress!).assumingMemoryBound(to: FirmwareProcessor.self)
+    #expect(firmwareProcessors(locations, family: .x64, in: .init(map),
+      into: .init(start: mapAlias, count: 1)) == nil)
+    #expect(Array(UnsafeRawBufferPointer(map)) == mapBefore)
+  }
+}
 
 @Test func firmwareTreeUsesItsDescriptorExtentWithoutAnImplicitSizeLimit() {
   let length = (32 << 20) + 4096
