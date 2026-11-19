@@ -80,6 +80,8 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
   info.bootSetSize = p - 1
   info.mapAddress = 4 * p
   info.mapCount = 2
+  info.kernelVirtual = 0xffff_8000_0000_0000
+  info.kernelPhysical = 9 * p
   let block = (0..<4096).map { bootInfoByte(info, offset: UInt64($0)) }
   let entries = [
     PhysicalRegion(base: 3 * p, length: 2 * p, kind: 8, attributes: 8),
