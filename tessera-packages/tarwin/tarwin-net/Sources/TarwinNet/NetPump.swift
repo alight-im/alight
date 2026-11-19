@@ -823,13 +823,27 @@ public final class NetPump {
     _ ip: [UInt8], interface: UInt32, epoch: UInt64, at now: UInt64,
     permit: (UInt64, UInt32, [UInt8]) -> Bool, looped: Bool = false
   ) -> DatagramAdmission {
+    // Multicast/broadcast destinations replicate: every matching mailbox
+    // gets its own copy (one receive queue per endpoint, never shared
+    // storage). Unicast keeps first-match-wins — reuse-shared unicast
+    // binds have no meaningful replication semantic.
+    guard ip.count >= 20 else { return .ignored }
+    let v4 = ip[0] >> 4 == 4
+    guard v4 || ip[0] >> 4 == 6, ip.count >= (v4 ? 20 : 40) else { return .ignored }
+    let replicating =
+      v4 ? (ip[16] & 0xf0 == 224 || ip[16] == 255) : ip[24] == 0xff
+    var best: DatagramAdmission = .ignored
     for koid in mailboxOrder {
       guard let mailbox = mailboxes[koid] else { continue }
       let result = mailbox.input(
         ip, interface: interface, epoch: epoch, at: now, permit: permit, looped: looped)
-      if result != .ignored { return result }
+      if result != .ignored {
+        if !replicating { return result }
+        if case .queued = result { best = .queued }
+        if best == .ignored { best = result }
+      }
     }
-    return .ignored
+    return best
   }
 
   /// Paced UDP egress: encode and publish through the same departure-time
