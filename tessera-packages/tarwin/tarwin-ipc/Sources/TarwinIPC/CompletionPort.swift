@@ -206,6 +206,18 @@ public struct CompletionPort: ~Copyable {
     return true
   }
 
+  /// Kernel-originated unsolicited completion. Unlike a user Port.post this
+  /// preserves the subsystem kind the kernel already authenticated; user
+  /// callers must continue through post, which forces kind zero.
+  public mutating func postKernel(_ packet: PortPacket) -> Bool {
+    guard !closed, free >= 0 else { return false }
+    let i = free
+    free = slots[i].list
+    slots[i].packet = packet
+    enqueue(i)
+    return true
+  }
+
   /// The callback schedules backend cancellation; it must not re-enter
   /// this port. Publish Cancelled only after the backend stops using buffers.
   public mutating func cancel(key: UInt64, schedule: (PortOperation) -> Void) -> Int {

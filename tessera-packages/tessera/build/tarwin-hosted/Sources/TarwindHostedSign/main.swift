@@ -48,8 +48,13 @@ func sign() throws {
     }
     let signature = directory.appendingPathComponent("signature")
     let process = Process()
+    #if os(macOS)
+    let defaultOpenSSL = "/opt/homebrew/opt/openssl@3/bin/openssl"
+    #else
+    let defaultOpenSSL = "/usr/bin/openssl"
+    #endif
     process.executableURL = URL(fileURLWithPath:
-      ProcessInfo.processInfo.environment["OPENSSL"] ?? "/opt/homebrew/opt/openssl@3/bin/openssl")
+      ProcessInfo.processInfo.environment["OPENSSL"] ?? defaultOpenSSL)
     process.arguments = ["pkeyutl", "-sign", "-rawin", "-inkey", key.path, "-in", message.path, "-out", signature.path]
     try process.run(); process.waitUntilExit()
     guard process.terminationStatus == 0 else { throw TarwindSigningError.signature }
