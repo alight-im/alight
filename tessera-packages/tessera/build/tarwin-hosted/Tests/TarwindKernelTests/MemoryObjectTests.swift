@@ -529,6 +529,46 @@ final class MemoryObjectTests: XCTestCase {
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryQuery, [reserved.first, out.address, 56]).code, 20)
   }
 
+  func testPartialUnmapReleasesReservationAndMappedObjects() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-partial-reservation")
+    let source = call(kernel, process, TarwinCall.memoryCreate, [page, 0])
+    let reservation = call(
+      kernel, process, TarwinCall.memoryReserve, [6 * page, page, UInt64(1) << 43])
+    XCTAssertEqual(source.code, 0)
+    XCTAssertEqual(reservation.code, 0)
+    let base = reservation.first
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryMap,
+      [source.first, 0, page, 3, 1, base + 2 * page]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryMap,
+      [source.first, 0, page, 3, 3, base + 3 * page]).code, 0)
+    let initialInternalCount = kernel.state.lock.withLock {
+      kernel.state.memoryComposition.internalObjectStates().count
+    }
+    XCTAssertGreaterThan(initialInternalCount, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryUnmap, [base + page, 3 * page]).code, 0)
+    let out = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 56))
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryQuery, [base, out.address, 56]).code, 0)
+    out.withUnsafeMutableBytes {
+      XCTAssertEqual($0.load(as: UInt64.self), base)
+      XCTAssertEqual($0.load(fromByteOffset: 8, as: UInt64.self), page)
+    }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryQuery,
+      [base + 2 * page, out.address, 56]).code, 20)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryQuery,
+      [base + 4 * page, out.address, 56]).code, 0)
+    out.withUnsafeMutableBytes {
+      XCTAssertEqual($0.load(as: UInt64.self), base + 4 * page)
+      XCTAssertEqual($0.load(fromByteOffset: 8, as: UInt64.self), 2 * page)
+    }
+    kernel.state.lock.withLock {
+      XCTAssertEqual(kernel.state.memoryComposition.internalObjectStates().count, initialInternalCount - 1)
+    }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryMap,
+      [source.first, 0, page, 1, 1, base + 4 * page]).code, 0)
+  }
+
   func testMapCommitQueryUnmap() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
