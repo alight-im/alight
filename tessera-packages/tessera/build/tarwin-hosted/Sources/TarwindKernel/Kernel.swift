@@ -427,12 +427,52 @@ final class KernelState: @unchecked Sendable {
   }
 
   func fault(process: TarwindProcessID, kind: HostException.Kind, code: UInt64, address: UInt64, pc: UInt64) {
+    let stoppedTask = lock.withLock { () -> Bool in
+      guard let record = processes[process] else { return false }
+      guard let hosted = record.hosted else { return true }
+      captureHostedFinalCpu(process, hosted: hosted)
+      switch hosted.task.terminateUnresponsive() {
+      case .success: return true
+      case .failure(let error):
+        host.console("unable to terminate faulted process \(process.value): \(error)")
+        stopped = true
+        return false
+      }
+    }
+    if stoppedTask { completeFault(process: process, kind: kind, code: code, address: address, pc: pc) }
+  }
+
+  func prepareFault(process: TarwindProcessID) {
+    lock.withLock {
+      guard let hosted = processes[process]?.hosted else { return }
+      captureHostedFinalCpu(process, hosted: hosted)
+    }
+  }
+
+  func hostTaskTerminationFinished(
+    process: TarwindProcessID, kind: HostException.Kind, code: UInt64,
+    address: UInt64, pc: UInt64, status: Int32
+  ) {
+    guard status == 0 else {
+      lock.withLock {
+        host.console("unable to terminate faulted process \(process.value): \(status)")
+        stopped = true
+      }
+      return
+    }
+    completeFault(process: process, kind: kind, code: code, address: address, pc: pc)
+  }
+
+  func completeFault(
+    process: TarwindProcessID, kind: HostException.Kind, code: UInt64, address: UInt64, pc: UInt64
+  ) {
     let removed = lock.withLock { () -> Bool in
       guard let record = processes[process] else { return false }
       _ = record.execution.pointee.requestExit(
         TaskExit(.crashed, code: Int64(bitPattern: code)), tree: jobTree.pointee, stop: { _ in })
       guard cancelProcessWaits(process) else { return false }
-      // A fatal task exception has already stopped the machine task as a unit.
+      let exitCode = record.execution.pointee.exit?.code ?? Int64(bitPattern: code)
+      // The machine task has already been stopped as a unit.
       // Account every joined logical thread stopped; individual machine-thread
       // teardown is neither possible nor required before task termination.
       let crashedThreads = threadObjects.filter { $0.value.process == process }.map { ($0.key, $0.value) }
@@ -440,15 +480,24 @@ final class KernelState: @unchecked Sendable {
         if record.hosted == nil, let service = schedulerHeart.serviceTime(thread, now: now().monotonic) {
           registration.finalCpuTime = service
         }
-        _ = schedulerHeart.remove(thread, now: now().monotonic)
-        registration.terminated = true
-        registration.exitCode = Int64(bitPattern: code)
-        _ = record.execution.pointee.stopped(
-          thread, code: Int64(bitPattern: code), tree: jobTree.pointee,
+        guard schedulerHeart.remove(thread, now: now().monotonic) != nil else {
+          host.console("unable to retire scheduling context \(thread) for process \(process.value)")
+          stopped = true
+          return false
+        }
+        guard record.execution.pointee.stopped(
+          thread, code: exitCode, tree: jobTree.pointee,
           notify: { notify($0) }, retire: { retired.append($0) })
+        else {
+          host.console("unable to retire lifecycle thread \(thread) for process \(process.value)")
+          stopped = true
+          return false
+        }
+        registration.terminated = true
+        registration.exitCode = exitCode
       }
       synchronizeFootprint(record)
-      cleanupProcessIfReady(process)
+      cleanupProcessIfReady(process, terminateHosted: false)
       drainRetired()
       return processes[process] == nil
     }
@@ -495,14 +544,30 @@ final class ExceptionSink: HostExceptionSink, @unchecked Sendable {
   }
   func handle(_ exception: HostException) -> HostExceptionDisposition {
     if let process {
-      if let disposition = try? pager?(process, exception), case .resume = disposition {
-        return disposition
+      if let pager {
+        switch Result(catching: { try pager(process, exception) }) {
+        case .success(let disposition):
+          if let disposition, case .resume = disposition { return disposition }
+        case .failure(let error):
+          state?.host.console("pager failed for process \(process.value): \(error)")
+        }
       }
-      state?.fault(process: process, kind: exception.kind, code: exception.code,
-        address: exception.faultAddress, pc: exception.pc)
+      state?.prepareFault(process: process)
     } else {
       state?.host.console("unbound host exception \(exception.kind) pc=\(exception.pc)")
     }
     return .terminate
+  }
+
+  func taskTerminationFinished(_ exception: HostException, status: Int32) {
+    guard let process, let state else { return }
+    if exception.kind == .unknown {
+      state.host.console("unrecognized host exception \(exception.rawKind) for process \(process.value)")
+    }
+    if exception.handlingError != 0 {
+      state.host.console("unable to handle exception for process \(process.value): \(exception.handlingError)")
+    }
+    state.hostTaskTerminationFinished(process: process, kind: exception.kind, code: exception.code,
+      address: exception.faultAddress, pc: exception.pc, status: status)
   }
 }

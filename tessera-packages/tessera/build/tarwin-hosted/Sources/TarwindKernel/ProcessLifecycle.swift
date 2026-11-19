@@ -68,10 +68,7 @@ extension KernelState {
     guard let record = processes[process] else { return }
     host.console("process \(process.value) \(reason)")
     if let hosted = record.hosted {
-      captureFinalCpuTime(process, suspend: { hosted.task.suspendForTermination() }) { thread in
-        guard let resources = hosted.threads[thread] else { return .failure(.invalidMessage) }
-        return hosted.task.threadCpuTime(kernelThreadID: resources.kernelThreadID)
-      }
+      captureHostedFinalCpu(process, hosted: hosted)
     }
     switch terminate() {
     case .failure(let terminationError):
@@ -102,6 +99,13 @@ extension KernelState {
     }
     synchronizeFootprint(record)
     cleanupProcessIfReady(process, terminateHosted: false)
+  }
+
+  func captureHostedFinalCpu(_ process: TarwindProcessID, hosted: HostedTaskInstance) {
+    captureFinalCpuTime(process, suspend: { hosted.task.suspendForTermination() }) { thread in
+      guard let resources = hosted.threads[thread] else { return .failure(.invalidMessage) }
+      return hosted.task.threadCpuTime(kernelThreadID: resources.kernelThreadID)
+    }
   }
 
   @discardableResult

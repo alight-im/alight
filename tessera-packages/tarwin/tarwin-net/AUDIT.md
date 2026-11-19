@@ -53,9 +53,11 @@ within each section.
    mapping is validated and transferred during passive session adoption.
    The initiator repeats MP_CAPABLE with the initial subflow's first data
    when it carries the initial DSN, until a valid Data ACK confirms it,
-   including TCP retransmission and DATA_FIN separation. Initial-DSN
-   scheduling onto a joined subflow, empty-stream close after a lost third
-   ACK, mapping-spanning input and TCP Fast Open remain open. MP_JOIN
+   including TCP retransmission and DATA_FIN separation. New outgoing
+   subflows wait for a valid DSS on the initial path, and an unconfirmed
+   initial mapping stays on that path even under publication backpressure.
+   Empty-stream close after a lost third ACK, mapping-spanning input and
+   TCP Fast Open remain open. MP_JOIN
    handshakes validate HMAC both directions on active and passive sides;
    a missing or invalid active SYN/ACK proof schedules a retryable
    MPTCP-specific RST. Active joins wait for confirmation and retransmit

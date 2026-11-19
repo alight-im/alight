@@ -112,6 +112,49 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(fin.dataLevelLength, 1)
   }
 
+  func testInitialMappingWaitsForFirstSubflowUnderBackpressure() {
+    guard var first = openExternal(confirmed: false),
+      var joined = openExternal(confirmed: false)
+    else { return XCTFail("no connections") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    pipe.addSubflow(2, mss: 1000)
+    XCTAssertTrue(pipe.write([1, 2, 3][...]))
+    XCTAssertEqual(pipe.service(subflow: 2, connection: &joined, at: 3, limit: 1000) { _ in
+      XCTFail("joined subflow received the initial DSN")
+      return true
+    }, 0)
+    XCTAssertEqual(pipe.service(subflow: 1, connection: &first, at: 3, limit: 1000) { _ in false }, 0)
+    XCTAssertEqual(pipe.service(subflow: 2, connection: &joined, at: 4, limit: 1000) { _ in
+      XCTFail("failed publication released the initial DSN")
+      return true
+    }, 0)
+    var initial: [UInt8] = []
+    XCTAssertEqual(pipe.service(subflow: 1, connection: &first, at: 5, limit: 1000) {
+      initial = $0
+      return true
+    }, 3)
+    guard let segment = tcpSegment(initial),
+      let option = segment.options.multipath.first(where: { $0.subtype == 0 }),
+      let capable = MpCapable.decode(option.body)
+    else { return XCTFail("missing initial MP_CAPABLE mapping") }
+    XCTAssertEqual(capable.dataLevelLength, 3)
+    XCTAssertTrue(pipe.write([4][...]))
+    XCTAssertEqual(pipe.service(subflow: 2, connection: &joined, at: 6, limit: 1000) { _ in true }, 1)
+  }
+
+  func testConfirmedCapableAllowsFirstDataOnJoinedSubflow() {
+    guard var first = openExternal(), var joined = openExternal() else {
+      return XCTFail("no connections")
+    }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    pipe.addSubflow(2, mss: 1000)
+    pipe.input(subflow: 1, connection: &first)
+    XCTAssertTrue(pipe.write([1][...]))
+    XCTAssertEqual(pipe.service(subflow: 2, connection: &joined, at: 3, limit: 1000) { _ in true }, 1)
+  }
+
   func testPipeReassemblesInOrder() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = makePipe()
@@ -561,6 +604,7 @@ final class MpPipeTests: XCTestCase {
     var pipe = makePipe()
     pipe.addSubflow(1, mss: 1000, first: true)
     pipe.addSubflow(2, mss: 1000)
+    pipe.input(subflow: 1, connection: &survivor)
     let payload = [UInt8](repeating: 7, count: 100)
     XCTAssertTrue(pipe.write(payload))
     XCTAssertEqual(pipe.service(subflow: 2, connection: &joined, at: 3, limit: 1000) { _ in true }, 100)

@@ -25,14 +25,19 @@ public struct HostThreadIdentity: Sendable {
 public struct HostException: Sendable {
   /// Exception numbers match XNU's public EXC_* constants.
   public enum Kind: Int32, Sendable {
-    case badAccess = 1, badInstruction = 2, arithmetic = 3, software = 5, breakpoint = 6, guardViolation = 12
+    case unknown = 0, badAccess = 1, badInstruction = 2, arithmetic = 3, software = 5
+    case breakpoint = 6, guardViolation = 12
   }
   public let kind: Kind
+  /// The original XNU exception number, including unrecognized numbers.
+  public let rawKind: Int32
   public let code: UInt64
   public let subcode: UInt64
   public let faultAddress: UInt64
   public let state: HostExceptionState
   public let thread: HostThreadIdentity
+  /// A Mach state/identity operation failure, or zero when decoding succeeded.
+  public let handlingError: Int32
   public var pc: UInt64 { state.pc }
   public var sp: UInt64 { state.sp }
   public var x: [UInt64] { state.x }
@@ -47,6 +52,8 @@ public enum HostExceptionDisposition: Sendable {
 /// Receives faults on the exception worker; termination kills the faulting task, not just its thread.
 public protocol HostExceptionSink: Sendable {
   func handle(_ exception: HostException) -> HostExceptionDisposition
+  /// Called after the host attempts to terminate the faulting task.
+  func taskTerminationFinished(_ exception: HostException, status: Int32)
 }
 
 /// Linux has no Mach exception port. This service is intentionally inert:

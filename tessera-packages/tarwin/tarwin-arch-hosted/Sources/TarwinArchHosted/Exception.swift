@@ -26,14 +26,19 @@ public struct HostThreadIdentity: Sendable {
 public struct HostException: Sendable {
   /// Exception numbers match XNU's public EXC_* constants.
   public enum Kind: Int32, Sendable {
-    case badAccess = 1, badInstruction = 2, arithmetic = 3, software = 5, breakpoint = 6, guardViolation = 12
+    case unknown = 0, badAccess = 1, badInstruction = 2, arithmetic = 3, software = 5
+    case breakpoint = 6, guardViolation = 12
   }
   public let kind: Kind
+  /// The original XNU exception number, including unrecognized numbers.
+  public let rawKind: Int32
   public let code: UInt64
   public let subcode: UInt64
   public let faultAddress: UInt64
   public let state: HostExceptionState
   public let thread: HostThreadIdentity
+  /// A Mach state/identity operation failure, or zero when decoding succeeded.
+  public let handlingError: Int32
   public var pc: UInt64 { state.pc }
   public var sp: UInt64 { state.sp }
   public var x: [UInt64] { state.x }
@@ -48,6 +53,8 @@ public enum HostExceptionDisposition: Sendable {
 /// Receives faults on the exception worker; termination kills the faulting task, not just its thread.
 public protocol HostExceptionSink: Sendable {
   func handle(_ exception: HostException) -> HostExceptionDisposition
+  /// Called after the host attempts to terminate the faulting task.
+  func taskTerminationFinished(_ exception: HostException, status: Int32)
 }
 
 private final class ExceptionLoop: @unchecked Sendable {
@@ -64,6 +71,15 @@ private final class ExceptionLoop: @unchecked Sendable {
     stopped = true
     lock.unlock()
   }
+  private static func decode(_ event: th_exception) -> HostException {
+    let kind = HostException.Kind(rawValue: event.kind) ?? .unknown
+    let registers = withUnsafeBytes(of: event.x) { Array($0.bindMemory(to: UInt64.self)) }
+    return HostException(kind: kind, rawKind: event.kind, code: event.code, subcode: event.subcode,
+      faultAddress: event.fault_address,
+      state: HostExceptionState(pc: event.pc, sp: event.sp, x: registers),
+      thread: HostThreadIdentity(port: event.thread_port, threadID: event.thread_id),
+      handlingError: event.handling_error)
+  }
   func run() {
     while true {
       lock.lock()
@@ -73,12 +89,8 @@ private final class ExceptionLoop: @unchecked Sendable {
       let result = th_exception_receive(port.rawName, { context, raw in
         guard let context, let raw else { return 0 }
         let loop = Unmanaged<ExceptionLoop>.fromOpaque(context).takeUnretainedValue()
-        let c = raw.pointee
-        guard let kind = HostException.Kind(rawValue: c.kind) else { return 0 }
-        let registers = withUnsafeBytes(of: c.x) { Array($0.bindMemory(to: UInt64.self)) }
-        let exception = HostException(kind: kind, code: c.code, subcode: c.subcode,
-          faultAddress: c.fault_address, state: HostExceptionState(pc: c.pc, sp: c.sp, x: registers),
-          thread: HostThreadIdentity(port: c.thread_port, threadID: c.thread_id))
+        let exception = ExceptionLoop.decode(raw.pointee)
+        guard exception.kind != .unknown else { return 0 }
         switch loop.sink.handle(exception) {
         case .terminate: return 0
         case .resume(let state):
@@ -91,6 +103,11 @@ private final class ExceptionLoop: @unchecked Sendable {
           }
           return 1
         }
+      }, { context, raw, status in
+        guard let context, let raw else { return }
+        let loop = Unmanaged<ExceptionLoop>.fromOpaque(context).takeUnretainedValue()
+        let exception = ExceptionLoop.decode(raw.pointee)
+        loop.sink.taskTerminationFinished(exception, status: status)
       }, Unmanaged.passUnretained(self).toOpaque())
       if result != 0 { stop() }
     }
