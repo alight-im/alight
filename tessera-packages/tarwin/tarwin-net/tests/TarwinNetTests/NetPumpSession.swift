@@ -590,6 +590,39 @@ final class NetPumpSessionTests: XCTestCase {
     XCTAssertEqual(pump.state(of: id), .established)
   }
 
+  func testSingleSubflowMpFailRetransmissionArmsPumpDeadline() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump, checksum: true) else {
+      return XCTFail("no connection")
+    }
+    _ = sessionOne(pump, connection: id)
+    let payload: [UInt8] = [1, 2, 3]
+    let sum = mpDssChecksum(
+      dsn: serverIdsn, subflowSequence: 1, dataLevelLength: 3, payload: payload) ^ 0xffff
+    let body = DssOption(
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 1,
+      dataLevelLength: 3, checksum: sum, dataFin: false
+    ).encode(ack64: false, dsn64: true)
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let segment = tcpSegment(wire(71, payload, flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(pump.input(segment, at: 5))
+    let sink = Sink()
+    XCTAssertTrue(pump.pump(id, at: 7) { sink.publish($0) })
+    XCTAssertEqual(sink.packets.compactMap({ tcpSegment($0.bytes) }).filter {
+      $0.options.multipath.contains { $0.subtype == 6 }
+    }.count, 1)
+
+    _ = pump.pump(id, at: 1_000_000_006) { sink.publish($0) }
+    XCTAssertEqual(sink.packets.compactMap({ tcpSegment($0.bytes) }).filter {
+      $0.options.multipath.contains { $0.subtype == 6 }
+    }.count, 1)
+    _ = pump.pump(id, at: 1_000_000_007) { sink.publish($0) }
+    XCTAssertEqual(sink.packets.compactMap({ tcpSegment($0.bytes) }).filter {
+      $0.options.multipath.contains { $0.subtype == 6 }
+    }.count, 2)
+  }
+
   func testChecksumFormatResetPrecedesOrdinaryPumpOutput() {
     let pump = NetPump(capacity: 4)
     guard let id = multipathConnection(pump, checksum: true) else {
