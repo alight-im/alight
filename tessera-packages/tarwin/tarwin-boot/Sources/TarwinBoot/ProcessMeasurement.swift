@@ -30,6 +30,25 @@ public struct PCR10Expectation {
   }
 }
 
+/// Derive PCR 10 expectations from the complete log and exact image bytes.
+///
+/// The caller authenticates and pins the same immutable image, supplies the
+/// trusted initial PCR value and complete protected log, validates the log's
+/// event policy, and serializes access through measurement. This does not
+/// authorize the image or compare against the live TPM.
+@available(macOS 26, *)
+public func processMeasurementExpectation(
+  image: UnsafeRawBufferPointer, log: UnsafeRawBufferPointer,
+  initialPCR: borrowing InlineArray<32, UInt8>
+) -> PCR10Expectation? {
+  guard !image.isEmpty, image.count <= 8 << 20,
+    let before = replayMeasuredPCR(log, index: 10, initial: initialPCR)
+  else { return nil }
+  let digest = firmwareSHA256(image)
+  let after = extendSHA256PCR(previous: before, event: digest)
+  return PCR10Expectation(imageSHA256: digest, previousPCR: before, replayedPCR: after)
+}
+
 /// Compare one live measured-boot PCR against an independently replayed value.
 /// The caller protects and serializes the TPM access path and validates events.
 @available(macOS 26, *)

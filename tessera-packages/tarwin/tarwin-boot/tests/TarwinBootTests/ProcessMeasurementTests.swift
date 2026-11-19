@@ -120,7 +120,7 @@ private struct SequencePort: TpmPort {
 }
 
 @available(macOS 26, *)
-@Test func measuresExactlyOneImageAndNeverPublishesAnAmbiguousEvent() {
+@Test func measuresExactlyOneImageAndNeverPublishesAnAmbiguousEvent() throws {
   let image = (0..<577).map { UInt8(truncatingIfNeeded: $0) }
   let spec =
     Array("Spec ID Event03".utf8) + [0] + [0, 0, 0, 0, 0, 2, 0, 2, 1, 0, 0, 0, 11, 0, 32, 0, 0]
@@ -128,11 +128,11 @@ private struct SequencePort: TpmPort {
   header[4] = 3
   header[28] = UInt8(spec.count)
   header += spec
-  var digest = InlineArray<32, UInt8>(repeating: 0)
-  for i in 0..<32 { digest[i] = expectedDigest[i] }
-  let trusted = PCR10Expectation(
-    imageSHA256: digest, previousPCR: .init(repeating: 0x3c),
-    replayedPCR: replayedPCR)
+  let trusted = try #require(image.withUnsafeBytes { input in
+    header.withUnsafeBytes {
+      processMeasurementExpectation(image: input, log: $0, initialPCR: .init(repeating: 0x3c))
+    }
+  })
   for fault in 0...11 {
     var log = header + Array(repeating: UInt8(0xa5), count: fault == 6 ? 4 : 100)
     if fault == 7 { log[4] = 0 }
