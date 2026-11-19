@@ -1415,6 +1415,53 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(info.kind, .file)
     XCTAssertEqual(info.pages, 2)
 
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryCommit, [floor, 4096]).status, syscallStatus(30, 1))
+    let frame = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+    let poolBytes = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 4096)
+    let poolSlots = UnsafeMutableBufferPointer<CompressedSlot>.allocate(capacity: 1)
+    let swapSlots = UnsafeMutableBufferPointer<SwapSlot>.allocate(capacity: 1)
+    let keyBytes = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 32)
+    let frameScratch = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 4224)
+    let compressedScratch = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 4224)
+    let nonceScratch = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 24)
+    defer {
+      frame.deallocate()
+      poolBytes.deallocate()
+      poolSlots.deallocate()
+      swapSlots.deallocate()
+      keyBytes.deallocate()
+      frameScratch.deallocate()
+      compressedScratch.deallocate()
+      nonceScratch.deallocate()
+    }
+    frame.initializeMemory(as: UInt8.self, repeating: 0x51, count: 4096)
+    keyBytes.initialize(repeating: 0)
+    guard var pool = CompressedSegment(identity: 99, storage: poolBytes, slots: poolSlots),
+      let key = BootSwapKey(key: keyBytes)
+    else {
+      XCTFail("backing state")
+      return
+    }
+    var ledger = SwapLedger(slots: swapSlots)
+    var releasedLeases: [UInt64] = []
+    let pin: FilePagePin = { object, offset, validBytes, pageSize, write in
+      guard object == 77, offset == 4096, validBytes == 4096, pageSize == 4096, !write else {
+        return FilePageLease(token: 0, physical: 0)
+      }
+      return FilePageLease(token: 1, physical: UInt64(UInt(bitPattern: frame)))
+    }
+    let unpin: FilePageUnpin = { token, _ in releasedLeases.append(token) }
+    let fault = context.memory.objects.resolveFault(
+      state.object, page: 1, writable: false, frameScratch: frameScratch,
+      compressedPool: &pool, ledger: &ledger, key: key, swapInput: { _ in nil },
+      compressedScratch: compressedScratch, nonceScratch: nonceScratch,
+      pinFilePage: pin, unpinFilePage: unpin)
+    XCTAssertEqual(fault, .mapReadOnly)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryCommit, [floor, 4096]).status, 0)
+    XCTAssertEqual(context.memory.objects.committedBytes(state.object, pageRange: 1..<2), 4096)
+    XCTAssertTrue(context.memory.objects.decommit(state.object, pageRange: 1..<2, unpinFilePage: unpin))
+    XCTAssertEqual(releasedLeases, [1])
+
     // The mapping offset is the file offset supplied by the caller.
     let queryAddress = floor
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryQuery, [queryAddress, 0x300, 56]).status, 0)

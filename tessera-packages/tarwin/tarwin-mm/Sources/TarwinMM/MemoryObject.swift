@@ -2269,8 +2269,8 @@ public struct MemoryObjectSpace: ~Copyable {
   }
 
   public borrowing func commit(_ handle: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
-    // File pages are backed by the file cache, never by anonymous frames.
-    // This entry point has no pager to restore them.
+    // File holes need a pager, which this entry point does not have. A
+    // resident file lease or private file copy already satisfies commitment.
     guard let object = objectIndex(handle), permitsWriting(handle, pageRange: pageRange),
       pageRange.lowerBound >= 0,
       pageRange.upperBound <= objects[object].pages, pageRange.lowerBound < pageRange.upperBound
@@ -2279,11 +2279,14 @@ public struct MemoryObjectSpace: ~Copyable {
     var contiguousOwner: Int?
     for page in pageRange {
       guard let location = backingLocation(object, page: page) else { return false }
-      if fileBacked(location.object) { return false }
       let entry = entries[location.index]
       // This entry point has no pool or swap provider with which to restore
       // nonresident data; claiming success would violate commit's guarantee.
       guard entry.compressed == nil, entry.swapSlot < 0 else { return false }
+      if fileBacked(location.object) {
+        guard entry.page >= 0 || entry.fileLease != 0 else { return false }
+        continue
+      }
       if entry.page < 0 && objects[location.object].kind == .contiguous {
         if let owner = contiguousOwner, owner != location.object { return false }
         if contiguousOwner == nil {
