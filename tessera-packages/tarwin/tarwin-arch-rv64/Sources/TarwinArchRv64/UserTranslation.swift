@@ -72,7 +72,7 @@ private struct RvPrivateRoot: ~Copyable {
   }
 
   func leafValue(_ va: UInt64) -> UInt64? {
-    guard let cell = leafCell(va), cell >= 0, words[cell] != 0 else { return nil }
+    guard va & 4095 == 0, let cell = leafCell(va), cell >= 0, words[cell] != 0 else { return nil }
     return words[cell]
   }
 }

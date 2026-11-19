@@ -78,6 +78,7 @@ import Testing
   #expect(leafB == x64UserPageCached(0x44000, paBits: 52, write: true, execute: false, cachePolicy: .device))
   #expect(leafB != nil && x64UserLeafMatchesCachePolicy(leafB!, cachePolicy: .device))
   #expect(leafNone == nil)
+  #expect(t.leaf(va + 1) == nil)
   let words = storage.bindMemory(to: UInt64.self)
   #expect(words[0] == root + 4096 + 7)
   guard let finished = t.finish() else {
@@ -96,4 +97,38 @@ import Testing
   let all = x64InveptDescriptor(.allContexts, eptp: 0)
   #expect(all?.low == 0 && all?.high == 0)
   #expect(x64InveptDescriptor(.allContexts, eptp: eptp) == nil)
+}
+
+@Test func vtdTranslationBuildsDeviceOnlyTables() {
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 8 * 4096, alignment: 16)
+  defer { storage.deallocate() }
+  let root: UInt64 = 0x100000
+  guard var t = VtdTranslation(backing: storage, physical: root, apertureLimit: UInt64(1) << 39)
+  else {
+    Issue.record("init")
+    return
+  }
+  let first = t.insert(iova: 0x4000_0000, physical: 0x40000, permissions: 3)
+  #expect(first)
+  let leafA = t.leaf(0x4000_0000)
+  #expect(leafA == 0x40003)
+  #expect(t.leaf(0x4000_1000) == nil)
+  #expect(t.leaf(0x4000_0001) == nil)
+  let dupInsert = t.insert(iova: 0x4000_0000, physical: 0x48000, permissions: 3)
+  let zeroIova = t.insert(iova: 0, physical: 0x48000, permissions: 3)
+  let beyondAperture = t.insert(iova: UInt64(1) << 39, physical: 0x48000, permissions: 3)
+  let arenaAliased = t.insert(iova: 0x4000_1000, physical: root + 4096, permissions: 3)
+  let badPerms = t.insert(iova: 0x4000_1000, physical: 0x48000, permissions: 0)
+  #expect(!dupInsert && !zeroIova && !beyondAperture && !arenaAliased && !badPerms)
+  let writeOnly = t.insert(iova: 0x4000_1000, physical: 0x48000, permissions: 2)
+  #expect(writeOnly)
+  let leafW = t.leaf(0x4000_1000)
+  #expect(leafW == 0x48002)
+  #expect(VtdTranslation.leaf(physical: 0, permissions: 3) == 0)
+  #expect(VtdTranslation.leaf(physical: 0x40000, permissions: 4) == 0)
+  guard let finished = t.finish() else {
+    Issue.record("finish")
+    return
+  }
+  #expect(finished.physical == root)
 }
