@@ -588,24 +588,42 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     _ words: UnsafeBufferPointer<UInt64>, need: UInt64, isWrite: Bool
   ) -> CallResult {
     let offset = words[1], address = words[2], length = words[3]
-    guard length != 0, length <= 1 << 20, offset <= UInt64(Int.max), length <= UInt64(Int.max)
-    else { return memoryCallError(length == 0 ? 1 : 6) }
+    guard length != 0 else { return memoryCallError(1) }
+    guard offset <= UInt64(Int.max), length <= UInt64(Int.max),
+      offset <= UInt64(Int.max) - length
+    else { return memoryCallError(6) }
+    guard address <= UInt64.max - (length - 1) else { return memoryCallError(1) }
     return withMemory(words[0], need: need) { _, object in
-      if isWrite {
-        guard let bytes = self.context.copyIn(address: address, bytes: Int(length)) else {
-          return memoryCallError(1)
-        }
-        let written = bytes.withUnsafeBytes {
-          self.context.memory.objects.write(object, offset: Int(offset), from: $0)
-        }
-        return written ? CallResult(status: 0) : memoryCallError(6)
+      guard self.extentContains(object, offset: offset, length: length) else {
+        return memoryCallError(6)
       }
-      var bytes = [UInt8](repeating: 0, count: Int(length))
-      let read = bytes.withUnsafeMutableBytes {
-        self.context.memory.objects.read(object, offset: Int(offset), into: $0)
+      var copied: UInt64 = 0
+      while copied < length {
+        let count = Int(min(length - copied, 64 * 1024))
+        let objectOffset = Int(offset + copied)
+        let userAddress = address + copied
+        if isWrite {
+          guard let bytes = self.context.copyIn(address: userAddress, bytes: count),
+            bytes.count == count
+          else {
+            return memoryCallError(1)
+          }
+          let written = bytes.withUnsafeBytes {
+            self.context.memory.objects.write(object, offset: objectOffset, from: $0)
+          }
+          guard written else { return memoryCallError(6) }
+        } else {
+          var bytes = [UInt8](repeating: 0, count: count)
+          let read = bytes.withUnsafeMutableBytes {
+            self.context.memory.objects.read(object, offset: objectOffset, into: $0)
+          }
+          guard read else { return memoryCallError(6) }
+          guard self.context.copyOut(address: userAddress, bytes: bytes) else {
+            return memoryCallError(1)
+          }
+        }
+        copied += UInt64(count)
       }
-      guard read else { return memoryCallError(6) }
-      guard self.context.copyOut(address: address, bytes: bytes) else { return memoryCallError(1) }
       return CallResult(status: 0)
     }
   }
