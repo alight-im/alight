@@ -143,6 +143,64 @@ final class KernelLockTests: XCTestCase {
     }
   }
 
+  func testRwLockCancellationRestoresOwnerInheritance() {
+    withRwLock { lock in
+      XCTAssertEqual(lock.readLock(thread: 1, context: 101, precedence: 4), .acquired)
+      XCTAssertEqual(lock.readLock(thread: 2, context: 202, precedence: 5), .acquired)
+
+      var writerTicket: RwTicket?
+      switch lock.writeLock(thread: 3, context: 303, precedence: 8) {
+      case .queued(let ticket): writerTicket = ticket
+      default: XCTFail("writer did not queue")
+      }
+      var readerTicket: RwTicket?
+      switch lock.readLock(thread: 4, context: 404, precedence: 9) {
+      case .queued(let ticket): readerTicket = ticket
+      default: XCTFail("reader did not queue behind writer")
+      }
+      guard let writerTicket, let readerTicket else { return }
+
+      XCTAssertEqual(
+        lock.ownerState(thread: 1),
+        RwOwnerState(
+          thread: 1, context: 101, basePrecedence: 4,
+          inheritedContext: 404, inheritedPrecedence: 9))
+      XCTAssertEqual(lock.ownerState(thread: 2)?.inheritedPrecedence, 9)
+
+      XCTAssertTrue(lock.cancel(readerTicket))
+      XCTAssertEqual(
+        lock.ownerState(thread: 1),
+        RwOwnerState(
+          thread: 1, context: 101, basePrecedence: 4,
+          inheritedContext: 303, inheritedPrecedence: 8))
+      XCTAssertEqual(
+        lock.ownerState(thread: 2),
+        RwOwnerState(
+          thread: 2, context: 202, basePrecedence: 5,
+          inheritedContext: 303, inheritedPrecedence: 8))
+
+      XCTAssertTrue(lock.cancel(writerTicket))
+      XCTAssertEqual(
+        lock.ownerState(thread: 1),
+        RwOwnerState(
+          thread: 1, context: 101, basePrecedence: 4,
+          inheritedContext: 101, inheritedPrecedence: 4))
+      XCTAssertEqual(
+        lock.ownerState(thread: 2),
+        RwOwnerState(
+          thread: 2, context: 202, basePrecedence: 5,
+          inheritedContext: 202, inheritedPrecedence: 5))
+      XCTAssertFalse(lock.cancel(writerTicket))
+
+      var owners: [RwOwnerState] = []
+      lock.forEachOwner { owners.append($0) }
+      XCTAssertEqual(owners.map(\.thread), [1, 2])
+      XCTAssertEqual(owners.map(\.inheritedPrecedence), [4, 5])
+      XCTAssertEqual(lock.unlockRead(thread: 1), .unlocked)
+      XCTAssertEqual(lock.unlockRead(thread: 2), .unlocked)
+    }
+  }
+
   private func withWaitQueue(_ body: (borrowing KernelWaitQueue) -> Void) {
     let sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: 3)
     let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)

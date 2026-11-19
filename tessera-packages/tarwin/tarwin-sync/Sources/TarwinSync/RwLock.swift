@@ -23,6 +23,7 @@ public struct RwReader {
   fileprivate var thread: UInt64 = 0
   fileprivate var context: UInt64 = 0
   fileprivate var precedence: UInt32 = 0
+  fileprivate var inheritedContext: UInt64 = 0
   fileprivate var inheritedPrecedence: UInt32 = 0
   fileprivate var active = false
   public init() {}
@@ -32,6 +33,7 @@ public struct RwLockState {
   fileprivate var writerThread: UInt64 = 0
   fileprivate var writerContext: UInt64 = 0
   fileprivate var writerPrecedence: UInt32 = 0
+  fileprivate var writerInheritedContext: UInt64 = 0
   fileprivate var writerInheritedPrecedence: UInt32 = 0
   fileprivate var activeReaders = 0
   public init() {}
@@ -60,6 +62,17 @@ public enum RwUnlockResult: Equatable {
   case unlocked
   case handedOff
   case invalid
+}
+
+/// Snapshot of one owner's base and inherited scheduling state. Cancellation
+/// or timeout of a waiter changes the maximum donation; the scheduler uses
+/// these snapshots to restore or replace inheritance without allocation.
+public struct RwOwnerState: Equatable, Sendable {
+  public let thread: UInt64
+  public let context: UInt64
+  public let basePrecedence: UInt32
+  public let inheritedContext: UInt64
+  public let inheritedPrecedence: UInt32
 }
 
 /// Sleeping reader-writer lock with writer preference. Once any writer is
@@ -123,6 +136,7 @@ public struct KernelRwLock: ~Copyable {
   ) {
     if state.pointee.writerThread != 0 {
       if precedence > state.pointee.writerInheritedPrecedence {
+        state.pointee.writerInheritedContext = context
         state.pointee.writerInheritedPrecedence = precedence
         donate(RwDonation(owner: state.pointee.writerThread, context: context, precedence: precedence))
       }
@@ -130,6 +144,7 @@ public struct KernelRwLock: ~Copyable {
     }
     for i in readers.indices where readers[i].active {
       if precedence > readers[i].inheritedPrecedence {
+        readers[i].inheritedContext = context
         readers[i].inheritedPrecedence = precedence
         donate(RwDonation(owner: readers[i].thread, context: context, precedence: precedence))
       }
@@ -150,6 +165,7 @@ public struct KernelRwLock: ~Copyable {
       readers[slot].thread = thread
       readers[slot].context = context
       readers[slot].precedence = precedence
+      readers[slot].inheritedContext = context
       readers[slot].inheritedPrecedence = precedence
       readers[slot].active = true
       state.pointee.activeReaders += 1
@@ -172,6 +188,7 @@ public struct KernelRwLock: ~Copyable {
       state.pointee.writerThread = thread
       state.pointee.writerContext = context
       state.pointee.writerPrecedence = precedence
+      state.pointee.writerInheritedContext = context
       state.pointee.writerInheritedPrecedence = precedence
       return .acquired
     }
@@ -225,6 +242,7 @@ public struct KernelRwLock: ~Copyable {
       state.pointee.writerThread = writer.thread
       state.pointee.writerContext = writer.context
       state.pointee.writerPrecedence = writer.precedence
+      state.pointee.writerInheritedContext = inherited.context
       state.pointee.writerInheritedPrecedence = inherited.precedence
       wake(RwWake(kind: .write, thread: writer.thread, context: writer.context))
       return .handedOff
@@ -237,8 +255,9 @@ public struct KernelRwLock: ~Copyable {
       readers[slot].thread = reader.thread
       readers[slot].context = reader.context
       readers[slot].precedence = reader.precedence
-      readers[slot].inheritedPrecedence = inherited(
-        baseContext: reader.context, basePrecedence: reader.precedence).precedence
+      let inheritedState = inherited(baseContext: reader.context, basePrecedence: reader.precedence)
+      readers[slot].inheritedContext = inheritedState.context
+      readers[slot].inheritedPrecedence = inheritedState.precedence
       readers[slot].active = true
       state.pointee.activeReaders += 1
       wake(RwWake(kind: .read, thread: reader.thread, context: reader.context))
@@ -254,6 +273,7 @@ public struct KernelRwLock: ~Copyable {
     state.pointee.writerThread = 0
     state.pointee.writerContext = 0
     state.pointee.writerPrecedence = 0
+    state.pointee.writerInheritedContext = 0
     state.pointee.writerInheritedPrecedence = 0
     return grantAfterUnlock(wake: wake)
   }
@@ -268,6 +288,31 @@ public struct KernelRwLock: ~Copyable {
     return grantAfterUnlock(wake: wake)
   }
 
+  private func refreshInheritanceLocked() {
+    let high = highestWaiter()
+    if state.pointee.writerThread != 0 {
+      if let high, high.precedence > state.pointee.writerPrecedence {
+        state.pointee.writerInheritedContext = high.context
+        state.pointee.writerInheritedPrecedence = high.precedence
+      } else {
+        state.pointee.writerInheritedContext = state.pointee.writerContext
+        state.pointee.writerInheritedPrecedence = state.pointee.writerPrecedence
+      }
+    }
+    for i in readers.indices where readers[i].active {
+      if let high, high.precedence > readers[i].precedence {
+        readers[i].inheritedContext = high.context
+        readers[i].inheritedPrecedence = high.precedence
+      } else {
+        readers[i].inheritedContext = readers[i].context
+        readers[i].inheritedPrecedence = readers[i].precedence
+      }
+    }
+  }
+
+  /// Cancelling a waiter can lower or replace every owner's inheritance.
+  /// After a successful cancellation the scheduler should snapshot the owners
+  /// it manages with `ownerState` or `forEachOwner` and apply the result.
   public borrowing func cancel(_ ticket: RwTicket) -> Bool {
     guard waiters.indices.contains(ticket.slot) else { return false }
     gate.lock()
@@ -278,6 +323,49 @@ public struct KernelRwLock: ~Copyable {
     let serial = waiters[ticket.slot].serial
     waiters[ticket.slot] = RwWaiter()
     waiters[ticket.slot].serial = serial
+    refreshInheritanceLocked()
     return true
+  }
+
+  /// Snapshot one current owner's scheduling inheritance. Owner state can
+  /// change after the snapshot; this is the cancellation/timeout handshake,
+  /// not a substitute for the scheduler's ownership tracking.
+  public borrowing func ownerState(thread: UInt64) -> RwOwnerState? {
+    gate.lock()
+    defer { gate.unlock() }
+    if state.pointee.writerThread == thread && thread != 0 {
+      return RwOwnerState(
+        thread: thread, context: state.pointee.writerContext,
+        basePrecedence: state.pointee.writerPrecedence,
+        inheritedContext: state.pointee.writerInheritedContext,
+        inheritedPrecedence: state.pointee.writerInheritedPrecedence)
+    }
+    guard let slot = readerIndex(thread) else { return nil }
+    return RwOwnerState(
+      thread: thread, context: readers[slot].context,
+      basePrecedence: readers[slot].precedence,
+      inheritedContext: readers[slot].inheritedContext,
+      inheritedPrecedence: readers[slot].inheritedPrecedence)
+  }
+
+  /// Visit every current owner while the lock gate is held. The visitor must
+  /// not re-enter this lock, sleep, fault or allocate in the kernel path.
+  public borrowing func forEachOwner(_ visit: (RwOwnerState) -> Void) {
+    gate.lock()
+    defer { gate.unlock() }
+    if state.pointee.writerThread != 0 {
+      visit(RwOwnerState(
+        thread: state.pointee.writerThread, context: state.pointee.writerContext,
+        basePrecedence: state.pointee.writerPrecedence,
+        inheritedContext: state.pointee.writerInheritedContext,
+        inheritedPrecedence: state.pointee.writerInheritedPrecedence))
+    }
+    for i in readers.indices where readers[i].active {
+      visit(RwOwnerState(
+        thread: readers[i].thread, context: readers[i].context,
+        basePrecedence: readers[i].precedence,
+        inheritedContext: readers[i].inheritedContext,
+        inheritedPrecedence: readers[i].inheritedPrecedence))
+    }
   }
 }
