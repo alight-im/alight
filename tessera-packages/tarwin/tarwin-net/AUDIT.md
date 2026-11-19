@@ -35,6 +35,12 @@ within each section.
    samples, loss and timeout signals, produces pacing rate and congestion
    window, and NetPump feeds that rate into departure-time pacing.
 
+Ordinary active and passive worker TCP opens use a four-microsecond clock
+plus an HMAC-SHA256 tuple offset keyed from the worker's injected entropy,
+replacing predictable koid-derived active sequence numbers. Lower-level
+connection and join APIs still require their callers to supply an ISS;
+quiet-time policy across worker generations remains a composition concern.
+
 ### Boundaries that stand (documented, deliberate)
 
 5. Neighbor discovery is resolution-only: no neighbor-unreachability

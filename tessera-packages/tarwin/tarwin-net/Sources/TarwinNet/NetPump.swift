@@ -803,17 +803,19 @@ public final class NetPump {
   /// listener in registration order. Promotion inserts the established
   /// connection into the table and reports new streams through `accept`.
   /// An automatically attached MP_JOIN remains internal to its session.
-  /// `initial` is the caller's unpredictable-ISS entropy source.
+  /// `initialForPath`, when supplied, chooses an ISS for the exact tuple;
+  /// otherwise `initial` supplies the caller's unpredictable ISS.
   @discardableResult
   public func inputListening(
     _ segment: TcpSegment, path: TcpPath, interface: UInt64, epoch: UInt64, at now: UInt64,
-    permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?), canPromote: () -> Bool,
+    permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
+    initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
     accept: (UInt64, UInt64) -> Void, publish: (NetEgress) -> Bool
   ) -> Bool {
     for (id, box) in listeners.sorted(by: { $0.key < $1.key }) {
       let result = box.listener.input(
         segment, path: path, interface: interface, epoch: epoch, at: now,
-        permit: permit, initial: initial, canPromote: canPromote,
+        permit: permit, initial: { initialForPath?(path) ?? initial() }, canPromote: canPromote,
         emit: { p, bytes in
           self.emitPacket(id, now, self.flow(of: p), false, bytes, publish)
         })
@@ -1367,7 +1369,8 @@ public final class NetPump {
   @discardableResult
   public func drainLoopback(
     interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
-    permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?), canPromote: () -> Bool,
+    permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
+    initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
     accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
     publish: (NetEgress) -> Bool
   ) -> Int {
@@ -1379,7 +1382,8 @@ public final class NetPump {
       let frame = loopbackQueue.removeFirst()
       _ = inputWire(
         frame, interface: interface, epoch: epoch, mtu: mtu, at: now,
-        permit: permit, initial: initial, canPromote: canPromote, accept: accept,
+        permit: permit, initial: initial, initialForPath: initialForPath,
+        canPromote: canPromote, accept: accept,
         datagramPermit: datagramPermit, publish: publish, looped: true)
       count += 1
     }
@@ -1394,7 +1398,8 @@ public final class NetPump {
   @discardableResult
   public func inputWire(
     _ packet: [UInt8], interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
-    permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?), canPromote: () -> Bool,
+    permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
+    initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
     accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
     publish: (NetEgress) -> Bool, looped: Bool = false
   ) -> WireInput {
@@ -1440,7 +1445,8 @@ public final class NetPump {
       else { return .undeliverable }
       let listening = inputListening(
         segment, path: path, interface: UInt64(interface), epoch: epoch, at: now,
-        permit: permit, initial: initial, canPromote: canPromote, accept: accept,
+        permit: permit, initial: initial, initialForPath: initialForPath,
+        canPromote: canPromote, accept: accept,
         publish: publish)
       if listening { return .listener }
       // No connection, no listener: RFC 793 §3.4 reset, paced like all
