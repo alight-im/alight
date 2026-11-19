@@ -80,3 +80,14 @@ import Testing
   }
   #expect(finished.physical == root && !finished.sv57)
 }
+
+@Test func hfenceGvmaOperands() {
+  let gpa: UInt64 = 1 << 20
+  let ops = rvHfenceGvmaOperands(gpa: gpa, vmid: 3)
+  #expect(ops?.rs1 == gpa && ops?.rs2 == 3)
+  let all = rvHfenceGvmaOperands(gpa: 0, vmid: 0)
+  #expect(all?.rs1 == 0 && all?.rs2 == 0)
+  #expect(rvHfenceGvmaOperands(gpa: gpa + 1, vmid: 3) == nil)
+  #expect(rvHfenceGvmaOperands(gpa: 0, vmid: 3) == nil)
+  #expect(rvHfenceGvmaOperands(gpa: UInt64(1) << 50, vmid: 3) == nil)
+}
