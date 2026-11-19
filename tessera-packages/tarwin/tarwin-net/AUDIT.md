@@ -69,7 +69,9 @@ within each section.
    A sole subflow now requests checksum fallback with an MP_FAIL ACK carrying
    the exact failing DSN. Remaining: MP_FAIL retransmission and the rest of
    the single-subflow infinite-mapping exchange, including reverse-direction
-   MP_FAIL handling.
+   MP_FAIL handling. A joined subflow whose data is acknowledged without
+   DSS before confirmation is removed from scheduling and closed with a
+   retryable middlebox-interference MP_TCPRST.
 9. RACK-TLP is integrated, but timestamp freshness is not tracked when
    feeding AccECN feedback (conservative: feedback on pure duplicate ACKs is
    ignored). Prague alpha may lag on dupack-heavy loss patterns.

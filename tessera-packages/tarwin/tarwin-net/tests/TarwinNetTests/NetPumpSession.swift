@@ -176,6 +176,32 @@ final class NetPumpSessionTests: XCTestCase {
     XCTAssertEqual(pump.state(of: id), .established)
   }
 
+  func testJoinedSubflowStrippingResetPrecedesOrdinaryOutput() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
+    let session = pump.addSession(
+      MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 1))
+    XCTAssertTrue(pump.attachSubflow(session: session, connection: id, subflow: 2, mss: 1000))
+    XCTAssertTrue(pump.writeSession(session, [UInt8](repeating: 7, count: 100)[...]))
+    XCTAssertEqual(pump.serviceSession(session, at: 3) { _ in true }, 100)
+    let stripped = tcpSegment(wire(71, [], flags: 16, ack: 1101, window: 60000))!
+    XCTAssertTrue(pump.input(stripped, at: 5))
+    var attempts: [[UInt8]] = []
+    XCTAssertFalse(pump.pump(id, at: 6) {
+      attempts.append($0.bytes)
+      return false
+    })
+    XCTAssertEqual(attempts.count, 1)
+    let attempted = tcpSegment(attempts[0])!
+    XCTAssertTrue(attempted.flags & 4 != 0)
+    XCTAssertTrue(attempted.options.multipath.contains { $0.subtype == 8 })
+    XCTAssertEqual(pump.sessionConnections(session), [id])
+    let sink = Sink()
+    XCTAssertTrue(pump.pump(id, at: 7) { sink.publish($0) })
+    XCTAssertEqual(pump.state(of: id), .reset)
+    XCTAssertTrue(pump.sessionConnections(session).isEmpty)
+  }
+
   func testRemovingConnectionDetachesSessionSubflow() {
     let pump = NetPump(capacity: 4)
     guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
