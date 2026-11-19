@@ -209,7 +209,7 @@ Update at sequence 683 — the copy-mode ceiling is reached, deliberately:
   lifecycle. Receive counts payload bytes; send counts wire bytes held in
   egress or cork state. Stream buffer resizing stays Unsupported honestly —
   window scaling is fixed at handshake and resizing is mechanism the backend
-  lacks; TcpFastOpen, DualStack likewise (no mechanism).
+  lacks; DualStack likewise (no mechanism). TcpFastOpen now has RFC wire parsing and cookie authority primitives, but remains endpoint-unsupported until SYN-data handshake integration exists.
 
 Update at sequence 699 — readiness and cancellation closed:
 
