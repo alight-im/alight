@@ -56,6 +56,11 @@ public protocol MemoryCallContext: AnyObject {
   /// objects have no user handle; false leaves the internal record live so a
   /// later serialized cleanup can retry rather than leaking it silently.
   func destroyMemoryObject(_ object: MemoryObjectHandle) -> Bool
+  /// Decommit with the composition's pager and backing ownership, when
+  /// available. The composition must revoke published translations before
+  /// releasing backing. A failure must not silently substitute file
+  /// contents for the required zeroed pages.
+  func decommitMemoryObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool
   /// Retire a pinned object after use.
   func retire(_ object: UnsafePointer<ObjectHeader>)
   /// Run body with the caller's user address space. The space is owned by
@@ -67,6 +72,12 @@ public protocol MemoryCallContext: AnyObject {
   func objectRangeIsMapped(_ object: MemoryObjectHandle, offset: UInt64, length: UInt64) -> Bool
   /// The serialized memory composition state.
   var memory: MemoryComposition { get }
+}
+
+extension MemoryCallContext {
+  public func decommitMemoryObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
+    memory.objects.decommit(object, pageRange: pageRange)
+  }
 }
 
 /// The memory worker's composition state: the object space, the koid→object
@@ -1182,7 +1193,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         if commit {
           ok = self.context.memory.objects.commit(object, pageRange: firstPage..<lastPage)
         } else {
-          ok = self.context.memory.objects.decommit(object, pageRange: firstPage..<lastPage)
+          ok = self.context.decommitMemoryObject(object, pageRange: firstPage..<lastPage)
         }
         if !ok { failure = commit ? 30 : 1 }
         cursor = overlapEnd

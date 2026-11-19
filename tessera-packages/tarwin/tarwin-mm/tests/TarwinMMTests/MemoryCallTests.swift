@@ -26,6 +26,9 @@ private final class MockMemoryContext: MemoryCallContext {
   var destroyedObjects: [MemoryObjectHandle] = []
   var destroyFailuresRemaining = 0
   var returnInvalidMintedKoid = false
+  var pinFilePage: FilePagePin?
+  var unpinFilePage: FilePageUnpin?
+  var upgradeFilePage: FilePageUpgrade?
 
   func setup() {
     let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 16)
@@ -119,6 +122,15 @@ private final class MockMemoryContext: MemoryCallContext {
       return false
     }
     return memory.objects.destroy(object)
+  }
+
+  func decommitMemoryObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
+    guard let pinFilePage, let unpinFilePage, let upgradeFilePage else {
+      return memory.objects.decommit(object, pageRange: pageRange)
+    }
+    return memory.objects.decommit(
+      object, pageRange: pageRange, pinFilePage: pinFilePage,
+      unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
   }
 
   func retire(_ object: UnsafePointer<ObjectHeader>) {}
@@ -1444,13 +1456,17 @@ final class MemoryCallTests: XCTestCase {
     }
     var ledger = SwapLedger(slots: swapSlots)
     var releasedLeases: [UInt64] = []
+    var releasedDirty: [Bool] = []
     let pin: FilePagePin = { object, offset, validBytes, pageSize, write in
       guard object == 77, offset == 4096, validBytes == 4096, pageSize == 4096, !write else {
         return FilePageLease(token: 0, physical: 0)
       }
       return FilePageLease(token: 1, physical: UInt64(UInt(bitPattern: frame)))
     }
-    let unpin: FilePageUnpin = { token, _ in releasedLeases.append(token) }
+    let unpin: FilePageUnpin = { token, dirty in
+      releasedLeases.append(token)
+      releasedDirty.append(dirty)
+    }
     let fault = context.memory.objects.resolveFault(
       state.object, page: 1, writable: false, frameScratch: frameScratch,
       compressedPool: &pool, ledger: &ledger, key: key, swapInput: { _ in nil },
@@ -1460,9 +1476,15 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryCommit, [floor, 4096]).status, 0)
     XCTAssertEqual(context.memory.objects.committedBytes(state.object, pageRange: 1..<2), 4096)
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryDecommit, [floor, 4096]).status, syscallStatus(1, 1))
-    XCTAssertEqual(context.memory.objects.markPurgeable(state.object, volatile: true), true)
-    XCTAssertEqual(context.memory.objects.discardVolatile(state.object, unpinFilePage: unpin), 1)
+    context.pinFilePage = pin
+    context.unpinFilePage = unpin
+    context.upgradeFilePage = { token in
+      FilePageLease(token: token, physical: UInt64(UInt(bitPattern: frame)))
+    }
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryDecommit, [floor, 4096]).status, 0)
+    XCTAssertEqual(frame.load(as: UInt8.self), 0)
     XCTAssertEqual(releasedLeases, [1])
+    XCTAssertEqual(releasedDirty, [true])
 
     // The mapping offset is the file offset supplied by the caller.
     let queryAddress = floor

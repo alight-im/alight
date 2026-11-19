@@ -2364,6 +2364,59 @@ public struct MemoryObjectSpace: ~Copyable {
     return true
   }
 
+  /// Decommit with a pager capable of obtaining and releasing writable file
+  /// leases. Shared file pages are zeroed through those leases before they
+  /// are released; private pages become anonymous zero holes. The caller
+  /// must first revoke published translations to the affected backing.
+  public borrowing func decommit(
+    _ handle: MemoryObjectHandle, pageRange: Range<Int>,
+    pinFilePage: @escaping FilePagePin, unpinFilePage: @escaping FilePageUnpin,
+    upgradeFilePage: @escaping FilePageUpgrade
+  ) -> Bool {
+    guard let object = objectIndex(handle), permitsWriting(handle, pageRange: pageRange),
+      pageRange.lowerBound >= 0, pageRange.upperBound <= objects[object].pages,
+      pageRange.lowerBound < pageRange.upperBound
+    else { return false }
+    for page in pageRange {
+      guard let location = backingLocation(object, page: page),
+        objects[location.object].kind != .contiguous, objects[location.object].kind != .physical
+      else { return false }
+      let entry = entries[location.index]
+      guard entry.compressed == nil, entry.swapSlot < 0,
+        entry.page < 0 || pages[entry.page].pins == 0
+      else { return false }
+      if objects[location.object].kind == .file && entry.page >= 0 { return false }
+    }
+    if leaseBlocking(object, pageRange: pageRange, unpinFilePage: unpinFilePage) { return false }
+    // Acquire all exclusive file leases before changing any contents.
+    for page in pageRange {
+      guard let location = backingLocation(object, page: page) else { return false }
+      if objects[location.object].kind == .file {
+        guard prepareFileAccess(
+          location.object, page: location.page, write: true, pinFilePage: pinFilePage,
+          unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
+        else { return false }
+      }
+    }
+    for page in pageRange {
+      guard let location = backingLocation(object, page: page) else { return false }
+      if objects[location.object].kind == .file {
+        let index = location.index
+        leasePointer(entries[index].leasePhysical).initializeMemory(
+          as: UInt8.self, repeating: 0, count: pageSize)
+        entries[index].leaseDirty = true
+      }
+    }
+    releaseLeases(object, pageRange: pageRange, unpinFilePage: unpinFilePage)
+    for page in pageRange {
+      guard let location = backingLocation(object, page: page) else { return false }
+      let index = location.index
+      if entries[index].page >= 0 { releasePage(entries[index].page) }
+      entries[index] = decommittedPage(location.object)
+    }
+    return true
+  }
+
   /// Decommit a range that may contain compressed pages. Every compressed
   /// reference is first validated; only after validation are resident pages
   /// and compressed references released.
