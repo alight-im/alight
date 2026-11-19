@@ -190,6 +190,20 @@ final class MptcpDataTests: XCTestCase {
     XCTAssertEqual(r.ack, 1005)
   }
 
+  func testDiscardHeldAcrossWrapDropsSuffixAndFin() {
+    var plane = MpReceivePlane(idsn: UInt64.max - 2)
+    _ = collect(&plane, dsn: UInt64.max, [3, 4], fin: true)
+    plane.discardHeld(from: 0)
+    let prefix = collect(&plane, dsn: UInt64.max - 2, [1, 2])
+    XCTAssertEqual(prefix.delivered, [1, 2, 3])
+    XCTAssertEqual(prefix.ack, 0)
+    XCTAssertFalse(prefix.completed)
+    let retry = collect(&plane, dsn: 0, [4], fin: true)
+    XCTAssertEqual(retry.delivered, [4])
+    XCTAssertEqual(retry.ack, 2)
+    XCTAssertTrue(retry.completed)
+  }
+
   func testReceiveOverlapFirstCopyWins() {
     var plane = MpReceivePlane(idsn: 1000)
     // The same sequence space arrives on two subflows with different

@@ -271,6 +271,7 @@ public struct MpPipe {
     }
     if var machine = integrity[id] {
       for failure in connection.drainMultipathChecksumFailures() {
+        plane.discardHeld(from: failure)
         // RFC 8684 §3.7: contiguous single-subflow failure enters the
         // infinite-mapping fallback exchange; multi-subflow failure must
         // close the affected subflow with a RST carrying MP_FAIL at the
