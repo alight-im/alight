@@ -169,12 +169,34 @@ public struct ToolCall: Codable, Sendable, Equatable {
   public var name: String
   /// The parsed JSON arguments selected by the model.
   public var input: JSONValue
+  /// Why the model's argument text could not be read, nil when it could:
+  /// typically output cut off mid-call by the token limit. The call is kept
+  /// (with empty `input`) so the agent can answer the model with this error
+  /// and let it try again, instead of the whole response failing.
+  public var inputError: String?
 
-  /// Creates a tool call with parsed arguments.
-  public init(id: String, name: String, input: JSONValue) {
+  /// Creates a tool call with parsed arguments, or with the error that kept
+  /// them from being read.
+  public init(id: String, name: String, input: JSONValue, inputError: String? = nil) {
     self.id = id
     self.name = name
     self.input = input
+    self.inputError = inputError
+  }
+
+  /// A call from the model's raw argument text: parsed, or kept with empty
+  /// input and ``inputError`` when the text is not valid JSON (usually output
+  /// cut off by the token limit), so one bad call never fails the response.
+  public init(id: String, name: String, arguments: String) {
+    do {
+      self.init(id: id, name: name, input: try JSONValue.parse(Data((arguments.isEmpty ? "{}" : arguments).utf8)))
+    } catch {
+      self.init(
+        id: id, name: name, input: .object([:]),
+        inputError: "The arguments of this \(name) call were not valid JSON (\(arguments.utf8.count) bytes, "
+          + "probably cut off by the output limit): \(error.localizedDescription). Nothing ran. "
+          + "Call it again with smaller arguments, splitting the work across calls if needed.")
+    }
   }
 }
 

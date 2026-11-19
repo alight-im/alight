@@ -788,6 +788,16 @@ final class LoaderRecordTests: XCTestCase {
     XCTAssertFalse(apply(ElfMachine.aarch64), "AArch64 requires process-key signing")
     XCTAssertEqual(word(), 0x20)
     XCTAssertFalse(apply(0), "unknown machine")
+    var misaligned = serialized
+    misaligned[directory[.authenticated].bytes.lowerBound] = 0x41
+    let before = memory
+    XCTAssertFalse(misaligned.withUnsafeBytes { section in
+      memory.withUnsafeMutableBytes {
+        applyPlainAuthenticatedRelocations(
+          directory, section: section, memory: $0, imageBase: 0x1000, machine: ElfMachine.x64)
+      }
+    })
+    XCTAssertEqual(memory, before)
   }
 
   func testTruncatedOrExtendedRecords() {
