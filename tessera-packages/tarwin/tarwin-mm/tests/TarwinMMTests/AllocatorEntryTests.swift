@@ -77,10 +77,36 @@ private func withArenaAndTable(
     }
     let uniqueRetain = table.retain(unique)
     #expect(!uniqueRetain)
-    let uniqueFreed = table.free(unique, heap: &heap)
+    let uniqueCanFree = heap.canFree(unique)
+    #expect(uniqueCanFree)
+    var uniqueDestroyed = 0
+    let foreignMemory = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer { foreignMemory.deallocate() }
+    var foreignSlabs = [HeapSlab](repeating: HeapSlab(), count: 1)
+    foreignSlabs.withUnsafeMutableBufferPointer { foreignSlabBuffer in
+      let foreignRaw = UnsafeMutableRawBufferPointer(start: foreignMemory, count: 4096)
+      guard var foreignHeap = HeapArena(
+        storage: foreignRaw, metadata: foreignSlabBuffer, policy: .noHardwareTags)
+      else {
+        Issue.record("foreign arena setup")
+        return
+      }
+      let wrongBackingFree = table.free(unique, heap: &foreignHeap, destroy: { _ in
+        uniqueDestroyed += 1
+      })
+      #expect(!wrongBackingFree)
+      #expect(uniqueDestroyed == 0)
+    }
+    let uniqueFreed = table.free(unique, heap: &heap, destroy: { pointer in
+      if pointer == unique { uniqueDestroyed += 1 }
+    })
     #expect(uniqueFreed)
-    let uniqueDoubleFree = table.free(unique, heap: &heap)
+    #expect(uniqueDestroyed == 1)
+    let uniqueDoubleFree = table.free(unique, heap: &heap, destroy: { _ in uniqueDestroyed += 1 })
     #expect(!uniqueDoubleFree)
+    #expect(uniqueDestroyed == 1)
+    let freedUniqueCanFree = heap.canFree(unique)
+    #expect(!freedUniqueCanFree)
   }
 }
 
@@ -114,8 +140,10 @@ private func withArenaAndTable(
       })
     #expect(failed == nil)
     #expect(reclaimCalls == 0)
-    let grownFreed = table.free(grown, heap: &heap)
+    var rawDestroyed = 0
+    let grownFreed = table.free(grown, heap: &heap, destroy: { _ in rawDestroyed += 1 })
     #expect(grownFreed)
+    #expect(rawDestroyed == 0)
   }
 }
 

@@ -155,6 +155,30 @@ public struct HeapArena: ~Copyable {
     return nil
   }
 
+  /// Validate that exactly this live slot can be returned through `free`.
+  /// Ownership prevalidation lets object-entry destruction run before the
+  /// zeroing free without exposing a destroyed object to a wrong-heap failure.
+  public borrowing func canFree(_ ptr: UnsafeMutableRawPointer) -> Bool {
+    let presented = UInt(bitPattern: ptr)
+    let p = policy == .synchronousMTE ? HeapTags.untag(presented) : presented
+    for i in 0..<used where p >= slabs[i].start {
+      let stride = slabs[i].sizeClass
+      let offset = p - slabs[i].start
+      if offset >= UInt(slabs[i].slots) * stride { continue }
+      guard offset & (stride - 1) == 0 else { return false }
+      let slot = Int(offset / stride)
+      let bit = UInt64(1) << slot
+      guard slabs[i].live & bit != 0 else { return false }
+      if policy == .synchronousMTE,
+        !HeapTags.check(presented, expected: readTag(i, slot: slot), mode: .synchronousMTE)
+      {
+        return false
+      }
+      return true
+    }
+    return false
+  }
+
   /// Only a live, exact slot start can be returned. The client has already
   /// destroyed/deinitialized the object and excluded all further accesses.
   @unsafe public mutating func free(_ ptr: UnsafeMutableRawPointer) -> Bool {

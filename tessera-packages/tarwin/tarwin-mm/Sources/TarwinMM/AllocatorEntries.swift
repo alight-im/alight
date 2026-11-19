@@ -284,23 +284,40 @@ public struct AllocatorObjectTable: ~Copyable {
     return objects[i].large
   }
 
-  /// Free raw storage or a consumed unique object. Counted objects are freed
-  /// by the last strong release after their destroy policy runs.
-  public borrowing func free(_ ptr: UnsafeMutableRawPointer, heap: inout HeapArena) -> Bool {
+  /// Free raw storage or destroy a consumed unique object. Counted objects
+  /// are freed by the last strong release after their destroy policy runs.
+  /// Unique destruction runs exactly once before the backing zeroes the bytes;
+  /// exact backing ownership is validated first so a wrong-heap failure cannot
+  /// leave a live but already-destroyed object.
+  public borrowing func free(
+    _ ptr: UnsafeMutableRawPointer, heap: inout HeapArena,
+    destroy: (UnsafeMutableRawPointer) -> Void = { _ in }
+  ) -> Bool {
     guard let i = slotIndex(ptr), objects[i].kind == .raw || objects[i].kind == .unique,
-      objects[i].strong != 0, heap.free(ptr)
+      objects[i].strong != 0
     else { return false }
+    if objects[i].kind == .unique {
+      guard heap.canFree(ptr) else { return false }
+      destroy(ptr)
+    }
+    guard heap.free(ptr) else { return false }
     uncharge(i)
     objects[i] = AllocatorObject()
     return true
   }
 
   public borrowing func free(
-    _ ptr: UnsafeMutableRawPointer, heap: inout HeapArena, large: inout LargeObjectAllocator
+    _ ptr: UnsafeMutableRawPointer, heap: inout HeapArena, large: inout LargeObjectAllocator,
+    destroy: (UnsafeMutableRawPointer) -> Void = { _ in }
   ) -> Bool {
     guard let i = slotIndex(ptr), objects[i].kind == .raw || objects[i].kind == .unique,
       objects[i].strong != 0
     else { return false }
+    if objects[i].kind == .unique {
+      let owned = objects[i].large ? large.canFree(ptr) : heap.canFree(ptr)
+      guard owned else { return false }
+      destroy(ptr)
+    }
     let freed = objects[i].large ? large.free(ptr) : heap.free(ptr)
     guard freed else { return false }
     uncharge(i)
