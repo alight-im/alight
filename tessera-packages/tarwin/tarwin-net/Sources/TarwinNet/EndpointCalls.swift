@@ -147,6 +147,9 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     guard context.worker.createEndpoint(
       koid: minted.koid, family: UInt32(family), proto: UInt32(proto))
     else { return endpointCallError(28) }
+    // §15.2 EndpointOptions: ReuseAddress bit0 permits port sharing when
+    // both endpoints carry it.
+    if options & 1 != 0 { context.worker.setReuseAddress(minted.koid, true) }
     return CallResult(first: minted.handle)
   }
 
@@ -173,6 +176,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       case .wrongState: return endpointCallError(23)
       case .invalidTuple: return endpointCallError(1)
       case .unknownEndpoint, .tableFull: return endpointCallError(2)
+      case .addressInUse: return endpointCallError(63)
       }
     }
   }
@@ -198,6 +202,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       case .wrongState: return endpointCallError(23)
       case .invalidTuple: return endpointCallError(1)
       case .unknownEndpoint, .tableFull: return endpointCallError(2)
+      case .addressInUse: return endpointCallError(63)
       }
     }
   }
@@ -223,6 +228,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         case .wrongState: return endpointCallError(23)
         case .unknownEndpoint: return endpointCallError(2)
         case .denied: return endpointCallError(4)
+        case .addressInUse: return endpointCallError(63)
         case .tableFull, .none: break
         }
         worker.submit(NetWorker.Operation(endpoint: koid, cancel: {
@@ -250,6 +256,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         case .invalidTuple: return endpointCallError(1)
         case .unknownEndpoint: return endpointCallError(2)
         case .tableFull: return endpointCallError(28)
+        case .addressInUse: return endpointCallError(63)
         }
       case .success(let connection):
         // asynchronous completion: poll handshake state per pass until
@@ -883,6 +890,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         case .wrongState: return endpointCallError(23)
         case .invalidTuple: return endpointCallError(1)
         case .unknownEndpoint, .tableFull: return endpointCallError(2)
+      case .addressInUse: return endpointCallError(63)
         }
       }
     }
@@ -894,6 +902,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       case .wrongState: return endpointCallError(23)
       case .invalidTuple: return endpointCallError(1)
       case .unknownEndpoint, .tableFull: return endpointCallError(2)
+      case .addressInUse: return endpointCallError(63)
       }
     }
   }
