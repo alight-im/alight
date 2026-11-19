@@ -759,9 +759,24 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])) else {
       return endpointCallError(1)
     }
-    guard let parsed = decodeOptionValue(UInt32(words[1]), raw) else { return endpointCallError(10) }
     let ctx = context
     let worker = ctx.worker
+    // KeepAlive knobs: 1 enables with the accumulated parameters, 2/3/4
+    // set idle/interval/count in seconds and count. §15.3 values are u32.
+    if (1...4).contains(words[1]), raw.count >= 4 {
+      let value = UInt32(raw[0]) | UInt32(raw[1]) << 8 | UInt32(raw[2]) << 16
+        | UInt32(raw[3]) << 24
+      return withEndpoint(words[0], need: 8) { koid in
+        switch worker.setKeepAliveKnob(koid, knob: UInt32(words[1]), value: value) {
+        case .none: return CallResult()
+        case .denied: return endpointCallError(4)
+        case .wrongState: return endpointCallError(23)
+        case .invalidTuple: return endpointCallError(1)
+        case .unknownEndpoint, .tableFull: return endpointCallError(2)
+        }
+      }
+    }
+    guard let parsed = decodeOptionValue(UInt32(words[1]), raw) else { return endpointCallError(10) }
     return withEndpoint(words[0], need: 8) { koid in
       switch worker.setEndpointOption(koid, parsed) {
       case .none: return CallResult()
