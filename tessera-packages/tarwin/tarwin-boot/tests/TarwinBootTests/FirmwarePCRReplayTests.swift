@@ -1,4 +1,5 @@
 @testable import TarwinBoot
+import Foundation
 import Testing
 
 @available(macOS 26, *)
@@ -48,6 +49,25 @@ private func logEvent(_ pcr: UInt32, _ label: String, _ digest: UInt8, type: UIn
   ]
   [UInt8]().withUnsafeBytes { #expect(bytes(firmwareSHA256($0)) == emptyExpect) }
   Array("abc".utf8).withUnsafeBytes { #expect(bytes(firmwareSHA256($0)) == abcExpect) }
+}
+
+@available(macOS 26, *)
+@Test func sha256HandlesBlockBoundariesAndLargeBootSets() {
+  let vectors: [(Int, String)] = [
+    (55, "463eb28e72f82e0a96c0a4cc53690c571281131f672aa229e0d45ae59b598b59"),
+    (56, "da2ae4d6b36748f2a318f23e7ab1dfdf45acdc9d049bd80e59de82a60895f562"),
+    (63, "29af2686fd53374a36b0846694cc342177e428d1647515f078784d69cdb9e488"),
+    (64, "fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108"),
+    (65, "4bfd2c8b6f1eec7a2afeb48b934ee4b2694182027e6d0fc075074f2fabb31781"),
+    (1000, "4e4c294b331f7a2099a379bec34b9f9fc03dc46ab465d998f4d683da53487e6d"),
+    (1 << 20, "631b84027d6b9e52b539c4e8373622d23032dfadc64d60af87339c9037e4f769"),
+  ]
+  for (length, expected) in vectors {
+    let input = (0..<length).map { UInt8($0 % 251) }
+    let digest = input.withUnsafeBytes { firmwareSHA256($0) }
+    let actual = (0..<32).map { String(format: "%02x", digest[$0]) }.joined()
+    #expect(actual == expected, "SHA-256 input length \(length)")
+  }
 }
 
 @available(macOS 26, *)
