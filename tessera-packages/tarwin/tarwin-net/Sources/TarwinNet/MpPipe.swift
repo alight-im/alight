@@ -57,8 +57,13 @@ public struct MpPipe {
   private var outboundFastCloseResets: Set<UInt64> = []
   /// Valid peer advertisements awaiting their ADD_ADDR echo.
   private var addressEchoes: [[UInt8]] = []
-  /// Peer IDs associated with attached subflows, and paths awaiting probes.
+  /// Peer/local IDs associated with attached subflows, and paths awaiting probes.
   private var subflowPeerIds: [UInt64: UInt8] = [:]
+  private var subflowLocalIds: [UInt64: UInt8] = [:]
+  /// Live subflows being closed because their local address was withdrawn.
+  /// They are removed from new scheduling immediately but drain any already
+  /// assigned chunk before the required ordinary TCP FIN.
+  private var withdrawalClosures: Set<UInt64> = []
   private enum RemovalProbe {
     case owed
     case awaiting(deadline: UInt64, interval: UInt64, attempts: UInt8, activity: UInt64)
@@ -112,7 +117,21 @@ public struct MpPipe {
   mutating func attachSessionSubflow(_ subflow: MpSession.Subflow, id: UInt64) -> Bool {
     guard session.attach(subflow) else { return false }
     if let peerId = subflow.remoteAddressId { subflowPeerIds[id] = peerId }
+    if let localId = subflow.localAddressId { subflowLocalIds[id] = localId }
     return true
+  }
+  /// Begin local withdrawal of every subflow using one of the removed
+  /// address IDs. Scheduler membership ends immediately so no new mapping
+  /// uses the dying path; failure semantics stay deferred until TCP itself
+  /// proves the close cannot complete.
+  mutating func withdrawLocalAddresses(_ ids: Set<UInt8>) -> Set<UInt64> {
+    var affected: Set<UInt64> = []
+    for (subflow, localId) in subflowLocalIds where ids.contains(localId) && hasSubflow(subflow) {
+      affected.insert(subflow)
+      withdrawalClosures.insert(subflow)
+      scheduler.removeSubflow(subflow)
+    }
+    return affected
   }
   mutating func detachSessionSubflow(path: TcpPath) {
     _ = session.detach(
@@ -143,6 +162,8 @@ public struct MpPipe {
     fastCloseResets.remove(id)
     outboundFastCloseResets.remove(id)
     subflowPeerIds.removeValue(forKey: id)
+    subflowLocalIds.removeValue(forKey: id)
+    withdrawalClosures.remove(id)
     removalProbes.removeValue(forKey: id)
     scheduler.removeSubflow(id)
     scheduler.subflowFailed(id)
@@ -158,6 +179,7 @@ public struct MpPipe {
       || protocolResets.contains(id)
       || fastCloseResets.contains(id)
       || outboundFastCloseResets.contains(id)
+      || withdrawalClosures.contains(id)
       || isRemovalProbeOwed(id)
       || isRemovalResetOwed(id)
       || !addressEchoes.isEmpty
@@ -341,6 +363,11 @@ public struct MpPipe {
     if let echo = addressEchoes.first {
       guard connection.sendMultipathControl(body: echo, at: now, emit: emit) else { return 0 }
       addressEchoes.removeFirst()
+      return 0
+    }
+    if withdrawalClosures.contains(id), pending[id] == nil {
+      guard connection.finish(at: now, emit: emit) else { return 0 }
+      withdrawalClosures.remove(id)
       return 0
     }
     if initialSubflow == id, !connection.needsInitialCapableData {

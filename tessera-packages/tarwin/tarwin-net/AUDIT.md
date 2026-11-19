@@ -103,14 +103,15 @@ quiet-time policy across worker generations remains a composition concern.
    REMOVE_ADDR. Initial and joined subflows retain both wire address IDs
    and observed peer addresses, including distinct NAT-visible addresses;
    ADD_ADDR reserved flags are ignored on receipt; valid advertisements
-   are retained by peer ID and receive retryable echoes. REMOVE_ADDR ignores
-   unknown IDs, withdraws known addresses without closing live paths, and
-   blocks new joins unless a live ID confirms the exact target. Retryable
-   TCP probes validate activity on affected paths. Three unanswered probes
-   lead to a retryable ordinary TCP RST and local subflow cleanup; valid
-   peer activity before that publication cancels closure. Sender-side
-   withdrawal still emits the option without terminating affected local
-   subflows.
+   are retained by peer ID and receive retryable echoes. Peer REMOVE_ADDR
+   ignores unknown IDs, withdraws known peer addresses without closing
+   live paths, and blocks new joins unless a live ID confirms the exact
+   target. Retryable TCP probes validate activity on affected paths.
+   Three unanswered probes lead to a retryable ordinary TCP RST and local
+   subflow cleanup; valid peer activity before that publication cancels
+   closure. Sender-side withdrawal removes affected local subflows from
+   new scheduling, drains already assigned data, and closes live paths
+   with retryable ordinary FIN.
    Lower-level listeners with custom join policy must supply their
    own nonce and address-ID discipline. A backpressured
    mapping arms a retry deadline; if its unpublished slice no longer fits

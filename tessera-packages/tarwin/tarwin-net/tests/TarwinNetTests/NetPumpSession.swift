@@ -1828,6 +1828,15 @@ final class NetPumpAddressTests: XCTestCase {
     while options.count % 4 != 0 { options.append(1) }
     let synAck = tcpSegment(wire(70, [], flags: 18, options: options, ack: 1001, window: 60000))!
     XCTAssertTrue(pump.input(synAck, at: 1))
+    _ = pump.pump(id, at: 2) { e in sink.publish(e) }
+    let confirmation = DssOption(
+      dataAck: mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1,
+      dataSequence: nil, subflowSequence: nil, dataLevelLength: nil, checksum: nil, dataFin: false
+    ).encode(ack64: true, dsn64: false)
+    options = [30, UInt8(2 + confirmation.count)] + confirmation
+    while options.count % 4 != 0 { options.append(1) }
+    let ack = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(pump.input(ack, at: 2))
     guard let session = pump.sessionFor(connection: id) else { return nil }
     return (id, session)
   }
@@ -1874,6 +1883,78 @@ final class NetPumpAddressTests: XCTestCase {
       let decoded = MpRemoveAddr.decode(opt.body[...])
     else { return XCTFail("no REMOVE_ADDR on wire") }
     XCTAssertEqual(decoded.addressIds, [3, 4])
+  }
+
+  func testRemoveAddressClosesAffectedLiveSubflowWithFin() {
+    let pump = NetPump(capacity: 4)
+    pump.automaticSessions = true
+    guard let (id, session) = boundSession(pump) else { return XCTFail("no session") }
+    let sink = Sink()
+    XCTAssertTrue(pump.removeAddress(session: session, ids: [0], at: 5) { e in sink.publish(e) })
+    let segments = sink.packets.compactMap { tcpSegment($0.bytes) }
+    guard let removal = segments.first(where: {
+      $0.options.multipath.contains { $0.subtype == 4 }
+    }), let fin = segments.last
+    else { return XCTFail("missing REMOVE_ADDR or FIN") }
+    XCTAssertTrue(fin.flags & 1 != 0)
+    XCTAssertFalse(fin.flags & 4 != 0)
+    XCTAssertEqual(fin.sequence, removal.sequence)
+    XCTAssertEqual(pump.state(of: id), .finWait1)
+    XCTAssertEqual(pump.sessionSubflows(session).count, 1)
+  }
+
+  func testRemoveAddressDoesNotCloseUnaffectedSubflow() {
+    let pump = NetPump(capacity: 4)
+    pump.automaticSessions = true
+    guard let (id, session) = boundSession(pump) else { return XCTFail("no session") }
+    let sink = Sink()
+    XCTAssertTrue(pump.removeAddress(session: session, ids: [3], at: 5) { e in sink.publish(e) })
+    XCTAssertFalse(sink.packets.compactMap { tcpSegment($0.bytes) }.contains { $0.flags & 1 != 0 })
+    XCTAssertEqual(pump.state(of: id), .established)
+  }
+
+  func testRemoveAddressFinRetriesAfterBackpressure() {
+    let pump = NetPump(capacity: 4)
+    pump.automaticSessions = true
+    guard let (id, session) = boundSession(pump) else { return XCTFail("no session") }
+    XCTAssertFalse(pump.removeAddress(session: session, ids: [0], at: 5) { _ in false })
+    XCTAssertEqual(pump.state(of: id), .established)
+    let sink = Sink()
+    _ = pump.serviceSession(session, at: 6) { e in sink.publish(e) }
+    guard let fin = sink.packets.compactMap({ tcpSegment($0.bytes) }).last
+    else { return XCTFail("no retry output") }
+    XCTAssertTrue(fin.flags & 1 != 0)
+    XCTAssertEqual(pump.state(of: id), .finWait1)
+  }
+
+  func testRemoveAddressStopsNewDataOnWithdrawnSubflow() {
+    let pump = NetPump(capacity: 4)
+    pump.automaticSessions = true
+    guard let (id, session) = boundSession(pump) else { return XCTFail("no session") }
+    XCTAssertTrue(pump.writeSession(session, [1, 2, 3][...]))
+    let sink = Sink()
+    XCTAssertTrue(pump.removeAddress(session: session, ids: [0], at: 5) { e in sink.publish(e) })
+    let segments = sink.packets.compactMap { tcpSegment($0.bytes) }
+    XCTAssertFalse(segments.contains { !$0.payload.isEmpty })
+    XCTAssertTrue(segments.contains { $0.flags & 1 != 0 })
+    XCTAssertEqual(pump.state(of: id), .finWait1)
+  }
+
+  func testRemoveAddressFlushesAssignedDataBeforeFin() {
+    let pump = NetPump(capacity: 4)
+    pump.automaticSessions = true
+    guard let (id, session) = boundSession(pump) else { return XCTFail("no session") }
+    XCTAssertTrue(pump.writeSession(session, [1, 2, 3][...]))
+    _ = pump.serviceSession(session, at: 4) { _ in false }
+    let sink = Sink()
+    XCTAssertTrue(pump.removeAddress(session: session, ids: [0], at: 5) { e in sink.publish(e) })
+    let segments = sink.packets.compactMap { tcpSegment($0.bytes) }
+    guard let data = segments.first(where: { !$0.payload.isEmpty }),
+      let fin = segments.first(where: { $0.flags & 1 != 0 })
+    else { return XCTFail("assigned data or FIN missing") }
+    XCTAssertEqual(Array(data.payload), [1, 2, 3])
+    XCTAssertGreaterThan(fin.sequence, data.sequence)
+    XCTAssertEqual(pump.state(of: id), .finWait1)
   }
 }
 
