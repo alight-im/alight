@@ -42,6 +42,7 @@ public struct MemoryObjectRecord {
   fileprivate var physicalBase: UInt64 = 0
   fileprivate var physicalUse: PhysicalMemoryUse?
   fileprivate var cachePolicy = MemoryCachePolicy.writeBack
+  fileprivate var cachePolicyGeneration: UInt64 = 0
   fileprivate var purge = PurgeState(isVolatile: false, lost: false)
   fileprivate var sealed = false
   fileprivate var fileObject: UInt64 = 0
@@ -1982,10 +1983,21 @@ public struct MemoryObjectSpace: ~Copyable {
   public borrowing func setCachePolicy(
     _ handle: MemoryObjectHandle, policy: MemoryCachePolicy
   ) -> Bool {
-    guard let object = objectIndex(handle), !objects[object].sealed else { return false }
+    guard let object = objectIndex(handle), !objects[object].sealed,
+      objects[object].cachePolicyGeneration != .max
+    else { return false }
     if objects[object].kind == .physical && policy == .writeBack { return false }
     objects[object].cachePolicy = policy
+    objects[object].cachePolicyGeneration += 1
     return true
+  }
+
+  /// Monotonic change evidence for the architecture layer: any successful
+  /// policy mutation increments the generation, so already-published
+  /// translations carrying an older attribute can be invalidated exactly once.
+  public borrowing func cachePolicyGeneration(_ handle: MemoryObjectHandle) -> UInt64? {
+    guard let object = objectIndex(handle) else { return nil }
+    return objects[object].cachePolicyGeneration
   }
 
   public borrowing func markPurgeable(_ handle: MemoryObjectHandle, volatile: Bool) -> Bool? {
