@@ -92,11 +92,20 @@ public struct BootSwapKey: ~Copyable {
   public borrowing func apply(
     bytes: UnsafeMutableBufferPointer<UInt8>, nonce: UnsafeMutableBufferPointer<UInt8>, counter: UInt32
   ) -> Bool {
+    transform(input: UnsafeRawBufferPointer(bytes), output: bytes, nonce: nonce, counter: counter)
+  }
+
+  /// Transform directly into the output so plaintext is never staged there.
+  fileprivate borrowing func transform(
+    input: UnsafeRawBufferPointer, output: UnsafeMutableBufferPointer<UInt8>,
+    nonce: UnsafeMutableBufferPointer<UInt8>, counter: UInt32
+  ) -> Bool {
+    guard input.count == output.count else { return false }
     guard let subkey = subkey(nonce), nonce.count == 24 else { return false }
     var blockCounter = counter
     var offset = 0
-    while offset < bytes.count {
-      guard blockCounter != .max || offset == bytes.count else { return false }
+    while offset < input.count {
+      guard blockCounter != .max || offset == input.count else { return false }
       var state = InlineArray<16, UInt32>(repeating: 0)
       state[0] = 0x6170_7865
       state[1] = 0x3320_646e
@@ -108,10 +117,10 @@ public struct BootSwapKey: ~Copyable {
       state[14] = load32(nonce, 16)
       state[15] = load32(nonce, 20)
       let mixed = chachaRounds(state)
-      let count = min(64, bytes.count - offset)
+      let count = min(64, input.count - offset)
       for i in 0..<count {
         let word = mixed[i / 4] &+ state[i / 4]
-        bytes[offset + i] ^= UInt8((word >> UInt32((i % 4) * 8)) & 255)
+        output[offset + i] = input[offset + i] ^ UInt8((word >> UInt32((i % 4) * 8)) & 255)
       }
       offset += count
       blockCounter &+= 1
@@ -231,19 +240,25 @@ public func swapWriteFrame(
     nonceScratch.count == 24,
     let slot = ledger.publish(
       compressedBytes: compressed.count, logicalBytes: logicalBytes, tagged: tagged,
-      codec: codec),
+      codec: codec)
+  else { return nil }
+  guard
     let nonceValue = ledger.nonce(slot),
     let output = swapOutput(slot),
     output.count >= compressed.count
-  else { return nil }
-  // Fixed-stride backing slots are larger than most frames; exactly the
-  // compressed bytes are copied and encrypted, the stride tail is untouched.
-  let frame = UnsafeMutableBufferPointer(start: output.baseAddress, count: compressed.count)
-  UnsafeMutableRawBufferPointer(start: frame.baseAddress, count: frame.count).copyMemory(from: compressed)
-  guard swapNonceBytes(nonceValue, output: nonceScratch),
-    key.apply(bytes: frame, nonce: nonceScratch, counter: 1)
   else {
-    _ = ledger.retire(slot)
+    let retired = ledger.retire(slot)
+    precondition(retired, "new swap slot must remain owned")
+    return nil
+  }
+  // Fixed-stride backing slots are larger than most frames; encrypt only the
+  // compressed bytes and leave the stride tail untouched.
+  let frame = UnsafeMutableBufferPointer(start: output.baseAddress, count: compressed.count)
+  guard swapNonceBytes(nonceValue, output: nonceScratch),
+    key.transform(input: compressed, output: frame, nonce: nonceScratch, counter: 1)
+  else {
+    let retired = ledger.retire(slot)
+    precondition(retired, "new swap slot must remain owned")
     return nil
   }
   return slot
