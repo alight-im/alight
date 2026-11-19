@@ -30,6 +30,15 @@ public func rvUserPage(_ pa: UInt64, write: Bool, execute: Bool) -> UInt64 {
   rvUserPageCached(pa, write: write, execute: execute, cachePolicy: .writeBack)
 }
 
+/// Whether a published leaf carries exactly the PBMT override a policy
+/// requires. Write-combining and uncached both encode NC, so comparing
+/// encodings rather than decoding overrides keeps the invalidation decision
+/// exact. A leaf without the valid bit is not a translation and never matches.
+public func rvUserLeafMatchesCachePolicy(_ leaf: UInt64, cachePolicy: MemoryCachePolicy) -> Bool {
+  if leaf & 1 == 0 { return false }
+  return (leaf >> 61) & 3 == rvCachePbmt(cachePolicy)
+}
+
 public func rvWalkIndex(_ va: UInt64, levelFromLeaf: UInt8, sv57: Bool) -> UInt64 {
   if levelFromLeaf > 4 || (levelFromLeaf == 4 && !sv57) { return 512 }
   return (va >> (12 + UInt64(levelFromLeaf) * 9)) & 511

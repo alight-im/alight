@@ -28,4 +28,11 @@ import Testing
   #expect((armCacheMair >> 8) & 0xff == 0x00)
   #expect((armCacheMair >> 16) & 0xff == 0x44)
   #expect((armCacheMair >> 24) & 0xff == 0x04)
+  #expect(armUserLeafMatchesCachePolicy(base, cachePolicy: .writeBack))
+  #expect(!armUserLeafMatchesCachePolicy(base, cachePolicy: .device))
+  #expect(armUserLeafMatchesCachePolicy(device, cachePolicy: .device))
+  #expect(armUserLeafMatchesCachePolicy(combining, cachePolicy: .writeCombining))
+  #expect(armUserLeafMatchesCachePolicy(uncached, cachePolicy: .uncached))
+  #expect(!armUserLeafMatchesCachePolicy(uncached, cachePolicy: .writeCombining))
+  #expect(!armUserLeafMatchesCachePolicy(0, cachePolicy: .writeBack))
 }

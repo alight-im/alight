@@ -37,6 +37,17 @@ public func x64UserPage(_ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool)
   x64UserPageCached(pa, paBits: paBits, write: write, execute: execute, cachePolicy: .writeBack)
 }
 
+/// Whether a published 4 KiB leaf carries exactly the PAT index a policy
+/// requires. Comparing encodings rather than decoding memory types keeps the
+/// uncached/device ambiguity out of the invalidation decision: both encode
+/// UC, so either policy matches the same leaf and no false invalidation or
+/// false retention is possible. Large pages carry PAT in bit 12 instead of
+/// bit 7 and are outside this predicate.
+public func x64UserLeafMatchesCachePolicy(_ leaf: UInt64, cachePolicy: MemoryCachePolicy) -> Bool {
+  if leaf & 1 == 0 { return false }
+  return leaf & 0x98 == x64CacheLeafBits(cachePolicy)
+}
+
 public func x64WalkIndex(_ va: UInt64, levelFromLeaf: UInt8, la57: Bool) -> UInt64 {
   if levelFromLeaf > 4 || (levelFromLeaf == 4 && !la57) { return 512 }
   return (va >> (12 + UInt64(levelFromLeaf) * 9)) & 511

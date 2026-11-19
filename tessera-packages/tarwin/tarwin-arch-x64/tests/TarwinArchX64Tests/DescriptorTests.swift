@@ -26,4 +26,11 @@ import Testing
   #expect(x64CachePat & 0xff == 0x06)
   #expect((x64CachePat >> 24) & 0xff == 0x00)
   #expect((x64CachePat >> 48) & 0xff == 0x01)
+  #expect(x64UserLeafMatchesCachePolicy(base, cachePolicy: .writeBack))
+  #expect(!x64UserLeafMatchesCachePolicy(base, cachePolicy: .uncached))
+  #expect(x64UserLeafMatchesCachePolicy(combining, cachePolicy: .writeCombining))
+  #expect(x64UserLeafMatchesCachePolicy(uncached, cachePolicy: .uncached))
+  #expect(x64UserLeafMatchesCachePolicy(uncached, cachePolicy: .device))
+  #expect(!x64UserLeafMatchesCachePolicy(combining, cachePolicy: .uncached))
+  #expect(!x64UserLeafMatchesCachePolicy(0, cachePolicy: .writeBack))
 }

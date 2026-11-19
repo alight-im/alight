@@ -23,4 +23,11 @@ import Testing
   let device = rvUserPageCached(0x2000, write: true, execute: false, cachePolicy: .device)
   #expect(device == base | (UInt64(2) << 61))
   #expect(rvUserPageCached(1, write: true, execute: false, cachePolicy: .device) == 0)
+  #expect(rvUserLeafMatchesCachePolicy(base, cachePolicy: .writeBack))
+  #expect(!rvUserLeafMatchesCachePolicy(base, cachePolicy: .device))
+  #expect(rvUserLeafMatchesCachePolicy(combining, cachePolicy: .writeCombining))
+  #expect(rvUserLeafMatchesCachePolicy(combining, cachePolicy: .uncached))
+  #expect(rvUserLeafMatchesCachePolicy(device, cachePolicy: .device))
+  #expect(!rvUserLeafMatchesCachePolicy(device, cachePolicy: .uncached))
+  #expect(!rvUserLeafMatchesCachePolicy(0, cachePolicy: .writeBack))
 }

@@ -35,6 +35,18 @@ public func armUserPage(_ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool) ->
   armUserPageCached(pa, write: write, execute: execute, lpa2: lpa2, cachePolicy: .writeBack)
 }
 
+/// Whether a published leaf carries exactly the MAIR index a policy requires.
+/// The compare-and-invalidate composition walks published translations after
+/// an object's cache-policy generation changes: a mismatch means the
+/// translation is stale and must be invalidated before any reuse, because
+/// mismatched memory attributes for one physical page are architecturally
+/// unpredictable. Non-leaf or non-memory descriptors are not translations of
+/// object pages and never match.
+public func armUserLeafMatchesCachePolicy(_ leaf: UInt64, cachePolicy: MemoryCachePolicy) -> Bool {
+  if leaf & 3 != 3 { return false }
+  return (leaf >> 2) & 7 == armCacheAttrIndex(cachePolicy)
+}
+
 // 48-bit VA: the first level has one index bit, not the sign-extension bits.
 public func armWalkIndex(_ va: UInt64, level: UInt8) -> UInt64 {
   if level > 3 { return 2048 }
