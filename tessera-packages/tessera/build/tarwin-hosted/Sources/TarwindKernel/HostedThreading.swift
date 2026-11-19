@@ -159,8 +159,12 @@ final class HostedTaskInstance {
     threads.removeValue(forKey: threadID)
     gateThreads.removeValue(forKey: resources.kernelThreadID)
     enroll(trapSites, gateThreads)
-    try? space.unmap(address: resources.mapAddress, size: resources.mapBytes)
-    try? space.unmap(address: resources.region, size: resources.guardBytes)
+    do {
+      try space.unmap(address: resources.mapAddress, size: resources.mapBytes)
+      try space.unmap(address: resources.region, size: resources.guardBytes)
+    } catch {
+      return false
+    }
     return true
   }
 }

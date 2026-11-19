@@ -361,27 +361,62 @@ final class KernelState: @unchecked Sendable {
   /// held. The hosted task first stops the machine thread; only then are the
   /// scheduler slot, termination signal and kernel-owned object reference
   /// released. User handles keep the object alive for inspection.
-  func exitThread(_ thread: UInt64, code: Int64) {
+  @discardableResult
+  func exitThread(_ thread: UInt64, code: Int64) -> Bool {
+    completeThreadExit(thread, code: code) { process, registration in
+      guard let hosted = process.hosted else { return true }
+      if hosted.terminateThread(threadID: thread, enroll: { sites, threads in
+        self.hooks?.enroll(registration.process, sites, threads)
+      }) { return true }
+      self.failHostedProcess(registration.process, reason: "thread termination failed") {
+        hosted.task.terminateUnresponsive()
+      }
+      return false
+    }
+  }
+
+  /// Retire kernel state only after the machine stop succeeds.
+  func completeThreadExit(
+    _ thread: UInt64, code: Int64,
+    stop: (KernelProcess, HostedThreadRegistration) -> Bool
+  ) -> Bool {
     guard thread != 0, let registration = threadObjects[thread], !registration.terminated,
-      let process = processes[registration.process], let hosted = process.hosted
-    else { return }
-    // Capture the final cumulative accounting before removal retires the
-    // slot; termination reports it through Thread.info forever after.
+      let process = processes[registration.process]
+    else { return false }
+    guard stop(process, registration) else { return false }
+    // Capture accounting and cancel the stopped thread's waits before
+    // removing its scheduler slot. Cancellation can wake that slot.
     if let service = schedulerHeart.serviceTime(thread, now: now().monotonic) {
       registration.finalCpuTime = service
     }
-    _ = schedulerHeart.remove(thread, now: now().monotonic)
-    let stopped = hosted.terminateThread(threadID: thread) { sites, threads in
-      hooks?.enroll(registration.process, sites, threads)
+    let waits = pending.values.filter { $0.process == registration.process && $0.threadID == thread }
+    for wait in waits {
+      guard queue(for: wait).pointee.finish(
+        wait.ticket, reason: .cancelled, change: { changed($0) })
+      else {
+        host.console("unable to cancel wait for thread \(thread)")
+        stopped = true
+        return false
+      }
     }
-    guard stopped else { return }
-    registration.terminated = true
-    registration.exitCode = code
-    _ = process.execution.pointee.stopped(
+    guard schedulerHeart.remove(thread, now: now().monotonic) != nil else {
+      host.console("unable to retire scheduling context \(thread)")
+      stopped = true
+      return false
+    }
+    guard process.execution.pointee.stopped(
       thread, code: code, tree: jobTree.pointee,
       notify: { notify($0) }, retire: { retired.append($0) })
+    else {
+      host.console("unable to retire lifecycle thread \(thread)")
+      stopped = true
+      return false
+    }
+    registration.terminated = true
+    registration.exitCode = code
     synchronizeFootprint(process)
     cleanupProcessIfReady(registration.process)
+    return true
   }
 
   func fault(process: TarwindProcessID, kind: HostException.Kind, code: UInt64, address: UInt64, pc: UInt64) {

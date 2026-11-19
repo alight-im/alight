@@ -290,9 +290,78 @@ final class ThreadManagementTests: XCTestCase {
     defer { kernel.shutdown() }
     let process = kernel.createKernelProcess(name: "tkill")
     let seeded = try XCTUnwrap(seedThread(kernel, process))
-    // Kill resolves Manage on a live thread and applies. Machine teardown
-    // itself is the macOS-hosted seam; the decision surface returns ok.
+    _ = try XCTUnwrap(seedThread(kernel, process))
+    // Success must retire the thread, not merely acknowledge the request.
     let result = call(kernel, process, 0, TarwinCall.threadKill, [seeded.handle])
     XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(registration(kernel, seeded.thread)?.terminated, true)
+    XCTAssertEqual(call(kernel, process, 0, TarwinCall.threadKill, [seeded.handle]).code, 23)
+  }
+
+  func testThreadKillCancelsItsPendingSleep() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "kill-sleep")
+    let victim = try XCTUnwrap(seedThread(kernel, process))
+    let peer = try XCTUnwrap(seedThread(kernel, process))
+    var registers = TarwinCallRegisters(
+      number: TarwinCall.threadSleep, arguments: CallRegisters(.max), threadID: victim.thread)
+    guard case .blocked(let continuation) = kernel.gate.call(process: process, registers: &registers)
+    else { return XCTFail("sleep did not block") }
+
+    XCTAssertEqual(call(kernel, process, peer.thread, TarwinCall.threadKill, [victim.handle]).status, 0)
+    XCTAssertEqual(kernel.gate.completion(continuation)?.code, 26)
+    XCTAssertFalse(kernel.gate.cancel(continuation))
+    XCTAssertEqual(registration(kernel, victim.thread)?.terminated, true)
+    XCTAssertEqual(registration(kernel, peer.thread)?.terminated, false)
+  }
+
+  func testFailedThreadStopRetiresWholeTaskAfterTermination() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "thread-stop-failure")
+    let victim = try XCTUnwrap(seedThread(kernel, process))
+    let peer = try XCTUnwrap(seedThread(kernel, process))
+    let victimRecord = try XCTUnwrap(registration(kernel, victim.thread))
+    let peerRecord = try XCTUnwrap(registration(kernel, peer.thread))
+
+    kernel.state.lock.withLock {
+      let state = kernel.state
+      let result = state.completeThreadExit(victim.thread, code: 0) { _, record in
+        XCTAssertFalse(record.terminated)
+        XCTAssertNotNil(state.schedulerHeart.serviceTime(victim.thread, now: state.now().monotonic))
+        state.failHostedProcess(process, reason: "thread termination failed") { .success(()) }
+        return false
+      }
+      XCTAssertFalse(result)
+      XCTAssertTrue(victimRecord.terminated)
+      XCTAssertTrue(peerRecord.terminated)
+      XCTAssertNil(state.processes[process])
+      XCTAssertNil(state.schedulerHeart.serviceTime(victim.thread, now: state.now().monotonic))
+      XCTAssertNil(state.schedulerHeart.serviceTime(peer.thread, now: state.now().monotonic))
+    }
+  }
+
+  func testFailedThreadAndTaskStopStopsKernelWithoutRetiringState() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "thread-and-task-stop-failure")
+    let victim = try XCTUnwrap(seedThread(kernel, process))
+    let victimRecord = try XCTUnwrap(registration(kernel, victim.thread))
+
+    kernel.state.lock.withLock {
+      let state = kernel.state
+      let result = state.completeThreadExit(victim.thread, code: 0) { _, _ in
+        state.failHostedProcess(process, reason: "thread termination failed") {
+          .failure(.unsupported)
+        }
+        return false
+      }
+      XCTAssertFalse(result)
+      XCTAssertTrue(state.stopped)
+      XCTAssertFalse(victimRecord.terminated)
+      XCTAssertNotNil(state.processes[process])
+      XCTAssertNotNil(state.schedulerHeart.serviceTime(victim.thread, now: state.now().monotonic))
+    }
   }
 }

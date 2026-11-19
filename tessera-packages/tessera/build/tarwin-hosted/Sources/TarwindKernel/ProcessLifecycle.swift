@@ -58,8 +58,15 @@ extension KernelState {
     _ process: TarwindProcessID, error: TaskTransportError,
     terminate: () -> Result<Void, TaskTransportError>
   ) {
+    failHostedProcess(process, reason: "scheduling transport failed: \(error)", terminate: terminate)
+  }
+
+  func failHostedProcess(
+    _ process: TarwindProcessID, reason: String,
+    terminate: () -> Result<Void, TaskTransportError>
+  ) {
     guard let record = processes[process] else { return }
-    host.console("process \(process.value) scheduling transport failed: \(error)")
+    host.console("process \(process.value) \(reason)")
     switch terminate() {
     case .failure(let terminationError):
       host.console("unable to terminate process \(process.value): \(terminationError)")
