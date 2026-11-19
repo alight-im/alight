@@ -77,7 +77,7 @@ final class LoadedTLSTemplateTests: XCTestCase {
     XCTAssertEqual(first, initialized)
     XCTAssertEqual(second, initialized)
     block = [UInt8](repeating: 0xa5, count: 20)
-    put(4105, at: 128, count: 8)
+    put(4112, at: 128, count: 8)
     XCTAssertFalse(try initialize())
     XCTAssertEqual(block, [UInt8](repeating: 0xa5, count: 20))
     put(0, at: 152, count: 8)
