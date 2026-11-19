@@ -64,6 +64,7 @@ let package = Package(
       .product(name: "TarwinTrapDecode", package: "trap-decode"),
     ], resources: [.copy("DevelopmentIdentity")]),
     .executableTarget(name: "TarwindPagerProbe", dependencies: ["TarwindKernel"], path: "Tests/TarwindPagerProbe"),
-    .testTarget(name: "TarwindKernelTests", dependencies: ["TarwindKernel", "TarwindPagerProbe", "TarwindHostedSign"],
+    .testTarget(name: "TarwindKernelTests", dependencies: ["TarwindKernel", "TarwindPagerProbe", "TarwindHostedSign",
+      .product(name: "TarwinTaskTransport", package: "tarwin-task")],
       resources: [.copy("Fixtures")]),
   ], swiftLanguageModes: [.v6])
