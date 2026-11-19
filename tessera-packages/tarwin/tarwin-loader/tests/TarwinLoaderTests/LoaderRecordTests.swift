@@ -1037,6 +1037,8 @@ final class LoaderRecordTests: XCTestCase {
     XCTAssertFalse(check(), "TLS symbol offset at the end of the block")
     records.tables[5] = le(0x8080, 8) + le(0x10, 8)
 
+    set(tlsHeader + 48, 0, 8)
+    XCTAssertTrue(check(), "PT_TLS alignment zero means no alignment")
     set(tlsHeader + 48, 3, 8)
     XCTAssertFalse(check(), "PT_TLS alignment is not a power of two")
     set(tlsHeader + 48, 8, 8)
