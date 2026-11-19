@@ -26,6 +26,30 @@ private struct MeasurementBuffer: ByteBuffer {
   mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
 }
 
+/// Measure the exact authorized, retained boot-set bytes before a soft reboot.
+///
+/// The caller authenticates and pins `archive` through the reboot, bounds its
+/// size under platform policy, and holds it disjoint from the TPM and log.
+/// The remaining ownership and failure rules are those of `measureRoot`.
+@available(macOS 26, *)
+@unsafe public func measureSoftRebootBootSet<P: TpmPort>(
+  archive: UnsafeRawBufferPointer, initialPCR: borrowing InlineArray<32, UInt8>,
+  port: inout P, state: inout MeasurementLog, log: UnsafeMutableRawBufferPointer,
+  label: StaticString
+) -> Bool {
+  guard !state.stopped else { return false }
+  guard !archive.isEmpty, archive.count <= Int.max - 72,
+    UInt64(archive.count) <= UInt64.max >> 3
+  else {
+    state.stopped = true
+    return false
+  }
+  let digest = firmwareSHA256(archive)
+  return measureRoot(
+    .softReboot, digest: digest, initialPCR: initialPCR, port: &port,
+    state: &state, log: log, label: label)
+}
+
 /// Extend the SHA-256 bank's PCR 11 or 12 with an independently authenticated hash.
 ///
 /// `initialPCR` is the trusted initial state for the complete log, including
