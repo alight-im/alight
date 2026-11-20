@@ -62,17 +62,16 @@ private final class MockMemoryContext: MemoryCallContext {
 
   func callerEntitlements() -> UInt64 { entitlements }
 
-  func copyIn(address: UInt64, bytes: Int) -> [UInt8]? {
-    var out: [UInt8] = []
-    for i in 0..<UInt64(bytes) {
-      guard let b = flatMemoryBox.bytes[address + i] else { return nil }
-      out.append(b)
+  func copyIn(address: UInt64, into output: UnsafeMutableRawBufferPointer) -> Bool {
+    for i in output.indices {
+      guard let b = flatMemoryBox.bytes[address + UInt64(i)] else { return false }
+      output[i] = b
     }
-    return out
+    return true
   }
 
-  func copyOut(address: UInt64, bytes: [UInt8]) -> Bool {
-    for (i, b) in bytes.enumerated() { flatMemoryBox.bytes[address + UInt64(i)] = b }
+  func copyOut(address: UInt64, from input: UnsafeRawBufferPointer) -> Bool {
+    for i in input.indices { flatMemoryBox.bytes[address + UInt64(i)] = input[i] }
     return true
   }
 
@@ -236,6 +235,22 @@ private struct HarnessStorage {
     context.setup()
     return context
   }
+}
+
+private func internalObjectStates(_ memory: MemoryComposition) -> [(
+  object: MemoryObjectHandle, backing: MemoryFileBacking?, mappedBytes: UInt64
+)] {
+  var result: [(MemoryObjectHandle, MemoryFileBacking?, UInt64)] = []
+  memory.forEachInternalObjectState { object, backing, bytes in
+    result.append((object, backing, bytes))
+  }
+  return result
+}
+
+private func memoryInfo(_ memory: MemoryComposition, _ koid: UInt64) -> [UInt8]? {
+  var bytes = [UInt8](repeating: 0, count: 48)
+  let ok = bytes.withUnsafeMutableBufferPointer { memory.writeMemoryInfo(koid, into: $0) }
+  return ok ? bytes : nil
 }
 
 final class MemoryCallTests: XCTestCase {
@@ -513,6 +528,31 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(wrongType.status, syscallStatus(2, 1))
   }
 
+  func testLargeObjectCopiesCrossFixedChunksWithoutReshaping() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let created = invoke(&provider, TarwinCall.memoryCreate, [4 * 4096, 0])
+    XCTAssertEqual(created.status, 0)
+    let handle = created.first
+    let source = UInt64(0x10000)
+    let destination = UInt64(0x20000)
+    let length = UInt64(10253)
+    for i in 0..<length {
+      context.flatMemoryBox.bytes[source + i] = UInt8((i * 37 + 11) & 0xff)
+    }
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryWrite, [handle, 17, source, length]).status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [handle, 17, destination, length]).status, 0)
+    for i in 0..<length {
+      XCTAssertEqual(
+        context.flatMemoryBox.bytes[destination + i], UInt8((i * 37 + 11) & 0xff),
+        "byte \(i)")
+    }
+  }
+
   func testMapUnmapProtectQueryAndReserve() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext() else {
@@ -731,10 +771,10 @@ final class MemoryCallTests: XCTestCase {
       return
     }
     XCTAssertTrue(context.memory.hasMappings(koid))
-    XCTAssertEqual(context.memory.internalObjectStates().count, 1)
+    XCTAssertEqual(internalObjectStates(context.memory).count, 1)
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [base + page, 3 * page]).status, 0)
     XCTAssertFalse(context.memory.hasMappings(koid))
-    XCTAssertTrue(context.memory.internalObjectStates().isEmpty)
+    XCTAssertTrue(internalObjectStates(context.memory).isEmpty)
     context.withCallerSpace { space in
       let left = space.queryReservation(base)
       let right = space.queryReservation(base + 4 * page)
@@ -1624,7 +1664,7 @@ final class MemoryCallTests: XCTestCase {
     let mapped = invoke(&provider, TarwinCall.memoryMap, [parent, 0, 4096, 3, 2, floor])
     XCTAssertEqual(mapped.status, 0)
     XCTAssertEqual(mapped.first, floor)
-    guard let state = context.memory.internalObjectStates().first else {
+    guard let state = internalObjectStates(context.memory).first else {
       XCTFail("internal clone")
       return
     }
@@ -1652,7 +1692,7 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(context.flatMemoryBox.bytes[0x200], 43)
 
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [floor, 4096]).status, 0)
-    XCTAssertTrue(context.memory.internalObjectStates().isEmpty)
+    XCTAssertTrue(internalObjectStates(context.memory).isEmpty)
     XCTAssertTrue(context.destroyedObjects.contains(state.object))
   }
 
@@ -1683,7 +1723,7 @@ final class MemoryCallTests: XCTestCase {
     let mapped = invoke(&provider, TarwinCall.memoryMap, [file, 4096, 4096, 3, 0, floor])
     XCTAssertEqual(mapped.status, 0)
     XCTAssertEqual(mapped.first, floor)
-    guard let state = context.memory.internalObjectStates().first else {
+    guard let state = internalObjectStates(context.memory).first else {
       XCTFail("internal file object")
       return
     }
@@ -1768,7 +1808,7 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(objectOffset, 4096)
 
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [floor, 4096]).status, 0)
-    XCTAssertTrue(context.memory.internalObjectStates().isEmpty)
+    XCTAssertTrue(internalObjectStates(context.memory).isEmpty)
     XCTAssertEqual(context.acquiredBackings.count, 2)
     XCTAssertEqual(context.releasedBackings.count, 2)
     XCTAssertEqual(context.releasedBackings.last, backing)
@@ -1801,7 +1841,7 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryCommit, [floor, 4096]).status, 0)
     XCTAssertEqual(context.memory.objects.committedBytes(object, pageRange: 0..<1), 4096)
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [floor, 4096]).status, 0)
-    XCTAssertTrue(context.memory.internalObjectStates().isEmpty)
+    XCTAssertTrue(internalObjectStates(context.memory).isEmpty)
     XCTAssertEqual(context.releasedBackings, [backing])
   }
 
@@ -1826,7 +1866,7 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(mapped.status, syscallStatus(6, 1))
     XCTAssertEqual(context.acquiredBackings, [backing])
     XCTAssertEqual(context.releasedBackings, [backing])
-    XCTAssertTrue(context.memory.internalObjectStates().isEmpty)
+    XCTAssertTrue(internalObjectStates(context.memory).isEmpty)
 
     // A one-byte file still owns one rounded object page; the pager owns the
     // zero-filled tail inside that final page.
@@ -1859,14 +1899,14 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(
       invoke(&provider, TarwinCall.memoryMap, [file, 0, 4096, 1, 2, floor]).status,
       syscallStatus(90, 1))
-    XCTAssertEqual(context.memory.internalObjectStates().count, 2)
+    XCTAssertEqual(internalObjectStates(context.memory).count, 2)
     XCTAssertTrue(context.releasedBackings.isEmpty)
     context.destroyFailuresRemaining = 1
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [floor, 4096]).status, 0)
-    XCTAssertEqual(context.memory.internalObjectStates().count, 2)
+    XCTAssertEqual(internalObjectStates(context.memory).count, 2)
     XCTAssertTrue(context.releasedBackings.isEmpty)
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [floor, 4096]).status, 0)
-    XCTAssertTrue(context.memory.internalObjectStates().isEmpty)
+    XCTAssertTrue(internalObjectStates(context.memory).isEmpty)
     XCTAssertEqual(context.releasedBackings, [backing])
   }
 
@@ -1888,7 +1928,7 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(
       invoke(&provider, TarwinCall.memoryMap, [file, 0, 4096, 1, 2, UInt64(1) << 43]).status,
       syscallStatus(30, 1))
-    XCTAssertEqual(context.memory.internalObjectStates().count, 7)
+    XCTAssertEqual(internalObjectStates(context.memory).count, 7)
     XCTAssertTrue(context.destroyedObjects.isEmpty)
     XCTAssertEqual(context.releasedBackings, [backing])
   }
@@ -1912,7 +1952,7 @@ final class MemoryCallTests: XCTestCase {
     context.destroyFailuresRemaining = 1
     let collided = invoke(&provider, TarwinCall.memoryMap, [parent, 0, 4096, 3, 1 | 2, floor])
     XCTAssertEqual(collided.status, syscallStatus(21, 1))
-    guard let zombie = context.memory.internalObjectStates().first else {
+    guard let zombie = internalObjectStates(context.memory).first else {
       XCTFail("zero-byte internal object")
       return
     }
@@ -1920,7 +1960,7 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertNil(zombie.backing)
 
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [floor + 0x20000, 4096]).status, 0)
-    XCTAssertTrue(context.memory.internalObjectStates().isEmpty)
+    XCTAssertTrue(internalObjectStates(context.memory).isEmpty)
     XCTAssertGreaterThanOrEqual(
       context.destroyedObjects.filter({ $0 == zombie.object }).count, 2)
   }
@@ -1952,7 +1992,7 @@ final class MemoryCallTests: XCTestCase {
     let mapped = invoke(&provider, TarwinCall.memoryMap, [file, 0, 8192, 3, 2, floor])
     XCTAssertEqual(mapped.status, 0)
     XCTAssertEqual(mapped.first, floor)
-    guard let state = context.memory.internalObjectStates().first else {
+    guard let state = internalObjectStates(context.memory).first else {
       XCTFail("private file clone")
       return
     }
@@ -1964,11 +2004,11 @@ final class MemoryCallTests: XCTestCase {
     // until the final byte disappears, then are released exactly once.
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [floor, 4096]).status, 0)
     XCTAssertEqual(context.releasedBackings.count, 0) // the denied shared attempt acquired nothing
-    var states = context.memory.internalObjectStates()
+    var states = internalObjectStates(context.memory)
     XCTAssertEqual(states.count, 1)
     XCTAssertEqual(states[0].mappedBytes, 4096)
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [floor + 4096, 4096]).status, 0)
-    states = context.memory.internalObjectStates()
+    states = internalObjectStates(context.memory)
     XCTAssertTrue(states.isEmpty)
     XCTAssertEqual(context.acquiredBackings.count, 1)
     XCTAssertEqual(context.releasedBackings, [backing])
@@ -2257,7 +2297,7 @@ final class MemoryCallTests: XCTestCase {
     let created = invoke(&provider, TarwinCall.memoryCreate, [8192, options])
     XCTAssertEqual(created.status, 0)
     guard let parentKoid = context.koidByHandle[created.first],
-      let info = context.memory.memoryInfo(parentKoid)
+      let info = memoryInfo(context.memory, parentKoid)
     else {
       XCTFail("memory info")
       return
@@ -2272,7 +2312,7 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(infoU64(info, 40), 0)
 
     XCTAssertEqual(invoke(&provider, TarwinCall.memorySetCachePolicy, [created.first, 1]).status, 0)
-    guard let cachedInfo = context.memory.memoryInfo(parentKoid) else {
+    guard let cachedInfo = memoryInfo(context.memory, parentKoid) else {
       XCTFail("cache-policy info")
       return
     }
@@ -2280,7 +2320,7 @@ final class MemoryCallTests: XCTestCase {
 
     context.flatMemoryBox.bytes[0x100] = 77
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryWrite, [created.first, 0, 0x100, 1]).status, 0)
-    guard let committedInfo = context.memory.memoryInfo(parentKoid) else {
+    guard let committedInfo = memoryInfo(context.memory, parentKoid) else {
       XCTFail("committed info")
       return
     }
@@ -2289,7 +2329,7 @@ final class MemoryCallTests: XCTestCase {
     let sliced = invoke(&provider, TarwinCall.memorySlice, [created.first, 4096, 4096, 0])
     XCTAssertEqual(sliced.status, 0)
     guard let childKoid = context.koidByHandle[sliced.first],
-      let childInfo = context.memory.memoryInfo(childKoid)
+      let childInfo = memoryInfo(context.memory, childKoid)
     else {
       XCTFail("slice info")
       return
@@ -2304,7 +2344,7 @@ final class MemoryCallTests: XCTestCase {
     let sharedContiguous = invoke(&provider, TarwinCall.memorySlice, [contiguous.first, 0, 4096, 0])
     XCTAssertEqual(sharedContiguous.status, 0)
     guard let sharedKoid = context.koidByHandle[sharedContiguous.first],
-      let sharedInfo = context.memory.memoryInfo(sharedKoid)
+      let sharedInfo = memoryInfo(context.memory, sharedKoid)
     else {
       XCTFail("shared contiguous info")
       return
@@ -2313,7 +2353,7 @@ final class MemoryCallTests: XCTestCase {
     let cowContiguous = invoke(&provider, TarwinCall.memorySlice, [contiguous.first, 0, 4096, 1])
     XCTAssertEqual(cowContiguous.status, 0)
     guard let cowKoid = context.koidByHandle[cowContiguous.first],
-      let cowInfo = context.memory.memoryInfo(cowKoid),
+      let cowInfo = memoryInfo(context.memory, cowKoid),
       let contiguousKoid = context.koidByHandle[contiguous.first]
     else {
       XCTFail("copy-on-write contiguous info")
