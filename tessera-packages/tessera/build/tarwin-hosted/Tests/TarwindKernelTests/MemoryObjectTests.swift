@@ -57,6 +57,25 @@ final class MemoryObjectTests: XCTestCase {
     }
   }
 
+  private func installTimerHandle(
+    _ kernel: Tarwind, named name: UInt64, from owner: TarwindProcessID, in peer: TarwindProcessID
+  ) -> UInt64 {
+    kernel.state.lock.withLock {
+      guard let ownerRecord = kernel.state.processes[owner],
+        let peerRecord = kernel.state.processes[peer]
+      else { return 0 }
+      guard case .found(let grant) = ownerRecord.handleReader.pinWithinEpoch(
+        name, kind: TarwinKind.timer, need: TarwinRights.duplicate)
+      else { return 0 }
+      let result = peerRecord.withHandlesWriter { table in
+        table.install(grant.header, rights: grant.rights)
+      }
+      grant.drop { kernel.state.retired.append($0) }
+      if case .installed(let installed) = result { return installed }
+      return 0
+    }
+  }
+
   private func installEventHandle(
     _ kernel: Tarwind, named name: UInt64, from owner: TarwindProcessID, in peer: TarwindProcessID
   ) -> UInt64 {
@@ -160,6 +179,9 @@ final class MemoryObjectTests: XCTestCase {
   private var eventBytes: UInt64 {
     UInt64(MemoryLayout<EventEndpoints>.stride)
   }
+  private var timerSlotBytes: UInt64 {
+    UInt64(MemoryLayout<TarwinIPCObservers.TimerSlot>.stride)
+  }
 
 
   func testFixedHandleAndObjectMetadataFollowLiveFamily() throws {
@@ -196,6 +218,54 @@ final class MemoryObjectTests: XCTestCase {
     handleCharges = kernel.state.lock.withLock { kernel.state.handleMetadataFootprints() }
     XCTAssertEqual(handleCharges[owner], handleTableBytes)
     XCTAssertEqual(handleCharges[peer], handleTableBytes)
+  }
+
+  func testTimerSlotMetadataFollowsTimerHandleNotDestinationPort() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let owner = kernel.createKernelProcess(name: "timer-footprint-owner")
+    let peer = kernel.createKernelProcess(name: "timer-footprint-peer")
+    let timer = call(kernel, owner, TarwinCall.timerCreate, [0]).first
+    let port = call(kernel, owner, TarwinCall.portCreate, [0]).first
+    XCTAssertNotEqual(timer, 0)
+    XCTAssertNotEqual(port, 0)
+    let deadline = kernel.state.lock.withLock { kernel.state.now().monotonic + 120_000_000 }
+    XCTAssertEqual(call(kernel, owner, TarwinCall.timerSet,
+      [timer, deadline, 0, 0, port, 91]).status, 0)
+    var charges = kernel.state.lock.withLock { kernel.state.timerMetadataFootprints() }
+    XCTAssertEqual(charges[owner], timerSlotBytes)
+    XCTAssertNil(charges[peer])
+
+    XCTAssertNotEqual(installTimerHandle(kernel, named: timer, from: owner, in: peer), 0)
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    charges = kernel.state.lock.withLock { kernel.state.timerMetadataFootprints() }
+    XCTAssertNil(charges[owner])
+    XCTAssertNil(charges[peer])
+
+    XCTAssertEqual(call(kernel, owner, TarwinCall.handleClose, [timer]).code, 0)
+    charges = kernel.state.lock.withLock { kernel.state.timerMetadataFootprints() }
+    XCTAssertNil(charges[owner])
+    XCTAssertEqual(charges[peer], timerSlotBytes)
+  }
+
+  func testTimerSlotMetadataIsExternalWhileHandleIsQueuedInIpc() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "timer-footprint-transit")
+    let timer = call(kernel, process, TarwinCall.timerCreate, [0]).first
+    let pair = call(kernel, process, TarwinCall.channelCreate, [])
+    XCTAssertEqual(pair.code, 0)
+    XCTAssertEqual(
+      kernel.state.lock.withLock { kernel.state.timerMetadataFootprints()[process] }, timerSlotBytes)
+    let duplicate = call(kernel, process, TarwinCall.handleDuplicate, [timer, UInt64.max]).first
+    XCTAssertNotEqual(duplicate, 0)
+    let names = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 8))
+    names.withUnsafeMutableBytes { $0.storeBytes(of: duplicate, as: UInt64.self) }
+
+    XCTAssertEqual(call(kernel, process, TarwinCall.channelWrite,
+      [pair.second, 0, 0, names.address, 1]).code, 0)
+    let charges = kernel.state.lock.withLock { kernel.state.timerMetadataFootprints() }
+    XCTAssertNil(charges[process])
   }
 
   func testEventMetadataFollowsLiveHandleFamily() throws {
