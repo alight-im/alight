@@ -5,13 +5,15 @@ import XCTest
 final class TcpAccEcnTests: XCTestCase {
   /// Prague connection whose handshake completed AccECN negotiation: the
   /// SYN/ACK carried (AE,CWR,ECE) = (0,1,0), the Not-ECT reflection.
-  private func pragueOpened(synAckEcn: UInt8 = 0, synAckAce: UInt8 = 0b010) -> TcpConnection {
+  private func pragueOpened(
+    synAckEcn: UInt8 = 0, synAckAce: UInt8 = 0b010, extraSynAckOptions: [UInt8] = []
+  ) -> TcpConnection {
     let ae = synAckAce & 4 != 0
     var flags: UInt8 = 18
     if synAckAce & 2 != 0 { flags |= 0x80 }
     if synAckAce & 1 != 0 { flags |= 0x40 }
     let syn = tcpSegment(
-      wire(70, [], flags: flags, options: [2, 4, 5, 0xb4], ack: 1001, window: 60000,
+      wire(70, [], flags: flags, options: [2, 4, 5, 0xb4] + extraSynAckOptions, ack: 1001, window: 60000,
         ae: ae, ecn: synAckEcn))!
     let path = TcpPath(
       local: syn.destination, remote: syn.source, localPort: syn.destinationPort,
@@ -113,7 +115,7 @@ final class TcpAccEcnTests: XCTestCase {
     var emitted = 0
     func emitCounting(_ b: [UInt8]) -> Bool { emitted += 1; return true }
     XCTAssertEqual(
-      c.write([UInt8](repeating: 7, count: 1448)[...], at: 2_000_000, emit: emitCounting), 1448)
+      c.write([UInt8](repeating: 7, count: 1436)[...], at: 2_000_000, emit: emitCounting), 1436)
     XCTAssertEqual(
       c.write([UInt8](repeating: 7, count: 1448)[...], at: 3_000_000, emit: emitCounting), 1448)
 
@@ -121,7 +123,7 @@ final class TcpAccEcnTests: XCTestCase {
       let flags: UInt8 = 16 | (ace & 2 != 0 ? 0x80 : 0) | (ace & 1 != 0 ? 0x40 : 0)
       return tcpSegment(
         wire(
-          71, [], flags: flags, options: tcpTimestamp(200, echo: echo), ack: 1001 + 1448,
+          71, [], flags: flags, options: tcpTimestamp(200, echo: echo), ack: 1001 + 1436,
           window: 60000, ae: ace & 4 != 0))!
     }
     XCTAssertTrue(c.input(ack(102, ace: 5), at: 3_000_000) { _ in true })
@@ -139,8 +141,10 @@ final class TcpAccEcnTests: XCTestCase {
     var sent = 0
     func emitCounting(_ b: [UInt8]) -> Bool { sent += 1; return true }
     var buffered = 0
-    while c.write([UInt8](repeating: 7, count: 1460)[...], at: 3, emit: emitCounting) > 0 {
-      buffered += 1460
+    while true {
+      let n = c.write([UInt8](repeating: 7, count: 1460)[...], at: 3, emit: emitCounting)
+      guard n > 0 else { break }
+      buffered += n
     }
     XCTAssertEqual(buffered, 2920)
     // Acknowledge the first segment with ACE reporting one CE mark:
@@ -150,7 +154,7 @@ final class TcpAccEcnTests: XCTestCase {
     XCTAssertTrue(
       c.input(
         tcpSegment(
-          wire(71, [], flags: flags, ack: 1001 + 1460, window: 60000, ae: ace & 4 != 0))!,
+          wire(71, [], flags: flags, ack: 1001 + 1448, window: 60000, ae: ace & 4 != 0))!,
         at: 10) { _ in true })
     // alpha = 1 on first feedback: reduction cwnd/2 accrues, one segment
     // deducts immediately. Window 2 segs + slow growth − 1 seg deduction.
@@ -269,4 +273,165 @@ final class TcpAccEcnTests: XCTestCase {
     default: XCTFail()
     }
   }
+  func testSynAckAndFeedbackAcksCarryAccEcnByteCounters() {
+    var l = makeListener(.prague)
+    let (out, syn) = listenerSyn(flags: 2 | 0xc0)
+    var emitted: [[UInt8]] = []
+    _ = l.input(
+      syn, path: out, interface: 7, epoch: 9, at: 0, permit: { _ in true },
+      initial: { (1000, nil) }, canPromote: { true },
+      emit: { _, b in emitted.append(b); return true })
+    let synAck = tcpSegment(emitted[0])!
+    // RFC 9768 §3.2.3.2.1 path-traversal probe: initial counters are
+    // EE0B=1, ECEB=0, EE1B=1 in order-0 wire order.
+    XCTAssertEqual(synAck.options.accEcn, AccEcnOption(order: 0, e0b: 1, ceb: 0, e1b: 1))
+
+    let back = TcpPath(
+      local: out.remote, remote: out.local, localPort: out.remotePort,
+      remotePort: out.localPort, mtu: 1500)!
+    let ack = tcpSegment(back.encode(71, 1001, 16, 4096, [], [], ae: true))!
+    switch l.input(
+      ack, path: out, interface: 7, epoch: 9, at: 1, permit: { _ in true },
+      initial: { (1000, nil) }, canPromote: { true },
+      emit: { _, b in emitted.append(b); return true })
+    {
+    case .established(var c):
+      XCTAssertTrue(
+        c.input(
+          tcpSegment(back.encode(71, 1001, 16, 4096, [], [9, 9, 9], ae: true, mark: .ce))!,
+          at: 2) { _ in true })
+      var out2: [[UInt8]] = []
+      XCTAssertTrue(c.pump(at: 3) { b in out2.append(b); return true })
+      let reply = tcpSegment(out2.last!)!
+      XCTAssertEqual(reply.options.accEcn?.ceb, 3)
+      XCTAssertEqual(reply.options.accEcn?.e0b, 1)
+      XCTAssertEqual(reply.options.accEcn?.e1b, 1)
+    default: XCTFail()
+    }
+  }
+
+  func testAccEcnOptionSuppliesExactCongestedBytesToPrague() {
+    func openedWritten(initialOptions: [UInt8] = []) -> TcpConnection {
+      var c = pragueOpened(extraSynAckOptions: initialOptions)
+      _ = c.pump(at: 2) { _ in true }
+      func emitCounting(_ b: [UInt8]) -> Bool { true }
+      XCTAssertEqual(
+        c.write([UInt8](repeating: 7, count: 1460)[...], at: 3, emit: emitCounting), 1448)
+      return c
+    }
+    func ackWithOption(_ option: [UInt8]?) -> TcpSegment {
+      // ACE 5 is no new packet mark. The byte option can still report CE
+      // bytes when earlier feedback was lost and is repeated on this ACK.
+      let ace: UInt8 = 5
+      let flags: UInt8 = 16 | (ace & 2 != 0 ? 0x80 : 0) | (ace & 1 != 0 ? 0x40 : 0)
+      let padded = option.map { $0 + [0] } ?? []  // length 11 -> one zero padding octet
+      return tcpSegment(
+        wire(71, [], flags: flags, options: padded, ack: 1001 + 1448, window: 60000,
+          ae: ace & 4 != 0))!
+    }
+    var plain = openedWritten()
+    XCTAssertTrue(plain.input(ackWithOption(nil), at: 4) { _ in true })
+    var exact = openedWritten()
+    let option = accEcnOptionBytes(order: 0, e0b: 1, ceb: 100, e1b: 1)
+    XCTAssertTrue(exact.input(ackWithOption(option), at: 4) { _ in true })
+    // ACE alone reports no new CE packet, but ECEB=100 is exact positive
+    // byte feedback and must reach the Prague control law.
+    XCTAssertLessThan(exact.congestionBytes, plain.congestionBytes)
+  }
+
+  func testFirstDataRepeatsAccEcnPathProbeWithinMtu() {
+    var c = pragueOpened()
+    var handshake: [[UInt8]] = []
+    XCTAssertTrue(c.pump(at: 2) { b in handshake.append(b); return true })
+    XCTAssertNotNil(tcpSegment(handshake[0])?.options.accEcn)
+
+    var emitted: [[UInt8]] = []
+    XCTAssertEqual(
+      c.write([UInt8](repeating: 7, count: 1460)[...], at: 3, emit: { b in
+        emitted.append(b)
+        return true
+      }), 1448)
+    guard let first = emitted.compactMap({ tcpSegment($0) }).first(where: { !$0.payload.isEmpty })
+    else { return XCTFail("write emitted no data") }
+    XCTAssertNotNil(first.options.accEcn)
+    // The probe costs one padded 12-byte option slot, so a 1460-byte MSS
+    // leaves 1448 payload bytes inside the 1500-byte path MTU.
+    XCTAssertEqual(first.payload.count, 1448)
+    XCTAssertEqual(emitted[0].count, 1500)
+  }
+
+  func testFirstDataProbeRetransmissionOmitsAccEcnOption() {
+    var c = pragueOpened()
+    _ = c.pump(at: 2) { _ in true }
+    var emitted: [[UInt8]] = []
+    XCTAssertEqual(
+      c.write([UInt8](repeating: 7, count: 1460)[...], at: 3, emit: { b in
+        emitted.append(b)
+        return true
+      }), 1448)
+    XCTAssertNotNil(tcpSegment(emitted[0])?.options.accEcn)
+    // Make byte feedback pending before loss recovery. The retransmission
+    // still must not carry an AccECN option: RFC 9768 treats loss of the
+    // first probe data segment as possible middlebox option blocking.
+    XCTAssertTrue(
+      c.input(tcpSegment(wire(71, [1], flags: 16, ack: 1001, window: 60000, ecn: 3))!, at: 4) {
+        _ in true
+      })
+
+    var retransmitted: [[UInt8]] = []
+    XCTAssertTrue(c.pump(at: 1_000_000_010) { b in retransmitted.append(b); return true })
+    guard let retry = retransmitted.compactMap({ tcpSegment($0) }).first(where: { !$0.payload.isEmpty })
+    else { return XCTFail("loss recovery emitted no data retransmission") }
+    XCTAssertEqual(retry.sequence, 1001)
+    XCTAssertNil(retry.options.accEcn)
+  }
+
+  func testZeroedInitialByteCounterDisablesOptionFeedback() {
+    func openedWritten(initialOptions: [UInt8] = []) -> TcpConnection {
+      var c = pragueOpened(extraSynAckOptions: initialOptions)
+      _ = c.pump(at: 2) { _ in true }
+      func emitCounting(_ b: [UInt8]) -> Bool { true }
+      XCTAssertEqual(
+        c.write([UInt8](repeating: 7, count: 1460)[...], at: 3, emit: emitCounting), 1448)
+      return c
+    }
+    func ack(options: [UInt8]) -> TcpSegment {
+      let ace: UInt8 = 5
+      let flags: UInt8 = 16 | (ace & 2 != 0 ? 0x80 : 0) | (ace & 1 != 0 ? 0x40 : 0)
+      return tcpSegment(
+        wire(71, [], flags: flags, options: options, ack: 1001 + 1448, window: 60000, ae: true))!
+    }
+    var plain = openedWritten()
+    XCTAssertTrue(plain.input(ack(options: []), at: 4) { _ in true })
+    var zeroed = openedWritten(initialOptions: accEcnOptionBytes(order: 0, e0b: 0, ceb: 0, e1b: 1) + [0])
+    // EE0B is incorrectly zeroed in the initial option even though ECEB
+    // reports bytes. RFC 9768 §3.2.3.2.4 makes the sender ignore the option
+    // stream and fall back to conservative ACE-only interpretation.
+    let bad = accEcnOptionBytes(order: 0, e0b: 0, ceb: 100, e1b: 1) + [0]
+    XCTAssertTrue(zeroed.input(ack(options: bad), at: 4) { _ in true })
+    XCTAssertEqual(zeroed.congestionBytes, plain.congestionBytes)
+  }
+
+  func testCeBytesWithoutCePacketFeedbackDisablesEcnCapableSending() {
+    var c = pragueOpened()
+    _ = c.pump(at: 2) { _ in true }
+    func emitCounting(_ b: [UInt8]) -> Bool { true }
+    XCTAssertEqual(
+      c.write([UInt8](repeating: 7, count: 1460)[...], at: 3, emit: emitCounting), 1448)
+    let ace: UInt8 = 5  // no CE packet increment
+    let flags: UInt8 = 16 | (ace & 2 != 0 ? 0x80 : 0) | (ace & 1 != 0 ? 0x40 : 0)
+    let option = accEcnOptionBytes(order: 0, e0b: 1, ceb: 100, e1b: 1) + [0]
+    XCTAssertTrue(
+      c.input(
+        tcpSegment(
+          wire(71, [], flags: flags, options: option, ack: 1001 + 1448, window: 60000,
+            ae: ace & 4 != 0))!, at: 4) { _ in true })
+
+    var emitted: [[UInt8]] = []
+    XCTAssertEqual(
+      c.write([9][...], at: 5, emit: { b in emitted.append(b); return true }), 1)
+    let segment = tcpSegment(emitted[0])!
+    XCTAssertEqual(segment.ecn, .notEct)
+  }
+
 }

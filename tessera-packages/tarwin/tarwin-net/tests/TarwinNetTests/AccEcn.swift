@@ -137,4 +137,57 @@ final class AccEcnTests: XCTestCase {
     XCTAssertNil(ipEcn([]))
     XCTAssertNil(ipEcn([0x45]))
   }
+  func testByteReceiverCountsPayloadByCodepointAndNotControlPackets() {
+    var r = AccEcnByteReceiver()
+    XCTAssertEqual(r.e0b, 1)
+    XCTAssertEqual(r.ceb, 0)
+    XCTAssertEqual(r.e1b, 1)
+    r.data(.ect0, bytes: 100)
+    r.data(.ce, bytes: 40)
+    r.data(.ect1, bytes: 7)
+    r.data(.ce, bytes: 0)  // control packets never alter byte counters
+    XCTAssertEqual(r.e0b, 101)
+    XCTAssertEqual(r.ceb, 40)
+    XCTAssertEqual(r.e1b, 8)
+  }
+
+  func testAccEcnOptionWireRoundTripBothOrdersThroughTcpSegment() {
+    let path = TcpPath(
+      local: [192, 0, 2, 1], remote: [198, 51, 100, 2], localPort: 1234, remotePort: 443,
+      mtu: 1500)!
+    for order: UInt8 in [0, 1] {
+      let raw = accEcnOptionBytes(order: order, e0b: 0x010203, ceb: 0x040506, e1b: 0x070809)
+      XCTAssertEqual(raw.count, 11)
+      let frame = path.encode(10, 20, 0x10, 4096, raw, [], ae: false)
+      guard let segment = tcpSegment(frame), let parsed = segment.options.accEcn
+      else { return XCTFail("AccECN option did not parse") }
+      XCTAssertEqual(parsed.order, order)
+      XCTAssertEqual(parsed.e0b, 0x010203)
+      XCTAssertEqual(parsed.ceb, 0x040506)
+      XCTAssertEqual(parsed.e1b, 0x070809)
+    }
+  }
+
+  func testByteSenderDecodesModuloCountersAndIgnoresSupersededAcks() {
+    var s = AccEcnByteSender()
+    let option = AccEcnOption(order: 0, e0b: 2, ceb: 1460, e1b: 1)
+    guard let delta = s.decode(option, newlyAckedBytes: 1460, newlyAckedTime: false)
+    else { return XCTFail("fresh option rejected") }
+    XCTAssertEqual(delta.e0Bytes, 1)
+    XCTAssertEqual(delta.ceBytes, 1460)
+    XCTAssertEqual(delta.e1Bytes, 0)
+    XCTAssertEqual(s.ceb, 1460)
+    XCTAssertNil(s.decode(option, newlyAckedBytes: 0, newlyAckedTime: false))
+
+    // RFC 9768 Appendix A.1's example: local low bits 1, wire field 1461,
+    // modulo-2^24 forward difference 1460 even across the 24-bit wrap.
+    var wrapped = AccEcnByteSender()
+    wrapped.ceb = 33_554_433
+    let wrap = wrapped.decode(
+      AccEcnOption(order: 0, e0b: nil, ceb: 1461, e1b: nil),
+      newlyAckedBytes: 0, newlyAckedTime: true)
+    XCTAssertEqual(wrap?.ceBytes, 1460)
+    XCTAssertEqual(wrapped.ceb, 33_555_893)
+  }
+
 }
