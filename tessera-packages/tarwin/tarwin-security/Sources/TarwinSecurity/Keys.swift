@@ -1,4 +1,4 @@
-public struct Measurement256: Equatable {
+public struct Measurement256: Equatable, Sendable {
   public let w0: UInt64, w1: UInt64, w2: UInt64, w3: UInt64
 
   public init(w0: UInt64, w1: UInt64, w2: UInt64, w3: UInt64) {
@@ -31,32 +31,48 @@ public struct KernelKey {
   public let id: UInt64
   public let kind: KernelKeyKind
   public private(set) var state: KernelKeyState
-  private let measurement: Measurement256?
+  private let bootMeasurements: BootMeasurements?
   private var reference: UInt64
 
   public init?(
-    id: UInt64, kind: KernelKeyKind, reference: UInt64, measurement: Measurement256? = nil
+    id: UInt64, kind: KernelKeyKind, reference: UInt64,
+    sealedTo bootMeasurements: BootMeasurements? = nil
   ) {
     guard id != 0, reference != 0 else { return nil }
     self.id = id
     self.kind = kind
     self.reference = reference
-    self.measurement = measurement
+    self.bootMeasurements = bootMeasurements
     switch kind {
     case .hardwareRoot, .filesystem: state = .ready
-    case .sealedBoot: state = measurement == nil ? .retired : .sealed
+    case .sealedBoot: state = bootMeasurements == nil ? .retired : .sealed
     case .user: state = .locked
     }
   }
 
-  public mutating func unseal(boot measurement: Measurement256) -> Bool {
-    guard kind == .sealedBoot, state == .sealed, self.measurement == measurement else { return false }
+  /// Unseal only against the complete measured-boot state, and only when the
+  /// trusted TPM/DICE or secure-element backend proves the unseal operation
+  /// for this object's opaque reference. Comparing measurements in portable
+  /// code is necessary but not sufficient: without the backend proof a caller
+  /// could turn sealed state into a usable key without the hardware-backed
+  /// unseal ever succeeding. The backend receives no clear key bytes.
+  public mutating func unseal(
+    boot measurements: BootMeasurements,
+    backendUnseal: (UInt64, BootMeasurements) -> Bool
+  ) -> Bool {
+    guard kind == .sealedBoot, state == .sealed, bootMeasurements == measurements,
+      backendUnseal(reference, measurements)
+    else { return false }
     state = .ready
     return true
   }
 
-  public mutating func unlockUser(credentialProofValid: Bool) -> Bool {
-    guard kind == .user, state == .locked, credentialProofValid else { return false }
+  /// Unlock a per-user key only through the security service's proof for this
+  /// exact key object. The proof callback is trusted service/kernel code and
+  /// receives the opaque reference, never key material; a boolean produced
+  /// for another key or no key is not unlock evidence.
+  public mutating func unlockUser(credentialProof: (UInt64) -> Bool) -> Bool {
+    guard kind == .user, state == .locked, credentialProof(reference) else { return false }
     state = .ready
     return true
   }
@@ -74,10 +90,16 @@ public struct KernelKey {
     return operation(reference)
   }
 
+  /// Retire the object even when backend zeroization is uncertain. Returning
+  /// false means the backend did not prove destruction of its key material;
+  /// it must never mean this kernel object remains usable after a retirement
+  /// attempt. The trusted backend receives the reference before it is cleared
+  /// and owns any retry or hardware-error escalation for the uncertain case.
   public mutating func retire(zeroizeReference: (UInt64) -> Bool) -> Bool {
-    guard state != .retired, zeroizeReference(reference) else { return false }
+    guard state != .retired else { return false }
+    let zeroized = zeroizeReference(reference)
     reference = 0
     state = .retired
-    return true
+    return zeroized
   }
 }

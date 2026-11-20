@@ -93,14 +93,14 @@ final class Ed25519Tests: XCTestCase {
     var pEncoding = [UInt8](repeating: 0xFF, count: 32)
     pEncoding[0] = 0xED
     pEncoding[31] = 0x7F
-    XCTAssertNil(EdPoint.decode(pEncoding))
+    pEncoding.withUnsafeBytes { XCTAssertNil(EdPoint.decode($0)) }
 
     // x = zero with the sign bit set is the one encoding RFC 8032 names as
     // invalid even though y = 1 is otherwise on the curve.
     var zeroXSignOne = [UInt8](repeating: 0, count: 32)
     zeroXSignOne[0] = 1
     zeroXSignOne[31] = 0x80
-    XCTAssertNil(EdPoint.decode(zeroXSignOne))
+    zeroXSignOne.withUnsafeBytes { XCTAssertNil(EdPoint.decode($0)) }
   }
 
   func testNonCanonicalScalarRejects() {
@@ -120,7 +120,7 @@ final class Ed25519Tests: XCTestCase {
       let bytes = hexBytes(padded)
       var little = [UInt8](repeating: 0, count: 32)
       for i in 0..<32 { little[i] = bytes[31 - i] }
-      return EdField.decodeCanonical(little)!
+      return little.withUnsafeBytes { EdField.decodeCanonical($0)! }
     }
     func expect(_ actual: EdField, _ hex: String, _ operation: String) {
       XCTAssertTrue(actual == field(hex), operation)
@@ -170,14 +170,14 @@ final class Ed25519Tests: XCTestCase {
     var input = [UInt8](repeating: 0, count: 64)
     let lBytes = hexBytes("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
     for i in 0..<32 { input[i] = lBytes[i] }
-    let reduced = edScalarReduce64(input)
+    let reduced = input.withUnsafeBytes { edScalarReduce64($0) }
     XCTAssertNotNil(reduced)
     XCTAssertEqual(reduced!.0, 0)
     XCTAssertEqual(reduced!.1, 0)
     XCTAssertEqual(reduced!.2, 0)
     XCTAssertEqual(reduced!.3, 0)
     input[0] = 0xEC  // L - 1: low byte ed -> ec
-    let reducedMinusOne = edScalarReduce64(input)
+    let reducedMinusOne = input.withUnsafeBytes { edScalarReduce64($0) }
     XCTAssertNotNil(reducedMinusOne)
     XCTAssertEqual(reducedMinusOne!.0, 0x5812_631A_5CF5_D3EC)
     XCTAssertEqual(reducedMinusOne!.1, 0x14DE_F9DE_A2F7_9CD6)

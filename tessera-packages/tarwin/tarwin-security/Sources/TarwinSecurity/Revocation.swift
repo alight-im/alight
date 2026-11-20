@@ -18,14 +18,19 @@ public struct RevokedBuildIdentifier: Equatable, Comparable {
 
   public init?(bytes: UnsafeRawBufferPointer) {
     guard bytes.count == 32 else { return nil }
-    var words: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
-    withUnsafeMutableBytes(of: &words) { dest in
-      dest.copyMemory(from: UnsafeRawBufferPointer(rebasing: bytes[0..<32]))
+    func word(_ at: Int) -> UInt64 {
+      var value = UInt64(0)
+      for index in 0..<8 {
+        value |= UInt64(bytes[at + index]) << UInt64(index * 8)
+      }
+      return value
     }
-    w0 = words.0
-    w1 = words.1
-    w2 = words.2
-    w3 = words.3
+    // Canonical revocation ordering treats the opaque digest as four
+    // little-endian u64 words on every host and target.
+    w0 = word(0)
+    w1 = word(8)
+    w2 = word(16)
+    w3 = word(24)
   }
 
   public static func < (a: RevokedBuildIdentifier, b: RevokedBuildIdentifier) -> Bool {
@@ -77,14 +82,14 @@ extension SigningRole {
 // and a list installed for a later train must contain every entry of the
 /// list it replaces, so a train update can never silently un-revoke.
 public struct RevocationList {
-  public let train: UInt32
+  public let train: TarwinTrainVersion
   public let buildIdentifiers: [RevokedBuildIdentifier]
   public let serials: [RevokedSerial]
 
   /// Construct only from sorted, duplicate-free input. Out-of-order or
   /// duplicated input is a malformed list and is rejected, because a
   /// binary search over an unsorted list can miss a revoked entry.
-  public init?(train: UInt32, buildIdentifiers: [RevokedBuildIdentifier], serials: [RevokedSerial]) {
+  public init?(train: TarwinTrainVersion, buildIdentifiers: [RevokedBuildIdentifier], serials: [RevokedSerial]) {
     for i in buildIdentifiers.indices.dropFirst() {
       guard buildIdentifiers[i - 1] < buildIdentifiers[i] else { return nil }
     }

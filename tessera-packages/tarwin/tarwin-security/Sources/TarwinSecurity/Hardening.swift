@@ -45,39 +45,53 @@ public struct CpuFeatures: OptionSet, Equatable, Sendable {
   public static let gcs = Self(rawValue: 1 << 31)
   public static let pks = Self(rawValue: 1 << 32)
   public static let s1poe = Self(rawValue: 1 << 33)
+  public static let fpac = Self(rawValue: 1 << 34)
+  public static let aarch64EPAN = Self(rawValue: 1 << 35)
+  public static let lass = Self(rawValue: 1 << 36)
 }
 
-private func requiring(_ f: CpuFeatures, _ all: [CpuFeatures]) -> Bool {
-  !all.isEmpty && all.allSatisfy { $0.contains(f) }
+/// Section 5.1 admission of one CPU. The scalar check is allocation-free;
+/// boot admission uses it for every core rather than wrapping each feature
+/// word in a temporary array.
+public func cpuSupported(_ architecture: CpuArchitecture, features: CpuFeatures) -> Bool {
+  switch architecture {
+  case .aarch64:
+    let required = CpuFeatures(
+      rawValue: CpuFeatures.aarch64Base.rawValue | CpuFeatures.aarch64VHE.rawValue
+        | CpuFeatures.aarch64PAN.rawValue | CpuFeatures.aarch64PAN2.rawValue
+        | CpuFeatures.aarch64TGran16.rawValue | CpuFeatures.gicv3.rawValue
+        | CpuFeatures.genericTimer.rawValue | CpuFeatures.psci11.rawValue)
+    return features.isSuperset(of: required)
+  case .x64:
+    let required = CpuFeatures(
+      rawValue: CpuFeatures.x64v3.rawValue | CpuFeatures.cetUser.rawValue
+        | CpuFeatures.cetSupervisor.rawValue | CpuFeatures.smep.rawValue
+        | CpuFeatures.smap.rawValue | CpuFeatures.umip.rawValue | CpuFeatures.x2apic.rawValue
+        | CpuFeatures.invariantTsc.rawValue | CpuFeatures.tscDeadline.rawValue)
+    return features.isSuperset(of: required)
+      && (features.contains(.vmxEptUnrestrictedPosted) || features.contains(.svmNptAvic))
+  case .rv64:
+    let required = CpuFeatures(
+      rawValue: CpuFeatures.rv64Base.rawValue | CpuFeatures.riscvH.rawValue
+        | CpuFeatures.sstc.rawValue | CpuFeatures.svpbmt.rawValue | CpuFeatures.svinval.rawValue
+        | CpuFeatures.svnapot.rawValue | CpuFeatures.sv48.rawValue | CpuFeatures.zicfiss.rawValue
+        | CpuFeatures.zicfilp.rawValue | CpuFeatures.aia.rawValue | CpuFeatures.sbi2.rawValue)
+    return features.isSuperset(of: required)
+  }
 }
 
 /// Section 5.1 admission. Every CPU must independently satisfy the mandatory
 /// column; an alternative virtualization implementation is sufficient on x64.
-public func cpuSetSupported(_ architecture: CpuArchitecture, cpus: [CpuFeatures]) -> Bool {
+/// Boot passes the fixed per-CPU inventory as pinned memory rather than
+/// allocating a Swift array in the kernel profile.
+public func cpuSetSupported(
+  _ architecture: CpuArchitecture, cpus: UnsafeBufferPointer<CpuFeatures>
+) -> Bool {
   if cpus.isEmpty { return false }
-  switch architecture {
-  case .aarch64:
-    let required: CpuFeatures = [
-      .aarch64Base, .aarch64VHE, .aarch64PAN, .aarch64PAN2, .aarch64TGran16,
-      .gicv3, .genericTimer, .psci11,
-    ]
-    return requiring(required, cpus)
-  case .x64:
-    let required: CpuFeatures = [
-      .x64v3, .cetUser, .cetSupervisor, .smep, .smap, .umip, .x2apic,
-      .invariantTsc, .tscDeadline,
-    ]
-    return requiring(required, cpus)
-      && cpus.allSatisfy {
-        $0.contains(.vmxEptUnrestrictedPosted) || $0.contains(.svmNptAvic)
-      }
-  case .rv64:
-    let required: CpuFeatures = [
-      .rv64Base, .riscvH, .sstc, .svpbmt, .svinval, .svnapot, .sv48,
-      .zicfiss, .zicfilp, .aia, .sbi2,
-    ]
-    return requiring(required, cpus)
+  for features in cpus where !cpuSupported(architecture, features: features) {
+    return false
   }
+  return true
 }
 
 public struct SpeculativeMitigations: OptionSet, Equatable, Sendable {
