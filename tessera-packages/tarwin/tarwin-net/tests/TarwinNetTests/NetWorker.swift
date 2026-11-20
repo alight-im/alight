@@ -798,7 +798,9 @@ final class NetWorkerDatagramTests: XCTestCase {
   }
 
   func testCoalescedUdpTrainSplitsIntoIndependentDatagrams() {
-    let worker = makeWorker()
+    let worker = NetWorker(
+      capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) },
+      interfaceOffloads: [.udpSegmentation])
     _ = worker.createEndpoint(koid: 36)
     XCTAssertNil(
       worker.bindDatagramEndpoint(
@@ -844,6 +846,72 @@ final class NetWorkerDatagramTests: XCTestCase {
     XCTAssertNotEqual(ordinary, [first, second, third])
   }
 
+  func testRegistrationWithoutUdpSegmentationDropsReportedCoalescedTrain() {
+    func makeTrain() -> [UInt8] {
+      let route = UdpRoute(
+        family: .v4, source: [10, 0, 0, 2], destination: [10, 0, 0, 1],
+        sourcePort: 6000, destinationPort: 5000, hops: 64, mtu: 1500)
+      let first = [UInt8](repeating: 0xaa, count: 100)
+      let second = [UInt8](repeating: 0xbb, count: 100)
+      guard case .packet(let head) = udpOutput(route, first) else {
+        XCTFail("no datagram")
+        return []
+      }
+      var train = head + second
+      let total = train.count
+      train[2] = UInt8(total >> 8)
+      train[3] = UInt8(total & 0xff)
+      return train
+    }
+    func workerWithOffloads(_ offloads: InterfaceOffloads) -> NetWorker {
+      let registration = NetInterface(
+        index: 1, kind: .hardware, hardwareAddress: [2, 0, 0, 0, 0, 1],
+        mtuRange: 1280...9000, queueCount: 1, offloads: offloads, link: .up)!
+      return NetWorker(
+        capacity: 8, registration: registration, linkMtu: 1500, entropy: { (77, nil) })!
+    }
+    func received(_ worker: NetWorker, _ koid: UInt64) -> [[UInt8]] {
+      var out: [[UInt8]] = []
+      while let message = worker.readMailboxMessage(koid) { out.append(message.bytes) }
+      return out
+    }
+    let train = makeTrain()
+
+    // A direct construction without interface facts has no negotiated
+    // segmentation capability either; the same malformed report drops.
+    let unnegotiated = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) })
+    _ = unnegotiated.createEndpoint(koid: 47)
+    XCTAssertNil(
+      unnegotiated.bindDatagramEndpoint(
+        47, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 4, bytes: 8192,
+        entitlements: clientBits))
+    XCTAssertTrue(unnegotiated.deliver(train, queue: 0, offloads: 4, segmentSize: 100))
+    unnegotiated.runPass(at: 1)
+    XCTAssertEqual(received(unnegotiated, 47), [])
+
+    let incapable = workerWithOffloads([])
+    _ = incapable.createEndpoint(koid: 48)
+    XCTAssertNil(
+      incapable.bindDatagramEndpoint(
+        48, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 4, bytes: 8192,
+        entitlements: clientBits))
+    XCTAssertTrue(incapable.deliver(train, queue: 0, offloads: 4, segmentSize: 100))
+    incapable.runPass(at: 1)
+    XCTAssertEqual(received(incapable, 48), [])
+
+    let capable = workerWithOffloads([.udpSegmentation])
+    _ = capable.createEndpoint(koid: 49)
+    XCTAssertNil(
+      capable.bindDatagramEndpoint(
+        49, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 4, bytes: 8192,
+        entitlements: clientBits))
+    XCTAssertTrue(capable.deliver(train, queue: 0, offloads: 4, segmentSize: 100))
+    capable.runPass(at: 1)
+    XCTAssertEqual(
+      received(capable, 49),
+      [[UInt8](repeating: 0xaa, count: 100), [UInt8](repeating: 0xbb, count: 100)])
+  }
+
   func testUdpChecksumValidationAndOffloadBypass() {
     func datagram(_ payload: [UInt8]) -> [UInt8] {
       let route = UdpRoute(
@@ -885,14 +953,24 @@ final class NetWorkerDatagramTests: XCTestCase {
     dropped.runPass(at: 1)
     XCTAssertEqual(received(dropped, 41), [])
 
-    // The same corrupt frame passes when the driver reported checksum
-    // validation: the offload report is the proof, software does not
-    // second-guess it.
-    let offloaded = makeWorker()
-    binding(offloaded, 42)
+    // A checksum report without the generation's negotiated checksum
+    // capability is not evidence; software validation still drops the frame.
+    let unnegotiated = makeWorker()
+    binding(unnegotiated, 42)
+    XCTAssertTrue(unnegotiated.deliver(corrupt, queue: 0, offloads: 1, segmentSize: 0))
+    unnegotiated.runPass(at: 1)
+    XCTAssertEqual(received(unnegotiated, 42), [])
+
+    // The same corrupt frame passes when the interface generation carries
+    // checksum offload and the driver reported validation: the report is
+    // the proof, software does not second-guess it.
+    let offloaded = NetWorker(
+      capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) },
+      interfaceOffloads: [.checksum])
+    binding(offloaded, 43)
     XCTAssertTrue(offloaded.deliver(corrupt, queue: 0, offloads: 1, segmentSize: 0))
     offloaded.runPass(at: 1)
-    XCTAssertEqual(received(offloaded, 42), [[1, 2, 3]])
+    XCTAssertEqual(received(offloaded, 43), [[1, 2, 3]])
   }
 
   func testWorkerPingEmitsAndDrains() {
@@ -1073,6 +1151,52 @@ final class NetWorkerDatagramTests: XCTestCase {
     XCTAssertEqual(worker.pumpMailbox(34)?.message(at: 0).bytes, [0x10])
     XCTAssertEqual(worker.pumpMailbox(34)?.message(at: 1).bytes, [0x11])
     XCTAssertFalse(worker.deliver(frame(p0, 0x12), queue: 2))
+  }
+
+  func testDatagramSoftwareSegmentationUsesWorkerLinkMtu() {
+    let worker = NetWorker(
+      capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) }, linkMtu: 1280)
+    _ = worker.createEndpoint(koid: 46)
+    XCTAssertNil(
+      worker.bindDatagramEndpoint(
+        46, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 8, bytes: 65536,
+        entitlements: clientBits))
+    let payload = [UInt8](repeating: 5, count: 1300)
+    XCTAssertNil(
+      worker.sendDatagramTo(
+        46, destination: [10, 0, 0, 2], destinationPort: 6000, payload: payload,
+        hops: 64, at: 0))
+    let egress = worker.drainDriver()
+    // IPv4 overhead is 28 bytes, so a 1280-byte link carries 1252 payload
+    // bytes per segment. A hard-coded 1500-byte MTU would emit one frame.
+    XCTAssertEqual(egress.count, 2)
+    XCTAssertEqual(egress[0].bytes.count, 1280)
+    XCTAssertEqual(egress[1].bytes.count, 28 + 48)
+    var reassembled: [UInt8] = []
+    for frame in egress {
+      XCTAssertLessThanOrEqual(frame.bytes.count, 1280)
+      guard case .accepted(let datagram) = decodeUdp(frame.bytes) else {
+        XCTFail("each link-MTU segment must be valid wire traffic")
+        return
+      }
+      reassembled.append(contentsOf: frame.bytes[datagram.payload..<datagram.payload + datagram.length])
+    }
+    XCTAssertEqual(reassembled, payload)
+  }
+
+  func testActiveConnectAdvertisesMssFromWorkerLinkMtu() {
+    let worker = NetWorker(
+      capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) }, linkMtu: 1280)
+    XCTAssertTrue(worker.createEndpoint(koid: 47))
+    guard
+      case .success = worker.connectEndpoint(
+        47, remote: [10, 0, 0, 2], remotePort: 80, localPort: 9999,
+        initialSequence: 1000, receiveBytes: 4096, retries: 3,
+        entitlements: clientBits, at: 0)
+    else { return XCTFail("connect refused") }
+    guard let frame = worker.drainDriver().first, let syn = tcpSegment(frame.bytes)
+    else { return XCTFail("no outbound SYN") }
+    XCTAssertEqual(syn.options.mss, 1280 - 20 - 20)
   }
 
   func testInboundDatagramReachesMailbox() {

@@ -66,6 +66,11 @@ public final class NetWorker {
   /// True when this generation serves the driverless loopback interface:
   /// transmit is input reinjection, never bridge or driver-ring publication.
   public let loopback: Bool
+  /// Wire MTU of the interface generation in bytes. Composition copies this
+  /// from the NetInterface's selected path MTU; it is never hard-coded here.
+  /// Every route, passive-open path and hardware-segmentation decision uses
+  /// this same link fact until the epoch ends.
+  public let linkMtu: UInt32
   /// Endpoint object koid → binding.
   private(set) var endpoints: [UInt64: Binding] = [:]
   /// Outstanding operations in submission order. FIFO polling is fair
@@ -75,6 +80,13 @@ public final class NetWorker {
   /// is the existing single-stream behavior; multi-queue compositions pass
   /// the interface's RssIngress at construction.
   private var ingress: RssIngress
+  /// Whether this interface generation's driver contract includes transport
+  /// checksum validation and UDP receive re-segmentation. Without registration
+  /// evidence there is no negotiated capability: checksum reports are ignored
+  /// (the packet still receives software validation) and coalesced reports
+  /// drop rather than being reinterpreted as wire bytes.
+  private let checksumReceiveOffload: Bool
+  private let udpReceiveOffload: Bool
   /// Independent, unpredictable 32-bit draws for the ISS secret, MPTCP
   /// keys and join nonce seeds. Test compositions may inject fixed draws.
   private let entropy: () -> (UInt32, UInt32?)
@@ -94,7 +106,8 @@ public final class NetWorker {
     entropy: @escaping () -> (UInt32, UInt32?), interfaceName: [UInt8]? = nil,
     fastOpenKeys: (() -> TcpFastOpenCookieAuthority.Keys)? = nil,
     fastOpenCookieLifetime: UInt64 = 900_000_000_000,
-    rssIngress: RssIngress? = nil, loopback: Bool = false
+    rssIngress: RssIngress? = nil, loopback: Bool = false, linkMtu: UInt32 = 1500,
+    interfaceOffloads: InterfaceOffloads? = nil
   ) {
     pump = NetPump(capacity: capacity)
     self.interface = interface
@@ -105,11 +118,48 @@ public final class NetWorker {
     self.fastOpenKeys = fastOpenKeys
     self.fastOpenCookieLifetime = fastOpenCookieLifetime
     self.loopback = loopback
+    self.linkMtu = linkMtu
+    checksumReceiveOffload = interfaceOffloads?.contains(.checksum) ?? false
+    udpReceiveOffload = interfaceOffloads?.contains(.udpSegmentation) ?? false
     ingress = rssIngress ?? RssIngress(queueCount: 1)!
+    if let interfaceOffloads {
+      // DeviceKit's checksum capability covers the transport checksums the
+      // interface can complete; absent bits remain software-always fallback.
+      pump.tcpChecksumOffload = interfaceOffloads.contains(.checksum)
+      pump.udpChecksumOffload = interfaceOffloads.contains(.checksum)
+      pump.udpSegmentationOffload = interfaceOffloads.contains(.udpSegmentation)
+    }
     pump.automaticSessions = true
     pump.sessionEntropy = {
       (UInt64(entropy().0) << 32) | UInt64(entropy().0)
     }
+  }
+
+  /// Compose a worker directly from its interface registration. This is the
+  /// preferred construction: RSS shape, loopback kind, offload consumption,
+  /// identity and epoch cannot drift apart, and the composition-selected
+  /// link MTU is proven inside the driver's advertised range before use.
+  public convenience init?(
+    capacity: Int, registration: NetInterface, linkMtu: UInt32,
+    bridge: NetTxBridge? = nil, entropy: @escaping () -> (UInt32, UInt32?),
+    fastOpenKeys: (() -> TcpFastOpenCookieAuthority.Keys)? = nil,
+    fastOpenCookieLifetime: UInt64 = 900_000_000_000
+  ) {
+    // IPv4 total length and the non-jumbogram IPv6 wire format used by this
+    // stack both cap packets at 65535 bytes; a larger link MTU is not a
+    // representable route fact even when the driver range admits it.
+    guard registration.mtuRange.contains(linkMtu), linkMtu <= 65_535 else { return nil }
+    let steering = registration.rssIngress()
+    // A hardware registration whose queue shape cannot reproduce its own RSS
+    // steering must not silently degenerate to one input lane. Loopback is
+    // queueless and legitimately has no steering object.
+    guard registration.kind == .loopback || steering != nil else { return nil }
+    self.init(
+      capacity: capacity, interface: registration.index, epoch: registration.epoch,
+      bridge: bridge, entropy: entropy, interfaceName: registration.name,
+      fastOpenKeys: fastOpenKeys, fastOpenCookieLifetime: fastOpenCookieLifetime,
+      rssIngress: steering, loopback: registration.kind == .loopback,
+      linkMtu: linkMtu, interfaceOffloads: registration.offloads)
   }
 
   // MARK: - submission seam (syscall-handler side)
@@ -568,7 +618,8 @@ public final class NetWorker {
     guard !portConflict(koid, local: local, port: localPort) else { return .failure(.addressInUse) }
     guard
       let path = TcpPath(
-        local: local, remote: remote, localPort: localPort, remotePort: remotePort, mtu: 1500,
+        local: local, remote: remote, localPort: localPort, remotePort: remotePort,
+        mtu: Int(linkMtu),
         hops: hopLimits[koid] ?? 64, dscp: dscpMarks[koid] ?? 0)
     else { return .failure(.invalidTuple) }
     let key: UInt64?
@@ -1166,7 +1217,7 @@ public final class NetWorker {
     let route = UdpRoute(
       family: local.count == 4 ? .v4 : .v6, source: local, destination: destination,
       sourcePort: mailbox.binding.port, destinationPort: destinationPort, hops: effectiveHops,
-      mtu: 1500, dscp: dscpMarks[koid] ?? 0)
+      mtu: linkMtu, dscp: dscpMarks[koid] ?? 0)
     guard case .packet = pump.sendDatagram(route, payload, at: now, background: background,
       publish: { self.publishEgress($0) })
     else { return .invalidTuple }
@@ -1213,7 +1264,7 @@ public final class NetWorker {
     let route = UdpRoute(
       family: local.count == 4 ? .v4 : .v6, source: local, destination: destination,
       sourcePort: mailbox.binding.port, destinationPort: destinationPort, hops: effectiveHops,
-      mtu: 1500, dscp: dscpMarks[koid] ?? 0)
+      mtu: linkMtu, dscp: dscpMarks[koid] ?? 0)
     // Oversize datagrams use the existing copy-mode segmentation path. Make
     // that decision before the payload checksum scan: fallback must not pay
     // one in-place pass and then one copy pass for the same bytes.
@@ -1402,7 +1453,7 @@ public final class NetWorker {
     let output: OutputResult
     let baseRoute = RawRoute(
       family: mailbox.family, source: mailbox.local, destination: destination,
-      transportProtocol: 0, hops: hops, mtu: 1500, dscp: dscpMarks[koid] ?? 0)
+      transportProtocol: 0, hops: hops, mtu: linkMtu, dscp: dscpMarks[koid] ?? 0)
     switch mailbox.kind {
     case .raw:
       if mailbox.protocolNumber != 0 {
@@ -1414,7 +1465,8 @@ public final class NetWorker {
       }
       let route = RawRoute(
         family: mailbox.family, source: mailbox.local, destination: destination,
-        transportProtocol: transportProtocol, hops: hops, mtu: 1500, dscp: dscpMarks[koid] ?? 0)
+        transportProtocol: transportProtocol, hops: hops, mtu: linkMtu,
+        dscp: dscpMarks[koid] ?? 0)
       output = rawOutput(route, payload)
     case .icmp:
       guard destinationPort == 0 else { return .invalidTuple }
@@ -1860,18 +1912,25 @@ public final class NetWorker {
       // admits it through the ordinary mailbox demux — endpoint-visible
       // semantics are exactly those of uncoalesced traffic.
       if input.offloads & 4 != 0, input.segmentSize > 0 {
-        _ = pump.inputDatagramTrain(
-          frame, segmentSize: Int(input.segmentSize), interface: interface, epoch: epoch,
-          at: now, permit: datagramPermit)
+        // A coalesced train is not a valid singleton datagram. If this
+        // generation did not negotiate UDP segmentation receive offload the
+        // report is outside the driver contract and the frame must drop,
+        // never be reinterpreted byte-wise as ordinary input.
+        if udpReceiveOffload {
+          _ = pump.inputDatagramTrain(
+            frame, segmentSize: Int(input.segmentSize), interface: interface, epoch: epoch,
+            at: now, permit: datagramPermit)
+        }
         continue
       }
       _ = pump.inputWire(
-        frame, interface: interface, epoch: epoch, mtu: 1500, at: now,
+        frame, interface: interface, epoch: epoch, mtu: Int(linkMtu), at: now,
         permit: permit, initial: entropy,
         initialForPath: { (self.initialSequence(for: $0, at: now), self.entropy().1) },
         canPromote: { true },
         accept: { self.promotions.append((connection: $0, listener: $1)) }, datagramPermit: datagramPermit,
-        publish: publish, checksumValidated: input.offloads & 1 != 0)
+        publish: publish,
+        checksumValidated: checksumReceiveOffload && input.offloads & 1 != 0)
     }
 
     for koid in Array(endpoints.keys) { adoptSession(for: koid) }
@@ -1882,7 +1941,7 @@ public final class NetWorker {
 
     // 3. operations: poll each once; drop the completed.
     var remaining: [Operation] = []
-    for var operation in operations {
+    for operation in operations {
       if !operation.poll(now) { remaining.append(operation) }
     }
     operations = remaining
@@ -1891,7 +1950,7 @@ public final class NetWorker {
     //    looped frame produces re-enters ingress immediately.
     while pump.loopbackPending {
       _ = pump.drainLoopback(
-        interface: interface, epoch: epoch, mtu: 1500, at: now,
+        interface: interface, epoch: epoch, mtu: Int(linkMtu), at: now,
         permit: permit, initial: entropy,
         initialForPath: { (self.initialSequence(for: $0, at: now), self.entropy().1) },
         canPromote: { true },
@@ -1933,10 +1992,11 @@ public final class NetWorker {
         // only the merged-encode path produces a UDP frame beyond the link
         // MTU in this composition, and it exists only when the interface
         // re-segments in hardware. Software-split trains never exceed it.
-        let mtu = v4 ? 1500 : 1500
-        if pump.udpSegmentationOffload, egress.bytes.count > mtu {
+        let mtu = Int(linkMtu)
+        let overhead = v4 ? 28 : 48
+        if pump.udpSegmentationOffload, egress.bytes.count > mtu, mtu > overhead {
           offloads |= 4
-          segmentSize = UInt32(mtu - (v4 ? 28 : 48))
+          segmentSize = UInt32(mtu - overhead)
         }
       }
     }

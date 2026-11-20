@@ -93,6 +93,15 @@ ICMPv6-ND (`Neighbors`) sits beside this chain as before.
    notification. UDP integrated: mailbox registration and input demux, paced datagram egress with per-flow shaping. Interface queue publication proven: pump egress publishes onto NetTxBridge and the queue scheduler drains wire frames honoring departure times, pool-full backpressure reaching the pump closure (NetTxBridgePumpTests). MPTCP composition landed ahead of order (item 7): session adoption, pipe data plane, scheduler, FASTCLOSE/TCPRST/PRIO/ADD_ADDR lifecycle, checksums, loopback reinjection — all pump-level and wire-proven.
 3. Endpoint connect plumbing + option map
 4. ~~ICMP error demux + PMTUD~~ done (NetPump.inputIcmpError, reduceMtu)
-5. UDP offload integration (capabilities-gated)
-6. RSS input steering
-7. MPTCP composition (largest; has its own design round)
+5. ~~UDP offload integration (capabilities-gated)~~ LANDED: checksum and
+   segmentation capabilities are registration-derived in the worker, software
+   splitting honors the composition-selected link MTU, hardware resegmentation
+   metadata rides TX records, and reported coalesced receive trains split only
+   when UDP segmentation receive offload belongs to the interface generation.
+6. ~~RSS input steering~~ LANDED: NetInterface carries the programmed key and
+   indirection table, registration-based worker composition refuses hardware
+   whose steering cannot be reproduced, and multi-lane input drains round-robin
+   by reclassified flow lane.
+7. MPTCP composition (largest; has its own design round) — substantially
+   landed per item 2; remaining work is protocol-edge conformance, not first
+   composition.

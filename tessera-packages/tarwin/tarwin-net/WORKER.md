@@ -180,9 +180,12 @@ Update at sequence 683 — the copy-mode ceiling is reached, deliberately:
   accepts them, mid-operation copy faults surface as error completions);
   receive already scatters directly into user memory at completion;
   datagrams emit-or-drop at submission so deferred copy is meaningless.
-  True zero-copy would need scatter-gather wire emission referencing
-  user pages — driver-level territory this stack's pool-based emission
-  does not have, and a performance path, not a correctness one.
+  Zero-copy UDP transmission has since landed: contiguous user payloads
+  can be pinned, checksummed in place, grouped behind a kernel-owned
+  IP/UDP header as DMA vectors, published by reference through
+  NetTxBridge and completed only after pin release. Copy/segmentation
+  remains the explicit fallback. Stream zero-copy still requires
+  retransmission-aware pinned scatter storage and remains open.
 - close-cancellation per §2.4: destroyEndpoint cancels in-flight
   operations with Cancelled (26). Destruction also closes the transport
   binding: datagram mailboxes/listeners are removed, while streams become
@@ -210,8 +213,9 @@ Update at sequence 683 — the copy-mode ceiling is reached, deliberately:
   lifecycle. Receive counts payload bytes; send counts wire bytes held in
   egress or cork state. Stream buffer resizing stays Unsupported honestly —
   window scaling is fixed at handshake and resizing is mechanism the backend
-  lacks; DualStack likewise (no mechanism), as are Raw/ICMP endpoint
-  objects until a raw backend exists. TcpFastOpen is pre-handshake
+  lacks; DualStack likewise (no mechanism). Raw/ICMP endpoint objects have
+  since landed as system-only copy taps gated by tessera.network.raw.
+  TcpFastOpen is pre-handshake
   option 20: last-set wins on unbound endpoints, enabled listeners use
   composition-supplied rotating cookie keys, and active connects request or
   replay cookies through a bounded exact-remote worker cache. EndpointSend
