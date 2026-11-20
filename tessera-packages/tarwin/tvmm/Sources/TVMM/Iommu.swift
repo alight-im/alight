@@ -53,6 +53,53 @@ public func canonicalIommuReservedMemory(
   return sorted
 }
 
+public struct VirtioIommuMemoryAperture: Equatable, Sendable {
+  public let start: UInt64
+  public let end: UInt64
+
+  /// One page-granular inclusive guest-physical MMIO extent that machine
+  /// composition authorizes for nested translation. It confers no authority by
+  /// itself: the host IOMMU installation remains the ownership boundary.
+  public init?(start: UInt64, end: UInt64) {
+    guard start <= end else { return nil }
+    self.start = start
+    self.end = end
+  }
+}
+
+/// Aperture lists are bounded, sorted and non-overlapping so attachment and
+/// MAP validation do not grow with machine composition history.
+public func canonicalIommuMemoryApertures(
+  _ input: [VirtioIommuMemoryAperture]
+) -> [VirtioIommuMemoryAperture]? {
+  guard input.count <= 64 else { return nil }
+  let sorted = input.sorted { ($0.start, $0.end) < ($1.start, $1.end) }
+  var previous: VirtioIommuMemoryAperture?
+  for aperture in sorted {
+    if let previous, aperture.start <= previous.end { return nil }
+    previous = aperture
+  }
+  return sorted
+}
+
+func apertureContains(_ aperture: VirtioIommuMemoryAperture, _ address: UInt64, _ size: UInt64)
+  -> Bool
+{
+  guard size != 0, address >= aperture.start else { return false }
+  let offset = address - aperture.start
+  let width = aperture.end - aperture.start
+  return offset <= width && size - 1 <= width - offset
+}
+
+func apertureOverlapsRam(_ aperture: VirtioIommuMemoryAperture, _ ram: GuestAperture) -> Bool {
+  guard ram.length != 0 else { return false }
+  // An escaping RAM aperture is incoherent composition; treat it as overlapping
+  // everything rather than letting memory type become ambiguous.
+  guard ram.length - 1 <= 0xffff_ffff_ffff_ffff - ram.base else { return true }
+  let ramEnd = ram.base + ram.length - 1
+  return aperture.start <= ramEnd && aperture.end >= ram.base
+}
+
 public struct GuestTranslation {
   public let start: UInt64
   public let end: UInt64
@@ -82,10 +129,12 @@ public struct GuestDomain {
 
   // Handle MAP and UNMAP on one existing attached domain. Endpoints and the
   // actual host IOMMU domain are fixed by the VM's DeviceSlot lease, never by
-  // the domain number in the message. No BYPASS or MMIO mapping is advertised.
+  // the domain number in the message. BYPASS is not advertised; MMIO mappings
+  // are exact authorized aperture extents when their feature is negotiated.
   public mutating func command(
     _ b: [UInt8],
     reservedMemory: [VirtioIommuReservedMemory] = [],
+    mmioApertures: [VirtioIommuMemoryAperture] = [], mmioNegotiated: Bool = false,
     _ updateNestedAndInvalidate: ([GuestTranslation]) -> Bool
   ) -> UInt64 {
     if b.count < 8 || pageSize < 4096 || (pageSize & (pageSize - 1)) != 0 { return 4 }
@@ -118,10 +167,19 @@ public struct GuestDomain {
       if maps.count >= maxMappings { return 8 }
       let physical = vword(b, 24, 8)
       let flags = vword(b, 32, 4)
-      if flags == 0 || flags > 3 { return 4 }
-      if physical % pageSize != 0 || end - start == 0xffff_ffff_ffff_ffff
-        || !containsSpan(ram, physical, end - start + 1)
-      {
+      if flags == 0 || flags & ~7 != 0 { return 4 }
+      let isMmio = flags & 4 != 0
+      if isMmio && !mmioNegotiated { return 4 }
+      if physical % pageSize != 0 || end - start == 0xffff_ffff_ffff_ffff { return 5 }
+      let size = end - start + 1
+      if isMmio {
+        var authorized = false
+        for aperture in mmioApertures where apertureContains(aperture, physical, size) {
+          authorized = true
+          break
+        }
+        guard authorized else { return 5 }
+      } else if !containsSpan(ram, physical, size) {
         return 5
       }
       next.append(GuestTranslation(start: start, end: end, physical: physical, flags: flags))
@@ -142,6 +200,9 @@ public struct VirtioIommuDomainState {
   /// matching property sets into one domain, so the first endpoint's list is
   /// the domain's MAP restriction list.
   public internal(set) var endpointReservations: [UInt32: [VirtioIommuReservedMemory]] = [:]
+  /// Canonical authorized MMIO apertures keyed by endpoint. Their compatibility
+  /// rule is the same exact-set rule as probe properties.
+  public internal(set) var endpointMmioApertures: [UInt32: [VirtioIommuMemoryAperture]] = [:]
   public internal(set) var translations: GuestDomain
 
   public init(id: UInt32, pageSize: UInt64, maxMappings: Int, ram: GuestAperture) {
@@ -215,6 +276,7 @@ public struct VirtioIommuMachine {
   private mutating func attach(
     _ request: [UInt8], endpointExists: (UInt32) -> Bool,
     reservedMemory: (UInt32) -> [VirtioIommuReservedMemory],
+    mmioApertures: (UInt32) -> [VirtioIommuMemoryAperture],
     install: ([VirtioIommuDomainState]) -> Bool
   ) -> UInt8 {
     let domain = UInt32(vword(request, 4, 4))
@@ -226,8 +288,14 @@ public struct VirtioIommuMachine {
     guard domain >= domainStart, domain <= domainEnd else { return 5 }
     guard endpointExists(endpoint) else { return 6 }
     guard let properties = canonicalIommuReservedMemory(
-      reservedMemory(endpoint), probeSize: Self.probeSize)
+      reservedMemory(endpoint), probeSize: Self.probeSize),
+      let apertures = canonicalIommuMemoryApertures(mmioApertures(endpoint))
     else { return 3 }
+    for aperture in apertures {
+      guard aperture.start % pageSize == 0, aperture.end % pageSize == pageSize - 1,
+        !apertureOverlapsRam(aperture, ram)
+      else { return 3 }
+    }
 
     if let location = endpointLocation(endpoint), domains[location.domain].translations.id == UInt64(domain) {
       return 0
@@ -236,6 +304,7 @@ public struct VirtioIommuMachine {
     if let location = endpointLocation(endpoint) {
       next[location.domain].endpoints.remove(at: location.index)
       next[location.domain].endpointReservations[endpoint] = nil
+      next[location.domain].endpointMmioApertures[endpoint] = nil
       if next[location.domain].endpoints.isEmpty {
         next.remove(at: location.domain)
       }
@@ -246,17 +315,20 @@ public struct VirtioIommuMachine {
       }
       if let first = next[index].endpoints.first,
         next[index].endpointReservations[first] != properties
+          || next[index].endpointMmioApertures[first] != apertures
       {
         return 2
       }
       Self.insertSorted(endpoint, into: &next[index].endpoints)
       next[index].endpointReservations[endpoint] = properties
+      next[index].endpointMmioApertures[endpoint] = apertures
     } else {
       guard next.count < 64 else { return 8 }
       var created = VirtioIommuDomainState(
         id: domain, pageSize: pageSize, maxMappings: maxMappingsPerDomain, ram: ram)
       created.endpoints.append(endpoint)
       created.endpointReservations[endpoint] = properties
+      created.endpointMmioApertures[endpoint] = apertures
       next.append(created)
       next = Self.sortedDomains(next)
     }
@@ -278,6 +350,7 @@ public struct VirtioIommuMachine {
     var next = domains
     next[location.domain].endpoints.remove(at: location.index)
     next[location.domain].endpointReservations[endpoint] = nil
+    next[location.domain].endpointMmioApertures[endpoint] = nil
     if next[location.domain].endpoints.isEmpty {
       next.remove(at: location.domain)
     }
@@ -292,9 +365,10 @@ public struct VirtioIommuMachine {
   /// status byte. The closure boundary is atomic for the whole resulting
   /// attach/detach/map/unmap snapshot.
   public mutating func command(
-    _ request: [UInt8], mapUnmapNegotiated: Bool,
+    _ request: [UInt8], mapUnmapNegotiated: Bool, mmioNegotiated: Bool = false,
     endpointExists: (UInt32) -> Bool,
     reservedMemory: (UInt32) -> [VirtioIommuReservedMemory] = { _ in [] },
+    mmioApertures: (UInt32) -> [VirtioIommuMemoryAperture] = { _ in [] },
     install: ([VirtioIommuDomainState]) -> Bool
   ) -> UInt8? {
     guard request.count >= 4 else { return nil }
@@ -312,7 +386,7 @@ public struct VirtioIommuMachine {
     case 1:
       return attach(
         request, endpointExists: endpointExists, reservedMemory: reservedMemory,
-        install: install)
+        mmioApertures: mmioApertures, install: install)
     case 2:
       return detach(request, endpointExists: endpointExists, install: install)
     case 3, 4:
@@ -325,12 +399,18 @@ public struct VirtioIommuMachine {
       guard start >= inputStart, end <= inputEnd else { return 5 }
       var translations = domains[index].translations
       let domainReservations: [VirtioIommuReservedMemory]
+      let domainMmioApertures: [VirtioIommuMemoryAperture]
       if let first = domains[index].endpoints.first {
         domainReservations = domains[index].endpointReservations[first] ?? []
+        domainMmioApertures = domains[index].endpointMmioApertures[first] ?? []
       } else {
         domainReservations = []
+        domainMmioApertures = []
       }
-      let status = translations.command(request, reservedMemory: domainReservations) { replacement in
+      let status = translations.command(
+        request, reservedMemory: domainReservations,
+        mmioApertures: domainMmioApertures, mmioNegotiated: mmioNegotiated
+      ) { replacement in
         var candidate = domains
         candidate[index].translations.maps = replacement
         return install(candidate)
@@ -399,11 +479,11 @@ public struct VirtioIommuFault: Equatable, Sendable {
   }
 }
 
-// Virtio 1.3 §5.13. One request queue and one event queue. Bypass and
-// MMIO-memory-type features are not advertised: endpoints are machine-supplied,
-// unattached endpoints have no authority, and nested assignment uses normal
-// memory translations. PROBE is advertised with the fixed 512-byte property
-// window used by the reference virtio implementation. Faults enter only through
+// Virtio 1.3 §5.13. One request queue and one event queue. Bypass is not
+// advertised: unattached endpoints have no DMA authority. PROBE is advertised
+// with the fixed 512-byte property window used by the reference virtio
+// implementation; MMIO mappings are advertised and accepted only inside exact
+// machine-authorized page-granular apertures. Faults enter only through
 // reportFault from the nested host-IOMMU fault path; none is fabricated or
 // inferred from control traffic.
 public struct VirtioIOMMU {
@@ -436,7 +516,7 @@ public struct VirtioIOMMU {
     guard
       let function = VirtioPCIFunction(
         device: 23, classCode: 0xff0000,
-        features: (1 << 32) | 1 | 2 | 4 | 16,
+        features: (1 << 32) | 1 | 2 | 4 | 16 | 32,
         queues: [queueSize, queueSize], vectors: vectors,
         configLength: 36, backend: backend)
     else { return nil }
@@ -474,7 +554,7 @@ public struct VirtioIOMMU {
 
   static func transfer(
     segments: [Segment], host: any IommuHost, machine: inout VirtioIommuMachine,
-    mapUnmapNegotiated: Bool, probeNegotiated: Bool = false
+    mapUnmapNegotiated: Bool, probeNegotiated: Bool = false, mmioNegotiated: Bool = false
   ) -> QueueTransfer {
     var writable = false
     var writableSpace: UInt64 = 0
@@ -509,9 +589,9 @@ public struct VirtioIOMMU {
       }
       guard writableSpace >= 4,
         let status = machine.command(
-          request, mapUnmapNegotiated: mapUnmapNegotiated,
+          request, mapUnmapNegotiated: mapUnmapNegotiated, mmioNegotiated: mmioNegotiated,
           endpointExists: host.endpointExists, reservedMemory: host.reservedMemory(for:),
-          install: host.installTranslations)
+          mmioApertures: host.mmioApertures(for:), install: host.installTranslations)
       else { return .complete(0) }
       guard scatterDeviceReply(segments, [status, 0, 0, 0], host.writeByte) else {
         return .invalid
@@ -522,8 +602,11 @@ public struct VirtioIOMMU {
 }
 
 /// Host boundary for one VM's IOMMU. `installTranslations` is an atomic,
-/// definite answer: false means no part of the replacement was installed.
-/// Endpoint existence comes from machine PCI ownership, not driver input.
+/// definite answer: false means no part of the replacement was installed. A
+/// translation carrying the MMIO flag must be installed with device-memory
+/// semantics for its exact aperture or the whole snapshot must fail; treating
+/// it as ordinary RAM is not a valid host implementation. Endpoint existence
+/// comes from machine PCI ownership, not driver input.
 public protocol IommuHost: AnyObject, PinnedQueueMemory {
   var ram: GuestAperture { get }
   func pin(queue: Int, layout: SplitQueueLayout) -> Bool
@@ -540,6 +623,9 @@ public protocol IommuHost: AnyObject, PinnedQueueMemory {
   /// is no reserved memory; implementations must return semantically static
   /// machine facts, not driver-controlled data.
   func reservedMemory(for endpoint: UInt32) -> [VirtioIommuReservedMemory]
+  /// Page-aligned inclusive guest-physical MMIO apertures this endpoint may
+  /// translate. The default is none; these are static machine-grant facts.
+  func mmioApertures(for endpoint: UInt32) -> [VirtioIommuMemoryAperture]
   func installTranslations(_ domains: [VirtioIommuDomainState]) -> Bool
   func schedule(waitingForHost: Bool)
   func inject(message: UInt64, data: UInt32) -> Bool
@@ -548,6 +634,7 @@ public protocol IommuHost: AnyObject, PinnedQueueMemory {
 
 extension IommuHost {
   public func reservedMemory(for endpoint: UInt32) -> [VirtioIommuReservedMemory] { [] }
+  public func mmioApertures(for endpoint: UInt32) -> [VirtioIommuMemoryAperture] { [] }
 }
 
 private final class IommuBackend: VirtioPCIBackend {
@@ -561,6 +648,7 @@ private final class IommuBackend: VirtioPCIBackend {
   var master = false
   var mapUnmapNegotiated = false
   var probeNegotiated = false
+  var mmioNegotiated = false
   var ram: GuestAperture { host.ram }
 
   init(_ host: any IommuHost, machine: VirtioIommuMachine) {
@@ -591,6 +679,7 @@ private final class IommuBackend: VirtioPCIBackend {
     pendingFaults = []
     mapUnmapNegotiated = false
     probeNegotiated = false
+    mmioNegotiated = false
     return true
   }
 
@@ -607,6 +696,7 @@ private final class IommuBackend: VirtioPCIBackend {
     let accepted = function?.common.transport.accepted ?? 0
     mapUnmapNegotiated = accepted & 4 != 0
     probeNegotiated = accepted & 16 != 0
+    mmioNegotiated = accepted & 32 != 0
   }
 
   func kick(queue: Int, layout: SplitQueueLayout) -> Bool {
@@ -619,7 +709,8 @@ private final class IommuBackend: VirtioPCIBackend {
       attempt: {
         VirtioIOMMU.transfer(
           segments: $0, host: host, machine: &machine,
-          mapUnmapNegotiated: mapUnmapNegotiated, probeNegotiated: probeNegotiated)
+          mapUnmapNegotiated: mapUnmapNegotiated, probeNegotiated: probeNegotiated,
+          mmioNegotiated: mmioNegotiated)
       },
       interrupt: { delivered = function.queueInterrupt(0) })
     requestPump = pump
