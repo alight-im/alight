@@ -208,12 +208,17 @@ quiet-time policy across worker generations remains a composition concern.
     retransmission requires stable payload until acknowledgment. Thus §21.2
     is implemented for contiguous UDP datagrams, not yet as the general
     large-buffer endpoint contract.
-12. Receive is closer: `EndpointReceive`/`DatagramReceive` fill pinned
-    scatter buffers directly, but "buffers registered in advance, which the
-    network stack fills directly" implies a registered-buffer ring the stack
-    completes out of order; the implementation fills only in-order
-    completions of posted operations. Semantics may satisfy the spec; the
-    registration model does not exist as such.
+12. Receive is partially registered and direct. UDP `Endpoint.receive` and
+    `Endpoint.receiveFrom` now register one-shot scatter destinations when
+    no datagram is already queued; validated input writes payload bytes
+    straight into the pinned destination, completions are independent and
+    can leave submission order when a later buffer fits a datagram the head
+    would truncate. ReceiveBuffer remains the admission budget, cancellation
+    withdraws an unfilled registration, and a user-memory fault consumes its
+    datagram with an error rather than duplicating partially written bytes.
+    Already queued datagrams, `receiveMany`, batch peek and all stream
+    receives still use the kernel-staged completion-copy path, so §21.2's
+    general registered-buffer model remains incomplete.
 
 ## §21.3 Policy / LibTessera §15 surface
 

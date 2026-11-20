@@ -161,9 +161,10 @@ Steps 1–7 landed. The provider seam is real: EndpointSyncCalls decodes the
 §15.3 wire contract for create/bind/listen/setOption/getOption
 (synchronous) and connect/accept/send/receive (asynchronous, completion
 through the caller's port), plus shutdown (synchronous, write emits FIN,
-read is local end-of-stream). Copy-mode v1: send copies buffer contents at
-submission, receive scatters into the vector at completion — both stricter
-than §2.4 requires, never observable. Peek is honestly Unsupported.
+read is local end-of-stream). Stream send copies buffer contents at
+submission; datagram receive/receiveFrom posted before input registers the
+scatter vector for direct fill, while already queued datagrams and stream
+receive scatter into the vector at completion. Peek is honestly Unsupported.
 EndpointInfo produces the §15.2 96-byte topic from binding + TCP state.
 A real protocol bug fell out of the accept debugging: owed ACKs (the
 handshake-completing one above all) stranded when no unrelated timer
