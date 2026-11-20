@@ -203,6 +203,7 @@ public func inspectImageExceptionTables(
   if let section = unwindFrame {
     var at = section.fileRange.lowerBound
     let end = section.fileRange.upperBound
+    var cieStarts: Set<Int> = []
     while at < end {
       guard end - at >= 4 else { return nil }
       let length = Int(reader.u32(at))
@@ -211,6 +212,46 @@ public func inspectImageExceptionTables(
         at = end
       } else {
         guard length >= 4, length <= end - at - 4 else { return nil }
+        let identifier = reader.u32(at + 4)
+        if identifier == 0 {
+          guard length >= 5, file[at + 8] == 1 else { return nil }
+          let recordEnd = at + 4 + length
+          func leb128End(_ start: Int) -> Int? {
+            var pos = start
+            while pos < recordEnd {
+              let byte = file[pos]
+              pos += 1
+              if byte & 0x80 == 0 { return pos }
+            }
+            return nil
+          }
+          var augEnd = at + 9
+          while augEnd < recordEnd && file[augEnd] != 0 { augEnd += 1 }
+          guard augEnd < recordEnd,
+            let afterCode = leb128End(augEnd + 1),
+            let afterData = leb128End(afterCode),
+            let afterRegister = leb128End(afterData)
+          else { return nil }
+          if file[at + 9] == 0x7a {
+            guard let dataStart = leb128End(afterRegister) else { return nil }
+            var lengthEnd = afterRegister
+            var shift = 0
+            var augBytes = UInt64(0)
+            while lengthEnd < dataStart {
+              guard shift < 64 else { return nil }
+              augBytes |= UInt64(file[lengthEnd] & 0x7f) << shift
+              shift += 7
+              lengthEnd += 1
+            }
+            guard augBytes <= UInt64(recordEnd - dataStart) else { return nil }
+          }
+          cieStarts.insert(at)
+        } else {
+          let idPosition = at + 4
+          guard UInt64(identifier) <= UInt64(idPosition - section.fileRange.lowerBound),
+            cieStarts.contains(idPosition - Int(identifier))
+          else { return nil }
+        }
         at += 4 + length
       }
     }
