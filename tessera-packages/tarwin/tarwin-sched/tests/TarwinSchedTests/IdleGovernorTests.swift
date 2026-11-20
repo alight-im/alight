@@ -195,6 +195,18 @@ final class IdleGovernorTests: XCTestCase {
         schedulerSliceEnd: 200, timerWake: .none, at: time,
         cpuTimeConsumed: 50, cpuAccountingCheckpoint: 90, concurrentCPUTimeConsumers: 0),
       .atMonotonic(200))
+    // A stopped CPU clock cannot advance, but a checkpoint it has already
+    // crossed is due now and must not wait for a future consumer transition.
+    XCTAssertEqual(
+      combinedWakeProgramming(
+        schedulerSliceEnd: nil, timerWake: .none, at: time,
+        cpuTimeConsumed: 90, cpuAccountingCheckpoint: 90, concurrentCPUTimeConsumers: 0),
+      .atMonotonic(200))
+    XCTAssertEqual(
+      combinedWakeProgramming(
+        schedulerSliceEnd: 300, timerWake: .none, at: time,
+        cpuTimeConsumed: 100, cpuAccountingCheckpoint: 90, concurrentCPUTimeConsumers: 0),
+      .atMonotonic(200))
     XCTAssertEqual(
       combinedWakeProgramming(
         schedulerSliceEnd: nil, timerWake: .none, at: time,
@@ -217,6 +229,12 @@ final class IdleGovernorTests: XCTestCase {
         processCPUAccounting: ProcessCPUAccountingSample(nanoseconds: 50, activeConsumers: 0),
         cpuAccountingCheckpoint: 90),
       .none)
+    XCTAssertEqual(
+      combinedWakeProgramming(
+        schedulerSliceEnd: nil, timerWake: .none, at: time,
+        processCPUAccounting: ProcessCPUAccountingSample(nanoseconds: 90, activeConsumers: 0),
+        cpuAccountingCheckpoint: 90),
+      .atMonotonic(200))
     XCTAssertEqual(
       combinedWakeProgramming(
         schedulerSliceEnd: nil, timerWake: .none, at: time,

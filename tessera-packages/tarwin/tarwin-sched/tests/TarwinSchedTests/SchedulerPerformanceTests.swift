@@ -32,6 +32,49 @@ final class SchedulerPerformanceTests: XCTestCase {
     }
   }
 
+  /// Frequency utilization sampling is on the same timer path as frequency
+  /// selection. It must stay constant at the full per-CPU resident-set limit:
+  /// the cumulative counter makes thread history, migration and teardown
+  /// irrelevant to the sample cost.
+  func testUtilizationSampleBenchmarkAtFullResidentSet() {
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: BenchmarkMachine())
+    for id in UInt64(1)...UInt64(64) {
+      XCTAssertTrue(heart.create(id: id, qos: SchedClass.normal))
+      XCTAssertNotNil(heart.wake(id, now: 0))
+    }
+    XCTAssertEqual(heart.running, 1)
+
+    var now = UInt64(1)
+    var observed = UInt64(0)
+    measure {
+      for _ in 0..<2_048 {
+        observed = heart.utilizationSample(now: now)?.executionNS ?? 0
+        now += 1
+      }
+    }
+    XCTAssertNotEqual(observed, 0)
+  }
+
+  /// Tickless timer composition runs immediately after selection on a real
+  /// CPU. At a full resident set it must use the same indexed ready ordering
+  /// rather than scanning every slot merely to find the strongest competitor.
+  func testTicklessSliceEndBenchmarkAtFullResidentSet() {
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: BenchmarkMachine())
+    for id in UInt64(1)...UInt64(64) {
+      XCTAssertTrue(heart.create(id: id, qos: SchedClass.normal))
+      XCTAssertNotNil(heart.wake(id, now: 0))
+    }
+    XCTAssertEqual(heart.running, 1)
+
+    var observed: UInt64?
+    measure {
+      for _ in 0..<2_048 {
+        observed = heart.nextSliceEnd(now: 1_000)
+      }
+    }
+    XCTAssertNotNil(observed)
+  }
+
   /// Lazy-vector trap handling is a rare enable operation, but it runs in the
   /// scheduler's accounting critical path and must stay constant at the full
   /// 64-thread resident-set limit. The repeated calls below exercise the exact
@@ -55,6 +98,26 @@ final class SchedulerPerformanceTests: XCTestCase {
       }
     }
     XCTAssertEqual(observedMask, ExtendedVectorUnit.sme.bit)
+  }
+
+  /// Late deadline accounting must remain constant however many tiny periods
+  /// fit in one unobserved execution span. Each iteration crosses about one
+  /// hundred billion budget releases; iterative catch-up would be visible here.
+  func testCompressedDeadlineAccountingBenchmarkAtLongUptimes() {
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: BenchmarkMachine())
+    XCTAssertTrue(heart.createDeadline(
+      id: 2, budget: 4, period: 10, deadline: 10,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.interactive))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    XCTAssertEqual(heart.wake(1, now: 0), .unchanged(thread: 2))
+    var now: UInt64 = 0
+    measure {
+      for _ in 0..<256 {
+        now += 1_000_000_000_007
+        XCTAssertEqual(heart.serviceTime(2, now: now), now)
+      }
+    }
   }
 
   /// Migration snapshotting includes the queue's accounting barrier and must
@@ -179,14 +242,66 @@ final class SchedulerPerformanceTests: XCTestCase {
     }
   }
 
+  /// Machine-thread operations inside synchronous IPC donation are hot when
+  /// a server blocks in the kernel. With the resident table full, the reverse
+  /// receiver-to-caller link must make each operation exact rather than scan
+  /// unrelated slots to discover the donated scheduling context.
+  func testDirectServiceExecutorBenchmarkAtFullResidentSet() {
+    var cpu = BootstrapCPU(now: 0, identity: 1)
+    for id in UInt64(1)...UInt64(64) {
+      XCTAssertTrue(cpu.create(id: id, qos: SchedClass.normal))
+    }
+    XCTAssertTrue(cpu.wake(2, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 2)
+    guard let waiting = cpu.waitForService(77, now: 0) else {
+      return XCTFail("server could not receive")
+    }
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 1)
+    guard let loan = cpu.call(77, waiting: waiting, now: 0, deliver: { true }) else {
+      return XCTFail("service delivery failed")
+    }
+
+    var now = UInt64(100)
+    var allMutated = true
+    measure {
+      for _ in 0..<1_024 {
+        now += 1
+        if !cpu.sleep(2, now: now) { allMutated = false }
+        now += 1
+        if !cpu.wake(2, now: now) { allMutated = false }
+      }
+    }
+    XCTAssertTrue(allMutated)
+    XCTAssertTrue(cpu.revoke(loan, now: now + 1))
+  }
+
+  /// Idle-pull candidate discovery is scheduler-hot even when most resident
+  /// threads are asleep or suspended. Keep the fixed queue fully occupied but
+  /// only one thread runnable; the runnable-heap enumeration must not scan the
+  /// other 63 occupied but non-runnable slots.
+  func testReadyMigrationCandidateBenchmarkWithSparseRunnableSet() {
+    var cpu = BootstrapCPU(now: 0, identity: 1)
+    for id in UInt64(1)...UInt64(64) {
+      XCTAssertTrue(cpu.create(id: id, qos: SchedClass.normal))
+    }
+    XCTAssertTrue(cpu.wake(64, now: 0))
+
+    var observed = UInt64(0)
+    measure {
+      for _ in 0..<2_048 {
+        observed = cpu.readyMigrationCandidate(now: 1_000) ?? 0
+      }
+    }
+    XCTAssertEqual(observed, 64)
+  }
+
   /// A deep donation chain is the scheduler's worst propagation shape. The
   /// reverse owner index must scale with the chain being examined, not with a
   /// full-table scan for every step of that chain.
   func testWaitPropagationDeepChainBenchmark() {
     let depth = 768
-    var slots = [WaitPropagationSlot](repeating: WaitPropagationSlot(), count: depth)
-    slots.withUnsafeMutableBufferPointer { storage in
-      let propagation = WaitPropagation(storage: storage)
+    withWaitPropagation(capacity: depth) { propagation in
       for waiter in UInt64(1)...UInt64(depth) {
         // Put the highest class at the far end of the chain. An early exit
         // at the maximum class remains correct, but cannot shorten this
@@ -205,6 +320,285 @@ final class SchedulerPerformanceTests: XCTestCase {
         }
       }
       XCTAssertEqual(observed, SchedClass.interactive)
+    }
+  }
+
+  /// SMP thread-location probes ask every CPU whether it owns one identity.
+  /// Keep the resident set full and query both present and absent identities;
+  /// exact-match lookup must stay a short hash-chain walk rather than a scan
+  /// of all 64 slots on every CPU.
+  func testThreadIdentityLookupBenchmarkAtFullResidentSet() {
+    var cpu = BootstrapCPU(now: 0, identity: 1)
+    for id in UInt64(1)...64 {
+      XCTAssertTrue(cpu.create(id: id, qos: SchedClass.normal))
+    }
+    var observed = 0
+    measure {
+      for round in UInt64(0)..<128 {
+        for id in UInt64(1)...64 {
+          if cpu.residence(of: id) != .absent { observed += 1 }
+        }
+        if cpu.residence(of: round &+ 10_000) == .absent { observed += 1 }
+      }
+    }
+    XCTAssertGreaterThan(observed, 0)
+  }
+
+  /// IPC and mutex wait edge mutation is scheduler-hot. At the default
+  /// threads-per-process scale, replacing, ending and reclassifying one edge
+  /// must use the exact-match indexes rather than compacting or scanning the
+  /// unrelated live-edge population.
+  func testWaitPropagationMutationBenchmarkAtThreadScale() {
+    let edgeCount = 8_192
+    withWaitPropagation(capacity: edgeCount) { propagation in
+      for waiter in UInt64(1)...UInt64(edgeCount) {
+        XCTAssertNotNil(propagation.begin(
+          .mutex, waiter: waiter, owner: waiter + UInt64(edgeCount),
+          waiterClass: SchedClass.normal, ownerClass: SchedClass.background))
+      }
+      let target = UInt64(4_096)
+      let targetOwner = target + UInt64(edgeCount)
+      var allMutated = true
+      measure {
+        for _ in 0..<256 {
+          if !propagation.end(.mutex, waiter: target, owner: targetOwner)
+            || propagation.begin(
+              .mutex, waiter: target, owner: targetOwner,
+              waiterClass: SchedClass.normal, ownerClass: SchedClass.background) == nil
+            || !propagation.reclassify(waiter: target, to: SchedClass.initiated)
+            || !propagation.reclassify(waiter: target, to: SchedClass.normal)
+          {
+            allMutated = false
+          }
+        }
+      }
+      XCTAssertTrue(allMutated)
+      XCTAssertEqual(
+        propagation.propagatedClass(for: targetOwner, baseClass: SchedClass.background),
+        SchedClass.normal)
+    }
+  }
+
+  /// Dynamic-power conversion is boot-time firmware work but remains linear
+  /// in the machine's CPU/state topology. The awkward non-round values keep
+  /// the residual-denominator path present in the measurement.
+  func testDeviceTreeDynamicPowerBenchmarkAtPhysicalCPULimit() {
+    var total = UInt64(0)
+    var allConverted = true
+    measure {
+      total = 0
+      allConverted = true
+      for cpu in 0..<4_096 {
+        for state in 0..<4 {
+          guard let power = deviceTreeDynamicPowerMicrowatts(
+            dynamicPowerCoefficient: UInt32(90 + (cpu + state) % 37),
+            voltageMicrovolts: UInt32(900_001 + state * 25_003),
+            frequencyHz: UInt64(600_000_001 + state * 100_000_003))
+          else {
+            allConverted = false
+            continue
+          }
+          total &+= UInt64(power)
+        }
+      }
+    }
+    XCTAssertTrue(allConverted)
+    XCTAssertNotEqual(total, 0)
+  }
+
+  func testFirmwareModelBuildBenchmarkAtPhysicalCPULimit() {
+    var capacities: [CPUFirmwareCapacity] = []
+    for index in 0..<4_096 {
+      guard let capacity = CPUFirmwareCapacity.deviceTreeCapacity(
+        capacityDmipsMHz: UInt32(1_024 + index % 512), maximumFrequencyHz: 1_000_000_000)
+      else { return XCTFail("valid capacity evidence rejected") }
+      capacities.append(capacity)
+    }
+    var states: [CPUFirmwarePowerState] = []
+    for index in 0..<64 {
+      guard let state = CPUFirmwarePowerState(
+        performance: UInt32(index + 1), frequencyHz: UInt64(100_000_000 + index),
+        powerMicrowatts: UInt32(600 + index * 8))
+      else { return XCTFail("valid power state rejected") }
+      states.append(state)
+    }
+    var models = [CPUCapacityModel](repeating: CPUCapacityModel(), count: capacities.count)
+    var points = [FrequencyPoint](repeating: FrequencyPoint(hz: 0, capacity: 0, energy: 0), count: states.count)
+    var built = false
+    measure {
+      for _ in 0..<4 {
+        built = capacities.withUnsafeBufferPointer { input in
+          models.withUnsafeMutableBufferPointer { modelOutput in
+            buildCPUCapacityModels(input, into: modelOutput)
+          }
+        } && states.withUnsafeBufferPointer { stateInput in
+          points.withUnsafeMutableBufferPointer { pointOutput in
+            buildCPUFrequencyModel(
+              cpuCapacityPpb: 1_000_000_000, states: stateInput, into: pointOutput)
+          }
+        }
+      }
+    }
+    XCTAssertTrue(built)
+    XCTAssertEqual(points[63].capacity, 1_000_000_000)
+  }
+
+  /// Cluster frequency measurement scales only with CPUs in the measured
+  /// cluster, never with resident thread count or execution history. This
+  /// benchmark uses a 1,024-CPU cluster while every CPU carries resident
+  /// threads; each measured window is one nanosecond, forcing the cumulative
+  /// counters and exact wide aggregate to do their full work every time.
+  func testMeasuredClusterUtilizationBenchmarkAtLargeClusterScale() {
+    let cpuCount = 1_024
+    let fixture = SMPFixture((0..<cpuCount).map {
+      SMPTopology(cluster: 0, energy: UInt32($0 + 1))
+    })
+    for cpu in 0..<cpuCount {
+      let base = UInt64(cpu * 4 + 1)
+      for offset in UInt64(0)..<UInt64(4) {
+        XCTAssertTrue(fixture.heart(cpu).pointee.create(
+          id: base + offset, qos: SchedClass.normal))
+      }
+    }
+    XCTAssertEqual(fixture.heart(0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+
+    var samples = [SchedulerCPUUtilizationSample?](repeating: nil, count: cpuCount)
+    samples.withUnsafeMutableBufferPointer { storage in
+      fixture.withCoordinator { coordinator in
+        XCTAssertNotNil(
+          coordinator.measureClusterUtilizationPpb(cluster: 0, now: 1, samples: storage))
+        var now = UInt64(2)
+        var observed = UInt32(0)
+        measure {
+          for _ in 0..<64 {
+            observed = coordinator.measureClusterUtilizationPpb(
+              cluster: 0, now: now, samples: storage) ?? 0
+            now += 1
+          }
+        }
+        XCTAssertEqual(observed, 976_562)
+      }
+    }
+  }
+
+  /// Periodic balancing is cluster-scoped by section 12.8. With one small
+  /// frequency cluster in a large machine, candidate selection and migration
+  /// preflight must follow the exact cluster chain rather than initialize or
+  /// inspect scratch entries for unrelated CPUs. A machine-frame failure is
+  /// intentional: every measured iteration performs the full discovery path
+  /// while leaving queue state unchanged.
+  func testPeriodicClusterBalanceBenchmarkWithSmallClusterInLargeMachine() {
+    let cpuCount = 1_024
+    let fixture = SMPFixture((0..<cpuCount).map {
+      SMPTopology(cluster: $0 < 2 ? 0 : UInt32($0 - 1), energy: UInt32($0 + 1))
+    })
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(fixture.heart(0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(fixture.heart(0).pointee.wake(2, now: 0), .unchanged(thread: 1))
+
+    let environments = fixture.environments()
+    var queues = [CpuRunQueue](
+      repeating: CpuRunQueue(cluster: 0, load: 0, online: false), count: cpuCount)
+    var offers = [CpuOffer](repeating: emptyOffer(), count: cpuCount)
+    var ledgerSlots = [DeadlineClusterSlot](repeating: DeadlineClusterSlot(), count: 1)
+    ledgerSlots.withUnsafeMutableBufferPointer { ledgerStorage in
+      var ledger = DeadlineClusterLedger(storage: ledgerStorage)
+      XCTAssertTrue(ledger.addCluster(0, capacityPpb: 2_000_000_000))
+      fixture.withCoordinator { coordinator in
+        environments.withUnsafeBufferPointer { environmentBuffer in
+          queues.withUnsafeMutableBufferPointer { queueBuffer in
+            offers.withUnsafeMutableBufferPointer { offerBuffer in
+              var outcome = SchedulerBalanceOutcome.rejected(.noBalancingCandidate)
+              measure {
+                for _ in 0..<64 {
+                  outcome = coordinator.balanceCluster(
+                    0, now: 100, environments: environmentBuffer,
+                    queueScratch: queueBuffer, offerScratch: offerBuffer, ledger: &ledger,
+                    placement: { _, _ in
+                      SchedulerThreadPlacement(
+                        job: 7, requiredFeatures: 0, demand: 100,
+                        jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
+                    },
+                    migrateMachineFrame: { _, _, _ in false })
+                }
+              }
+              XCTAssertEqual(
+                outcome, .rejected(.machineFrameMigrationFailed(from: 0, to: 1)))
+              XCTAssertEqual(fixture.heart(0).pointee.residence(of: 2), .ready)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /// A small frequency domain in a large machine must not pay for CPUs in
+  /// unrelated domains. The coordinator indexes normalized cluster membership
+  /// once; this benchmark repeatedly measures a two-CPU cluster among 1,022
+  /// other CPUs, all carrying resident threads. Samples outside the measured
+  /// cluster remaining nil is the behavioral half of that boundary.
+  func testMeasuredClusterUtilizationBenchmarkWithSmallClusterInLargeMachine() {
+    let cpuCount = 1_024
+    let fixture = SMPFixture((0..<cpuCount).map {
+      SMPTopology(cluster: $0 < 2 ? 0 : UInt32($0 - 1), energy: UInt32($0 + 1))
+    })
+    for cpu in 0..<cpuCount {
+      XCTAssertTrue(fixture.heart(cpu).pointee.create(
+        id: UInt64(cpu + 1), qos: SchedClass.normal))
+    }
+    XCTAssertEqual(fixture.heart(0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+
+    var samples = [SchedulerCPUUtilizationSample?](repeating: nil, count: cpuCount)
+    samples.withUnsafeMutableBufferPointer { storage in
+      fixture.withCoordinator { coordinator in
+        XCTAssertNotNil(
+          coordinator.measureClusterUtilizationPpb(cluster: 0, now: 1, samples: storage))
+        var now = UInt64(2)
+        var observed = UInt32(0)
+        measure {
+          for _ in 0..<256 {
+            observed = coordinator.measureClusterUtilizationPpb(
+              cluster: 0, now: now, samples: storage) ?? 0
+            now += 1
+          }
+        }
+        XCTAssertEqual(observed, 500_000_000)
+        XCTAssertNotNil(storage[0])
+        XCTAssertNotNil(storage[1])
+        for cpu in 2..<cpuCount { XCTAssertNil(storage[cpu]) }
+      }
+    }
+  }
+
+  /// Deadline admission, release and migration are hot scheduler operations.
+  /// At the physical CPU ceiling shape their cluster lookup must stay
+  /// logarithmic rather than scanning every cluster record.
+  func testDeadlineClusterLedgerBenchmarkAtPhysicalCPULimit() {
+    var slots = [DeadlineClusterSlot](repeating: DeadlineClusterSlot(), count: 4_096)
+    slots.withUnsafeMutableBufferPointer { storage in
+      var ledger = DeadlineClusterLedger(storage: storage)
+      for index in 0..<UInt32(4_096) {
+        // Descending enumeration exercises the sorted insertion index rather
+        // than relying on topology discovery order.
+        XCTAssertTrue(ledger.addCluster(4_095 - index, capacityPpb: 1_000_000_000))
+      }
+      XCTAssertTrue(ledger.admit(
+        1_000_000, into: 17, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
+
+      var allMoved = true
+      measure {
+        for _ in 0..<1_024 {
+          if !ledger.move(1_000_000, from: 17, to: 4_094)
+            || !ledger.move(1_000_000, from: 4_094, to: 17)
+          {
+            allMoved = false
+          }
+        }
+      }
+      XCTAssertTrue(allMoved)
+      XCTAssertEqual(ledger.usedPpb(of: 17), 1_000_000)
+      XCTAssertEqual(ledger.usedPpb(of: 4_094), 0)
     }
   }
 }

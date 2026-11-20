@@ -18,6 +18,17 @@ final class TarwinSchedTests: XCTestCase {
         18_446_744_073_709_551_614, 18_446_744_073_709_551_615, 18_446_744_073_709_551_614),
       1_000_000_000)
     XCTAssertEqual(reservationPpb(0, 0, 0), 0)
+    // The 90% admission boundary is the floor of the exact rational value,
+    // not nine independently floored tenths: 90% of 19 ppb is 17.1 ppb.
+    XCTAssertEqual(deadlineAdmissionLimitPpb(0), 0)
+    XCTAssertEqual(deadlineAdmissionLimitPpb(9), 8)
+    XCTAssertEqual(deadlineAdmissionLimitPpb(10), 9)
+    XCTAssertEqual(deadlineAdmissionLimitPpb(19), 17)
+    XCTAssertEqual(deadlineAdmissionLimitPpb(29), 26)
+    XCTAssertEqual(deadlineAdmissionLimitPpb(4_000_000_000), 3_600_000_000)
+    XCTAssertEqual(deadlineAdmissionLimitPpb(.max), 16_602_069_666_338_596_453)
+    XCTAssertTrue(canAdmit(17, 0, 19, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
+    XCTAssertFalse(canAdmit(18, 0, 19, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
     XCTAssertTrue(canAdmit(100_000_000, 800_000_000, 1_000_000_000, jobUsedPpb: 0, jobLimitPpb: 100_000_000, entitled: true))
     XCTAssertFalse(canAdmit(100_000_001, 800_000_000, 1_000_000_000, jobUsedPpb: 0, jobLimitPpb: 100_000_001, entitled: true))
     XCTAssertFalse(canAdmit(1, 0, 1_000_000_000, jobUsedPpb: 1, jobLimitPpb: 1, entitled: true))
@@ -263,6 +274,12 @@ final class TarwinSchedTests: XCTestCase {
         busyNS: 2, elapsedNS: 1, qosBoostPpb: 0, workIntervalPpb: 0,
         points: points, thermalCeilingHz: 300))
       XCTAssertEqual(governor.selectedPoint, 1)
+      let utilizationBeforeFailedSelection = governor.utilization
+      XCTAssertNil(governor.update(
+        busyNS: 1_000, elapsedNS: 1_000, qosBoostPpb: 0, workIntervalPpb: 0,
+        points: points, thermalCeilingHz: 0))
+      XCTAssertEqual(governor.selectedPoint, 1)
+      XCTAssertEqual(governor.utilization, utilizationBeforeFailedSelection)
     }
 
     var utilization = ClusterUtilization()
@@ -291,6 +308,69 @@ final class TarwinSchedTests: XCTestCase {
     XCTAssertTrue(monitor.enter(.perCPU, at: 100))
     XCTAssertEqual(monitor.exit(.perCPU, at: 99), .closed(.nonMonotonicClock))
     XCTAssertFalse(monitor.enter(.perCPU, at: 100))
+  }
+
+  func testWideDivisionAndFractionalPpbMatchFullWidthOracle() {
+    var state: UInt64 = 0x243f_6a88_85a3_08d3
+    func next() -> UInt64 {
+      state = state &* 6364136223846793005 &+ 1442695040888963407
+      return state
+    }
+    for divisor in [UInt64(1), 10, 17, 1_000_000_000, 0xffff_ffff] {
+      for _ in 0..<128 {
+        let low = next()
+        let high = divisor == 1 ? 0 : next() % divisor
+        let actual = divideFullWidthBySmall(high: high, low: low, divisor: divisor)
+        let expected = divisor.dividingFullWidth((high: high, low: low))
+        XCTAssertEqual(actual.quotient, expected.quotient)
+        XCTAssertEqual(actual.remainder, expected.remainder)
+      }
+    }
+
+    XCTAssertEqual(fractionPpb(numerator: 1, denominator: 3, roundingUp: false), 333_333_333)
+    XCTAssertEqual(fractionPpb(numerator: 1, denominator: 3, roundingUp: true), 333_333_334)
+    XCTAssertEqual(fractionPpb(
+      numerator: .max, denominator: .max, roundingUp: false), 1_000_000_000)
+    XCTAssertEqual(fractionPpb(
+      numerator: .max - 1, denominator: .max, roundingUp: false), 999_999_999)
+    XCTAssertEqual(fractionPpb(numerator: 1, denominator: .max, roundingUp: true), 1)
+    for _ in 0..<128 {
+      let denominator = next() % 1_000_000_000 + 1
+      let numerator = next() % (denominator + 1)
+      let product = numerator.multipliedFullWidth(by: 1_000_000_000)
+      let expected = denominator.dividingFullWidth(product).quotient
+      XCTAssertEqual(
+        fractionPpb(numerator: numerator, denominator: denominator, roundingUp: false),
+        expected)
+    }
+
+    // The cluster aggregate helper keeps sums wider than UInt64 exact. These
+    // oracle cases cross the 64-bit limb boundary and cover empty, full,
+    // half and nearly-full utilization.
+    XCTAssertNil(utilizationPpbFullWidth(
+      numeratorHigh: 0, numeratorLow: 1, denominatorHigh: 0, denominatorLow: 0))
+    XCTAssertNil(utilizationPpbFullWidth(
+      numeratorHigh: 0, numeratorLow: 2, denominatorHigh: 0, denominatorLow: 1))
+    XCTAssertEqual(utilizationPpbFullWidth(
+      numeratorHigh: 0, numeratorLow: 1, denominatorHigh: 0, denominatorLow: 3),
+      333_333_333)
+    XCTAssertEqual(utilizationPpbFullWidth(
+      numeratorHigh: 1, numeratorLow: 0, denominatorHigh: 3, denominatorLow: 0),
+      333_333_333)
+    XCTAssertEqual(utilizationPpbFullWidth(
+      numeratorHigh: 1, numeratorLow: 0, denominatorHigh: 2, denominatorLow: 0),
+      500_000_000)
+    XCTAssertEqual(utilizationPpbFullWidth(
+      numeratorHigh: 0, numeratorLow: 400, denominatorHigh: 0, denominatorLow: 400),
+      1_000_000_000)
+    XCTAssertEqual(utilizationPpbFullWidth(
+      numeratorHigh: 4, numeratorLow: .max - 1,
+      denominatorHigh: 4, denominatorLow: .max),
+      999_999_999)
+    XCTAssertEqual(utilizationPpbFullWidth(
+      numeratorHigh: 0, numeratorLow: 1,
+      denominatorHigh: .max, denominatorLow: .max),
+      0)
   }
 
   func testDeadlineClusterLedgerAdmitsCapsReleasesAndMoves() throws {
@@ -347,6 +427,50 @@ final class TarwinSchedTests: XCTestCase {
       XCTAssertTrue(ledger.move(2_900_000_000, from: 0, to: 0))
       XCTAssertFalse(ledger.move(2_900_000_001, from: 0, to: 0))
       XCTAssertEqual(ledger.usedPpb(of: 0), 2_900_000_000)
+    }
+  }
+
+  func testDeadlineClusterMoveUsesExactFractionalNinetyPercentCap() throws {
+    var storage = [DeadlineClusterSlot](repeating: DeadlineClusterSlot(), count: 2)
+    storage.withUnsafeMutableBufferPointer { buffer in
+      var ledger = DeadlineClusterLedger(storage: buffer)
+      XCTAssertTrue(ledger.addCluster(10, capacityPpb: 1_000_000_000))
+      XCTAssertTrue(ledger.addCluster(20, capacityPpb: 19))
+      XCTAssertTrue(ledger.admit(
+        17, into: 10, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
+      XCTAssertTrue(ledger.admit(
+        1, into: 10, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
+      XCTAssertTrue(ledger.move(17, from: 10, to: 20))
+      XCTAssertEqual(ledger.usedPpb(of: 10), 1)
+      XCTAssertEqual(ledger.usedPpb(of: 20), 17)
+      // The exact boundary is 17.1 ppb, so the integer ledger is full at 17;
+      // a failed destination check must not debit the source.
+      XCTAssertFalse(ledger.move(1, from: 10, to: 20))
+      XCTAssertEqual(ledger.usedPpb(of: 10), 1)
+      XCTAssertEqual(ledger.usedPpb(of: 20), 17)
+    }
+  }
+
+  func testDeadlineClusterLedgerKeepsUnsortedInsertionIndexed() throws {
+    var storage = [DeadlineClusterSlot](repeating: DeadlineClusterSlot(), count: 5)
+    storage.withUnsafeMutableBufferPointer { buffer in
+      var ledger = DeadlineClusterLedger(storage: buffer)
+      for cluster in [UInt32(41), 7, 23, 3, 19] {
+        XCTAssertTrue(ledger.addCluster(cluster, capacityPpb: 2_000_000_000))
+      }
+      for cluster in [UInt32(3), 7, 19, 23, 41] {
+        XCTAssertEqual(ledger.capacityPpb(of: cluster), 2_000_000_000)
+        XCTAssertTrue(ledger.admit(
+          100_000_000, into: cluster,
+          jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
+        XCTAssertEqual(ledger.usedPpb(of: cluster), 100_000_000)
+      }
+      XCTAssertNil(ledger.capacityPpb(of: 4))
+      XCTAssertFalse(ledger.addCluster(19, capacityPpb: 1_000_000_000))
+      XCTAssertFalse(ledger.move(100_000_000, from: 3, to: 4))
+      XCTAssertTrue(ledger.move(100_000_000, from: 3, to: 41))
+      XCTAssertEqual(ledger.usedPpb(of: 3), 0)
+      XCTAssertEqual(ledger.usedPpb(of: 41), 200_000_000)
     }
   }
 }

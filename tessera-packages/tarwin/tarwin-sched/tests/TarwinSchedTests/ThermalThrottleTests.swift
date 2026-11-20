@@ -49,6 +49,33 @@ final class ThermalThrottleTests: XCTestCase {
     XCTAssertEqual(heart.wake(3, now: 20), .leftIdle(to: 3))
   }
 
+  func testRestrictedHigherClassCompetitorWaitsForWindowNotImmediateTimer() {
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: ThermalMachine())
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.initiated))
+    let policy = ThermalThrottlePolicy(windowNS: 1_000, initiatedCapPpb: 0)
+    XCTAssertEqual(heart.applyThermalThrottlePolicy(policy, now: 0), .remainedIdle)
+
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(heart.wake(2, now: 10), .unchanged(thread: 1))
+    // The restricted higher-class thread cannot preempt. The only useful
+    // event is renewal of the thermal window that makes it eligible again.
+    XCTAssertEqual(heart.nextSliceEnd(now: 10), 1_000)
+  }
+
+  func testExpiredThermalWindowsDoNotEraseCpuService() {
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: ThermalMachine())
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.background))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    let policy = ThermalThrottlePolicy(windowNS: 1_000, backgroundCapPpb: 500_000_000)
+    XCTAssertEqual(heart.applyThermalThrottlePolicy(policy, now: 0), .unchanged(thread: 1))
+
+    XCTAssertEqual(heart.serviceTime(1, now: 2_500), 2_500)
+    XCTAssertEqual(heart.dispatch(now: 2_500), .enteredIdle(from: 1))
+    XCTAssertEqual(heart.dispatch(now: 2_999), .remainedIdle)
+    XCTAssertEqual(heart.dispatch(now: 3_000), .leftIdle(to: 1))
+  }
+
   func testInvalidPolicyIsRejectedAndUncappedLoneThreadStaysTickless() {
     var heart = SchedulerHeart(now: 0, identity: 1, machine: ThermalMachine())
     XCTAssertNil(heart.applyThermalThrottlePolicy(ThermalThrottlePolicy(windowNS: 0), now: 0))
