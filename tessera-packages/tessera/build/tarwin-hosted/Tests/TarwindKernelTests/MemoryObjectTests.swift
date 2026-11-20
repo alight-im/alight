@@ -54,6 +54,25 @@ final class MemoryObjectTests: XCTestCase {
     }
   }
 
+  private func installChannelHandle(
+    _ kernel: Tarwind, named name: UInt64, from owner: TarwindProcessID, in peer: TarwindProcessID
+  ) -> UInt64 {
+    kernel.state.lock.withLock {
+      guard let ownerRecord = kernel.state.processes[owner],
+        let peerRecord = kernel.state.processes[peer]
+      else { return 0 }
+      guard case .found(let grant) = ownerRecord.handleReader.pinWithinEpoch(
+        name, kind: TarwinKind.channel, need: TarwinRights.duplicate)
+      else { return 0 }
+      let result = peerRecord.withHandlesWriter { table in
+        table.install(grant.header, rights: grant.rights)
+      }
+      grant.drop { kernel.state.retired.append($0) }
+      if case .installed(let installed) = result { return installed }
+      return 0
+    }
+  }
+
   private func memoryKoid(_ kernel: Tarwind, _ process: TarwindProcessID, _ handle: UInt64) -> UInt64? {
     kernel.state.lock.withLock {
       guard let record = kernel.state.processes[process] else { return nil }
@@ -76,6 +95,50 @@ final class MemoryObjectTests: XCTestCase {
     kernel.state.lock.withLock {
       kernel.state.jobTree.pointee.usage(kernel.state.jobTree.pointee.root)?.footprint ?? 0
     }
+  }
+
+  func testChannelReceiveBuffersChargeSoleEndpointOwnerFamily() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let owner = kernel.createKernelProcess(name: "ipc-footprint-owner")
+    let peer = kernel.createKernelProcess(name: "ipc-footprint-peer")
+    let pair = call(kernel, owner, TarwinCall.channelCreate, [])
+    XCTAssertEqual(pair.code, 0)
+    let initial = rootFootprint(kernel)
+    var charges = kernel.state.lock.withLock { kernel.state.ipcBufferFootprints() }
+    XCTAssertEqual(charges[owner], initial)
+    XCTAssertGreaterThan(initial, 2 * 65536)
+
+    XCTAssertNotEqual(installChannelHandle(kernel, named: pair.first, from: owner, in: peer), 0)
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    charges = kernel.state.lock.withLock { kernel.state.ipcBufferFootprints() }
+    XCTAssertEqual(charges[owner], initial / 2)
+    XCTAssertEqual(rootFootprint(kernel), initial / 2)
+
+    XCTAssertEqual(call(kernel, owner, TarwinCall.handleClose, [pair.first]).code, 0)
+    charges = kernel.state.lock.withLock { kernel.state.ipcBufferFootprints() }
+    XCTAssertEqual(charges[owner], initial / 2)
+    XCTAssertEqual(charges[peer], initial / 2)
+    XCTAssertEqual(rootFootprint(kernel), initial)
+  }
+
+  func testChannelEndpointQueuedInIpcIsExternalUntilDropped() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "ipc-footprint-transit")
+    let pair = call(kernel, process, TarwinCall.channelCreate, [])
+    XCTAssertEqual(pair.code, 0)
+    let initial = rootFootprint(kernel)
+    let duplicate = call(kernel, process, TarwinCall.handleDuplicate, [pair.first, UInt64.max]).first
+    XCTAssertNotEqual(duplicate, 0)
+    let names = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 8))
+    names.withUnsafeMutableBytes { $0.storeBytes(of: duplicate, as: UInt64.self) }
+
+    XCTAssertEqual(call(kernel, process, TarwinCall.channelWrite,
+      [pair.second, 0, 0, names.address, 1]).code, 0)
+    let charges = kernel.state.lock.withLock { kernel.state.ipcBufferFootprints() }
+    XCTAssertEqual(charges[process], initial / 2)
+    XCTAssertEqual(rootFootprint(kernel), initial / 2)
   }
 
   func testWrittenMemoryObjectChargesSoleOwnerFamily() throws {
@@ -154,12 +217,15 @@ final class MemoryObjectTests: XCTestCase {
     names.withUnsafeMutableBytes { $0.storeBytes(of: duplicate, as: UInt64.self) }
     XCTAssertEqual(call(kernel, process, TarwinCall.channelWrite,
       [pair.first, 0, 0, names.address, 1]).code, 0)
-    XCTAssertEqual(rootFootprint(kernel), 0)
+    let ipcInitial = kernel.state.lock.withLock {
+      kernel.state.ipcBufferFootprints()[process] ?? 0
+    }
+    XCTAssertEqual(rootFootprint(kernel), ipcInitial)
     let charges = kernel.state.lock.withLock { kernel.state.memoryObjectFootprints() }
     XCTAssertNil(charges[process])
 
     XCTAssertEqual(call(kernel, process, TarwinCall.handleClose, [pair.second]).code, 0)
-    XCTAssertEqual(rootFootprint(kernel), page)
+    XCTAssertEqual(rootFootprint(kernel), page + ipcInitial / 2)
   }
 
   func testCopyOnWriteAliasesInOneFamilyChargeSharedFrameOnce() throws {

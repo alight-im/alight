@@ -59,6 +59,15 @@ public struct ChannelQueue: ~Copyable {
     return false
   }
 
+  /// Exact initialized queue storage in bytes: payload ring, message-length
+  /// records and fixed grant slots. This is capacity actually allocated for
+  /// IPC buffering, independent of how many messages are currently queued.
+  public var storageBytes: UInt64 {
+    UInt64(payload.count)
+      + UInt64(lengths.count) * UInt64(MemoryLayout<ChannelSize>.stride)
+      + UInt64(grants.count) * UInt64(MemoryLayout<ObjectGrant>.stride)
+  }
+
   public var readable: Bool { count != 0 && !receiverClosed }
   public var writable: Bool {
     !senderClosed && !receiverClosed && count < lengths.count && usedBytes < payload.count
