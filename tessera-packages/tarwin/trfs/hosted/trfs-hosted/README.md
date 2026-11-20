@@ -24,8 +24,11 @@ public API.
   tarwind serves it with `HostFolderVolume(directoryFD:readOnly:)`, which owns
   the descriptor it is given.
 
-Beyond the read-only request set: `create` takes the name as input and the
-kind in `offset` (1 file, 2 directory) and returns the node; `remove` takes
-the name; `rename` takes `old 0x00 new` from directory `node` to directory
+Beyond the read-only request set: `write` consumes the exact input share,
+reports the consumed byte count and treats offset `UInt64.max` as an
+`O_APPEND` server-side append; `create` takes the name as input and the kind
+in `offset` (1 file, 2 directory) and returns the node; `remove` takes the
+name; `rename` takes `old 0x00 new` from directory `node` to directory
 `other`; `setAttributes` sets the size to `offset`; `statFileSystem` returns
-total and free bytes. Run `swift test` here.
+the fixed 64-byte `FsVolumeStatistics` payload in host allocation units. Run
+only filtered tests here.

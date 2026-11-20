@@ -37,17 +37,23 @@ tweak key (IEEE 1619). That part has independent authorities:
 | --- | --- | --- |
 | NIST CAVP XTSGenAES256, "data unit seq no" | CAVS 11.0, 2011-03-15 | [NIST XTS vectors](https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Algorithm-Validation-Program/documents/aes/XTSTestVectors.zip), ZIP SHA-256 `67bb04b018182f65530596786e7783f817d2e56509bf3b1f066609b8e3e29c36` |
 | pyca/cryptography | 44.0.3, bundled OpenSSL 3.4.1 | PyPI, pinned in `run.sh` |
-| LibreSSL `openssl enc -aes-256-xts` | 3.3.6 | `/usr/bin/openssl`, macOS 26 |
+
+The second implementation is the dependency-free Python AES-256/XTS in
+`tools/xts_ref.py`. Its tables are generated arithmetically from FIPS 197 and
+it shares no code with TRFS's Swift cipher or OpenSSL. It is implementation
+diversity for image exchange, not another external authority; the external
+authorities are the NIST vectors and pyca/cryptography. Unlike the earlier
+LibreSSL command-line leg, it runs identically on Linux and macOS.
 
 Positive:
 
 - `XtsSector` reproduces all 600 whole-block NIST vectors, both directions;
-  pyca and LibreSSL reproduce the same 600.
+  pyca and the dependency-free Python implementation reproduce the same 600.
 - A volume written through `TrfsEncryptedMedia` decrypts with pyca and with
-  LibreSSL to the same bytes the plaintext writer produces.
-- A plaintext TRFS image encrypted by pyca and by LibreSSL (identical
-  outputs) mounts through `TrfsEncryptedMedia` and reads back a directory,
-  a sparse file with an EOF fragment and a symlink.
+  the Python implementation to the same bytes the plaintext writer produces.
+- A plaintext TRFS image encrypted by pyca and by the Python implementation
+  (identical outputs) mounts through `TrfsEncryptedMedia` and reads back a
+  directory, a sparse file with an EOF fragment and a symlink.
 - Only externally encrypted zero anchors format as blank.
 
 Negative:

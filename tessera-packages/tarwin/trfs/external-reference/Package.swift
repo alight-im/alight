@@ -5,9 +5,12 @@ let package = Package(
   name: "TRFSExternalReference", platforms: [.macOS(.v26)],
   dependencies: [.package(path: "..")],
   targets: [
+    .target(
+      name: "XrefCrypto",
+      linkerSettings: [.linkedLibrary("crypto", .when(platforms: [.linux]))]),
     .testTarget(
       name: "ExternalReferenceTests",
-      dependencies: [.product(name: "TRFS", package: "trfs")],
+      dependencies: [.product(name: "TRFS", package: "trfs"), "XrefCrypto"],
       path: "Tests/ExternalReferenceTests")
   ]
 )

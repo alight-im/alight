@@ -7,7 +7,7 @@ v="$t/tarwin-loader/w0/Sources/TarwinW0Verify"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 c=${HOST_SWIFTC:-swiftc}
-volume=("$t"/trfs/Sources/TRFS/{SnapshotVolume,ScopedLookup}.swift)
+volume=("$t"/trfs/Sources/TRFS/{SnapshotVolume,ScopedLookup,SHA256}.swift)
 ipc=("$t"/tarwin-ipc/Sources/TarwinIPC/{Ring,RingEndpoint}.swift)
 wire=("$t/tarwin-block/Sources/TarwinBlockWire/Records.swift")
 core=("$v"/{SHA512,MeasurementDigest}.swift "$here/Storage.swift")
