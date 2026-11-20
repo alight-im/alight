@@ -3,6 +3,7 @@ import XCTest
 import TarwinObject
 import TarwinSched
 import TarwinSyscall
+import TarwinTime
 @testable import TarwindKernel
 
 final class SyncWaitTests: XCTestCase {
@@ -246,6 +247,31 @@ final class SyncWaitTests: XCTestCase {
     charges = kernel.state.lock.withLock { kernel.state.waitPropagationMetadataFootprints() }
     XCTAssertNil(charges[waiterProcess])
     XCTAssertNil(charges[ownerProcess])
+    XCTAssertEqual(rootFootprint(kernel), before)
+  }
+
+  func testOperationTimeoutMetadataChargesPendingProcessAndReleasesAtWake() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "timeout-footprint")
+    let (_, address) = try mappedWord(kernel, process, value: 1234)
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    let before = rootFootprint(kernel)
+
+    guard case .blocked = outcome(
+      kernel, process, TarwinCall.syncWait32,
+      [address, 1234, now(kernel) + 1_000_000_000])
+    else { return XCTFail("matching finite wait must block") }
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    let slotBytes = UInt64(MemoryLayout<TarwinTime.TimerSlot>.stride)
+    var charges = kernel.state.lock.withLock { kernel.state.operationTimeoutMetadataFootprints() }
+    XCTAssertEqual(charges[process], slotBytes)
+    XCTAssertEqual(rootFootprint(kernel), before + slotBytes)
+
+    XCTAssertEqual(call(kernel, process, TarwinCall.syncWake, [address, 1]).first, 1)
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    charges = kernel.state.lock.withLock { kernel.state.operationTimeoutMetadataFootprints() }
+    XCTAssertNil(charges[process])
     XCTAssertEqual(rootFootprint(kernel), before)
   }
 
