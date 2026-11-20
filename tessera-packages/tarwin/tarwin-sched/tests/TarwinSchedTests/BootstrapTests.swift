@@ -143,6 +143,64 @@ final class BootstrapTests: XCTestCase {
     XCTAssertEqual(cpu.select(now: 3_000_002), 2)
   }
 
+  func testSleepFreezesPositiveEEVDFLagInsteadOfErasingIt() {
+    var cpu = BootstrapCPU(now: 0)
+    for id: UInt64 in [1, 2] {
+      XCTAssertTrue(cpu.create(id: id, qos: SchedClass.normal, slice: 10_000_000))
+      XCTAssertTrue(cpu.wake(id, now: 0))
+    }
+    XCTAssertTrue(cpu.create(id: 3, qos: SchedClass.normal, slice: 12_000_000))
+    XCTAssertEqual(cpu.select(now: 0), 1)
+    // Thread 1 uses its first whole slice. Thread 2 then uses only half of
+    // the service needed to balance it, so it blocks with positive lag.
+    XCTAssertEqual(cpu.select(now: 10_000_000), 2)
+    XCTAssertEqual(cpu.select(now: 15_000_000), 2)
+    XCTAssertTrue(cpu.sleepRunning(now: 15_000_000))
+    XCTAssertEqual(cpu.select(now: 15_000_000), 1)
+    // Stop thread 1 at the same instant and run a fresh 12 ms-slice thread.
+    // Its virtual deadline is 22 ms in class time. At 18 ms thread 2's frozen
+    // positive lag gives it a fresh deadline before 22 ms; clamping that lag
+    // away would put its deadline after 22 ms and incorrectly keep thread 3.
+    XCTAssertTrue(cpu.sleepRunning(now: 15_000_000))
+    XCTAssertTrue(cpu.wake(3, now: 15_000_000))
+    XCTAssertEqual(cpu.select(now: 15_000_000), 3)
+    XCTAssertTrue(cpu.wake(2, now: 18_000_000))
+    XCTAssertEqual(cpu.select(now: 18_000_000), 2)
+  }
+
+  func testMigrationPreservesFrozenPositiveEEVDFLag() throws {
+    var source = BootstrapCPU(now: 0, identity: 1)
+    for id: UInt64 in [1, 2] {
+      XCTAssertTrue(source.create(id: id, qos: SchedClass.normal, slice: 10_000_000))
+      XCTAssertTrue(source.wake(id, now: 0))
+    }
+    XCTAssertEqual(source.select(now: 0), 1)
+    XCTAssertEqual(source.select(now: 10_000_000), 2)
+    XCTAssertEqual(source.select(now: 15_000_000), 2)
+    XCTAssertTrue(source.sleepRunning(now: 15_000_000))
+    let migration = try XCTUnwrap(source.migrationSnapshot(2, now: 15_000_000))
+    XCTAssertTrue(source.exportMigration(migration, now: 15_000_000))
+
+    var destination = BootstrapCPU(now: 0, identity: 2)
+    // Establish a destination class clock independent of the source clock.
+    XCTAssertTrue(destination.create(id: 4, qos: SchedClass.normal, slice: 20_000_000))
+    XCTAssertTrue(destination.wake(4, now: 0))
+    XCTAssertEqual(destination.select(now: 0), 4)
+    XCTAssertTrue(destination.sleepRunning(now: 15_000_000))
+    XCTAssertTrue(destination.importMigration(
+      migration, now: 15_000_000, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000,
+      entitled: true))
+
+    // A fresh 9 ms request has virtual deadline 24 ms in class time. After
+    // one millisecond the migrated thread's frozen 2.5 ms of positive lag
+    // gives it deadline 23.5 ms; without that lag its deadline would be 26 ms.
+    XCTAssertTrue(destination.create(id: 3, qos: SchedClass.normal, slice: 9_000_000))
+    XCTAssertTrue(destination.wake(3, now: 15_000_000))
+    XCTAssertEqual(destination.select(now: 15_000_000), 3)
+    XCTAssertTrue(destination.wake(2, now: 16_000_000))
+    XCTAssertEqual(destination.select(now: 16_000_000), 2)
+  }
+
   func testWeightedServiceForContinuouslyRunnablePeers() {
     var cpu = BootstrapCPU(now: 0)
     for (id, priority) in [(1, -1), (2, 15)] {
