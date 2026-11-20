@@ -12,8 +12,7 @@ public struct ImageLoadCursor {
   public init?(_ image: InspectedImage, file: UnsafeRawBufferPointer, addressLimit: UInt64) {
     let headers = image.programHeaders
     guard file.count >= 64, headers.lowerBound >= 64, headers.upperBound <= file.count,
-      headers.count > 0, headers.count % 56 == 0,
-      relocationExtent(file.baseAddress, file.count) != nil else { return nil }
+      headers.count > 0, headers.count % 56 == 0 else { return nil }
     let reader = ELFReader(bytes: file)
     let machine = reader.u16(18)
     guard imagePage(machine) != 0 else { return nil }

@@ -29,7 +29,7 @@ through port rings.
 
 ### 2.1 Endpoint objects
 
-`TarwinKind.endpoint` objects come in these binding states:
+`TarwinKind.endpoint` objects come in three binding states:
 
 1. **unbound** — fresh from `endpointCreate`; options settable, nothing else
 2. **bound listener** — after `endpointListen`; owns a `TcpService`-level
@@ -37,17 +37,11 @@ through port rings.
 3. **stream** — either an outbound connection (`endpointConnect`) or an
    accepted inbound stream (`endpointAccept` completion). Owns a pump
    connection id or an MPTCP session id.
-4. **datagram** — UDP after `endpointBind`; owns a `UdpMailbox`.
-5. **raw** — Raw/ICMP after `endpointBind`; owns a bounded `RawMailbox`
-   copy tap. Raw units are transport payloads and `NetAddress.port` carries
-   the IP protocol selector; ICMP units are checksumless ICMP messages whose
-   wire checksum the kernel owns. The tap copies validated input without
-   consuming normal protocol demux.
 
-Datagram and raw endpoints implement `endpointSendTo/ReceiveFrom` and the
-Many variants. Connected `send`/`connect` remain stream/UDP-shaped only.
-The object header's koid is the identity key throughout — handle resolution
-gives the object pointer, the worker table maps object koid → binding.
+Datagram endpoints (UDP) bind a `UdpMailbox`; `endpointSendTo/ReceiveFrom`
+and the Many variants operate on those. The object header's koid is the
+identity key throughout — handle resolution gives the object pointer, the
+worker table maps object koid → binding.
 
 ### 2.2 Stream identity for accept
 
@@ -105,7 +99,7 @@ GetOption reflects current values. Unknown keys → Unsupported.
 
 One pass of the serialized loop:
 
-1. **ingress**: drain driver RX rings (or loopback queue) → RSS lanes →
+1. **ingress**: drain driver RX rings (or loopback queue) →
    `inputWire`/`inputDatagram` → reassembly → demux; ICMP errors feed PMTUD
 2. **timers**: expire timer wheel — retransmission, persist, TLP,
    keepalive, cork deadlines, session service
@@ -167,10 +161,9 @@ Steps 1–7 landed. The provider seam is real: EndpointSyncCalls decodes the
 §15.3 wire contract for create/bind/listen/setOption/getOption
 (synchronous) and connect/accept/send/receive (asynchronous, completion
 through the caller's port), plus shutdown (synchronous, write emits FIN,
-read is local end-of-stream). Stream send copies buffer contents at
-submission; datagram receive/receiveFrom posted before input registers the
-scatter vector for direct fill, while already queued datagrams and stream
-receive scatter into the vector at completion. Peek is honestly Unsupported.
+read is local end-of-stream). Copy-mode v1: send copies buffer contents at
+submission, receive scatters into the vector at completion — both stricter
+than §2.4 requires, never observable. Peek is honestly Unsupported.
 EndpointInfo produces the §15.2 96-byte topic from binding + TCP state.
 A real protocol bug fell out of the accept debugging: owed ACKs (the
 handshake-completing one above all) stranded when no unrelated timer
@@ -217,10 +210,8 @@ Update at sequence 683 — the copy-mode ceiling is reached, deliberately:
   lifecycle. Receive counts payload bytes; send counts wire bytes held in
   egress or cork state. Stream buffer resizing stays Unsupported honestly —
   window scaling is fixed at handshake and resizing is mechanism the backend
-  lacks; DualStack likewise (no mechanism). Raw/ICMP endpoints now have a
-  bounded copy-tap backend: raw SendBuffer/More, multicast membership and
-  ReceiveErrorQueue remain Unsupported where no exact mechanism exists.
-  TcpFastOpen is pre-handshake
+  lacks; DualStack likewise (no mechanism), as are Raw/ICMP endpoint
+  objects until a raw backend exists. TcpFastOpen is pre-handshake
   option 20: last-set wins on unbound endpoints, enabled listeners use
   composition-supplied rotating cookie keys, and active connects request or
   replay cookies through a bounded exact-remote worker cache. EndpointSend

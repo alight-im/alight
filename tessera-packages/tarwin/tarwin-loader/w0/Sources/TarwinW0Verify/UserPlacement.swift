@@ -59,7 +59,7 @@ extension W1BootSet {
         machine: machine, span: m.layout.reservationBytes,
         alignment: m.layout.biasAlignment, occupied: occupied, excluding: extra)
     }
-    func pick(_ s: ImagePlacementSpace) -> ImagePlacementReservation? {
+    func pick(_ s: ImagePlacementSpace) -> Range<UInt64>? {
       guard s.positions >= minimumImagePositions else { return nil }
       for _ in 0..<64 {
         guard let word = nextRandom() else { return nil }
@@ -76,23 +76,23 @@ extension W1BootSet {
     let intersecting = process.layout.reservationBytes + library.layout.reservationBytes - 2 * page
     let worstLost = 1 + intersecting / library.layout.biasAlignment
     guard ls.positions >= minimumImagePositions + worstLost, let p = pick(ps),
-      let remaining = space(library, p.range), let l = pick(remaining),
+      let remaining = space(library, p), let l = pick(remaining),
       process.layout.code.contains(process.layout.image.entry),
       library.layout.code.contains(binding.entryRVA),
       let ro = process.layout.relroBytes, ro.contains(binding.slotRVA),
       ro.upperBound - binding.slotRVA >= 8
     else { return nil }
-    let slot = p.range.lowerBound + binding.slotRVA
+    let slot = p.lowerBound + binding.slotRVA
     guard let format = W1SlotFormat.select(machine: machine, slot: slot, tag: binding.typeTag)
     else { return nil }
     let end = ro.upperBound + ((page - ro.upperBound % page) % page)
     return W1AddressPlan(
-      machine: machine, processReservation: p.range, libraryReservation: l.range,
-      processEntry: p.range.lowerBound + process.layout.image.entry,
-      libraryCode: (l.range.lowerBound + library.layout.code.lowerBound)..<(l.range.lowerBound
+      machine: machine, processReservation: p, libraryReservation: l,
+      processEntry: p.lowerBound + process.layout.image.entry,
+      libraryCode: (l.lowerBound + library.layout.code.lowerBound)..<(l.lowerBound
         + library.layout.code.upperBound),
-      slotAddress: slot, targetAddress: l.range.lowerBound + binding.entryRVA,
+      slotAddress: slot, targetAddress: l.lowerBound + binding.entryRVA,
       slotFormat: format,
-      sealReadOnly: (p.range.lowerBound + ro.lowerBound)..<(p.range.lowerBound + end))
+      sealReadOnly: (p.lowerBound + ro.lowerBound)..<(p.lowerBound + end))
   }
 }

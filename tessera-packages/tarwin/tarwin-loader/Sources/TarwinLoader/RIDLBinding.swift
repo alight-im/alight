@@ -29,8 +29,6 @@ public struct EarlyRIDLContract {
       UInt64(bigEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt64.self))
     }
     return typeTag == 0x8b65_40d3 && uuid.count == 16 && textSHA256.count == 32
-      && relocationExtent(uuid.baseAddress, uuid.count) != nil
-      && relocationExtent(textSHA256.baseAddress, textSHA256.count) != nil
       && bytesMatch(symbol, .init(start: name.utf8Start, count: name.utf8CodeUnitCount))
       && word(uuid, 0) == 0x6f1b_36cb_ca46_4ed8 && word(uuid, 8) == 0x9885_486f_ccf2_a255
       && word(textSHA256, 0) == 0x9550_fe8c_d1b4_1327

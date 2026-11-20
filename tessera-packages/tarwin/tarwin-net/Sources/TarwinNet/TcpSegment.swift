@@ -16,8 +16,6 @@ public struct TcpOptions {
   /// occurrences are ignored as the RFC requires.
   public fileprivate(set) var fastOpenCookieRequest = false
   public fileprivate(set) var fastOpenCookie: [UInt8]?
-  /// First AccECN byte-counter option (kinds 172/174), ignored on SYN.
-  public fileprivate(set) var accEcn: AccEcnOption?
   /// Multipath options (kind 30) as (subtype, body) pairs in wire order.
   /// Bodies start at the subtype octet itself — exactly what the per-subtype
   /// decoders (MpCapable.decode, MpJoin.decode, DssOption.decode) consume.
@@ -36,10 +34,7 @@ public struct TcpSegment {
 private func tcpLong(_ b: [UInt8], _ at: Int) -> UInt32 { word(b, at) << 16 | word(b, at + 2) }
 /// Complete IP packet, without Ethernet. No checksum-offload exemption:
 /// fragments, IP options and IPv6 extension headers require earlier processing.
-/// `checksumValidated` consumes the driver's receive offload report exactly
-/// as in UDP (EX-101): it skips only the checksum comparison itself, never
-/// any structural validation.
-public func tcpSegment(_ b: [UInt8], checksumValidated: Bool = false) -> TcpSegment? {
+public func tcpSegment(_ b: [UInt8]) -> TcpSegment? {
   guard !b.isEmpty else { return nil }
   let start: Int
   let ip: Int
@@ -69,11 +64,9 @@ public func tcpSegment(_ b: [UInt8], checksumValidated: Bool = false) -> TcpSegm
   let header = Int(b[ip + 12] >> 4) * 4
   let flags = b[ip + 13]
   guard header >= 20, header <= end - ip else { return nil }
-  if !checksumValidated {
-    var sum = sumBytes(b, start, width * 2, 0) + UInt32(end - ip) + 6
-    sum = (sum & 0xffff) + (sum >> 16)
-    guard sumBytes(b, ip, end - ip, sum) == 0xffff else { return nil }
-  }
+  var sum = sumBytes(b, start, width * 2, 0) + UInt32(end - ip) + 6
+  sum = (sum & 0xffff) + (sum >> 16)
+  guard sumBytes(b, ip, end - ip, sum) == 0xffff else { return nil }
   let ae = b[ip + 12] & 1 != 0
   let ecn = ipEcn(b) ?? .notEct
   let syn = flags & 2 != 0
@@ -121,12 +114,6 @@ public func tcpSegment(_ b: [UInt8], checksumValidated: Bool = false) -> TcpSegm
       guard n == 10, opt.timestamp == nil else { return nil }
       opt.timestamp = tcpLong(b, at + 2)
       opt.timestampEcho = tcpLong(b, at + 6)
-    case 172, 174:
-      if !(syn && flags & 16 == 0), opt.accEcn == nil,
-        let decoded = decodeAccEcnOption(kind: kind, body: b[at + 2..<at + n])
-      {
-        opt.accEcn = decoded
-      }
     case 30:
       // RFC 8684: subtype is the high nibble of the first body octet.
       guard n >= 3 else { return nil }

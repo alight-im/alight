@@ -82,37 +82,22 @@ public struct KernelMutex: ~Copyable {
     ownerRunning ? 64 : 0
   }
 
-  /// Bit one marks an ownership transition whose base and inherited
-  /// scheduling state is not yet complete. Bit zero is the existing owned
-  /// bit; thread identifiers live above bit 31, so no flag aliases one.
-  private static let publishing: UInt64 = 2
-
-  private static func word(_ thread: UInt64, publishing: Bool = false) -> UInt64 {
-    1 | (thread << 32) | (publishing ? Self.publishing : 0)
+  private static func word(_ thread: UInt64) -> UInt64 {
+    1 | (thread << 32)
   }
 
   private func owner() -> UInt64 {
     ownerWord.load(ordering: .acquiring) >> 32
   }
 
-  /// Ownership transitions are tiny and never wait on this queue's gate:
-  /// acquisition completes before `lock` returns, while unlock holds the gate.
-  /// A slow-path waiter or scheduler snapshot therefore finishes the short
-  /// bounded spin rather than reading a half-published owner.
-  private func waitForPublication() {
-    while ownerWord.load(ordering: .acquiring) & Self.publishing != 0 {}
-  }
-
   private func tryAcquire(thread: UInt64, context: UInt64, precedence: UInt32) -> Bool {
     guard ownerWord.compareExchange(
-      expected: 0, desired: Self.word(thread, publishing: true),
-      ordering: .acquiringAndReleasing
+      expected: 0, desired: Self.word(thread), ordering: .acquiringAndReleasing
     ).exchanged else { return false }
     ownerBaseContext.store(context, ordering: .releasing)
     ownerBasePrecedence.store(precedence, ordering: .releasing)
     inheritedContext.store(context, ordering: .releasing)
     inheritedPrecedence.store(precedence, ordering: .releasing)
-    ownerWord.store(Self.word(thread), ordering: .releasing)
     return true
   }
 
@@ -130,7 +115,6 @@ public struct KernelMutex: ~Copyable {
 
     gate.lock()
     defer { gate.unlock() }
-    waitForPublication()
     if owner() == thread { return .invalid }
     if tryAcquire(thread: thread, context: context, precedence: precedence) { return .acquired }
     for i in waiters.indices where waiters[i].queued && waiters[i].thread == thread {
@@ -224,26 +208,23 @@ public struct KernelMutex: ~Copyable {
     defer { gate.unlock() }
     guard ownerWord.load(ordering: .acquiring) == Self.word(thread) else { return .invalid }
     if head.pointee == -1 {
-      ownerWord.store(Self.word(thread, publishing: true), ordering: .releasing)
+      ownerWord.store(0, ordering: .releasing)
       ownerBaseContext.store(0, ordering: .releasing)
       ownerBasePrecedence.store(0, ordering: .releasing)
       inheritedContext.store(0, ordering: .releasing)
       inheritedPrecedence.store(0, ordering: .releasing)
-      ownerWord.store(0, ordering: .releasing)
       return .unlocked
     }
     let slot = head.pointee
     guard let next = unlink(slot) else { return .invalid }
-    ownerWord.store(Self.word(next.thread, publishing: true), ordering: .releasing)
+    ownerWord.store(Self.word(next.thread), ordering: .releasing)
     ownerBaseContext.store(next.context, ordering: .releasing)
     ownerBasePrecedence.store(next.precedence, ordering: .releasing)
     recomputeInheritedLocked()
-    let handoff = MutexHandoff(
+    return .handedOff(MutexHandoff(
       thread: next.thread, context: next.context,
       inheritedContext: inheritedContext.load(ordering: .acquiring),
-      inheritedPrecedence: inheritedPrecedence.load(ordering: .acquiring))
-    ownerWord.store(Self.word(next.thread), ordering: .releasing)
-    return .handedOff(handoff)
+      inheritedPrecedence: inheritedPrecedence.load(ordering: .acquiring)))
   }
 
   public borrowing func currentOwner() -> UInt64 {
@@ -251,14 +232,12 @@ public struct KernelMutex: ~Copyable {
   }
 
   public borrowing func currentInheritedContext() -> UInt64 {
-    waitForPublication()
-    return inheritedContext.load(ordering: .acquiring)
+    inheritedContext.load(ordering: .acquiring)
   }
 
   /// Snapshot of the precedence currently inherited by the owner. Waiter
   /// cancellation recomputes this value before the scheduler applies it.
   public borrowing func currentInheritedPrecedence() -> UInt32 {
-    waitForPublication()
-    return inheritedPrecedence.load(ordering: .acquiring)
+    inheritedPrecedence.load(ordering: .acquiring)
   }
 }

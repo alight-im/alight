@@ -10,12 +10,8 @@ import TarwinSyscall
 private final class QueueContext: WaitCallContext, ObjectWaitParkContext {
   struct Word: PinnedWaitWord {
     let context: QueueContext
-    let address: UInt64
-    var physical: WaitAddress { WaitAddress(frame: address == 8192 ? 2 : 1, offset: 0) }
-    func load() -> UInt64? {
-      guard !context.fault else { return nil }
-      return address == 8192 ? context.targetValue : context.value
-    }
+    var physical: WaitAddress { WaitAddress(frame: 1, offset: 0) }
+    func load() -> UInt64? { context.fault ? nil : context.value }
   }
   let buckets = UnsafeMutablePointer<AddressBucket>.allocate(capacity: 2)
   let sleepers = UnsafeMutablePointer<AddressSleeper>.allocate(capacity: 2)
@@ -27,9 +23,6 @@ private final class QueueContext: WaitCallContext, ObjectWaitParkContext {
   var objectWaits: UnsafePointer<AddressQueue> { UnsafePointer(objectQueue) }
   var objectWaitActive = false
   var value: UInt64 = 0
-  var targetValue: UInt64 = 0
-  var liveOwners: Set<UInt64> = []
-  var movedOwners: [(oldOwner: UInt64, newOwner: UInt64)] = []
   var fault = false
   var now: UInt64 = 1
   var threadSlot = 0
@@ -47,22 +40,13 @@ private final class QueueContext: WaitCallContext, ObjectWaitParkContext {
       sleepers: .init(start: objectSleepers, count: 2), pageBytes: 4096)!)
   }
   func withReadable<R>(_ address: UInt64, width: UInt32, _ body: (Word) -> R) -> R? {
-    address == 4096 || address == 8192 ? body(Word(context: self, address: address)) : nil
+    address == 4096 ? body(Word(context: self)) : nil
   }
   func critical<R>(_ body: () -> R) -> R { body() }
   func monotonic() -> UInt64 { now }
-  func owner(of word: Word, ifEqualTo expected: UInt32) -> UInt64 {
-    guard word.load() == UInt64(expected), let owner = WaitAddress.owner32(UInt64(expected)),
-      liveOwners.contains(owner)
-    else { return 0 }
-    return owner
-  }
+  func owner(of: Word, ifEqualTo: UInt32) -> UInt64 { 0 }
   func change(_ event: AddressChange, deadline: UInt64) {
-    switch event {
-    case .ready(let ticket, _, _, let reason): completed.append((ticket, reason))
-    case .move(_, _, _, let oldOwner, let newOwner): movedOwners.append((oldOwner, newOwner))
-    case .block: break
-    }
+    if case .ready(let ticket, _, _, let reason) = event { completed.append((ticket, reason)) }
   }
   func park(_ ticket: SleepTicket) -> WaitEnd {
     parked += 1
@@ -444,25 +428,6 @@ final class ProviderTests: XCTestCase {
       if code == 0 { XCTAssertEqual(r.first, 42 + words[0]) }
     }
   }
-  func testSyncRequeueMovesPriorityInheritanceToTargetOwner() {
-    let c = QueueContext()
-    c.value = 0
-    c.targetValue = UInt64(0x8000_0000) | 23
-    c.liveOwners = [23]
-    let wait = [UInt64(4096), 0, 100].withUnsafeBufferPointer {
-      SplitWaitCalls(context: c).begin(number: TarwinCall.syncWait32, words: $0)
-    }
-    guard case .blocked = wait else { return XCTFail("source waiter did not block") }
-    let result = [UInt64(4096), 0, 8192, 1].withUnsafeBufferPointer {
-      SplitWaitCalls(context: c).begin(number: TarwinCall.syncRequeue, words: $0)
-    }
-    guard case .completed(let completed) = result else { return XCTFail("requeue did not complete") }
-    XCTAssertEqual(completed.code, 0)
-    XCTAssertEqual(completed.first, 1)
-    XCTAssertEqual(c.movedOwners.map(\.oldOwner), [0])
-    XCTAssertEqual(c.movedOwners.map(\.newOwner), [23])
-  }
-
   func testObjectAndAddressWaitKeySpacesAreIndependent() {
     let c = QueueContext()
     let addressWait = [UInt64(4096), 0, 100].withUnsafeBufferPointer {

@@ -36,19 +36,5 @@ final class EnvelopeTests: XCTestCase {
     XCTAssertNil(parse(bytes + [0]))
     bytes[4] = 0
     XCTAssertNil(parse(bytes))
-    let wrapping = UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: 3383)
-    XCTAssertNil(HybridEnvelope(wrapping, descriptor: 0..<3383))
-  }
-
-  func testDigestRejectsAliasedAndWrappingInput() {
-    var storage = Array(repeating: initialCv(), count: 64)
-    let before = storage.withUnsafeBufferPointer { Array(UnsafeRawBufferPointer($0)) }
-    let alias = storage.withUnsafeMutableBufferPointer {
-      bootSetDigest(UnsafeRawBufferPointer($0), scratch: $0)
-    }
-    XCTAssertNil(alias)
-    XCTAssertEqual(storage.withUnsafeBufferPointer { Array(UnsafeRawBufferPointer($0)) }, before)
-    let wrapping = UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: 2048)
-    XCTAssertNil(storage.withUnsafeMutableBufferPointer { bootSetDigest(wrapping, scratch: $0) })
   }
 }

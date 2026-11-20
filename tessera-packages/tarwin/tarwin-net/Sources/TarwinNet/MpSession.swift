@@ -5,8 +5,11 @@
 /// active through the join handshakes it mints — and tracks the subflow
 /// set by wire tuple and address identifier.
 ///
-/// The pipe owns data-plane scheduling; this type retains the session's
-/// cryptographic state and address-to-subflow correlation.
+/// Data-plane scheduling across subflows is deliberately NOT here yet:
+/// the first subflow runs the linear plane inside TcpConnection, and the
+/// session takes over mapping arithmetic when the scheduler integration
+/// lands. This type is the registry and cryptographic correlation root
+/// that integration builds on.
 public struct MpSession {
   /// One subflow's identity within the session.
   public struct Subflow: Equatable {
@@ -15,17 +18,11 @@ public struct MpSession {
     /// listener/connector produced it.
     public let local: [UInt8], remote: [UInt8]
     public let localPort: UInt16, remotePort: UInt16
-    /// Address identifiers from the join exchange; the initial subflow
-    /// uses the implicit ID zero. Nil means the caller has no join metadata.
+    /// Address identifiers from the join exchange, nil on the first
+    /// subflow (which has none — RFC 8684 §3.4.1 implicit addressing).
     public let localAddressId: UInt8?, remoteAddressId: UInt8?
     /// True when this host initiated the join.
     public let active: Bool
-  }
-
-  /// An authenticated address and the port to use when joining it.
-  public struct PeerAdvertisement: Equatable {
-    public let address: [UInt8]
-    public let port: UInt16
   }
 
   public enum Role { case initiator, responder }
@@ -39,12 +36,6 @@ public struct MpSession {
   private var usedNonces: Set<UInt32> = []
   private var localAddresses: [[UInt8]: UInt8] = [:]
   private var initialLocalAddress: [UInt8]?
-  private var restrictedPeerSource: (address: [UInt8], port: UInt16)?
-  private var peerAddresses: [UInt8: [[UInt8]]] = [:]
-  private var peerAdvertisements: [UInt8: [PeerAdvertisement]] = [:]
-  private var currentPeerTargets: [UInt8: [PeerAdvertisement]] = [:]
-  private var withdrawnPeerAddresses: Set<UInt8> = []
-  private var withdrawnTargetAddresses: Set<[UInt8]> = []
   private(set) var subflows: [Subflow] = []
 
   public init(
@@ -110,24 +101,6 @@ public struct MpSession {
     return true
   }
 
-  mutating func restrictPeerSourceJoins(address: [UInt8], port: UInt16) {
-    restrictedPeerSource = (address, port)
-  }
-  func permitsPeerJoin(address: [UInt8], port: UInt16) -> Bool {
-    if let restrictedPeerSource, restrictedPeerSource.address == address,
-      restrictedPeerSource.port == port
-    {
-      return false
-    }
-    guard withdrawnTargetAddresses.contains(address) else { return true }
-    // NAT can map another live ID to the same address; require its exact port.
-    let target = PeerAdvertisement(address: address, port: port)
-    for (id, targets) in currentPeerTargets where !withdrawnPeerAddresses.contains(id) {
-      if targets.contains(target) { return true }
-    }
-    return peerAdvertisements.values.contains { $0.contains(target) }
-  }
-
   mutating func reserveLocalAddress(_ address: [UInt8], id: UInt8) -> Bool {
     guard initialLocalAddress != nil, address.count == 4 || address.count == 16 else { return false }
     if let assigned = localAddresses[address] { return assigned == id }
@@ -181,50 +154,6 @@ public struct MpSession {
         && $0.localPort == subflow.localPort && $0.remotePort == subflow.remotePort
     }) else { return false }
     subflows.append(subflow)
-    if let id = subflow.remoteAddressId {
-      reactivatePeerAddress(id: id)
-      var targets = currentPeerTargets[id] ?? []
-      let target = PeerAdvertisement(address: subflow.remote, port: subflow.remotePort)
-      if !targets.contains(target) { targets.append(target) }
-      currentPeerTargets[id] = targets
-      var addresses = peerAddresses[id] ?? []
-      if !addresses.contains(subflow.remote) { addresses.append(subflow.remote) }
-      peerAddresses[id] = addresses
-    }
-    return true
-  }
-  /// Addresses observed on joined paths for a peer ID, including NAT rewrites.
-  public func observedPeerAddresses(for id: UInt8) -> [[UInt8]] {
-    peerAddresses[id] ?? []
-  }
-  /// Authenticated advertisements for an ID, with omitted ports resolved
-  /// against the subflow on which the advertisement arrived.
-  public func advertisedPeerAddresses(for id: UInt8) -> [PeerAdvertisement] {
-    peerAdvertisements[id] ?? []
-  }
-  mutating func recordPeerAdvertisement(
-    id: UInt8, address: [UInt8], port: UInt16?, sourcePort: UInt16
-  ) -> Bool {
-    var advertisements = peerAdvertisements[id] ?? []
-    guard advertisements.first.map({ $0.address == address }) ?? true else { return false }
-    reactivatePeerAddress(id: id)
-    let advertisement = PeerAdvertisement(address: address, port: port ?? sourcePort)
-    if !advertisements.contains(advertisement) { advertisements.append(advertisement) }
-    peerAdvertisements[id] = advertisements
-    return true
-  }
-  private mutating func reactivatePeerAddress(id: UInt8) {
-    // Keep withdrawal history, but start a new observation generation.
-    if withdrawnPeerAddresses.remove(id) != nil { currentPeerTargets.removeValue(forKey: id) }
-  }
-  mutating func withdrawPeerAddress(id: UInt8) -> Bool {
-    guard peerAddresses[id] != nil || peerAdvertisements[id] != nil,
-      withdrawnPeerAddresses.insert(id).inserted
-    else { return false }
-    for target in (currentPeerTargets[id] ?? []) + (peerAdvertisements[id] ?? []) {
-      withdrawnTargetAddresses.insert(target.address)
-    }
-    peerAdvertisements.removeValue(forKey: id)
     return true
   }
   /// Detach by exact tuple — subflow failure, MP_RST, or close.

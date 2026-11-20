@@ -53,10 +53,6 @@ public struct MpSendPlane {
   /// has been assigned to a chunk.
   private var finAt: UInt64?
   private var finScheduled = false
-  /// Infinite fallback turns the remaining stream into regular TCP: after
-  /// the peer receives that mapping no Data ACKs exist, so subflow-level
-  /// acknowledgment alone settles the connection send buffer (RFC 8684 §3.7).
-  private var infiniteFallback = false
   private struct Chunk {
     var dsn: UInt64, subflow: UInt64, payload: Int, fin: Bool, subflowAcked = false
     var end: UInt64 { dsn &+ UInt64(payload + (fin ? 1 : 0)) }
@@ -69,20 +65,6 @@ public struct MpSendPlane {
   }
   /// Unfreed connection-level payload bytes.
   public var bufferedBytes: Int { bytes.count }
-  /// The first connection position after everything written, including
-  /// the DATA_FIN position when present. MP_FAIL's reverse-direction
-  /// response names this position because no reverse checksum failure
-  /// exists; it is the fallback boundary of the reverse stream.
-  public var nextDataSequence: UInt64 {
-    base &+ UInt64(bytes.count) &+ (finAt == nil ? 0 : 1)
-  }
-  /// Switch acknowledgment settling to subflow ACKs alone. The infinite
-  /// mapping is linear for the remainder of the connection, so Data ACKs
-  /// no longer carry independent information once the peer stops sending them.
-  mutating func beginInfiniteFallback() {
-    infiniteFallback = true
-    trim()
-  }
   /// Append connection-level data. Nothing may be written after the fin.
   public mutating func write<C: Collection>(_ data: C) -> Bool where C.Element == UInt8 {
     guard finAt == nil, !data.isEmpty else { return false }
@@ -198,7 +180,7 @@ public struct MpSendPlane {
   /// unacknowledged chunk covers. In-order scheduling keeps chunks
   /// disjoint, so the lowest unacknowledged chunk start bounds the trim.
   private mutating func trim() {
-    var freeable = infiniteFallback ? assignedEnd : dataAcked
+    var freeable = dataAcked
     for c in chunks where !c.subflowAcked && dsnDelta(c.dsn, freeable) < 0 {
       freeable = c.dsn
     }

@@ -476,35 +476,6 @@ private func withArenaAndTable(
 }
 
 
-@Test func largeAllocationsHonorOverPageAlignment() {
-  let layout = largeAllocationLayout(size: 65537, alignment: 8192, pageSize: 4096)
-  #expect(layout?.alignedBytes == 69632)
-  #expect(layout?.totalBytes == 81920)
-
-  let memory = UnsafeMutableRawPointer.allocate(byteCount: 128 * 1024, alignment: 4096)
-  defer { memory.deallocate() }
-  var slotStorage = [LargeAllocationSlot](repeating: LargeAllocationSlot(), count: 1)
-  slotStorage.withUnsafeMutableBufferPointer { slots in
-    let raw = UnsafeMutableRawBufferPointer(start: memory, count: 128 * 1024)
-    guard var large = LargeObjectAllocator(memory: raw, slots: slots, pageSize: 4096) else {
-      Issue.record("large allocator setup")
-      return
-    }
-    guard let payload = large.allocate(size: 65537, alignment: 8192, typeID: 91) else {
-      Issue.record("over-page-aligned allocation")
-      return
-    }
-    let aligned = UInt(bitPattern: payload) % 8192 == 0
-    let zeroed = UnsafeRawBufferPointer(start: payload, count: 4096).allSatisfy { $0 == 0 }
-    let validGuards = large.guardsValidate(payload)
-    let freed = large.free(payload)
-    #expect(aligned)
-    #expect(zeroed)
-    #expect(validGuards)
-    #expect(freed)
-  }
-}
-
 @Test func largeAllocationGuardsDetectCorruption() {
   let memory = UnsafeMutableRawPointer.allocate(byteCount: 256 * 1024, alignment: 4096)
   defer { memory.deallocate() }
@@ -538,69 +509,6 @@ private func withArenaAndTable(
     #expect(clean)
     let freed = large.free(payload)
     #expect(freed)
-  }
-}
-
-@Test func allocatorEntriesHonorOverlargeAlignmentForSmallPayloads() {
-  let layout = largeAllocationLayout(size: 32, alignment: 131072, pageSize: 4096)
-  #expect(layout?.alignedBytes == 4096)
-  #expect(layout?.totalBytes == 139264)
-
-  let smallMemory = UnsafeMutableRawPointer.allocate(byteCount: 8192, alignment: 4096)
-  let largeMemory = UnsafeMutableRawPointer.allocate(byteCount: 160 * 1024, alignment: 4096)
-  defer {
-    smallMemory.deallocate()
-    largeMemory.deallocate()
-  }
-  var slabStorage = [HeapSlab](repeating: HeapSlab(), count: 1)
-  var largeSlots = [LargeAllocationSlot](repeating: LargeAllocationSlot(), count: 1)
-  var objectSlots = [AllocatorObject](repeating: AllocatorObject(), count: 2)
-  var chargeSlots = [JobChargeSlot](repeating: JobChargeSlot(), count: 1)
-  let cacheLines = UnsafeMutableBufferPointer<CacheLine>.allocate(capacity: 1)
-  let cacheObjects = UnsafeMutableBufferPointer<UInt>.allocate(capacity: 2)
-  defer {
-    cacheLines.deallocate()
-    cacheObjects.deallocate()
-  }
-  slabStorage.withUnsafeMutableBufferPointer { slabs in
-    largeSlots.withUnsafeMutableBufferPointer { largeSlotBuffer in
-      objectSlots.withUnsafeMutableBufferPointer { objectBuffer in
-        chargeSlots.withUnsafeMutableBufferPointer { chargeBuffer in
-          let smallRaw = UnsafeMutableRawBufferPointer(start: smallMemory, count: 8192)
-          let largeRaw = UnsafeMutableRawBufferPointer(start: largeMemory, count: 160 * 1024)
-          guard var heap = HeapArena(storage: smallRaw, metadata: slabs, policy: .noHardwareTags),
-            var cache = PerCPUCaches(
-              lines: cacheLines, objects: cacheObjects, cpuCount: 1, linesPerCPU: 1,
-              capacityPerLine: 2),
-            heap.provision(typeID: 77, sizeClass: 32, slots: 2),
-            var large = LargeObjectAllocator(memory: largeRaw, slots: largeSlotBuffer, pageSize: 4096)
-          else {
-            Issue.record("overlarge-alignment setup")
-            return
-          }
-          let table = AllocatorObjectTable(objects: objectBuffer, chargeSlots: chargeBuffer)
-          guard let payload = table.allocateRaw(
-            size: 32, alignment: 131072, typeID: 77, job: 9, heap: &heap, cpu: 0,
-            cache: &cache, large: &large, context: .anyContext)
-          else {
-            Issue.record("small overlarge-aligned allocation")
-            return
-          }
-          let aligned = UInt(bitPattern: payload) % 131072 == 0
-          let largeBacking = table.usesLargeStorage(payload)
-          let validGuards = large.guardsValidate(payload)
-          let charged = table.charged(job: 9)
-          let freed = table.free(payload, heap: &heap, large: &large)
-          let chargeAfterFree = table.charged(job: 9)
-          #expect(aligned)
-          #expect(largeBacking == true)
-          #expect(validGuards)
-          #expect(charged == 139264)
-          #expect(freed)
-          #expect(chargeAfterFree == 0)
-        }
-      }
-    }
   }
 }
 

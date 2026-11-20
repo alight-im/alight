@@ -47,7 +47,7 @@ final class TcpKeepaliveTests: XCTestCase {
     _ = segments(of: &c, at: 1101)  // second probe
     // Any valid input — here a plain ACK — proves the peer alive.
     XCTAssertTrue(
-      c.input(tcpSegment(wire(71, [], flags: 16, ack: UInt32.max, window: 32))!, at: 1150) { _ in true })
+      c.input(tcpSegment(wire(71, [], flags: 16, ack: 0, window: 32))!, at: 1150) { _ in true })
     // The idle clock restarted: nothing at what would have been probe three.
     // (A delayed-ACK flush is legitimate output here — but never a probe.)
     for seg in segments(of: &c, at: 1201) { XCTAssertNotEqual(seg.sequence, c.unaMinusOne) }
@@ -66,58 +66,6 @@ final class TcpKeepaliveTests: XCTestCase {
     // The fourth expiry observes the count exhausted instead of probing.
     XCTAssertFalse(c.pump(at: 1301) { _ in true })
     XCTAssertEqual(c.state, .timedOut)
-  }
-
-  func testUnacceptableSegmentsDoNotResetProbeClock() {
-    var c = opened()
-    XCTAssertEqual(segments(of: &c, at: 1001).filter { $0.sequence == c.unaMinusOne }.count, 1)
-    XCTAssertTrue(
-      c.input(tcpSegment(wire(1000, [], flags: 16, ack: UInt32.max, window: 32))!, at: 1050) { _ in true })
-    XCTAssertEqual(segments(of: &c, at: 1101).filter { $0.sequence == c.unaMinusOne }.count, 1)
-    XCTAssertTrue(
-      c.input(tcpSegment(wire(71, [], flags: 16, ack: 0, window: 32))!, at: 1150) { _ in true })
-    XCTAssertEqual(segments(of: &c, at: 1201).filter { $0.sequence == c.unaMinusOne }.count, 1)
-    XCTAssertFalse(c.pump(at: 1301) { _ in true })
-    XCTAssertEqual(c.state, .timedOut)
-  }
-
-  func testInvalidTimestampsDoNotResetProbeClock() {
-    let syn = tcpSegment(wire(70, [], flags: 18, options: tcpTimestamp(100, echo: 0),
-                              ack: UInt32.max, window: 32))!
-    let path = TcpPath(
-      local: syn.destination, remote: syn.source, localPort: syn.destinationPort,
-      remotePort: syn.sourcePort, mtu: 1500)!
-    var c = TcpConnection(
-      path: path, initialSequence: .max - 1, receiveBytes: 64, retries: 1,
-      timestampOffset: 5, control: .cubic)!
-    XCTAssertTrue(c.connect(at: 0) { _ in true })
-    XCTAssertTrue(c.input(syn, at: 1) { _ in true })
-    XCTAssertTrue(c.pump(at: 1) { _ in true })
-    c.keepalive = (idle: 1_000, interval: 100, count: 3)
-    XCTAssertEqual(segments(of: &c, at: 1001).filter { $0.sequence == c.unaMinusOne }.count, 1)
-    XCTAssertTrue(c.input(
-      tcpSegment(wire(71, [], flags: 16, ack: UInt32.max, window: 32))!, at: 1050) { _ in true })
-    XCTAssertEqual(segments(of: &c, at: 1101).filter { $0.sequence == c.unaMinusOne }.count, 1)
-    XCTAssertTrue(c.input(
-      tcpSegment(wire(71, [], flags: 16, options: tcpTimestamp(99, echo: 0),
-                      ack: UInt32.max, window: 32))!, at: 1150) { _ in true })
-    XCTAssertEqual(segments(of: &c, at: 1201).filter { $0.sequence == c.unaMinusOne }.count, 1)
-    XCTAssertFalse(c.pump(at: 1301) { _ in true })
-    XCTAssertEqual(c.state, .timedOut)
-  }
-
-  func testPassiveAcceptStartsIdleClockAtAcceptance() {
-    let syn = tcpSegment(wire(70, [], flags: 2, window: 32))!
-    let path = TcpPath(
-      local: syn.destination, remote: syn.source, localPort: syn.destinationPort,
-      remotePort: syn.sourcePort, mtu: 1500)!
-    var c = TcpConnection(
-      accepted: path, localNext: 1000, peer: TcpPeerSyn(syn), capacity: 64,
-      timestampOffset: nil, now: 500, control: .cubic)!
-    c.keepalive = (idle: 1_000, interval: 100, count: 3)
-    XCTAssertEqual(c.nextDeadline, 1500)
-    XCTAssertTrue(segments(of: &c, at: 1499).isEmpty)
-    XCTAssertEqual(segments(of: &c, at: 1500).filter { $0.sequence == c.unaMinusOne }.count, 1)
   }
 
   func testDisabledByDefaultAndBusyConnectionsNeverProbe() {

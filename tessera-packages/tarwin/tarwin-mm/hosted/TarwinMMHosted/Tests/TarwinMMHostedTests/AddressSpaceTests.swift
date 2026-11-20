@@ -110,17 +110,17 @@ private final class TaskMappings: HostedTaskMappings {
 
 @Test func jetsamSignalsInBandOrderAndChoosesLargestEligibleVictim() {
   let processes = [
-    HostedPressureProcess(id: 1, band: 6, footprint: 1000, limit: 1),
-    HostedPressureProcess(id: 2, band: 1, footprint: 100, limit: 1),
-    HostedPressureProcess(id: 3, band: 0, footprint: 20, limit: 1),
-    HostedPressureProcess(id: 4, band: 0, footprint: 30, limit: 1),
+    HostedPressureProcess(id: 1, band: 0, footprint: 1000, limit: 1),
+    HostedPressureProcess(id: 2, band: 5, footprint: 100, limit: 1),
+    HostedPressureProcess(id: 3, band: 6, footprint: 20, limit: 1),
+    HostedPressureProcess(id: 4, band: 6, footprint: 30, limit: 1),
   ]
   var signaled: [UInt64] = []
   var killed: [HostedJetsamEvent] = []
   let result = HostedJetsam.handle(
     .critical, processes: processes, signal: { id, _ in signaled.append(id) },
     reclaimed: { false }, terminate: { killed.append($0) })
-  #expect(signaled == [3, 4, 2])
+  #expect(signaled == [3, 4, 2, 1])
   #expect(killed.map(\.process) == [4])
   #expect(result == killed.first.map(HostedJetsamResult.terminated))
   #expect(HostedJetsam.enforceLimit(of: processes[0], terminate: { _ in }) == .noAction)
@@ -154,7 +154,7 @@ private final class TaskMappings: HostedTaskMappings {
   #expect(try space.fault(address: page, access: .read) == .mapped)
   #expect(try space.fault(address: 3 * page, access: .write) == .mapped)
 
-  let spaces = [HostedPressureAddressSpace(id: 1, band: 0, limit: 0, space: space)]
+  let spaces = [HostedPressureAddressSpace(id: 1, band: 6, limit: 0, space: space)]
   var signaled: [UInt64] = []
   var killed: [HostedJetsamEvent] = []
   func pressure(_ level: HostedMemoryPressure, enough: () -> Bool) throws -> HostedJetsamResult {
@@ -198,7 +198,7 @@ private final class TaskMappings: HostedTaskMappings {
   try space.reserveFile(address: page, size: page,
     backing: HostedFileBacking(size: page) { _, buffer in buffer.count }, offset: 0, protection: .read)
   #expect(try space.fault(address: page, access: .read) == .mapped)
-  let spaces = [HostedPressureAddressSpace(id: 1, band: 0, limit: 0, space: space)]
+  let spaces = [HostedPressureAddressSpace(id: 1, band: 6, limit: 0, space: space)]
   func reclaim() throws -> HostedJetsamResult {
     try HostedJetsam.handle(.warning, addressSpaces: spaces,
       signal: { _, _ in }, reclaimed: { false }, terminate: { _ in Issue.record("unexpected jetsam") })

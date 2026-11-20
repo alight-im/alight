@@ -1,12 +1,5 @@
-@testable import TarwinTime
+import TarwinTime
 import Testing
-
-@Test func x64ImmediateDeadlineIsNotDisarmed() {
-  #expect(x64TscDeadlineValue(0) == 1)
-  #expect(x64TscDeadlineValue(1) == 1)
-  #expect(x64TscDeadlineValue(123) == 123)
-  #expect(x64TscDeadlineValue(.max) == .max)
-}
 
 @available(macOS 15, *)
 @Test func earliestRepresentableTick() {

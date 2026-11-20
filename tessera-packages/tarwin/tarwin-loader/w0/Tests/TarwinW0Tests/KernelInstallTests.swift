@@ -93,12 +93,10 @@ final class KernelInstallTests: XCTestCase {
           try hashes.withUnsafeMutableBufferPointer { hashScratch in
             try work.withUnsafeMutableBufferPointer { polynomials in
               try message.withUnsafeMutableBytes { messageBytes in
-                let kernel = try XCTUnwrap(withChainWork({ cw in
-                  authorizeQEMUStage0(
-                    archive: archiveBytes, signature: signatureBytes, enrollment: keyBytes,
-                    policy: policy, hashes: hashScratch, polynomials: polynomials,
-                    message: messageBytes, chainWork: cw)
-                }))
+                let kernel = try XCTUnwrap(authorizeQEMUStage0(
+                  archive: archiveBytes, signature: signatureBytes, enrollment: keyBytes,
+                  policy: policy, hashes: hashScratch, polynomials: polynomials,
+                  message: messageBytes))
                 checkConfirmedFloor(kernel)
                 let physical: UInt64 = 0x4000_0000
                 var memory = [UInt8](repeating: 0xa5, count: 1 << 20)
