@@ -191,8 +191,27 @@ extension KernelState {
     return totals
   }
 
+  /// Thread execution state belongs to the process executing the thread.
+  /// A thread handle can move or outlive the process for inspection, but it
+  /// does not move the machine execution whose state this storage represents.
+  func threadMetadataFootprints() -> [TarwindProcessID: UInt64] {
+    var totals: [TarwindProcessID: UInt64] = [:]
+    for registration in threadObjects.values {
+      guard processes[registration.process] != nil else { continue }
+      var total = totals[registration.process] ?? 0
+      addFootprintBytes(UInt64(MemoryLayout<ThreadExecution>.stride), to: &total)
+      totals[registration.process] = total
+    }
+    return totals
+  }
+
   func fixedMetadataFootprints() -> [TarwindProcessID: UInt64] {
     var totals = handleMetadataFootprints()
+    for (process, bytes) in threadMetadataFootprints() {
+      var total = totals[process] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[process] = total
+    }
     for (process, bytes) in processMetadataFootprints() {
       var total = totals[process] ?? 0
       addFootprintBytes(bytes, to: &total)
