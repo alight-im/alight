@@ -15,7 +15,9 @@ extension WireCursor {
 }
 
 func bytesMatch(_ lhs: UnsafeRawBufferPointer, _ rhs: UnsafeRawBufferPointer) -> Bool {
-  guard lhs.count == rhs.count else { return false }
+  guard lhs.count == rhs.count,
+    relocationExtent(lhs.baseAddress, lhs.count) != nil,
+    relocationExtent(rhs.baseAddress, rhs.count) != nil else { return false }
   for i in lhs.indices where lhs[i] != rhs[i] { return false }
   return true
 }
@@ -27,7 +29,8 @@ struct RIDLMetadata {
   func supports(_ expected: RIDLIdentity, textSHA256: UnsafeRawBufferPointer? = nil) -> Bool {
     let r = ELFReader(bytes: bytes)
     var c = WireCursor(reader: r, pos: 0, end: bytes.count)
-    guard expected.uuid.count == 16, let h = c.take(8), r.u32(h) == 0x4c44_4952,
+    guard relocationExtent(bytes.baseAddress, bytes.count) != nil,
+      expected.uuid.count == 16, let h = c.take(8), r.u32(h) == 0x4c44_4952,
       r.u16(h + 4) == 1, r.u16(h + 6) == 0, let name = c.metadataString(),
       bytesMatch(.init(rebasing: bytes[name]), expected.name), let n = c.take(4)
     else { return false }
