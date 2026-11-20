@@ -21,10 +21,13 @@ private func markdownTable(_ marker: String, _ heading: String) throws -> [Strin
     return [:]
   }
   let body = text[start.upperBound...]
-  let end = body.range(of: "\n## ")?.lowerBound ?? body.endIndex
   var rows: [String: String] = [:]
   var headerSeen = false
-  for line in body[..<end].split(separator: "\n", omittingEmptySubsequences: false) {
+  for line in body.split(separator: "\n", omittingEmptySubsequences: false) {
+    if line.hasPrefix("#") {
+      let level = line.prefix(while: { $0 == "#" }).count
+      if level <= marker.count { break }
+    }
     guard line.hasPrefix("|") else { continue }
     let cells = line.split(separator: "|", omittingEmptySubsequences: false)
       .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -190,5 +193,72 @@ private func budget(named name: String) -> Budget? {
     let budget = try #require(budget(named: name), Comment(rawValue: name))
     #expect(budget.limit == ceiling, Comment(rawValue: row))
     #expect(budget.baseline == "absolute" && budget.lower && budget.unit == "microseconds")
+  }
+}
+
+// Section 34.1 is a population requirement, not one blanket functional case.
+// Anchor the catalog families to its suite rows so a newly added subsystem or
+// a dropped acceptance key is visible before a lab adapter receives a plan.
+@Test func functionalCatalogTracksTheNormativeSection341Suites() throws {
+  let rows = try markdownTable("###", "34.1 Suites")
+  let mapping: [String: [String]] = [
+    "Objects and IPC": [
+      "objects.types-rights-signals", "objects.handle-lifetime", "ipc.channel", "ipc.port",
+      "ipc.ring", "ipc.call", "ipc.cancel", "ipc.peer-death",
+    ],
+    "System calls": [
+      "syscall.valid-index", "syscall.invalid-index", "syscall.continuous-fuzz",
+      "ring.continuous-fuzz",
+    ],
+    "Scheduling": [
+      "sched.fairness", "sched.precedence-starvation", "sched.deadline-admission-budget",
+      "sched.inheritance-donation", "sched.work-interval", "sched.heterogeneous-placement",
+      "sched.kernel-floating-point", "sched.lazy-extended-vector",
+    ],
+    "Memory": [
+      "memory.cow", "memory.file", "memory.compression-swap", "memory.purge-jetsam",
+      "memory.large-pages", "memory.tags", "memory.sva",
+    ],
+    "Allocator": [
+      "allocator.type-isolation", "allocator.zero-tag-quarantine", "allocator.failure",
+    ],
+    "Loader and code signing": [
+      "loader.relocations", "loader.image-integrity", "loader.page-integrity",
+      "loader.expiry-revocation", "loader.train-target",
+    ],
+    "Security": [
+      "security.control-flow", "security.shadow-stack", "security.user-memory",
+      "security.gated-writer", "security.speculation-cpu-model",
+    ],
+    "Devices": [
+      "device.dma-isolation", "device.interrupts", "device.restart-under-load",
+      "device.hotplug-removal",
+    ],
+    "Storage": ["storage.power-cut", "storage.encryption", "storage.qos"],
+    "Network": ["net.packetdrill", "net.ipv6", "net.offloads", "net.filters", "net.vpn"],
+    "GPU": [
+      "gpu.memory-charging", "gpu.device-local-aperture", "gpu.fences",
+      "gpu.doorbell-revocation", "gpu.address-spaces", "gpu.user-mode-queues",
+      "gpu.presentation-deadline", "device.ember-paravirtual-gpu",
+    ],
+    "Hypervisor": [
+      "hv.guest-tessera", "hv.guest-linux", "hv.guest-android", "hv.guest-windows",
+      "hv.architecture-suite", "hv.device-assignment", "hv.nested", "hv.reject-nested",
+      "hv.confidential-attestation", "hv.reject-confidential",
+    ],
+    "Power": ["power.10000-cycles", "power.wake", "power.thermal"],
+    "Boot and update": [
+      "boot.ab-fallback", "boot.rollback", "boot.recovery", "boot.soft-reboot",
+      "boot.live-update",
+    ],
+    "Probes": ["probes.verifier-positive", "probes.verifier-negative", "probes.hooks"],
+  ]
+  #expect(Set(rows.keys) == Set(mapping.keys))
+  var catalog = Set(cases())
+  catalog.formUnion([
+    "hv.nested", "hv.reject-nested", "hv.confidential-attestation", "hv.reject-confidential",
+  ])
+  for (suite, keys) in mapping {
+    #expect(keys.allSatisfy(catalog.contains), Comment(rawValue: suite))
   }
 }
