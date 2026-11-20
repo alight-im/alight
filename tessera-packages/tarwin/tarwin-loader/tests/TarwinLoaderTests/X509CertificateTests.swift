@@ -67,6 +67,16 @@ final class X509CertificateTests: XCTestCase {
     XCTAssertNil(time("500101000060Z"))
   }
 
+  func testRejectsMalformedValidityTimeInCertificate() throws {
+    var bytes = der(rootBase64)
+    var notBefore = 0..<0
+    try bytes.withUnsafeBytes { raw in
+      notBefore = try XCTUnwrap(X509Certificate(raw)).notBefore
+    }
+    bytes[notBefore.lowerBound + 2] = 57
+    bytes.withUnsafeBytes { XCTAssertNil(X509Certificate($0)) }
+  }
+
   private func certificateWithIssuerUniqueID(_ content: [UInt8]) -> [UInt8] {
     var bytes = der(rootBase64)
     let item = [0x81, UInt8(content.count)] + content
