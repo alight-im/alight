@@ -257,7 +257,7 @@ public actor SyncServer {
     let oldRanges = session.held
     let subscription = await runQuery(name: name, arguments: arguments, client: session.client, identity: session.identity)
     session.subscriptions[query] = ServerSubscription(name: name, arguments: arguments, ranges: subscription.ranges)
-    session.held = Self.normalized(session.subscriptions.values.flatMap(\.ranges))
+    session.held = try Self.held(by: session.subscriptions)
     sessions[connection] = session
     let changes = try await changes(from: oldRanges, to: session.held, writes: [], includePairs: true)
     let version = try await database.version()
@@ -269,7 +269,7 @@ public actor SyncServer {
     guard var session = sessions[connection] else { return }
     let oldRanges = session.held
     session.subscriptions.removeValue(forKey: query)
-    session.held = Self.normalized(session.subscriptions.values.flatMap(\.ranges))
+    session.held = try Self.held(by: session.subscriptions)
     sessions[connection] = session
     let changes = try await changes(from: oldRanges, to: session.held, writes: [], includePairs: true)
     let version = try await database.version()
@@ -359,10 +359,10 @@ public actor SyncServer {
         )
         session.subscriptions[query]?.ranges = evaluated.ranges
       }
-      session.held = Self.normalized(session.subscriptions.values.flatMap(\.ranges))
-      sessions[connection] = session
-        let resultForSession = result.flatMap { $0.0 == connection ? ($0.1, $0.2) : nil }
+      let resultForSession = result.flatMap { $0.0 == connection ? ($0.1, $0.2) : nil }
       do {
+        session.held = try Self.held(by: session.subscriptions)
+        sessions[connection] = session
         let changes = try await changes(from: oldRanges, to: session.held, writes: writes, includePairs: true)
         guard !changes.isEmpty || resultForSession != nil else { continue }
         let version = try await database.version()
@@ -426,6 +426,19 @@ public actor SyncServer {
   }
 
   static func normalized(_ ranges: [KeyRange]) -> [KeyRange] { KeyRanges.normalized(ranges) }
+
+  /// The ranges a session holds: what its subscriptions read, and every
+  /// table's definition (`("c", "table", …)`). Holding all the definitions
+  /// lets the replica's speculative mutations and local queries reach any
+  /// table, one no subscription has read yet included (empty on the device
+  /// until a subscription holds its rows). Without them, a mutation that
+  /// checked such a table failed locally and showed nothing until the
+  /// server answered.
+  static func held(by subscriptions: [Number: ServerSubscription]) throws -> [KeyRange] {
+    let definitions = try KeyEncoder.encodeTuple([.text("c"), .text("table")])
+    let allDefinitions = KeyRange(start: definitions, end: CatalogKeySpace.upperBound(definitions))
+    return normalized([allDefinitions] + subscriptions.values.flatMap(\.ranges))
+  }
 
   private static func subtract(_ ranges: [KeyRange], _ removed: [KeyRange]) -> [KeyRange] {
     KeyRanges.subtract(ranges, removed)
