@@ -159,15 +159,21 @@ public func certificatePurposeAllows(
       if purposeSame(bytes, oid.content, priorOID.content) { return false }
       priorPosition = afterPrior
     }
+    var critical = false
     var valuePosition = afterOID
     if valuePosition < item.content.upperBound,
       let (boolean, afterBoolean) = purposeElement(
         bytes, at: valuePosition, end: item.content.upperBound),
       boolean.tag == 0x01
     {
-      guard purposeBoolean(bytes, boolean) != nil else { return false }
+      guard let value = purposeBoolean(bytes, boolean) else { return false }
+      critical = value
       valuePosition = afterBoolean
     }
+    let recognizedPurpose = purposeOID(bytes, oid.content, purposeBasicConstraints)
+      || purposeOID(bytes, oid.content, purposeKeyUsage)
+      || purposeOID(bytes, oid.content, purposeExtendedKeyUsage)
+    if critical, !recognizedPurpose { return false }
     guard let (octets, afterOctets) = purposeElement(
       bytes, at: valuePosition, end: item.content.upperBound),
       octets.tag == 0x04, afterOctets == item.content.upperBound
