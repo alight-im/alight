@@ -38,5 +38,5 @@ import Testing
         ["syscall", String(call.number), call.symbol, "valid-and-invalid-arguments"]
           .joined(separator: "\t")))
   }
-  #expect(rows.contains("syscall\t65805\tmmioRangeMap\tvalid-and-invalid-arguments"))
+  #expect(rows.contains("syscall\t65806\tmmioRangeMap\tvalid-and-invalid-arguments"))
 }
