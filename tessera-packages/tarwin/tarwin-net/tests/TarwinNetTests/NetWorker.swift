@@ -126,6 +126,79 @@ final class NetWorkerTests: XCTestCase {
     route(worker)
   }
 
+
+  func testComposedLoopbackTransmitsByImmediateReinjection() {
+    let worker = NetWorker(
+      capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) }, loopback: true)
+    XCTAssertTrue(worker.createEndpoint(koid: 1))
+    XCTAssertNil(worker.listenEndpoint(
+      1, local: server, port: 80, backlog: 4, receiveBytes: 4096,
+      entitlements: NetWorker.networkServer, multipathKeys: { 77 }))
+    XCTAssertTrue(worker.createEndpoint(koid: 2))
+    guard case .success(let client) = worker.connectEndpoint(
+      2, remote: server, remotePort: 80, localPort: 9999, receiveBytes: 4096, retries: 3,
+      entitlements: NetWorker.networkClient, at: 0)
+    else { return XCTFail("connect refused") }
+
+    // Loopback transmission is not driver egress: the bytes are already in
+    // the reinjection queue before the pass loop runs.
+    XCTAssertTrue(worker.pump.loopbackPending)
+    XCTAssertTrue(worker.drainDriver().isEmpty)
+    worker.runPass(at: 1)
+    XCTAssertFalse(worker.pump.loopbackPending)
+    XCTAssertTrue(worker.pump.state(of: client) == .established)
+    XCTAssertNotNil(worker.nextPromotion())
+  }
+
+
+  func testLoopbackRequestResponseRoundTripMeasurement() {
+    let worker = NetWorker(
+      capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) }, loopback: true)
+    XCTAssertTrue(worker.createEndpoint(koid: 1))
+    XCTAssertNil(worker.listenEndpoint(
+      1, local: server, port: 80, backlog: 4, receiveBytes: 4096,
+      entitlements: NetWorker.networkServer, multipathKeys: { 77 }))
+    XCTAssertTrue(worker.createEndpoint(koid: 2))
+    guard case .success(let clientConnection) = worker.connectEndpoint(
+      2, remote: server, remotePort: 80, localPort: 9999, receiveBytes: 4096, retries: 3,
+      entitlements: NetWorker.networkClient, at: 0)
+    else { return XCTFail("connect refused") }
+    worker.runPass(at: 1)
+    XCTAssertTrue(worker.pump.state(of: clientConnection) == .established)
+    guard let serverConnection = worker.nextPromotion() else { return XCTFail("no promotion") }
+    XCTAssertTrue(worker.createEndpoint(koid: 3))
+    worker.rebindStream(3, connection: serverConnection)
+
+    let request: [UInt8] = Array(repeating: 0x51, count: 32)
+    let response: [UInt8] = Array(repeating: 0xa7, count: 32)
+    var best = Int64.max
+    var tick: UInt64 = 10
+    for _ in 0..<100 {
+      let start = ContinuousClock.now
+      let acceptedRequest = worker.writeStream(2, request[...], at: tick)
+      worker.runPass(at: tick + 1)
+      let receivedRequest = worker.readStream(3, upTo: 128, at: tick + 2)
+      let acceptedResponse = worker.writeStream(3, response[...], at: tick + 3)
+      worker.runPass(at: tick + 4)
+      let receivedResponse = worker.readStream(2, upTo: 128, at: tick + 5)
+      let elapsed = ContinuousClock.now - start
+      if acceptedRequest != request.count || receivedRequest != request
+        || acceptedResponse != response.count || receivedResponse != response
+      {
+        XCTFail("loopback request-response data mismatch")
+        return
+      }
+      let parts = elapsed.components
+      best = min(best, parts.seconds * 1_000_000_000 + parts.attoseconds / 1_000_000_000)
+      tick += 10
+    }
+    print("loopback request-response best ns", best)
+    // The §21.6 limit is a reference-device release gate, not a host debug
+    // assertion. This regression fixes the measurement harness and data
+    // correctness; the same-pass test above is the structural latency rule.
+    XCTAssertGreaterThan(best, 0)
+  }
+
   func testLoopbackHandshakeAndDataThroughWorkerPasses() {
     let worker = makeWorker()
     // listener on 127.0.0.1:80

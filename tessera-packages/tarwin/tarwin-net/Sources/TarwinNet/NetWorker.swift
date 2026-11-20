@@ -61,6 +61,9 @@ public final class NetWorker {
   public let interface: UInt32
   public let epoch: UInt64
   public let interfaceName: [UInt8]?
+  /// True when this generation serves the driverless loopback interface:
+  /// transmit is input reinjection, never bridge or driver-ring publication.
+  public let loopback: Bool
   /// Endpoint object koid → binding.
   private(set) var endpoints: [UInt64: Binding] = [:]
   /// Outstanding operations in submission order. FIFO polling is fair
@@ -86,7 +89,7 @@ public final class NetWorker {
     entropy: @escaping () -> (UInt32, UInt32?), interfaceName: [UInt8]? = nil,
     fastOpenKeys: (() -> TcpFastOpenCookieAuthority.Keys)? = nil,
     fastOpenCookieLifetime: UInt64 = 900_000_000_000,
-    rssIngress: RssIngress? = nil
+    rssIngress: RssIngress? = nil, loopback: Bool = false
   ) {
     pump = NetPump(capacity: capacity)
     self.interface = interface
@@ -96,6 +99,7 @@ public final class NetWorker {
     self.interfaceName = interfaceName
     self.fastOpenKeys = fastOpenKeys
     self.fastOpenCookieLifetime = fastOpenCookieLifetime
+    self.loopback = loopback
     ingress = rssIngress ?? RssIngress(queueCount: 1)!
     pump.automaticSessions = true
     pump.sessionEntropy = {
@@ -1730,6 +1734,7 @@ public final class NetWorker {
         }
       }
     }
+    if loopback { return pump.publishLoopback(egress.bytes) }
     if let bridge { return bridge.publish(egress, offloads: offloads, segmentSize: segmentSize) }
     driverQueue.append(egress)
     return true
