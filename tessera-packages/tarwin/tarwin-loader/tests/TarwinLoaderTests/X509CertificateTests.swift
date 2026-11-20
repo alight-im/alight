@@ -89,6 +89,51 @@ final class X509CertificateTests: XCTestCase {
     }
   }
 
+  func testRejectsMalformedIssuerNames() throws {
+    let original = der(rootBase64)
+    var issuerStart = 0
+    try original.withUnsafeBytes { raw in
+      issuerStart = try XCTUnwrap(X509Certificate(raw)).issuer.lowerBound
+    }
+    XCTAssertEqual(original[issuerStart], 0x30)
+    XCTAssertEqual(original[issuerStart + 2], 0x31)
+    XCTAssertEqual(original[issuerStart + 4], 0x30)
+    XCTAssertEqual(original[issuerStart + 6], 0x06)
+    for (offset, value) in [(2, 0x30), (4, 0x31), (6, 0x04), (8, 0x80)] {
+      var malformed = original
+      malformed[issuerStart + offset] = UInt8(value)
+      malformed.withUnsafeBytes { XCTAssertNil(X509Certificate($0), "offset \(offset)") }
+    }
+  }
+
+  private func certificateWithSecondNameAttribute(reversed: Bool) throws -> [UInt8] {
+    var bytes = der(rootBase64)
+    var issuerStart = 0
+    try bytes.withUnsafeBytes { raw in
+      issuerStart = try XCTUnwrap(X509Certificate(raw)).issuer.lowerBound
+    }
+    let attribute: [UInt8] = [0x30, 0x14, 0x06, 0x03, 0x55, 0x04, 0x0a, 0x0c, 0x0d]
+      + Array("KLF Test OrgX".utf8)
+    bytes.insert(contentsOf: attribute, at: issuerStart + (reversed ? 4 : 26))
+    for lengthAt in [2, 6] {
+      let length = ((Int(bytes[lengthAt]) << 8) | Int(bytes[lengthAt + 1])) + attribute.count
+      bytes[lengthAt] = UInt8(length >> 8)
+      bytes[lengthAt + 1] = UInt8(length & 255)
+    }
+    bytes[issuerStart + 1] += UInt8(attribute.count)
+    bytes[issuerStart + 3] += UInt8(attribute.count)
+    return bytes
+  }
+
+  func testOrdersMultivaluedRDNAttributesAsDER() throws {
+    try certificateWithSecondNameAttribute(reversed: false).withUnsafeBytes {
+      XCTAssertNotNil(X509Certificate($0))
+    }
+    try certificateWithSecondNameAttribute(reversed: true).withUnsafeBytes {
+      XCTAssertNil(X509Certificate($0))
+    }
+  }
+
   func testRejectsNonpositiveSerialNumbers() throws {
     var bytes = der(rootBase64)
     bytes[15] = 0
