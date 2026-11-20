@@ -53,7 +53,8 @@ private func facts(
   #expect(admitsPlatform(facts(mobile: true, memoryBytes: 8_589_934_592)))
   #expect(!admitsPlatform(facts(mobile: true, memoryBytes: 8_589_934_591)))
   #expect(admitsPlatform(facts(memoryBytes: UInt64(1) << 52)))
-  #expect(!admitsPlatform(facts(memoryBytes: (UInt64(1) << 52) + 4096)))
+  #expect(admitsPlatform(facts(memoryBytes: (UInt64(1) << 52) + 4096)))
+  #expect(admitsPlatform(facts(memoryBytes: UInt64.max)))
 
   #expect(admitsPlatform(facts(storageBytes: 256_000_000_000)))
   #expect(!admitsPlatform(facts(storageBytes: 255_999_999_999)))

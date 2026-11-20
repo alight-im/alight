@@ -25,6 +25,42 @@ public struct BootConfiguration: Equatable, Sendable {
   }
 }
 
+/// How an authenticated release boot configuration relates to the protected
+/// slot selection already made for this boot.
+public enum BootConfigurationAdmission: Equatable, Sendable {
+  case normal(BootSlot)
+  case recovery
+  case rollback
+  case slotMismatch
+  case securityFloorUnavailable
+  case selectionUnavailable
+}
+
+/// Admit a release boot configuration only for the exact boot path selected
+/// through protected state. The archive, signer chain, image notes and flag
+/// policy must already have been authenticated; this function does not make
+/// ESP bytes trustworthy. Equality with the anti-rollback floor is a valid
+/// boot, while every lower version is `TARWIN-B0002`. A missing counter or an
+/// uncertain protected-state write is no boot at all, never a fallback to a
+/// lesser proof.
+public func admitBootConfiguration(
+  _ configuration: BootConfiguration,
+  selection: ProtectedBootSelection,
+  securityFloor: UInt64?
+) -> BootConfigurationAdmission {
+  guard let securityFloor else { return .securityFloorUnavailable }
+  guard configuration.securityVersion >= securityFloor else { return .rollback }
+  switch selection {
+  case .persistenceUncertain:
+    return .selectionUnavailable
+  case .recovery:
+    return configuration.slot == 2 ? .recovery : .slotMismatch
+  case .slot(let slot):
+    guard configuration.slot == slot.rawValue else { return .slotMismatch }
+    return .normal(slot)
+  }
+}
+
 private func consumeBootToken(_ token: StaticString, in bytes: UnsafeRawBufferPointer, at pos: inout Int)
   -> Bool
 {
