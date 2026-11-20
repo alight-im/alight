@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import TarwinNet
 import TarwinNetHosted
 import TarwinObject
 import TarwinSyscall
@@ -127,4 +128,60 @@ final class EndpointRegistrationTests: XCTestCase {
       XCTAssertEqual(result0, 99)
     }
   }
+
+  private func installEndpointHandle(
+    _ kernel: Tarwind, named name: UInt64, from owner: TarwindProcessID, in peer: TarwindProcessID
+  ) -> UInt64 {
+    kernel.state.lock.withLock {
+      guard let ownerRecord = kernel.state.processes[owner],
+        let peerRecord = kernel.state.processes[peer]
+      else { return 0 }
+      guard case .found(let grant) = ownerRecord.handleReader.pinWithinEpoch(
+        name, kind: TarwinKind.endpoint, need: TarwinRights.duplicate)
+      else { return 0 }
+      let result = peerRecord.withHandlesWriter { table in
+        table.install(grant.header, rights: grant.rights)
+      }
+      grant.drop { kernel.state.retired.append($0) }
+      if case .installed(let installed) = result { return installed }
+      return 0
+    }
+  }
+
+  func testEndpointWorkerMetadataFollowsEndpointHandleAndReleasesAtDestroy() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let owner = kernel.createKernelProcess(name: "endpoint-footprint-owner")
+    let peer = kernel.createKernelProcess(name: "endpoint-footprint-peer")
+    kernel.state.lock.withLock {
+      kernel.state.processes[owner]!.networkEntitlements = NetEntitlements(client: true)
+    }
+    let endpoint = call(kernel, owner, TarwinCall.endpointCreate, [0, 1, 0]).first
+    XCTAssertNotEqual(endpoint, 0)
+    let bytes = NetWorker.endpointRecordBytes(readShut: false, linger: false)
+    var charges = kernel.state.lock.withLock { kernel.state.endpointWorkerMetadataFootprints() }
+    XCTAssertEqual(charges[owner], bytes)
+    XCTAssertNil(charges[peer])
+
+    let peerHandle = installEndpointHandle(kernel, named: endpoint, from: owner, in: peer)
+    XCTAssertNotEqual(peerHandle, 0)
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    charges = kernel.state.lock.withLock { kernel.state.endpointWorkerMetadataFootprints() }
+    XCTAssertNil(charges[owner])
+    XCTAssertNil(charges[peer])
+
+    XCTAssertEqual(call(kernel, owner, TarwinCall.handleClose, [endpoint]).code, 0)
+    charges = kernel.state.lock.withLock { kernel.state.endpointWorkerMetadataFootprints() }
+    XCTAssertNil(charges[owner])
+    XCTAssertEqual(charges[peer], bytes)
+
+    XCTAssertEqual(call(kernel, peer, TarwinCall.handleClose, [peerHandle]).code, 0)
+    kernel.state.lock.withLock {
+      kernel.state.drainRetired()
+    }
+    charges = kernel.state.lock.withLock { kernel.state.endpointWorkerMetadataFootprints() }
+    XCTAssertNil(charges[owner])
+    XCTAssertNil(charges[peer])
+  }
+
 }
