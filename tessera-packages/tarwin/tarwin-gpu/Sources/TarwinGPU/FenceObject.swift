@@ -36,13 +36,20 @@ public struct FenceObject: ~Copyable {
     header: UnsafePointer<ObjectHeader>, word: UnsafeMutablePointer<Atomic<UInt64>>,
     waiters: UnsafeMutableBufferPointer<FenceWait>,
     priorityWaiters: UnsafeMutableBufferPointer<UInt64>,
-    waiterIndex: UnsafeMutableBufferPointer<FenceWaitIndex>
+    waiterIndex: UnsafeMutableBufferPointer<FenceWaitIndex>,
+    initialValue: UInt64 = 0
   ) {
-    guard header.pointee.kind == TarwinKind.fence, word.pointee.load(ordering: .relaxed) == 0,
-      let timeline = GpuTimeline(storage: waiters, priorities: priorityWaiters, index: waiterIndex)
+    guard header.pointee.kind == TarwinKind.fence,
+      let timeline = GpuTimeline(
+        storage: waiters, priorities: priorityWaiters, index: waiterIndex,
+        initialValue: initialValue)
     else {
       return nil
     }
+    // Construction happens before the handle or coherent mapping is published.
+    // Establish the exact DeviceKit initial timeline value rather than exposing
+    // whatever byte pattern the allocator or a previous generation left here.
+    word.pointee.store(initialValue, ordering: .releasing)
     self.header = header
     self.word = word
     self.timeline = timeline
@@ -60,7 +67,9 @@ public struct FenceObject: ~Copyable {
   ) -> FenceReply {
     let wait = number == TarwinCall.fenceWait
     guard wait || number == TarwinCall.fenceSignal else { return .unsupported }
-    switch table.pinWithinEpoch(name, kind: TarwinKind.fence, need: wait ? 128 : 64) {
+    switch table.pinWithinEpoch(
+      name, kind: TarwinKind.fence, need: wait ? TarwinRights.wait : TarwinRights.signal)
+    {
     case .invalidHandle: return .invalidHandle
     case .wrongType: return .wrongType
     case .accessDenied: return .denied

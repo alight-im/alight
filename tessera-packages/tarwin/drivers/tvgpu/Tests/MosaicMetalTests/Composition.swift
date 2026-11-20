@@ -18,7 +18,7 @@ final class CompositionTests: XCTestCase {
     func render(_ id: UInt64, _ color: UInt32, _ x: Int32, _ y: Int32) throws -> MosaicLayer {
       let g = try XCTUnwrap(
         MosaicGrant(
-          client: id + 10, compositor: 99, epoch: 3, surface: id,
+          client: id + 10, context: 44, compositor: 99, epoch: 3, surface: id,
           width: 64, height: 48, chargedBytes: 12288))
       let d = try XCTUnwrap(MetalSurfaceDevice(grant: g, queue: q, target: try texture(64, 48)))
       var lane = MetalPresentationLane(g)

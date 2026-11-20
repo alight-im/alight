@@ -1,0 +1,576 @@
+/// Kernel-side namespace capability data for TRFS (Tarwin §20.4). The object
+/// layer owns process handle tables and duplication; these values are the
+/// kernel object payload those handles reference. They are never serialized
+/// to user space: a user-supplied object number is not authority.
+public enum TrfsRights {
+  public static let duplicate: UInt64 = 1 << 0
+  public static let transfer: UInt64 = 1 << 1
+  public static let read: UInt64 = 1 << 2
+  public static let write: UInt64 = 1 << 3
+  public static let map: UInt64 = 1 << 4
+  public static let execute: UInt64 = 1 << 5
+  public static let signal: UInt64 = 1 << 6
+  public static let wait: UInt64 = 1 << 7
+  public static let inspect: UInt64 = 1 << 8
+  public static let manage: UInt64 = 1 << 9
+  public static let setProperty: UInt64 = 1 << 10
+  public static let enumerate: UInt64 = 1 << 11
+  public static let create: UInt64 = 1 << 12
+  public static let delete: UInt64 = 1 << 13
+  public static let traverse: UInt64 = 1 << 14
+  /// Bits 15…63 are not TRFS namespace authority. The object layer may use
+  /// bit 15 for Presence only; file and node payloads must not carry it.
+  public static let namespaceMask: UInt64 = duplicate | transfer | read | write | map | execute
+    | signal | wait | inspect | manage | setProperty | enumerate | create | delete | traverse
+}
+
+public enum TrfsOpenMode {
+  public static let read: UInt64 = 1 << 0
+  public static let write: UInt64 = 1 << 1
+  public static let append: UInt64 = 1 << 2
+  public static let truncate: UInt64 = 1 << 3
+  public static let noCache: UInt64 = 1 << 4
+  public static let sync: UInt64 = 1 << 5
+  public static let mask: UInt64 = read | write | append | truncate | noCache | sync
+}
+
+public enum TrfsNamespaceError: Error, Equatable {
+  case invalidArgument
+  case outOfRange
+  case invalidPath
+  case wrongVolume
+  case staleMount
+  case accessDenied
+  case notFound
+  case notDirectory
+  case isDirectory
+  case alreadyExists
+  case protectedNode
+  case unsupported
+  case busy
+  case operationFailed
+  case damaged
+}
+
+public struct TrfsNodeCapability: Equatable {
+  public let volume: UInt64, mount: UInt64, object: UInt64, rights: UInt64
+  public init(volume: UInt64, mount: UInt64, object: UInt64, rights: UInt64) {
+    self.volume = volume
+    self.mount = mount
+    self.object = object
+    self.rights = rights
+  }
+}
+
+/// A File capability has no name or parent and cannot be converted back to a
+/// Node. The object identifier pins TRFS's immutable inode chain; v1 never
+/// reuses object numbers, so unlinking a name cannot invalidate open data.
+public struct TrfsFileCapability: Equatable {
+  public let volume: UInt64, mount: UInt64, object: UInt64, rights: UInt64, mode: UInt64
+  public init(volume: UInt64, mount: UInt64, object: UInt64, rights: UInt64, mode: UInt64) {
+    self.volume = volume
+    self.mount = mount
+    self.object = object
+    self.rights = rights
+    self.mode = mode
+  }
+}
+
+public struct TrfsFileInfo: Equatable {
+  public let size: UInt64, node: UInt64, volume: UInt64, blockSize: UInt32, mode: UInt64
+  public init(size: UInt64, node: UInt64, volume: UInt64, blockSize: UInt32, mode: UInt64) {
+    self.size = size
+    self.node = node
+    self.volume = volume
+    self.blockSize = blockSize
+    self.mode = mode
+  }
+}
+
+/// One mounted volume's namespace enforcement context. `volume` is a trusted
+/// partition/mount identity chosen by composition; `mount` changes every time
+/// the same media is mounted again. The root object and every object named in
+/// `protectedObjects` cannot be deleted or displaced through this interface.
+public struct TrfsNamespace {
+  public let volume: UInt64, mount: UInt64
+  private let protectedObjects: Set<UInt64>
+
+  public init?(volume: UInt64, mount: UInt64, protectedObjects: Set<UInt64> = [1]) {
+    guard volume != 0, mount != 0, !protectedObjects.contains(0) else { return nil }
+    self.volume = volume
+    self.mount = mount
+    self.protectedObjects = protectedObjects.union([1])
+  }
+
+  private func valid(rights: UInt64) -> Bool { rights & ~TrfsRights.namespaceMask == 0 }
+  private func valid(node: TrfsNodeCapability) -> TrfsNamespaceError? {
+    if node.volume != volume { return .wrongVolume }
+    if node.mount != mount { return .staleMount }
+    guard node.object != 0, valid(rights: node.rights) else { return .accessDenied }
+    return nil
+  }
+  private func valid(file: TrfsFileCapability) -> TrfsNamespaceError? {
+    if file.volume != volume { return .wrongVolume }
+    if file.mount != mount { return .staleMount }
+    guard file.object != 0, valid(rights: file.rights), file.mode & ~TrfsOpenMode.mask == 0
+    else { return .accessDenied }
+    return nil
+  }
+  private func require(
+    _ rights: UInt64, _ need: UInt64, on capability: UInt64
+  ) -> TrfsNamespaceError? {
+    rights & need == need ? nil : .accessDenied
+  }
+  private func capability(object: UInt64, rights: UInt64) -> TrfsNodeCapability {
+    TrfsNodeCapability(volume: volume, mount: mount, object: object, rights: rights)
+  }
+  private func component(_ name: [UInt8]) -> Bool {
+    guard !name.isEmpty, name.count <= 255 else { return false }
+    if name == [46] || name == [46, 46] { return false }
+    for byte in name where byte < 32 || byte == 47 { return false }
+    return true
+  }
+  private func path(_ bytes: [UInt8]) -> [[UInt8]]? {
+    if bytes.isEmpty { return [] }
+    guard bytes.count <= 4096, bytes.first != 47, bytes.last != 47 else { return nil }
+    var result: [[UInt8]] = []
+    var current: [UInt8] = []
+    for byte in bytes + [47] {
+      if byte == 47 {
+        guard component(current) else { return nil }
+        result.append(current)
+        current = []
+      } else {
+        current.append(byte)
+      }
+    }
+    return result
+  }
+  private func effectiveRights(_ requested: UInt64, base: UInt64) -> UInt64? {
+    let rights = requested == .max ? base : requested
+    guard valid(rights: rights), rights & ~base == 0 else { return nil }
+    return rights
+  }
+
+  /// Mint the root capability after proving that the immutable volume root is
+  /// a directory in the current mount. `rights` is explicit: RIGHTS_SAME has
+  /// no source here.
+  public func root<M: TrfsMedia>(
+    in volumeIO: borrowing TrfsVolume<M>, rights: UInt64
+  ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
+    guard valid(rights: rights), let snapshot = volumeIO.snapshot,
+      volumeIO.kind(of: 1, in: snapshot) == .directory
+    else { return .failure(.invalidArgument) }
+    return .success(capability(object: 1, rights: rights))
+  }
+
+  /// Resolve a byte-exact relative path beneath `base` in the current mount.
+  /// The result never escapes base: TRFS expansion of `..` is confined by the
+  /// starting object. A multi-component descent needs Traverse. Following any
+  /// terminal symlink also needs Traverse; this is deliberately conservative
+  /// because the target may descend into the subtree. With `followLinks` false
+  /// a terminal link is returned as its own Node and no target authority is
+  /// resolved; interior links remain untraversable.
+  public func lookup<M: TrfsMedia>(
+    in volumeIO: borrowing TrfsVolume<M>, base: TrfsNodeCapability, path bytes: [UInt8],
+    rights requested: UInt64, followLinks: Bool = true
+  ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
+    if let error = valid(node: base) { return .failure(error) }
+    guard let rights = effectiveRights(requested, base: base.rights) else {
+      return .failure(.accessDenied)
+    }
+    guard let components = path(bytes) else { return .failure(.invalidPath) }
+    guard let snapshot = volumeIO.snapshot else { return .failure(.damaged) }
+    if components.count > 1, base.rights & TrfsRights.traverse == 0 {
+      return .failure(.accessDenied)
+    }
+    if components.count == 1, followLinks, base.rights & TrfsRights.traverse == 0,
+      volumeIO.kind(of: base.object, in: snapshot) == .directory,
+      case .symlink = volumeIO.lookup(base.object, name: components[0], in: snapshot)
+    {
+      return .failure(.accessDenied)
+    }
+    switch volumeIO.resolve(
+      from: base.object, relative: bytes, followLinks: followLinks, in: snapshot)
+    {
+    case .found(let object):
+      guard volumeIO.kind(of: object, in: snapshot) != nil else { return .failure(.damaged) }
+      return .success(capability(object: object, rights: rights))
+    case .notFound: return .failure(.notFound)
+    case .notDirectory: return .failure(.notDirectory)
+    case .invalid: return .failure(.invalidPath)
+    case .escape, .loop: return .failure(.accessDenied)
+    case .damaged: return .failure(.damaged)
+    }
+  }
+
+  public func list<M: TrfsMedia>(
+    in volumeIO: borrowing TrfsVolume<M>, directory: TrfsNodeCapability
+  ) -> Result<[TrfsDirectoryEntry], TrfsNamespaceError> {
+    if let error = valid(node: directory) { return .failure(error) }
+    guard directory.rights & TrfsRights.enumerate != 0 else { return .failure(.accessDenied) }
+    guard let snapshot = volumeIO.snapshot else { return .failure(.damaged) }
+    guard volumeIO.kind(of: directory.object, in: snapshot) == .directory else {
+      return .failure(.notDirectory)
+    }
+    guard let entries = volumeIO.entries(of: directory.object, in: snapshot) else {
+      return .failure(.damaged)
+    }
+    return .success(entries)
+  }
+
+  /// Create a file or directory and return its Node capped by the creating
+  /// directory's rights. OpenExisting applies only to an existing file and
+  /// requires that the returned rights include Read.
+  public func create<M: TrfsMedia>(
+    in volumeIO: inout TrfsVolume<M>, directory: TrfsNodeCapability, name: [UInt8],
+    kind: TrfsNodeKind, rights requested: UInt64, exclusive: Bool = false,
+    openExisting: Bool = false
+  ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
+    if let error = valid(node: directory) { return .failure(error) }
+    guard kind == .file || kind == .directory, component(name),
+      let rights = effectiveRights(requested, base: directory.rights)
+    else { return .failure(.invalidArgument) }
+    guard directory.rights & TrfsRights.create != 0 else { return .failure(.accessDenied) }
+    guard let snapshot = volumeIO.snapshot else { return .failure(.damaged) }
+    switch volumeIO.lookup(directory.object, name: name, in: snapshot) {
+    case .damaged: return .failure(.damaged)
+    case .absent: break
+    case .file(let object):
+      guard openExisting, !exclusive else { return .failure(.alreadyExists) }
+      guard rights & TrfsRights.read != 0 else { return .failure(.accessDenied) }
+      return .success(capability(object: object, rights: rights))
+    case .directory, .symlink: return .failure(.alreadyExists)
+    }
+    guard let object = volumeIO.create(directory.object, name: name, kind: kind) else {
+      return .failure(.operationFailed)
+    }
+    return .success(capability(object: object, rights: rights))
+  }
+
+  /// Create one relative symbolic link and return its Node capped by the
+  /// creating directory's rights. Creation acts on the link itself; the target
+  /// is not resolved, need not exist, and receives no authority from this operation.
+  public func createSymlink<M: TrfsMedia>(
+    in volumeIO: inout TrfsVolume<M>, directory: TrfsNodeCapability, name: [UInt8],
+    target: [UInt8], rights requested: UInt64
+  ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
+    if let error = valid(node: directory) { return .failure(error) }
+    guard component(name), TrfsVolume<M>.validLinkTarget(target),
+      let rights = effectiveRights(requested, base: directory.rights)
+    else { return .failure(.invalidArgument) }
+    guard directory.rights & TrfsRights.create != 0 else { return .failure(.accessDenied) }
+    guard let snapshot = volumeIO.snapshot else { return .failure(.damaged) }
+    switch volumeIO.lookup(directory.object, name: name, in: snapshot) {
+    case .damaged: return .failure(.damaged)
+    case .absent: break
+    case .file, .directory, .symlink: return .failure(.alreadyExists)
+    }
+    guard let object = volumeIO.createSymlink(directory.object, name: name, target: target)
+    else { return .failure(.operationFailed) }
+    return .success(capability(object: object, rights: rights))
+  }
+
+  /// Read a symlink's own target, never the target object it names. The link
+  /// is data-like content in TRFS's capability model, so Read is the required
+  /// right; resolution authority is irrelevant because nothing is resolved.
+  public func readLink<M: TrfsMedia>(
+    in volumeIO: borrowing TrfsVolume<M>, node: TrfsNodeCapability
+  ) -> Result<[UInt8], TrfsNamespaceError> {
+    if let error = valid(node: node) { return .failure(error) }
+    guard node.rights & TrfsRights.read != 0 else { return .failure(.accessDenied) }
+    guard let snapshot = volumeIO.snapshot else { return .failure(.damaged) }
+    switch volumeIO.kind(of: node.object, in: snapshot) {
+    case .symlink: break
+    case .file, .directory, nil: return .failure(.invalidArgument)
+    }
+    guard let target = volumeIO.readLink(node.object, in: snapshot) else {
+      return .failure(.damaged)
+    }
+    return .success(target)
+  }
+
+  public func delete<M: TrfsMedia>(
+    in volumeIO: inout TrfsVolume<M>, directory: TrfsNodeCapability, name: [UInt8],
+    recursive: Bool = false
+  ) -> TrfsNamespaceError? {
+    if let error = valid(node: directory) { return error }
+    guard component(name) else { return .invalidPath }
+    guard directory.rights & TrfsRights.delete != 0 else { return .accessDenied }
+    guard let snapshot = volumeIO.snapshot else { return .damaged }
+    switch volumeIO.lookup(directory.object, name: name, in: snapshot) {
+    case .damaged: return .damaged
+    case .absent: return .notFound
+    case .file(let object), .symlink(let object):
+      guard !protectedObjects.contains(object) else { return .protectedNode }
+      return volumeIO.unlinkFile(directory.object, name: name) ? nil : .operationFailed
+    case .directory(let object):
+      guard !protectedObjects.contains(object) else { return .protectedNode }
+      if recursive, directory.rights & TrfsRights.traverse == 0 { return .accessDenied }
+      return volumeIO.unlinkDirectory(directory.object, name: name, recursive: recursive)
+        ? nil : .operationFailed
+    }
+  }
+
+  /// Rename a file or link inside one mounted volume. Replace and exchange
+  /// require Delete on the destination capability as well as Create, because
+  /// they displace existing destination authority.
+  public func rename<M: TrfsMedia>(
+    in volumeIO: inout TrfsVolume<M>, fromDirectory: TrfsNodeCapability, fromName: [UInt8],
+    toDirectory: TrfsNodeCapability, toName: [UInt8], mode: TrfsRenameMode
+  ) -> TrfsNamespaceError? {
+    if let error = valid(node: fromDirectory) { return error }
+    if let error = valid(node: toDirectory) { return error }
+    guard component(fromName), component(toName) else { return .invalidPath }
+    guard fromDirectory.rights & TrfsRights.delete != 0,
+      toDirectory.rights & TrfsRights.create != 0
+    else { return .accessDenied }
+    let sameName = fromDirectory.object == toDirectory.object && fromName == toName
+    guard let snapshot = volumeIO.snapshot else { return .damaged }
+    guard volumeIO.kind(of: fromDirectory.object, in: snapshot) == .directory,
+      volumeIO.kind(of: toDirectory.object, in: snapshot) == .directory
+    else { return .notDirectory }
+
+    let source = volumeIO.lookup(fromDirectory.object, name: fromName, in: snapshot)
+    let sourceObject: UInt64
+    let sourceKind: TrfsNodeKind
+    switch source {
+    case .damaged: return .damaged
+    case .absent: return .notFound
+    case .file(let object):
+      sourceObject = object
+      sourceKind = .file
+    case .symlink(let object):
+      sourceObject = object
+      sourceKind = .symlink
+    case .directory(let object):
+      sourceObject = object
+      sourceKind = .directory
+    }
+    guard !protectedObjects.contains(sourceObject) else { return .protectedNode }
+    if sameName { return mode == .noReplace ? .alreadyExists : nil }
+
+    let destination = volumeIO.lookup(toDirectory.object, name: toName, in: snapshot)
+    switch destination {
+    case .damaged: return .damaged
+    case .absent:
+      if mode == .exchange { return .notFound }
+    case .file(let object), .symlink(let object):
+      guard !protectedObjects.contains(object) else { return .protectedNode }
+      if mode == .noReplace { return .alreadyExists }
+      if toDirectory.rights & TrfsRights.delete == 0 { return .accessDenied }
+    case .directory(let object):
+      guard !protectedObjects.contains(object) else { return .protectedNode }
+      if mode == .noReplace { return .alreadyExists }
+      if toDirectory.rights & TrfsRights.delete == 0 { return .accessDenied }
+      return .unsupported
+    }
+
+    if sourceKind == .directory {
+      guard mode != .exchange, case .absent = destination else { return .unsupported }
+      return volumeIO.moveDirectory(
+        fromDirectory.object, name: fromName, to: toDirectory.object, as: toName)
+        ? nil : .operationFailed
+    }
+    return volumeIO.moveFile(
+      fromDirectory.object, name: fromName, to: toDirectory.object, as: toName, mode: mode)
+      ? nil : .operationFailed
+  }
+
+  /// Open a file Node into a nameless data capability. Truncation is committed
+  /// before the File capability exists; the caller supplies the VM exclusion
+  /// proof for the removed range.
+  public func openFile<M: TrfsMedia>(
+    in volumeIO: inout TrfsVolume<M>, node: TrfsNodeCapability, mode: UInt64,
+    isUnmapped: (Range<UInt64>) -> Bool
+  ) -> Result<TrfsFileCapability, TrfsNamespaceError> {
+    if let error = valid(node: node) { return .failure(error) }
+    guard mode & ~TrfsOpenMode.mask == 0, mode & (TrfsOpenMode.read | TrfsOpenMode.write
+      | TrfsOpenMode.append | TrfsOpenMode.truncate) != 0
+    else { return .failure(.invalidArgument) }
+    if mode & TrfsOpenMode.read != 0, node.rights & TrfsRights.read == 0 {
+      return .failure(.accessDenied)
+    }
+    if mode & (TrfsOpenMode.write | TrfsOpenMode.append | TrfsOpenMode.truncate) != 0,
+      node.rights & TrfsRights.write == 0
+    {
+      return .failure(.accessDenied)
+    }
+    guard let snapshot = volumeIO.snapshot else { return .failure(.damaged) }
+    switch volumeIO.kind(of: node.object, in: snapshot) {
+    case .file: break
+    case .directory: return .failure(.isDirectory)
+    case .symlink, nil: return .failure(.notFound)
+    }
+    if mode & TrfsOpenMode.truncate != 0 {
+      switch volumeIO.resize(node.object, to: 0, limit: .max, isUnmapped: isUnmapped) {
+      case .ok: break
+      case .busy: return .failure(.busy)
+      case .outOfRange: return .failure(.outOfRange)
+      case .failed: return .failure(.operationFailed)
+      }
+    }
+    var rights = TrfsRights.duplicate | TrfsRights.transfer | TrfsRights.wait
+      | TrfsRights.inspect | TrfsRights.map
+    if mode & TrfsOpenMode.read != 0 { rights |= TrfsRights.read }
+    if mode & (TrfsOpenMode.write | TrfsOpenMode.append | TrfsOpenMode.truncate) != 0 {
+      rights |= TrfsRights.write
+    }
+    return .success(TrfsFileCapability(
+      volume: volume, mount: mount, object: node.object, rights: rights, mode: mode))
+  }
+
+  public func readFile<M: TrfsMedia>(
+    in volumeIO: borrowing TrfsVolume<M>, file: TrfsFileCapability, offset: UInt64,
+    into bytes: UnsafeMutableRawBufferPointer, mergePage: UnsafeMutableRawBufferPointer
+  ) -> Result<Int, TrfsNamespaceError> {
+    if let error = valid(file: file) { return .failure(error) }
+    guard file.rights & TrfsRights.read != 0 else { return .failure(.accessDenied) }
+    guard let snapshot = volumeIO.snapshot,
+      let count = TrfsFileData.read(
+        volume: volumeIO, file: file.object, offset: offset, into: bytes,
+        mergePage: mergePage, in: snapshot)
+    else { return .failure(.damaged) }
+    return .success(count)
+  }
+
+  /// Scatter/gather positional read. The concatenated buffers are one read
+  /// range: EOF stops the whole operation once, while media or integrity
+  /// damage remains an error rather than a fabricated EOF.
+  public func readFile<M: TrfsMedia>(
+    in volumeIO: borrowing TrfsVolume<M>, file: TrfsFileCapability, offset: UInt64,
+    buffers: UnsafeBufferPointer<UnsafeMutableRawBufferPointer>,
+    mergePage: UnsafeMutableRawBufferPointer
+  ) -> Result<Int, TrfsNamespaceError> {
+    if let error = valid(file: file) { return .failure(error) }
+    guard file.rights & TrfsRights.read != 0 else { return .failure(.accessDenied) }
+    guard let snapshot = volumeIO.snapshot,
+      let count = TrfsFileData.read(
+        volume: volumeIO, file: file.object, offset: offset, buffers: buffers,
+        mergePage: mergePage, in: snapshot)
+    else { return .failure(.damaged) }
+    return .success(count)
+  }
+
+  public func writeFile<M: TrfsMedia>(
+    in volumeIO: inout TrfsVolume<M>, file: TrfsFileCapability, offset: UInt64,
+    bytes: UnsafeRawBufferPointer, mergePage: UnsafeMutableRawBufferPointer,
+    limit: UInt64
+  ) -> Result<Int, TrfsNamespaceError> {
+    if let error = valid(file: file) { return .failure(error) }
+    guard file.rights & TrfsRights.write != 0 else { return .failure(.accessDenied) }
+    if file.mode & TrfsOpenMode.append != 0, offset != .max { return .failure(.invalidArgument) }
+    guard let snapshot = volumeIO.snapshot, let size = volumeIO.length(file.object, in: snapshot)
+    else { return .failure(.damaged) }
+    let start = offset == .max ? size : offset
+    guard UInt64(bytes.count) <= UInt64.max - start, start + UInt64(bytes.count) <= limit
+    else { return .failure(.outOfRange) }
+    guard let count = TrfsFileData.write(
+      volume: &volumeIO, file: file.object, offset: offset, bytes: bytes, mergePage: mergePage),
+      count == bytes.count
+    else { return .failure(.operationFailed) }
+    if file.mode & TrfsOpenMode.sync != 0, !volumeIO.flush() { return .failure(.operationFailed) }
+    return .success(count)
+  }
+
+  /// Scatter/gather positional write. The buffers concatenate into one range
+  /// for append-position selection and the composing system's hard file-size
+  /// check, so a range already known to cross that limit publishes no prefix.
+  public func writeFile<M: TrfsMedia>(
+    in volumeIO: inout TrfsVolume<M>, file: TrfsFileCapability, offset: UInt64,
+    buffers: UnsafeBufferPointer<UnsafeRawBufferPointer>,
+    mergePage: UnsafeMutableRawBufferPointer, limit: UInt64
+  ) -> Result<Int, TrfsNamespaceError> {
+    if let error = valid(file: file) { return .failure(error) }
+    guard file.rights & TrfsRights.write != 0 else { return .failure(.accessDenied) }
+    if file.mode & TrfsOpenMode.append != 0, offset != .max { return .failure(.invalidArgument) }
+    var total: UInt64 = 0
+    for bytes in buffers {
+      let (sum, overflow) = total.addingReportingOverflow(UInt64(bytes.count))
+      guard !overflow else { return .failure(.outOfRange) }
+      total = sum
+    }
+    guard let snapshot = volumeIO.snapshot, let size = volumeIO.length(file.object, in: snapshot)
+    else { return .failure(.damaged) }
+    let start = offset == .max ? size : offset
+    guard total <= UInt64.max - start, start + total <= limit
+    else { return .failure(.outOfRange) }
+    guard let count = TrfsFileData.write(
+      volume: &volumeIO, file: file.object, offset: offset, buffers: buffers,
+      mergePage: mergePage), UInt64(count) == total
+    else { return .failure(.operationFailed) }
+    if file.mode & TrfsOpenMode.sync != 0, !volumeIO.flush() { return .failure(.operationFailed) }
+    return .success(count)
+  }
+
+  /// File.allocate: preallocate, punch a hole, or zero a range. The operation
+  /// requires Write because it mutates allocation or data even when EOF does
+  /// not move. The namespace boundary rejects ranges beyond the composing
+  /// maximum file size before any page can be published.
+  public func allocateFile<M: TrfsMedia>(
+    in volumeIO: inout TrfsVolume<M>, file: TrfsFileCapability, offset: UInt64,
+    length: UInt64, options: UInt32, limit: UInt64,
+    mergePage: UnsafeMutableRawBufferPointer
+  ) -> TrfsNamespaceError? {
+    if let error = valid(file: file) { return error }
+    guard file.rights & TrfsRights.write != 0 else { return .accessDenied }
+    guard options & ~TrfsAllocateOptions.mask == 0,
+      options & TrfsAllocateOptions.punchHole == 0
+        || options & TrfsAllocateOptions.zeroRange == 0
+    else { return .invalidArgument }
+    if length != 0 {
+      guard length <= UInt64.max - offset, offset + length <= limit else { return .outOfRange }
+    }
+    return TrfsFileData.allocate(
+      volume: &volumeIO, file: file.object, offset: offset, length: length,
+      options: options, mergePage: mergePage)
+      ? nil : .operationFailed
+  }
+
+  public func resizeFile<M: TrfsMedia>(
+    in volumeIO: inout TrfsVolume<M>, file: TrfsFileCapability, size: UInt64,
+    limit: UInt64, isUnmapped: (Range<UInt64>) -> Bool
+  ) -> TrfsNamespaceError? {
+    if let error = valid(file: file) { return error }
+    guard file.rights & TrfsRights.write != 0 else { return .accessDenied }
+    switch volumeIO.resize(file.object, to: size, limit: limit, isUnmapped: isUnmapped) {
+    case .ok: return nil
+    case .busy: return .busy
+    case .outOfRange: return .outOfRange
+    case .failed: return .operationFailed
+    }
+  }
+
+  public func cloneFile<M: TrfsMedia>(
+    in volumeIO: inout TrfsVolume<M>, destination: TrfsFileCapability,
+    source: TrfsFileCapability, limit: UInt64
+  ) -> TrfsNamespaceError? {
+    if let error = valid(file: destination) { return error }
+    if let error = valid(file: source) { return error }
+    guard destination.rights & TrfsRights.write != 0,
+      source.rights & TrfsRights.read != 0
+    else { return .accessDenied }
+    guard let snapshot = volumeIO.snapshot, let size = volumeIO.length(source.object, in: snapshot)
+    else { return .damaged }
+    guard size <= limit else { return .outOfRange }
+    return volumeIO.cloneFile(destination.object, from: source.object) ? nil : .operationFailed
+  }
+
+  public func syncFile<M: TrfsMedia>(
+    in volumeIO: borrowing TrfsVolume<M>, file: TrfsFileCapability
+  ) -> TrfsNamespaceError? {
+    if let error = valid(file: file) { return error }
+    return volumeIO.flush() ? nil : .operationFailed
+  }
+
+  public func fileInfo<M: TrfsMedia>(
+    in volumeIO: borrowing TrfsVolume<M>, file: TrfsFileCapability
+  ) -> Result<TrfsFileInfo, TrfsNamespaceError> {
+    if let error = valid(file: file) { return .failure(error) }
+    guard file.rights & TrfsRights.inspect != 0 else { return .failure(.accessDenied) }
+    guard let snapshot = volumeIO.snapshot, let size = volumeIO.length(file.object, in: snapshot)
+    else { return .failure(.damaged) }
+    return .success(TrfsFileInfo(
+      size: size, node: file.object, volume: volume, blockSize: 4096, mode: file.mode))
+  }
+}

@@ -3,7 +3,7 @@
 public enum Entry: Equatable {
   case directory(UInt64)
   case file(UInt64)
-  case symlink([UInt8])
+  case symlink(UInt64, [UInt8])
   case missing
   case damaged
 }
@@ -67,8 +67,10 @@ public func scopedLookup(
     case .directory(let id):
       if depth == parents.count { parents.append(id) } else { parents[depth] = id }
       depth += 1
-    case .symlink(let target):
-      if !followLinks { return .notDirectory }
+    case .symlink(let id, let target):
+      // A no-follow lookup names a terminal link itself. Links in interior
+      // components still cannot be traversed without following them.
+      if !followLinks { return last ? .found(id) : .notDirectory }
       if links >= 40 { return .loop }
       links += 1
       if target.count == 0 || target.count > 4096 { return .invalid }

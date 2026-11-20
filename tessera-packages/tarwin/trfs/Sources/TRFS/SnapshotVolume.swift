@@ -5,7 +5,6 @@ public protocol TrfsMedia {
   func read(_ block: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool
   func write(_ block: UInt64, from: UnsafeRawBufferPointer) -> Bool
   func flush() -> Bool
-  func sha256(_ bytes: UnsafeRawBufferPointer) -> TrfsDigest
 }
 
 public struct TrfsDigest: Equatable {
@@ -139,7 +138,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     page.put(16, a.tail)
     page.put(24, io.blocks)
     a.head.put(page, 32)
-    io.sha256(.init(rebasing: p[..<4064])).put(page, 4064)
+    TrfsSHA256.hash(.init(rebasing: p[..<4064])).put(page, 4064)
     return io.write(a.generation & 1, from: p) && io.flush()
   }
   /// Format only provisioned zero anchors. Ordinary mount never formats.
@@ -193,12 +192,21 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     for slot in UInt64(0)...1 {
       guard io.read(slot, into: page) else { return nil }
       if blank(0, 4096) { continue }
-      guard io.sha256(.init(rebasing: p[..<4064])) == TrfsDigest(p, 4064) else { continue }
+      guard TrfsSHA256.hash(.init(rebasing: p[..<4064])) == TrfsDigest(p, 4064) else { continue }
       let a = Anchor(generation: p.word(8), tail: p.word(16), head: .init(p, 32))
       guard p.word(0) == Self.anchorMagic, p.word(24) == io.blocks, blank(72, 4064),
         a.generation != 0, a.generation & 1 == slot, a.tail >= 2, a.tail <= io.blocks,
         a.head.valid(before: a.tail)
       else { return nil }
+      if let older = selected {
+        // The first-unused sector is the append-only high-water mark. If a
+        // later anchor moved it backward, later allocations could overwrite
+        // sectors committed in the earlier snapshot. That is not a valid
+        // alternate generation to recover from; the volume is malformed.
+        let higher = a.generation > older.generation ? a : older
+        let lower = a.generation > older.generation ? older : a
+        guard higher.tail >= lower.tail else { return nil }
+      }
       if a.generation > (selected?.generation ?? 0) { selected = a }
     }
     guard let a = selected, expected == nil || (a.head != .empty && expected == a.head.digest),
@@ -215,32 +223,37 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
 
   private func read(_ ref: TrfsSnapshot) -> Bool {
     ref.block >= 2 && ref.block < io.blocks && io.read(ref.block, into: page)
-      && io.sha256(p) == ref.digest
+      && TrfsSHA256.hash(p) == ref.digest
   }
   private func record(_ r: TrfsSnapshot) -> Bool {
     guard read(r), p.word(0) == Self.nodeMagic, p.word(8) != 0,
       TrfsSnapshot(p, 32).valid(before: r.block)
     else { return false }
+    // An object ID is the allocation index of its creation inode, so no
+    // record may use a file-system object that could not yet have existed.
+    // Only the creation inode itself may sit exactly at that index.
+    let object = p.word(8)
     let nameBytes = Int(page[114])
     guard blank(115, 128), blank(128 + nameBytes, 4096) else { return false }
     let blob = TrfsSnapshot(p, 72)
     switch page[112] {
     case 1:  // directory entry, zero target = whiteout
-      return blob == .empty && p.word(16) == 0 && page[113] == 0 && nameBytes > 0
+      return object < r.block && blob == .empty && p.word(16) == 0 && page[113] == 0
+        && nameBytes > 0 && (p.word(24) == 0 || p.word(24) < r.block)
         && Self.validName(UnsafeRawBufferPointer(rebasing: p[128..<(128 + nameBytes)]))
     case 2:  // inode, value = size
       if page[113] == TrfsNodeKind.symlink.rawValue {
-        return nameBytes == 0 && p.word(16) == 0 && (1...4096).contains(p.word(24))
-          && blob != .empty && blob.valid(before: r.block)
+        return object <= r.block && nameBytes == 0 && p.word(16) == 0
+          && (1...4096).contains(p.word(24)) && blob != .empty && blob.valid(before: r.block)
       }
-      return blob == .empty && nameBytes == 0 && p.word(16) == 0
+      return object <= r.block && blob == .empty && nameBytes == 0 && p.word(16) == 0
         && (page[113] == 1 || (page[113] == 2 && p.word(24) == 0))
     case 3:  // data page
-      return nameBytes == 0 && page[113] == 0 && p.word(24) == 0 && blob != .empty
-        && blob.valid(before: r.block)
+      return object < r.block && nameBytes == 0 && page[113] == 0 && p.word(24) == 0
+        && blob != .empty && blob.valid(before: r.block)
     case 4:  // truncate: older full pages at or above key are holes
-      return nameBytes == 0 && page[113] == 0 && p.word(24) == 0 && blob == .empty
-        && p.word(16) <= (UInt64.max / 4096) + 1
+      return object < r.block && nameBytes == 0 && page[113] == 0 && p.word(24) == 0
+        && blob == .empty && p.word(16) <= (UInt64.max / 4096) + 1
     default: return false
     }
   }
@@ -354,6 +367,12 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     }
     return entries
   }
+  /// The format-level validity rule for one relative symbolic-link target.
+  /// Namespace code uses this before publication rather than treating a bad
+  /// caller input as an I/O or transaction failure.
+  public static func validLinkTarget(_ target: [UInt8]) -> Bool {
+    validTarget(target)
+  }
   private static func validTarget(_ target: [UInt8]) -> Bool {
     guard !target.isEmpty, target.count <= 4096 else { return false }
     var n = 0
@@ -375,6 +394,12 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     let bytes = Array(p[..<Int(length)])
     return Self.validTarget(bytes) ? bytes : nil
   }
+  /// Authenticate and return one symbolic link's exact relative target in one
+  /// immutable snapshot. Media corruption, wrong kind and malformed padding or
+  /// components are all failure, never a partial target.
+  public func readLink(_ link: UInt64, in root: TrfsSnapshot) -> [UInt8]? {
+    target(of: link, in: root)
+  }
   /// The caller resolves the authorized Node to its volume and local inode
   /// first. Link targets cannot pop above that original capability.
   public func resolve(
@@ -391,13 +416,13 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
       case .file(let id): return .file(id)
       case .symlink(let id):
         guard let bytes = target(of: id, in: root) else { return .damaged }
-        return .symlink(bytes)
+        return .symlink(id, bytes)
       }
     }
   }
   private mutating func appendPage(_ bytes: UnsafeRawBufferPointer) -> TrfsSnapshot? {
     guard next < io.blocks, bytes.count == 4096 else { return nil }
-    let r = TrfsSnapshot(next, io.sha256(bytes))
+    let r = TrfsSnapshot(next, TrfsSHA256.hash(bytes))
     guard r.digest != .zero, io.write(next, from: bytes) else { return nil }
     next += 1
     return r
@@ -471,6 +496,9 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   ) -> Bool {
     guard let a = writable, let id = nonDirectory(lookup(parent, name: name, in: a.head))
     else { return false }
+    // Replacing or exchanging a name with itself is already in its only
+    // possible final state, so it is an atomic no-op. No-replace still fails
+    // because that destination is not absent.
     if parent == dir && name == dest { return mode != .noReplace }
     let other = lookup(dir, name: dest, in: a.head)
     let replacement: UInt64
@@ -481,21 +509,151 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
       replacement = second
     default: return false
     }
+    // Exchange requires two existing names naming two objects. Even if
+    // corruption or a future hard-link facility aliases them, swapping one ID
+    // with itself is not the atomic two-name exchange the format specifies.
+    if mode == .exchange && replacement == id { return false }
     guard let first = append(a.head, tag: 1, id: parent, value: replacement, name: name),
       let added = append(first, tag: 1, id: dir, value: id, name: dest)
     else { return false }
     return commit(added, a)
   }
+
+  /// Move a directory to an absent destination without replacing or exchanging
+  /// it. The destination parent must not be the directory or one of its
+  /// descendants: TRFS directories form a tree, and publishing such a move
+  /// would create a cycle that every later snapshot walk would have to carry.
+  /// The scan is bounded by the live subtree being moved and rejects duplicate
+  /// directory references as corruption rather than risking a second visit.
+  public mutating func moveDirectory(
+    _ parent: UInt64, name: [UInt8], to dir: UInt64, as dest: [UInt8]
+  ) -> Bool {
+    guard let a = writable, case .directory(let id) = lookup(parent, name: name, in: a.head),
+      id != 1, lookup(dir, name: dest, in: a.head) == .absent,
+      inode(dir, a.head)?.0 == .directory
+    else { return false }
+    if dir == id { return false }
+    var stack = [id]
+    var seen = Set<UInt64>([id])
+    while let current = stack.popLast() {
+      guard let children = entries(of: current, in: a.head) else { return false }
+      for child in children where child.kind == .directory {
+        if child.id == dir || child.id == 1 { return false }
+        guard seen.insert(child.id).inserted else { return false }
+        stack.append(child.id)
+      }
+    }
+    guard let whiteout = append(a.head, tag: 1, id: parent, name: name),
+      let added = append(whiteout, tag: 1, id: dir, value: id, name: dest)
+    else { return false }
+    return commit(added, a)
+  }
+
   public mutating func unlinkFile(_ parent: UInt64, name: [UInt8]) -> Bool {
     guard let a = writable, nonDirectory(lookup(parent, name: name, in: a.head)) != nil,
       let removed = append(a.head, tag: 1, id: parent, name: name)
     else { return false }
     return commit(removed, a)
   }
+  /// Remove one directory entry. Nonempty directories require recursive mode;
+  /// recursive removal never follows links and publishes every whiteout under
+  /// one anchor, so a power cut cannot expose a half-removed subtree. Directory
+  /// objects and their data remain reachable through open handles/old roots.
+  public mutating func unlinkDirectory(
+    _ parent: UInt64, name: [UInt8], recursive: Bool = false
+  ) -> Bool {
+    guard let a = writable, case .directory(let root) = lookup(parent, name: name, in: a.head),
+      root != 1
+    else { return false }
+    guard let initial = entries(of: root, in: a.head) else { return false }
+    if !recursive { return initial.isEmpty && unlinkFileLikeDirectory(parent, name: name, base: a) }
+
+    var whiteouts: [(parent: UInt64, name: [UInt8])] = []
+    var stack: [(parent: UInt64, name: [UInt8], id: UInt64)] = [(parent, name, root)]
+    var seen = Set<UInt64>([root])
+    while let directory = stack.popLast() {
+      whiteouts.append((parent: directory.parent, name: directory.name))
+      guard let children = entries(of: directory.id, in: a.head) else { return false }
+      for child in children {
+        if child.kind == .directory {
+          guard child.id != 1, seen.insert(child.id).inserted else { return false }
+          stack.append((parent: directory.id, name: child.name, id: child.id))
+        } else {
+          whiteouts.append((parent: directory.id, name: child.name))
+        }
+      }
+    }
+    var head = a.head
+    for whiteout in whiteouts {
+      guard let next = append(head, tag: 1, id: whiteout.parent, name: whiteout.name)
+      else { return false }
+      head = next
+    }
+    return commit(head, a)
+  }
+  private mutating func unlinkFileLikeDirectory(
+    _ parent: UInt64, name: [UInt8], base: Anchor
+  ) -> Bool {
+    guard let removed = append(base.head, tag: 1, id: parent, name: name) else { return false }
+    return commit(removed, base)
+  }
+  /// Newest live page mappings of one file in one immutable root. The walk is
+  /// newest-first; truncate barriers only suppress mappings older than that
+  /// barrier, never mappings already seen closer to the head.
+  private func mappings(of file: UInt64, in root: TrfsSnapshot) -> [UInt64: TrfsSnapshot]? {
+    var result: [UInt64: TrfsSnapshot] = [:]
+    var newestBarrierKey: UInt64?
+    var reference = root
+    while reference != .empty {
+      guard record(reference) else { return nil }
+      let previous = TrfsSnapshot(p, 32)
+      if p.word(8) == file {
+        if page[112] == 3 {
+          let index = p.word(16)
+          if result[index] == nil && newestBarrierKey.map({ index >= $0 }) != true {
+            result[index] = TrfsSnapshot(p, 72)
+          }
+        } else if page[112] == 4 {
+          newestBarrierKey = min(newestBarrierKey ?? .max, p.word(16))
+        }
+      }
+      reference = previous
+    }
+    return result
+  }
+  /// Make destination's bytes exactly source's bytes, sharing immutable data
+  /// sectors. A leading barrier invalidates every older destination mapping;
+  /// cloned references are newer than it and future writes copy-on-write.
+  public mutating func cloneFile(_ destination: UInt64, from source: UInt64) -> Bool {
+    guard let a = writable, let size = length(source, in: a.head), length(destination, in: a.head) != nil
+    else { return false }
+    if destination == source { return true }
+    guard let pages = mappings(of: source, in: a.head),
+      var head = append(a.head, tag: 4, id: destination, key: 0)
+    else { return false }
+    for index in pages.keys.sorted() {
+      guard let blob = pages[index],
+        let mapping = append(head, tag: 3, id: destination, key: index, blob: blob)
+      else { return false }
+      head = mapping
+    }
+    guard let inode = append(head, tag: 2, id: destination, value: size, kind: 1)
+    else { return false }
+    return commit(inode, a)
+  }
   public func length(_ file: UInt64, in root: TrfsSnapshot) -> UInt64? {
     guard let (k, n) = inode(file, root), k == .file else { return nil }
     return n
   }
+  /// The volume-local kind of an object in one authenticated snapshot. The
+  /// result is a fact used by kernel namespace enforcement, never a capability.
+  public func kind(of id: UInt64, in root: TrfsSnapshot) -> TrfsNodeKind? {
+    inode(id, root)?.0
+  }
+  /// Push every committed sector and anchor to the trusted media contract.
+  /// TRFS transactions already flush before acknowledgement; File.sync still
+  /// completes only after the device reports this terminal flush.
+  public func flush() -> Bool { io.flush() }
   /// Caller holds Write and serializes the VM range lock with publication.
   /// Check actual live mappings before shrinking, not just active I/O leases.
   public mutating func resize(
@@ -528,6 +686,33 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     else { return .failed }
     return .ok
   }
+  /// True only when a live mapping exists. Absence and a hole suppressed by
+  /// a truncate barrier are both false; integrity failure is nil.
+  func pageIsMapped(_ file: UInt64, index: UInt64, in root: TrfsSnapshot) -> Bool? {
+    guard length(file, in: root) != nil else { return nil }
+    return seek(root, 3, file, index)
+  }
+
+  /// Allocate full zero pages without changing the inode's byte length. The
+  /// mappings are ordinary immutable copy-on-write pages: they are invisible
+  /// beyond EOF now and provide canonical zeros if a later resize covers them.
+  /// Every page and mapping in the range is published under one anchor, so a
+  /// crash or media failure cannot expose a prefix of the allocation.
+  mutating func allocateZeroPages(_ file: UInt64, first index: UInt64, count: UInt64) -> Bool {
+    guard count != 0, count - 1 <= UInt64.max - index, let a = writable,
+      length(file, in: a.head) != nil
+    else { return false }
+    var head = a.head
+    for offset in 0..<count {
+      clear()
+      guard let blob = appendPage(p),
+        let data = append(head, tag: 3, id: file, key: index + offset, blob: blob)
+      else { return false }
+      head = data
+    }
+    return commit(head, a)
+  }
+
   /// src is private cache memory, disjoint from volume scratch. Bytes past
   /// EOF are always canonical zeros; callers may extend sparsely.
   public mutating func writePage(_ file: UInt64, index: UInt64, bytes: UnsafeRawBufferPointer)

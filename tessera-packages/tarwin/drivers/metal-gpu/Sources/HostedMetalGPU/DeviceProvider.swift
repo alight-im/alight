@@ -1,3 +1,4 @@
+#if canImport(Metal)
 import Darwin
 import TarwinArchHosted
 
@@ -30,3 +31,4 @@ public struct HostedGraphicsDeviceProvider: HostDeviceProvider {
     return port
   }
 }
+#endif

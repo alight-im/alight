@@ -13,10 +13,6 @@ private struct ReadView: TrfsMedia {
   }
   func write(_ block: UInt64, from src: UnsafeRawBufferPointer) -> Bool { false }
   func flush() -> Bool { false }
-  func sha256(_ bytes: UnsafeRawBufferPointer) -> TrfsDigest {
-    let digest = measurementDigest(bytes)
-    return withUnsafeBytes(of: digest) { TrfsDigest($0)! }
-  }
 }
 
 // All buffers are caller-owned, pinned, disjoint and live for the call.

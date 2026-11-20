@@ -116,7 +116,7 @@ private final class Demo: NSObject, NSApplicationDelegate, MacDisplayTransport {
       return
     }
     configuredSurfaces.removeAll {
-      gpu.retireSurface(client: $0.client, surface: $0.surface, epoch: $0.epoch)
+      gpu.retireSurface(client: $0.client, context: $0.context, surface: $0.surface, epoch: $0.epoch)
     }
     guard configuredSurfaces.isEmpty else { return }
     let now = mach_absolute_time()
@@ -131,7 +131,7 @@ private final class Demo: NSObject, NSApplicationDelegate, MacDisplayTransport {
     for (index, panel) in panels.enumerated() {
       let (x, y, w, h, color) = panel
       guard let (grant, _) = gpu.register(
-        client: 1, compositor: 7, epoch: mode.generation, surface: UInt64(index + 1),
+        client: 1, context: 4, compositor: 7, epoch: mode.generation, surface: UInt64(index + 1),
         width: UInt32(Double(mode.width) * w), height: UInt32(Double(mode.height) * h),
         fence: DemoFence())
       else { continue }
@@ -142,7 +142,7 @@ private final class Demo: NSObject, NSApplicationDelegate, MacDisplayTransport {
         operation: .clear(color), canRead: { _ in false },
         submit: {
           gpu.submit(
-            $0, client: grant.client, surface: grant.surface, now: now, deadline: update.deadline)
+            $0, client: grant.client, context: grant.context, surface: grant.surface, now: now, deadline: update.deadline)
         })
       {
         placements.append(

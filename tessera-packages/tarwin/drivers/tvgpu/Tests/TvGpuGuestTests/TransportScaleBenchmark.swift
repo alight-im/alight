@@ -1,0 +1,92 @@
+import XCTest
+
+@testable import TvGpuGuest
+
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
+/// The presentation transport is on the frame path. Once its fixed slots are
+/// allocated, a command/receipt round trip must cost the same after arbitrary
+/// history: monotonic positions and slot reuse must never trigger a scan,
+/// allocation or compaction.
+final class TvGpuTransportScaleBenchmarkTests: XCTestCase {
+  private static func nanoseconds() -> UInt64 {
+    var ts = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &ts)
+    return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
+  }
+
+  func testCommandReceiptRoundTripCostDoesNotGrowAtScale() {
+    guard let commandBytes = TvGpuTransportLayout.commandBytes(capacity: 64),
+      let receiptBytes = TvGpuTransportLayout.receiptBytes(capacity: 64)
+    else {
+      XCTFail("valid transport geometry rejected")
+      return
+    }
+    let commandPointer = UnsafeMutableRawPointer.allocate(byteCount: commandBytes, alignment: 64)
+    let receiptPointer = UnsafeMutableRawPointer.allocate(byteCount: receiptBytes, alignment: 64)
+    defer {
+      commandPointer.deallocate()
+      receiptPointer.deallocate()
+    }
+    let commandMemory = UnsafeMutableRawBufferPointer(start: commandPointer, count: commandBytes)
+    let receiptMemory = UnsafeMutableRawBufferPointer(start: receiptPointer, count: receiptBytes)
+    guard let guest = TvGpuGuestEndpoint.initialize(
+      commandMemory: commandMemory, receiptMemory: receiptMemory,
+      commandCapacity: 64, receiptCapacity: 64),
+      let device = TvGpuDeviceEndpoint(
+        openingCommandMemory: commandMemory, receiptMemory: receiptMemory,
+        commandCapacity: 64, receiptCapacity: 64)
+    else {
+      XCTFail("valid paired transport rejected")
+      return
+    }
+
+    let command = [UInt8](repeating: 0x41, count: 64)
+    let receipt = [UInt8](repeating: 0x52, count: 64)
+    var commandOut = [UInt8](repeating: 0, count: 64)
+    var receiptOut = [UInt8](repeating: 0, count: 64)
+    let iterations = 4000
+    let batch = 500
+    var batchTimes: [UInt64] = []
+    var failures = 0
+    command.withUnsafeBytes { commandIn in
+      receipt.withUnsafeBytes { receiptIn in
+        commandOut.withUnsafeMutableBytes { commandCopy in
+          receiptOut.withUnsafeMutableBytes { receiptCopy in
+            var start = Self.nanoseconds()
+            for iteration in 0..<iterations {
+              if guest.submitCommand(commandIn) != .written { failures &+= 1 }
+              if device.pollCommand(into: commandCopy) != .copied { failures &+= 1 }
+              if device.complete(receiptIn) != .written { failures &+= 1 }
+              if guest.pollReceipt(into: receiptCopy) != .copied { failures &+= 1 }
+              if (iteration + 1) % batch == 0 {
+                let end = Self.nanoseconds()
+                batchTimes.append(end - start)
+                start = end
+              }
+            }
+          }
+        }
+      }
+    }
+    XCTAssertEqual(failures, 0)
+    XCTAssertEqual(batchTimes.count, iterations / batch)
+    // Drop the first warm-up batch, then compare the least noisy batch in each
+    // half. Positive interference from the shared host must not become a
+    // false scale failure; a genuine history-dependent scan raises both minima.
+    let half = batchTimes.count / 2
+    guard let first = batchTimes[1..<half].min(), let second = batchTimes[half...].min()
+    else { return }
+    let perOperation = Double(second) / Double(batch)
+    print("tvgpu command+receipt round trip: \(perOperation) ns per operation")
+    print("tvgpu round-trip batch times (ns per \(batch)): \(batchTimes)")
+    XCTAssertLessThanOrEqual(
+      second, first * 3,
+      "round-trip minimum batch cost grew from \(first) to \(second) ns over \(iterations) iterations")
+    XCTAssertLessThan(perOperation, 200_000)
+  }
+}

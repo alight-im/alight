@@ -1,16 +1,19 @@
 /// Trusted DeviceKit/Mosaic registration; a wire ID is not authority.
+/// `client` is the process identity and `context` the authenticated GPU
+/// context in which the otherwise-local surface ID is unique.
 public struct MosaicGrant: Equatable, Sendable {
-  public let client, compositor, epoch, surface: UInt64
+  public let client, context, compositor, epoch, surface: UInt64
   public let width, height: UInt32
   public init?(
-    client: UInt64, compositor: UInt64, epoch: UInt64, surface: UInt64,
-    width: UInt32, height: UInt32, chargedBytes: UInt64
+    client: UInt64, context: UInt64, compositor: UInt64, epoch: UInt64,
+    surface: UInt64, width: UInt32, height: UInt32, chargedBytes: UInt64
   ) {
-    guard client != 0, compositor != 0, epoch != 0, surface != 0,
+    guard client != 0, context != 0, compositor != 0, epoch != 0, surface != 0,
       width > 0, height > 0, width <= 16384, height <= 16384,
       UInt64(width) * UInt64(height) * 4 <= chargedBytes
     else { return nil }
     self.client = client
+    self.context = context
     self.compositor = compositor
     self.epoch = epoch
     self.surface = surface
@@ -39,10 +42,15 @@ private func getWord(_ b: UnsafeRawBufferPointer, _ at: Int, _ width: Int) -> UI
 }
 
 public struct MetalSurfaceCommand: Equatable, Sendable {
-  public let epoch, serial, surface, deadline: UInt64
+  /// Trusted registration metadata, not bytes parsed from the wire. The wire
+  /// command is valid only on the channel already bound to this process and
+  /// authenticated context; surface IDs are unique within that context alone.
+  public let client, context, epoch, serial, surface, deadline: UInt64
   public let width, height: UInt32
   public let operation: MetalSurfaceOp
   fileprivate init(_ g: MosaicGrant, _ serial: UInt64, _ deadline: UInt64, _ op: MetalSurfaceOp) {
+    client = g.client
+    context = g.context
     epoch = g.epoch
     surface = g.surface
     width = g.width
@@ -123,11 +131,37 @@ public struct MosaicReceipt: Equatable, Sendable {
       _ = b.withUnsafeMutableBytes { encode(into: $0) }
       return b
     }
+    public var slotBytes: [UInt8] {
+      var b = [UInt8](repeating: 0, count: 64)
+      _ = b.withUnsafeMutableBytes { encodeSlot(into: $0) }
+      return b
+    }
     public init?(bytes b: [UInt8]) {
       guard let value = b.withUnsafeBytes({ Self(buffer: $0) }) else { return nil }
       self = value
     }
+    public init?(slotBytes b: [UInt8]) {
+      guard let value = b.withUnsafeBytes({ Self(slotBuffer: $0) }) else { return nil }
+      self = value
+    }
   #endif
+  /// Encode the 32-byte completion record into the first half of one
+  /// transport slot. Ember's user-mode queue contract uses 64-byte slots for
+  /// this profile; the remaining bytes are reserved zero and are validated by
+  /// the receiver before the record is interpreted.
+  @discardableResult public func encodeSlot(into b: UnsafeMutableRawBufferPointer) -> Bool {
+    guard b.count == 64, let base = b.baseAddress else { return false }
+    b.initializeMemory(as: UInt8.self, repeating: 0)
+    return encode(into: UnsafeMutableRawBufferPointer(start: base, count: 32))
+  }
+  /// Decode a transport slot only after it has been copied into private
+  /// memory. Nonzero reserved padding is transport corruption, not a payload
+  /// extension, because version 1 receivers must not reinterpret later bytes.
+  public init?(slotBuffer b: UnsafeRawBufferPointer) {
+    guard b.count == 64, let base = b.baseAddress else { return nil }
+    for index in 32..<64 where b[index] != 0 { return nil }
+    self.init(buffer: UnsafeRawBufferPointer(start: base, count: 32))
+  }
   @discardableResult public func encode(into b: UnsafeMutableRawBufferPointer) -> Bool {
     guard b.count == 32 else { return false }
     b.initializeMemory(as: UInt8.self, repeating: 0)
@@ -212,7 +246,20 @@ public struct MetalPresentationLane: ~Copyable {
   }
   /// Only the bound authenticated completion channel may call this method.
   public mutating func complete(_ b: UnsafeRawBufferPointer) -> Bool {
-    guard !retired, let c = current, let r = MosaicReceipt(buffer: b),
+    guard let receipt = MosaicReceipt(buffer: b) else { return false }
+    return complete(receipt)
+  }
+
+  /// Completion-channel input is one copied 64-byte transport slot. The
+  /// reserved zero padding is part of the wire validation even though the
+  /// version-1 semantic record is its first 32 bytes.
+  public mutating func completeSlot(_ b: UnsafeRawBufferPointer) -> Bool {
+    guard let receipt = MosaicReceipt(slotBuffer: b) else { return false }
+    return complete(receipt)
+  }
+
+  private mutating func complete(_ r: MosaicReceipt) -> Bool {
+    guard !retired, let c = current,
       r.epoch == c.epoch, r.serial == c.serial, r.surface == c.surface
     else { return false }
     switch r.phase {

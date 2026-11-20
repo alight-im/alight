@@ -1,0 +1,40 @@
+#!/bin/sh
+# Object-only Embedded Swift check for tarwin-gpu. It does not link, boot or
+# certify a kernel.
+set -eu
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+compiler=${SWIFTC:-swiftc}
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi; do
+  for dep in \
+    tarwin-object:TarwinObject \
+    tarwin-syscall:TarwinABI \
+    tarwin-syscall:TarwinSyscall \
+    tarwin-time:TarwinTime \
+    tarwin-sched:TarwinSched
+  do
+    name=${dep#*:}
+    "$compiler" -I "$out" -target "$target" -enable-experimental-feature Embedded \
+      -O -wmo -parse-as-library -emit-module -module-name "$name" \
+      "$here/../${dep%:*}/Sources/$name"/*.swift \
+      -emit-module-path "$out/$name.swiftmodule"
+  done
+  "$compiler" -I "$out" -target "$target" -enable-experimental-feature Embedded \
+    -O -wmo -parse-as-library -emit-object -module-name TarwinGPU \
+    "$here"/Sources/TarwinGPU/*.swift -o "$out/$target.o"
+  "$compiler" -I "$out" -target "$target" -enable-experimental-feature Embedded \
+    -O -wmo -parse-as-library -emit-object -no-allocations -module-name TarwinGPUCritical \
+    "$here/Sources/TarwinGPU/Timeline.swift" \
+    "$here/Sources/TarwinGPU/FenceObject.swift" \
+    "$here/Sources/TarwinGPU/Presentation.swift" \
+    "$here/Sources/TarwinGPU/Memory.swift" \
+    "$here/Sources/TarwinGPU/AddressSpace.swift" \
+    "$here/Sources/TarwinGPU/DeviceMemory.swift" \
+    "$here/Sources/TarwinGPU/Doorbell.swift" \
+    "$here/Sources/TarwinGPU/Context.swift" \
+    "$here/Sources/TarwinGPU/Resources.swift" \
+    "$here/Sources/TarwinGPU/UserQueue.swift" \
+    -o "$out/$target-critical.o"
+done
+printf '%s\n' 'embedded objects: aarch64 x86_64 rv64'

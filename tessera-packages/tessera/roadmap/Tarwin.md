@@ -374,6 +374,7 @@ Tarwin implements LibTessera's object types 0 to 18 (LibTessera.md section 3.2) 
 | 29 | `Ring` | A shared-memory ring pair between the kernel and a process | 10, 19 |
 | 30 | `WorkInterval` | A group of threads working to periodic deadlines | 12 |
 | 31 | `PerformanceSession` | Access to CPU performance counters | 28 |
+| 32 | `Fence` | A GPU or accelerator timeline backing a DeviceKit fence token | 22 |
 
 ### 9.3 Handle tables
 
@@ -918,7 +919,7 @@ Each interface's transmit path uses fair queuing per flow with pacing from depar
 
 ### 22.2 Fences
 
-`Fence` objects (LibTessera type 16) are timelines: a 64-bit value in memory visible to CPUs and devices, and a kernel wait queue keyed by value. Holders with `Signal` (drivers) advance the value from interrupt or firmware-message handling; holders with `Wait` sleep until a value is reached. Fences can be exported to other processes. Ember's shared events are fences.
+`Fence` objects are Tarwin-private kernel objects backing DeviceKit timeline tokens; LibTessera has no fence type. A fence is a timeline: a 64-bit value in memory visible to CPUs and devices, and a kernel wait queue keyed by value. Holders with `Signal` (drivers) advance the value from interrupt or firmware-message handling; holders with `Wait` sleep until a value is reached. Fences can be exported to other processes. Ember's shared events are fences.
 
 ### 22.3 Doorbells
 
@@ -1331,6 +1332,7 @@ Tarwin is LibTessera's native backend. Every LibTessera guarantee is enforced by
 | Devices | DMA isolation (devices cannot reach unmapped memory), interrupt delivery, driver restart under load with fault injection, hot-plug and surprise removal |
 | Storage | Crash consistency of TRFS through power-cut simulation; encryption paths; I/O QoS |
 | Network | packetdrill TCP suites, IPv6 conformance, offloads, filters, VPN tunnels |
+| GPU | Memory charging and aliasing, device-local aperture validation, fence export/wait/signal/cancellation/removal and QoS donation, doorbell attributes and revocation, GPU address-space validation, user-mode queue transport under fault injection, and Ember presentation on the paravirtual GPU |
 | Hypervisor | Guest boots of Tessera, Linux, Android and Windows; architectural test suites for virtualization; device assignment; nested and confidential virtualization where hardware allows |
 | Power | 10,000 suspend-resume cycles per reference device; wake sources; thermal policy |
 | Boot and update | A/B fallback, rollback protection, recovery, soft reboot, updates without reboot |
