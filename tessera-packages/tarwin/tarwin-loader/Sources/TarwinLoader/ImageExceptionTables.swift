@@ -115,6 +115,7 @@ public struct ImageExceptionTables {
   public let trap: ImageTrapCursor?
   public let unwindIndex: ImageSectionExtent?
   public let unwindFrame: ImageSectionExtent?
+  public let lsda: ImageSectionExtent?
 }
 
 private func imageSection(
@@ -171,6 +172,7 @@ public func inspectImageExceptionTables(
   guard let trapSection = imageSection(reader, ".tirtrap", image: image),
     let unwindIndex = imageSection(reader, ".eh_frame_hdr", image: image),
     let unwindFrame = imageSection(reader, ".eh_frame", image: image),
+    let lsda = imageSection(reader, ".tirlsda", image: image),
     (unwindIndex == nil) == (unwindFrame == nil)
   else { return nil }
   if let section = trapSection, !containedInReadOnlyLoad(section, image: image, file: file) {
@@ -182,6 +184,9 @@ public func inspectImageExceptionTables(
   if let section = unwindFrame, !containedInReadOnlyLoad(section, image: image, file: file) {
     return nil
   }
+  if let section = lsda, !containedInReadOnlyLoad(section, image: image, file: file) {
+    return nil
+  }
   var trap: ImageTrapCursor?
   if let section = trapSection {
     guard let cursor = ImageTrapCursor(
@@ -189,5 +194,6 @@ public func inspectImageExceptionTables(
     else { return nil }
     trap = cursor
   }
-  return ImageExceptionTables(trap: trap, unwindIndex: unwindIndex, unwindFrame: unwindFrame)
+  return ImageExceptionTables(
+    trap: trap, unwindIndex: unwindIndex, unwindFrame: unwindFrame, lsda: lsda)
 }

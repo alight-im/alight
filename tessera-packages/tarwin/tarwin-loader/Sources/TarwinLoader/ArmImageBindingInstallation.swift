@@ -177,6 +177,11 @@ private func armBindingStorageIsValid(
 /// but staged file bytes may remain; the caller must discard the image and must
 /// never execute or share it. Success does not create mappings, seal RELRO or
 /// authorize execution.
+///
+/// A finalized user image must carry `.tirtrap` and paired unwind tables. They
+/// are validated before staging and returned for the process owner to register
+/// with the final load bias. Nil means installation failed or required tables
+/// are absent or malformed.
 @unsafe public func installArmImageWithBindings<S: StoragePointerSigner, P: CPUFeatureByteProvider>(
   _ image: InspectedImage, directory: LoaderDirectory,
   file: UnsafeRawBufferPointer, section: UnsafeRawBufferPointer,
@@ -187,7 +192,7 @@ private func armBindingStorageIsValid(
   scratch: UnsafeMutableRawBufferPointer,
   rollback: UnsafeMutableRawBufferPointer,
   signer: inout S, provider: inout P
-) -> Bool {
+) -> ImageExceptionTables? {
   guard let required = armImageBindingScratchByteCount(directory),
     armBindingStorageIsValid(
       image, file: file, section: section, memory: memory,
@@ -196,6 +201,8 @@ private func armBindingStorageIsValid(
       requiredScratch: required),
     imageTLSReservationMatches(tls, image: image, file: file),
     directory[.tls].count == 0 || tls.hasTemplate,
+    let tables = inspectImageExceptionTables(image, file: file, machine: ElfMachine.aarch64),
+    tables.trap != nil, tables.unwindIndex != nil,
     installImageSegments(image, file: file, memory: memory),
     applyArmImageBindings(
       image, directory: directory, file: file, section: section, memory: memory,
@@ -203,6 +210,6 @@ private func armBindingStorageIsValid(
       runtimeBindings: runtimeBindings, trustedFeatures: trustedFeatures,
       tlsBlockOffset: tls.blockOffset, scratch: scratch, rollback: rollback,
       signer: &signer, provider: &provider)
-  else { return false }
-  return true
+  else { return nil }
+  return tables
 }

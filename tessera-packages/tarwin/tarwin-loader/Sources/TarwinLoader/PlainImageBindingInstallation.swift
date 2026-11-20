@@ -237,7 +237,7 @@ public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
   featureScratch: UnsafeMutableRawBufferPointer,
   rollback: UnsafeMutableRawBufferPointer,
   provider: inout P
-) -> Bool {
+) -> ImageExceptionTables? {
   guard plainBindingStorageIsValid(
     image, file: file, section: section, memory: memory, machine: machine,
     importAddresses: importAddresses, runtimeBindings: runtimeBindings,
@@ -245,6 +245,8 @@ public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
     featureScratch: featureScratch, rollback: rollback),
     imageTLSReservationMatches(tls, image: image, file: file),
     directory[.tls].count == 0 || tls.hasTemplate,
+    let tables = inspectImageExceptionTables(image, file: file, machine: machine),
+    tables.trap != nil, tables.unwindIndex != nil,
     installImageSegments(image, file: file, memory: memory),
     applyPlainImageBindings(
       image, directory: directory, file: file, section: section, memory: memory,
@@ -252,6 +254,6 @@ public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
       runtimeBindings: runtimeBindings, trustedFeatures: trustedFeatures,
       tlsBlockOffset: tls.blockOffset, dispatchScratch: dispatchScratch,
       featureScratch: featureScratch, rollback: rollback, provider: &provider)
-  else { return false }
-  return true
+  else { return nil }
+  return tables
 }
