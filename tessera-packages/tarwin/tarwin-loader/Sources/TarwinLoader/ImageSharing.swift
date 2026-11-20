@@ -1,26 +1,20 @@
 
 /// Identity of a verified image in the per-train sharing cache. The digest is
-/// the already-verified image identity; the train triple is separate because
-/// section 7.2 scopes sharing by train even though the bytes are also inside
-/// the signed image.
+/// the already-verified image identity and already covers every authenticated
+/// image note. The train triple is therefore not image input: it is the
+/// independently established train of the running system whose loader created
+/// the cache entry. Section 7.2's per-train boundary cannot be authentic when
+/// derived from the untrusted image being cached.
 public struct ImageSharingKey {
   public let trainYear: UInt8
   public let trainMonth: UInt8
   public let trainWeek: UInt8
   public let image: BlakeCv
 
-  public init?(buildID: BlakeCv, trainNote: Range<Int>?, file: UnsafeRawBufferPointer) {
-    guard let train = trainNote, train.count == 9,
-      train.lowerBound >= 0, train.upperBound <= file.count
-    else { return nil }
-    let year = file[train.lowerBound + 3]
-    let month = file[train.lowerBound + 4]
-    let week = file[train.lowerBound + 5]
-    guard (1...99).contains(year), (1...12).contains(month), (1...5).contains(week)
-    else { return nil }
-    trainYear = year
-    trainMonth = month
-    trainWeek = week
+  public init(buildID: BlakeCv, runningTrain: LoaderTrainVersion) {
+    trainYear = runningTrain.year
+    trainMonth = runningTrain.month
+    trainWeek = runningTrain.week
     image = buildID
   }
 
