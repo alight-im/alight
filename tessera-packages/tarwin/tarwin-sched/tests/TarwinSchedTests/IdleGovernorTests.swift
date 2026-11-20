@@ -1,4 +1,5 @@
 import TarwinSched
+import TarwinTime
 import XCTest
 
 private final class IdleMachine: SchedulerMachine {
@@ -114,4 +115,62 @@ final class IdleGovernorTests: XCTestCase {
     XCTAssertEqual(machine.states.count, 2)
     XCTAssertNil(machine.states[1])
   }
+
+  func testTimerWakeConvertsAcrossSleepOffsetAndCombinesWithSchedulerWake() throws {
+    var clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+    XCTAssertTrue(clock.suspend(counter: 100))
+    XCTAssertTrue(clock.resume(counter: 100, sleepNS: 50))
+    let time = try XCTUnwrap(clock.read(counter: 200))
+    XCTAssertEqual(time.monotonic, 200)
+    XCTAssertEqual(time.boot, 250)
+
+    XCTAssertEqual(
+      monotonicWakeProgramming(.atBoot(300), at: time), .atMonotonic(250))
+    XCTAssertEqual(
+      monotonicWakeProgramming(.atBoot(200), at: time), .atMonotonic(200))
+    XCTAssertEqual(
+      combinedWakeProgramming(
+        schedulerSliceEnd: 400, timerWake: .atBoot(300), at: time),
+      .atMonotonic(250))
+    XCTAssertEqual(
+      combinedWakeProgramming(
+        schedulerSliceEnd: 100, timerWake: .atBoot(300), at: time),
+      .atMonotonic(100))
+    XCTAssertEqual(
+      combinedWakeProgramming(
+        schedulerSliceEnd: 100, timerWake: .unavailable, at: time),
+      .unavailable)
+  }
+
+  func testIdleGovernorUsesComposedTimerWakeAndUnavailableFailsClosed() throws {
+    let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+    let time = try XCTUnwrap(clock.read(counter: 200))
+    let states = idleStates()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: IdleMachine())
+
+    states.withUnsafeBufferPointer { buffer in
+      let composed = prepareIdleGovernor(
+        heart: &heart, now: 200, timerWake: .atBoot(300), time: time,
+        states: buffer, latencyPolicy: idlePolicy())
+      XCTAssertEqual(composed.wake, .atMonotonic(300))
+      XCTAssertEqual(composed.governor.wakeAt, 300)
+      XCTAssertEqual(composed.governor.predictedIdleNS, 100)
+      XCTAssertEqual(composed.governor.state, 1)
+
+      let unavailable = prepareIdleGovernor(
+        heart: &heart, now: 200, timerWake: .unavailable, time: time,
+        states: buffer, latencyPolicy: idlePolicy())
+      XCTAssertEqual(unavailable.wake, .unavailable)
+      XCTAssertEqual(unavailable.governor.predictedIdleNS, 0)
+      XCTAssertNil(unavailable.governor.state)
+
+      let open = prepareIdleGovernor(
+        heart: &heart, now: 200, timerWake: .none, time: time,
+        states: buffer, latencyPolicy: idlePolicy())
+      XCTAssertEqual(open.wake, .none)
+      XCTAssertEqual(open.governor.predictedIdleNS, .max)
+      XCTAssertEqual(open.governor.state, 1)
+    }
+  }
+
 }
