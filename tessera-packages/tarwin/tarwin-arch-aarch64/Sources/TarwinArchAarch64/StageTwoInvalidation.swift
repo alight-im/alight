@@ -21,3 +21,17 @@ public func armStage2TlbiOperand(_ op: ArmStage2TlbiOp, ipa: UInt64) -> UInt64? 
     return ipa >> 12
   }
 }
+
+#if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  @_extern(c, "tarwin_aarch64_tlbi_stage2")
+  private func tlbiStage2(_ operation: UInt64, _ operand: UInt64) -> UInt64
+
+  /// Execute one validated broadcast invalidation against the stage-two VM
+  /// context currently installed in VTTBR_EL2. The caller owns VMID selection
+  /// and every cross-core shootdown decision; this primitive supplies only the
+  /// architected instruction and completion barriers on the executing CPU.
+  public func armInvalidateStage2(_ operation: ArmStage2TlbiOp, ipa: UInt64) -> Bool {
+    guard let operand = armStage2TlbiOperand(operation, ipa: ipa) else { return false }
+    return tlbiStage2(UInt64(operation.rawValue), operand) == 1
+  }
+#endif

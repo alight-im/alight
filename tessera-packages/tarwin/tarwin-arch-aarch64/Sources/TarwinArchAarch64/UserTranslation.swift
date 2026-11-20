@@ -1,12 +1,13 @@
 import KCore
-/// Storage for an unpublished 16 KiB stage-1 root. No blocks, LPA2,
-/// replacement or live PTE edits. Never alias or activate a root in build.
+/// Storage for an unpublished 16 KiB stage-1 root. No LPA2, replacement or
+/// live PTE edits. Never alias or activate a root in build.
 private struct ArmPrivateRoot: ~Copyable {
-  private let words: UnsafeMutableBufferPointer<UInt64>
+  fileprivate let words: UnsafeMutableBufferPointer<UInt64>
   let physicalRoot: UInt64
   var tableReservation: Range<UInt64> { physicalRoot..<physicalRoot + UInt64(words.count) * 8 }
   let layout: ArmPermissionLayout
   private(set) var usedPages: Int
+  var tablePageCapacity: Int { words.count / 2048 }
 
   @unsafe init?(backing: UnsafeMutableRawBufferPointer, physical: UInt64, layout: ArmPermissionLayout) {
     guard let ptr = backing.baseAddress, UInt(bitPattern: ptr) & 7 == 0,
@@ -49,8 +50,69 @@ private struct ArmPrivateRoot: ~Copyable {
     return true
   }
 
+  /// Insert one aligned level-two block descriptor. Levels zero and one must
+  /// still be tables: a block occupying either of those wider positions is a
+  /// completely different translation grain and is never silently replaced.
+  mutating func insertLevel2Block(virtual: UInt64, leaf: UInt64) -> Bool {
+    guard virtual & (armBlock32MiBSize - 1) == 0, leaf != 0, leaf & 3 == 1
+    else { return false }
+    var table = 0
+    for level in 0..<2 {
+      let cell = table * 2048 + Int(armWalkIndex(virtual, level: UInt8(level)))
+      let value = words[cell]
+      if value != 0 {
+        guard value & 16383 == 3, value >= physicalRoot + 3 else { return false }
+        let child = (value - 3 - physicalRoot) >> 14
+        guard child > table, child < UInt64(usedPages) else { return false }
+        table = Int(child)
+      } else {
+        // Preflight every missing table before changing the first descriptor.
+        guard 2 - level <= words.count / 2048 - usedPages else { return false }
+        table = usedPages
+        usedPages += 1
+        words[cell] = physicalRoot + UInt64(table * 16384) + 3
+      }
+    }
+    let entry = table * 2048 + Int(armWalkIndex(virtual, level: 2))
+    guard words[entry] == 0 else { return false }
+    words[entry] = leaf
+    return true
+  }
+
+  /// State of the final-level table that would hold `va`. A missing link
+  /// reports exactly how many table pages insertion of that path will consume;
+  /// corruption is distinct so a caller never treats it as free space.
+  fileprivate func leafTableState(_ va: UInt64) -> (table: Int?, missingTables: Int, corrupt: Bool) {
+    var table = 0
+    for level in 0..<3 {
+      let link = words[table * 2048 + Int(armWalkIndex(va, level: UInt8(level)))]
+      if link == 0 { return (nil, 3 - level, false) }
+      guard link & 16383 == 3, link >= physicalRoot + 3 else { return (nil, 0, true) }
+      let child = (link - 3 - physicalRoot) >> 14
+      guard child > table, child < UInt64(usedPages) else { return (nil, 0, true) }
+      table = Int(child)
+    }
+    return (table, 0, false)
+  }
+
+  /// Cell of the level-two entry covering `va`, using the same nil/-1
+  /// convention as leafCell. Block and small-page descriptors are both left
+  /// for the caller to interpret; table-shape corruption remains nil.
+  fileprivate func level2Cell(_ va: UInt64) -> Int? {
+    var table = 0
+    for level in 0..<2 {
+      let link = words[table * 2048 + Int(armWalkIndex(va, level: UInt8(level)))]
+      if link == 0 { return -1 }
+      guard link & 16383 == 3, link >= physicalRoot + 3 else { return nil }
+      let child = (link - 3 - physicalRoot) >> 14
+      guard child > table, child < UInt64(usedPages) else { return nil }
+      table = Int(child)
+    }
+    return table * 2048 + Int(armWalkIndex(va, level: 2))
+  }
+
   // nil = corrupt path, -1 = missing intermediate table.
-  private func leafCell(_ va: UInt64) -> Int? {
+  fileprivate func leafCell(_ va: UInt64) -> Int? {
     var table = 0
     for level in 0..<3 {
       let link = words[table * 2048 + Int(armWalkIndex(va, level: UInt8(level)))]
@@ -161,6 +223,114 @@ public struct ArmUserTranslation: ~Copyable {
     return root.insert(
       virtual: virtual, physical: physical,
       leaf: leaf | (execute ? (UInt64(1) << 50) : 0))
+  }
+
+  /// Insert Tarwin §13.2's 2 MiB contiguous-hint extent as exactly 128
+  /// adjacent final-level pages. Contiguity is a hardware TLB hint, not a
+  /// separate permission kind: every small page remains independently present
+  /// with the same protection and cache policy, so a later split needs no
+  /// privilege or attribute reconstruction. The physical and virtual extents
+  /// must both be 2 MiB-aligned, contiguous, inside the user range and disjoint
+  /// from the private table reservation. Insertion is all-or-nothing for every
+  /// caller-visible error: occupancy and exact table capacity are proved before
+  /// the first descriptor is written.
+  public mutating func insertContiguous2MiB(
+    virtual: UInt64, physical: UInt64, write: Bool, execute: Bool,
+    cachePolicy: MemoryCachePolicy = .writeBack
+  ) -> Bool {
+    let size = armContiguous2MiBSize
+    guard virtual >= 1 << 32, virtual < 1 << 47,
+      virtual & (size - 1) == 0, physical != 0,
+      physical & (size - 1) == 0, physical < UInt64(1) << 48
+    else { return false }
+    let tables = root.tableReservation
+    guard physical + size <= tables.lowerBound || physical >= tables.upperBound
+    else { return false }
+
+    let state = root.leafTableState(virtual)
+    guard !state.corrupt, state.missingTables <= root.tablePageCapacity - root.usedPages
+    else { return false }
+    let firstIndex = Int(armWalkIndex(virtual, level: 3))
+    guard firstIndex % armContiguous2MiBPageCount == 0,
+      firstIndex + armContiguous2MiBPageCount <= 2048
+    else { return false }
+    if let table = state.table {
+      for entry in firstIndex..<(firstIndex + armContiguous2MiBPageCount) {
+        guard root.words[table * 2048 + entry] == 0 else { return false }
+      }
+    }
+
+    for index in 0..<armContiguous2MiBPageCount {
+      let offset = UInt64(index) * 16384
+      let leaf = root.layout.userLeafCached(
+        physical + offset, write: write, execute: execute, cachePolicy: cachePolicy)
+      guard leaf != 0 else { return false }
+      let publish = leaf | (UInt64(1) << 52) | (execute ? UInt64(1) << 50 : 0)
+      guard root.insert(
+        virtual: virtual + offset, physical: physical + offset, leaf: publish)
+      else { return false }
+    }
+    return true
+  }
+
+  /// Insert one aligned 32 MiB level-two block. Blocks are the architecture's
+  /// large-page translation for fully populated extents; small pages may
+  /// coexist outside the block, while any existing translation inside it makes
+  /// insertion fail closed. The descriptor is published only in an unpublished
+  /// root, so this primitive performs no TLB maintenance.
+  public mutating func insertBlock32MiB(
+    virtual: UInt64, physical: UInt64, write: Bool, execute: Bool,
+    cachePolicy: MemoryCachePolicy = .writeBack
+  ) -> Bool {
+    guard virtual >= 1 << 32, virtual < 1 << 47,
+      virtual & (armBlock32MiBSize - 1) == 0, physical != 0,
+      physical & (armBlock32MiBSize - 1) == 0
+    else { return false }
+    let tables = root.tableReservation
+    guard physical + armBlock32MiBSize <= tables.lowerBound || physical >= tables.upperBound
+    else { return false }
+    let leaf = root.layout.userLeafCached(
+      physical, write: write, execute: execute, cachePolicy: cachePolicy)
+    guard leaf != 0 else { return false }
+    let block = (leaf & ~UInt64(3)) | 1 | (execute ? UInt64(1) << 50 : 0)
+    return root.insertLevel2Block(virtual: virtual, leaf: block)
+  }
+
+  /// Exact reader for one contiguous-hint extent. Every one of the 128 small
+  /// pages must carry the contiguous bit, the same permissions and the expected
+  /// consecutive physical frame; a partial or mixed extent is not a large page.
+  public func mapsContiguous2MiB(
+    _ va: UInt64, physical: UInt64, write: Bool, execute: Bool,
+    cachePolicy: MemoryCachePolicy = .writeBack
+  ) -> Bool {
+    guard va & (armContiguous2MiBSize - 1) == 0,
+      physical & (armContiguous2MiBSize - 1) == 0
+    else { return false }
+    for index in 0..<armContiguous2MiBPageCount {
+      let offset = UInt64(index) * 16384
+      guard let cell = root.leafCell(va + offset), cell >= 0 else { return false }
+      let leaf = root.layout.userLeafCached(
+        physical + offset, write: write, execute: execute, cachePolicy: cachePolicy)
+      let expected = leaf | (UInt64(1) << 52) | (execute ? UInt64(1) << 50 : 0)
+      guard leaf != 0, root.words[cell] == expected else { return false }
+    }
+    return true
+  }
+
+  /// Exact reader for one 32 MiB block descriptor.
+  public func mapsBlock32MiB(
+    _ va: UInt64, physical: UInt64, write: Bool, execute: Bool,
+    cachePolicy: MemoryCachePolicy = .writeBack
+  ) -> Bool {
+    guard va & (armBlock32MiBSize - 1) == 0,
+      physical & (armBlock32MiBSize - 1) == 0,
+      let cell = root.level2Cell(va), cell >= 0
+    else { return false }
+    let leaf = root.layout.userLeafCached(
+      physical, write: write, execute: execute, cachePolicy: cachePolicy)
+    guard leaf != 0 else { return false }
+    let expected = (leaf & ~UInt64(3)) | 1 | (execute ? UInt64(1) << 50 : 0)
+    return root.words[cell] == expected
   }
 
   /// Dedicated fresh, pinned normal RAM in a private GCS reservation. No

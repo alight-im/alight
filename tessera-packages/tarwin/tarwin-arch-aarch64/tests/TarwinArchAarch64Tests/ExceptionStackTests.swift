@@ -1,0 +1,86 @@
+import TarwinArchAarch64
+import Testing
+
+@Test func perCPUExceptionStackRequiresGuardedStackAndMappedControlBlock() {
+  let page: UInt64 = 16384
+  let arena = UnsafeMutableRawBufferPointer.allocate(byteCount: 4 * Int(page), alignment: 16)
+  defer { arena.deallocate() }
+  guard var tables = ArmKernelTranslation(backing: arena, physical: 0x80_000) else {
+    Issue.record("could not initialize a private kernel root")
+    return
+  }
+
+  let high: UInt64 = 0xffff_8000_0000_0000
+  let stackVA = high + page
+  let stackPA: UInt64 = 0x10_0000
+  let controlPageVA = high + 4 * page
+  let controlPagePA: UInt64 = 0x20_0000
+  let controlVA = controlPageVA + 128
+  let controlPA = controlPagePA + 128
+  let insertedStack0 = tables.insert(virtual: stackVA, physical: stackPA, write: true, execute: false)
+  let insertedStack1 = tables.insert(virtual: stackVA + page, physical: stackPA + page, write: true, execute: false)
+  let insertedControl = tables.insert(virtual: controlPageVA, physical: controlPagePA, write: true, execute: false)
+  #expect(insertedStack0)
+  #expect(insertedStack1)
+  #expect(insertedControl)
+
+  guard let valid = ArmPerCPUExceptionStack(
+    tables: tables,
+    controlVA: controlVA, controlPA: controlPA, controlBytes: 64,
+    stackVA: stackVA, stackPA: stackPA)
+  else {
+    Issue.record("valid per-CPU exception topology rejected")
+    return
+  }
+  #expect(valid.control == controlVA..<controlVA + 64)
+  #expect(valid.controlPhysical == controlPA..<controlPA + 64)
+  #expect(valid.stack == stackVA..<stackVA + 2 * page)
+  #expect(valid.stackPhysical == stackPA..<stackPA + 2 * page)
+  #expect(valid.stackTop == stackVA + 2 * page)
+
+  let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 4)
+  defer { words.deallocate() }
+  words.initialize(repeating: .max)
+  #expect(valid.initializeControlWords(words))
+  #expect(words[0] == valid.stackTop)
+  #expect(words[1] == 0)
+  #expect(words[2] == 0)
+
+  // Every negative case mutates one architectural invariant and fails closed.
+  #expect(
+    ArmPerCPUExceptionStack(
+      tables: tables,
+      controlVA: controlVA, controlPA: controlPA,
+      controlBytes: UInt64(ArmPerCPUExceptionLayout.minimumSize) - 8,
+      stackVA: stackVA, stackPA: stackPA) == nil)
+  #expect(
+    ArmPerCPUExceptionStack(
+      tables: tables,
+      controlVA: controlVA - 8, controlPA: controlPA, controlBytes: 64,
+      stackVA: stackVA, stackPA: stackPA) == nil)
+  #expect(
+    ArmPerCPUExceptionStack(
+      tables: tables,
+      controlVA: controlVA, controlPA: controlPA + page, controlBytes: 64,
+      stackVA: stackVA, stackPA: stackPA) == nil)
+  #expect(
+    ArmPerCPUExceptionStack(
+      tables: tables,
+      controlVA: stackVA, controlPA: controlPA, controlBytes: 64,
+      stackVA: stackVA, stackPA: stackPA) == nil)
+  #expect(
+    ArmPerCPUExceptionStack(
+      tables: tables,
+      controlVA: controlVA, controlPA: stackPA, controlBytes: 64,
+      stackVA: stackVA, stackPA: stackPA) == nil)
+  #expect(
+    ArmPerCPUExceptionStack(
+      tables: tables,
+      controlVA: controlVA, controlPA: controlPA, controlBytes: 64,
+      stackVA: stackVA + 8, stackPA: stackPA) == nil)
+
+  let shortWords = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 2)
+  defer { shortWords.deallocate() }
+  shortWords.initialize(repeating: 0)
+  #expect(!valid.initializeControlWords(shortWords))
+}

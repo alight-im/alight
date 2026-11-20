@@ -14,16 +14,43 @@ defined="$out/defined"
 llvm-nm --defined-only "$out/Entry.o" >"$defined"
 for symbol in \
   tarwin_aarch64_kernel_entry \
+  tarwin_aarch64_secondary_entry \
   tarwin_aarch64_context_init \
   tarwin_aarch64_context_switch \
+  tarwin_aarch64_context_switch_process \
+  tarwin_aarch64_context_switch_gcs \
+  tarwin_aarch64_context_switch_process_gcs \
+  tarwin_aarch64_fp_save \
+  tarwin_aarch64_fp_restore \
   tarwin_aarch64_install_exception_vectors \
   tarwin_aarch64_eret_frame \
   tarwin_aarch64_vectors \
   tarwin_aarch64_ldtr8 \
   tarwin_aarch64_sttr8 \
   tarwin_aarch64_tlbi \
-  tarwin_aarch64_icc_read_iar1 \
+  tarwin_aarch64_tlbi_stage2 \
+  tarwin_aarch64_icc_read_iar1 tarwin_aarch64_icc_read_pmr tarwin_aarch64_icc_read_ctlr_el1 \
   tarwin_aarch64_icc_write_sgi1r \
+  tarwin_aarch64_read_gcscr \
+  tarwin_aarch64_write_gcscr \
+  tarwin_aarch64_read_gcspr \
+  tarwin_aarch64_write_gcspr \
+  tarwin_aarch64_gcsb_dsync \
+  tarwin_aarch64_read_cntpct \
+  tarwin_aarch64_read_cnthp_ctl \
+  tarwin_aarch64_write_cnthp_ctl \
+  tarwin_aarch64_read_cnthp_cval \
+  tarwin_aarch64_write_cnthp_cval \
+  tarwin_aarch64_write_cnthp_tval \
+  tarwin_aarch64_rndr \
+  tarwin_aarch64_rndrrs \
+  tarwin_aarch64_cache_clean_poc \
+  tarwin_aarch64_read_cpacr \
+  tarwin_aarch64_write_cpacr \
+  tarwin_aarch64_read_zcr \
+  tarwin_aarch64_write_zcr \
+  tarwin_aarch64_read_smcr \
+  tarwin_aarch64_write_smcr \
   tarwin_aarch64_mmio_load8 \
   tarwin_aarch64_mmio_load16 \
   tarwin_aarch64_mmio_load32 \
@@ -33,7 +60,11 @@ for symbol in \
   tarwin_aarch64_mmio_store32 \
   tarwin_aarch64_mmio_store64 \
   tarwin_aarch64_mmio_order \
-  tarwin_aarch64_mmio_sync; do
+  tarwin_aarch64_mmio_sync \
+  tarwin_w1_switch_user_root \
+  tarwin_w1_switch_user_root_tagged \
+  tarwin_w1_switch_guarded_root \
+  tarwin_w1_switch_guarded_root_tagged; do
   grep -q " $symbol\$" "$defined"
 done
 
@@ -42,16 +73,257 @@ llvm-nm -u "$out/Entry.o" | awk '{print $2}' | sort >"$undefined"
 cat >"$out/expected-undefined" <<'EOF'
 tarwin_aarch64_exception_dispatch
 tarwin_kernel_bootstrap
+tarwin_kernel_secondary_bootstrap
 tarwin_kernel_thread_exit
 EOF
 cmp "$out/expected-undefined" "$undefined"
 
+# The public assembly header is the link contract for composition code. Every
+# exported primitive must be named there, and every primitive named there must
+# exist in the object apart from the two composition-supplied entry points.
+grep '^.globl' "$root/Sources/TarwinArchAarch64Asm/Entry.S" | awk '{print $2}' | sort \
+  >"$out/object-symbols"
+grep -oE 'tarwin_[A-Za-z0-9_]+' \
+  "$root/Sources/TarwinArchAarch64Asm/include/TarwinArchAarch64Asm.h" \
+  | grep -vE '^tarwin_(kernel_bootstrap|aarch64_exception_dispatch)$' | sort -u \
+  >"$out/header-symbols"
+cmp "$out/object-symbols" "$out/header-symbols"
+
+# Kernel entry validates the observable §6.6 state before trusting x0: all
+# DAIF bits masked, EL2, MMU off, little-endian system control and a nonzero
+# 4 KiB-aligned TBIB. Mandatory PAN is then established before any kernel data
+# access; bootstrap still proves the feature register.
+entry=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_kernel_entry>:/,/^$/p')
+printf '%s\n' "$entry" | grep -Eiq 'mrs[[:space:]]+x10,[[:space:]]*daif'
+printf '%s\n' "$entry" | grep -Eq 'cmp[[:space:]]+x10,[[:space:]]*#0x3c0'
+printf '%s\n' "$entry" | grep -Eiq 'mrs[[:space:]]+x10,[[:space:]]*sctlr_el2'
+printf '%s\n' "$entry" | grep -Eq 'tst[[:space:]]+x10,[[:space:]]*#0x1'
+printf '%s\n' "$entry" | grep -Eq 'tst[[:space:]]+x10,[[:space:]]*#0x2000000'
+printf '%s\n' "$entry" | grep -Eq 'tst[[:space:]]+x0,[[:space:]]*#0xfff'
+printf '%s\n' "$entry" | grep -Eiq 'msr[[:space:]]+pan,[[:space:]]*#0x1'
+printf '%s\n' "$entry" | grep -Eiq 'msr[[:space:]]+ssbs,[[:space:]]*#0x1'
+
+# Secondary entry validates the same local translation/security state, consumes
+# the fixed handoff and passes raw MPIDR_EL1 to composition.
+secondary=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_secondary_entry>:/,/^$/p')
+printf '%s\n' "$secondary" | grep -Eiq 'mrs[[:space:]]+x10,[[:space:]]*sctlr_el2'
+printf '%s\n' "$secondary" | grep -Eq 'tst[[:space:]]+x0,[[:space:]]*#0x1f'
+printf '%s\n' "$secondary" | grep -Eq 'tst[[:space:]]+x20,[[:space:]]*#0xf'
+printf '%s\n' "$secondary" | grep -Eiq 'mrs[[:space:]]+x1,[[:space:]]*mpidr_el1'
+printf '%s\n' "$secondary" | grep -Eiq 'msr[[:space:]]+ssbs,[[:space:]]*#0x1'
+llvm-objdump -r "$out/Entry.o" | grep -q 'tarwin_kernel_secondary_bootstrap'
+
+# Configured ASID-aware root replacement proves the architectural execution
+# contract at the assembly boundary: all DAIF masks, PAN, the exact TCR/MAIR
+# witnesses, optional TCR2/PIR banks, the live TTBR1 host witness and high-half
+# kernel state. A witness mismatch must fail before writing TTBR0.
+configured=$(llvm-objdump -d "$out/Entry.o" \
+  | sed -n '/<tarwin_w1_switch_configured_common>:/,/<tarwin_w1_switch_user_root_configured>:/p')
+printf '%s\n' "$configured" | grep -Eiq 'mrs[[:space:]]+x9,[[:space:]]*hcr_el2'
+printf '%s\n' "$configured" | grep -Eq 'cmp[[:space:]]+x7,[[:space:]]*#0x3c0'
+printf '%s\n' "$configured" | grep -Eiq 'mrs[[:space:]]+x7,[[:space:]]*(pan|PAN)'
+printf '%s\n' "$configured" | grep -Eiq 'mrs[[:space:]]+x7,[[:space:]]*(tcr_el2|TCR_EL2)'
+printf '%s\n' "$configured" | grep -Eiq 'mrs[[:space:]]+x7,[[:space:]]*(mair_el2|MAIR_EL2)'
+printf '%s\n' "$configured" | grep -Eiq 'mrs[[:space:]]+x7,[[:space:]]*(tcr2_el2|TCR2_EL2)'
+printf '%s\n' "$configured" | grep -Eiq 'mrs[[:space:]]+x7,[[:space:]]*(pir_el2|PIR_EL2)'
+printf '%s\n' "$configured" | grep -Eiq 'mrs[[:space:]]+x7,[[:space:]]*(pire0_el2|PIRE0_EL2)'
+printf '%s\n' "$configured" | grep -Eiq 'mrs[[:space:]]+x7,[[:space:]]*(ttbr1_el2|TTBR1_EL2)'
+printf '%s\n' "$configured" | grep -Eiq 'msr[[:space:]]+(ttbr0_el2|TTBR0_EL2),[[:space:]]*x0'
+test "$(printf '%s\n' "$configured" | grep -cEi 'msr[[:space:]]+(ttbr0_el2|TTBR0_EL2)')" -eq 1
+
 # The trap dispatcher cannot re-read FAR_EL2 reliably after nested exceptions.
 # The entry itself must capture it into the frame allocation's metadata word.
 llvm-objdump -d "$out/Entry.o" | grep -Eiq 'mrs[[:space:]]+x9,[[:space:]]*far_el2'
-llvm-objdump -d "$out/Entry.o" | grep -Eq 'str[[:space:]]+x9,[[:space:]]*\[sp,[[:space:]]*#0x338\]'
+llvm-objdump -d "$out/Entry.o" | grep -Eq 'str[[:space:]]+x9,[[:space:]]*\[sp,[[:space:]]*#0x348\]'
+# GCSPR_EL0 is user control-flow state: exception save and both return paths
+# must access it only behind the machine-wide per-CPU GCS publication gate.
+test "$(llvm-objdump -d "$out/Entry.o" | grep -cEi '(mrs|msr).*gcspr_el0')" -ge 3
+llvm-objdump -d "$out/Entry.o" | grep -Eq 'str[[:space:]]+x11,[[:space:]]*\[sp,[[:space:]]*#0x130\]'
+llvm-objdump -d "$out/Entry.o" | grep -Eq 'ldr[[:space:]]+x12,[[:space:]]*\[(x9|x18),[[:space:]]*#0x130\]'
+# The machine-context layout uses offset 0x78 for GCSPR_EL2.  Only the
+# opt-in GCS switch form may read or write that architected register; the
+# ordinary form must remain usable on hardware without FEAT_GCS.
+test "$(llvm-objdump -d "$out/Entry.o" | grep -cEi '(mrs|msr).*gcspr_el2')" -ge 4
+llvm-objdump -d "$out/Entry.o" | grep -cEi '(mrs|msr).*gcscr_el2' | grep -qx 2
+llvm-objdump -d "$out/Entry.o" | grep -cEi '[[:space:]]gcsb[[:space:]]+dsync' | grep -qx 2
+llvm-objdump -d "$out/Entry.o" | grep -Eq 'str[[:space:]]+x13,[[:space:]]*\[x0,[[:space:]]*#0x78\]'
+llvm-objdump -d "$out/Entry.o" | grep -Eq 'ldr[[:space:]]+x13,[[:space:]]*\[x1,[[:space:]]*#0x78\]'
+# A first GCS context enters through ret, so initialization must seed both
+# the shadow-stack entry at the initial GCSPR and the matching x30 slot.
+llvm-objdump -d "$out/Entry.o" | grep -Eq 'str[[:space:]]+x10,[[:space:]]*\[x4\]'
+llvm-objdump -d "$out/Entry.o" | grep -Eq 'str[[:space:]]+x10,[[:space:]]*\[x0,[[:space:]]*#0x58\]'
+
+# The same-machine-context implementation backs four entry policies. Its mode
+# word must test GCS and process-boundary bits independently; a plain zero
+# test would turn a barrier-only switch into an undefined GCSPR access on a
+# machine without FEAT_GCS. The barrier is the final operation before ret.
+context_common=$(llvm-objdump -d "$out/Entry.o" \
+  | sed -n '/<tarwin_aarch64_context_switch_common>:/,/<tarwin_aarch64_fp_save>:/p')
+printf '%s\n' "$context_common" | grep -Eq 'tbz[[:space:]]+[wx]12,[[:space:]]*#0x0'
+printf '%s\n' "$context_common" | grep -Eq 'tbz[[:space:]]+[wx]12,[[:space:]]*#0x1'
+process_tail=$(printf '%s\n' "$context_common" | tail -12)
+printf '%s\n' "$process_tail" | grep -Eiq '^[[:space:]]*[0-9a-f]+:[[:space:]].*[[:space:]]sb$'
+printf '%s\n' "$process_tail" | grep -Eiq '^[[:space:]]*[0-9a-f]+:[[:space:]].*[[:space:]]isb$'
+
+# The @KernelFloatingPoint save/restore boundary is a complete exact copy:
+# sixteen quad-register pairs in order plus FPCR/FPSR at the fixed word pair.
+fpsave=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_fp_save>:/,/<tarwin_aarch64_fp_restore>:/p')
+fprestore=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_fp_restore>:/,/<tarwin_aarch64_ldtr8>:/p')
+test "$(printf '%s\n' "$fpsave" | grep -cE '^[[:space:]]+[0-9a-f]+:.*[[:space:]]stp[[:space:]]+q')" -eq 16
+test "$(printf '%s\n' "$fprestore" | grep -cE '^[[:space:]]+[0-9a-f]+:.*[[:space:]]ldp[[:space:]]+q')" -eq 16
+printf '%s\n' "$fpsave" | grep -Eq 'stp[[:space:]]+q30,[[:space:]]*q31,[[:space:]]*\[x0,[[:space:]]*#0x1e0\]'
+printf '%s\n' "$fpsave" | grep -Eiq 'mrs[[:space:]]+x9,[[:space:]]*fpcr'
+printf '%s\n' "$fpsave" | grep -Eiq 'mrs[[:space:]]+x10,[[:space:]]*fpsr'
+printf '%s\n' "$fpsave" | grep -Eq 'str[[:space:]]+x9,[[:space:]]*\[x0,[[:space:]]*#0x200\]'
+printf '%s\n' "$fpsave" | grep -Eq 'str[[:space:]]+x10,[[:space:]]*\[x0,[[:space:]]*#0x208\]'
+printf '%s\n' "$fprestore" | grep -Eq 'ldr[[:space:]]+x9,[[:space:]]*\[x0,[[:space:]]*#0x200\]'
+printf '%s\n' "$fprestore" | grep -Eq 'ldr[[:space:]]+x10,[[:space:]]*\[x0,[[:space:]]*#0x208\]'
+printf '%s\n' "$fprestore" | grep -Eq 'ldp[[:space:]]+q30,[[:space:]]*q31,[[:space:]]*\[x0,[[:space:]]*#0x1e0\]'
+
 # Every vector stub starts with the baseline speculation barrier required at
 # the user-to-kernel boundary before model-specific mitigation policy can run.
-test "$(llvm-objdump -d "$out/Entry.o" | grep -cE '[[:space:]]sb$')" -ge 16
+# One additional SB is the process-boundary context-switch transition. Slot
+# zero is representative of the macro-generated stubs: masking must close the
+# exception-stack nesting window before the first entry-store to memory.
+test "$(llvm-objdump -d "$out/Entry.o" | grep -cE '[[:space:]]sb$')" -ge 17
+vector0=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_vector_stub_0>:/,/^$/p')
+printf '%s\n' "$vector0" | grep -Eiq 'msr[[:space:]]+daifset,[[:space:]]*#0xf'
+printf '%s\n' "$vector0" | grep -Eiq 'msr[[:space:]]+ssbs,[[:space:]]*#0x1'
+
+# Bulk user copies must use unprivileged accesses on the user side in every
+# byte, head, chunk and tail shape. Their fixup symbols are exact branches out
+# of the same function; losing one would turn a §10.3 user fault into a panic.
+for symbol in \
+  tarwin_aarch64_copyin_head_access tarwin_aarch64_copyin_chunk_access \
+  tarwin_aarch64_copyin_tail_access tarwin_aarch64_copyin_byte_access \
+  tarwin_aarch64_copyin_fixup tarwin_aarch64_copyout_head_access \
+  tarwin_aarch64_copyout_chunk_access tarwin_aarch64_copyout_tail_access \
+  tarwin_aarch64_copyout_byte_access tarwin_aarch64_copyout_fixup; do
+  grep -q " $symbol\$" "$defined"
+done
+copyin=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_copyin>:/,/<tarwin_aarch64_copyout>:/p')
+copyout=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_copyout>:/,/<tarwin_aarch64_install_exception_vectors>:/p')
+test "$(printf '%s\n' "$copyin" | grep -cE '[[:space:]]ldtrb[[:space:]]')" -eq 3
+test "$(printf '%s\n' "$copyin" | grep -cE '[[:space:]]ldtr[[:space:]]')" -eq 1
+test "$(printf '%s\n' "$copyout" | grep -cE '[[:space:]]sttrb[[:space:]]')" -eq 3
+test "$(printf '%s\n' "$copyout" | grep -cE '[[:space:]]sttr[[:space:]]')" -eq 1
+! printf '%s\n' "$copyin" | grep -Eq '[[:space:]]sttrb?[[:space:]]'
+! printf '%s\n' "$copyout" | grep -Eq '[[:space:]]ldtrb?[[:space:]]'
+
+# The assembly publisher writes the exact access/fixup link addresses in the
+# order decoded by ArmExpectedUserCopyFaults. Relocation order is the real
+# cross-language contract here; objdump prints zeros before linking.
+llvm-objdump -r "$out/Entry.o" \
+  | awk '$2 == "R_AARCH64_ADR_PREL_PG_HI21" && $3 ~ /^tarwin_aarch64_(ldtr8|sttr8|copyin|copyout)/ { print $3 }' \
+  >"$out/fault-order"
+cat >"$out/expected-fault-order" <<'EOF'
+tarwin_aarch64_ldtr8_access
+tarwin_aarch64_ldtr8_fixup
+tarwin_aarch64_sttr8_access
+tarwin_aarch64_sttr8_fixup
+tarwin_aarch64_copyin_head_access
+tarwin_aarch64_copyin_chunk_access
+tarwin_aarch64_copyin_tail_access
+tarwin_aarch64_copyin_byte_access
+tarwin_aarch64_copyin_fixup
+tarwin_aarch64_copyout_head_access
+tarwin_aarch64_copyout_chunk_access
+tarwin_aarch64_copyout_tail_access
+tarwin_aarch64_copyout_byte_access
+tarwin_aarch64_copyout_fixup
+EOF
+cmp "$out/expected-fault-order" "$out/fault-order"
+publisher=$(llvm-objdump -d "$out/Entry.o" \
+  | sed -n '/<tarwin_aarch64_populate_user_copy_faults>:/,/<tarwin_aarch64_install_exception_vectors>:/p')
+test "$(printf '%s\n' "$publisher" | grep -cE '[[:space:]]str[[:space:]]+x1,[[:space:]]*\[x0')" -eq 14
+
+# Section 6.7 control-flow integrity: the key-install subroutine probes the
+# mandatory BTI and pointer-authentication ID encodings, validates nonzero key
+# material, installs every key register and publishes the SCTLR_EL2 enable
+# bits. The boot path derives ten words from the TBIB seed with the splitmix64
+# finalizer (two multiply rounds per word) before the bootstrap call.
+cfi=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_install_cfi>:/,/^$/p')
+printf '%s\n' "$cfi" | grep -Eiq 'mrs[[:space:]]+x10,[[:space:]]*id_aa64pfr1_el1'
+printf '%s\n' "$cfi" | grep -Eiq 'mrs[[:space:]]+x10,[[:space:]]*id_aa64isar1_el1'
+printf '%s\n' "$cfi" | grep -Eiq 'mrs[[:space:]]+x10,[[:space:]]*id_aa64isar2_el1'
+for key in apiakeylo_el1 apiakeyhi_el1 apibkeylo_el1 apibkeyhi_el1 \
+  apdakeylo_el1 apdakeyhi_el1 apdbkeylo_el1 apdbkeyhi_el1 \
+  apgakeylo_el1 apgakeyhi_el1; do
+  printf '%s\n' "$cfi" | grep -Eiq "msr[[:space:]]+$key,"
+done
+printf '%s\n' "$cfi" | grep -Eiq 'msr[[:space:]]+sctlr_el2,'
+test "$(printf '%s\n' "$cfi" | grep -cE '^[[:space:]]+[0-9a-f]+:[[:space:]].*cbz[[:space:]]+x8,')" -ge 1
+
+test "$(printf '%s\n' "$entry" | grep -cE 'mul[[:space:]]+x8,')" -eq 20
+printf '%s\n' "$entry" | grep -Eq 'ldp[[:space:]]+x8,[[:space:]]*x9,[[:space:]]*\[x19,[[:space:]]*#0x60\]'
+printf '%s\n' "$entry" | grep -Eq 'ldp[[:space:]]+x14,[[:space:]]*x15,[[:space:]]*\[x19,[[:space:]]*#0x90\]'
+llvm-nm --defined-only "$out/Entry.o" | grep -q ' tarwin_aarch64_pac_key_storage$'
+
+# Secondary entry validates the key-block handoff word: nonzero and 8-aligned.
+printf '%s\n' "$secondary" | grep -Eq 'cbz[[:space:]]+x22,'
+printf '%s\n' "$secondary" | grep -Eq 'tst[[:space:]]+x22,[[:space:]]*#0x7'
+
+# Stage-one invalidation dispatch includes the optional range forms behind
+# distinct selectors, inside the same leading store barrier and trailing
+# completion barrier as the mandatory single-page operations.
+tlbi=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_tlbi>:/,/^$/p')
+printf '%s\n' "$tlbi" | grep -Eq 'tlbi[[:space:]]+rvae1is,[[:space:]]*x1'
+printf '%s\n' "$tlbi" | grep -Eq 'tlbi[[:space:]]+rvale1is,[[:space:]]*x1'
+printf '%s\n' "$tlbi" | grep -Eq 'cmp[[:space:]]+x0,[[:space:]]*#0x5'
+printf '%s\n' "$tlbi" | grep -Eq 'cmp[[:space:]]+x0,[[:space:]]*#0x6'
+test "$(printf '%s\n' "$tlbi" | grep -cE 'dsb[[:space:]]+ishst')" -eq 1
+test "$(printf '%s\n' "$tlbi" | grep -cE 'dsb[[:space:]]+ish$')" -eq 1
+
+# LPI property publication uses a real point-of-coherency cache clean with
+# system barriers on both sides; a normal store alone is not architectural
+# evidence that a redistributor can observe the updated byte.
+cacheclean=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_cache_clean_poc>:/,/^$/p')
+printf '%s\n' "$cacheclean" | grep -Eiq 'dc[[:space:]]+cvac,[[:space:]]*x0'
+test "$(printf '%s\n' "$cacheclean" | grep -cE 'dsb[[:space:]]+sy')" -eq 2
+
+# CPACR_EL1, not CPTR_EL2, is the lower-exception-level lazy floating-point
+# and vector trap control used for user threads in the VHE host regime.
+cpacrread=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_read_cpacr>:/,/^$/p')
+cpacrwrite=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_write_cpacr>:/,/^$/p')
+printf '%s\n' "$cpacrread" | grep -Eiq 'mrs[[:space:]]+x0,[[:space:]]*cpacr_el1'
+printf '%s\n' "$cpacrwrite" | grep -Eiq 'msr[[:space:]]+cpacr_el1,[[:space:]]*x0'
+printf '%s\n' "$cpacrwrite" | grep -Eiq '^[[:space:]]+[0-9a-f]+:[[:space:]].*[[:space:]]isb$'
+
+# Optional scalable-vector control uses the host EL2 registers. The numeric
+# encodings are required because the baseline assembler target does not enable
+# the optional SVE/SME register names merely for control access.
+for pair in 'read_zcr ZCR_EL2' 'write_zcr ZCR_EL2' 'read_smcr SMCR_EL2' 'write_smcr SMCR_EL2'; do
+  set -- $pair
+  body=$(llvm-objdump -d "$out/Entry.o" | sed -n "/<tarwin_aarch64_$1>:/,/^$/p")
+  printf '%s\n' "$body" | grep -Eiq "[[:space:]]$2"
+done
+printf '%s\n' "$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_write_zcr>:/,/^$/p')" \
+  | grep -Eiq '^[[:space:]]+[0-9a-f]+:[[:space:]].*[[:space:]]isb$'
+printf '%s\n' "$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_write_smcr>:/,/^$/p')" \
+  | grep -Eiq '^[[:space:]]+[0-9a-f]+:[[:space:]].*[[:space:]]isb$'
+
+# Every callable exported function carries a branch-target pad so composition
+# may map kernel text guarded: forward-edge integrity must not depend on how
+# a call site is constructed.  Data symbols, the vector table itself and the
+# exact access/fixup boundary labels are exported for layout or exception
+# evidence but are not callable entries, so they are the only exclusions.
+missing_bti="$out/missing-bti"
+: >"$missing_bti"
+for symbol in $(grep '^.globl' "$root/Sources/TarwinArchAarch64Asm/Entry.S" \
+  | awk '{print $2}' \
+  | grep -vE '^tarwin_aarch64_(boot_stack_(bottom|top)|pac_key_storage|vectors)$' \
+  | grep -vE '^tarwin_aarch64_.*_(access|fixup)$'); do
+  first=$(llvm-objdump -d "$out/Entry.o" \
+    | sed -n "/<$symbol>:/,/^\$/p" \
+    | awk '$1 ~ /^[0-9a-f]+:$/ { print; exit }')
+  if ! printf '%s\n' "$first" | grep -Eq '[[:space:]]bti[[:space:]]+c'; then
+    printf '%s: %s\n' "$symbol" "$first" >>"$missing_bti"
+  fi
+done
+if [ -s "$missing_bti" ]; then
+  cat "$missing_bti" >&2
+  echo "exported callable aarch64 primitive lacks bti c" >&2
+  exit 1
+fi
 
 echo "aarch64 entry assembly: cross-assembled and link boundary checked"
