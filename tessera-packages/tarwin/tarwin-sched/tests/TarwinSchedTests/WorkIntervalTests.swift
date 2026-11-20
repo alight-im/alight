@@ -67,6 +67,19 @@ final class WorkIntervalTests: XCTestCase {
     XCTAssertNil(pick(0, SchedClass.idle))
   }
 
+  func testChargeScalesLargeCapacitiesWithoutTrapping() {
+    var slots = [UInt64](repeating: 0, count: 1)
+    slots.withUnsafeMutableBufferPointer { b in
+      guard var group = WorkInterval(owner: 1, referenceCapacity: 1, members: b) else {
+        return XCTFail()
+      }
+      XCTAssertTrue(group.join(3, by: 1))
+      guard let epoch = group.begin(by: 1, start: 0, deadline: .max) else { return XCTFail() }
+      XCTAssertTrue(group.charge(3, epoch: epoch, from: 0, to: .max, capacity: .max))
+      XCTAssertTrue(group.complete(by: 1, epoch: epoch, now: .max))
+    }
+  }
+
   func testHistoryPlacementAndLateCallbacks() {
     var slots = [UInt64](repeating: .max, count: 2)
     slots.withUnsafeMutableBufferPointer { b in

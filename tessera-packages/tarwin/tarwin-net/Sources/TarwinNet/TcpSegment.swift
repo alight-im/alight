@@ -34,7 +34,10 @@ public struct TcpSegment {
 private func tcpLong(_ b: [UInt8], _ at: Int) -> UInt32 { word(b, at) << 16 | word(b, at + 2) }
 /// Complete IP packet, without Ethernet. No checksum-offload exemption:
 /// fragments, IP options and IPv6 extension headers require earlier processing.
-public func tcpSegment(_ b: [UInt8]) -> TcpSegment? {
+/// `checksumValidated` consumes the driver's receive offload report exactly
+/// as in UDP (EX-101): it skips only the checksum comparison itself, never
+/// any structural validation.
+public func tcpSegment(_ b: [UInt8], checksumValidated: Bool = false) -> TcpSegment? {
   guard !b.isEmpty else { return nil }
   let start: Int
   let ip: Int
@@ -64,9 +67,11 @@ public func tcpSegment(_ b: [UInt8]) -> TcpSegment? {
   let header = Int(b[ip + 12] >> 4) * 4
   let flags = b[ip + 13]
   guard header >= 20, header <= end - ip else { return nil }
-  var sum = sumBytes(b, start, width * 2, 0) + UInt32(end - ip) + 6
-  sum = (sum & 0xffff) + (sum >> 16)
-  guard sumBytes(b, ip, end - ip, sum) == 0xffff else { return nil }
+  if !checksumValidated {
+    var sum = sumBytes(b, start, width * 2, 0) + UInt32(end - ip) + 6
+    sum = (sum & 0xffff) + (sum >> 16)
+    guard sumBytes(b, ip, end - ip, sum) == 0xffff else { return nil }
+  }
   let ae = b[ip + 12] & 1 != 0
   let ecn = ipEcn(b) ?? .notEct
   let syn = flags & 2 != 0
