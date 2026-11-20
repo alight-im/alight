@@ -1,0 +1,58 @@
+import XCTest
+
+@testable import TarwinSync
+
+final class AddressQueuePerformanceTests: XCTestCase {
+  /// Sync.wait and Sync.wake are kernel hot paths. Keep the queue at its
+  /// steady-state size while one waiter is woken and rearmed behind the rest;
+  /// both operations must stay bucket-indexed list surgery rather than a scan
+  /// whose cost depends on the total sleeper count.
+  func testWakeAndRearmBenchmarkAtScale() {
+    let sleeperCount = 1024
+    let buckets = UnsafeMutableBufferPointer<AddressBucket>.allocate(capacity: 64)
+    let sleepers = UnsafeMutableBufferPointer<AddressSleeper>.allocate(capacity: sleeperCount)
+    for i in buckets.indices {
+      buckets.baseAddress!.advanced(by: i).initialize(to: AddressBucket())
+    }
+    for i in sleepers.indices {
+      sleepers.baseAddress!.advanced(by: i).initialize(to: AddressSleeper())
+    }
+    defer {
+      for i in buckets.indices {
+        buckets.baseAddress!.advanced(by: i).deinitialize(count: 1)
+      }
+      for i in sleepers.indices {
+        sleepers.baseAddress!.advanced(by: i).deinitialize(count: 1)
+      }
+      buckets.deallocate()
+      sleepers.deallocate()
+    }
+    guard let queue = AddressQueue(buckets: buckets, sleepers: sleepers, pageBytes: 4096) else {
+      return XCTFail("address queue setup")
+    }
+
+    let key = WaitAddress(frame: 7, offset: 0)
+    let noChange: (AddressChange) -> Void = { _ in }
+    for slot in 0..<sleeperCount {
+      guard case .blocked = queue.arm(
+        slot: slot, key: key, width: 4, expected: 0, deadline: .max,
+        load: { 0 }, now: { 0 }, change: noChange)
+      else { return XCTFail("initial waiter \(slot) did not block") }
+    }
+
+    var nextSlot = 0
+    measure {
+      for _ in 0..<4096 {
+        XCTAssertEqual(queue.wake(key, count: 1, change: noChange), 1)
+        guard case .blocked = queue.arm(
+          slot: nextSlot, key: key, width: 4, expected: 0, deadline: .max,
+          load: { 0 }, now: { 0 }, change: noChange)
+        else {
+          XCTFail("woken waiter \(nextSlot) did not rearm")
+          return
+        }
+        nextSlot = (nextSlot + 1) % sleeperCount
+      }
+    }
+  }
+}
