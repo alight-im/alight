@@ -755,6 +755,52 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   #expect(repeatedJetsam == nil)
 }
 
+@Test func terminationCommitRunsInOrderAndResumesOnlyTheFailedStep() {
+  let resources = ProcessResourceSummary(
+    handlesToClose: 3, memoryBytesToRelease: 4096, observersToNotify: 2, job: 9)!
+  var live = ProcessTerminationContract(process: 6, initialThreads: 1)!
+  let noTermination = live.commitTermination(
+    closeHandles: { _ in true }, releaseMemory: { _ in true },
+    notifyObservers: { _ in true }, updateJobAccounting: { _ in true })
+  #expect(noTermination == .notTerminated)
+
+  var process = ProcessTerminationContract(process: 7, initialThreads: 1)!
+  #expect(process.exit(resources: resources) != nil)
+  var events: [String] = []
+  var memoryAttempts = 0
+  func commit(_ process: inout ProcessTerminationContract) -> ProcessTerminationCommitResult {
+    process.commitTermination(
+      closeHandles: { count in
+        events.append("handles:\(count)")
+        return true
+      },
+      releaseMemory: { bytes in
+        memoryAttempts += 1
+        events.append("memory:\(bytes)")
+        return memoryAttempts != 1
+      },
+      notifyObservers: { count in
+        events.append("observers:\(count)")
+        return true
+      },
+      updateJobAccounting: { job in
+        events.append("job:\(job)")
+        return true
+      })
+  }
+
+  #expect(commit(&process) == .pending(.releaseMemory))
+  #expect(events == ["handles:3", "memory:4096"])
+  #expect(commit(&process) == .complete)
+  #expect(events == [
+    "handles:3", "memory:4096", "memory:4096", "observers:2", "job:9",
+  ])
+  #expect(commit(&process) == .complete)
+  #expect(events == [
+    "handles:3", "memory:4096", "memory:4096", "observers:2", "job:9",
+  ])
+}
+
 @Test func lazyExtendedVectorStateIsPerThreadWhileBaseStateIsEager() {
   var thread = ThreadRuntimeState(isa: .aarch64, tcb: 0x4000)!
   #expect(thread.threadPointerValue() == 0x4000)
