@@ -461,10 +461,13 @@ public struct MpAddAddr: Equatable {
   /// Decode one option body. Valid lengths are exactly the combinations
   /// the wire allows: 4- or 16-octet address, port present or absent,
   /// HMAC present (E=0) or absent (E=1). The HMAC bit must agree with
-  /// the length, or a middlebox is rewriting options.
+  /// the length, or a middlebox is rewriting options. Bits 1–3 of the
+  /// flag octet are reserved: the wire requires senders to zero them and
+  /// receivers to ignore them, so their presence changes nothing here —
+  /// forward compatibility is exactly what they are reserved for.
   public static func decode(_ body: ArraySlice<UInt8>) -> MpAddAddr? {
     let b = Array(body)
-    guard b.count >= 6, b[0] & 0xf0 == 0x30, b[0] & 0x0e == 0 else { return nil }
+    guard b.count >= 6, b[0] & 0xf0 == 0x30 else { return nil }
     let echoing = b[0] & 1 != 0
     // After the flag octet and the address ID: the address, optionally
     // the port, and the HMAC exactly when E=0. What remains must shape

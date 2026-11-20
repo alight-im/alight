@@ -235,7 +235,7 @@ final class MpSchedulerTests: XCTestCase {
     let addr = MpAddAddr(
       echoing: false, addressId: 2, address: [198, 51, 100, 5], port: nil, truncatedHmac: hmac)
     var emitted: TcpSegment?
-    XCTAssertTrue(c.sendMultipathControl(body: addr.encode()) {
+    XCTAssertTrue(c.sendMultipathControl(body: addr.encode(), at: 4) {
       emitted = tcpSegment($0)
       return true
     })
