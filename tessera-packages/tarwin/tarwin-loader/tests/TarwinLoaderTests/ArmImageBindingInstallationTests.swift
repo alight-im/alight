@@ -186,7 +186,6 @@ final class ArmImageBindingInstallationTests: XCTestCase {
     var memory = [UInt8](repeating: 0, count: 32_768)
     for i in 0..<8 { memory[8 + i] = UInt8(truncatingIfNeeded: UInt64(32) >> (8 * i)) }
     memory[16_384 + 8] = 1
-    memory[16_384 + 16] = 2
     return memory
   }
 
