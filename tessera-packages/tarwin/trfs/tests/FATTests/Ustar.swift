@@ -1,7 +1,21 @@
 import Foundation
+import TRFS
 import TarwinArchive
+import TarwinFsWire
 import TarwinReadOnlyFS
 import XCTest
+
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
+private func archiveMonotonicNanoseconds() -> UInt64 {
+  var time = timespec()
+  clock_gettime(CLOCK_MONOTONIC, &time)
+  return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+}
 
 private let endOfArchive = [UInt8](repeating: 0, count: 1024)
 private func archiveRecord(
@@ -19,6 +33,59 @@ private func archiveRecord(
   b.replaceSubrange(148..<154, with: String(format: "%06o", sum).utf8)
   b[154] = 0
   return b + data + [UInt8](repeating: 0, count: (512 - data.count % 512) % 512)
+}
+
+private func symlinkRecord(_ name: String, target: [UInt8]) -> [UInt8] {
+  precondition((1...100).contains(target.count))
+  return archiveRecord(name, type: 50) { header in
+    header.replaceSubrange(157..<(157 + target.count), with: target)
+  }
+}
+
+private struct ArchiveShares: ReadOnlyShares {
+  var request: UInt64 = 1, capacity: UInt32 = 0, output: [UInt8] = []
+  func load(request: UInt64, share: UInt64, length: UInt32) -> [UInt8]? { nil }
+  mutating func store(request: UInt64, share: UInt64, capacity: UInt32, bytes: [UInt8]) -> Bool {
+    guard request == self.request, share == 2, capacity == self.capacity, bytes.count <= capacity
+    else { return false }
+    output = bytes
+    return true
+  }
+}
+
+private func serverCall<M: VolumeMedia>(
+  _ op: FsOp, volume: UstarVolume<M>, node: UInt64, capacity: UInt32, status: FsStatus
+) -> [UInt8] {
+  var received: [UInt8] = []
+  mounted(volume) { kernel, server in
+    var shares = ArchiveShares(capacity: capacity)
+    let pending = kernel.submit(
+      op, node: VolumeNode(volume: 9, node: node), other: VolumeNode(volume: 0, node: 0),
+      offset: 0, input: 0, inputBytes: 0, output: capacity == 0 ? 0 : 2, outputBytes: capacity,
+      resolveShare: { id in
+        FsShare(volume: 9, id: id, backing: 20, offset: 0, length: capacity, writable: true)
+      })
+    guard case .ring(.transferred) = pending else {
+      XCTFail("readLink request rejected")
+      return
+    }
+    XCTAssertEqual(server.step(shares: &shares, signalSpace: {}, signalReply: {}), .replied)
+    XCTAssertEqual(
+      kernel.poll(signalSpace: {}, revoke: { _ in false }, deliver: { _, _ in XCTFail() }),
+      .retiring)
+    XCTAssertEqual(
+      kernel.poll(
+        signalSpace: {}, revoke: { _ in true },
+        deliver: { _, done in XCTAssertEqual(done.status, status) }), .completed)
+    received = shares.output
+  }
+  return received
+}
+
+private func readLinkThroughServer<M: VolumeMedia>(
+  _ volume: UstarVolume<M>, node: UInt64, capacity: UInt32, status: FsStatus
+) -> [UInt8] {
+  serverCall(.readLink, volume: volume, node: node, capacity: capacity, status: status)
 }
 
 final class UstarTests: XCTestCase {
@@ -58,6 +125,80 @@ final class UstarTests: XCTestCase {
     readMountedMedia(v, node: id, expected: bytes)
   }
 
+  func testSymlinkTargetsAreByteExactAndServedThroughReadLink() throws {
+    let target: [UInt8] = [46, 46, 47, 0xff, 45, 116]
+    let image =
+      archiveRecord("target", data: [9]) + symlinkRecord("dir/link", target: target) + endOfArchive
+    let volume = try UstarVolume(Media(data: image))
+    let file = try volume.lookup(parent: volume.root, name: Array("target".utf8))
+    let directory = try volume.lookup(parent: volume.root, name: Array("dir".utf8))
+    let link = try volume.lookup(parent: directory, name: Array("link".utf8))
+    XCTAssertEqual(try volume.linkTarget(node: link), target)
+    XCTAssertNil(try volume.linkTarget(node: file))
+    XCTAssertNil(try volume.linkTarget(node: directory))
+    let attributes = FsEntry(
+      bytes: serverCall(.getAttributes, volume: volume, node: link, capacity: 96, status: .ok))
+    XCTAssertEqual(attributes?.type, .symlink)
+    XCTAssertEqual(attributes?.size, 0)
+    XCTAssertEqual(readLinkThroughServer(volume, node: link, capacity: 100, status: .ok), target)
+    XCTAssertEqual(readLinkThroughServer(volume, node: link, capacity: 2, status: .noSpace), [])
+    XCTAssertEqual(readLinkThroughServer(volume, node: file, capacity: 100, status: .notFound), [])
+  }
+
+  func testReadLinkCostDoesNotGrowWithRequestHistory() throws {
+    let target = [UInt8](repeating: 97, count: 100)
+    let image = symlinkRecord("link", target: target) + endOfArchive
+    let volume = try UstarVolume(Media(data: image))
+    let link = try volume.lookup(parent: volume.root, name: Array("link".utf8))
+    mounted(volume) { kernel, server in
+      var shares = ArchiveShares(capacity: 100)
+      let iterations = 3_000, batch = 500
+      var times: [UInt64] = []
+      var failures = 0
+      var start = archiveMonotonicNanoseconds()
+      for iteration in 0..<iterations {
+        let pending = kernel.submit(
+          .readLink, node: VolumeNode(volume: 9, node: link),
+          other: VolumeNode(volume: 0, node: 0), offset: 0,
+          input: 0, inputBytes: 0, output: 2, outputBytes: 100,
+          resolveShare: { id in
+            FsShare(volume: 9, id: id, backing: 30, offset: 0, length: 100, writable: true)
+          })
+        guard case .ring(.transferred) = pending else {
+          failures += 1
+          break
+        }
+        if server.step(shares: &shares, signalSpace: {}, signalReply: {}) != .replied {
+          failures += 1
+        }
+        if kernel.poll(signalSpace: {}, revoke: { _ in false }, deliver: { _, _ in }) != .retiring {
+          failures += 1
+        }
+        var completed = false
+        if kernel.poll(
+          signalSpace: {}, revoke: { _ in true },
+          deliver: { _, done in completed = done.status == .ok && done.produced == 100 }) != .completed
+          || !completed || shares.output != target
+        {
+          failures += 1
+        }
+        shares.request += 1
+        if (iteration + 1) % batch == 0 {
+          let end = archiveMonotonicNanoseconds()
+          times.append(end - start)
+          start = end
+        }
+      }
+      XCTAssertEqual(failures, 0)
+      XCTAssertEqual(times.count, iterations / batch)
+      if let first = times.prefix(2).min(), let last = times.suffix(2).min(), let final = times.last {
+        print("readLink batch times (ns per \(batch)): \(times)")
+        XCTAssertLessThanOrEqual(last, first * 3)
+        XCTAssertLessThan(Double(final) / Double(batch), 100_000)
+      }
+    }
+  }
+
   func testImplicitDirectoriesAndByteExactUtf8Names() throws {
     let marked = "e\u{301}"
     let composed = "\u{e9}"
@@ -81,8 +222,20 @@ final class UstarTests: XCTestCase {
     for name in ["/a", "../b", "a/../b", "a//b", "a/./b", "a/", "", "./", "line\nbreak"] {
       XCTAssertThrowsError(try UstarVolume(Media(data: archiveRecord(name) + endOfArchive)), name)
     }
-    for type: UInt8 in [49, 50, 51, 52, 54, 55, 120, 103] {
+    for type: UInt8 in [49, 51, 52, 54, 55, 120, 103] {
       XCTAssertThrowsError(try UstarVolume(Media(data: archiveRecord("x", type: type) + endOfArchive)))
+    }
+    for bytes in [
+      archiveRecord("x", type: 50) + endOfArchive,
+      archiveRecord("x", type: 50, data: [1]) + endOfArchive,
+      archiveRecord(
+        "x", type: 50,
+        adjust: {
+          $0[157] = 97
+          $0[159] = 1
+        }) + endOfArchive,
+    ] {
+      XCTAssertThrowsError(try UstarVolume(Media(data: bytes)))
     }
     for records in [
       archiveRecord("a") + archiveRecord("a"), archiveRecord("a") + archiveRecord("a/b"),

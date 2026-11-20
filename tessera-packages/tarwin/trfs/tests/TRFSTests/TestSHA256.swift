@@ -12,6 +12,7 @@ enum TestSHA256 {
     0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
   ]
+  private static func rotr(_ x: UInt32, _ n: UInt32) -> UInt32 { (x >> n) | (x << (32 - n)) }
   static func hash(_ data: [UInt8]) -> [UInt8] {
     var h: [UInt32] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
     var msg = data
@@ -26,16 +27,16 @@ enum TestSHA256 {
           | UInt32(msg[chunk + 4 * i + 2]) << 8 | UInt32(msg[chunk + 4 * i + 3])
       }
       for i in 16..<64 {
-        let s0 = w[i-15] &>> 7 ^ w[i-15] &>> 18 ^ w[i-15] >> 3
-        let s1 = w[i-2] &>> 17 ^ w[i-2] &>> 19 ^ w[i-2] >> 10
+        let s0 = rotr(w[i-15], 7) ^ rotr(w[i-15], 18) ^ w[i-15] >> 3
+        let s1 = rotr(w[i-2], 17) ^ rotr(w[i-2], 19) ^ w[i-2] >> 10
         w[i] = w[i-16] &+ s0 &+ w[i-7] &+ s1
       }
       var (a, b, c, d, e, f, g, hh) = (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7])
       for i in 0..<64 {
-        let s1 = e &>> 6 ^ e &>> 11 ^ e &>> 25
+        let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
         let ch = (e & f) ^ (~e & g)
         let t1 = hh &+ s1 &+ ch &+ k[i] &+ w[i]
-        let s0 = a &>> 2 ^ a &>> 13 ^ a &>> 22
+        let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
         let maj = (a & b) ^ (a & c) ^ (b & c)
         let t2 = s0 &+ maj
         hh = g; g = f; f = e; e = d &+ t1; d = c; c = b; b = a; a = t1 &+ t2
