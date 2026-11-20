@@ -4,6 +4,14 @@ import TarwinIPC
 public typealias FsRecord = TarwinFsWire.FsRecord
 public typealias FsOp = TarwinFsWire.FsOp
 
+/// Byte count meaning of an A.5 successful reply. Output-producing
+/// operations are bounded by their output share; writes report consumed
+/// input bytes and are bounded by the input share. Other operations report zero.
+func fsProducedLimit(_ record: FsRecord) -> UInt32 {
+  if record.op == .write { return record.inputBytes }
+  return fsOperationShape(record.op).producesOutput ? record.outputBytes : 0
+}
+
 public struct VolumeNode: Equatable {
   public let volume: UInt64
   public let node: UInt64
@@ -40,9 +48,16 @@ public struct FsShare: Equatable {
     return offset - other.offset < UInt64(other.length)
   }
 }
-struct FsPending {
-  let record: FsRecord
-  let source: FsShare?, destination: FsShare?
+/// One caller-pinned pending-request slot. A nil record is empty; live
+/// requests are compacted into slots `0..<live`, so beginning after a full
+/// publication can never allocate or fail for lack of kernel storage.
+public struct FsPendingSlot {
+  var record: FsRecord?
+  var source: FsShare?
+  var destination: FsShare?
+  public init() {}
+  var used: Bool { record != nil }
+  mutating func clear() { self = FsPendingSlot() }
   func conflicts(_ share: FsShare?) -> Bool {
     guard let share else { return false }
     return share.overlaps(source) || share.overlaps(destination)
@@ -52,11 +67,16 @@ struct FsPending {
 public struct FsChannel: ~Copyable {
   public let volume: UInt64
   public let epoch: UInt64
-  public let limit: Int
+  public var limit: Int { slots.count }
   public internal(set) var last: UInt64 = 0
   public internal(set) var live: Int = 0
-  var pending: [FsPending] = []
+  private let slots: UnsafeMutableBufferPointer<FsPendingSlot>
   public internal(set) var disconnected: Bool = false
+
+  func pendingRecord(_ id: UInt64) -> FsRecord? {
+    for i in 0..<live where slots[i].record?.id == id { return slots[i].record }
+    return nil
+  }
 
   // The caller has resolved Node rights for this operation. All Memory
   // grants are kernel-created, server-local, request-exclusive and exact
@@ -77,13 +97,18 @@ public struct FsChannel: ~Copyable {
     } else if secondary.node != 0 {
       return false
     }
-    if (input == 0) != (inBytes == 0) || (output == 0) != (outBytes == 0)
-      || (input != 0 && input == output)
-    {
+    let prospective = FsRecord(
+      op: op, id: last &+ 1, node: primary.node, other: secondary.node,
+      offset: offset, input: input, output: output, inputBytes: inBytes, outputBytes: outBytes)
+    guard fsRequestShapeValid(prospective),
+      (input == 0) == (inBytes == 0),
+      (output == 0) == (outBytes == 0),
+      input == 0 || input != output
+    else { return false }
+    if op == .read && outBytes > 0 && UInt64(outBytes - 1) > .max - offset { return false }
+    if op == .write && inBytes > 0 && offset != .max && UInt64(inBytes - 1) > .max - offset {
       return false
     }
-    if op == .read && outBytes > 0 && UInt64(outBytes - 1) > .max - offset { return false }
-    if op == .write && inBytes > 0 && UInt64(inBytes - 1) > .max - offset { return false }
     func checked(_ id: UInt64, _ len: UInt32, _ writable: Bool) -> FsShare? {
       guard id != 0, let s = resolveShare(id), s.id == id, s.volume == volume, s.backing != 0,
         s.writable == writable, s.length == len, len != 0, UInt64(len - 1) <= .max - s.offset
@@ -95,15 +120,16 @@ public struct FsChannel: ~Copyable {
     guard input == 0 || source != nil, output == 0 || destination != nil,
       source?.overlaps(destination) != true
     else { return false }
-    for i in 0..<live where pending[i].conflicts(source) || pending[i].conflicts(destination) {
+    for i in 0..<live where slots[i].conflicts(source) || slots[i].conflicts(destination) {
       return false
     }
     let record = FsRecord(
       op: op, id: last + 1, node: primary.node, other: secondary.node,
       offset: offset, input: input, output: output, inputBytes: inBytes, outputBytes: outBytes)
     if !publish(record) { return false }
-    let item = FsPending(record: record, source: source, destination: destination)
-    if live == pending.count { pending.append(item) } else { pending[live] = item }
+    slots[live].record = record
+    slots[live].source = source
+    slots[live].destination = destination
     live += 1
     last += 1
     return true
@@ -115,11 +141,12 @@ public struct FsChannel: ~Copyable {
   ) -> Bool {
     if disconnected || sourceEpoch != epoch || id == 0 { return false }
     for i in 0..<live {
-      let p = pending[i].record
+      guard let p = slots[i].record else { return false }
       if p.id == id {
-        if produced > p.outputBytes || !revoke(p) { return false }
+        if produced > fsProducedLimit(p) || !revoke(p) { return false }
+        slots[i] = slots[live - 1]
+        slots[live - 1].clear()
         live -= 1
-        pending[i] = pending[live]
         return true
       }
     }
@@ -131,17 +158,23 @@ public struct FsChannel: ~Copyable {
   {
     disconnected = true
     while live > 0 {
-      let p = pending[live - 1].record
+      guard let p = slots[live - 1].record else { return false }
       if !revoke(p) { return false }
+      slots[live - 1].clear()
       live -= 1
       failPending(p.id)
     }
     return true
   }
 
-  public init(volume: UInt64, epoch: UInt64, limit: Int) {
+  /// The slot storage must already be initialized, empty and pinned by the
+  /// mount owner for the channel's entire lifetime. Its count is the maximum
+  /// outstanding server operations.
+  public init?(volume: UInt64, epoch: UInt64, slots: UnsafeMutableBufferPointer<FsPendingSlot>) {
+    guard volume != 0, epoch != 0, (1...65_536).contains(slots.count) else { return nil }
+    for i in 0..<slots.count where slots[i].used { return nil }
     self.volume = volume
     self.epoch = epoch
-    self.limit = limit
+    self.slots = slots
   }
 }

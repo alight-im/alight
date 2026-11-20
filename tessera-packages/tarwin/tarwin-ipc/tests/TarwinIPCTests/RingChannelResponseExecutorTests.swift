@@ -347,7 +347,7 @@ final class RingChannelResponseExecutorTests: XCTestCase {
     let endA = fixture.install(0)
     let endB = fixture.install(1)
     let object = fixture.install(2, rights: TarwinRights.transfer)
-    fixture.reserveCall(81, callerEnd: endA)
+    fixture.reserveCall(81, callerEnd: endA, handleCapacity: 0)
     fixture.response(81, byteCount: 40)
     fixture.memory[16] = 3
     fixture.memory.baseAddress!.advanced(by: 24).assumingMemoryBound(to: UInt32.self).pointee = 0x4455

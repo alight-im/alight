@@ -153,8 +153,16 @@ public struct RingChannelResponseExecutor<
     let byteCount = Int(message.byteCount)
     let handleCount = Int(message.handleCount)
     let response = pending.response
+    // A strict service error is copied in the completion itself and never
+    // installs result handles, so its transport handles are dropped rather
+    // than requiring caller handle-output capacity. Byte capacity still
+    // matters: the error reply is response payload until it is decoded.
+    let serviceErrorReply = byteCount == 40 && (memory.withReadableBytes(
+      address: message.bytesAddress, count: byteCount
+    ) { serviceResponseError($0) != nil } ?? false)
     let byteCapacityFits = UInt64(byteCount) <= response.byteCapacity
-    let handleCapacityFits = UInt64(handleCount) <= response.handleCapacity
+    let handleCapacityFits = serviceErrorReply
+      || UInt64(handleCount) <= response.handleCapacity
     guard byteCapacityFits && handleCapacityFits,
       response.byteCapacity <= UInt64(Int.max), response.handleCapacity <= UInt64(Int.max)
     else {
