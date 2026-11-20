@@ -226,11 +226,16 @@ public struct BootstrapCPU: ~Copyable {
     thermalService[Int(qos)] = Self.sum(thermalService[Int(qos)], elapsed)
   }
 
-  private func thermalCapPpb(for qos: UInt8) -> UInt32? {
+  // These helpers borrow the noncopyable queue: passing the nearly 10 KiB
+  // BootstrapCPU by value would materialize a full copy in a dispatch-path
+  // stack frame. thermalLimit is also always inline because embedded
+  // codegen otherwise preserves that copy around the outlined helper call.
+  private borrowing func thermalCapPpb(for qos: UInt8) -> UInt32? {
     thermalPolicy?.capPpb(for: qos)
   }
 
-  private func thermalLimit(for qos: UInt8) -> UInt64? {
+  @inline(__always)
+  private borrowing func thermalLimit(for qos: UInt8) -> UInt64? {
     guard let policy = thermalPolicy, let cap = thermalCapPpb(for: qos) else { return nil }
     return thermalRuntimeLimit(windowNS: policy.windowNS, capPpb: cap)
   }
