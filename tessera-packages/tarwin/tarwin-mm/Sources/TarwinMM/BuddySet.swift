@@ -95,8 +95,11 @@ public struct LargeAllocationSlot {
   fileprivate var everUsed = false
   fileprivate var typeID: UInt64 = 0
   fileprivate var offset = 0
+  fileprivate var paddingBytes = 0
   fileprivate var totalBytes = 0
   fileprivate var payloadBytes = 0
+  fileprivate var alignedBytes = 0
+  fileprivate var alignment = 0
   fileprivate var generation: UInt64 = 0
   fileprivate var pending = false
   fileprivate var draining = false
@@ -149,6 +152,7 @@ public struct LargeObjectAllocator: ~Copyable {
     for i in slots.indices {
       if slots[i].everUsed && !slots[i].active && !slots[i].pending && !slots[i].draining
         && slots[i].typeID == typeID && slots[i].totalBytes == needed
+        && slots[i].alignedBytes == Int(layout.alignedBytes) && slots[i].alignment == alignment
       {
         selected = i
         break
@@ -163,20 +167,34 @@ public struct LargeObjectAllocator: ~Copyable {
       slots[selected].typeID = typeID
       slots[selected].offset = tail
       slots[selected].totalBytes = needed
+      slots[selected].alignment = alignment
       tail += needed
     }
     guard slots[selected].generation != .max else { return nil }
+    let extent = UInt(bitPattern: memory.baseAddress!) + UInt(slots[selected].offset)
+    let unit = UInt(max(alignment, pageSize))
+    let firstPayload = extent + UInt(pageSize)
+    let padding = Int((unit - firstPayload % unit) % unit)
+    guard padding <= slots[selected].totalBytes - Int(layout.alignedBytes) - 2 * pageSize
+    else { return nil }
     slots[selected].active = true
     slots[selected].payloadBytes = size
+    slots[selected].alignedBytes = Int(layout.alignedBytes)
+    slots[selected].alignment = alignment
+    slots[selected].paddingBytes = padding
     slots[selected].generation += 1
-    let payload = memory.baseAddress! + slots[selected].offset + pageSize
+    let payload = memory.baseAddress! + slots[selected].offset + padding + pageSize
     payload.initializeMemory(as: UInt8.self, repeating: 0, count: Int(layout.alignedBytes))
-    // Guard extents are zero-canaries in this logical model: the architecture
+    // Every non-payload byte is guard space in this logical model: alignment
+    // slack is as inaccessible as the explicit guard pages. The architecture
     // layer owns actual unmapping, while zeroing here lets validation detect
-    // any nonzero write into either guard region.
-    (payload - pageSize).initializeMemory(as: UInt8.self, repeating: 0, count: pageSize)
-    (payload + Int(layout.alignedBytes)).initializeMemory(
-      as: UInt8.self, repeating: 0, count: pageSize)
+    // any nonzero write anywhere outside the payload.
+    let extentStart = payload - pageSize - padding
+    let leadingBytes = pageSize + padding
+    extentStart.initializeMemory(as: UInt8.self, repeating: 0, count: leadingBytes)
+    let trailingStart = payload + Int(layout.alignedBytes)
+    let trailingBytes = slots[selected].totalBytes - padding - pageSize - Int(layout.alignedBytes)
+    trailingStart.initializeMemory(as: UInt8.self, repeating: 0, count: trailingBytes)
     if policy == .synchronousMTE {
       guard let randomTag else { return nil }
       if !slots[selected].tagged {
@@ -200,7 +218,7 @@ public struct LargeObjectAllocator: ~Copyable {
     guard value >= base else { return false }
     let displacement = Int(value - base)
     for i in slots.indices where slots[i].active {
-      if displacement == slots[i].offset + pageSize {
+      if displacement == slots[i].offset + slots[i].paddingBytes + pageSize {
         if policy == .synchronousMTE,
           !HeapTags.check(presented, expected: slots[i].tag, mode: .synchronousMTE)
         {
@@ -219,7 +237,7 @@ public struct LargeObjectAllocator: ~Copyable {
     guard value >= base else { return false }
     let displacement = Int(value - base)
     for i in slots.indices where slots[i].active {
-      if displacement == slots[i].offset + pageSize {
+      if displacement == slots[i].offset + slots[i].paddingBytes + pageSize {
         guard let payload = UnsafeMutableRawPointer(bitPattern: value) else { return false }
         if policy == .synchronousMTE {
           guard let randomTag,
@@ -230,7 +248,8 @@ public struct LargeObjectAllocator: ~Copyable {
           slots[i].pending = true
         }
         slots[i].active = false
-        payload.initializeMemory(as: UInt8.self, repeating: 0, count: slots[i].totalBytes - 2 * pageSize)
+        let extent = payload - pageSize - slots[i].paddingBytes
+        extent.initializeMemory(as: UInt8.self, repeating: 0, count: slots[i].totalBytes)
         return true
       }
     }
@@ -270,14 +289,19 @@ public struct LargeObjectAllocator: ~Copyable {
     guard value >= base else { return false }
     let displacement = Int(value - base)
     for i in slots.indices where slots[i].active {
-      if displacement == slots[i].offset + pageSize {
-        guard displacement >= pageSize, slots[i].totalBytes >= 2 * pageSize,
-          let leading = UnsafeMutableRawPointer(bitPattern: value - UInt(pageSize)),
+      if displacement == slots[i].offset + slots[i].paddingBytes + pageSize {
+        let padding = slots[i].paddingBytes
+        let leadingBytes = padding + pageSize
+        let trailingBytes = slots[i].totalBytes - padding - pageSize - slots[i].alignedBytes
+        guard displacement >= leadingBytes, trailingBytes >= pageSize,
+          let leading = UnsafeMutableRawPointer(bitPattern: value - UInt(leadingBytes)),
           let trailing = UnsafeMutableRawPointer(
-            bitPattern: value + UInt(slots[i].totalBytes - 2 * pageSize))
+            bitPattern: value + UInt(slots[i].alignedBytes))
         else { return false }
-        for byte in 0..<pageSize {
+        for byte in 0..<leadingBytes {
           if leading.load(fromByteOffset: byte, as: UInt8.self) != 0 { return false }
+        }
+        for byte in 0..<trailingBytes {
           if trailing.load(fromByteOffset: byte, as: UInt8.self) != 0 { return false }
         }
         return true

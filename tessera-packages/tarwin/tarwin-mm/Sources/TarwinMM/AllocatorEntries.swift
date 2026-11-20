@@ -160,7 +160,10 @@ public struct AllocatorObjectTable: ~Copyable {
     typeID: UInt64, job: UInt64, heap: inout HeapArena, cpu: Int,
     cache: inout PerCPUCaches, large: inout LargeObjectAllocator, context: AllocatorContext
   ) -> UnsafeMutableRawPointer? {
-    let useLarge = size > 65536
+    // Individually guarded mappings are mandatory above 64 KiB. They are
+    // also the backing for alignments the small-zone size classes cannot
+    // represent; alignments within that 64 KiB limit remain ordinary slabs.
+    let useLarge = size > 65536 || alignment > 65536
     guard let charge = chargeBytes(
       size: size, alignment: alignment, largeBacking: useLarge, largePageSize: large.pageSize)
     else { return nil }

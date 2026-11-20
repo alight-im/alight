@@ -336,6 +336,14 @@ public struct UserAddressSpace: ~Copyable {
       else { return false }
       populated += 1
     }
+    // Population alone is insufficient: one transparent large translation is
+    // one physical extent. The frame allocator normally supplies contiguous
+    // runs, while reclaim, decommit and recommit may fragment them; in that
+    // state the correct action is to retain base translations until a merge
+    // can recreate contiguity.
+    guard space.residentPhysicallyContiguous(
+      info.object, pageRange: firstPage..<(firstPage + pagesPerLarge))
+    else { return false }
     return canPromoteLargePage(
       architecture: architecture, kind: kind, mappingBase: info.base, mappingSize: info.size,
       largeBase: largeBase, populatedBytes: UInt64(populated) * pageSize,
@@ -616,23 +624,31 @@ public struct UserAddressSpace: ~Copyable {
   /// §13.13 process memory accounting for ProcessInfo production. mapped is
   /// the sum of active mapping extents, excluding guard pages because they
   /// own no object bytes; reservations are unmapped address space and count
-  /// in neither total. resident sums the object space's committed
-  /// classification over each mapping window, so a process total is exactly
-  /// the sum of the MappingInfo.committed values its mappings report.
+  /// in neither total. resident is private resident memory: clone-shared
+  /// frames belong to the object, not to this process's private footprint,
+  /// and duplicate mappings of one frame in this same address space are
+  /// counted once rather than once per virtual alias.
   public borrowing func mappedAndResidentBytes(
     objects: borrowing MemoryObjectSpace
   ) -> (mapped: UInt64, resident: UInt64) {
     var mapped: UInt64 = 0
-    var resident: UInt64 = 0
+    var residentPages = 0
     for i in mappings.indices where mappings[i].active {
       mapped = addCharge(mapped, b: mappings[i].size)
       let firstPage = Int(mappings[i].objectOffset / pageSize)
       let lastPage = Int((mappings[i].objectOffset + mappings[i].size) / pageSize)
-      if let bytes = objects.committedBytes(mappings[i].object, pageRange: firstPage..<lastPage) {
-        resident = addCharge(resident, b: bytes)
+      for page in firstPage..<lastPage {
+        if objects.claimPrivateResidentPageForFootprint(mappings[i].object, page: page) {
+          residentPages += 1
+        }
       }
     }
-    return (mapped, resident)
+    for i in mappings.indices where mappings[i].active {
+      let firstPage = Int(mappings[i].objectOffset / pageSize)
+      let lastPage = Int((mappings[i].objectOffset + mappings[i].size) / pageSize)
+      objects.clearFootprintMarks(mappings[i].object, pageRange: firstPage..<lastPage)
+    }
+    return (mapped, UInt64(residentPages) * pageSize)
   }
 
   /// Find a gap for the mapping and its guards at or above `floor`. The
