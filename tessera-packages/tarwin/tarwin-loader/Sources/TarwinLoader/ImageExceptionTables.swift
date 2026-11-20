@@ -248,6 +248,103 @@ private func executableLoadContains(
   return false
 }
 
+/// Validate that a CFI instruction stream decodes as DWARF call-frame
+/// operations inside `[at, end)`. Expression blocks are length-delimited and
+/// treated as opaque. `encoding` sizes `DW_CFA_set_loc` addresses.
+private func validCFIStream(
+  _ file: UnsafeRawBufferPointer, at: Int, end: Int, encoding: UInt8,
+  factor: UInt64 = 1, limit: UInt64? = nil
+) -> Bool {
+  var pos = at
+  var location = UInt64(0)
+  func advance(_ delta: UInt64) -> Bool {
+    if delta == 0 { return true }
+    let (product, overflowProduct) = delta.multipliedReportingOverflow(by: factor)
+    let (sum, overflowSum) = location.addingReportingOverflow(product)
+    guard !overflowProduct, !overflowSum else { return false }
+    location = sum
+    return limit.map { sum <= $0 } ?? true
+  }
+  func uleb() -> Bool {
+    var shift = 0
+    while pos < end {
+      let byte = file[pos]
+      pos += 1
+      guard shift < 64 else { return false }
+      shift += 7
+      if byte & 0x80 == 0 { return true }
+    }
+    return false
+  }
+  func bytes(_ count: Int) -> Bool {
+    guard pos + count <= end else { return false }
+    pos += count
+    return true
+  }
+  func block() -> Bool {
+    var length = 0
+    var shift = 0
+    while pos < end {
+      let byte = file[pos]
+      pos += 1
+      guard shift < 28 else { return false }
+      length |= Int(byte & 0x7f) << shift
+      shift += 7
+      if byte & 0x80 == 0 { return bytes(length) }
+    }
+    return false
+  }
+  func address() -> Bool {
+    if let size = ehFixedSize(encoding) { return bytes(size) }
+    return uleb()
+  }
+  while pos < end {
+    let opcode = file[pos]
+    pos += 1
+    if opcode & 0xc0 == 0x40 {
+      guard advance(UInt64(opcode & 0x3f)) else { return false }
+      continue
+    }
+    if opcode & 0xc0 == 0xc0 { continue }
+    if opcode & 0xc0 == 0x80 {
+      guard uleb() else { return false }
+      continue
+    }
+    switch opcode & 0x3f {
+    case 0x00, 0x0a, 0x0b, 0x2d:
+      break
+    case 0x01:
+      guard address() else { return false }
+    case 0x02:
+      guard bytes(1), advance(UInt64(file[pos - 1])) else { return false }
+    case 0x03:
+      guard bytes(2), advance(UInt64(file[pos - 2]) | UInt64(file[pos - 1]) << 8)
+      else { return false }
+    case 0x04:
+      guard bytes(4),
+        advance(
+          UInt64(file[pos - 4]) | UInt64(file[pos - 3]) << 8
+            | UInt64(file[pos - 2]) << 16 | UInt64(file[pos - 1]) << 24)
+      else { return false }
+    case 0x05, 0x09, 0x0c, 0x14:
+      guard uleb(), uleb() else { return false }
+    case 0x06, 0x07, 0x08, 0x0d, 0x0e:
+      guard uleb() else { return false }
+    case 0x0f:
+      guard block() else { return false }
+    case 0x10, 0x16:
+      guard uleb(), block() else { return false }
+    case 0x11, 0x12, 0x15:
+      guard uleb(), uleb() else { return false }
+    case 0x13:
+      guard uleb() else { return false }
+    default:
+      return false
+    }
+  }
+  return true
+}
+
 /// Inspect trap and unwind table sections without copying them.
 ///
 /// Section lookup requires ordinary production sections in non-writable,
@@ -274,6 +371,8 @@ public func inspectImageExceptionTables(
   if let section = unwindFrame, !containedInReadOnlyLoad(section, image: image, file: file) {
     return nil
   }
+  var tableTargets: [UInt64] = []
+  var fdeStarts: Set<UInt64> = []
   if let section = unwindIndex {
     let start = section.fileRange.lowerBound
     let end = section.fileRange.upperBound
@@ -327,6 +426,22 @@ public func inspectImageExceptionTables(
           guard ordered else { return nil }
         }
         previous = (location.value, location.signed)
+        if tableEncoding & 0x80 == 0 {
+          let application = tableEncoding & 0x70
+          var locationTarget: UInt64?
+          if application == 0x00 {
+            tableTargets.append(target.value)
+            locationTarget = location.value
+          } else if application == 0x10 {
+            tableTargets.append(
+              (section.imageAddress + UInt64(target.start - start)) &+ target.value)
+            locationTarget =
+              (section.imageAddress + UInt64(location.start - start)) &+ location.value
+          }
+          if let locationTarget, !executableLoadContains(image, file: file, rva: locationTarget) {
+            return nil
+          }
+        }
         pos = target.next
       }
       guard pos == end else { return nil }
@@ -336,7 +451,7 @@ public func inspectImageExceptionTables(
     var at = section.fileRange.lowerBound
     let end = section.fileRange.upperBound
     var cieStarts: Set<Int> = []
-    var cieEncodings: [Int: (encoding: UInt8, augmented: Bool, lsda: UInt8?)] = [:]
+    var cieEncodings: [Int: (encoding: UInt8, augmented: Bool, lsda: UInt8?, factor: UInt64)] = [:]
     while at < end {
       guard end - at >= 4 else { return nil }
       let length = Int(reader.u32(at))
@@ -372,7 +487,10 @@ public func inspectImageExceptionTables(
           guard augEnd < recordEnd,
             let afterCode = leb128End(augEnd + 1),
             let afterData = leb128End(afterCode),
-            let afterRegister = leb128End(afterData)
+            let afterRegister = leb128End(afterData),
+            let codeAlignment = decodeEHValue(
+              0x01, at: augEnd + 1, end: recordEnd, sectionStart: section.fileRange.lowerBound,
+              imageAddress: section.imageAddress, file: file)
           else { return nil }
           var fdeEncoding = UInt8(0)
           var lsdaEncoding: UInt8?
@@ -410,6 +528,20 @@ public func inspectImageExceptionTables(
                     file[pos], at: pos + 1, end: dataEnd, sectionStart: section.fileRange.lowerBound,
                     imageAddress: section.imageAddress, file: file)
                 else { return nil }
+                if file[pos] & 0x80 == 0 {
+                  let application = file[pos] & 0x70
+                  var target: UInt64?
+                  if application == 0x00 {
+                    target = personality.value
+                  } else if application == 0x10 {
+                    let fieldMemory = section.imageAddress
+                      + UInt64(personality.start - section.fileRange.lowerBound)
+                    target = fieldMemory &+ personality.value
+                  }
+                  if let target, !executableLoadContains(image, file: file, rva: target) {
+                    return nil
+                  }
+                }
                 pos = personality.next
               case 0x53, 0x54, 0x42, 0x47:
                 break
@@ -419,9 +551,24 @@ public func inspectImageExceptionTables(
               scan += 1
             }
           }
+          var instructions = afterRegister
+          if file[at + 9] == 0x7a, let dataStart = leb128End(afterRegister) {
+            var lengthEnd = afterRegister
+            var shift = 0
+            var augBytes = UInt64(0)
+            while lengthEnd < dataStart {
+              augBytes |= UInt64(file[lengthEnd] & 0x7f) << shift
+              shift += 7
+              lengthEnd += 1
+            }
+            instructions = dataStart + Int(augBytes)
+          }
+          guard validCFIStream(file, at: instructions, end: recordEnd, encoding: fdeEncoding)
+          else { return nil }
           cieStarts.insert(at)
-          cieEncodings[at] = (fdeEncoding, file[at + 9] == 0x7a, lsdaEncoding)
+          cieEncodings[at] = (fdeEncoding, file[at + 9] == 0x7a, lsdaEncoding, codeAlignment.value)
         } else {
+          fdeStarts.insert(section.imageAddress + UInt64(at - section.fileRange.lowerBound))
           let idPosition = at + 4
           let cieStart = idPosition - Int(identifier)
           guard UInt64(identifier) <= UInt64(idPosition - section.fileRange.lowerBound),
@@ -450,12 +597,14 @@ public func inspectImageExceptionTables(
               return nil
             }
           }
+          var instructions = range.next
           if cie.augmented {
             guard let dataLength = decodeEHValue(
               0x01, at: range.next, end: recordEnd, sectionStart: section.fileRange.lowerBound,
               imageAddress: section.imageAddress, file: file),
               dataLength.value <= UInt64(recordEnd - dataLength.next)
             else { return nil }
+            instructions = dataLength.next + Int(dataLength.value)
             if let lsdaByte = cie.lsda {
               let dataEnd = dataLength.next + Int(dataLength.value)
               guard let pointer = decodeEHValue(
@@ -518,22 +667,44 @@ public func inspectImageExceptionTables(
                     previousEnd = start.value &+ length.value
                     cursor = action.next
                   }
+                  var filterReferences = [UInt64]()
                   for _ in 0..<counts[1] {
                     guard let clause = sleb(cursor), let next = sleb(clause.next) else { return nil }
+                    let signed = Int64(bitPattern: clause.value)
+                    if signed > 0 {
+                      guard UInt64(signed) <= counts[2] else { return nil }
+                    } else if signed < 0 {
+                      filterReferences.append(UInt64(0 &- signed) - 1)
+                    }
                     cursor = next.next
                   }
                   for _ in 0..<counts[2] {
                     guard cursor + 8 <= sectionEnd else { return nil }
                     cursor += 8
                   }
+                  for index in filterReferences {
+                    guard index <= (UInt64.max - UInt64(cursor)) / 4 else { return nil }
+                    let entry = cursor + Int(index) * 4
+                    guard entry + 4 <= sectionEnd else { return nil }
+                    var rva = UInt64(0)
+                    for i in 0..<4 { rva |= UInt64(file[entry + i]) << UInt64(8 * i) }
+                    guard executableLoadContains(image, file: file, rva: rva) else { return nil }
+                  }
                 }
               }
             }
           }
+          guard validCFIStream(
+            file, at: instructions, end: recordEnd, encoding: cie.encoding,
+            factor: cie.factor == 0 ? 1 : cie.factor, limit: range.value)
+          else { return nil }
         }
         at += 4 + length
       }
     }
+  }
+  for target in tableTargets where !fdeStarts.contains(target) {
+    return nil
   }
   if let section = lsda, !containedInReadOnlyLoad(section, image: image, file: file) {
     return nil
