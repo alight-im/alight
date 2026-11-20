@@ -80,6 +80,15 @@ final class ChannelQueueTests: XCTestCase {
   func testProductionSchedulerDirectRoundTripDonatesAndSwitchesBack() {
     let pair = Pair()
     withPair { q, _ in
+      let serviceHead = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+      serviceHead.initialize(
+        to: ObjectHeader(
+          source: KoidSource(), ownerJob: 1, kind: TarwinKind.service, maximumRights: 0)!)
+      defer {
+        XCTAssertEqual(serviceHead.pointee.release(), .destroy)
+        serviceHead.deinitialize(count: 1)
+        serviceHead.deallocate()
+      }
       var cpu = BootstrapCPU(now: 0, identity: 1)
       XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.background))
       XCTAssertTrue(cpu.create(id: 2, qos: SchedClass.interactive))
@@ -105,7 +114,8 @@ final class ChannelQueueTests: XCTestCase {
           names: .init(rebasing: names[i * 4..<(i + 1) * 4]), size: sizes.baseAddress! + i,
           table: table)
       }
-      guard let wait = q.waitForRequest(at: .b, into: area(1, pair.dst), cpu: &cpu, now: 0)
+      guard let service = ServiceEnd(object: .init(serviceHead), pair: q, end: .b),
+        let wait = q.waitForRequest(service: service, into: area(1, pair.dst), cpu: &cpu, now: 0)
       else { return XCTFail() }
       XCTAssertTrue(cpu.wake(2, now: 0))
       XCTAssertEqual(cpu.select(now: 0), 2)
@@ -114,7 +124,7 @@ final class ChannelQueueTests: XCTestCase {
       let noNames = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
       [UInt8](repeating: 29, count: 64).withUnsafeBytes { message in
         pending = q.directCall(
-          from: .a, waiting: wait, transaction: 7, deadline: 20, now: 1, cpu: &cpu,
+          service: service, from: .a, waiting: wait, transaction: 7, deadline: 20, now: 1, cpu: &cpu,
           message: ServiceMessage(bytes: message, names: noNames), replyTo: area(0, pair.src),
           sender: &pair.src, receiver: &pair.dst, invalidate: { _ in XCTFail() })
       }
@@ -372,6 +382,100 @@ final class ChannelQueueTests: XCTestCase {
       }
     }
   }
+  func testServiceObjectIsSchedulerIdentityWhileEndpointOwnsPeerClose() {
+    let pair = Pair()
+    withPair { q, heads in
+      let serviceHead = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+      serviceHead.initialize(
+        to: ObjectHeader(
+          source: KoidSource(), ownerJob: 1, kind: TarwinKind.service, maximumRights: 0)!)
+      defer {
+        XCTAssertEqual(serviceHead.pointee.release(), .destroy)
+        serviceHead.deinitialize(count: 1)
+        serviceHead.deallocate()
+      }
+      XCTAssertNil(ServiceEnd(object: .init(heads), pair: q, end: .b))
+      guard let service = ServiceEnd(object: .init(serviceHead), pair: q, end: .b) else {
+        return XCTFail("service binding failed")
+      }
+      XCTAssertTrue(service.bound(to: q))
+      XCTAssertEqual(service.endpoint, q.endpointKoid(.b))
+      XCTAssertNotEqual(service.service, q.endpointKoid(.b))
+
+      var cpu = DirectSwitchHarness(now: 0, identity: 1)
+      XCTAssertTrue(cpu.create(id: 1, qos: 1))
+      XCTAssertTrue(cpu.create(id: 2, qos: 5))
+      XCTAssertTrue(cpu.wake(1, now: 0))
+      XCTAssertEqual(cpu.select(now: 0), 1)
+      let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 256, alignment: 8)
+      let names = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 8)
+      let size = UnsafeMutableBufferPointer<ChannelSize>.allocate(capacity: 2)
+      bytes.initializeMemory(as: UInt8.self, repeating: 0)
+      names.initialize(repeating: 0)
+      size.initialize(repeating: ChannelSize())
+      defer {
+        bytes.deallocate()
+        names.deinitialize()
+        names.deallocate()
+        size.deinitialize()
+        size.deallocate()
+      }
+      func area(_ i: Int, _ table: borrowing HandleTable) -> ServiceArea {
+        ServiceArea(
+          bytes: .init(rebasing: bytes[i * 128..<(i + 1) * 128]),
+          names: .init(rebasing: names[i * 4..<(i + 1) * 4]), size: size.baseAddress! + i,
+          table: table)
+      }
+      let server = area(1, pair.dst)
+      let client = area(0, pair.src)
+      guard let wait = q.waitForRequest(service: service, into: server, cpu: &cpu, now: 0) else {
+        return XCTFail("service receive did not park")
+      }
+      XCTAssertEqual(cpu.waitedService, service.service)
+      XCTAssertTrue(cpu.wake(2, now: 0))
+      XCTAssertEqual(cpu.select(now: 0), 2)
+      let emptyBytes = UnsafeRawBufferPointer(start: nil, count: 0)
+      let emptyNames = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
+      let empty = ServiceMessage(bytes: emptyBytes, names: emptyNames)
+      XCTAssertTrue(
+        q.directCall(
+          service: service, from: .b, waiting: wait, transaction: 1, deadline: .max, now: 1,
+          cpu: &cpu, message: empty, replyTo: client, sender: &pair.src, receiver: &pair.dst,
+          invalidate: { _ in XCTFail() }) == nil)
+      guard var call = q.directCall(
+        service: service, from: .a, waiting: wait, transaction: 1, deadline: .max, now: 1,
+        cpu: &cpu, message: empty, replyTo: client, sender: &pair.src, receiver: &pair.dst,
+        invalidate: { _ in XCTFail() })
+      else { return XCTFail("direct service call failed") }
+      XCTAssertNil(q.peek(at: .b))
+      XCTAssertEqual(cpu.running, 1)
+      XCTAssertEqual(cpu.charging, 2)
+      XCTAssertTrue(
+        call.reply(
+          transaction: 1, channel: q, now: 2, cpu: &cpu, message: empty,
+          sender: &pair.dst, receiver: &pair.src, invalidate: { _ in XCTFail() }))
+      XCTAssertEqual(call.state, .replied)
+      XCTAssertEqual(cpu.running, 2)
+
+      XCTAssertTrue(cpu.sleepRunning(now: 3))
+      XCTAssertEqual(cpu.select(now: 3), 1)
+      guard let secondWait = q.waitForRequest(service: service, into: server, cpu: &cpu, now: 3),
+        cpu.wake(2, now: 3), cpu.select(now: 3) == 2,
+        var second = q.directCall(
+          service: service, from: .a, waiting: secondWait, transaction: 2, deadline: .max,
+          now: 3, cpu: &cpu, message: empty, replyTo: client, sender: &pair.src,
+          receiver: &pair.dst, invalidate: { _ in XCTFail() })
+      else { return XCTFail("second direct service call failed") }
+      q.close(.b, retire: { _ in XCTFail() }, notify: { _ in })
+      XCTAssertFalse(
+        second.reply(
+          transaction: 2, channel: q, now: 4, cpu: &cpu, message: empty,
+          sender: &pair.dst, receiver: &pair.src, invalidate: { _ in XCTFail() }))
+      XCTAssertEqual(second.state, .peerClosed)
+      XCTAssertEqual(cpu.running, 2)
+    }
+  }
+
   func testFifoWrapBackpressureAndPeerDeath() {
     let p = Pair()
     XCTAssertEqual(p.read(8, 0).0, .shouldWait)
