@@ -57,6 +57,9 @@ public struct MappingRecord {
   fileprivate var executeRight = false
   fileprivate var guardBefore: UInt64 = 0
   fileprivate var guardAfter: UInt64 = 0
+  /// Serialized range-operation scratch. Zero outside the operation; the
+  /// fixed record itself carries the mark so range splitting never allocates.
+  fileprivate var rangeMark: UInt8 = 0
   public init() {}
 }
 
@@ -368,18 +371,42 @@ public struct UserAddressSpace: ~Copyable {
     return count
   }
 
-  /// Every mapping overlapping [base, base+size), as slot indices in base
-  /// order. Only the first and last can be partially covered.
-  private func overlapping(_ base: UInt64, size: UInt64) -> [Int] {
-    var result: [Int] = []
+  /// Mark every mapping overlapping [base, base+size) in its fixed record.
+  /// The operation is serialized and clears each mark before transforming the
+  /// record, so this supplies hit storage without a heap-allocated slot list.
+  private func markOverlapping(_ base: UInt64, size: UInt64) -> Int {
     let end = base + size
-    for i in mappings.indices where mappings[i].active {
+    var count = 0
+    for i in mappings.indices {
+      mappings[i].rangeMark = 0
+      guard mappings[i].active else { continue }
       if base < mappings[i].base + mappings[i].size && end > mappings[i].base {
-        result.append(i)
+        mappings[i].rangeMark = 1
+        count += 1
       }
     }
-    result.sort { mappings[$0].base < mappings[$1].base }
-    return result
+    return count
+  }
+
+  private func clearRangeMarks() {
+    for i in mappings.indices { mappings[i].rangeMark = 0 }
+  }
+
+  /// Bytes of [base, base+size) covered by mappings. Mappings cannot overlap
+  /// one another, so a sum exact to `size` proves contiguous coverage without
+  /// sorting their records by address.
+  private func coveredBytes(_ base: UInt64, size: UInt64) -> UInt64? {
+    let end = base + size
+    var covered: UInt64 = 0
+    for i in mappings.indices where mappings[i].active {
+      let start = max(base, mappings[i].base)
+      let finish = min(end, mappings[i].base + mappings[i].size)
+      guard start < finish else { continue }
+      let (sum, overflow) = covered.addingReportingOverflow(finish - start)
+      guard !overflow else { return nil }
+      covered = sum
+    }
+    return covered
   }
 
   /// Split the mapping in slot at the interior boundary `at`, keeping the
@@ -392,6 +419,7 @@ public struct UserAddressSpace: ~Copyable {
       let tail = mappings.indices.first(where: { !mappings[$0].active })
     else { return nil }
     mappings[tail] = mappings[slot]
+    mappings[tail].rangeMark = 0
     mappings[tail].base = boundary
     mappings[tail].size = mappings[slot].size - headLength
     mappings[tail].objectOffset = mappings[slot].objectOffset + headLength
@@ -413,30 +441,48 @@ public struct UserAddressSpace: ~Copyable {
     guard size != 0, alignedTo(base, alignment: pageSize), alignedTo(size, alignment: pageSize),
       validExtent(base, length: size)
     else { return false }
-    let hits = overlapping(base, size: size)
-    if hits.isEmpty { return true }
+    let hitCount = markOverlapping(base, size: size)
+    if hitCount == 0 { return true }
     let end = base + size
     // A straddling mapping (both edges inside) needs two records: the
     // existing slot plus two free slots. Interior-edge mappings need one.
     var extra = 0
-    for slot in hits {
+    for slot in mappings.indices where mappings[slot].active && mappings[slot].rangeMark != 0 {
       let m = mappings[slot]
       let coversHead = m.base < base
       let coversTail = m.base + m.size > end
       if coversHead && coversTail { extra += 2 }
       else if coversHead || coversTail { extra += 1 }
     }
-    guard extra <= freeMappingSlots() else { return false }
-    // Split straddlers and edge mappings first so removal is exact.
-    for slot in overlapping(base, size: size) {
-      guard mappings[slot].active else { continue }
-      if mappings[slot].base < base && mappings[slot].base + mappings[slot].size > end {
-        guard let tailSlot = splitMapping(slot, at: base) else { return false }
-        guard splitMapping(tailSlot, at: end) != nil else { return false }
-      } else if mappings[slot].base < base {
-        guard splitMapping(slot, at: base) != nil else { return false }
-      } else if mappings[slot].base + mappings[slot].size > end {
-        guard splitMapping(slot, at: end) != nil else { return false }
+    guard extra <= freeMappingSlots() else {
+      clearRangeMarks()
+      return false
+    }
+    // Split straddlers and edge mappings first so removal is exact. Marks are
+    // cleared before splitting because the new fragments must not be mistaken
+    // for additional original hits when their slots appear later in the table.
+    for slot in mappings.indices {
+      guard mappings[slot].active, mappings[slot].rangeMark != 0 else { continue }
+      let originalBase = mappings[slot].base
+      let originalEnd = mappings[slot].base + mappings[slot].size
+      mappings[slot].rangeMark = 0
+      if originalBase < base && originalEnd > end {
+        guard let tailSlot = splitMapping(slot, at: base),
+          splitMapping(tailSlot, at: end) != nil
+        else {
+          clearRangeMarks()
+          return false
+        }
+      } else if originalBase < base {
+        guard splitMapping(slot, at: base) != nil else {
+          clearRangeMarks()
+          return false
+        }
+      } else if originalEnd > end {
+        guard splitMapping(slot, at: end) != nil else {
+          clearRangeMarks()
+          return false
+        }
       }
     }
     for slot in mappings.indices where mappings[slot].active {
@@ -454,44 +500,50 @@ public struct UserAddressSpace: ~Copyable {
       validExtent(base, length: size)
     else { return false }
     let end = base + size
-    var free: [Int] = []
-    var whole: [Int] = []
-    var edges: [Int] = []
-    var splits: [Int] = []
+    var inactive = 0
+    var whole = 0
+    var splits = 0
     for i in reservations.indices {
       let reservation = reservations[i]
       if !reservation.active {
-        free.append(i)
+        inactive += 1
         continue
       }
       let reservationEnd = reservation.base + reservation.size
       guard base < reservationEnd && end > reservation.base else { continue }
       if base <= reservation.base && end >= reservationEnd {
-        whole.append(i)
+        whole += 1
       } else if reservation.base < base && reservationEnd > end {
-        splits.append(i)
-      } else {
-        edges.append(i)
+        splits += 1
       }
     }
-    free.append(contentsOf: whole)
-    guard splits.count <= free.count, unmapRange(base: base, size: size) else { return false }
-    for i in whole { reservations[i] = ReservationRecord() }
-    for i in edges {
+    // Split reservations need one fresh record each. Completely covered
+    // reservations become fresh records before any split is consumed, so the
+    // capacity check is exact regardless of their order in the fixed table.
+    guard splits <= inactive + whole, unmapRange(base: base, size: size) else { return false }
+    for i in reservations.indices where reservations[i].active {
       let reservationEnd = reservations[i].base + reservations[i].size
-      if reservations[i].base < base {
+      if base <= reservations[i].base && end >= reservationEnd {
+        reservations[i] = ReservationRecord()
+      }
+    }
+    for i in reservations.indices {
+      guard reservations[i].active else { continue }
+      let reservationEnd = reservations[i].base + reservations[i].size
+      guard base < reservationEnd && end > reservations[i].base else { continue }
+      if reservations[i].base < base && reservationEnd > end {
+        guard let tail = reservations.indices.first(where: { !reservations[$0].active })
+        else { return false }
+        reservations[tail].active = true
+        reservations[tail].base = end
+        reservations[tail].size = reservationEnd - end
+        reservations[i].size = base - reservations[i].base
+      } else if reservations[i].base < base {
         reservations[i].size = base - reservations[i].base
       } else {
         reservations[i].base = end
         reservations[i].size = reservationEnd - end
       }
-    }
-    for (i, tail) in zip(splits, free) {
-      let reservationEnd = reservations[i].base + reservations[i].size
-      reservations[tail].active = true
-      reservations[tail].base = end
-      reservations[tail].size = reservationEnd - end
-      reservations[i].size = base - reservations[i].base
     }
     return true
   }
@@ -523,17 +575,16 @@ public struct UserAddressSpace: ~Copyable {
       validExtent(base, length: size)
     else { return false }
     let end = base + size
-    let hits = overlapping(base, size: size)
+    let hitCount = markOverlapping(base, size: size)
     // The whole range must be covered: protecting an unmapped page is never
-    // a silent partial success.
-    var cursor = base
-    for slot in hits {
-      guard mappings[slot].base <= cursor else { return false }
-      cursor = max(cursor, mappings[slot].base + mappings[slot].size)
+    // a silent partial success. Non-overlapping mappings make the exact byte
+    // sum equivalent to contiguous coverage, without sorting or allocating.
+    guard hitCount != 0, coveredBytes(base, size: size) == size else {
+      clearRangeMarks()
+      return false
     }
-    guard cursor >= end, !hits.isEmpty else { return false }
     var extra = 0
-    for slot in hits {
+    for slot in mappings.indices where mappings[slot].active && mappings[slot].rangeMark != 0 {
       let m = mappings[slot]
       let coversHead = m.base < base
       let coversTail = m.base + m.size > end
@@ -546,24 +597,41 @@ public struct UserAddressSpace: ~Copyable {
         size: overlapEnd - overlapStart,
         protection: protection, readRight: m.readRight,
         writeRight: m.writeRight, executeRight: m.executeRight)
-      else { return false }
-    }
-    guard extra <= freeMappingSlots() else { return false }
-    for slot in overlapping(base, size: size) {
-      guard mappings[slot].active else { continue }
-      if mappings[slot].base < base && mappings[slot].base + mappings[slot].size > end {
-        guard let tailSlot = splitMapping(slot, at: base) else { return false }
-        guard splitMapping(tailSlot, at: end) != nil else { return false }
-      } else if mappings[slot].base < base {
-        guard splitMapping(slot, at: base) != nil else { return false }
-      } else if mappings[slot].base + mappings[slot].size > end {
-        guard splitMapping(slot, at: end) != nil else { return false }
+      else {
+        clearRangeMarks()
+        return false
       }
     }
-    for slot in overlapping(base, size: size) {
-      if mappings[slot].active && mappings[slot].base >= base
-        && mappings[slot].base + mappings[slot].size <= end
-      {
+    guard extra <= freeMappingSlots() else {
+      clearRangeMarks()
+      return false
+    }
+    for slot in mappings.indices {
+      guard mappings[slot].active, mappings[slot].rangeMark != 0 else { continue }
+      let originalBase = mappings[slot].base
+      let originalEnd = mappings[slot].base + mappings[slot].size
+      mappings[slot].rangeMark = 0
+      if originalBase < base && originalEnd > end {
+        guard let tailSlot = splitMapping(slot, at: base),
+          splitMapping(tailSlot, at: end) != nil
+        else {
+          clearRangeMarks()
+          return false
+        }
+      } else if originalBase < base {
+        guard splitMapping(slot, at: base) != nil else {
+          clearRangeMarks()
+          return false
+        }
+      } else if originalEnd > end {
+        guard splitMapping(slot, at: end) != nil else {
+          clearRangeMarks()
+          return false
+        }
+      }
+    }
+    for slot in mappings.indices where mappings[slot].active {
+      if mappings[slot].base >= base && mappings[slot].base + mappings[slot].size <= end {
         mappings[slot].protection = protection
       }
     }
