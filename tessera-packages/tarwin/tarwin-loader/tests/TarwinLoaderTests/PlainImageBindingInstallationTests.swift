@@ -94,7 +94,7 @@ final class PlainImageBindingInstallationTests: XCTestCase {
         guard let directory = inspectLoaderRecords(sectionBytes, addressLimit: 4096) else {
           return false
         }
-        var imports: [UInt64] = [0x5000]
+        let imports: [UInt64] = [0x5000]
         let runtime = [ResolvedRuntimeBinding(identifier: 7, address: 0x6000)]
         let trusted = compositionLE(0, 2)
         var dispatchScratch = [UInt8](repeating: 0, count: 16)
