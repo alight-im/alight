@@ -153,6 +153,7 @@ private func validCertificateName(_ bytes: UnsafeRawBufferPointer, _ range: Rang
 /// Parsing borrows the input and allocates no storage.
 public struct X509Certificate {
   public let tbs: Range<Int>
+  public let serial: Range<Int>
   public let signatureAlgorithm: Range<Int>
   public let signature: Range<Int>
   public let issuer: Range<Int>
@@ -249,6 +250,7 @@ public struct X509Certificate {
     }
 
     self.tbs = tbsElement.encoded
+    self.serial = serial.content
     signatureAlgorithm = outerAlgorithm.encoded
     signature = outerSignature.content.lowerBound + 1..<outerSignature.content.upperBound
     self.issuer = issuer.encoded
