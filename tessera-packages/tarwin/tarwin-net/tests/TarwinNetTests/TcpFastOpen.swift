@@ -190,6 +190,58 @@ final class TcpFastOpenHandshakeTests: XCTestCase {
     XCTAssertEqual(connection.state, .established)
   }
 
+  func testValidCookieAllowsServerDataBeforeFinalAck() {
+    let authority = authority()
+    var l = listener(authority)
+    let cookie = authority.issue(client: path().remote, at: 100)!
+    var emitted: [TcpSegment] = []
+    guard case .established(var connection) = input(
+      &l, syn(500, [1, 2, 3], cookie: cookie), emitted: &emitted)
+    else { return XCTFail() }
+
+    XCTAssertEqual(connection.write([9, 8][...], at: 101) { wire in
+      emitted.append(tcpSegment(wire)!)
+      return true
+    }, 2)
+    guard let data = emitted.last else { return XCTFail("no early server data") }
+    XCTAssertEqual(data.sequence, 78)
+    XCTAssertEqual(Array(data.payload), [9, 8])
+    XCTAssertEqual(data.flags & 0x3f, 0x18)
+    XCTAssertTrue(connection.outputStateAllowed)
+
+    // A client that has not yet received that data may still complete the
+    // handshake by acknowledging only the SYN. The data flight remains
+    // outstanding and retransmits under ordinary TCP reliability.
+    let completion = tcpSegment(wire(504, [], flags: 16, ack: 78))!
+    XCTAssertTrue(connection.input(completion, at: 102, admit: { _ in true }))
+    XCTAssertEqual(connection.state, .established)
+    guard let deadline = connection.nextDeadline else { return XCTFail("no data retransmission timer") }
+    XCTAssertTrue(connection.pump(at: deadline) { wire in
+      emitted.append(tcpSegment(wire)!)
+      return true
+    })
+    XCTAssertEqual(emitted.last.map { Array($0.payload) }, [9, 8])
+  }
+
+  func testValidCookieFinalAckCanSettleEarlyServerData() {
+    let authority = authority()
+    var l = listener(authority)
+    let cookie = authority.issue(client: path().remote, at: 100)!
+    var emitted: [TcpSegment] = []
+    guard case .established(var connection) = input(
+      &l, syn(500, [1, 2, 3], cookie: cookie), emitted: &emitted)
+    else { return XCTFail() }
+    XCTAssertEqual(connection.write([9, 8][...], at: 101) { wire in
+      emitted.append(tcpSegment(wire)!)
+      return true
+    }, 2)
+
+    let completion = tcpSegment(wire(504, [], flags: 16, ack: 80))!
+    XCTAssertTrue(connection.input(completion, at: 102, admit: { _ in true }))
+    XCTAssertEqual(connection.state, .established)
+    XCTAssertNil(connection.nextDeadline)
+  }
+
   func testInvalidOrAbsentCookieDropsSynDataForPostHandshakeRetransmission() {
     for useInvalidCookie in [false, true] {
       let authority = authority()

@@ -60,7 +60,7 @@ public struct EndpointSend: ~Copyable {
       error = 25
     } else if state == .reset {
       error = 61
-    } else if stream.connection.writeShut || (state != .established && state != .closeWait) {
+    } else if stream.connection.writeShut || !stream.connection.outputStateAllowed {
       error = 27
     } else {
       error = 0
