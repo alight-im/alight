@@ -5,6 +5,12 @@ import TarwinObject
 import TarwinSyscall
 import XCTest
 
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
 private struct EnterWork: PortRingWork {
   var captured = 0
   mutating func capture(
@@ -190,6 +196,57 @@ final class PortEnterCallsTests: XCTestCase {
     XCTAssertEqual(
       ringless.entry.pollRing(process: 22, table: &ringless.table, now: 2, work: &ringless.work),
       .error(10))
+    f.entry.withQueue(notify: { _ in }) { $0.close() }
+    XCTAssertEqual(
+      f.entry.pollRing(process: 22, table: &f.table, now: 3, work: &f.work), .error(2))
+  }
+
+  private static func nanoseconds() -> UInt64 {
+    var ts = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &ts)
+    return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
+  }
+
+  /// One operation is a dedicated-CPU ring polling turn that consumes one
+  /// submission. The ring cursors advance for the whole run; a backward scan,
+  /// handle authorization or waiter enrollment would show up in later batches.
+  func testDedicatedPollingTurnCostDoesNotGrowAtScale() {
+    let (f, m) = fixture()
+    defer { withExtendedLifetime(m) {} }
+    var record = RingRecord()
+    record.words[0] = 91
+    for index in 0..<16 {
+      m.cells[1024 + index].store(record.words[index], ordering: .relaxed)
+    }
+    let iterations = 4000
+    let batch = 500
+    var batchTimes: [UInt64] = []
+    var failures = 0
+    var start = Self.nanoseconds()
+    for iteration in 0..<iterations {
+      m.cells[16].store(UInt32(iteration + 1), ordering: .releasing)
+      if f.entry.pollRing(process: 22, table: &f.table, now: UInt64(iteration), work: &f.work)
+        != .wouldSleep
+      { failures &+= 1 }
+      if (iteration + 1) % batch == 0 {
+        let end = Self.nanoseconds()
+        batchTimes.append(end - start)
+        start = end
+      }
+    }
+    XCTAssertEqual(failures, 0)
+    XCTAssertEqual(f.work.captured, iterations)
+    XCTAssertEqual(batchTimes.count, iterations / batch)
+    guard let first = batchTimes.first, let last = batchTimes.last else { return }
+    let perTurn = Double(last) / Double(batch)
+    print("dedicated port-ring poll: \(perTurn) ns per submission-consuming turn")
+    print("dedicated port-ring poll batch times (ns per \(batch)): \(batchTimes)")
+    XCTAssertLessThanOrEqual(
+      last, first * 3,
+      "polling cost grew from \(first) to \(last) ns per batch over \(iterations) iterations")
+    XCTAssertLessThan(
+      perTurn, 200_000,
+      "polling turn cost \(perTurn) ns exceeds the constant-time bound for the state machine")
   }
 
   func testParkingTimeoutCancelAndWake() {

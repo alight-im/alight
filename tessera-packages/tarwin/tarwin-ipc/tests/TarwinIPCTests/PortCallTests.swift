@@ -114,6 +114,8 @@ final class PortCallTests: XCTestCase {
 
     XCTAssertFalse(f.entry.initializeFreshRing(process: 0, memory: raw, count: count, stride: stride))
     XCTAssertEqual(raw[0], 0xa5)
+    XCTAssertFalse(f.entry.initializeFreshRing(process: 22, memory: raw, count: count, stride: 128))
+    XCTAssertEqual(raw[0], 0xa5)
     XCTAssertTrue(f.entry.initializeFreshRing(process: 22, memory: raw, count: count, stride: stride))
     let cells = UnsafeMutableBufferPointer<Atomic<UInt32>>(
       start: raw.baseAddress!.bindMemory(to: Atomic<UInt32>.self, capacity: byteCount / 4),

@@ -3,6 +3,39 @@ import TarwinIPCChannels
 import TarwinObject
 import XCTest
 
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
+private func bindingLookupNanoseconds() -> UInt64 {
+  var ts = timespec()
+  clock_gettime(CLOCK_MONOTONIC, &ts)
+  return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
+}
+
+/// Best-of repeated lookup batches. The checksum makes every result live;
+/// only the best batch is compared so host scheduling noise cannot make a
+/// fixed hash-chain lookup look like slot-order growth.
+private func measureBindingLookup(
+  table: borrowing ServiceBindingTable, endpoint: UInt64,
+  pair: borrowing ChannelPair, end: ChannelEnd, iterations: Int = 2_048
+) -> (best: UInt64, checksum: UInt64) {
+  var best = UInt64.max
+  var checksum: UInt64 = 0
+  for _ in 0..<9 {
+    let start = bindingLookupNanoseconds()
+    for _ in 0..<iterations {
+      if let service = table.binding(endpoint: endpoint, pair: pair, end: end) {
+        checksum &+= service.service
+      }
+    }
+    best = min(best, bindingLookupNanoseconds() - start)
+  }
+  return (best, checksum)
+}
+
 private final class ServiceBindingChannelFixture {
   let heads = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 2)
   let lengths = UnsafeMutableBufferPointer<ChannelSize>.allocate(capacity: 2)
@@ -146,6 +179,78 @@ final class ServiceBindingTests: XCTestCase {
       XCTAssertEqual(table.unbindPair(channel.pair), 2)
       XCTAssertEqual(table.count, 0)
       XCTAssertEqual(table.unbindPair(channel.pair), 0)
+    }
+  }
+
+  func testHashChainsUnlinkAndReuseSlotsExactly() {
+    let ids = KoidSource()
+    let channels = (0..<24).map { _ in ServiceBindingChannelFixture(source: ids) }
+    withServiceBindings(capacity: 24) { table in
+      var endpoints: [UInt64] = []
+      for channel in channels {
+        guard case .bound(let service) = table.bind(
+          source: ids, ownerJob: 7, pair: channel.pair, end: .b)
+        else { return XCTFail("service binding failed") }
+        endpoints.append(service.endpoint)
+      }
+      XCTAssertEqual(table.count, 24)
+      for index in stride(from: 1, to: endpoints.count, by: 2) {
+        guard case .unbound = table.unbind(endpoint: endpoints[index]) else {
+          return XCTFail("live binding did not unbind")
+        }
+      }
+      XCTAssertEqual(table.count, 12)
+      for index in endpoints.indices {
+        let found = table.binding(endpoint: endpoints[index], pair: channels[index].pair, end: .b)
+        if index.isMultiple(of: 2) { XCTAssertNotNil(found) } else { XCTAssertNil(found) }
+      }
+      for index in stride(from: 1, to: endpoints.count, by: 2) {
+        guard case .bound = table.bind(
+          source: ids, ownerJob: 7, pair: channels[index].pair, end: .b)
+        else { return XCTFail("unbound service slot was not reusable") }
+      }
+      XCTAssertEqual(table.count, 24)
+      for index in endpoints.indices {
+        XCTAssertNotNil(
+          table.binding(endpoint: endpoints[index], pair: channels[index].pair, end: .b))
+      }
+    }
+  }
+
+  /// Repository performance rule: resolving a Service binding must not cost
+  /// more because unrelated bindings occupy lower slots. The two targets are
+  /// the 32nd and 256th bindings; a slot-order scan is roughly eight times as
+  /// much work for the late target, while the exact hash chain is fixed.
+  func testLookupCostDoesNotGrowWithBindingPosition() {
+    let ids = KoidSource()
+    let capacity = 256
+    let channels = (0..<capacity).map { _ in ServiceBindingChannelFixture(source: ids) }
+    withServiceBindings(capacity: capacity) { table in
+      var endpoints = [UInt64](repeating: 0, count: capacity)
+      for index in 0..<32 {
+        guard case .bound(let service) = table.bind(
+          source: ids, ownerJob: 7, pair: channels[index].pair, end: .b)
+        else { return XCTFail("early service binding failed") }
+        endpoints[index] = service.endpoint
+      }
+      let early = measureBindingLookup(
+        table: table, endpoint: endpoints[31], pair: channels[31].pair, end: .b)
+      for index in 32..<capacity {
+        guard case .bound(let service) = table.bind(
+          source: ids, ownerJob: 7, pair: channels[index].pair, end: .b)
+        else { return XCTFail("late service binding failed") }
+        endpoints[index] = service.endpoint
+      }
+      let late = measureBindingLookup(
+        table: table, endpoint: endpoints[capacity - 1], pair: channels[capacity - 1].pair, end: .b)
+      XCTAssertNotEqual(early.checksum, 0)
+      XCTAssertNotEqual(late.checksum, 0)
+      print(
+        "service-binding lookup best batches: position 32 \(early.best) ns, "
+          + "position 256 \(late.best) ns")
+      XCTAssertLessThan(
+        late.best, max(early.best * 3, 1),
+        "binding lookup grew from \(early.best) ns at position 32 to \(late.best) ns at position 256")
     }
   }
 }

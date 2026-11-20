@@ -55,7 +55,7 @@ public struct PortObject: ~Copyable {
   ) -> Bool {
     // Prove that the port can accept a binding before touching memory; a
     // failure must not erase bytes that composition may already have shared.
-    guard process != 0, !published, !queue.closed, rings == nil,
+    guard process != 0, stride == 64, !published, !queue.closed, rings == nil,
       let mapping = RingMapping(initializing: memory, count: count, stride: stride)
     else { return false }
     return bindFreshRing(process: process, words: mapping.storage)
@@ -87,6 +87,7 @@ public struct PortObject: ~Copyable {
   public mutating func pollRing<W: PortRingWork & ~Copyable>(
     process: UInt64, table: inout HandleTable, now: UInt64, work: inout W
   ) -> PortEnterDecision {
+    guard !queue.closed else { return .error(2) }
     guard rings != nil else { return .error(10) }
     guard rings?.owner == process else { return .error(4) }
     defer { recordReadiness { work.portEvent($0) } }

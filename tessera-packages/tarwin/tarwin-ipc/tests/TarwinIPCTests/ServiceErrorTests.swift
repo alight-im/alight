@@ -1,0 +1,73 @@
+import TarwinIPC
+import XCTest
+
+private func serviceMessage(
+  transaction: UInt64 = 0x0102_0304_0506_0708,
+  messageFlags: UInt32 = 3,
+  body: [UInt8]
+) -> [UInt8] {
+  var bytes = [UInt8](repeating: 0, count: 24) + body
+  for index in 0..<8 { bytes[index] = UInt8(truncatingIfNeeded: transaction >> (index * 8)) }
+  for index in 0..<4 { bytes[16 + index] = UInt8(truncatingIfNeeded: messageFlags >> (index * 8)) }
+  return bytes
+}
+
+private func errorBody(
+  code: UInt32 = 27, subsystem: UInt16 = 6, flags: UInt16 = 5, detail: UInt64 = 0x8877_6655_4433_2211
+) -> [UInt8] {
+  var body = [UInt8](repeating: 0, count: 16)
+  for index in 0..<4 { body[index] = UInt8(truncatingIfNeeded: code >> (index * 8)) }
+  body[4] = UInt8(truncatingIfNeeded: subsystem)
+  body[5] = UInt8(truncatingIfNeeded: subsystem >> 8)
+  body[6] = UInt8(truncatingIfNeeded: flags)
+  body[7] = UInt8(truncatingIfNeeded: flags >> 8)
+  for index in 0..<8 { body[8 + index] = UInt8(truncatingIfNeeded: detail >> (index * 8)) }
+  return body
+}
+
+final class ServiceErrorTests: XCTestCase {
+  func testWellFormedErrorReplyDecodesLittleEndianFieldsExactly() {
+    serviceMessage(body: errorBody()).withUnsafeBytes { bytes in
+      XCTAssertEqual(
+        serviceResponseError(bytes),
+        ServiceWireError(
+          code: 27, subsystem: 6, flags: 5, detail: 0x8877_6655_4433_2211))
+    }
+  }
+
+  func testMalformedErrorRepliesRemainPayloadRatherThanKernelErrors() {
+    var cases: [[UInt8]] = []
+    cases.append(serviceMessage(messageFlags: 1, body: errorBody()))  // ERROR clear
+    cases.append(serviceMessage(messageFlags: 2, body: errorBody()))  // RESPONSE clear
+    cases.append(serviceMessage(transaction: 0, body: errorBody()))
+    cases.append(serviceMessage(body: Array(errorBody().dropLast())))
+    cases.append(serviceMessage(body: errorBody() + [0]))
+    cases.append(serviceMessage(body: errorBody(code: 0)))
+    for message in cases {
+      message.withUnsafeBytes { XCTAssertNil(serviceResponseError($0)) }
+    }
+  }
+
+  func testCompletionCopiesServiceErrorWithoutResultHandles() {
+    serviceMessage(body: errorBody()).withUnsafeBytes { bytes in
+      let packet = serviceCallCompletion(response: bytes, byteCount: 40, handleCount: 2)
+      XCTAssertEqual(packet.error, 27)
+      XCTAssertEqual(packet.subsystem, 6)
+      XCTAssertEqual(packet.errorFlags, 5)
+      XCTAssertEqual(packet.detail, 0x8877_6655_4433_2211)
+      XCTAssertEqual(packet.result0, 0)
+      XCTAssertEqual(packet.result1, 0)
+    }
+  }
+
+  func testOrdinaryCompletionReportsCopiedCounts() {
+    serviceMessage(messageFlags: 1, body: [UInt8](repeating: 9, count: 16)).withUnsafeBytes { bytes in
+      let packet = serviceCallCompletion(response: bytes, byteCount: 40, handleCount: 3)
+      XCTAssertEqual(packet.error, 0)
+      XCTAssertEqual(packet.subsystem, 0)
+      XCTAssertEqual(packet.detail, 0)
+      XCTAssertEqual(packet.result0, 40)
+      XCTAssertEqual(packet.result1, 3)
+    }
+  }
+}

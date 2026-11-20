@@ -8,6 +8,10 @@ public struct ServiceBindingSlot {
   fileprivate var endpoint: UInt64 = 0
   fileprivate var end: ChannelEnd = .a
   fileprivate var object: UnsafeMutablePointer<ObjectHeader>?
+  /// Bucket heads live in every slot, including occupied ones. The prev/next
+  /// chain links only occupied slots; nextFree links only empty slots. Keeping
+  /// all three in the slab avoids a side table or allocation in the kernel.
+  fileprivate var bucketHead = -1, prev = -1, next = -1, nextFree = -1
   public init() {}
 }
 
@@ -34,6 +38,7 @@ public enum ServiceUnbindResult: Equatable {
 public struct ServiceBindingTable: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<ServiceBindingSlot>
   private let objects: UnsafeMutableBufferPointer<ObjectHeader>
+  private var freeHead = -1
   public private(set) var count = 0
 
   public init?(
@@ -45,12 +50,55 @@ public struct ServiceBindingTable: ~Copyable {
     else { return nil }
     self.slots = slots
     self.objects = objects
+    for index in slots.indices {
+      slots[index].endpoint = 0
+      slots[index].object = nil
+      slots[index].bucketHead = -1
+      slots[index].prev = -1
+      slots[index].next = -1
+      slots[index].nextFree = index + 1 == slots.count ? -1 : index + 1
+    }
+    freeHead = 0
   }
 
   public var capacity: Int { slots.count }
 
+  /// Split-mix the boot-unique endpoint koid before reducing it to a bucket.
+  /// The exact endpoint remains authoritative after bucketing; mixing keeps
+  /// allocator-order koids from recreating a slot-order scan.
+  private func bucket(_ endpoint: UInt64) -> Int {
+    var x = endpoint &+ 0x9e37_79b9_7f4a_7c15
+    x = (x ^ (x >> 30)) &* 0xbf58_476d_1ce4_e5b9
+    x = (x ^ (x >> 27)) &* 0x94d0_49bb_1331_11eb
+    x ^= x >> 31
+    return Int(x % UInt64(slots.count))
+  }
+
+  private mutating func link(_ index: Int, endpoint: UInt64) {
+    let home = bucket(endpoint)
+    slots[index].prev = -1
+    slots[index].next = slots[home].bucketHead
+    if slots[index].next >= 0 { slots[slots[index].next].prev = index }
+    slots[home].bucketHead = index
+  }
+
+  private mutating func unlink(_ index: Int, endpoint: UInt64) {
+    let home = bucket(endpoint)
+    let previous = slots[index].prev
+    let next = slots[index].next
+    if previous >= 0 { slots[previous].next = next }
+    else { slots[home].bucketHead = next }
+    if next >= 0 { slots[next].prev = previous }
+    slots[index].prev = -1
+    slots[index].next = -1
+  }
+
   private func index(ofEndpoint endpoint: UInt64) -> Int? {
-    for index in slots.indices where slots[index].endpoint == endpoint { return index }
+    var index = slots[bucket(endpoint)].bucketHead
+    while index >= 0 {
+      if slots[index].endpoint == endpoint { return index }
+      index = slots[index].next
+    }
     return nil
   }
 
@@ -78,20 +126,19 @@ public struct ServiceBindingTable: ~Copyable {
     let endpoint = pair.endpointKoid(end)
     guard endpoint != 0 else { return .unavailable }
     guard index(ofEndpoint: endpoint) == nil else { return .duplicate }
-    var free = -1
-    for index in slots.indices where slots[index].endpoint == 0 {
-      free = index
-      break
-    }
+    let free = freeHead
     guard free >= 0,
       let header = ObjectHeader(
         source: source, ownerJob: ownerJob, kind: TarwinKind.service, maximumRights: 0)
     else { return free >= 0 ? .unavailable : .noSpace }
+    freeHead = slots[free].nextFree
+    slots[free].nextFree = -1
     let object = objects.baseAddress! + free
     object.initialize(to: consume header)
     slots[free].endpoint = endpoint
     slots[free].end = end
     slots[free].object = object
+    link(free, endpoint: endpoint)
     count += 1
     guard let service = ServiceEnd(object: UnsafePointer(object), pair: pair, end: end) else {
       preconditionFailure("fresh service object did not form a binding witness")
@@ -116,9 +163,12 @@ public struct ServiceBindingTable: ~Copyable {
       return .notFound
     }
     let service = object.pointee.koid
+    unlink(index, endpoint: endpoint)
     destroy(index)
     slots[index].endpoint = 0
     slots[index].object = nil
+    slots[index].nextFree = freeHead
+    freeHead = index
     count -= 1
     return .unbound(service: service)
   }
