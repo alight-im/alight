@@ -7,7 +7,13 @@ let package = Package(
   products: [.library(name: "KCore", targets: ["KCore"])],
   dependencies: [],
   targets: [
-    .target(name: "KCore", dependencies: []),
+    .target(
+      name: "KCore",
+      dependencies: [],
+      swiftSettings: [
+        .enableExperimentalFeature("RawLayout"),
+        .unsafeFlags(["-enable-builtin-module"]),
+      ]),
     .testTarget(name: "KCoreTests", dependencies: ["KCore"], path: "tests/KCoreTests"),
   ]
 )

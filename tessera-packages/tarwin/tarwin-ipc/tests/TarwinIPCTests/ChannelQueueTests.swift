@@ -72,6 +72,73 @@ private final class Pair {
 }
 
 final class ChannelQueueTests: XCTestCase {
+  func testProductionSchedulerBridgeConformsToDirectSwitchBoundary() {
+    func require<CPU: DirectSwitchCPU & ~Copyable>(_: CPU.Type) {}
+    require(BootstrapCPU.self)
+  }
+
+  func testProductionSchedulerDirectRoundTripDonatesAndSwitchesBack() {
+    let pair = Pair()
+    withPair { q, _ in
+      var cpu = BootstrapCPU(now: 0, identity: 1)
+      XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.background))
+      XCTAssertTrue(cpu.create(id: 2, qos: SchedClass.interactive))
+      XCTAssertTrue(cpu.wake(1, now: 0))
+      XCTAssertEqual(cpu.select(now: 0), 1)
+
+      let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 256, alignment: 8)
+      let names = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 8)
+      let sizes = UnsafeMutableBufferPointer<ChannelSize>.allocate(capacity: 2)
+      bytes.initializeMemory(as: UInt8.self, repeating: 0xcc)
+      names.initialize(repeating: 0)
+      sizes.initialize(repeating: ChannelSize())
+      defer {
+        bytes.deallocate()
+        names.deinitialize()
+        names.deallocate()
+        sizes.deinitialize()
+        sizes.deallocate()
+      }
+      func area(_ i: Int, _ table: borrowing HandleTable) -> ServiceArea {
+        ServiceArea(
+          bytes: .init(rebasing: bytes[i * 128..<(i + 1) * 128]),
+          names: .init(rebasing: names[i * 4..<(i + 1) * 4]), size: sizes.baseAddress! + i,
+          table: table)
+      }
+      guard let wait = q.waitForRequest(at: .b, into: area(1, pair.dst), cpu: &cpu, now: 0)
+      else { return XCTFail() }
+      XCTAssertTrue(cpu.wake(2, now: 0))
+      XCTAssertEqual(cpu.select(now: 0), 2)
+
+      var pending: DirectServiceCall<BootstrapCPU>?
+      let noNames = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
+      [UInt8](repeating: 29, count: 64).withUnsafeBytes { message in
+        pending = q.directCall(
+          from: .a, waiting: wait, transaction: 7, deadline: 20, now: 1, cpu: &cpu,
+          message: ServiceMessage(bytes: message, names: noNames), replyTo: area(0, pair.src),
+          sender: &pair.src, receiver: &pair.dst, invalidate: { _ in XCTFail() })
+      }
+      guard var call = consume pending else { return XCTFail() }
+      XCTAssertEqual(cpu.running, 1)
+      XCTAssertEqual(cpu.charging, 2)
+      XCTAssertEqual(sizes[1].bytes, 64)
+      XCTAssertEqual(bytes[191], 29)
+      XCTAssertNil(q.peek(at: .b))
+
+      let empty = UnsafeRawBufferPointer(start: nil, count: 0)
+      XCTAssertTrue(
+        call.reply(
+          transaction: 7, channel: q, now: 2, cpu: &cpu,
+          message: ServiceMessage(bytes: empty, names: noNames), sender: &pair.dst,
+          receiver: &pair.src, invalidate: { _ in XCTFail() }))
+      XCTAssertEqual(call.state, .replied)
+      XCTAssertEqual(cpu.running, 2)
+      XCTAssertEqual(cpu.charging, 2)
+      XCTAssertEqual(sizes[0].bytes, 0)
+      XCTAssertNil(q.peek(at: .a))
+    }
+  }
+
   func testMoveCancelsOnlyOperationsUsingThatNameInThisProcess() {
     let p = Pair()
     let moved = p.name(6)
@@ -189,8 +256,8 @@ final class ChannelQueueTests: XCTestCase {
   func testInlineRoundTripNeverQueuesAndHandsEachGrantToTheRightTable() {
     let pair = Pair()
     withPair { q, _ in
-      var cpu = BootstrapCPU(now: 0, identity: 1)
-      for (i, qos) in [(1, SchedClass.background), (2, SchedClass.interactive)] {
+      var cpu = DirectSwitchHarness(now: 0, identity: 1)
+      for (i, qos) in [(1, UInt8(1)), (2, UInt8(5))] {
         XCTAssertTrue(cpu.create(id: UInt64(i), qos: qos))
       }
       XCTAssertTrue(cpu.wake(1, now: 0))
@@ -225,8 +292,8 @@ final class ChannelQueueTests: XCTestCase {
       func send(
         _ names: [UInt64], _ count: Int, _ end: ChannelEnd = .a,
         _ dst: ServiceArea? = nil
-      ) -> DirectServiceCall? {
-        var pending: DirectServiceCall?
+      ) -> DirectServiceCall<DirectSwitchHarness>? {
+        var pending: DirectServiceCall<DirectSwitchHarness>?
         names.withUnsafeBufferPointer { n in
           [UInt8](repeating: 17, count: count).withUnsafeBytes { b in
             pending = q.directCall(

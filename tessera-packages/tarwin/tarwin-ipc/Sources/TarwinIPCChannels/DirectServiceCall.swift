@@ -1,6 +1,5 @@
 import TarwinIPC
 import TarwinObject
-import TarwinSched
 
 /// Kernel-private immutable input and pinned, disjoint per-thread output.
 /// Handle names must already be captured in the thread's register-save area,
@@ -57,23 +56,23 @@ public struct ServiceArea {
   }
 }
 
-public struct WaitingService {
-  let wait: BootstrapCPU.Receiver
+public struct WaitingService<CPU: DirectSwitchCPU & ~Copyable> {
+  let wait: CPU.Receiver
   let area: ServiceArea
-  public func withdraw(cpu: inout BootstrapCPU, now: UInt64) -> Bool {
+  public func withdraw(cpu: inout CPU, now: UInt64) -> Bool {
     cpu.withdraw(wait, now: now)
   }
 }
 
 /// One transaction in the service owner's table. Closing either peer or
 /// cancelling the call must revoke the loan before releasing either task.
-public struct DirectServiceCall: ~Copyable {
-  private let loan: BootstrapCPU.Donation
+public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
+  private let loan: CPU.Donation
   private var call: ServiceCall
   private let replyArea: ServiceArea
   private let serverTable: HandleReadView
   init(
-    loan: BootstrapCPU.Donation, transaction: UInt64, deadline: UInt64,
+    loan: CPU.Donation, transaction: UInt64, deadline: UInt64,
     replyArea: ServiceArea, serverTable: HandleReadView
   ) {
     self.loan = loan
@@ -86,7 +85,7 @@ public struct DirectServiceCall: ~Copyable {
   public var state: ServiceState { call.state }
 
   public mutating func reply(
-    transaction: UInt64, channel: borrowing ChannelPair, now: UInt64, cpu: inout BootstrapCPU,
+    transaction: UInt64, channel: borrowing ChannelPair, now: UInt64, cpu: inout CPU,
     message: ServiceMessage, sender: inout HandleTable,
     receiver: inout HandleTable, invalidate: (UInt64) -> Void
   ) -> Bool {
@@ -109,14 +108,14 @@ public struct DirectServiceCall: ~Copyable {
     return true
   }
 
-  public mutating func expire(_ now: UInt64, cpu: inout BootstrapCPU) -> Bool {
+  public mutating func expire(_ now: UInt64, cpu: inout CPU) -> Bool {
     var next = call
     guard next.expire(now), cpu.revoke(loan, now: now) else { return false }
     call = next
     return true
   }
 
-  public mutating func cancel(peerClosed: Bool, now: UInt64, cpu: inout BootstrapCPU) -> Bool {
+  public mutating func cancel(peerClosed: Bool, now: UInt64, cpu: inout CPU) -> Bool {
     var next = call
     guard next.cancel(peerClosed), cpu.revoke(loan, now: now) else { return false }
     call = next
