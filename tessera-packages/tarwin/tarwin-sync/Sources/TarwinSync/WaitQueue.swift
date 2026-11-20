@@ -8,6 +8,7 @@ public struct WaitQueueSleeper {
   fileprivate var serial: UInt64 = 0
   fileprivate var queued = false
   fileprivate var next = -1
+  fileprivate var previous = -1
   public init() {}
 }
 
@@ -36,6 +37,10 @@ public struct KernelWaitQueue: ~Copyable {
   private let sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>
   private let head: UnsafeMutablePointer<Int>
   private let tail: UnsafeMutablePointer<Int>
+  // Free slots are threaded through `next`, so prepare never scans the sleeper
+  // array. The queued list is doubly linked, which makes timeout cancellation
+  // slot surgery rather than another scan.
+  private let freeHead = Atomic<Int>(-1)
 
   public init?(
     sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>,
@@ -50,30 +55,34 @@ public struct KernelWaitQueue: ~Copyable {
       sleepers[i].context = 0
       sleepers[i].serial = 0
       sleepers[i].queued = false
-      sleepers[i].next = -1
+      sleepers[i].next = i + 1 == sleepers.count ? -1 : i + 1
+      sleepers[i].previous = -1
     }
     self.sleepers = sleepers
     self.head = head
     self.tail = tail
+    freeHead.store(0, ordering: .relaxed)
   }
 
   private func prepareLocked(thread: UInt64, context: UInt64) -> WaitTicket? {
-    for i in sleepers.indices where !sleepers[i].queued {
-      guard sleepers[i].serial != .max else { return nil }
-      sleepers[i].serial += 1
-      sleepers[i].thread = thread
-      sleepers[i].context = context
-      sleepers[i].queued = true
-      sleepers[i].next = -1
-      if tail.pointee == -1 {
-        head.pointee = i
-      } else {
-        sleepers[tail.pointee].next = i
-      }
-      tail.pointee = i
-      return WaitTicket(slot: i, serial: sleepers[i].serial)
+    let i = freeHead.load(ordering: .relaxed)
+    guard i != -1 else { return nil }
+    guard sleepers[i].serial != .max else { return nil }
+    sleepers[i].serial += 1
+    freeHead.store(sleepers[i].next, ordering: .relaxed)
+    sleepers[i].thread = thread
+    sleepers[i].context = context
+    sleepers[i].queued = true
+    sleepers[i].next = -1
+    if tail.pointee == -1 {
+      sleepers[i].previous = -1
+      head.pointee = i
+    } else {
+      sleepers[i].previous = tail.pointee
+      sleepers[tail.pointee].next = i
     }
-    return nil
+    tail.pointee = i
+    return WaitTicket(slot: i, serial: sleepers[i].serial)
   }
 
   public borrowing func prepare(thread: UInt64, context: UInt64) -> WaitTicket? {
@@ -98,25 +107,27 @@ public struct KernelWaitQueue: ~Copyable {
     return .queued(ticket)
   }
 
+  /// Remove a queued slot directly. Callers validate the ticket generation
+  /// (or take the live head) before calling, so following `previous`/`next` is
+  /// exact list surgery and cannot unlink a stale slot.
   private func unlink(_ slot: Int) -> (thread: UInt64, context: UInt64, serial: UInt64)? {
-    var previous = -1
-    var current = head.pointee
-    while current != -1 {
-      if current == slot {
-        let next = sleepers[current].next
-        if previous == -1 { head.pointee = next } else { sleepers[previous].next = next }
-        if tail.pointee == current { tail.pointee = previous }
-        let found = (sleepers[current].thread, sleepers[current].context, sleepers[current].serial)
-        sleepers[current].thread = 0
-        sleepers[current].context = 0
-        sleepers[current].queued = false
-        sleepers[current].next = -1
-        return found
-      }
-      previous = current
-      current = sleepers[current].next
+    guard sleepers.indices.contains(slot), sleepers[slot].queued else { return nil }
+    let previous = sleepers[slot].previous
+    let next = sleepers[slot].next
+    if previous == -1 { head.pointee = next } else { sleepers[previous].next = next }
+    if next == -1 { tail.pointee = previous } else { sleepers[next].previous = previous }
+    let found = (sleepers[slot].thread, sleepers[slot].context, sleepers[slot].serial)
+    sleepers[slot].thread = 0
+    sleepers[slot].context = 0
+    sleepers[slot].queued = false
+    sleepers[slot].previous = -1
+    if sleepers[slot].serial == .max {
+      sleepers[slot].next = -1
+    } else {
+      sleepers[slot].next = freeHead.load(ordering: .relaxed)
+      freeHead.store(slot, ordering: .relaxed)
     }
-    return nil
+    return found
   }
 
   public borrowing func cancel(_ ticket: WaitTicket) -> Bool {
