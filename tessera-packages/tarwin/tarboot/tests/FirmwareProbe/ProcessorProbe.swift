@@ -11,16 +11,12 @@
       guard rawVersion <= UInt64(UInt32.max),
         validTarwinPSCIVersion(UInt32(rawVersion)) else { return false }
       let bootID = mpidr() & 0xff00_ffffff
-      var sawBoot = false
-      for cpu in ids {
-        let current = cpu.hardwareID == bootID
-        guard affinity(cpu.hardwareID) == (current ? 0 : 1) else { return false }
-        if current {
-          guard !sawBoot else { return false }
-          sawBoot = true
-        }
+      return psciSecondaryCPUsHeld(inventory: ids, bootHardwareID: bootID) { id in
+        let state = affinity(id)
+        if state == 0 { return .on }
+        if state == 1 { return .off }
+        return nil
       }
-      return sawBoot
     }
   #endif
   #if arch(arm64)
