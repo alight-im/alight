@@ -178,8 +178,26 @@ extension KernelState {
     return totals
   }
 
+  /// Fixed process execution, thread-slot and address-space decision storage.
+  /// These allocations are inseparable from the live process record, so they
+  /// use direct process ownership rather than object reachability.
+  func processMetadataFootprints() -> [TarwindProcessID: UInt64] {
+    var totals: [TarwindProcessID: UInt64] = [:]
+    for (process, record) in processes {
+      var total = record.executionMetadataStorageBytes
+      if let bytes = record.userSpace?.decisionStorageBytes { addFootprintBytes(bytes, to: &total) }
+      totals[process] = total
+    }
+    return totals
+  }
+
   func fixedMetadataFootprints() -> [TarwindProcessID: UInt64] {
     var totals = handleMetadataFootprints()
+    for (process, bytes) in processMetadataFootprints() {
+      var total = totals[process] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[process] = total
+    }
     for (process, bytes) in objectMetadataFootprints() {
       var total = totals[process] ?? 0
       addFootprintBytes(bytes, to: &total)
