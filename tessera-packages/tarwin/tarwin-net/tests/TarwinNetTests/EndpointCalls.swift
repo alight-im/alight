@@ -184,10 +184,12 @@ final class EndpointCallsTests: XCTestCase {
       XCTAssertNotEqual(result.first, 0)
       let koid = ctx.koidByHandle[result.first]!
       XCTAssertEqual(ctx.worker.endpointProtocol(koid), UInt32(proto))
-      ctx.userMemory[0x1800 + proto * 0x100] = netAddress(0, 0, [127, 0, 0, 1])
+      let bindPort: UInt16 = proto == 2 ? 99 : 0
+      ctx.userMemory[0x1800 + proto * 0x100] = netAddress(0, bindPort, [127, 0, 0, 1])
       XCTAssertEqual(
         invoke(&provider, TarwinCall.endpointBind, [result.first, 0x1800 + proto * 0x100]).status,
-        10 | (6 << 32))
+        0)
+      XCTAssertEqual(ctx.worker.binding(of: koid) != nil, true)
     }
     // DualStack is meaningful only on IPv6 and is unsupported with no
     // IPv4-mapped backend; on IPv4 it is malformed.
@@ -195,6 +197,158 @@ final class EndpointCallsTests: XCTestCase {
     XCTAssertEqual(result.status, 10 | (6 << 32))
     result = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 2])
     XCTAssertEqual(result.status, 1 | (6 << 32))
+  }
+
+  func testRawEndpointSendToLoopsBackAndReceiveFromReportsProtocol() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = NetWorker.networkRaw
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    func vector(_ address: UInt64, _ length: Int) -> [UInt8] {
+      var out: [UInt8] = []
+      for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
+      for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
+      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
+      return out
+    }
+    func drive(_ ticks: ClosedRange<UInt64>) {
+      for tick in ticks {
+        ctx.worker.runPass(at: tick)
+        for frame in ctx.worker.drainDriver() { _ = ctx.worker.pump.publishLoopback(frame.bytes) }
+      }
+    }
+    let endpoint = invoke(TarwinCall.endpointCreate, [0, 2, 0])
+    XCTAssertEqual(endpoint.status, 0)
+    ctx.userMemory[0x1000] = netAddress(0, 99, [127, 0, 0, 1])
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [endpoint.first, 0x1000]).status, 0)
+
+    ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 16)
+    ctx.userMemory[0x5100] = [UInt8](repeating: 0, count: 32)
+    ctx.userMemory[0x6000] = vector(0x5000, 16)
+    XCTAssertEqual(
+      invoke(TarwinCall.endpointReceiveFrom, [endpoint.first, 0x6000, 1, 0x5100, 0, 55, 701]).status,
+      0)
+    let payload: [UInt8] = [1, 2, 3, 4]
+    ctx.userMemory[0x7000] = payload
+    ctx.userMemory[0x7200] = vector(0x7000, payload.count)
+    ctx.userMemory[0x2000] = netAddress(0, 99, [127, 0, 0, 1])
+    XCTAssertEqual(
+      invoke(TarwinCall.endpointSendTo, [endpoint.first, 0x7200, 1, 0x2000, 0, 55, 702]).status, 0)
+    drive(1...20)
+    guard let send = ctx.completions.first(where: { $0.key == 702 }) else {
+      return XCTFail("raw send never completed")
+    }
+    XCTAssertEqual(send.error, 0)
+    guard let receive = ctx.completions.first(where: { $0.key == 701 }) else {
+      return XCTFail("raw receive never completed")
+    }
+    XCTAssertEqual(receive.error, 0)
+    XCTAssertEqual(receive.result0, UInt64(payload.count))
+    XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(payload.count)), payload)
+    let source = ctx.userMemory[0x5100]!
+    XCTAssertEqual(Int(source[4]) | Int(source[5]) << 8, 99)
+    XCTAssertEqual(Array(source[8..<12]), [127, 0, 0, 1])
+    let koid = ctx.koidByHandle[endpoint.first]!
+    XCTAssertEqual(ctx.worker.rawMailbox(koid)?.bytesSent, UInt64(payload.count))
+    XCTAssertEqual(ctx.worker.rawMailbox(koid)?.bytesReceived, UInt64(payload.count))
+  }
+
+  func testIcmpEndpointReceivesChecksumlessMessagesWithoutStealingEcho() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = NetWorker.networkRaw
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    func vector(_ address: UInt64, _ length: Int) -> [UInt8] {
+      var out: [UInt8] = []
+      for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
+      for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
+      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
+      return out
+    }
+    func drive(_ ticks: ClosedRange<UInt64>) {
+      for tick in ticks {
+        ctx.worker.runPass(at: tick)
+        for frame in ctx.worker.drainDriver() { _ = ctx.worker.pump.publishLoopback(frame.bytes) }
+      }
+    }
+    let endpoint = invoke(TarwinCall.endpointCreate, [0, 3, 0])
+    XCTAssertEqual(endpoint.status, 0)
+    ctx.userMemory[0x1000] = netAddress(0, 0, [127, 0, 0, 1])
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [endpoint.first, 0x1000]).status, 0)
+
+    for index: UInt64 in 0..<2 {
+      ctx.userMemory[0x5000 + index * 0x100] = [UInt8](repeating: 0, count: 32)
+      ctx.userMemory[0x6000 + index * 0x100] = vector(0x5000 + index * 0x100, 32)
+      XCTAssertEqual(
+        invoke(TarwinCall.endpointReceive, [endpoint.first, 0x6000 + index * 0x100, 1, 0, 55, 701 + index]).status,
+        0)
+    }
+    // Echo request type/code plus kernel-owned checksum space, identifier
+    // 0x1234, sequence 7. The wire checksum is computed by the kernel.
+    let message: [UInt8] = [8, 0, 0, 0, 0x12, 0x34, 0, 7]
+    ctx.userMemory[0x7000] = message
+    ctx.userMemory[0x7200] = vector(0x7000, message.count)
+    ctx.userMemory[0x2000] = netAddress(0, 0, [127, 0, 0, 1])
+    XCTAssertEqual(
+      invoke(TarwinCall.endpointSendTo, [endpoint.first, 0x7200, 1, 0x2000, 0, 55, 801]).status, 0)
+    drive(1...20)
+    guard let first = ctx.completions.first(where: { $0.key == 701 }) else {
+      return XCTFail("ICMP request tap never completed")
+    }
+    XCTAssertEqual(first.error, 0)
+    XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(4)), [8, 0, 0, 0])
+    guard let sent = ctx.completions.first(where: { $0.key == 801 }) else {
+      return XCTFail("ICMP send completion missing")
+    }
+    XCTAssertEqual(sent.error, 0)
+    guard let echoed = ctx.completions.first(where: { $0.key == 702 }) else {
+      return XCTFail("ICMP echo reply tap never completed")
+    }
+    XCTAssertEqual(echoed.error, 0)
+    XCTAssertEqual(Array(ctx.userMemory[0x5100]!.prefix(4)), [0, 0, 0, 0])
+  }
+
+  func testRawEndpointBufferAndBroadcastOptions() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = NetWorker.networkRaw
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    func u32(_ value: UInt32) -> [UInt8] {
+      [
+        UInt8(value & 0xff), UInt8((value >> 8) & 0xff), UInt8((value >> 16) & 0xff),
+        UInt8((value >> 24) & 0xff),
+      ]
+    }
+    func setOption(_ endpoint: UInt64, _ option: UInt64, _ value: UInt32) -> CallResult {
+      ctx.userMemory[0x1200] = u32(value)
+      return invoke(TarwinCall.endpointSetOption, [endpoint, option, 0x1200, 4])
+    }
+    func optionValue(_ endpoint: UInt64, _ option: UInt64) -> UInt32? {
+      ctx.userMemory[0x1300] = [0, 0, 0, 0]
+      let result = invoke(TarwinCall.endpointGetOption, [endpoint, option, 0x1300, 4])
+      guard result.status == 0, result.first == 4, let raw = ctx.userMemory[0x1300] else { return nil }
+      return UInt32(raw[0]) | UInt32(raw[1]) << 8 | UInt32(raw[2]) << 16 | UInt32(raw[3]) << 24
+    }
+    let endpoint = invoke(TarwinCall.endpointCreate, [0, 2, 0])
+    XCTAssertEqual(endpoint.status, 0)
+    XCTAssertEqual(optionValue(endpoint.first, 5), 1 << 20)
+    XCTAssertEqual(setOption(endpoint.first, 5, 128).status, 0)
+    XCTAssertEqual(optionValue(endpoint.first, 5), 128)
+    XCTAssertEqual(setOption(endpoint.first, 6, 128).status, 10 | (6 << 32))
+    ctx.userMemory[0x1000] = netAddress(0, 99, [127, 0, 0, 1])
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [endpoint.first, 0x1000]).status, 0)
+    XCTAssertEqual(optionValue(endpoint.first, 5), 128)
+    XCTAssertEqual(setOption(endpoint.first, 9, 1).status, 0)
+    XCTAssertEqual(optionValue(endpoint.first, 9), 1)
   }
 
   func testBindListenFlowThroughProvider() {
@@ -1633,6 +1787,68 @@ final class EndpointManyProviderTests: XCTestCase {
 }
 
 extension EndpointManyProviderTests {
+  func testRawSendManyReceiveManyBatchAndMoreUnsupported() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = NetWorker.networkRaw
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    func pass(_ tick: UInt64) {
+      ctx.worker.runPass(at: tick)
+      for frame in ctx.worker.drainDriver() {
+        _ = ctx.worker.pump.publishLoopback(frame.bytes)
+      }
+    }
+    let endpoint = invoke(TarwinCall.endpointCreate, [0, 2, 0])
+    XCTAssertEqual(endpoint.status, 0)
+    ctx.userMemory[0x1000] = netAddress(0, 99, [127, 0, 0, 1])
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [endpoint.first, 0x1000]).status, 0)
+
+    for i: UInt64 in 0..<2 {
+      ctx.userMemory[0x5000 + i * 0x100] = [UInt8](repeating: 0, count: 32)
+      ctx.userMemory[0x5800 + i * 0x100] = vector([(0x5000 + i * 0x100, 32)])
+    }
+    let receiveRecords = record(0x5800, 1, [UInt8](repeating: 0, count: 32))
+      + record(0x5900, 1, [UInt8](repeating: 0, count: 32))
+    ctx.userMemory[0x6000] = receiveRecords
+    XCTAssertEqual(
+      invoke(TarwinCall.endpointReceiveMany, [endpoint.first, 0x6000, 2, 0, 55, 901]).status, 0)
+
+    let first: [UInt8] = [1, 2, 3]
+    let second: [UInt8] = [4, 5, 6, 7]
+    ctx.userMemory[0x7000] = first
+    ctx.userMemory[0x7100] = second
+    ctx.userMemory[0x7800] = vector([(0x7000, first.count)])
+    ctx.userMemory[0x7900] = vector([(0x7100, second.count)])
+    let destination = netAddress(0, 99, [127, 0, 0, 1])
+    ctx.userMemory[0x8000] = record(0x7800, 1, destination) + record(0x7900, 1, destination)
+    XCTAssertEqual(
+      invoke(TarwinCall.endpointSendMany, [endpoint.first, 0x8000, 2, 0, 55, 902]).status, 0)
+    for tick: UInt64 in 1...20 { pass(tick) }
+    guard let send = ctx.completions.first(where: { $0.key == 902 }) else {
+      return XCTFail("raw sendMany never completed")
+    }
+    XCTAssertEqual(send.error, 0)
+    XCTAssertEqual(send.result0, 2)
+    guard let receive = ctx.completions.first(where: { $0.key == 901 }) else {
+      return XCTFail("raw receiveMany never completed")
+    }
+    XCTAssertEqual(receive.error, 0)
+    XCTAssertEqual(receive.result0, 2)
+    XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(first.count)), first)
+    XCTAssertEqual(Array(ctx.userMemory[0x5100]!.prefix(second.count)), second)
+    let written = ctx.userMemory[0x6000]!
+    XCTAssertEqual(Int(written[20]) | Int(written[21]) << 8, 99)
+    XCTAssertEqual(u64le(written, 48), UInt64(first.count))
+    XCTAssertEqual(u64le(written, 56 + 48), UInt64(second.count))
+
+    XCTAssertEqual(
+      invoke(TarwinCall.endpointSendMany, [endpoint.first, 0x8000, 2, 2, 55, 903]).status,
+      10 | (6 << 32))
+  }
+
   func testSendManyMoreCorksBatchIntoOneDatagram() {
     let ctx = MockContext()
     ctx.setup()

@@ -199,7 +199,9 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           koid, process: koid, local: address.address, port: address.port,
           packets: 64, bytes: 1 << 20, entitlements: entitlements)
       } else if worker.endpointProtocol(koid) ?? 0 >= 2 {
-        return endpointCallError(10)
+        result = worker.bindRawEndpoint(
+          koid, process: koid, local: address.address, port: address.port,
+          packets: 64, bytes: 1 << 20, entitlements: entitlements)
       } else {
         result = worker.bindEndpoint(
           koid, local: address.address, port: address.port, entitlements: entitlements)
@@ -611,6 +613,12 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           port: port, key: key)
         return CallResult()
       }
+      if case .raw? = worker.binding(of: koid) {
+        Self.submitRawReceive(
+          context: ctx, worker: worker, koid: koid, spans: spans, sourceOut: nil,
+          port: port, key: key)
+        return CallResult()
+      }
       guard case .stream? = worker.binding(of: koid) else { return endpointCallError(23) }
       worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
           ctx.postCompletion(
@@ -696,6 +704,37 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     let worker = ctx.worker
     let port = words[5], key = words[6]
     return withEndpoint(words[0], need: 8) { koid in
+      if case .raw? = worker.binding(of: koid) {
+        // Raw units are atomic network datagrams. There is no corked raw
+        // backend, so More is an honest Unsupported rather than a silent no-op.
+        if flags & 2 != 0 { return endpointCallError(10) }
+        var payload: [UInt8] = []
+        for span in spans where span.length > 0 {
+          guard let bytes = ctx.copyIn(address: span.address, bytes: span.length) else {
+            return endpointCallError(1)
+          }
+          payload.append(contentsOf: bytes)
+        }
+        guard payload.count <= 65515 else { return endpointCallError(1) }
+        worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
+          ctx.postCompletion(
+            port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
+        }, poll: { _ in
+          let failure = worker.sendRawTo(
+            koid, destination: address.address, destinationPort: address.port,
+            payload: payload, hops: worker.hopLimit(koid), at: worker.clock)
+          if let failure {
+            let code: UInt32 = failure == .denied ? 4 : 1
+            ctx.postCompletion(
+              port: port, key: key, error: syscallStatus(code, 6), result0: 0, result1: 0, aux: 0)
+          } else {
+            ctx.postCompletion(
+              port: port, key: key, error: 0, result0: UInt64(payload.count), result1: 0, aux: 0)
+          }
+          return true
+        }))
+        return CallResult()
+      }
       guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
       if flags & 2 == 0, let span = singleNonemptySpan(spans),
         let operation = Self.referencedDatagramOperation(
@@ -739,6 +778,50 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       }))
       return CallResult()
     }
+  }
+
+  /// Submit one raw/ICMP receive operation. Raw units are transport
+  /// payloads and ICMP units are checksumless ICMP messages; completion
+  /// copies the oldest queued unit and reports truncation like a datagram.
+  private static func submitRawReceive(
+    context ctx: C, worker: NetWorker, koid: UInt64,
+    spans: [(address: UInt64, length: Int)], sourceOut: UInt64?, port: UInt64, key: UInt64
+  ) {
+    let capacity = spans.reduce(0) { $0 + $1.length }
+    worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
+        ctx.postCompletion(
+          port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
+      }, poll: { _ in
+      guard let mailbox = worker.rawMailbox(koid), mailbox.count > 0 else { return false }
+      guard let message = worker.readRawMessage(koid) else { return false }
+      let transferred = min(capacity, message.bytes.count)
+      var offset = 0
+      for span in spans where span.length > 0 && offset < transferred {
+        let n = min(span.length, transferred - offset)
+        guard ctx.copyOutSlice(
+          address: span.address, bytes: message.bytes[offset..<offset + n])
+        else {
+          ctx.postCompletion(
+            port: port, key: key, error: syscallStatus(1, 6), result0: 0, result1: 0, aux: 0)
+          return true
+        }
+        offset += n
+      }
+      if let sourceOut {
+        var source = [UInt8](repeating: 0, count: 32)
+        source[0] = message.source.count == 4 ? 0 : 1
+        source[4] = UInt8(message.sourcePort & 0xff)
+        source[5] = UInt8(message.sourcePort >> 8)
+        for (i, b) in message.source.enumerated() { source[8 + i] = b }
+        _ = ctx.copyOut(address: sourceOut, bytes: source)
+      }
+      let timestamp: UInt64 = worker.receiveTimestamps(koid) ? message.receivedAt : 0
+      worker.noteRawReceived(koid, bytes: transferred)
+      ctx.postCompletion(
+        port: port, key: key, error: 0, result0: UInt64(transferred), result1: timestamp,
+        aux: transferred < message.bytes.count ? 1 : 0)
+      return true
+    }))
   }
 
   /// Submit one datagram receive operation. With no datagram already queued,
@@ -849,6 +932,12 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     let worker = ctx.worker
     let sourceOut = words[3], port = words[5], key = words[6]
     return withEndpoint(words[0], need: 4) { koid in
+      if case .raw? = worker.binding(of: koid) {
+        Self.submitRawReceive(
+          context: ctx, worker: worker, koid: koid, spans: spans, sourceOut: sourceOut,
+          port: port, key: key)
+        return CallResult()
+      }
       guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
       Self.submitDatagramReceive(
         context: ctx, worker: worker, koid: koid, spans: spans, sourceOut: sourceOut,
@@ -900,6 +989,42 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     let worker = ctx.worker
     let recordsAddress = words[1], port = words[4], key = words[5]
     return withEndpoint(words[0], need: 8) { koid in
+      if case .raw? = worker.binding(of: koid) {
+        if flags & 2 != 0 { return endpointCallError(10) }
+        worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
+          ctx.postCompletion(
+            port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
+        }, poll: { _ in
+          var completed: UInt64 = 0
+          var firstFailure: NetWorker.EndpointError?
+          for message in messages {
+            let failure = worker.sendRawTo(
+              koid, destination: message.destination, destinationPort: message.port,
+              payload: message.payload, hops: worker.hopLimit(koid), at: worker.clock)
+            if let failure {
+              if completed == 0 { firstFailure = failure }
+              break
+            }
+            completed += 1
+            var transferred = [UInt8](repeating: 0, count: 8)
+            for j in 0..<8 {
+              transferred[j] = UInt8((UInt64(message.payload.count) >> UInt64(j * 8)) & 0xff)
+            }
+            _ = ctx.copyOut(
+              address: recordsAddress + UInt64(message.recordOffset) + 48, bytes: transferred)
+          }
+          if completed == 0, let failure = firstFailure {
+            let code: UInt32 = failure == .denied ? 4 : 1
+            ctx.postCompletion(
+              port: port, key: key, error: syscallStatus(code, 6), result0: 0, result1: 0, aux: 0)
+          } else {
+            ctx.postCompletion(
+              port: port, key: key, error: 0, result0: completed, result1: 0, aux: 0)
+          }
+          return true
+        }))
+        return CallResult()
+      }
       guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
       worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
           ctx.postCompletion(
@@ -969,6 +1094,53 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     let worker = ctx.worker
     let recordsAddress = words[1], port = words[4], key = words[5]
     return withEndpoint(words[0], need: 4) { koid in
+      if case .raw? = worker.binding(of: koid) {
+        worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
+          ctx.postCompletion(
+            port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
+        }, poll: { _ in
+          guard let mailbox = worker.rawMailbox(koid), mailbox.count > 0 else { return false }
+          var filled: UInt64 = 0
+          for slot in slots {
+            guard let message = worker.readRawMessage(koid) else { break }
+            let transferred = min(slot.capacity, message.bytes.count)
+            var offset = 0
+            for span in slot.spans where span.length > 0 && offset < transferred {
+              let n = min(span.length, transferred - offset)
+              guard ctx.copyOutSlice(
+                address: span.address, bytes: message.bytes[offset..<offset + n])
+              else {
+                ctx.postCompletion(
+                  port: port, key: key, error: syscallStatus(1, 6), result0: 0, result1: 0, aux: 0)
+                return true
+              }
+              offset += n
+            }
+            worker.noteRawReceived(koid, bytes: transferred)
+            var source = [UInt8](repeating: 0, count: 32)
+            source[0] = message.source.count == 4 ? 0 : 1
+            source[4] = UInt8(message.sourcePort & 0xff)
+            source[5] = UInt8(message.sourcePort >> 8)
+            for (i, b) in message.source.enumerated() { source[8 + i] = b }
+            _ = ctx.copyOut(
+              address: recordsAddress + UInt64(slot.recordOffset) + 16, bytes: source)
+            var truncated = [UInt8](repeating: 0, count: 4)
+            if transferred < message.bytes.count { truncated[0] = 1 }
+            _ = ctx.copyOut(
+              address: recordsAddress + UInt64(slot.recordOffset) + 12, bytes: truncated)
+            var countBytes = [UInt8](repeating: 0, count: 8)
+            for j in 0..<8 {
+              countBytes[j] = UInt8((UInt64(transferred) >> UInt64(j * 8)) & 0xff)
+            }
+            _ = ctx.copyOut(
+              address: recordsAddress + UInt64(slot.recordOffset) + 48, bytes: countBytes)
+            filled += 1
+          }
+          ctx.postCompletion(port: port, key: key, error: 0, result0: filled, result1: 0, aux: 0)
+          return true
+        }))
+        return CallResult()
+      }
       guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
       worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
           ctx.postCompletion(
@@ -1047,6 +1219,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       let worker = ctx.worker
       guard interface == worker.interface else { return endpointCallError(1) }
       return withEndpoint(words[0], need: 512) { koid in
+        if case .raw? = worker.binding(of: koid) { return endpointCallError(10) }
         guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
         let joined =
           words[1] == 10
@@ -1071,6 +1244,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       if words[1] == 12, value > 255 { return endpointCallError(1) }
       let worker = context.worker
       return withEndpoint(words[0], need: 512) { koid in
+        if case .raw? = worker.binding(of: koid) { return endpointCallError(10) }
         guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
         let applied =
           words[1] == 12
@@ -1083,7 +1257,12 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       guard let value = copyOptionU32(words) else { return endpointCallError(1) }
       let worker = context.worker
       return withEndpoint(words[0], need: 512) { koid in
-        guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
+        switch worker.binding(of: koid) {
+        case .datagram?, .raw?:
+          break
+        default:
+          return endpointCallError(23)
+        }
         worker.setBroadcastAllowed(koid, value != 0)
         return CallResult()
       }
@@ -1117,16 +1296,26 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       }
     }
     if words[1] == 5 || words[1] == 6 {
-      // ReceiveBuffer/SendBuffer: u32 byte budgets on datagram endpoints.
+      // ReceiveBuffer is a byte budget on datagram and raw/ICMP endpoints.
+      // SendBuffer remains datagram-only: raw output has no endpoint-owned
+      // egress accumulation, so accepting the option would be a silent no-op.
       guard let value = copyOptionU32(words), value <= 16 * 1024 * 1024
       else { return endpointCallError(1) }
       let worker = context.worker
       return withEndpoint(words[0], need: 512) { koid in
+        if worker.endpointProtocol(koid) == 1 {
+          return worker.setDatagramBuffer(koid, receive: words[1] == 5, bytes: value)
+            ? CallResult() : endpointCallError(2)
+        }
+        if words[1] == 5,
+          let proto = worker.endpointProtocol(koid), proto == 2 || proto == 3
+        {
+          return worker.setRawReceiveBuffer(koid, bytes: value)
+            ? CallResult() : endpointCallError(2)
+        }
         // Stream buffer resizing is meaningful in sockets but unsupported by
-        // this fixed-window backend; it is not merely the wrong object state.
-        guard worker.endpointProtocol(koid) == 1 else { return endpointCallError(10) }
-        return worker.setDatagramBuffer(koid, receive: words[1] == 5, bytes: value)
-          ? CallResult() : endpointCallError(2)
+        // this fixed-window backend; raw SendBuffer has no exact mechanism.
+        return endpointCallError(10)
       }
     }
     if words[1] == 19 {
@@ -1134,6 +1323,9 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       guard let value = copyOptionU32(words) else { return endpointCallError(1) }
       let worker = context.worker
       return withEndpoint(words[0], need: 512) { koid in
+        if let proto = worker.endpointProtocol(koid), proto == 2 || proto == 3 {
+          return endpointCallError(10)
+        }
         guard worker.endpointProtocol(koid) == 1 else { return endpointCallError(23) }
         return worker.setReceiveErrorQueue(koid, value != 0) ? CallResult() : endpointCallError(2)
       }
@@ -1199,9 +1391,11 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       case 7, 8:
         encoded = u32le(UInt32(worker.hopLimit(koid)))
       case 12:
+        if case .raw? = worker.binding(of: koid) { return endpointCallError(10) }
         guard let mailbox = worker.pumpMailbox(koid) else { return endpointCallError(23) }
         encoded = u32le(UInt32(mailbox.binding.multicastTtl))
       case 13:
+        if case .raw? = worker.binding(of: koid) { return endpointCallError(10) }
         guard let mailbox = worker.pumpMailbox(koid) else { return endpointCallError(23) }
         encoded = u32le(mailbox.binding.multicastLoop ? 1 : 0)
       case 15:
@@ -1210,11 +1404,19 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         guard let seconds = worker.linger(koid) else { return endpointCallError(23) }
         encoded = u32le(seconds)
       case 5, 6:
-        guard worker.endpointProtocol(koid) == 1 else { return endpointCallError(10) }
-        guard let bytes = worker.datagramBuffer(koid, receive: words[1] == 5)
-        else { return endpointCallError(2) }
-        encoded = u32le(bytes)
+        if worker.endpointProtocol(koid) == 1 {
+          guard let bytes = worker.datagramBuffer(koid, receive: words[1] == 5)
+          else { return endpointCallError(2) }
+          encoded = u32le(bytes)
+        } else if words[1] == 5, let bytes = worker.rawReceiveBuffer(koid) {
+          encoded = u32le(bytes)
+        } else {
+          return endpointCallError(10)
+        }
       case 19:
+        if let proto = worker.endpointProtocol(koid), proto == 2 || proto == 3 {
+          return endpointCallError(10)
+        }
         guard worker.endpointProtocol(koid) == 1 else { return endpointCallError(23) }
         encoded = u32le(worker.receiveErrorQueue(koid) ? 1 : 0)
       case 18:
