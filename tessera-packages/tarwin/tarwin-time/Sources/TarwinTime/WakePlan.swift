@@ -52,7 +52,8 @@ extension OneShotTimers {
   public func nextWake(
     clock: SystemClocks, counter: UInt64, preparingSleep: Bool
   ) -> TimerWakePlan {
-    guard let limit = nextLimit, !preparingSleep || wakesSystem else { return .none }
+    guard !preparingSleep || wakesSystem else { return .none }
+    guard let limit = preparingSleep ? nextWakeSourceLimit : nextLimit else { return .none }
     guard let now = clock.read(counter: counter) else { return .unavailable }
     switch domain {
     case .monotonic:

@@ -243,6 +243,106 @@ private func withTimers(
   }
 }
 
+@Test func wakeSourceMarksArePerTimerAndIndexed() throws {
+  let clock = try #require(SystemClocks(frequency: 1_000_000_000, counter: 0))
+  let now = try #require(clock.read(counter: 0))
+  try withTimers(.boot, wake: true, count: 6) { queue in
+    guard let deferred = queue.arm(
+      deadline: 50, at: now, tolerance: .strict, cookie: 1, wakeSource: false),
+      let alarm = queue.arm(
+        deadline: 100, at: now, tolerance: .strict, cookie: 2, wakeSource: true),
+      let legacyDefault = queue.arm(deadline: 150, at: now, tolerance: .strict, cookie: 3)
+    else { Issue.record("arm refused"); return }
+
+    #expect(queue.isWakeSource(deferred) == false)
+    #expect(queue.isWakeSource(alarm) == true)
+    #expect(queue.isWakeSource(legacyDefault) == true)
+    #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: false) == .atBoot(50))
+    #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .atBoot(100))
+
+    #expect(queue.setWakeSource(deferred, true) == true)
+    #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .atBoot(50))
+    #expect(queue.setWakeSource(alarm, false) == true)
+    #expect(queue.setWakeSource(deferred, false) == true)
+    #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .atBoot(150))
+
+    // Rearm preserves an unmentioned mark and the wake heap follows the new
+    // closing window; explicitly clearing it leaves no wake-source timer.
+    #expect(queue.rearm(
+      legacyDefault, deadline: 80, at: now, tolerance: .strict) == true)
+    #expect(queue.isWakeSource(legacyDefault) == true)
+    #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .atBoot(80))
+    #expect(queue.rearm(
+      legacyDefault, deadline: 200, at: now, tolerance: .strict, wakeSource: false) == true)
+    #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .none)
+
+    #expect(queue.rearm(deferred, deadline: 70, at: now, tolerance: .strict, wakeSource: true) == true)
+    #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .atBoot(70))
+    #expect(queue.cancel(deferred) == true)
+    #expect(queue.isWakeSource(deferred) == false)
+    #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .none)
+  }
+
+  try withTimers(.boot, wake: false, count: 1) { queue in
+    #expect(queue.arm(
+      deadline: 10, at: now, tolerance: .strict, cookie: 4, wakeSource: true) == nil)
+    guard let deferred = queue.arm(
+      deadline: 10, at: now, tolerance: .strict, cookie: 5, wakeSource: false)
+    else { Issue.record("deferred arm refused"); return }
+    #expect(queue.isWakeSource(deferred) == false)
+    #expect(queue.setWakeSource(deferred, true) == false)
+    #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .none)
+  }
+}
+
+@Test func wakeSourceHeapSurvivesRearmCancelAndSlotReuse() throws {
+  let clock = try #require(SystemClocks(frequency: 1_000_000_000, counter: 0))
+  let now = try #require(clock.read(counter: 0))
+  try withTimers(.boot, wake: true, count: 37) { queue in
+    var seed: UInt64 = 19
+    func draw() -> UInt64 {
+      seed = seed &* 6364136223846793005 &+ 1442695040888963407
+      return seed >> 32
+    }
+    var pending: [UInt64: (key: TimerKey, end: UInt64, wake: Bool)] = [:]
+    var cookie: UInt64 = 0
+    for round in UInt64(0)..<900 {
+      if round % 5 == 0, let victim = pending.keys.sorted().first,
+        let item = pending.removeValue(forKey: victim)
+      {
+        #expect(queue.cancel(item.key) == true)
+      }
+      if round % 7 == 0, let victim = pending.keys.max(), let item = pending[victim] {
+        let deadline = round + 1 + draw() % 180
+        let slack = draw() % 17
+        let mark: Bool? = draw() % 3 == 0 ? nil : draw() % 2 == 0
+        #expect(queue.rearm(
+          item.key, deadline: deadline, at: now, tolerance: .standard,
+          slack: slack, wakeSource: mark) == true)
+        pending[victim] = (
+          item.key, deadline + slack,
+          mark ?? item.wake)
+      }
+      cookie += 1
+      let deadline = round + 1 + draw() % 200
+      let slack = draw() % 23
+      let marked = draw() % 2 == 0
+      if let key = queue.arm(
+        deadline: deadline, at: now, tolerance: .standard, slack: slack,
+        cookie: cookie, wakeSource: marked)
+      {
+        pending[cookie] = (key, deadline + slack, marked)
+      } else {
+        #expect(pending.count == 37)
+      }
+      let expected = pending.values.filter(\.wake).map(\.end).min()
+      #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true)
+        == (expected.map { TimerWakePlan.atBoot($0) } ?? .none))
+      #expect(queue.count == pending.count)
+    }
+  }
+}
+
 @Test func coalescedBatchDrainIsBoundedAndOrdered() throws {
   let clock = try #require(SystemClocks(frequency: 1_000_000_000, counter: 0))
   let origin = try #require(clock.read(counter: 0))
