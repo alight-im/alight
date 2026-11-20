@@ -182,6 +182,58 @@ public final class NetPump {
     var bytesSent: UInt64 = 0, bytesReceived: UInt64 = 0
     init(_ pipe: MpPipe) { self.pipe = pipe }
   }
+
+  /// Shared MP_JOIN resolution state handed to listeners. This object is
+  /// deliberately independent of NetPump: a listener owned by the pump may
+  /// retain its lookup closure without forming a pump retain cycle, while
+  /// the closure still observes live SessionBox state. The worker's
+  /// serialized pass is the only mutation context, so no locking belongs
+  /// here.
+  private final class JoinDirectory {
+    /// Live session objects by receiver token. SessionBox identity is the
+    /// lookup value: token collisions retain every candidate so resolution
+    /// can fail closed instead of choosing one arbitrarily.
+    private var sessionsByToken: [UInt32: [SessionBox]] = [:]
+
+    func add(_ box: SessionBox) {
+      sessionsByToken[box.pipe.session.receiverToken, default: []].append(box)
+    }
+
+    func remove(_ box: SessionBox) {
+      let token = box.pipe.session.receiverToken
+      guard var boxes = sessionsByToken[token],
+        let index = boxes.firstIndex(where: { $0 === box })
+      else { return }
+      boxes.remove(at: index)
+      if boxes.isEmpty {
+        sessionsByToken.removeValue(forKey: token)
+      } else {
+        sessionsByToken[token] = boxes
+      }
+    }
+
+    private func uniqueLiveBox(forToken token: UInt32) -> SessionBox? {
+      var match: SessionBox?
+      for box in sessionsByToken[token] ?? [] {
+        guard !box.pipe.fastClosed && !box.subflows.isEmpty else { continue }
+        guard match == nil else { return nil }
+        match = box
+      }
+      return match
+    }
+
+    func sessionKeys(forToken token: UInt32) -> (localKey: UInt64, peerKey: UInt64)? {
+      guard let box = uniqueLiveBox(forToken: token) else { return nil }
+      return (box.pipe.session.localKey, box.pipe.session.peerKey)
+    }
+
+    func joinParameters(forToken token: UInt32, localAddress: [UInt8])
+      -> (nonce: UInt32, addressId: UInt8)?
+    {
+      uniqueLiveBox(forToken: token)?.pipe.joinParameters(localAddress: localAddress)
+    }
+  }
+  private let joinDirectory = JoinDirectory()
   private var sessions: [UInt64: SessionBox] = [:]
   /// Connections whose automatic multipath adoption completed since the
   /// composition last drained this notification queue. State transitions
@@ -206,9 +258,6 @@ public final class NetPump {
   /// multipath state can appear at connect, disappear at fallback and end
   /// at a terminal state; rearm is the single synchronization point.
   private var connectionMultipathTokens: [UInt64: UInt32] = [:]
-  /// Session ids by receiver token. Lookup filters this tiny candidate set
-  /// for live subflows/fast-close state instead of scanning every session.
-  private var sessionsByToken: [UInt32: [UInt64]] = [:]
   private struct SessionKeyPair: Hashable {
     let localKey: UInt64, peerKey: UInt64
   }
@@ -614,8 +663,9 @@ public final class NetPump {
   public func addSession(_ session: MpSession) -> UInt64 {
     nextSessionOrdinal &+= 1
     let token = session.receiverToken
-    sessions[nextSessionOrdinal] = SessionBox(MpPipe(session: session))
-    sessionsByToken[token, default: []].append(nextSessionOrdinal)
+    let box = SessionBox(MpPipe(session: session))
+    sessions[nextSessionOrdinal] = box
+    joinDirectory.add(box)
     sessionsByKeyPair[
       SessionKeyPair(localKey: session.localKey, peerKey: session.peerKey), default: []
     ].append(nextSessionOrdinal)
@@ -626,10 +676,7 @@ public final class NetPump {
   public func removeSession(_ session: UInt64) {
     guard let box = sessions[session] else { return }
     let token = box.pipe.session.receiverToken
-    if var ids = sessionsByToken[token], let index = ids.firstIndex(of: session) {
-      ids.remove(at: index)
-      if ids.isEmpty { sessionsByToken.removeValue(forKey: token) } else { sessionsByToken[token] = ids }
-    }
+    joinDirectory.remove(box)
     let pair = SessionKeyPair(localKey: box.pipe.session.localKey, peerKey: box.pipe.session.peerKey)
     if var ids = sessionsByKeyPair[pair], let index = ids.firstIndex(of: session) {
       ids.remove(at: index)
@@ -845,13 +892,25 @@ public final class NetPump {
   /// token index confines the ambiguity check to sessions that can match;
   /// unrelated sessions are never visited.
   func sessionKeys(forToken token: UInt32) -> (localKey: UInt64, peerKey: UInt64)? {
-    var match: (localKey: UInt64, peerKey: UInt64)?
-    for id in sessionsByToken[token] ?? [] {
-      guard let box = sessions[id], !box.pipe.fastClosed && !box.subflows.isEmpty else { continue }
-      guard match == nil else { return nil }
-      match = (box.pipe.session.localKey, box.pipe.session.peerKey)
-    }
-    return match
+    joinDirectory.sessionKeys(forToken: token)
+  }
+
+  /// Listener-consumable MP_JOIN token lookup retaining only the independent
+  /// directory. The closure intentionally does not capture the pump: listeners
+  /// are pump-owned, and capturing the pump would make interface-generation
+  /// teardown depend on a reference cycle being broken by hand.
+  func makeMultipathJoinLookup() -> (UInt32) -> (localKey: UInt64, peerKey: UInt64)? {
+    let directory = joinDirectory
+    return { token in directory.sessionKeys(forToken: token) }
+  }
+
+  /// Listener-consumable session-scoped nonce/address-ID resolver with the
+  /// same ownership rule as makeMultipathJoinLookup.
+  func makeMultipathJoinParameterResolver()
+    -> (UInt32, [UInt8]) -> (nonce: UInt32, addressId: UInt8)?
+  {
+    let directory = joinDirectory
+    return { token, address in directory.joinParameters(forToken: token, localAddress: address) }
   }
 
   /// Whether any live multipath connection, half-open listener exchange or
@@ -877,13 +936,7 @@ public final class NetPump {
   func joinParameters(forToken token: UInt32, localAddress: [UInt8])
     -> (nonce: UInt32, addressId: UInt8)?
   {
-    var match: SessionBox?
-    for id in sessionsByToken[token] ?? [] {
-      guard let box = sessions[id], !box.pipe.fastClosed && !box.subflows.isEmpty else { continue }
-      guard match == nil else { return nil }
-      match = box
-    }
-    return match?.pipe.joinParameters(localAddress: localAddress)
+    joinDirectory.joinParameters(forToken: token, localAddress: localAddress)
   }
 
   /// Emit one multipath control body on every subflow of the session.

@@ -242,7 +242,7 @@ public final class NetWorker {
     let candidates = interfaceAddresses.filter {
       $0.family == family && $0.valid(at: now) && $0.preferred(at: now)
         && !Self.isUnspecifiedAddress($0.bytes)
-    }.map(\.bytes)
+    }.map { $0.bytes }
     guard !candidates.isEmpty else { return nil }
     if Self.isLoopbackAddress(remote), let loopback = candidates.first(where: Self.isLoopbackAddress) {
       return loopback
@@ -652,11 +652,16 @@ public final class NetWorker {
   }
 
   /// Logical scatter lists for referenced transmits outstanding in the
-  /// bridge. Keys are grouped transmit pin tokens, never queue pins.
-  private var referencedTransmitVectorLists: [UInt64: [NetDmaVector]] = [:]
+  /// bridge. Keys are grouped transmit pin tokens, never queue pins. The
+  /// independent class box is intentional: bridge completion closures may
+  /// retain it without retaining the worker that owns the bridge.
+  private final class ReferencedTransmitVectors {
+    var lists: [UInt64: [NetDmaVector]] = [:]
+  }
+  private let referencedTransmitVectorLists = ReferencedTransmitVectors()
 
   public func referencedTransmitVectors(pin: UInt64) -> [NetDmaVector]? {
-    referencedTransmitVectorLists[pin]
+    referencedTransmitVectorLists.lists[pin]
   }
 
   /// True for link-local or multicast destinations — the only tuples a
@@ -826,7 +831,7 @@ public final class NetWorker {
     }
     let sessionEntropy = pump.sessionEntropy
     let join = multipathJoin ?? (
-      lookup: { [weak pump] token in pump?.sessionKeys(forToken: token) },
+      lookup: pump.makeMultipathJoinLookup(),
       nonce: { UInt32(truncatingIfNeeded: sessionEntropy()) },
       addressId: 0
     )
@@ -837,9 +842,7 @@ public final class NetWorker {
         fastOpen: fastOpenAuthority,
         multipathKeys: multipathKeys ?? sessionEntropy, multipathJoin: join,
         multipathJoinParameters: multipathJoin == nil
-          ? { [weak pump] token, address in
-            pump?.joinParameters(forToken: token, localAddress: address)
-          } : nil)
+          ? pump.makeMultipathJoinParameterResolver() : nil)
     else { return .invalidTuple }
     listener.checksumOffload = pump.tcpChecksumOffload
     let id = pump.addListener(consume listener)
@@ -1677,15 +1680,16 @@ public final class NetWorker {
       offset: scatter.listOffset, bytes: UInt32(frameBytes), notBefore: schedule.notBefore,
       background: background, offloads: pump.udpChecksumOffload ? 1 : 0, segmentSize: 0,
       scatterVectors: UInt32(scatter.vectors.count))
-    referencedTransmitVectorLists[scatter.token] = scatter.vectors
-    let published = bridge.publishReferenced(packet, pin: scatter.token) { [weak self] token, disposition in
-      self?.referencedTransmitVectorLists[token] = nil
+    referencedTransmitVectorLists.lists[scatter.token] = scatter.vectors
+    let vectorLists = referencedTransmitVectorLists
+    let published = bridge.publishReferenced(packet, pin: scatter.token) { token, disposition in
+      vectorLists.lists[token] = nil
       releasePin(token)
       completion(disposition)
     }
     mailbox.noteSent(bytes: payloadBytes)
     guard published else {
-      referencedTransmitVectorLists[scatter.token] = nil
+      referencedTransmitVectorLists.lists[scatter.token] = nil
       releasePin(scatter.token)
       return .dropped
     }
