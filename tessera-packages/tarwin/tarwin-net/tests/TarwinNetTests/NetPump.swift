@@ -486,6 +486,46 @@ final class NetPumpUdpTests: XCTestCase {
     XCTAssertEqual(sink.packets[1].notBefore, 201)
   }
 
+  func testInputWireAdmitsValidUdpAndDropsCorrupt() {
+    let pump = NetPump(capacity: 4)
+    let box = mailbox()
+    pump.addMailbox(box)
+    let inbound = UdpRoute(
+      family: .v4, source: peer, destination: local, sourcePort: 0x1234, destinationPort: 9,
+      hops: 64, mtu: 1500)
+    guard case .packet(let ip) = udpOutput(inbound, [9, 9, 9]) else { return XCTFail() }
+    let sink0 = BoxSink()
+    let result = pump.inputWire(
+      ip, interface: 5, epoch: 1, mtu: 1500, at: 21,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true }, publish: { e in sink0.publish(e) })
+    guard case .datagram(let admission) = result else {
+      return XCTFail("wire input \(result)")
+    }
+    XCTAssertEqual(admission, .queued)
+    XCTAssertEqual(box.count, 1)
+    var corrupt = ip
+    corrupt[26] ^= 0xff
+    let sink1 = BoxSink()
+    let drop = pump.inputWire(
+      corrupt, interface: 5, epoch: 1, mtu: 1500, at: 22,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true }, publish: { e in sink1.publish(e) })
+    // The codec rejects checksum failure structurally: no mailbox admits
+    // it, and no port-unreachable is generated because the header itself
+    // does not decode — the wire result is silent discard.
+    XCTAssertEqual(drop, .datagram(.ignored))
+    XCTAssertEqual(box.count, 1)  // unchanged: only the valid datagram
+    // A driver-validated frame skips the software check.
+    let sink = BoxSink()
+    let skip = pump.inputWire(
+      corrupt, interface: 5, epoch: 1, mtu: 1500, at: 23,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true },
+      publish: { e in sink.publish(e) }, checksumValidated: true)
+    guard case .datagram = skip else { return XCTFail("offload skip \(skip)") }
+  }
+
   func testInputDemuxReachesRegisteredMailbox() {
     let pump = NetPump(capacity: 4)
     let box = mailbox()

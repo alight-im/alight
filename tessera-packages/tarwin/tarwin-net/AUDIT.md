@@ -245,11 +245,13 @@ quiet-time policy across worker generations remains a composition concern.
     driver's offload report — flags and segment size — verbatim to the
     consumer. Receive GRO is now consumed end to end: the worker pass
     splits a driver-reported coalesced train into independent datagrams
-    through the ordinary mailbox demux, preserving RSS flow affinity.
-    Remaining gap: no composition layer yet decides transmit hardware
-    segmentation from interface capabilities, checksum is software-always
-    in the wire codecs, and endpoint datagrams beyond one MTU never reach
-    the segmentation paths at all.
+    through the ordinary mailbox demux, preserving RSS flow affinity, and
+    receive checksum offload is consumed: the wire decoder skips only the
+    checksum comparison when the driver reported validation, never any
+    structural check. Remaining gap: no composition layer yet decides
+    transmit hardware segmentation from interface capabilities, transmit
+    checksums remain software-always, and endpoint datagrams beyond one
+    MTU never reach the segmentation paths at all.
 
 ## §21.5 Queueing
 

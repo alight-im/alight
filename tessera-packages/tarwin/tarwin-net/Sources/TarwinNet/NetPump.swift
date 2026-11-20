@@ -1112,7 +1112,8 @@ public final class NetPump {
   @discardableResult
   public func inputDatagram(
     _ ip: [UInt8], interface: UInt32, epoch: UInt64, at now: UInt64,
-    permit: (UInt64, UInt32, [UInt8]) -> Bool, looped: Bool = false
+    permit: (UInt64, UInt32, [UInt8]) -> Bool, looped: Bool = false,
+    checksumValidated: Bool = false
   ) -> DatagramAdmission {
     // Multicast/broadcast destinations replicate: every matching mailbox
     // gets its own copy (one receive queue per endpoint, never shared
@@ -1127,7 +1128,8 @@ public final class NetPump {
     for koid in mailboxOrder {
       guard let mailbox = mailboxes[koid] else { continue }
       let result = mailbox.input(
-        ip, interface: interface, epoch: epoch, at: now, permit: permit, looped: looped)
+        ip, interface: interface, epoch: epoch, at: now, permit: permit, looped: looped,
+        checksumValidated: checksumValidated)
       if result != .ignored {
         if !replicating { return result }
         if case .queued = result { best = .queued }
@@ -1534,7 +1536,7 @@ public final class NetPump {
     permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
     initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
     accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
-    publish: (NetEgress) -> Bool, looped: Bool = false
+    publish: (NetEgress) -> Bool, looped: Bool = false, checksumValidated: Bool = false
   ) -> WireInput {
     var packet = packet
     switch reassembler.input(packet, at: now) {
@@ -1597,8 +1599,12 @@ public final class NetPump {
       }
       return .undeliverable
     case 17:
+      // The wire codec validates the UDP checksum in software unless the
+      // driver’s receive offload already proved it — checksumValidated
+      // reaches the decoder rather than bypassing any structural check.
       let admission = inputDatagram(
-        packet, interface: interface, epoch: epoch, at: now, permit: datagramPermit, looped: looped)
+        packet, interface: interface, epoch: epoch, at: now, permit: datagramPermit, looped: looped,
+        checksumValidated: checksumValidated)
       // A valid datagram nothing claimed gets a port-unreachable, rate
       // limited, when the UDP header itself decodes. Anything malformed
       // drops silently as the wire requires.
