@@ -24,7 +24,9 @@ func netSubmit(
   try q.require(
     submitFrame(
       &queue, id, packet, receive, 1514,
-      { addr, size in _ = q.send("memset \(addr) \(size) 0") },
+      { addr, bytes in
+        for (offset, byte) in bytes.enumerated() { q.write("b", addr + UInt64(offset), byte) }
+      },
       { index, addr, length, flags, next in
         let slot = memory.descriptors + UInt64(index) * 16
         q.write("q", slot, addr)
@@ -147,7 +149,11 @@ func testNetwork(_ q: QTest, _ machine: Machine, paddedIPv6: Bool = false) throw
     case .transferred = txChannel.service.pop(into: &record),
     let write = prepareNetFrame(
       record, epoch: outbound.epoch, queue: 1, direction: .transmit, maximum: 1514,
-      header: base + 8192, grant: { $0 == txFrame && $1 == count && !$2 })
+      header: base + 8192, transmitChecksum: left.features & virtioNetChecksumFeature != 0,
+      read: { address, bytes in
+        address == txFrame ? (0..<Int(bytes)).map { UInt8(q.read("b", address + UInt64($0))) } : nil
+      },
+      grant: { $0 == txFrame && $1 == count && !$2 })
   else { throw Failure("Paced transmit did not reach driver") }
   try netSubmit(q, &tx, ring(1), write.request.id, write.packet, false)
   left.notify(1)

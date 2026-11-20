@@ -30,6 +30,8 @@ public struct PendingNetFrame {
 public func prepareNetFrame(
   _ r: borrowing RingRecord, epoch: UInt64, queue: UInt32, direction: NetDirection,
   maximum: UInt32, header: UInt64, receiveChecksum: Bool = false,
+  transmitChecksum: Bool = false,
+  read: (UInt64, UInt32) -> [UInt8]? = { _, _ in nil },
   grant: (UInt64, UInt32, Bool) -> Bool
 ) -> PendingNetFrame? {
   guard let f = NetFrame(record: r), f.epoch == epoch, f.queue == queue, f.direction == direction,
@@ -37,8 +39,27 @@ public func prepareNetFrame(
     header <= UInt64.max - 11
   else { return nil }
   if f.iova >= header ? f.iova - header < 12 : header - f.iova < UInt64(f.bytes) { return nil }
+  // The only transmit offload this virtio translation can satisfy is a
+  // simple TCP/UDP checksum. Other ring requests are rejected rather than
+  // silently dropped: dropping a checksum bit would emit a partial sum, and
+  // dropping a segmentation bit would emit an oversized frame.
+  guard direction == .transmit || f.offloads == 0, f.offloads & ~1 == 0 else { return nil }
+  var checksumStart: UInt16?
+  var checksumOffset: UInt16?
+  if direction == .transmit && f.offloads & 1 != 0 {
+    guard transmitChecksum else { return nil }
+    let prefixBytes = min(f.bytes, 94)
+    guard let prefix = read(f.iova, prefixBytes), prefix.count == prefixBytes,
+      let checksum = netTransportChecksumOffsets(prefix)
+    else { return nil }
+    checksumStart = checksum.start
+    checksumOffset = checksum.offset
+  }
   guard grant(f.iova, f.bytes, direction == .receive) else { return nil }
   return PendingNetFrame(
-    request: f, packet: NetPacket(header: header, frame: f.iova, bytes: f.bytes),
+    request: f,
+    packet: NetPacket(
+      header: header, frame: f.iova, bytes: f.bytes, checksumStart: checksumStart,
+      checksumOffset: checksumOffset),
     receiveChecksum: receiveChecksum && direction == .receive)
 }
