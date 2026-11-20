@@ -34,11 +34,11 @@ extension Store {
   /// fail. Returns what it found.
   func locateDamage(in records: [TableRecord]) -> [StorageDamage] {
     var found: [StorageDamage] = []
-    var scratch = KeptBlocks()
+    let scratch = KeptBlocks()
     for record in records {
       guard let table = tables.first(where: { $0.record.number == record.number }) else { continue }
       do {
-        _ = try table.allEntries(cache: &scratch)
+        _ = try table.allEntries(cache: scratch)
       } catch {
         let kind: StorageDamage.Kind = table.unavailable == nil ? .blocks : .unavailable
         let damaged = StorageDamage(record, kind: kind, reason: "\(error)")
@@ -61,10 +61,10 @@ extension Store {
     guard !candidates.isEmpty else { return ScrubStep(table: nil, damage: nil, passFinished: true, tables: tables.count) }
     let next = scrubCursor.flatMap { cursor in candidates.first { cursor < $0.record.number } } ?? candidates[0]
     scrubCursor = next.record.number
-    var scratch = KeptBlocks()
+    let scratch = KeptBlocks()
     var found: StorageDamage?
     do {
-      _ = try next.allEntries(cache: &scratch)
+      _ = try next.allEntries(cache: scratch)
     } catch {
       let damaged = StorageDamage(next.record, kind: next.unavailable == nil ? .blocks : .unavailable, reason: "\(error)")
       recordDamage(damaged)

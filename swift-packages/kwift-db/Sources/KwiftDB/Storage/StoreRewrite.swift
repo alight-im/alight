@@ -87,7 +87,7 @@ extension Store {
       var lastReport = clock.now
       var inFlight = 0
       while true {
-        let entries = try producer.nextTable(rewriter: &rewriter, cache: &cache)
+        let entries = try producer.nextTable(rewriter: &rewriter, cache: cache)
         if entries == nil || inFlight >= Self.rewriteWritesInFlight {
           guard let (table, pairs) = try await group.next() else { break }
           inFlight -= 1
@@ -137,7 +137,7 @@ extension Store {
     var summary = StoreRewriteSummary(pairs: 0, tables: 0, bytes: 0, level: 0)
     let clock = ContinuousClock()
     var lastReport = clock.now
-    while let entries = try producer.nextTable(rewriter: &rewriter, cache: &cache) {
+    while let entries = try producer.nextTable(rewriter: &rewriter, cache: cache) {
       summary.pairs += entries.count
       summary.tables += 1
       summary.bytes += entries.reduce(UInt64(0)) { $0 + UInt64($1.key.count + $1.version.valueByteCount) }
@@ -249,10 +249,8 @@ extension Store {
     tables = Self.newestFirst(opened)
     cache = KeptBlocks()
     compactionPointers = [:]
-    for table in retired {
-      try table.close()
-      try removeFile(Self.tableURL(directory, number: table.record.number))
-    }
+    retiringTables.append(contentsOf: retired)
+    try closeIdleRetiredTables()
     return StoreRewriteSummary(pairs: pairs, tables: records.count, bytes: total, level: level)
   }
   /// Closes tables opened for a rewrite that is failing with `error`, then

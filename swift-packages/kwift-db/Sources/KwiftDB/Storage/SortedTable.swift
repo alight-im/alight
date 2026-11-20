@@ -6,7 +6,7 @@ import Foundation
 /// fetched on demand and checked against their CRC-32C before entering the
 /// shared fixed-size block cache. `KIRADB01` and `KIRADB02` tables both open;
 /// every new table is written as `KIRADB02`.
-internal final class SortedTable {
+internal final class SortedTable: @unchecked Sendable {
   let record: TableRecord
   let size: UInt64
   /// Nil only for an unavailable table, which has no readable file.
@@ -22,6 +22,12 @@ internal final class SortedTable {
   let filterFailure: String?
   private let handles: [BlockHandle]
   private let format: TableCodec.Format
+  /// Read snapshots pin a table while it is retired from the manifest. The
+  /// count itself is the table's only mutable state; table bytes, index and
+  /// filter are immutable after opening, and file reads are synchronized in
+  /// `StorageFile`.
+  private let readPinLock = NSLock()
+  private var readPins = 0
 
   private init(
     record: TableRecord, size: UInt64, file: StorageFile?, filter: BloomFilter?, filterFailure: String? = nil,
@@ -87,7 +93,7 @@ internal final class SortedTable {
       }
       guard !handles.isEmpty else { throw KwiftDBError.corruptStorage("table has no data blocks") }
       for pair in zip(handles, handles.dropFirst()) {
-        guard !pair.1.lastKey.lexicographicallyPrecedes(pair.0.lastKey) else {
+        guard !KeyOrder.precedes(pair.1.lastKey, pair.0.lastKey) else {
           throw KwiftDBError.corruptStorage("table index keys are out of order")
         }
       }
@@ -229,14 +235,14 @@ internal final class SortedTable {
   func find(
     _ key: [UInt8],
     at snapshot: DatabaseUInt,
-    cache: inout KeptBlocks
+    cache: KeptBlocks
   ) throws -> Version? {
     if let error = unavailableError() { throw error }
     if let filter, !filter.mayContain(key) { return nil }
     var index = firstBlock(whoseLastKeyIsAtLeast: key)
     while index < handles.count {
       let handle = handles[index]
-      let entries = try readEntries(in: index, cache: &cache)
+      let entries = try readEntries(in: index, cache: cache)
       for entry in entries[Self.firstEntry(atLeast: key, in: entries)...] {
         guard entry.key == key else { return nil }
         if entry.sequence <= snapshot { return entry.version }
@@ -247,24 +253,44 @@ internal final class SortedTable {
     return nil
   }
 
+  /// Whether any version of `key` is physically present, ignoring sequence
+  /// visibility. Compaction uses this to decide whether a deletion still
+  /// shadows an older version in a deeper table.
+  func contains(_ key: [UInt8], cache: KeptBlocks) throws -> Bool {
+    if let error = unavailableError() { throw error }
+    if let filter, !filter.mayContain(key) { return false }
+    var index = firstBlock(whoseLastKeyIsAtLeast: key)
+    while index < handles.count {
+      let handle = handles[index]
+      let entries = try readEntries(in: index, cache: cache)
+      for entry in entries[Self.firstEntry(atLeast: key, in: entries)...] {
+        guard entry.key == key else { return false }
+        return true
+      }
+      if handle.lastKey != key { return false }
+      index += 1
+    }
+    return false
+  }
+
   /// Returns all key versions in the half-open range `[start, end)`.
   func entries(
     from start: [UInt8],
     to end: [UInt8],
-    cache: inout KeptBlocks
+    cache: KeptBlocks
   ) throws -> [Entry] {
-    guard start.lexicographicallyPrecedes(end) else { return [] }
+    guard KeyOrder.precedes(start, end) else { return [] }
     if let error = unavailableError() { throw error }
     var result: [Entry] = []
     var index = firstBlock(whoseLastKeyIsAtLeast: start)
     while index < handles.count {
       let handle = handles[index]
-      let entries = try readEntries(in: index, cache: &cache)
+      let entries = try readEntries(in: index, cache: cache)
       for entry in entries[Self.firstEntry(atLeast: start, in: entries)...] {
-        guard entry.key.lexicographicallyPrecedes(end) else { break }
+        guard KeyOrder.precedes(entry.key, end) else { break }
         result.append(entry)
       }
-      if !handle.lastKey.lexicographicallyPrecedes(end) { break }
+      if !KeyOrder.precedes(handle.lastKey, end) { break }
       index += 1
     }
     return result
@@ -274,9 +300,9 @@ internal final class SortedTable {
   var blockCount: Int { handles.count }
 
   /// Reads one data block's entries in table order, for merges that stream.
-  func entries(inBlock number: Int, cache: inout KeptBlocks) throws -> [Entry] {
+  func entries(inBlock number: Int, cache: KeptBlocks) throws -> [Entry] {
     if let error = unavailableError() { throw error }
-    return try readEntries(in: number, cache: &cache)
+    return try readEntries(in: number, cache: cache)
   }
 
   /// The last key of data block `number`, inclusive: with the previous
@@ -284,16 +310,39 @@ internal final class SortedTable {
   func lastKey(ofBlock number: Int) -> [UInt8] { handles[number].lastKey }
 
   /// Reads every entry in table order.
-  func allEntries(cache: inout KeptBlocks) throws -> [Entry] {
+  func allEntries(cache: KeptBlocks) throws -> [Entry] {
     if let error = unavailableError() { throw error }
     var result: [Entry] = []
     for index in handles.indices {
-      result.append(contentsOf: try readEntries(in: index, cache: &cache))
+      result.append(contentsOf: try readEntries(in: index, cache: cache))
     }
     return result
   }
 
-  /// Closes the table's read handle after it leaves the manifest.
+  /// Pins the table for a read snapshot. The store calls this while the
+  /// table is still in its manifest, so a compaction cannot close it first.
+  func pinForRead() {
+    readPinLock.lock()
+    readPins += 1
+    readPinLock.unlock()
+  }
+
+  /// Releases a read snapshot's pin.
+  func unpinForRead() {
+    readPinLock.lock()
+    readPins -= 1
+    readPinLock.unlock()
+  }
+
+  /// Whether no read snapshot can still be using the table's file.
+  var isIdleForClose: Bool {
+    readPinLock.lock()
+    defer { readPinLock.unlock() }
+    return readPins == 0
+  }
+
+  /// Closes the table's read handle after it leaves the manifest. The store
+  /// closes only idle tables; pinned tables stay open until a later close pass.
   func close() throws { try file?.close() }
 
   /// The first data block that can hold `key` or anything after it.
@@ -302,7 +351,7 @@ internal final class SortedTable {
     var upper = handles.count
     while lower < upper {
       let middle = lower + (upper - lower) / 2
-      if handles[middle].lastKey.lexicographicallyPrecedes(key) {
+      if KeyOrder.precedes(handles[middle].lastKey, key) {
         lower = middle + 1
       } else {
         upper = middle
@@ -311,7 +360,7 @@ internal final class SortedTable {
     return lower
   }
 
-  private func readEntries(in number: Int, cache: inout KeptBlocks) throws -> [Entry] {
+  private func readEntries(in number: Int, cache: KeptBlocks) throws -> [Entry] {
     guard let file else { throw unavailableError() ?? KwiftDBError.corruptStorage("table \(record.number) has no file") }
     return try cache.entries(table: record.number, number: number, handle: handles[number], file: file, format: format)
   }
@@ -322,7 +371,7 @@ internal final class SortedTable {
     var upper = entries.count
     while lower < upper {
       let middle = lower + (upper - lower) / 2
-      if entries[middle].key.lexicographicallyPrecedes(key) { lower = middle + 1 } else { upper = middle }
+      if KeyOrder.precedes(entries[middle].key, key) { lower = middle + 1 } else { upper = middle }
     }
     return lower
   }

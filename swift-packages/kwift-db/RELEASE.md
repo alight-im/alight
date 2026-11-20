@@ -9,14 +9,11 @@
 
 - New tables are written in the **KIRADB02** sorted-table format: entries store only the key suffix past the previous key's shared prefix, data blocks are LZ4-compressed when that shrinks them (raw otherwise), and the block index keeps each block's shortest separator instead of its full last key. On document-shaped data a table shrinks about **6×** (654 KB → 103 KB in the format test). Data blocks grew to 32 KiB with a smaller block cache. All KIRADB01 tables remain readable, and the KiraDB spec (section 5.5) now documents both formats.
 
-## Added
+## Fixed
 
-- `SyncHost` can opt in to transient bidirectional streams on an authenticated
-  sync connection. `SyncLink.withTransientStream` opens one after the welcome;
-  bytes are not stored or replayed, writes respect backpressure, and the
-  application negotiates support and frames its own data. Existing sync-only
-  hosts still reject additional streams. Replacing or ending a session closes
-  its streams, and a per-connection limit bounds the number in use.
+- Point reads are no longer CPU-bound on stores of a few hundred MiB: the point-read cache keeps 2,048 blocks (64 MiB) instead of 256 (8 MiB). At 256, nearly every lookup missed and decoded a whole 32 KiB block, which took over half of Cairn's CPU and made its listings take minutes.
+
+## Added
 
 - `Replica.keepLingering(_:)`: keeps up to a given number of queries subscribed after `unsubscribe`, newest kept. Subscribing again with the same name and arguments takes the lingering query back with its current result and readiness, so a page opened again shows at once with no round trip. Lingering queries report no events; the oldest past the limit are unsubscribed for real. The default, 0, keeps the spec's behaviour. `names` limits it to some queries, so one-off subscriptions (a search per keystroke) end at once instead of pushing the others out.
 

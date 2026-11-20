@@ -9,7 +9,7 @@ struct RewriteProducer {
   /// One stream of the range being rewritten.
   private struct Stream {
     var scan: MergedScan
-    var cache = KeptBlocks()
+    let cache = KeptBlocks()
     /// The stream's next answer, nil once the range is done.
     var head: KeyValue?
     /// The stream's last answer's key, to check that answers ascend.
@@ -19,7 +19,7 @@ struct RewriteProducer {
     /// `range` and follows the last.
     mutating func fill<R: StoreRewriter>(number: Int, in range: KeyRange, rewriter: inout R) throws {
       head = nil
-      while let pair = try scan.next(cache: &cache) {
+      while let pair = try scan.next(cache: cache) {
         guard let answer = try rewriter.map(pair, inStream: number) else { continue }
         guard !answer.key.lexicographicallyPrecedes(range.start), answer.key.lexicographicallyPrecedes(range.end) else {
           throw KwiftDBError.invalidEncoding("rewrite stream \(number) answered a key outside its range")
@@ -59,20 +59,20 @@ struct RewriteProducer {
 
   /// The next table's entries, about ``Tuning/tableBytes`` of them, or nil
   /// when every segment is done.
-  mutating func nextTable<R: StoreRewriter>(rewriter: inout R, cache: inout KeptBlocks) throws -> [Entry]? {
+  mutating func nextTable<R: StoreRewriter>(rewriter: inout R, cache: KeptBlocks) throws -> [Entry]? {
     var entries: [Entry] = []
     var bytes = 0
-    while bytes < Tuning.tableBytes, let (key, value) = try nextPair(rewriter: &rewriter, cache: &cache) {
+    while bytes < Tuning.tableBytes, let (key, value) = try nextPair(rewriter: &rewriter, cache: cache) {
       entries.append(Entry(key: key, sequence: sequence, version: .put(value)))
       bytes += key.count + value.count + Tuning.entryOverhead
     }
     return entries.isEmpty ? nil : entries
   }
 
-  private mutating func nextPair<R: StoreRewriter>(rewriter: inout R, cache: inout KeptBlocks) throws -> ([UInt8], [UInt8])? {
+  private mutating func nextPair<R: StoreRewriter>(rewriter: inout R, cache: KeptBlocks) throws -> ([UInt8], [UInt8])? {
     while true {
       if var scan = passThrough {
-        let pair = try scan.next(cache: &cache)
+        let pair = try scan.next(cache: cache)
         passThrough = scan
         if let pair { return (pair.key, pair.value) }
         passThrough = nil
