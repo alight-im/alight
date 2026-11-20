@@ -167,4 +167,46 @@ final class SignalObserverTests: XCTestCase {
     }
     XCTAssertNil(f.take(41))
   }
+
+  func testRingArmUsesImplicitDestinationPortAndDeliversImmediateLevel() {
+    let f = ObserverFixture()
+    f.set(8, 10)
+    let result = f.observers.armInPort(
+      process: 77, source: f.source, mask: 9, mode: .level, key: 44,
+      table: f.table, at: 12, port: f.ports.id, queue: &f.ports.port)
+    XCTAssertEqual(result, SignalRingArmResult(status: .armed, wake: 1))
+    XCTAssertEqual(f.observers.count, 1)
+    guard let packet = f.take(12) else { return XCTFail("immediate ring signal missing") }
+    XCTAssertEqual(packet.key, 44)
+    XCTAssertEqual(packet.kind, 1)
+    XCTAssertEqual(packet.error, 0)
+    XCTAssertEqual(packet.result0, 8)
+    XCTAssertEqual(packet.flags, 1)
+    XCTAssertEqual(packet.timestamp, 12)
+    // Rearming after the consumer acknowledges the MORE packet evaluates the
+    // still-asserted level, exactly as the handle-based waitAsync path does.
+    XCTAssertEqual(f.take(12)?.key, 44)
+  }
+
+  func testRingArmKeepsSourceValidationAndOneShotConsumption() {
+    let f = ObserverFixture()
+    for (name, status): (UInt64, SignalArmResult) in [
+      (f.reduced, .denied), (f.wrong, .invalidHandle), (0, .invalidHandle),
+    ] {
+      let result = f.observers.armInPort(
+        process: 77, source: name, mask: 8, mode: .once, key: 1,
+        table: f.table, at: 1, port: f.ports.id, queue: &f.ports.port)
+      XCTAssertEqual(result.status, status)
+    }
+    XCTAssertEqual(f.observers.count, 0)
+    f.set(8, 2)
+    let result = f.observers.armInPort(
+      process: 77, source: f.source, mask: 8, mode: .once, key: 45,
+      table: f.table, at: 3, port: f.ports.id, queue: &f.ports.port)
+    XCTAssertEqual(result, SignalRingArmResult(status: .armed, wake: 1))
+    XCTAssertEqual(f.observers.count, 0)
+    guard let packet = f.take(3) else { return XCTFail("one-shot ring signal missing") }
+    XCTAssertEqual([packet.key, packet.result0, UInt64(packet.flags)], [45, 8, 0])
+    XCTAssertNil(f.take(4))
+  }
 }

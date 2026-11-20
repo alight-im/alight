@@ -1,11 +1,12 @@
 import TarwinObject
 
-/// A kernel-private Service object bound to one server end of one channel.
-/// The object is the scheduler-visible service identity; the channel endpoint
-/// remains the transport whose closure decides PeerClosed. Construction is
-/// the binding witness: kernel assembly must retain exactly one witness for
-/// the service object's lifetime and never publish the private object as a
-/// user handle type.
+/// A borrowed witness of the kernel-private Service object bound to one
+/// server end of one channel. The object is the scheduler-visible service
+/// identity; the channel endpoint remains the transport whose closure decides
+/// PeerClosed. ServiceBindingTable (or an equivalent fixed kernel registry)
+/// owns the object's sole reference and lifetime. Witnesses are valid only
+/// while that binding is alive under the owner's channel/service lock, and
+/// the private object is never published as a user handle type.
 public struct ServiceEnd {
   public let object: UnsafePointer<ObjectHeader>
   public let end: ChannelEnd

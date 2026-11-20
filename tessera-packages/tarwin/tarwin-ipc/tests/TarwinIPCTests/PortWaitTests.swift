@@ -172,6 +172,29 @@ final class PortWaitTests: XCTestCase {
     }
   }
 
+  func testHandleAuthorityPrecedesUserOutputPinning() {
+    let f = WaitPortFixture()
+    let out = WaitOutput()
+    let scheduler = WaitScheduler()
+    let name = f.publishedPort()
+    let other = f.install(1, rights: 1 << 7)
+    let wrong = f.install(2, rights: 1 << 7)
+    let denied = f.install(0, rights: 0)
+    out.permit = false
+    for (handle, code): (UInt64, UInt32) in [(0, 2), (other, 2), (wrong, 3), (denied, 4)] {
+      guard case .completed(let result) = begin(f, out, scheduler, [handle, 0x4000, 1, 0]) else {
+        return XCTFail()
+      }
+      XCTAssertEqual(result.code, code)
+    }
+    XCTAssertEqual(out.calls, 0, "unauthorized waits reached the user-memory pin")
+    guard case .completed(let fault) = begin(f, out, scheduler, [name, 0x4000, 1, 0]) else {
+      return XCTFail()
+    }
+    XCTAssertEqual(fault.code, 1)
+    XCTAssertEqual(out.calls, 1)
+  }
+
   func testPollTimeoutAndDequeueSerialization() {
     let f = WaitPortFixture()
     let out = WaitOutput()
