@@ -822,6 +822,55 @@ final class NetWorkerDatagramTests: XCTestCase {
     XCTAssertEqual(received(offloaded, 42), [[1, 2, 3]])
   }
 
+  func testChecksumOffloadEncodesPartialAndMarksEgress() {
+    func sendOne(_ offload: Bool) -> [UInt8] {
+      let worker = makeWorker()
+      worker.pump.udpChecksumOffload = offload
+      _ = worker.createEndpoint(koid: 45)
+      XCTAssertNil(
+        worker.bindDatagramEndpoint(
+          45, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 4, bytes: 8192,
+          entitlements: clientBits))
+      XCTAssertNil(
+        worker.sendDatagramTo(
+          45, destination: [10, 0, 0, 2], destinationPort: 6000, payload: [1, 2, 3],
+          hops: 64, at: 0))
+      let egress = worker.drainDriver()
+      XCTAssertEqual(egress.count, 1)
+      return egress[0].bytes
+    }
+    let full = sendOne(false)
+    let partial = sendOne(true)
+    // Same frame except the checksum field.
+    XCTAssertEqual(full.count, partial.count)
+    XCTAssertNotEqual(full[26], partial[26])
+    // Full encoding passes software validation; partial does not — only a
+    // checksum-completing interface may carry it.
+    XCTAssertTrue(decodeUdp(full) != .invalid)
+    if case .accepted = decodeUdp(partial) { XCTFail("partial frame must not validate in software") }
+    // The partial field is exactly the pseudo-header sum: completing it
+    // over header+payload yields the same wire checksum as full encoding.
+    // Emulate the hardware finalization — add the header+payload words to
+    // the partial field and complement — and expect the full checksum.
+    var sum = UInt32(partial[26]) << 8 | UInt32(partial[27])
+    let udpLength = Int(partial[24]) << 8 | Int(partial[25])
+    // Zero the checksum field for the completion pass, as hardware does.
+    var completing = partial
+    completing[26] = 0
+    completing[27] = 0
+    for i in stride(from: 20, to: 20 + udpLength - (udpLength % 2), by: 2) {
+      sum += UInt32(completing[i]) << 8 | UInt32(completing[i + 1])
+      sum = (sum & 0xffff) + (sum >> 16)
+    }
+    if udpLength % 2 != 0 {
+      sum += UInt32(completing[20 + udpLength - 1]) << 8
+    }
+    sum = (sum & 0xffff) + (sum >> 16)
+    let final = 0xffff ^ sum
+    XCTAssertEqual(UInt8(final >> 8), full[26])
+    XCTAssertEqual(UInt8(final & 0xff), full[27])
+  }
+
   func testRssIngressReordersIndependentHardwareLanesInsideWorker() {
     let key = RssKey((0..<40).map { UInt8($0) })!
     let registration = NetInterface(

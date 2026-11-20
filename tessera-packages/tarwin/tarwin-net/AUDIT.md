@@ -250,10 +250,13 @@ quiet-time policy across worker generations remains a composition concern.
     through the ordinary mailbox demux, preserving RSS flow affinity, and
     receive checksum offload is consumed: the wire decoder skips only the
     checksum comparison when the driver reported validation, never any
-    structural check. Remaining gap: no composition layer yet decides
-    transmit hardware segmentation from interface capabilities, transmit
-    checksums remain software-always, and endpoint datagrams beyond one
-    MTU never reach the segmentation paths at all.
+    structural check. Transmit checksum offload is consumed for UDP:
+    checksum-capable interfaces receive partial-encoded frames and the TX
+    publication marks the offload request exactly per frame. Remaining
+    gap: no composition layer yet decides transmit hardware segmentation
+    from interface capabilities, TCP transmit checksums remain
+    software-always, and endpoint datagrams beyond one MTU never reach
+    the segmentation paths at all.
 
 ## §21.5 Queueing
 

@@ -53,6 +53,11 @@ public final class NetPump {
   /// UDP pacing state by flow hash: datagrams have no connection object,
   /// but the fair queue still needs per-flow departure spacing.
   private var udpPacers: [UInt64: FlowPacer] = [:]
+  /// Interface checksum-offload consumption: composition sets this once
+  /// when the worker's interface completes UDP checksums in hardware.
+  /// Loopback-kind interfaces never set it — their frames are validated
+  /// entirely in software.
+  public var udpChecksumOffload = false
   /// Fragment reassembly in front of protocol demux. Bounded; expiry rides
   /// the input path and the pump's timer cycle.
   private var reassembler = IpReassembler()!
@@ -1148,7 +1153,7 @@ public final class NetPump {
     _ route: UdpRoute, _ payload: [UInt8], at now: UInt64, background: Bool = false,
     publish: (NetEgress) -> Bool
   ) -> OutputResult {
-    let result = udpOutput(route, payload)
+    let result = udpOutput(route, payload, checksumOffload: udpChecksumOffload)
     guard case .packet(let bytes) = result else { return result }
     let flow = flowKey(
       family: route.family, source: route.source, destination: route.destination,

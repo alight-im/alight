@@ -259,7 +259,8 @@ public struct DatagramSend: ~Copyable {
         let r = routes[i]
         var payload = m.payloadBytes()
         if i == 0, let flushed { payload = flushed.payload + payload }
-        guard case .packet(let ip) = udpOutput(r, payload) else { preconditionFailure() }
+        guard case .packet(let ip) = udpOutput(r, payload, checksumOffload: box.checksumOffload)
+        else { preconditionFailure() }
         box.egress.append(.init(route: r, ip: ip))
         if let records {
           storeNetScalar(UInt64(m.bytes), bytes: 8, at: i * 56 + 48, in: records)
