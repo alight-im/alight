@@ -11,9 +11,10 @@ public func balloonPages(
     return false
   }
   var addresses: [UInt64] = []
+  var seen = Set<UInt64>()
   for i in 0..<(command.count / 4) {
     let page = vword(command, i * 4, 4) << 12
-    if !containsSpan(ram, page, 4096) { return false }
+    if !containsSpan(ram, page, 4096) || !seen.insert(page).inserted { return false }
     addresses.append(page)
   }
   return apply(queue, addresses)
@@ -35,5 +36,226 @@ public func reportFreePages(
       return false
     }
   }
+  let ordered = segments.sorted { $0.address < $1.address }
+  for index in 1..<ordered.count {
+    let before = ordered[index - 1]
+    if before.length > ordered[index].address - before.address { return false }
+  }
   return discard(segments)
+}
+
+/// VM-scoped memory service used by the balloon device. Every apply/discard
+/// call is atomic: false means definite backpressure before any memory-owner
+/// transition, while true means the complete batch has been accepted. The
+/// caller retries the same descriptor head after host readiness; a partial
+/// answer would make balloon ownership unknowable to the guest.
+public protocol BalloonHost: AnyObject, PinnedQueueMemory {
+  var ram: GuestAperture { get }
+  func pin(queue: Int, layout: SplitQueueLayout) -> Bool
+  func reset() -> Bool
+  func setBusMaster(_ enabled: Bool) -> Bool
+  func withPinnedPayload(_ spans: [Segment], _ body: () -> QueueTransfer) -> QueueTransfer
+  func readByte(_ address: UInt64) -> UInt8
+  func applyBalloon(_ queue: BalloonQueue, pages: [UInt64]) -> Bool
+  func discardReported(_ extents: [Segment]) -> Bool
+  func schedule(queue: Int, waiting: Bool)
+  func inject(message: UInt64, data: UInt32) -> Bool
+  func setINTx(asserted: Bool)
+}
+
+/// Virtio 1.3 traditional memory balloon, device id 5. tvmm offers the
+/// baseline inflate/deflate contract plus free-page reporting. Statistics,
+/// free-page hinting and page poison are optional virtio features and are not
+/// offered by this configuration; queues two and three consequently refuse
+/// enablement even though the fixed architectural queue positions remain.
+public struct VirtioBalloon {
+  public let function: VirtioPCIFunction
+  private let backend: BalloonBackend
+
+  public init?(queueSize: UInt16, vectors: UInt16, host: any BalloonHost) {
+    let backend = BalloonBackend(host)
+    // MUST_TELL_HOST, DEFLATE_ON_OOM and PAGE_REPORTING with VERSION_1.
+    let features: UInt64 = (1 << 32) | (1 << 0) | (1 << 2) | (1 << 5)
+    guard
+      let function = VirtioPCIFunction(
+        device: 5, classCode: 0x058000, features: features,
+        queues: [queueSize, queueSize, queueSize, queueSize, queueSize],
+        vectors: vectors, configLength: 8, backend: backend)
+    else { return nil }
+    self.backend = backend
+    self.function = function
+    backend.function = function
+  }
+
+  /// Change the device-requested balloon size on the serialized VM device
+  /// loop. The target is in 4 KiB guest pages, exactly as num_pages is.
+  @discardableResult public func setTargetPages(_ pages: UInt32) -> Bool {
+    guard function.common.transport.ready() else {
+      backend.targetPages = pages
+      return true
+    }
+    backend.targetPages = pages
+    return function.configChanged()
+  }
+
+  /// Retry a queue whose head is retained for memory-service backpressure.
+  @discardableResult public func resume(queue: Int) -> Bool {
+    guard function.common.transport.ready(), function.common.queues.indices.contains(queue)
+    else { return false }
+    return backend.kick(queue: queue, layout: function.common.queues[queue])
+  }
+
+  /// Validate and execute one inflate/deflate command. The command is an
+  /// array of little-endian 32-bit PFNs. Duplicates are protocol violations:
+  /// ownership of one anonymous page cannot be transferred or restored twice.
+  static func memoryTransfer(
+    segments: [Segment], queue: BalloonQueue, host: any BalloonHost
+  ) -> QueueTransfer {
+    guard queue == .inflate || queue == .deflate else { return .invalid }
+    var inputSize: UInt64 = 0
+    for span in segments {
+      guard !span.writable, span.length <= DeviceIoLimit.bytes - inputSize,
+        span.length == 0 || span.length - 1 <= UInt64.max - span.address
+      else { return .invalid }
+      inputSize += span.length
+    }
+    guard inputSize != 0, inputSize <= 16_384, inputSize % 4 == 0 else { return .invalid }
+    return host.withPinnedPayload(segments) {
+      guard let command = gatherDeviceRequest(segments, host.readByte),
+        UInt64(command.count) == inputSize
+      else { return .invalid }
+      var pages: [UInt64] = []
+      pages.reserveCapacity(command.count / 4)
+      var seen = Set<UInt64>()
+      for index in 0..<(command.count / 4) {
+        let page = vword(command, index * 4, 4) << 12
+        guard containsSpan(host.ram, page, 4096), seen.insert(page).inserted else {
+          return .invalid
+        }
+        pages.append(page)
+      }
+      guard host.applyBalloon(queue, pages: pages) else { return .waitForHost }
+      return .complete(0)
+    }
+  }
+
+  /// Validate one free-page-reporting chain. Writable descriptors directly
+  /// name free memory extents; there is no separate byte array. The host may
+  /// discard or poison their contents only until it publishes the used entry.
+  static func reportingTransfer(
+    segments: [Segment], host: any BalloonHost
+  ) -> QueueTransfer {
+    guard !segments.isEmpty, segments.count <= 32_768 else { return .invalid }
+    for span in segments {
+      guard span.writable, span.length != 0, span.length % 4096 == 0,
+        span.address % 4096 == 0, containsSpan(host.ram, span.address, span.length)
+      else { return .invalid }
+    }
+    let ordered = segments.sorted { $0.address < $1.address }
+    for index in 1..<ordered.count {
+      let before = ordered[index - 1]
+      guard before.length <= ordered[index].address - before.address else { return .invalid }
+    }
+    return host.withPinnedPayload(segments) {
+      guard host.discardReported(segments) else { return .waitForHost }
+      return .complete(0)
+    }
+  }
+}
+
+private final class BalloonBackend: VirtioPCIBackend {
+  let host: any BalloonHost
+  weak var function: VirtioPCIFunction?
+  var pumps: [Int: QueuePump] = [:]
+  var master = false
+  var targetPages: UInt32 = 0
+  var actualPages: UInt32 = 0
+  var acceptedFeatures: UInt64 = 0
+  var ram: GuestAperture { host.ram }
+
+  init(_ host: any BalloonHost) {
+    self.host = host
+  }
+
+  private func supported(_ queue: Int) -> Bool {
+    if queue == 0 || queue == 1 { return true }
+    // reporting_vq exists only when VIRTIO_BALLOON_F_PAGE_REPORTING (5) was
+    // negotiated. Queues two and three belong to optional features this
+    // configuration never offers.
+    guard queue == 4 else { return false }
+    return acceptedFeatures & (1 << 5) != 0
+  }
+
+  func pin(queue: Int, layout: SplitQueueLayout) -> Bool {
+    guard supported(queue), pumps[queue] == nil, host.pin(queue: queue, layout: layout)
+    else { return false }
+    pumps[queue] = QueuePump(slots: Int(layout.size))
+    return true
+  }
+
+  func reset() -> Bool {
+    guard host.reset() else { return false }
+    pumps.removeAll()
+    targetPages = 0
+    actualPages = 0
+    acceptedFeatures = 0
+    return true
+  }
+
+  func transportStateDidChange() {
+    acceptedFeatures = function?.common.transport.accepted ?? 0
+  }
+
+  func setBusMaster(_ enabled: Bool) -> Bool {
+    guard host.setBusMaster(enabled) else { return false }
+    master = enabled
+    if enabled {
+      for queue in pumps.keys { host.schedule(queue: queue, waiting: false) }
+    }
+    return true
+  }
+
+  func kick(queue: Int, layout: SplitQueueLayout) -> Bool {
+    guard supported(queue), master, let function, var pump = pumps[queue] else { return false }
+    var delivered = true
+    let balloonQueue: BalloonQueue? = queue == 0 ? .inflate : queue == 1 ? .deflate : nil
+    let result = pump.notify(
+      layout, in: ram, eventIndex: false, memory: host,
+      attempt: {
+        if let balloonQueue {
+          return VirtioBalloon.memoryTransfer(segments: $0, queue: balloonQueue, host: host)
+        }
+        return VirtioBalloon.reportingTransfer(segments: $0, host: host)
+      },
+      interrupt: { delivered = function.queueInterrupt(queue) })
+    pumps[queue] = pump
+    if result == .waiting || result == .reschedule {
+      host.schedule(queue: queue, waiting: result == .waiting)
+    }
+    return result != .broken && delivered
+  }
+
+  func inject(message: UInt64, data: UInt32) -> Bool {
+    host.inject(message: message, data: data)
+  }
+  func setINTx(asserted: Bool) { host.setINTx(asserted: asserted) }
+
+  func readConfig(offset: Int, width: Int) -> UInt64? {
+    guard [1, 2, 4, 8].contains(width), offset >= 0, offset + width <= 8 else { return nil }
+    var result: UInt64 = 0
+    for byte in 0..<width {
+      let at = offset + byte
+      let source = at < 4 ? UInt64(targetPages) : UInt64(actualPages)
+      result |= UInt64(UInt8(truncatingIfNeeded: source >> ((at % 4) * 8))) << (byte * 8)
+    }
+    return result
+  }
+
+  /// actual is the only driver-writable field. Require one atomic little-
+  /// endian word write; byte fragments can never represent a committed count.
+  func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool {
+    guard offset == 4, width == 4, value <= UInt64(UInt32.max) else { return false }
+    actualPages = UInt32(value)
+    return true
+  }
 }

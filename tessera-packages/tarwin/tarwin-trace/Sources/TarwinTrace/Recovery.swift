@@ -1,12 +1,24 @@
 // Boot-time logger. Keep RAM committed across failed archival attempts; the
 // archive key must be idempotent (a reboot may occur between archive and clear).
+// Collection itself copies exactly the validated record bytes. The archive
+// transaction must not publish a partial copy when begin, any byte or finish
+// fails; the RAM record is cleared only after finish accepts complete evidence.
 public func collectPanic(
   _ capacity: UInt64, _ get: (UInt64) -> UInt8,
-  _ archive: (UInt64) -> Bool, _ put: (UInt64, UInt8) -> Void,
+  beginArchive: (UInt64) -> Bool,
+  archiveByte: (UInt64, UInt8) -> Bool,
+  finishArchive: () -> Bool,
+  _ put: (UInt64, UInt8) -> Void,
   _ persist: () -> Void
 ) -> Bool {
   let size = panicSize(capacity, get)
-  if size == 0 || !archive(size) { return false }
+  if size == 0 || !beginArchive(size) { return false }
+  var index: UInt64 = 0
+  while index < size {
+    if !archiveByte(index, get(index)) { return false }
+    index += 1
+  }
+  if !finishArchive() { return false }
   put(0, 0)
   persist()
   return true

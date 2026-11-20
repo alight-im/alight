@@ -80,3 +80,61 @@ private func extent(_ permissions: UInt64 = 3) -> GuestExtent {
       release == 73 && e.phase == .empty && detaches == (failure == 1 || failure == 4 ? 1 : 0))
   }
 }
+
+@Test func dirtyRingWriteFaultUsesBackpressureBeforeUntrapping() {
+  var storage = Array(repeating: UInt64(0), count: 128)
+  storage.withUnsafeMutableBufferPointer { words in
+    var ring = DirtyRing(storage: words, pages: 8)!
+    var e = extent()
+    var installs = [UInt64]()
+    func install(_ start: UInt64, _ size: UInt64, _ pin: UInt64, _ permissions: UInt64) -> Bool {
+      installs.append(permissions)
+      return start == 0x4000 && size == 4096 && pin == 73
+    }
+    let armed = e.trapWrites(
+      true, detach: { _, _ in true }, invalidate: { _, _ in true }, install: install)
+    #expect(armed)
+    let rejected = ring.retryWrite(
+      ipa: 0x5000, pageSize: 4096, extent: &e,
+      detach: { _, _ in true }, invalidate: { _, _ in true }, install: install)
+    #expect(!rejected)
+    #expect(ring.empty && e.writeTrapped)
+    let accepted = ring.retryWrite(
+      ipa: 0x4fff, pageSize: 4096, extent: &e,
+      detach: { _, _ in true }, invalidate: { _, _ in true }, install: install)
+    #expect(accepted)
+    #expect(!e.writeTrapped && installs == [1, 3])
+    var drained = [(UInt64, UInt64)]()
+    let drainedAll = ring.drain(limit: 2) { page, sequence in
+      drained.append((page, sequence))
+      return true
+    }
+    #expect(drainedAll)
+    #expect(drained.count == 1 && drained[0].0 == 4 && drained[0].1 == 1 && ring.empty)
+  }
+}
+
+@Test func fullDirtyRingKeepsTheWriteTrappedWithoutPartialPublication() {
+  var storage = Array(repeating: UInt64(0), count: 128)
+  storage.withUnsafeMutableBufferPointer { words in
+    var ring = DirtyRing(storage: words, pages: 128)!
+    let filled = ring.publish(firstPage: 0, count: 64)
+    let overflow = ring.publish(firstPage: 64, count: 1)
+    #expect(filled)
+    #expect(!overflow)
+    var e = extent()
+    let armed = e.trapWrites(
+      true, detach: { _, _ in true }, invalidate: { _, _ in true },
+      install: { _, _, _, _ in true })
+    #expect(armed)
+    var detached = false
+    let accepted = ring.retryWrite(
+      ipa: 0x4000, pageSize: 4096, extent: &e,
+      detach: { _, _ in
+        detached = true
+        return true
+      }, invalidate: { _, _ in true }, install: { _, _, _, _ in true })
+    #expect(!accepted)
+    #expect(!detached && e.writeTrapped && ring.used == 64)
+  }
+}

@@ -72,11 +72,20 @@ public struct DisplayController {
   public let outputs: [Scanout]
   public internal(set) var charged: UInt64 = 0
   public internal(set) var images: [ImageResource] = []
+  private var imageIndex: [UInt64: Int] = [:]
 
   public init(limit: UInt64, maxImages: Int, outputs: [Scanout]) {
     self.limit = limit
     self.maxImages = maxImages
     self.outputs = outputs
+  }
+
+  /// Constant-work resource lookup. The array remains private implementation
+  /// state; callers must never scan it proportional to guest image history.
+  public func image(_ id: UInt64) -> ImageResource? {
+    guard let index = imageIndex[id], index < images.count, images[index].id == id
+    else { return nil }
+    return images[index]
   }
 
   public mutating func control(
@@ -114,13 +123,15 @@ public struct DisplayController {
       if cmd.count != (op == 0x105 ? 56 : 48) { return .some(gpuReply(0x1205, cmd)) }
       id = vword(cmd, op == 0x105 ? 48 : (op == 0x103 ? 44 : 40), 4)
     }
-    var found = images.count
-    for i in 0..<images.count {
-      if images[i].id == id {
-        found = i
-        break
+    if let indexed = imageIndex[id] {
+      // The index is private invariant state; inconsistency means memory
+      // corruption or a module-internal mutation bug. Fail closed rather
+      // than operating on the wrong image.
+      guard indexed < images.count && images[indexed].id == id else {
+        return .some(gpuReply(0x1200, cmd))
       }
     }
+    let found = imageIndex[id] ?? images.count
     if op == 0x101 {
       if cmd.count != 40 || found < images.count || id == 0 { return .some(gpuReply(0x1205, cmd)) }
       let fmt = vword(cmd, 28, 4)
@@ -136,6 +147,7 @@ public struct DisplayController {
       }
       let image = allocate(fmt, w, h)
       if image == 0 { return .some(gpuReply(0x1201, cmd)) }
+      imageIndex[id] = images.count
       images.append(
         ImageResource(id: id, image: image, width: w, height: h, pinned: 0, backingBytes: 0))
       charged += w * h * 4
@@ -154,9 +166,13 @@ public struct DisplayController {
       if op == 0x102 {
         if cmd.count != 32 || !destroy(image.image) { return .some(gpuReply(0x1200, cmd)) }
         if image.pinned != 0 { unpin(image.pinned) }
-        var remaining: [ImageResource] = []
-        for r in images { if r.id != id { remaining.append(r) } }
-        images = remaining
+        let last = images.count - 1
+        if found != last {
+          images[found] = images[last]
+          imageIndex[images[found].id] = found
+        }
+        images.removeLast()
+        imageIndex.removeValue(forKey: id)
         charged -= image.width * image.height * 4
       } else if op == 0x106 {
         let n = vword(cmd, 28, 4)

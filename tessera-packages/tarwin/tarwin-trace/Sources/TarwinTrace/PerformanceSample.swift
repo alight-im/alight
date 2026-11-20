@@ -11,10 +11,128 @@ public enum PerformanceSampleBackend: UInt8, Sendable {
   case amdIBS = 5
 }
 
+/// Architectural sampling sources present on this machine or hardware thread.
+/// The composition reports presence; it does not choose a preferred backend
+/// itself. When a statistical extension is present it is the required source:
+/// section 28.3 does not permit silently falling back to a frame chain on
+/// hardware with SPE, PEBS or IBS.
+public struct PerformanceSamplingCapabilities: Sendable {
+  public let framePointer: Bool
+  public let shadowStack: Bool
+  public let armSPE: Bool
+  public let intelPEBS: Bool
+  public let amdIBS: Bool
+
+  public init(
+    framePointer: Bool = false, shadowStack: Bool = false, armSPE: Bool = false,
+    intelPEBS: Bool = false, amdIBS: Bool = false
+  ) {
+    self.framePointer = framePointer
+    self.shadowStack = shadowStack
+    self.armSPE = armSPE
+    self.intelPEBS = intelPEBS
+    self.amdIBS = amdIBS
+  }
+}
+
+public func preferredPerformanceSampleBackend(
+  _ capabilities: PerformanceSamplingCapabilities
+) -> PerformanceSampleBackend? {
+  var statistical: PerformanceSampleBackend? = nil
+  var statisticalCount = 0
+  if capabilities.armSPE {
+    statistical = .armSPE
+    statisticalCount += 1
+  }
+  if capabilities.intelPEBS {
+    statistical = .intelPEBS
+    statisticalCount += 1
+  }
+  if capabilities.amdIBS {
+    statistical = .amdIBS
+    statisticalCount += 1
+  }
+  // A machine cannot have competing vendor statistical extensions. Treat
+  // inconsistent discovery as no valid backend rather than picking one by
+  // accident and misidentifying every serialized sample.
+  if statisticalCount > 1 { return nil }
+  if let statistical { return statistical }
+  if capabilities.framePointer { return .framePointer }
+  if capabilities.shadowStack { return .shadowStack }
+  return nil
+}
+
 public enum PerformanceSampleLayout {
   public static let callersPerChain: UInt64 = 128
   public static let headerBytes: UInt64 = 24
   public static let recordBytes: UInt64 = headerBytes + callersPerChain * 8 * 2
+}
+
+/// The canonical facts of one variable-length sample record. PCs are tightly
+/// packed: every frame PC comes first, then every shadow-stack PC. The record
+/// length is therefore evidence, not trailing padding that could carry bytes
+/// from an older sample.
+public struct PerformanceSampleHeader: Sendable {
+  public let monotonicNanos: UInt64
+  public let target: UInt64
+  public let backend: PerformanceSampleBackend
+  public let frameCount: UInt64
+  public let shadowCount: UInt64
+  public let frameOffset: UInt64
+  public let shadowOffset: UInt64
+  public let recordBytes: UInt64
+}
+
+func sampleLittleEndian(_ get: (UInt64) -> UInt8, _ at: UInt64, _ bytes: UInt64) -> UInt64 {
+  var value: UInt64 = 0
+  var index: UInt64 = 0
+  while index < bytes {
+    value |= UInt64(get(at + index)) << (index * 8)
+    index += 1
+  }
+  return value
+}
+
+/// Validate one complete performance-sample record. A record is canonical only
+/// when its version, backend, reserved bytes, counts, exact length, nonzero
+/// target and every nonzero PC agree. The service performs this validation
+/// before archiving or exporting shared-memory evidence; malformed bytes are
+/// never partially decoded.
+public func parsePerformanceSample(
+  _ length: UInt64, _ get: (UInt64) -> UInt8
+) -> PerformanceSampleHeader? {
+  if length < PerformanceSampleLayout.headerBytes
+    || length > PerformanceSampleLayout.recordBytes
+    || get(0) != 1 || get(2) != 0 || get(3) != 0
+  {
+    return nil
+  }
+  guard let backend = PerformanceSampleBackend(rawValue: get(1)) else { return nil }
+  let frameCount = sampleLittleEndian(get, 4, 2)
+  let shadowCount = sampleLittleEndian(get, 6, 2)
+  if frameCount > PerformanceSampleLayout.callersPerChain
+    || shadowCount > PerformanceSampleLayout.callersPerChain
+    || frameCount + shadowCount == 0
+  {
+    return nil
+  }
+  let expected = PerformanceSampleLayout.headerBytes + (frameCount + shadowCount) * 8
+  if length != expected { return nil }
+  let target = sampleLittleEndian(get, 16, 8)
+  if target == 0 { return nil }
+  var index: UInt64 = 0
+  while index < frameCount + shadowCount {
+    if sampleLittleEndian(get, PerformanceSampleLayout.headerBytes + index * 8, 8) == 0 {
+      return nil
+    }
+    index += 1
+  }
+  return PerformanceSampleHeader(
+    monotonicNanos: sampleLittleEndian(get, 8, 8), target: target, backend: backend,
+    frameCount: frameCount, shadowCount: shadowCount,
+    frameOffset: PerformanceSampleLayout.headerBytes,
+    shadowOffset: PerformanceSampleLayout.headerBytes + frameCount * 8,
+    recordBytes: length)
 }
 
 func sampleByte(_ value: UInt64, _ index: UInt64) -> UInt8 {
@@ -80,4 +198,32 @@ public func writePerformanceSample(
     return 0
   }
   return output
+}
+
+/// Serialize a sample only through an active PerformanceSession. `targetInScope`
+/// is the composition's exact membership relation: equality for a thread
+/// session, process membership for a process session, and the machine-wide
+/// predicate for a system session. No frame or shadow iterator runs when the
+/// session owner, active PMU state or target membership check fails, so an
+/// unauthorized request cannot even observe timing side effects of sampling.
+public func writePerformanceSessionSample(
+  _ session: borrowing PerformanceSession, caller: UInt64,
+  monotonicNanos: UInt64, target: UInt64,
+  targetInScope: (CounterScope, UInt64, UInt64) -> Bool,
+  backend: PerformanceSampleBackend,
+  capabilities: PerformanceSamplingCapabilities,
+  firstFrame: UInt64,
+  frameStep: (UInt64) -> (next: UInt64, pc: UInt64)?,
+  shadowPC: (UInt64) -> UInt64?,
+  capacity: UInt64,
+  write: (UInt64, UInt8) -> Bool
+) -> UInt64? {
+  guard session.usable(by: caller), session.hardware != 0,
+    backend == preferredPerformanceSampleBackend(capabilities),
+    targetInScope(session.scope, session.target, target)
+  else { return nil }
+  let written = writePerformanceSample(
+    monotonicNanos, target, backend: backend, firstFrame: firstFrame,
+    frameStep: frameStep, shadowPC: shadowPC, capacity: capacity, write: write)
+  return written == 0 ? nil : written
 }

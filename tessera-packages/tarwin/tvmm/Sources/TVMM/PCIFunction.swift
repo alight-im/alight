@@ -10,6 +10,46 @@ public protocol VirtioPCIBackend: AnyObject {
   func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool
   func inject(message: UInt64, data: UInt32) -> Bool
   func setINTx(asserted: Bool)
+  /// Read bytes from a shared-memory region. The returned integer is the
+  /// little-endian CPU-memory value of exactly `width` bytes. A nil answer is
+  /// a device error, never permission to reuse stale backing memory.
+  func readSharedMemory(region: Int, offset: UInt64, width: Int) -> UInt64?
+  /// Write the low little-endian `width` bytes of `value` to a shared-memory
+  /// region. False means no partial write was committed.
+  func writeSharedMemory(region: Int, offset: UInt64, width: Int, value: UInt64) -> Bool
+  /// Called after the common transport write completes, outside PCICommon's
+  /// mutating access. Backends that gate optional virtqueues on negotiated
+  /// features snapshot them here rather than reentering `common` during pin.
+  func transportStateDidChange()
+}
+
+extension VirtioPCIBackend {
+  public func readSharedMemory(region: Int, offset: UInt64, width: Int) -> UInt64? { nil }
+  public func writeSharedMemory(region: Int, offset: UInt64, width: Int, value: UInt64) -> Bool {
+    false
+  }
+  public func transportStateDidChange() {}
+}
+
+/// One virtio shared-memory region published by a PCI shared-memory capability.
+/// The machine places regions in BAR zero after the transport registers. Only
+/// region identity and length are device inputs; placement is owned here so a
+/// backend cannot overlap the control registers or another region.
+public struct VirtioSharedMemoryRegion: Equatable, Sendable {
+  public let id: Int
+  public let length: UInt64
+
+  public init?(id: Int, length: UInt64) {
+    guard (0...255).contains(id), length != 0 else { return nil }
+    self.id = id
+    self.length = length
+  }
+}
+
+private struct PlacedSharedMemoryRegion {
+  let id: Int
+  let offset: UInt64
+  let length: UInt64
 }
 
 private func mask(_ width: Int) -> UInt64 { .max >> (64 - width * 8) }
@@ -26,10 +66,12 @@ public final class VirtioPCIFunction {
   private var msix: GuestMSIX
   private let backend: any VirtioPCIBackend
   private let configLength, notifyLength, table, pending: Int
+  private let sharedMemory: [PlacedSharedMemoryRegion]
 
   public init?(
     device: UInt16, classCode: UInt32, features: UInt64, queues: [UInt16],
-    vectors: UInt16, configLength: Int, backend: any VirtioPCIBackend
+    vectors: UInt16, configLength: Int, backend: any VirtioPCIBackend,
+    sharedMemory requestedSharedMemory: [VirtioSharedMemoryRegion] = []
   ) {
     guard (1...63).contains(device), classCode <= 0xffffff, (0...3840).contains(configLength),
       let common = PCICommon(features: features, sizes: queues, vectors: vectors),
@@ -42,9 +84,26 @@ public final class VirtioPCIFunction {
     notifyLength = queues.count * 4
     table = (4096 + notifyLength + 4095) & ~4095
     pending = table + msix.count * 16
-    var size: UInt32 = 4096
-    while size < pending + (msix.count + 63) / 64 * 8 { size *= 2 }
-    barSize = size
+
+    var seenRegions = Set<Int>()
+    var placed: [PlacedSharedMemoryRegion] = []
+    var cursor = UInt64(pending + (msix.count + 63) / 64 * 8)
+    for region in requestedSharedMemory {
+      guard seenRegions.insert(region.id).inserted else { return nil }
+      cursor = (cursor + 4095) & ~4095
+      guard region.length <= UInt64(UInt32.max),
+        cursor <= UInt64(UInt32.max) - region.length + 1
+      else { return nil }
+      placed.append(PlacedSharedMemoryRegion(id: region.id, offset: cursor, length: region.length))
+      cursor += region.length
+    }
+    sharedMemory = placed
+    var size: UInt64 = 4096
+    while size < cursor {
+      guard size <= UInt64(UInt32.max) / 2 else { return nil }
+      size *= 2
+    }
+    barSize = UInt32(size)
     let id = UInt32(0x1040) + UInt32(device)
     put(0, 4, id << 16 | 0x1af4)
     put(6, 2, 16)  // capabilities list
@@ -62,6 +121,19 @@ public final class VirtioPCIFunction {
     put(0x9c, 4, UInt32(table))
     put(0xa0, 4, UInt32(pending))
     put(0xa4, 4, 0x0080_0005)  // 64-bit, single-message MSI
+    if !placed.isEmpty {
+      // The MSI capability is the end of the usual list. Shared-memory caps
+      // are virtio capabilities too, so append them after it rather than
+      // moving the architectural MSI/MSI-X layout used by existing machines.
+      var capabilityAt = 0xb4
+      guard capabilityAt + placed.count * 24 <= 256 else { return nil }
+      config[0xa5] = UInt8(capabilityAt)
+      for (index, region) in placed.enumerated() {
+        let next = index + 1 == placed.count ? 0 : capabilityAt + 24
+        sharedCapability(capabilityAt, next: UInt8(next), region: region)
+        capabilityAt += 24
+      }
+    }
   }
 
   private func put(_ at: Int, _ width: Int, _ value: UInt32) {
@@ -74,6 +146,19 @@ public final class VirtioPCIFunction {
     config[at + 3] = kind
     put(at + 8, 4, UInt32(offset))
     put(at + 12, 4, UInt32(length))
+  }
+
+  private func sharedCapability(_ at: Int, next: UInt8, region: PlacedSharedMemoryRegion) {
+    config[at] = 9
+    config[at + 1] = next
+    config[at + 2] = 24
+    config[at + 3] = 8
+    config[at + 4] = 0  // BAR zero
+    config[at + 5] = UInt8(region.id)
+    put(at + 8, 4, UInt32(truncatingIfNeeded: region.offset))
+    put(at + 12, 4, UInt32(truncatingIfNeeded: region.length))
+    put(at + 16, 4, UInt32(truncatingIfNeeded: region.offset >> 32))
+    put(at + 20, 4, UInt32(truncatingIfNeeded: region.length >> 32))
   }
 
   private var msi: Bool { config[0xa6] & 1 != 0 }
@@ -103,6 +188,20 @@ public final class VirtioPCIFunction {
     common.deviceConfigChanged()
     return !common.transport.ready() || signal(common.configVector, bit: 2)
   }
+
+  /// Quiesce, reset and unpin the function for hot removal. Both backend
+  /// operations are idempotent and a false result means that operation did not
+  /// commit its destructive half; the bridge hides the function while retrying,
+  /// so a partial cleanup can never be observed as a live device again.
+  func prepareForRemoval() -> Bool {
+    guard !master || backend.setBusMaster(false) else { return false }
+    guard backend.reset() else { return false }
+    command = 0
+    isr = 0
+    backend.setINTx(asserted: false)
+    return true
+  }
+
   private func indirect(_ width: Int) -> Int? {
     let offset = Int(vword(config, 0x8c, 4))
     guard config[0x88] == 0, vword(config, 0x90, 4) == UInt64(width),
@@ -168,7 +267,23 @@ public final class VirtioPCIFunction {
     return true
   }
 
+  private func sharedRegion(_ at: Int, _ width: Int) -> (PlacedSharedMemoryRegion, UInt64)? {
+    guard width > 0, width <= 8, width & (width - 1) == 0 else { return nil }
+    let address = UInt64(at)
+    for region in sharedMemory {
+      guard address >= region.offset else { continue }
+      let offset = address - region.offset
+      if offset < region.length && UInt64(width) <= region.length - offset {
+        return (region, offset)
+      }
+    }
+    return nil
+  }
+
   func read(_ at: Int, _ width: Int) -> UInt64? {
+    if let (region, offset) = sharedRegion(at, width) {
+      return backend.readSharedMemory(region: region.id, offset: offset, width: width)
+    }
     if at < 56 { return common.read(offset: at, width: width) }
     if at == 64 && width == 1 {
       let old = isr
@@ -194,6 +309,9 @@ public final class VirtioPCIFunction {
     return nil
   }
   func write(_ at: Int, _ width: Int, _ value: UInt64) -> Bool {
+    if let (region, offset) = sharedRegion(at, width) {
+      return backend.writeSharedMemory(region: region.id, offset: offset, width: width, value: value)
+    }
     if at < 56 {
       let ok = common.write(
         offset: at, width: width, value: value, ram: backend.ram,
@@ -202,6 +320,7 @@ public final class VirtioPCIFunction {
         isr = 0
         updateLine()
       }
+      if ok { backend.transportStateDidChange() }
       return ok
     }
     if at >= 256 && at + width <= 256 + configLength {

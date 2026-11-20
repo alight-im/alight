@@ -1,0 +1,193 @@
+// Virtio 1.3 §5.19 persistent-memory device. The directly addressed memory
+// itself is composed by the machine layer; this device owns only its exact
+// configuration identity and the asynchronous flush queue. The host object is
+// scoped to one VM and one exclusive backing range, never a host path or fd.
+
+public enum PmemFlushCompletion: Equatable, Sendable {
+  case success
+  case failure
+}
+
+/// Durable-flush service for one VM-local persistent-memory backing. Calls are
+/// serialized on the VM device loop. beginFlush starts at most one operation
+/// and returns false only for definite backpressure. finishFlush returns nil
+/// while that operation is in progress, then consumes and returns its exact
+/// completion once. A completion means every write to the backing completed
+/// before the matching flush request persists across reset and power failure.
+/// reset must quiesce or consume any outstanding operation before returning
+/// true; false leaves the pre-reset ownership state intact.
+public protocol PersistentMemoryHost: AnyObject, PinnedQueueMemory {
+  var ram: GuestAperture { get }
+  var persistentMemory: GuestAperture { get }
+  func pin(layout: SplitQueueLayout) -> Bool
+  func reset() -> Bool
+  func setBusMaster(_ enabled: Bool) -> Bool
+  func withPinnedPayload(_ spans: [Segment], _ body: () -> QueueTransfer) -> QueueTransfer
+  func readByte(_ address: UInt64) -> UInt8
+  func writeByte(_ address: UInt64, _ value: UInt8)
+  func beginFlush() -> Bool
+  func finishFlush() -> PmemFlushCompletion?
+  func schedule()
+  func inject(message: UInt64, data: UInt32) -> Bool
+  func setINTx(asserted: Bool)
+}
+
+public struct VirtioPmem {
+  public let function: VirtioPCIFunction
+  public let persistentMemory: GuestAperture
+  private let backend: PmemBackend
+
+  /// The non-shared-memory-region form required when feature bit zero is not
+  /// offered: start and size are the absolute guest-physical bytes. They are
+  /// page aligned because Tarwin composes the backing through memory objects;
+  /// the range must not alias the aperture used for ordinary guest RAM.
+  public init?(
+    queueSize: UInt16, vectors: UInt16, pageSize: UInt64, host: any PersistentMemoryHost
+  ) {
+    let backing = host.persistentMemory
+    guard pageSize == 4096 || pageSize == 16384, backing.length != 0,
+      backing.base % pageSize == 0, backing.length % pageSize == 0,
+      backing.base <= UInt64.max - (backing.length - 1),
+      !Self.overlaps(backing, host.ram)
+    else { return nil }
+    let backend = PmemBackend(host, backing: backing)
+    guard
+      let function = VirtioPCIFunction(
+        device: 27, classCode: 0x058000, features: 1 << 32, queues: [queueSize],
+        vectors: vectors, configLength: 16, backend: backend)
+    else { return nil }
+    persistentMemory = backing
+    self.backend = backend
+    self.function = function
+    backend.function = function
+  }
+
+  private static func overlaps(_ a: GuestAperture, _ b: GuestAperture) -> Bool {
+    guard a.length != 0, b.length != 0 else { return false }
+    if a.base <= b.base { return b.base - a.base < a.length }
+    return a.base - b.base < b.length
+  }
+
+  /// Retry the retained queue head after the host flush service completes or
+  /// after bus mastering is re-enabled. A second guest kick is never required.
+  @discardableResult public func resume() -> Bool {
+    guard function.common.transport.ready(), function.common.queues.indices.contains(0)
+    else { return false }
+    return backend.kick(queue: 0, layout: function.common.queues[0])
+  }
+
+  static func transfer(
+    segments: [Segment], host: any PersistentMemoryHost, flushActive: inout Bool
+  ) -> QueueTransfer {
+    var inputSize: UInt64 = 0
+    var outputSize: UInt64 = 0
+    var writableSeen = false
+    for span in segments {
+      guard span.length <= DeviceIoLimit.bytes,
+        span.length == 0 || span.length - 1 <= UInt64.max - span.address,
+        !writableSeen || span.writable
+      else { return .invalid }
+      writableSeen = writableSeen || span.writable
+      if span.writable {
+        guard span.length <= DeviceIoLimit.bytes - outputSize else { return .invalid }
+        outputSize += span.length
+      } else {
+        guard span.length <= DeviceIoLimit.bytes - inputSize else { return .invalid }
+        inputSize += span.length
+      }
+    }
+    guard inputSize == 4, outputSize >= 4 else { return .invalid }
+
+    return host.withPinnedPayload(segments) {
+      guard let command = gatherDeviceRequest(segments, host.readByte), command.count == 4
+      else { return .invalid }
+
+      // An unknown request type is completed with -1 by the device itself; it
+      // neither starts nor consumes a backing flush.
+      if vword(command, 0, 4) != 0 {
+        guard let response = pmemFlush(command, outputSize, { true }),
+          scatterDeviceReply(segments, response, host.writeByte)
+        else { return .invalid }
+        return .complete(UInt64(response.count))
+      }
+
+      if !flushActive {
+        guard host.beginFlush() else { return .waitForHost }
+        flushActive = true
+      }
+      guard let completion = host.finishFlush() else { return .waitForHost }
+      flushActive = false
+      guard let response = pmemFlush(command, outputSize, { completion == .success }),
+        scatterDeviceReply(segments, response, host.writeByte)
+      else { return .invalid }
+      return .complete(UInt64(response.count))
+    }
+  }
+}
+
+private final class PmemBackend: VirtioPCIBackend {
+  let host: any PersistentMemoryHost
+  let backing: GuestAperture
+  weak var function: VirtioPCIFunction?
+  var pump: QueuePump?
+  var master = false
+  var flushActive = false
+  var ram: GuestAperture { host.ram }
+
+  init(_ host: any PersistentMemoryHost, backing: GuestAperture) {
+    self.host = host
+    self.backing = backing
+  }
+
+  func pin(queue: Int, layout: SplitQueueLayout) -> Bool {
+    guard queue == 0, pump == nil, host.pin(layout: layout) else { return false }
+    pump = QueuePump(slots: Int(layout.size))
+    return true
+  }
+
+  func reset() -> Bool {
+    guard host.reset() else { return false }
+    pump = nil
+    flushActive = false
+    return true
+  }
+
+  func setBusMaster(_ enabled: Bool) -> Bool {
+    guard host.setBusMaster(enabled) else { return false }
+    master = enabled
+    if enabled && pump != nil { host.schedule() }
+    return true
+  }
+
+  func kick(queue: Int, layout: SplitQueueLayout) -> Bool {
+    guard queue == 0, master, let function, var pump else { return false }
+    var delivered = true
+    let result = pump.notify(
+      layout, in: ram, eventIndex: false, memory: host,
+      attempt: { VirtioPmem.transfer(segments: $0, host: host, flushActive: &flushActive) },
+      interrupt: { delivered = function.queueInterrupt(0) })
+    self.pump = pump
+    if result == .waiting || result == .reschedule { host.schedule() }
+    return result != .broken && delivered
+  }
+
+  func inject(message: UInt64, data: UInt32) -> Bool {
+    host.inject(message: message, data: data)
+  }
+  func setINTx(asserted: Bool) { host.setINTx(asserted: asserted) }
+
+  func readConfig(offset: Int, width: Int) -> UInt64? {
+    guard [1, 2, 4, 8].contains(width), offset >= 0, offset + width <= 16 else { return nil }
+    var result: UInt64 = 0
+    for byte in 0..<width {
+      let at = offset + byte
+      let source = at < 8 ? backing.base : backing.length
+      let shift = (at % 8) * 8
+      result |= UInt64(UInt8(truncatingIfNeeded: source >> shift)) << (byte * 8)
+    }
+    return result
+  }
+
+  func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool { false }
+}
+

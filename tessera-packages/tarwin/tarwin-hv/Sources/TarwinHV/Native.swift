@@ -7,10 +7,16 @@ public struct ExitRecord {
   public let write: Bool
   public let data: UInt64
   public let registerIndex: UInt64
+  /// Architectural scalar/string metadata for an x64 port-I/O exit. It is
+  /// absent for every other exit kind.
+  public let portIO: X64PortIOInfo?
+  /// The architectural trigger of a hypercall exit. It is absent for every
+  /// other exit kind; hypercall register operands stay in the vCPU register bank.
+  public let hypercall: HypercallInfo?
 
   public init(
     reason: GuestExit, address: UInt64, width: UInt64, write: Bool, data: UInt64,
-    registerIndex: UInt64
+    registerIndex: UInt64, portIO: X64PortIOInfo? = nil, hypercall: HypercallInfo? = nil
   ) {
     self.reason = reason
     self.address = address
@@ -18,6 +24,8 @@ public struct ExitRecord {
     self.write = write
     self.data = data
     self.registerIndex = registerIndex
+    self.portIO = portIO
+    self.hypercall = hypercall
   }
 }
 public func canceledExit() -> ExitRecord {

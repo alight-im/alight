@@ -51,3 +51,72 @@ func canceledRunAndLocalInterruptPriority() {
   #expect(apic.endOfInterrupt() == 34)
   #expect(apic.acknowledge() == 39)
 }
+
+@Test
+func virtualMachineConfigurationPairsOnlyArchitecturalInterruptControllers() {
+  #expect(
+    VirtualMachineConfiguration(
+      architecture: .aarch64, interruptController: .vGicv3Its, addressBits: 36,
+      cpuFeatures: 0, nested: false, confidential: false) != nil)
+  #expect(
+    VirtualMachineConfiguration(
+      architecture: .x64, interruptController: .localApic, addressBits: 48,
+      cpuFeatures: 0, nested: false, confidential: false) != nil)
+  #expect(
+    VirtualMachineConfiguration(
+      architecture: .rv64, interruptController: .aiaImsic, addressBits: 50,
+      cpuFeatures: 0, nested: false, confidential: false) != nil)
+  for bits: UInt64 in [0, 64, .max] {
+    #expect(
+      VirtualMachineConfiguration(
+        architecture: .x64, interruptController: .localApic, addressBits: bits,
+        cpuFeatures: 0, nested: false, confidential: false) == nil)
+  }
+  #expect(
+    VirtualMachineConfiguration(
+      architecture: .aarch64, interruptController: .localApic, addressBits: 36,
+      cpuFeatures: 0, nested: false, confidential: false) == nil)
+  #expect(
+    VirtualMachineConfiguration(
+      architecture: .x64, interruptController: .aiaImsic, addressBits: 48,
+      cpuFeatures: 0, nested: false, confidential: false) == nil)
+  #expect(
+    VirtualMachineConfiguration(
+      architecture: .rv64, interruptController: .vGicv3Its, addressBits: 50,
+      cpuFeatures: 0, nested: false, confidential: false) == nil)
+}
+
+@Test
+func vcpuAdmissionReachesHostCountButNeverArchitecturalLimit() {
+  #expect(admitVcpu(0, false, 0, 1) == HvError.ok)
+  #expect(admitVcpu(3, false, 3, 4) == HvError.ok)
+  #expect(admitVcpu(4, false, 4, 4) == HvError.limit)
+  #expect(admitVcpu(511, false, 511, 512) == HvError.ok)
+  #expect(admitVcpu(512, false, 511, 1024) == HvError.limit)
+  #expect(admitVcpu(2, true, 2, 4) == HvError.busy)
+}
+
+@Test
+func configurationAdmissionUsesValidatedShapeAndHostFacts() {
+  let host = GuestCapabilities(
+    stageTwo: true, interruptController: true, architecturalTimer: true,
+    nested: false, confidential: false, attestation: false, nestedConfidential: false,
+    addressBits: 40, cpuFeatures: 7)
+  guard let configuration = VirtualMachineConfiguration(
+    architecture: .aarch64, interruptController: .vGicv3Its, addressBits: 40,
+    cpuFeatures: 3, nested: false, confidential: false)
+  else {
+    Issue.record("valid configuration rejected")
+    return
+  }
+  #expect(admitGuest(host, configuration, true, false, 0) == HvError.ok)
+  #expect(admitGuest(host, configuration, false, false, 0) == HvError.accessDenied)
+  guard let tooWide = VirtualMachineConfiguration(
+    architecture: .aarch64, interruptController: .vGicv3Its, addressBits: 41,
+    cpuFeatures: 3, nested: false, confidential: false)
+  else {
+    Issue.record("41-bit configuration rejected")
+    return
+  }
+  #expect(admitGuest(host, tooWide, true, false, 0) == HvError.featureUnavailable)
+}
