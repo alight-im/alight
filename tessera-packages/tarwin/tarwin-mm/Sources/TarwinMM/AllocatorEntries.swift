@@ -160,7 +160,7 @@ public struct AllocatorObjectTable: ~Copyable {
     typeID: UInt64, job: UInt64, heap: inout HeapArena, cpu: Int,
     cache: inout PerCPUCaches, large: inout LargeObjectAllocator, context: AllocatorContext
   ) -> UnsafeMutableRawPointer? {
-    let useLarge = size > 65536
+    let useLarge = size > 65536 || alignment > 65536
     guard let charge = chargeBytes(
       size: size, alignment: alignment, largeBacking: useLarge, largePageSize: large.pageSize)
     else { return nil }

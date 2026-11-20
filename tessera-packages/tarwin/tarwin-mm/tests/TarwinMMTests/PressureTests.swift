@@ -42,6 +42,12 @@ func pressureTests() -> Bool {
     return false
   }
   if jetsamAction(
+    freeMemory: 10, criticalThreshold: 10,
+    victim: PressureCandidate(koid: 9, band: 6, bytes: 100)) != .terminate(9)
+  {
+    return false
+  }
+  if jetsamAction(
     freeMemory: 9, criticalThreshold: 10,
     victim: PressureCandidate(koid: 9, band: 6, bytes: 100)) != .terminate(9)
   {
