@@ -299,6 +299,16 @@ final class ELFTests: XCTestCase {
       XCTAssertNil(image.inspect(machine))
     }
   }
+  func testRejectsNonzeroELFIdentificationPadding() {
+    let image = ImageFixture(ElfMachine.x64, finalizer: false)
+    XCTAssertNotNil(image.inspect(ElfMachine.x64))
+    for index in 9..<16 {
+      var bad = image
+      bad.bytes[index] = 1
+      XCTAssertNil(bad.inspect(ElfMachine.x64), "index \(index)")
+    }
+  }
+
   func testRejectsNotesInsideRoundedLoadFilePages() {
     var image = ImageFixture(ElfMachine.x64, finalizer: false)
     let noteStart = Int(imagePage(ElfMachine.x64))
