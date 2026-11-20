@@ -58,6 +58,29 @@ private func withTimers(
   }
 }
 
+@Test func forEachActiveCookieVisitsExactlyTheOccupiedSlots() throws {
+  let clock = try #require(SystemClocks(frequency: 1_000_000_000, counter: 0))
+  let now = try #require(clock.read(counter: 0))
+  try withTimers(.boot, count: 4) { queue in
+    func cookies() -> [UInt64] {
+      var ids: [UInt64] = []
+      queue.forEachActiveCookie { ids.append($0) }
+      return ids.sorted()
+    }
+    #expect(cookies() == [])
+    guard let first = queue.arm(deadline: 100, at: now, tolerance: .strict, cookie: 11),
+      let second = queue.arm(deadline: 200, at: now, tolerance: .strict, cookie: 22)
+    else { Issue.record("arm refused"); return }
+    #expect(cookies() == [11, 22])
+    let cancelledFirst = queue.cancel(first)
+    #expect(cancelledFirst)
+    #expect(cookies() == [22])
+    let cancelledSecond = queue.cancel(second)
+    #expect(cancelledSecond)
+    #expect(cookies() == [])
+  }
+}
+
 @Test func timerCapacityAndQoS() throws {
   let clock = try #require(SystemClocks(frequency: 1_000_000_000, counter: 0))
   let now = try #require(clock.read(counter: 0))
