@@ -131,6 +131,28 @@ final class NetInterfaceTests: XCTestCase {
     XCTAssertTrue(n.addresses.isEmpty)
   }
 
+  func testRssRegistrationBuildsInputSteering() {
+    let key = RssKey((0..<40).map { UInt8($0) })!
+    let multi = NetInterface(
+      index: 1, kind: .hardware, hardwareAddress: mac, mtuRange: 68...9000,
+      queueCount: 2, rssKey: key)!
+    XCTAssertEqual(multi.rssKey, key)
+    XCTAssertEqual(multi.rssIngress()?.queueCount, 2)
+    // A single-queue interface needs no key; multi-queue without one cannot
+    // reproduce RSS steering, and loopback never carries a key.
+    let single = NetInterface(
+      index: 1, kind: .hardware, hardwareAddress: mac, mtuRange: 68...9000,
+      queueCount: 1)!
+    XCTAssertEqual(single.rssIngress()?.queueCount, 1)
+    let unkeyed = NetInterface(
+      index: 1, kind: .hardware, hardwareAddress: mac, mtuRange: 68...9000,
+      queueCount: 2)!
+    XCTAssertNil(unkeyed.rssIngress())
+    XCTAssertNil(
+      NetInterface(
+        index: 0, kind: .loopback, mtuRange: 68...65535, queueCount: 0, rssKey: key))
+  }
+
   func testOffloadBits() {
     let o: InterfaceOffloads = [.checksum, .udpSegmentation]
     XCTAssertTrue(o.contains(.checksum))

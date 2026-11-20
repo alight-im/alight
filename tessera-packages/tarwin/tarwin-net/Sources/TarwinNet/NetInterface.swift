@@ -143,6 +143,11 @@ public struct NetInterface: Equatable, Sendable {
   /// Ring pairs the driver registered, one per hardware queue. Zero on
   /// loopback, which has no rings.
   public let queueCount: UInt32
+  /// Toeplitz key the driver programmed for receive-side scaling. Nil means
+  /// no multi-queue RSS steering information was registered; loopback never
+  /// carries one. The key is metadata needed to reproduce the hardware's
+  /// flow-to-queue decision in software, not a cryptographic secret.
+  public let rssKey: RssKey?
   public let offloads: InterfaceOffloads
   public private(set) var epoch: UInt64 = 1
   public private(set) var link: LinkState
@@ -155,7 +160,7 @@ public struct NetInterface: Equatable, Sendable {
 
   public init?(
     index: UInt32, name: [UInt8] = [], kind: InterfaceKind, hardwareAddress: [UInt8] = [],
-    mtuRange: ClosedRange<UInt32>, queueCount: UInt32,
+    mtuRange: ClosedRange<UInt32>, queueCount: UInt32, rssKey: RssKey? = nil,
     offloads: InterfaceOffloads = [], link: LinkState = .down, speed: UInt64 = 0,
     addressLimit: Int = 8
   ) {
@@ -163,7 +168,7 @@ public struct NetInterface: Equatable, Sendable {
     case .hardware:
       guard hardwareAddress.count == 6, queueCount > 0 else { return nil }
     case .loopback:
-      guard hardwareAddress.isEmpty, queueCount == 0 else { return nil }
+      guard hardwareAddress.isEmpty, queueCount == 0, rssKey == nil else { return nil }
     }
     guard mtuRange.lowerBound >= 68, addressLimit > 0, validUtf8(name) else { return nil }
     self.index = index
@@ -172,10 +177,24 @@ public struct NetInterface: Equatable, Sendable {
     self.hardwareAddress = hardwareAddress
     self.mtuRange = mtuRange
     self.queueCount = queueCount
+    self.rssKey = rssKey
     self.offloads = offloads
     self.link = kind == .loopback ? .up : link
     self.speed = speed
     self.addressLimit = addressLimit
+  }
+
+  /// Input staging for this interface's registered queue shape. One queue
+  /// needs no key and degrades to the single-stream lane; multiple queues
+  /// require the registered RSS key and the power-of-two indirection shape
+  /// RssKey implements. Nil means the registration cannot steer input.
+  public func rssIngress() -> RssIngress? {
+    guard kind == .hardware, queueCount > 0, let count = Int(exactly: queueCount) else {
+      return nil
+    }
+    if count == 1 { return RssIngress(queueCount: 1) }
+    guard let rssKey else { return nil }
+    return RssIngress(key: rssKey, queueCount: count)
   }
 
   /// Driver restart: the epoch invalidates every dependent object. Stats

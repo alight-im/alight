@@ -64,8 +64,10 @@ public final class NetWorker {
   /// Outstanding operations in submission order. FIFO polling is fair
   /// across connections because every operation polls once per pass.
   private var operations: [Operation] = []
-  /// Wire frames ingress hooks hand the loop, oldest first.
-  private var ingressQueue: [[UInt8]] = []
+  /// RSS-staged wire frames ingress hooks hand the loop. One queue count
+  /// is the existing single-stream behavior; multi-queue compositions pass
+  /// the interface's RssIngress at construction.
+  private var ingress: RssIngress
   /// Independent, unpredictable 32-bit draws for the ISS secret, MPTCP
   /// keys and join nonce seeds. Test compositions may inject fixed draws.
   private let entropy: () -> (UInt32, UInt32?)
@@ -81,7 +83,8 @@ public final class NetWorker {
     capacity: Int, interface: UInt32, epoch: UInt64, bridge: NetTxBridge? = nil,
     entropy: @escaping () -> (UInt32, UInt32?), interfaceName: [UInt8]? = nil,
     fastOpenKeys: (() -> TcpFastOpenCookieAuthority.Keys)? = nil,
-    fastOpenCookieLifetime: UInt64 = 900_000_000_000
+    fastOpenCookieLifetime: UInt64 = 900_000_000_000,
+    rssIngress: RssIngress? = nil
   ) {
     pump = NetPump(capacity: capacity)
     self.interface = interface
@@ -91,6 +94,7 @@ public final class NetWorker {
     self.interfaceName = interfaceName
     self.fastOpenKeys = fastOpenKeys
     self.fastOpenCookieLifetime = fastOpenCookieLifetime
+    ingress = rssIngress ?? RssIngress(queueCount: 1)!
     pump.automaticSessions = true
     pump.sessionEntropy = {
       (UInt64(entropy().0) << 32) | UInt64(entropy().0)
@@ -234,9 +238,13 @@ public final class NetWorker {
   }
 
   /// Queue one ingress wire frame — RX-ring delivery or loopback
-  /// reinjection both arrive here; the pass orders them.
-  public func deliver(_ frame: [UInt8]) {
-    ingressQueue.append(frame)
+  /// reinjection both arrive here; the pass orders them. `queue` is the
+  /// hardware ring that delivered the frame. False means the queue is not
+  /// part of this interface's RSS shape, so the frame is not accepted into
+  /// the input pipeline at all.
+  @discardableResult
+  public func deliver(_ frame: [UInt8], queue: Int = 0) -> Bool {
+    ingress.enqueue(frame, arrivalQueue: queue)
   }
 
   /// Promoted connection ids in completion order — the accept queue of
@@ -1487,8 +1495,8 @@ public final class NetWorker {
     let publish = publishEgress
 
     // 1. ingress: every queued frame through the wire chain.
-    while !ingressQueue.isEmpty {
-      let frame = ingressQueue.removeFirst()
+    while let input = ingress.dequeue() {
+      let frame = input.bytes
       _ = pump.inputWire(
         frame, interface: interface, epoch: epoch, mtu: 1500, at: now,
         permit: permit, initial: entropy,

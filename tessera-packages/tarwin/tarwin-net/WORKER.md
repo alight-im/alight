@@ -99,7 +99,7 @@ GetOption reflects current values. Unknown keys → Unsupported.
 
 One pass of the serialized loop:
 
-1. **ingress**: drain driver RX rings (or loopback queue) →
+1. **ingress**: drain driver RX rings (or loopback queue) → RSS lanes →
    `inputWire`/`inputDatagram` → reassembly → demux; ICMP errors feed PMTUD
 2. **timers**: expire timer wheel — retransmission, persist, TLP,
    keepalive, cork deadlines, session service
