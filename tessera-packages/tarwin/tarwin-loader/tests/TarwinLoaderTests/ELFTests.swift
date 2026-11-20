@@ -24,8 +24,13 @@ private struct ImageFixture {
     put(0x200, at: 104, width: 8)
     put(imagePage(machine), at: 112, width: 8)
     put(4, at: 120, width: 4)
-    put(512, at: 128, width: 8)
-    var pos = 512
+    let noteStart = Int(imagePage(machine))
+    put(UInt64(noteStart), at: 128, width: 8)
+    let noteCapacity = noteStart + 512
+    if bytes.count < noteCapacity {
+      bytes += [UInt8](repeating: 0, count: noteCapacity - bytes.count)
+    }
+    var pos = noteStart
     for kind in 1...7 where kind != 6 || finalizer {
       let n = kind == 1 ? 32 : 1
       put(8, at: pos, width: 4)
@@ -34,11 +39,13 @@ private struct ImageFixture {
       bytes[(pos + 12)..<(pos + 20)] = Array("Tessera\0".utf8)[...]
       pos += 20 + ((n + 3) & ~3)
     }
-    put(UInt64(pos - 512), at: 152, width: 8)
+    put(UInt64(pos - noteStart), at: 152, width: 8)
     bytes.removeSubrange(pos...)
   }
   mutating func addSections() {
-    bytes += [UInt8](repeating: 0, count: 1536 - bytes.count)
+    if bytes.count < 1536 {
+      bytes += [UInt8](repeating: 0, count: 1536 - bytes.count)
+    }
     put(1024, at: 40, width: 8)
     put(64, at: 58, width: 2)
     put(4, at: 60, width: 2)
@@ -220,11 +227,12 @@ final class ELFTests: XCTestCase {
     XCTAssertNil(good.inspect(ElfMachine.x64, records: true))
     good.addSections()
     XCTAssertEqual(good.inspect(ElfMachine.x64, records: true)?.loaderRecords, 1440..<1464)
+    let noteStart = imagePage(ElfMachine.x64)
     for (at, value, width): (Int, UInt64, Int) in [
       (40, .max, 8), (58, 0, 2), (60, 0xffff, 2), (62, 4, 2),
       (1092, 1, 4), (1112, .max, 8), (1120, .max, 8),
       (1152, 0xffff_ffff, 4), (1156, 8, 4), (1160, 1, 8),
-      (1176, 160, 8), (1176, 256, 8), (1176, 512, 8), (1176, 1024, 8),
+      (1176, 160, 8), (1176, 256, 8), (1176, noteStart, 8), (1176, 1024, 8),
       (1176, 1344, 8), (1176, .max, 8), (1184, .max, 8), (1216, 11, 4),
     ] {
       var bad = good
@@ -239,8 +247,9 @@ final class ELFTests: XCTestCase {
     for machine in [ElfMachine.aarch64, ElfMachine.x64, ElfMachine.rv64] {
       var image = ImageFixture(machine, finalizer: false)
       let parsed = try XCTUnwrap(image.inspect(machine))
-      XCTAssertEqual(parsed.notes.buildID, 532..<564)
-      XCTAssertEqual(parsed.notes.signature, 584..<585)
+      let noteStart = Int(imagePage(machine))
+      XCTAssertEqual(parsed.notes.buildID, (noteStart + 20)..<(noteStart + 52))
+      XCTAssertEqual(parsed.notes.signature, (noteStart + 72)..<(noteStart + 73))
       XCTAssertEqual(parsed.entry, 0x4100)
       XCTAssertNil(image.inspect(machine, finalized: true))
       XCTAssertNotNil(ImageFixture(machine, finalizer: true).inspect(machine, finalized: true))
@@ -250,9 +259,48 @@ final class ELFTests: XCTestCase {
       XCTAssertNil(image.inspect(machine))
     }
   }
+  func testRejectsNotesInsideRoundedLoadFilePages() {
+    var image = ImageFixture(ElfMachine.x64, finalizer: false)
+    let noteStart = Int(imagePage(ElfMachine.x64))
+    let notes = Array(image.bytes[noteStart...])
+    image.bytes = Array(image.bytes.prefix(512)) + notes
+    image.put(512, at: 128, width: 8)
+    XCTAssertNil(image.inspect(ElfMachine.x64))
+  }
+
+  func testRejectsBuildIDNoteBeforeRoundedLoadEnd() {
+    var image = ImageFixture(ElfMachine.x64, finalizer: false)
+    let noteStart = Int(imagePage(ElfMachine.x64))
+    let buildIDRange = noteStart..<(noteStart + 52)
+    let buildID = Array(image.bytes[buildIDRange])
+    image.bytes.replaceSubrange(buildIDRange, with: [])
+    image.bytes[512..<(512 + buildID.count)] = buildID[...]
+    image.put(120, at: 152, width: 8)
+    image.put(3, at: 56, width: 2)
+    image.put(4, at: 176, width: 4)
+    image.put(512, at: 184, width: 8)
+    image.put(52, at: 208, width: 8)
+    XCTAssertNil(image.inspect(ElfMachine.x64))
+  }
+
+  func testRejectsSignatureNoteBeforeRoundedLoadEnd() {
+    var image = ImageFixture(ElfMachine.x64, finalizer: false)
+    let noteStart = Int(imagePage(ElfMachine.x64))
+    let signatureRange = (noteStart + 52)..<(noteStart + 76)
+    let signature = Array(image.bytes[signatureRange])
+    image.bytes.replaceSubrange(signatureRange, with: [])
+    image.bytes[512..<(512 + signature.count)] = signature[...]
+    image.put(148, at: 152, width: 8)
+    image.put(3, at: 56, width: 2)
+    image.put(4, at: 176, width: 4)
+    image.put(512, at: 184, width: 8)
+    image.put(24, at: 208, width: 8)
+    XCTAssertNil(image.inspect(ElfMachine.x64))
+  }
+
   func testRejectsNonzeroNoteDescriptorPadding() {
     var image = ImageFixture(ElfMachine.x64, finalizer: false)
-    image.bytes[585] = 1
+    image.bytes[Int(imagePage(ElfMachine.x64)) + 73] = 1
     XCTAssertNil(image.inspect(ElfMachine.x64))
   }
 
@@ -265,7 +313,7 @@ final class ELFTests: XCTestCase {
     image.put(1, at: pos + 8, width: 4)
     image.bytes[pos + 12] = 88
     image.bytes[pos + 14] = 1
-    image.put(UInt64(pos + 16 - 512), at: 152, width: 8)
+    image.put(UInt64(pos + 16 - Int(imagePage(ElfMachine.x64))), at: 152, width: 8)
     XCTAssertNil(image.inspect(ElfMachine.x64))
   }
 
@@ -277,16 +325,19 @@ final class ELFTests: XCTestCase {
     image.put(1, at: pos + 4, width: 4)
     image.put(8, at: pos + 8, width: 4)
     image.bytes[(pos + 12)..<(pos + 20)] = Array("Tessera\0".utf8)[...]
-    image.put(UInt64(pos + 24 - 512), at: 152, width: 8)
+    image.put(UInt64(pos + 24 - Int(imagePage(ElfMachine.x64))), at: 152, width: 8)
     XCTAssertNil(image.inspect(ElfMachine.x64))
   }
 
   func testRejectsInvalidExtentsAndNotes() {
-    let good = ImageFixture(ElfMachine.rv64, finalizer: true)
+    let good = ImageFixture(ElfMachine.rv64, finalizer: false)
+    XCTAssertNotNil(good.inspect(ElfMachine.rv64))
+    let noteStart = UInt64(imagePage(ElfMachine.rv64))
     for (at, value, width): (Int, UInt64, Int) in [
       (68, 7, 4), (24, 0x4120, 8), (120, 3, 4), (120, 2, 4),
-      (572, 1, 4), (524, 0, 4), (516, 0xffff_ffff, 4), (128, .max - 3, 8),
-      (32, .max - 7, 8), (520, 0, 4), (96, .max, 8),
+      (Int(noteStart + 60), 1, 4), (Int(noteStart + 12), 0, 4),
+      (Int(noteStart + 4), 0xffff_ffff, 4), (128, .max - 3, 8),
+      (32, .max - 7, 8), (Int(noteStart + 8), 0, 4), (96, .max, 8),
     ] {
       var image = good
       image.put(value, at: at, width: width)
@@ -313,7 +364,14 @@ final class ELFTests: XCTestCase {
     f.put(0x180, at: 184, width: 8)
     f.put(0x6180, at: 192, width: 8)
     XCTAssertNil(f.inspect(ElfMachine.rv64))
-    f.bytes += [UInt8](repeating: 0, count: 8192 - f.bytes.count)
+    let originalNoteStart = Int(imagePage(ElfMachine.rv64))
+    let noteBytes = Array(f.bytes[originalNoteStart...])
+    let relocatedNoteStart = 8192
+    if f.bytes.count < relocatedNoteStart + noteBytes.count {
+      f.bytes += [UInt8](repeating: 0, count: relocatedNoteStart + noteBytes.count - f.bytes.count)
+    }
+    f.bytes[relocatedNoteStart..<(relocatedNoteStart + noteBytes.count)] = noteBytes[...]
+    f.put(UInt64(relocatedNoteStart), at: 128, width: 8)
     f.put(4096, at: 184, width: 8)
     f.put(0x6000, at: 192, width: 8)
     XCTAssertNotNil(f.inspect(ElfMachine.rv64))
