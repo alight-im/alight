@@ -1230,6 +1230,22 @@ public final class NetPump {
     return .packet(bytes)
   }
 
+  /// Departure-time state for one UDP frame whose bytes are referenced
+  /// rather than materialized. This is the same per-5-tuple pacing decision
+  /// as publishDatagram; only packet ownership differs.
+  public func scheduleDatagram(
+    _ route: UdpRoute, bytes: Int, at now: UInt64
+  ) -> (flow: UInt64, notBefore: UInt64) {
+    let flow = flowKey(
+      family: route.family, source: route.source, destination: route.destination,
+      sourcePort: route.sourcePort, destinationPort: route.destinationPort,
+      transportProtocol: 17)
+    var pacer = udpPacers[flow] ?? FlowPacer()
+    let notBefore = pacer.schedule(bytes: UInt32(bytes), now: now)
+    udpPacers[flow] = pacer
+    return (flow, notBefore)
+  }
+
   private func publishDatagram(
     _ route: UdpRoute, _ bytes: [UInt8], at now: UInt64, background: Bool,
     publish: (NetEgress) -> Bool

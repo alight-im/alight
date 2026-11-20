@@ -17,6 +17,20 @@ public protocol EndpointCallContext: AnyObject {
   func copyIn(address: UInt64, bytes: Int) -> [UInt8]?
   /// Copy bytes out to user memory; false on fault.
   func copyOut(address: UInt64, bytes: [UInt8]) -> Bool
+  /// Internet-checksum user memory in network byte order without
+  /// materializing it as a packet copy. nil on fault.
+  func checksumIn(address: UInt64, bytes: Int) -> UInt32?
+  /// Whether pinContiguousTransmit can group user payload pages for DMA.
+  var canPinContiguousTransmit: Bool { get }
+  /// Pin one contiguous user payload range and the kernel-owned UDP header
+  /// for zero-copy transmission. The returned vector list has the header as
+  /// its first vector and the payload's grouped DMA vectors after it; the
+  /// pin covers every referenced range until releaseTransmit.
+  func pinContiguousTransmit(
+    header: [UInt8], payloadAddress: UInt64, payloadBytes: Int
+  ) -> TransmitScatterPin?
+  /// Release one grouped transmit pin exactly once.
+  func releaseTransmit(pin: UInt64)
   /// The generation's worker. Calls arrive serialized with the task loop.
   var worker: NetWorker { get }
   /// Mint a fresh endpoint object and install a handle for the caller.
@@ -366,6 +380,72 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     }
   }
 
+  /// Start a referenced UDP send for one contiguous nonempty payload span.
+  /// nil means the shape or composition cannot use zero-copy and the caller
+  /// must use the ordinary copy path. Otherwise the worker already owns the
+  /// publication decision; the returned operation only turns transmit-pin
+  /// release into the endpoint completion. UDP has no retransmission and no
+  /// delivery acknowledgment, so every bridge disposition completes a
+  /// non-cancelled send successfully — the completion denotes memory release,
+  /// not wire delivery.
+  private static func referencedDatagramOperation(
+    context: C, koid: UInt64, destination: [UInt8], destinationPort: UInt16,
+    span: (address: UInt64, length: Int), port: UInt64, key: UInt64
+  ) -> NetWorker.Operation? {
+    let ctx = context
+    let worker = ctx.worker
+    guard ctx.canPinContiguousTransmit else { return nil }
+    let state = ReferencedDatagramSendState()
+    let postCancelled = {
+      guard !state.cancellationReported else { return }
+      state.cancellationReported = true
+      ctx.postCompletion(
+        port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
+    }
+    let submission = worker.sendDatagramReferenced(
+      koid, destination: destination, destinationPort: destinationPort,
+      payloadBytes: span.length, hops: worker.hopLimit(koid), at: worker.clock,
+      checksum: { ctx.checksumIn(address: span.address, bytes: span.length) },
+      pin: { header in
+        ctx.pinContiguousTransmit(
+          header: header, payloadAddress: span.address, payloadBytes: span.length)
+      },
+      releasePin: { ctx.releaseTransmit(pin: $0) },
+      completion: { disposition in
+        state.disposition = disposition
+        if state.cancelled { postCancelled() }
+      })
+    switch submission {
+    case .unavailable:
+      return nil
+    case .dropped:
+      state.immediateError = 0
+      state.immediateBytes = UInt64(span.length)
+    case .failed(let failure):
+      state.immediateError = failure == .denied ? 4 : 1
+    case .inFlight:
+      break
+    }
+    return NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
+      state.cancelled = true
+      if state.disposition != nil || state.immediateError != nil { postCancelled() }
+    }, poll: { _ in
+      if let error = state.immediateError {
+        if state.cancelled { return true }
+        ctx.postCompletion(
+          port: port, key: key, error: error == 0 ? 0 : syscallStatus(error, 6),
+          result0: state.immediateBytes, result1: 0, aux: 0)
+        return true
+      }
+      guard state.disposition != nil else { return false }
+      if !state.cancelled {
+        ctx.postCompletion(
+          port: port, key: key, error: 0, result0: UInt64(span.length), result1: 0, aux: 0)
+      }
+      return true
+    })
+  }
+
   /// Endpoint.send(endpoint, buffers*, bufferCount, flags, port, key) —
   /// asynchronous. Copy-mode v1: the provider copies buffer contents at
   /// submission (§2.4 requires only that caller memory stay valid until
@@ -391,6 +471,14 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       if case .datagram? = worker.binding(of: koid) {
         guard let peer = worker.datagramPeer(koid) else { return endpointCallError(23) }
         guard spans.count <= 64 else { return endpointCallError(1) }
+        if flags & 2 == 0, let span = singleNonemptySpan(spans),
+          let operation = Self.referencedDatagramOperation(
+            context: ctx, koid: koid, destination: peer.peer, destinationPort: peer.port,
+            span: span, port: port, key: key)
+        {
+          worker.submit(operation)
+          return CallResult()
+        }
         var payload: [UInt8] = []
         // datagram send must copy at submission: the packet assembles in
         // one pass, so just-in-time copying buys nothing here.
@@ -583,19 +671,27 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       let rawAddress = context.copyIn(address: words[3], bytes: 32),
       let address = decodeNetAddress(rawAddress)
     else { return endpointCallError(1) }
-    var payload: [UInt8] = []
-    for span in spans where span.length > 0 {
-      guard let bytes = context.copyIn(address: span.address, bytes: span.length) else {
-        return endpointCallError(1)
-      }
-      payload.append(contentsOf: bytes)
-    }
-    guard payload.count <= 65527 else { return endpointCallError(1) }
     let ctx = context
     let worker = ctx.worker
     let port = words[5], key = words[6]
     return withEndpoint(words[0], need: 8) { koid in
       guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
+      if flags & 2 == 0, let span = singleNonemptySpan(spans),
+        let operation = Self.referencedDatagramOperation(
+          context: ctx, koid: koid, destination: address.address, destinationPort: address.port,
+          span: span, port: port, key: key)
+      {
+        worker.submit(operation)
+        return CallResult()
+      }
+      var payload: [UInt8] = []
+      for span in spans where span.length > 0 {
+        guard let bytes = ctx.copyIn(address: span.address, bytes: span.length) else {
+          return endpointCallError(1)
+        }
+        payload.append(contentsOf: bytes)
+      }
+      guard payload.count <= 65527 else { return endpointCallError(1) }
       worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
           ctx.postCompletion(
             port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
@@ -1070,6 +1166,24 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       return CallResult(first: UInt64(encoded.count))
     }
   }
+}
+
+/// Shared state for one referenced datagram send. The worker, bridge release
+/// callback, cancellation hook and operation poll all run in the network
+/// task's serialization; the class box exists because the closures are escaping.
+final class ReferencedDatagramSendState {
+  var disposition: TxDisposition?
+  var immediateError: UInt32?
+  var immediateBytes: UInt64 = 0
+  var cancelled = false
+  var cancellationReported = false
+}
+
+/// The contiguous referenced path handles exactly one nonempty Buffer.
+/// Empty vectors and multi-vector gather remain copy-mode in this slice.
+func singleNonemptySpan(_ spans: [(address: UInt64, length: Int)]) -> (address: UInt64, length: Int)? {
+  let nonempty = spans.filter { $0.length > 0 }
+  return nonempty.count == 1 ? nonempty[0] : nil
 }
 
 private struct ManyOutgoing {
