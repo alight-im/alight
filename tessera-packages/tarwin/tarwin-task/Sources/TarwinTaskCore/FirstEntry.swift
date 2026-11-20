@@ -32,12 +32,13 @@ public enum FirstEntryValidation: Equatable, Sendable {
 
 public struct AArch64FirstEntryFrame: Equatable, Sendable {
   public let entry, channel, stack, tcb: UInt64
+  public let userShadowStack: UserShadowStackProof
   public let generalRegisters: InlineArray<31, UInt64>
   public let zeroedFloatingPointAndVectorState = true
 
   public static func == (lhs: Self, rhs: Self) -> Bool {
     guard lhs.entry == rhs.entry, lhs.channel == rhs.channel, lhs.stack == rhs.stack,
-      lhs.tcb == rhs.tcb
+      lhs.tcb == rhs.tcb, lhs.userShadowStack == rhs.userShadowStack
     else { return false }
     for i in 0..<31 where lhs.generalRegisters[i] != rhs.generalRegisters[i] { return false }
     return true
@@ -45,7 +46,8 @@ public struct AArch64FirstEntryFrame: Equatable, Sendable {
 
   public init?(
     entry: UInt64, channel: UInt64, stack: UInt64, tcb: UInt64,
-    processKeysInstalled: Bool, guardedControlStack: Bool
+    processKeysInstalled: Bool, guardedControlStack: Bool,
+    userShadowStack: UserShadowStackProof
   ) {
     guard entry % 16 == 0, channel != 0, stack % 16 == 0, tcb % 64 == 0,
       processKeysInstalled, guardedControlStack
@@ -54,6 +56,7 @@ public struct AArch64FirstEntryFrame: Equatable, Sendable {
     self.channel = channel
     self.stack = stack
     self.tcb = tcb
+    self.userShadowStack = userShadowStack
     var registers = InlineArray<31, UInt64>(repeating: 0)
     registers[0] = channel
     generalRegisters = registers
@@ -62,13 +65,15 @@ public struct AArch64FirstEntryFrame: Equatable, Sendable {
 
 public struct X64FirstEntryFrame: Equatable, Sendable {
   public let entry, channel, stack, tcb: UInt64
+  public let userShadowStack: UserShadowStackProof
   public let rdi, rsp, fsBase: UInt64
   public let zeroedGeneralRegisters = true
   public let zeroedFloatingPointAndVectorState = true
 
   public init?(
     entry: UInt64, channel: UInt64, stack: UInt64, tcb: UInt64,
-    ibtActive: Bool, shadowStackActive: Bool
+    ibtActive: Bool, shadowStackActive: Bool,
+    userShadowStack: UserShadowStackProof
   ) {
     guard entry % 16 == 0, channel != 0, stack % 16 == 8, tcb % 64 == 0,
       ibtActive, shadowStackActive
@@ -77,6 +82,7 @@ public struct X64FirstEntryFrame: Equatable, Sendable {
     self.channel = channel
     self.stack = stack
     self.tcb = tcb
+    self.userShadowStack = userShadowStack
     rdi = channel
     rsp = stack
     fsBase = tcb
@@ -85,12 +91,14 @@ public struct X64FirstEntryFrame: Equatable, Sendable {
 
 public struct Rv64FirstEntryFrame: Equatable, Sendable {
   public let entry, channel, stack, tcb, t2: UInt64
+  public let userShadowStack: UserShadowStackProof
   public let zeroedGeneralRegisters = true
   public let zeroedFloatingPointAndVectorState = true
 
   public init?(
     entry: UInt64, channel: UInt64, stack: UInt64, tcb: UInt64,
-    zicfilpActive: Bool, zicfissActive: Bool
+    zicfilpActive: Bool, zicfissActive: Bool,
+    userShadowStack: UserShadowStackProof
   ) {
     guard entry % 16 == 0, channel != 0, stack % 16 == 0, tcb % 64 == 0,
       zicfilpActive, zicfissActive
@@ -99,6 +107,7 @@ public struct Rv64FirstEntryFrame: Equatable, Sendable {
     self.channel = channel
     self.stack = stack
     self.tcb = tcb
+    self.userShadowStack = userShadowStack
     let label = UInt32(FirstEntryValidation.tag & 0x000f_ffff) &<< 12
     t2 = UInt64(bitPattern: Int64(Int32(bitPattern: label)))
   }

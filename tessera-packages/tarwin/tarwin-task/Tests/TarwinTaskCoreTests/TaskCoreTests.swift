@@ -54,7 +54,8 @@ private func threadContract(_ isa: TaskISA, entry: UInt64 = 0x20_0000, argument:
     isa: isa, entry: entry, argument: argument, stackPointer: sp, tcb: page * 4,
     userStackBase: base, userStackBytes: stackBytes, userGuardBytes: 64 * 1024,
     userGuardBelow: true, shadowStackBytes: shadow, shadowGuardBelow: true,
-    shadowGuardAbove: true, kernelStackBytes: ThreadCreateContract.requiredKernelStackBytes(for: isa),
+    shadowGuardAbove: true, userShadowStackPrivate: true,
+    kernelStackBytes: ThreadCreateContract.requiredKernelStackBytes(for: isa),
     kernelGuardBelow: true, kernelShadowStackBytes: page)!
 }
 
@@ -104,36 +105,48 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
 }
 
 @Test func firstEntryFramesCarryOnlyTheBootstrapAuthority() {
+  let shadowProof = UserShadowStackProof(
+    bytes: 16 * 1024, privateToThread: true, guardBelow: true, guardAbove: true)!
   let aarch64 = AArch64FirstEntryFrame(
     entry: 0x1000, channel: 55, stack: 0x2000, tcb: 0x3000,
-    processKeysInstalled: true, guardedControlStack: true)!
+    processKeysInstalled: true, guardedControlStack: true,
+    userShadowStack: shadowProof)!
   #expect(aarch64.generalRegisters[0] == 55)
   for i in 1..<31 { #expect(aarch64.generalRegisters[i] == 0) }
   #expect(aarch64.zeroedFloatingPointAndVectorState)
+  #expect(aarch64.userShadowStack == shadowProof)
   #expect(AArch64FirstEntryFrame(
     entry: 0x1000, channel: 0, stack: 0x2000, tcb: 0x3000,
-    processKeysInstalled: true, guardedControlStack: true) == nil)
+    processKeysInstalled: true, guardedControlStack: true,
+    userShadowStack: shadowProof) == nil)
   #expect(AArch64FirstEntryFrame(
     entry: 0x1000, channel: 55, stack: 0x2000, tcb: 0x3000,
-    processKeysInstalled: false, guardedControlStack: true) == nil)
+    processKeysInstalled: false, guardedControlStack: true,
+    userShadowStack: shadowProof) == nil)
 
   let x64 = X64FirstEntryFrame(
     entry: 0x1000, channel: 55, stack: 0x2008, tcb: 0x3000,
-    ibtActive: true, shadowStackActive: true)!
+    ibtActive: true, shadowStackActive: true,
+    userShadowStack: shadowProof)!
   #expect(x64.rdi == 55 && x64.rsp == 0x2008 && x64.fsBase == 0x3000)
   #expect(x64.zeroedGeneralRegisters && x64.zeroedFloatingPointAndVectorState)
+  #expect(x64.userShadowStack == shadowProof)
   #expect(X64FirstEntryFrame(
     entry: 0x1000, channel: 55, stack: 0x2000, tcb: 0x3000,
-    ibtActive: true, shadowStackActive: true) == nil)
+    ibtActive: true, shadowStackActive: true,
+    userShadowStack: shadowProof) == nil)
 
   let rv = Rv64FirstEntryFrame(
     entry: 0x1000, channel: 55, stack: 0x2000, tcb: 0x3000,
-    zicfilpActive: true, zicfissActive: true)!
+    zicfilpActive: true, zicfissActive: true,
+    userShadowStack: shadowProof)!
   #expect(rv.t2 == UInt64(bitPattern: Int64(Int32(bitPattern: 0xe764_3000))))
   #expect(rv.zeroedGeneralRegisters && rv.zeroedFloatingPointAndVectorState)
+  #expect(rv.userShadowStack == shadowProof)
   #expect(Rv64FirstEntryFrame(
     entry: 0x1000, channel: 55, stack: 0x2000, tcb: 0x3000,
-    zicfilpActive: false, zicfissActive: true) == nil)
+    zicfilpActive: false, zicfissActive: true,
+    userShadowStack: shadowProof) == nil)
 }
 
 @Test func launchRequiresLaunchResourceAndFreshKernelObjects() {
@@ -209,6 +222,7 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   #expect(frame?.rdi == contract.bootstrapChannel)
   #expect(frame?.rsp == thread.stackPointer)
   #expect(frame?.fsBase == thread.tcb)
+  #expect(frame?.userShadowStack == thread.userShadowStack)
   let noAuthorityFrame = image.withUnsafeBytes {
     ProcessLaunchValidation.x64Frame(
       contract: contract, executableRX: $0, executableBase: 0x1f_fff0,
@@ -270,26 +284,37 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     isa: isa, entry: good.entry, argument: 0, stackPointer: good.stackPointer, tcb: good.tcb,
     userStackBase: good.userStackBase, userStackBytes: good.userStackBytes,
     userGuardBytes: 32 * 1024, userGuardBelow: true, shadowStackBytes: good.shadowStackBytes,
-    shadowGuardBelow: true, shadowGuardAbove: true, kernelStackBytes: good.kernelStackBytes,
+    shadowGuardBelow: true, shadowGuardAbove: true, userShadowStackPrivate: true,
+    kernelStackBytes: good.kernelStackBytes,
     kernelGuardBelow: true, kernelShadowStackBytes: 4096) == nil)
   #expect(ThreadCreateContract(
     isa: isa, entry: good.entry, argument: 0, stackPointer: good.stackPointer, tcb: good.tcb,
     userStackBase: good.userStackBase, userStackBytes: good.userStackBytes,
     userGuardBytes: good.userGuardBytes, userGuardBelow: false, shadowStackBytes: good.shadowStackBytes,
-    shadowGuardBelow: true, shadowGuardAbove: true, kernelStackBytes: good.kernelStackBytes,
+    shadowGuardBelow: true, shadowGuardAbove: true, userShadowStackPrivate: true,
+    kernelStackBytes: good.kernelStackBytes,
     kernelGuardBelow: true, kernelShadowStackBytes: 4096) == nil)
   #expect(ThreadCreateContract(
     isa: isa, entry: good.entry, argument: 0, stackPointer: good.stackPointer, tcb: good.tcb,
     userStackBase: 32 * 1024, userStackBytes: good.userStackBytes,
     userGuardBytes: good.userGuardBytes, userGuardBelow: true, shadowStackBytes: good.shadowStackBytes,
-    shadowGuardBelow: true, shadowGuardAbove: true, kernelStackBytes: good.kernelStackBytes,
+    shadowGuardBelow: true, shadowGuardAbove: true, userShadowStackPrivate: true,
+    kernelStackBytes: good.kernelStackBytes,
     kernelGuardBelow: true, kernelShadowStackBytes: 4096) == nil)
   #expect(ThreadCreateContract(
     isa: isa, entry: good.entry, argument: 0, stackPointer: good.stackPointer, tcb: good.tcb,
     userStackBase: good.userStackBase, userStackBytes: good.userStackBytes,
     userGuardBytes: good.userGuardBytes, userGuardBelow: true, shadowStackBytes: good.shadowStackBytes,
-    shadowGuardBelow: true, shadowGuardAbove: true, kernelStackBytes: good.kernelStackBytes,
+    shadowGuardBelow: true, shadowGuardAbove: true, userShadowStackPrivate: true,
+    kernelStackBytes: good.kernelStackBytes,
     kernelGuardBelow: true, kernelShadowStackBytes: 0) == nil)
+  #expect(ThreadCreateContract(
+    isa: isa, entry: good.entry, argument: 0, stackPointer: good.stackPointer, tcb: good.tcb,
+    userStackBase: good.userStackBase, userStackBytes: good.userStackBytes,
+    userGuardBytes: good.userGuardBytes, userGuardBelow: true, shadowStackBytes: good.shadowStackBytes,
+    shadowGuardBelow: true, shadowGuardAbove: true, userShadowStackPrivate: false,
+    kernelStackBytes: good.kernelStackBytes,
+    kernelGuardBelow: true, kernelShadowStackBytes: 4096) == nil)
 }
 
 @Test func launchRecordsRequiredIsaFeaturesForPlacementConfinement() throws {
@@ -672,7 +697,24 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   #expect(unhandled)
   #expect(SynchronousFaultKind.pointerAuthentication.runtimeCode == nil)
   #expect(SynchronousFaultKind.controlFlow.runtimeCode == nil)
+  #expect(SynchronousFaultKind.shadowStack.runtimeCode == TIRRuntimeFault.returnAddressIntegrity)
   #expect(SynchronousFaultKind.tagCheck.runtimeCode == TIRRuntimeFault.tagCheck)
+}
+
+@Test func shadowStackProofRequiresPrivateGuardedThreadStorage() {
+  let proof = UserShadowStackProof(
+    bytes: 16 * 1024, privateToThread: true, guardBelow: true, guardAbove: true)
+  #expect(proof != nil)
+  #expect(UserShadowStackProof(
+    bytes: 16 * 1024, privateToThread: false, guardBelow: true, guardAbove: true) == nil)
+  #expect(UserShadowStackProof(
+    bytes: 16 * 1024, privateToThread: true, guardBelow: false, guardAbove: true) == nil)
+  #expect(UserShadowStackProof(
+    bytes: 16 * 1024, privateToThread: true, guardBelow: true, guardAbove: false) == nil)
+
+  let thread = threadContract(.x64)
+  #expect(thread.userShadowStack == proof)
+  #expect(thread.shadowStackBytes == proof?.bytes)
 }
 
 @Test func exceptionRoutingCollectsJobChannelsBeforeRouting() throws {
@@ -830,6 +872,7 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   #expect(restore?.accessControl.memoryTagging == process.memoryTagging)
   #expect(restore?.accessControl.vscale == process.vscale)
   #expect(restore?.accessControl.syscallRange == process.syscallRange)
+  #expect(restore?.userShadowStack == thread.userShadowStack)
   #expect(restore?.userShadowStackBytes == thread.shadowStackBytes)
   #expect(restore?.kernelShadowStackBytes == thread.kernelShadowStackBytes)
   #expect(restore?.threadPointer == thread.tcb)
