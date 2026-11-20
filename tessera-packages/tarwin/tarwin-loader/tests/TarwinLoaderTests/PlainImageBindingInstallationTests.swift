@@ -320,6 +320,32 @@ final class PlainImageBindingInstallationTests: XCTestCase {
     }
   }
 
+  func testLateTLSReservationCarriesExactSurplusExhaustionCause() throws {
+    let file = compositionFile()
+    try file.withUnsafeBytes { fileBytes in
+      let image = InspectedImage(
+        entry: 0, notes: ImageNotes(), programHeaders: 64..<176, loaderRecords: nil)
+      var layout = try XCTUnwrap(StaticTLSLayout(machine: ElfMachine.x64, threadPointerAlignment: 64))
+      XCTAssertNotNil(reserveInitialImageTLS(image, file: fileBytes, layout: &layout))
+      XCTAssertTrue(layout.reserveSurplus())
+      for index in 0..<8192 {
+        guard case .reserved = lateImageTLSReservation(image, file: fileBytes, layout: &layout)
+        else {
+          XCTFail("late TLS block \(index) must fit the reserved surplus")
+          return
+        }
+      }
+      XCTAssertEqual(
+        lateImageTLSReservation(image, file: fileBytes, layout: &layout), .tlsExhausted)
+      var malformed = file
+      malformed[160] = 0
+      malformed.withUnsafeBytes { malformedBytes in
+        XCTAssertEqual(
+          lateImageTLSReservation(image, file: malformedBytes, layout: &layout), .invalid)
+      }
+    }
+  }
+
   func testInstallationRefusesTLSRecordsWithoutTemplate() {
     var noTLS = installableFile()
     noTLS[120] = 0
