@@ -45,6 +45,59 @@ public func x64InvpcidDescriptor(
   }
 }
 
+/// INVLPGB's architectural page stride selector. `page` advances in 4 KiB
+/// steps; `largePage` advances in 2 MiB steps.
+public enum X64InvlpgbStride: UInt32, Equatable, Sendable {
+  case page = 0
+  case largePage = 1
+}
+
+/// Serialize one INVLPGB register triple. RAX is a page-aligned linear
+/// address plus comparison/include flags, ECX is stride in bit 31 and the
+/// architectural extra-page count, and EDX is PCID[11:0] in bits 27:16 with
+/// ASID in bits 15:0. Tarwin executes as the host/hypervisor, so the ASID
+/// operand must be zero and the ASID-match flag is always set: otherwise the
+/// broadcast could invalidate translations belonging to other ASID contexts.
+/// Match flags bits 0...2 select VA/PCID/ASID respectively; bit 3 includes
+/// globals, bit 4 restricts to final leaves, and bit 5 includes nested
+/// translations. Bits 6...11 remain zero because they overlap the page-offset
+/// field. TLBSYNC completion and CPU-migration exclusion are composition work.
+public func x64InvlpgbOperands(
+  va: UInt64, pcid: UInt16, pageCount: UInt16, stride: X64InvlpgbStride,
+  matchVirtualAddress: Bool, matchPCID: Bool, includeGlobal: Bool,
+  finalOnly: Bool, includeNested: Bool, la57: Bool
+) -> (rax: UInt64, rcx: UInt64, rdx: UInt64)? {
+  guard pageCount != 0, pcid & 0xf000 == 0 else { return nil }
+  guard matchVirtualAddress || va == 0, matchPCID || pcid == 0 else { return nil }
+  var flags: UInt64 = 1 << 2
+  var address: UInt64 = 0
+  if matchVirtualAddress {
+    guard let canonical = x64InvlpgCanonical(va, la57: la57) else { return nil }
+    flags |= 1
+    address = canonical
+  }
+  if matchPCID { flags |= 1 << 1 }
+  if includeGlobal { flags |= 1 << 3 }
+  if finalOnly { flags |= 1 << 4 }
+  if includeNested { flags |= 1 << 5 }
+  return (
+    address | flags,
+    UInt64(stride.rawValue) << 31 | UInt64(pageCount - 1),
+    UInt64(pcid) << 16
+  )
+}
+
+/// All non-global host translations. This is the narrow architectural
+/// equivalent of INVPCID type 3 when broadcast invalidation is available.
+public func x64InvlpgbAllNonGlobalOperands() -> (rax: UInt64, rcx: UInt64, rdx: UInt64) {
+  (1 << 2, 0, 0)
+}
+
+/// Every host translation including globals.
+public func x64InvlpgbAllIncludingGlobalOperands() -> (rax: UInt64, rcx: UInt64, rdx: UInt64) {
+  ((1 << 2) | (1 << 3), 0, 0)
+}
+
 /// Generation-driven selective invalidation for one published user leaf.
 /// nil while the generation is unchanged or the leaf encoding still matches
 /// the live policy; otherwise the INVLPG operand for exactly the stale page.

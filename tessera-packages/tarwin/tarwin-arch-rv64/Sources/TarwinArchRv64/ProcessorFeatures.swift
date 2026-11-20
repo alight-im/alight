@@ -1,0 +1,226 @@
+// rv64 processor-feature validation (Tarwin §5.1, decisions AR-010/AR-011).
+//
+// RISC-V has no architectural feature registers: the boot chain discovers
+// ISA extensions through the device-tree `riscv,isa-extensions` list or the
+// ACPI RHCT and the SBI spec version through `sbi_get_spec_version`. This
+// port owns the exact snapshot encoding those discoveries feed, so every
+// parser agrees on bit positions and validation is fail-closed in one place.
+//
+// Snapshot layout, eight bytes per word:
+//   word 0: format version, must be exactly 1
+//   word 1: extension presence bits 0...63
+//   word 2: extension presence bits 64...127
+//   word 3: extension presence bits 128...191
+//   word 4: SBI specification version exactly as `sbi_get_spec_version`
+//           returns it, zero-extended (major in bits 30...24)
+//   word 5: mmu-type bitmask: bit 0 sv48 implemented, bit 1 sv57 implemented
+//   word 6: architectural `vlenb` byte count read on this hart
+//
+// Presence bits are the fixed values of RvExtensionBit. They are a Tarwin
+// discovery encoding, not a claim that RISC-V assigns extension numbers.
+public enum RvExtensionBit {
+  // Base and single-letter extensions.
+  public static let i: UInt64 = 0
+  public static let m: UInt64 = 1
+  public static let a: UInt64 = 2
+  public static let f: UInt64 = 3
+  public static let d: UInt64 = 4
+  public static let c: UInt64 = 5
+  public static let h: UInt64 = 6
+  public static let v: UInt64 = 7
+
+  // Unprivileged multi-letter extensions. B is decomposed into zba/zbb/zbs
+  // because those are the facts TVISA's rv64.base target names.
+  public static let zawrs: UInt64 = 8
+  public static let za64rs: UInt64 = 9
+  public static let zba: UInt64 = 10
+  public static let zbb: UInt64 = 11
+  public static let zbc: UInt64 = 12
+  public static let zbs: UInt64 = 13
+  public static let zca: UInt64 = 14
+  public static let zcb: UInt64 = 15
+  public static let zcd: UInt64 = 16
+  public static let zcmop: UInt64 = 17
+  public static let zfa: UInt64 = 18
+  public static let zfh: UInt64 = 19
+  public static let zfhmin: UInt64 = 20
+  public static let zic64b: UInt64 = 21
+  public static let zicbom: UInt64 = 22
+  public static let zicbop: UInt64 = 23
+  public static let zicboz: UInt64 = 24
+  public static let ziccamoa: UInt64 = 25
+  public static let ziccif: UInt64 = 26
+  public static let zicclsm: UInt64 = 27
+  public static let ziccrse: UInt64 = 28
+  public static let zicfiss: UInt64 = 29
+  public static let zicfilp: UInt64 = 30
+  public static let zicntr: UInt64 = 31
+  public static let zicond: UInt64 = 32
+  public static let zicsr: UInt64 = 33
+  public static let zifencei: UInt64 = 34
+  public static let zihintntl: UInt64 = 35
+  public static let zihintpause: UInt64 = 36
+  public static let zihpm: UInt64 = 37
+  public static let zimop: UInt64 = 38
+  public static let zkr: UInt64 = 39
+  public static let zkt: UInt64 = 40
+  public static let zvbb: UInt64 = 41
+  public static let zvbc: UInt64 = 42
+  public static let zvfh: UInt64 = 43
+  public static let zvfhmin: UInt64 = 44
+  public static let zvkg: UInt64 = 45
+  public static let zvkned: UInt64 = 46
+  public static let zvknhb: UInt64 = 47
+  public static let zvkt: UInt64 = 48
+  public static let zacas: UInt64 = 49
+  public static let supm: UInt64 = 50
+
+  // Privileged and profile-defined extensions. Sha is decomposed into H and
+  // its exact augmented-hypervisor facts, just as the RVA23 profile defines it.
+  public static let ss1p13: UInt64 = 51
+  public static let ssaia: UInt64 = 52
+  public static let ssccptr: UInt64 = 53
+  public static let sscofpmf: UInt64 = 54
+  public static let sscounterenw: UInt64 = 55
+  public static let ssnpm: UInt64 = 56
+  public static let ssstateen: UInt64 = 57
+  public static let sstc: UInt64 = 58
+  public static let sstvala: UInt64 = 59
+  public static let sstvecd: UInt64 = 60
+  public static let ssu64xl: UInt64 = 61
+  public static let svbare: UInt64 = 62
+  public static let sv39: UInt64 = 63
+  public static let svade: UInt64 = 64
+  public static let svnapot: UInt64 = 65
+  public static let svpbmt: UInt64 = 66
+  public static let svvptc: UInt64 = 67
+  public static let smmtt: UInt64 = 68
+  public static let shcounterenw: UInt64 = 69
+  public static let shvstvala: UInt64 = 70
+  public static let shtvala: UInt64 = 71
+  public static let shvstvecd: UInt64 = 72
+  public static let shvsatpa: UInt64 = 73
+  public static let shgatpa: UInt64 = 74
+  public static let svinval: UInt64 = 75
+}
+
+public struct RvProcessorFeatures {
+  /// Every mandatory extension of the RVA23U64 user-profile closure plus the
+  /// Zicfiss/Zicfilp pair TVISA adds to rv64.base, validated as one exact set.
+  public let profileBaseline: Bool
+
+  /// Every mandatory unprivileged and privileged extension of RVA23S64,
+  /// including the decomposed augmented hypervisor closure Sha.
+  public let supervisorProfile: Bool
+
+  // Tarwin §5.1 mandatory facts beyond the profile's own user closure.
+  public let hypervisor: Bool
+  public let sstc: Bool
+  public let svpbmt: Bool
+  public let svinval: Bool
+  public let svnapot: Bool
+  public let sv48: Bool
+  public let shadowStack: Bool
+  public let landingPad: Bool
+  public let aia: Bool
+  public let sbi2: Bool
+
+  // Optional features are exact hart-local facts. Before use, the SMP
+  // composition intersects this set across every online hart: Tarwin §5.1
+  // counts a feature as present only when every hart has it.
+  public let sv57: Bool
+  public let smmtt: Bool
+  public let hardwareEntropy: Bool
+  /// Every feature TVISA's rv64.zvk target adds to rv64.base.
+  public let vectorCrypto: Bool
+  public let svvptc: Bool
+
+  /// Architectural bytes in one vector register on this hart. It is discovery
+  /// evidence, not an optional feature width: rv64.base contains RVV, so the
+  /// machine context cannot be built without one nonzero power-of-two value.
+  public let vectorLengthBytes: UInt64
+  public var vectorLengthValid: Bool {
+    vectorLengthBytes != 0 && vectorLengthBytes & (vectorLengthBytes - 1) == 0
+  }
+
+  /// Mandatory once every mandatory fact is present; the composition's
+  /// unsupported-CPU refusal reads exactly this.
+  public var mandatoryComplete: Bool {
+    profileBaseline && supervisorProfile && hypervisor && sstc && svpbmt && svinval
+      && svnapot && sv48 && shadowStack && landingPad && aia && sbi2 && vectorLengthValid
+  }
+
+  public init?(_ v: UnsafeBufferPointer<UInt64>) {
+    guard v.count >= 7, v[0] == 1 else { return nil }
+    func has(_ bit: UInt64) -> Bool {
+      let word = 1 + bit / 64
+      return word < 4 && v[Int(word)] & (UInt64(1) << (bit % 64)) != 0
+    }
+
+    // RVA23U64's mandatory closure in decomposed form, followed by TVISA's
+    // rv64.base control-flow additions. This chain deliberately includes the
+    // vector extension and the pointer-masking/reservation facts that a plain
+    // "RVA23" label would otherwise make easy to drop. It is not a temporary
+    // array: kernel feature validation runs in no-allocation Embedded Swift.
+    profileBaseline = has(RvExtensionBit.i) && has(RvExtensionBit.m) && has(RvExtensionBit.a)
+      && has(RvExtensionBit.f) && has(RvExtensionBit.d) && has(RvExtensionBit.c)
+      && has(RvExtensionBit.zba) && has(RvExtensionBit.zbb) && has(RvExtensionBit.zbs)
+      && has(RvExtensionBit.zicsr) && has(RvExtensionBit.zicntr) && has(RvExtensionBit.zihpm)
+      && has(RvExtensionBit.ziccif) && has(RvExtensionBit.ziccrse)
+      && has(RvExtensionBit.ziccamoa) && has(RvExtensionBit.zicclsm)
+      && has(RvExtensionBit.za64rs) && has(RvExtensionBit.zihintpause)
+      && has(RvExtensionBit.zic64b) && has(RvExtensionBit.zicbom)
+      && has(RvExtensionBit.zicbop) && has(RvExtensionBit.zicboz)
+      && has(RvExtensionBit.zfhmin) && has(RvExtensionBit.zkt) && has(RvExtensionBit.v)
+      && has(RvExtensionBit.zvfhmin) && has(RvExtensionBit.zvbb) && has(RvExtensionBit.zvkt)
+      && has(RvExtensionBit.zihintntl) && has(RvExtensionBit.zicond)
+      && has(RvExtensionBit.zimop) && has(RvExtensionBit.zcmop) && has(RvExtensionBit.zcb)
+      && has(RvExtensionBit.zfa) && has(RvExtensionBit.zawrs) && has(RvExtensionBit.supm)
+      && has(RvExtensionBit.zicfiss) && has(RvExtensionBit.zicfilp)
+
+    // RVA23S64 adds Zifencei, the supervisor-architecture version and page
+    // table behavior, counter/timer/pointer-masking facts, and every fact in
+    // the augmented hypervisor extension Sha. Ssaia is Tarwin-mandatory but
+    // not part of the profile, so it is not in this closure. Like the user
+    // closure, this is a straight boolean chain rather than implicit storage.
+    let supervisorClosure = has(RvExtensionBit.zifencei) && has(RvExtensionBit.ss1p13)
+      && has(RvExtensionBit.svbare) && has(RvExtensionBit.sv39) && has(RvExtensionBit.svade)
+      && has(RvExtensionBit.ssccptr) && has(RvExtensionBit.sstvecd)
+      && has(RvExtensionBit.sstvala) && has(RvExtensionBit.sscounterenw)
+      && has(RvExtensionBit.svpbmt) && has(RvExtensionBit.svinval)
+      && has(RvExtensionBit.svnapot) && has(RvExtensionBit.sstc)
+      && has(RvExtensionBit.sscofpmf) && has(RvExtensionBit.ssnpm)
+      && has(RvExtensionBit.ssu64xl) && has(RvExtensionBit.h) && has(RvExtensionBit.ssstateen)
+      && has(RvExtensionBit.shcounterenw) && has(RvExtensionBit.shvstvala)
+      && has(RvExtensionBit.shtvala) && has(RvExtensionBit.shvstvecd)
+      && has(RvExtensionBit.shvsatpa) && has(RvExtensionBit.shgatpa)
+    supervisorProfile = profileBaseline && supervisorClosure
+
+    hypervisor = has(RvExtensionBit.h)
+    sstc = has(RvExtensionBit.sstc)
+    svpbmt = has(RvExtensionBit.svpbmt)
+    svinval = has(RvExtensionBit.svinval)
+    svnapot = has(RvExtensionBit.svnapot)
+    shadowStack = has(RvExtensionBit.zicfiss)
+    landingPad = has(RvExtensionBit.zicfilp)
+    // AIA is the pair: the supervisor-architecture extension fact and the
+    // interrupt-file hardware the platform description names. The bit here
+    // is Ssaia alone; IMSIC/APLIC topology is platform evidence the device
+    // composition binds, never a CPU bit.
+    aia = has(RvExtensionBit.ssaia)
+    sv57 = v[5] & 2 != 0
+    sv48 = v[5] & 1 != 0
+    smmtt = has(RvExtensionBit.smmtt)
+    hardwareEntropy = has(RvExtensionBit.zkr)
+    vectorCrypto = has(RvExtensionBit.zbc) && has(RvExtensionBit.zvbc)
+      && has(RvExtensionBit.zvkg) && has(RvExtensionBit.zvkned)
+      && has(RvExtensionBit.zvknhb) && has(RvExtensionBit.zacas)
+      && has(RvExtensionBit.zfh) && has(RvExtensionBit.zvfh)
+    svvptc = has(RvExtensionBit.svvptc)
+    vectorLengthBytes = v[6]
+
+    // SBI 2.0: the spec-version return carries major in bits 30...24.
+    let sbiMajor = (v[4] >> 24) & 0x7f
+    sbi2 = sbiMajor >= 2
+  }
+}

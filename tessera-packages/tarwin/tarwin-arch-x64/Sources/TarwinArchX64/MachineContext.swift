@@ -1,0 +1,101 @@
+/// Machine-context layout used by the x64 context-switch primitive.
+/// The primitive saves the callee-owned integer registers, the interrupted
+/// kernel stack and instruction pointers, and the ordinary x87/SSE/AVX state
+/// in a fixed XSAVE image.  Tarwin §11.3 makes that ordinary vector state
+/// eager; XFD/AMX and optional wider units remain lazy scheduler state.
+public enum X64MachineContextLayout {
+  public static let rbx = 0
+  public static let rbp = 8
+  public static let r12 = 16
+  public static let r13 = 24
+  public static let r14 = 32
+  public static let r15 = 40
+  public static let stackPointer = 48
+  public static let instructionPointer = 56
+  public static let shadowToken = 64
+  public static let xsave = 128
+  public static let xsaveBytes = 1024
+  public static let size = 1152
+  public static let alignment = 64
+
+  /// The ordinary x87, SSE and AVX components mandatory in x64.v3.  AMX is
+  /// deliberately outside this mask because Tarwin makes it lazy through XFD.
+  public static let eagerXSaveMask: UInt64 = 7
+
+  public static func validStorage(address: UInt64, count: Int) -> Bool {
+    count >= size && address & UInt64(alignment - 1) == 0
+  }
+
+  public static func validStackTop(_ address: UInt64) -> Bool {
+    address != 0 && address & 15 == 0
+  }
+}
+
+/// Per-CPU control-block offsets consumed by the privileged entry assembly.
+/// The block is kernel-private, pinned, 64-byte aligned and addressed by GS
+/// base.  The composition publishes all four facts before installing the IDT
+/// or enabling SYSCALL.
+public enum X64PerCPULayout {
+  public static let exceptionStackTop = 0
+  public static let exceptionNesting = 8
+  public static let syscallStackTop = 16
+  public static let userStackScratch = 24
+  public static let userSS = 32
+  public static let userCS = 40
+  public static let minimumSize = 64
+  public static let alignment = 64
+
+  public static func validBlock(address: UInt64, count: Int) -> Bool {
+    address != 0 && address & UInt64(alignment - 1) == 0 && count >= minimumSize
+  }
+}
+
+/// Tarwin's x64 GDT layout.  User returns use IRET, so the SYSCALL/SYSRET
+/// adjacency rules do not define these values; the composition publishes the
+/// same facts in the per-CPU block consumed by the syscall entry.
+public enum X64SegmentLayout {
+  public static let kernelCode: UInt64 = 0x08
+  public static let kernelData: UInt64 = 0x10
+  public static let userCode: UInt64 = 0x1b
+  public static let userData: UInt64 = 0x23
+
+  public static func isUserCodeSegment(_ cs: UInt64) -> Bool {
+    cs == userCode || (cs & 0xffff) != kernelCode && cs & 3 == 3
+  }
+}
+
+#if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  @_extern(c, "tarwin_x64_context_init")
+  private func x64ContextInit(
+    _ storage: UInt64, _ stackTop: UInt64, _ entry: UInt64, _ argument: UInt64,
+    _ shadowToken: UInt64
+  ) -> UInt64
+
+  @_extern(c, "tarwin_x64_context_switch")
+  private func x64ContextSwitch(_ save: UInt64, _ restore: UInt64)
+
+  /// Initialize a first machine context in pinned, private storage.  The
+  /// caller owns the 24 KiB kernel stack, its guard and the supervisor shadow
+  /// stack beside it. `shadowToken` is the token address prepared for the
+  /// thread while CET is active, or zero in the pre-CET boot window. While
+  /// active, the two words at that address must already match
+  /// `x64InitialSupervisorShadowStack`: restore token first and the
+  /// thread-entry return continuation second. Initialization also places the
+  /// same continuation at the first word below the ordinary stack top so the
+  /// first switch can resume with a CET-enforced RET.
+  @unsafe public func initializeX64MachineContext(
+    storage: UInt64, stackTop: UInt64, entry: UInt64, argument: UInt64, shadowToken: UInt64
+  ) -> Bool {
+    X64MachineContextLayout.validStorage(
+      address: storage, count: X64MachineContextLayout.size)
+      && X64MachineContextLayout.validStackTop(stackTop)
+      && x64ContextInit(storage, stackTop, entry, argument, shadowToken) == 1
+  }
+
+  /// Switch this CPU between valid pinned machine contexts.  The caller holds
+  /// the scheduler's interrupt exclusion and has already accounted for lazy
+  /// extended state; the primitive owns the exact eager architectural state.
+  @unsafe public func switchX64MachineContext(save: UInt64, restore: UInt64) {
+    x64ContextSwitch(save, restore)
+  }
+#endif

@@ -7,7 +7,7 @@ import TarwinArchX64
   snapshot[4] = 0x80000007
   let required = [
     (10, [0, 1, 9, 12, 13, 19, 20, 22, 23, 25, 26, 28, 29, 30]),
-    (13, [3, 5, 8, 9, 18]), (14, [7, 9, 10]), (15, [20]), (18, [0, 5]), (24, [0, 1, 2]),
+    (13, [3, 5, 7, 8, 9, 18, 20]), (14, [2, 7, 9, 10]), (15, [20]), (18, [0, 5]), (24, [0, 1, 2]),
   ]
   for (row, bits) in required {
     for bit in bits { snapshot[row] |= 1 << bit }
@@ -16,6 +16,7 @@ import TarwinArchX64
     words.withUnsafeBufferPointer { X64TargetFeatures($0) }
   }
   #expect(read(snapshot)?.namedBaseline == true)
+  #expect(read(snapshot)?.smep == true && read(snapshot)?.smap == true && read(snapshot)?.umip == true)
   for (row, bits) in required {
     for bit in bits {
       var lacking = snapshot
@@ -33,4 +34,66 @@ import TarwinArchX64
   snapshot[0] = 13
   snapshot[4] -= 1
   #expect(read(snapshot) == nil)
+}
+
+@Test func mandatoryCompleteRequiresExactHypervisorEvidence() {
+  var snapshot = [UInt64](repeating: 0, count: 28)
+  snapshot[0] = 13
+  snapshot[4] = 0x80000007
+  let required = [
+    (10, [0, 1, 5, 9, 12, 13, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30]),
+    (11, [4, 5, 9]),
+    (13, [3, 5, 7, 8, 9, 18, 20]), (14, [2, 7, 9, 10]), (15, [20]),
+    (18, [0, 5]), (23, [8]), (24, [0, 1, 2]),
+  ]
+  for (row, bits) in required {
+    for bit in bits { snapshot[row] |= 1 << bit }
+  }
+  func read(_ words: [UInt64]) -> X64TargetFeatures {
+    words.withUnsafeBufferPointer { X64TargetFeatures($0)! }
+  }
+  func controlMSR(_ allowedOnes: [Int]) -> UInt64 {
+    var result: UInt64 = 0
+    for bit in allowedOnes { result |= UInt64(1) << UInt64(32 + bit) }
+    return result
+  }
+  func vmxEvidence(
+    pin: UInt64, primary: UInt64, secondary: UInt64, eptCap: UInt64
+  ) -> X64HypervisorEvidence {
+    X64HypervisorEvidence(
+      vmxCPUID: true, pinBasedControls: pin, primaryControls: primary,
+      secondaryControls: secondary, eptVpidCapability: eptCap,
+      svmCPUID: false, svmFeaturesEDX: 0
+    )
+  }
+  let pin = controlMSR([7]), primary = controlMSR([31]), secondary = controlMSR([1, 7])
+  let eptCap = (UInt64(1) << 6) | (UInt64(1) << 14)
+  let features = read(snapshot)
+  #expect(features.nonVirtualizationMandatoryComplete)
+  #expect(vmxEvidence(pin: pin, primary: primary, secondary: secondary, eptCap: eptCap).vmxMandatory)
+  #expect(features.mandatoryComplete(hypervisor: vmxEvidence(
+    pin: pin, primary: primary, secondary: secondary, eptCap: eptCap)))
+
+  let vmxDrops: [(UInt64, UInt64, UInt64, UInt64)] = [
+    (0, primary, secondary, eptCap), (pin, 0, secondary, eptCap),
+    (pin, primary, controlMSR([7]), eptCap), (pin, primary, controlMSR([1]), eptCap),
+    (pin, primary, secondary, UInt64(1) << 14), (pin, primary, secondary, UInt64(1) << 6),
+  ]
+  for drop in vmxDrops {
+    #expect(!vmxEvidence(pin: drop.0, primary: drop.1, secondary: drop.2, eptCap: drop.3).vmxMandatory)
+  }
+
+  let svmEDX = UInt64(1) | (UInt64(1) << 13)
+  let svm = X64HypervisorEvidence(
+    vmxCPUID: false, pinBasedControls: 0, primaryControls: 0, secondaryControls: 0,
+    eptVpidCapability: 0, svmCPUID: true, svmFeaturesEDX: svmEDX
+  )
+  #expect(svm.svmMandatory && features.mandatoryComplete(hypervisor: svm))
+  for bit in [0, 13] {
+    let lacking = X64HypervisorEvidence(
+      vmxCPUID: false, pinBasedControls: 0, primaryControls: 0, secondaryControls: 0,
+      eptVpidCapability: 0, svmCPUID: true, svmFeaturesEDX: svmEDX ^ (UInt64(1) << UInt64(bit))
+    )
+    #expect(!lacking.mandatoryComplete)
+  }
 }

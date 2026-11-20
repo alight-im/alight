@@ -1,0 +1,86 @@
+/// First user-thread state only, never a frame for resuming a trapped thread.
+/// All floating-point/vector registers, fcsr and the vector CSRs are zero;
+/// sstatus starts user mode with UXL=64, SPIE set (so sret enables interrupts),
+/// FS=Initial and VS=Initial for the zero architectural ordinary state.
+@available(macOS 26, *)
+public struct RvInitialState {
+  public private(set) var gpr = InlineArray<31, UInt64>(repeating: 0)
+  public let fp = InlineArray<32, UInt64>(repeating: 0)
+  public let sepc: UInt64, userSSP: UInt64
+  public let fcsr: UInt64 = 0
+  public let sstatus: UInt64 = Rv64SStatus.spie | Rv64SStatus.fsInitial
+    | Rv64SStatus.vectorInitial | Rv64SStatus.uxl64
+
+  private static func executableLeaf(_ leaf: UInt64?) -> Bool {
+    guard let leaf else { return false }
+    return leaf & 1 != 0 && leaf & 2 != 0 && leaf & 4 == 0 && leaf & 8 != 0 && leaf & 16 != 0
+  }
+
+  private static func writableDataLeaf(_ leaf: UInt64?) -> Bool {
+    guard let leaf else { return false }
+    return leaf & 1 != 0 && leaf & 2 != 0 && leaf & 4 != 0 && leaf & 8 == 0 && leaf & 16 != 0
+  }
+
+  /// Supply the verified process entry/RX, installed bootstrap channel name,
+  /// initialized TCB, committed usable stack and validated initial user SSP
+  /// from the same process under exclusive map ownership.  This checks
+  /// descriptors and minimum guard shape, not signatures, handle rights, TCB
+  /// contents or the separate shadow-stack publication proof.
+  public init?(
+    tables: borrowing RvUserTranslation, entry: UInt64, imageRX: Range<UInt64>,
+    bootstrapChannel: UInt64, stack: Range<UInt64>, tcb: UInt64, userSSP: UInt64
+  ) {
+    let page: UInt64 = 4096, guardBytes: UInt64 = 65536
+    let ordinary: UInt64 = 1 << 32
+    let limit: UInt64 = UInt64(1) << (tables.sv57 ? 56 : 47)
+    func lowUser(_ address: UInt64) -> Bool { address >= ordinary && address < limit }
+    guard bootstrapChannel != 0, entry & 1 == 0, lowUser(entry), imageRX.contains(entry),
+      imageRX.lowerBound >= ordinary, imageRX.upperBound <= limit,
+      Self.executableLeaf(tables.leaf(entry & ~(page - 1))),
+      !stack.isEmpty, (stack.lowerBound | stack.upperBound) & (page - 1) == 0,
+      stack.lowerBound >= ordinary + guardBytes, stack.upperBound <= limit,
+      lowUser(tcb), tcb & 63 == 0, tcb <= limit - 64,
+      tcb + 64 <= stack.lowerBound - guardBytes || tcb >= stack.upperBound,
+      Self.writableDataLeaf(tables.leaf(tcb & ~(page - 1))),
+      lowUser(userSSP), userSSP & 7 == 0
+    else { return nil }
+    var guardVA = stack.lowerBound - guardBytes
+    while guardVA < stack.lowerBound {
+      guard tables.leaf(guardVA) == nil else { return nil }
+      guardVA += page
+    }
+    var va = stack.lowerBound
+    while va < stack.upperBound {
+      guard Self.writableDataLeaf(tables.leaf(va)) else { return nil }
+      va += page
+    }
+    sepc = entry
+    self.userSSP = userSSP
+    gpr[1] = stack.upperBound  // x2/sp in the x1-based frame array.
+    gpr[3] = tcb  // x4/tp.
+    gpr[9] = bootstrapChannel  // x10/a0 is the native first argument.
+  }
+
+  /// Serialize this validated first-entry state in the exact trap-frame
+  /// layout consumed by `tarwin_rv64_sret_frame`.  The caller owns pinned,
+  /// private, 16-byte-aligned kernel storage and excludes user access, DMA
+  /// and every other CPU until the SRET transition has consumed the frame.
+  @unsafe public func writeTrapFrame(into frame: UnsafeMutableRawBufferPointer) -> Bool {
+    guard frame.count >= Rv64TrapLayout.allocationSize, let base = frame.baseAddress,
+      UInt(bitPattern: base) & UInt(Rv64TrapLayout.alignment - 1) == 0
+    else { return false }
+    for index in 0..<Rv64TrapLayout.allocationSize { frame[index] = 0 }
+    for index in 0..<31 {
+      base.storeBytes(of: gpr[index], toByteOffset: index * 8, as: UInt64.self)
+    }
+    base.storeBytes(of: sepc, toByteOffset: Rv64TrapLayout.sepc, as: UInt64.self)
+    base.storeBytes(of: sstatus, toByteOffset: Rv64TrapLayout.sstatus, as: UInt64.self)
+    base.storeBytes(of: fcsr, toByteOffset: Rv64TrapLayout.fcsr, as: UInt64.self)
+    base.storeBytes(of: 1, toByteOffset: Rv64TrapLayout.fromUser, as: UInt64.self)
+    for index in 0..<32 {
+      base.storeBytes(of: fp[index], toByteOffset: Rv64TrapLayout.f0 + index * 8, as: UInt64.self)
+    }
+    base.storeBytes(of: userSSP, toByteOffset: Rv64TrapLayout.userSSP, as: UInt64.self)
+    return true
+  }
+}

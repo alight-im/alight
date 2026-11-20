@@ -35,8 +35,29 @@ private struct VtdPrivateRoot: ~Copyable {
     return child
   }
 
+  /// Count the table pages one insertion would allocate, validating the
+  /// complete existing path before any write.  VT-d mappings always continue
+  /// to the final level, so an absent link at level L needs exactly L new
+  /// table pages below it.  The preflight preserves the type's non-mutating
+  /// failure contract even when the arena is nearly full.
+  private func missingTablesForInsert(iova: UInt64) -> Int? {
+    var table: UInt64 = 0
+    for level in stride(from: UInt8(3), through: 1, by: -1) {
+      let cell = Int(table) * 512 + Int(x64WalkIndex(iova, levelFromLeaf: level, la57: false))
+      let value = words[cell]
+      if value == 0 { return Int(level) }
+      guard let child = childIndex(value), child > table else { return nil }
+      table = child
+    }
+    let entry = Int(table) * 512 + Int(x64WalkIndex(iova, levelFromLeaf: 0, la57: false))
+    return words[entry] == 0 ? 0 : nil
+  }
+
   mutating func insert(iova: UInt64, leaf: UInt64) -> Bool {
-    guard iova & 4095 == 0, leaf != 0 else { return false }
+    guard iova & 4095 == 0, leaf != 0,
+      let missingTables = missingTablesForInsert(iova: iova),
+      missingTables <= words.count / 512 - usedPages
+    else { return false }
     var table: UInt64 = 0
     for level in stride(from: UInt8(3), through: 1, by: -1) {
       let cell = Int(table) * 512 + Int(x64WalkIndex(iova, levelFromLeaf: level, la57: false))
@@ -45,7 +66,6 @@ private struct VtdPrivateRoot: ~Copyable {
         guard let child = childIndex(value), child > table else { return false }
         table = child
       } else {
-        guard level <= UInt8(words.count / 512 - usedPages) else { return false }
         table = UInt64(usedPages)
         usedPages += 1
         words[cell] = physicalRoot + table * 4096 + 3

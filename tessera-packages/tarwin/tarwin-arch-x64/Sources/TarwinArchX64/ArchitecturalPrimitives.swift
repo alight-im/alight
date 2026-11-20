@@ -1,0 +1,134 @@
+#if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  @_extern(c, "tarwin_x64_cpuid")
+  private func cpuid(_ leaf: UInt64, _ subleaf: UInt64, _ out: UInt64)
+  @_extern(c, "tarwin_x64_read_msr") private func readMSR(_ number: UInt64) -> UInt64
+  @_extern(c, "tarwin_x64_write_msr") private func writeMSR(_ number: UInt64, _ value: UInt64)
+  @_extern(c, "tarwin_x64_read_gs_base") private func readGSBase() -> UInt64
+  @_extern(c, "tarwin_x64_write_gs_base") private func writeGSBase(_ value: UInt64)
+  @_extern(c, "tarwin_x64_read_cr0") private func readCR0() -> UInt64
+  @_extern(c, "tarwin_x64_read_cr2") private func readCR2() -> UInt64
+  @_extern(c, "tarwin_x64_read_cr3") private func readCR3() -> UInt64
+  @_extern(c, "tarwin_x64_read_cr4") private func readCR4() -> UInt64
+  @_extern(c, "tarwin_x64_write_cr3") private func writeCR3(_ value: UInt64)
+  @_extern(c, "tarwin_x64_write_cr4") private func writeCR4(_ value: UInt64)
+  @_extern(c, "tarwin_x64_invlpg") private func invlpg(_ va: UInt64)
+  @_extern(c, "tarwin_x64_invpcid") private func invpcid(_ type: UInt64, _ descriptor: UInt64)
+  @_extern(c, "tarwin_x64_invlpgb") private func invlpgb(_ rax: UInt64, _ rcx: UInt64, _ rdx: UInt64)
+  @_extern(c, "tarwin_x64_tlbsync") private func tlbsync()
+  @_extern(c, "tarwin_x64_rdssp") private func rdssp() -> UInt64
+  @_extern(c, "tarwin_x64_wrss") private func wrss(_ address: UInt64, _ value: UInt64)
+  @_extern(c, "tarwin_x64_setssbsy") private func setssbsy()
+  @_extern(c, "tarwin_x64_clrssbsy") private func clrssbsy(_ address: UInt64)
+  @_extern(c, "tarwin_x64_rstorssp") private func rstorssp(_ address: UInt64)
+  @_extern(c, "tarwin_x64_saveprevssp") private func saveprevssp()
+  @_extern(c, "tarwin_x64_incssp") private func incssp(_ count: UInt64)
+  @_extern(c, "tarwin_x64_iret_frame") private func iretFrame(
+    _ frame: UInt64, _ kernelStackTop: UInt64, _ fsBase: UInt64, _ userSSP: UInt64
+  )
+
+  /// Read one CPUID leaf/subleaf as four 32-bit registers in eax, ebx, ecx,
+  /// edx order.  The caller owns pinned kernel memory; this primitive performs
+  /// no allocation and never treats feature bits as enablement policy.
+  @unsafe public func x64ReadCPUID(
+    leaf: UInt32, subleaf: UInt32, into words: UnsafeMutableBufferPointer<UInt32>
+  ) -> Bool {
+    guard words.count >= 4, let base = words.baseAddress, UInt(bitPattern: base) & 3 == 0
+    else { return false }
+    cpuid(UInt64(leaf), UInt64(subleaf), UInt64(UInt(bitPattern: base)))
+    return true
+  }
+
+  public func x64MSR(_ number: UInt32) -> UInt64 { readMSR(UInt64(number)) }
+  public func x64WriteMSR(_ number: UInt32, _ value: UInt64) { writeMSR(UInt64(number), value) }
+
+  /// GS base is Tarwin's x64 per-CPU base.  The block must satisfy
+  /// X64PerCPULayout before IDT or SYSCALL entry is enabled.
+  public func x64PerCPUBase() -> UInt64 { readGSBase() }
+  public func x64InstallPerCPUBase(_ base: UInt64, bytes: Int) -> Bool {
+    guard X64PerCPULayout.validBlock(address: base, count: bytes) else { return false }
+    writeGSBase(base)
+    return readGSBase() == base
+  }
+
+  public func x64ReadControl0() -> UInt64 { readCR0() }
+  public func x64ReadControl2() -> UInt64 { readCR2() }
+  public func x64ReadControl3() -> UInt64 { readCR3() }
+  public func x64ReadControl4() -> UInt64 { readCR4() }
+  public func x64WriteControl3(_ value: UInt64) { writeCR3(value) }
+  public func x64WriteControl4(_ value: UInt64) { writeCR4(value) }
+
+  /// Execute one validated single-page invalidation.  Broadcast/shootdown
+  /// coordination is the MM composition's responsibility.
+  public func x64InvalidatePage(_ va: UInt64, la57: Bool) -> Bool {
+    guard let canonical = x64InvlpgCanonical(va, la57: la57) else { return false }
+    invlpg(canonical)
+    return true
+  }
+
+  /// Execute one validated INVPCID type.  `storage` must name a pinned 16-byte
+  /// kernel descriptor that remains private for the instruction's duration.
+  @unsafe public func x64InvalidatePCID(
+    _ type: X64InvpcidType, pcid: UInt16, va: UInt64, la57: Bool,
+    storage: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard let (low, high) = x64InvpcidDescriptor(type, pcid: pcid, va: va, la57: la57),
+      storage.count >= 16, let base = storage.baseAddress, UInt(bitPattern: base) & 7 == 0
+    else { return false }
+    base.storeBytes(of: low, toByteOffset: 0, as: UInt64.self)
+    base.storeBytes(of: high, toByteOffset: 8, as: UInt64.self)
+    invpcid(UInt64(type.rawValue), UInt64(UInt(bitPattern: base)))
+    return true
+  }
+
+  /// Execute one caller-serialized INVLPGB broadcast. The composition must
+  /// prove CPUID support, keep the logical CPU from migrating before its
+  /// matching TLBSYNC, and never use this optional path as a correctness
+  /// substitute for the PCID/INVLPG baseline.
+  public func x64BroadcastInvalidate(rax: UInt64, rcx: UInt64, rdx: UInt64) {
+    invlpgb(rax, rcx, rdx)
+  }
+
+  public func x64TLBSynchronize() { tlbsync() }
+
+  public func x64ReadShadowStackPointer() -> UInt64 { rdssp() }
+  public func x64WriteShadowStackWord(address: UInt64, value: UInt64) -> Bool {
+    guard address & 7 == 0 else { return false }
+    wrss(address, value)
+    return true
+  }
+  public func x64SetSupervisorShadowBusy() { setssbsy() }
+  public func x64ClearSupervisorShadowBusy(token: UInt64) -> Bool {
+    guard token & 7 == 0 else { return false }
+    clrssbsy(token)
+    return true
+  }
+  public func x64RestoreShadowStack(token: UInt64) -> Bool {
+    guard token & 7 == 0 else { return false }
+    rstorssp(token)
+    return true
+  }
+  public func x64SavePreviousShadowStack() { saveprevssp() }
+  public func x64IncrementShadowStack(count: UInt64) -> Bool {
+    guard count <= 255 else { return false }
+    incssp(count)
+    return true
+  }
+
+  /// Enter user execution with a complete validated frame, installing the
+  /// user TCB in FS base and the thread's user shadow-stack pointer first.
+  /// The transition is noreturn; a return means the composition linked a
+  /// corrupt primitive.
+  @unsafe public func enterX64UserFrame(
+    frame: UInt64, kernelStackTop: UInt64, fsBase: UInt64, userShadowStackPointer: UInt64,
+    la57: Bool
+  ) -> Never {
+    precondition(frame != 0 && frame & UInt64(X64TrapLayout.alignment - 1) == 0)
+    precondition(kernelStackTop != 0 && kernelStackTop & 15 == 0)
+    precondition(x64CanonicalUserAddress(fsBase, la57: la57))
+    precondition(
+      x64CanonicalUserAddress(userShadowStackPointer, la57: la57)
+        && userShadowStackPointer & 7 == 0)
+    iretFrame(frame, kernelStackTop, fsBase, userShadowStackPointer)
+    preconditionFailure("tarwin_x64_iret_frame returned")
+  }
+#endif
