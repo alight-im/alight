@@ -174,6 +174,12 @@ final class JobControlTests: XCTestCase {
     XCTAssertEqual(f.invoke(&calls, TarwinCall.jobCreate, [f.rootName, JobFixture.policyAddress]).code, 1)
     f.policy(qos: 6)
     XCTAssertEqual(f.invoke(&calls, TarwinCall.jobCreate, [f.rootName, JobFixture.policyAddress]).code, 1)
+    // Every reserved field in the 64-byte public wire policy is validated.
+    for word in [1, 4, 5, 6, 7] {
+      f.policy()
+      f.memory[word] |= word == 1 || word == 4 ? UInt64(1) << 32 : 1
+      XCTAssertEqual(f.invoke(&calls, TarwinCall.jobCreate, [f.rootName, JobFixture.policyAddress]).code, 1)
+    }
   }
 
   func testCreateInheritsTightensAndPublishes() {
