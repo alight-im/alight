@@ -231,6 +231,23 @@ private func decodeEHValue(
   return (value, signed, pos, pos + size)
 }
 
+private func executableLoadContains(
+  _ image: InspectedImage, file: UnsafeRawBufferPointer, rva: UInt64
+) -> Bool {
+  let headers = image.programHeaders
+  guard headers.lowerBound >= 64, headers.upperBound <= file.count,
+    headers.count > 0, headers.count % 56 == 0
+  else { return false }
+  let reader = ELFReader(bytes: file)
+  for at in stride(from: headers.lowerBound, to: headers.upperBound, by: 56)
+  where reader.u32(at) == 1 && reader.u32(at + 4) & 1 != 0 {
+    let virtual = reader.u64(at + 16)
+    let memoryBytes = reader.u64(at + 40)
+    if rva >= virtual, rva - virtual < memoryBytes { return true }
+  }
+  return false
+}
+
 /// Inspect trap and unwind table sections without copying them.
 ///
 /// Section lookup requires ordinary production sections in non-writable,
@@ -319,7 +336,7 @@ public func inspectImageExceptionTables(
     var at = section.fileRange.lowerBound
     let end = section.fileRange.upperBound
     var cieStarts: Set<Int> = []
-    var cieEncodings: [Int: (encoding: UInt8, augmented: Bool)] = [:]
+    var cieEncodings: [Int: (encoding: UInt8, augmented: Bool, lsda: UInt8?)] = [:]
     while at < end {
       guard end - at >= 4 else { return nil }
       let length = Int(reader.u32(at))
@@ -358,6 +375,7 @@ public func inspectImageExceptionTables(
             let afterRegister = leb128End(afterData)
           else { return nil }
           var fdeEncoding = UInt8(0)
+          var lsdaEncoding: UInt8?
           if file[at + 9] == 0x7a {
             guard let dataStart = leb128End(afterRegister) else { return nil }
             var lengthEnd = afterRegister
@@ -382,7 +400,9 @@ public func inspectImageExceptionTables(
                 fdeEncoding = file[pos]
                 pos += 1
               case 0x4c:
-                guard pos < dataEnd, validEHEncodingByte(file[pos]) else { return nil }
+                guard pos < dataEnd, validEHEncodingByte(file[pos]), file[pos] != 0xff
+                else { return nil }
+                lsdaEncoding = file[pos]
                 pos += 1
               case 0x50:
                 guard pos < dataEnd, validEHEncodingByte(file[pos]), file[pos] != 0xff,
@@ -400,7 +420,7 @@ public func inspectImageExceptionTables(
             }
           }
           cieStarts.insert(at)
-          cieEncodings[at] = (fdeEncoding, file[at + 9] == 0x7a)
+          cieEncodings[at] = (fdeEncoding, file[at + 9] == 0x7a, lsdaEncoding)
         } else {
           let idPosition = at + 4
           let cieStart = idPosition - Int(identifier)
@@ -416,12 +436,97 @@ public func inspectImageExceptionTables(
               imageAddress: section.imageAddress, file: file),
             range.next <= recordEnd
           else { return nil }
+          if cie.encoding & 0x80 == 0 {
+            let application = cie.encoding & 0x70
+            var target: UInt64?
+            if application == 0x00 {
+              target = location.value
+            } else if application == 0x10 {
+              let fieldMemory = section.imageAddress
+                + UInt64(location.start - section.fileRange.lowerBound)
+              target = fieldMemory &+ location.value
+            }
+            if let target, !executableLoadContains(image, file: file, rva: target) {
+              return nil
+            }
+          }
           if cie.augmented {
             guard let dataLength = decodeEHValue(
               0x01, at: range.next, end: recordEnd, sectionStart: section.fileRange.lowerBound,
               imageAddress: section.imageAddress, file: file),
               dataLength.value <= UInt64(recordEnd - dataLength.next)
             else { return nil }
+            if let lsdaByte = cie.lsda {
+              let dataEnd = dataLength.next + Int(dataLength.value)
+              guard let pointer = decodeEHValue(
+                lsdaByte, at: dataLength.next, end: dataEnd, sectionStart: section.fileRange.lowerBound,
+                imageAddress: section.imageAddress, file: file),
+                pointer.next <= dataEnd
+              else { return nil }
+              if lsdaByte & 0x80 == 0 {
+                let application = lsdaByte & 0x70
+                var target: UInt64?
+                if application == 0x00 {
+                  target = pointer.value
+                } else if application == 0x10 {
+                  let fieldMemory = section.imageAddress
+                    + UInt64(pointer.start - section.fileRange.lowerBound)
+                  target = fieldMemory &+ pointer.value
+                }
+                if let target {
+                  guard let lsdaSection = lsda else { return nil }
+                  let lsdaStart = lsdaSection.imageAddress
+                  let lsdaEnd = lsdaStart + UInt64(lsdaSection.fileRange.count)
+                  guard target >= lsdaStart, target < lsdaEnd else { return nil }
+                  let fileAt = lsdaSection.fileRange.lowerBound + Int(target - lsdaStart)
+                  let sectionEnd = lsdaSection.fileRange.upperBound
+                  guard fileAt + 4 <= sectionEnd, file[fileAt] == 1, file[fileAt + 1] <= 2,
+                    file[fileAt + 2] == 0, file[fileAt + 3] == 0
+                  else { return nil }
+                  var cursor = fileAt + 4
+                  var counts = [UInt64]()
+                  for _ in 0..<3 {
+                    guard let count = decodeEHValue(
+                      0x01, at: cursor, end: sectionEnd, sectionStart: lsdaSection.fileRange.lowerBound,
+                      imageAddress: lsdaSection.imageAddress, file: file)
+                    else { return nil }
+                    counts.append(count.value)
+                    cursor = count.next
+                  }
+                  func sleb(_ at: Int) -> (value: UInt64, next: Int)? {
+                    decodeEHValue(
+                      0x09, at: at, end: sectionEnd, sectionStart: lsdaSection.fileRange.lowerBound,
+                      imageAddress: lsdaSection.imageAddress, file: file)
+                      .map { ($0.value, $0.next) }
+                  }
+                  func uleb(_ at: Int) -> (value: UInt64, next: Int)? {
+                    decodeEHValue(
+                      0x01, at: at, end: sectionEnd, sectionStart: lsdaSection.fileRange.lowerBound,
+                      imageAddress: lsdaSection.imageAddress, file: file)
+                      .map { ($0.value, $0.next) }
+                  }
+                  var previousEnd = UInt64(0)
+                  for _ in 0..<counts[0] {
+                    guard let start = uleb(cursor), let length = uleb(start.next),
+                      let pad = uleb(length.next), let action = uleb(pad.next)
+                    else { return nil }
+                    guard start.value >= previousEnd, start.value <= range.value,
+                      length.value <= range.value - start.value
+                    else { return nil }
+                    previousEnd = start.value &+ length.value
+                    cursor = action.next
+                  }
+                  for _ in 0..<counts[1] {
+                    guard let clause = sleb(cursor), let next = sleb(clause.next) else { return nil }
+                    cursor = next.next
+                  }
+                  for _ in 0..<counts[2] {
+                    guard cursor + 8 <= sectionEnd else { return nil }
+                    cursor += 8
+                  }
+                }
+              }
+            }
           }
         }
         at += 4 + length
