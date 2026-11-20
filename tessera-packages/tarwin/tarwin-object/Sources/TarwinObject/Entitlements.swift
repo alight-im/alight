@@ -7,11 +7,12 @@ public enum TarwinEntitlement {
   public static let networkServer: UInt64 = 1 << 2
   public static let networkLocal: UInt64 = 1 << 3
   public static let networkVpn: UInt64 = 1 << 4
+  public static let networkRaw: UInt64 = 1 << 9
   public static let hypervisor: UInt64 = 1 << 5
   public static let schedulingRealtime: UInt64 = 1 << 6
   public static let memoryExtendedLimit: UInt64 = 1 << 7
   public static let driver: UInt64 = 1 << 8
-  public static let specifiedMask: UInt64 = 0x1ff
+  public static let specifiedMask: UInt64 = 0x3ff
   public static let emberMask: UInt64 = 0xffff_ffff_0000_0000
   public static let validMask: UInt64 = specifiedMask | emberMask
 
