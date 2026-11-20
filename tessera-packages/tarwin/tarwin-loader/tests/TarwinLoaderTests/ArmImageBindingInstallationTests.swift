@@ -63,7 +63,8 @@ private func armWord(_ memory: [UInt8], _ at: Int) -> UInt64 {
 final class ArmImageBindingInstallationTests: XCTestCase {
   private func run(
     memory: inout [UInt8], provider: inout ArmProvider,
-    install: Bool = false, fileOverride: [UInt8]? = nil
+    install: Bool = false, fileOverride: [UInt8]? = nil,
+    shortProtectionOutput: Bool = false
   ) -> Bool {
     let file = fileOverride ?? armFile()
     let section = armRecords()
@@ -93,15 +94,33 @@ final class ArmImageBindingInstallationTests: XCTestCase {
                         let reservation = reserveInitialImageTLS(
                           image, file: fileBytes, layout: &layout)
                       else { return false }
-                      guard let tables = installArmImageWithBindings(
-                        image, directory: directory, file: fileBytes, section: sectionBytes,
-                        memory: memoryBytes, imageBase: 0x1000,
-                        importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
-                        trustedFeatures: trustedBytes, tls: reservation,
-                        scratch: scratchBytes, rollback: rollbackBytes,
-                        signer: &signer, provider: &provider)
-                      else { return false }
-                      return tables.trap?.count == 0 && tables.unwindIndex != nil
+                      var protectionSharing = [UInt8](repeating: 0, count: memoryBytes.count / 16_384)
+                      var protectionRelro = [UInt8](repeating: 0, count: memoryBytes.count / 16_384)
+                      var protectionCoverage = [UInt16](repeating: 0, count: memoryBytes.count / 16_384)
+                      var protectionOutput = [UInt8](
+                        repeating: 0,
+                        count: memoryBytes.count / 16_384 - (shortProtectionOutput ? 1 : 0))
+                      return protectionSharing.withUnsafeMutableBufferPointer { sharingBuffer in
+                        protectionRelro.withUnsafeMutableBufferPointer { relroBuffer in
+                          protectionCoverage.withUnsafeMutableBufferPointer { coverageBuffer in
+                            protectionOutput.withUnsafeMutableBufferPointer { outputBuffer in
+                              let protection = ImageProtectionPlanBuffers(
+                                sharingPlan: sharingBuffer, relroPlan: relroBuffer,
+                                coverage: coverageBuffer, output: outputBuffer)
+                              guard let tables = installArmImageWithBindings(
+                                image, directory: directory, file: fileBytes, section: sectionBytes,
+                                memory: memoryBytes, imageBase: 0x1000,
+                                importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
+                                trustedFeatures: trustedBytes, tls: reservation,
+                                scratch: scratchBytes, rollback: rollbackBytes,
+                                protection: protection, signer: &signer, provider: &provider)
+                              else { return false }
+                              XCTAssertEqual(Array(outputBuffer), [11, 9])
+                              return tables.trap?.count == 0 && tables.unwindIndex != nil
+                            }
+                          }
+                        }
+                      }
                     }
                     return applyArmImageBindings(
                       image, directory: directory, file: fileBytes, section: sectionBytes,
@@ -175,6 +194,15 @@ final class ArmImageBindingInstallationTests: XCTestCase {
       memory: &memory, provider: &provider, install: true, fileOverride: installableArmFile()))
     XCTAssertEqual(armWord(memory, 8), 0x1021)
     XCTAssertEqual(memory[96], 0x5a)
+  }
+
+  func testShortProtectionOutputFailsBeforeStaging() {
+    var memory = [UInt8](repeating: 0xcc, count: 32_768)
+    var provider = ArmProvider()
+    XCTAssertFalse(run(
+      memory: &memory, provider: &provider, install: true, fileOverride: installableArmFile(),
+      shortProtectionOutput: true))
+    XCTAssertEqual(memory, [UInt8](repeating: 0xcc, count: 32_768))
   }
 
   func testFailedFullArmInstallationLeavesOnlyStagedBytes() {

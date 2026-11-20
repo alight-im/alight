@@ -213,6 +213,39 @@ public func applyPlainImageBindings<P: CPUFeatureByteProvider>(
   return false
 }
 
+private func plainProtectionStorageIsValid(
+  file: UnsafeRawBufferPointer, section: UnsafeRawBufferPointer,
+  memory: UnsafeMutableRawBufferPointer,
+  importAddresses: UnsafeBufferPointer<UInt64>,
+  runtimeBindings: UnsafeBufferPointer<ResolvedRuntimeBinding>,
+  trustedFeatures: UnsafeRawBufferPointer,
+  dispatchScratch: UnsafeMutableRawBufferPointer,
+  featureScratch: UnsafeMutableRawBufferPointer,
+  rollback: UnsafeMutableRawBufferPointer,
+  protection: ImageProtectionPlanBuffers
+) -> Bool {
+  let memoryExtent = mutableInputExtent(memory)
+  let dispatchExtent = mutableInputExtent(dispatchScratch)
+  let featureExtent = mutableInputExtent(featureScratch)
+  let rollbackExtent = mutableInputExtent(rollback)
+  let fileExtent = rawInputExtent(file)
+  let sectionExtent = rawInputExtent(section)
+  let importExtent = typedInputExtent(importAddresses)
+  let runtimeExtent = typedInputExtent(runtimeBindings)
+  let trustedExtent = rawInputExtent(trustedFeatures)
+  func separateFromImageState(_ extent: Range<UInt>?) -> Bool {
+    extentsSeparate(extent, memoryExtent) && extentsSeparate(extent, dispatchExtent)
+      && extentsSeparate(extent, featureExtent) && extentsSeparate(extent, rollbackExtent)
+      && extentsSeparate(extent, fileExtent) && extentsSeparate(extent, sectionExtent)
+      && extentsSeparate(extent, importExtent) && extentsSeparate(extent, runtimeExtent)
+      && extentsSeparate(extent, trustedExtent)
+  }
+  return separateFromImageState(typedInputExtent(UnsafeBufferPointer(protection.sharingPlan)))
+    && separateFromImageState(typedInputExtent(UnsafeBufferPointer(protection.relroPlan)))
+    && separateFromImageState(typedInputExtent(UnsafeBufferPointer(protection.coverage)))
+    && separateFromImageState(typedInputExtent(UnsafeBufferPointer(protection.output)))
+}
+
 /// Stage PT_LOAD bytes, then apply every plain x64/RV64 binding table.
 ///
 /// This is the complete relocation/binding portion of section 7.2 for a plain
@@ -236,6 +269,7 @@ public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
   dispatchScratch: UnsafeMutableRawBufferPointer,
   featureScratch: UnsafeMutableRawBufferPointer,
   rollback: UnsafeMutableRawBufferPointer,
+  protection: ImageProtectionPlanBuffers,
   provider: inout P
 ) -> ImageExceptionTables? {
   guard plainBindingStorageIsValid(
@@ -245,6 +279,15 @@ public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
     featureScratch: featureScratch, rollback: rollback),
     imageTLSReservationMatches(tls, image: image, file: file),
     directory[.tls].count == 0 || tls.hasTemplate,
+    plainProtectionStorageIsValid(
+      file: file, section: section, memory: memory, importAddresses: importAddresses,
+      runtimeBindings: runtimeBindings, trustedFeatures: trustedFeatures,
+      dispatchScratch: dispatchScratch, featureScratch: featureScratch, rollback: rollback,
+      protection: protection),
+    planImageLoadProtections(
+      image, file: file, machine: machine, reservationBytes: memory.count,
+      sharingPlan: protection.sharingPlan, relroPlan: protection.relroPlan,
+      coverage: protection.coverage, output: protection.output),
     let tables = inspectImageExceptionTables(image, file: file, machine: machine),
     tables.trap != nil, tables.unwindIndex != nil,
     installImageSegments(image, file: file, memory: memory),
