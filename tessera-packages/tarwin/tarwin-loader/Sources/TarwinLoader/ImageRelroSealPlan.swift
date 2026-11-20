@@ -45,18 +45,9 @@ public func planImageRelroSealing(
     let cursor = ImageRelroCursor(image, file: file, addressLimit: UInt64(reservationBytes))
   else { return false }
 
-  var outer = cursor
-  while let left = outer.next() {
-    if left.memoryBytes == 0 { continue }
-    var inner = outer
-    while let right = inner.next() {
-      if right.memoryBytes == 0 { continue }
-      let leftEnd = left.address + left.memoryBytes
-      let rightEnd = right.address + right.memoryBytes
-      guard leftEnd <= right.address || rightEnd <= left.address else { return false }
-    }
-  }
-
+  // ImageRelroCursor construction has already enforced the profile's
+  // ascending, disjoint order, so overlap checking here is not another
+  // quadratic pass over the ranges.
   for i in coverage.indices { coverage[i] = 0 }
   let page = UInt64(page64)
   var scan = cursor

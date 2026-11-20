@@ -41,9 +41,15 @@ func knownRuntimeIdentifier(_ identifier: UInt16) -> Bool {
   // Mathematics: 0x0800 + 4·k + t and its approximate form at 0x0880, with
   // k the instruction index 0...24 and t the type index 0...2; t = 3 is
   // reserved (TVISA.md section 12.4 item 1).
-  for base: UInt16 in [0x0800, 0x0880] {
-    guard identifier >= base else { continue }
-    let offset = identifier - base
+  // Unroll the exact and approximate bases: this predicate is part of the
+  // kernel loader's record admission path and cannot allocate even a constant
+  // two-element Swift array.
+  if identifier >= 0x0800 {
+    let offset = identifier - 0x0800
+    if offset <= 4 * 24 + 2 && offset % 4 != 3 { return true }
+  }
+  if identifier >= 0x0880 {
+    let offset = identifier - 0x0880
     if offset <= 4 * 24 + 2 && offset % 4 != 3 { return true }
   }
   return false

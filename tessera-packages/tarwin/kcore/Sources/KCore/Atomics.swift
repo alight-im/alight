@@ -23,12 +23,22 @@ public struct KernelAtomicUInt32: ~Copyable, @unchecked Sendable {
     UInt32(Builtin.atomicload_acquire_Int32(rawAddress()))
   }
 
+  /// Load in the architecture's total seq-cst order.
+  public borrowing func loadSeqCst() -> UInt32 {
+    UInt32(Builtin.atomicload_seqcst_Int32(rawAddress()))
+  }
+
   public borrowing func storeRelaxed(_ desired: UInt32) {
     Builtin.atomicstore_monotonic_Int32(rawAddress(), desired._value)
   }
 
   public borrowing func storeRelease(_ desired: UInt32) {
     Builtin.atomicstore_release_Int32(rawAddress(), desired._value)
+  }
+
+  /// Store in the architecture's total seq-cst order.
+  public borrowing func storeSeqCst(_ desired: UInt32) {
+    Builtin.atomicstore_seqcst_Int32(rawAddress(), desired._value)
   }
 
   public borrowing func exchangeRelease(_ desired: UInt32) -> UInt32 {
@@ -117,12 +127,24 @@ public struct KernelAtomicUInt64: ~Copyable, @unchecked Sendable {
     UInt64(Builtin.atomicload_acquire_Int64(rawAddress()))
   }
 
+  /// Load in the architecture's total seq-cst order. Epoch enrollment and
+  /// other multiword state machines use this when acquire/release ordering
+  /// alone cannot order independent atomics against one another.
+  public borrowing func loadSeqCst() -> UInt64 {
+    UInt64(Builtin.atomicload_seqcst_Int64(rawAddress()))
+  }
+
   public borrowing func storeRelaxed(_ desired: UInt64) {
     Builtin.atomicstore_monotonic_Int64(rawAddress(), desired._value)
   }
 
   public borrowing func storeRelease(_ desired: UInt64) {
     Builtin.atomicstore_release_Int64(rawAddress(), desired._value)
+  }
+
+  /// Store in the architecture's total seq-cst order.
+  public borrowing func storeSeqCst(_ desired: UInt64) {
+    Builtin.atomicstore_seqcst_Int64(rawAddress(), desired._value)
   }
 
   public borrowing func exchangeRelease(_ desired: UInt64) -> UInt64 {

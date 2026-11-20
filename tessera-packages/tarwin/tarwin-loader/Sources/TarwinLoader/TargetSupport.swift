@@ -1,3 +1,5 @@
+import TarwinSecurity
+
 private func compareFeatureNames(
   _ left: Range<Int>, _ leftBytes: UnsafeRawBufferPointer,
   _ right: Range<Int>, _ rightBytes: UnsafeRawBufferPointer

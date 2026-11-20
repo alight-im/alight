@@ -253,8 +253,8 @@ private func checkPlacement(_ set: W1BootSet) {
     return XCTFail("separate reserved image slots")
   }
   XCTAssertNil(words.next())
-  XCTAssertEqual(plan.processReservation, p)
-  XCTAssertEqual(plan.libraryReservation, l)
+  XCTAssertEqual(plan.processReservation.range, p)
+  XCTAssertEqual(plan.libraryReservation.range, l)
   XCTAssertEqual(plan.processEntry, base + 0x4010)
   XCTAssertEqual(plan.libraryCode, limit - 0x4000..<limit - 0x3fe4)
   XCTAssertEqual(plan.targetAddress, limit - 0x3ff0)

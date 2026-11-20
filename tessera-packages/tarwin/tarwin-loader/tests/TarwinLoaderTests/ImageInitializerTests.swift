@@ -100,13 +100,24 @@ private func initializerFixture(
   return file
 }
 
-private func inspectInitializers(
-  _ file: [UInt8], context: ImageInitializerContext = .loadingThread
-) -> ImageInitializerPlan? {
-  file.withUnsafeBytes { bytes in
+// A borrowing initializer plan may be used only while its authenticated image
+// backing is pinned. Keep every use inside this scope so the tests exercise
+// the same lifetime contract the loader imposes on production callers.
+private func withInspectedInitializers<Result>(
+  _ file: [UInt8], context: ImageInitializerContext = .loadingThread,
+  _ body: (ImageInitializerPlan?) throws -> Result
+) rethrows -> Result {
+  try file.withUnsafeBytes { bytes in
     let image = InspectedImage(entry: 0, notes: ImageNotes(), programHeaders: 64..<120, loaderRecords: nil)
-    return inspectImageInitializers(image, file: bytes, machine: ElfMachine.x64, context: context)
+    let plan = inspectImageInitializers(image, file: bytes, machine: ElfMachine.x64, context: context)
+    return try body(plan)
   }
+}
+
+private func initializersAccepted(
+  _ file: [UInt8], context: ImageInitializerContext = .loadingThread
+) -> Bool {
+  withInspectedInitializers(file, context: context) { $0 != nil }
 }
 
 final class ImageInitializerTests: XCTestCase {
@@ -116,82 +127,87 @@ final class ImageInitializerTests: XCTestCase {
   ]
 
   func testValidatedPlanRunsOnlyAfterSealInCanonicalOrder() throws {
-    var plan = try XCTUnwrap(inspectInitializers(initializerFixture(records: ordered)))
-    XCTAssertEqual(plan.context, .loadingThread)
-    XCTAssertEqual(plan.count, 2)
-    XCTAssertNil(plan.next(), "initializers must not run before final load protection")
-    XCTAssertTrue(plan.sealForExecution())
-    XCTAssertEqual(
-      plan.next(),
-      ImageInitializerRecord(
-        imageOffset: 0x10, typeTag: 0x1111_2222, priority: 3, functionIndex: 9))
-    XCTAssertEqual(
-      plan.next(),
-      ImageInitializerRecord(
-        imageOffset: 0x20, typeTag: 0x3333_4444, priority: 4, functionIndex: 2))
-    XCTAssertNil(plan.next())
-    XCTAssertTrue(plan.complete)
-    XCTAssertFalse(plan.sealForExecution(), "sealing is a one-way state edge")
+    try withInspectedInitializers(initializerFixture(records: ordered)) { maybePlan in
+      var plan = try XCTUnwrap(maybePlan)
+      XCTAssertEqual(plan.context, .loadingThread)
+      XCTAssertEqual(plan.count, 2)
+      XCTAssertNil(plan.next(), "initializers must not run before final load protection")
+      XCTAssertTrue(plan.sealForExecution())
+      XCTAssertEqual(
+        plan.next(),
+        ImageInitializerRecord(
+          imageOffset: 0x10, typeTag: 0x1111_2222, priority: 3, functionIndex: 9))
+      XCTAssertEqual(
+        plan.next(),
+        ImageInitializerRecord(
+          imageOffset: 0x20, typeTag: 0x3333_4444, priority: 4, functionIndex: 2))
+      XCTAssertNil(plan.next())
+      XCTAssertTrue(plan.complete)
+      XCTAssertFalse(plan.sealForExecution(), "sealing is a one-way state edge")
+    }
   }
 
   func testProcessStartAndLateLoadUseTheSpecifiedThreads() throws {
-    let initial = try XCTUnwrap(
-      inspectInitializers(initializerFixture(records: ordered), context: .processMainThread))
-    XCTAssertEqual(initial.context, .processMainThread)
-    let late = try XCTUnwrap(inspectInitializers(initializerFixture(records: ordered)))
-    XCTAssertEqual(late.context, .loadingThread)
+    try withInspectedInitializers(
+      initializerFixture(records: ordered), context: .processMainThread
+    ) { maybePlan in
+      XCTAssertEqual(try XCTUnwrap(maybePlan).context, .processMainThread)
+    }
+    try withInspectedInitializers(initializerFixture(records: ordered)) { maybePlan in
+      XCTAssertEqual(try XCTUnwrap(maybePlan).context, .loadingThread)
+    }
   }
 
   func testRejectsNoncanonicalPriorityAndFunctionIndexOrder() {
     let reversedPriority = [ordered[1], ordered[0]]
-    XCTAssertNil(inspectInitializers(initializerFixture(records: reversedPriority)))
+    XCTAssertFalse(initializersAccepted(initializerFixture(records: reversedPriority)))
 
     let equalPriorityOrdered = [
       FixtureInitializer(entry: 0x10, tag: 0x1111_2222, priority: 7, index: 2),
       FixtureInitializer(entry: 0x20, tag: 0x3333_4444, priority: 7, index: 9),
     ]
-    XCTAssertNotNil(inspectInitializers(initializerFixture(records: equalPriorityOrdered)))
-    XCTAssertNil(
-      inspectInitializers(initializerFixture(records: [equalPriorityOrdered[1], equalPriorityOrdered[0]])))
+    XCTAssertTrue(initializersAccepted(initializerFixture(records: equalPriorityOrdered)))
+    XCTAssertFalse(
+      initializersAccepted(initializerFixture(records: [equalPriorityOrdered[1], equalPriorityOrdered[0]])))
 
     let duplicateIndex = [
       FixtureInitializer(entry: 0x10, tag: 0x1111_2222, priority: 7, index: 2),
       FixtureInitializer(entry: 0x20, tag: 0x3333_4444, priority: 7, index: 2),
     ]
-    XCTAssertNil(inspectInitializers(initializerFixture(records: duplicateIndex)))
+    XCTAssertFalse(initializersAccepted(initializerFixture(records: duplicateIndex)))
   }
 
   func testRejectsEntriesThatAreNotValidatedTypedLocalFunctions() {
     var file = initializerFixture(records: ordered)
     // Destroy the second entry's ENDBR64.
     file[0x1020] = 0
-    XCTAssertNil(inspectInitializers(file))
+    XCTAssertFalse(initializersAccepted(file))
 
     let badTag = [
       FixtureInitializer(entry: 0x10, tag: 0x1111_2222, priority: 3, index: 9),
       FixtureInitializer(entry: 0x20, tag: 0x1111_2222, priority: 4, index: 2),
     ]
-    XCTAssertNil(inspectInitializers(initializerFixture(records: badTag)))
+    XCTAssertFalse(initializersAccepted(initializerFixture(records: badTag)))
 
     let outsideCode = [
       FixtureInitializer(entry: 0x10, tag: 0x1111_2222, priority: 3, index: 9),
       FixtureInitializer(entry: 0x200, tag: 0x3333_4444, priority: 4, index: 2),
     ]
-    XCTAssertNil(inspectInitializers(initializerFixture(records: outsideCode)))
+    XCTAssertFalse(initializersAccepted(initializerFixture(records: outsideCode)))
   }
 
   func testRejectsMalformedHeaderAndRejectsAnEmptyTableSection() {
-    XCTAssertNil(inspectInitializers(initializerFixture(records: ordered, corruptCount: 3)))
-    XCTAssertNil(inspectInitializers(initializerFixture(records: ordered, corruptMagic: true)))
-    XCTAssertNil(inspectInitializers(initializerFixture(records: ordered, corruptReserved: true)))
-    XCTAssertNil(inspectInitializers(initializerFixture(records: ordered, truncate: true)))
-    XCTAssertNil(inspectInitializers(initializerFixture(records: [])))
+    XCTAssertFalse(initializersAccepted(initializerFixture(records: ordered, corruptCount: 3)))
+    XCTAssertFalse(initializersAccepted(initializerFixture(records: ordered, corruptMagic: true)))
+    XCTAssertFalse(initializersAccepted(initializerFixture(records: ordered, corruptReserved: true)))
+    XCTAssertFalse(initializersAccepted(initializerFixture(records: ordered, truncate: true)))
+    XCTAssertFalse(initializersAccepted(initializerFixture(records: [])))
   }
 
   func testAbsentInitializerSectionMeansAnEmptyPlan() throws {
-    let plan = try XCTUnwrap(
-      inspectInitializers(initializerFixture(records: ordered, renameInitSection: true)))
-    XCTAssertEqual(plan.count, 0)
+    try withInspectedInitializers(initializerFixture(records: ordered, renameInitSection: true)) { maybePlan in
+      XCTAssertEqual(try XCTUnwrap(maybePlan).count, 0)
+    }
   }
 
   func testTirinitIsPartOfTheAcceptedNativeSectionInventory() {

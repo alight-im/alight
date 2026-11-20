@@ -12,6 +12,35 @@ public enum ImageTLS: Equatable, Sendable {
   case template(ImageTLSTemplate)
 }
 
+
+extension ELFReader {
+  /// A PT_TLS template is not independent storage: ELF places it in one
+  /// PT_LOAD, with the file-backed prefix at the same displacement in file
+  /// and image memory. Returning the match count also rejects synthetic or
+  /// corrupted program-header tables with overlapping claims.
+  func tlsLoadContainmentCount(
+    programs: Range<Int>, fileOffset: UInt64, address: UInt64,
+    fileBytes: UInt64, memoryBytes: UInt64
+  ) -> Int {
+    var count = 0
+    for at in stride(from: programs.lowerBound, to: programs.upperBound, by: 56)
+    where u32(at) == 1 {
+      let loadFile = u64(at + 8), loadAddress = u64(at + 16)
+      let loadFileBytes = u64(at + 32), loadMemoryBytes = u64(at + 40)
+      guard address >= loadAddress else { continue }
+      let displacement = address - loadAddress
+      let fileBackedPrefixMatches = fileBytes == 0
+        || (imageContains(loadFileBytes, displacement, fileBytes)
+          && loadFile <= UInt64.max - displacement
+          && loadFile + displacement == fileOffset)
+      guard imageContains(loadMemoryBytes, displacement, memoryBytes), fileBackedPrefixMatches
+      else { continue }
+      count += 1
+    }
+    return count
+  }
+}
+
 /// Inspect the image's PT_TLS template without choosing a process TLS layout.
 ///
 /// `file` must be the same immutable image that produced `image`. A result
@@ -33,7 +62,10 @@ public func inspectImageTLS(_ image: InspectedImage, file: UnsafeRawBufferPointe
     guard template == nil, memoryBytes != 0, fileBytes <= memoryBytes,
       imageContains(UInt64(file.count), offset, fileBytes),
       imageContains(UInt64.max, address, memoryBytes), alignment.nonzeroBitCount == 1,
-      offset % alignment == address % alignment
+      offset % alignment == address % alignment,
+      reader.tlsLoadContainmentCount(
+        programs: headers, fileOffset: offset, address: address,
+        fileBytes: fileBytes, memoryBytes: memoryBytes) == 1
     else { return nil }
     template = ImageTLSTemplate(
       fileRange: Int(offset)..<Int(offset + fileBytes), imageAddress: address,

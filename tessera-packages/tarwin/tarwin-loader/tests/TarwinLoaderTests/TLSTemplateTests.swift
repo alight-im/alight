@@ -4,22 +4,31 @@ import XCTest
 
 final class TLSTemplateTests: XCTestCase {
   func testTemplateInitializationAndMalformedHeaders() throws {
-    var file = [UInt8](repeating: 0, count: 256)
+    var file = [UInt8](repeating: 0, count: 320)
     func put(_ value: UInt64, at: Int, count: Int) {
       for byte in 0..<count {
         file[at + byte] = UInt8(truncatingIfNeeded: value >> UInt64(byte * 8))
       }
     }
     let header = 120
+    // Header zero is a PT_LOAD whose file and image displacement both place
+    // the template initializer at file offset 208.
+    put(1, at: 64, count: 4)
+    put(6, at: 68, count: 4)
+    put(64, at: 72, count: 8)
+    put(0x1000, at: 80, count: 8)
+    put(192, at: 96, count: 8)
+    put(192, at: 104, count: 8)
+    put(4096, at: 112, count: 8)
     put(7, at: header, count: 4)
     put(208, at: header + 8, count: 8)
-    put(0x1000, at: header + 16, count: 8)
+    put(0x1090, at: header + 16, count: 8)
     put(4, at: header + 32, count: 8)
     put(8, at: header + 40, count: 8)
     put(16, at: header + 48, count: 8)
     file[208..<212] = [1, 2, 3, 4]
     let image = InspectedImage(
-      entry: 0, notes: ImageNotes(), programHeaders: 64..<176, loaderRecords: nil)
+      entry: 0, notes: ImageNotes(), programHeaders: 64..<232, loaderRecords: nil)
     func inspect() -> ImageTLS? {
       file.withUnsafeBytes { inspectImageTLS(image, file: $0) }
     }
@@ -27,7 +36,7 @@ final class TLSTemplateTests: XCTestCase {
       return XCTFail("expected TLS template")
     }
     XCTAssertEqual(template.fileRange, 208..<212)
-    XCTAssertEqual(template.imageAddress, 0x1000)
+    XCTAssertEqual(template.imageAddress, 0x1090)
     XCTAssertEqual(template.memoryBytes, 8)
     XCTAssertEqual(template.alignment, 16)
     var shared = [UInt8](arrayLiteral: 1, 2, 3, 4, 5, 6, 7, 8)
@@ -64,9 +73,9 @@ final class TLSTemplateTests: XCTestCase {
     })
     XCTAssertEqual(memory, [0, 0, 0, 0, 0, 0, 0, 0, 0xa5, 0xa5, 0xa5, 0xa5])
     put(4, at: header + 32, count: 8)
-    file[64..<120] = file[120..<176]
+    file[176..<232] = file[120..<176]
     XCTAssertNil(inspect(), "duplicate TLS headers")
-    put(0, at: 64, count: 4)
+    file[176..<232] = [UInt8](repeating: 0, count: 56)[...]
     put(0, at: header + 48, count: 8)
     guard case .template(let unaligned) = try XCTUnwrap(inspect()) else {
       return XCTFail("expected unaligned TLS template")

@@ -140,7 +140,9 @@ final class LoadedTLSTemplateTests: XCTestCase {
     XCTAssertEqual(second, initialized)
     block = [UInt8](repeating: 0xa5, count: 20)
     put(4112, at: 128, count: 8)
-    XCTAssertFalse(try initialize())
+    file.withUnsafeBytes { bytes in
+      XCTAssertNil(inspectImageTLS(image, file: bytes), "file-backed TLS bytes outside their load image")
+    }
     XCTAssertEqual(block, [UInt8](repeating: 0xa5, count: 20))
     put(0, at: 152, count: 8)
     XCTAssertTrue(try initialize())

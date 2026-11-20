@@ -32,18 +32,16 @@ final class TarwinObjectTests: XCTestCase {
     XCTAssertEqual(fence.check(timeline, 9, 2, TarwinKind.presence, 0), .wrongType)
     XCTAssertEqual(fence.check(timeline, 9, 2, TarwinKind.fence, 2), .allowed)
     // LibTessera §3.2's type numbering is ABI-visible through Handle.info.
-    // Tarwin §9.2 then continues without a gap at 19.
-    XCTAssertEqual(TarwinKind.gpuDevice, 15)
-    XCTAssertEqual(TarwinKind.fence, 16)
-    XCTAssertEqual(TarwinKind.wakeLock, 17)
-    XCTAssertEqual(TarwinKind.presence, 18)
+    // Codes 17–18 remain reserved; Tarwin §9.2 resumes at 19 and ends at 32.
+    XCTAssertEqual(TarwinKind.wakeLock, 15)
+    XCTAssertEqual(TarwinKind.presence, 16)
     XCTAssertEqual(TarwinKind.interrupt, 19)
     XCTAssertEqual(TarwinKind.performanceSession, 31)
-    XCTAssertTrue(objectKindAllocated(TarwinKind.gpuDevice))
-    XCTAssertTrue(objectKindAllocated(TarwinKind.fence))
-    XCTAssertTrue(objectKindAllocated(TarwinKind.wakeLock))
-    XCTAssertTrue(objectKindAllocated(TarwinKind.presence))
-    XCTAssertTrue(objectKindAllocated(TarwinKind.performanceSession))
-    XCTAssertFalse(objectKindAllocated(32))
+    XCTAssertEqual(TarwinKind.fence, 32)
+    for kind: UInt32 in 1...16 { XCTAssertTrue(objectKindAllocated(kind)) }
+    XCTAssertFalse(objectKindAllocated(17))
+    XCTAssertFalse(objectKindAllocated(18))
+    for kind: UInt32 in 19...32 { XCTAssertTrue(objectKindAllocated(kind)) }
+    XCTAssertFalse(objectKindAllocated(33))
   }
 }
