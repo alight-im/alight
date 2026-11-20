@@ -101,14 +101,18 @@ public indirect enum JSONValue: Codable, Sendable, Equatable {
     return object[key]
   }
 
-  /// Encodes this value as JSON data.
+  /// Encodes this value as JSON data, object keys sorted.
   ///
-  /// - Parameter sortedKeys: Sorts object keys for stable output when true.
+  /// Equal values always encode to the same bytes. A Swift dictionary's
+  /// order differs between equal instances, and providers cache a prompt
+  /// by its exact prefix: unsorted, the same request came out in a new key
+  /// order each time, and OpenAI never found a cached prefix.
+  ///
   /// - Returns: UTF-8 encoded JSON data.
   /// - Throws: An encoding error if the value cannot be represented as JSON.
-  public func encoded(sortedKeys: Bool = false) throws -> Data {
+  public func encoded() throws -> Data {
     let encoder = JSONEncoder()
-    if sortedKeys { encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes] }
+    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
     return try encoder.encode(self)
   }
 

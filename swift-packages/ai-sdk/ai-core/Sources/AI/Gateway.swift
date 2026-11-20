@@ -185,6 +185,9 @@ public struct Gateway: Sendable {
     }
     let body = try await collect(response)
     exchange.responseBody = body
+    if route.backend.streamFraming == .lengthPrefixedEnvelopes {
+      return (try fold(envelopes: body, backend: route.backend, model: request.model), exchange)
+    }
     let decoded =
       isEventStream(head: head, body: body)
       ? try fold(events: body, backend: route.backend, model: request.model)
@@ -199,6 +202,29 @@ public struct Gateway: Sendable {
     if head.value(for: "Content-Type")?.lowercased().hasPrefix("text/event-stream") == true { return true }
     let start = String(decoding: body.prefix(16), as: UTF8.self).drop { $0.isWhitespace }
     return ["event:", "data:", "id:", ":"].contains { start.hasPrefix($0) }
+  }
+
+  /// Folds a complete body of length-prefixed envelopes into one response.
+  private func fold(envelopes body: Data, backend: any AIBackend, model: Model) throws -> Response {
+    var splitter = StreamEnvelopeSplitter()
+    var assembly = StreamAssembly(model: model)
+    var response: Response?
+    for envelope in try splitter.feed(body) {
+      for event in try backend.decodeEnvelope(envelope, assembly: &assembly) {
+        switch event {
+        case .completed(let finished): response = finished
+        case .failed(let error): throw error
+        default: continue
+        }
+      }
+    }
+    if response == nil {
+      for event in try assembly.complete() {
+        if case .completed(let finished) = event { response = finished }
+      }
+    }
+    if let response { return response }
+    throw AIError.malformed("The envelope stream ended without a response.")
   }
 
   /// Folds a complete event-stream body into one response.
@@ -277,6 +303,22 @@ public struct Gateway: Sendable {
     func emit(_ event: StreamEvent) {
       committed = true
       continuation.yield(event)
+    }
+
+    if route.backend.streamFraming == .lengthPrefixedEnvelopes {
+      var splitter = StreamEnvelopeSplitter()
+      var assembly = StreamAssembly(model: request.model)
+      for try await chunk in response.body {
+        for envelope in try splitter.feed(chunk) {
+          for produced in try route.backend.decodeEnvelope(envelope, assembly: &assembly) { emit(produced) }
+          if assembly.isFinished { return }
+        }
+      }
+      if splitter.remainder > 0 { throw AIError.truncated(nil) }
+      if !assembly.isFinished {
+        for event in try assembly.complete() { emit(event) }
+      }
+      return
     }
 
     let contentType = head.value(for: "Content-Type")?.lowercased() ?? ""
