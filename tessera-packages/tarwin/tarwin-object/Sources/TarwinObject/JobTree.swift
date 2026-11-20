@@ -71,12 +71,30 @@ public struct JobNode {
   // affected subtree rather than scanning every process in the system.
   fileprivate var firstChild = -1, nextSibling = -1, prevSibling = -1
   fileprivate var firstMember = -1
+  // Free-list and koid-index links. The index is a treap: object KOIDs are
+  // the binary-search keys and their mixed values are heap priorities. It is
+  // stored in the nodes themselves, so lookup and admission never scan either
+  // unrelated jobs or free capacity and no hidden allocation is needed.
+  fileprivate var nextFree = -1
+  fileprivate var indexLeft = -1, indexRight = -1, indexParent = -1
+  fileprivate var indexPriority: UInt64 = 0
+  // Slot zero is never freed and never moves, so it also carries whole-tree
+  // state. Keeping that state in caller storage rather than in this struct is
+  // what lets every tree operation remain nonmutating at the value level: the
+  // tree lock, not Swift value copying, is the synchronization boundary.
+  fileprivate var treeFreeJobHead = -1
+  fileprivate var treeFreeMemberHead = -1
+  fileprivate var treeJobIndexRoot = -1
+  fileprivate var treeMemberIndexRoot = -1
   public init() {}
 }
 public struct JobMember {
   fileprivate var generation: UInt64 = 0
   fileprivate var id: UInt64 = 0, job = 0, footprint: UInt64 = 0
   fileprivate var nextInJob = -1, prevInJob = -1
+  fileprivate var nextFree = -1
+  fileprivate var indexLeft = -1, indexRight = -1, indexParent = -1
+  fileprivate var indexPriority: UInt64 = 0
   public init() {}
 }
 
@@ -100,9 +118,252 @@ public struct JobTree: ~Copyable {
     self.members = members
     self.root = JobKey(slot: 0, generation: 1, id: root.koid)
     jobs[0] = JobNode()
+    if jobs.count > 1 {
+      jobs[0].treeFreeJobHead = 1
+      for i in 1..<jobs.count {
+        jobs[i].nextFree = i + 1 == jobs.count ? -1 : i + 1
+      }
+    }
+    if !members.isEmpty {
+      jobs[0].treeFreeMemberHead = 0
+      for i in members.indices {
+        members[i].nextFree = i + 1 == members.count ? -1 : i + 1
+      }
+    }
     jobs[0].generation = 1
     jobs[0].id = root.koid
     jobs[0].limits = limits
+    jobs[0].indexPriority = Self.indexPriority(root.koid)
+    jobs[0].treeJobIndexRoot = 0
+  }
+
+  private static func indexPriority(_ id: UInt64) -> UInt64 {
+    var h = id &* 0x9E37_79B9_7F4A_7C15
+    h = (h ^ (h >> 30)) &* 0xBF58_476D_1CE4_E5B9
+    h = (h ^ (h >> 27)) &* 0x94D0_49BB_1331_11EB
+    return h ^ (h >> 31)
+  }
+
+  private func takeFreeJob() -> Int? {
+    let slot = jobs[0].treeFreeJobHead
+    guard slot != -1 else { return nil }
+    jobs[0].treeFreeJobHead = jobs[slot].nextFree
+    jobs[slot].nextFree = -1
+    return slot
+  }
+
+  private func retireJob(_ slot: Int) {
+    guard jobs[slot].generation != .max else {
+      jobs[slot].nextFree = -1
+      return
+    }
+    jobs[slot].nextFree = jobs[0].treeFreeJobHead
+    jobs[0].treeFreeJobHead = slot
+  }
+
+  private func takeFreeMember() -> Int? {
+    let slot = jobs[0].treeFreeMemberHead
+    guard slot != -1 else { return nil }
+    jobs[0].treeFreeMemberHead = members[slot].nextFree
+    members[slot].nextFree = -1
+    return slot
+  }
+
+  private func retireMember(_ slot: Int) {
+    guard members[slot].generation != .max else {
+      members[slot].nextFree = -1
+      return
+    }
+    members[slot].nextFree = jobs[0].treeFreeMemberHead
+    jobs[0].treeFreeMemberHead = slot
+  }
+
+  private func jobIndexFind(_ id: UInt64) -> Int? {
+    var slot = jobs[0].treeJobIndexRoot
+    while slot != -1 {
+      if jobs[slot].id == id { return slot }
+      slot = id < jobs[slot].id ? jobs[slot].indexLeft : jobs[slot].indexRight
+    }
+    return nil
+  }
+
+  private func jobRotateUp(_ slot: Int) {
+    let parent = jobs[slot].indexParent
+    guard parent != -1 else {
+      jobs[0].treeJobIndexRoot = slot
+      return
+    }
+    let grandparent = jobs[parent].indexParent
+    if jobs[parent].indexLeft == slot {
+      let middle = jobs[slot].indexRight
+      jobs[slot].indexRight = parent
+      jobs[parent].indexLeft = middle
+      if middle != -1 { jobs[middle].indexParent = parent }
+    } else {
+      let middle = jobs[slot].indexLeft
+      jobs[slot].indexLeft = parent
+      jobs[parent].indexRight = middle
+      if middle != -1 { jobs[middle].indexParent = parent }
+    }
+    jobs[parent].indexParent = slot
+    jobs[slot].indexParent = grandparent
+    if grandparent == -1 {
+      jobs[0].treeJobIndexRoot = slot
+    } else if jobs[grandparent].indexLeft == parent {
+      jobs[grandparent].indexLeft = slot
+    } else {
+      jobs[grandparent].indexRight = slot
+    }
+  }
+
+  private func jobIndexInsert(_ slot: Int, id: UInt64) {
+    jobs[slot].indexLeft = -1
+    jobs[slot].indexRight = -1
+    jobs[slot].indexPriority = Self.indexPriority(id)
+    var parent = -1
+    var cursor = jobs[0].treeJobIndexRoot
+    while cursor != -1 {
+      parent = cursor
+      cursor = id < jobs[cursor].id ? jobs[cursor].indexLeft : jobs[cursor].indexRight
+    }
+    jobs[slot].indexParent = parent
+    if parent == -1 {
+      jobs[0].treeJobIndexRoot = slot
+    } else if id < jobs[parent].id {
+      jobs[parent].indexLeft = slot
+    } else {
+      jobs[parent].indexRight = slot
+    }
+    while jobs[slot].indexParent != -1,
+      jobs[slot].indexPriority > jobs[jobs[slot].indexParent].indexPriority
+    {
+      jobRotateUp(slot)
+    }
+  }
+
+  private func jobIndexRemove(_ slot: Int) {
+    while true {
+      let left = jobs[slot].indexLeft
+      let right = jobs[slot].indexRight
+      if left == -1 && right == -1 {
+        let parent = jobs[slot].indexParent
+        if parent == -1 {
+          if jobs[0].treeJobIndexRoot == slot { jobs[0].treeJobIndexRoot = -1 }
+        } else if jobs[parent].indexLeft == slot {
+          jobs[parent].indexLeft = -1
+        } else {
+          jobs[parent].indexRight = -1
+        }
+        jobs[slot].indexLeft = -1
+        jobs[slot].indexRight = -1
+        jobs[slot].indexParent = -1
+        jobs[slot].indexPriority = 0
+        return
+      }
+      let child: Int
+      if right == -1 {
+        child = left
+      } else if left == -1 {
+        child = right
+      } else {
+        child = jobs[left].indexPriority > jobs[right].indexPriority ? left : right
+      }
+      jobRotateUp(child)
+    }
+  }
+
+  private func memberIndexFind(_ id: UInt64) -> Int? {
+    var slot = jobs[0].treeMemberIndexRoot
+    while slot != -1 {
+      if members[slot].id == id { return slot }
+      slot = id < members[slot].id ? members[slot].indexLeft : members[slot].indexRight
+    }
+    return nil
+  }
+
+  private func memberRotateUp(_ slot: Int) {
+    let parent = members[slot].indexParent
+    guard parent != -1 else {
+      jobs[0].treeMemberIndexRoot = slot
+      return
+    }
+    let grandparent = members[parent].indexParent
+    if members[parent].indexLeft == slot {
+      let middle = members[slot].indexRight
+      members[slot].indexRight = parent
+      members[parent].indexLeft = middle
+      if middle != -1 { members[middle].indexParent = parent }
+    } else {
+      let middle = members[slot].indexLeft
+      members[slot].indexLeft = parent
+      members[parent].indexRight = middle
+      if middle != -1 { members[middle].indexParent = parent }
+    }
+    members[parent].indexParent = slot
+    members[slot].indexParent = grandparent
+    if grandparent == -1 {
+      jobs[0].treeMemberIndexRoot = slot
+    } else if members[grandparent].indexLeft == parent {
+      members[grandparent].indexLeft = slot
+    } else {
+      members[grandparent].indexRight = slot
+    }
+  }
+
+  private func memberIndexInsert(_ slot: Int, id: UInt64) {
+    members[slot].indexLeft = -1
+    members[slot].indexRight = -1
+    members[slot].indexPriority = Self.indexPriority(id)
+    var parent = -1
+    var cursor = jobs[0].treeMemberIndexRoot
+    while cursor != -1 {
+      parent = cursor
+      cursor = id < members[cursor].id ? members[cursor].indexLeft : members[cursor].indexRight
+    }
+    members[slot].indexParent = parent
+    if parent == -1 {
+      jobs[0].treeMemberIndexRoot = slot
+    } else if id < members[parent].id {
+      members[parent].indexLeft = slot
+    } else {
+      members[parent].indexRight = slot
+    }
+    while members[slot].indexParent != -1,
+      members[slot].indexPriority > members[members[slot].indexParent].indexPriority
+    {
+      memberRotateUp(slot)
+    }
+  }
+
+  private func memberIndexRemove(_ slot: Int) {
+    while true {
+      let left = members[slot].indexLeft
+      let right = members[slot].indexRight
+      if left == -1 && right == -1 {
+        let parent = members[slot].indexParent
+        if parent == -1 {
+          if jobs[0].treeMemberIndexRoot == slot { jobs[0].treeMemberIndexRoot = -1 }
+        } else if members[parent].indexLeft == slot {
+          members[parent].indexLeft = -1
+        } else {
+          members[parent].indexRight = -1
+        }
+        members[slot].indexLeft = -1
+        members[slot].indexRight = -1
+        members[slot].indexParent = -1
+        members[slot].indexPriority = 0
+        return
+      }
+      let child: Int
+      if right == -1 {
+        child = left
+      } else if left == -1 {
+        child = right
+      } else {
+        child = members[left].indexPriority > members[right].indexPriority ? left : right
+      }
+      memberRotateUp(child)
+    }
   }
 
   private func valid(_ k: JobKey) -> Bool {
@@ -121,14 +382,12 @@ public struct JobTree: ~Copyable {
     }
     return true
   }
-  /// Resolve the live key of a registered job object by koid. Linear scan
-  /// under the tree lock; the object registry uses it to connect a handle's
-  /// pinned header with the tree. Nil for objects never registered or removed.
+  /// Resolve the live key of a registered job object by koid through the
+  /// intrusive treap. Lookup cost follows the live job index, never a scan of
+  /// capacity or unrelated objects. Nil for objects never registered or removed.
   public func key(ofKoid id: UInt64) -> JobKey? {
-    for i in jobs.indices where jobs[i].id == id {
-      return JobKey(slot: i, generation: jobs[i].generation, id: id)
-    }
-    return nil
+    guard let slot = jobIndexFind(id) else { return nil }
+    return JobKey(slot: slot, generation: jobs[slot].generation, id: id)
   }
   public func policy(_ job: JobKey) -> JobLimits? {
     guard valid(job) else { return nil }
@@ -141,24 +400,13 @@ public struct JobTree: ~Copyable {
   }
   public func usage(_ job: JobKey) -> JobUsage? { valid(job) ? jobs[job.slot].usage : nil }
 
-  private func available(_ count: Int, _ id: UInt64, _ occupant: (Int) -> (UInt64, UInt64)) -> Int?
-  {
-    var free: Int?
-    for i in 0..<count {
-      let (current, generation) = occupant(i)
-      if current == id { return nil }
-      if current == 0 && generation != .max && free == nil { free = i }
-    }
-    return free
-  }
-
   public func create(
     _ header: borrowing ObjectHeader, under parent: JobKey, policy limits: JobLimits
   ) -> JobKey? {
     let id = header.koid
     guard header.kind == TarwinKind.job, header.ownerJob == parent.id, let ceiling = policy(parent),
       limits.valid, limits == limits.bounded(by: ceiling), walk(parent.slot, { !jobs[$0].killed }),
-      let i = available(jobs.count, id, { (jobs[$0].id, jobs[$0].generation) })
+      jobIndexFind(id) == nil, let i = takeFreeJob()
     else { return nil }
     jobs[i].generation += 1
     jobs[i].id = id
@@ -169,6 +417,7 @@ public struct JobTree: ~Copyable {
     jobs[i].prevSibling = -1
     if sibling >= 0 { jobs[sibling].prevSibling = i }
     jobs[parent.slot].firstChild = i
+    jobIndexInsert(i, id: id)
     return JobKey(slot: i, generation: jobs[i].generation, id: id)
   }
   public func tighten(_ job: JobKey, to limits: JobLimits) -> Bool {
@@ -181,13 +430,13 @@ public struct JobTree: ~Copyable {
   public func attach(_ header: borrowing ObjectHeader, to job: JobKey) -> ProcessKey? {
     let id = header.koid
     guard valid(job), header.kind == TarwinKind.process, header.ownerJob == job.id,
-      let i = available(members.count, id, { (members[$0].id, members[$0].generation) }),
+      memberIndexFind(id) == nil,
       walk(
         job.slot,
         {
           !jobs[$0].killed && jobs[$0].limits!.denials & 1 == 0
             && jobs[$0].usage.processes < jobs[$0].limits!.processes
-        })
+        }), let i = takeFreeMember()
     else { return nil }
     members[i].generation += 1
     members[i].id = id
@@ -198,6 +447,7 @@ public struct JobTree: ~Copyable {
     members[i].prevInJob = -1
     if next >= 0 { members[next].prevInJob = i }
     jobs[job.slot].firstMember = i
+    memberIndexInsert(i, id: id)
     _ = walk(job.slot) {
       jobs[$0].usage.processes += 1
       return true
@@ -244,9 +494,12 @@ public struct JobTree: ~Copyable {
     let next = members[process.slot].nextInJob
     if previous >= 0 { members[previous].nextInJob = next } else { jobs[m.job].firstMember = next }
     if next >= 0 { members[next].prevInJob = previous }
+    memberIndexRemove(process.slot)
     members[process.slot].id = 0
+    members[process.slot].footprint = 0
     members[process.slot].nextInJob = -1
     members[process.slot].prevInJob = -1
+    retireMember(process.slot)
     return true
   }
   public func remove(_ job: JobKey) -> Bool {
@@ -259,9 +512,11 @@ public struct JobTree: ~Copyable {
       if previous >= 0 { jobs[previous].nextSibling = next } else { jobs[parent].firstChild = next }
       if next >= 0 { jobs[next].prevSibling = previous }
     }
+    jobIndexRemove(job.slot)
     let generation = jobs[job.slot].generation
     jobs[job.slot] = JobNode()
     jobs[job.slot].generation = generation
+    retireJob(job.slot)
     return true
   }
   public func setFrozen(_ frozen: Bool, job: JobKey) -> Bool {

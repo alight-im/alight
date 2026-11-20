@@ -1,3 +1,5 @@
+import Synchronization
+
 public enum ExitReason: UInt32, Sendable { case exited, killed, crashed, jobKilled, outOfMemory }
 public struct TaskExit: Equatable, Sendable {
   public let reason: ExitReason
@@ -62,6 +64,13 @@ public struct ThreadExecution: ~Copyable {
   public private(set) var launch: ThreadLaunch?
   fileprivate var selfName: UInt64 = 0
   fileprivate var attached = false
+  // Intrusive koid treap links used while the thread is admitted to its
+  // process. Mixed koids are heap priorities, so lookup/removal does not scan
+  // unrelated thread capacity in the process slot table.
+  fileprivate var indexLeft = -1
+  fileprivate var indexRight = -1
+  fileprivate var indexParent = -1
+  fileprivate var indexPriority: UInt64 = 0
   public init?(header: UnsafePointer<ObjectHeader>, process: ProcessKey, job: JobKey) {
     guard header.pointee.kind == TarwinKind.thread, header.pointee.ownerJob == job.id else {
       return nil
@@ -94,6 +103,9 @@ public struct ThreadExecution: ~Copyable {
 
 public struct ThreadSlot {
   fileprivate var thread: UnsafeMutablePointer<ThreadExecution>?
+  // Free-chain link while empty. This fixed word is the price of avoiding a
+  // capacity scan on every admission; active slots do not use it.
+  fileprivate var nextFree: Int32 = -1
   public init() { thread = nil }
 }
 public enum ThreadAdmission: Equatable { case added, invalid, denied, quota, noSpace }
@@ -116,6 +128,10 @@ public struct ProcessExecution: ~Copyable {
   /// always intersected with the job ceiling; this value alone is not authority.
   public let executableEntitlements: UInt64
   private let slots: UnsafeMutableBufferPointer<ThreadSlot>
+  // High half: free-chain head plus one. Low half: koid-index root plus one.
+  // Interior publication keeps read-only lookups nonmutating; the process task
+  // lock remains the ordering boundary for the slot records themselves.
+  private let registry = Atomic<UInt64>(0)
   private var handles: HandleTable
   private var selfName: UInt64 = 0
   private var issuedArmKeys = false
@@ -127,7 +143,8 @@ public struct ProcessExecution: ~Copyable {
     slots: UnsafeMutableBufferPointer<ThreadSlot>, cells: UnsafeMutableBufferPointer<HandleCell>,
     salt: UInt8, initialMap: UInt64? = nil, executableEntitlements: UInt64 = 0
   ) {
-    guard initialMap != 0, !slots.isEmpty, let policy = tree.policy(job), cells.count > 0,
+    guard initialMap != 0, !slots.isEmpty, slots.count <= Int(Int32.max),
+      let policy = tree.policy(job), cells.count > 0,
       cells.count <= Int(policy.handlesPerProcess)
     else { return nil }
     for i in slots.indices where slots[i].thread != nil { return nil }
@@ -136,6 +153,10 @@ public struct ProcessExecution: ~Copyable {
       _ = tree.detach(member)
       return nil
     }
+    for i in slots.indices {
+      slots[i].nextFree = i + 1 == slots.count ? -1 : Int32(i + 1)
+    }
+    registry.store(Self.packed(freeHead: 0, indexRoot: -1), ordering: .releasing)
     handles = table
     self.header = header
     self.job = job
@@ -163,11 +184,158 @@ public struct ProcessExecution: ~Copyable {
     guard let effective = effectiveEntitlements(tree: tree) else { return false }
     return required != 0 && effective & required == required
   }
-  private func thread(_ id: UInt64) -> UnsafeMutablePointer<ThreadExecution>? {
-    for i in slots.indices {
-      if let t = slots[i].thread, t.pointee.header.pointee.koid == id { return t }
+  private static func packed(freeHead: Int, indexRoot: Int) -> UInt64 {
+    UInt64(UInt32(freeHead + 1)) << 32 | UInt64(UInt32(indexRoot + 1))
+  }
+  private static func unpackedHead(_ bits: UInt32) -> Int {
+    bits == 0 ? -1 : Int(bits) - 1
+  }
+  private static func indexPriority(_ id: UInt64) -> UInt64 {
+    var h = id &* 0x9E37_79B9_7F4A_7C15
+    h = (h ^ (h >> 30)) &* 0xBF58_476D_1CE4_E5B9
+    h = (h ^ (h >> 27)) &* 0x94D0_49BB_1331_11EB
+    return h ^ (h >> 31)
+  }
+  private func registryHeads() -> (free: Int, root: Int) {
+    let packed = registry.load(ordering: .acquiring)
+    return (
+      Self.unpackedHead(UInt32(truncatingIfNeeded: packed >> 32)),
+      Self.unpackedHead(UInt32(truncatingIfNeeded: packed))
+    )
+  }
+  private func setRegistry(freeHead: Int, indexRoot: Int) {
+    registry.store(Self.packed(freeHead: freeHead, indexRoot: indexRoot), ordering: .releasing)
+  }
+  private func setThreadIndexRoot(_ root: Int) {
+    let heads = registryHeads()
+    setRegistry(freeHead: heads.free, indexRoot: root)
+  }
+  private func takeFreeSlot() -> Int? {
+    let heads = registryHeads()
+    let slot = heads.free
+    guard slot != -1 else { return nil }
+    let next = Int(slots[slot].nextFree)
+    slots[slot].nextFree = -1
+    setRegistry(freeHead: next, indexRoot: heads.root)
+    return slot
+  }
+  private func retireSlot(_ slot: Int) {
+    let heads = registryHeads()
+    slots[slot].nextFree = Int32(heads.free)
+    setRegistry(freeHead: slot, indexRoot: heads.root)
+  }
+
+  private func threadRotateUp(_ slot: Int) {
+    let node = slots[slot].thread!
+    let parent = node.pointee.indexParent
+    guard parent != -1, let parentNode = slots[parent].thread else {
+      setThreadIndexRoot(slot)
+      return
+    }
+    let grandparent = parentNode.pointee.indexParent
+    if parentNode.pointee.indexLeft == slot {
+      let middle = node.pointee.indexRight
+      node.pointee.indexRight = parent
+      parentNode.pointee.indexLeft = middle
+      if middle != -1, let middleNode = slots[middle].thread {
+        middleNode.pointee.indexParent = parent
+      }
+    } else {
+      let middle = node.pointee.indexLeft
+      node.pointee.indexLeft = parent
+      parentNode.pointee.indexRight = middle
+      if middle != -1, let middleNode = slots[middle].thread {
+        middleNode.pointee.indexParent = parent
+      }
+    }
+    parentNode.pointee.indexParent = slot
+    node.pointee.indexParent = grandparent
+    if grandparent == -1 {
+      setThreadIndexRoot(slot)
+    } else if let grandparentNode = slots[grandparent].thread {
+      if grandparentNode.pointee.indexLeft == parent {
+        grandparentNode.pointee.indexLeft = slot
+      } else {
+        grandparentNode.pointee.indexRight = slot
+      }
+    }
+  }
+
+  private func threadIndexInsert(_ slot: Int, id: UInt64) {
+    let node = slots[slot].thread!
+    node.pointee.indexLeft = -1
+    node.pointee.indexRight = -1
+    node.pointee.indexParent = -1
+    node.pointee.indexPriority = Self.indexPriority(id)
+    var parent = -1
+    var cursor = registryHeads().root
+    while cursor != -1, let current = slots[cursor].thread {
+      parent = cursor
+      cursor = id < current.pointee.header.pointee.koid
+        ? current.pointee.indexLeft : current.pointee.indexRight
+    }
+    node.pointee.indexParent = parent
+    if parent == -1 {
+      setThreadIndexRoot(slot)
+    } else if let parentNode = slots[parent].thread {
+      if id < parentNode.pointee.header.pointee.koid {
+        parentNode.pointee.indexLeft = slot
+      } else {
+        parentNode.pointee.indexRight = slot
+      }
+    }
+    while node.pointee.indexParent != -1,
+      let parentNode = slots[node.pointee.indexParent].thread,
+      node.pointee.indexPriority > parentNode.pointee.indexPriority
+    {
+      threadRotateUp(slot)
+    }
+  }
+
+  private func threadIndexRemove(_ slot: Int) {
+    guard let node = slots[slot].thread else { return }
+    while node.pointee.indexLeft != -1 || node.pointee.indexRight != -1 {
+      let left = node.pointee.indexLeft
+      let right = node.pointee.indexRight
+      let child: Int
+      if left == -1 {
+        child = right
+      } else if right == -1 {
+        child = left
+      } else {
+        let leftPriority = slots[left].thread!.pointee.indexPriority
+        let rightPriority = slots[right].thread!.pointee.indexPriority
+        child = leftPriority >= rightPriority ? left : right
+      }
+      threadRotateUp(child)
+    }
+    let parent = node.pointee.indexParent
+    if parent == -1 {
+      setThreadIndexRoot(-1)
+    } else if let parentNode = slots[parent].thread {
+      if parentNode.pointee.indexLeft == slot {
+        parentNode.pointee.indexLeft = -1
+      } else {
+        parentNode.pointee.indexRight = -1
+      }
+    }
+    node.pointee.indexLeft = -1
+    node.pointee.indexRight = -1
+    node.pointee.indexParent = -1
+    node.pointee.indexPriority = 0
+  }
+
+  private func threadWithSlot(_ id: UInt64) -> (Int, UnsafeMutablePointer<ThreadExecution>)? {
+    var slot = registryHeads().root
+    while slot != -1, let node = slots[slot].thread {
+      let koid = node.pointee.header.pointee.koid
+      if koid == id { return (slot, node) }
+      slot = id < koid ? node.pointee.indexLeft : node.pointee.indexRight
     }
     return nil
+  }
+  private func thread(_ id: UInt64) -> UnsafeMutablePointer<ThreadExecution>? {
+    threadWithSlot(id)?.1
   }
   /// Call under the process handle writer lock. At exit this gate closes to
   /// all writers; epoch-pinned readers may finish independently.
@@ -241,18 +409,14 @@ public struct ProcessExecution: ~Copyable {
     else { return .invalid }
     guard qos <= policy.maxQos, qos != 5 || realtimeEntitled else { return .denied }
     guard threadCount < policy.threadsPerProcess else { return .quota }
-    var free: Int?
+    guard let free = takeFreeSlot() else { return .noSpace }
     let header = thread.pointee.header
-    for i in slots.indices {
-      if let t = slots[i].thread {
-        if t.pointee.header == header { return .invalid }
-      } else if free == nil {
-        free = i
-      }
+    guard header.pointee.retainIfLive() else {
+      retireSlot(free)
+      return .invalid
     }
-    guard let free else { return .noSpace }
-    guard header.pointee.retainIfLive() else { return .invalid }
     slots[free].thread = thread
+    threadIndexInsert(free, id: header.pointee.koid)
     thread.pointee.join(qos: qos)
     threadCount += 1
     return .added
@@ -264,18 +428,15 @@ public struct ProcessExecution: ~Copyable {
   public mutating func cancelJoin(
     _ id: UInt64, retire: (UnsafePointer<ObjectHeader>) -> Void
   ) -> Bool {
-    for i in slots.indices {
-      guard let t = slots[i].thread, t.pointee.header.pointee.koid == id,
-        t.pointee.phase == .created
-      else { continue }
-      let h = t.pointee.header
-      slots[i].thread = nil
-      t.pointee.cancelJoin()
-      threadCount -= 1
-      if h.pointee.release() == .destroy { retire(h) }
-      return true
-    }
-    return false
+    guard let (slot, t) = threadWithSlot(id), t.pointee.phase == .created else { return false }
+    let h = t.pointee.header
+    threadIndexRemove(slot)
+    slots[slot].thread = nil
+    retireSlot(slot)
+    t.pointee.cancelJoin()
+    threadCount -= 1
+    if h.pointee.release() == .destroy { retire(h) }
+    return true
   }
 
   public mutating func start(_ id: UInt64, tree: borrowing JobTree) -> Bool {
@@ -305,6 +466,37 @@ public struct ProcessExecution: ~Copyable {
     thread(id)?.pointee.phase
   }
 
+  /// Visit every admitted thread's koid in koid-index order. Iterative in-order
+  /// treap traversal costs the live thread population, never the fixed slot
+  /// capacity. Call under the process task lock; the visitor is nonmutating and
+  /// must not sleep, fault, allocate or reenter this process registry.
+  public func visitActiveThreads(_ visit: (UInt64) -> Void) {
+    var slot = registryHeads().root
+    guard slot != -1 else { return }
+    while slot != -1, let node = slots[slot].thread, node.pointee.indexLeft != -1 {
+      slot = node.pointee.indexLeft
+    }
+    while slot != -1 {
+      guard let node = slots[slot].thread else { return }
+      visit(node.pointee.header.pointee.koid)
+      if node.pointee.indexRight != -1 {
+        slot = node.pointee.indexRight
+        while slot != -1, let down = slots[slot].thread, down.pointee.indexLeft != -1 {
+          slot = down.pointee.indexLeft
+        }
+      } else {
+        var child = slot
+        slot = node.pointee.indexParent
+        while slot != -1, let parent = slots[slot].thread,
+          parent.pointee.indexRight == child
+        {
+          child = slot
+          slot = parent.pointee.indexParent
+        }
+      }
+    }
+  }
+
   public func gate(_ id: UInt64, tree: borrowing JobTree) -> ThreadGate {
     guard exit == nil, let t = thread(id) else { return .stop }
     switch tree.returnGate(member) {
@@ -318,7 +510,7 @@ public struct ProcessExecution: ~Copyable {
   ) -> Bool {
     guard exit == nil else { return false }
     exit = tree.returnGate(member) == .terminate ? TaskExit(.jobKilled, code: 0) : cause
-    for i in slots.indices { if let t = slots[i].thread { stop(t.pointee.header.pointee.koid) } }
+    visitActiveThreads(stop)
     return true
   }
   /// Call after the outgoing CPU stopped using the thread's stacks. Hold
@@ -327,23 +519,22 @@ public struct ProcessExecution: ~Copyable {
     _ id: UInt64, code: Int64, tree: borrowing JobTree,
     notify: (UnsafePointer<ObjectHeader>) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void
   ) -> Bool {
-    for i in slots.indices {
-      guard let t = slots[i].thread, t.pointee.header.pointee.koid == id else { continue }
-      let h = t.pointee.header
-      t.pointee.finish(code)
-      slots[i].thread = nil
-      threadCount -= 1
-      _ = h.pointee.updateSignals(clear: 0, set: TarwinSignal.terminated)
-      notify(h)
-      if h.pointee.release() == .destroy { retire(h) }
-      if threadCount == 0 && exit == nil {
-        exit =
-          tree.returnGate(member) == .terminate
-          ? TaskExit(.jobKilled, code: 0) : TaskExit(.exited, code: code)
-      }
-      return true
+    guard let (slot, t) = threadWithSlot(id) else { return false }
+    let h = t.pointee.header
+    t.pointee.finish(code)
+    threadIndexRemove(slot)
+    slots[slot].thread = nil
+    retireSlot(slot)
+    threadCount -= 1
+    _ = h.pointee.updateSignals(clear: 0, set: TarwinSignal.terminated)
+    notify(h)
+    if h.pointee.release() == .destroy { retire(h) }
+    if threadCount == 0 && exit == nil {
+      exit =
+        tree.returnGate(member) == .terminate
+        ? TaskExit(.jobKilled, code: 0) : TaskExit(.exited, code: code)
     }
-    return false
+    return true
   }
   /// Hold the table writer lock. Callbacks enqueue cancellation/retirement
   /// without sleeping. One worker then waits for operations and read epochs
