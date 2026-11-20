@@ -13,6 +13,7 @@ private final class ZeroCopyContext: EndpointCallContext {
     var header: [UInt8]
     var payloadAddress: UInt64
     var payloadBytes: Int
+    var payloadSpans: [(address: UInt64, length: Int)]
     var vectors: [NetDmaVector]
     var released = false
   }
@@ -24,7 +25,9 @@ private final class ZeroCopyContext: EndpointCallContext {
   var pins: [UInt64: Pin] = [:]
   var nextPin: UInt64 = 1
   var pinningEnabled = true
+  var gatherPinningEnabled = true
   var canPinContiguousTransmit: Bool { pinningEnabled }
+  var canPinTransmit: Bool { pinningEnabled && gatherPinningEnabled }
   var copyInPayloadBytes = 0
 
   init() {
@@ -97,32 +100,72 @@ private final class ZeroCopyContext: EndpointCallContext {
     return (sum & 0xffff) + (sum >> 16)
   }
 
-  func pinContiguousTransmit(
-    header: [UInt8], payloadAddress: UInt64, payloadBytes: Int
+  /// Direct-memory checksum over the logical concatenation. This deliberately
+  /// exercises odd vector boundaries: the carry byte pairs with the next
+  /// span's first byte exactly as it does on the wire.
+  func checksumIn(spans: [(address: UInt64, length: Int)]) -> UInt32? {
+    var sum: UInt32 = 0
+    var carriedHigh: UInt8?
+    for span in spans where span.length > 0 {
+      var index = 0
+      if let high = carriedHigh {
+        guard let low = memory[span.address] else { return nil }
+        sum += UInt32(high) << 8 | UInt32(low)
+        sum = (sum & 0xffff) + (sum >> 16)
+        carriedHigh = nil
+        index = 1
+      }
+      while index + 1 < span.length {
+        guard let high = memory[span.address + UInt64(index)],
+          let low = memory[span.address + UInt64(index + 1)]
+        else { return nil }
+        sum += UInt32(high) << 8 | UInt32(low)
+        sum = (sum & 0xffff) + (sum >> 16)
+        index += 2
+      }
+      if index < span.length {
+        guard let high = memory[span.address + UInt64(index)] else { return nil }
+        carriedHigh = high
+      }
+    }
+    if let high = carriedHigh { sum += UInt32(high) << 8 }
+    return (sum & 0xffff) + (sum >> 16)
+  }
+
+  func pinTransmit(
+    header: [UInt8], spans: [(address: UInt64, length: Int)]
   ) -> TransmitScatterPin? {
-    guard pinningEnabled, payloadBytes > 0,
-      checksumIn(address: payloadAddress, bytes: payloadBytes) != nil
+    let nonempty = spans.filter { $0.length > 0 }
+    let payloadBytes = nonempty.reduce(0) { $0 + $1.length }
+    guard pinningEnabled, payloadBytes > 0, checksumIn(spans: nonempty) != nil
     else { return nil }
     let token = nextPin
     nextPin += 1
     let headerVector = NetDmaVector(
       address: 0x20_000 + token * 0x1000, bytes: UInt32(header.count))
-    let split = min(512, payloadBytes)
-    var vectors = [
-      headerVector,
-      NetDmaVector(address: 0x100_000 + payloadAddress, bytes: UInt32(split)),
-    ]
-    if split < payloadBytes {
+    var vectors = [headerVector]
+    for span in nonempty {
+      let split = min(512, span.length)
       vectors.append(
-        NetDmaVector(
-          address: 0x200_000 + payloadAddress + UInt64(split),
-          bytes: UInt32(payloadBytes - split)))
+        NetDmaVector(address: 0x100_000 + span.address, bytes: UInt32(split)))
+      if split < span.length {
+        vectors.append(
+          NetDmaVector(
+            address: 0x200_000 + span.address + UInt64(split),
+            bytes: UInt32(span.length - split)))
+      }
     }
     pins[token] = Pin(
-      header: header, payloadAddress: payloadAddress, payloadBytes: payloadBytes,
-      vectors: vectors)
+      header: header, payloadAddress: nonempty[0].address, payloadBytes: payloadBytes,
+      payloadSpans: nonempty, vectors: vectors)
     return TransmitScatterPin(
       token: token, memory: 99, listOffset: token * 0x1000, vectors: vectors)
+  }
+
+  func pinContiguousTransmit(
+    header: [UInt8], payloadAddress: UInt64, payloadBytes: Int
+  ) -> TransmitScatterPin? {
+    pinTransmit(header: header, spans: [(address: payloadAddress, length: payloadBytes)])
   }
 
   func releaseTransmit(pin: UInt64) {
@@ -194,11 +237,26 @@ final class EndpointZeroCopyTests: XCTestCase {
     _ provider: inout EndpointSyncCalls<ZeroCopyContext>, _ ctx: ZeroCopyContext,
     handle: UInt64, payload: [UInt8]
   ) {
-    put(payload, at: 0x5000, in: ctx)
-    put(bufferVector(address: 0x5000, length: payload.count), at: 0x2000, in: ctx)
+    submitSendToPieces(
+      &provider, ctx, handle: handle, pieces: [(address: 0x5000, payload: payload)])
+  }
+
+  private func submitSendToPieces(
+    _ provider: inout EndpointSyncCalls<ZeroCopyContext>, _ ctx: ZeroCopyContext,
+    handle: UInt64, pieces: [(address: UInt64, payload: [UInt8])],
+    emptyVectors: Int = 0
+  ) {
+    var vector: [UInt8] = []
+    for piece in pieces {
+      put(piece.payload, at: piece.address, in: ctx)
+      vector += bufferVector(address: piece.address, length: piece.payload.count)
+    }
+    for _ in 0..<emptyVectors { vector += bufferVector(address: 0, length: 0) }
+    put(vector, at: 0x2000, in: ctx)
     put(netAddress(0, 1234, [192, 0, 2, 4]), at: 0x1000, in: ctx)
     let submitted = invoke(
-      &provider, TarwinCall.endpointSendTo, [handle, 0x2000, 1, 0x1000, 0, 9, 77])
+      &provider, TarwinCall.endpointSendTo,
+      [handle, 0x2000, UInt64(pieces.count + emptyVectors), 0x1000, 0, 9, 77])
     XCTAssertEqual(submitted.status, 0)
   }
 
@@ -251,6 +309,87 @@ final class EndpointZeroCopyTests: XCTestCase {
     XCTAssertEqual(ctx.worker.pumpMailbox(koid!)?.bytesSent, UInt64(payload.count))
   }
 
+  func testConcatenatedSpanChecksumUsesWireAlignmentAcrossOddBoundaries() {
+    let pieces: [(address: UInt64, bytes: [UInt8])] = [
+      (0x100, [0xaa, 0xbb, 0xcc]),
+      (0x200, []),
+      (0x300, [0xdd]),
+      (0x400, [0x01, 0x02, 0x03, 0x04, 0x05]),
+    ]
+    var memory: [UInt64: UInt8] = [:]
+    for piece in pieces {
+      for (index, byte) in piece.bytes.enumerated() {
+        memory[piece.address + UInt64(index)] = byte
+      }
+    }
+    let spans = pieces.map { (address: $0.address, length: $0.bytes.count) }
+    let concatenated = pieces.flatMap(\.bytes)
+    let read: (UInt64, Int) -> [UInt8]? = { address, count in
+      var out: [UInt8] = []
+      for index in 0..<UInt64(count) {
+        guard let byte = memory[address + index] else { return nil }
+        out.append(byte)
+      }
+      return out
+    }
+    XCTAssertEqual(
+      concatenatedSpanChecksum(spans: spans, copyIn: read),
+      sumBytes(concatenated, 0, concatenated.count, 0))
+    memory.removeValue(forKey: 0x400)
+    XCTAssertNil(concatenatedSpanChecksum(spans: spans, copyIn: read))
+  }
+
+  func testVectoredDatagramPinsEverySpanAndChecksumsAcrossOddBoundaries() {
+    let ctx = ZeroCopyContext()
+    ctx.setup()
+    var provider = EndpointSyncCalls(ctx)
+    let handle = udpEndpoint(&provider, ctx)
+    let tail = [UInt8](repeating: 0xc3, count: 700)
+    let pieces: [(address: UInt64, payload: [UInt8])] = [
+      (address: 0x5000, payload: [0x01]),
+      (address: 0x5080, payload: []),
+      (address: 0x5100, payload: [0x02, 0x03]),
+      (address: 0x5200, payload: tail),
+    ]
+    submitSendToPieces(&provider, ctx, handle: handle, pieces: pieces)
+
+    guard let token = ctx.pins.keys.sorted().first, let pin = ctx.pins[token]
+    else { return XCTFail("no vectored transmit pin") }
+    XCTAssertEqual(pin.payloadSpans.count, 3)
+    XCTAssertEqual(pin.payloadSpans.map(\.length), [1, 2, 700])
+    XCTAssertEqual(pin.payloadSpans.map(\.address), [0x5000, 0x5100, 0x5200])
+    XCTAssertEqual(pin.vectors.count, 5)
+    XCTAssertEqual(pin.vectors.reduce(0) { $0 + Int($1.bytes) }, 28 + 703)
+    XCTAssertEqual(ctx.copyInPayloadBytes, 0)
+
+    // The odd one-byte first span pairs its final byte with the next span's
+    // first byte in the UDP checksum. If vector-local alignment were used
+    // instead, this reconstructed wire datagram's checksum would not decode.
+    let payload = [0x01, 0x02, 0x03] + tail
+    let wire = pin.header + payload
+    guard case .accepted(let decoded) = decodeUdp(wire)
+    else { return XCTFail("vectored scatter header checksum is not valid wire UDP") }
+    XCTAssertEqual(decoded.length, payload.count)
+
+    var transmitted: [[NetDmaVector]] = []
+    XCTAssertEqual(
+      ctx.bridge.drainScatter(
+        at: 1, congested: false,
+        readVectors: { ctx.worker.referencedTransmitVectors(pin: $0) },
+        transmit: { vectors, _ in
+          transmitted.append(vectors)
+          return true
+        }),
+      1)
+    XCTAssertEqual(transmitted, [pin.vectors])
+    XCTAssertTrue(ctx.pins[token]?.released ?? false)
+
+    ctx.worker.runPass(at: 2)
+    XCTAssertEqual(ctx.completions.count, 1)
+    XCTAssertEqual(ctx.completions[0].error, 0)
+    XCTAssertEqual(ctx.completions[0].result0, 703)
+  }
+
   func testCancellationCompletionWaitsForTransmitPinRelease() {
     let ctx = ZeroCopyContext()
     ctx.setup()
@@ -272,6 +411,35 @@ final class EndpointZeroCopyTests: XCTestCase {
     XCTAssertTrue(ctx.pins[token]?.released ?? false)
     XCTAssertEqual(ctx.completions.count, 1)
     XCTAssertEqual(ctx.completions[0].error, syscallStatus(26, 6))
+  }
+
+  func testTunnelSelectedDatagramFallsBackToCopyAndIsCaptured() {
+    let ctx = ZeroCopyContext()
+    ctx.setup()
+    var provider = EndpointSyncCalls(ctx)
+    let handle = udpEndpoint(&provider, ctx)
+    XCTAssertTrue(ctx.worker.createEndpoint(koid: 900))
+    XCTAssertNil(ctx.worker.activateTunnelEndpoint(
+      koid: 900, entitlements: NetWorker.networkVpn, packetLimit: 4, byteLimit: 1 << 20))
+    let captureAll = NetworkTunnelRoute(family: .v4, prefix: [0, 0, 0, 0], prefixLength: 0)!
+    XCTAssertNil(ctx.worker.configureTunnel(
+      koid: 900, routes: [captureAll], entitlements: NetWorker.networkVpn))
+
+    let payload = [UInt8](repeating: 0x5c, count: 700)
+    submitSendTo(&provider, ctx, handle: handle, payload: payload)
+    // The tunnel ring needs one contiguous inner packet. Selecting this
+    // destination must refuse scatter publication before any pin is taken;
+    // the ordinary copy fallback then reaches publishEgress and is captured.
+    XCTAssertTrue(ctx.pins.isEmpty)
+    ctx.worker.runPass(at: 1)
+    XCTAssertGreaterThan(ctx.copyInPayloadBytes, 0)
+    XCTAssertEqual(ctx.worker.tunnelSnapshot(900)?.queuedPackets, 1)
+    XCTAssertEqual(
+      ctx.bridge.drainScatter(
+        at: 1, congested: false,
+        readVectors: { ctx.worker.referencedTransmitVectors(pin: $0) },
+        transmit: { _, _ in true }),
+      0)
   }
 
   func testPinUnsupportedFallsBackToCopyMode() {

@@ -40,6 +40,12 @@ final class NetInterfaceTests: XCTestCase {
         queueCount: 0))
     XCTAssertNil(
       NetInterface(index: 0, kind: .loopback, mtuRange: 68...65535, queueCount: 1))
+    // Driverless loopback cannot honestly carry device offload capabilities;
+    // its bytes are software-validated by the stack itself.
+    XCTAssertNil(
+      NetInterface(
+        index: 0, kind: .loopback, mtuRange: 68...65535, queueCount: 0,
+        offloads: [.checksum, .udpSegmentation]))
   }
 
   func testLoopbackLinkCannotBeForcedDown() {
@@ -216,5 +222,19 @@ final class NetInterfaceTests: XCTestCase {
       capacity: 4, registration: loopRegistration, linkMtu: 65535, entropy: { (9, nil) })
     XCTAssertEqual(loopWorker?.loopback, true)
     XCTAssertEqual(loopWorker?.linkMtu, 65535)
+    // Loopback has no rings, but §21.5 still applies: registration
+    // composition must carry a bounded fair/paced transmit queue rather
+    // than selecting an unqueued reinjection fast path.
+    XCTAssertNotNil(loopWorker?.bridge)
+
+    // The legacy direct constructor cannot reject contradictory composition
+    // bits because it is non-failable, so it must ignore them: loopback bytes
+    // are never hardware-checksummed or hardware-segmented.
+    let contradictory = NetWorker(
+      capacity: 4, interface: 0, epoch: 1, entropy: { (9, nil) }, loopback: true,
+      interfaceOffloads: [.checksum, .udpSegmentation])
+    XCTAssertFalse(contradictory.pump.tcpChecksumOffload)
+    XCTAssertFalse(contradictory.pump.udpChecksumOffload)
+    XCTAssertFalse(contradictory.pump.udpSegmentationOffload)
   }
 }

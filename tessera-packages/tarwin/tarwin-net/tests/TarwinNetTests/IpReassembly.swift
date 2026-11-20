@@ -33,6 +33,33 @@ final class IpReassemblyTests: XCTestCase {
     return out
   }
 
+  /// Fragment a packet whose first eight option bytes are one copied and one
+  /// uncopied four-byte option. RFC 791 copies only the copied option into
+  /// non-first fragments, so those fragments have a smaller IHL.
+  private func fragment4SelectiveOptions(_ packet: [UInt8], sizes: [Int]) -> [[UInt8]] {
+    let originalHeaderLength = Int(packet[0] & 0x0f) * 4
+    var out: [[UInt8]] = []
+    var offset = 0
+    for (i, size) in sizes.enumerated() {
+      var header =
+        i == 0
+        ? Array(packet[0..<originalHeaderLength])
+        : Array(packet[0..<20]) + Array(packet[20..<24])
+      header[0] = 0x40 | UInt8(header.count / 4)
+      let last = i == sizes.count - 1
+      let end = last ? packet.count - originalHeaderLength : offset + size
+      var f = header
+      f.append(contentsOf: packet[originalHeaderLength + offset..<originalHeaderLength + end])
+      putWord(&f, 2, UInt32(f.count))
+      putWord(&f, 6, UInt32((offset / 8) | (last ? 0x4000 : 0x6000)))
+      putWord(&f, 10, 0)
+      putWord(&f, 10, 0xffff ^ sumBytes(f, 0, header.count, 0))
+      out.append(f)
+      offset = end
+    }
+    return out
+  }
+
   private func fragment4Part(_ packet: [UInt8], start: Int, length: Int, more: Bool) -> [UInt8] {
     var f = Array(packet[0..<20])
     f.append(contentsOf: packet[20 + start..<20 + start + length])
@@ -74,6 +101,32 @@ final class IpReassemblyTests: XCTestCase {
     XCTAssertEqual(r.datagrams, 0)
     XCTAssertEqual(r.bytesStored, 0)
     XCTAssertEqual(r.input(packet, at: 12), .notFragment)
+  }
+
+  func testIpv4SelectivelyCopiedOptionsReassembleFromFirstHeader() {
+    let (_, plain) = route(false)
+    // Option 133 has the copied bit set and option 5 does not. Both are
+    // unknown, delivery-independent four-byte options, making the exact
+    // original header eight bytes longer than the no-options header.
+    var packet = Array(plain[0..<20])
+    packet[0] = 0x47
+    putWord(&packet, 2, UInt32(plain.count + 8))
+    packet += [0x85, 4, 0xaa, 0xbb, 5, 4, 0xcc, 0xdd]
+    packet += plain[20..<plain.count]
+    putWord(&packet, 10, 0)
+    putWord(&packet, 10, 0xffff ^ sumBytes(packet, 0, 28, 0))
+
+    let fragments = fragment4SelectiveOptions(packet, sizes: [32, 32])
+    XCTAssertEqual(fragments[0][0] & 0x0f, 7)
+    XCTAssertEqual(fragments[1][0] & 0x0f, 6)
+    var r = IpReassembler()!
+    XCTAssertEqual(r.input(fragments[1], at: 10), .fragment)
+    XCTAssertEqual(r.input(fragments[0], at: 11), .complete(packet))
+    XCTAssertEqual(r.datagrams, 0)
+    XCTAssertEqual(r.bytesStored, 0)
+    r = IpReassembler()!
+    XCTAssertEqual(r.input(fragments[0], at: 12), .fragment)
+    XCTAssertEqual(r.input(fragments[1], at: 13), .complete(packet))
   }
 
   func testIpv4ExactDuplicateToleratedButDifferentOverlapKillsDatagram() {
@@ -124,12 +177,15 @@ final class IpReassemblyTests: XCTestCase {
     XCTAssertEqual(r.input(fragments[0], at: 10), .complete(packet))
   }
 
-  func testIpv6PaddingExtensionSurvivesFragmentReassembly() {
+  func testIpv6SkippableOptionExtensionSurvivesFragmentReassembly() {
     let (_, udp) = route(true, 40)
     var expected = Array(udp[0..<40])
     expected[6] = 60
     putWord(&expected, 4, UInt32(8 + udp.count - 40))
-    expected += [17, 0, 0, 0, 0, 0, 0, 0]
+    // RFC 8200 action-00 unknown option (type 5, two nonzero bytes), then
+    // Pad1 filler. Reassembly must preserve the header while transport demux
+    // skips the unknown option rather than rejecting the datagram.
+    expected += [17, 0, 5, 2, 0xaa, 0xbb, 0, 0]
     expected += udp[40..<udp.count]
     var first = Array(expected[0..<48])
     first[40] = 44

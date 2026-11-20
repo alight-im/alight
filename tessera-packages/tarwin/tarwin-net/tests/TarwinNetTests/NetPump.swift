@@ -526,6 +526,33 @@ final class NetPumpUdpTests: XCTestCase {
     guard case .datagram = skip else { return XCTFail("offload skip \(skip)") }
   }
 
+  func testInputWireAdmitsValidUdpWithIpv4Options() {
+    let pump = NetPump(capacity: 4)
+    let box = mailbox()
+    pump.addMailbox(box)
+    let inbound = UdpRoute(
+      family: .v4, source: peer, destination: local, sourcePort: 0x1234, destinationPort: 9,
+      hops: 64, mtu: 1500)
+    guard case .packet(var ip) = udpOutput(inbound, [9, 9, 9]) else { return XCTFail() }
+    ip[0] = 0x46
+    let total = Int(word(ip, 2)) + 4
+    ip[2] = UInt8(total >> 8)
+    ip[3] = UInt8(truncatingIfNeeded: total)
+    ip.insert(contentsOf: [1, 1, 0, 0], at: 20)
+    ip[10] = 0
+    ip[11] = 0
+    let checksum = 0xffff ^ sumBytes(ip, 0, 24, 0)
+    ip[10] = UInt8(checksum >> 8)
+    ip[11] = UInt8(truncatingIfNeeded: checksum)
+    let sink = BoxSink()
+    let result = pump.inputWire(
+      ip, interface: 5, epoch: 1, mtu: 1500, at: 24,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true }, publish: { e in sink.publish(e) })
+    XCTAssertEqual(result, .datagram(.queued))
+    XCTAssertEqual(box.count, 1)
+  }
+
   func testPingRoundTripThroughLoopbackInput() {
     let pump = NetPump(capacity: 4)
     let sink = BoxSink()

@@ -106,17 +106,16 @@ func ipPayloadView(_ packet: [UInt8]) -> (
 )? {
   guard packet.count >= 20 else { return nil }
   if packet[0] >> 4 == 4 {
-    let header = Int(packet[0] & 0x0f) * 4
-    guard header >= 20, packet.count >= header else { return nil }
-    let end = Int(word(packet, 2))
-    guard end >= header, end <= packet.count, sumBytes(packet, 0, header, 0) == 0xffff
-    else { return nil }
+    guard case .unfragmented(let header, let end) = parseIpv4Packet(packet) else { return nil }
     return (
       .v4, header, end, packet[9], Array(packet[12..<16]), Array(packet[16..<20])
     )
   }
   guard packet[0] >> 4 == 6, packet.count >= 40 else { return nil }
-  let end = 40 + Int(word(packet, 4))
-  guard end <= packet.count else { return nil }
-  return (.v6, 40, end, packet[6], Array(packet[8..<24]), Array(packet[24..<40]))
+  // Raw units begin at the transport payload, not at the first extension
+  // header. Use the same validated chain transport demux uses; otherwise a
+  // padding-only Hop-by-Hop/Destination header would be misreported as both
+  // the protocol number and endpoint bytes.
+  guard case .transport(let upper, let offset, let end) = parseIpv6Chain(packet) else { return nil }
+  return (.v6, offset, end, upper, Array(packet[8..<24]), Array(packet[24..<40]))
 }

@@ -24,14 +24,30 @@ public protocol EndpointCallContext: AnyObject {
   /// Internet-checksum user memory in network byte order without
   /// materializing it as a packet copy. nil on fault.
   func checksumIn(address: UInt64, bytes: Int) -> UInt32?
-  /// Whether pinContiguousTransmit can group user payload pages for DMA.
+  /// Internet-checksum concatenated user-memory spans in network byte order.
+  /// Implementations with a direct user-memory primitive must preserve word
+  /// alignment across odd-length vector boundaries; the default copy-based
+  /// implementation is the correctness fallback.
+  func checksumIn(spans: [(address: UInt64, length: Int)]) -> UInt32?
+  /// Whether pinContiguousTransmit can group one contiguous user payload's
+  /// pages for DMA. Kept as the narrow composition primitive; vectored sends
+  /// use pinTransmit, whose default delegates here for one span.
   var canPinContiguousTransmit: Bool { get }
+  /// Whether pinTransmit can group vectored user payload pages for DMA.
+  var canPinTransmit: Bool { get }
   /// Pin one contiguous user payload range and the kernel-owned UDP header
   /// for zero-copy transmission. The returned vector list has the header as
   /// its first vector and the payload's grouped DMA vectors after it; the
   /// pin covers every referenced range until releaseTransmit.
   func pinContiguousTransmit(
     header: [UInt8], payloadAddress: UInt64, payloadBytes: Int
+  ) -> TransmitScatterPin?
+  /// Pin every nonempty user payload span and the kernel-owned UDP header
+  /// for zero-copy transmission. The returned vector list has the header as
+  /// its first vector and the spans' grouped DMA vectors after it in input
+  /// order; the pin covers every referenced range until releaseTransmit.
+  func pinTransmit(
+    header: [UInt8], spans: [(address: UInt64, length: Int)]
   ) -> TransmitScatterPin?
   /// Release one grouped transmit pin exactly once.
   func releaseTransmit(pin: UInt64)
@@ -276,19 +292,27 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         }))
         return CallResult()
       }
-      // ephemeral selection scans upward from a koid-derived position —
+      // A nonzero bind fixes the local port. Port zero or no bind uses the
+      // composition ephemeral scan upward from a koid-derived position —
       // composition policy here, mechanism (conflict detection) in the
       // worker. Exhaustion is theoretically possible, practically not.
       var result: Result<UInt64, NetWorker.EndpointError> = .failure(.tableFull)
       var attempted = false
-      for offset: UInt64 in 0..<0x3fff {
-        let localPort = UInt16(0xc000 + (koid &+ offset) % 0x3fff)
+      if let bound = worker.boundTuple(of: koid), bound.port != 0 {
         result = worker.connectEndpoint(
-          koid, remote: address.address, remotePort: address.port, localPort: localPort,
+          koid, remote: address.address, remotePort: address.port, localPort: bound.port,
           receiveBytes: 65536, retries: 5, entitlements: entitlements, at: worker.clock)
-        if case .failure(.addressInUse) = result { continue }
         attempted = true
-        break
+      } else {
+        for offset: UInt64 in 0..<0x3fff {
+          let localPort = UInt16(0xc000 + (koid &+ offset) % 0x3fff)
+          result = worker.connectEndpoint(
+            koid, remote: address.address, remotePort: address.port, localPort: localPort,
+            receiveBytes: 65536, retries: 5, entitlements: entitlements, at: worker.clock)
+          if case .failure(.addressInUse) = result { continue }
+          attempted = true
+          break
+        }
       }
       guard attempted else { return endpointCallError(63) }
       switch result {
@@ -397,7 +421,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     }
   }
 
-  /// Start a referenced UDP send for one contiguous nonempty payload span.
+  /// Start a referenced UDP send for one or more nonempty payload spans.
   /// nil means the shape or composition cannot use zero-copy and the caller
   /// must use the ordinary copy path. Otherwise the worker already owns the
   /// publication decision; the returned operation only turns transmit-pin
@@ -407,11 +431,16 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   /// not wire delivery.
   private static func referencedDatagramOperation(
     context: C, koid: UInt64, destination: [UInt8], destinationPort: UInt16,
-    span: (address: UInt64, length: Int), port: UInt64, key: UInt64
+    spans: [(address: UInt64, length: Int)], port: UInt64, key: UInt64
   ) -> NetWorker.Operation? {
     let ctx = context
     let worker = ctx.worker
-    guard ctx.canPinContiguousTransmit else { return nil }
+    // A gather-capable composition handles every nonempty span. The older
+    // contiguous primitive remains sufficient for the common one-span case;
+    // do not claim it can represent multi-span gathers.
+    guard ctx.canPinTransmit || (spans.count == 1 && ctx.canPinContiguousTransmit)
+    else { return nil }
+    let payloadBytes = spans.reduce(0) { $0 + $1.length }
     let state = ReferencedDatagramSendState()
     let postCancelled = {
       guard !state.cancellationReported else { return }
@@ -421,11 +450,10 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     }
     let submission = worker.sendDatagramReferenced(
       koid, destination: destination, destinationPort: destinationPort,
-      payloadBytes: span.length, hops: worker.hopLimit(koid), at: worker.clock,
-      checksum: { ctx.checksumIn(address: span.address, bytes: span.length) },
+      payloadBytes: payloadBytes, hops: worker.hopLimit(koid), at: worker.clock,
+      checksum: { ctx.checksumIn(spans: spans) },
       pin: { header in
-        ctx.pinContiguousTransmit(
-          header: header, payloadAddress: span.address, payloadBytes: span.length)
+        ctx.pinTransmit(header: header, spans: spans)
       },
       releasePin: { ctx.releaseTransmit(pin: $0) },
       completion: { disposition in
@@ -437,7 +465,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       return nil
     case .dropped:
       state.immediateError = 0
-      state.immediateBytes = UInt64(span.length)
+      state.immediateBytes = UInt64(payloadBytes)
     case .failed(let failure):
       state.immediateError = failure == .denied ? 4 : 1
     case .inFlight:
@@ -457,7 +485,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       guard state.disposition != nil else { return false }
       if !state.cancelled {
         ctx.postCompletion(
-          port: port, key: key, error: 0, result0: UInt64(span.length), result1: 0, aux: 0)
+          port: port, key: key, error: 0, result0: UInt64(payloadBytes), result1: 0, aux: 0)
       }
       return true
     })
@@ -488,10 +516,10 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       if case .datagram? = worker.binding(of: koid) {
         guard let peer = worker.datagramPeer(koid) else { return endpointCallError(23) }
         guard spans.count <= 64 else { return endpointCallError(1) }
-        if flags & 2 == 0, let span = singleNonemptySpan(spans),
+        if flags & 2 == 0, let payloadSpans = nonemptySpans(spans),
           let operation = Self.referencedDatagramOperation(
             context: ctx, koid: koid, destination: peer.peer, destinationPort: peer.port,
-            span: span, port: port, key: key)
+            spans: payloadSpans, port: port, key: key)
         {
           worker.submit(operation)
           return CallResult()
@@ -588,20 +616,19 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   }
 
   /// Endpoint.receive(endpoint, buffers*, bufferCount, flags, port, key).
-  /// Copy-mode v1: bytes land in caller memory at completion. Peek is
-  /// mechanism the connection does not expose; it is Unsupported rather
-  /// than silently consuming. WaitAll holds the operation until the full
-  /// vector capacity is readable; without it any readable byte completes.
-  /// A completing read of zero bytes on a stream is orderly close (§15.3).
+  /// Copy-mode v1: bytes land in caller memory at completion. Peek copies
+  /// the ordered prefix without consuming it; WaitAll holds the operation
+  /// until the full vector capacity is readable unless end-of-input arrives
+  /// first. Without WaitAll any readable byte completes. A completing read
+  /// of zero bytes on a stream is orderly close (§15.3).
   private mutating func receive(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let count = words[2], flags = words[3]
     guard count >= 1, count <= 64, flags & ~3 == 0 else { return endpointCallError(1) }
-    if flags & 1 != 0 { return endpointCallError(10) }  // Peek: Unsupported
     guard count <= UInt64(Int.max / 24),
       let vector = context.copyIn(address: words[1], bytes: Int(count) * 24)
     else { return endpointCallError(1) }
     guard let spans = decodeBufferVector(vector, count: Int(count)) else { return endpointCallError(1) }
-    let waitAll = flags & 2 != 0
+    let peek = flags & 1 != 0, waitAll = flags & 2 != 0
     let capacity = spans.reduce(0) { $0 + $1.length }
     let ctx = context
     let worker = ctx.worker
@@ -610,13 +637,13 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       if case .datagram? = worker.binding(of: koid) {
         Self.submitDatagramReceive(
           context: ctx, worker: worker, koid: koid, spans: spans, sourceOut: nil,
-          port: port, key: key)
+          port: port, key: key, peek: peek)
         return CallResult()
       }
       if case .raw? = worker.binding(of: koid) {
         Self.submitRawReceive(
           context: ctx, worker: worker, koid: koid, spans: spans, sourceOut: nil,
-          port: port, key: key)
+          port: port, key: key, peek: peek)
         return CallResult()
       }
       guard case .stream? = worker.binding(of: koid) else { return endpointCallError(23) }
@@ -633,7 +660,9 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           ctx.postCompletion(port: port, key: key, error: syscallStatus(61, 6), result0: 0, result1: 0, aux: 0)
           return true
         case .closeWait, .lastAck, .closed, .timeWait:
-          closedQuietly = readable == 0
+          // End-of-input releases even a short WaitAll receive: no later
+          // pass can supply the missing bytes, so waiting would be a hang.
+          closedQuietly = true
         default:
           closedQuietly = false
         }
@@ -644,7 +673,10 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           ctx.postCompletion(port: port, key: key, error: 0, result0: 0, result1: 0, aux: 0)
           return true
         }
-        let bytes = worker.readStream(koid, upTo: capacity, at: now)
+        let bytes =
+          peek
+          ? worker.peekStream(koid, upTo: capacity)
+          : worker.readStream(koid, upTo: capacity, at: now)
         // scatter into the vector in order, skipping zero-length spans.
         var offset = 0
         var copied = true
@@ -736,10 +768,10 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         return CallResult()
       }
       guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
-      if flags & 2 == 0, let span = singleNonemptySpan(spans),
+      if flags & 2 == 0, let payloadSpans = nonemptySpans(spans),
         let operation = Self.referencedDatagramOperation(
           context: ctx, koid: koid, destination: address.address, destinationPort: address.port,
-          span: span, port: port, key: key)
+          spans: payloadSpans, port: port, key: key)
       {
         worker.submit(operation)
         return CallResult()
@@ -785,7 +817,8 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   /// copies the oldest queued unit and reports truncation like a datagram.
   private static func submitRawReceive(
     context ctx: C, worker: NetWorker, koid: UInt64,
-    spans: [(address: UInt64, length: Int)], sourceOut: UInt64?, port: UInt64, key: UInt64
+    spans: [(address: UInt64, length: Int)], sourceOut: UInt64?, port: UInt64, key: UInt64,
+    peek: Bool
   ) {
     let capacity = spans.reduce(0) { $0 + $1.length }
     worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
@@ -793,7 +826,12 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
       }, poll: { _ in
       guard let mailbox = worker.rawMailbox(koid), mailbox.count > 0 else { return false }
-      guard let message = worker.readRawMessage(koid) else { return false }
+      guard
+        let message =
+          peek
+          ? worker.peekRawMessage(koid)
+          : worker.readRawMessage(koid)
+      else { return false }
       let transferred = min(capacity, message.bytes.count)
       var offset = 0
       for span in spans where span.length > 0 && offset < transferred {
@@ -816,7 +854,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         _ = ctx.copyOut(address: sourceOut, bytes: source)
       }
       let timestamp: UInt64 = worker.receiveTimestamps(koid) ? message.receivedAt : 0
-      worker.noteRawReceived(koid, bytes: transferred)
+      if !peek { worker.noteRawReceived(koid, bytes: transferred) }
       ctx.postCompletion(
         port: port, key: key, error: 0, result0: UInt64(transferred), result1: timestamp,
         aux: transferred < message.bytes.count ? 1 : 0)
@@ -831,7 +869,8 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   /// queued datagrams keep the copy path so old input is never bypassed.
   private static func submitDatagramReceive(
     context ctx: C, worker: NetWorker, koid: UInt64,
-    spans: [(address: UInt64, length: Int)], sourceOut: UInt64?, port: UInt64, key: UInt64
+    spans: [(address: UInt64, length: Int)], sourceOut: UInt64?, port: UInt64, key: UInt64,
+    peek: Bool
   ) {
     let capacity = spans.reduce(0) { $0 + $1.length }
     func writeSource(_ bytes: [UInt8], port sourcePort: UInt16) {
@@ -856,8 +895,14 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       }
       return offset == payload.count
     }
-    let directToken = worker.registerDatagramReceive(
-      koid, capacity: capacity, write: writePayload)
+    // A peek cannot use the direct ring: input written straight into user
+    // memory has already been consumed from the mailbox, while Peek owes
+    // the same datagram to the next receive. It therefore uses the queued
+    // copy path even when no datagram is waiting yet.
+    let directToken =
+      peek
+      ? nil
+      : worker.registerDatagramReceive(koid, capacity: capacity, write: writePayload)
     worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
         if let directToken { _ = worker.withdrawDatagramReceive(koid, token: directToken) }
         ctx.postCompletion(
@@ -891,7 +936,10 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         return true
       }
       guard let mailbox = worker.pumpMailbox(koid), mailbox.count > 0 else { return false }
-      let message = worker.readMailboxMessage(koid)
+      let message =
+        peek
+        ? worker.peekMailboxMessage(koid)
+        : worker.readMailboxMessage(koid)
       guard let message else { return false }
       let transferred = min(capacity, message.bytes.count)
       var offset = 0
@@ -909,7 +957,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       writeSource(message.source, port: message.sourcePort)
       let truncated: UInt64 = transferred < message.bytes.count ? 1 : 0
       let timestamp: UInt64 = worker.receiveTimestamps(koid) ? message.receivedAt : 0
-      worker.noteDatagramReceived(koid, bytes: transferred)
+      if !peek { worker.noteDatagramReceived(koid, bytes: transferred) }
       ctx.postCompletion(
         port: port, key: key, error: 0, result0: UInt64(transferred), result1: timestamp,
         aux: truncated)
@@ -923,11 +971,11 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   private mutating func receiveFrom(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let count = words[2], flags = words[4]
     guard count >= 1, count <= 64, flags & ~3 == 0 else { return endpointCallError(1) }
-    if flags & 1 != 0 { return endpointCallError(10) }  // Peek: Unsupported
     guard count <= UInt64(Int.max / 24),
       let vector = context.copyIn(address: words[1], bytes: Int(count) * 24),
       let spans = decodeBufferVector(vector, count: Int(count))
     else { return endpointCallError(1) }
+    let peek = flags & 1 != 0
     let ctx = context
     let worker = ctx.worker
     let sourceOut = words[3], port = words[5], key = words[6]
@@ -935,13 +983,13 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       if case .raw? = worker.binding(of: koid) {
         Self.submitRawReceive(
           context: ctx, worker: worker, koid: koid, spans: spans, sourceOut: sourceOut,
-          port: port, key: key)
+          port: port, key: key, peek: peek)
         return CallResult()
       }
       guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
       Self.submitDatagramReceive(
         context: ctx, worker: worker, koid: koid, spans: spans, sourceOut: sourceOut,
-        port: port, key: key)
+        port: port, key: key, peek: peek)
       return CallResult()
     }
   }
@@ -1071,7 +1119,6 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   private mutating func receiveMany(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let count = words[2], flags = words[3]
     guard count >= 1, count <= 256, flags & ~3 == 0 else { return endpointCallError(1) }
-    if flags & 1 != 0 { return endpointCallError(10) }  // Peek: Unsupported
     guard count <= UInt64(Int.max / 56),
       let records = context.copyIn(address: words[1], bytes: Int(count) * 56)
     else { return endpointCallError(1) }
@@ -1090,6 +1137,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         ManyInbox(
           spans: spans, capacity: spans.reduce(0) { $0 + $1.length }, recordOffset: base))
     }
+    let peek = flags & 1 != 0
     let ctx = context
     let worker = ctx.worker
     let recordsAddress = words[1], port = words[4], key = words[5]
@@ -1102,7 +1150,12 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           guard let mailbox = worker.rawMailbox(koid), mailbox.count > 0 else { return false }
           var filled: UInt64 = 0
           for slot in slots {
-            guard let message = worker.readRawMessage(koid) else { break }
+            guard
+              let message =
+                peek
+                ? worker.peekRawMessage(koid, at: Int(filled))
+                : worker.readRawMessage(koid)
+            else { break }
             let transferred = min(slot.capacity, message.bytes.count)
             var offset = 0
             for span in slot.spans where span.length > 0 && offset < transferred {
@@ -1116,7 +1169,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
               }
               offset += n
             }
-            worker.noteRawReceived(koid, bytes: transferred)
+            if !peek { worker.noteRawReceived(koid, bytes: transferred) }
             var source = [UInt8](repeating: 0, count: 32)
             source[0] = message.source.count == 4 ? 0 : 1
             source[4] = UInt8(message.sourcePort & 0xff)
@@ -1149,7 +1202,12 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         guard let mailbox = worker.pumpMailbox(koid), mailbox.count > 0 else { return false }
         var filled: UInt64 = 0
         for slot in slots {
-          guard let message = worker.readMailboxMessage(koid) else { break }
+          guard
+            let message =
+              peek
+              ? worker.peekMailboxMessage(koid, at: Int(filled))
+              : worker.readMailboxMessage(koid)
+          else { break }
           let transferred = min(slot.capacity, message.bytes.count)
           var offset = 0
           for span in slot.spans where span.length > 0 && offset < transferred {
@@ -1163,7 +1221,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
             }
             offset += n
           }
-          worker.noteDatagramReceived(koid, bytes: transferred)
+          if !peek { worker.noteDatagramReceived(koid, bytes: transferred) }
           // record writeback: flags bit0 TRUNCATED @12, source @16, transferred @48.
           var source = [UInt8](repeating: 0, count: 32)
           source[0] = message.source.count == 4 ? 0 : 1
@@ -1456,11 +1514,12 @@ final class ReferencedDatagramSendState {
   var cancellationReported = false
 }
 
-/// The contiguous referenced path handles exactly one nonempty Buffer.
-/// Empty vectors and multi-vector gather remain copy-mode in this slice.
-func singleNonemptySpan(_ spans: [(address: UInt64, length: Int)]) -> (address: UInt64, length: Int)? {
+/// Nonempty payload spans in wire order. An all-empty vector stays on the
+/// copy path because it has no pages worth pinning; one or more nonempty
+/// spans can use grouped zero-copy when the composition pins vectors.
+func nonemptySpans(_ spans: [(address: UInt64, length: Int)]) -> [(address: UInt64, length: Int)]? {
   let nonempty = spans.filter { $0.length > 0 }
-  return nonempty.count == 1 ? nonempty[0] : nil
+  return nonempty.isEmpty ? nil : nonempty
 }
 
 private struct ManyOutgoing {

@@ -24,6 +24,10 @@ public enum ReceiveResult: Equatable {
 func addressMatches(_ bytes: [UInt8], _ at: Int, _ width: Int, _ bound: [UInt8]) -> Bool {
   if bound.count == 0 { return true }
   if bound.count != width { return false }
+  // The family unspecified address is a wildcard socket binding. It is not
+  // a wire address: output paths resolve it against interface inventory
+  // before encoding, but input demux matches every local destination.
+  if bound.allSatisfy({ $0 == 0 }) { return true }
   for i in 0..<width { if bound[i] != bytes[at + i] { return false } }
   return true
 }

@@ -50,6 +50,11 @@ public struct InterfaceTxQueue: ~Copyable {
   private let packets: UnsafeMutableBufferPointer<TxSlot>, flows: UnsafeMutableBufferPointer<TxFlow>
   public private(set) var epoch: UInt64 = 1, phase: InterfacePhase = .running
   private var issued: UInt64 = 0, virtualTime: UInt64 = 0
+  /// Earliest notBefore among unpublished FIFO heads, maintained where the
+  /// existing enqueue/dispatch scans already mutate those heads. Querying it
+  /// is constant-time: a runtime wake-up question must not scan the flow slab
+  /// once per pass in addition to the scheduler's per-packet work.
+  private var earliestWaiting: UInt64?
 
   public init(
     packets: UnsafeMutableBufferPointer<TxSlot>, flows: UnsafeMutableBufferPointer<TxFlow>
@@ -88,11 +93,21 @@ public struct InterfaceTxQueue: ~Copyable {
     packets[i].pin = token
     packets[i].finish = flows[f].finish
     packets[i].owner = f
+    let becomesHead = flows[f].head < 0
     if flows[f].tail >= 0 { packets[flows[f].tail].next = i } else { flows[f].head = i }
+    if becomesHead {
+      earliestWaiting = earliestWaiting.map { min($0, p.notBefore) } ?? p.notBefore
+    }
     flows[f].tail = i
     flows[f].retained += 1
     return issued
   }
+
+  /// Earliest departure time among unpublished per-flow heads, or nil when
+  /// nothing waits. Only FIFO heads can become eligible, so later queued
+  /// packets need no scan. The runtime uses this as a wake deadline; a paced
+  /// packet must never depend on unrelated traffic to leave the interface.
+  public func nextDeparture() -> UInt64? { earliestWaiting }
 
   /// publish maps this pin into the current domain and commits its descriptor
   /// atomically; false means nothing was published (including ring-full).
@@ -108,9 +123,27 @@ public struct InterfaceTxQueue: ~Copyable {
   ) -> Bool {
     guard phase == .running else { return false }
     var chosen = -1
+    var waiting: UInt64?
+    var waitingCount = 0
+    var nextWaitingAfterMinimum: UInt64?
     for f in flows {
       let i = f.head
-      guard i >= 0, let p = packets[i].request, p.notBefore <= now else { continue }
+      guard i >= 0, let p = packets[i].request else { continue }
+      if let minimum = waiting {
+        if p.notBefore < minimum {
+          nextWaitingAfterMinimum = minimum
+          waiting = p.notBefore
+          waitingCount = 1
+        } else if p.notBefore == minimum {
+          waitingCount += 1
+        } else {
+          nextWaitingAfterMinimum = nextWaitingAfterMinimum.map { min($0, p.notBefore) } ?? p.notBefore
+        }
+      } else {
+        waiting = p.notBefore
+        waitingCount = 1
+      }
+      guard p.notBefore <= now else { continue }
       if chosen >= 0, let old = packets[chosen].request {
         if congested && old.background != p.background {
           if p.background { continue }
@@ -122,6 +155,10 @@ public struct InterfaceTxQueue: ~Copyable {
       }
       chosen = i
     }
+    // This scan already visits every head to choose the next packet. Keep
+    // the wake cache exact here rather than adding a second slab walk when
+    // composition asks when it must run again.
+    earliestWaiting = waiting
     guard chosen >= 0, let p = packets[chosen].request,
       publish(epoch, packets[chosen].key, packets[chosen].pin, p.bytes)
     else { return false }
@@ -129,6 +166,21 @@ public struct InterfaceTxQueue: ~Copyable {
     virtualTime = max(virtualTime, packets[chosen].finish)
     flows[f].head = packets[chosen].next
     if flows[f].head < 0 { flows[f].tail = -1 }
+    // The pre-dispatch scan included the packet just published. Remove its
+    // head key and install the next FIFO head's key, using the scan's second
+    // minimum when it was the sole earliest head. Thus nextDeparture stays
+    // exact even for a caller that dispatches once instead of draining to
+    // an empty/failed scan.
+    var remainingWaiting: UInt64?
+    if p.notBefore == waiting && waitingCount == 1 {
+      remainingWaiting = nextWaitingAfterMinimum
+    } else {
+      remainingWaiting = waiting
+    }
+    if flows[f].head >= 0, let next = packets[flows[f].head].request {
+      remainingWaiting = remainingWaiting.map { min($0, next.notBefore) } ?? next.notBefore
+    }
+    earliestWaiting = remainingWaiting
     packets[chosen].wireQueue = wireQueue
     packets[chosen].published = true
     packets[chosen].next = -1
@@ -214,6 +266,7 @@ public struct InterfaceTxQueue: ~Copyable {
       finish(i, removed ? .deviceRemoved : .inFlightLost, retire)
     }
     if removed {
+      earliestWaiting = nil
       phase = .removed
     } else {
       epoch += 1

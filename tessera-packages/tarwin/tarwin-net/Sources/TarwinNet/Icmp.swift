@@ -76,17 +76,62 @@ private func icmpOriginalV4(_ b: [UInt8], _ at: Int, _ limit: Int)
   return (proto, src, dst, UInt16(word(b, at + ihl)), UInt16(word(b, at + ihl + 2)))
 }
 
+/// Structurally locate the transport header of the IPv6 packet embedded in
+/// an ICMP error. Unlike receive-path validation this is not an acceptance
+/// decision: the embedded bytes are evidence about a packet we previously
+/// sent, and ICMP errors intentionally carry only a prefix of it. Option
+/// semantics and unknown-option action bits therefore do not matter here;
+/// only lengths that make the transport offset unrecoverable do.
+private func icmpEmbeddedTransportV6(_ b: [UInt8], _ at: Int, _ limit: Int)
+  -> (proto: UInt8, offset: Int)?
+{
+  guard limit - at >= 40, b[at] >> 4 == 6 else { return nil }
+  let declaredEnd = at + 40 + Int(word(b, at + 4))
+  var proto = b[at + 6]
+  var start = at + 40
+  while proto == 0 || proto == 43 || proto == 60 {
+    guard limit - start >= 2 else { return nil }
+    let after = start + (Int(b[start + 1]) + 1) * 8
+    // A prefix may be shorter than the whole packet, but a header claiming
+    // bytes beyond the payload's declared end is malformed rather than
+    // merely truncated.
+    guard after <= limit, after <= declaredEnd else { return nil }
+    proto = b[start]
+    start = after
+  }
+  if proto == 44 {
+    guard limit - start >= 8, start + 8 <= declaredEnd else { return nil }
+    let field = word(b, start + 2)
+    // A non-first fragment does not carry the transport header, but its
+    // fragment header still names the fragmented datagram's upper-layer
+    // protocol. Use `limit` as an impossible transport offset for that case:
+    // protocol evidence survives without misreading fragment bytes as ports.
+    return (b[start], field & 0xfff8 == 0 ? start + 8 : limit)
+  }
+  if proto == 59 { return nil }
+  return (proto, start)
+}
+
 private func icmpOriginalV6(_ b: [UInt8], _ at: Int, _ limit: Int)
   -> (UInt8, [UInt8], [UInt8], UInt16?, UInt16?)?
 {
   guard limit - at >= 40, b[at] >> 4 == 6 else { return nil }
-  let proto = b[at + 6]
+  var proto = b[at + 6]
+  var transport = at + 40
+  if let scanned = icmpEmbeddedTransportV6(b, at, limit) {
+    proto = scanned.proto
+    transport = scanned.offset
+  } else if proto == 0 || proto == 43 || proto == 44 || proto == 60 {
+    // Extension bytes are present but incomplete or unrecoverable. Addresses
+    // remain useful error evidence even though ports cannot be attributed.
+    transport = limit
+  }
   let src = Array(b[(at + 8)..<(at + 24)])
   let dst = Array(b[(at + 24)..<(at + 40)])
-  guard proto == 6 || proto == 17, limit - at >= 44 else {
+  guard proto == 6 || proto == 17, limit - transport >= 4 else {
     return (proto, src, dst, nil, nil)
   }
-  return (proto, src, dst, UInt16(word(b, at + 40)), UInt16(word(b, at + 42)))
+  return (proto, src, dst, UInt16(word(b, transport)), UInt16(word(b, transport + 2)))
 }
 
 /// Decode an ICMP error message handed in as the bare ICMP body (type at

@@ -334,6 +334,13 @@ public struct MpPipe {
     readable.removeFirst(n)
     return out
   }
+  /// The same ordered prefix without consuming it. Endpoint Peek must be
+  /// exact for multipath streams too: retransmitted or cross-subflow bytes
+  /// are already reassembled once here, so copying the prefix cannot affect
+  /// the data acknowledgment or a later ordinary read.
+  public func peek(upTo limit: Int) -> [UInt8] {
+    Array(readable.prefix(min(limit, readable.count)))
+  }
   public var readableBytes: Int { readable.count }
   public var finished: Bool { finDelivered }
 

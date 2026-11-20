@@ -219,8 +219,21 @@ public final class UdpMailbox: EndpointPayload {
     permit: (UInt64, UInt32, [UInt8]) -> Bool, looped: Bool = false,
     checksumValidated: Bool = false
   ) -> DatagramAdmission {
+    guard case .accepted(let d) = decodeUdp(ip, checksumValidated: checksumValidated)
+    else { return .ignored }
+    return inputAccepted(
+      ip, datagram: d, interface: interface, epoch: epoch, at: now,
+      permit: permit, looped: looped)
+  }
+
+  /// Admission with wire decode already performed by the demux owner. The
+  /// network pump uses this fast path so a replicated multicast packet is
+  /// checksummed once rather than once per candidate endpoint.
+  func inputAccepted(
+    _ ip: [UInt8], datagram d: Datagram, interface: UInt32, epoch: UInt64, at now: UInt64,
+    permit: (UInt64, UInt32, [UInt8]) -> Bool, looped: Bool = false
+  ) -> DatagramAdmission {
     guard !closed, self.interface == interface, self.epoch == epoch,
-      case .accepted(let d) = decodeUdp(ip, checksumValidated: checksumValidated),
       binding.matches(d, ip, UInt64(interface))
     else { return .ignored }
     // IP_MULTICAST_LOOP enforcement: a looped multicast copy whose source

@@ -2,8 +2,10 @@
 /// packet counters. Wire bit layout: AE is the low bit of TCP header byte
 /// 12 (the former NS flag), CWR is 0x80 and ECE is 0x40 of byte 13. The
 /// 3-bit ACE field reads (AE << 2) | (CWR << 1) | ECE on segments with
-/// SYN=0 after negotiation. The AccECN byte-counter TCP option is not yet
-/// implemented; feedback here is per-packet exact, per-byte approximate.
+/// SYN=0 after negotiation. The kinds-172/174 byte-counter TCP option is
+/// implemented below; the ACE field remains the per-packet feedback path
+/// while byte counters disambiguate per-byte marking where option space
+/// carries them.
 
 public enum IpEcn: UInt8, Equatable {
   case notEct = 0

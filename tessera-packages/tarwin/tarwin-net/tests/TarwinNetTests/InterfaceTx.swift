@@ -56,4 +56,36 @@ final class InterfaceTxTests: XCTestCase {
       }
     }
   }
+
+  func testNextDepartureTracksFifoHeadsWithoutAnExtraScan() {
+    withUnsafeTemporaryAllocation(of: TxSlot.self, capacity: 4) { slots in
+      withUnsafeTemporaryAllocation(of: TxFlow.self, capacity: 3) { flows in
+        slots.initialize(repeating: TxSlot())
+        flows.initialize(repeating: TxFlow())
+        defer {
+          slots.deinitialize()
+          flows.deinitialize()
+        }
+        var q = InterfaceTxQueue(packets: slots, flows: flows)
+        let pin: (UInt64, UInt64, UInt64, UInt32) -> UInt64 = { _, m, _, _ in m }
+        func packet(_ flow: UInt64, _ memory: UInt64, _ notBefore: UInt64) -> TxPacket {
+          TxPacket(
+            process: 1, flow: flow, memory: memory, offset: 0, bytes: 100,
+            notBefore: notBefore, background: false)
+        }
+        XCTAssertNil(q.nextDeparture())
+        XCTAssertNotEqual(q.enqueue(packet(2, 11, 50), allowed: { _, _ in true }, pin: pin), 0)
+        XCTAssertEqual(q.nextDeparture(), 50)
+        XCTAssertNotEqual(q.enqueue(packet(1, 12, 100), allowed: { _, _ in true }, pin: pin), 0)
+        XCTAssertEqual(q.nextDeparture(), 50)
+        // A later packet in the same FIFO is not a head yet, even when its
+        // caller supplied an earlier time. It becomes visible exactly when
+        // the preceding head publishes.
+        XCTAssertNotEqual(q.enqueue(packet(2, 13, 75), allowed: { _, _ in true }, pin: pin), 0)
+        XCTAssertEqual(q.nextDeparture(), 50)
+        XCTAssertTrue(q.dispatch(now: 50, congested: false) { _, _, _, _ in true })
+        XCTAssertEqual(q.nextDeparture(), 75)
+      }
+    }
+  }
 }

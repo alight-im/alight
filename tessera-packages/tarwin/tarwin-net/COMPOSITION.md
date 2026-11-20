@@ -78,12 +78,14 @@ ICMPv6-ND (`Neighbors`) sits beside this chain as before.
 
 1. ~~Interface object + loopback + offload capability struct~~ LANDED:
    `NetInterface` (object model, epochs, lifetimes, stats, loopback kind) in
-   NetInterface.swift. The loopback packet path itself belongs to the
-   pump/timer runtime — loopback transmit is input reinjection, which needs
-   the step-2 demux to exist.
+   NetInterface.swift. Loopback composition carries the same bounded
+   departure-time/fair-queue transmit object as a ring-backed interface;
+   its drain is input reinjection in the serialized pass, never an unqueued
+   bypass. Driverless loopback registrations declare no hardware offloads.
 2. Pump/timer runtime + pacing enforcement (unblocks BBRv3 wiring) —
    IN PROGRESS: TimerQueue (deadline registry), ConnectionTable (noncopyable
-   connection slab, generation-checked ids), NetPump (paced egress: all
+   connection slab, generation-checked ids, exact-tuple hash demux and
+   constant-time slot recycling), NetPump (paced egress: all
    emission — connect/write/finish/pump — routes through one pacer;
    timer-driven cycles; reversed-tuple input demux) landed.
    Done since: control-law rate computation feeds setRate through rearm;

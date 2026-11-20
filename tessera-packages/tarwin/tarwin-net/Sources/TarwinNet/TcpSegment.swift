@@ -36,7 +36,8 @@ public struct TcpSegment {
 }
 private func tcpLong(_ b: [UInt8], _ at: Int) -> UInt32 { word(b, at) << 16 | word(b, at + 2) }
 /// Complete IP packet, without Ethernet. No checksum-offload exemption:
-/// fragments, IP options and IPv6 extension headers require earlier processing.
+/// fragments require earlier reassembly, while IPv4 options and the
+/// supported IPv6 extension-header chain are validated and skipped here.
 /// `checksumValidated` is the driver's receive-offload report (Tarwin §21.4
 /// checksum bit): when the hardware already proved the TCP checksum, the
 /// software verification step is the work the offload exists to save and is
@@ -50,19 +51,20 @@ public func tcpSegment(_ b: [UInt8], checksumValidated: Bool = false) -> TcpSegm
   let end: Int
   let width: Int
   let family: IpFamily
-  if b[0] == 0x45 {
-    guard b.count >= 40, b[9] == 6, word(b, 6) & 0xbfff == 0, sumBytes(b, 0, 20, 0) == 0xffff else {
-      return nil
-    }
-    ip = 20
-    end = Int(word(b, 2))
+  if b[0] >> 4 == 4 {
+    guard case .unfragmented(let headerLength, let totalLength) = parseIpv4Packet(b), b[9] == 6
+    else { return nil }
+    ip = headerLength
+    end = totalLength
     start = 12
     width = 4
     family = .v4
   } else if b[0] >> 4 == 6 {
-    guard b.count >= 60, b[6] == 6 else { return nil }
-    ip = 40
-    end = 40 + Int(word(b, 4))
+    guard case .transport(let proto, let offset, let payloadEnd) = parseIpv6Chain(b),
+      proto == 6
+    else { return nil }
+    ip = offset
+    end = payloadEnd
     start = 8
     width = 16
     family = .v6
