@@ -83,6 +83,8 @@ public struct JobSlot {
   fileprivate var cpuWindowActive = false
   fileprivate var cpuWindowStart: UInt64 = 0
   fileprivate var cpuUsedInWindow: UInt64 = 0
+  fileprivate var realtimeUsedPpb: UInt64 = 0
+  fileprivate var exceptionChannel: UInt64 = 0
 
   public init() {}
 }
@@ -307,6 +309,112 @@ public struct JobTable: ~Copyable {
       return true
     }) else { return nil }
     return result
+  }
+
+  /// Aggregate realtime reservation beneath this job, including all descendant
+  /// jobs. The scheduler's cluster ledger owns cluster utilization; this is
+  /// the matching job-side total whose inherited ceilings it cannot see.
+  public func realtimeUsedPpb(for job: UInt64) -> UInt64? {
+    guard let i = index(of: job), live(i) else { return nil }
+    return slots[i].realtimeUsedPpb
+  }
+
+  private func realtimeChainAllows(_ job: UInt64, request: UInt64, remove: Bool) -> Bool {
+    ancestors(of: job) { i in
+      guard let policy = slots[i].policy else { return false }
+      if remove { return slots[i].realtimeUsedPpb >= request }
+      return slots[i].realtimeUsedPpb <= policy.realtimeLimitPpb
+        && request <= policy.realtimeLimitPpb - slots[i].realtimeUsedPpb
+    }
+  }
+
+  /// Atomically charge one deadline reservation to the owning job and every
+  /// ancestor. Failure changes no counter.
+  @discardableResult
+  public mutating func reserveRealtime(in job: UInt64, request: UInt64) -> Bool {
+    guard request != 0, request <= 1_000_000_000, contains(job),
+      realtimeChainAllows(job, request: request, remove: false)
+    else { return false }
+    _ = ancestors(of: job) { i in
+      slots[i].realtimeUsedPpb += request
+      return true
+    }
+    return true
+  }
+
+  /// Release exactly the chain charged by reserveRealtime. Releasing more
+  /// than any ancestor holds fails closed without a partial debit.
+  @discardableResult
+  public mutating func releaseRealtime(in job: UInt64, request: UInt64) -> Bool {
+    guard request != 0, contains(job),
+      realtimeChainAllows(job, request: request, remove: true)
+    else { return false }
+    _ = ancestors(of: job) { i in
+      slots[i].realtimeUsedPpb -= request
+      return true
+    }
+    return true
+  }
+
+  private func realtimeReplacementAllows(
+    _ job: UInt64, removing: UInt64, adding: UInt64
+  ) -> Bool {
+    ancestors(of: job) { i in
+      guard let policy = slots[i].policy, slots[i].realtimeUsedPpb >= removing else { return false }
+      let afterRemoval = slots[i].realtimeUsedPpb - removing
+      return afterRemoval <= policy.realtimeLimitPpb
+        && adding <= policy.realtimeLimitPpb - afterRemoval
+    }
+  }
+
+  /// Atomically replace one reservation along the owning job and every
+  /// ancestor. Validation happens before any counter changes, so a failed
+  /// replacement leaves the old charge exact rather than half-debited.
+  @discardableResult
+  public mutating func replaceRealtime(
+    in job: UInt64, old: UInt64, with request: UInt64
+  ) -> Bool {
+    guard old != 0, request != 0, request <= 1_000_000_000, contains(job),
+      realtimeReplacementAllows(job, removing: old, adding: request)
+    else { return false }
+    _ = ancestors(of: job) { i in
+      slots[i].realtimeUsedPpb -= old
+      slots[i].realtimeUsedPpb += request
+      return true
+    }
+    return true
+  }
+
+  /// Install or clear the channel that receives otherwise-unhandled exceptions
+  /// for this job. Rights validation belongs to the syscall surface.
+  @discardableResult
+  public mutating func setExceptionChannel(of job: UInt64, to channel: UInt64) -> Bool {
+    guard let i = index(of: job), live(i) else { return false }
+    slots[i].exceptionChannel = channel
+    return true
+  }
+
+  /// Collect nonzero job exception channels nearest-first, starting with the
+  /// process's owning job. `output` must have room for the whole chain; failure
+  /// writes no partial prefix that routing could mistake for complete fallback.
+  public func exceptionChannelChain(
+    of job: UInt64, into output: UnsafeMutableBufferPointer<UInt64>
+  ) -> Int? {
+    guard contains(job) else { return nil }
+    var depth = 0
+    guard ancestors(of: job, body: { _ in
+      depth += 1
+      return true
+    }), depth <= output.count else { return nil }
+    var count = 0
+    guard ancestors(of: job, body: { i in
+      if slots[i].exceptionChannel != 0 {
+        output[count] = slots[i].exceptionChannel
+        count += 1
+      }
+      return true
+    }) else { return nil }
+    return count
   }
 
   public func allowsIOPriority(in job: UInt64, priority: UInt8) -> Bool {
