@@ -11,14 +11,14 @@ private func identity() -> ProcessIdentity {
   ProcessIdentity(application: 7, process: 8, team: 9, signingSource: .tessera, developerMode: false)
 }
 
-private func launchContract(_ isa: TaskISA, channel: UInt64 = 55) -> ProcessLaunchContract {
+private func launchContract(_ isa: TaskISA, channel: UInt64 = 55, features: UInt64 = 0) -> ProcessLaunchContract {
   let range = SyscallRange(first: 1, last: 200)!
   return ProcessLaunchContract(
     isa: isa, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
     keys: keys(), memoryTagging: .disabled, vscale: 0, syscallRange: range,
     bootstrapChannel: channel, startupHandles: 2,
     launchResource: 77, addressSpace: 61, handleTable: 62,
-    processHandle: 63, launcherChannel: 64)!
+    processHandle: 63, launcherChannel: 64, requiredIsaFeatures: features)!
 }
 
 private func entryImage(_ isa: TaskISA) -> [UInt8] {
@@ -289,6 +289,12 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     userGuardBytes: good.userGuardBytes, userGuardBelow: true, shadowStackBytes: good.shadowStackBytes,
     shadowGuardBelow: true, shadowGuardAbove: true, kernelStackBytes: good.kernelStackBytes,
     kernelGuardBelow: true, kernelShadowStackBytes: 0) == nil)
+}
+
+@Test func launchRecordsRequiredIsaFeaturesForPlacementConfinement() throws {
+  #expect(launchContract(.aarch64).requiredIsaFeatures == 0)
+  #expect(launchContract(.x64, features: 0x21).requiredIsaFeatures == 0x21)
+  #expect(launchContract(.rv64, features: .max).requiredIsaFeatures == .max)
 }
 
 @Test func jobRealtimeCapIsInheritedAndTightestWins() throws {
