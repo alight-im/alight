@@ -22,7 +22,7 @@ let package = Package(
         .product(name: "TarwinBoot", package: "tarwin-boot"),
       ],
       resources: [
-        .copy("acvp-43.json"), .copy("SignedAArch64"), .copy("SignedX64"), .copy("InteropW1"),
+        .copy("acvp-43.json"), .copy("SignedAArch64"), .copy("SignedX64"), .copy("RSAChain.json"), .copy("RSAMatrix.json"), .copy("RSAPSSVector.json"), .copy("RSA8192Chain.json"), .copy("ECDSAMatrix.json"), .copy("MixedChain.json"), .copy("InteropW1"),
         .copy("SystemRootCorpus"),
       ],
       linkerSettings: [.linkedLibrary("crypto", .when(platforms: [.linux]))]),
