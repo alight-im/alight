@@ -4,6 +4,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+"$root/tarwin-arch-aarch64/tests/check-entry-assembly.sh"
 for pkg in kcore tarboot tarwin-boot tarwin-arch-aarch64 tarwin-arch-x64 tarwin-arch-rv64 tarwin-mm tarwin-time; do
     swift test --package-path "$root/$pkg" --scratch-path "$out/host-$pkg"
 done

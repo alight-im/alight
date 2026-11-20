@@ -25,6 +25,31 @@ import Testing
   #expect(s.fpcr == 0 && s.fpsr == 0 && s.gpr[0] == 7)
   for i in 1..<31 { #expect(s.gpr[i] == 0) }
   for i in 0..<64 { #expect(s.vectorHalves[i] == 0) }
+
+  let frame = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: ArmTrapLayout.size + 16, alignment: 16)
+  defer { frame.deallocate() }
+  frame[ArmTrapLayout.size] = 0xa5
+  #expect(s.writeTrapFrame(into: frame))
+  #expect(frame[ArmTrapLayout.size] == 0xa5)
+  let frameBase = try #require(frame.baseAddress)
+  #expect(frameBase.load(fromByteOffset: 0, as: UInt64.self) == 7)
+  #expect(frameBase.load(fromByteOffset: 8, as: UInt64.self) == 0)
+  #expect(frameBase.load(fromByteOffset: ArmTrapLayout.sp, as: UInt64.self) == top)
+  #expect(frameBase.load(fromByteOffset: ArmTrapLayout.elr, as: UInt64.self) == code+16)
+  #expect(frameBase.load(fromByteOffset: ArmTrapLayout.spsr, as: UInt64.self) == 0)
+  #expect(frameBase.load(fromByteOffset: ArmTrapLayout.esr, as: UInt64.self) == 0)
+  #expect(frameBase.load(fromByteOffset: ArmTrapLayout.tpidr, as: UInt64.self) == tcb)
+  #expect(frameBase.load(fromByteOffset: ArmTrapLayout.fpcr, as: UInt64.self) == 0)
+  #expect(frameBase.load(fromByteOffset: ArmTrapLayout.fpsr, as: UInt64.self) == 0)
+  #expect(frameBase.load(fromByteOffset: ArmTrapLayout.vectors, as: UInt64.self) == 0)
+  let short = UnsafeMutableRawBufferPointer(
+    start: frameBase, count: ArmTrapLayout.size - 1)
+  #expect(!s.writeTrapFrame(into: short))
+  let unaligned = UnsafeMutableRawBufferPointer(
+    start: frameBase + 1, count: ArmTrapLayout.size)
+  #expect(!s.writeTrapFrame(into: unaligned))
+
   #expect(state(0, code+16, stack, tcb) == nil)
   #expect(state(7, code, stack, tcb) == nil)
   #expect(state(7, code+4, stack, tcb) == nil)
