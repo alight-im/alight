@@ -101,6 +101,11 @@ tarwin_rv64_kernel_entry:
        machine state. */
     li t0, 0x6600
     csrs sstatus, t0
+    /* User-mode landing pads and shadow stacks are active for every user
+       transition from this hart (senvcfg LPE|SSE; WARL, inert where firmware
+       has not delegated the feature). */
+    li t0, 0xc
+    csrs senvcfg, t0
     csrr t0, satp
     bnez t0, tarwin_rv64_bad_boot
     la sp, tarwin_rv64_boot_stack_top
@@ -116,6 +121,73 @@ tarwin_rv64_kernel_entry:
 tarwin_rv64_bad_boot:
 0:  wfi
     j 0b
+
+/* Secondary-hart entry through SBI HSM hart_start (Tarwin §6.7).  The
+ * composition passes this symbol's physical address as start_addr and the
+ * physical address of one 64-byte-aligned boot block as opaque.  HSM enters
+ * in S-mode with a0 the hart identifier, a1 the opaque value, interrupts
+ * masked and satp bare.
+ *
+ * Boot block layout (qwords, physical addressing; decision AR-027):
+ *   0  satp value for the kernel secondary root in its active Sv48/Sv57 mode
+ *   8  this hart's kernel-virtual boot stack top, 16-byte aligned
+ *   16 this hart's kernel-virtual per-CPU block base
+ *   24 kernel-virtual secondary bootstrap entry, noreturn, a0 = hart id
+ *   32 expected vlenb, or zero when the composition checks uniformity itself
+ *
+ * The secondary root MUST identity-map the pages holding this veneer and the
+ * boot block: instruction fetches between the satp write and the final
+ * virtual jump execute at their physical addresses.  Every other mapping is
+ * the kernel's ordinary higher half.  Security state comes first exactly as
+ * on the boot hart — no kernel code may run on this hart before eager FP /
+ * vector state and the user-mode control-flow-integrity enables are in
+ * effect.
+ */
+.balign 16
+.globl tarwin_rv64_secondary_entry
+.type tarwin_rv64_secondary_entry,@function
+tarwin_rv64_secondary_entry:
+    lpad 0
+    csrw sie, zero
+    csrw sip, zero
+    li t0, 0x6600
+    csrs sstatus, t0
+    /* senvcfg LPE|SSE: user landing pads and shadow stacks are active for
+       every future user transition from this hart.  xenvcfg fields are WARL,
+       so the write is inert where firmware has not delegated the feature;
+       supervisor-mode CFI itself is platform-contract firmware state. */
+    li t0, 0xc
+    csrs senvcfg, t0
+    csrr t0, satp
+    bnez t0, tarwin_rv64_bad_boot
+    beqz a1, tarwin_rv64_bad_boot
+    andi t0, a1, 63
+    bnez t0, tarwin_rv64_bad_boot
+    mv t3, a0                      /* hart id survives the translation switch */
+    ld t0, 0(a1)                   /* satp value */
+    ld t1, 8(a1)                   /* kernel-virtual boot stack top */
+    ld t2, 16(a1)                  /* kernel-virtual per-CPU base */
+    ld t4, 24(a1)                  /* kernel-virtual bootstrap entry */
+    ld t5, 32(a1)                  /* expected vlenb, zero unchecked */
+    beqz t0, tarwin_rv64_bad_boot  /* a bare root can never be the kernel's */
+    beqz t1, tarwin_rv64_bad_boot
+    beqz t2, tarwin_rv64_bad_boot
+    beqz t4, tarwin_rv64_bad_boot
+    andi t6, t1, 15
+    bnez t6, tarwin_rv64_bad_boot
+    beqz t5, 1f
+    csrr t6, vlenb
+    bne t6, t5, tarwin_rv64_bad_boot  /* heterogeneous VLEN is terminal */
+1:
+    csrw satp, t0
+    sfence.vma
+    /* Identity-mapped tail: registers alone carry the kernel-virtual state. */
+    mv sp, t1
+    mv fp, zero
+    mv tp, t2
+    csrw sscratch, zero
+    mv a0, t3
+    jr t4
 
 /* context_init(context, stackTop, entry, argument, initialShadowSP)
  * The vector extension is mandatory in rv64.base, so the context has a
