@@ -278,3 +278,121 @@ private func probeHitIs(_ actual: ProbeHitResult, _ expected: ProbeHitResult) ->
   #expect(unpinned == [1001])
   #expect(attachment.image == 0)
 }
+
+@Test func probeMapPinsAreHeldAcrossExecutionUntilAfterHookDrain() {
+  // Section 27.2 makes probe maps the probe's only mutable state. The objects
+  // behind those declared maps therefore have exactly the attachment's
+  // lifetime: pinned before publication, never released while the hook can
+  // still run, and released only after drainage has quiesced executions.
+  let shape = ProbeMapShape(kind: .arrayMap, capacity: 2, elementSize: 8)
+  let request = ProbeAttachmentRequest(
+    module: 4, hookToken: 5, hook: .audit, declaredHook: .audit,
+    worstCaseCost: 7, mapCount: 2, cpus: 1, byteQuota: 32)
+  func declared(_ index: UInt64) -> ProbeMapShape? { index < 2 ? shape : nil }
+  func objects(_ index: UInt64) -> ProbeMapObject? {
+    index < 2 ? ProbeMapObject(object: 30 + index, shape: shape) : nil
+  }
+
+  var liveMapPins: [UInt64] = []
+  var events: [String] = []
+  var attachment = ProbeAttachment()
+  let attached = attachment.attach(
+    true, request, declared, objects,
+    { object in
+      let token = object + 100
+      liveMapPins.append(token)
+      events.append("pin-map-\(token)")
+      return token
+    },
+    { token in
+      liveMapPins.removeAll { $0 == token }
+      events.append("unpin-map-\(token)")
+    },
+    { _, _ in 42 },
+    { _, _ in true },
+    { token in events.append("unpin-image-\(token)") })
+  let firstMap = attachment.pinnedMap(0)
+  let secondMap = attachment.pinnedMap(1)
+  let mapCount = attachment.mapPinCount
+  #expect(attached)
+  #expect(firstMap == 130)
+  #expect(secondMap == 131)
+  #expect(mapCount == 2)
+  #expect(liveMapPins == [130, 131])
+
+  // A failed drain is not a detach: neither the image nor either map pin may
+  // be released while a hook execution can still be in flight.
+  let failedDrain = attachment.detach(
+    { _, _ in false },
+    { token in events.append("unpin-image-\(token)") },
+    { token in
+      liveMapPins.removeAll { $0 == token }
+      events.append("unpin-map-\(token)")
+    })
+  let pinsAfterFailedDrain = liveMapPins
+  let imageAfterFailedDrain = attachment.image
+  #expect(!failedDrain)
+  #expect(pinsAfterFailedDrain == [130, 131])
+  #expect(imageAfterFailedDrain == 42)
+
+  let drained = attachment.detach(
+    { token, image in
+      events.append("drain-\(token)-\(image)")
+      return true
+    },
+    { token in events.append("unpin-image-\(token)") },
+    { token in
+      liveMapPins.removeAll { $0 == token }
+      events.append("unpin-map-\(token)")
+    })
+  let pinsAfterDrain = liveMapPins
+  let mapCountAfterDrain = attachment.mapPinCount
+  let firstMapAfterDrain = attachment.pinnedMap(0)
+  #expect(drained)
+  #expect(pinsAfterDrain.isEmpty)
+  #expect(mapCountAfterDrain == 0)
+  #expect(firstMapAfterDrain == 0)
+  let drainIndex = events.firstIndex(of: "drain-5-42")
+  let firstMapUnpinIndex = events.firstIndex(of: "unpin-map-130")
+  let secondMapUnpinIndex = events.firstIndex(of: "unpin-map-131")
+  #expect(events.prefix(2).elementsEqual(["pin-map-130", "pin-map-131"]))
+  #expect(drainIndex != nil)
+  #expect(firstMapUnpinIndex != nil)
+  #expect(secondMapUnpinIndex != nil)
+  if let drainIndex, let firstMapUnpinIndex, let secondMapUnpinIndex {
+    #expect(drainIndex < firstMapUnpinIndex)
+    #expect(drainIndex < secondMapUnpinIndex)
+  }
+}
+
+@Test func probeMapPinsRollBackWhenPublicationFails() {
+  // Attachment is atomic across the image and every declared map: a hook that
+  // cannot publish must not leak one pin even though map pinning succeeded.
+  let shape = ProbeMapShape(kind: .arrayMap, capacity: 1, elementSize: 8)
+  let request = ProbeAttachmentRequest(
+    module: 4, hookToken: 5, hook: .audit, declaredHook: .audit,
+    worstCaseCost: 7, mapCount: 1, cpus: 1, byteQuota: 8)
+  var liveMapPins: [UInt64] = []
+  var imageUnpins: [UInt64] = []
+  var attachment = ProbeAttachment()
+  let attached = attachment.attach(
+    true, request,
+    { index in index == 0 ? shape : nil },
+    { index in index == 0 ? ProbeMapObject(object: 30, shape: shape) : nil },
+    { object in
+      let token = object + 100
+      liveMapPins.append(token)
+      return token
+    },
+    { token in liveMapPins.removeAll { $0 == token } },
+    { _, _ in 42 },
+    { _, _ in false },
+    { token in imageUnpins.append(token) })
+  let imageAfterFailure = attachment.image
+  let mapCountAfterFailure = attachment.mapPinCount
+  #expect(!attached)
+  #expect(liveMapPins.isEmpty)
+  #expect(imageUnpins == [42])
+  #expect(imageAfterFailure == 0)
+  #expect(mapCountAfterFailure == 0)
+}
