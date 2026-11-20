@@ -19,6 +19,19 @@ public protocol ObjectWaitParkContext: ObjectWaitContext {
   func park(_ ticket: SleepTicket) -> WaitEnd
 }
 
+/// Wake synchronous Object.wait sleepers after a signal update. Call this from
+/// the same serialized object notification path that delivers waitAsync
+/// observers, after the object's new signal word is visible. It returns the
+/// number of tickets made ready; waiters for disjoint signal bits stay queued.
+public func wakeObjectWaiters(
+  _ queue: UnsafePointer<AddressQueue>, object: UnsafePointer<ObjectHeader>,
+  change: (AddressChange) -> Void
+) -> UInt32 {
+  queue.pointee.wakeObject(
+    WaitAddress(frame: object.pointee.koid, offset: 0), signals: object.pointee.signals,
+    change: change) ?? 0
+}
+
 /// Object.wait is a synchronous ABI call with a non-parking kernel entry.
 public struct ObjectWaitCalls<C: ObjectWaitContext> {
   public let context: C
@@ -37,13 +50,14 @@ public struct ObjectWaitCalls<C: ObjectWaitContext> {
     return context.withWaitObject(name: words[0], mask: mask) { object in
       let signals = object.pointee.signals
       if signals & mask != 0 { return .completed(CallResult(first: UInt64(signals))) }
-      let result = context.objectWaits.pointee.arm(slot: context.threadSlot,
-        key: WaitAddress(frame: object.pointee.koid, offset: 0), width: 4,
-        expected: UInt64(signals), deadline: deadline,
+      let result = context.objectWaits.pointee.armObject(slot: context.threadSlot,
+        key: WaitAddress(frame: object.pointee.koid, offset: 0), objectMask: mask,
+        deadline: deadline,
         load: { UInt64(object.pointee.signals) }, now: context.monotonic,
         change: { context.change($0, deadline: deadline) })
       switch result {
       case .blocked(let ticket): return .blocked(ticket)
+      case .ready(let signals): return .completed(CallResult(first: UInt64(signals)))
       case .timeout: return .completed(CallResult(status: syscallStatus(25, 1)))
       case .badState: return .completed(CallResult(status: syscallStatus(23, 1)))
       case .invalidArgument, .fault: return .completed(CallResult(status: syscallStatus(1, 1)))
