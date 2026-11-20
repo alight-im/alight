@@ -56,8 +56,8 @@ public enum AllocatorReleaseResult: Equatable {
   case destroyed
 }
 
-/// TIR heap-entry semantics over a type-isolated small-object arena. The
-/// arena is the small-object memory source in this type; large-object mapping
+/// Swift kernel-profile heap-entry semantics over a type-isolated small-object
+/// arena. The arena is the small-object memory source in this type; large-object mapping
 /// and boot contiguous reserves are separate mechanisms. Every small allocation
 /// is fronted by the caller's per-CPU cache before entering its type/size zone.
 /// Allocation is single-attempt. Sleepable waiting is caller-composed retry
@@ -414,7 +414,7 @@ public struct AllocatorObjectTable: ~Copyable {
     return true
   }
 
-  /// The caller's destroy closure is the TIR type's policy. It runs exactly
+  /// The caller's destroy closure is the Swift type's kernel destruction policy. It runs exactly
   /// once, after the last strong count is removed and before the slot bytes
   /// return to the type's quarantine.
   public borrowing func release(

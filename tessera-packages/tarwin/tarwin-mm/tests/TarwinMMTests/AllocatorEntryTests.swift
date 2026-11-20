@@ -391,42 +391,46 @@ private func withArenaAndTable(
     makeArena(0x180000, pageSize: 4096, usable: .max),
   ]
   var assignmentStorage = [ArenaAssignment](repeating: ArenaAssignment(), count: 3)
+  var headStorage = [Int](repeating: -1, count: 2 * 14)
   arenaStorage.withUnsafeMutableBufferPointer { arenas in
     assignmentStorage.withUnsafeMutableBufferPointer { assignments in
-      guard let buddy = PerCPUBuddySet(arenas: arenas, assignments: assignments, cpuCount: 2)
-      else {
-        Issue.record("buddy setup")
-        return
+      headStorage.withUnsafeMutableBufferPointer { listHeads in
+        guard var buddy = PerCPUBuddySet(
+          arenas: arenas, assignments: assignments, listHeads: listHeads, cpuCount: 2)
+        else {
+          Issue.record("buddy setup")
+          return
+        }
+        let assigned0 = buddy.assign(0, cpu: 0, use: .ordinary)
+        #expect(assigned0)
+        let assigned1 = buddy.assign(1, cpu: 1, use: .ordinary)
+        #expect(assigned1)
+        let assigned2 = buddy.assign(2, cpu: 0, use: .contiguousReserve)
+        #expect(assigned2)
+        let reassignedOrdinary = buddy.assign(0, cpu: 1, use: .contiguousReserve)
+        let reassignedReserve = buddy.assign(2, cpu: 1, use: .ordinary)
+        #expect(!reassignedOrdinary)
+        #expect(!reassignedReserve)
+        let local = buddy.allocate(cpu: 0, order: 0)
+        #expect(local.ok)
+        #expect(local.address == 0x100000)
+        let localFreed = buddy.free(address: local.address, order: 0)
+        #expect(localFreed)
+        let big0 = buddy.allocate(cpu: 0, order: 6)
+        let big1 = buddy.allocate(cpu: 1, order: 6)
+        #expect(big0.ok && big1.ok)
+        let ordinaryExhausted = buddy.allocate(cpu: 0, order: 6)
+        #expect(!ordinaryExhausted.ok)
+        let contiguous = buddy.allocateContiguous(cpu: 0, order: 6)
+        #expect(contiguous.ok)
+        #expect(contiguous.address == 0x180000)
+        let big0Freed = buddy.free(address: big0.address, order: 6)
+        #expect(big0Freed)
+        let big1Freed = buddy.free(address: big1.address, order: 6)
+        #expect(big1Freed)
+        let contiguousFreed = buddy.free(address: contiguous.address, order: 6)
+        #expect(contiguousFreed)
       }
-      let assigned0 = buddy.assign(0, cpu: 0, use: .ordinary)
-      #expect(assigned0)
-      let assigned1 = buddy.assign(1, cpu: 1, use: .ordinary)
-      #expect(assigned1)
-      let assigned2 = buddy.assign(2, cpu: 0, use: .contiguousReserve)
-      #expect(assigned2)
-      let reassignedOrdinary = buddy.assign(0, cpu: 1, use: .contiguousReserve)
-      let reassignedReserve = buddy.assign(2, cpu: 1, use: .ordinary)
-      #expect(!reassignedOrdinary)
-      #expect(!reassignedReserve)
-      let local = buddy.allocate(cpu: 0, order: 0)
-      #expect(local.ok)
-      #expect(local.address == 0x100000)
-      let localFreed = buddy.free(address: local.address, order: 0)
-      #expect(localFreed)
-      let big0 = buddy.allocate(cpu: 0, order: 6)
-      let big1 = buddy.allocate(cpu: 1, order: 6)
-      #expect(big0.ok && big1.ok)
-      let ordinaryExhausted = buddy.allocate(cpu: 0, order: 6)
-      #expect(!ordinaryExhausted.ok)
-      let contiguous = buddy.allocateContiguous(cpu: 0, order: 6)
-      #expect(contiguous.ok)
-      #expect(contiguous.address == 0x180000)
-      let big0Freed = buddy.free(address: big0.address, order: 6)
-      #expect(big0Freed)
-      let big1Freed = buddy.free(address: big1.address, order: 6)
-      #expect(big1Freed)
-      let contiguousFreed = buddy.free(address: contiguous.address, order: 6)
-      #expect(contiguousFreed)
     }
   }
 

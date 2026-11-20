@@ -214,7 +214,7 @@ public struct HeapArena: ~Copyable {
     return probes
   }
 
-  /// The complete TIR typeid is the bucket key: no two distinct keys share a
+  /// The complete Swift typeid is the bucket key: no two distinct keys share a
   /// slab. There is no operation to remove a slab or change its key.
   public mutating func provision(typeID: UInt64, sizeClass: Int, slots: Int) -> Bool {
     guard typeID != 0, (16...65536).contains(sizeClass), isPowerOfTwo(UInt64(sizeClass)),

@@ -21,7 +21,7 @@ public func userRegion(_ base: UInt64, length: UInt64, pageSize: UInt64, userBit
   return 0
 }
 
-// TIR code pages come only from verified code objects; write permission
+// Swift code pages come only from verified code objects; write permission
 // must not survive sealing. Rights are checked before any PTE is written.
 public func permitsMapping(
   _ protection: UInt8, readable: Bool, writable: Bool, executable: Bool, code: Bool, sealed: Bool
