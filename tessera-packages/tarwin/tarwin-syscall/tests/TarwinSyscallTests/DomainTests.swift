@@ -4,12 +4,19 @@ import XCTest
 
 final class TarwinSyscallTests: XCTestCase {
   func testOnlyAssignedNumbersCanDispatch() {
-    for ordinal in [0, 144, 65535, 65791, 65806, UInt64.max] {
-      XCTAssertFalse(TarwinCall.isAssigned(ordinal))
+    XCTAssertFalse(TarwinCall.isAssigned(0))
+    XCTAssertFalse(TarwinCall.isAssigned(.max))
+    for assigned in [
+      TarwinCall.authorizationRequest, TarwinCall.watchRead,
+      TarwinCall.jobFreeze, TarwinCall.virtualMachineUnmap,
+      TarwinCall.deviceSlotAllocateVectors, TarwinCall.mmioRangeMap,
+    ] {
+      XCTAssertTrue(TarwinCall.isAssigned(assigned))
     }
-    for ordinal in [1, 143, 65536, 65792, 65805] {
-      XCTAssertTrue(TarwinCall.isAssigned(UInt64(ordinal)))
-    }
+    XCTAssertFalse(TarwinCall.isAssigned(TarwinCall.watchRead + 1))
+    XCTAssertFalse(TarwinCall.isAssigned(TarwinCall.jobFreeze - 1))
+    XCTAssertFalse(TarwinCall.isAssigned(TarwinCall.deviceSlotAllocateVectors - 1))
+    XCTAssertFalse(TarwinCall.isAssigned(TarwinCall.mmioRangeMap + 1))
   }
   func testDomainContracts() {
     XCTAssertTrue(syscallOriginAllowed(124, 4, 100, 128))
