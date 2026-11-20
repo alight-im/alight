@@ -30,6 +30,8 @@ final class BlockWireTests: XCTestCase {
       capacity: 64, blockBytes: 512, maxVectors: 4, flush: true, fua: false, discard: true,
       zero: false, readOnly: false, atomicUnit: 8, zoneBlocks: 16)!
     XCTAssertTrue(limits.supports(request(.atomic)))
+    XCTAssertFalse(limits.supportsShape(op: .read, lba: 8, blocks: 0))
+    XCTAssertFalse(limits.supportsShape(op: .write, lba: 8, blocks: 0))
     XCTAssertFalse(limits.supports(request(.atomic, at: 3)))
     XCTAssertFalse(limits.supports(request(.fua)))
     XCTAssertFalse(limits.supports(request(.zero, vector: false)))

@@ -113,7 +113,8 @@ public struct BlockCompletion {
     return r
   }
   public init?(record r: borrowing RingRecord) {
-    guard r.words[0] & 0xff00_ffff == 1, get(r, 2) != 0, get(r, 4) != 0,
+    guard r.words[0] & 0xffff == 1, r.words[0] & 0xff00_0000 == 0, get(r, 2) != 0,
+      get(r, 4) != 0,
       let status = BlockStatus(rawValue: UInt8(r.words[0] >> 16))
     else { return nil }
     for i in 6..<32 where r.words[i] != 0 { return nil }
@@ -123,7 +124,7 @@ public struct BlockCompletion {
 
 /// Registration snapshots the device's limits. An unavailable feature must
 /// be reported as unsupported, never silently downgraded (notably FUA/atomic).
-public struct BlockLimits {
+public struct BlockLimits: Equatable {
   public let capacity: UInt64, blockBytes: UInt32, maxVectors: UInt32
   public let flush: Bool, fua: Bool, discard: Bool, zero: Bool, readOnly: Bool
   public let atomicUnit: UInt32, zoneBlocks: UInt64
@@ -145,25 +146,33 @@ public struct BlockLimits {
     self.atomicUnit = atomicUnit
     self.zoneBlocks = zoneBlocks
   }
-  public func supports(_ r: BlockRequest) -> Bool {
-    if r.op == .flush { return flush }
-    guard r.lba < capacity, r.blocks <= capacity - r.lba, r.payload.vectors <= maxVectors else {
-      return false
-    }
-    if r.op == .read { return true }
+  /// Feature and media-shape validation independent of a request's DMA vector
+  /// list. The in-kernel scheduler uses this before vector grants exist; the
+  /// driver still rechecks the complete request and exact pinned vectors below.
+  public func supportsShape(
+    op: BlockOp, lba: UInt64, blocks: UInt64, zone: ZoneAction = .none
+  ) -> Bool {
+    guard (op == .zone) == (zone != .none) else { return false }
+    if op == .flush { return flush && lba == 0 && blocks == 0 }
+    guard blocks != 0, lba < capacity, blocks <= capacity - lba else { return false }
+    if op == .read { return true }
     if readOnly { return false }
-    switch r.op {
+    switch op {
     case .write: return true
     case .fua: return fua
     case .discard: return discard
     case .zero: return zero
     case .atomic:
-      return atomicUnit != 0 && r.blocks == UInt64(atomicUnit) && r.lba % UInt64(atomicUnit) == 0
+      return atomicUnit != 0 && blocks == UInt64(atomicUnit) && lba % UInt64(atomicUnit) == 0
     case .zone:
-      return zoneBlocks != 0 && r.lba % zoneBlocks == 0
-        && r.blocks == min(zoneBlocks, capacity - r.lba)
+      return zoneBlocks != 0 && lba % zoneBlocks == 0
+        && blocks == min(zoneBlocks, capacity - lba)
     default: return false
     }
+  }
+  public func supports(_ r: BlockRequest) -> Bool {
+    r.payload.vectors <= maxVectors
+      && supportsShape(op: r.op, lba: r.lba, blocks: r.blocks, zone: r.payload.zone)
   }
   /// Read the vector list ONCE from a pinned, read-only grant into private
   /// storage before calling. validate checks the exact pin, slot and access
