@@ -91,9 +91,22 @@ public struct ImageTrapCursor {
         && reader.u32(at + 3) == UInt32(code)
     }
     if machine == ElfMachine.rv64 {
-      guard let at = executableFileOffset(image: image, file: file, rva: offset, bytes: 4)
+      let c = UInt32(code)
+      if c < 2048 {
+        guard offset >= 4,
+          let at = executableFileOffset(image: image, file: file, rva: offset - 4, bytes: 8)
+        else { return false }
+        return reader.u32(at) == (c << 20 | 0x293)
+          && reader.u32(at + 4) == 0x0010_0073
+      }
+      guard offset >= 8,
+        let at = executableFileOffset(image: image, file: file, rva: offset - 8, bytes: 12)
       else { return false }
-      return reader.u32(at) == 0x0010_0073
+      let high = (c + 0x800) >> 12
+      let low = c &- (high << 12)
+      return reader.u32(at) == (high << 12 | 0x2b7)
+        && reader.u32(at + 4) == ((low & 0xfff) << 20 | 5 << 15 | 0x29b)
+        && reader.u32(at + 8) == 0x0010_0073
     }
     return false
   }
