@@ -19,6 +19,15 @@ public enum UserReturnResult: Equatable, Sendable {
   case stopNotificationFailed
 }
 
+/// Exact thaw outcome. `complete` means every stop whose whole ancestry
+/// thawed was released. `pending` means at least one such stop remains in the
+/// fail-closed state because scheduler release refused it; repeating thaw is
+/// the retry path, even though the job word itself is already thawed.
+public enum JobThawResult: Equatable, Sendable {
+  case complete(released: Int)
+  case pending(released: Int, unreleased: Int)
+}
+
 /// Per-thread realization of Job.freeze's stop-at-user-return rule. The
 /// scheduler must never select stoppedAtUserReturn; thaw releases exactly
 /// those threads whose whole job ancestry is no longer frozen.
@@ -67,27 +76,34 @@ public struct JobFreezeController: ~Copyable {
   }
 
   /// Release only threads that were stopped by the freeze. Threads in jobs
-  /// still frozen through another ancestor remain stopped.
-  public mutating func thaw(_ job: UInt64, in table: inout JobTable) -> UInt32? {
+  /// still frozen through another ancestor remain stopped and are not an
+  /// unreleased failure of this thaw.
+  public mutating func thaw(_ job: UInt64, in table: inout JobTable) -> JobThawResult? {
     thaw(job, in: &table) { _ in true }
   }
 
   /// Release thawed stops through the scheduler before clearing controller
-  /// visibility. A failed release leaves that thread stopped so a later call
-  /// can retry; it is not counted as released.
+  /// visibility. A failed release leaves that thread stopped and is reported
+  /// as retryable work rather than being indistinguishable from an empty thaw.
+  /// Repeating thaw remains valid after the job word has already cleared.
   public mutating func thaw(
     _ job: UInt64, in table: inout JobTable, releaseStop: (UInt64) -> Bool
-  ) -> UInt32? {
+  ) -> JobThawResult? {
     guard table.thaw(job) else { return nil }
-    var released: UInt32 = 0
+    var released = 0, unreleased = 0
     for i in slots.indices {
       guard slots[i].thread != 0, slots[i].location == .stoppedAtUserReturn,
-        !table.isFrozen(slots[i].job), releaseStop(slots[i].thread)
+        !table.isFrozen(slots[i].job)
       else { continue }
-      slots[i].location = .outsideKernel
-      released = released == .max ? .max : released + 1
+      if releaseStop(slots[i].thread) {
+        slots[i].location = .outsideKernel
+        released += 1
+      } else {
+        unreleased += 1
+      }
     }
-    return released
+    return unreleased == 0 ? .complete(released: released) : .pending(
+      released: released, unreleased: unreleased)
   }
 
   public mutating func enterKernel(_ thread: UInt64, in table: borrowing JobTable) -> Bool {
