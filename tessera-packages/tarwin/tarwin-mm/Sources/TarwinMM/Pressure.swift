@@ -157,8 +157,12 @@ public struct JetsamEventLedger: ~Copyable {
   }
 
   public borrowing func event(_ serial: UInt64) -> JetsamEvent? {
-    for i in 0..<used where entries[i].serial == serial { return entries[i] }
-    return nil
+    // Serials are append-only and contiguous from one. The ledger never
+    // rewrites entries, so lookup is direct evidence rather than a scan
+    // through accumulated jetsam history.
+    guard serial != 0, serial <= UInt64(used) else { return nil }
+    let entry = entries[Int(serial - 1)]
+    return entry.serial == serial ? entry : nil
   }
 
   public borrowing func count() -> Int { used }
@@ -183,4 +187,586 @@ public func reclaimMechanism(
   if compressibleAvailable { return .compress }
   if swappableAvailable && swapAllowed(device) { return .swap }
   return .exhausted
+}
+
+/// Result of one pressure-signal pass. `firstFailure` is the first process
+/// whose LibTessera notification could not be accepted; delivery stops there
+/// so a later band never receives pressure evidence before an earlier band
+/// that the kernel failed to signal.
+public struct PressureSignalReport: Equatable, Sendable {
+  public let presented: Int
+  public let firstFailure: UInt64
+
+  public init(presented: Int, firstFailure: UInt64) {
+    self.presented = presented
+    self.firstFailure = firstFailure
+  }
+
+  public var completed: Bool { firstFailure == 0 }
+}
+
+/// Signal one pressure level in the normative lowest-band-first order. The
+/// victim index already excludes system-critical processes. The delivery
+/// closure is the LibTessera/job boundary and must not mutate the index during
+/// the pass; returning false stops the pass and names that recipient as the
+/// first failure.
+public func signalMemoryPressure(
+  level: MemoryPressureLevel,
+  victims: borrowing PressureVictimIndex,
+  deliver: (UInt64, MemoryPressureLevel) -> Bool
+) -> PressureSignalReport {
+  var firstFailure: UInt64 = 0
+  let presented = victims.visitPressureOrder { candidate in
+    if deliver(candidate.koid, level) { return true }
+    firstFailure = candidate.koid
+    return false
+  }
+  return PressureSignalReport(presented: presented, firstFailure: firstFailure)
+}
+
+public enum FootprintLimitOutcome: Equatable, Sendable {
+  case withinLimit
+  case terminated(koid: UInt64, serial: UInt64)
+  case terminationDidNotApply(UInt64)
+  case eventRecordingFailed(UInt64)
+}
+
+/// Enforce §13.10.4 for one process whose current footprint has just been
+/// computed. The caller owns process termination; a false termination result
+/// means the process independently reached termination before this serialized
+/// operation and therefore was not jetsammed. Successful termination must be
+/// recorded with reason `FootprintLimit`; ledger exhaustion is explicit rather
+/// than silently losing the event.
+public func enforceFootprintLimit(
+  _ candidate: PressureCandidate, limit: UInt64,
+  events: inout JetsamEventLedger,
+  terminate: (PressureCandidate) -> Bool
+) -> FootprintLimitOutcome {
+  guard exceedsFootprint(candidate.band, bytes: candidate.bytes, limit: limit)
+  else { return .withinLimit }
+  guard terminate(candidate) else { return .terminationDidNotApply(candidate.koid) }
+  guard let serial = events.record(
+    koid: candidate.koid, band: candidate.band, bytes: candidate.bytes,
+    reason: .footprintLimit)
+  else { return .eventRecordingFailed(candidate.koid) }
+  return .terminated(koid: candidate.koid, serial: serial)
+}
+
+public enum CriticalPressureOutcome: Equatable, Sendable {
+  case aboveCritical
+  case terminated(koid: UInt64, serial: UInt64)
+  case terminationDidNotApply(UInt64)
+  case eventRecordingFailed(UInt64)
+  case panicMisconfigured
+}
+
+/// Perform the single jetsam action after purge, compression and swap have
+/// been exhausted at or below the critical free-memory boundary. Selection is
+/// consumed before termination so the same process cannot be selected twice;
+/// a false termination result means the process had already exited for another
+/// reason. No eligible victim at the boundary means only system-critical
+/// memory remains available to reclaim, which is the misconfiguration panic
+/// required by §13.10.
+public func criticalPressureAction(
+  freeMemory: UInt64, criticalThreshold: UInt64,
+  victims: inout PressureVictimIndex,
+  events: inout JetsamEventLedger,
+  terminate: (PressureCandidate) -> Bool
+) -> CriticalPressureOutcome {
+  guard freeMemory <= criticalThreshold else { return .aboveCritical }
+  guard let victim = victims.removeVictim() else { return .panicMisconfigured }
+  guard terminate(victim) else { return .terminationDidNotApply(victim.koid) }
+  guard let serial = events.record(
+    koid: victim.koid, band: victim.band, bytes: victim.bytes, reason: .memoryPressure)
+  else { return .eventRecordingFailed(victim.koid) }
+  return .terminated(koid: victim.koid, serial: serial)
+}
+
+/// One bounded service step for the kernel's memory-pressure thread. The
+/// caller reruns the step after `.reclaimed` or `.terminated`; the step itself
+/// never sits in an unbounded reclaim loop inside allocator or process locks.
+/// `reclaim` is the memory-composition boundary. It returns nil when backing
+/// ownership was not wired, which is not reclamation exhaustion and therefore
+/// must never escalate to jetsam.
+public enum MemoryPressureServiceOutcome: Equatable, Sendable {
+  case aboveCritical
+  case reclaimed(ReclaimMechanism)
+  case jetsam(CriticalPressureOutcome)
+  case reclamationUnavailable
+}
+
+public func memoryPressureServiceStep(
+  freeMemory: UInt64, criticalThreshold: UInt64,
+  victims: inout PressureVictimIndex,
+  events: inout JetsamEventLedger,
+  reclaim: () -> ReclaimMechanism?,
+  terminate: (PressureCandidate) -> Bool
+) -> MemoryPressureServiceOutcome {
+  guard freeMemory <= criticalThreshold else { return .aboveCritical }
+  guard let mechanism = reclaim() else { return .reclamationUnavailable }
+  if mechanism != .exhausted { return .reclaimed(mechanism) }
+  return .jetsam(criticalPressureAction(
+    freeMemory: freeMemory, criticalThreshold: criticalThreshold,
+    victims: &victims, events: &events, terminate: terminate))
+}
+
+/// Opaque membership evidence returned by `PressureVictimIndex`. The job or
+/// process owner stores the token beside the process and presents it for band
+/// or footprint changes; because the token is validated against the fixed
+/// slot's generation, a recycled slot can never be mutated through stale
+/// membership evidence.
+public struct PressureVictimToken: Equatable, Sendable {
+  public let slot: Int
+  public let koid: UInt64
+  let generation: UInt64
+}
+
+/// Fixed caller-owned storage for one pressure/jetsam candidate. Payload and
+/// all index links live in the same record, so the index never allocates or
+/// scans unrelated empty slots while mutating membership.
+public struct PressureVictimSlot {
+  fileprivate var active = false
+  fileprivate var koid: UInt64 = 0
+  fileprivate var band: UInt8 = 0
+  fileprivate var bytes: UInt64 = 0
+  fileprivate var generation: UInt64 = 0
+
+  fileprivate var treeLeft = -1
+  fileprivate var treeRight = -1
+  fileprivate var treeHeight = 0
+
+  /// One hash bucket head is distributed through every slot and remains index
+  /// storage whether that slot is free or active. Active members use the two
+  /// chain links; the exact koid chain lets duplicate admission inspect only
+  /// kernel-generated collisions rather than every process in the system.
+  fileprivate var hashHead = -1
+  fileprivate var hashLinked = false
+  fileprivate var hashPrevious = -1
+  fileprivate var hashNext = -1
+
+  fileprivate var freeNext = -1
+
+  public init() {}
+}
+
+/// Bounded exact victim ordering for §13.10. Candidates form one AVL tree per
+/// non-system-critical band, ordered by footprint and then koid; victim lookup
+/// inspects the six fixed band roots and follows only the right spine of the
+/// first nonempty tree. Insert, update and removal are logarithmic in the live
+/// membership of one band rather than proportional to accumulated process
+/// history. The job owner supplies and locks this storage as part of the same
+/// serialized job-table state that publishes band and footprint changes.
+///
+/// Every recursive AVL helper has the static bound §8.3 requires: a 64-bit
+/// `Int`-indexed AVL cannot exceed height 90 (and the §32 process maximum
+/// bounds one band to height 28), so 96 frames bound every mutation or
+/// pressure-order traversal call chain for the kernel stack checker.
+public struct PressureVictimIndex: ~Copyable {
+  private let slots: UnsafeMutableBufferPointer<PressureVictimSlot>
+  private var freeHead = -1
+  private var live = 0
+  private var roots = (-1, -1, -1, -1, -1, -1)
+
+  public private(set) var lastMutationProbes = 0
+  public private(set) var lastVictimProbes = 0
+
+  public init(slots: UnsafeMutableBufferPointer<PressureVictimSlot>) {
+    self.slots = slots
+    for i in slots.indices {
+      slots[i] = PressureVictimSlot()
+      slots[i].freeNext = i + 1 == slots.count ? -1 : i + 1
+    }
+    freeHead = slots.isEmpty ? -1 : 0
+  }
+
+  private func root(_ band: UInt8) -> Int {
+    switch band {
+    case 0: return roots.0
+    case 1: return roots.1
+    case 2: return roots.2
+    case 3: return roots.3
+    case 4: return roots.4
+    default: return roots.5
+    }
+  }
+
+  private mutating func setRoot(_ root: Int, band: UInt8) {
+    switch band {
+    case 0: roots.0 = root
+    case 1: roots.1 = root
+    case 2: roots.2 = root
+    case 3: roots.3 = root
+    case 4: roots.4 = root
+    default: roots.5 = root
+    }
+  }
+
+  private func hashBucket(_ koid: UInt64) -> Int {
+    var mixed = koid &+ 0x9e37_79b9_7f4a_7c15
+    mixed ^= mixed >> 30
+    mixed &*= 0xbf58_476d_1ce4_e5b9
+    mixed ^= mixed >> 27
+    mixed &*= 0x94d0_49bb_1331_11eb
+    mixed ^= mixed >> 31
+    return Int(mixed % UInt64(slots.count))
+  }
+
+  private func keyLess(_ left: Int, _ right: Int) -> Bool {
+    if slots[left].bytes != slots[right].bytes {
+      return slots[left].bytes < slots[right].bytes
+    }
+    // Koid order is inverted inside equal footprints: the rightmost node of a
+    // band is then both the largest footprint and the lowest koid in that
+    // footprint, exactly matching iterative selectVictim's tie rule.
+    return slots[left].koid > slots[right].koid
+  }
+
+  /// Ordering comparison for one explicit key. Return -1, 0 or 1. Exact koid
+  /// tie-breaking keeps equal-footprint victims deterministic and makes every
+  /// key unique while koid admission is exact.
+  private func compareKey(bytes: UInt64, koid: UInt64, node: Int) -> Int {
+    if bytes != slots[node].bytes { return bytes < slots[node].bytes ? -1 : 1 }
+    if koid != slots[node].koid { return koid > slots[node].koid ? -1 : 1 }
+    return 0
+  }
+
+  private func height(_ slot: Int) -> Int {
+    slot >= 0 ? slots[slot].treeHeight : 0
+  }
+
+  private func updateHeight(_ slot: Int) {
+    slots[slot].treeHeight = 1 + max(height(slots[slot].treeLeft), height(slots[slot].treeRight))
+  }
+
+  private func rotateLeft(_ root: Int) -> Int {
+    let right = slots[root].treeRight
+    let moved = slots[right].treeLeft
+    slots[root].treeRight = moved
+    slots[right].treeLeft = root
+    updateHeight(root)
+    updateHeight(right)
+    return right
+  }
+
+  private func rotateRight(_ root: Int) -> Int {
+    let left = slots[root].treeLeft
+    let moved = slots[left].treeRight
+    slots[root].treeLeft = moved
+    slots[left].treeRight = root
+    updateHeight(root)
+    updateHeight(left)
+    return left
+  }
+
+  private func rebalanced(_ root: Int) -> Int {
+    updateHeight(root)
+    let balance = height(slots[root].treeLeft) - height(slots[root].treeRight)
+    if balance > 1 {
+      let left = slots[root].treeLeft
+      if height(slots[left].treeLeft) < height(slots[left].treeRight) {
+        slots[root].treeLeft = rotateLeft(left)
+      }
+      return rotateRight(root)
+    }
+    if balance < -1 {
+      let right = slots[root].treeRight
+      if height(slots[right].treeRight) < height(slots[right].treeLeft) {
+        slots[root].treeRight = rotateRight(right)
+      }
+      return rotateLeft(root)
+    }
+    return root
+  }
+
+  private func insertNode(_ root: Int, slot: Int, probes: inout Int) -> Int {
+    guard root >= 0 else { return slot }
+    probes += 1
+    if keyLess(slot, root) {
+      slots[root].treeLeft = insertNode(slots[root].treeLeft, slot: slot, probes: &probes)
+    } else {
+      slots[root].treeRight = insertNode(slots[root].treeRight, slot: slot, probes: &probes)
+    }
+    return rebalanced(root)
+  }
+
+  private func removeMinimum(_ root: Int, probes: inout Int) -> (minimum: Int, root: Int) {
+    probes += 1
+    let left = slots[root].treeLeft
+    guard left >= 0 else { return (root, slots[root].treeRight) }
+    let removed = removeMinimum(left, probes: &probes)
+    slots[root].treeLeft = removed.root
+    return (removed.minimum, rebalanced(root))
+  }
+
+  private func removeNode(
+    _ root: Int, bytes: UInt64, koid: UInt64, probes: inout Int
+  ) -> Int {
+    guard root >= 0 else { return -1 }
+    probes += 1
+    let ordering = compareKey(bytes: bytes, koid: koid, node: root)
+    if ordering < 0 {
+      slots[root].treeLeft = removeNode(
+        slots[root].treeLeft, bytes: bytes, koid: koid, probes: &probes)
+      return rebalanced(root)
+    }
+    if ordering > 0 {
+      slots[root].treeRight = removeNode(
+        slots[root].treeRight, bytes: bytes, koid: koid, probes: &probes)
+      return rebalanced(root)
+    }
+    let left = slots[root].treeLeft
+    let right = slots[root].treeRight
+    if left < 0 { return right }
+    if right < 0 { return left }
+    let successor = removeMinimum(right, probes: &probes)
+    slots[successor.minimum].treeLeft = left
+    slots[successor.minimum].treeRight = successor.root
+    return rebalanced(successor.minimum)
+  }
+
+  private func duplicateActiveKoid(_ koid: UInt64, probes: inout Int) -> Bool {
+    var node = slots[hashBucket(koid)].hashHead
+    while node >= 0 {
+      probes += 1
+      if slots[node].active && slots[node].koid == koid { return true }
+      node = slots[node].hashNext
+    }
+    return false
+  }
+
+  private func linkHash(_ slot: Int) {
+    let bucket = hashBucket(slots[slot].koid)
+    let oldHead = slots[bucket].hashHead
+    slots[slot].hashLinked = true
+    slots[slot].hashPrevious = -1
+    slots[slot].hashNext = oldHead
+    if oldHead >= 0 { slots[oldHead].hashPrevious = slot }
+    slots[bucket].hashHead = slot
+  }
+
+  private func unlinkHash(_ slot: Int) {
+    guard slots[slot].hashLinked else { return }
+    let previous = slots[slot].hashPrevious
+    let next = slots[slot].hashNext
+    if previous >= 0 {
+      slots[previous].hashNext = next
+    } else {
+      slots[hashBucket(slots[slot].koid)].hashHead = next
+    }
+    if next >= 0 { slots[next].hashPrevious = previous }
+    slots[slot].hashLinked = false
+    slots[slot].hashPrevious = -1
+    slots[slot].hashNext = -1
+  }
+
+  private func validToken(_ token: PressureVictimToken) -> Bool {
+    token.slot >= 0 && token.slot < slots.count && slots[token.slot].active
+      && slots[token.slot].generation == token.generation
+      && slots[token.slot].koid == token.koid
+  }
+
+  /// Publish a process as jetsam-eligible. Band 6 is deliberately outside the
+  /// index: system-critical processes are never victims, and making them
+  /// unrepresentable prevents a policy caller from selecting one by mistake.
+  public mutating func insert(koid: UInt64, band: UInt8, bytes: UInt64)
+    -> PressureVictimToken?
+  {
+    lastMutationProbes = 0
+    guard koid != 0, band < 6, !slots.isEmpty else { return nil }
+    var probes = 0
+    guard !duplicateActiveKoid(koid, probes: &probes), freeHead >= 0 else {
+      lastMutationProbes = probes
+      return nil
+    }
+    let slot = freeHead
+    freeHead = slots[slot].freeNext
+    slots[slot].freeNext = -1
+    guard slots[slot].generation != UInt64.max else {
+      // A slot whose generation reached the watermark is permanently retired;
+      // it is never pushed back to the free list, so this branch is defensive
+      // fail-closed evidence rather than normal operation.
+      lastMutationProbes = probes
+      return nil
+    }
+    slots[slot].generation &+= 1
+    slots[slot].active = true
+    slots[slot].koid = koid
+    slots[slot].band = band
+    slots[slot].bytes = bytes
+    slots[slot].treeLeft = -1
+    slots[slot].treeRight = -1
+    slots[slot].treeHeight = 1
+    linkHash(slot)
+    setRoot(insertNode(root(band), slot: slot, probes: &probes), band: band)
+    live += 1
+    lastMutationProbes = probes
+    return PressureVictimToken(slot: slot, koid: koid, generation: slots[slot].generation)
+  }
+
+  private mutating func removeTreeMembership(_ slot: Int, probes: inout Int) {
+    let band = slots[slot].band
+    setRoot(
+      removeNode(
+        root(band), bytes: slots[slot].bytes, koid: slots[slot].koid, probes: &probes),
+      band: band)
+    slots[slot].treeLeft = -1
+    slots[slot].treeRight = -1
+    slots[slot].treeHeight = 0
+  }
+
+  /// Change the owner's band or footprint. Removal and reinsertion are exact
+  /// tree-key maintenance; the payload itself is never copied to another slot
+  /// and failure is impossible after token validation.
+  @discardableResult
+  public mutating func update(
+    _ token: PressureVictimToken, band: UInt8, bytes: UInt64
+  ) -> Bool {
+    lastMutationProbes = 0
+    guard band < 6, validToken(token) else { return false }
+    let slot = token.slot
+    var probes = 0
+    removeTreeMembership(slot, probes: &probes)
+    slots[slot].band = band
+    slots[slot].bytes = bytes
+    slots[slot].treeLeft = -1
+    slots[slot].treeRight = -1
+    slots[slot].treeHeight = 1
+    setRoot(insertNode(root(band), slot: slot, probes: &probes), band: band)
+    lastMutationProbes = probes
+    return true
+  }
+
+  /// Remove a terminated process. The returned candidate is the exact payload
+  /// that was removed, allowing the job owner to record the jetsam event after
+  /// termination without consulting another table.
+  @discardableResult
+  public mutating func remove(_ token: PressureVictimToken) -> PressureCandidate? {
+    lastMutationProbes = 0
+    guard validToken(token) else { return nil }
+    let slot = token.slot
+    let removed = PressureCandidate(
+      koid: slots[slot].koid, band: slots[slot].band, bytes: slots[slot].bytes)
+    var probes = 0
+    removeTreeMembership(slot, probes: &probes)
+    unlinkHash(slot)
+    slots[slot].active = false
+    slots[slot].koid = 0
+    slots[slot].band = 0
+    slots[slot].bytes = 0
+    if slots[slot].generation != UInt64.max {
+      slots[slot].freeNext = freeHead
+      freeHead = slot
+    }
+    live -= 1
+    lastMutationProbes = probes
+    return removed
+  }
+
+  private func candidate(_ slot: Int) -> PressureCandidate {
+    PressureCandidate(koid: slots[slot].koid, band: slots[slot].band, bytes: slots[slot].bytes)
+  }
+
+  private func victimSlot(probes: UnsafeMutablePointer<Int>?) -> Int? {
+    var band: UInt8 = 0
+    while band < 6 {
+      var node = root(band)
+      if node >= 0 {
+        while node >= 0 {
+          probes?.pointee += 1
+          if slots[node].treeRight < 0 { break }
+          node = slots[node].treeRight
+        }
+        return node
+      }
+      band += 1
+    }
+    return nil
+  }
+
+  private func victimCandidate(probes: UnsafeMutablePointer<Int>?) -> PressureCandidate? {
+    guard let slot = victimSlot(probes: probes) else { return nil }
+    return candidate(slot)
+  }
+
+  /// Lowest-band victim, largest footprint first and lowest koid on an exact
+  /// footprint tie — the same ordering as iterative `selectVictim`, produced
+  /// without scanning the process population.
+  public borrowing func victim() -> PressureCandidate? {
+    victimCandidate(probes: nil)
+  }
+
+  /// Mutating victim query used by composition code that publishes scale
+  /// evidence. It performs exactly the same bounded search as `victim` and
+  /// records the number of tree nodes inspected.
+  public mutating func victimWithEvidence() -> PressureCandidate? {
+    var probes = 0
+    let candidate = victimCandidate(probes: &probes)
+    lastVictimProbes = probes
+    return candidate
+  }
+
+  /// Select and consume the current victim in one serialized jetsam step.
+  /// The returned process is no longer in the index, so a subsequent pressure
+  /// pass cannot select it again while termination and event recording are in
+  /// progress. A termination callback that reports false means the process had
+  /// already exited for another reason; it is not a jetsam termination and no
+  /// event is fabricated for it.
+  @discardableResult
+  public mutating func removeVictim() -> PressureCandidate? {
+    var victimProbes = 0
+    guard let slot = victimSlot(probes: &victimProbes) else {
+      lastVictimProbes = 0
+      return nil
+    }
+    lastVictimProbes = victimProbes
+    let removed = candidate(slot)
+    var probes = 0
+    removeTreeMembership(slot, probes: &probes)
+    unlinkHash(slot)
+    slots[slot].active = false
+    slots[slot].koid = 0
+    slots[slot].band = 0
+    slots[slot].bytes = 0
+    if slots[slot].generation != UInt64.max {
+      slots[slot].freeNext = freeHead
+      freeHead = slot
+    }
+    live -= 1
+    lastMutationProbes = probes
+    return removed
+  }
+
+  private func visitReverseTree(
+    _ node: Int, presented: inout Int, visit: (PressureCandidate) -> Bool
+  ) -> Bool {
+    guard node >= 0 else { return true }
+    guard visitReverseTree(slots[node].treeRight, presented: &presented, visit: visit)
+    else { return false }
+    presented += 1
+    guard visit(PressureCandidate(
+      koid: slots[node].koid, band: slots[node].band, bytes: slots[node].bytes))
+    else { return false }
+    return visitReverseTree(slots[node].treeLeft, presented: &presented, visit: visit)
+  }
+
+  /// Present pressure candidates in the kernel's signal order: cached through
+  /// foreground bands, and inside each band the same largest-footprint then
+  /// lowest-koid priority used for jetsam. Work is proportional to presented
+  /// recipients, never to empty fixed slots or system-critical processes.
+  /// Returning false stops the traversal early. The visitor records or sends
+  /// notices but must not mutate the index during the traversal; band and
+  /// footprint changes are serialized before or after one signal pass.
+  @discardableResult
+  public borrowing func visitPressureOrder(_ visit: (PressureCandidate) -> Bool) -> Int {
+    var presented = 0
+    var band: UInt8 = 0
+    while band < 6 {
+      guard visitReverseTree(root(band), presented: &presented, visit: visit)
+      else { return presented }
+      band += 1
+    }
+    return presented
+  }
+
+  public borrowing func liveCount() -> Int { live }
 }

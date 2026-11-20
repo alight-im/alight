@@ -21,8 +21,11 @@ public struct CompressedSlot: IntrusiveNode {
 /// Equality is the deduplication key for footprint accounting: clone-shared
 /// blocks count once per process no matter how many entries reference them.
 public struct CompressedPage: Equatable {
-  fileprivate let segment, serial: UInt64
-  fileprivate let slot: Int
+  /// Segment, serial and slot are module-internal index key material. They
+  /// are deliberately not public handle interface: callers treat the value as
+  /// opaque while owner lookup hashes the exact identity inside TarwinMM.
+  let segment, serial: UInt64
+  let slot: Int
   public let storedBytes: UInt64
 }
 
@@ -178,10 +181,47 @@ public struct CompressedSegment: ~Copyable {
   /// Coldest reclaim-path block eligible for zstd recompression. zstd blocks
   /// already carry the background codec and never recompress again.
   public borrowing func recompressCandidate(coldThreshold: UInt8) -> CompressedPage? {
+    recompressCandidate(coldThreshold: coldThreshold, excluding: 0)
+  }
+
+  /// Coldest reclaim-path block eligible for zstd recompression, excluding
+  /// slots already tried by the caller. As with swap selection, the fixed
+  /// 64-slot scan is bounded independent of object and memory history.
+  public borrowing func recompressCandidate(
+    coldThreshold: UInt8, excluding visited: UInt64
+  ) -> CompressedPage? {
     var best: (slot: Int, age: UInt8)? = nil
     for i in slots.indices
     where slots[i].references != 0 && slots[i].codec == .lz4Reclaim
       && slots[i].accessAge <= coldThreshold
+      && visited & (UInt64(1) << UInt64(i)) == 0
+    {
+      if best == nil || slots[i].accessAge < best!.age { best = (i, slots[i].accessAge) }
+    }
+    guard let found = best else { return nil }
+    return CompressedPage(
+      segment: id, serial: slots[found.slot].serial, slot: found.slot,
+      storedBytes: UInt64(slots[found.slot].size))
+  }
+
+  /// Coldest privately held compressed block eligible for encrypted swap.
+  /// The segment has at most 64 fixed slots, so this scan is bounded metadata
+  /// work independent of object count, page count and memory size.
+  public borrowing func swapCandidate(coldThreshold: UInt8) -> CompressedPage? {
+    swapCandidate(coldThreshold: coldThreshold, excluding: 0)
+  }
+
+  /// Coldest privately held compressed block eligible for encrypted swap,
+  /// excluding slots already tried by the caller. The segment has at most 64
+  /// fixed slots, so this scan and the caller's retry loop are bounded
+  /// metadata work independent of object count, page count and memory size.
+  public borrowing func swapCandidate(
+    coldThreshold: UInt8, excluding visited: UInt64
+  ) -> CompressedPage? {
+    var best: (slot: Int, age: UInt8)? = nil
+    for i in slots.indices
+    where slots[i].references == 1 && slots[i].accessAge <= coldThreshold
+      && visited & (UInt64(1) << UInt64(i)) == 0
     {
       if best == nil || slots[i].accessAge < best!.age { best = (i, slots[i].accessAge) }
     }

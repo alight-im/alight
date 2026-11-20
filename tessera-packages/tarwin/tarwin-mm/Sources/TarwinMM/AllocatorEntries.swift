@@ -3,6 +3,16 @@ import KCore
 public enum AllocatorContext: Equatable, Sendable {
   case sleepable
   case anyContext
+
+  /// The execution-context vocabulary of kcore's allocation contract, mapped
+  /// one-to-one onto the allocator's internal context. The two enumerations
+  /// are the same §14.5 fact; kcore owns the public spelling.
+  public init(_ context: KernelAllocationContext) {
+    switch context {
+    case .sleepable: self = .sleepable
+    case .anyContext: self = .anyContext
+    }
+  }
 }
 
 public enum AllocatorObjectKind: UInt8, Equatable, Sendable {
@@ -194,17 +204,22 @@ public struct AllocatorObjectTable: ~Copyable {
     chargeBytes: UInt64, allocateBytes: (Int, Int, UInt64) -> UnsafeMutableRawPointer?,
     freeBytes: (UnsafeMutableRawPointer) -> Bool
   ) -> UnsafeMutableRawPointer? {
+    // Charge before touching backing memory. A charge-table failure must not
+    // turn an otherwise failed allocation into quarantined memory, and an
+    // allocation failure can exactly undo the provisional charge because the
+    // object is not yet published.
     guard typeID != 0, job != 0, size > 0, chargeBytes != 0,
-      let ptr = allocateBytes(size, alignment, typeID)
+      ledger.charge(job: job, bytes: chargeBytes)
     else { return nil }
+    guard let ptr = allocateBytes(size, alignment, typeID) else {
+      _ = ledger.uncharge(job: job, bytes: chargeBytes)
+      return nil
+    }
     guard let slot = insertionSlot(pointer: UInt(bitPattern: ptr)),
       objects[slot].generation != .max
     else {
       _ = freeBytes(ptr)
-      return nil
-    }
-    guard ledger.charge(job: job, bytes: chargeBytes) else {
-      _ = freeBytes(ptr)
+      _ = ledger.uncharge(job: job, bytes: chargeBytes)
       return nil
     }
     objects[slot].kind = kind
@@ -363,6 +378,17 @@ public struct AllocatorObjectTable: ~Copyable {
   public borrowing func usesLargeStorage(_ ptr: UnsafeMutableRawPointer) -> Bool? {
     guard let i = slotIndex(ptr) else { return nil }
     return objects[i].large
+  }
+
+  /// Compiler-supplied type and destruction descriptor for a counted or
+  /// unique object, resolved with one pointer-index lookup. Raw objects carry
+  /// descriptor zero. The complete allocator surface reads this only while
+  /// the object entry is still live.
+  public borrowing func objectDestructionInfo(_ ptr: UnsafeMutableRawPointer) -> (
+    typeID: UInt64, descriptor: UInt64
+  )? {
+    guard let i = slotIndex(ptr) else { return nil }
+    return (objects[i].typeID, objects[i].descriptor)
   }
 
   /// Free raw storage or destroy a consumed unique object. Counted objects

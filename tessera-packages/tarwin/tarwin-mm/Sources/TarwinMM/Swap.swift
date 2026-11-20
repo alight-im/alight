@@ -153,6 +153,9 @@ public struct SwapSlot {
   fileprivate var tagged = false
   fileprivate var codec = CompressedCodec.lz4Reclaim
   fileprivate var references: UInt32 = 0
+  /// Intrusive free-list membership while inactive. Slot allocation must pop
+  /// one known-free record rather than scan unrelated active publications.
+  fileprivate var freeNext = -1
   public init() {}
 }
 
@@ -162,10 +165,18 @@ public struct SwapSlot {
 public struct SwapLedger: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<SwapSlot>
   private var nextNonce: UInt64 = 1
+  private var freeHead = -1
+  /// Free-list candidates inspected by the last publication. A successful
+  /// publication inspects exactly the head slot; it never scans active slots.
+  public private(set) var lastPublishProbes = 0
 
   public init(slots: UnsafeMutableBufferPointer<SwapSlot>) {
-    for i in slots.indices { slots[i] = SwapSlot() }
+    for i in slots.indices {
+      slots[i] = SwapSlot()
+      slots[i].freeNext = i + 1 == slots.count ? -1 : i + 1
+    }
     self.slots = slots
+    self.freeHead = slots.isEmpty ? -1 : 0
   }
 
   /// Publication records the codec because raw LZ4 blocks carry neither a
@@ -175,9 +186,15 @@ public struct SwapLedger: ~Copyable {
   public mutating func publish(
     compressedBytes: Int, logicalBytes: Int, tagged: Bool, codec: CompressedCodec
   ) -> Int? {
-    guard compressedBytes > 0, logicalBytes > 0, nextNonce != 0,
-      let slot = slots.indices.first(where: { !slots[$0].active })
-    else { return nil }
+    guard compressedBytes > 0, logicalBytes > 0, nextNonce != 0, freeHead >= 0
+    else {
+      lastPublishProbes = 0
+      return nil
+    }
+    let slot = freeHead
+    lastPublishProbes = 1
+    freeHead = slots[slot].freeNext
+    slots[slot].freeNext = -1
     slots[slot].active = true
     slots[slot].nonce = nextNonce
     slots[slot].counter = 1
@@ -217,11 +234,16 @@ public struct SwapLedger: ~Copyable {
   /// Drop one reference. The slot is retired only after the final reference,
   /// so clone-shared swapped pages survive any single owner's destruction.
   /// The ciphertext is never re-encrypted or moved by retirement.
-  public borrowing func retire(_ slot: Int) -> Bool {
+  public mutating func retire(_ slot: Int) -> Bool {
     guard slots.indices.contains(slot), slots[slot].active, slots[slot].references != 0
     else { return false }
     slots[slot].references -= 1
-    if slots[slot].references == 0 { slots[slot] = SwapSlot() }
+    if slots[slot].references == 0 {
+      let oldFreeHead = freeHead
+      slots[slot] = SwapSlot()
+      slots[slot].freeNext = oldFreeHead
+      freeHead = slot
+    }
     return true
   }
 }

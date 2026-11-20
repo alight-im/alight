@@ -630,7 +630,7 @@ Purgeable objects marked volatile may have their pages discarded under pressure 
 | --- | --- |
 | Executable and framework images | 28 / 28 / 28 |
 | Stacks | 30 / 30 / 30 |
-| Heap regions (`libtirrt` spans) | 30 / 30 / 30 |
+| Heap regions (allocator spans) | 30 / 30 / 30 |
 | GPU address space (Ember) | 24 / 24 / 24 |
 | Kernel image | 18 / 18 / 18 |
 
@@ -644,7 +644,7 @@ Purgeable objects marked volatile may have their pages discarded under pressure 
 
 ### 13.11 Memory tagging
 
-On CPUs with MTE, each process runs with tag checking enabled for its heap (TIR.md section 27.4): synchronous for system processes, drivers and development builds, asymmetric for applications. The kernel saves and restores tags with compression and swap, and checks tags on kernel accesses to user memory through the copy routines.
+On CPUs with MTE, each process runs with tag checking enabled for its heap: synchronous for system processes, drivers and development builds, asymmetric for applications. The kernel saves and restores tags with compression and swap, and checks tags on kernel accesses to user memory through the copy routines.
 
 ### 13.12 Shared virtual addressing with devices
 

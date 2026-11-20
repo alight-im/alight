@@ -119,6 +119,21 @@ public struct KernelStackSlot {
   fileprivate var owner: KernelStackOwner? = nil
   fileprivate var extent: KernelStackExtent? = nil
   fileprivate var shootdownTicket: UInt64 = 0
+  /// Intrusive empty-slot chain. Installation pops one known-empty record
+  /// rather than scanning active and retiring stack extents.
+  fileprivate var freeNext = -1
+  /// AVL links while active or retiring. The tree is keyed by extent base;
+  /// because occupied extents never overlap, predecessor/successor queries
+  /// decide overlap without visiting unrelated stacks.
+  fileprivate var treeLeft = -1
+  fileprivate var treeRight = -1
+  fileprivate var treeHeight: UInt8 = 0
+  /// Exact-owner hash chain. Bucket heads live in fixed slot records and
+  /// survive owner/state transitions; chain links exist only while occupied.
+  fileprivate var ownerLinked = false
+  fileprivate var ownerPrevious = -1
+  fileprivate var ownerNext = -1
+  fileprivate var ownerBucketHead = -1
   public init() {}
 }
 
@@ -128,20 +143,38 @@ public struct KernelStackSlot {
 /// Retirement is two-phase: detaching the owner is not backing-reuse
 /// evidence. The slot is released only after translation-shootdown completion
 /// evidence is supplied; until then it continues to overlap-reserve its memory.
+///
+/// Occupied slots form a base-address AVL tree and an exact-owner hash table;
+/// empty slots form an intrusive free list. Lookup, installation, retirement
+/// completion and overlap rejection therefore cost tree depth or a fixed hash
+/// chain rather than a scan of unrelated kernel stacks. Every recursive AVL
+/// helper has the static bound §8.3 requires: a 64-bit `Int`-indexed AVL
+/// cannot exceed height 90, so 96 frames bound every mutation or traversal
+/// call chain for the kernel stack checker.
 public struct KernelStackTable: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<KernelStackSlot>
   public let architecture: MemoryArchitecture
   public let cpuCount: Int
+  private var freeHead = -1
+  private var treeRoot = -1
+  private var live = 0
+  /// Tree nodes inspected by the last installation's predecessor/successor
+  /// overlap proof. The bound is two AVL search paths, not table cardinality.
+  public private(set) var lastInstallOverlapProbes = 0
 
   public init?(
     slots: UnsafeMutableBufferPointer<KernelStackSlot>, architecture: MemoryArchitecture,
     cpuCount: Int
   ) {
     guard (1...4096).contains(cpuCount), !slots.isEmpty else { return nil }
-    for i in slots.indices { slots[i] = KernelStackSlot() }
+    for i in slots.indices {
+      slots[i] = KernelStackSlot()
+      slots[i].freeNext = i + 1 == slots.count ? -1 : i + 1
+    }
     self.slots = slots
     self.architecture = architecture
     self.cpuCount = cpuCount
+    self.freeHead = 0
   }
 
   private func valid(_ owner: KernelStackOwner) -> Bool {
@@ -151,8 +184,249 @@ public struct KernelStackTable: ~Copyable {
     }
   }
 
-  private func index(of owner: KernelStackOwner) -> Int? {
-    slots.indices.first(where: { slots[$0].state != .empty && slots[$0].owner == owner })
+  private static func avalanche(_ input: UInt64) -> UInt64 {
+    var value = input
+    value ^= value >> 30
+    value = value &* 0xbf58_476d_1ce4_e5b9
+    value ^= value >> 27
+    value = value &* 0x94d0_49bb_1331_11eb
+    value ^= value >> 31
+    return value
+  }
+
+  private func ownerBucket(_ owner: KernelStackOwner) -> Int {
+    let key: UInt64
+    switch owner {
+    case .thread(let thread):
+      key = thread ^ 0x5468_7265_6164_4f77
+    case .interrupt(let cpu):
+      key = UInt64(UInt(cpu)) ^ 0x496e_7465_7272_7570
+    case .exception(let cpu):
+      key = UInt64(UInt(cpu)) ^ 0x4578_6365_7074_696f
+    }
+    return Int(Self.avalanche(key) % UInt64(slots.count))
+  }
+
+  private func ownerIndex(
+    of owner: KernelStackOwner, probes: UnsafeMutablePointer<Int>? = nil
+  ) -> Int? {
+    var cursor = slots[ownerBucket(owner)].ownerBucketHead
+    var seen = 0
+    while cursor >= 0, seen < slots.count {
+      seen += 1
+      probes?.pointee += 1
+      if slots[cursor].owner == owner { return cursor }
+      cursor = slots[cursor].ownerNext
+    }
+    return nil
+  }
+
+  /// Diagnostic evidence for exact-owner lookup. Production paths do not use
+  /// the count; conformance scale tests use it to reject table-wide scans.
+  borrowing func ownerLookupProbeCount(_ owner: KernelStackOwner) -> Int {
+    var probes = 0
+    _ = ownerIndex(of: owner, probes: &probes)
+    return probes
+  }
+
+  private mutating func linkOwner(_ slot: Int) {
+    guard slots.indices.contains(slot), let owner = slots[slot].owner,
+      slots[slot].state != .empty, !slots[slot].ownerLinked
+    else { return }
+    let bucket = ownerBucket(owner)
+    let old = slots[bucket].ownerBucketHead
+    slots[slot].ownerPrevious = -1
+    slots[slot].ownerNext = old
+    if old >= 0 { slots[old].ownerPrevious = slot }
+    slots[bucket].ownerBucketHead = slot
+    slots[slot].ownerLinked = true
+  }
+
+  private mutating func unlinkOwner(_ slot: Int) {
+    guard slots.indices.contains(slot), slots[slot].ownerLinked,
+      let owner = slots[slot].owner
+    else { return }
+    let bucket = ownerBucket(owner)
+    let previous = slots[slot].ownerPrevious
+    let next = slots[slot].ownerNext
+    if previous >= 0 {
+      slots[previous].ownerNext = next
+    } else {
+      slots[bucket].ownerBucketHead = next
+    }
+    if next >= 0 { slots[next].ownerPrevious = previous }
+    slots[slot].ownerPrevious = -1
+    slots[slot].ownerNext = -1
+    slots[slot].ownerLinked = false
+  }
+
+  private mutating func claimEmptySlot() -> Int? {
+    guard freeHead >= 0, slots.indices.contains(freeHead),
+      slots[freeHead].state == .empty
+    else { return nil }
+    let slot = freeHead
+    freeHead = slots[slot].freeNext
+    slots[slot].freeNext = -1
+    return slot
+  }
+
+  private func height(_ slot: Int) -> Int {
+    slot < 0 ? 0 : Int(slots[slot].treeHeight)
+  }
+
+  private func updateHeight(_ slot: Int) {
+    slots[slot].treeHeight = UInt8(
+      1 + max(height(slots[slot].treeLeft), height(slots[slot].treeRight)))
+  }
+
+  private func rotateLeft(_ root: Int) -> Int {
+    let right = slots[root].treeRight
+    let transferred = slots[right].treeLeft
+    slots[root].treeRight = transferred
+    slots[right].treeLeft = root
+    updateHeight(root)
+    updateHeight(right)
+    return right
+  }
+
+  private func rotateRight(_ root: Int) -> Int {
+    let left = slots[root].treeLeft
+    let transferred = slots[left].treeRight
+    slots[root].treeLeft = transferred
+    slots[left].treeRight = root
+    updateHeight(root)
+    updateHeight(left)
+    return left
+  }
+
+  private func rebalanced(_ root: Int) -> Int {
+    updateHeight(root)
+    let balance = height(slots[root].treeLeft) - height(slots[root].treeRight)
+    if balance > 1 {
+      let left = slots[root].treeLeft
+      if height(slots[left].treeLeft) < height(slots[left].treeRight) {
+        slots[root].treeLeft = rotateLeft(left)
+      }
+      return rotateRight(root)
+    }
+    if balance < -1 {
+      let right = slots[root].treeRight
+      if height(slots[right].treeRight) < height(slots[right].treeLeft) {
+        slots[root].treeRight = rotateRight(right)
+      }
+      return rotateLeft(root)
+    }
+    return root
+  }
+
+  /// Insert one occupied slot keyed by its unique non-overlapping base. AVL
+  /// recursion is inside the type-wide static 96-frame bound required by §8.3.
+  private func insertNode(_ root: Int, slot: Int) -> Int {
+    guard root >= 0 else { return slot }
+    let base = slots[slot].extent!.base
+    if base < slots[root].extent!.base {
+      slots[root].treeLeft = insertNode(slots[root].treeLeft, slot: slot)
+    } else {
+      slots[root].treeRight = insertNode(slots[root].treeRight, slot: slot)
+    }
+    return rebalanced(root)
+  }
+
+  private func removeMinimum(_ root: Int) -> (minimum: Int, root: Int) {
+    let left = slots[root].treeLeft
+    guard left >= 0 else { return (root, slots[root].treeRight) }
+    let removed = removeMinimum(left)
+    slots[root].treeLeft = removed.root
+    return (removed.minimum, rebalanced(root))
+  }
+
+  /// Remove a node by base without moving owner or extent payloads between
+  /// fixed slots. Two-child deletion splices the inorder successor's links.
+  private func removeNode(_ root: Int, base: UInt64) -> Int {
+    guard root >= 0 else { return -1 }
+    let rootBase = slots[root].extent!.base
+    if base < rootBase {
+      slots[root].treeLeft = removeNode(slots[root].treeLeft, base: base)
+      return rebalanced(root)
+    }
+    if base > rootBase {
+      slots[root].treeRight = removeNode(slots[root].treeRight, base: base)
+      return rebalanced(root)
+    }
+    let left = slots[root].treeLeft
+    let right = slots[root].treeRight
+    if left < 0 { return right }
+    if right < 0 { return left }
+    let successor = removeMinimum(right)
+    slots[successor.minimum].treeLeft = left
+    slots[successor.minimum].treeRight = successor.root
+    return rebalanced(successor.minimum)
+  }
+
+  private mutating func insertTree(_ slot: Int) {
+    slots[slot].treeLeft = -1
+    slots[slot].treeRight = -1
+    slots[slot].treeHeight = 1
+    treeRoot = insertNode(treeRoot, slot: slot)
+  }
+
+  private mutating func removeTree(_ slot: Int) {
+    guard let extent = slots[slot].extent else { return }
+    treeRoot = removeNode(treeRoot, base: extent.base)
+    slots[slot].treeLeft = -1
+    slots[slot].treeRight = -1
+    slots[slot].treeHeight = 0
+  }
+
+  /// First occupied extent whose base is not below `base`.
+  private func lowerBoundSlot(_ base: UInt64, probes: UnsafeMutablePointer<Int>? = nil) -> Int? {
+    var node = treeRoot
+    var candidate = -1
+    while node >= 0 {
+      probes?.pointee += 1
+      let nodeBase = slots[node].extent!.base
+      if nodeBase >= base {
+        candidate = node
+        node = slots[node].treeLeft
+      } else {
+        node = slots[node].treeRight
+      }
+    }
+    return candidate >= 0 ? candidate : nil
+  }
+
+  /// Greatest occupied extent whose base is strictly below `base`.
+  private func strictPredecessorSlot(
+    _ base: UInt64, probes: UnsafeMutablePointer<Int>? = nil
+  ) -> Int? {
+    var node = treeRoot
+    var candidate = -1
+    while node >= 0 {
+      probes?.pointee += 1
+      let nodeBase = slots[node].extent!.base
+      if nodeBase < base {
+        candidate = node
+        node = slots[node].treeRight
+      } else {
+        node = slots[node].treeLeft
+      }
+    }
+    return candidate >= 0 ? candidate : nil
+  }
+
+  /// Occupied extents never overlap, so only the ordered neighbors of the
+  /// proposed base can overlap it: the predecessor may extend into it and the
+  /// successor may start before it ends. Both searches are one AVL path.
+  private func overlaps(
+    base: UInt64, end: UInt64, probes: UnsafeMutablePointer<Int>? = nil
+  ) -> Bool {
+    if let successor = lowerBoundSlot(base, probes: probes),
+      slots[successor].extent!.base < end
+    { return true }
+    if let predecessor = strictPredecessorSlot(base, probes: probes),
+      slots[predecessor].extent!.end > base
+    { return true }
+    return false
   }
 
   /// Install one stack extent. Every active or retiring extent remains
@@ -162,21 +436,25 @@ public struct KernelStackTable: ~Copyable {
   public mutating func install(
     owner: KernelStackOwner, base: UInt64, shadowBytes: UInt64
   ) -> KernelStackExtent? {
-    guard valid(owner), index(of: owner) == nil,
-      let free = slots.indices.first(where: { slots[$0].state == .empty }),
+    lastInstallOverlapProbes = 0
+    guard valid(owner), ownerIndex(of: owner) == nil,
       let extent = KernelStackExtent(
         architecture: architecture, base: base, shadowBytes: shadowBytes)
     else { return nil }
-    for i in slots.indices where slots[i].state != .empty {
-      if let other = slots[i].extent,
-        base < other.base + other.totalBytes && other.base < extent.end
-      {
-        return nil
-      }
+    var probes = 0
+    guard !overlaps(base: extent.base, end: extent.end, probes: &probes) else {
+      lastInstallOverlapProbes = probes
+      return nil
     }
+    lastInstallOverlapProbes = probes
+    guard let free = claimEmptySlot() else { return nil }
     slots[free].state = .active
     slots[free].owner = owner
     slots[free].extent = extent
+    slots[free].shootdownTicket = 0
+    insertTree(free)
+    linkOwner(free)
+    live += 1
     return extent
   }
 
@@ -184,7 +462,7 @@ public struct KernelStackTable: ~Copyable {
   /// one table uses it; direct `KernelStackExtent` tests exercise the other
   /// ISA geometries.
   public borrowing func extent(of owner: KernelStackOwner) -> KernelStackExtent? {
-    guard let index = index(of: owner) else { return nil }
+    guard let index = ownerIndex(of: owner) else { return nil }
     return slots[index].extent
   }
 
@@ -192,7 +470,7 @@ public struct KernelStackTable: ~Copyable {
   /// be unmapped. Retiring memory remains overlap-reserved and cannot be
   /// completed until cross-core translation evidence exists.
   public mutating func beginRetire(_ owner: KernelStackOwner) -> KernelStackExtent? {
-    guard let index = index(of: owner), slots[index].state == .active,
+    guard let index = ownerIndex(of: owner), slots[index].state == .active,
       let extent = slots[index].extent
     else { return nil }
     slots[index].state = .retiring
@@ -206,7 +484,7 @@ public struct KernelStackTable: ~Copyable {
   /// token from an unrelated generation is not backing-reuse evidence.
   @discardableResult
   public mutating func attachRetireShootdown(_ owner: KernelStackOwner, ticket: UInt64) -> Bool {
-    guard ticket & 1 == 1, let index = index(of: owner),
+    guard ticket & 1 == 1, let index = ownerIndex(of: owner),
       slots[index].state == .retiring, ticket > slots[index].shootdownTicket
     else { return false }
     slots[index].shootdownTicket = ticket
@@ -222,22 +500,24 @@ public struct KernelStackTable: ~Copyable {
   public mutating func completeRetire(
     _ owner: KernelStackOwner, evidence: TranslationShootdownCompletion
   ) -> Bool {
-    guard let index = index(of: owner), slots[index].state == .retiring,
+    guard let index = ownerIndex(of: owner), slots[index].state == .retiring,
       slots[index].shootdownTicket != 0,
       case .complete(let ticket) = evidence,
       ticket >= slots[index].shootdownTicket
     else { return false }
+    unlinkOwner(index)
+    removeTree(index)
     slots[index].state = .empty
     slots[index].owner = nil
     slots[index].extent = nil
     slots[index].shootdownTicket = 0
+    slots[index].freeNext = freeHead
+    freeHead = index
+    live -= 1
     return true
   }
 
   public borrowing func liveCount() -> Int {
-    var count = 0
-    for i in slots.indices where slots[i].state != .empty { count += 1 }
-    return count
+    live
   }
 }
-

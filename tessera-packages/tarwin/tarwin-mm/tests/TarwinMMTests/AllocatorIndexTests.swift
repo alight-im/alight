@@ -229,6 +229,31 @@ private func withScaledAllocator(
       let freed = heap.free(pointer)
       #expect(freed)
     }
+    guard let batch = heap.beginQuarantine() else {
+      Issue.record("scaled quarantine batch")
+      return
+    }
+    #expect(heap.lastQuarantineBeginVisits == slabCount)
+    let completed = heap.completeQuarantine(batch)
+    #expect(completed)
+    #expect(heap.lastQuarantineCompleteVisits == slabCount)
+
+    // Once the whole-table batch is complete, a one-slab batch visits only
+    // that slab. Unrelated provisioned zones are not part of the walk.
+    guard let one = heap.allocate(size: 24, alignment: 8, typeID: 1) else {
+      Issue.record("post-quarantine allocation")
+      return
+    }
+    let oneFreed = heap.free(one)
+    #expect(oneFreed)
+    guard let smallBatch = heap.beginQuarantine() else {
+      Issue.record("small quarantine batch")
+      return
+    }
+    #expect(heap.lastQuarantineBeginVisits == 1)
+    let smallCompleted = heap.completeQuarantine(smallBatch)
+    #expect(smallCompleted)
+    #expect(heap.lastQuarantineCompleteVisits == 1)
   }
 }
 
@@ -349,5 +374,333 @@ private func withScaledAllocator(
     #expect(first != second)
     let exhausted = heap.allocate(size: 24, alignment: 8, typeID: 77) == nil
     #expect(exhausted)
+  }
+}
+
+@Test func largeObjectIndexesStayProbeBoundedAtScale() {
+  let slotCount = 96
+  let byteCount = slotCount * 77824 + 4096
+  let memory = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 4096)
+  defer { memory.deallocate() }
+  let raw = UnsafeMutableRawBufferPointer(start: memory, count: byteCount)
+  var slotStorage = [LargeAllocationSlot](repeating: LargeAllocationSlot(), count: slotCount)
+  slotStorage.withUnsafeMutableBufferPointer { slots in
+    guard var large = LargeObjectAllocator(memory: raw, slots: slots, pageSize: 4096)
+    else {
+      Issue.record("large index setup")
+      return
+    }
+
+    var pointers: [UnsafeMutableRawPointer] = []
+    pointers.reserveCapacity(slotCount)
+    for _ in 0..<slotCount {
+      guard let pointer = large.allocate(size: 65537, alignment: 4096, typeID: 77) else {
+        Issue.record("large scale allocation")
+        return
+      }
+      pointers.append(pointer)
+    }
+    #expect(pointers.count == slotCount)
+
+    var probeTotal = 0
+    var probeMaximum = 0
+    for pointer in pointers {
+      let owned = large.canFree(pointer)
+      #expect(owned)
+      let probes = large.addressLookupProbeCount(pointer)
+      probeTotal += probes
+      probeMaximum = max(probeMaximum, probes)
+    }
+    // Active ownership uses one exact-match fixed hash chain rather than a
+    // scan of every large slot. The fixed table's mean load is one; these
+    // bounds leave room for ordinary statistical collisions.
+    #expect(probeTotal < slotCount * 4)
+    #expect(probeMaximum < 32)
+
+    for pointer in pointers {
+      let freed = large.free(pointer)
+      #expect(freed)
+    }
+    guard let batch = large.beginQuarantine() else {
+      Issue.record("large scale quarantine")
+      return
+    }
+    let completed = large.completeQuarantine(batch)
+    #expect(completed)
+
+    for _ in 0..<(slotCount / 2) {
+      guard large.allocate(size: 65537, alignment: 4096, typeID: 77) != nil else {
+        Issue.record("large indexed reuse")
+        return
+      }
+      // Every retired slot in this test has the same exact type/layout key,
+      // so indexed reuse inspects the head once and never scans the rest of
+      // the retired chain or active allocations.
+      #expect(large.lastReuseLookupProbes == 1)
+    }
+  }
+}
+
+@Test func largeObjectRejectsOutOfExtentPointerWithoutIntTrap() {
+  let byteCount = 2 * 77824 + 4096
+  let memory = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 4096)
+  defer { memory.deallocate() }
+  let raw = UnsafeMutableRawBufferPointer(start: memory, count: byteCount)
+  var slotStorage = [LargeAllocationSlot](repeating: LargeAllocationSlot(), count: 4)
+  slotStorage.withUnsafeMutableBufferPointer { slots in
+    guard var large = LargeObjectAllocator(memory: raw, slots: slots, pageSize: 4096)
+    else {
+      Issue.record("large malformed-pointer setup")
+      return
+    }
+    guard large.allocate(size: 65537, alignment: 4096, typeID: 77) != nil else {
+      Issue.record("large malformed-pointer allocation")
+      return
+    }
+
+    let base = UInt(bitPattern: memory)
+    let malformedValue = base &+ (UInt(1) << 63)
+    #expect(malformedValue >= base)
+    guard let malformed = UnsafeMutableRawPointer(bitPattern: malformedValue) else {
+      Issue.record("malformed pointer bit pattern")
+      return
+    }
+    // The huge unsigned distance used to be converted to Int before being
+    // range-checked, trapping instead of rejecting the malformed pointer.
+    let canFreeRejected = large.canFree(malformed)
+    #expect(!canFreeRejected)
+    let freeRejected = large.free(malformed)
+    #expect(!freeRejected)
+  }
+}
+
+
+@Test func swapLedgerFreeListStaysProbeBoundedAtScale() {
+  let slotCount = 256
+  var slotStorage = [SwapSlot](repeating: SwapSlot(), count: slotCount)
+  slotStorage.withUnsafeMutableBufferPointer { slots in
+    var ledger = SwapLedger(slots: slots)
+    var published: [Int] = []
+    published.reserveCapacity(slotCount)
+    for _ in 0..<slotCount {
+      guard let slot = ledger.publish(
+        compressedBytes: 512, logicalBytes: Int(frameBytes(4096, tagged: false)),
+        tagged: false, codec: .lz4Reclaim)
+      else {
+        Issue.record("scaled swap publication")
+        return
+      }
+      published.append(slot)
+      #expect(ledger.lastPublishProbes == 1)
+    }
+    #expect(ledger.publish(
+      compressedBytes: 512, logicalBytes: Int(frameBytes(4096, tagged: false)),
+      tagged: false, codec: .lz4Reclaim) == nil)
+    #expect(ledger.lastPublishProbes == 0)
+
+    for slot in [published[0], published[127], published[255]] {
+      let retired = ledger.retire(slot)
+      #expect(retired)
+    }
+    for _ in 0..<3 {
+      guard ledger.publish(
+        compressedBytes: 512, logicalBytes: Int(frameBytes(4096, tagged: false)),
+        tagged: false, codec: .lz4Reclaim) != nil
+      else {
+        Issue.record("swap free-list reuse")
+        return
+      }
+      // Publication pops the intrusive free-list head directly; the number of
+      // active swap publications elsewhere in the ledger is irrelevant.
+      #expect(ledger.lastPublishProbes == 1)
+    }
+  }
+}
+
+@Test func kernelStackIndexesStayProbeBoundedAtScale() {
+  let count = 512
+  var slotStorage = [KernelStackSlot](repeating: KernelStackSlot(), count: count)
+  slotStorage.withUnsafeMutableBufferPointer { slots in
+    guard var table = KernelStackTable(slots: slots, architecture: .x64, cpuCount: 1) else {
+      Issue.record("scaled kernel stack table setup")
+      return
+    }
+    let extentStride: UInt64 = 0x8000
+    var maximumInstallProbes = 0
+    for i in 0..<count {
+      let owner = KernelStackOwner.thread(UInt64(i + 1))
+      let installed = table.install(
+        owner: owner, base: 0x10000 + UInt64(i) * extentStride, shadowBytes: 4096)
+      #expect(installed != nil)
+      maximumInstallProbes = max(maximumInstallProbes, table.lastInstallOverlapProbes)
+    }
+    // Overlap placement uses predecessor/successor AVL paths. A 512-node
+    // balanced tree needs only single-digit depth per path; this bound leaves
+    // broad room while rejecting the former scan of every stack slot.
+    #expect(maximumInstallProbes < 64)
+
+    var ownerProbeTotal = 0
+    var ownerProbeMaximum = 0
+    for i in 0..<count {
+      let owner = KernelStackOwner.thread(UInt64(i + 1))
+      let probes = table.ownerLookupProbeCount(owner)
+      ownerProbeTotal += probes
+      ownerProbeMaximum = max(ownerProbeMaximum, probes)
+      let extent = table.extent(of: owner)
+      #expect(extent != nil)
+    }
+    #expect(ownerProbeTotal < count * 4)
+    #expect(ownerProbeMaximum < 64)
+
+    let overlapping = table.install(owner: .thread(20000), base: 0x11000, shadowBytes: 4096)
+    #expect(overlapping == nil)
+    #expect(table.lastInstallOverlapProbes < 64)
+
+    var expectedLive = count
+    for i in stride(from: 0, to: count, by: 2) {
+      let owner = KernelStackOwner.thread(UInt64(i + 1))
+      let retiring = table.beginRetire(owner)
+      #expect(retiring != nil)
+      let attached = table.attachRetireShootdown(owner, ticket: 1)
+      #expect(attached)
+      let completed = table.completeRetire(owner, evidence: .complete(1))
+      #expect(completed)
+      expectedLive -= 1
+    }
+    #expect(table.liveCount() == expectedLive)
+
+    // Freed slots and AVL positions are reusable without rescanning or losing
+    // the overlap reservation of the surviving odd-numbered extents.
+    for i in stride(from: 0, to: count, by: 2) {
+      let owner = KernelStackOwner.thread(UInt64(30000 + i))
+      let installed = table.install(
+        owner: owner, base: 0x10000 + UInt64(i) * extentStride, shadowBytes: 4096)
+      #expect(installed != nil)
+    }
+    let stillOverlapping = table.install(owner: .thread(60000), base: 0x19000, shadowBytes: 4096)
+    #expect(stillOverlapping == nil)
+  }
+}
+
+@Test func volatileReclaimListSkipsNonvolatileAndEmptyHistoryAtScale() {
+  let objectCount = 160
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: objectCount)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: objectCount)
+  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: objectCount)
+  var memoryIndex = MemoryObjectSpaceIndex()
+  var compressedSlots = [CompressedSlot](repeating: CompressedSlot(), count: 2)
+  var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 2)
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: objectCount * 4096, alignment: 4096)
+  let compressedStorage = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+  let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+  let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+  let compressedScratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+  let swapOutputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+  let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+  defer {
+    backing.deallocate()
+    compressedStorage.deallocate()
+    keyMemory.deallocate()
+    scratchMemory.deallocate()
+    compressedScratchMemory.deallocate()
+    swapOutputMemory.deallocate()
+    nonceMemory.deallocate()
+  }
+  for i in 0..<4096 { compressedStorage[i] = 0 }
+  for i in 0..<32 { keyMemory[i] = UInt8(i &+ 1) }
+
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageSlots.withUnsafeMutableBufferPointer { pages in
+        compressedSlots.withUnsafeMutableBufferPointer { compressedSlotBuffer in
+          swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+            let bytes = UnsafeMutableRawBufferPointer(start: backing, count: objectCount * 4096)
+            guard let space = MemoryObjectSpace(
+              objects: objects, entries: entries, pages: pages, bytes: bytes,
+              index: &memoryIndex, pageCapacity: 1, pageSize: 4096),
+              var pool = CompressedSegment(
+                identity: 97,
+                storage: UnsafeMutableBufferPointer(start: compressedStorage, count: 4096),
+                slots: compressedSlotBuffer),
+              let key = BootSwapKey(key: UnsafeMutableBufferPointer(start: keyMemory, count: 32))
+            else {
+              Issue.record("volatile scale setup")
+              return
+            }
+            var ledger = SwapLedger(slots: swapSlotBuffer)
+            let frameScratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4224)
+            let compressedScratch = UnsafeMutableBufferPointer(start: compressedScratchMemory, count: 4224)
+            let swapOutput = UnsafeMutableBufferPointer(start: swapOutputMemory, count: 4224)
+            let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+            var table = TestTable()
+            var byte: UInt8 = 1
+
+            // A long nonvolatile history is outside the reclaim class. Empty
+            // volatile objects are dormant until backing materializes.
+            var ordinary: [MemoryObjectHandle] = []
+            for _ in 0..<112 {
+              guard let object = space.create(kind: .anonymous, pages: 1) else {
+                Issue.record("ordinary create")
+                return
+              }
+              let written = withUnsafeBytes(of: &byte) { space.write(object, offset: 0, from: $0) }
+              #expect(written)
+              ordinary.append(object)
+            }
+            var emptyVolatile: [MemoryObjectHandle] = []
+            for _ in 0..<16 {
+              guard let object = space.create(kind: .anonymous, pages: 1) else {
+                Issue.record("empty volatile create")
+                return
+              }
+              #expect(space.markPurgeable(object, volatile: true) == true)
+              emptyVolatile.append(object)
+            }
+            var volatileBacked: [MemoryObjectHandle] = []
+            for _ in 0..<8 {
+              guard let object = space.create(kind: .anonymous, pages: 1) else {
+                Issue.record("backed volatile create")
+                return
+              }
+              let written = withUnsafeBytes(of: &byte) { space.write(object, offset: 0, from: $0) }
+              #expect(written)
+              #expect(space.markPurgeable(object, volatile: true) == true)
+              volatileBacked.append(object)
+            }
+            #expect(memoryIndex.volatileObjectCount == 8)
+
+            let candidate = space.volatileReclaimCandidate()
+            #expect(candidate != nil)
+            #expect(memoryIndex.lastVolatileObjectVisits == 1)
+
+            let first = space.reclaimStep(
+              compressedPool: &pool, ledger: &ledger, key: key,
+              device: .laptop, coldThreshold: 0,
+              frameScratch: frameScratch, compressedScratch: compressedScratch,
+              swapOutput: { _ in swapOutput }, nonceScratch: nonceScratch, table: &table)
+            #expect(first == .purgeVolatile)
+            #expect(memoryIndex.lastVolatileObjectVisits == 1)
+            #expect(memoryIndex.volatileObjectCount == 7)
+
+            // The first victim became empty and left the exact candidate list;
+            // the next step does not pay for it, nor for the 112 nonvolatile
+            // or 16 never-backed volatile objects.
+            let second = space.reclaimStep(
+              compressedPool: &pool, ledger: &ledger, key: key,
+              device: .laptop, coldThreshold: 0,
+              frameScratch: frameScratch, compressedScratch: compressedScratch,
+              swapOutput: { _ in swapOutput }, nonceScratch: nonceScratch, table: &table)
+            #expect(second == .purgeVolatile)
+            #expect(memoryIndex.lastVolatileObjectVisits == 1)
+            #expect(memoryIndex.volatileObjectCount == 6)
+
+            for object in ordinary + emptyVolatile + volatileBacked {
+              _ = space.destroy(object, compressedPool: &pool, swapLedger: &ledger)
+            }
+            #expect(memoryIndex.volatileObjectCount == 0)
+          }
+        }
+      }
+    }
   }
 }

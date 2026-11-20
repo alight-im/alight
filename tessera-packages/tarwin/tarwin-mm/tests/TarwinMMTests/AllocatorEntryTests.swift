@@ -35,6 +35,51 @@ private func withArenaAndTable(
   }
 }
 
+@Test func chargeCapacityFailureDoesNotAllocateAndQuarantineBacking() {
+  let memory = UnsafeMutableRawPointer.allocate(byteCount: 256, alignment: 256)
+  defer { memory.deallocate() }
+  let raw = UnsafeMutableRawBufferPointer(start: memory, count: 256)
+  var slabs = [HeapSlab](repeating: HeapSlab(), count: 1)
+  var objectSlots = [AllocatorObject](repeating: AllocatorObject(), count: 4)
+  var chargeSlots = [JobChargeSlot](repeating: JobChargeSlot(), count: 1)
+  var lineStorage = [CacheLine](repeating: CacheLine(), count: 1)
+  var cacheObjectStorage = [UInt](repeating: 0, count: 2)
+  slabs.withUnsafeMutableBufferPointer { slabBuffer in
+    objectSlots.withUnsafeMutableBufferPointer { objectBuffer in
+      chargeSlots.withUnsafeMutableBufferPointer { chargeBuffer in
+        lineStorage.withUnsafeMutableBufferPointer { lines in
+          cacheObjectStorage.withUnsafeMutableBufferPointer { cacheObjects in
+            guard var heap = HeapArena(storage: raw, metadata: slabBuffer, policy: .noHardwareTags),
+              var cache = PerCPUCaches(
+                lines: lines, objects: cacheObjects, cpuCount: 1, linesPerCPU: 1,
+                capacityPerLine: 2),
+              heap.provision(typeID: 77, sizeClass: 32, slots: 2)
+            else {
+              Issue.record("charge-failure arena setup")
+              return
+            }
+            let table = AllocatorObjectTable(objects: objectBuffer, chargeSlots: chargeBuffer)
+            guard table.allocateRaw(
+              size: 24, alignment: 8, typeID: 77, job: 1,
+              heap: &heap, cpu: 0, cache: &cache, context: .anyContext) != nil
+            else {
+              Issue.record("first job allocation")
+              return
+            }
+            // The sole charge slot is occupied by job 1. Job 2 must fail
+            // before backing allocation, not allocate bytes and then hide
+            // them in quarantine as a side effect of the failed entry.
+            #expect(table.allocateRaw(
+              size: 24, alignment: 8, typeID: 77, job: 2,
+              heap: &heap, cpu: 0, cache: &cache, context: .anyContext) == nil)
+            #expect(heap.beginQuarantine() == nil)
+          }
+        }
+      }
+    }
+  }
+}
+
 @Test func allocatorCountedUniqueWeakAndRawEntries() {
   withArenaAndTable { heap, cache, table in
     guard let counted = table.allocateCounted(
@@ -318,10 +363,19 @@ private func withArenaAndTable(
   #expect(contiguousOrder(bytes: 1, pageSize: 4096) == 0)
   #expect(contiguousOrder(bytes: 5 * 4096, pageSize: 4096) == 3)
   #expect(contiguousOrder(bytes: 65 * 4096, pageSize: 4096) == nil)
+  // Rounding must not wrap an impossibly large request back to order zero.
+  #expect(contiguousOrder(bytes: UInt64.max, pageSize: 4096) == nil)
+  #expect(contiguousOrder(bytes: UInt64.max, pageSize: 16384) == nil)
   #expect(allocatorTypeBucket(77) != 0)
   let tagged = HeapTags.tag(0x1234, tag: 7, mode: .synchronousMTE)
   #expect(HeapTags.tagOf(tagged) == 7)
   #expect(HeapTags.untag(tagged) == 0x1234)
+  let kernelHigh = UInt(0xffff_8000_0000_1000)
+  let taggedKernelHigh = HeapTags.tag(kernelHigh, tag: 7, mode: .synchronousMTE)
+  #expect(HeapTags.tagOf(taggedKernelHigh) == 7)
+  #expect(taggedKernelHigh & (UInt(1) << 63) != 0)
+  #expect(HeapTags.untag(taggedKernelHigh) == kernelHigh)
+  #expect(HeapTags.tag(kernelHigh, tag: 3, mode: .noHardwareTags) == kernelHigh)
   #expect(HeapTags.check(tagged, expected: 7, mode: .synchronousMTE))
   #expect(!HeapTags.check(tagged, expected: 8, mode: .synchronousMTE))
   #expect(HeapTags.retagged(7, random: 7) == 6)

@@ -32,15 +32,34 @@ public func addressTranslationLevels(_ architecture: MemoryArchitecture, userBit
   return 5
 }
 
+/// Kernel high-half width implied by the §13.1 translation mode. x64 and
+/// rv64 scale their canonical kernel half with the user mode; aarch64 uses
+/// 47 bits unless the machine has FEAT_LPA2, whose opt-in TTBR1 range is
+/// 52 bits. Passing the LPA2 flag for another ISA is invalid evidence.
+public func kernelAddressWidth(
+  _ architecture: MemoryArchitecture, userBits: UInt8, aarch64LPA2: Bool = false
+) -> UInt8? {
+  guard validUserAddressWidth(architecture, userBits: userBits) else { return nil }
+  if aarch64LPA2 {
+    guard architecture == .aarch64 else { return nil }
+    return 52
+  }
+  return userBits
+}
+
 /// Canonical high-half kernel range for a translation width. User addresses
-/// occupy the low `2^userBits` bytes; the kernel range is the equally sized
-/// high canonical half. The architecture package performs sign-bit details;
-/// this predicate only accepts addresses wholly inside that kernel half.
+/// occupy the low `2^userBits` bytes; the kernel range is the high canonical
+/// range of `kernelAddressWidth` bytes. The architecture package performs
+/// sign-bit details; this predicate only accepts addresses wholly inside
+/// that kernel high half.
 public func kernelAddressRangeContains(
-  _ architecture: MemoryArchitecture, userBits: UInt8, address: UInt64, length: UInt64
+  _ architecture: MemoryArchitecture, userBits: UInt8, address: UInt64, length: UInt64,
+  aarch64LPA2: Bool = false
 ) -> Bool {
-  guard validUserAddressWidth(architecture, userBits: userBits), length != 0 else { return false }
-  let lower = UInt64(0) &- (UInt64(1) << UInt64(userBits))
+  guard let kernelBits = kernelAddressWidth(
+    architecture, userBits: userBits, aarch64LPA2: aarch64LPA2), length != 0
+  else { return false }
+  let lower = UInt64(0) &- (UInt64(1) << UInt64(kernelBits))
   return address >= lower && length <= UInt64.max - address + 1
 }
 
@@ -64,6 +83,15 @@ public struct MappingRecord {
   fileprivate var indexLeft = -1
   fileprivate var indexRight = -1
   fileprivate var indexHeight: UInt8 = 0
+  /// Doubly linked exact-object reverse chain. Object resize uses this chain
+  /// to inspect only mappings that can reference the object (plus fixed-hash
+  /// collisions), rather than scanning unrelated mappings in the space.
+  fileprivate var objectNext = -1
+  fileprivate var objectPrevious = -1
+  /// Fixed bucket-head storage for the exact-object reverse index. Every slot
+  /// carries one bucket whether active or not, so this field survives payload
+  /// teardown and reuse just as it does in the shared-virtual binding table.
+  fileprivate var objectBucketHead = -1
   public init() {}
 }
 
@@ -71,12 +99,30 @@ public struct MappingRecord {
 /// a self-balancing AVL tree keyed by base address, while inactive records
 /// form an intrusive free list. Lookup, insertion and removal are therefore
 /// logarithmic or constant in unrelated mapping count; no mapping operation
-/// rebuilds the index.
+/// rebuilds the index. Every recursive AVL helper has the static bound §8.3
+/// requires: a 64-bit `Int`-indexed AVL cannot exceed height 90 (and the §32
+/// mapping maximum gives height 28), so 96 frames bound every mutation or
+/// traversal call chain for the kernel stack checker.
 public struct UserAddressSpaceIndex {
   fileprivate var treeRoot = -1
   fileprivate var mappingFreeHead = -1
   public fileprivate(set) var activeMappings = 0
   public fileprivate(set) var freeMappings = 0
+  /// Reservation indexes. Active reservations form the same kind of
+  /// base-address AVL as mappings; inactive records form an intrusive free
+  /// list. The counters make capacity validation constant-time.
+  fileprivate var reservationTreeRoot = -1
+  fileprivate var reservationFreeHead = -1
+  public fileprivate(set) var activeReservations = 0
+  public fileprivate(set) var freeReservations = 0
+  /// Live mapping nodes visited by the most recent footprint accounting pass.
+  /// Footprint needs two active-tree traversals (mark, then clear), so the
+  /// count is exactly twice the active mapping count and independent of the
+  /// fixed mapping-table capacity.
+  public fileprivate(set) var lastFootprintMappingVisits = 0
+  /// Active nodes visited by the most recent teardown. Teardown must be
+  /// proportional to mappings that exist, never to provisioned empty slots.
+  public fileprivate(set) var lastDrainMappingVisits = 0
   public init() {}
 }
 
@@ -84,6 +130,12 @@ public struct ReservationRecord {
   fileprivate var active = false
   fileprivate var base: UInt64 = 0
   fileprivate var size: UInt64 = 0
+  /// While inactive `indexNext` threads the reservation free list. While
+  /// active, left/right and height form the base-address AVL tree.
+  fileprivate var indexNext = -1
+  fileprivate var indexLeft = -1
+  fileprivate var indexRight = -1
+  fileprivate var indexHeight: UInt8 = 0
   public init() {}
 }
 
@@ -130,6 +182,20 @@ public struct UserAddressSpace: ~Copyable {
     self.pageSize = pageSize
     self.userBits = userBits
     rebuildFreeMappingList()
+    rebuildFreeReservationList()
+  }
+
+  /// Rebuild the reservation free list after wholesale initialization. All
+  /// ordinary reservation operations update the list and tree incrementally.
+  private func rebuildFreeReservationList() {
+    var head = -1
+    for slot in stride(from: reservations.count - 1, through: 0, by: -1) {
+      reservations[slot].indexNext = head
+      head = slot
+    }
+    index.pointee.reservationFreeHead = head
+    index.pointee.freeReservations = reservations.count
+    index.pointee.activeReservations = 0
   }
 
   /// Rebuild the intrusive free-list half of the index after wholesale record
@@ -160,9 +226,13 @@ public struct UserAddressSpace: ~Copyable {
 
   /// Return a mapping record to the free list after its AVL node has already
   /// been unlinked. The record is fully reset before publication so no stale
-  /// object or rights metadata can reach a later mapping.
+  /// object or rights metadata can reach a later mapping. The slot's reverse
+  /// bucket head is index storage rather than payload and survives the reset:
+  /// other live mappings may still be chained through this bucket.
   private func releaseMappingSlot(_ slot: Int) {
+    let objectBucketHead = mappings[slot].objectBucketHead
     mappings[slot] = MappingRecord()
+    mappings[slot].objectBucketHead = objectBucketHead
     mappings[slot].indexNext = index.pointee.mappingFreeHead
     index.pointee.mappingFreeHead = slot
     index.pointee.freeMappings += 1
@@ -220,9 +290,8 @@ public struct UserAddressSpace: ~Copyable {
   }
 
   /// Insert one active record keyed by its unique base. AVL height over the
-  /// §32 maximum of 1,048,576 mappings is below 30, so the recursion has the
-  /// static 64-frame kernel bound required by §8.1 even for any representable
-  /// capacity on a 64-bit machine.
+  /// §32 maximum of 1,048,576 mappings is below 30, so this recursion is
+  /// inside the type-wide static 96-frame bound required by §8.3.
   private func insertNode(_ root: Int, slot: Int) -> Int {
     guard root >= 0 else { return slot }
     if mappings[slot].base < mappings[root].base {
@@ -268,16 +337,61 @@ public struct UserAddressSpace: ~Copyable {
     return rebalanced(successor.minimum)
   }
 
+  /// SplitMix-style finalizer. Kernel-controlled object slots and generations
+  /// are avalanche-mixed so sequential handles do not collect in one fixed
+  /// bucket. There is one bucket per mapping slot, keeping mean chain length
+  /// independent of active mapping count rather than proportional to it.
+  private static func avalanche(_ input: UInt64) -> UInt64 {
+    var value = input
+    value ^= value >> 30
+    value = value &* 0xbf58_476d_1ce4_e5b9
+    value ^= value >> 27
+    value = value &* 0x94d0_49bb_1331_11eb
+    value ^= value >> 31
+    return value
+  }
+
+  private func objectBucket(_ object: MemoryObjectHandle) -> Int {
+    let slotBits = UInt64(UInt(bitPattern: object.slot))
+    let mixed = slotBits ^ (object.generation &* 0x9e37_79b9_7f4a_7c15)
+    return Int(Self.avalanche(mixed) % UInt64(mappings.count))
+  }
+
+  private func linkObjectChain(_ slot: Int) {
+    let bucket = objectBucket(mappings[slot].object)
+    let old = mappings[bucket].objectBucketHead
+    mappings[slot].objectPrevious = -1
+    mappings[slot].objectNext = old
+    if old >= 0 { mappings[old].objectPrevious = slot }
+    mappings[bucket].objectBucketHead = slot
+  }
+
+  private func unlinkObjectChain(_ slot: Int) {
+    let bucket = objectBucket(mappings[slot].object)
+    let previous = mappings[slot].objectPrevious
+    let next = mappings[slot].objectNext
+    if previous == -1 {
+      mappings[bucket].objectBucketHead = next
+    } else {
+      mappings[previous].objectNext = next
+    }
+    if next >= 0 { mappings[next].objectPrevious = previous }
+    mappings[slot].objectPrevious = -1
+    mappings[slot].objectNext = -1
+  }
+
   private func insertIndex(_ slot: Int) {
     mappings[slot].indexNext = -1
     mappings[slot].indexLeft = -1
     mappings[slot].indexRight = -1
     mappings[slot].indexHeight = 1
     index.pointee.treeRoot = insertNode(index.pointee.treeRoot, slot: slot)
+    linkObjectChain(slot)
     index.pointee.activeMappings += 1
   }
 
   private func removeIndex(_ slot: Int) {
+    unlinkObjectChain(slot)
     index.pointee.treeRoot = removeNode(index.pointee.treeRoot, base: mappings[slot].base)
     mappings[slot].indexNext = -1
     mappings[slot].indexLeft = -1
@@ -286,9 +400,267 @@ public struct UserAddressSpace: ~Copyable {
     index.pointee.activeMappings -= 1
   }
 
-  private func clearIndex() {
-    index.pointee.treeRoot = -1
-    rebuildFreeMappingList()
+  /// Drain helper. The first pass unlinks object-owner chains while every
+  /// payload is still intact; the second releases tree nodes. Traversal is
+  /// proportional to active mappings, never provisioned empty capacity.
+  private func forEachActiveTreeNode(_ slot: Int, visit: (Int) -> Void) {
+    guard slot >= 0 else { return }
+    // Capture both links before the callback: the release pass deliberately
+    // resets the node's intrusive links when returning its slot to the free
+    // list, and must not lose the right subtree as a consequence.
+    let left = mappings[slot].indexLeft
+    let right = mappings[slot].indexRight
+    forEachActiveTreeNode(left, visit: visit)
+    visit(slot)
+    forEachActiveTreeNode(right, visit: visit)
+  }
+
+  private func unlinkAllObjectChains() {
+    forEachActiveTreeNode(index.pointee.treeRoot) { slot in
+      unlinkObjectChain(slot)
+    }
+  }
+
+  private func releaseActiveTreeNodes(visit: (MemoryObjectHandle, UInt64) -> Void) {
+    forEachActiveTreeNode(index.pointee.treeRoot) { slot in
+      index.pointee.lastDrainMappingVisits += 1
+      visit(mappings[slot].object, mappings[slot].size)
+      releaseMappingSlot(slot)
+      index.pointee.activeMappings -= 1
+    }
+  }
+
+  /// Claim one inactive reservation record in constant time.
+  private func claimFreeReservationSlot() -> Int? {
+    let slot = index.pointee.reservationFreeHead
+    guard slot >= 0, reservations.indices.contains(slot), !reservations[slot].active,
+      index.pointee.freeReservations != 0
+    else { return nil }
+    index.pointee.reservationFreeHead = reservations[slot].indexNext
+    index.pointee.freeReservations -= 1
+    reservations[slot].indexNext = -1
+    return slot
+  }
+
+  /// Return a reservation record after its tree node has been removed.
+  private func releaseReservationSlot(_ slot: Int) {
+    reservations[slot] = ReservationRecord()
+    reservations[slot].indexNext = index.pointee.reservationFreeHead
+    index.pointee.reservationFreeHead = slot
+    index.pointee.freeReservations += 1
+  }
+
+  private func reservationHeight(_ slot: Int) -> Int {
+    slot < 0 ? 0 : Int(reservations[slot].indexHeight)
+  }
+
+  private func updateReservationHeight(_ slot: Int) {
+    reservations[slot].indexHeight = UInt8(
+      1 + max(reservationHeight(reservations[slot].indexLeft),
+        reservationHeight(reservations[slot].indexRight)))
+  }
+
+  private func rotateReservationLeft(_ root: Int) -> Int {
+    let right = reservations[root].indexRight
+    let transferred = reservations[right].indexLeft
+    reservations[root].indexRight = transferred
+    reservations[right].indexLeft = root
+    updateReservationHeight(root)
+    updateReservationHeight(right)
+    return right
+  }
+
+  private func rotateReservationRight(_ root: Int) -> Int {
+    let left = reservations[root].indexLeft
+    let transferred = reservations[left].indexRight
+    reservations[root].indexLeft = transferred
+    reservations[left].indexRight = root
+    updateReservationHeight(root)
+    updateReservationHeight(left)
+    return left
+  }
+
+  private func rebalancedReservation(_ root: Int) -> Int {
+    updateReservationHeight(root)
+    let balance = reservationHeight(reservations[root].indexLeft)
+      - reservationHeight(reservations[root].indexRight)
+    if balance > 1 {
+      let left = reservations[root].indexLeft
+      if reservationHeight(reservations[left].indexLeft)
+        < reservationHeight(reservations[left].indexRight)
+      {
+        reservations[root].indexLeft = rotateReservationLeft(left)
+      }
+      return rotateReservationRight(root)
+    }
+    if balance < -1 {
+      let right = reservations[root].indexRight
+      if reservationHeight(reservations[right].indexRight)
+        < reservationHeight(reservations[right].indexLeft)
+      {
+        reservations[root].indexRight = rotateReservationRight(right)
+      }
+      return rotateReservationLeft(root)
+    }
+    return root
+  }
+
+  private func insertReservationNode(_ root: Int, slot: Int) -> Int {
+    guard root >= 0 else { return slot }
+    if reservations[slot].base < reservations[root].base {
+      reservations[root].indexLeft = insertReservationNode(reservations[root].indexLeft, slot: slot)
+    } else {
+      reservations[root].indexRight = insertReservationNode(reservations[root].indexRight, slot: slot)
+    }
+    return rebalancedReservation(root)
+  }
+
+  private func removeReservationMinimum(_ root: Int) -> (minimum: Int, root: Int) {
+    let left = reservations[root].indexLeft
+    guard left >= 0 else { return (root, reservations[root].indexRight) }
+    let removed = removeReservationMinimum(left)
+    reservations[root].indexLeft = removed.root
+    return (removed.minimum, rebalancedReservation(root))
+  }
+
+  private func removeReservationNode(_ root: Int, base: UInt64) -> Int {
+    guard root >= 0 else { return -1 }
+    if base < reservations[root].base {
+      reservations[root].indexLeft = removeReservationNode(reservations[root].indexLeft, base: base)
+      return rebalancedReservation(root)
+    }
+    if base > reservations[root].base {
+      reservations[root].indexRight = removeReservationNode(reservations[root].indexRight, base: base)
+      return rebalancedReservation(root)
+    }
+    let left = reservations[root].indexLeft
+    let right = reservations[root].indexRight
+    if left < 0 { return right }
+    if right < 0 { return left }
+    let successor = removeReservationMinimum(right)
+    reservations[successor.minimum].indexLeft = left
+    reservations[successor.minimum].indexRight = successor.root
+    return rebalancedReservation(successor.minimum)
+  }
+
+  private func insertReservationIndex(_ slot: Int) {
+    reservations[slot].indexNext = -1
+    reservations[slot].indexLeft = -1
+    reservations[slot].indexRight = -1
+    reservations[slot].indexHeight = 1
+    index.pointee.reservationTreeRoot = insertReservationNode(
+      index.pointee.reservationTreeRoot, slot: slot)
+    index.pointee.activeReservations += 1
+  }
+
+  private func removeReservationIndex(_ slot: Int) {
+    index.pointee.reservationTreeRoot = removeReservationNode(
+      index.pointee.reservationTreeRoot, base: reservations[slot].base)
+    reservations[slot].indexNext = -1
+    reservations[slot].indexLeft = -1
+    reservations[slot].indexRight = -1
+    reservations[slot].indexHeight = 0
+    index.pointee.activeReservations -= 1
+  }
+
+  /// First reservation whose base is not below `base`.
+  private func lowerBoundReservationSlot(
+    _ base: UInt64, probes: UnsafeMutablePointer<Int>? = nil
+  ) -> Int? {
+    var node = index.pointee.reservationTreeRoot
+    var candidate = -1
+    while node >= 0 {
+      probes?.pointee += 1
+      if reservations[node].base >= base {
+        candidate = node
+        node = reservations[node].indexLeft
+      } else {
+        node = reservations[node].indexRight
+      }
+    }
+    return candidate >= 0 ? candidate : nil
+  }
+
+  /// Greatest reservation whose base is strictly below `base`.
+  private func strictPredecessorReservationSlot(
+    _ base: UInt64, probes: UnsafeMutablePointer<Int>? = nil
+  ) -> Int? {
+    var node = index.pointee.reservationTreeRoot
+    var candidate = -1
+    while node >= 0 {
+      probes?.pointee += 1
+      if reservations[node].base < base {
+        candidate = node
+        node = reservations[node].indexRight
+      } else {
+        node = reservations[node].indexLeft
+      }
+    }
+    return candidate >= 0 ? candidate : nil
+  }
+
+  private func reservationEnd(_ slot: Int) -> UInt64 {
+    reservations[slot].base + reservations[slot].size
+  }
+
+  /// Reservation containing `address`, if one exists. Reservations do not
+  /// overlap, so only the exact lower bound or its strict predecessor can.
+  private func reservationSlotContaining(
+    _ address: UInt64, probes: UnsafeMutablePointer<Int>? = nil
+  ) -> Int? {
+    if let lower = lowerBoundReservationSlot(address, probes: probes),
+      reservations[lower].base == address
+    { return lower }
+    guard let predecessor = strictPredecessorReservationSlot(address, probes: probes),
+      address < reservationEnd(predecessor)
+    else { return nil }
+    return predecessor
+  }
+
+  /// First reservation overlapping `[base, end)`. The predecessor is the only
+  /// extent that can overlap from the left; the lower bound is the first that
+  /// can overlap from inside or to the right.
+  private func firstOverlappingReservationSlot(
+    base: UInt64, end: UInt64, probes: UnsafeMutablePointer<Int>? = nil
+  ) -> Int? {
+    if let predecessor = strictPredecessorReservationSlot(base, probes: probes),
+      reservationEnd(predecessor) > base
+    { return predecessor }
+    if let lower = lowerBoundReservationSlot(base, probes: probes),
+      reservations[lower].base < end
+    { return lower }
+    return nil
+  }
+
+  private func nextReservationSlot(after slot: Int) -> Int? {
+    guard reservations[slot].base != .max else { return nil }
+    return lowerBoundReservationSlot(reservations[slot].base + 1)
+  }
+
+  /// Furthest end of reservations overlapping the candidate extent. Iteration
+  /// visits only overlapping reservations; disjoint reservations elsewhere in
+  /// the address space stay in untouched AVL subtrees.
+  private func overlappingReservationEnd(base: UInt64, end: UInt64) -> UInt64? {
+    var result: UInt64? = nil
+    var cursor = firstOverlappingReservationSlot(base: base, end: end)
+    while let slot = cursor, reservations[slot].base < end {
+      result = max(result ?? 0, reservationEnd(slot))
+      cursor = nextReservationSlot(after: slot)
+    }
+    return result
+  }
+
+  /// Diagnostic tree depth evidence for reservation containment lookup.
+  borrowing func reservationContainmentProbeCount(base: UInt64, length: UInt64) -> Int {
+    var probes = 0
+    if let slot = reservationSlotContaining(base, probes: &probes),
+      fitsReservation(
+        base, size: length, reservedBase: reservations[slot].base,
+        reservedSize: reservations[slot].size)
+    {
+      return probes
+    }
+    return probes
   }
 
   /// Balanced-tree lookup. Because mappings never overlap, ordering by base is
@@ -344,6 +716,21 @@ public struct UserAddressSpace: ~Copyable {
     guard size != 0, validExtent(base, length: size) else { return }
     walkOverlappingMappings(
       index.pointee.treeRoot, base: base, end: base + size, visit: visit)
+  }
+
+  /// Inorder traversal of only the active mapping AVL. The tree height is
+  /// logarithmic in live mappings, so this bounded recursion never scans the
+  /// fixed table's inactive slots. Callers that need every mapping (process
+  /// footprint accounting and teardown) remain proportional to live mappings.
+  private func walkActiveMappings(_ node: Int, visit: (Int) -> Void) {
+    guard node >= 0 else { return }
+    walkActiveMappings(mappings[node].indexLeft, visit: visit)
+    visit(node)
+    walkActiveMappings(mappings[node].indexRight, visit: visit)
+  }
+
+  private func forEachActiveMapping(_ visit: (Int) -> Void) {
+    walkActiveMappings(index.pointee.treeRoot, visit: visit)
   }
 
   /// First mapping whose base is not below `base`. Mappings do not overlap,
@@ -412,24 +799,16 @@ public struct UserAddressSpace: ~Copyable {
 
   private func reserved(_ base: UInt64, length: UInt64) -> Bool {
     guard validExtent(base, length: length) else { return false }
-    let end = base + length
-    for i in reservations.indices where reservations[i].active {
-      let rEnd = reservations[i].base + reservations[i].size
-      if base < rEnd && end > reservations[i].base { return true }
-    }
-    return false
+    return firstOverlappingReservationSlot(base: base, end: base + length) != nil
   }
 
   private func reservationContains(_ base: UInt64, length: UInt64) -> Bool {
-    for i in reservations.indices where reservations[i].active {
-      if fitsReservation(
-        base, size: length, reservedBase: reservations[i].base,
-        reservedSize: reservations[i].size)
-      {
-        return true
-      }
-    }
-    return false
+    guard validExtent(base, length: length),
+      let slot = reservationSlotContaining(base)
+    else { return false }
+    return fitsReservation(
+      base, size: length, reservedBase: reservations[slot].base,
+      reservedSize: reservations[slot].size)
   }
 
   /// Reserve a fixed-address interval. The reservation itself owns no object;
@@ -439,24 +818,25 @@ public struct UserAddressSpace: ~Copyable {
     guard size != 0, alignedTo(base, alignment: pageSize), alignedTo(size, alignment: pageSize),
       userRegion(base, length: size, pageSize: pageSize, userBits: userBits) != 0,
       !occupied(base, length: size), !reserved(base, length: size),
-      let slot = reservations.indices.first(where: { !reservations[$0].active })
+      let slot = claimFreeReservationSlot()
     else { return false }
     reservations[slot].active = true
     reservations[slot].base = base
     reservations[slot].size = size
+    insertReservationIndex(slot)
     return true
   }
 
   public borrowing func unreserve(base: UInt64) -> Bool {
-    guard let slot = reservations.indices.first(where: {
-      reservations[$0].active && reservations[$0].base == base
-    }) else { return false }
+    guard let slot = lowerBoundReservationSlot(base), reservations[slot].base == base
+    else { return false }
     var hasMapping = false
     forEachOverlappingMapping(
       base: reservations[slot].base, size: reservations[slot].size
     ) { _ in hasMapping = true }
     if hasMapping { return false }
-    reservations[slot] = ReservationRecord()
+    removeReservationIndex(slot)
+    releaseReservationSlot(slot)
     return true
   }
 
@@ -504,8 +884,13 @@ public struct UserAddressSpace: ~Copyable {
     else { return nil }
     let base: UInt64
     if let fixed = fixedBase {
-      guard alignedTo(fixed, alignment: pageSize), reservationContains(fixed, length: size),
-        fixed >= guardBefore, validExtent(fixed - guardBefore, length: guardedSize),
+      // The fixed-address authority must cover the whole occupied extent,
+      // including its guards. Otherwise a one-page reservation at the edge of
+      // an unreserved range could still exclude adjacent addresses the
+      // process never reserved.
+      guard alignedTo(fixed, alignment: pageSize), fixed >= guardBefore,
+        validExtent(fixed - guardBefore, length: guardedSize),
+        reservationContains(fixed - guardBefore, length: guardedSize),
         !occupied(fixed - guardBefore, length: guardedSize)
       else { return nil }
       base = fixed
@@ -601,17 +986,17 @@ public struct UserAddressSpace: ~Copyable {
   /// property; copy-on-write frames count as populated because the large
   /// translation is split again before any private copy replaces part of the
   /// extent.
-  public borrowing func largePagePromotion(
+  public borrowing func largePagePromotionProof(
     space: borrowing MemoryObjectSpace, address: UInt64, kind: LargePageKind
-  ) -> Bool {
+  ) -> LargePagePromotionProof? {
     guard space.pageSize == Int(pageSize),
       let info = lookup(address, write: false, execute: false)
-    else { return false }
+    else { return nil }
     let size = largePageSize(architecture, kind: kind)
-    guard size != 0, size % pageSize == 0 else { return false }
+    guard size != 0, size % pageSize == 0 else { return nil }
     let largeBase = address - address % size
     guard withinRange(largeBase, length: size, lower: info.base, upper: info.base + info.size)
-    else { return false }
+    else { return nil }
     let pagesPerLarge = Int(size / pageSize)
     // `info.objectOffset` is the object offset of the faulting address, so
     // the large extent's first byte is that offset minus the distance the
@@ -621,7 +1006,7 @@ public struct UserAddressSpace: ~Copyable {
     for page in firstPage..<(firstPage + pagesPerLarge) {
       guard let backing = space.faultBacking(info.object, page: page),
         backing == .resident || backing == .copyOnWrite
-      else { return false }
+      else { return nil }
       populated += 1
     }
     // Population alone is insufficient: one transparent large translation is
@@ -631,11 +1016,22 @@ public struct UserAddressSpace: ~Copyable {
     // can recreate contiguity.
     guard space.residentPhysicallyContiguous(
       info.object, pageRange: firstPage..<(firstPage + pagesPerLarge))
-    else { return false }
-    return canPromoteLargePage(
+    else { return nil }
+    guard canPromoteLargePage(
       architecture: architecture, kind: kind, mappingBase: info.base, mappingSize: info.size,
       largeBase: largeBase, populatedBytes: UInt64(populated) * pageSize,
       uniformPermissions: true)
+    else { return nil }
+    return LargePagePromotionProof(base: largeBase, kind: kind, size: size)
+  }
+
+  /// Boolean compatibility wrapper for callers that only need the promotion
+  /// decision. Translation owners use `largePagePromotionProof` and consume
+  /// the returned proof when merging translations.
+  public borrowing func largePagePromotion(
+    space: borrowing MemoryObjectSpace, address: UInt64, kind: LargePageKind
+  ) -> Bool {
+    largePagePromotionProof(space: space, address: address, kind: kind) != nil
   }
 
   /// Unmap a whole mapping. Partial unmap is rejected because it would split
@@ -662,7 +1058,12 @@ public struct UserAddressSpace: ~Copyable {
     guard headLength != 0, headLength < mappings[slot].size,
       let tail = claimFreeMappingSlot()
     else { return nil }
+    // The tail slot's distributed reverse-index bucket may serve unrelated
+    // live mappings. Copying the head payload must not overwrite that index
+    // storage; object-chain links themselves are rebuilt by insertIndex.
+    let tailObjectBucketHead = mappings[tail].objectBucketHead
     mappings[tail] = mappings[slot]
+    mappings[tail].objectBucketHead = tailObjectBucketHead
     mappings[tail].base = boundary
     mappings[tail].size = mappings[slot].size - headLength
     mappings[tail].objectOffset = mappings[slot].objectOffset + headLength
@@ -737,7 +1138,10 @@ public struct UserAddressSpace: ~Copyable {
   }
 
   /// Unmap and release exactly the requested portion of each reservation.
-  /// Both mapping and reservation capacity are checked before mutation.
+  /// Both mapping and reservation capacity are checked before mutation. The
+  /// reservation transformation uses the same ordered-interval index as the
+  /// mapping transformation: work is tree depth plus overlapping reservations,
+  /// never unrelated reservations elsewhere in the address space.
   public borrowing func unmapAndReleaseRange(
     base: UInt64, size: UInt64,
     removedMapping: ((MemoryObjectHandle, UInt64) -> Void)? = nil
@@ -746,51 +1150,53 @@ public struct UserAddressSpace: ~Copyable {
       validExtent(base, length: size)
     else { return false }
     let end = base + size
-    var inactive = 0
-    var whole = 0
-    var splits = 0
-    for i in reservations.indices {
-      let reservation = reservations[i]
-      if !reservation.active {
-        inactive += 1
-        continue
-      }
-      let reservationEnd = reservation.base + reservation.size
-      guard base < reservationEnd && end > reservation.base else { continue }
-      if base <= reservation.base && end >= reservationEnd {
-        whole += 1
-      } else if reservation.base < base && reservationEnd > end {
-        splits += 1
-      }
+
+    // A reservation spanning the whole release range is the only case that
+    // needs a fresh record: its head remains in the original slot and its
+    // tail needs one more. Because reservations never overlap, no wholly
+    // covered reservation can exist in that case to recycle first.
+    var spanningSlot: Int? = nil
+    if let candidate = reservationSlotContaining(base),
+      reservations[candidate].base < base, reservationEnd(candidate) > end
+    {
+      spanningSlot = candidate
     }
-    // Split reservations need one fresh record each. Completely covered
-    // reservations become fresh records before any split is consumed, so the
-    // capacity check is exact regardless of their order in the fixed table.
-    guard splits <= inactive + whole,
+    guard spanningSlot == nil || index.pointee.freeReservations != 0,
       unmapRange(base: base, size: size, removedMapping: removedMapping)
     else { return false }
-    for i in reservations.indices where reservations[i].active {
-      let reservationEnd = reservations[i].base + reservations[i].size
-      if base <= reservations[i].base && end >= reservationEnd {
-        reservations[i] = ReservationRecord()
-      }
+
+    if let head = spanningSlot {
+      guard let tail = claimFreeReservationSlot() else { return false }
+      let headEnd = reservationEnd(head)
+      reservations[tail].active = true
+      reservations[tail].base = end
+      reservations[tail].size = headEnd - end
+      reservations[head].size = base - reservations[head].base
+      insertReservationIndex(tail)
+      return true
     }
-    for i in reservations.indices {
-      guard reservations[i].active else { continue }
-      let reservationEnd = reservations[i].base + reservations[i].size
-      guard base < reservationEnd && end > reservations[i].base else { continue }
-      if reservations[i].base < base && reservationEnd > end {
-        guard let tail = reservations.indices.first(where: { !reservations[$0].active })
-        else { return false }
-        reservations[tail].active = true
-        reservations[tail].base = end
-        reservations[tail].size = reservationEnd - end
-        reservations[i].size = base - reservations[i].base
-      } else if reservations[i].base < base {
-        reservations[i].size = base - reservations[i].base
+
+    // Trim a partial head in place. Its key does not change, so the tree
+    // stays valid. A spanning head was handled above; every other head ends
+    // inside the release range.
+    if let head = reservationSlotContaining(base), reservations[head].base < base {
+      reservations[head].size = base - reservations[head].base
+    }
+
+    // Remove wholly covered reservations in ascending order. The first
+    // reservation crossing `end` is the partial tail; changing its base
+    // requires a remove/update/insertion of exactly that node.
+    while let slot = lowerBoundReservationSlot(base), reservations[slot].base < end {
+      let endOfReservation = reservationEnd(slot)
+      if endOfReservation <= end {
+        removeReservationIndex(slot)
+        releaseReservationSlot(slot)
       } else {
-        reservations[i].base = end
-        reservations[i].size = reservationEnd - end
+        removeReservationIndex(slot)
+        reservations[slot].base = end
+        reservations[slot].size = endOfReservation - end
+        insertReservationIndex(slot)
+        break
       }
     }
     return true
@@ -868,11 +1274,28 @@ public struct UserAddressSpace: ~Copyable {
   ) -> Bool {
     guard length != 0, offset <= UInt64.max - length else { return false }
     let end = offset + length
-    for i in mappings.indices where mappings[i].active && mappings[i].object == object {
-      let mappedEnd = mappings[i].objectOffset + mappings[i].size
-      if offset < mappedEnd && end > mappings[i].objectOffset { return true }
+    var slot = mappings[objectBucket(object)].objectBucketHead
+    while slot >= 0 {
+      if mappings[slot].object == object {
+        let mappedEnd = mappings[slot].objectOffset + mappings[slot].size
+        if offset < mappedEnd && end > mappings[slot].objectOffset { return true }
+      }
+      slot = mappings[slot].objectNext
     }
     return false
+  }
+
+  /// Diagnostic reverse-index chain length evidence for conformance. The scan
+  /// is exact-object lookup work plus hash collisions, never the fixed mapping
+  /// table or unrelated active mappings outside the object's bucket.
+  borrowing func objectMappingProbeCount(_ object: MemoryObjectHandle) -> Int {
+    var probes = 0
+    var slot = mappings[objectBucket(object)].objectBucketHead
+    while slot >= 0 {
+      probes += 1
+      slot = mappings[slot].objectNext
+    }
+    return probes
   }
 
   /// Describe the mapping or reservation containing `address` without
@@ -890,22 +1313,78 @@ public struct UserAddressSpace: ~Copyable {
 
   /// Retire every mapping when its owning address space is torn down.
   public borrowing func drainMappings(_ visit: (MemoryObjectHandle, UInt64) -> Void) {
-    for i in mappings.indices where mappings[i].active {
-      visit(mappings[i].object, mappings[i].size)
-      mappings[i] = MappingRecord()
-    }
-    clearIndex()
+    index.pointee.lastDrainMappingVisits = 0
+    unlinkAllObjectChains()
+    releaseActiveTreeNodes(visit: visit)
+    index.pointee.treeRoot = -1
+    index.pointee.activeMappings = 0
   }
 
   /// The reservation extent containing `address`, for query and release
   /// composition. nil when no active reservation covers it.
   public borrowing func queryReservation(_ address: UInt64) -> (base: UInt64, size: UInt64)? {
-    for i in reservations.indices where reservations[i].active {
-      if address >= reservations[i].base && address < reservations[i].base + reservations[i].size {
-        return (reservations[i].base, reservations[i].size)
+    guard let slot = reservationSlotContaining(address) else { return nil }
+    return (reservations[slot].base, reservations[slot].size)
+  }
+
+  /// Complete §13.13 footprint accounting for one serialized process memory
+  /// query. The first active-mapping pass claims each private resident frame
+  /// once and inserts every compressed backing reference into the caller-owned
+  /// exact deduplication set; the second pass clears the transient resident
+  /// marks. Compressed storage is charged at stored size only once per exact
+  /// immutable block, however many clone entries or virtual aliases in this
+  /// process reference it. GPU and kernel-memory components are ownership
+  /// evidence supplied by their respective owners.
+  ///
+  /// nil means the deduplication set exhausted its fixed capacity. The set is
+  /// still cleared and every resident mark is removed before returning, so a
+  /// failed query publishes no transient accounting state.
+  public borrowing func processFootprint(
+    objects: borrowing MemoryObjectSpace,
+    compressedDeduplication deduplication: inout CompressedFootprintSet,
+    gpuBytes: UInt64, kernelBytes: UInt64
+  ) -> ProcessFootprint? {
+    var mapped: UInt64 = 0
+    var residentPages = 0
+    var compressedStored: UInt64 = 0
+    var compressedCapacityFailed = false
+    index.pointee.lastFootprintMappingVisits = 0
+    forEachActiveMapping { i in
+      index.pointee.lastFootprintMappingVisits += 1
+      mapped = addCharge(mapped, b: mappings[i].size)
+      let firstPage = Int(mappings[i].objectOffset / pageSize)
+      let lastPage = Int((mappings[i].objectOffset + mappings[i].size) / pageSize)
+      for page in firstPage..<lastPage {
+        if objects.claimPrivateResidentPageForFootprint(mappings[i].object, page: page) {
+          residentPages += 1
+        }
+        guard !compressedCapacityFailed,
+          let compressed = objects.compressedReference(mappings[i].object, page: page)
+        else { continue }
+        switch deduplication.insert(compressed) {
+        case .added:
+          compressedStored = addCharge(compressedStored, b: compressed.storedBytes)
+        case .alreadyPresent:
+          break
+        case .capacityExhausted:
+          compressedCapacityFailed = true
+        }
       }
     }
-    return nil
+    forEachActiveMapping { i in
+      index.pointee.lastFootprintMappingVisits += 1
+      let firstPage = Int(mappings[i].objectOffset / pageSize)
+      let lastPage = Int((mappings[i].objectOffset + mappings[i].size) / pageSize)
+      objects.clearFootprintMarks(mappings[i].object, pageRange: firstPage..<lastPage)
+    }
+    deduplication.clear()
+    guard !compressedCapacityFailed else { return nil }
+    let resident = UInt64(residentPages) * pageSize
+    return ProcessFootprint(
+      mappedBytes: mapped, residentPrivateBytes: resident,
+      compressedStoredBytes: compressedStored, gpuBytes: gpuBytes, kernelBytes: kernelBytes,
+      totalBytes: footprint(
+        resident, compressedStored: compressedStored, gpu: gpuBytes, kernel: kernelBytes))
   }
 
   /// §13.13 process memory accounting for ProcessInfo production. mapped is
@@ -920,7 +1399,9 @@ public struct UserAddressSpace: ~Copyable {
   ) -> (mapped: UInt64, resident: UInt64) {
     var mapped: UInt64 = 0
     var residentPages = 0
-    for i in mappings.indices where mappings[i].active {
+    index.pointee.lastFootprintMappingVisits = 0
+    forEachActiveMapping { i in
+      index.pointee.lastFootprintMappingVisits += 1
       mapped = addCharge(mapped, b: mappings[i].size)
       let firstPage = Int(mappings[i].objectOffset / pageSize)
       let lastPage = Int((mappings[i].objectOffset + mappings[i].size) / pageSize)
@@ -930,7 +1411,8 @@ public struct UserAddressSpace: ~Copyable {
         }
       }
     }
-    for i in mappings.indices where mappings[i].active {
+    forEachActiveMapping { i in
+      index.pointee.lastFootprintMappingVisits += 1
       let firstPage = Int(mappings[i].objectOffset / pageSize)
       let lastPage = Int((mappings[i].objectOffset + mappings[i].size) / pageSize)
       objects.clearFootprintMarks(mappings[i].object, pageRange: firstPage..<lastPage)
@@ -972,12 +1454,11 @@ public struct UserAddressSpace: ~Copyable {
         blocked = true
         skip = max(skip, occupiedEnd)
       }
-      for i in reservations.indices where reservations[i].active {
-        let rEnd = reservations[i].base + reservations[i].size
-        if candidate < rEnd && candidate + guardedSize > reservations[i].base {
-          blocked = true
-          skip = max(skip, rEnd)
-        }
+      if let reservationEnd = overlappingReservationEnd(
+        base: candidate, end: candidate + guardedSize)
+      {
+        blocked = true
+        skip = max(skip, reservationEnd)
       }
       if !blocked { return candidate + guardBefore }
       guard skip > candidate, let next = alignedCandidate(skip) else { return nil }
