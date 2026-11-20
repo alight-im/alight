@@ -95,18 +95,20 @@ public final class NetRxBridge {
   }
 
   /// Synchronize and consume one completed buffer. The closure receives the
-  /// pin, its original IOVA and received byte count; the caller resolves the
-  /// pin into bytes and can reuse the same facts when posting the buffer
-  /// again. False leaves the completion owned by the queue for retry.
+  /// pin, its original IOVA, received byte count and the driver's offload
+  /// report; the caller resolves the pin into bytes, decides whether a
+  /// coalesced train needs splitting from those flags, and can reuse the
+  /// same facts when posting the buffer again. False leaves the completion
+  /// owned by the queue for retry.
   @discardableResult
   public func deliver(
     queue: Int, id: UInt64, sync: (UInt64) -> Bool,
-    consume: (UInt64, UInt64, UInt32) -> Void
+    consume: (UInt64, UInt64, UInt32, UInt32, UInt32) -> Void
   ) -> Bool {
     guard let box = box(queue) else { return false }
-    return box.queue.deliver(id: id, sync: sync) { pin, iova, bytes in
+    return box.queue.deliver(id: id, sync: sync) { pin, iova, bytes, offloads, segmentSize in
       pinOwners.removeValue(forKey: pin)
-      consume(pin, iova, bytes)
+      consume(pin, iova, bytes, offloads, segmentSize)
     }
   }
 

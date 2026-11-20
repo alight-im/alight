@@ -33,7 +33,7 @@ final class NetRingTests: XCTestCase {
     XCTAssertNil(q.receive(invalid))
     XCTAssertEqual(q.receive(c), f.id)
     XCTAssertNil(q.receive(c))
-    XCTAssertFalse(q.deliver(id: f.id, sync: { _ in false }, consume: { _, _, _ in XCTFail() }))
+    XCTAssertFalse(q.deliver(id: f.id, sync: { _ in false }, consume: { _, _, _, _, _ in XCTFail() }))
     var reclaimed: [UInt64] = []
     q.stop()
     XCTAssertFalse(q.recover(removed: false, drain: { false }, reclaim: { reclaimed.append($0) }))
