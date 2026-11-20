@@ -66,7 +66,7 @@ public enum ReturnGate: Equatable { case run, frozen, terminate }
 public struct JobNode {
   fileprivate var generation: UInt64 = 0
   fileprivate var id: UInt64 = 0, parent: Int? = nil, limits: JobLimits? = nil
-  fileprivate var usage = JobUsage(), frozen = false, killed = false
+  fileprivate var usage = JobUsage(), frozen = false, killed = false, handleClosed = false
   public init() {}
 }
 public struct JobMember {
@@ -248,8 +248,14 @@ public struct JobTree: ~Copyable {
     return true
   }
   /// Notify after the last *handle* closes, not after the last kernel reference.
-  public func lastHandleClosed(_ job: JobKey) {
+  /// The transition is one-way: a handle received later cannot revive the job's
+  /// closed state. Returns true only for the first valid closure notification.
+  @discardableResult
+  public func lastHandleClosed(_ job: JobKey) -> Bool {
+    guard valid(job), !jobs[job.slot].handleClosed else { return false }
+    jobs[job.slot].handleClosed = true
     if policy(job)?.killOnClose == true { _ = kill(job) }
+    return true
   }
   /// Scheduler rechecks at the safe point before returning to user mode.
   public func returnGate(_ process: ProcessKey) -> ReturnGate {

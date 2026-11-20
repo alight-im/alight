@@ -126,6 +126,54 @@ final class ProcessLifecycleTests: XCTestCase {
     XCTAssertEqual(killed.status, 0)
   }
 
+
+  func testEmptyJobIsRemovedOnlyAfterItsLastHandleCloses() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "job-close")
+    let rootHandle = installRootJobHandle(kernel, process)
+    guard let memory = kernel.allocateKernelBuffer(process: process, count: 4096)
+    else { return XCTFail("kernel buffer unavailable") }
+    writePolicy(memory, processes: 1, threads: 2, handles: 8,
+      footprint: 32 * 1024, cpu: 250, qos: 2)
+    guard case .completed(let created) = outcome(
+      kernel, process, TarwinCall.jobCreate, [rootHandle, memory.address])
+    else { return XCTFail() }
+    XCTAssertEqual(created.status, 0)
+    let first = created.first
+    guard case .completed(let info) = outcome(
+      kernel, process, TarwinCall.handleInfo, [first, memory.address])
+    else { return XCTFail() }
+    XCTAssertEqual(info.status, 0)
+    var jobKoid: UInt64 = 0
+    memory.withUnsafeMutableBytes { raw in
+      jobKoid = raw.load(fromByteOffset: 16, as: UInt64.self)
+    }
+    XCTAssertNotEqual(jobKoid, 0)
+    func registered() -> Bool {
+      kernel.state.lock.withLock {
+        kernel.state.jobTree.pointee.key(ofKoid: jobKoid) != nil
+      }
+    }
+    XCTAssertTrue(registered())
+
+    guard case .completed(let duplicated) = outcome(
+      kernel, process, TarwinCall.handleDuplicate, [first, UInt64.max])
+    else { return XCTFail() }
+    XCTAssertEqual(duplicated.status, 0)
+    guard case .completed(let closeFirst) = outcome(
+      kernel, process, TarwinCall.handleClose, [first])
+    else { return XCTFail() }
+    XCTAssertEqual(closeFirst.status, 0)
+    XCTAssertTrue(registered(), "a duplicate handle must keep the registration alive")
+
+    guard case .completed(let closeLast) = outcome(
+      kernel, process, TarwinCall.handleClose, [duplicated.first])
+    else { return XCTFail() }
+    XCTAssertEqual(closeLast.status, 0)
+    XCTAssertFalse(registered(), "an empty job must be removed when its last handle closes")
+  }
+
   func testProcessCapacityIsJobAccountingNotOnlyRegistryCapacity() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
