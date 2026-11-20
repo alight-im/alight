@@ -12,6 +12,8 @@ let x64Features =
   .split(separator: " ").map(String.init).sorted()
 final class BaselineTests: XCTestCase {
   func testExactlyTheNamedBaseline() {
+    let wrapping = UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: 200)
+    XCTAssertFalse(matchesW0Baseline(wrapping, machine: 62))
     let arm =
       "crc lse lse2 rdm rcpc rcpc2 jscvt fcma dotprod frintts flagm flagm2 sb ssbs bti pauth fp16"
     let rv =

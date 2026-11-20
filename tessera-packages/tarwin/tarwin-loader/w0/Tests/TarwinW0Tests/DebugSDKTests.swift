@@ -31,17 +31,19 @@ final class DebugSDKTests: XCTestCase {
           sdk.withUnsafeBytes { k in receipt.withUnsafeBytes { r in
             stack.withUnsafeMutableBufferPointer { h in work.withUnsafeMutableBufferPointer { w in
               msg.withUnsafeMutableBytes { m in
-                withProvisionedDebugW1SDK(k, receipt: r, systemEnrollment: s, policy: policy,
-                  hashes: h, polynomials: w, message: m) { c in
+                withChainWork { cw in
+                  withProvisionedDebugW1SDK(k, receipt: r, systemEnrollment: s, policy: policy,
+                    hashes: h, polynomials: w, message: m, chainWork: cw) { c in
                     guard let set = authorizeQEMUStage1(archive: ar, signature: sig, enrollment: b,
                       systemEnrollment: s, policy: policy, contract: c, hashes: h, polynomials: w,
-                      message: m), set.machine == machine, set.binding.typeTag == c.typeTag,
+                      message: m, chainWork: cw), set.machine == machine, set.binding.typeTag == c.typeTag,
                       let plan = set.addressPlan(for: machine, occupied: .init(start: nil, count: 0),
                         nextRandom: { UInt64.max }) else { return false }
                     return !plan.processReservation.overlaps(plan.libraryReservation)
                       && plan.sealReadOnly.contains(plan.slotAddress)
                       && plan.libraryCode.contains(plan.targetAddress)
                   } == true
+                }
               }
             } }
           } }
@@ -85,8 +87,10 @@ final class DebugSDKTests: XCTestCase {
         return m.withUnsafeBytes { b in s.withUnsafeBytes { sig in pin.withUnsafeBytes { k in
           stack.withUnsafeMutableBufferPointer { h in work.withUnsafeMutableBufferPointer { w in
             msg.withUnsafeMutableBytes { out in
-              withProvisionedDebugW1SDK(b, receipt: sig, systemEnrollment: k, policy: policy,
-                hashes: h, polynomials: w, message: out) { $0.isW1ProcessCurrent } == true
+              withChainWork { cw in
+                withProvisionedDebugW1SDK(b, receipt: sig, systemEnrollment: k, policy: policy,
+                  hashes: h, polynomials: w, message: out, chainWork: cw) { $0.isW1ProcessCurrent } == true
+              }
             }
           } }
         } } }

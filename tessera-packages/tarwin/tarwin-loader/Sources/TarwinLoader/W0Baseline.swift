@@ -1,6 +1,7 @@
 /// Checks the complete TVISA §30 named feature closure and vector mode of
 /// the unmodified W0 baseline. Hardware support is a separate guest check.
 public func matchesW0Baseline(_ descriptor: UnsafeRawBufferPointer, machine: UInt16) -> Bool {
+  guard relocationExtent(descriptor.baseAddress, descriptor.count) != nil else { return false }
   let target: StaticString
   let features: StaticString
   let scale: UInt8

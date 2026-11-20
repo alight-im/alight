@@ -60,9 +60,11 @@ final class ArchiveAuthorizationTests: XCTestCase {
               work.withUnsafeMutableBufferPointer { w in
                 msg.withUnsafeMutableBytes { m in
                   guard
-                    let result = authorizeQEMUStage0(
-                      archive: aa, signature: ss, enrollment: kk, policy: p, hashes: h,
-                      polynomials: w, message: m)
+                    let result = withChainWork({ cw in
+                      authorizeQEMUStage0(
+                        archive: aa, signature: ss, enrollment: kk, policy: p, hashes: h,
+                        polynomials: w, message: m, chainWork: cw)
+                    })
                   else { return false }
                   XCTAssertEqual(
                     result.bytes.baseAddress, aa.baseAddress! + result.range.lowerBound)
@@ -98,6 +100,9 @@ final class ArchiveAuthorizationTests: XCTestCase {
     XCTAssertFalse(run(archive, signature, key, machine: target == 62 ? 183 : 62))
     XCTAssertFalse(run(archive, signature, key, time: nil))
     XCTAssertFalse(run(archive, signature, key, time: .max))
+    var extended = key
+    withUnsafeBytes(of: UInt64(1_795_409_280).littleEndian) { extended.replaceSubrange(12..<20, with: $0) }
+    XCTAssertFalse(run(archive, signature, extended, time: 1_795_322_881))
     XCTAssertFalse(run(archive, signature, key, floor: nil))
     XCTAssertFalse(run(archive, signature, key, floor: 2))
     XCTAssertFalse(run(archive, signature, key, slot: 1))

@@ -67,7 +67,8 @@ public func admitsPlatform(_ facts: PlatformFacts) -> Bool {
     return false
   }
   let minimum: UInt64 = facts.mobile ? 8_589_934_592 : 17_179_869_184
-  if facts.memoryBytes < minimum || facts.storageBytes < 256_000_000_000
+  if facts.memoryBytes < minimum || facts.memoryBytes > (UInt64(1) << 52)
+    || facts.storageBytes < 256_000_000_000
   {
     return false
   }
