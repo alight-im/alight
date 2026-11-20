@@ -66,8 +66,10 @@ struct ELFReader {
       let namePad = (names + 3) & ~3
       let descPad = (size + 3) & ~3
       guard namePad + descPad <= end - pos else { return false }
+      for i in (pos + names)..<(pos + namePad) where bytes[i] != 0 { return false }
+      let desc = pos + namePad
+      for i in (desc + size)..<(desc + descPad) where bytes[i] != 0 { return false }
       if names == 8 && u64(pos) == 0x0061_7265_7373_6554 {
-        let desc = pos + namePad
         guard notes.capture(kind, desc..<(desc + size)) else { return false }
       }
       pos += namePad + descPad
