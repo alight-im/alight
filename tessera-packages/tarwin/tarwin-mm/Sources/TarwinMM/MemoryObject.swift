@@ -142,6 +142,15 @@ public struct MemoryPageSlot {
   /// Next slot in the ordinary free-page list while `references` is zero;
   /// -1 terminates the list. Reserved and physical frames never join it.
   fileprivate var ordinaryFreeNext = -1
+  /// Length of a free contiguous-reserve run, duplicated at its first and
+  /// last frame so release can merge both neighbours in constant time.
+  fileprivate var contiguousRunLength = 0
+  /// AVL links used only at the first frame of a free contiguous run. The
+  /// tree is keyed by run length and then address, so allocation lower-bounds
+  /// the required length instead of scanning unrelated holes.
+  fileprivate var contiguousLeft = -1
+  fileprivate var contiguousRight = -1
+  fileprivate var contiguousHeight: UInt8 = 0
   fileprivate var tags = InlineArray<512, UInt8>(repeating: 0)
   public init() {}
 }
@@ -155,6 +164,9 @@ public struct MemoryObjectSpaceIndex {
   public fileprivate(set) var ordinaryFreeCount = 0
   public fileprivate(set) var objectFreeHead = -1
   public fileprivate(set) var objectFreeCount = 0
+  /// Root of the contiguous-reserve free-run AVL; nodes are run-head page
+  /// slots. -1 means no reserve run is free.
+  public fileprivate(set) var contiguousFreeRoot = -1
   public init() {}
 }
 
@@ -247,6 +259,17 @@ public struct MemoryObjectSpace: ~Copyable {
     self.physicalMemory = physicalMemory
     self.pageCapacity = pageCapacity
     self.pageSize = pageSize
+
+    index.pointee.contiguousFreeRoot = -1
+    var runStart = -1
+    for page in 0...pages.count {
+      let freeRunFrame = page < pages.count && pageReserved(page) && !pagePhysical(page)
+      if freeRunFrame && runStart < 0 { runStart = page }
+      if !freeRunFrame && runStart >= 0 {
+        insertContiguousRun(start: runStart, length: page - runStart)
+        runStart = -1
+      }
+    }
   }
 
   private static func validPageBitmap(_ bitmap: UnsafeBufferPointer<UInt64>, pages: Int) -> Bool {
@@ -435,22 +458,225 @@ public struct MemoryObjectSpace: ~Copyable {
     return page
   }
 
-  private func availableContiguousPages(_ count: Int) -> Int? {
-    guard count > 0, count <= pages.count else { return nil }
-    var start = 0
-    while start <= pages.count - count {
-      var end = start
-      while end < start + count && pages[end].references == 0 && pageReserved(end) && !pagePhysical(end) { end += 1 }
-      if end == start + count { return start }
-      start = end + 1
-    }
-    return nil
+  private func contiguousHeight(_ node: Int) -> Int {
+    node < 0 ? 0 : Int(pages[node].contiguousHeight)
   }
 
-  private func allocateContiguousPages(_ count: Int) -> Int? {
-    guard let start = availableContiguousPages(count) else { return nil }
+  private func updateContiguousHeight(_ node: Int) {
+    pages[node].contiguousHeight = UInt8(
+      1 + max(
+        contiguousHeight(pages[node].contiguousLeft),
+        contiguousHeight(pages[node].contiguousRight)))
+  }
+
+  private func contiguousBefore(_ first: Int, _ second: Int) -> Bool {
+    let firstLength = pages[first].contiguousRunLength
+    let secondLength = pages[second].contiguousRunLength
+    if firstLength != secondLength { return firstLength < secondLength }
+    return first < second
+  }
+
+  private func rotateContiguousLeft(_ root: Int) -> Int {
+    let right = pages[root].contiguousRight
+    let transferred = pages[right].contiguousLeft
+    pages[root].contiguousRight = transferred
+    pages[right].contiguousLeft = root
+    updateContiguousHeight(root)
+    updateContiguousHeight(right)
+    return right
+  }
+
+  private func rotateContiguousRight(_ root: Int) -> Int {
+    let left = pages[root].contiguousLeft
+    let transferred = pages[left].contiguousRight
+    pages[root].contiguousLeft = transferred
+    pages[left].contiguousRight = root
+    updateContiguousHeight(root)
+    updateContiguousHeight(left)
+    return left
+  }
+
+  private func rebalancedContiguous(_ root: Int) -> Int {
+    updateContiguousHeight(root)
+    let balance = contiguousHeight(pages[root].contiguousLeft)
+      - contiguousHeight(pages[root].contiguousRight)
+    if balance > 1 {
+      let left = pages[root].contiguousLeft
+      if contiguousHeight(pages[left].contiguousLeft)
+        < contiguousHeight(pages[left].contiguousRight)
+      {
+        pages[root].contiguousLeft = rotateContiguousLeft(left)
+      }
+      return rotateContiguousRight(root)
+    }
+    if balance < -1 {
+      let right = pages[root].contiguousRight
+      if contiguousHeight(pages[right].contiguousRight)
+        < contiguousHeight(pages[right].contiguousLeft)
+      {
+        pages[root].contiguousRight = rotateContiguousRight(right)
+      }
+      return rotateContiguousLeft(root)
+    }
+    return root
+  }
+
+  /// Insert one free-run head ordered by length and then address. Physical
+  /// memory is bounded well below 2^64 frames, so even a hugely fragmented
+  /// reserve keeps this recursion inside the fixed kernel stack bound.
+  private func insertContiguousNode(_ root: Int, node: Int) -> Int {
+    guard root >= 0 else { return node }
+    if contiguousBefore(node, root) {
+      pages[root].contiguousLeft = insertContiguousNode(pages[root].contiguousLeft, node: node)
+    } else {
+      pages[root].contiguousRight = insertContiguousNode(pages[root].contiguousRight, node: node)
+    }
+    return rebalancedContiguous(root)
+  }
+
+  private func removeMinimumContiguous(_ root: Int) -> (minimum: Int, root: Int) {
+    let left = pages[root].contiguousLeft
+    guard left >= 0 else { return (root, pages[root].contiguousRight) }
+    let removed = removeMinimumContiguous(left)
+    pages[root].contiguousLeft = removed.root
+    return (removed.minimum, rebalancedContiguous(root))
+  }
+
+  private func removeContiguousNode(_ root: Int, start: Int) -> Int {
+    guard root >= 0 else { return -1 }
+    if start != root {
+      if contiguousBefore(start, root) {
+        pages[root].contiguousLeft = removeContiguousNode(pages[root].contiguousLeft, start: start)
+      } else {
+        pages[root].contiguousRight = removeContiguousNode(pages[root].contiguousRight, start: start)
+      }
+      return rebalancedContiguous(root)
+    }
+    let left = pages[root].contiguousLeft
+    let right = pages[root].contiguousRight
+    if left < 0 { return right }
+    if right < 0 { return left }
+    let successor = removeMinimumContiguous(right)
+    pages[successor.minimum].contiguousLeft = left
+    pages[successor.minimum].contiguousRight = successor.root
+    return rebalancedContiguous(successor.minimum)
+  }
+
+  /// Publish one maximal free run. Its length lives at both edges; only the
+  /// head occupies the size-ordered AVL. Interior frames carry no index work.
+  private func insertContiguousRun(start: Int, length: Int) {
+    guard length > 0, start >= 0, start <= pages.count - length else { return }
+    let end = start + length - 1
+    pages[start].contiguousRunLength = length
+    pages[end].contiguousRunLength = length
+    pages[start].contiguousLeft = -1
+    pages[start].contiguousRight = -1
+    pages[start].contiguousHeight = 1
+    index.pointee.contiguousFreeRoot = insertContiguousNode(
+      index.pointee.contiguousFreeRoot, node: start)
+  }
+
+  private func removeContiguousRun(start: Int) -> Int? {
+    guard pages.indices.contains(start) else { return nil }
+    let length = pages[start].contiguousRunLength
+    guard length > 0, start <= pages.count - length,
+      pages[start + length - 1].contiguousRunLength == length
+    else { return nil }
+    index.pointee.contiguousFreeRoot = removeContiguousNode(
+      index.pointee.contiguousFreeRoot, start: start)
+    let end = start + length - 1
+    pages[start].contiguousRunLength = 0
+    pages[end].contiguousRunLength = 0
+    pages[start].contiguousLeft = -1
+    pages[start].contiguousRight = -1
+    pages[start].contiguousHeight = 0
+    return length
+  }
+
+  /// First run in length/address order whose length is at least `count`.
+  /// The probe count is diagnostic evidence that allocation cost is tree
+  /// depth, never the number of unrelated holes elsewhere in the reserve.
+  private func contiguousCandidate(
+    _ count: Int, probes: UnsafeMutablePointer<Int>? = nil
+  ) -> Int? {
+    var node = index.pointee.contiguousFreeRoot
+    var candidate = -1
+    while node >= 0 {
+      probes?.pointee += 1
+      if pages[node].contiguousRunLength >= count {
+        candidate = node
+        node = pages[node].contiguousLeft
+      } else {
+        node = pages[node].contiguousRight
+      }
+    }
+    return candidate >= 0 ? candidate : nil
+  }
+
+  /// Claim the head of one indexed free run, leaving any tail indexed as a
+  /// shorter run. Validation and index removal happen before the first frame
+  /// is marked owned, so failure cannot strand a half-claimed run.
+  private func claimContiguousRunAt(_ start: Int, count: Int) -> Bool {
+    guard count > 0, pages.indices.contains(start), start <= pages.count - count,
+      pages[start].references == 0, pageReserved(start), !pagePhysical(start),
+      pages[start].contiguousRunLength >= count,
+      let length = removeContiguousRun(start: start)
+    else { return false }
     for page in start..<start + count { claimContiguousPage(page) }
+    if length > count {
+      insertContiguousRun(start: start + count, length: length - count)
+    }
+    return true
+  }
+
+  /// Diagnostic evidence that contiguous allocation follows the AVL lower
+  /// bound rather than scanning unrelated reserve holes. Production code does
+  /// not expose or depend on this count.
+  borrowing func contiguousAllocationProbeCount(_ count: Int) -> Int {
+    var probes = 0
+    _ = contiguousCandidate(count, probes: &probes)
+    return probes
+  }
+
+  /// Allocate a contiguous reserve extent through the length-indexed free-run
+  /// tree. This is a best-fit-by-length policy rather than a scan for the
+  /// lowest address; either satisfies the reserve contract, and the indexed
+  /// choice keeps cost logarithmic as fragmentation grows.
+  private func allocateContiguousPages(_ count: Int) -> Int? {
+    guard count > 0, count <= pages.count,
+      let start = contiguousCandidate(count),
+      claimContiguousRunAt(start, count: count)
+    else { return nil }
     return start
+  }
+
+  /// Return one reserve frame, merging constant-time with the maximal free
+  /// runs immediately before and after it. Edge duplication means neither
+  /// merge nor a later split walks the run it changes.
+  private func releaseContiguousPage(_ page: Int) {
+    var start = page
+    var length = 1
+    if page > 0, pages[page - 1].references == 0, pageReserved(page - 1),
+      !pagePhysical(page - 1)
+    {
+      let leftLength = pages[page - 1].contiguousRunLength
+      guard leftLength > 0, leftLength <= page,
+        let removedLeft = removeContiguousRun(start: page - leftLength)
+      else { return }
+      start = page - leftLength
+      length += removedLeft
+    }
+    if page + 1 < pages.count, pages[page + 1].references == 0, pageReserved(page + 1),
+      !pagePhysical(page + 1)
+    {
+      let rightStart = page + 1
+      let rightLength = pages[rightStart].contiguousRunLength
+      guard rightLength > 0, rightStart <= pages.count - rightLength,
+        let removedRight = removeContiguousRun(start: rightStart)
+      else { return }
+      length += removedRight
+    }
+    insertContiguousRun(start: start, length: length)
   }
 
   private func claimContiguousPage(_ page: Int) {
@@ -521,11 +747,7 @@ public struct MemoryObjectSpace: ~Copyable {
     }
     let extensionStart = first + oldCount
     guard extensionStart <= pages.count - additional else { return false }
-    for frame in extensionStart..<(extensionStart + additional) {
-      guard pages[frame].references == 0, pageReserved(frame), !pagePhysical(frame)
-      else { return false }
-    }
-    for frame in extensionStart..<(extensionStart + additional) { claimContiguousPage(frame) }
+    guard claimContiguousRunAt(extensionStart, count: additional) else { return false }
     for page in oldCount..<count {
       entries[entryIndex(object, page: page)].page = first + page
     }
@@ -547,6 +769,8 @@ public struct MemoryObjectSpace: ~Copyable {
         pages[page].ordinaryFreeNext = index.pointee.ordinaryFreeHead
         index.pointee.ordinaryFreeHead = page
         index.pointee.ordinaryFreeCount += 1
+      } else if pageReserved(page) && !pagePhysical(page) {
+        releaseContiguousPage(page)
       }
     }
   }
@@ -2570,7 +2794,7 @@ public struct MemoryObjectSpace: ~Copyable {
               backing.fileLease == 0
             else { return false }
           }
-          guard availableContiguousPages(objects[location.object].pages) != nil else { return false }
+          guard contiguousCandidate(objects[location.object].pages) != nil else { return false }
           contiguousOwner = location.object
         }
       } else if entry.page < 0 && entry.fileLease == 0 {
