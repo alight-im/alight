@@ -8,6 +8,7 @@ enum SectionUse { case metadata, unloaded, relro }
 struct ELFSection {
   let file: Range<Int>
   let address: UInt64
+  let flags: UInt64
 }
 
 enum SectionLookup {
@@ -131,13 +132,30 @@ extension ELFReader {
         !data.isEmpty, data.lowerBound >= 64, !data.overlaps(table), !data.overlaps(names),
         !data.overlaps(programs)
       else { return .invalid }
-      result = ELFSection(file: data, address: u64(at + 16))
+      result = ELFSection(file: data, address: u64(at + 16), flags: flags)
     }
     guard let result else { return .absent }
     var loaded = false
     var sealed = false
+    var readOnlyLoaded = false
     for at in stride(from: programs.lowerBound, to: programs.upperBound, by: 56) {
       let kind = u32(at)
+      if use == .metadata && kind == 1 && u32(at + 4) == 4 {
+        let file = u64(at + 8)
+        let virtual = u64(at + 16)
+        let n = UInt64(result.file.count)
+        let sectionFile = UInt64(result.file.lowerBound)
+        if sectionFile >= file, result.address >= virtual {
+          let fileDisplacement = sectionFile - file
+          let virtualDisplacement = result.address - virtual
+          if fileDisplacement == virtualDisplacement,
+            imageContains(u64(at + 32), fileDisplacement, n),
+            imageContains(u64(at + 40), virtualDisplacement, n)
+          {
+            readOnlyLoaded = true
+          }
+        }
+      }
       if use == .relro && (kind == 1 || kind == 0x6474_e552) {
         let file = u64(at + 8)
         let v = u64(at + 16)
@@ -161,6 +179,7 @@ extension ELFReader {
         if size != 0, result.file.overlaps(Int(file)..<Int(file + size)) { return .invalid }
       }
     }
+    if use == .metadata && result.flags == 2 && !readOnlyLoaded { return .invalid }
     return use == .relro && !(loaded && sealed) ? .invalid : .found(result)
   }
 }
