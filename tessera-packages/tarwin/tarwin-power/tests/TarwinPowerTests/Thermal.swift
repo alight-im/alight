@@ -1,10 +1,11 @@
 import TarwinPower
+import TarwinSched
 import XCTest
 
 final class ThermalTests: XCTestCase {
   let limits = ClusterThermalLimits(
     nominalHz: 3000, fairHz: 2500, seriousHz: 1800, criticalHz: 1000, windowNs: 100,
-    utilityBackgroundNs: 20, nonInteractiveNs: 45)!
+    utilityBackgroundNs: 20, userInitiatedNs: 45)!
   func z(_ t: Int) -> ThermalZone {
     ThermalZone(millidegrees: t, fair: 50, serious: 65, critical: 80)
   }
@@ -19,20 +20,73 @@ final class ThermalTests: XCTestCase {
     XCTAssertEqual(g.reserve(.background, now: 5, wanted: 88), 0)
     XCTAssertTrue(
       g.refresh(zones: [z(20)], skin: z(90), handheld: true, fresh: true) { $0 == 1000 })
-    XCTAssertEqual(g.reserve(.initiated, now: 5, wanted: 80), 25)
-    XCTAssertEqual(g.reserve(.standard, now: 6, wanted: 80), 0)
+    XCTAssertEqual(g.reserve(.initiated, now: 5, wanted: 80), 45)
+    XCTAssertEqual(g.reserve(.standard, now: 6, wanted: 80), 80)
     XCTAssertEqual(g.reserve(.interactive, now: 6, wanted: 1000), 94)
     XCTAssertEqual(g.reserve(.deadline, now: 2, wanted: 100), 0)
     XCTAssertEqual(g.reserve(.background, now: 105, wanted: 100), 20)
     XCTAssertEqual(g.reserve(.initiated, now: 299, wanted: 100), 1)
   }
+  func testFixedStorageThermalZoneDecision() {
+    var governor = ClusterGovernor(limits: limits, now: 0)
+    let zones = [z(20), z(66)]
+    zones.withUnsafeBufferPointer { buffer in
+      XCTAssertEqual(thermalBand(buffer), .serious)
+      XCTAssertTrue(
+        governor.refresh(zones: buffer, skin: nil, handheld: false, fresh: true) { $0 == 1800 })
+    }
+    XCTAssertEqual(governor.band, .serious)
+    XCTAssertEqual(governor.maximumHz, 1800)
+  }
+
   func testMissingOrStaleMeasurementsAndActuatorFailure() {
     var g = ClusterGovernor(limits: limits, now: 0)
     XCTAssertFalse(g.refresh(zones: [z(0)], skin: nil, handheld: true, fresh: true) { _ in false })
     XCTAssertEqual(g.maximumHz, 0)
     XCTAssertEqual(g.reserve(.interactive, now: 0, wanted: 1), 0)
     XCTAssertTrue(g.refresh(zones: [z(0)], skin: nil, handheld: false, fresh: false) { $0 == 1000 })
+    XCTAssertTrue(g.refresh(zones: [z(0)], skin: z(90), handheld: false, fresh: true) { $0 == 3000 })
+    XCTAssertTrue(g.refresh(zones: [z(0)], skin: z(90), handheld: true, fresh: true) { $0 == 1000 })
     XCTAssertEqual(g.reserve(.deadline, now: .max - 2, wanted: 99), 2)
     XCTAssertEqual(g.reserve(.deadline, now: .max, wanted: 1), 0)
+  }
+
+  func testSchedulerClassMappingIsExplicitAndUnknownIsNotProtected() {
+    XCTAssertEqual(thermalWork(for: SchedClass.background), .background)
+    XCTAssertEqual(thermalWork(for: SchedClass.utility), .utility)
+    XCTAssertEqual(thermalWork(for: SchedClass.normal), .standard)
+    XCTAssertEqual(thermalWork(for: SchedClass.initiated), .initiated)
+    XCTAssertEqual(thermalWork(for: SchedClass.interactive), .interactive)
+    XCTAssertEqual(thermalWork(for: SchedClass.deadline), .deadline)
+    XCTAssertNil(thermalWork(for: 255))
+  }
+
+  func testSchedulerPolicyEscalatesInSpecOrderAndProtectsInteractiveWork() {
+    for band in [ThermalBand.nominal, .fair] {
+      let policy = thermalThrottlePolicy(for: band, limits: limits)
+      XCTAssertTrue(policy.isValid)
+      for qos in [
+        SchedClass.background, SchedClass.utility, SchedClass.normal, SchedClass.initiated,
+        SchedClass.interactive, SchedClass.deadline,
+      ] {
+        XCTAssertNil(policy.capPpb(for: qos))
+      }
+    }
+    let serious = thermalThrottlePolicy(for: .serious, limits: limits)
+    XCTAssertEqual(serious.windowNS, 100)
+    XCTAssertEqual(serious.capPpb(for: SchedClass.background), 200_000_000)
+    XCTAssertEqual(serious.capPpb(for: SchedClass.utility), 200_000_000)
+    XCTAssertNil(serious.capPpb(for: SchedClass.normal))
+    XCTAssertNil(serious.capPpb(for: SchedClass.initiated))
+    XCTAssertNil(serious.capPpb(for: SchedClass.interactive))
+    XCTAssertNil(serious.capPpb(for: SchedClass.deadline))
+
+    let critical = thermalThrottlePolicy(for: .critical, limits: limits)
+    XCTAssertEqual(critical.capPpb(for: SchedClass.background), 200_000_000)
+    XCTAssertEqual(critical.capPpb(for: SchedClass.utility), 200_000_000)
+    XCTAssertEqual(critical.capPpb(for: SchedClass.initiated), 450_000_000)
+    XCTAssertNil(critical.capPpb(for: SchedClass.normal))
+    XCTAssertNil(critical.capPpb(for: SchedClass.interactive))
+    XCTAssertNil(critical.capPpb(for: SchedClass.deadline))
   }
 }
