@@ -62,11 +62,26 @@ public struct TimerTable: ~Copyable {
     return (slots[i].port, op)
   }
 
+  /// Finish a detached arming as Cancelled and wake exactly the waiters whose
+  /// port completions became deliverable. Cancellation packets obey the same
+  /// work-pool rule as successful completions; dropping the returned count
+  /// would leave a sleeping Port.wait thread behind a readable packet.
+  private mutating func completeCancellation<P: SignalPorts>(
+    _ port: UInt64, _ operation: PortOperation, at now: UInt64, ports: inout P
+  ) {
+    if let result = ports.withPort(
+      port, { $0.finishCancellation(operation, at: now, destroying: true) }),
+      let wake = result, wake > 0
+    {
+      ports.wake(port: port, count: wake)
+    }
+  }
+
   /// Object destruction: cancel any pending arming and free the slot.
   public mutating func unregister<P: SignalPorts>(_ object: UInt64, at now: UInt64, ports: inout P) {
     guard let i = index(of: object) else { return }
     if let (port, op) = disarm(i) {
-      _ = ports.withPort(port) { $0.finishCancellation(op, at: now, destroying: true) }
+      completeCancellation(port, op, at: now, ports: &ports)
     }
     slots[i] = TimerSlot()
     count -= 1
@@ -102,7 +117,7 @@ public struct TimerTable: ~Copyable {
       ref.drop { _ in preconditionFailure("lost locked port reference") }
     }
     if let (oldPort, op) = disarm(i) {
-      _ = ports.withPort(oldPort) { $0.finishCancellation(op, at: now, destroying: true) }
+      completeCancellation(oldPort, op, at: now, ports: &ports)
     }
     guard let owner = OperationHandle(process: process, name: source),
       let reservation = ports.withPort(
@@ -122,7 +137,7 @@ public struct TimerTable: ~Copyable {
   public mutating func cancel<P: SignalPorts>(_ object: UInt64, at now: UInt64, ports: inout P) -> Bool? {
     guard let i = index(of: object) else { return nil }
     guard let (port, op) = disarm(i) else { return false }
-    _ = ports.withPort(port) { $0.finishCancellation(op, at: now, destroying: true) }
+    completeCancellation(port, op, at: now, ports: &ports)
     return true
   }
 
