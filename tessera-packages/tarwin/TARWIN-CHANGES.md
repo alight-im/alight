@@ -31,8 +31,10 @@ New acceptance receipts bind W0/W1 QEMU runs separately from physical devices. v
 **Probes and tracing:** Probe images are one canonical ELF64 container with an exact signed
 `.tarwin.probe` manifest, signed as a detached hybrid Ed25519/ML-DSA-65 device-role
 signature over the complete immutable bytes, and the compile pipeline re-analyzes canonical
-postorder verification artifacts before emitting any byte. Bounded fixed-size probe ring
-writes and source-bound Perfetto ring draining are tested in isolation. Live signed probe
+postorder verification artifacts before emitting any byte. Manifest hardening words are
+validated against the target's mandatory and optional section 25.2 outcomes, with exact
+feature-derived words available to the compile-service composition. Bounded fixed-size probe
+ring writes and source-bound Perfetto ring draining are tested in isolation. Live signed probe
 attachment, secure-element private-key operations, PMU delivery and measured hook overhead
 remain unverified.
 
