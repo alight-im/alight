@@ -2,6 +2,33 @@ import TarwinSched
 import XCTest
 
 final class WorkIntervalTests: XCTestCase {
+  func testSortedMembershipSupportsUnsortedInsertAndRemoval() {
+    var slots = [UInt64](repeating: 0, count: 4)
+    slots.withUnsafeMutableBufferPointer { storage in
+      guard var group = WorkInterval(owner: 1, referenceCapacity: 100, members: storage)
+      else { return XCTFail() }
+      XCTAssertTrue(group.join(9, by: 1))
+      XCTAssertTrue(group.join(3, by: 1))
+      XCTAssertTrue(group.join(7, by: 1))
+      XCTAssertFalse(group.join(7, by: 1))
+      var visited: [UInt64] = []
+      group.forEachMember { visited.append($0) }
+      XCTAssertEqual(visited, [3, 7, 9])
+      XCTAssertTrue(group.leave(7))
+      XCTAssertTrue(group.join(5, by: 1))
+      visited = []
+      group.forEachMember { visited.append($0) }
+      XCTAssertEqual(visited, [3, 5, 9])
+      XCTAssertFalse(group.leave(7))
+      XCTAssertTrue(group.leave(3))
+      XCTAssertTrue(group.leave(5))
+      XCTAssertTrue(group.leave(9))
+      visited = []
+      group.forEachMember { visited.append($0) }
+      XCTAssertEqual(visited, [])
+    }
+  }
+
   func testIdleEntryPlusExitLatencyAndPredictionGateSelection() {
     let states = [
       IdleState(power: 2, entryLatency: 1, exitLatency: 19, targetResidency: 0),
@@ -104,11 +131,15 @@ final class WorkIntervalTests: XCTestCase {
       XCTAssertFalse(group.complete(by: 1, epoch: a, now: 150))
       XCTAssertFalse(group.charge(3, epoch: a, from: 100, to: 150, capacity: 100))
       XCTAssertEqual(group.demand(3, now: 99), 0)
+      XCTAssertEqual(group.frequencyDemandPpb(3, now: 99), 0)
       XCTAssertEqual(group.demand(3, now: 100), 60)
+      XCTAssertEqual(group.frequencyDemandPpb(3, now: 100), 600_000_000)
       XCTAssertTrue(group.charge(3, epoch: b, from: 100, to: 120, capacity: 100))
       XCTAssertEqual(group.demand(4, now: 150), 80)
+      XCTAssertEqual(group.frequencyDemandPpb(4, now: 150), 800_000_000)
       XCTAssertFalse(group.boostNeeded(4, now: 150))
       XCTAssertEqual(group.demand(4, now: 171), 100)
+      XCTAssertEqual(group.frequencyDemandPpb(4, now: 171), 1_000_000_000)
       XCTAssertTrue(group.boostNeeded(4, now: 171))
       var visited: [UInt64] = []
       group.forEachMember { visited.append($0) }
@@ -116,12 +147,15 @@ final class WorkIntervalTests: XCTestCase {
       XCTAssertTrue(group.leave(4))
       XCTAssertEqual(group.demand(4, now: 201), 0)
       XCTAssertEqual(group.demand(3, now: 201), 100)
+      XCTAssertEqual(group.frequencyDemandPpb(3, now: 201), 1_000_000_000)
       XCTAssertTrue(group.boostNeeded(3, now: 201))
       XCTAssertTrue(group.complete(by: 1, epoch: b, now: 202))
       XCTAssertFalse(group.boostNeeded(3, now: 202))
       XCTAssertEqual(group.demand(3, now: 202), 0)
+      XCTAssertEqual(group.frequencyDemandPpb(3, now: 202), 0)
       guard group.begin(by: 1, start: 202, deadline: 302) != nil else { return XCTFail() }
       XCTAssertEqual(group.demand(3, now: 202), 50)
+      XCTAssertEqual(group.frequencyDemandPpb(3, now: 202), 500_000_000)
       XCTAssertFalse(group.boostNeeded(3, now: 202))
     }
   }

@@ -91,6 +91,13 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     cpu.residence(of: id)
   }
 
+  /// Visit every occupied thread slot once for SMP observations that must
+  /// scan one CPU without probing every possible member individually. The
+  /// closure does not outlive the queue lock and is not a mutable snapshot.
+  public func forEachOccupiedSlot(_ body: (UInt64) -> Void) {
+    cpu.forEachOccupiedSlot(body)
+  }
+
   /// Observational resident-class mix used by the idle governor. The closure
   /// does not outlive the queue lock and is not a mutable snapshot.
   public mutating func forEachResidentEffectiveClass(_ body: (UInt8) -> Void) {

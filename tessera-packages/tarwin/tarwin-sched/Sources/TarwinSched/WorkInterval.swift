@@ -13,6 +13,7 @@ public struct WorkInterval: ~Copyable {
   private var fractionalWork: UInt64 = 0
   private var estimate: UInt64?
   private var active = false
+  private var count = 0
 
   /// Storage is initialized and exclusively owned throughout the object's
   /// lifetime. Capacity is in the same units as CpuOffer.capacity.
@@ -26,9 +27,30 @@ public struct WorkInterval: ~Copyable {
     for i in members.indices { members[i] = 0 }
   }
 
+  /// Members are sorted by thread ID and occupy the prefix before zeroed free
+  /// storage. Join and leave are rare membership mutations and may shift the
+  /// prefix; every scheduler-time lookup is binary rather than proportional
+  /// to the interval's membership capacity.
   private func slot(_ id: UInt64) -> Int? {
-    for i in members.indices where members[i] == id { return i }
+    var low = 0
+    var high = count
+    while low < high {
+      let middle = low + (high - low) / 2
+      let value = members[middle]
+      if value == id { return middle }
+      if value < id { low = middle + 1 } else { high = middle }
+    }
     return nil
+  }
+
+  private func insertionIndex(_ id: UInt64) -> Int {
+    var low = 0
+    var high = count
+    while low < high {
+      let middle = low + (high - low) / 2
+      if members[middle] < id { low = middle + 1 } else { high = middle }
+    }
+    return low
   }
 
   /// Divide `ticks * capacity + carry` by the reference capacity without a
@@ -64,16 +86,29 @@ public struct WorkInterval: ~Copyable {
   }
 
   public mutating func join(_ thread: UInt64, by caller: UInt64) -> Bool {
-    guard caller == owner, thread != 0, slot(thread) == nil, let i = slot(0)
+    guard caller == owner, thread != 0, slot(thread) == nil, count < members.count
     else { return false }
-    members[i] = thread
+    let insertion = insertionIndex(thread)
+    var index = count
+    while index > insertion {
+      members[index] = members[index - 1]
+      index -= 1
+    }
+    members[insertion] = thread
+    count += 1
     return true
   }
 
   /// Also used during thread teardown, after removing it from the CPU.
   public mutating func leave(_ thread: UInt64) -> Bool {
     guard thread != 0, let i = slot(thread) else { return false }
-    members[i] = 0
+    var index = i
+    while index + 1 < count {
+      members[index] = members[index + 1]
+      index += 1
+    }
+    members[index] = 0
+    count -= 1
     return true
   }
 
@@ -136,7 +171,7 @@ public struct WorkInterval: ~Copyable {
   /// under the interval object lock to propagate one consistent boost decision
   /// for the group; it is not a mutable snapshot and must not outlive the lock.
   public func forEachMember(_ body: (UInt64) -> Void) {
-    for i in members.indices where members[i] != 0 { body(members[i]) }
+    for i in 0..<count { body(members[i]) }
   }
 
   /// Whether this active member cannot finish its estimated remaining work
@@ -163,5 +198,17 @@ public struct WorkInterval: ~Copyable {
     guard left < window else { return referenceCapacity }
     let fraction = reservationPpb(left, window, window)
     return UInt32((fraction * UInt64(referenceCapacity) + 999_999_999) / 1_000_000_000)
+  }
+
+  /// Frequency demand for this member in parts per billion of one reference
+  /// CPU, rounded upward. Frequency points and governor inputs use normalized
+  /// ppb rather than the platform's reference-capacity units. The product is
+  /// bounded by `UInt32.max * 1_000_000_000`, far below `UInt64.max`.
+  public func frequencyDemandPpb(_ thread: UInt64, now: UInt64) -> UInt32 {
+    let units = demand(thread, now: now)
+    guard units != 0 else { return 0 }
+    let numerator = UInt64(units) * 1_000_000_000
+    let reference = UInt64(referenceCapacity)
+    return UInt32(min((numerator + reference - 1) / reference, 1_000_000_000))
   }
 }
