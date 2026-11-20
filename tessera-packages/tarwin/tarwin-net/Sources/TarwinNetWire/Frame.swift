@@ -16,13 +16,33 @@ private func header(_ r: borrowing RingRecord, used: Int) -> NetDirection? {
   for i in used..<32 where r.words[i] != 0 { return nil }
   return NetDirection(rawValue: UInt8(truncatingIfNeeded: r.words[0] >> 8))
 }
+/// Offload bits in a network ring entry mirror the InterfaceOffloads
+/// capability bits of Tarwin §21.4: checksum 1, TCP segmentation 2, UDP
+/// segmentation 4, receive coalescing 8, VLAN 16. On transmit they request
+/// the hardware action; on receive completion they report what the driver
+/// did. No other bits exist.
+public let netFrameOffloadMask: UInt32 = 0x1f
+
+private func validOffloads(_ offloads: UInt32, _ segmentSize: UInt32) -> Bool {
+  guard offloads & ~netFrameOffloadMask == 0 else { return false }
+  // A segmentation request or report is meaningless without the segment
+  // size the hardware must use or used; without segmentation the field
+  // must be absent rather than noise a peer could misread.
+  let segmentation = offloads & 0x6 != 0
+  return segmentation ? segmentSize > 0 : segmentSize == 0
+}
+
 public struct NetFrame: Equatable {
   public let direction: NetDirection, queue: UInt32, id: UInt64, epoch: UInt64, iova: UInt64,
     bytes: UInt32
+  public let offloads: UInt32, segmentSize: UInt32
   public init?(
-    direction: NetDirection, queue: UInt32, id: UInt64, epoch: UInt64, iova: UInt64, bytes: UInt32
+    direction: NetDirection, queue: UInt32, id: UInt64, epoch: UInt64, iova: UInt64, bytes: UInt32,
+    offloads: UInt32 = 0, segmentSize: UInt32 = 0
   ) {
-    guard id != 0, epoch != 0, bytes >= 14, bytes <= 65553, UInt64(bytes) - 1 <= .max - iova else {
+    guard id != 0, epoch != 0, bytes >= 14, bytes <= 65553, UInt64(bytes) - 1 <= .max - iova,
+      validOffloads(offloads, segmentSize)
+    else {
       return nil
     }
     self.direction = direction
@@ -31,12 +51,14 @@ public struct NetFrame: Equatable {
     self.epoch = epoch
     self.iova = iova
     self.bytes = bytes
+    self.offloads = offloads
+    self.segmentSize = segmentSize
   }
   public init?(record r: borrowing RingRecord) {
-    guard let d = header(r, used: 9) else { return nil }
+    guard let d = header(r, used: 11) else { return nil }
     self.init(
       direction: d, queue: r.words[1], id: get(r, 2), epoch: get(r, 4), iova: get(r, 6),
-      bytes: r.words[8])
+      bytes: r.words[8], offloads: r.words[9], segmentSize: r.words[10])
   }
   public func record() -> RingRecord {
     var r = RingRecord()
@@ -46,22 +68,36 @@ public struct NetFrame: Equatable {
     put(&r, 4, epoch)
     put(&r, 6, iova)
     r.words[8] = bytes
+    r.words[9] = offloads
+    r.words[10] = segmentSize
     return r
   }
 }
 public struct NetFrameDone: Equatable {
   public let direction: NetDirection, queue: UInt32, id: UInt64, epoch: UInt64, bytes: UInt32
-  public init?(direction: NetDirection, queue: UInt32, id: UInt64, epoch: UInt64, bytes: UInt32) {
-    guard id != 0, epoch != 0, (14...65553).contains(bytes) else { return nil }
+  /// What the driver reports doing with the frame: checksum validation,
+  /// coalescing or segmentation applied. Same bit meanings as NetFrame.
+  public let offloads: UInt32, segmentSize: UInt32
+  public init?(
+    direction: NetDirection, queue: UInt32, id: UInt64, epoch: UInt64, bytes: UInt32,
+    offloads: UInt32 = 0, segmentSize: UInt32 = 0
+  ) {
+    guard id != 0, epoch != 0, (14...65553).contains(bytes),
+      validOffloads(offloads, segmentSize)
+    else { return nil }
     self.direction = direction
     self.queue = queue
     self.id = id
     self.epoch = epoch
     self.bytes = bytes
+    self.offloads = offloads
+    self.segmentSize = segmentSize
   }
   public init?(record r: borrowing RingRecord) {
-    guard let d = header(r, used: 7) else { return nil }
-    self.init(direction: d, queue: r.words[1], id: get(r, 2), epoch: get(r, 4), bytes: r.words[6])
+    guard let d = header(r, used: 9) else { return nil }
+    self.init(
+      direction: d, queue: r.words[1], id: get(r, 2), epoch: get(r, 4), bytes: r.words[6],
+      offloads: r.words[7], segmentSize: r.words[8])
   }
   public func record() -> RingRecord {
     var r = RingRecord()
@@ -70,6 +106,8 @@ public struct NetFrameDone: Equatable {
     put(&r, 2, id)
     put(&r, 4, epoch)
     r.words[6] = bytes
+    r.words[7] = offloads
+    r.words[8] = segmentSize
     return r
   }
 }

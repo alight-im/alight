@@ -1,3 +1,4 @@
+import TarwinMMHosted
 import TarwinObject
 import TarwinObjectCalls
 import TarwinTaskTransport
@@ -188,13 +189,36 @@ extension KernelState {
 
   /// Keep job memory accounting synchronized with the hosted address-space's
   /// exact charged footprint. Increases are quota-checked; decreases always
-  /// succeed for a live member. Memory-object byte charging belongs to the
-  /// commit/mapping composition, where backing-exact accounting is meaningful;
-  /// object length is not backing.
+  /// succeed for a live member. When the exact footprint has already crossed
+  /// the process's effective policy limit, §13.10.4 requires footprint jetsam
+  /// rather than merely dropping the accounting update. A failure below that
+  /// limit means parent-job accounting can no longer represent memory that
+  /// exists; that is a kernel-consistency failure, not a successful resize.
+  /// Memory-object byte charging belongs to the commit/mapping composition,
+  /// where backing-exact accounting is meaningful; object length is not backing.
   func synchronizeFootprint(_ record: KernelProcess) {
     guard let hosted = record.hosted else { return }
-    _ = jobTree.pointee.resizeFootprint(
-      record.execution.pointee.member, to: hosted.space.footprint)
+    let exactFootprint = hosted.space.footprint
+    guard !jobTree.pointee.resizeFootprint(
+      record.execution.pointee.member, to: exactFootprint)
+    else { return }
+    let koid = record.processHeader.pointee.koid
+    guard let process = processObjects[koid],
+      let policy = jobTree.pointee.policy(record.execution.pointee.job)
+    else {
+      host.console("unable to resolve footprint policy for process object \(koid)")
+      stopped = true
+      return
+    }
+    let pressureProcess = HostedPressureProcess(
+      id: koid, band: policy.jetsamBand, footprint: exactFootprint, limit: policy.footprint)
+    guard HostedJetsam.enforceLimit(of: pressureProcess, terminate: { event in
+      terminateForJetsam(event, processID: process, band: policy.jetsamBand)
+    }) != .noAction else {
+      host.console("unable to charge footprint \(exactFootprint) for process object \(koid)")
+      stopped = true
+      return
+    }
   }
 }
 
