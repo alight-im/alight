@@ -24,6 +24,11 @@ struct DrillTcpOptions {
   /// RFC 7323 timestamp value and echo assertions/wire fields.
   let timestampValue: UInt32?
   let timestampEcho: UInt32?
+  /// RFC 2018 selective acknowledgments in script-relative sequence space.
+  /// `sackWireOffset` is the first left-edge field inside `bytes`; injection
+  /// rewrites the encoded blocks into the fixture's absolute sequence space.
+  let sacks: [SackBlock]
+  let sackWireOffset: Int?
   /// `<...>` is packetdrill's wildcard annotation, not an omission.
   let wildcard: Bool
 }
@@ -104,11 +109,14 @@ enum DrillParse {
     if inner == "..." {
       return DrillTcpOptions(
         bytes: [], mss: nil, sackPermitted: nil, windowScale: nil,
-        timestampValue: nil, timestampEcho: nil, wildcard: true)
+        timestampValue: nil, timestampEcho: nil, sacks: [], sackWireOffset: nil,
+        wildcard: true)
     }
     var bytes: [UInt8] = []
     var mss: UInt16?, sack = false, scale: UInt8?
     var timestampValue: UInt32?, timestampEcho: UInt32?
+    var sacks: [SackBlock] = []
+    var sackWireOffset: Int?
     for rawPart in inner.split(separator: ",") {
       let part = rawPart.trimmingCharacters(in: .whitespaces)
       if part == "nop" {
@@ -124,6 +132,28 @@ enum DrillParse {
       } else if part.hasPrefix("wscale "), let value = UInt8(part.dropFirst(7)), value <= 14 {
         bytes += [3, 3, value]
         scale = value
+      } else if part.hasPrefix("sack ") {
+        let words = part.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        guard words.count >= 2, words.count <= 5, sacks.isEmpty else { return nil }
+        var parsed: [SackBlock] = []
+        for word in words.dropFirst() {
+          let edges = word.split(separator: ":")
+          guard edges.count == 2, let left = UInt32(edges[0]), let right = UInt32(edges[1]),
+            let block = SackBlock(left: left, right: right)
+          else { return nil }
+          parsed.append(block)
+        }
+        sackWireOffset = bytes.count + 2
+        bytes += [5, UInt8(2 + parsed.count * 8)]
+        for block in parsed {
+          for word in [block.left, block.right] {
+            bytes += [
+              UInt8(truncatingIfNeeded: word >> 24), UInt8(truncatingIfNeeded: word >> 16),
+              UInt8(truncatingIfNeeded: word >> 8), UInt8(truncatingIfNeeded: word),
+            ]
+          }
+        }
+        sacks = parsed
       } else if part.hasPrefix("TS val ") || part.hasPrefix("ts val ") {
         let words = part.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
         guard words.count == 5, words[1] == "val", words[3] == "ecr",
@@ -146,7 +176,7 @@ enum DrillParse {
     return DrillTcpOptions(
       bytes: bytes, mss: mss, sackPermitted: sack,
       windowScale: scale, timestampValue: timestampValue, timestampEcho: timestampEcho,
-      wildcard: false)
+      sacks: sacks, sackWireOffset: sackWireOffset, wildcard: false)
   }
 
   private static func time(_ text: String, previous: Double) -> Double? {
@@ -303,9 +333,22 @@ final class DrillHarness {
 
   private func input(_ packet: DrillPacket, at now: UInt64) {
     let ack = packet.ack.map { localBase + $0 } ?? 0
+    var optionBytes = packet.options?.bytes ?? []
+    if let options = packet.options, let firstEdge = options.sackWireOffset {
+      for (index, block) in options.sacks.enumerated() {
+        let edges = [(firstEdge + index * 8, block.left), (firstEdge + index * 8 + 4, block.right)]
+        for (edge, value) in edges {
+          let absolute = localBase &+ value
+          optionBytes[edge] = UInt8(truncatingIfNeeded: absolute >> 24)
+          optionBytes[edge + 1] = UInt8(truncatingIfNeeded: absolute >> 16)
+          optionBytes[edge + 2] = UInt8(truncatingIfNeeded: absolute >> 8)
+          optionBytes[edge + 3] = UInt8(truncatingIfNeeded: absolute)
+        }
+      }
+    }
     let bytes = wire(
       peerBase + packet.sequence, [UInt8](repeating: 0, count: packet.payloadLength),
-      flags: packet.flags, options: packet.options?.bytes ?? [], ack: ack,
+      flags: packet.flags, options: optionBytes, ack: ack,
       window: packet.window ?? 4096)
     guard let segment = tcpSegment(bytes) else {
       failure = failure ?? "harness generated an invalid inbound packet"
@@ -393,6 +436,21 @@ final class DrillHarness {
       if let echo = expected.timestampEcho, actual.options.timestampEcho != echo {
         failure = failure ?? "outbound timestamp echo \(actual.options.timestampEcho ?? 0), expected \(echo)"
         return
+      }
+      if !expected.sacks.isEmpty {
+        guard actual.options.sacks.count == expected.sacks.count else {
+          failure = failure ?? "outbound sack blocks \(actual.options.sacks.count), expected \(expected.sacks.count)"
+          return
+        }
+        for (actualBlock, expectedBlock) in zip(actual.options.sacks, expected.sacks) {
+          guard actualBlock.left &- peerBase == expectedBlock.left,
+            actualBlock.right &- peerBase == expectedBlock.right
+          else {
+            failure = failure ?? "outbound sack \(actualBlock.left &- peerBase):\(actualBlock.right &- peerBase), "
+              + "expected \(expectedBlock.left):\(expectedBlock.right)"
+            return
+          }
+        }
       }
     }
     if let window = packet.window, actual.window != window {
@@ -561,6 +619,22 @@ final class PacketdrillTests: XCTestCase {
       """
     guard let script = DrillParse.script(scriptText) else {
       return XCTFail("packetdrill retransmission script did not parse")
+    }
+    XCTAssertNil(DrillHarness().run(script))
+  }
+
+  func testPacketdrillCoreOutOfOrderEmitsSackBlock() {
+    let scriptText = """
+      0 socket(2, 1, 6) = 3
+      +0.001 connect(3, 16) = 0
+      +0.001 > S 0:0(0) win 4096 <...>
+      +0.001 < S. 0:0(0) ack 1 win 60000 <sackOK,nop,nop>
+      +0.001 > . 1:1(0) ack 1 win 4096
+      +0.001 < . 5:8(3) ack 1 win 60000
+      +0.001 > . 1:1(0) ack 1 win 4096 <sack 5:8,nop,nop>
+      """
+    guard let script = DrillParse.script(scriptText) else {
+      return XCTFail("packetdrill SACK script did not parse")
     }
     XCTAssertNil(DrillHarness().run(script))
   }
