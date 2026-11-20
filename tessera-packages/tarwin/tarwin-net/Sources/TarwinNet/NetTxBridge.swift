@@ -76,7 +76,10 @@ public final class NetTxBridge {
   /// Copy one egress into the pool and enqueue it. False when the packet is
   /// malformed for the queue or the pool/queue is full — the pump keeps its
   /// output retryable, so a full queue is backpressure, not loss.
-  public func publish(_ egress: NetEgress) -> Bool {
+  /// Offload metadata is a property of the interface capability decision,
+  /// not of the pump egress: composition decides hardware segmentation at
+  /// this seam and passes the request through, defaulting to software-always.
+  public func publish(_ egress: NetEgress, offloads: UInt32 = 0, segmentSize: UInt32 = 0) -> Bool {
     guard egress.bytes.count <= slotBytes, !free.isEmpty, let process = Optional(attribute(egress.connection)),
       process != 0
     else { return false }
@@ -90,7 +93,7 @@ public final class NetTxBridge {
       TxPacket(
         process: process, flow: egress.flow, memory: memoryId, offset: UInt64(offset),
         bytes: UInt32(egress.bytes.count), notBefore: egress.notBefore,
-        background: egress.background),
+        background: egress.background, offloads: offloads, segmentSize: segmentSize),
       allowed: { _, _ in true },
       pin: { _, _, _, _ in
         guard nextPin < .max else { return 0 }

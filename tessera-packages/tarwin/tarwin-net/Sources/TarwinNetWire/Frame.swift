@@ -23,7 +23,7 @@ private func header(_ r: borrowing RingRecord, used: Int) -> NetDirection? {
 /// did. No other bits exist.
 public let netFrameOffloadMask: UInt32 = 0x1f
 
-private func validOffloads(_ offloads: UInt32, _ segmentSize: UInt32) -> Bool {
+public func netFrameOffloadsValid(_ offloads: UInt32, _ segmentSize: UInt32) -> Bool {
   guard offloads & ~netFrameOffloadMask == 0 else { return false }
   // A segmentation request or report is meaningless without the segment
   // size the hardware must use or used; without segmentation the field
@@ -41,7 +41,7 @@ public struct NetFrame: Equatable {
     offloads: UInt32 = 0, segmentSize: UInt32 = 0
   ) {
     guard id != 0, epoch != 0, bytes >= 14, bytes <= 65553, UInt64(bytes) - 1 <= .max - iova,
-      validOffloads(offloads, segmentSize)
+      netFrameOffloadsValid(offloads, segmentSize)
     else {
       return nil
     }
@@ -83,7 +83,7 @@ public struct NetFrameDone: Equatable {
     offloads: UInt32 = 0, segmentSize: UInt32 = 0
   ) {
     guard id != 0, epoch != 0, (14...65553).contains(bytes),
-      validOffloads(offloads, segmentSize)
+      netFrameOffloadsValid(offloads, segmentSize)
     else { return nil }
     self.direction = direction
     self.queue = queue
