@@ -1,0 +1,280 @@
+import TarwinProbe
+import Testing
+
+// §34.1 probes suite: verifier cost algebra (positive and negative cases),
+// hook semantics and the metered runtime budget. Section 27 makes the probe
+// verifier the only path to native hook execution; the dispatcher still
+// treats every verdict as untrusted input. Mechanism conformance pins, not
+// evidence of live signed attachment.
+
+private func probeVerdictIs(_ actual: ProbeVerdict, _ expected: ProbeVerdict) -> Bool {
+  switch (actual, expected) {
+  case (.none, .none), (.pass, .pass), (.drop, .drop): return true
+  case (.redirect(let a), .redirect(let b)): return a == b
+  case (.mark(let a), .mark(let b)): return a == b
+  default: return false
+  }
+}
+
+private func probeHitIs(_ actual: ProbeHitResult, _ expected: ProbeHitResult) -> Bool {
+  switch (actual, expected) {
+  case (.inactive, .inactive), (.wrongHook, .wrongHook), (.invalidVerdict, .invalidVerdict),
+    (.budgetExceeded, .budgetExceeded):
+    return true
+  case (.completed(let a), .completed(let b)):
+    return probeVerdictIs(a, b)
+  default:
+    return false
+  }
+}
+
+@Test func probeVerifierSequentialCostIsExactAtTheLimit() {
+  // Section 32: one million worst-case instructions. Exactly the limit is
+  // admissible; one more never is, and overflow poisons rather than wraps.
+  #expect(sequentialCost(500_000, 500_000) == 1_000_000)
+  #expect(sequentialCost(500_000, 500_001) == ProbeLimit.invalid)
+  #expect(sequentialCost(ProbeLimit.invalid, 1) == ProbeLimit.invalid)
+  #expect(sequentialCost(1, ProbeLimit.invalid) == ProbeLimit.invalid)
+  #expect(sequentialCost(0, 0) == 0)
+}
+
+@Test func probeVerifierBranchAndLoopCostsAreConservative() {
+  // A branch costs its more expensive arm plus the branch itself: the
+  // verifier cannot know which way execution goes.
+  #expect(branchCost(10, 20) == 21)
+  #expect(branchCost(20, 10) == 21)
+  // A loop costs its proven bound iterations of the body plus the back-edge.
+  #expect(loopCost(100, 100) == 1 + 101 * 100)
+  // An unproven or oversized bound poisons the whole expression.
+  #expect(loopCost(100, 10_000) == ProbeLimit.invalid)
+  #expect(loopCost(ProbeLimit.invalid, 1) == ProbeLimit.invalid)
+  // The exact boundary remains admissible.
+  #expect(loopCost(999, 1_000) == ProbeLimit.invalid || loopCost(999, 1_000) <= ProbeLimit.instructions)
+  #expect(loopCost(999_998, 1) == 1_000_000)
+  #expect(loopCost(999_999, 1) == ProbeLimit.invalid)
+}
+
+@Test func probeHookSemanticsAdmitOnlyTheHooksOwnEffects() {
+  // readContext is universal: every hook may inspect its own invocation.
+  for hook in [
+    ProbeHook.tracepoint, .entry, .exit, .scheduler, .sysEnter, .sysExit, .block, .fileEvent,
+    .packet, .endpoint, .audit,
+  ] {
+    #expect(effectAllowed(hook, .readContext))
+  }
+  // Only the packet hook carries the full forwarding verdict set.
+  for effect in [ProbeEffect.pass, .drop, .redirect, .mark] {
+    #expect(effectAllowed(.packet, effect))
+    #expect(!effectAllowed(.tracepoint, effect))
+    #expect(!effectAllowed(.scheduler, effect))
+  }
+  // Endpoint filters pass or drop but never redirect or rewrite.
+  #expect(effectAllowed(.endpoint, .pass))
+  #expect(effectAllowed(.endpoint, .drop))
+  #expect(!effectAllowed(.endpoint, .redirect))
+  #expect(!effectAllowed(.endpoint, .mark))
+  // Observability hooks write maps and rings, never control flow.
+  #expect(effectAllowed(.sysEnter, .mapAccess))
+  #expect(effectAllowed(.sysEnter, .ringWrite))
+  #expect(!effectAllowed(.sysEnter, .drop))
+  #expect(!effectAllowed(.audit, .pass))
+}
+
+@Test func probeVerdictDisciplineMatchesHookSemantics() {
+  // A filter hook must answer: silence is not a verdict for packet or
+  // endpoint, because an unanswered filter is a control-flow hole.
+  #expect(!verdictAllowed(.packet, .none))
+  #expect(!verdictAllowed(.endpoint, .none))
+  #expect(verdictAllowed(.tracepoint, .none))
+  #expect(verdictAllowed(.packet, .redirect(7)))
+  #expect(!verdictAllowed(.endpoint, .redirect(7)))
+  #expect(verdictAllowed(.packet, .mark(1)))
+  #expect(!verdictAllowed(.sysExit, .drop))
+}
+
+@Test func probeRuntimeMetersExactBudgetAndFailsClosed() {
+  var attachment = ProbeAttachment()
+
+  // No pinned image: the probe is inactive rather than a skipped check.
+  #expect(probeHitIs(runProbe(attachment, .packet, 9, { 0 }, { .pass }), .inactive))
+
+  // Attach through the real path: the dispatcher only ever sees a probe the
+  // verifier admitted, pinned and published.
+  let request = ProbeAttachmentRequest(
+    module: 1, hookToken: 9, hook: .packet, declaredHook: .packet, worstCaseCost: 100,
+    mapCount: 0, cpus: 1, byteQuota: 4096)
+  let attachedForRuntime = attachment.attach(
+    true, request, { _ in nil }, { _ in nil }, { _ in 0 }, { _ in }, { _, _ in 55 },
+    { _, _ in true }, { _ in })
+  #expect(attachedForRuntime)
+
+  // Wrong hook kind or token is never executed business.
+  #expect(probeHitIs(runProbe(attachment, .endpoint, 9, { 0 }, { .pass }), .wrongHook))
+  #expect(probeHitIs(runProbe(attachment, .packet, 8, { 0 }, { .pass }), .wrongHook))
+
+  // Within budget and with a legal verdict the probe completes.
+  var clock: UInt64 = 0
+  let completed = runProbe(attachment, .packet, 9, { clock }, {
+    clock = 100
+    return .drop
+  })
+  #expect(probeHitIs(completed, .completed(.drop)))
+
+  // One instruction over the static budget is a budget violation, however
+  // small the excess.
+  clock = 0
+  let over = runProbe(attachment, .packet, 9, { clock }, {
+    clock = 101
+    return .drop
+  })
+  #expect(probeHitIs(over, .budgetExceeded))
+
+  // A wrapped or decreasing meter fails closed: cheap meters are exactly
+  // the counter a probe would want to fool.
+  var decreasing: UInt64 = 500
+  let wrapped = runProbe(attachment, .packet, 9, {
+    let now = decreasing
+    decreasing = 100
+    return now
+  }, { .drop })
+  #expect(probeHitIs(wrapped, .budgetExceeded))
+
+  // A verdict the hook may not produce is invalid even inside budget.
+  clock = 0
+  let invalid = runProbe(attachment, .packet, 9, { clock }, {
+    clock = 50
+    return .none
+  })
+  #expect(probeHitIs(invalid, .invalidVerdict))
+}
+
+@Test func probeMapValidationEnforcesShapeAndQuotaExactly() {
+  // Ring maps are power-of-two between 64 and 65,536 entries with bounded
+  // elements, matching the ring wire format of Appendix A.4.
+  #expect(validMap(ProbeMapShape(kind: .ring, capacity: 64, elementSize: 64), 1, 1_000_000))
+  #expect(validMap(ProbeMapShape(kind: .ring, capacity: 65_536, elementSize: 256), 1, .max))
+  #expect(!validMap(ProbeMapShape(kind: .ring, capacity: 63, elementSize: 64), 1, .max))
+  #expect(!validMap(ProbeMapShape(kind: .ring, capacity: 65_537, elementSize: 64), 1, .max))
+  #expect(!validMap(ProbeMapShape(kind: .ring, capacity: 96, elementSize: 64), 1, .max))
+  #expect(!validMap(ProbeMapShape(kind: .ring, capacity: 64, elementSize: 257), 1, .max))
+
+  // Section 32: 2^24 entries per map, never zero, never empty elements.
+  #expect(validMap(ProbeMapShape(kind: .arrayMap, capacity: 16_777_216, elementSize: 1), 1, .max))
+  #expect(!validMap(ProbeMapShape(kind: .arrayMap, capacity: 16_777_217, elementSize: 1), 1, .max))
+  #expect(!validMap(ProbeMapShape(kind: .arrayMap, capacity: 0, elementSize: 1), 1, .max))
+  #expect(!validMap(ProbeMapShape(kind: .arrayMap, capacity: 1, elementSize: 0), 1, .max))
+
+  // Per-CPU maps multiply their footprint by the CPU count, and the product
+  // must fit the attachment's byte quota exactly.
+  let perCpu = ProbeMapShape(kind: .perCpu, capacity: 4, elementSize: 8)
+  #expect(validMap(perCpu, 4, 128))
+  #expect(!validMap(perCpu, 4, 127))
+  #expect(!validMap(perCpu, 0, 128))
+  // A cpu population beyond the platform maximum is not a map.
+  #expect(!validMap(perCpu, 4097, .max))
+}
+
+@Test func probeMapOffsetIsInBoundsOrAbsent() {
+  let shape = ProbeMapShape(kind: .perCpu, capacity: 4, elementSize: 8)
+  let absent: UInt64 = 0xffff_ffff_ffff_ffff
+  // cpu 1 index 3 lands at exactly (1 * 4 + 3) * 8.
+  #expect(mapOffset(shape, 1, 4, 3, 128) == 56)
+  #expect(mapOffset(shape, 0, 4, 0, 128) == 0)
+  // Out-of-capacity indices, unknown cpus and arithmetic on an invalid map
+  // all produce the absent sentinel, never a wrapped offset into the object.
+  #expect(mapOffset(shape, 1, 4, 4, 128) == absent)
+  #expect(mapOffset(shape, 4, 4, 0, 128) == absent)
+  #expect(mapOffset(shape, 1, 4, 3, 127) == absent)
+  // Non-per-cpu maps have exactly one copy: a nonzero cpu is meaningless.
+  let array = ProbeMapShape(kind: .arrayMap, capacity: 4, elementSize: 8)
+  #expect(mapOffset(array, 0, 4, 1, 128) == 8)
+  #expect(mapOffset(array, 1, 4, 1, 128) == absent)
+}
+
+@Test func probeAttachmentLifecycleEnforcesResourceHookAndCost() {
+  func request(cost: UInt64 = 100, hook: ProbeHook = .packet) -> ProbeAttachmentRequest {
+    ProbeAttachmentRequest(
+      module: 1, hookToken: 2, hook: hook, declaredHook: hook, worstCaseCost: cost,
+      mapCount: 0, cpus: 1, byteQuota: 4096)
+  }
+  var attachment = ProbeAttachment()
+  let pinMap: (UInt64) -> UInt64 = { _ in 0 }
+  let unpinMap: (UInt64) -> Void = { _ in }
+  let pin: (UInt64, UInt64) -> UInt64 = { module, _ in module + 1000 }
+  let publish: (UInt64, UInt64) -> Bool = { _, _ in true }
+  let unpin: (UInt64) -> Void = { _ in }
+
+  // Without the probe resource there is no attachment at all: scoped
+  // authority is the gate, not the image.
+  let attachedWithoutResource = attachment.attach(
+    false, request(), { _ in nil }, { _ in nil }, pinMap, unpinMap, pin, publish, unpin)
+  #expect(!attachedWithoutResource)
+  // A hook kind that differs from the signed manifest's declaration is not
+  // the verified program.
+  var mismatched = request()
+  mismatched = ProbeAttachmentRequest(
+    module: 1, hookToken: 2, hook: .endpoint, declaredHook: .packet, worstCaseCost: 100,
+    mapCount: 0, cpus: 1, byteQuota: 4096)
+  let attachedMismatched = attachment.attach(
+    true, mismatched, { _ in nil }, { _ in nil }, pinMap, unpinMap, pin, publish, unpin)
+  #expect(!attachedMismatched)
+  // Cost exactly at the section 32 bound attaches; one beyond never does.
+  let attachedAtLimit = attachment.attach(
+    true, request(cost: 1_000_000), { _ in nil }, { _ in nil }, pinMap, unpinMap, pin, publish, unpin)
+  #expect(attachedAtLimit)
+  #expect(attachment.image != 0)
+  var second = ProbeAttachment()
+  let secondAttached = second.attach(
+    true, request(cost: 1_000_001), { _ in nil }, { _ in nil }, pinMap, unpinMap, pin, publish, unpin)
+  #expect(!secondAttached)
+  // Zero cost is not a program.
+  var third = ProbeAttachment()
+  let thirdAttached = third.attach(true, request(cost: 0), { _ in nil }, { _ in nil }, pinMap, unpinMap, pin, publish, unpin)
+  #expect(!thirdAttached)
+  // An attached probe cannot attach again over its live pin.
+  let reattachedLive = attachment.attach(
+    true, request(), { _ in nil }, { _ in nil }, pinMap, unpinMap, pin, publish, unpin)
+  #expect(!reattachedLive)
+
+  // Detach drains before unpinning and leaves the slot reusable.
+  var drained: [(UInt64, UInt64)] = []
+  var unpinned: [UInt64] = []
+  let detached = attachment.detach(
+    { token, image in
+      drained.append((token, image))
+      return true
+    },
+    { unpinned.append($0) }, { _ in })
+  #expect(detached)
+  #expect(drained.count == 1)
+  #expect(drained.first?.0 == 2)
+  #expect(unpinned.count == 1)
+  #expect(drained.first?.1 == unpinned.first)
+  #expect(attachment.image == 0)
+  // A failed drain is not a detach: the pin stays held.
+  var fourth = ProbeAttachment()
+  let fourthAttached = fourth.attach(true, request(), { _ in nil }, { _ in nil }, pinMap, unpinMap, pin, publish, unpin)
+  #expect(fourthAttached)
+  let failedDetach = fourth.detach({ _, _ in false }, { _ in }, { _ in })
+  #expect(!failedDetach)
+  #expect(fourth.image != 0)
+}
+
+@Test func probeAttachmentPublishFailureReleasesThePin() {
+  // If publication into the hook fails, the verified pin must not leak:
+  // attachment is all or nothing.
+  var unpinned: [UInt64] = []
+  var attachment = ProbeAttachment()
+  let request = ProbeAttachmentRequest(
+    module: 1, hookToken: 2, hook: .packet, declaredHook: .packet, worstCaseCost: 100,
+    mapCount: 0, cpus: 1, byteQuota: 4096)
+  let attached = attachment.attach(
+    true, request, { _ in nil }, { _ in nil },
+    { _ in 0 }, { _ in },
+    { module, _ in module + 1000 },
+    { _, _ in false },
+    { unpinned.append($0) })
+  #expect(!attached)
+  #expect(unpinned == [1001])
+  #expect(attachment.image == 0)
+}

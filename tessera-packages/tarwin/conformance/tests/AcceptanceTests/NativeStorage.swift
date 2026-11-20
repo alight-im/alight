@@ -73,7 +73,7 @@ import Testing
   let inventory = root.appendingPathComponent("inventory")
   try Data(row.utf8).write(to: inventory)
   let archive = root.appendingPathComponent("legacy")
-  #expect(run([inventory.path, archive.path, "/usr/bin/true"]) == 1)
+  #expect(run([inventory.path, archive.path, try acceptanceTool("true")]) == 1)
   #expect(
     !FileManager.default.fileExists(atPath: archive.appendingPathComponent("board.plan.tsv").path))
 }

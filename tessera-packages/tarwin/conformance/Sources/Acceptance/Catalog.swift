@@ -146,11 +146,35 @@ let limitRequirements = [
 
 private let limitCases = limitRequirements.map(\.key)
 
-private let diagnosticCases = [
-  "K0001", "K0002", "K0003", "S0001", "S0002", "S0003", "S0004", "S0010", "B0001",
-  "B0002", "B0003", "B0004", "D0001", "D0002", "D0003", "H0001", "P0001", "P0002",
-  "P0003", "P0004", "P0005", "P0006", "P0007",
-].map { "diagnostic.TARWIN-" + $0 }
+struct FuzzRequirement {
+  let key, method, surface, mutations, inputs, evidence, failure: String
+
+  var row: String {
+    ["fuzz", key, method, surface, mutations, inputs, evidence, failure].joined(separator: "\t")
+  }
+}
+
+// §34.1 makes coverage-guided fuzzing continuous. The controller does not
+// invent a finite completion count: a pass is a current-health capture from
+// the always-on fuzzer for this exact architecture and build, not a one-off
+// seed run. The capture is reviewed with the archive; these machine-readable
+// fields tell the adapter exactly what it must bind.
+let fuzzRequirements = [
+  FuzzRequirement(
+    key: "syscall.continuous-fuzz", method: "coverage-guided", surface: "system-call-entry",
+    mutations: "call-numbers,argument-registers,argument-blocks,user-memory",
+    inputs: "valid-and-invalid",
+    evidence: "active-run,coverage,corpus,executions,counterexamples",
+    failure: "kernel-fault,panic,hang,register-or-memory-corruption"),
+  FuzzRequirement(
+    key: "ring.continuous-fuzz", method: "coverage-guided", surface: "port-ring-protocol",
+    mutations: "ring-geometries,cursors,operation-records,completion-capacity",
+    inputs: "valid-and-invalid",
+    evidence: "active-run,coverage,corpus,executions,counterexamples",
+    failure: "kernel-fault,panic,hang,lost-duplicated-or-misordered-completion"),
+]
+
+private let diagnosticCases = diagnosticDefinitions.map(\.key)
 
 private let probeHooks = [
   "tracepoint", "function", "scheduler", "syscall", "block-file", "packet", "endpoint", "audit",
@@ -212,10 +236,10 @@ func budgets(_ battery: Bool) -> [Budget] {
   all.append(Budget(name: "iperf3.tcp", baseline: "linux", limit: 0.95, lower: false, unit: "bits-per-second"))
   all.append(Budget(name: "netperf.tcp_rr", baseline: "linux", limit: 0.95, lower: false, unit: "transactions-per-second"))
   all.append(Budget(name: "udp.pps", baseline: "linux", limit: 0.95, lower: false, unit: "packets-per-second"))
-  all.append(Budget(name: "tirc.corpus", baseline: "linux", limit: 0.95, lower: false, unit: "builds-per-second"))
   for key in ["spec2017.rate", "spec2017.speed"] {
     all.append(Budget(name: key, baseline: "linux", limit: 0.99, lower: false, unit: "spec-score"))
   }
+  all.append(Budget(name: "tirc.corpus", baseline: "linux", limit: 0.95, lower: false, unit: "builds-per-second"))
   all.append(
     Budget(
       name: "guest.kernel-build.rate", baseline: "kvm", limit: 0.95, lower: false,
