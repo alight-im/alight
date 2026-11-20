@@ -45,7 +45,7 @@ private func mutableExtentsDisjoint(
 /// tightly packed offset at which the caller stores that range's rollback copy.
 /// Complete segment geometry is revalidated on every traversal; no range is
 /// exposed from a malformed image.
-private func visitWritableFileRanges(
+func visitWritableFileRanges(
   _ image: InspectedImage, file: UnsafeRawBufferPointer, memoryBytes: UInt64,
   _ body: (UInt64, UInt64, UInt64) -> Bool
 ) -> Bool {
@@ -55,7 +55,8 @@ private func visitWritableFileRanges(
   else { return false }
   let reader = ELFReader(bytes: file)
   let machine = reader.u16(18)
-  guard machine == ElfMachine.x64 || machine == ElfMachine.rv64 else { return false }
+  guard machine == ElfMachine.x64 || machine == ElfMachine.rv64 || machine == ElfMachine.aarch64
+  else { return false }
   var order = LoadOrder(afterLastPage: 0, seen: false)
   var scratchOffset: UInt64 = 0
   for at in stride(from: headers.lowerBound, to: headers.upperBound, by: 56)
@@ -95,7 +96,7 @@ public func plainImageBindingRollbackByteCount(
   return valid ? total : nil
 }
 
-private func copyWritableRanges(
+func copyWritableRanges(
   _ image: InspectedImage, file: UnsafeRawBufferPointer,
   memory: UnsafeMutableRawBufferPointer, rollback: UnsafeMutableRawBufferPointer,
   restore: Bool
