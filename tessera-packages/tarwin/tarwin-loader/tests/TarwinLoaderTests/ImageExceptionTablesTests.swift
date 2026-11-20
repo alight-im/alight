@@ -37,7 +37,7 @@ private func exceptionFixture() -> [UInt8] {
   put(0x4321, 0x2008, 2)
   file[0x2040..<0x2049] = [1, 3, 1, 0xff, 0x80, 0x10, 0, 0, 0]
   file[0x2080..<0x208d] = [9, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 0]
-  file[0x208d..<0x2095] = [4, 0, 0, 0, 17, 0, 0, 0]
+  file[0x208d..<0x20a5] = [20, 0, 0, 0, 17, 0, 0, 0] + [UInt8](repeating: 0, count: 16)
 
   var names: [UInt8] = [0]
   func name(_ text: String) -> UInt64 {
@@ -65,8 +65,26 @@ private func exceptionFixture() -> [UInt8] {
   section(1, textName, 1, 6, 0, 0x1000, 0x100)
   section(2, trapName, 1, 2, 0x1000, 0x2000, 12)
   section(3, indexName, 1, 2, 0x1040, 0x2040, 9)
-  section(4, frameName, 1, 2, 0x1080, 0x2080, 21)
+  section(4, frameName, 1, 2, 0x1080, 0x2080, 37)
   section(5, stringsName, 3, 0, 0, 0x2800, UInt64(names.count))
+  return file
+}
+
+private func aarch64SignedFixture() -> [UInt8] {
+  var file = exceptionFixture()
+  let trap = UInt32(0xd420_0000) | (UInt32(0x4321) << 5)
+  for i in 0..<4 { file[0x1010 + i] = UInt8(truncatingIfNeeded: trap >> (8 * i)) }
+  file[0x2080..<0x208e] = [10, 0, 0, 0, 0, 0, 0, 0, 1, 0x42, 0, 1, 1, 0]
+  file[0x208e..<0x20a6] = [20, 0, 0, 0, 18, 0, 0, 0] + [UInt8](repeating: 0, count: 16)
+  file[0x3120] = 38
+  return file
+}
+
+private func zAugmentedFixture() -> [UInt8] {
+  var file = exceptionFixture()
+  file[0x2080..<0x208f] = [11, 0, 0, 0, 0, 0, 0, 0, 1, 0x7a, 0, 1, 1, 0, 0]
+  file[0x208f..<0x20a8] = [21, 0, 0, 0, 19, 0, 0, 0] + [UInt8](repeating: 0, count: 16) + [0]
+  file[0x3120] = 40
   return file
 }
 
@@ -106,7 +124,7 @@ final class ImageExceptionTablesTests: XCTestCase {
     let tables = try XCTUnwrap(inspect(exceptionFixture()))
     XCTAssertEqual(tables.unwindIndex?.fileRange, 0x2040..<0x2049)
     XCTAssertEqual(tables.unwindIndex?.imageAddress, 0x1040)
-    XCTAssertEqual(tables.unwindFrame?.fileRange, 0x2080..<0x2095)
+    XCTAssertEqual(tables.unwindFrame?.fileRange, 0x2080..<0x20a5)
     XCTAssertEqual(tables.unwindFrame?.imageAddress, 0x1080)
     var cursor = try XCTUnwrap(tables.trap)
     XCTAssertEqual(cursor.count, 1)
@@ -114,6 +132,30 @@ final class ImageExceptionTablesTests: XCTestCase {
     XCTAssertEqual(entry.offset, 0x10)
     XCTAssertEqual(entry.code, 0x4321)
     XCTAssertNil(cursor.next())
+  }
+
+  func testRequiresAarch64ReturnAddressSigningMarker() throws {
+    let tables = try XCTUnwrap(inspect(aarch64SignedFixture(), machine: ElfMachine.aarch64))
+    XCTAssertEqual(tables.unwindFrame?.fileRange, 0x2080..<0x20a6)
+    var unsigned = aarch64SignedFixture()
+    unsigned[0x2089] = 0
+    XCTAssertNil(inspect(unsigned, machine: ElfMachine.aarch64))
+  }
+
+  func testRejectsTruncatedFDEContent() {
+    var truncated = exceptionFixture()
+    truncated[0x208d] = 4
+    XCTAssertNil(inspect(truncated))
+  }
+
+  func testValidatesFDEAugmentationDataLength() throws {
+    XCTAssertNotNil(inspect(zAugmentedFixture()))
+    var overflowing = zAugmentedFixture()
+    overflowing[0x20a7] = 8
+    XCTAssertNil(inspect(overflowing))
+    var missing = zAugmentedFixture()
+    missing[0x208f] = 19
+    XCTAssertNil(inspect(missing))
   }
 
   func testValidatesRV64TrapCodeSequence() throws {
