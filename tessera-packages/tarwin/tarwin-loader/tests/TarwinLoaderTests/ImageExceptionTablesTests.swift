@@ -129,6 +129,12 @@ final class ImageExceptionTablesTests: XCTestCase {
     XCTAssertNil(inspect(large, machine: ElfMachine.rv64))
   }
 
+  func testRejectsMalformedUnwindIndexVersion() {
+    var wrongVersion = exceptionFixture()
+    wrongVersion[0x2040] = 2
+    XCTAssertNil(inspect(wrongVersion))
+  }
+
   func testRejectsWrongTrapBytesAndMalformedEntryPadding() {
     var wrongCode = exceptionFixture()
     wrongCode[0x1014] ^= 1
