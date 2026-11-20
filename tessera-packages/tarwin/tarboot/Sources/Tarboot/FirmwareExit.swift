@@ -183,6 +183,22 @@ public enum FirmwareExit {
         name: name, authorization: platformAuthorization, budget: incrementBudget)
     }
 
+    /// Open the provisioned TPM protected-slot variable as canonical typed
+    /// slot state. `index`, its public-area `name` and authorization are
+    /// installation policy, never boot-set input. Use the returned store only
+    /// before the first ExitBootServices attempt. It copies the authorization
+    /// bytes; erase the caller's originals when appropriate.
+    @available(macOS 26, *)
+    @unsafe public func protectedSlotStore(
+      index: UInt32, name: UnsafeRawBufferPointer, authorization: UnsafeRawBufferPointer
+    ) -> EncodedProtectedSlotStore<FirmwareProtectedSlotStore>? {
+      guard let locate, let tcg = FirmwareTCG.open(locate),
+        let backend = FirmwareProtectedSlotStore(
+          tcg: tcg, index: index, name: name, authorization: authorization)
+      else { return nil }
+      return EncodedProtectedSlotStore(backend: backend)
+    }
+
     public struct Placement: ~Copyable {
       public let virtual: UInt64
       public let pages: LoaderPages

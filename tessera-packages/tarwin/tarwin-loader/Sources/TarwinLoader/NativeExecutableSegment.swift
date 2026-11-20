@@ -46,6 +46,19 @@ public struct NativeExecutableSegment {
     return index.covers(offset: offset, pageSize: pageSize) ? offset : nil
   }
 
+  /// Emit the BLAKE3 sibling chaining values needed to verify one exact
+  /// fault page. The image-relative fault address selects the file offset
+  /// through this descriptor; callers never supply a file offset directly.
+  /// The cached nodes are a rebuildable witness cache, never a substitute
+  /// for verification of the frame itself.
+  public func witnesses(
+    pageRVA: UInt64, nodes: UnsafeBufferPointer<BlakeCv>,
+    into output: UnsafeMutableRawBufferPointer
+  ) -> Int? {
+    guard let offset = fileOffset(pageRVA: pageRVA) else { return nil }
+    return index.witnesses(offset: offset, pageSize: pageSize, nodes: nodes, into: output)
+  }
+
   /// The frame is exclusive, unpublished and inaccessible to DMA. Verify
   /// the actual storage bytes before erasing any tail outside p_filesz.
   /// On false, discard the frame and terminate with CodeSignatureInvalid.

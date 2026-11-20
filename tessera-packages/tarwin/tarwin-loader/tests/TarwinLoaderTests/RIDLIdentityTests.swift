@@ -12,6 +12,7 @@ final class RIDLIdentityTests: XCTestCase {
     let symbol = Array("_RIDL110LibTessera14processCurrentF_v6f1b36cbca464ed8".utf8)
     let wrapping = UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: 83)
     XCTAssertNil(withW1SDKContract(wrapping) { _ in true })
+    XCTAssertFalse(RIDLMetadata(bytes: wrapping).isValid)
     uuid.withUnsafeBytes { id in
       symbol.withUnsafeBytes { name in
         let badUUID = UnsafeRawBufferPointer(start: wrapping.baseAddress, count: 16)
