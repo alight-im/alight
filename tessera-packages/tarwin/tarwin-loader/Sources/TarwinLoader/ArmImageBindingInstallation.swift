@@ -217,7 +217,7 @@ private func armProtectionStorageIsValid(
 @unsafe public func installArmImageWithBindings<S: StoragePointerSigner, P: CPUFeatureByteProvider>(
   _ image: InspectedImage, directory: LoaderDirectory,
   file: UnsafeRawBufferPointer, section: UnsafeRawBufferPointer,
-  memory: UnsafeMutableRawBufferPointer, imageBase: UInt64,
+  memory: UnsafeMutableRawBufferPointer, placement: ImagePlacementReservation,
   importAddresses: UnsafeBufferPointer<UInt64>,
   runtimeBindings: UnsafeBufferPointer<ResolvedArmRuntimeBinding>,
   trustedFeatures: UnsafeRawBufferPointer, tls: ImageTLSReservation,
@@ -226,7 +226,11 @@ private func armProtectionStorageIsValid(
   protection: ImageProtectionPlanBuffers,
   signer: inout S, provider: inout P
 ) -> ImageExceptionTables? {
-  guard let required = armImageBindingScratchByteCount(directory),
+  let imageBase = placement.range.lowerBound
+  guard imagePlacementReservationMatches(
+    placement, image: image, file: file, machine: ElfMachine.aarch64,
+    reservationBytes: memory.count),
+    let required = armImageBindingScratchByteCount(directory),
     armBindingStorageIsValid(
       image, file: file, section: section, memory: memory,
       importAddresses: importAddresses, runtimeBindings: runtimeBindings,

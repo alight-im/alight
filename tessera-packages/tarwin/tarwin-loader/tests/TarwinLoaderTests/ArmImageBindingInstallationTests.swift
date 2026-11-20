@@ -64,7 +64,8 @@ final class ArmImageBindingInstallationTests: XCTestCase {
   private func run(
     memory: inout [UInt8], provider: inout ArmProvider,
     install: Bool = false, fileOverride: [UInt8]? = nil,
-    shortProtectionOutput: Bool = false
+    shortProtectionOutput: Bool = false,
+    placementOverride: ImagePlacementReservation? = nil
   ) -> Bool {
     let file = fileOverride ?? armFile()
     let section = armRecords()
@@ -107,13 +108,15 @@ final class ArmImageBindingInstallationTests: XCTestCase {
                               let protection = ImageProtectionPlanBuffers(
                                 sharingPlan: sharingBuffer, relroPlan: relroBuffer,
                                 coverage: coverageBuffer, output: outputBuffer)
-                              guard let tables = installArmImageWithBindings(
-                                image, directory: directory, file: fileBytes, section: sectionBytes,
-                                memory: memoryBytes, imageBase: 0x1000,
-                                importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
-                                trustedFeatures: trustedBytes, tls: reservation,
-                                scratch: scratchBytes, rollback: rollbackBytes,
-                                protection: protection, signer: &signer, provider: &provider)
+                              guard let placement = placementOverride ?? testImagePlacement(
+                                machine: ElfMachine.aarch64, span: memoryBytes.count, alignment: 16_384),
+                                let tables = installArmImageWithBindings(
+                                  image, directory: directory, file: fileBytes, section: sectionBytes,
+                                  memory: memoryBytes, placement: placement,
+                                  importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
+                                  trustedFeatures: trustedBytes, tls: reservation,
+                                  scratch: scratchBytes, rollback: rollbackBytes,
+                                  protection: protection, signer: &signer, provider: &provider)
                               else { return false }
                               XCTAssertEqual(Array(outputBuffer), [11, 9])
                               return tables.trap?.count == 0 && tables.unwindIndex != nil
@@ -192,8 +195,19 @@ final class ArmImageBindingInstallationTests: XCTestCase {
     var provider = ArmProvider()
     XCTAssertTrue(run(
       memory: &memory, provider: &provider, install: true, fileOverride: installableArmFile()))
-    XCTAssertEqual(armWord(memory, 8), 0x1021)
+    XCTAssertEqual(armWord(memory, 8), 0x1_0000_0021)
     XCTAssertEqual(memory[96], 0x5a)
+  }
+
+  func testMismatchedPlacementSpanFailsBeforeStaging() throws {
+    let badPlacement = try XCTUnwrap(testImagePlacement(
+      machine: ElfMachine.aarch64, span: 49_152, alignment: 16_384))
+    var memory = [UInt8](repeating: 0xcc, count: 32_768)
+    var provider = ArmProvider()
+    XCTAssertFalse(run(
+      memory: &memory, provider: &provider, install: true, fileOverride: installableArmFile(),
+      placementOverride: badPlacement))
+    XCTAssertEqual(memory, [UInt8](repeating: 0xcc, count: 32_768))
   }
 
   func testShortProtectionOutputFailsBeforeStaging() {

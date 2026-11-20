@@ -262,7 +262,7 @@ private func plainProtectionStorageIsValid(
 public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
   _ image: InspectedImage, directory: LoaderDirectory,
   file: UnsafeRawBufferPointer, section: UnsafeRawBufferPointer,
-  memory: UnsafeMutableRawBufferPointer, imageBase: UInt64, machine: UInt16,
+  memory: UnsafeMutableRawBufferPointer, placement: ImagePlacementReservation, machine: UInt16,
   importAddresses: UnsafeBufferPointer<UInt64>,
   runtimeBindings: UnsafeBufferPointer<ResolvedRuntimeBinding>,
   trustedFeatures: UnsafeRawBufferPointer, tls: ImageTLSReservation,
@@ -272,7 +272,10 @@ public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
   protection: ImageProtectionPlanBuffers,
   provider: inout P
 ) -> ImageExceptionTables? {
-  guard plainBindingStorageIsValid(
+  let imageBase = placement.range.lowerBound
+  guard imagePlacementReservationMatches(
+    placement, image: image, file: file, machine: machine, reservationBytes: memory.count),
+    plainBindingStorageIsValid(
     image, file: file, section: section, memory: memory, machine: machine,
     importAddresses: importAddresses, runtimeBindings: runtimeBindings,
     trustedFeatures: trustedFeatures, dispatchScratch: dispatchScratch,
