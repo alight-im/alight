@@ -82,9 +82,11 @@ final class PlainImageBindingInstallationTests: XCTestCase {
   private func run(
     memory: inout [UInt8], machine: UInt16 = ElfMachine.x64,
     provider: inout CompositionProvider,
-    overlapRollbackWithMemory: Bool = false
+    overlapRollbackWithMemory: Bool = false,
+    install: Bool = false,
+    fileOverride: [UInt8]? = nil
   ) -> Bool {
-    var file = compositionFile()
+    let file = fileOverride ?? compositionFile()
     let section = CompositionRecords().serialized()
     let image = InspectedImage(entry: 0, notes: ImageNotes(), programHeaders: 64..<120, loaderRecords: nil)
     return file.withUnsafeBytes { fileBytes in
@@ -119,7 +121,16 @@ final class PlainImageBindingInstallationTests: XCTestCase {
                       }
                     }
                     return rollback.withUnsafeMutableBytes { rollbackBytes in
-                      applyPlainImageBindings(
+                      if install {
+                        return installPlainImageWithBindings(
+                          image, directory: directory, file: fileBytes, section: sectionBytes,
+                          memory: memoryBytes, imageBase: 0x1000, machine: machine,
+                          importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
+                          trustedFeatures: trustedBytes, tlsBlockOffset: -16,
+                          dispatchScratch: dispatchBytes, featureScratch: featureBytes,
+                          rollback: rollbackBytes, provider: &provider)
+                      }
+                      return applyPlainImageBindings(
                         image, directory: directory, file: fileBytes, section: sectionBytes,
                         memory: memoryBytes, imageBase: 0x1000, machine: machine,
                         importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
@@ -177,5 +188,44 @@ final class PlainImageBindingInstallationTests: XCTestCase {
     XCTAssertFalse(run(memory: &memory, machine: ElfMachine.aarch64, provider: &provider))
     XCTAssertFalse(run(memory: &memory, provider: &provider, overlapRollbackWithMemory: true))
     XCTAssertEqual(memory, [UInt8](repeating: 0, count: 4096))
+  }
+
+  private func installableFile() -> [UInt8] {
+    var file = compositionFile() + [UInt8](repeating: 0, count: 4096)
+    for i in 0..<8 { file[72 + i] = UInt8(truncatingIfNeeded: UInt64(4096) >> (8 * i)) }
+    for (at, value) in [(8, UInt64(16)), (16, UInt64(32))] {
+      for i in 0..<8 { file[4096 + at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+    }
+    return file
+  }
+
+  private func stagedImage() -> [UInt8] {
+    var memory = [UInt8](repeating: 0, count: 4096)
+    for (at, value) in [(8, UInt64(16)), (16, UInt64(32))] {
+      for i in 0..<8 { memory[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+    }
+    return memory
+  }
+
+  func testFullPlainInstallationStagesThenBinds() {
+    var memory = [UInt8](repeating: 0xcc, count: 4096)
+    var provider = CompositionProvider()
+    XCTAssertTrue(run(
+      memory: &memory, provider: &provider, install: true, fileOverride: installableFile()))
+    XCTAssertEqual(compositionWord(memory, 8), 0x1010)
+    XCTAssertEqual(compositionWord(memory, 16), 0x1020)
+    XCTAssertEqual(compositionWord(memory, 24), 0x5000)
+    XCTAssertEqual(compositionWord(memory, 32), 0x6000)
+    XCTAssertEqual(compositionWord(memory, 40), 0x1040)
+    XCTAssertEqual(compositionWord(memory, 48), 112)
+    XCTAssertEqual(memory[96], 0xa5)
+  }
+
+  func testFailedFullPlainInstallationLeavesOnlyStagedBytes() {
+    var memory = [UInt8](repeating: 0xcc, count: 4096)
+    var provider = CompositionProvider(fail: true)
+    XCTAssertFalse(run(
+      memory: &memory, provider: &provider, install: true, fileOverride: installableFile()))
+    XCTAssertEqual(memory, stagedImage())
   }
 }
