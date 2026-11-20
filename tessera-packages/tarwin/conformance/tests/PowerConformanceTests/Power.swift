@@ -86,6 +86,21 @@ private func withShutdownHarness<Result>(
   }
 }
 
+private func withThermalZones<Result>(
+  _ capacity: Int, _ body: (inout ThermalZones) -> Result
+) -> Result {
+  var slots = [ThermalZoneSlot](repeating: ThermalZoneSlot(), count: capacity)
+  var bucketCount = 1
+  while bucketCount < capacity { bucketCount <<= 1 }
+  var buckets = [Int](repeating: -1, count: bucketCount)
+  return slots.withUnsafeMutableBufferPointer { slotBuffer in
+    buckets.withUnsafeMutableBufferPointer { bucketBuffer in
+      var zones = ThermalZones(slots: slotBuffer, ownerBuckets: bucketBuffer)!
+      return body(&zones)
+    }
+  }
+}
+
 @Test func thermalBandsUseExactThresholdsAndFailClosed() {
   let fair = ThermalZone(millidegrees: 40_000, fair: 40_000, serious: 70_000, critical: 90_000)
   #expect(thermalBand([fair]) == .fair)
@@ -500,4 +515,110 @@ private func withShutdownHarness<Result>(
       }
     }
   }
+}
+
+@Test func thermalZoneRegistryUsesProvenanceFreshnessAndHandheldSkin() {
+  withThermalZones(4) { zones in
+    let firmwarePlatform = zones.register(
+      owner: 10, origin: .firmwareTable, role: .platform,
+      fair: 40_000, serious: 70_000, critical: 90_000, staleAfter: 10)
+    let sensorSkin = zones.register(
+      owner: 20, origin: .sensorDriver, role: .skin,
+      fair: 35_000, serious: 60_000, critical: 80_000, staleAfter: 10)
+    #expect(firmwarePlatform != 0)
+    #expect(sensorSkin != 0)
+    #expect(zones.zone(id: firmwarePlatform)?.origin == .firmwareTable)
+    #expect(zones.zone(id: sensorSkin)?.origin == .sensorDriver)
+
+    let wrongOwnerRejected = zones.record(
+      owner: 10, id: sensorSkin, millidegrees: 60_000, now: 100)
+    #expect(!wrongOwnerRejected)
+    let platformRecorded = zones.record(
+      owner: 10, id: firmwarePlatform, millidegrees: 50_000, now: 100)
+    let skinRecorded = zones.record(
+      owner: 20, id: sensorSkin, millidegrees: 60_000, now: 100)
+    #expect(platformRecorded)
+    #expect(skinRecorded)
+
+    // On handheld hardware the skin zone is part of policy even when docked;
+    // its Serious threshold wins over the platform zone's Fair input.
+    let handheld = zones.evaluate(now: 100, handheld: true)
+    #expect(handheld.band == .serious)
+    #expect(handheld.zoneCount == 2)
+    #expect(handheld.skinZoneCount == 1)
+    #expect(handheld.complete)
+
+    // The same skin zone is not a constraint of non-handheld hardware, while
+    // the firmware-table platform zone remains authoritative there.
+    let desktop = zones.evaluate(now: 100, handheld: false)
+    #expect(desktop.band == .fair)
+    #expect(desktop.zoneCount == 1)
+    #expect(desktop.skinZoneCount == 0)
+    #expect(desktop.complete)
+
+    // Boot-time freshness is enforced exactly: once every applicable sample is
+    // older than its registered window, policy fails closed rather than using
+    // stale sensor input.
+    let stale = zones.evaluate(now: 111, handheld: true)
+    #expect(stale.band == .critical)
+    #expect(stale.staleCount == 2)
+    #expect(!stale.complete)
+
+    // A handheld without any live skin zone is also incomplete and Critical.
+    let skinRemoved = zones.remove(owner: 20, id: sensorSkin)
+    #expect(skinRemoved)
+    let missingSkin = zones.evaluate(now: 100, handheld: true)
+    #expect(missingSkin.band == .critical)
+    #expect(missingSkin.skinZoneCount == 0)
+    #expect(!missingSkin.complete)
+  }
+}
+
+@Test func powerPagePublishesThermalStateAtLibTesseraOffsetsBeforeNotification() {
+  let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+  defer { page.deallocate() }
+  guard var writer = PowerPageWriter(initializing: page) else {
+    Issue.record("power page writer rejected an aligned page")
+    return
+  }
+  guard let sample = PowerSample(
+    percent: 72, state: 2, external: 1, thermal: .critical, lowPower: true,
+    timeToEmpty: 0, timeToFull: 1_234_567, drawMilliwatts: 3_456,
+    cpuThrottle: 25, gpuThrottle: 7, updated: 101)
+  else {
+    Issue.record("valid power sample rejected")
+    return
+  }
+
+  var notified = 0
+  var visibleWhenNotified: PowerSample?
+  let published = writer.publish(sample) {
+    notified += 1
+    visibleWhenNotified = readPowerPage(UnsafeRawBufferPointer(page))
+  }
+  #expect(published)
+  #expect(notified == 1)
+  #expect(visibleWhenNotified == sample)
+  #expect(readPowerPage(UnsafeRawBufferPointer(page)) == sample)
+
+  // Decode the existing LibTessera §18.1 ABI independently. In particular,
+  // thermalLevel is the u32 at byte 12 and updated is the Boot-time instant at
+  // byte 56; byte 64 carries this implementation's refresh sequence.
+  func word(_ at: Int, _ width: Int) -> UInt64 {
+    (0..<width).reduce(0) { $0 | UInt64(page[at + $1]) << ($1 * 8) }
+  }
+  #expect(word(0, 4) == 72)
+  #expect(word(4, 4) == 2)
+  #expect(word(8, 4) == 1)
+  #expect(word(12, 4) == 3)
+  #expect(word(16, 8) == 1)
+  #expect(word(24, 8) == 0)
+  #expect(word(32, 8) == 1_234_567)
+  #expect(word(40, 4) == 3_456)
+  #expect(word(44, 4) == 25)
+  #expect(word(48, 4) == 7)
+  #expect(word(52, 4) == 0)
+  #expect(word(56, 8) == 101)
+  #expect(word(64, 8) == 2)
+  #expect(page[72...].allSatisfy { $0 == 0 })
 }
