@@ -164,12 +164,13 @@ public struct BootstrapCPU: ~Copyable {
   public mutating func createDeadline(
     id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64,
     priority: Int = 0, slice: UInt64 = 3_000_000,
-    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
+    clusterCapacityPpb: UInt64 = 1_000_000_000
   ) -> Bool {
     let request = reservationPpb(budget, period, deadline)
     guard id != 0, find(id) == nil, request != 0,
       canAdmit(
-        request, deadlineUsedPpb, 1_000_000_000,
+        request, deadlineUsedPpb, clusterCapacityPpb,
         jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled),
       virtualSlice(slice, priority) != 0
     else { return false }
@@ -507,17 +508,20 @@ public struct BootstrapCPU: ~Copyable {
   /// `jobUsedPpb` excludes the reservation being replaced.
   public mutating func canReclassifyDeadline(
     _ id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
-    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
+    clusterCapacityPpb: UInt64 = 1_000_000_000
   ) -> Bool {
     guard now >= last, let i = find(id) else { return false }
     return deadlineAdmission(
       i, budget: budget, period: period, deadline: deadline, now: now,
-      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled) != nil
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
+      clusterCapacityPpb: clusterCapacityPpb) != nil
   }
 
   private mutating func deadlineAdmission(
     _ i: Int, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
-    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
+    clusterCapacityPpb: UInt64
   ) -> (request: UInt64, netUsed: UInt64)? {
     let request = reservationPpb(budget, period, deadline)
     guard request != 0 else { return nil }
@@ -529,7 +533,7 @@ public struct BootstrapCPU: ~Copyable {
     let prior = slots[i].qos == SchedClass.deadline ? slots[i].reservation : 0
     let netUsed = deadlineUsedPpb - min(deadlineUsedPpb, prior)
     guard canAdmit(
-      request, netUsed, 1_000_000_000,
+      request, netUsed, clusterCapacityPpb,
       jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
     else { return nil }
     return (request, netUsed)
@@ -541,12 +545,14 @@ public struct BootstrapCPU: ~Copyable {
   /// `jobUsedPpb` excludes the reservation being replaced.
   public mutating func reclassifyDeadline(
     _ id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
-    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
+    clusterCapacityPpb: UInt64 = 1_000_000_000
   ) -> Bool {
     guard account(now), let i = find(id), slots[i].state != .free else { return false }
     guard let (request, netUsed) = deadlineAdmission(
       i, budget: budget, period: period, deadline: deadline, now: now,
-      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
+      clusterCapacityPpb: clusterCapacityPpb)
     else { return false }
     if slots[i].deadlineArmed, slots[i].qos == SchedClass.deadline,
       slots[i].state != .ready && slots[i].state != .running
@@ -955,7 +961,8 @@ extension BootstrapCPU {
   /// import; `jobUsedPpb` excludes the reservation being migrated.
   public mutating func canImportMigration(
     _ migration: Migration, now: UInt64,
-    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
+    clusterCapacityPpb: UInt64 = 1_000_000_000
   ) -> Bool {
     guard now >= last, Self.migratable(migration.state), migration.thread != 0,
       find(migration.thread) == nil, hasMigrationSlot(), migrationAdmissionValid(migration),
@@ -963,7 +970,7 @@ extension BootstrapCPU {
     else { return false }
     if migration.reservation == 0 { return true }
     return canAdmit(
-      migration.reservation, deadlineUsedPpb, 1_000_000_000,
+      migration.reservation, deadlineUsedPpb, clusterCapacityPpb,
       jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
   }
 
@@ -990,10 +997,12 @@ extension BootstrapCPU {
   @discardableResult
   public mutating func importMigration(
     _ migration: Migration, now: UInt64,
-    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
+    clusterCapacityPpb: UInt64 = 1_000_000_000
   ) -> Bool {
     guard account(now), canImportMigration(
-      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
+      clusterCapacityPpb: clusterCapacityPpb)
     else { return false }
     var slot = Slot(
       id: migration.thread, state: migration.state, qos: migration.qos,
