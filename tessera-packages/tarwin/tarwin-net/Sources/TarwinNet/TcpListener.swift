@@ -80,6 +80,10 @@ public enum TcpListenInput: ~Copyable {
 /// A half-open backlog for a single reserved local address, port, interface
 /// and epoch. Serialize with established-connection demux and accept queues.
 public struct TcpListener: ~Copyable {
+  /// Transmit checksum-offload consumption: set once at creation when
+  /// the egress interface completes TCP checksums in hardware; every
+  /// promoted connection inherits it on its path (EX-103 contract).
+  public var checksumOffload = false
   private let local: [UInt8], port: UInt16, interface: UInt64, epoch: UInt64, limit: Int,
     capacity: Int, control: TcpControlLaw
   private var entries: [HalfOpen] = [], clock: UInt64 = 0, closed = false
@@ -204,6 +208,10 @@ public struct TcpListener: ~Copyable {
     canPromote: () -> Bool, emit: (TcpPath, [UInt8]) -> Bool,
     multipathTokenInUse: ((UInt32) -> Bool)? = nil
   ) -> TcpListenInput {
+    // Offload consumption stamps once at entry: every encode downstream —
+    // SYN/ACK replies, promoted connections, join rejections — inherits it.
+    var path = path
+    path.checksumOffload = checksumOffload
     guard interface == self.interface, epoch == self.epoch, path.local == local,
       path.localPort == port,
       path.matches(p), permit(p), advance(now)

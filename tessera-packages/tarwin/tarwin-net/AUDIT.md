@@ -255,9 +255,12 @@ quiet-time policy across worker generations remains a composition concern.
     publication marks the offload request exactly per frame. Transmit
     segmentation is decided per datagram: oversized datagrams merge for
     hardware re-segmentation when the interface reports the offload and
-    expand in software into per-segment wire packets otherwise. Remaining
-    gap: TCP transmit checksums remain software-always, and no driver yet
-    consumes the segmentation metadata the rings now carry.
+    expand in software into per-segment wire packets otherwise. TCP
+    transmit checksum offload is consumed the same way: paths are stamped
+    at construction, resets encode partial through the same contract, and
+    the TX publication marks the bit exactly per frame. Remaining gap: no
+    driver yet consumes the segmentation or checksum metadata the rings
+    now carry.
 
 ## §21.5 Queueing
 
