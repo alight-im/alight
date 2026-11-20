@@ -61,6 +61,11 @@ private func fixture(
         source: ids, ownerJob: root.pointee.koid, kind: TarwinKind.thread, maximumRights: 0x700)!)
     (records.baseAddress! + i).initialize(
       to: ThreadExecution(header: .init(h), process: p.member, job: tree.root)!)
+    XCTAssertTrue(
+      (records.baseAddress! + i).pointee.armLaunch(
+        ThreadLaunch(
+          entry: 0x10000, argument: 0, stackBase: 0x400000,
+          stackSize: 128 * 1024, threadControlBlock: 0x500000)!))
   }
   body(&p, tree, records.baseAddress!, records.baseAddress! + 1)
 }

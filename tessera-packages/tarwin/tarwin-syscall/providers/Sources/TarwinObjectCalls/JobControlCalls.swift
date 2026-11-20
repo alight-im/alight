@@ -9,7 +9,8 @@ public protocol JobControlContext {
   /// Resolve the user-supplied job handle under its table epoch, requiring
   /// exact job type and the complete rights mask. Hold the tree, registry and
   /// table locks across body. `stop` queues a termination kick for a member
-  /// process; it never re-enters the tree.
+  /// process for a termination or scheduling-state recheck; it never re-enters
+  /// the tree.
   mutating func withJob<R>(
     named: UInt64, need: UInt64,
     _ body: (JobKey, inout JobTree, inout HandleTable, (ProcessKey) -> Void) -> R
@@ -92,7 +93,7 @@ public struct JobControlCalls<C: JobControlContext>: CallProvider {
   public func argumentCount(for number: UInt64) -> UInt32? {
     switch number {
     case TarwinCall.jobCreate, TarwinCall.jobSetPolicy: 2
-    case TarwinCall.jobKill: 1
+    case TarwinCall.jobKill, TarwinCall.jobFreeze, TarwinCall.jobThaw: 1
     default: nil
     }
   }
@@ -118,18 +119,31 @@ public struct JobControlCalls<C: JobControlContext>: CallProvider {
     // The resolution also yields the parent's koid, needed to mint outside the
     // locks for Job.create.
     var ownerJob: UInt64 = 0
-    switch context.withJob(named: words[0], need: TarwinRights.manage) { key, _, _, _ in key.id } {
+    switch context.withJob(named: words[0], need: TarwinRights.manage, { key, _, _, _ in key.id }) {
     case .invalidHandle: return jobError(2)
     case .wrongType: return jobError(3)
     case .accessDenied: return jobError(4)
     case .value(let id): ownerJob = id
     }
-    if number == TarwinCall.jobKill {
-      switch context.withJob(named: words[0], need: TarwinRights.manage) { key, tree, _, stop in
-        guard tree.kill(key) else { return false }
-        tree.visitMembers(of: key) { stop($0) }
+    if number == TarwinCall.jobKill || number == TarwinCall.jobFreeze || number == TarwinCall.jobThaw {
+      switch context.withJob(named: words[0], need: TarwinRights.manage, { key, tree, _, kick in
+        let changed: Bool
+        switch number {
+        case TarwinCall.jobKill:
+          changed = tree.kill(key)
+        case TarwinCall.jobFreeze:
+          changed = tree.setFrozen(true, job: key)
+        default:
+          changed = tree.setFrozen(false, job: key)
+        }
+        guard changed else { return false }
+        // Members recheck the inherited gate at their next user return. The
+        // scheduler kick is needed in both directions: freeze must reach a
+        // running thread without a voluntary blocking point, and thaw must
+        // wake threads already held at that gate.
+        tree.visitMembers(of: key) { kick($0) }
         return true
-      } {
+      }) {
       case .value(let ok): return ok ? CallResult() : jobError(23)
       case .invalidHandle: return jobError(2)
       case .wrongType: return jobError(3)
@@ -138,12 +152,12 @@ public struct JobControlCalls<C: JobControlContext>: CallProvider {
     }
     guard let wire = decode(words[1]) else { return jobError(1) }
     if number == TarwinCall.jobSetPolicy {
-      switch context.withJob(named: words[0], need: TarwinRights.manage) { key, tree, _, _ in
+      switch context.withJob(named: words[0], need: TarwinRights.manage, { key, tree, _, _ in
         guard let ceiling = tree.policy(key), wire.tightened(by: ceiling) else {
           return JobControlOutcome.loose
         }
         return tree.tighten(key, to: wire.limits(inheriting: ceiling)) ? .ok : .failed
-      } {
+      }) {
       case .value(.ok): return CallResult()
       case .value(.loose): return jobError(4)
       case .value(.failed), .value(.noSlots), .value(.installed): return jobError(23)
