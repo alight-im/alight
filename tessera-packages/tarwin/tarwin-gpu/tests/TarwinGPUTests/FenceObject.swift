@@ -43,6 +43,10 @@ final class FenceObjectTests: XCTestCase {
     var client = HandleTable(storage: d, salt: 18)!
     let waits = UnsafeMutableBufferPointer<FenceWait>.allocate(capacity: 2)
     waits.initialize(repeating: FenceWait(key: 0, target: 0, priority: 0))
+    let priorities = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 2)
+    priorities.initialize(repeating: 0)
+    let waitIndex = UnsafeMutableBufferPointer<FenceWaitIndex>.allocate(capacity: 4)
+    waitIndex.initialize(repeating: FenceWaitIndex())
     let output = UnsafeMutablePointer<Atomic<UInt64>>.allocate(capacity: 1)
     output.initialize(to: Atomic(0))
     defer {
@@ -59,10 +63,14 @@ final class FenceObjectTests: XCTestCase {
       d.deallocate()
       waits.deinitialize()
       waits.deallocate()
+      priorities.deinitialize()
+      priorities.deallocate()
+      waitIndex.deinitialize()
+      waitIndex.deallocate()
       output.deinitialize(count: 1)
       output.deallocate()
     }
-    var fence = FenceObject(header: h, word: output, waiters: waits)!
+    var fence = FenceObject(header: h, word: output, waiters: waits, priorityWaiters: priorities, waiterIndex: waitIndex)!
     var scheduler = Scheduler(word: output)
     let sig = named(driver.install(h, rights: 195))
     let export = named(driver.derive(sig, rights: 130, duplicate: true))
