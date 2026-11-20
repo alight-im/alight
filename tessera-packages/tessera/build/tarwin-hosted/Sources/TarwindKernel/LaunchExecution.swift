@@ -397,7 +397,7 @@ func assembleLaunch(
   // exactly the launch-entitled parents that hold that authority already.
   func mintMemory(_ tag: UInt32, _ bytes: [UInt8]) -> Bool {
     guard let object = state.createMemoryObject(
-      bytes: bytes, owner: childID, ownerJob: child.execution.pointee.job.id)
+      bytes: bytes, ownerJob: child.execution.pointee.job.id)
     else { return false }
     return mint(tag, object, UInt64(TarwinRights.read))
   }

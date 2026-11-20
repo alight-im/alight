@@ -1,0 +1,144 @@
+import TarwinIPCChannels
+import TarwinMM
+import TarwinObject
+
+extension KernelState {
+  private func addFootprintBytes(_ bytes: UInt64, to total: inout UInt64) {
+    total = bytes >= UInt64.max - total ? UInt64.max : total + bytes
+  }
+
+  /// Recompute memory-object backing ownership from live access, not creation
+  /// order. A backing object's family is every live process that can still
+  /// reach it through a handle or a live mapping. A queued IPC grant adds a
+  /// non-process owner even when a duplicate handle remains live; a live bound
+  /// object with no process family is likewise externally held. nil records
+  /// that owner so aliased frames cannot become private merely because the
+  /// external reference is outside handle tables.
+  /// Only a one-process family makes backing private to a process: killing
+  /// any member of a larger family cannot reclaim the backing, and a dead
+  /// creator is not a meaningful owner.
+  /// Resident frame and compressed block identities are unioned across objects
+  /// before charging, so clone/slice aliases count once when their whole live
+  /// family is one process and never count in two processes at once.
+  func memoryObjectFootprints() -> [TarwindProcessID: UInt64] {
+    var families: [(object: MemoryObjectHandle, processes: Set<TarwindProcessID?>)] = []
+
+    func register(_ object: MemoryObjectHandle) -> Int {
+      if let index = families.firstIndex(where: { $0.object == object }) { return index }
+      families.append((object, []))
+      return families.count - 1
+    }
+    func add(_ process: TarwindProcessID, to object: MemoryObjectHandle) {
+      let index = register(object)
+      families[index].processes.insert(process)
+    }
+    func externallyQueued(_ header: UnsafePointer<ObjectHeader>) -> Bool {
+      var scanned: [UnsafeMutablePointer<ChannelPair>] = []
+      for pair in channelObjects.values where !scanned.contains(pair) {
+        scanned.append(pair)
+        if pair.pointee.containsObject(header) { return true }
+      }
+      return false
+    }
+
+    func scanMappings(_ object: MemoryObjectHandle, bytes: UInt64) {
+      guard bytes != 0 else { return }
+      for (process, record) in processes {
+        guard let space = record.userSpace,
+          space.space.pointee.objectRangeIsMapped(object, offset: 0, length: bytes)
+        else { continue }
+        add(process, to: object)
+      }
+    }
+
+    for header in headers where header.pointee.kind == TarwinKind.memory {
+      let koid = header.pointee.koid
+      guard let object = memoryComposition.object(forKoid: koid),
+        let info = memoryComposition.objects.info(object)
+      else { continue }
+      _ = register(object)
+      for (process, record) in processes where record.handleReader.containsObject(header) {
+        add(process, to: object)
+      }
+      if externallyQueued(header) {
+        families[register(object)].processes.insert(nil)
+      }
+      scanMappings(object, bytes: UInt64(info.pages) * UInt64(memoryComposition.objects.pageSize))
+    }
+    for internalObject in memoryComposition.internalObjectStates() {
+      guard let info = memoryComposition.objects.info(internalObject.object) else { continue }
+      _ = register(internalObject.object)
+      scanMappings(
+        internalObject.object,
+        bytes: UInt64(info.pages) * UInt64(memoryComposition.objects.pageSize))
+    }
+
+    for index in families.indices where families[index].processes.isEmpty {
+      families[index].processes.insert(nil)
+    }
+
+    var residentFamilies: [(page: ResidentPage, processes: Set<TarwindProcessID?>)] = []
+    var compressedFamilies: [(page: CompressedPage, processes: Set<TarwindProcessID?>)] = []
+    for family in families {
+      guard let info = memoryComposition.objects.info(family.object) else { continue }
+      for page in 0..<info.pages {
+        if let resident = memoryComposition.objects.residentReference(family.object, page: page) {
+          if let index = residentFamilies.firstIndex(where: { $0.page == resident }) {
+            residentFamilies[index].processes.formUnion(family.processes)
+          } else {
+            residentFamilies.append((resident, family.processes))
+          }
+        }
+        if let compressed = memoryComposition.objects.compressedReference(family.object, page: page) {
+          if let index = compressedFamilies.firstIndex(where: { $0.page == compressed }) {
+            compressedFamilies[index].processes.formUnion(family.processes)
+          } else {
+            compressedFamilies.append((compressed, family.processes))
+          }
+        }
+      }
+    }
+
+    var totals: [TarwindProcessID: UInt64] = [:]
+    for resident in residentFamilies {
+      guard resident.processes.count == 1, let owner = resident.processes.first.flatMap({ $0 })
+      else { continue }
+      var total = totals[owner] ?? 0
+      addFootprintBytes(UInt64(memoryComposition.objects.pageSize), to: &total)
+      totals[owner] = total
+    }
+    for compressed in compressedFamilies {
+      guard compressed.processes.count == 1, let owner = compressed.processes.first.flatMap({ $0 })
+      else { continue }
+      var total = totals[owner] ?? 0
+      addFootprintBytes(compressed.page.storedBytes, to: &total)
+      totals[owner] = total
+    }
+    return totals
+  }
+
+  func exactFootprint(
+    of record: KernelProcess, memoryObjects: [TarwindProcessID: UInt64]? = nil
+  ) -> UInt64 {
+    var total = record.hosted?.space.footprint ?? 0
+    if let process = processObjects[record.processHeader.pointee.koid],
+      let bytes = (memoryObjects ?? memoryObjectFootprints())[process] {
+      addFootprintBytes(bytes, to: &total)
+    }
+    return total
+  }
+
+  /// Memory-object ownership can change through memory, handle, channel,
+  /// launch or process-lifecycle calls. The hosted kernel is serialized and
+  /// fixed-capacity, so recomputing every family after each syscall mutation
+  /// boundary is the conservative integration point; it cannot miss a
+  /// transfer path, including one whose caller then blocks.
+  func synchronizeAllFootprints() {
+    let records = processes.map { $0.value }
+    let memoryObjects = memoryObjectFootprints()
+    for record in records {
+      guard processes.values.contains(where: { $0 === record }) else { continue }
+      synchronizeFootprint(record, memoryObjects: memoryObjects)
+    }
+  }
+}

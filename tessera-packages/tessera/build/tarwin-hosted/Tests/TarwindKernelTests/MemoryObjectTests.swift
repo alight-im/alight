@@ -35,6 +35,221 @@ final class MemoryObjectTests: XCTestCase {
 
   private let page: UInt64 = 16384
 
+  private func installMemoryHandle(
+    _ kernel: Tarwind, named name: UInt64, from owner: TarwindProcessID, in peer: TarwindProcessID
+  ) -> UInt64 {
+    kernel.state.lock.withLock {
+      guard let ownerRecord = kernel.state.processes[owner],
+        let peerRecord = kernel.state.processes[peer]
+      else { return 0 }
+      guard case .found(let grant) = ownerRecord.handleReader.pinWithinEpoch(
+        name, kind: TarwinKind.memory, need: TarwinRights.duplicate)
+      else { return 0 }
+      let result = peerRecord.withHandlesWriter { table in
+        table.install(grant.header, rights: grant.rights)
+      }
+      grant.drop { kernel.state.retired.append($0) }
+      if case .installed(let installed) = result { return installed }
+      return 0
+    }
+  }
+
+  private func memoryKoid(_ kernel: Tarwind, _ process: TarwindProcessID, _ handle: UInt64) -> UInt64? {
+    kernel.state.lock.withLock {
+      guard let record = kernel.state.processes[process] else { return nil }
+      switch record.handleReader.pinWithinEpoch(handle, kind: TarwinKind.memory, need: 0) {
+      case .found(let grant):
+        let koid = grant.header.pointee.koid
+        grant.drop { kernel.state.retired.append($0) }
+        return koid
+      case .invalidHandle:
+        return nil
+      case .wrongType:
+        return nil
+      case .accessDenied:
+        return nil
+      }
+    }
+  }
+
+  private func rootFootprint(_ kernel: Tarwind) -> UInt64 {
+    kernel.state.lock.withLock {
+      kernel.state.jobTree.pointee.usage(kernel.state.jobTree.pointee.root)?.footprint ?? 0
+    }
+  }
+
+  func testWrittenMemoryObjectChargesSoleOwnerFamily() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-footprint-owner")
+    let memory = call(kernel, process, TarwinCall.memoryCreate, [page, 0]).first
+    let input = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 1))
+    input.withUnsafeMutableBytes { $0[0] = 1 }
+
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite, [memory, 0, input.address, 1]).code, 0)
+    XCTAssertEqual(rootFootprint(kernel), page)
+    let charges = kernel.state.lock.withLock { kernel.state.memoryObjectFootprints() }
+    XCTAssertEqual(charges[process], page)
+  }
+
+  func testSharedMemoryObjectIsNotPrivateUntilFamilyShrinks() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let owner = kernel.createKernelProcess(name: "memory-footprint-shared-owner")
+    let peer = kernel.createKernelProcess(name: "memory-footprint-shared-peer")
+    let memory = call(kernel, owner, TarwinCall.memoryCreate, [page, 0]).first
+    let input = try XCTUnwrap(kernel.allocateKernelBuffer(process: owner, count: 1))
+    input.withUnsafeMutableBytes { $0[0] = 1 }
+    XCTAssertEqual(call(kernel, owner, TarwinCall.memoryWrite, [memory, 0, input.address, 1]).code, 0)
+    XCTAssertEqual(rootFootprint(kernel), page)
+
+    XCTAssertNotEqual(installMemoryHandle(kernel, named: memory, from: owner, in: peer), 0)
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    XCTAssertEqual(rootFootprint(kernel), 0)
+
+    XCTAssertEqual(call(kernel, owner, TarwinCall.handleClose, [memory]).code, 0)
+    XCTAssertEqual(rootFootprint(kernel), page)
+    let charges = kernel.state.lock.withLock { kernel.state.memoryObjectFootprints() }
+    XCTAssertNil(charges[owner])
+    XCTAssertEqual(charges[peer], page)
+  }
+
+  func testDeadCreatorDoesNotRemainMemoryOwner() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let owner = kernel.createKernelProcess(name: "memory-footprint-dead-owner")
+    let peer = kernel.createKernelProcess(name: "memory-footprint-live-peer")
+    let memory = call(kernel, owner, TarwinCall.memoryCreate, [page, 0]).first
+    let input = try XCTUnwrap(kernel.allocateKernelBuffer(process: owner, count: 1))
+    input.withUnsafeMutableBytes { $0[0] = 1 }
+    XCTAssertEqual(call(kernel, owner, TarwinCall.memoryWrite, [memory, 0, input.address, 1]).code, 0)
+    XCTAssertNotEqual(installMemoryHandle(kernel, named: memory, from: owner, in: peer), 0)
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    XCTAssertEqual(rootFootprint(kernel), 0)
+
+    kernel.state.lock.withLock {
+      _ = kernel.state.requestProcessExit(owner, cause: TaskExit(.exited, code: 0))
+    }
+    XCTAssertFalse(kernel.containsProcess(owner))
+    XCTAssertEqual(rootFootprint(kernel), page)
+    let charges = kernel.state.lock.withLock { kernel.state.memoryObjectFootprints() }
+    XCTAssertNil(charges[owner])
+    XCTAssertEqual(charges[peer], page)
+  }
+
+  func testQueuedHandleIsExternalUntilDropped() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-footprint-transit")
+    let memory = call(kernel, process, TarwinCall.memoryCreate, [page, 0]).first
+    let input = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 8))
+    input.withUnsafeMutableBytes { $0[0] = 1 }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite, [memory, 0, input.address, 1]).code, 0)
+    XCTAssertEqual(rootFootprint(kernel), page)
+
+    let duplicate = call(kernel, process, TarwinCall.handleDuplicate, [memory, UInt64.max]).first
+    XCTAssertNotEqual(duplicate, 0)
+    let pair = call(kernel, process, TarwinCall.channelCreate, [])
+    let names = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 8))
+    names.withUnsafeMutableBytes { $0.storeBytes(of: duplicate, as: UInt64.self) }
+    XCTAssertEqual(call(kernel, process, TarwinCall.channelWrite,
+      [pair.first, 0, 0, names.address, 1]).code, 0)
+    XCTAssertEqual(rootFootprint(kernel), 0)
+    let charges = kernel.state.lock.withLock { kernel.state.memoryObjectFootprints() }
+    XCTAssertNil(charges[process])
+
+    XCTAssertEqual(call(kernel, process, TarwinCall.handleClose, [pair.second]).code, 0)
+    XCTAssertEqual(rootFootprint(kernel), page)
+  }
+
+  func testCopyOnWriteAliasesInOneFamilyChargeSharedFrameOnce() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-footprint-cow")
+    let parent = call(kernel, process, TarwinCall.memoryCreate, [page, 0]).first
+    let input = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 1))
+    input.withUnsafeMutableBytes { $0[0] = 1 }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite, [parent, 0, input.address, 1]).code, 0)
+    XCTAssertEqual(rootFootprint(kernel), page)
+
+    let slice = call(kernel, process, TarwinCall.memorySlice, [parent, 0, page, 1])
+    XCTAssertEqual(slice.code, 0)
+    XCTAssertEqual(rootFootprint(kernel), page)
+    let charges = kernel.state.lock.withLock { kernel.state.memoryObjectFootprints() }
+    XCTAssertEqual(charges[process], page)
+  }
+
+  func testLiveMappingKeepsObjectInFamilyAfterHandleClose() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-footprint-mapping")
+    let memory = call(kernel, process, TarwinCall.memoryCreate, [page, 0]).first
+    let input = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 1))
+    input.withUnsafeMutableBytes { $0[0] = 1 }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite, [memory, 0, input.address, 1]).code, 0)
+    let mapped = call(kernel, process, TarwinCall.memoryMap, [memory, 0, page, 1, 0, UInt64(1) << 43])
+    XCTAssertEqual(mapped.code, 0)
+
+    XCTAssertEqual(call(kernel, process, TarwinCall.handleClose, [memory]).code, 0)
+    XCTAssertEqual(rootFootprint(kernel), page)
+    let charges = kernel.state.lock.withLock { kernel.state.memoryObjectFootprints() }
+    XCTAssertEqual(charges[process], page)
+
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryUnmap, [mapped.first, page]).code, 0)
+    XCTAssertEqual(rootFootprint(kernel), 0)
+  }
+
+  func testCompressedMemoryObjectChargesStoredBytes() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-footprint-compressed")
+    let memory = call(kernel, process, TarwinCall.memoryCreate, [page, 0])
+    XCTAssertEqual(memory.code, 0)
+    let info = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 48))
+    XCTAssertEqual(call(kernel, process, TarwinCall.objectInfo,
+      [memory.first, UInt64(TarwinKind.memory), 1, info.address, 48]).code, 0)
+    let koid = info.withUnsafeMutableBytes { $0.load(fromByteOffset: 24, as: UInt64.self) }
+    let object = try XCTUnwrap(kernel.state.lock.withLock {
+      kernel.state.memoryComposition.object(forKoid: koid)
+    })
+    let input = [UInt8](repeating: 0x61, count: Int(page))
+    XCTAssertTrue(kernel.state.lock.withLock {
+      input.withUnsafeBytes { kernel.state.memoryComposition.objects.write(object, offset: 0, from: $0) }
+    })
+
+    var compressedBytes: UInt64 = 0
+    var poolBytes = [UInt8](repeating: 0, count: Int(page))
+    var slots = [CompressedSlot](repeating: CompressedSlot(), count: 4)
+    var scratchBytes = [UInt8](repeating: 0, count: Int(page))
+    var matches = [UInt16](repeating: 0, count: 4096)
+    poolBytes.withUnsafeMutableBufferPointer { poolStorage in
+      slots.withUnsafeMutableBufferPointer { slotStorage in
+        scratchBytes.withUnsafeMutableBufferPointer { scratch in
+          matches.withUnsafeMutableBufferPointer { matchStorage in
+            guard var pool = CompressedSegment(identity: 977, storage: poolStorage, slots: slotStorage),
+              var table = PageMatchTable(matchStorage)
+            else {
+              XCTFail("compression setup")
+              return
+            }
+            kernel.state.lock.withLock {
+              XCTAssertTrue(kernel.state.memoryComposition.objects.compressPage(
+                object, page: 0, tagged: false, scratch: scratch, pool: &pool, table: &table))
+              compressedBytes = kernel.state.memoryComposition.objects
+                .compressedReference(object, page: 0)?.storedBytes ?? 0
+            }
+          }
+        }
+      }
+    }
+    XCTAssertNotEqual(compressedBytes, 0)
+
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    XCTAssertEqual(rootFootprint(kernel), compressedBytes)
+    let charges = kernel.state.lock.withLock { kernel.state.memoryObjectFootprints() }
+    XCTAssertEqual(charges[process], compressedBytes)
+  }
+
   func testCreateValidatesWireShape() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
@@ -261,23 +476,22 @@ final class MemoryObjectTests: XCTestCase {
     let process = kernel.createKernelProcess(name: "memory-binding-limit")
     let parent = call(kernel, process, TarwinCall.memoryCreate, [page, 0]).first
     XCTAssertNotEqual(parent, 0)
-    let baseline: (Int, Int) = try kernel.state.lock.withLock {
+    let parentKoid = try XCTUnwrap(memoryKoid(kernel, process, parent))
+    let baseline = try kernel.state.lock.withLock {
       let record = try XCTUnwrap(kernel.state.processes[process])
-      let parentKoid = try XCTUnwrap(kernel.state.memoryOwners.first { $0.value == process }?.key)
       let dummy = try XCTUnwrap(kernel.state.memoryComposition.object(forKoid: parentKoid))
       for index in 0..<(KernelState.memoryBindingCapacity - 1) {
         XCTAssertTrue(kernel.state.memoryComposition.bind(
           koid: 10_000 + UInt64(index), object: dummy, options: 0))
       }
-      return (record.withHandlesWriter { $0.count }, kernel.state.memoryOwners.count)
+      return record.withHandlesWriter { $0.count }
     }
     for _ in 0..<4 {
       XCTAssertEqual(call(kernel, process, TarwinCall.memoryCreate, [page, 0]).code, 32)
       XCTAssertEqual(call(kernel, process, TarwinCall.memorySlice, [parent, 0, page, 0]).code, 32)
       try kernel.state.lock.withLock {
         let record = try XCTUnwrap(kernel.state.processes[process])
-        XCTAssertEqual(record.withHandlesWriter { $0.count }, baseline.0)
-        XCTAssertEqual(kernel.state.memoryOwners.count, baseline.1)
+        XCTAssertEqual(record.withHandlesWriter { $0.count }, baseline)
       }
     }
   }
@@ -1046,8 +1260,8 @@ final class MemoryObjectTests: XCTestCase {
     let floor = UInt64(1) << 43
     let mapped = call(kernel, process, TarwinCall.memoryMap, [source.first, 0, page, 1, 0, floor])
     XCTAssertEqual(mapped.code, 0)
+    let koid = try XCTUnwrap(memoryKoid(kernel, process, source.first))
     try kernel.state.lock.withLock {
-      let koid = try XCTUnwrap(kernel.state.memoryOwners.first { $0.value == process }?.key)
       let object = try XCTUnwrap(kernel.state.memoryComposition.object(forKoid: koid))
       XCTAssertTrue(kernel.state.memoryComposition.objects.seal(object))
     }
