@@ -1,4 +1,4 @@
-import TarwinMM
+@testable import TarwinMM
 import Testing
 
 @Test func sharedVirtualAddressingUsesProcessPermissionsAndAcknowledgedUnbind() {
@@ -35,7 +35,9 @@ import Testing
                 Issue.record("address space")
                 return
               }
-              let table = SharedVirtualAddressingTable(bindings: bindingBuffer)
+              var sharedIndex = SharedVirtualAddressingIndex()
+              let table = SharedVirtualAddressingTable(
+                bindings: bindingBuffer, index: &sharedIndex)
               let base = UInt64(1) << 42
               let dataMapped = user.map(
                 space: memory, object: data, objectOffset: 0, size: 4096,
@@ -207,7 +209,9 @@ import Testing
                       Issue.record("user space")
                       return
                     }
-                    let table = SharedVirtualAddressingTable(bindings: bindingBuffer)
+                    var sharedIndex = SharedVirtualAddressingIndex()
+                    let table = SharedVirtualAddressingTable(
+                      bindings: bindingBuffer, index: &sharedIndex)
                     let base = UInt64(1) << 42
                     let mapped = user.map(
                       space: memory, object: data, objectOffset: 0, size: 4096,
@@ -372,7 +376,9 @@ import Testing
                       Issue.record("user space")
                       return
                     }
-                    let table = SharedVirtualAddressingTable(bindings: bindingBuffer)
+                    var sharedIndex = SharedVirtualAddressingIndex()
+                    let table = SharedVirtualAddressingTable(
+                      bindings: bindingBuffer, index: &sharedIndex)
                     let base = UInt64(1) << 42
                     let mapped = user.map(
                       space: memory, object: data, objectOffset: 0, size: 4096,
@@ -419,5 +425,48 @@ import Testing
         }
       }
     }
+  }
+}
+
+@Test func sharedVirtualBindingIndexesStayBoundedAtScale() {
+  var bindingSlots = [SharedVirtualBinding](repeating: SharedVirtualBinding(), count: 192)
+  bindingSlots.withUnsafeMutableBufferPointer { bindings in
+    var sharedIndex = SharedVirtualAddressingIndex()
+    let table = SharedVirtualAddressingTable(
+      bindings: bindings, index: &sharedIndex)
+    let zeroPasid = table.bind(device: 7, pasid: 0, process: 1000)
+    #expect(zeroPasid == nil)
+    var handles: [SharedVirtualBindingHandle] = []
+    for value in 1..<160 {
+      let handle = table.bind(
+        device: 7, pasid: UInt32(value), process: UInt64(1000 + value))
+      #expect(handle != nil)
+      if let handle { handles.append(handle) }
+    }
+    #expect(sharedIndex.activeCount == 159)
+    let tupleProbes = table.tupleLookupProbeCount(device: 7, pasid: 80)
+    let processProbes = table.processLookupProbeCount(device: 7, process: 1080)
+    // A table scan would inspect most of the 159 live bindings. Exact-match
+    // mixed buckets keep even these deterministic sequential identities in
+    // short chains; the bound is intentionally loose enough to avoid baking in
+    // one hash outcome while still proving the index is used.
+    #expect(tupleProbes > 0 && tupleProbes <= 12)
+    #expect(processProbes > 0 && processProbes <= 12)
+    let duplicateTuple = table.bind(device: 7, pasid: 80, process: 2000)
+    let duplicateProcess = table.bind(device: 7, pasid: 180, process: 1080)
+    #expect(duplicateTuple == nil && duplicateProcess == nil)
+
+    var invalidations = 0
+    let unbound = table.unbind(handles[79]) { device, pasid, process in
+      invalidations += 1
+      return device == 7 && pasid == 80 && process == 1080
+    }
+    #expect(unbound && invalidations == 1)
+    #expect(sharedIndex.activeCount == 158)
+    let tupleAfterUnbind = table.tupleLookupProbeCount(device: 7, pasid: 80)
+    #expect(tupleAfterUnbind >= 0 && tupleAfterUnbind <= 12)
+    let reused = table.bind(device: 7, pasid: 180, process: 2000)
+    #expect(reused != nil)
+    #expect(sharedIndex.activeCount == 159)
   }
 }
