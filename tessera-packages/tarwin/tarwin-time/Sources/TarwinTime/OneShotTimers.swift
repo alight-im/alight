@@ -166,6 +166,15 @@ public struct OneShotTimers: ~Copyable {
     return true
   }
 
+  /// Visit the kernel-object cookie of every occupied slot exactly once.
+  /// Heap positions permute the backing store, so occupancy — not index order
+  /// — defines this audit view. It carries no firing-order meaning.
+  public func forEachActiveCookie(_ body: (UInt64) -> Void) {
+    for i in slots.indices where slots[i].generation != 0 {
+      body(slots[i].cookie)
+    }
+  }
+
   /// Drain after resume or from an awake CPU only. Recheck the clock rather
   /// than delivering on an old comparator or an early/spurious wakeup.
   public mutating func takeDue(at now: SystemTime) -> UInt64? {
@@ -175,6 +184,20 @@ public struct OneShotTimers: ~Copyable {
     let cookie = slots[i].cookie
     remove(i)
     return cookie
+  }
+
+  /// Drain due timers in deadline order into caller storage, bounded exactly
+  /// by that storage. Interrupt delivery uses a fixed per-CPU batch so one
+  /// overloaded timer queue cannot make the IRQ path unbounded.
+  @unsafe public mutating func takeDueBatch(
+    at now: SystemTime, into output: UnsafeMutableBufferPointer<UInt64>
+  ) -> Int {
+    var written = 0
+    while written < output.count, let cookie = takeDue(at: now) {
+      output[written] = cookie
+      written += 1
+    }
+    return written
   }
 
   /// Greedy interval coalescing: by the earliest closing window all timers
