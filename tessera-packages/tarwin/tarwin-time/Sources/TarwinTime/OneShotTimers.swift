@@ -1,11 +1,20 @@
 public enum TimerDomain {
-  case monotonic, boot, utc
+  case monotonic, boot, utc, threadCpu, processCpu
+
+  /// CPU-clock timers are evaluated by scheduler accounting, never by the
+  /// architectural wake comparator. Each queue in one of these domains must
+  /// be bound by its owner to exactly one thread or process clock identity.
+  public var consumesCPUTime: Bool {
+    self == .threadCpu || self == .processCpu
+  }
 
   func value(in time: SystemTime) -> UInt64? {
     switch self {
     case .monotonic: time.monotonic
     case .boot: time.boot
     case .utc: time.utc
+    case .threadCpu: time.threadCpu
+    case .processCpu: time.processCpu
     }
   }
 }
@@ -205,4 +214,17 @@ public struct OneShotTimers: ~Copyable {
   /// than their own deadlines. Any earlier unrelated IRQ may drain them too.
   var nextLimit: UInt64? { count == 0 ? nil : slots[at(0, true)].latest }
   func hasDue(at current: UInt64) -> Bool { count > 0 && current >= slots[at(0, false)].deadline }
+
+  /// The earliest closing coalesced window on a CPU-time clock, in that
+  /// clock's nanoseconds. Scheduler accounting uses this as the next mandatory
+  /// checkpoint for the one thread or process identity bound to the queue:
+  /// running continuously, it may account at most `checkpoint - current` more
+  /// CPU nanoseconds before draining. Preemption only makes the real-time
+  /// checkpoint later, never wrong, because delivery is still tested against
+  /// the consumed CPU clock. A nil result means no CPU timer or no sample.
+  public func nextCPUAccountingCheckpoint(at now: SystemTime) -> UInt64? {
+    guard domain.consumesCPUTime, let current = domain.value(in: now), let limit = nextLimit
+    else { return nil }
+    return max(current, limit)
+  }
 }

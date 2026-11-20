@@ -44,9 +44,11 @@ extension SystemClocks {
 
 extension OneShotTimers {
   /// Replan under the owner lock after arm/cancel, a clock step or slew,
-  /// suspend admission and resume. A future Monotonic wake-source cannot
-  /// expire while Monotonic is stopped; refuse sleep rather than substitute
-  /// Boot time or deliver it early.
+  /// suspend admission and resume. Monotonic timers never program a system
+  /// wake, including when marked as wake sources: their clock does not
+  /// advance while the system sleeps, so sleep cannot carry them across a
+  /// deadline. Boot and UTC are the clocks whose deadlines can require a
+  /// wake alarm.
   public func nextWake(
     clock: SystemClocks, counter: UInt64, preparingSleep: Bool
   ) -> TimerWakePlan {
@@ -54,15 +56,20 @@ extension OneShotTimers {
     guard let now = clock.read(counter: counter) else { return .unavailable }
     switch domain {
     case .monotonic:
-      if preparingSleep {
-        return hasDue(at: now.monotonic) ? .atBoot(now.boot) : .unavailable
-      }
+      if preparingSleep { return .none }
       let delta = limit <= now.monotonic ? 0 : limit - now.monotonic
       return delta <= .max - now.boot ? .atBoot(now.boot + delta) : .unavailable
     case .boot: return .atBoot(max(now.boot, limit))
     case .utc:
       if let boot = clock.bootForUTC(limit, at: now) { return .atBoot(boot) }
       return .unavailable
+    case .threadCpu, .processCpu:
+      // CPU time cannot consume while the system sleeps, so there is no sleep
+      // deadline to program. Sleep admission first drains scheduler accounting
+      // for the owning thread or process; after that, a stopped CPU clock can
+      // never cross either an ordinary or wake-source timer's deadline while
+      // the system remains asleep.
+      return .none
     }
   }
 }

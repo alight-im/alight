@@ -203,6 +203,47 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     return applied
   }
 
+  /// Maximum platform frequency boost among the scheduling contexts currently
+  /// running on CPUs in one cluster. The maximum, rather than a sum, is the
+  /// urgency floor: concurrent running threads already appear in measured
+  /// cluster utilization, while summing equal QoS boosts would provision the
+  /// same latency-sensitive class more aggressively merely because it had
+  /// more parallelism. Sleeping or ready residents contribute nothing until
+  /// they actually run. An unknown class or unknown cluster fails closed.
+  public borrowing func runningFrequencyBoost(
+    cluster: UInt32, now: UInt64, policy: FrequencyBoostPolicy
+  ) -> UInt32? {
+    guard cluster != .max else { return nil }
+    var sawCluster = false
+    var result = UInt32(0)
+    for i in cpus.indices where cpus[i].cluster == cluster {
+      sawCluster = true
+      guard let qos = cpus[i].heart.pointee.runningEffectiveClass(now: now) else { continue }
+      guard let boost = policy.boost(for: qos) else { return nil }
+      result = max(result, boost)
+    }
+    return sawCluster ? result : nil
+  }
+
+  /// Compose the cluster frequency governor's utilization input with the
+  /// boost of the contexts running at `now`. The caller owns busy/elapsed
+  /// accounting-window measurement and applies the returned operating point
+  /// to the cluster's frequency hardware. Failure in either input leaves the
+  /// governor's accepted selection unchanged.
+  @discardableResult
+  public borrowing func updateClusterFrequencyGovernor(
+    cluster: UInt32, now: UInt64, busyNS: UInt64, elapsedNS: UInt64,
+    workIntervalPpb: UInt32, points: UnsafeBufferPointer<FrequencyPoint>,
+    thermalCeilingHz: UInt64, boostPolicy: FrequencyBoostPolicy,
+    governor: inout ClusterFrequencyGovernor
+  ) -> Int? {
+    guard let boost = runningFrequencyBoost(cluster: cluster, now: now, policy: boostPolicy)
+    else { return nil }
+    return governor.update(
+      busyNS: busyNS, elapsedNS: elapsedNS, qosBoostPpb: boost,
+      workIntervalPpb: workIntervalPpb, points: points, thermalCeilingHz: thermalCeilingHz)
+  }
+
   /// Admit a suspended deadline thread onto one explicit CPU while keeping
   /// the cluster ledger and per-CPU queue exactly paired. The job inputs are
   /// the job-side total excluding this new reservation and its tightest

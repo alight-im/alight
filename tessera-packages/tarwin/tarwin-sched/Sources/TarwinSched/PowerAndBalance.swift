@@ -60,6 +60,48 @@ public func frequencyDemandPpb(
   return max(boosted, min(workIntervalPpb, 1_000_000_000))
 }
 
+/// Platform QoS-to-frequency boost policy. Values are additional parts per
+/// billion of cluster capacity demanded while a context of that class is
+/// running. Section 12.7 requires the boost but supplies no numeric table,
+/// so the platform/power composer owns these values; every entry is capped
+/// at one full cluster and an invalid or unknown class fails closed.
+public struct FrequencyBoostPolicy: Equatable, Sendable {
+  public let background: UInt32
+  public let utility: UInt32
+  public let normal: UInt32
+  public let initiated: UInt32
+  public let interactive: UInt32
+  public let deadline: UInt32
+
+  public init?(
+    background: UInt32, utility: UInt32, normal: UInt32, initiated: UInt32,
+    interactive: UInt32, deadline: UInt32
+  ) {
+    guard background <= 1_000_000_000, utility <= 1_000_000_000,
+      normal <= 1_000_000_000, initiated <= 1_000_000_000,
+      interactive <= 1_000_000_000, deadline <= 1_000_000_000
+    else { return nil }
+    self.background = background
+    self.utility = utility
+    self.normal = normal
+    self.initiated = initiated
+    self.interactive = interactive
+    self.deadline = deadline
+  }
+
+  public func boost(for qos: UInt8) -> UInt32? {
+    switch qos {
+    case SchedClass.background: background
+    case SchedClass.utility: utility
+    case SchedClass.normal: normal
+    case SchedClass.initiated: initiated
+    case SchedClass.interactive: interactive
+    case SchedClass.deadline: deadline
+    default: nil
+    }
+  }
+}
+
 /// Pick the least-energy frequency meeting demand. If no point can meet it,
 /// pick the greatest available capacity. The thermal ceiling is absolute.
 public func selectFrequency(

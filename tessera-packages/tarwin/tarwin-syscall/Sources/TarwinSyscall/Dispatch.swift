@@ -9,7 +9,20 @@ public protocol CallProvider {
   mutating func copyUserWords(
     from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool
+  /// Number-aware copy hook used when independent providers are composed.
+  /// Implementations that do not override it use the original copy hook.
+  mutating func copyUserWords(
+    number: UInt64, from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool
   mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult
+}
+
+public extension CallProvider {
+  mutating func copyUserWords(
+    number: UInt64, from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    copyUserWords(from: address, into: destination)
+  }
 }
 
 public enum DispatchResult {
@@ -47,7 +60,8 @@ public func dispatchCall<P: CallProvider>(
     let bytes = syscallTailBytes(slots, UInt32(capacity))
     guard syscallTailInRange(address, bytes, userRange.lowerBound, userRange.upperBound),
       provider.copyUserWords(
-        from: address, into: UnsafeMutableBufferPointer(rebasing: scratch[count..<n]))
+        number: number, from: address,
+        into: UnsafeMutableBufferPointer(rebasing: scratch[count..<n]))
     else { return .returned(CallResult(status: syscallStatus(1, 1))) }
   }
   let result = provider.invoke(

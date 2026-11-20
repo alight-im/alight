@@ -7,6 +7,8 @@ private final class FreezeMachine: SchedulerMachine {
   func saveUserFPForKernel(thread: UInt64) {}
   func restoreUserFPForKernel(thread: UInt64) {}
   func enterIdle() {}
+  func endCPUAccounting(executing: UInt64, charging: UInt64) {}
+  func beginCPUAccounting(executing: UInt64, charging: UInt64) {}
 }
 
 final class JobFreezeSchedulerTests: XCTestCase {
