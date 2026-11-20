@@ -5,14 +5,15 @@ import Testing
   var zero = buffer(4096)
   var packed = buffer(4200)
   var restored = buffer(4096)
-  let zeroResult = zstdLevel1Compress(zero, output: &packed)
+  var zstdTable = TestTable()
+  let zeroResult = zstdLevel1Compress(zero, output: &packed, table: &zstdTable)
   #expect(zeroResult.ok)
   #expect(zeroResult.count < 64)
   #expect(zstdDecompress(packed, stored: zeroResult.count, output: &restored, logical: 4096))
   #expect((0..<4096).allSatisfy { restored.byteAt(UInt64($0)) == 0 })
   zero.putByte(100, value: 5)
   zero.putByte(2000, value: 9)
-  let mixedResult = zstdLevel1Compress(zero, output: &packed)
+  let mixedResult = zstdLevel1Compress(zero, output: &packed, table: &zstdTable)
   #expect(mixedResult.ok)
   for i in 0..<4096 { restored.putByte(UInt64(i), value: 0) }
   #expect(zstdDecompress(packed, stored: mixedResult.count, output: &restored, logical: 4096))
@@ -21,6 +22,70 @@ import Testing
   #expect(!zstdDecompress(packed, stored: mixedResult.count - 1, output: &restored, logical: 4096))
   packed.putByte(4, value: 0x28)
   #expect(!zstdDecompress(packed, stored: mixedResult.count, output: &restored, logical: 4096))
+}
+
+@Test func zstdEmptyFrameRoundTrip() {
+  let empty = buffer(0)
+  var packed = buffer(16)
+  var restored = buffer(0)
+  var table = TestTable()
+  let result = zstdLevel1Compress(empty, output: &packed, table: &table)
+  #expect(result.ok)
+  #expect(result.count == 9)
+  #expect(zstdDecompress(packed, stored: result.count, output: &restored, logical: 0))
+}
+
+@Test func zstdCompressedBlockRoundTripCompressesRepeatedData() {
+  var repeated = buffer(4096)
+  for i in repeated.data.indices { repeated.data[i] = UInt8(i % 251) }
+  var packed = buffer(4200)
+  var restored = buffer(4096)
+  var table = TestTable()
+  let result = zstdLevel1Compress(repeated, output: &packed, table: &table)
+  #expect(result.ok)
+  #expect(result.count < 512)
+  #expect(zstdDecompress(packed, stored: result.count, output: &restored, logical: 4096))
+  #expect(restored.data == repeated.data)
+}
+
+@Test func zstdCompressedFrameWireFormatIsStable() {
+  var input = buffer(20)
+  for i in input.data.indices { input.data[i] = UInt8(i % 4) }
+  var packed = buffer(64)
+  var restored = buffer(20)
+  var table = TestTable()
+  let result = zstdLevel1Compress(input, output: &packed, table: &table)
+  let expected: [UInt8] = [
+    0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x14, 0x5c, 0x00,
+    0x00, 0x20, 0x00, 0x01, 0x02, 0x03, 0x01, 0x54,
+    0x04, 0x02, 0x0d, 0x07, 0x01, 0x00, 0x00,
+  ]
+  #expect(result.ok)
+  #expect(result.count == UInt64(expected.count))
+  #expect(Array(packed.data.prefix(Int(result.count))) == expected)
+  #expect(zstdDecompress(packed, stored: result.count, output: &restored, logical: 20))
+  #expect(restored.data == input.data)
+}
+
+@Test func zstdCompressedBlocksUseIndependentMatches() {
+  var fragmented = buffer(4096)
+  var x: UInt32 = 29
+  for chunk in stride(from: 0, to: 4096, by: 128) {
+    for i in 0..<64 {
+      x ^= x << 13; x ^= x >> 17; x ^= x << 5
+      let value = UInt8(truncatingIfNeeded: x)
+      fragmented.data[chunk + i] = value
+      fragmented.data[chunk + 64 + i] = value
+    }
+  }
+  var packed = buffer(4200)
+  var restored = buffer(4096)
+  var table = TestTable()
+  let result = zstdLevel1Compress(fragmented, output: &packed, table: &table)
+  #expect(result.ok)
+  #expect(result.count < 2600)
+  #expect(zstdDecompress(packed, stored: result.count, output: &restored, logical: 4096))
+  #expect(restored.data == fragmented.data)
 }
 
 @Test func swapPolicyLedgerAndEncryption() {
