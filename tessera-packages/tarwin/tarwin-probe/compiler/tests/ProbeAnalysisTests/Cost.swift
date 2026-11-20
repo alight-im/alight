@@ -34,3 +34,51 @@ func costIncludesControlFlowAndChecksEvenColdArms() {
   #expect(cost([.helper(.redirect)], .endpoint) == ProbeLimit.invalid)
   #expect(cost([.helper(.ringWrite)], .audit) == 1)
 }
+
+func failureName(_ terms: [ProbeTerm], _ hook: ProbeHook, _ maps: [ProbeMapShape]) -> String {
+  switch worstCase(terms, 64, hook, maps: maps) {
+  case .success: return "success"
+  case .failure(.empty): return "empty"
+  case .failure(.invalidGraph): return "invalidGraph"
+  case .failure(.bounds): return "bounds"
+  case .failure(.hookEffect): return "hookEffect"
+  case .failure(.forbidden): return "forbidden"
+  case .failure(.budget): return "budget"
+  case .failure(.mapAccess): return "mapAccess"
+  }
+}
+
+@Test
+func verifierRejectsProfileEscapesAndUnprovenMapAccess() {
+  let array = ProbeMapShape(kind: .arrayMap, capacity: 8, elementSize: 16)
+  let perCpu = ProbeMapShape(kind: .perCpu, capacity: 4, elementSize: 8)
+  let hash = ProbeMapShape(kind: .hashTable, capacity: 8, elementSize: 8)
+  let good = MapAccess(map: 0, elementBound: 8, elementOffset: 4, width: 8)
+  #expect(cost([.mapLoad(good)], .tracepoint) == ProbeLimit.invalid)
+  #expect(failureName([.mapLoad(good)], .tracepoint, [array]) == "success")
+  #expect(failureName([.mapStore(good)], .audit, [array]) == "success")
+  #expect(failureName([.mapLoad(good)], .packet, [array]) == "hookEffect")
+  #expect(failureName([.mapLoad(good)], .tracepoint, [hash]) == "mapAccess")
+  #expect(
+    failureName(
+      [.mapLoad(MapAccess(map: 0, elementBound: 9, elementOffset: 4, width: 8))],
+      .tracepoint, [array]) == "mapAccess")
+  #expect(
+    failureName(
+      [.mapLoad(MapAccess(map: 0, elementBound: 8, elementOffset: 9, width: 8))],
+      .tracepoint, [array]) == "mapAccess")
+  #expect(
+    failureName(
+      [.mapLoad(MapAccess(map: 1, elementBound: 8, elementOffset: 4, width: 8))],
+      .tracepoint, [array]) == "mapAccess")
+  #expect(
+    failureName(
+      [.mapLoad(MapAccess(map: 0, elementBound: 4, elementOffset: 0, width: 8))],
+      .tracepoint, [perCpu]) == "success")
+  for forbidden: ProbeTerm in [
+    .assembly, .targetIntrinsic, .rawPointerConversion, .unmanagedInstruction,
+    .heapAllocation, .indirectCall,
+  ] {
+    #expect(failureName([forbidden], .tracepoint, []) == "forbidden")
+  }
+}

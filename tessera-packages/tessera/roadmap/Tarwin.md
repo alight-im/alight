@@ -97,7 +97,7 @@ Tarwin is the kernel only. It contains no user interface, no policy that belongs
 | System image | The immutable TRFS snapshot that holds the operating system |
 | Boot-critical driver | One of the few drivers inside the kernel (section 4.2) |
 | Ring | A shared-memory single-producer, single-consumer queue between the kernel and a process (Appendix A.4) |
-| Probe | A verified, bounded TIR program attached to a kernel hook (section 27) |
+| Probe | A verified, bounded Embedded Swift program attached to a kernel hook (section 27) |
 | VMM | A virtual machine monitor: a user-space process that runs virtual machines through the hypervisor API |
 
 ---
@@ -1155,11 +1155,11 @@ The kernel estimates each process's energy: CPU energy from the energy model and
 
 ### 27.1 Model
 
-A probe is a TIR module in the kernel-probe profile, attached to a kernel hook. Probes are how Tarwin is extended at run time: there are no loadable modules.
+A probe is an Embedded Swift module in the kernel-probe profile, attached to a kernel hook. Probes are how Tarwin is extended at run time: there are no loadable modules.
 
 ### 27.2 The kernel-probe profile
 
-1. Defined semantics only; managed trust class; no assembly, target intrinsics, raw pointer conversion or unmanaged instructions.
+1. Defined semantics only, compiled as Embedded Swift with strict concurrency checking; no assembly, target intrinsics, raw pointer conversion or unmanaged operations.
 2. No recursion. Loops must have a bound proven by the verifier, and the whole probe has a verified worst-case instruction count of at most 1,000,000.
 3. No heap. State lives in probe maps: arrays, hash tables, per-CPU arrays, and rings to user space, created as kernel objects with fixed capacities.
 4. Access only to the hook's context structure and to the helper functions the hook type allows.
@@ -1508,7 +1508,7 @@ User-space file-system servers (section 20.5) receive requests and return comple
 | TW-014 | TCP/IP in the kernel; TLS, QUIC and VPN protocols in user space | Kernel fast paths for transport, user-space agility for protocols |
 | TW-015 | HVF-style hypervisor API with in-kernel interrupt controllers and timers; nested and confidential virtualization optional | Fast virtualization with user-space device models |
 | TW-016 | `tvmm` is the reference VMM; other operating systems, including Android, run only as virtual machines | No compatibility layers inside the kernel |
-| TW-017 | Probes are verified TIR compiled by the compile service and signed with the device key; no loadable modules | Safe extensibility for tracing and packet filtering |
+| TW-017 | Probes are verified Embedded Swift compiled by the compile service and signed with the device key; no loadable modules | Safe extensibility for tracing and packet filtering |
 | TW-018 | Updates without reboot when the kernel is unchanged; soft reboot otherwise | Weekly trains without weekly firmware reboots |
 | TW-019 | Suspend-to-idle and connected standby; no hibernation | Instant resume; no plaintext-adjacent memory images on disk |
 | TW-020 | Transparent driver restart with request replay | Driver crashes are invisible to applications |
