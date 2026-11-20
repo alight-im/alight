@@ -231,8 +231,10 @@ final class DmaCreateTests: XCTestCase {
     XCTAssertEqual(c.domain.count, 1)
     backend.accept = true
     XCTAssertEqual(call(domain, read, 1).code, 24)
-    XCTAssertTrue(c.domain.retire(backend.quarantineID!, ok, ok, ok, ok) {
-      unpinned.append($0); return true
+    XCTAssertTrue(c.domain.retire(backend.quarantineID!, ok, ok, ok, ok) { reservation in
+      guard case .memoryPin(let pin) = reservation else { XCTFail(); return false }
+      unpinned.append(pin)
+      return true
     })
     backend.next = nil
     XCTAssertEqual(call(domain, read, 1).code, 24)

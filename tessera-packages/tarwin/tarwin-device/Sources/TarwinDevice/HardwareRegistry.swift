@@ -51,6 +51,13 @@ public enum RegistryDelta: Equatable {
 }
 public struct GroupLease: Equatable {
   public let node: UInt64, group: UInt64, process: UInt64, epoch: UInt64
+
+  public init(node: UInt64, group: UInt64, process: UInt64, epoch: UInt64) {
+    self.node = node
+    self.group = group
+    self.process = process
+    self.epoch = epoch
+  }
 }
 public protocol GroupTeardown: ~Copyable {
   mutating func maskInterrupts(group: UInt64) -> Bool
@@ -219,6 +226,12 @@ public struct HardwareRegistry: ~Copyable {
     activeSlot(lease, process: process, node: node) != nil
   }
 
+  /// Read one node under the registry lock. The boot-local identifier is not
+  /// authority; callers still validate their resource lease separately.
+  public func node(_ id: UInt64) -> RegistryNode? {
+    nodes.first { $0.id == id }
+  }
+
   /// Bind once when publishing the range handle; aperture geometry comes from
   /// enumeration, not the driver's designation list. The registry owner keeps
   /// the binding until its group has finished the CPU mapping teardown phase.
@@ -235,7 +248,7 @@ public struct HardwareRegistry: ~Copyable {
     else { return nil }
     return RegisteredDoorbellRange(lease: lease, node: node, mappings: consume mappings)
   }
-  func activeSlot(_ lease: GroupLease, process: UInt64, node: UInt64) -> DeviceSlotState? {
+  public func activeSlot(_ lease: GroupLease, process: UInt64, node: UInt64) -> DeviceSlotState? {
     guard !frozen, process == lease.process,
       nodes.contains(where: { $0.id == lease.node && $0.device.group == lease.group }),
       nodes.contains(where: { $0.id == node && $0.device.group == lease.group })

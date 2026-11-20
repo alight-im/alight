@@ -39,6 +39,7 @@ public enum MapDma: Equatable {
 public struct DomainEntry {
   let id: UInt64
   var buffer: UInt64 = 0
+  var peer: PeerDmaReference? = nil
   var retirement: DmaRetirement
 
   public static var vacant: Self {
@@ -73,6 +74,14 @@ public struct SlotDomain: ~Copyable {
   func mapping(forBuffer buffer: UInt64) -> UInt64? {
     guard buffer != 0 else { return nil }
     for i in 0..<count where entries[i].buffer == buffer { return entries[i].id }
+    return nil
+  }
+
+  /// Peer metadata is visible to the registry composition so it can choose
+  /// the correct reservation-release operation and can fence every target
+  /// domain when the source slot's epoch is revoked.
+  public func peerMapping(for id: UInt64) -> PeerDmaReference? {
+    for i in 0..<count where entries[i].id == id { return entries[i].peer }
     return nil
   }
 
@@ -115,16 +124,100 @@ public struct SlotDomain: ~Copyable {
     }
   }
 
+  /// Install one authenticated peer aperture in this target domain. The
+  /// caller holds the target domain lock and supplies DeviceKit's live-pair
+  /// authentication plus the platform's ACS/IOMMU path verdict. The physical
+  /// aperture is device memory, so there is no memory-object pin; the consent
+  /// reservation remains held until the same synchronous retirement sequence
+  /// as an ordinary DMA mapping completes.
+  public mutating func createPeer(
+    _ domain: borrowing PinnedIoHandle, _ slot: DeviceSlotState, _ process: UInt64,
+    _ consent: PeerDmaConsent, _ randomWord: UInt64,
+    _ validateConsent: (PeerDmaConsent) -> Bool,
+    _ isolatedPath: (PeerDmaConsent) -> Bool,
+    _ installPeer: (UInt64, UInt64, DeviceRange, DmaAccess) -> Bool
+  ) -> MapDma {
+    if revoking || !domain.permits(.dmaBufferCreate, koid) || slot.group != group
+      || !slot.owns(process, epoch)
+      || consent.target.group != group || consent.target.epoch != epoch
+      || consent.target.process != process
+      || !hasCapacity
+      || !deviceAligned(consent.aperture.base, page)
+      || !deviceAligned(consent.aperture.length, page)
+      || consent.aperture.length > aperture.length
+      || !validateConsent(consent) || !isolatedPath(consent)
+    {
+      return .refused
+    }
+    let candidate = chooseDmaAddress(aperture, consent.aperture.length, page, randomWord, count) { i in
+      DeviceRange(base: entries[i].retirement.base, length: entries[i].retirement.bytes)
+    }
+    switch candidate {
+    case .unavailable:
+      return .retry
+    case .selected(let iova):
+      serial += 1
+      var entry = DomainEntry(
+        id: serial,
+        retirement: DmaRetirement(
+          domain: koid, pin: consent.id, base: iova, bytes: consent.aperture.length,
+          phase: .mapped))
+      entry.peer = PeerDmaReference(
+        consent: consent.id, sourceGroup: consent.source.group,
+        sourceEpoch: consent.source.epoch, aperture: consent.aperture, access: consent.access)
+      entries[count] = entry
+      count += 1
+      if !installPeer(koid, iova, consent.aperture, consent.access) {
+        return .quarantined(serial)
+      }
+      return .mapped(DmaMapping(id: serial, address: iova))
+    }
+  }
+
+  /// Retire every peer mapping whose source is exactly the revoked group and
+  /// epoch. Target-domain teardown uses `revokeAll`; this narrower sweep is
+  /// for source-slot restart or removal, where the aperture may be reassigned
+  /// while the target device and domain continue running. A failed step keeps
+  /// both the IOVA and the aperture reservation quarantined for retry.
+  public mutating func retirePeerSource(
+    sourceGroup: UInt64, sourceEpoch: UInt64,
+    detach: (UInt64, UInt64, UInt64) -> Bool,
+    invalidate: (UInt64, UInt64, UInt64) -> Bool,
+    drainAtcs: (UInt64, UInt64, UInt64) -> Bool,
+    drainWrites: (UInt64, UInt64, UInt64) -> Bool,
+    releaseReservation: (UInt64) -> Bool,
+    retired: (UInt64) -> Void
+  ) -> Bool {
+    guard !revoking else { return false }
+    var i = count
+    while i > 0 {
+      i -= 1
+      guard let peer = entries[i].peer,
+        peer.sourceGroup == sourceGroup, peer.sourceEpoch == sourceEpoch
+      else { continue }
+      let id = entries[i].id
+      guard retireEntry(i, detach, invalidate, drainAtcs, drainWrites, releaseReservation)
+      else { return false }
+      retired(id)
+    }
+    return true
+  }
+
   // Internal mapping IDs only, after DmaBuffer-close authority has been
   // resolved. A failed retirement stays in the address allocator's set.
   public mutating func retire(
     _ id: UInt64, _ detach: (UInt64, UInt64, UInt64) -> Bool,
     _ invalidate: (UInt64, UInt64, UInt64) -> Bool, _ drainAtcs: (UInt64, UInt64, UInt64) -> Bool,
-    _ drainWrites: (UInt64, UInt64, UInt64) -> Bool, _ releasePin: (UInt64) -> Bool
+    _ drainWrites: (UInt64, UInt64, UInt64) -> Bool,
+    _ releaseReservation: (DmaReservation) -> Bool
   ) -> Bool {
     guard !revoking else { return false }
     for i in 0..<count {
       if entries[i].id == id {
+        let peer = entries[i].peer != nil
+        let releasePin = { (token: UInt64) in
+          releaseReservation(peer ? .peerConsent(token) : .memoryPin(token))
+        }
         return retireEntry(i, detach, invalidate, drainAtcs, drainWrites, releasePin)
       }
     }
@@ -150,7 +243,7 @@ public struct SlotDomain: ~Copyable {
     group: UInt64, epoch: UInt64, requestersStoppedAndDrained: Bool,
     detach: (UInt64, UInt64, UInt64) -> Bool, invalidate: (UInt64, UInt64, UInt64) -> Bool,
     drainAtcs: (UInt64, UInt64, UInt64) -> Bool, drainWrites: (UInt64, UInt64, UInt64) -> Bool,
-    releasePin: (UInt64) -> Bool,
+    releaseReservation: (DmaReservation) -> Bool,
     retired: (UInt64, UInt64?) -> Void
   ) -> Bool {
     guard self.group == group, self.epoch == epoch else { return false }
@@ -160,6 +253,10 @@ public struct SlotDomain: ~Copyable {
       let i = count - 1
       let id = entries[i].id
       let buffer = entries[i].buffer
+      let peer = entries[i].peer != nil
+      let releasePin = { (token: UInt64) in
+        releaseReservation(peer ? .peerConsent(token) : .memoryPin(token))
+      }
       guard retireEntry(i, detach, invalidate, drainAtcs, drainWrites, releasePin) else { return false }
       retired(id, buffer == 0 ? nil : buffer)
     }

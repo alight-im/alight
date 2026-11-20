@@ -32,6 +32,36 @@ public protocol DriverRestartPlatform: ~Copyable {
 public enum DriverFailure: Equatable {
   case terminated
   case hung
+  /// The IOMMU reported DMA outside the device's domain. TARWIN-D0003 is
+  /// the diagnostic for the restart; there is no narrower penalty because a
+  /// requester that escaped its driver protocol can no longer be trusted.
+  case dmaFault
+}
+
+/// Device-area diagnostics of Tarwin.md §35. The trace/logging composition
+/// turns these values into its binary event records; this package does not
+/// allocate strings or depend on a logger in the device hot path.
+public enum DeviceDiagnosticCode: UInt16, Equatable {
+  case deviceWithoutIommuCoverage = 1
+  case driverRestart = 2
+  case dmaFault = 3
+}
+
+public struct DeviceDiagnostic: Equatable {
+  public let code: DeviceDiagnosticCode
+  public let group: UInt64
+  public let epoch: UInt64
+  public let failure: DriverFailure?
+
+  public init(
+    code: DeviceDiagnosticCode, group: UInt64, epoch: UInt64,
+    failure: DriverFailure? = nil
+  ) {
+    self.code = code
+    self.group = group
+    self.epoch = epoch
+    self.failure = failure
+  }
 }
 
 public enum DeviceRestartBudget: Equatable {
@@ -122,12 +152,17 @@ public struct DeviceRestartCoordinator: Equatable {
   /// uncertain step rather than repeating a completed destructive operation.
   @discardableResult
   public mutating func begin<P: DriverRestartPlatform & ~Copyable>(
-    failure: DriverFailure, at now: UInt64, platform: inout P
+    failure: DriverFailure, at now: UInt64, platform: inout P,
+    reportDiagnostic: (DeviceDiagnostic) -> Void = { _ in }
   ) -> Bool {
     guard phase == .running else { return false }
     self.failure = failure
     startedAt = now
     phase = .stopping(.preserveRequests)
+    reportDiagnostic(
+      DeviceDiagnostic(
+        code: failure == .dmaFault ? .dmaFault : .driverRestart,
+        group: group, epoch: epoch, failure: failure))
     return advanceStop(platform: &platform)
   }
 

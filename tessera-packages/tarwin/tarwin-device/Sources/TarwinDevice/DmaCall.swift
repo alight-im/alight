@@ -117,7 +117,10 @@ extension SlotDomain {
     guard header.kind == TarwinKind.dmaBuffer, let id = mapping(forBuffer: header.koid) else {
       return false
     }
-    return retire(id, detach, invalidate, drainAtcs, drainWrites, releasePin)
+    return retire(id, detach, invalidate, drainAtcs, drainWrites) { reservation in
+      guard case .memoryPin(let pin) = reservation else { return false }
+      return releasePin(pin)
+    }
   }
 }
 
