@@ -301,6 +301,15 @@ final class BootstrapTests: XCTestCase {
       XCTAssertEqual(
         propagation.propagatedClass(for: 3, baseClass: SchedClass.utility),
         SchedClass.interactive)
+      XCTAssertTrue(propagation.reclassify(waiter: 1, to: SchedClass.utility))
+      XCTAssertEqual(
+        propagation.propagatedClass(for: 3, baseClass: SchedClass.utility),
+        SchedClass.utility)
+      XCTAssertTrue(propagation.reclassify(waiter: 1, to: SchedClass.interactive))
+      XCTAssertFalse(propagation.reclassify(waiter: 9, to: SchedClass.interactive))
+      XCTAssertEqual(
+        propagation.propagatedClass(for: 3, baseClass: SchedClass.utility),
+        SchedClass.interactive)
       XCTAssertNil(
         propagation.begin(
           .portCompletion, waiter: 3, owner: 3,
