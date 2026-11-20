@@ -84,12 +84,9 @@ func authenticated(
     validatePinnedCertificateChain(
       view(envelope, e.chain), enrollment: enrolled, chainWork: chainWork, polynomials: work, at: at)
   else { return false }
-  return verifyEd25519(
-    key: view(enrolled, 52..<84), message: msg, signature: view(envelope, e.ed25519))
-    && verifyMLDSA65(
-      key: view(enrolled, 84..<2036), message: msg,
-      context: UnsafeRawBufferPointer(start: nil, count: 0), signature: view(envelope, e.mldsa65),
-      work: work)
+  return hybridSignatureVerification(
+    message: msg, envelope: envelope, ed25519Key: view(enrolled, 52..<84),
+    mldsa65Key: view(enrolled, 84..<2036), work: work) == .valid
 }
 func member(
   _ a: UnsafeRawBufferPointer, _ name: StaticString, _ stack: UnsafeMutableBufferPointer<BlakeCv>
