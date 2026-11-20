@@ -35,6 +35,57 @@ private func withWakeSources<Result>(
   }
 }
 
+/// Pin the plane, alarm and gate storage exactly as kernel composition does.
+/// The arrays are host test backing; validation and the power transition under
+/// test are fixed-storage operations.
+private func withSystemSleepHarness<Result>(
+  nodes: Int, dependencies: [PowerEdge], gate: UnsafePointer<WakeGate>,
+  connectedStandbySupported: Bool = false,
+  _ body: (inout SystemSleep, inout WakeAlarms) -> Result
+) -> Result {
+  let edgeCopy = dependencies
+  var scratch = [Int](
+    repeating: 0, count: suspendScratchCount(nodes: nodes, edges: dependencies.count)!)
+  var order = [Int](repeating: 0, count: nodes)
+  var alarmSlots = [WakeAlarmSlot](repeating: WakeAlarmSlot(), count: 2)
+  return edgeCopy.withUnsafeBufferPointer { edgeBuffer in
+    scratch.withUnsafeMutableBufferPointer { scratchBuffer in
+      order.withUnsafeMutableBufferPointer { orderBuffer in
+        alarmSlots.withUnsafeMutableBufferPointer { alarmBuffer in
+          guard var controller = SystemSleep(
+            nodes: nodes, dependencies: edgeBuffer, scratch: scratchBuffer,
+            order: orderBuffer, gate: gate,
+            connectedStandbySupported: connectedStandbySupported),
+            var alarms = WakeAlarms(slots: alarmBuffer)
+          else { fatalError("conformance power plane must validate") }
+          return body(&controller, &alarms)
+        }
+      }
+    }
+  }
+}
+
+private func withShutdownHarness<Result>(
+  nodes: Int, dependencies: [PowerEdge],
+  _ body: (inout SystemShutdown) -> Result
+) -> Result {
+  let edgeCopy = dependencies
+  var scratch = [Int](
+    repeating: 0, count: suspendScratchCount(nodes: nodes, edges: dependencies.count)!)
+  var order = [Int](repeating: 0, count: nodes)
+  return edgeCopy.withUnsafeBufferPointer { edgeBuffer in
+    scratch.withUnsafeMutableBufferPointer { scratchBuffer in
+      order.withUnsafeMutableBufferPointer { orderBuffer in
+        guard var controller = SystemShutdown(
+          nodes: nodes, dependencies: edgeBuffer, scratch: scratchBuffer,
+          order: orderBuffer)
+        else { fatalError("conformance shutdown plane must validate") }
+        return body(&controller)
+      }
+    }
+  }
+}
+
 @Test func thermalBandsUseExactThresholdsAndFailClosed() {
   let fair = ThermalZone(millidegrees: 40_000, fair: 40_000, serious: 70_000, critical: 90_000)
   #expect(thermalBand([fair]) == .fair)
@@ -241,5 +292,212 @@ private func withWakeSources<Result>(
   withWakeSources(1) { zeroOwnerRegistry in
     let zeroOwner = zeroOwnerRegistry.register(owner: 0, device: 1, kind: .timer, pattern: nil)
     #expect(zeroOwner == 0)
+  }
+}
+
+@Test func connectedStandbyRequiresPeriodicWakeAndResumesInReverseDependencyOrder() {
+  let gate = UnsafeMutablePointer<WakeGate>.allocate(capacity: 1)
+  gate.initialize(to: WakeGate())
+  defer {
+    gate.deinitialize(count: 1)
+    gate.deallocate()
+  }
+
+  withWakeLocks(0) { locks in
+    withSystemSleepHarness(
+      nodes: 3,
+      dependencies: [
+        PowerEdge(dependent: 0, provider: 1),
+        PowerEdge(dependent: 1, provider: 2),
+      ],
+      gate: UnsafePointer(gate), connectedStandbySupported: true
+    ) { controller, alarms in
+      #expect(
+        controller.admit(
+          .connectedStandby, locks: &locks, alarms: alarms, now: 0,
+          expired: { _ in Issue.record("unexpected wake-lock expiry") }) == .unsupported)
+
+      let maintenance = alarms.schedulePeriodic(
+        process: 11, port: 22, key: 33, deadline: 100, tolerance: 0, period: 100)
+      #expect(maintenance != 0)
+      let admission = controller.admit(
+        .connectedStandby, locks: &locks, alarms: alarms, maintenanceWake: maintenance,
+        now: 0, expired: { _ in Issue.record("unexpected wake-lock expiry") })
+      guard case .admitted(let token) = admission else {
+        Issue.record("connected standby was not admitted with a live periodic maintenance wake")
+        return
+      }
+
+      var armedModes: [SleepMode] = []
+      var suspended: [Int] = []
+      var resumed: [Int] = []
+      let result = controller.suspend(
+        token,
+        arm: { mode, armedToken in
+          armedModes.append(mode)
+          #expect(armedToken == token)
+          return true
+        },
+        sleep: { device in
+          suspended.append(device)
+          return true
+        },
+        park: { mode, parkedToken in
+          #expect(mode == .connectedStandby)
+          let armed = gate.pointee.armed(parkedToken)
+          #expect(armed)
+          let signaled = gate.pointee.signal(parkedToken, cause: .timer) {}
+          #expect(signaled)
+        },
+        resume: { device in
+          resumed.append(device)
+          return true
+        },
+        disarmAndDrain: { drainedToken in
+          #expect(drainedToken == token)
+          return true
+        })
+
+      #expect(result == .finished(.wake(.timer)))
+      #expect(armedModes == [.connectedStandby])
+      // Dependents suspend before providers; providers resume before dependents.
+      #expect(suspended == [0, 1, 2])
+      #expect(resumed == [2, 1, 0])
+    }
+  }
+}
+
+@Test func suspendAdmissionHonorsWakeLocksAndExpiry() {
+  let gate = UnsafeMutablePointer<WakeGate>.allocate(capacity: 1)
+  gate.initialize(to: WakeGate())
+  defer {
+    gate.deinitialize(count: 1)
+    gate.deallocate()
+  }
+
+  withWakeLocks(1) { locks in
+    withSystemSleepHarness(nodes: 0, dependencies: [], gate: UnsafePointer(gate)) {
+      controller, alarms in
+      let lock = locks.acquire(42, .system, true, kind: .cpu, deadline: 10)
+      #expect(lock != 0)
+      #expect(
+        controller.admit(
+          .suspendToIdle, locks: &locks, alarms: alarms, now: 0,
+          expired: { _ in Issue.record("wake lock expired too early") }) == .blocked)
+
+      var expired: [WakeHolder] = []
+      let admission = controller.admit(
+        .suspendToIdle, locks: &locks, alarms: alarms, now: 10,
+        expired: { expired.append($0) })
+      guard case .admitted = admission else {
+        Issue.record("an expired wake lock still blocked suspend-to-idle")
+        return
+      }
+      #expect(
+        expired == [
+          WakeHolder(process: 42, id: lock, scope: .system, kind: .cpu, deadline: 10)
+        ])
+      #expect(locks.state(id: lock) == .expired)
+    }
+  }
+}
+
+@Test func powerOffUsesDependencyOrderAndDeviceRefusalRollsBackBeforePlatform() {
+  let dependencies = [
+    PowerEdge(dependent: 0, provider: 1),
+    PowerEdge(dependent: 1, provider: 2),
+  ]
+
+  withShutdownHarness(nodes: 3, dependencies: dependencies) { shutdown in
+    var suspended: [Int] = []
+    var platformCalls: [ShutdownKind] = []
+    let result = shutdown.shutdown(
+      .powerOff,
+      sleep: { device in
+        suspended.append(device)
+        return true
+      },
+      platform: { kind in
+        platformCalls.append(kind)
+        return true
+      },
+      resume: { _ in
+        Issue.record("successful power-off unexpectedly resumed a device")
+        return false
+      })
+    #expect(result == .finished(.accepted(.powerOff)))
+    #expect(suspended == [0, 1, 2])
+    #expect(platformCalls == [.powerOff])
+  }
+
+  withShutdownHarness(nodes: 3, dependencies: dependencies) { shutdown in
+    var trace: [String] = []
+    var platformCalls = 0
+    let result = shutdown.shutdown(
+      .restart,
+      sleep: { device in
+        trace.append("down\(device)")
+        return device != 1
+      },
+      platform: { _ in
+        platformCalls += 1
+        return true
+      },
+      resume: { device in
+        trace.append("up\(device)")
+        return true
+      })
+    #expect(result == .finished(.deviceRefused))
+    #expect(trace == ["down0", "down1", "up0"])
+    #expect(platformCalls == 0)
+  }
+}
+
+@Test func energyAccountingChargesCpuFrequencyAndDriverReportsToProcess() {
+  var accountSlots = [EnergyAccountSlot](repeating: EnergyAccountSlot(), count: 1)
+  var cpuSlots = [EnergyCPUSlot](repeating: EnergyCPUSlot(), count: 1)
+  var counterSlots = [EnergyCounterSlot](repeating: EnergyCounterSlot(), count: 1)
+  accountSlots.withUnsafeMutableBufferPointer { accounts in
+    cpuSlots.withUnsafeMutableBufferPointer { cpus in
+      counterSlots.withUnsafeMutableBufferPointer { counters in
+        guard var ledger = EnergyLedger(
+          id: 1, accounts: accounts, cpus: cpus, counters: counters)
+        else {
+          Issue.record("energy ledger rejected fixed storage")
+          return
+        }
+        guard let process = ledger.openProcess(at: 0) else {
+          Issue.record("energy ledger rejected a process account")
+          return
+        }
+        let started = ledger.switchCPU(0, at: 0, to: process, frequencyHz: 1_000_000_000) {
+          _, _ in 1_000_000
+        }
+        #expect(started)
+        guard let gpu = ledger.bindCounter(at: 0, for: process, source: .gpu, baseline: 100)
+        else {
+          Issue.record("energy ledger rejected a per-context GPU counter")
+          return
+        }
+        let reported = ledger.report(gpu, sequence: 1, cumulative: 150)
+        #expect(reported)
+        let finished = ledger.finish(gpu, sequence: 2, cumulative: 175)
+        #expect(finished)
+        let idled = ledger.switchCPU(0, at: 1_000_000_000, to: nil, frequencyHz: 0) { _, _ in
+          nil
+        }
+        #expect(idled)
+        guard let usage = ledger.close(process) else {
+          Issue.record("energy account did not close after CPU and driver activity ended")
+          return
+        }
+        // One second at 1,000,000 microwatts is 1,000,000 microjoules;
+        // the ordered cumulative GPU reports contribute exactly 75 more.
+        #expect(usage.runtimeNs == 1_000_000_000)
+        #expect(usage.cpu.microjoules == 1_000_000)
+        #expect(usage.gpu == 75)
+        #expect(usage.microjoules == 1_000_075)
+      }
+    }
   }
 }
