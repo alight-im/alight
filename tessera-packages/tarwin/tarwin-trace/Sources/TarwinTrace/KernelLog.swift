@@ -30,18 +30,135 @@ public enum KernelLogSubsystem {
   }
 }
 
-public enum KernelLogLevel: UInt8 { case trace, debug, info, notice, warning, error, fault }
+public enum KernelLogLevel: UInt8, Sendable { case trace, debug, info, notice, warning, error, fault }
 
+public enum KernelLogListAction: UInt8, Sendable {
+  case disable = 0
+  case enable = 1
+  case sample = 2
+}
+
+/// One ordered exact log-list rule for the kernel subsystem. The subsystem is
+/// implicit and validated by the ordered-list initializer: this filter never
+/// compares variable strings on a logging fast path.
+public struct KernelLogListEntry: Equatable, Sendable {
+  public let category: KernelCategory
+  public let level: KernelLogLevel
+  public let action: KernelLogListAction
+
+  public init(category: KernelCategory, level: KernelLogLevel, action: KernelLogListAction) {
+    self.category = category
+    self.level = level
+    self.action = action
+  }
+}
+
+public enum KernelLogSampling {
+  /// Deterministic one-in-sixty-four sampling. The first occurrence of a
+  /// sampled triple is recorded, followed by sixty-three filtered occurrences.
+  public static let interval: UInt64 = 64
+}
+
+public enum KernelLogListLimits {
+  /// Control input larger than this is malformed rather than a logging
+  /// availability attack. The kernel has only 119 distinct category/level
+  /// triples, so this still admits extensive redundant ordering input.
+  public static let maximumEntries: UInt64 = 4096
+}
+
+/// Kernel log policy compiled away from the hot path. Ordered exact rules are
+/// folded into the 119 possible category/level outcomes when the list is
+/// installed. A disabled steady-state check is one equality comparison after
+/// the fixed matrix lookup; no formatting, allocation, IPC or lock comes first.
 public struct KernelLogFilter {
-  private var minimum: InlineArray<17, UInt8>
+  // Bit seven records that an ordered rule matched. The low bits are the
+  // KernelLogListAction value; an unmatched triple is indistinguishable from
+  // an explicitly disabled one on the hot path, as Ember requires.
+  private var actions: InlineArray<119, UInt8>
+
+  private static func index(_ category: KernelCategory, _ level: KernelLogLevel) -> Int {
+    Int(category.rawValue) * 7 + Int(level.rawValue)
+  }
+
+  private mutating func setThreshold(
+    categoryRaw: UInt8, minimum level: KernelLogLevel?
+  ) {
+    var raw: UInt8 = 0
+    let base = Int(categoryRaw) * 7
+    while raw < 7 {
+      let enabled: Bool
+      if let level {
+        enabled = raw >= level.rawValue
+      } else {
+        enabled = false
+      }
+      actions[base + Int(raw)] =
+        0x80 | (enabled ? KernelLogListAction.enable.rawValue : KernelLogListAction.disable.rawValue)
+      raw += 1
+    }
+  }
+
+  /// Compatibility constructor for the kernel's level-threshold boot policy.
+  /// Ordered exact log-list input uses `init(subsystemByteCount:subsystemByte:entryCount:entry:)`.
   public init(defaultLevel: KernelLogLevel?) {
-    minimum = .init(repeating: defaultLevel?.rawValue ?? .max)
+    actions = .init(repeating: 0)
+    var category: UInt8 = 0
+    while category < 17 {
+      setThreshold(categoryRaw: category, minimum: defaultLevel)
+      category += 1
+    }
   }
+
+  /// Compile an ordered log list for `tessera.kernel`. Rules are exact
+  /// category/level triples; the first matching rule wins and no match is
+  /// disabled. Compilation is bounded and happens before installation, while
+  /// the steady-state lookup remains one fixed-matrix load and comparison.
+  public init?(
+    subsystemByteCount: UInt64, subsystemByte: (UInt64) -> UInt8,
+    entryCount: UInt64, entry: (UInt64) -> KernelLogListEntry?
+  ) {
+    guard subsystemByteCount == KernelLogSubsystem.byteCount,
+      entryCount <= KernelLogListLimits.maximumEntries
+    else { return nil }
+    var index: UInt64 = 0
+    while index < subsystemByteCount {
+      guard subsystemByte(index) == KernelLogSubsystem.byte(index) else { return nil }
+      index += 1
+    }
+    actions = .init(repeating: 0)
+    var matched: UInt64 = 0
+    index = 0
+    while index < entryCount && matched < 119 {
+      guard let rule = entry(index) else { return nil }
+      let at = Self.index(rule.category, rule.level)
+      if actions[at] & 0x80 == 0 {
+        actions[at] = 0x80 | rule.action.rawValue
+        matched += 1
+      }
+      index += 1
+    }
+  }
+
   public mutating func set(_ category: KernelCategory, minimum level: KernelLogLevel?) {
-    minimum[Int(category.rawValue)] = level?.rawValue ?? .max
+    setThreshold(categoryRaw: category.rawValue, minimum: level)
   }
+
+  func decision(_ category: KernelCategory, _ level: KernelLogLevel) -> UInt8 {
+    actions[Self.index(category, level)] & 0x7f
+  }
+
+  public func action(_ category: KernelCategory, _ level: KernelLogLevel) -> KernelLogListAction {
+    let value = decision(category, level)
+    if value == KernelLogListAction.enable.rawValue { return .enable }
+    if value == KernelLogListAction.sample.rawValue { return .sample }
+    return .disable
+  }
+
+  /// Whether the policy can admit this triple. A sampled triple is policy-
+  /// admitted here; the producer's deterministic sample counter decides the
+  /// individual occurrence without changing the disabled fast path.
   public func records(_ category: KernelCategory, _ level: KernelLogLevel) -> Bool {
-    level.rawValue >= minimum[Int(category.rawValue)]
+    decision(category, level) != KernelLogListAction.disable.rawValue
   }
 }
 
@@ -182,15 +299,34 @@ public struct KernelLogDrain: ~Copyable {
 
 public struct KernelLogProducer: ~Copyable {
   private var cursor: RingCursor
+  private var sampleCounters: InlineArray<119, UInt64>
   public var dropped: UInt64 { cursor.dropped }
-  public init(capacity: UInt64) { cursor = RingCursor(capacity: capacity) }
+  public init(capacity: UInt64) {
+    cursor = RingCursor(capacity: capacity)
+    sampleCounters = .init(repeating: 0)
+  }
+
+  /// First test exactly one bit against disablement. Formatting, timestamping,
+  /// message evaluation, ring reservation and sampling-state work are all behind
+  /// this gate. Matrix lookup is fixed-size indexing, not a comparison.
+  private mutating func admitted(
+    _ category: KernelCategory, _ level: KernelLogLevel, filter: borrowing KernelLogFilter
+  ) -> Bool {
+    let decision = filter.decision(category, level)
+    if decision == KernelLogListAction.disable.rawValue { return false }
+    if decision != KernelLogListAction.sample.rawValue { return true }
+    let index = Int(category.rawValue) * 7 + Int(level.rawValue)
+    let slot = sampleCounters[index]
+    sampleCounters[index] = slot + 1 == KernelLogSampling.interval ? 0 : slot + 1
+    return slot == 0
+  }
 
   public mutating func record(
     _ category: KernelCategory, _ level: KernelLogLevel, filter: borrowing KernelLogFilter,
     monotonic: () -> UInt64, length: UInt64, readByte: (UInt16) -> UInt8, tail: () -> UInt64,
     write: (UInt64, borrowing KernelLogEntry) -> Void, publish: (UInt64) -> Void
   ) -> LogResult {
-    guard filter.records(category, level) else { return .filtered }
+    guard admitted(category, level, filter: filter) else { return .filtered }
     guard let slot = cursor.reserve(tail()) else { return .full }
     let count = UInt16(min(256, length))
     var entry = KernelLogEntry(
@@ -210,7 +346,7 @@ public struct KernelLogProducer: ~Copyable {
     monotonic: () -> UInt64, length: UInt64, readByte: (UInt16) -> UInt8, tail: () -> UInt64,
     writeByte: (UInt64, UInt64, UInt8) -> Void, publish: (UInt64) -> Void
   ) -> LogResult {
-    guard filter.records(category, level) else { return .filtered }
+    guard admitted(category, level, filter: filter) else { return .filtered }
     guard let slot = cursor.reserve(tail()) else { return .full }
     let count = UInt16(min(256, length))
     var entry = KernelLogEntry(
