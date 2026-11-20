@@ -31,6 +31,7 @@ extension KernelState {
     var spaces: [HostedPressureAddressSpace] = []
     let memoryObjects = memoryObjectFootprints()
     let ipcBuffers = ipcBufferFootprints()
+    let fixedMetadata = fixedMetadataFootprints()
     for (processID, record) in processes {
       guard record.execution.pointee.exit == nil, let hosted = record.hosted,
         hosted.exitState != .reaped,
@@ -39,7 +40,9 @@ extension KernelState {
       let koid = record.processHeader.pointee.koid
       processIDs[koid] = processID
       bands[koid] = policy.jetsamBand
-      let exact = exactFootprint(of: record, memoryObjects: memoryObjects, ipcBuffers: ipcBuffers)
+      let exact = exactFootprint(
+        of: record, memoryObjects: memoryObjects, ipcBuffers: ipcBuffers,
+        fixedMetadata: fixedMetadata)
       let additional = exact >= hosted.space.footprint ? exact - hosted.space.footprint : 0
       spaces.append(HostedPressureAddressSpace(
         id: koid, band: policy.jetsamBand, additionalFootprint: additional,

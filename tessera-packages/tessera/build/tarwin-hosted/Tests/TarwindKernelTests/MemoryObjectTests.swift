@@ -97,6 +97,46 @@ final class MemoryObjectTests: XCTestCase {
     }
   }
 
+  private var handleTableBytes: UInt64 {
+    UInt64(256 * MemoryLayout<HandleCell>.stride)
+  }
+  private var objectHeaderBytes: UInt64 {
+    UInt64(MemoryLayout<ObjectHeader>.stride)
+  }
+
+  func testFixedHandleAndObjectMetadataFollowLiveFamily() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let owner = kernel.createKernelProcess(name: "metadata-footprint-owner")
+    let peer = kernel.createKernelProcess(name: "metadata-footprint-peer")
+    XCTAssertEqual(rootFootprint(kernel), 2 * handleTableBytes)
+    var handleCharges = kernel.state.lock.withLock { kernel.state.handleMetadataFootprints() }
+    XCTAssertEqual(handleCharges[owner], handleTableBytes)
+    XCTAssertEqual(handleCharges[peer], handleTableBytes)
+
+    let memory = call(kernel, owner, TarwinCall.memoryCreate, [page, 0]).first
+    var objectCharges = kernel.state.lock.withLock { kernel.state.objectMetadataFootprints() }
+    XCTAssertEqual(objectCharges[owner], objectHeaderBytes)
+    XCTAssertNil(objectCharges[peer])
+    XCTAssertEqual(rootFootprint(kernel), 2 * handleTableBytes + objectHeaderBytes)
+
+    XCTAssertNotEqual(installMemoryHandle(kernel, named: memory, from: owner, in: peer), 0)
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    objectCharges = kernel.state.lock.withLock { kernel.state.objectMetadataFootprints() }
+    XCTAssertNil(objectCharges[owner])
+    XCTAssertNil(objectCharges[peer])
+    XCTAssertEqual(rootFootprint(kernel), 2 * handleTableBytes)
+
+    XCTAssertEqual(call(kernel, owner, TarwinCall.handleClose, [memory]).code, 0)
+    objectCharges = kernel.state.lock.withLock { kernel.state.objectMetadataFootprints() }
+    XCTAssertNil(objectCharges[owner])
+    XCTAssertEqual(objectCharges[peer], objectHeaderBytes)
+    XCTAssertEqual(rootFootprint(kernel), 2 * handleTableBytes + objectHeaderBytes)
+    handleCharges = kernel.state.lock.withLock { kernel.state.handleMetadataFootprints() }
+    XCTAssertEqual(handleCharges[owner], handleTableBytes)
+    XCTAssertEqual(handleCharges[peer], handleTableBytes)
+  }
+
   func testChannelReceiveBuffersChargeSoleEndpointOwnerFamily() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
@@ -104,22 +144,23 @@ final class MemoryObjectTests: XCTestCase {
     let peer = kernel.createKernelProcess(name: "ipc-footprint-peer")
     let pair = call(kernel, owner, TarwinCall.channelCreate, [])
     XCTAssertEqual(pair.code, 0)
-    let initial = rootFootprint(kernel)
     var charges = kernel.state.lock.withLock { kernel.state.ipcBufferFootprints() }
-    XCTAssertEqual(charges[owner], initial)
-    XCTAssertGreaterThan(initial, 2 * 65536)
+    let ipcInitial = try XCTUnwrap(charges[owner])
+    XCTAssertGreaterThan(ipcInitial, 2 * 65536)
+    XCTAssertEqual(rootFootprint(kernel), 2 * handleTableBytes + 2 * objectHeaderBytes + ipcInitial)
 
     XCTAssertNotEqual(installChannelHandle(kernel, named: pair.first, from: owner, in: peer), 0)
     kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
     charges = kernel.state.lock.withLock { kernel.state.ipcBufferFootprints() }
-    XCTAssertEqual(charges[owner], initial / 2)
-    XCTAssertEqual(rootFootprint(kernel), initial / 2)
+    XCTAssertEqual(charges[owner], ipcInitial / 2)
+    XCTAssertEqual(
+      rootFootprint(kernel), 2 * handleTableBytes + objectHeaderBytes + ipcInitial / 2)
 
     XCTAssertEqual(call(kernel, owner, TarwinCall.handleClose, [pair.first]).code, 0)
     charges = kernel.state.lock.withLock { kernel.state.ipcBufferFootprints() }
-    XCTAssertEqual(charges[owner], initial / 2)
-    XCTAssertEqual(charges[peer], initial / 2)
-    XCTAssertEqual(rootFootprint(kernel), initial)
+    XCTAssertEqual(charges[owner], ipcInitial / 2)
+    XCTAssertEqual(charges[peer], ipcInitial / 2)
+    XCTAssertEqual(rootFootprint(kernel), 2 * handleTableBytes + 2 * objectHeaderBytes + ipcInitial)
   }
 
   func testChannelEndpointQueuedInIpcIsExternalUntilDropped() throws {
@@ -128,7 +169,10 @@ final class MemoryObjectTests: XCTestCase {
     let process = kernel.createKernelProcess(name: "ipc-footprint-transit")
     let pair = call(kernel, process, TarwinCall.channelCreate, [])
     XCTAssertEqual(pair.code, 0)
-    let initial = rootFootprint(kernel)
+    let ipcInitial = kernel.state.lock.withLock {
+      kernel.state.ipcBufferFootprints()[process] ?? 0
+    }
+    XCTAssertEqual(rootFootprint(kernel), handleTableBytes + 2 * objectHeaderBytes + ipcInitial)
     let duplicate = call(kernel, process, TarwinCall.handleDuplicate, [pair.first, UInt64.max]).first
     XCTAssertNotEqual(duplicate, 0)
     let names = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 8))
@@ -137,8 +181,8 @@ final class MemoryObjectTests: XCTestCase {
     XCTAssertEqual(call(kernel, process, TarwinCall.channelWrite,
       [pair.second, 0, 0, names.address, 1]).code, 0)
     let charges = kernel.state.lock.withLock { kernel.state.ipcBufferFootprints() }
-    XCTAssertEqual(charges[process], initial / 2)
-    XCTAssertEqual(rootFootprint(kernel), initial / 2)
+    XCTAssertEqual(charges[process], ipcInitial / 2)
+    XCTAssertEqual(rootFootprint(kernel), handleTableBytes + objectHeaderBytes + ipcInitial / 2)
   }
 
   func testWrittenMemoryObjectChargesSoleOwnerFamily() throws {
@@ -150,7 +194,7 @@ final class MemoryObjectTests: XCTestCase {
     input.withUnsafeMutableBytes { $0[0] = 1 }
 
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite, [memory, 0, input.address, 1]).code, 0)
-    XCTAssertEqual(rootFootprint(kernel), page)
+    XCTAssertEqual(rootFootprint(kernel), handleTableBytes + objectHeaderBytes + page)
     let charges = kernel.state.lock.withLock { kernel.state.memoryObjectFootprints() }
     XCTAssertEqual(charges[process], page)
   }
@@ -164,14 +208,14 @@ final class MemoryObjectTests: XCTestCase {
     let input = try XCTUnwrap(kernel.allocateKernelBuffer(process: owner, count: 1))
     input.withUnsafeMutableBytes { $0[0] = 1 }
     XCTAssertEqual(call(kernel, owner, TarwinCall.memoryWrite, [memory, 0, input.address, 1]).code, 0)
-    XCTAssertEqual(rootFootprint(kernel), page)
+    XCTAssertEqual(rootFootprint(kernel), 2 * handleTableBytes + objectHeaderBytes + page)
 
     XCTAssertNotEqual(installMemoryHandle(kernel, named: memory, from: owner, in: peer), 0)
     kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
-    XCTAssertEqual(rootFootprint(kernel), 0)
+    XCTAssertEqual(rootFootprint(kernel), 2 * handleTableBytes)
 
     XCTAssertEqual(call(kernel, owner, TarwinCall.handleClose, [memory]).code, 0)
-    XCTAssertEqual(rootFootprint(kernel), page)
+    XCTAssertEqual(rootFootprint(kernel), 2 * handleTableBytes + objectHeaderBytes + page)
     let charges = kernel.state.lock.withLock { kernel.state.memoryObjectFootprints() }
     XCTAssertNil(charges[owner])
     XCTAssertEqual(charges[peer], page)
@@ -188,13 +232,13 @@ final class MemoryObjectTests: XCTestCase {
     XCTAssertEqual(call(kernel, owner, TarwinCall.memoryWrite, [memory, 0, input.address, 1]).code, 0)
     XCTAssertNotEqual(installMemoryHandle(kernel, named: memory, from: owner, in: peer), 0)
     kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
-    XCTAssertEqual(rootFootprint(kernel), 0)
+    XCTAssertEqual(rootFootprint(kernel), 2 * handleTableBytes)
 
     kernel.state.lock.withLock {
       _ = kernel.state.requestProcessExit(owner, cause: TaskExit(.exited, code: 0))
     }
     XCTAssertFalse(kernel.containsProcess(owner))
-    XCTAssertEqual(rootFootprint(kernel), page)
+    XCTAssertEqual(rootFootprint(kernel), handleTableBytes + objectHeaderBytes + page)
     let charges = kernel.state.lock.withLock { kernel.state.memoryObjectFootprints() }
     XCTAssertNil(charges[owner])
     XCTAssertEqual(charges[peer], page)
@@ -208,7 +252,7 @@ final class MemoryObjectTests: XCTestCase {
     let input = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 8))
     input.withUnsafeMutableBytes { $0[0] = 1 }
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite, [memory, 0, input.address, 1]).code, 0)
-    XCTAssertEqual(rootFootprint(kernel), page)
+    XCTAssertEqual(rootFootprint(kernel), handleTableBytes + objectHeaderBytes + page)
 
     let duplicate = call(kernel, process, TarwinCall.handleDuplicate, [memory, UInt64.max]).first
     XCTAssertNotEqual(duplicate, 0)
@@ -220,12 +264,15 @@ final class MemoryObjectTests: XCTestCase {
     let ipcInitial = kernel.state.lock.withLock {
       kernel.state.ipcBufferFootprints()[process] ?? 0
     }
-    XCTAssertEqual(rootFootprint(kernel), ipcInitial)
+    XCTAssertEqual(
+      rootFootprint(kernel), handleTableBytes + 2 * objectHeaderBytes + ipcInitial)
     let charges = kernel.state.lock.withLock { kernel.state.memoryObjectFootprints() }
     XCTAssertNil(charges[process])
 
     XCTAssertEqual(call(kernel, process, TarwinCall.handleClose, [pair.second]).code, 0)
-    XCTAssertEqual(rootFootprint(kernel), page + ipcInitial / 2)
+    XCTAssertEqual(
+      rootFootprint(kernel),
+      handleTableBytes + 2 * objectHeaderBytes + page + ipcInitial / 2)
   }
 
   func testCopyOnWriteAliasesInOneFamilyChargeSharedFrameOnce() throws {
@@ -236,11 +283,11 @@ final class MemoryObjectTests: XCTestCase {
     let input = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 1))
     input.withUnsafeMutableBytes { $0[0] = 1 }
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite, [parent, 0, input.address, 1]).code, 0)
-    XCTAssertEqual(rootFootprint(kernel), page)
+    XCTAssertEqual(rootFootprint(kernel), handleTableBytes + objectHeaderBytes + page)
 
     let slice = call(kernel, process, TarwinCall.memorySlice, [parent, 0, page, 1])
     XCTAssertEqual(slice.code, 0)
-    XCTAssertEqual(rootFootprint(kernel), page)
+    XCTAssertEqual(rootFootprint(kernel), handleTableBytes + 2 * objectHeaderBytes + page)
     let charges = kernel.state.lock.withLock { kernel.state.memoryObjectFootprints() }
     XCTAssertEqual(charges[process], page)
   }
@@ -253,16 +300,17 @@ final class MemoryObjectTests: XCTestCase {
     let input = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 1))
     input.withUnsafeMutableBytes { $0[0] = 1 }
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite, [memory, 0, input.address, 1]).code, 0)
+    XCTAssertEqual(rootFootprint(kernel), handleTableBytes + objectHeaderBytes + page)
     let mapped = call(kernel, process, TarwinCall.memoryMap, [memory, 0, page, 1, 0, UInt64(1) << 43])
     XCTAssertEqual(mapped.code, 0)
 
     XCTAssertEqual(call(kernel, process, TarwinCall.handleClose, [memory]).code, 0)
-    XCTAssertEqual(rootFootprint(kernel), page)
+    XCTAssertEqual(rootFootprint(kernel), handleTableBytes + page)
     let charges = kernel.state.lock.withLock { kernel.state.memoryObjectFootprints() }
     XCTAssertEqual(charges[process], page)
 
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryUnmap, [mapped.first, page]).code, 0)
-    XCTAssertEqual(rootFootprint(kernel), 0)
+    XCTAssertEqual(rootFootprint(kernel), handleTableBytes)
   }
 
   func testCompressedMemoryObjectChargesStoredBytes() throws {
@@ -311,7 +359,7 @@ final class MemoryObjectTests: XCTestCase {
     XCTAssertNotEqual(compressedBytes, 0)
 
     kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
-    XCTAssertEqual(rootFootprint(kernel), compressedBytes)
+    XCTAssertEqual(rootFootprint(kernel), handleTableBytes + objectHeaderBytes + compressedBytes)
     let charges = kernel.state.lock.withLock { kernel.state.memoryObjectFootprints() }
     XCTAssertEqual(charges[process], compressedBytes)
   }
