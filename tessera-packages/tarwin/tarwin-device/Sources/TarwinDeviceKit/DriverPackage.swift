@@ -99,6 +99,10 @@ public enum DriverPackageRejection: Equatable, Sendable {
   case noMatchDictionaries
   case duplicateOfferedFamily
   case duplicateUsedFamily
+  case emptyOfferedFamily
+  case emptyUsedFamily
+  case unknownOfferedFamily
+  case unknownUsedFamily
   case sharedModelForbiddenByFamily
   case emptyFirmwarePath
   case duplicateFirmwarePath
@@ -126,12 +130,23 @@ public func validateDriverPackage(_ manifest: DriverPackageManifest) -> [DriverP
     if driver.executable.isEmpty { rejections.append(.emptyExecutable) }
     if driver.matchDictionaries.isEmpty { rejections.append(.noMatchDictionaries) }
 
+    let catalog = DriverAPICatalog.families(in: manifest.deviceKit)
     var offered = Set<String>()
     for family in driver.familiesOffered {
+      if family.isEmpty {
+        rejections.append(.emptyOfferedFamily)
+      } else if !catalog.contains(family) {
+        rejections.append(.unknownOfferedFamily)
+      }
       if !offered.insert(family).inserted { rejections.append(.duplicateOfferedFamily) }
     }
     var used = Set<String>()
     for family in driver.familiesUsed {
+      if family.isEmpty {
+        rejections.append(.emptyUsedFamily)
+      } else if !catalog.contains(family) {
+        rejections.append(.unknownUsedFamily)
+      }
       if !used.insert(family).inserted { rejections.append(.duplicateUsedFamily) }
     }
 

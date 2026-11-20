@@ -15,6 +15,12 @@ public protocol DmaCallPlatform: ~Copyable {
   mutating func reclaimUnpublished(_ buffer: UnsafePointer<ObjectHeader>)
   /// Infallibly record work, not a synchronous re-entry into the domain.
   mutating func quarantine(domain: UInt64, mapping: UInt64)
+  /// DeviceKit.md section 20.2 developer-mode recording. The implementation
+  /// forwards this already validated successful translation to the kernel's
+  /// recorder with its own monotonic timestamp; when no session matches the
+  /// exact lease this is a cheap no-op. It must never allocate, block or fail
+  /// the driver's completed mapping.
+  mutating func recordDmaMap(lease: GroupLease, memory: UInt64, span: DmaSpan, iova: UInt64)
 }
 
 private func dmaError(_ code: UInt32) -> CallResult { CallResult(status: syscallStatus(code, 5)) }
@@ -90,6 +96,9 @@ public struct DmaCreateQuery {
                 return dmaError(70)
               case .mapped(let mapping):
                 backing.bindLastMapping(mapping.id, buffer: buffer.pointee.koid)
+                platform.recordDmaMap(
+                  lease: binding.lease, memory: memory.pointee.koid, span: span,
+                  iova: mapping.address)
                 guard case .installed(let name) = table.install(buffer, rights: 512) else {
                   platform.quarantine(domain: backing.koid, mapping: mapping.id)
                   return dmaError(90)
@@ -112,15 +121,20 @@ extension SlotDomain {
     _ header: borrowing ObjectHeader,
     detach: (UInt64, UInt64, UInt64) -> Bool, invalidate: (UInt64, UInt64, UInt64) -> Bool,
     drainAtcs: (UInt64, UInt64, UInt64) -> Bool, drainWrites: (UInt64, UInt64, UInt64) -> Bool,
+    recordUnmap: (UInt64, UInt64) -> Void,
     releasePin: (UInt64) -> Bool
   ) -> Bool {
-    guard header.kind == TarwinKind.dmaBuffer, let id = mapping(forBuffer: header.koid) else {
+    guard header.kind == TarwinKind.dmaBuffer, let id = mapping(forBuffer: header.koid),
+      let extent = extent(for: id)
+    else {
       return false
     }
-    return retire(id, detach, invalidate, drainAtcs, drainWrites) { reservation in
+    let retired = retire(id, detach, invalidate, drainAtcs, drainWrites) { reservation in
       guard case .memoryPin(let pin) = reservation else { return false }
       return releasePin(pin)
     }
+    if retired { recordUnmap(extent.base, extent.bytes) }
+    return retired
   }
 }
 

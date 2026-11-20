@@ -50,14 +50,6 @@ final class HealthPolicyTests: XCTestCase {
     XCTAssertEqual(HealthPolicy(families: []).intervalMilliseconds, 2_000)
     // A node offering several families uses the fastest one's interval.
     XCTAssertEqual(HealthPolicy(families: ["Block", "Audio"]).intervalMilliseconds, 500)
-    var track = HealthPolicy.Track()
-    XCTAssertFalse(track.missed())
-    // The second consecutive miss declares the hang.
-    XCTAssertTrue(track.missed())
-    // An answer resets the streak.
-    track.answered()
-    XCTAssertFalse(track.missed())
-    XCTAssertTrue(track.missed())
   }
 }
 
@@ -67,7 +59,7 @@ final class NodeSupervisorTests: XCTestCase {
   private let second = candidate("second", keys: [("pci.class", .scalar(.u64(3)))])
 
   func testProbeFallbackToNextCandidate() {
-    var supervisor = NodeSupervisor(candidates: [first, second])
+    var supervisor = NodeSupervisor(node: 7, stableID: StableNodeID(high: 1, low: 7), candidates: [first, second])
     XCTAssertEqual(supervisor.candidateAvailable(), [.probe(package: "first", driver: "first")])
     XCTAssertEqual(supervisor.state, .matching)
     // A decline tries the next candidate without leaving Matching.
@@ -83,7 +75,7 @@ final class NodeSupervisorTests: XCTestCase {
   }
 
   func testStartFailureEndsInFailedWithoutCandidates() {
-    var supervisor = NodeSupervisor(candidates: [first])
+    var supervisor = NodeSupervisor(node: 7, stableID: StableNodeID(high: 1, low: 7), candidates: [first])
     _ = supervisor.candidateAvailable()
     _ = supervisor.probeAccepted()
     XCTAssertEqual(supervisor.state, .starting)
@@ -93,29 +85,29 @@ final class NodeSupervisorTests: XCTestCase {
   }
 
   func testRestartPathAndBudgetExhaustion() {
-    var supervisor = NodeSupervisor(candidates: [first])
+    var supervisor = NodeSupervisor(node: 7, stableID: StableNodeID(high: 1, low: 7), candidates: [first])
     _ = supervisor.candidateAvailable()
     _ = supervisor.probeAccepted()
     _ = supervisor.started()
     XCTAssertEqual(supervisor.state, .running)
     // First failure: immediate restart scheduled.
-    var actions = supervisor.driverFailed(at: 1_000)
+    var actions = supervisor.driverFailed(at: 1_000, cause: .crash)
     XCTAssertEqual(supervisor.state, .restarting)
     XCTAssertTrue(actions.contains(.killDriver))
     XCTAssertTrue(actions.contains(.scheduleRestart(afterMilliseconds: 0)))
     // Timer fires: the replacement starts and resumes Running.
     XCTAssertEqual(supervisor.restartDue(), [.start(restartOrdinal: 1)])
-    _ = supervisor.restartSucceeded()
+    _ = supervisor.restartSucceeded(at: 1_500)
     XCTAssertEqual(supervisor.state, .running)
     // Backoff grows across failures.
-    _ = supervisor.driverFailed(at: 2_000)
+    _ = supervisor.driverFailed(at: 2_000, cause: .crash)
     _ = supervisor.restartDue()
-    _ = supervisor.restartSucceeded()
-    _ = supervisor.driverFailed(at: 3_000)
+    _ = supervisor.restartSucceeded(at: 2_100)
+    _ = supervisor.driverFailed(at: 3_000, cause: .crash)
     _ = supervisor.restartDue()
-    _ = supervisor.restartSucceeded()
-    _ = supervisor.driverFailed(at: 4_000)
-    actions = supervisor.driverFailed(at: 5_000)
+    _ = supervisor.restartSucceeded(at: 3_100)
+    _ = supervisor.driverFailed(at: 4_000, cause: .crash)
+    actions = supervisor.driverFailed(at: 5_000, cause: .crash)
     // The fifth failure inside ten minutes exhausts the budget.
     XCTAssertTrue(actions.contains(.markUnavailable))
     XCTAssertEqual(supervisor.state, .failed)
@@ -124,17 +116,75 @@ final class NodeSupervisorTests: XCTestCase {
     XCTAssertEqual(supervisor.tryNextCandidateAfterFailure(), [])
   }
 
+  func testReplacementStartFailureConsumesTheSameRestartBudget() {
+    var supervisor = NodeSupervisor(node: 7, stableID: StableNodeID(high: 1, low: 7), candidates: [first])
+    _ = supervisor.candidateAvailable()
+    _ = supervisor.probeAccepted()
+    _ = supervisor.started()
+
+    // The original crash schedules the first replacement immediately with
+    // RestartInfo count one.
+    XCTAssertEqual(
+      supervisor.driverFailed(at: 1_000, cause: .crash),
+      [.killDriver, .scheduleRestart(afterMilliseconds: 0)])
+    XCTAssertEqual(supervisor.restartDue(), [.start(restartOrdinal: 1)])
+
+    // A failed replacement start is not success, does not return to matching
+    // and does not reset the outage clock. It is the second failure in the
+    // same candidate's budget, so the next attempt uses the 100 ms rung and
+    // the next replacement hears count two.
+    XCTAssertEqual(
+      supervisor.restartStartFailed(at: 1_020),
+      [.stopDriver, .scheduleRestart(afterMilliseconds: 100)])
+    XCTAssertEqual(supervisor.state, .restarting)
+    XCTAssertEqual(supervisor.budget.count, 2)
+    XCTAssertEqual(supervisor.restartDue(), [.start(restartOrdinal: 2)])
+
+    _ = supervisor.restartSucceeded(at: 1_300)
+    XCTAssertEqual(supervisor.state, .running)
+    let events = supervisor.drainLogEvents()
+    guard let restart = events.last,
+      case .restart(let cause, let duration, let ordinal) = restart.payload
+    else { return XCTFail() }
+    // The logged cause remains the original crash while the duration is the
+    // full failure-to-resumed-service interval required by section 8.5.
+    XCTAssertEqual(cause, .crash)
+    XCTAssertEqual(duration, 300)
+    XCTAssertEqual(ordinal, 2)
+  }
+
+  func testReplacementStartFailuresCanExhaustBudget() {
+    var supervisor = NodeSupervisor(node: 7, stableID: StableNodeID(high: 1, low: 7), candidates: [first])
+    _ = supervisor.candidateAvailable()
+    _ = supervisor.probeAccepted()
+    _ = supervisor.started()
+
+    _ = supervisor.driverFailed(at: 1_000, cause: .hung)
+    var actions: [SupervisorAction] = []
+    for offset: UInt64 in [20, 140, 1_160] {
+      _ = supervisor.restartDue()
+      actions = supervisor.restartStartFailed(at: 1_000 + offset)
+      XCTAssertEqual(supervisor.state, .restarting)
+      XCTAssertTrue(actions.contains(.stopDriver))
+    }
+    _ = supervisor.restartDue()
+    actions = supervisor.restartStartFailed(at: 12_000)
+    XCTAssertEqual(supervisor.state, .failed)
+    XCTAssertEqual(actions, [.stopDriver, .markUnavailable])
+    XCTAssertEqual(supervisor.budget.count, RestartBudget.maximumFailures)
+  }
+
   func testNextCandidateAfterExhaustion() {
-    var supervisor = NodeSupervisor(candidates: [first, second])
+    var supervisor = NodeSupervisor(node: 7, stableID: StableNodeID(high: 1, low: 7), candidates: [first, second])
     _ = supervisor.candidateAvailable()
     _ = supervisor.probeAccepted()
     _ = supervisor.started()
     for i: UInt64 in 0..<4 {
-      _ = supervisor.driverFailed(at: 1_000 + i * 500)
+      _ = supervisor.driverFailed(at: 1_000 + i * 500, cause: .crash)
       _ = supervisor.restartDue()
-      if i < 3 { _ = supervisor.restartSucceeded() }
+      if i < 3 { _ = supervisor.restartSucceeded(at: 1_050 + i * 500) }
     }
-    _ = supervisor.driverFailed(at: 4_000)
+    _ = supervisor.driverFailed(at: 4_000, cause: .crash)
     XCTAssertEqual(supervisor.state, .failed)
     let actions = supervisor.tryNextCandidateAfterFailure()
     XCTAssertTrue(actions.contains(.probe(package: "second", driver: "second")))
@@ -146,14 +196,66 @@ final class NodeSupervisorTests: XCTestCase {
     XCTAssertEqual(supervisor.restartOrdinal, 0)
   }
 
+  func testSuspendResumeCallsAreSerializedAndOnlySuccessTransitions() {
+    var supervisor = NodeSupervisor(node: 7, stableID: StableNodeID(high: 1, low: 7), candidates: [first])
+    _ = supervisor.candidateAvailable()
+    _ = supervisor.probeAccepted()
+    _ = supervisor.started()
+
+    // On is the operational state, not a suspend target. Once a power call is
+    // outstanding, neither another suspend nor a resume may overlap it.
+    XCTAssertEqual(supervisor.requestSuspend(target: .on), [])
+    XCTAssertEqual(supervisor.requestSuspend(target: .standby), [.suspendDriver(.standby)])
+    XCTAssertEqual(supervisor.state, .running)
+    XCTAssertEqual(supervisor.requestSuspend(target: .idle), [])
+    XCTAssertEqual(supervisor.requestResume(), [])
+
+    // Failure leaves the registry state unchanged but completes the call, so
+    // power policy can make a fresh decision later instead of wedging the node.
+    supervisor.suspendFailed()
+    XCTAssertEqual(supervisor.state, .running)
+    XCTAssertEqual(supervisor.requestSuspend(target: .idle), [.suspendDriver(.idle)])
+    XCTAssertEqual(supervisor.suspendSucceeded(), [])
+    XCTAssertEqual(supervisor.state, .suspended)
+
+    // Resume is serialized in the same way; failure leaves the node suspended
+    // rather than guessing which parts of the device resume sequence ran.
+    XCTAssertEqual(supervisor.requestResume(), [.resumeDriver])
+    XCTAssertEqual(supervisor.requestResume(), [])
+    supervisor.resumeFailed()
+    XCTAssertEqual(supervisor.state, .suspended)
+    XCTAssertEqual(supervisor.requestResume(), [.resumeDriver])
+    XCTAssertEqual(supervisor.resumeSucceeded(), [])
+    XCTAssertEqual(supervisor.state, .running)
+  }
+
+  func testRestartInvalidatesAnOutstandingPowerAnswer() {
+    var supervisor = NodeSupervisor(node: 7, stableID: StableNodeID(high: 1, low: 7), candidates: [first])
+    _ = supervisor.candidateAvailable()
+    _ = supervisor.probeAccepted()
+    _ = supervisor.started()
+    XCTAssertEqual(supervisor.requestSuspend(target: .standby), [.suspendDriver(.standby)])
+
+    _ = supervisor.driverFailed(at: 1_000, cause: .hung)
+    XCTAssertEqual(supervisor.state, .restarting)
+    // A late answer from the killed instance is not evidence for the
+    // replacement, either during teardown or after the new instance starts.
+    XCTAssertEqual(supervisor.suspendSucceeded(), [])
+    XCTAssertEqual(supervisor.state, .restarting)
+    _ = supervisor.restartDue()
+    _ = supervisor.restartSucceeded(at: 1_100)
+    XCTAssertEqual(supervisor.suspendSucceeded(), [])
+    XCTAssertEqual(supervisor.state, .running)
+  }
+
   func testRemovalInAnyState() {
-    var supervisor = NodeSupervisor(candidates: [first])
+    var supervisor = NodeSupervisor(node: 7, stableID: StableNodeID(high: 1, low: 7), candidates: [first])
     _ = supervisor.candidateAvailable()
     XCTAssertEqual(supervisor.removed(), [.stopDriver])
     XCTAssertEqual(supervisor.state, .removed)
     // A removed node never supervises again.
     XCTAssertEqual(supervisor.candidateAvailable(), [])
-    XCTAssertEqual(supervisor.driverFailed(at: 9_000), [])
+    XCTAssertEqual(supervisor.driverFailed(at: 9_000, cause: .crash), [])
   }
 
   func testSuspendedDriverRestart() {

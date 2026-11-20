@@ -25,16 +25,20 @@ private struct Context: SlotConfigContext {
   var process: UInt64 = 7, epoch: UInt64 = 1
   var slot = DeviceSlotState(group: 3), space = Registers()
   var disconnected = false
+  var records: [(lease: GroupLease, payload: DeviceRecordingPayload)] = []
   func pinCaller(_ visit: (UInt64, HandleReadView) -> PinResult) -> PinResult {
     visit(process, table)
   }
   mutating func retire(_ header: UnsafePointer<ObjectHeader>) { XCTFail("slot still owned") }
+  mutating func recordConfig(lease: GroupLease, payload: DeviceRecordingPayload) {
+    records.append((lease, payload))
+  }
   mutating func withConfig(
     _ header: UnsafePointer<ObjectHeader>,
-    _ visit: (UInt64, DeviceSlotState, inout Registers) -> ConfigReply
+    _ visit: (GroupLease, DeviceSlotState, inout Registers) -> ConfigReply
   ) -> ConfigReply {
     guard !disconnected, header == self.header else { return .fault }
-    return visit(epoch, slot, &space)
+    return visit(GroupLease(node: 5, group: slot.group, process: process, epoch: epoch), slot, &space)
   }
 }
 
@@ -90,6 +94,15 @@ final class ConfigCallTests: XCTestCase {
     XCTAssertEqual(call(write, .init(name, 0x80, 1, 0xff)).code, 4)
     XCTAssertEqual(call(write, .init(name, 0x80, 1, 0x43)).code, 0)
     XCTAssertEqual(abi.context.space.writes, 1)
+    XCTAssertEqual(
+      abi.context.records.map(\.payload),
+      [
+        .configRead(offset: 0x80, width: 1, value: 0x42, outcome: .completed),
+        .configRead(offset: 0x80, width: 1, value: 0x42, outcome: .completed),
+        .configRead(offset: 0x80, width: 1, value: 0x42, outcome: .completed),
+        .configWrite(offset: 0x80, width: 1, value: 0x43, outcome: .completed),
+      ])
+    XCTAssertEqual(abi.context.records.last?.lease, GroupLease(node: 5, group: 3, process: 7, epoch: 1))
     XCTAssertEqual(call(read, .init(name, 0x80, 1)).first, 0x43)
     let reads = abi.context.space.reads
     abi.context.process = 8

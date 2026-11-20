@@ -1,7 +1,19 @@
 import TarwinDeviceKit
 import XCTest
 
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
 final class DeviceKitRegistryTests: XCTestCase {
+  private static func nanoseconds() -> UInt64 {
+    var time = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &time)
+    return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+  }
+
   private func node(
     _ registry: inout DeviceKitRegistry, _ id: UInt64, stable: UInt64, provider: UInt64 = 0,
     properties: [String: PropertyValue] = [:], power: Set<UInt64> = []
@@ -9,6 +21,15 @@ final class DeviceKitRegistryTests: XCTestCase {
     registry.insert(
       id: id, stableID: StableNodeID(high: 0, low: stable), name: "n\(id)", provider: provider,
       properties: properties, powerDependencies: power)
+  }
+
+  private func registerFamily(
+    _ registry: inout DeviceKitRegistry, _ id: UInt64, _ family: String
+  ) -> FamilyRegistrationRejection? {
+    registry.registerFamily(
+      id, family: family,
+      authority: PublicationAuthority(boundNodes: [id], publishedNodes: []),
+      apiFamilies: [family], offeredFamilies: [family])
   }
 
   func testInsertValidation() {
@@ -68,10 +89,10 @@ final class DeviceKitRegistryTests: XCTestCase {
     var registry = DeviceKitRegistry()!
     XCTAssertNil(node(&registry, 1, stable: 1, properties: ["pci.vendor": .u64(0x1e0f)]))
     XCTAssertNil(node(&registry, 2, stable: 2, properties: ["pci.vendor": .u64(0xabcd)]))
-    XCTAssertNil(registry.addFamily(1, family: "Block"))
-    XCTAssertNil(registry.addFamily(2, family: "NetworkInterface"))
-    // Duplicate family registration is a no-op.
-    XCTAssertNil(registry.addFamily(1, family: "Block"))
+    XCTAssertNil(registerFamily(&registry, 1, "Block"))
+    XCTAssertNil(registerFamily(&registry, 2, "NetworkInterface"))
+    // Duplicate family registration is refused without disturbing the endpoint.
+    XCTAssertEqual(registerFamily(&registry, 1, "Block"), .duplicateEndpoint)
     XCTAssertEqual(registry.node(1)?.families, ["Block"])
     // Family query is all-of; property query requires equality.
     XCTAssertEqual(registry.find(RegistryQuery(families: ["Block"])).map(\.id), [1])
@@ -84,7 +105,19 @@ final class DeviceKitRegistryTests: XCTestCase {
     // setProperty publishes a change on the already matched node.
     XCTAssertNil(registry.setProperty(1, key: "pci.device", value: .u64(0x11)))
     XCTAssertEqual(registry.node(1)?.properties["pci.device"], .u64(0x11))
+    // A dynamically added property key is indexed for later exact queries,
+    // while its value is still checked against the complete node snapshot.
+    XCTAssertEqual(
+      registry.find(RegistryQuery(properties: [("pci.device", .u64(0x11))])).map(\.id), [1])
+    XCTAssertEqual(
+      registry.find(RegistryQuery(properties: [("pci.device", .u64(0x12))])).map(\.id), [])
     XCTAssertEqual(registry.setProperty(42, key: "x", value: .bool(true)), .unknownNode)
+    // Removal deindexes families, states and properties together with the node.
+    registry.removeSubtree(root: 1)
+    XCTAssertEqual(registry.find(RegistryQuery(families: ["Block"])).map(\.id), [])
+    XCTAssertEqual(
+      registry.find(RegistryQuery(properties: [("pci.device", .u64(0x11))])).map(\.id), [])
+    XCTAssertEqual(registry.find(RegistryQuery(states: [.matching])).map(\.id), [])
   }
 
   func testWatcherBaselineLapAndRemoval() {
@@ -93,7 +126,7 @@ final class DeviceKitRegistryTests: XCTestCase {
     XCTAssertNil(node(&registry, 1, stable: 1, properties: ["pci.vendor": .u64(1)]))
     // The node is not visible to the watch until it offers the family.
     XCTAssertEqual(registry.drain(watch)?.changes.count ?? 99, 0)
-    XCTAssertNil(registry.addFamily(1, family: "Block"))
+    XCTAssertNil(registerFamily(&registry, 1, "Block"))
     var events = registry.drain(watch)!
     XCTAssertFalse(events.lapped)
     XCTAssertEqual(events.changes.count, 1)
@@ -125,6 +158,49 @@ final class DeviceKitRegistryTests: XCTestCase {
     XCTAssertNil(registry.watch(RegistryQuery()))
   }
 
+  func testWatcherSeesFinalChangeWhenMutationLeavesQuery() {
+    var registry = DeviceKitRegistry(nodeLimit: 64, watchLimit: 8, queueLimit: 8)!
+    let propertyWatch = registry.watch(
+      RegistryQuery(properties: [("pci.device", .u64(1))]))!
+    let stateWatch = registry.watch(RegistryQuery(states: [.discovered]))!
+    XCTAssertNil(node(&registry, 1, stable: 1, properties: ["pci.device": .u64(1)]))
+
+    // Both baselines begin with the insertion because the post-insert node
+    // matches each query.
+    for watch in [propertyWatch, stateWatch] {
+      let events = registry.drain(watch)!
+      XCTAssertEqual(events.changes.count, 1)
+      guard case .added(let inserted) = events.changes[0] else { return XCTFail() }
+      XCTAssertEqual(inserted.id, 1)
+    }
+
+    // DV-003: a mutation visible on an already matched node remains visible
+    // even when the new snapshot no longer satisfies the query. Without the
+    // pre-mutation half of the publication test the consumer would retain
+    // the old device or lifecycle state forever.
+    XCTAssertNil(registry.setProperty(1, key: "pci.device", value: .u64(2)))
+    var events = registry.drain(propertyWatch)!
+    XCTAssertEqual(events.changes.count, 1)
+    guard case .changed(let propertyChanged) = events.changes[0] else { return XCTFail() }
+    XCTAssertEqual(propertyChanged.properties["pci.device"], .u64(2))
+    // While the node still matches a watch, ordinary mutations continue to
+    // be reported. Drain that non-leaving state-watch event before testing
+    // the lifecycle transition that actually leaves the state query.
+    XCTAssertEqual(registry.drain(stateWatch)?.changes.count ?? 99, 1)
+
+    XCTAssertNil(registry.transition(1, to: .matching))
+    events = registry.drain(stateWatch)!
+    XCTAssertEqual(events.changes.count, 1)
+    guard case .changed(let stateChanged) = events.changes[0] else { return XCTFail() }
+    XCTAssertEqual(stateChanged.state, .matching)
+
+    // Once neither side of a later mutation matches, delivery stops: the
+    // final leaving notification is not a subscription to unrelated nodes.
+    XCTAssertNil(registry.setProperty(1, key: "pci.device", value: .u64(3)))
+    XCTAssertEqual(registry.drain(propertyWatch)?.changes.count ?? 99, 0)
+    XCTAssertEqual(registry.drain(stateWatch)?.changes.count ?? 99, 0)
+  }
+
   func testRemovalOrderIsLeavesFirst() {
     var registry = DeviceKitRegistry()!
     XCTAssertNil(node(&registry, 1, stable: 1))
@@ -154,6 +230,92 @@ final class DeviceKitRegistryTests: XCTestCase {
     XCTAssertNil(second.node(1))
     XCTAssertNil(second.node(2))
     XCTAssertNotNil(second.node(9))
+    // Removing a proper subtree deindexes its provider edge too: later
+    // ordering queries for the surviving provider follow only live children.
+    var partial = DeviceKitRegistry()!
+    XCTAssertNil(node(&partial, 1, stable: 1))
+    XCTAssertNil(node(&partial, 2, stable: 2, provider: 1))
+    XCTAssertNil(node(&partial, 3, stable: 3, provider: 1))
+    XCTAssertNil(node(&partial, 4, stable: 4, provider: 2))
+    partial.removeSubtree(root: 2)
+    XCTAssertEqual(partial.removalOrder(root: 1), [3, 1])
+    XCTAssertNil(node(&partial, 2, stable: 2, provider: 1))
+    XCTAssertEqual(partial.removalOrder(root: 1), [2, 3, 1])
+  }
+
+  /// Removal-order scale shape: unplugging one three-node subtree must not
+  /// rebuild provider adjacency from thousands of unrelated devices. The
+  /// bound is deliberately generous for shared-machine noise while still
+  /// catching the former whole-registry scan at 4,096 nodes.
+  func testIndexedRemovalOrderBenchmarkAtRegistryScale() {
+    func populated(_ count: UInt64) -> DeviceKitRegistry {
+      var registry = DeviceKitRegistry(nodeLimit: 4096)!
+      XCTAssertNil(node(&registry, 1, stable: 1))
+      XCTAssertNil(node(&registry, 2, stable: 2, provider: 1))
+      XCTAssertNil(node(&registry, 3, stable: 3, provider: 2))
+      for id in UInt64(4)...count {
+        XCTAssertNil(node(&registry, id, stable: id))
+      }
+      return registry
+    }
+    func measure(_ registry: DeviceKitRegistry, iterations: Int) -> UInt64 {
+      var nodes = 0
+      let start = Self.nanoseconds()
+      for _ in 0..<iterations {
+        nodes += registry.removalOrder(root: 1).count
+      }
+      let end = Self.nanoseconds()
+      XCTAssertEqual(nodes, iterations * 3)
+      return end - start
+    }
+
+    let iterations = 2_048
+    let small = measure(populated(512), iterations: iterations)
+    let large = measure(populated(4096), iterations: iterations)
+    print("registry removal-order benchmark: \(small) ns small, \(large) ns large for \(iterations) orders")
+    XCTAssertLessThanOrEqual(
+      large, small * 3 + 1_000_000,
+      "removal-order cost grew toward a full-registry scan at 4,096 nodes")
+  }
+
+  /// Manager-conformance scale shape: one family node among the registry's
+  /// maximum hardware-scale population. Query cost must follow the matching
+  /// index candidates, not the thousands of unrelated nodes. The large/small
+  /// ratio has a generous noise allowance; a linear scan at 4,096 nodes is
+  /// eight times the work before assertion or allocator noise is considered.
+  func testIndexedFamilyQueryBenchmarkAtRegistryScale() {
+    func populated(_ count: UInt64) -> DeviceKitRegistry {
+      var registry = DeviceKitRegistry(nodeLimit: 4096)!
+      for id in UInt64(1)..<count {
+        XCTAssertNil(node(
+          &registry, id, stable: id,
+          properties: ["pci.vendor": .u64(id & 0xffff), "power.wakeCapable": .bool(false)]))
+      }
+      XCTAssertNil(node(&registry, count, stable: count, properties: ["pci.vendor": .u64(1)]))
+      XCTAssertNil(registerFamily(&registry, count, "Block"))
+      return registry
+    }
+    func measureQueries(_ registry: DeviceKitRegistry, target: UInt64, iterations: Int) -> UInt64 {
+      let query = RegistryQuery(
+        families: ["Block"], properties: [("pci.vendor", .u64(1))], states: [.discovered])
+      var matches = 0
+      let start = Self.nanoseconds()
+      for _ in 0..<iterations {
+        matches += registry.find(query).count
+      }
+      let end = Self.nanoseconds()
+      XCTAssertEqual(matches, iterations)
+      XCTAssertEqual(registry.node(target)?.families, ["Block"])
+      return end - start
+    }
+
+    let iterations = 2_048
+    let small = measureQueries(populated(512), target: 512, iterations: iterations)
+    let large = measureQueries(populated(4096), target: 4096, iterations: iterations)
+    print("registry query benchmark: \(small) ns small, \(large) ns large for \(iterations) queries")
+    XCTAssertLessThanOrEqual(
+      large, small * 3 + 1_000_000,
+      "query cost grew toward a full-registry scan at 4,096 nodes")
   }
 }
 

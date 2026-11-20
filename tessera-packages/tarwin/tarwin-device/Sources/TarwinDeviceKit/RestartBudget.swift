@@ -42,8 +42,9 @@ public struct RestartBudget: Equatable, Sendable {
     return .restart(afterMilliseconds: delay)
   }
 
-  /// The number of restarts the node has used inside the window, published
-  /// in `devicekit status` (section 21.4).
+  /// The number of failures the node has used inside the current budget
+  /// window. This backoff evidence is deliberately not the diagnostic
+  /// restart count of section 21.4, which does not decay with time.
   public var count: Int { failures.count }
 
   /// A successful bind after a restart does not erase history: only the

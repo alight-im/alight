@@ -28,7 +28,9 @@ let package = Package(
         .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
       ]),
-    .target(name: "TarwinDeviceKit"),
+    .target(
+      name: "TarwinDeviceKit",
+      swiftSettings: [.enableExperimentalFeature("Volatile")]),
     .testTarget(
       name: "TarwinDeviceTests",
       dependencies: [

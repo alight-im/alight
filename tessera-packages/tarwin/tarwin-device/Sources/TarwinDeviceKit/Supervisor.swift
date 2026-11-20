@@ -57,18 +57,6 @@ public struct HealthPolicy: Equatable, Sendable {
     let fast = families.contains { $0 == "Display" || $0 == "Audio" || $0 == "Input" }
     intervalMilliseconds = fast ? 500 : 2_000
   }
-  /// Count one answered or unanswered ping; two consecutive misses declare
-  /// the driver hung. An answer resets the streak.
-  public struct Track: Equatable, Sendable {
-    public private(set) var misses: Int = 0
-    public init() {}
-    public mutating func answered() { misses = 0 }
-    /// Returns true exactly when this miss declares the driver hung.
-    public mutating func missed() -> Bool {
-      misses += 1
-      return misses >= 2
-    }
-  }
 }
 
 /// What the supervisor needs the manager shell to do. Every action carries
@@ -79,6 +67,12 @@ public enum SupervisorAction: Equatable, Sendable {
   /// Grant the slot and start the probed driver; restart carries the
   /// restart ordinal and whether the restart-state region survived.
   case start(restartOrdinal: UInt32)
+  /// Ask the running driver to suspend to this target. The state transition
+  /// is committed only when that exact driver call succeeds.
+  case suspendDriver(NodePowerState)
+  /// Ask the suspended driver to resume. The state transition is committed
+  /// only when that exact driver call succeeds.
+  case resumeDriver
   /// Stop the running or suspended driver process.
   case stopDriver
   /// Kill the hung or crashed driver process; the kernel teardown of
@@ -93,12 +87,25 @@ public enum SupervisorAction: Equatable, Sendable {
   case reportUnmatched
 }
 
+/// One serialized driver power call. The manager shell may transport the
+/// call asynchronously; the supervisor never permits a second power mutation
+/// to overlap it, because a late answer would otherwise be ambiguous.
+private enum DriverPowerCall: Equatable, Sendable {
+  case suspend(NodePowerState)
+  case resume
+}
+
 /// The probe/start/restart decision machine for one node. The shell feeds
 /// events; the supervisor answers with the state transition (validated by
 /// the registry's section 8.3 table) plus the actions to perform. Nothing
 /// here knows about processes, channels or time beyond monotonic stamps.
 public struct NodeSupervisor: Equatable, Sendable {
-    public private(set) var state: NodeState = .discovered
+  /// Registry identity of the node this machine supervises. It is part of
+  /// every mandatory log event and prevents events of same-named devices from
+  /// becoming ambiguous.
+  public let node: UInt64
+  public let stableID: StableNodeID
+  public private(set) var state: NodeState = .discovered
   /// Candidates in ranked order with overrides already applied.
   public private(set) var candidates: [MatchCandidate]
   /// Index of the candidate currently probing or running.
@@ -107,9 +114,54 @@ public struct NodeSupervisor: Equatable, Sendable {
   /// The ordinal of the restart in flight or completed for the current
   /// candidate, for RestartInfo.count (section 8.2).
   public private(set) var restartOrdinal: UInt32 = 0
+  /// Bounded pending log records. The manager shell drains this buffer after
+  /// every supervisor call while executing that call's actions. Overflow is
+  /// explicit; the machine never allocates without bound or blocks a device
+  /// transition on the log transport.
+  public private(set) var logEvents: [DeviceKitLogEvent] = []
+  public private(set) var logOverflowed = false
+  private var restartBeganAt: UInt64?
+  private var restartCause: DeviceKitRestartCause?
+  private var powerCall: DriverPowerCall?
 
-  public init(candidates: [MatchCandidate]) {
+  public init(node: UInt64, stableID: StableNodeID, candidates: [MatchCandidate]) {
+    self.node = node
+    self.stableID = stableID
     self.candidates = candidates
+    if candidates.isEmpty {
+      emit(.match, .notice, .matchFailure(.noDriver))
+    }
+  }
+
+  /// Driver-supplied diagnostic text is untrusted input. Keep enough to be
+  /// useful while making one malformed driver unable to grow the manager's
+  /// pending log buffer without bound.
+  private static func bounded(_ failure: DeviceKitProbeFailure) -> DeviceKitProbeFailure {
+    guard case .declined(let reason) = failure, let reason, reason.count > 256 else {
+      return failure
+    }
+    return .declined(reason: String(reason.prefix(256)))
+  }
+
+  private mutating func emit(
+    _ category: DeviceKitLogCategory, _ level: DeviceKitLogLevel,
+    _ payload: DeviceKitLogPayload
+  ) {
+    guard logEvents.count < 64 else {
+      logOverflowed = true
+      return
+    }
+    logEvents.append(
+      DeviceKitLogEvent(
+        category: category, level: level, node: node, stableID: stableID, payload: payload))
+  }
+
+  /// Drain the structured records generated since the previous drain. The
+  /// shell writes them to subsystem `tessera.devicekit`; keeping transport
+  /// outside this value type preserves its pure, testable decision boundary.
+  public mutating func drainLogEvents() -> [DeviceKitLogEvent] {
+    defer { logEvents.removeAll(keepingCapacity: true) }
+    return logEvents
   }
 
   public var currentCandidate: MatchCandidate? {
@@ -143,8 +195,18 @@ public struct NodeSupervisor: Equatable, Sendable {
   /// The probe declined or the probe driver failed to launch: stop it and
   /// try the next candidate; with none left the node returns to Discovered
   /// and is reported once at Notice (section 6.3).
-  public mutating func probeDeclined() -> [SupervisorAction] {
+  public mutating func probeDeclined(
+    _ failure: DeviceKitProbeFailure = .declined(reason: nil)
+  ) -> [SupervisorAction] {
     guard state == .matching || state == .starting else { return [] }
+    if let candidate = currentCandidate {
+      emit(
+        .match, .notice,
+        .matchFailure(
+          .probeFailed(
+            package: candidate.package, driver: candidate.driver,
+            failure: Self.bounded(failure))))
+    }
     return advanceOrUnmatch(fromProbe: true)
   }
 
@@ -152,6 +214,12 @@ public struct NodeSupervisor: Equatable, Sendable {
   /// left (section 8.3 row "Starting: start fails").
   public mutating func startFailed() -> [SupervisorAction] {
     guard state == .starting else { return [] }
+    if let candidate = currentCandidate {
+      emit(
+        .launch, .error,
+        .matchFailure(
+          .startFailed(package: candidate.package, driver: candidate.driver)))
+    }
     return advanceOrUnmatch(fromProbe: false)
   }
 
@@ -159,6 +227,56 @@ public struct NodeSupervisor: Equatable, Sendable {
   public mutating func started() -> [SupervisorAction] {
     guard state == .starting, move(.running) else { return [] }
     return []
+  }
+
+  /// Ask the running driver to suspend (section 8.2). Only a non-On target
+  /// is a suspend request; the registry transition itself is deliberately not
+  /// made here because section 8.3 makes it conditional on the driver call's
+  /// success. One call is outstanding at a time, so a late answer cannot be
+  /// confused with a newer request.
+  public mutating func requestSuspend(target: NodePowerState) -> [SupervisorAction] {
+    guard state == .running, powerCall == nil, target != .on else { return [] }
+    powerCall = .suspend(target)
+    return [.suspendDriver(target)]
+  }
+
+  /// The exact outstanding suspend call succeeded. A stale success after a
+  /// failure, restart or removal has no call to match and changes nothing.
+  public mutating func suspendSucceeded() -> [SupervisorAction] {
+    guard state == .running, case .suspend = powerCall else { return [] }
+    powerCall = nil
+    guard move(.suspended) else { return [] }
+    return []
+  }
+
+  /// The exact outstanding suspend call failed. Section 8.3 has no failure
+  /// edge: the device remains Running and power policy may evaluate it again
+  /// later (DV-052).
+  public mutating func suspendFailed() {
+    if case .suspend = powerCall { powerCall = nil }
+  }
+
+  /// Ask the suspended driver to resume. As with suspend, the Running edge
+  /// belongs only to a successful driver call.
+  public mutating func requestResume() -> [SupervisorAction] {
+    guard state == .suspended, powerCall == nil else { return [] }
+    powerCall = .resume
+    return [.resumeDriver]
+  }
+
+  /// The exact outstanding resume call succeeded.
+  public mutating func resumeSucceeded() -> [SupervisorAction] {
+    guard state == .suspended, powerCall == .resume else { return [] }
+    powerCall = nil
+    guard move(.running) else { return [] }
+    return []
+  }
+
+  /// The exact outstanding resume call failed. The node remains Suspended;
+  /// the manager may retry resume rather than guessing the device state
+  /// (DV-052).
+  public mutating func resumeFailed() {
+    if powerCall == .resume { powerCall = nil }
   }
 
   private mutating func advanceOrUnmatch(fromProbe: Bool) -> [SupervisorAction] {
@@ -186,17 +304,25 @@ public struct NodeSupervisor: Equatable, Sendable {
   /// (section 8.3): the kernel quiesces and resets the device, the manager
   /// restarts with backoff. Returns empty when the budget is already
   /// exhausted handling.
-  public mutating func driverFailed(at now: UInt64) -> [SupervisorAction] {
+  public mutating func driverFailed(
+    at now: UInt64, cause: DeviceKitRestartCause
+  ) -> [SupervisorAction] {
     guard state == .running || state == .suspended || state == .restarting else { return [] }
     if state != .restarting {
       guard move(.restarting) else { return [] }
     }
+    restartBeganAt = now
+    restartCause = cause
+    // A power answer belongs to the process instance that crashed or hung;
+    // the replacement must never consume it as evidence for its own state.
+    powerCall = nil
     switch budget.recordFailure(at: now) {
     case .restart(let delay):
       restartOrdinal &+= 1
       return [.killDriver, .scheduleRestart(afterMilliseconds: delay)]
     case .exhausted:
       guard move(.failed) else { return [] }
+      emit(.restart, .error, .restartBudgetExhausted(cause: cause, failures: budget.count))
       // The next matching driver is tried after budget exhaustion
       // (section 8.5.4); the node itself is Failed for this candidate, and
       // the shell re-enters matching with the candidate list advanced.
@@ -210,10 +336,47 @@ public struct NodeSupervisor: Equatable, Sendable {
     return [.start(restartOrdinal: restartOrdinal)]
   }
 
+  /// The replacement instance launched for the restart path refused or
+  /// failed `start`. That is another failure of the same candidate, not a
+  /// successful restart and not a new matching round: it consumes the same
+  /// section 8.5.4 budget and is retried through the same backoff ladder
+  /// (DV-061). The original crash/hang timestamp remains the start of the
+  /// service outage used for the eventual DK-0010 duration.
+  public mutating func restartStartFailed(at now: UInt64) -> [SupervisorAction] {
+    guard state == .restarting else { return [] }
+    if let candidate = currentCandidate {
+      emit(
+        .launch, .error,
+        .matchFailure(
+          .startFailed(package: candidate.package, driver: candidate.driver)))
+    }
+    powerCall = nil
+    switch budget.recordFailure(at: now) {
+    case .restart(let delay):
+      restartOrdinal &+= 1
+      return [.stopDriver, .scheduleRestart(afterMilliseconds: delay)]
+    case .exhausted:
+      guard move(.failed) else { return [] }
+      emit(
+        .restart, .error,
+        .restartBudgetExhausted(cause: .startFailure, failures: budget.count))
+      return [.stopDriver, .markUnavailable]
+    }
+  }
+
   /// The replacement instance started successfully (section 8.3 row
   /// "Restarting: new instance started").
-  public mutating func restartSucceeded() -> [SupervisorAction] {
+  public mutating func restartSucceeded(at now: UInt64) -> [SupervisorAction] {
     guard state == .restarting, move(.running) else { return [] }
+    let began = restartBeganAt ?? now
+    let duration = now >= began ? now - began : UInt64.max
+    emit(
+      .restart, .info,
+      .restart(
+        cause: restartCause ?? .unknown, durationMilliseconds: duration,
+        ordinal: restartOrdinal))
+    restartBeganAt = nil
+    restartCause = nil
     return []
   }
 
@@ -234,6 +397,7 @@ public struct NodeSupervisor: Equatable, Sendable {
   /// Device removal in any state ends supervision (section 8.3 row "Any").
   public mutating func removed() -> [SupervisorAction] {
     guard move(.removed) else { return [] }
+    powerCall = nil
     return [.stopDriver]
   }
 }

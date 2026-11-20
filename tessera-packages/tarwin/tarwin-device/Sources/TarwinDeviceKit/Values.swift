@@ -26,9 +26,10 @@ public enum PropertyValue: Equatable, Sendable {
   }
 }
 
-/// The 128-bit stable node identity (section 5.1), derived by the kernel or
-/// the publishing driver from the bus path, serial number where present and
-/// the system's device salt. The manager never derives it itself.
+/// The 128-bit stable node identity (section 5.1), derived by the manager
+/// from the canonical bus path or parent identity, the bus-local address,
+/// the serial number where present and the system's device salt. Drivers
+/// supply position/serial evidence but never choose the identity.
 public struct StableNodeID: Equatable, Hashable, Sendable {
   public let high: UInt64
   public let low: UInt64
