@@ -209,6 +209,24 @@ final class ELFTests: XCTestCase {
     wrongBinaryCount.put(1, at: 3012, width: 4)
     try setID(&wrongBinaryCount)
     XCTAssertNil(inspect(wrongBinaryCount))
+    var ridl = file
+    let ridlName = Array(".ridlmeta\0".utf8)
+    ridl.bytes[1364..<(1364 + ridlName.count)] = ridlName[...]
+    ridl.put(UInt64(20 + ridlName.count), at: 1120, width: 8)
+    ridl.put(1, at: 1220, width: 4)
+    ridl.put(3000, at: 1240, width: 8)
+    let uuid = Array(UInt8(1)...16)
+    let ridlBlob: [UInt8] = [82, 73, 68, 76, 1, 0, 0, 0, 10, 0, 0, 0]
+      + Array("LibTessera".utf8) + [1, 0, 0, 0] + uuid + [0]
+      + [0, 0, 0, 0] + Array(repeating: 0, count: 32) + [0, 0, 0, 0]
+    ridl.put(UInt64(ridlBlob.count), at: 1248, width: 8)
+    ridl.bytes[3000..<(3000 + ridlBlob.count)] = ridlBlob[...]
+    try setID(&ridl)
+    XCTAssertNotNil(inspect(ridl))
+    var badRIDL = ridl
+    badRIDL.put(UInt64(ridlBlob.count + 1), at: 1248, width: 8)
+    try setID(&badRIDL)
+    XCTAssertNil(inspect(badRIDL))
     var corrupt = file
     corrupt.bytes[256] ^= 1
     XCTAssertNil(inspect(corrupt))
