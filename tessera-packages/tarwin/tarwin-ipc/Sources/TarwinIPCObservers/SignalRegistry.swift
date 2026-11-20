@@ -81,6 +81,23 @@ public struct SignalRegistry: ~Copyable {
     return observers.baseAddress! + i
   }
 
+  /// Exact fixed storage assigned to one live observed object: its registry
+  /// index entry, the initialized observer-list record, and the whole small
+  /// FIFO slab reserved for that object's waiters. Unassigned global capacity
+  /// is kernel slack and is deliberately not part of this per-object audit.
+  public static var metadataBytesPerObject: UInt64 {
+    UInt64(MemoryLayout<Entry>.stride)
+      + UInt64(MemoryLayout<SignalObservers>.stride)
+      + UInt64(observerSlotsPerObject * MemoryLayout<ObserverSlot>.stride)
+  }
+
+  /// KOIDs whose observer entries are currently live. The caller owns locking
+  /// and object-family attribution; this type only exposes which fixed slab
+  /// positions are assigned.
+  public func liveObservedObjects() -> [UInt64] {
+    entries.indices.compactMap { entries[$0].live ? entries[$0].koid : nil }
+  }
+
   /// Evaluate every waiter of the object after a signal change. A missing
   /// entry is the common no-waiters fast path. The caller holds the object's
   /// observer lock and supplies the port registry for completions.
