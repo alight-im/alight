@@ -104,6 +104,22 @@ final class SignalRegistryTests: XCTestCase {
     }
   }
 
+  func testRingArmVendsSourceAndAutoReleasesImmediateOneShot() {
+    let f = RegistryFixture()
+    defer { withExtendedLifetime(f) {} }
+    f.withRegistry { registry in
+      _ = f.headers[0].updateSignals(clear: .max, set: 1)
+      let result = registry.armInPort(
+        process: 77, source: f.source, mask: 1, mode: .once, key: 44,
+        table: f.table, at: 6, port: f.ports.id, queue: &f.ports.port)
+      XCTAssertEqual(result, SignalRingArmResult(status: .armed, wake: 1))
+      XCTAssertEqual(registry.count, 0)
+      guard let packet = f.ports.port.take() else { return XCTFail("ring wait completion missing") }
+      XCTAssertEqual([packet.key, UInt64(packet.kind), packet.result0, packet.timestamp], [44, 1, 1, 6])
+      XCTAssertNil(registry.lookup(f.headers[0].koid))
+    }
+  }
+
   func testSignalChangeRoutesToWaiterAndAutoReleases() {
     let f = RegistryFixture()
     defer { withExtendedLifetime(f) {} }
