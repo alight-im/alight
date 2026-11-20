@@ -183,7 +183,7 @@ private func armBindingStorageIsValid(
   memory: UnsafeMutableRawBufferPointer, imageBase: UInt64,
   importAddresses: UnsafeBufferPointer<UInt64>,
   runtimeBindings: UnsafeBufferPointer<ResolvedArmRuntimeBinding>,
-  trustedFeatures: UnsafeRawBufferPointer, tlsBlockOffset: Int64,
+  trustedFeatures: UnsafeRawBufferPointer, tls: ImageTLSReservation,
   scratch: UnsafeMutableRawBufferPointer,
   rollback: UnsafeMutableRawBufferPointer,
   signer: inout S, provider: inout P
@@ -194,12 +194,14 @@ private func armBindingStorageIsValid(
       importAddresses: importAddresses, runtimeBindings: runtimeBindings,
       trustedFeatures: trustedFeatures, scratch: scratch, rollback: rollback,
       requiredScratch: required),
+    imageTLSReservationMatches(tls, image: image, file: file),
+    directory[.tls].count == 0 || tls.hasTemplate,
     installImageSegments(image, file: file, memory: memory),
     applyArmImageBindings(
       image, directory: directory, file: file, section: section, memory: memory,
       imageBase: imageBase, importAddresses: importAddresses,
       runtimeBindings: runtimeBindings, trustedFeatures: trustedFeatures,
-      tlsBlockOffset: tlsBlockOffset, scratch: scratch, rollback: rollback,
+      tlsBlockOffset: tls.blockOffset, scratch: scratch, rollback: rollback,
       signer: &signer, provider: &provider)
   else { return false }
   return true

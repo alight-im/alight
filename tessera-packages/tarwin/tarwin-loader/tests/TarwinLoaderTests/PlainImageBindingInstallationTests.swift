@@ -14,7 +14,7 @@ private struct CompositionRecords {
   var tables: [[UInt8]]
   var counts: [UInt32]
 
-  init() {
+  init(tlsSymbol: UInt64 = 128) {
     let tag = compositionLE(0x1234_5678, 4)
     let module = compositionText("module")
     let symbol = compositionText("symbol")
@@ -26,7 +26,7 @@ private struct CompositionRecords {
       compositionLE(32, 8) + compositionLE(7, 2),
       compositionLE(40, 8) + tag + compositionLE(1, 2)
         + compositionLE(64, 8) + compositionLE(0, 2),
-      compositionLE(48, 8) + compositionLE(128, 8),
+      compositionLE(48, 8) + compositionLE(tlsSymbol, 8),
       compositionLE(0, 4),
       compositionLE(96, 8) + compositionText("feature"),
     ]
@@ -69,6 +69,12 @@ private func compositionFile() -> [UInt8] {
   put(256, at: 96, bytes: 8)
   put(256, at: 104, bytes: 8)
   put(4096, at: 112, bytes: 8)
+  put(7, at: 120, bytes: 4)
+  put(128, at: 128, bytes: 8)
+  put(128, at: 136, bytes: 8)
+  put(8, at: 152, bytes: 8)
+  put(8, at: 160, bytes: 8)
+  put(8, at: 168, bytes: 8)
   return file
 }
 
@@ -87,8 +93,8 @@ final class PlainImageBindingInstallationTests: XCTestCase {
     fileOverride: [UInt8]? = nil
   ) -> Bool {
     let file = fileOverride ?? compositionFile()
-    let section = CompositionRecords().serialized()
-    let image = InspectedImage(entry: 0, notes: ImageNotes(), programHeaders: 64..<120, loaderRecords: nil)
+    let section = CompositionRecords(tlsSymbol: install ? 0 : 128).serialized()
+    let image = InspectedImage(entry: 0, notes: ImageNotes(), programHeaders: 64..<176, loaderRecords: nil)
     return file.withUnsafeBytes { fileBytes in
       section.withUnsafeBytes { sectionBytes in
         guard let directory = inspectLoaderRecords(sectionBytes, addressLimit: 4096) else {
@@ -122,11 +128,16 @@ final class PlainImageBindingInstallationTests: XCTestCase {
                     }
                     return rollback.withUnsafeMutableBytes { rollbackBytes in
                       if install {
+                        guard var layout = StaticTLSLayout(
+                          machine: machine, threadPointerAlignment: 64),
+                          let reservation = reserveInitialImageTLS(
+                            image, file: fileBytes, layout: &layout)
+                        else { return false }
                         return installPlainImageWithBindings(
                           image, directory: directory, file: fileBytes, section: sectionBytes,
                           memory: memoryBytes, imageBase: 0x1000, machine: machine,
                           importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
-                          trustedFeatures: trustedBytes, tlsBlockOffset: -16,
+                          trustedFeatures: trustedBytes, tls: reservation,
                           dispatchScratch: dispatchBytes, featureScratch: featureBytes,
                           rollback: rollbackBytes, provider: &provider)
                       }
@@ -157,7 +168,7 @@ final class PlainImageBindingInstallationTests: XCTestCase {
     let file = compositionFile()
     file.withUnsafeBytes { fileBytes in
       let image = InspectedImage(
-        entry: 0, notes: ImageNotes(), programHeaders: 64..<120, loaderRecords: nil)
+        entry: 0, notes: ImageNotes(), programHeaders: 64..<176, loaderRecords: nil)
       XCTAssertEqual(
         plainImageBindingRollbackByteCount(image, file: fileBytes, memoryBytes: 4096), 256)
     }
@@ -193,6 +204,7 @@ final class PlainImageBindingInstallationTests: XCTestCase {
   private func installableFile() -> [UInt8] {
     var file = compositionFile() + [UInt8](repeating: 0, count: 4096)
     for i in 0..<8 { file[72 + i] = UInt8(truncatingIfNeeded: UInt64(4096) >> (8 * i)) }
+    for i in 0..<8 { file[128 + i] = UInt8(truncatingIfNeeded: UInt64(4096 + 128) >> (8 * i)) }
     for (at, value) in [(8, UInt64(16)), (16, UInt64(32))] {
       for i in 0..<8 { file[4096 + at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
     }
@@ -217,7 +229,7 @@ final class PlainImageBindingInstallationTests: XCTestCase {
     XCTAssertEqual(compositionWord(memory, 24), 0x5000)
     XCTAssertEqual(compositionWord(memory, 32), 0x6000)
     XCTAssertEqual(compositionWord(memory, 40), 0x1040)
-    XCTAssertEqual(compositionWord(memory, 48), 112)
+    XCTAssertEqual(compositionWord(memory, 48), UInt64(bitPattern: -8))
     XCTAssertEqual(memory[96], 0xa5)
   }
 
@@ -227,5 +239,42 @@ final class PlainImageBindingInstallationTests: XCTestCase {
     XCTAssertFalse(run(
       memory: &memory, provider: &provider, install: true, fileOverride: installableFile()))
     XCTAssertEqual(memory, stagedImage())
+  }
+
+  func testTypedTLSReservationMatchesExactImageAndLateSurplus() throws {
+    let file = compositionFile()
+    try file.withUnsafeBytes { fileBytes in
+      let image = InspectedImage(
+        entry: 0, notes: ImageNotes(), programHeaders: 64..<176, loaderRecords: nil)
+      var layout = try XCTUnwrap(StaticTLSLayout(machine: ElfMachine.x64, threadPointerAlignment: 64))
+      let initial = try XCTUnwrap(reserveInitialImageTLS(image, file: fileBytes, layout: &layout))
+      XCTAssertTrue(initial.hasTemplate)
+      XCTAssertEqual(initial.blockOffset, -8)
+      XCTAssertTrue(imageTLSReservationMatches(initial, image: image, file: fileBytes))
+      XCTAssertTrue(layout.reserveSurplus())
+      let late = try XCTUnwrap(reserveLateImageTLS(image, file: fileBytes, layout: &layout))
+      XCTAssertEqual(late.blockOffset, -16)
+      var noTLSFile = file
+      noTLSFile[120] = 0
+      noTLSFile.withUnsafeBytes { noTLSBytes in
+        XCTAssertFalse(imageTLSReservationMatches(initial, image: image, file: noTLSBytes))
+        if var absentLayout = StaticTLSLayout(machine: ElfMachine.x64, threadPointerAlignment: 64) {
+          let absent = reserveInitialImageTLS(image, file: noTLSBytes, layout: &absentLayout)
+          XCTAssertEqual(absent?.blockOffset, 0)
+          XCTAssertEqual(absent?.hasTemplate, false)
+        } else {
+          XCTFail("x64 TLS layout must accept a 64-byte thread-pointer alignment")
+        }
+      }
+    }
+  }
+
+  func testInstallationRefusesTLSRecordsWithoutTemplate() {
+    var noTLS = installableFile()
+    noTLS[120] = 0
+    var memory = [UInt8](repeating: 0xcc, count: 4096)
+    var provider = CompositionProvider()
+    XCTAssertFalse(run(memory: &memory, provider: &provider, install: true, fileOverride: noTLS))
+    XCTAssertEqual(memory, [UInt8](repeating: 0xcc, count: 4096))
   }
 }
