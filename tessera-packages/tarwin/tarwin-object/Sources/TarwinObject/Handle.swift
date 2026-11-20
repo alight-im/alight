@@ -11,7 +11,7 @@ public func handleIndex(_ value: UInt64) -> UInt32 {
 
 public func objectKindAllocated(_ kind: UInt32) -> Bool {
   return (kind >= TarwinKind.port && kind <= TarwinKind.presence)
-    || (kind >= TarwinKind.interrupt && kind <= TarwinKind.fence)
+    || (kind >= TarwinKind.interrupt && kind <= TarwinKind.performanceSession)
 }
 
 public enum HandleCheck {

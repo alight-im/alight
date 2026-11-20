@@ -28,6 +28,11 @@ public struct ObjectHeader: ~Copyable, Sendable {
   public let kind: UInt32
   public let maximumRights: UInt64
   private let references = Atomic<UInt64>(1)
+  // Counts capability-handle references wherever they currently reside: in a
+  // process table or in transit through the kernel. Kernel references and
+  // non-closeable borrowed names are outside this count. Kill-on-close policy
+  // is triggered by the one-to-zero transition, never by object destruction.
+  private let handleReferences = Atomic<UInt64>(0)
   private let signalBits = Atomic<UInt32>(0)
   private let nameLock = Atomic<UInt32>(0)
   private let nameVersion = Atomic<UInt64>(0)
@@ -75,6 +80,34 @@ public struct ObjectHeader: ~Copyable, Sendable {
     return .alreadyReleased
   }
 
+  /// Add one closeable handle capability. The caller already holds the object
+  /// reference that will accompany it. Saturation fails closed rather than
+  /// wrapping a capability count.
+  public borrowing func retainHandle() -> Bool {
+    var seen = handleReferences.load(ordering: .relaxed)
+    while seen != .max {
+      let update = handleReferences.compareExchange(
+        expected: seen, desired: seen + 1, ordering: .acquiring)
+      if update.exchanged { return true }
+      seen = update.original
+    }
+    return false
+  }
+
+  /// Drop one closeable handle capability. True exactly once, for the
+  /// one-to-zero transition at which job kill-on-close policy must fire.
+  public borrowing func releaseHandle() -> Bool {
+    var seen = handleReferences.load(ordering: .relaxed)
+    while seen != 0 {
+      let update = handleReferences.compareExchange(
+        expected: seen, desired: seen - 1, ordering: .acquiringAndReleasing)
+      if update.exchanged { return seen == 1 }
+      seen = update.original
+    }
+    return false
+  }
+
+  public var handleReferenceCount: UInt64 { handleReferences.load(ordering: .acquiring) }
   public var signals: UInt32 { signalBits.load(ordering: .acquiring) }
   var released: Bool { references.load(ordering: .acquiring) == 0 }
 

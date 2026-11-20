@@ -378,7 +378,8 @@ public struct ProcessExecution: ~Copyable {
     else { return .invalidHandle }
     if handles.contains(selfName) { return .installed(selfName) }
     handles.tighten(to: limits.handlesPerProcess)
-    let result = handles.install(header, rights: TarwinRights.inspect | TarwinRights.setProperty)
+    let result = handles.installCloseableBorrowed(
+      header, rights: TarwinRights.inspect | TarwinRights.setProperty)
     if case .installed(let name) = result { selfName = name }
     return result
   }
@@ -540,12 +541,29 @@ public struct ProcessExecution: ~Copyable {
   /// without sleeping. One worker then waits for operations and read epochs
   /// outside locks before freeing table storage and releasing the address space.
   public mutating func beginCleanup(
-    invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void
+    invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
+    lastHandle: (UInt64, UInt32) -> Void = { _, _ in }
   ) -> Bool {
     guard threadCount == 0, exit != nil, !cleaning, !finished else { return false }
     cleaning = true
-    handles.drain(invalidate: invalidate, retire: retire)
+    handles.drainDetailed(invalidate: invalidate, retire: retire, lastHandle: lastHandle)
     return true
+  }
+  /// Kernel cleanup composition entry: resolve final-close job identities
+  /// through the live job index and apply kill-on-close while the drained
+  /// object reference itself may already be retiring. The caller holds the
+  /// same job-tree lock used for every other ProcessExecution tree operation.
+  public mutating func beginCleanup(
+    tree: borrowing JobTree,
+    invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
+    kick: (ProcessKey) -> Void
+  ) -> Bool {
+    beginCleanup(
+      invalidate: invalidate, retire: retire,
+      lastHandle: { koid, kind in
+        guard kind == TarwinKind.job, let job = tree.key(ofKoid: koid) else { return }
+        tree.lastHandleClosed(job, kick: kick)
+      })
   }
   /// As in stopped(), hold the process observer lock across this call.
   public mutating func finishCleanup(

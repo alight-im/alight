@@ -82,12 +82,20 @@ final class ProcessTests: XCTestCase {
       else { return XCTFail() }
       XCTAssertEqual(grant.rights, 0x500)
       XCTAssertEqual(grant.header, process.header)
+      XCTAssertEqual(process.header.pointee.handleReferenceCount, 0)
       grant.drop { _ in XCTFail() }
+      let kernelMove = process.withHandles(tree: tree) { table in
+        [name].withUnsafeBufferPointer { batch in
+          table.moveForKernel(batch) { _ in XCTFail("borrowed handle moved") }
+        }
+      }
+      XCTAssertEqual(kernelMove, .invalidHandle)
       let closed = process.withHandles(tree: tree) { table in
         XCTAssertEqual(table.count, 1)
         return table.close(name) { _ in XCTFail() }
       }
       XCTAssertEqual(closed, true)
+      XCTAssertEqual(process.header.pointee.handleReferenceCount, 0)
       guard case .installed(let fresh) = process.currentHandle(tree: tree) else { return XCTFail() }
       XCTAssertNotEqual(name, fresh)
       XCTAssertTrue(
@@ -122,6 +130,12 @@ final class ProcessTests: XCTestCase {
       guard case .invalidHandle = process.withHandles(tree: tree, {
         $0.derive(name, rights: 0x700, duplicate: false)
       }) else { return XCTFail() }
+      let kernelMove = process.withHandles(tree: tree) { table in
+        [name].withUnsafeBufferPointer { batch in
+          table.moveForKernel(batch) { _ in XCTFail("permanent handle moved") }
+        }
+      }
+      XCTAssertEqual(kernelMove, .invalidHandle)
       guard case .installed(let same) = process.currentThreadHandle(id, tree: tree)
       else { return XCTFail() }
       XCTAssertEqual(name, same)
@@ -250,10 +264,17 @@ final class ProcessTests: XCTestCase {
       XCTAssertNil(p.withHandles(tree: tree, { $0.count }))
       var names: [UInt64] = []
       var final: [UInt64] = []
+      var lastHandles: [(UInt64, UInt32)] = []
       XCTAssertTrue(
-        p.beginCleanup(invalidate: { names.append($0) }, retire: { final.append($0.pointee.koid) }))
+        p.beginCleanup(
+          invalidate: { names.append($0) },
+          retire: { final.append($0.pointee.koid) },
+          lastHandle: { koid, kind in lastHandles.append((koid, kind)) }))
       XCTAssertEqual(Set(names), Set([replacement, second]))
       XCTAssertEqual(final, [header.pointee.koid])
+      XCTAssertEqual(lastHandles.count, 1)
+      XCTAssertEqual(lastHandles.first?.0, header.pointee.koid)
+      XCTAssertEqual(lastHandles.first?.1, TarwinKind.thread)
       if case .invalidHandle = p.handleReader.pinWithinEpoch(second, kind: 0, need: 0) {
       } else {
         XCTFail("exited table is empty")
@@ -262,6 +283,75 @@ final class ProcessTests: XCTestCase {
       XCTAssertTrue(p.finishCleanup(tree: tree, notify: { _ in }))
     }
   }
+
+  func testExitDrainAppliesKillOnCloseThroughJobTree() {
+    let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 1)
+    let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: 1)
+    let slots = UnsafeMutableBufferPointer<ThreadSlot>.allocate(capacity: 1)
+    let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 2)
+    let objects = UnsafeMutableBufferPointer<ObjectHeader>.allocate(capacity: 2)
+    jobs.initialize(repeating: JobNode())
+    members.initialize(repeating: JobMember())
+    slots.initialize(repeating: ThreadSlot())
+    defer {
+      cells.deinitialize()
+      cells.deallocate()
+      slots.deinitialize()
+      slots.deallocate()
+      members.deinitialize()
+      members.deallocate()
+      jobs.deinitialize()
+      jobs.deallocate()
+      objects.deinitialize()
+      objects.deallocate()
+    }
+    let ids = KoidSource()
+    let root = objects.baseAddress!
+    let processObject = root + 1
+    root.initialize(
+      to: ObjectHeader(source: ids, ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)!)
+    processObject.initialize(
+      to: ObjectHeader(
+        source: ids, ownerJob: root.pointee.koid, kind: TarwinKind.process, maximumRights: 0)!)
+    defer {
+      XCTAssertTrue(processObject.pointee.release() == .destroy)
+      XCTAssertTrue(root.pointee.release() == .destroy)
+    }
+    let limits = JobLimits(
+      processes: 1, threadsPerProcess: 1, handlesPerProcess: 2, footprint: 4096,
+      cpuShare: 10, maxQos: 5, jetsamBand: 3, ioRank: 2, entitlements: .max,
+      denials: 0, killOnClose: true)
+    let tree = JobTree(jobs: jobs, members: members, root: root.pointee, limits: limits)!
+    var process = ProcessExecution(
+      header: .init(processObject), job: tree.root, tree: tree, slots: slots, cells: cells,
+      salt: 44)!
+    let installed = process.withHandles(tree: tree) {
+      $0.install(UnsafePointer(root), rights: 0)
+    }
+    guard let mutation = installed, case .installed(let jobHandle) = mutation else {
+      return XCTFail("root job handle did not install")
+    }
+    XCTAssertEqual(root.pointee.handleReferenceCount, 1)
+    XCTAssertTrue(
+      process.requestExit(TaskExit(.exited, code: 0), tree: tree, stop: { _ in XCTFail() }))
+    XCTAssertEqual(tree.returnGate(process.member), .run)
+    var invalidated: [UInt64] = []
+    var kicked: [ProcessKey] = []
+    XCTAssertTrue(
+      process.beginCleanup(
+        tree: tree,
+        invalidate: { invalidated.append($0) },
+        retire: { _ in XCTFail("the creator reference keeps both objects alive") },
+        kick: { kicked.append($0) }))
+    XCTAssertEqual(invalidated, [jobHandle])
+    XCTAssertEqual(kicked, [process.member])
+    XCTAssertEqual(root.pointee.handleReferenceCount, 0)
+    XCTAssertEqual(
+      tree.returnGate(process.member), .terminate,
+      "draining the final job handle must apply kill-on-close even without Handle.close")
+    XCTAssertTrue(process.finishCleanup(tree: tree, notify: { _ in }))
+  }
+
   func testProcessEntitlementsAreExecutableIntersectedWithJobCeiling() {
     let wanted = TarwinEntitlement.networkClient | TarwinEntitlement.schedulingRealtime
     fixture(entitlements: wanted) { process, tree, _, _ in
