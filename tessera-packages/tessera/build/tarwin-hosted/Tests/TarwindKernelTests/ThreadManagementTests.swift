@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 import TarwinObject
+import TarwinSched
 import TarwinSyscall
 @testable import TarwindKernel
 #if os(Linux)
@@ -118,6 +119,24 @@ final class ThreadManagementTests: XCTestCase {
     charges = kernel.state.lock.withLock { kernel.state.threadMetadataFootprints() }
     XCTAssertEqual(charges[process], bytes)
     XCTAssertNil(charges[peer])
+  }
+
+
+  func testSchedulerSlotMetadataChargesExecutingProcessAndReleasesAtExit() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "scheduler-slot-owner")
+    let victim = try XCTUnwrap(seedThread(kernel, process))
+    let peer = try XCTUnwrap(seedThread(kernel, process))
+    let bytes = UInt64(BootstrapCPU.slotStorageBytes)
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    var charges = kernel.state.lock.withLock { kernel.state.schedulerSlotMetadataFootprints() }
+    XCTAssertEqual(charges[process], 2 * bytes, "each registered thread occupies one slot")
+
+    XCTAssertEqual(call(kernel, process, peer.thread, TarwinCall.threadKill, [victim.handle]).status, 0)
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    charges = kernel.state.lock.withLock { kernel.state.schedulerSlotMetadataFootprints() }
+    XCTAssertEqual(charges[process], bytes, "thread exit removes the scheduler slot charge")
   }
 
   func testThreadIdReturnsObjectKoid() throws {
