@@ -3,9 +3,9 @@ import TarwinLoader
 import XCTest
 
 private func featureSet(_ features: [String]) -> [UInt8] {
-  var bytes = [UInt8(features.count), 0]
+  var bytes = [UInt8(truncatingIfNeeded: features.count), UInt8(truncatingIfNeeded: features.count >> 8)]
   for feature in features {
-    bytes += [UInt8(feature.utf8.count), 0] + Array(feature.utf8)
+    bytes += [UInt8(truncatingIfNeeded: feature.utf8.count), UInt8(truncatingIfNeeded: feature.utf8.count >> 8)] + Array(feature.utf8)
   }
   return bytes
 }
@@ -119,6 +119,47 @@ final class TargetSupportTests: XCTestCase {
     missing.remove(at: 0)
     XCTAssertFalse(admit(baseline: true, features: missing))
     XCTAssertFalse(admit(baseline: true, features: Array(x64Features.reversed())))
+  }
+
+  func testCPUFeatureIntersectionIsCanonicalAndComplete() {
+    func intersect(_ left: [String], _ right: [String], capacity: Int = 256) -> [UInt8]? {
+      let l = featureSet(left), r = featureSet(right)
+      var out = [UInt8](repeating: 0xaa, count: capacity)
+      let written = l.withUnsafeBytes { lp in
+        r.withUnsafeBytes { rp in
+          out.withUnsafeMutableBytes { op in
+            intersectCPUFeatureSets(lp, rp, into: op)
+          }
+        }
+      }
+      return written.map { Array(out.prefix($0)) }
+    }
+    XCTAssertEqual(
+      intersect(["aes", "avx", "sse3"], ["avx", "avx2", "sse3"]),
+      featureSet(["avx", "sse3"]))
+    XCTAssertEqual(intersect([], ["aes"]), featureSet([]))
+    XCTAssertEqual(intersect(["aes"], ["avx"]), featureSet([]))
+    XCTAssertEqual(
+      intersect(["aes", "avx"], ["aaa", "aes", "avx", "zzz"]), featureSet(["aes", "avx"]))
+    XCTAssertNil(intersect(["aes", "avx"], ["avx", "aes"]))
+    XCTAssertNil(intersect(["aes", "avx"], ["aes", "avx"], capacity: 5))
+    XCTAssertNil(intersect(["aes", "avx"], ["aes", "avx"], capacity: 2))
+
+    let long = String(repeating: "x", count: 300)
+    XCTAssertEqual(intersect([long], [long], capacity: 512), featureSet([long]))
+
+    var trailing = featureSet(["aes"])
+    trailing.append(0)
+    let valid = featureSet(["aes"])
+    var rejectedOut = [UInt8](repeating: 0, count: 16)
+    let rejected = trailing.withUnsafeBytes { extra in
+      valid.withUnsafeBytes { good in
+        rejectedOut.withUnsafeMutableBytes { out in
+          intersectCPUFeatureSets(extra, good, into: out)
+        }
+      }
+    }
+    XCTAssertNil(rejected)
   }
 
   func testWrappingViewsAreRejectedBeforeInspection() {
