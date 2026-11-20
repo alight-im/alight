@@ -74,7 +74,7 @@ public func planSuspend(
 // storage fixed during a transaction. A failed transition leaves that device
 // in its previous state. Resume stops on an unavailable provider, retaining
 // the cursor for recovery.
-public struct SleepTransaction {
+public struct SleepTransaction: ~Copyable {
   public let order: UnsafeBufferPointer<Int>
   public internal(set) var asleep: Int = 0
 
