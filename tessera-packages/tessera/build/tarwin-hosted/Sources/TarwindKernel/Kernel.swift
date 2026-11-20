@@ -15,6 +15,7 @@ import TRFSHosted
 import TarwinNet
 import TarwinNetHosted
 import TarwinMM
+import TarwinMMHosted
 
 final class KernelState: @unchecked Sendable {
   let lock = NSLock()
@@ -55,6 +56,15 @@ final class KernelState: @unchecked Sendable {
   var pendingPortDisarms: [(UInt64, UInt64, TarwinIPC.PortOperation)] = []
   var schedulerHeart: SchedulerHeart<HostedSchedulerMachine>
   let waitPropagation: WaitPropagation
+  var memoryPressure: HostMemoryPressure?
+  var pendingHostPressureLevel: HostPressureLevel?
+  var hostPressureLevel: HostPressureLevel = .normal
+  let jetsamLedger: UnsafeMutablePointer<JetsamEventLedger>
+  /// Internal composition seam for the future lifecycle service. Tests may
+  /// observe it; the per-process state remains the kernel-owned record.
+  var pressureNoticeSink: ((UInt64, HostPressureLevel) -> Void)?
+  /// Test-only termination observer. Production nil uses process termination.
+  var pressureTerminationHandler: ((HostedJetsamEvent, TarwindProcessID) -> Void)?
   var worker: HostThread?
   var tick: HostEventToken?
   var exceptionService: HostExceptionPort?
@@ -150,6 +160,8 @@ final class KernelState: @unchecked Sendable {
       bindings: arena.uninitialized(MemoryComposition.Binding.self, count: KernelState.memoryBindingCapacity),
       internalObjects: arena.uninitialized(
         MemoryComposition.InternalObject.self, count: KernelState.memoryBindingCapacity))
+    jetsamLedger = arena.store(JetsamEventLedger(
+      entries: arena.initialized(JetsamEvent(), count: 64)))
     host.bootStage("syscalls")
     host.bootStage("storage")
     dataVolume = try openDataVolume(path: config.diskPath)
@@ -161,6 +173,9 @@ final class KernelState: @unchecked Sendable {
 
   func start() throws {
     host.bootStage("scheduler")
+    memoryPressure = HostMemoryPressure { [weak self] level in
+      self?.noteHostPressure(level)
+    }
     networkWorker.signalSink = { [weak self] koid, bits in
       guard let self, let header = headers.first(where: { $0.pointee.koid == koid }) else { return }
       _ = header.pointee.updateSignals(clear: 7, set: bits & 7)
@@ -193,6 +208,7 @@ final class KernelState: @unchecked Sendable {
           serviceHostedProcessExits()
           serviceNetwork()
           serviceTimers()
+          serviceMemoryPressure()
         }
       } catch {
         host.console("hosted event service failed: \(error)")
@@ -572,6 +588,8 @@ final class KernelState: @unchecked Sendable {
   func shutdown() {
     let (thread, tasks): (HostThread?, [SpawnedTask]) = lock.withLock {
       stopped = true
+      memoryPressure = nil
+      pendingHostPressureLevel = nil
       var found: [ObjectIdentifier: SpawnedTask] = [:]
       for watch in hostedProcessWatches.values {
         found[ObjectIdentifier(watch.task)] = watch.task
