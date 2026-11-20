@@ -43,7 +43,7 @@ final class SystemRootTests: XCTestCase {
                   for word in [cv.w0, cv.w1, cv.w2, cv.w3, cv.w4, cv.w5, cv.w6, cv.w7] {
                     withUnsafeBytes(of: word.littleEndian) { domain.append(contentsOf: $0) }
                   }
-                  XCTAssertEqual(domain.withUnsafeBytes { authenticated(sig, b, $0, h, w, chainWork: cw) },
+                  XCTAssertEqual(domain.withUnsafeBytes { authenticated(sig, b, $0, h, w, chainWork: cw, at: 1_795_268_738) },
                     signed, file: file, line: line)
                   let p = policy(debug: debug)
                   let verified = authorizeQEMUSystemRoot(archive: a, signature: sig, enrollment: b,

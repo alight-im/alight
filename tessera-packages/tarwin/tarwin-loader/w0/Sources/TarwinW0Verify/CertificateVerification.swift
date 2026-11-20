@@ -65,13 +65,14 @@ private func leafKeyMatches(
   }
 }
 
-/// Validate a pinned TSG1 chain and bind both leaf public keys to the raw keys
-/// in the QEMU enrollment. `chainWork` is partitioned into four disjoint
+/// Validate a pinned TSG1 chain at trusted Unix time `at` and bind both leaf
+/// public keys to the raw keys in the QEMU enrollment. Developer leaf validity
+/// is capped at 182 days. `chainWork` is partitioned into four disjoint
 /// chain-length scratch extents and must be disjoint from all inputs.
 func validatePinnedCertificateChain(
   _ chainBytes: UnsafeRawBufferPointer, enrollment: UnsafeRawBufferPointer,
   chainWork: UnsafeMutableRawBufferPointer,
-  polynomials: UnsafeMutableBufferPointer<Int32>
+  polynomials: UnsafeMutableBufferPointer<Int32>, at: Int64
 ) -> Bool {
   let n = chainBytes.count
   guard enrollment.count == 2036, n > 0, chainWork.count >= 4 * n else { return false }
@@ -81,7 +82,7 @@ func validatePinnedCertificateChain(
   let workB = UnsafeMutableRawBufferPointer(rebasing: chainWork[(3 * n)..<(4 * n)])
   guard validateCertificateChainSignatures(
     chainBytes, ed25519LeafSubject: edSubject, mldsa65LeafSubject: mlSubject,
-    workA: workA, workB: workB,
+    workA: workA, workB: workB, at: at,
     verify: { obligation in verifyCertificateSignature(obligation, work: polynomials) })
   else { return false }
   return leafKeyMatches(

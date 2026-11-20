@@ -99,7 +99,7 @@ private func verifyUserArchive(
   message: UnsafeMutableRawBufferPointer,
   chainWork: UnsafeMutableRawBufferPointer, profile: UserArchiveProfile
 ) -> (bootSet: W1BootSet, configuration: Range<Int>)? {
-  guard policy.debugEmulator, imagePage(policy.machine) != 0, let utc = policy.trustedUTC,
+  guard policy.debugEmulator, imagePage(policy.machine) != 0, let utc = policy.trustedUTC, utc <= UInt64(Int64.max),
     validPin(systemEnrollment, utc: utc), contract.uuid.count == 16,
     contract.textSHA256.count == 32, !contract.symbol.isEmpty,
     let (kernel, conf) = authorizedKernel(
@@ -119,7 +119,7 @@ private func verifyUserArchive(
         train: policy.train, tir: policy.tir, addressLimit: policy.addressLimit, scratch: hashes),
       authenticatedImage(
         bytes, layout.image, enrollment: systemEnrollment, hashes: hashes,
-        polynomials: polynomials, message: message, chainWork: chainWork)
+        polynomials: polynomials, message: message, chainWork: chainWork, at: Int64(utc))
     else { return nil }
     return W1UserMember(bytes: bytes, range: range, layout: layout)
   }
