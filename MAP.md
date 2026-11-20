@@ -1,0 +1,23 @@
+# Map of Tessera
+
+What this mirror of the Tessera monorepo holds. The monorepo lives in Cairn;
+this mirror publishes the folders in `GITHUB_MIRROR_ALLOW_LIST.txt`.
+
+| Folder | Holds |
+| --- | --- |
+| [`apps/`](apps/MAP.md) | KCode (the KiOS Xcode) and Kira Live |
+| [`infrastructure/`](infrastructure/MAP.md) | Cairn (`cairn-swift`), the version control and review server this repository lives in, and MeshScale, the WireGuard mesh |
+| [`kios/`](kios/MAP.md) | `KCompression`, Apple's Compression framework for Linux and Windows |
+| [`kira-packages/`](kira-packages/MAP.md) | Kira libraries: UI, layout, rendering, the database, IPC, the AI SDK, the system packages |
+| [`languages/`](languages/MAP.md) | The Kira Language Framework (KLF) and the languages hosted on it: Kira, KArc |
+| [`swift-packages/`](swift-packages/MAP.md) | Swift libraries: the AI SDK, ModelBoard, ChatGPT subscriptions, KwiftDB, Kten, KwiftLog |
+| [`tessera-packages/`](tessera-packages/MAP.md) | Tessera OS itself: the kernel build, services, drivers, command-line tools and system apps, as Kira packages |
+
+Files at the top:
+
+- `.github/workflows/`: CI — `ci.yml` builds and tests the Swift packages a push
+  dirties (`.github/scripts/detect_dirty.swift` walks the local package graph);
+  `release.yml` makes a tagged binary release of one package on demand.
+- `AGENTS.md`: rules for every agent working here.
+- `README.md`: what is here and how to build it.
+- `GITHUB_MIRROR_ALLOW_LIST.txt`: what this mirror publishes.
