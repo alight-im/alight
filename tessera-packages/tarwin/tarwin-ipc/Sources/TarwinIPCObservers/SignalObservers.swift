@@ -17,7 +17,7 @@ public struct SignalRingArmResult: Equatable {
 
 /// The registry pins the port under its lock, or returns nil for a dead
 /// KOID. Wake and port-side callbacks enqueue work, never re-enter locks.
-public protocol SignalPorts {
+public protocol SignalPorts: ~Copyable {
   mutating func withPort<R>(_ id: UInt64, _ body: (inout CompletionPort) -> R) -> R?
   mutating func wake(port: UInt64, count: Int)
 }
@@ -63,7 +63,7 @@ public struct SignalObservers: ~Copyable {
 
   /// Under the caller's table writer lock as well as the observer lock:
   /// a close/move cannot slip between validation and port registration.
-  public mutating func arm<P: SignalPorts>(
+  public mutating func arm<P: SignalPorts & ~Copyable>(
     process: UInt64, source: UInt64, mask: UInt32, mode: SignalWaitMode,
     destination: UInt64, key: UInt64, table: borrowing HandleTable, at now: UInt64, ports: inout P
   ) -> SignalArmResult {
@@ -190,7 +190,7 @@ public struct SignalObservers: ~Copyable {
     }
   }
 
-  private mutating func evaluate<P: SignalPorts>(
+  private mutating func evaluate<P: SignalPorts & ~Copyable>(
     _ i: Int, signals: UInt32, now: UInt64, ports: inout P
   ) -> Bool {
     let s = slots[i]
@@ -226,7 +226,7 @@ public struct SignalObservers: ~Copyable {
     return remains == true
   }
 
-  public mutating func changed<P: SignalPorts>(at now: UInt64, ports: inout P) {
+  public mutating func changed<P: SignalPorts & ~Copyable>(at now: UInt64, ports: inout P) {
     let signals = object.pointee.signals
     var i = first
     var prev = -1
@@ -254,7 +254,7 @@ public struct SignalObservers: ~Copyable {
 
   /// After dequeuing MORE or acknowledging it on the completion ring, run
   /// the scheduled callback outside the port lock, under the object lock.
-  public mutating func consumed<P: SignalPorts>(
+  public mutating func consumed<P: SignalPorts & ~Copyable>(
     _ op: PortOperation, port: UInt64, at now: UInt64, ports: inout P
   ) {
     guard let (i, prev) = find(op, port: port) else { return }
@@ -263,7 +263,7 @@ public struct SignalObservers: ~Copyable {
     }
   }
 
-  public mutating func cancelled<P: SignalPorts>(
+  public mutating func cancelled<P: SignalPorts & ~Copyable>(
     _ op: PortOperation, port: UInt64, at now: UInt64, ports: inout P
   ) {
     guard let (i, prev) = find(op, port: port) else { return }
@@ -280,7 +280,7 @@ public struct SignalObservers: ~Copyable {
   }
 
   /// Called before the source header or its observer storage can be reclaimed.
-  public mutating func destroy<P: SignalPorts>(at now: UInt64, ports: inout P) {
+  public mutating func destroy<P: SignalPorts & ~Copyable>(at now: UInt64, ports: inout P) {
     while first >= 0 {
       let s = slots[first]
       if let result = ports.withPort(

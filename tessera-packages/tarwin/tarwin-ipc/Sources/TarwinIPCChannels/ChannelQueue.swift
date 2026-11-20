@@ -165,7 +165,7 @@ public struct ChannelQueue: ~Copyable {
   /// ordinary write, transferable handles are consumed even when the write
   /// fails; AccessDenied or an invalid handle list is preflighted before any
   /// handle moves.
-  public mutating func writeCopyOnWrite<Transfers: ChannelPageTransfers>(
+  public mutating func writeCopyOnWrite<Transfers: ChannelPageTransfers & ~Copyable>(
     address: UInt64, byteCount: Int, names: UnsafeBufferPointer<UInt64>,
     transfers: inout Transfers, from table: inout HandleTable,
     invalidate: (UInt64) -> Void,
@@ -242,7 +242,7 @@ public struct ChannelQueue: ~Copyable {
   /// are installed so a snapshot failure cannot strand those handles in the
   /// receiver. Correct composition pins both output memory and the snapshot,
   /// making that failure an invariant violation rather than a user race.
-  public mutating func read<Transfers: ChannelPageTransfers>(
+  public mutating func read<Transfers: ChannelPageTransfers & ~Copyable>(
     into bytes: UnsafeMutableRawBufferPointer,
     names: UnsafeMutableBufferPointer<UInt64>, to table: inout HandleTable,
     size: inout ChannelSize, transfers: inout Transfers
@@ -304,7 +304,7 @@ public struct ChannelQueue: ~Copyable {
 
   /// Destroy every unread message. Copy-on-write captures are released with
   /// the same exactly-once ownership as a successful read.
-  public mutating func closeReceiver<Transfers: ChannelPageTransfers>(
+  public mutating func closeReceiver<Transfers: ChannelPageTransfers & ~Copyable>(
     transfers: inout Transfers, retire: (UnsafePointer<ObjectHeader>) -> Void
   ) {
     receiverClosed = true

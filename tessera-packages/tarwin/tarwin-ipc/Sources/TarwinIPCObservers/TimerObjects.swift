@@ -66,7 +66,7 @@ public struct TimerTable: ~Copyable {
   /// port completions became deliverable. Cancellation packets obey the same
   /// work-pool rule as successful completions; dropping the returned count
   /// would leave a sleeping Port.wait thread behind a readable packet.
-  private mutating func completeCancellation<P: SignalPorts>(
+  private mutating func completeCancellation<P: SignalPorts & ~Copyable>(
     _ port: UInt64, _ operation: PortOperation, at now: UInt64, ports: inout P
   ) {
     if let result = ports.withPort(
@@ -78,7 +78,7 @@ public struct TimerTable: ~Copyable {
   }
 
   /// Object destruction: cancel any pending arming and free the slot.
-  public mutating func unregister<P: SignalPorts>(_ object: UInt64, at now: UInt64, ports: inout P) {
+  public mutating func unregister<P: SignalPorts & ~Copyable>(_ object: UInt64, at now: UInt64, ports: inout P) {
     guard let i = index(of: object) else { return }
     if let (port, op) = disarm(i) {
       completeCancellation(port, op, at: now, ports: &ports)
@@ -93,7 +93,7 @@ public struct TimerTable: ~Copyable {
   /// carried it. The caller holds that port's lock and passes its queue
   /// directly. Validation of the timer handle, replacement cancellation and
   /// capacity reservation otherwise exactly match Timer.set.
-  public mutating func armInPort<P: SignalPorts>(
+  public mutating func armInPort<P: SignalPorts & ~Copyable>(
     process: UInt64, source: UInt64, first: UInt64, period: UInt64, wake: Bool,
     wakeEntitled: Bool, key: UInt64, table: borrowing HandleTable,
     at now: UInt64, port: UInt64, queue: inout CompletionPort, ports: inout P
@@ -133,7 +133,7 @@ public struct TimerTable: ~Copyable {
   /// lock. Re-arming replaces a pending arming; the replaced operation still
   /// completes, with Cancelled, because every submission is owed exactly one
   /// completion.
-  public mutating func arm<P: SignalPorts>(
+  public mutating func arm<P: SignalPorts & ~Copyable>(
     process: UInt64, source: UInt64, first: UInt64, period: UInt64, wake: Bool,
     wakeEntitled: Bool, destination: UInt64, key: UInt64, table: borrowing HandleTable,
     at now: UInt64, ports: inout P
@@ -176,7 +176,7 @@ public struct TimerTable: ~Copyable {
 
   /// Cancel any pending arming, delivering the Cancelled completion it is
   /// owed. True when there was something to cancel.
-  public mutating func cancel<P: SignalPorts>(_ object: UInt64, at now: UInt64, ports: inout P) -> Bool? {
+  public mutating func cancel<P: SignalPorts & ~Copyable>(_ object: UInt64, at now: UInt64, ports: inout P) -> Bool? {
     guard let i = index(of: object) else { return nil }
     guard let (port, op) = disarm(i) else { return false }
     completeCancellation(port, op, at: now, ports: &ports)
@@ -189,7 +189,7 @@ public struct TimerTable: ~Copyable {
   /// consumer last had a chance to read; while that packet stays unread the
   /// expirations keep counting instead of overwriting it. Slack only permits
   /// coalescing; firing at the exact instant is always conformant.
-  public mutating func fireDue<P: SignalPorts>(_ now: UInt64, ports: inout P) {
+  public mutating func fireDue<P: SignalPorts & ~Copyable>(_ now: UInt64, ports: inout P) {
     for i in slots.indices {
       guard slots[i].object != 0, let op = slots[i].operation, slots[i].next <= now else { continue }
       let port = slots[i].port
