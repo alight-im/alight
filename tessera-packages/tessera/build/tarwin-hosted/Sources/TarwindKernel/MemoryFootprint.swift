@@ -358,6 +358,46 @@ extension KernelState {
     return totals
   }
 
+  /// A live job node's storage is sustained by everything that keeps the
+  /// registration alive: user handles or IPC transit reach the object, and
+  /// member processes (including descendants' members) hold the tree node
+  /// open even after every handle closes. The honest family is the union of
+  /// both. A sole live process family owns the node; sharing, transit, dead
+  /// members, or no live family makes it external. The root job is boot
+  /// infrastructure and is never charged to a process.
+  func jobNodeMetadataFootprints() -> [TarwindProcessID: UInt64] {
+    var totals: [TarwindProcessID: UInt64] = [:]
+    let bytes = UInt64(MemoryLayout<JobNode>.stride)
+    jobTree.pointee.forEachJob { key in
+      guard key != jobTree.pointee.root else { return }
+      var family = Set<TarwindProcessID?>()
+      if let header = headers.first(where: {
+        $0.pointee.kind == TarwinKind.job && $0.pointee.koid == key.id
+      }) {
+        for (process, record) in processes
+        where record.handleReader.containsObject(UnsafePointer(header)) {
+          family.insert(process)
+        }
+        if externallyQueued(UnsafePointer(header)) { family.insert(nil) }
+      } else {
+        family.insert(nil)
+      }
+      jobTree.pointee.visitMembers(of: key) { member in
+        if let process = processObjects[member.id], processes[process] != nil {
+          family.insert(process)
+        } else {
+          family.insert(nil)
+        }
+      }
+      guard !family.isEmpty else { family.insert(nil); return }
+      guard family.count == 1, let owner = family.first.flatMap({ $0 }) else { return }
+      var total = totals[owner] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[owner] = total
+    }
+    return totals
+  }
+
   /// Every pending continuation occupies exactly one queue sleeper slot.
   /// That slot belongs to the process whose syscall is blocked; the wait key,
   /// object, port or donation target does not control its lifetime.
@@ -389,6 +429,11 @@ extension KernelState {
 
   func fixedMetadataFootprints() -> [TarwindProcessID: UInt64] {
     var totals = handleMetadataFootprints()
+    for (process, bytes) in jobNodeMetadataFootprints() {
+      var total = totals[process] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[process] = total
+    }
     for (process, bytes) in waitSleeperMetadataFootprints() {
       var total = totals[process] ?? 0
       addFootprintBytes(bytes, to: &total)

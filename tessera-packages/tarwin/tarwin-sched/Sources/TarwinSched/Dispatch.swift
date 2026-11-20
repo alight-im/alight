@@ -34,9 +34,9 @@ public struct DispatchKey {
 
   public func starvationWait(_ now: UInt64) -> UInt64 {
     let bound = starvationBound(qos)
-    if bound == 0 || now < readySince || now - readySince < bound { return 0 }
-    // Oldest violated bound first. Nonzero includes an exact-bound wait.
-    return now - readySince - bound + 1
+    if bound == 0 || now < readySince || now - readySince <= bound { return 0 }
+    // Oldest strictly violated bound first.
+    return now - readySince - bound
   }
 
   public init(
