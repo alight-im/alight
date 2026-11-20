@@ -17,6 +17,7 @@ private func trapFrameAccepted(_ bytes: UnsafeMutableRawBufferPointer) -> Bool {
   base.storeBytes(of: UInt64(0x1000), toByteOffset: ArmTrapLayout.sp, as: UInt64.self)
   base.storeBytes(of: UInt64(0x2000), toByteOffset: ArmTrapLayout.elr, as: UInt64.self)
   base.storeBytes(of: (UInt64(0x15) << 26) | 0x42, toByteOffset: ArmTrapLayout.esr, as: UInt64.self)
+  base.storeBytes(of: UInt64(0xdead_beef), toByteOffset: ArmTrapLayout.faultAddress, as: UInt64.self)
   base.storeBytes(of: UInt64(0xfeed), toByteOffset: ArmTrapLayout.tpidr, as: UInt64.self)
   base.storeBytes(of: UInt64(0x1122_3344_5566_7788), toByteOffset: ArmTrapLayout.vectors, as: UInt64.self)
 
@@ -30,6 +31,7 @@ private func trapFrameAccepted(_ bytes: UnsafeMutableRawBufferPointer) -> Bool {
   let sp = view.stackPointer
   let elr = view.exceptionLink
   let syndrome = view.exceptionSyndrome
+  let faultAddress = view.faultAddress
   let threadPointer = view.userThreadPointer
   let vector0 = view.vectorHalf(0)
   let vector63 = view.vectorHalf(63)
@@ -43,6 +45,7 @@ private func trapFrameAccepted(_ bytes: UnsafeMutableRawBufferPointer) -> Bool {
   #expect(elr == 0x2000)
   #expect(syndrome.exceptionClass == ArmExceptionClass.svc64)
   #expect(syndrome.immediate16 == 0x42)
+  #expect(faultAddress == 0xdead_beef)
   #expect(threadPointer == 0xfeed)
   #expect(vector0 == 0x1122_3344_5566_7788)
   #expect(vector63 == 0)
@@ -64,6 +67,12 @@ private func trapFrameAccepted(_ bytes: UnsafeMutableRawBufferPointer) -> Bool {
   let kernelResumable = view.canResumeUser
   #expect(!kernelResumable)
 
+  let architecturalOnly = UnsafeMutableRawBufferPointer(start: base, count: ArmTrapLayout.size)
+  if case .some(let partial) = ArmTrapFrame(bytes: architecturalOnly) {
+    #expect(partial.faultAddress == nil)
+  } else {
+    Issue.record("architectural-state-sized trap frame was rejected")
+  }
   let short = UnsafeMutableRawBufferPointer(start: base, count: ArmTrapLayout.size - 1)
   #expect(!trapFrameAccepted(short))
   let unaligned = UnsafeMutableRawBufferPointer(start: base + 1, count: ArmTrapLayout.size)

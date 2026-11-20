@@ -1,12 +1,13 @@
-/// Execution context selected by TIR heap flags. AnyContext allocation never
-/// sleeps and fails immediately when no memory is available.
-public enum KernelAllocationContext {
-  case anyContext
-  case sleepable
+/// Execution context selected by kernel allocation flags. AnyContext
+/// allocation never sleeps and fails immediately when no memory is available.
+public enum KernelAllocationContext: UInt8, Equatable, Sendable {
+  case sleepable = 0
+  case anyContext = 1
 }
 
-/// Validated scalar parts of a kernel allocation. The TIR typeid and exact
-/// object layout stay with the compiler and allocator implementation.
+/// Validated scalar parts of a kernel allocation. The Embedded Swift type
+/// identity and exact object layout stay with the compiler and allocator
+/// implementation.
 public struct KernelAllocationRequest {
   public let size: UInt64
   public let alignment: UInt64
@@ -22,26 +23,74 @@ public struct KernelAllocationRequest {
   }
 }
 
-/// The allocator interface consumed by TIR kernel-profile lowering. The
-/// implementation lives in tarwin-mm; kcore defines the contract so no kernel
-/// subsystem creates a private allocation vocabulary. Returned pointers are
+/// The allocator entry-point contract of Tarwin §14.1. The implementation
+/// lives in tarwin-mm; kcore defines the exact vocabulary so no kernel
+/// subsystem creates a private allocation interface. Returned pointers are
 /// zero-filled, type-isolated allocations and remain owned by the allocator
-/// protocol implementation until free.
+/// implementation until `free` or the final reference release destroys them.
+///
+/// `type` is the compile-time identity of the allocated Swift type. `flags`
+/// is not caller-controlled data beyond the two §14.5 execution contexts:
+/// `sleepable` may wait for reclamation, while `anyContext` is legal with
+/// interrupts disabled or spinlocks held and must fail rather than sleep.
 public protocol KernelAllocator {
-  mutating func allocate(_ request: KernelAllocationRequest) -> UnsafeMutableRawPointer?
+  mutating func allocate(
+    size: UInt64, alignment: UInt64, type: UInt64, flags: KernelAllocationContext
+  ) -> UnsafeMutableRawPointer?
+
   mutating func allocateCounted(
-    _ request: KernelAllocationRequest, descriptor: UnsafeRawPointer
+    size: UInt64, alignment: UInt64, descriptor: UnsafeRawPointer, type: UInt64,
+    flags: KernelAllocationContext
   ) -> UnsafeMutableRawPointer?
+
   mutating func allocateUnique(
-    _ request: KernelAllocationRequest, descriptor: UnsafeRawPointer
+    size: UInt64, alignment: UInt64, descriptor: UnsafeRawPointer, type: UInt64,
+    flags: KernelAllocationContext
   ) -> UnsafeMutableRawPointer?
+
   mutating func reallocate(
-    _ pointer: UnsafeMutableRawPointer, size: UInt64, alignment: UInt64
+    _ pointer: UnsafeMutableRawPointer, size: UInt64, alignment: UInt64,
+    flags: KernelAllocationContext
   ) -> UnsafeMutableRawPointer?
+
+  /// Raw free, and destruction of unique and counted objects whose lifetime
+  /// has already reached its end through the reference operations below.
   mutating func free(_ pointer: UnsafeMutableRawPointer)
+
   mutating func retain(_ pointer: UnsafeMutableRawPointer)
   mutating func release(_ pointer: UnsafeMutableRawPointer)
+
+  /// Create, load and release a weak-reference token. `weakLoad` either
+  /// resurrects a strong reference to a still-live object or returns nil;
+  /// the token itself is released only through `weakRelease`.
   mutating func weakNew(_ pointer: UnsafeMutableRawPointer) -> UnsafeMutableRawPointer?
   mutating func weakLoad(_ token: UnsafeMutableRawPointer) -> UnsafeMutableRawPointer?
   mutating func weakRelease(_ token: UnsafeMutableRawPointer)
+}
+
+extension KernelAllocator {
+  /// Request-object spelling used by fixed-size kernel collections. It is a
+  /// forwarding convenience, not a second allocation contract: implementations
+  /// only write the §14.1 entry points above.
+  public mutating func allocate(_ request: KernelAllocationRequest) -> UnsafeMutableRawPointer? {
+    allocate(
+      size: request.size, alignment: request.alignment, type: request.type,
+      flags: request.context)
+  }
+
+  public mutating func allocateCounted(
+    _ request: KernelAllocationRequest, descriptor: UnsafeRawPointer
+  ) -> UnsafeMutableRawPointer? {
+    allocateCounted(
+      size: request.size, alignment: request.alignment, descriptor: descriptor,
+      type: request.type, flags: request.context)
+  }
+
+  public mutating func allocateUnique(
+    _ request: KernelAllocationRequest, descriptor: UnsafeRawPointer
+  ) -> UnsafeMutableRawPointer? {
+    allocateUnique(
+      size: request.size, alignment: request.alignment, descriptor: descriptor,
+      type: request.type, flags: request.context)
+  }
 }

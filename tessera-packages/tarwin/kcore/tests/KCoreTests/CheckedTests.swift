@@ -46,4 +46,22 @@ import Testing
   guard var small = ContextIDSpace(bits: storage, capacity: 4) else { return }
   while let id = small.allocate() { ids.append(id) }
   #expect(ids == [0, 1, 2, 3])
+
+  // A 16-bit aarch64/rv64 ASID space has 65,536 identities, one more than
+  // UInt16.max; the space capacity therefore cannot itself be a UInt16.
+  let wideStorage = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1024)
+  defer { wideStorage.deallocate() }
+  guard var wide = ContextIDSpace(bits: wideStorage, capacity: 65536) else {
+    Issue.record("16-bit identity space rejected")
+    return
+  }
+  var seen = 0
+  var last: UInt16?
+  while let id = wide.allocate() {
+    seen += 1
+    last = id
+  }
+  #expect(seen == 65536)
+  #expect(last == UInt16.max)
+  #expect(wide.activeCount == 65536)
 }

@@ -43,6 +43,27 @@ public struct KernelAtomicUInt32: ~Copyable, @unchecked Sendable {
     return (Bool(won), UInt32(old))
   }
 
+  /// Strong compare-and-exchange with acq_rel success ordering and acquire
+  /// failure ordering. It publishes and acquires ownership in one transition.
+  public borrowing func compareExchangeAcqRel(
+    expected: UInt32, desired: UInt32
+  ) -> (exchanged: Bool, original: UInt32) {
+    let (old, won) = Builtin.cmpxchg_acqrel_acquire_Int32(
+      rawAddress(), expected._value, desired._value)
+    return (Bool(won), UInt32(old))
+  }
+
+  /// Strong compare-and-exchange with the architecture's total seq-cst order.
+  /// Use this for state machines whose ordering cannot be decomposed safely
+  /// into one-way acquire or release edges.
+  public borrowing func compareExchangeSeqCst(
+    expected: UInt32, desired: UInt32
+  ) -> (exchanged: Bool, original: UInt32) {
+    let (old, won) = Builtin.cmpxchg_seqcst_seqcst_Int32(
+      rawAddress(), expected._value, desired._value)
+    return (Bool(won), UInt32(old))
+  }
+
   public borrowing func wrappingAddAcquire(_ operand: UInt32) -> (oldValue: UInt32, newValue: UInt32) {
     let old = UInt32(Builtin.atomicrmw_add_acquire_Int32(rawAddress(), operand._value))
     return (old, old &+ operand)
@@ -51,6 +72,26 @@ public struct KernelAtomicUInt32: ~Copyable, @unchecked Sendable {
   public borrowing func wrappingAddRelease(_ operand: UInt32) -> (oldValue: UInt32, newValue: UInt32) {
     let old = UInt32(Builtin.atomicrmw_add_release_Int32(rawAddress(), operand._value))
     return (old, old &+ operand)
+  }
+
+  public borrowing func wrappingSubAcqRel(_ operand: UInt32) -> (oldValue: UInt32, newValue: UInt32) {
+    let old = UInt32(Builtin.atomicrmw_sub_acqrel_Int32(rawAddress(), operand._value))
+    return (old, old &- operand)
+  }
+
+  public borrowing func bitwiseAndAcqRel(_ operand: UInt32) -> (oldValue: UInt32, newValue: UInt32) {
+    let old = UInt32(Builtin.atomicrmw_and_acqrel_Int32(rawAddress(), operand._value))
+    return (old, old & operand)
+  }
+
+  public borrowing func bitwiseOrAcqRel(_ operand: UInt32) -> (oldValue: UInt32, newValue: UInt32) {
+    let old = UInt32(Builtin.atomicrmw_or_acqrel_Int32(rawAddress(), operand._value))
+    return (old, old | operand)
+  }
+
+  public borrowing func bitwiseXorAcqRel(_ operand: UInt32) -> (oldValue: UInt32, newValue: UInt32) {
+    let old = UInt32(Builtin.atomicrmw_xor_acqrel_Int32(rawAddress(), operand._value))
+    return (old, old ^ operand)
   }
 }
 
@@ -96,6 +137,25 @@ public struct KernelAtomicUInt64: ~Copyable, @unchecked Sendable {
     return (Bool(won), UInt64(old))
   }
 
+  /// Strong compare-and-exchange with acq_rel success ordering and acquire
+  /// failure ordering. It publishes and acquires ownership in one transition.
+  public borrowing func compareExchangeAcqRel(
+    expected: UInt64, desired: UInt64
+  ) -> (exchanged: Bool, original: UInt64) {
+    let (old, won) = Builtin.cmpxchg_acqrel_acquire_Int64(
+      rawAddress(), expected._value, desired._value)
+    return (Bool(won), UInt64(old))
+  }
+
+  /// Strong compare-and-exchange with the architecture's total seq-cst order.
+  public borrowing func compareExchangeSeqCst(
+    expected: UInt64, desired: UInt64
+  ) -> (exchanged: Bool, original: UInt64) {
+    let (old, won) = Builtin.cmpxchg_seqcst_seqcst_Int64(
+      rawAddress(), expected._value, desired._value)
+    return (Bool(won), UInt64(old))
+  }
+
   public borrowing func wrappingAddAcquire(_ operand: UInt64) -> (oldValue: UInt64, newValue: UInt64) {
     let old = UInt64(Builtin.atomicrmw_add_acquire_Int64(rawAddress(), operand._value))
     return (old, old &+ operand)
@@ -104,5 +164,25 @@ public struct KernelAtomicUInt64: ~Copyable, @unchecked Sendable {
   public borrowing func wrappingAddRelease(_ operand: UInt64) -> (oldValue: UInt64, newValue: UInt64) {
     let old = UInt64(Builtin.atomicrmw_add_release_Int64(rawAddress(), operand._value))
     return (old, old &+ operand)
+  }
+
+  public borrowing func wrappingSubAcqRel(_ operand: UInt64) -> (oldValue: UInt64, newValue: UInt64) {
+    let old = UInt64(Builtin.atomicrmw_sub_acqrel_Int64(rawAddress(), operand._value))
+    return (old, old &- operand)
+  }
+
+  public borrowing func bitwiseAndAcqRel(_ operand: UInt64) -> (oldValue: UInt64, newValue: UInt64) {
+    let old = UInt64(Builtin.atomicrmw_and_acqrel_Int64(rawAddress(), operand._value))
+    return (old, old & operand)
+  }
+
+  public borrowing func bitwiseOrAcqRel(_ operand: UInt64) -> (oldValue: UInt64, newValue: UInt64) {
+    let old = UInt64(Builtin.atomicrmw_or_acqrel_Int64(rawAddress(), operand._value))
+    return (old, old | operand)
+  }
+
+  public borrowing func bitwiseXorAcqRel(_ operand: UInt64) -> (oldValue: UInt64, newValue: UInt64) {
+    let old = UInt64(Builtin.atomicrmw_xor_acqrel_Int64(rawAddress(), operand._value))
+    return (old, old ^ operand)
   }
 }

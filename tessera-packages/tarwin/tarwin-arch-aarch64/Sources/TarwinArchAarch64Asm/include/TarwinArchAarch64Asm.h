@@ -71,6 +71,19 @@ uint64_t tarwin_aarch64_icc_read_sre_el2(void);
 void tarwin_aarch64_icc_write_sre_el2(uint64_t value);
 void tarwin_aarch64_icc_write_ctlr_el1(uint64_t value);
 
+/* Volatile memory-mapped I/O.  Each width is exactly one architected access;
+ * the primitives carry system-domain ordering barriers at their boundaries. */
+uint8_t tarwin_aarch64_mmio_load8(uint64_t address);
+uint16_t tarwin_aarch64_mmio_load16(uint64_t address);
+uint32_t tarwin_aarch64_mmio_load32(uint64_t address);
+uint64_t tarwin_aarch64_mmio_load64(uint64_t address);
+void tarwin_aarch64_mmio_store8(uint64_t address, uint8_t value);
+void tarwin_aarch64_mmio_store16(uint64_t address, uint16_t value);
+void tarwin_aarch64_mmio_store32(uint64_t address, uint32_t value);
+void tarwin_aarch64_mmio_store64(uint64_t address, uint64_t value);
+void tarwin_aarch64_mmio_order(void);
+void tarwin_aarch64_mmio_sync(void);
+
 /* Scheduler and spin-wait hints. */
 void tarwin_aarch64_wfi(void);
 void tarwin_aarch64_sev(void);

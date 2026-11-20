@@ -48,13 +48,15 @@
   public func armCounterFrequency() -> UInt64 { readCNTFRQ() }
   public func armVirtualCounter() -> UInt64 { readCNTVCT() }
 
-  /// Fill at least twelve words in the exact order consumed by
+  /// Fill at least seventeen words in the exact order consumed by
   /// `ArmProcessorFeatures`.  The caller owns pinned writable kernel memory;
   /// the primitive performs no allocation and never treats input as a pointer.
+  /// Seventeen words are mandatory because feature admission includes the
+  /// optional PFR2/ZFR0/SMFR0/MMFR3/MMFR4 evidence as zero when absent.
   @unsafe public func armReadProcessorIDRegisters(
     into words: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool {
-    guard words.count >= 12, let base = words.baseAddress,
+    guard words.count >= 17, let base = words.baseAddress,
       UInt(bitPattern: base) & 7 == 0
     else { return false }
     readIDRegisters(UInt64(UInt(bitPattern: base)))
