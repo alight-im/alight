@@ -54,12 +54,171 @@ private func detachRequest(domain: UInt32, endpoint: UInt32, reserved: UInt8 = 0
   var request = iommuRequest(
     2,
     [(4, UInt64(domain), 4), (8, UInt64(endpoint), 4)],
-    length: 16)
+    length: 20)
   request[12] = reserved
   return request
 }
 
 private func exists(_ endpoint: UInt32) -> Bool { endpoint == 8 || endpoint == 9 }
+
+private func probeRequest(endpoint: UInt32, reservedByte: UInt8 = 0) -> [UInt8] {
+  var request = [UInt8](repeating: 0, count: 72)
+  request[0] = 5
+  for index in 0..<4 {
+    request[4 + index] = UInt8(truncatingIfNeeded: endpoint >> UInt32(index * 8))
+  }
+  request[8] = reservedByte
+  return request
+}
+
+private func expectedReservedProperty(subtype: UInt8, start: UInt64, end: UInt64) -> [UInt8] {
+  var bytes: [UInt8] = [1, 0, 20, 0, subtype, 0, 0, 0]
+  for index in 0..<8 {
+    bytes.append(UInt8(truncatingIfNeeded: start >> UInt64(index * 8)))
+  }
+  for index in 0..<8 {
+    bytes.append(UInt8(truncatingIfNeeded: end >> UInt64(index * 8)))
+  }
+  return bytes
+}
+
+@Test func virtioIommuProbePublishesCanonicalReservedMemoryProperties() throws {
+  let machine = iommuMachine()
+  let reserved = try #require(
+    VirtioIommuReservedMemory(subtype: 0, start: 0x1000, end: 0x1fff))
+  let msi = try #require(
+    VirtioIommuReservedMemory(subtype: 1, start: 0x8000, end: 0x8fff))
+  let answer = try #require(
+    machine.probe(
+      probeRequest(endpoint: 8, reservedByte: 99), endpointExists: exists,
+      reservedMemory: { _ in [msi, reserved] }))
+  #expect(answer.status == 0)
+  #expect(answer.properties.count == VirtioIommuMachine.probeSize)
+  #expect(
+    Array(answer.properties[0..<24])
+      == expectedReservedProperty(subtype: 0, start: 0x1000, end: 0x1fff))
+  #expect(
+    Array(answer.properties[24..<48])
+      == expectedReservedProperty(subtype: 1, start: 0x8000, end: 0x8fff))
+  #expect(answer.properties[48...].allSatisfy { $0 == 0 })
+
+  let missing = try #require(
+    machine.probe(
+      probeRequest(endpoint: 10), endpointExists: exists, reservedMemory: { _ in [] }))
+  #expect(missing.status == 6)
+  #expect(missing.properties.allSatisfy { $0 == 0 })
+  #expect(
+    machine.probe(
+      Array(probeRequest(endpoint: 8).dropLast()), endpointExists: exists,
+      reservedMemory: { _ in [] }) == nil)
+}
+
+@Test func virtioIommuProbeRejectsUnrepresentableOrIncoherentHostProperties() throws {
+  let machine = iommuMachine()
+  let region = try #require(VirtioIommuReservedMemory(subtype: 0, start: 0x1000, end: 0x1fff))
+  let overlapping = try #require(VirtioIommuReservedMemory(subtype: 0, start: 0x1800, end: 0x27ff))
+  let msi = try #require(VirtioIommuReservedMemory(subtype: 1, start: 0x8000, end: 0x8fff))
+  let msi2 = try #require(VirtioIommuReservedMemory(subtype: 1, start: 0x9000, end: 0x9fff))
+
+  let overlap = try #require(
+    machine.probe(
+      probeRequest(endpoint: 8), endpointExists: exists,
+      reservedMemory: { _ in [region, overlapping] }))
+  #expect(overlap.status == 3)
+  #expect(overlap.properties.allSatisfy { $0 == 0 })
+
+  let duplicateMsi = try #require(
+    machine.probe(
+      probeRequest(endpoint: 8), endpointExists: exists,
+      reservedMemory: { _ in [msi, msi2] }))
+  #expect(duplicateMsi.status == 3)
+
+  let tooMany = try #require(
+    machine.probe(
+      probeRequest(endpoint: 8), endpointExists: exists,
+      reservedMemory: { _ in [VirtioIommuReservedMemory](repeating: region, count: 22) }))
+  #expect(tooMany.status == 4)
+}
+
+@Test func virtioIommuAttachCompatibilityAndMapReservedMemoryValidation() throws {
+  var machine = iommuMachine()
+  let reserved = try #require(
+    VirtioIommuReservedMemory(subtype: 0, start: 0x1000, end: 0x1fff))
+  let other = try #require(VirtioIommuReservedMemory(subtype: 0, start: 0x2000, end: 0x2fff))
+  var installed = 0
+  func install(_ domains: [VirtioIommuDomainState]) -> Bool {
+    installed += 1
+    return true
+  }
+  func properties(_ endpoint: UInt32) -> [VirtioIommuReservedMemory] {
+    endpoint == 8 ? [reserved] : [other]
+  }
+
+  #expect(
+    machine.command(
+      attachRequest(domain: 1, endpoint: 8), mapUnmapNegotiated: true,
+      endpointExists: exists, reservedMemory: properties, install: install) == 0)
+  #expect(machine.domains[0].endpointReservations[8] == [reserved])
+  #expect(
+    machine.command(
+      attachRequest(domain: 1, endpoint: 9), mapUnmapNegotiated: true,
+      endpointExists: exists, reservedMemory: properties, install: install) == 2)
+  #expect(machine.domains.count == 1 && machine.domains[0].endpoints == [8])
+
+  // A MAP overlapping the endpoint's reserved virtual addresses fails before
+  // host installation; a disjoint mapping remains available.
+  #expect(
+    machine.command(
+      mapRequest(domain: 1), mapUnmapNegotiated: true,
+      endpointExists: exists, reservedMemory: properties, install: install) == 5)
+  #expect(machine.domains[0].translations.maps.isEmpty)
+  #expect(installed == 1)
+  #expect(
+    machine.command(
+      mapRequest(domain: 1, start: 0x4000, end: 0x4fff, physical: 0x4000),
+      mapUnmapNegotiated: true, endpointExists: exists, reservedMemory: properties,
+      install: install) == 0)
+  #expect(machine.domains[0].translations.maps.count == 1)
+}
+
+@Test func virtioIommuProbeCostDoesNotGrowWithCommandHistory() throws {
+  var machine = iommuMachine()
+  let region = try #require(VirtioIommuReservedMemory(subtype: 0, start: 0x1000, end: 0x1fff))
+  func install(_ domains: [VirtioIommuDomainState]) -> Bool { true }
+  for endpoint in [UInt32(8), UInt32(9)] {
+    #expect(
+      machine.command(
+        attachRequest(domain: endpoint == 8 ? 1 : 2, endpoint: endpoint),
+        mapUnmapNegotiated: true, endpointExists: exists,
+        reservedMemory: { _ in [region] }, install: install) == 0)
+  }
+  let startTime = ContinuousClock.now
+  var checksum = 0
+  for _ in 0..<200 {
+    let answer = machine.probe(
+      probeRequest(endpoint: 8), endpointExists: exists, reservedMemory: { _ in [region] })
+    checksum += Int(answer?.status ?? 99) + (answer?.properties.count ?? 0)
+  }
+  #expect(ContinuousClock.now - startTime < .milliseconds(20))
+  #expect(checksum == 200 * VirtioIommuMachine.probeSize)
+}
+
+@Test func virtioIommuDetachUsesTheWholeArchitecturalReadableRequest() {
+  var machine = iommuMachine()
+  func install(_ domains: [VirtioIommuDomainState]) -> Bool { true }
+  #expect(
+    machine.command(
+      attachRequest(domain: 1, endpoint: 8), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 0)
+  #expect(
+    machine.command(
+      Array(detachRequest(domain: 1, endpoint: 8).dropLast()), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == nil)
+  #expect(
+    machine.command(
+      detachRequest(domain: 1, endpoint: 8), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 0)
+}
 
 @Test func virtioIommuAttachMapUnmapAndDetachCommitExactSnapshots() {
   var machine = iommuMachine()
@@ -184,6 +343,7 @@ private final class IommuHostFixture: IommuHost {
   var memory: [UInt64: UInt8] = [:]
   var installed: [[VirtioIommuDomainState]] = []
   var installResult = true
+  var reservations: [VirtioIommuReservedMemory] = []
 
   func pin(queue: Int, layout: SplitQueueLayout) -> Bool { true }
   func reset() -> Bool { true }
@@ -194,6 +354,7 @@ private final class IommuHostFixture: IommuHost {
   func readByte(_ address: UInt64) -> UInt8 { memory[address] ?? 0 }
   func writeByte(_ address: UInt64, _ value: UInt8) { memory[address] = value }
   func endpointExists(_ endpoint: UInt32) -> Bool { endpoint == 8 }
+  func reservedMemory(for endpoint: UInt32) -> [VirtioIommuReservedMemory] { reservations }
   func installTranslations(_ domains: [VirtioIommuDomainState]) -> Bool {
     installed.append(domains)
     return installResult
@@ -281,6 +442,52 @@ private final class IommuHostFixture: IommuHost {
   #expect(
     VirtioIOMMU.transfer(
       segments: mixed, host: host, machine: &machine, mapUnmapNegotiated: true) == .invalid)
+}
+
+@Test func virtioIommuProbeWireUsesFeatureGateExactPropertiesAndTail() throws {
+  let host = IommuHostFixture()
+  let region = try #require(VirtioIommuReservedMemory(subtype: 1, start: 0x8000, end: 0x8fff))
+  host.reservations = [region]
+  var machine = iommuMachine()
+  let request = probeRequest(endpoint: 8)
+  for (index, byte) in request.enumerated() { host.memory[0x1000 + UInt64(index)] = byte }
+  for index in 0..<(VirtioIommuMachine.probeSize + 4) {
+    host.memory[0x3000 + UInt64(index)] = 0xaa
+  }
+  let segments = [
+    Segment(address: 0x1000, length: UInt64(request.count), writable: false),
+    Segment(
+      address: 0x3000, length: UInt64(VirtioIommuMachine.probeSize + 4), writable: true),
+  ]
+
+  #expect(
+    VirtioIOMMU.transfer(
+      segments: segments, host: host, machine: &machine, mapUnmapNegotiated: true,
+      probeNegotiated: false) == .complete(0))
+  #expect(host.memory[0x3000] == 0xaa)
+
+  #expect(
+    VirtioIOMMU.transfer(
+      segments: segments, host: host, machine: &machine, mapUnmapNegotiated: true,
+      probeNegotiated: true) == .complete(UInt64(VirtioIommuMachine.probeSize + 4)))
+  let expected = expectedReservedProperty(subtype: 1, start: 0x8000, end: 0x8fff)
+  for (index, byte) in expected.enumerated() { #expect(host.memory[0x3000 + UInt64(index)] == byte) }
+  #expect(host.memory[0x3000 + 24] == 0)
+  let tail = UInt64(VirtioIommuMachine.probeSize)
+  #expect(host.memory[0x3000 + tail] == 0)
+  #expect(host.memory[0x3000 + tail + 1] == 0)
+  #expect(host.memory[0x3000 + tail + 2] == 0)
+  #expect(host.memory[0x3000 + tail + 3] == 0)
+
+  let shortRequest = [
+    Segment(address: 0x1000, length: UInt64(request.count - 1), writable: false),
+    Segment(
+      address: 0x3000, length: UInt64(VirtioIommuMachine.probeSize + 4), writable: true),
+  ]
+  #expect(
+    VirtioIOMMU.transfer(
+      segments: shortRequest, host: host, machine: &machine, mapUnmapNegotiated: true,
+      probeNegotiated: true) == .complete(0))
 }
 
 private final class IommuQueuePort: QueueTestRAM, IommuHost {
@@ -384,12 +591,14 @@ private final class IommuQueuePort: QueueTestRAM, IommuHost {
       domainStart: 1, domainEnd: 64,
       pageSize: 16384, maxMappingsPerDomain: 8))
   #expect(device.function.common.transport.offered & 7 == 7)
+  #expect(device.function.common.transport.offered & 16 != 0)
   #expect(device.function.common.transport.offered & (1 << 32) != 0)
   #expect(device.function.read(256, 8) == 1 << 14)
   #expect(device.function.read(264, 8) == 0x1000)
   #expect(device.function.read(272, 8) == 0xffff_ffff)
   #expect(device.function.read(280, 4) == 1)
   #expect(device.function.read(284, 4) == 64)
+  #expect(device.function.read(288, 4) == UInt64(VirtioIommuMachine.probeSize))
   #expect(device.function.write(280, 4, 2) == false)
 }
 
