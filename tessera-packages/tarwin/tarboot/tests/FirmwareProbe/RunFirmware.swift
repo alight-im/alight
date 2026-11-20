@@ -1,5 +1,8 @@
-import CryptoKit
-import Darwin
+#if os(macOS)
+  import Darwin
+#elseif os(Linux)
+  import Glibc
+#endif
 import Foundation
 
 struct Failure: Error, CustomStringConvertible {
@@ -127,9 +130,9 @@ func check() throws {
       at: state, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     if ProcessInfo.processInfo.environment["TARBOOT_TEST_FLOOR"] == "1" {
       let installer=Process()
-      installer.executableURL=URL(fileURLWithPath:"/usr/bin/swift")
+      installer.executableURL=URL(fileURLWithPath:"/usr/bin/env")
       let here=URL(fileURLWithPath:#filePath).deletingLastPathComponent()
-      installer.arguments=[here.appendingPathComponent("ProvisionCounter.swift").path,state.path]
+      installer.arguments=["swift",here.appendingPathComponent("ProvisionCounter.swift").path,state.path]
       try installer.run(); installer.waitUntilExit()
       guard installer.terminationStatus==0 else { throw Failure("disposable NV provisioning failed") }
     }
@@ -198,9 +201,14 @@ func check() throws {
   let signature = intake ? "file=" + sigPath : "string=not-a-signature"
   let evidenceArgs = (evidence ? ["-fw_cfg", "name=opt/org.tessera/tarwin/w1.sig," + signature] : [])
     + (extraPCI ? ["-device", "virtio-balloon-pci,addr=3,iommu_platform=on,disable-legacy=on"] : [])
+  // The repository's signed-boot fixture uses a deliberately short-lived test
+  // enrollment. Pin the emulated RTC inside that enrollment's validity window so
+  // the diagnostic verifies the signature path rather than wall-clock expiry.
+  let rtcBase = ProcessInfo.processInfo.environment["TARBOOT_TEST_SIGNATURE"] == nil
+    ? "base=utc" : "base=2026-11-21T05:06:53"
   process.arguments =
     (fixed ? [] : ["qemu-system-" + a]) + machine + tpmArgs + displayArgs + rngArgs + generationArgs + evidenceArgs + (mcaArgs + q35Args + fixedArgs) + [
-      "-m", "512", "-smp", multiple ? "4" : "1", "-display", "none", "-rtc", "base=utc",
+      "-m", "512", "-smp", multiple ? "4" : "1", "-display", "none", "-rtc", rtcBase,
       "-serial", "file:" + serial, "-monitor", "none", "-qmp", "stdio", "-nic", "none",
       "-drive", "if=pflash,format=raw,readonly=on,file=" + code, "-drive",
       "if=pflash,format=raw,file=" + d + "/vars.fd",
@@ -503,7 +511,7 @@ func check() throws {
   if ProcessInfo.processInfo.environment["TARBOOT_TEST_SIGNATURE"] != nil {
     if cpuCheck == "x64-refusal" {
       let log = String(decoding: uart, as: UTF8.self)
-      let gaps = ["SHSTK","IBT","VPCLMULQDQ","INVTSC","TSC-DEADLINE"].filter { log.contains("TARWIN-X64-MISSING-" + $0) }
+      let gaps = ["SHSTK","IBT","VPCLMULQDQ","INVTSC","TSC-DEADLINE","SUPERVISOR-PROTECTIONS","VIRTUALIZATION"].filter { log.contains("TARWIN-X64-MISSING-" + $0) }
       guard !gaps.isEmpty, log.contains("TARWIN-X64-TARGET-REFUSED"),
         guestShutdown(try Data(contentsOf: URL(fileURLWithPath: monitor))) else { throw Failure("missing target refusal") }
       print("x86_64: signed W0 refused before kernel entry; guest CPUID lacks " + gaps.joined(separator: ", "))
@@ -579,7 +587,7 @@ func check() throws {
     for (i, payload) in [(8, archive), (9, config)] {
       let before = try pcr("TARWIN-PCR-BEFORE-\(i)=")
       let after = try pcr("TARWIN-PCR-AFTER-\(i)=")
-      guard Data(SHA256.hash(data: before + Data(SHA256.hash(data: payload)))) == after
+      guard hostSHA256(before + hostSHA256(payload)) == after
       else { throw Failure("SHA-256 replay failed at PCR \(i)") }
     }
     print("\(a): firmware TCG2 PCR 8 and PCR 9 match independent host replay")
@@ -612,7 +620,12 @@ func check() throws {
   )
 }
 
-do { try check() } catch {
-  FileHandle.standardError.write(Data("\(error)\n".utf8))
-  exit(1)
+@main
+enum RunFirmwareMain {
+  static func main() {
+    do { try check() } catch {
+      FileHandle.standardError.write(Data("\(error)\n".utf8))
+      exit(1)
+    }
+  }
 }

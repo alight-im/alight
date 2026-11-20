@@ -251,6 +251,10 @@ private func composeFixture(
     banks: bank,
     reservations: [SoCMemorySpan(base: handoff.base, length: p)],
     deviceTree: tree, bootSet: bootSet, handoff: handoff) == nil)
+  #expect(compose(
+    banks: bank, reservations: noReservations,
+    deviceTree: SoCMemorySpan(base: base + 0x1800, length: 0x100),
+    bootSet: SoCMemorySpan(base: base + 0x1000, length: 0x800), handoff: handoff) == nil)
   #expect(output.allSatisfy { $0 == 0xaa })
 }
 
@@ -359,5 +363,112 @@ private func composeFixture(
     }
   }
   #expect(count == nil)
+  #expect(output.allSatisfy { $0 == 0xaa })
+}
+
+@Test func soCMemoryMapRejectsAnUnownedOrAmbiguousKernelExtentBeforeWriting() {
+  let p: UInt64 = 4096
+  let base: UInt64 = 0x4000_0000
+  let banks = [SoCMemorySpan(base: base, length: 16 * p)]
+  let bootSet = SoCMemorySpan(base: base + p, length: p)
+  let handoff = SoCMemorySpan(base: base + 2 * p, length: p)
+  let tree = SoCMemorySpan(base: base + 3 * p + 0x10, length: 0x20)
+  let kernel = SoCMemorySpan(base: base + 7 * p, length: 2 * p)
+  var cuts = [UInt64](repeating: 0, count: 12)
+  var output = [UInt8](repeating: 0xaa, count: 7 * 32)
+
+  func compose(kernel: SoCMemorySpan, reservations: [SoCMemorySpan] = []) -> Int? {
+    banks.withUnsafeBufferPointer { bankBuffer in
+      reservations.withUnsafeBufferPointer { reservationBuffer in
+        cuts.withUnsafeMutableBufferPointer { cutBuffer in
+          output.withUnsafeMutableBytes { outputBuffer in
+            writeSoCMemoryMap(
+              memoryBanks: bankBuffer,
+              reservations: reservationBuffer,
+              deviceTree: tree,
+              bootSet: bootSet,
+              bootInformation: handoff,
+              pageSize: p,
+              kernel: kernel,
+              cuts: cutBuffer,
+              output: outputBuffer)
+          }
+        }
+      }
+    }
+  }
+
+  #expect(compose(kernel: kernel) != nil)
+  #expect(output.contains(0xaa) == false)
+  output = [UInt8](repeating: 0xaa, count: 7 * 32)
+  #expect(compose(kernel: SoCMemorySpan(base: base + p, length: p)) == nil)
+  #expect(compose(kernel: SoCMemorySpan(base: base + 3 * p, length: p)) == nil)
+  #expect(compose(
+    kernel: kernel,
+    reservations: [SoCMemorySpan(base: base + 8 * p, length: p)]) == nil)
+  #expect(compose(kernel: SoCMemorySpan(base: base + 15 * p, length: 2 * p)) == nil)
+  #expect(compose(kernel: SoCMemorySpan(base: base + 7 * p, length: p + 1)) == nil)
+  #expect(output.allSatisfy { $0 == 0xaa })
+}
+
+@Test func soCMemoryMapAcceptsAKernelAcrossPageAlignedAdjacentBanks() {
+  let p: UInt64 = 4096
+  let base: UInt64 = 0x4000_0000
+  let contiguousBanks = [
+    SoCMemorySpan(base: base, length: 2 * p),
+    SoCMemorySpan(base: base + 2 * p, length: 6 * p),
+  ]
+  let bootSet = SoCMemorySpan(base: base + 5 * p, length: p)
+  let handoff = SoCMemorySpan(base: base + 6 * p, length: p)
+  let tree = SoCMemorySpan(base: base + 7 * p + 0x10, length: 0x20)
+  let kernel = SoCMemorySpan(base: base + p, length: 3 * p)
+  let noReservations = [SoCMemorySpan]()
+  var cuts = [UInt64](repeating: 0, count: 12)
+  var output = [UInt8](repeating: 0xaa, count: 7 * 32)
+
+  func compose(banks: [SoCMemorySpan], kernel: SoCMemorySpan) -> Int? {
+    banks.withUnsafeBufferPointer { bankBuffer in
+      noReservations.withUnsafeBufferPointer { reservationBuffer in
+        cuts.withUnsafeMutableBufferPointer { cutBuffer in
+          output.withUnsafeMutableBytes { outputBuffer in
+            writeSoCMemoryMap(
+              memoryBanks: bankBuffer,
+              reservations: reservationBuffer,
+              deviceTree: tree,
+              bootSet: bootSet,
+              bootInformation: handoff,
+              pageSize: p,
+              kernel: kernel,
+              cuts: cutBuffer,
+              output: outputBuffer)
+          }
+        }
+      }
+    }
+  }
+
+  #expect(compose(banks: contiguousBanks, kernel: kernel) == 7)
+  let expected: [(UInt64, UInt64, UInt32)] = [
+    (0, 1, 0),
+    (1, 1, 1),
+    (2, 2, 1),
+    (4, 1, 0),
+    (5, 1, 7),
+    (6, 1, 8),
+    (7, 1, 1),
+  ]
+  for (index, want) in expected.enumerated() {
+    let got = entry(output, at: index)
+    #expect(got.base == base + want.0 * p)
+    #expect(got.length == want.1 * p)
+    #expect(got.kind == want.2)
+  }
+
+  output = [UInt8](repeating: 0xaa, count: 7 * 32)
+  let separatedBanks = [
+    SoCMemorySpan(base: base, length: 2 * p),
+    SoCMemorySpan(base: base + 3 * p, length: 5 * p),
+  ]
+  #expect(compose(banks: separatedBanks, kernel: kernel) == nil)
   #expect(output.allSatisfy { $0 == 0xaa })
 }

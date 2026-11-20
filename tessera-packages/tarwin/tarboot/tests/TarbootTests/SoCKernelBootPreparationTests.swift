@@ -1,0 +1,263 @@
+import Tarboot
+import TarwinBoot
+
+import Testing
+
+private func soCSingleX64ProcessorHold() -> SecondaryProcessorHold {
+  let admitted = [FirmwareProcessor.empty].withUnsafeBufferPointer { inventory in
+    admitX64ApplicationProcessorHold(inventory: inventory, bootHardwareID: 0) { id in
+      id == 0 ? .running : .notStarted
+    }
+  }
+  guard let admitted else { preconditionFailure("single-processor x64 hold must admit") }
+  return .x64(admitted)
+}
+
+private func soCRealDigestArchive(extraMembers: [InventoryMember]) -> ArchiveBytes {
+  var archive = inventoryArchive(extraMembers: extraMembers)
+  var scratch = BootBlake3Scratch()
+  for path in [
+    "kernel", "boot.json", "tessera.init", "devicekit.manager", "LibTessera",
+    "system.trfs.root", "drivers/nvme", "drivers/ufs",
+  ] {
+    let name = ArchiveBytes(data: Array(path.utf8), size: UInt64(path.utf8.count))
+    let member = findBootMember(archive, name: name)
+    guard member.validArchive, member.found,
+      let digest = bootBlake3(
+        archive, offset: member.offset, length: member.size, scratch: &scratch)
+    else { preconditionFailure("test inventory must be complete") }
+    for index in 0..<32 { archive.set(member.digestAt + UInt64(index), value: digest[index]) }
+  }
+  return archive
+}
+
+private struct SoCPreparationFixture {
+  var archive: ArchiveBytes
+  var kernel: [UInt8]
+  var nvme: [UInt8]
+  var ufs: [UInt8]
+
+  init(nativeMembers: [InventoryMember]? = nil) {
+    kernel = kernelImageFixture()
+    let drivers = validInventoryDrivers()
+    nvme = drivers.nvme
+    ufs = drivers.ufs
+    archive = soCRealDigestArchive(
+      extraMembers: (nativeMembers ?? bootSetNativeImageMembers())
+        + [InventoryMember(path: "kernel", payload: kernel)])
+  }
+}
+
+private func soCInitialBootInfo(year: UInt8 = 26) -> BootInfo {
+  var info = emptyBootInfo()
+  info.year = year
+  info.month = 11
+  info.week = 1
+  info.deviceTree = 0x21000
+  info.security = 2
+  return info
+}
+
+private func withSoCKernelBootResult(
+  _ fixture: borrowing SoCPreparationFixture,
+  initialBootInfo: BootInfo = soCInitialBootInfo(),
+  omitPinnedBootInformation: Bool = false,
+  measurementSucceeds: Bool = true,
+  events: inout [String],
+  memory: inout [UInt8],
+  body: (SoCKernelBootPreparation) -> Void
+) {
+  memory = [UInt8](repeating: 0xa5, count: 0x38000)
+  memory.withUnsafeMutableBytes { physical in
+    fixture.archive.data.withUnsafeBytes { originalArchive in
+      for index in 0..<originalArchive.count { physical[0x1000 + index] = originalArchive[index] }
+      let archive = UnsafeRawBufferPointer(
+        rebasing: physical[0x1000..<(0x1000 + originalArchive.count)])
+      let bootSet = SoCMemorySpan(base: 0x1000, length: 0x20000)
+      let deviceTreePin = SoCMemorySpan(base: 0x21000, length: 0x1000)
+      let bootInformation = SoCMemorySpan(base: 0x22000, length: 0x4000)
+      var pinnedValues = [bootSet, deviceTreePin]
+      if !omitPinnedBootInformation { pinnedValues.append(bootInformation) }
+      pinnedValues.withUnsafeBufferPointer { pinned in
+        [SoCMemorySpan(base: 0x1000, length: 0x37000)].withUnsafeBufferPointer { banks in
+          [SoCMemorySpan]().withUnsafeBufferPointer { empty in
+            let layout = SoCBootMemoryLayout(
+              memoryBanks: banks,
+              reservations: empty,
+              pinned: pinned,
+              deviceTree: SoCMemorySpan(base: 0x21000, length: 64),
+              bootSet: bootSet,
+              bootInformation: bootInformation,
+              pageSize: 0x1000,
+              virtualRegion: 0xffff_8000_0000_0000..<0xffff_8000_4100_0000)
+            fixture.kernel.withUnsafeBytes { kernelBytes in
+              kernelX64FeatureSet.withUnsafeBytes { trusted in
+                fixture.nvme.withUnsafeBytes { first in
+                  fixture.ufs.withUnsafeBytes { second in
+                    [first, second].withUnsafeBufferPointer { drivers in
+                      var configScratch = [UInt8](repeating: 0, count: 4096)
+                      configScratch.withUnsafeMutableBytes { scratch in
+                        var digestScratch = BootBlake3Scratch()
+                        var cutsStorage = [UInt64](repeating: 0, count: 32)
+                        cutsStorage.withUnsafeMutableBufferPointer { cuts in
+                          var entropyPhase = 0
+                          let memoryForPhysical:
+                            (UInt64, UInt64) -> UnsafeMutableRawBufferPointer? = { base, bytes in
+                              guard bytes <= UInt64(Int.max), base <= 0x38000,
+                                bytes <= 0x38000 - base
+                              else { return nil }
+                              let lower = Int(base)
+                              return UnsafeMutableRawBufferPointer(
+                                rebasing: physical[lower..<(lower + Int(bytes))])
+                            }
+                          let result = prepareMeasuredKernelBootOnSoC(
+                            platform: admittedTestPlatform(),
+                            processorHold: soCSingleX64ProcessorHold(),
+                            selection: .slot(.a),
+                            archive: archive,
+                            layout: layout,
+                            cuts: cuts,
+                            entropyWord: {
+                              defer { entropyPhase += 1 }
+                              if entropyPhase == 0 {
+                                events.append("entropyVirtual")
+                              } else {
+                                events.append("entropyPhysical")
+                              }
+                              return 0
+                            },
+                            memoryForPhysical: memoryForPhysical,
+                            initialBootInfo: initialBootInfo,
+                            securityFloor: 7,
+                            driverNames: drivers,
+                            scratch: scratch,
+                            digestScratch: &digestScratch,
+                            allowedKernelOptions: 0,
+                            flagBit: { _ in nil },
+                            archiveSignature: { bytes in
+                              events.append("signature")
+                              return bytes.count == fixture.archive.data.count
+                                && bytes.baseAddress == archive.baseAddress
+                            },
+                            measure: { bootSet, configuration in
+                              events.append("measure")
+                              return measurementSucceeds && bootSet.count == archive.count
+                                && configuration.count > 0 && configuration[0] == 123
+                            },
+                            machine: ElfMachine.x64,
+                            currentTrain: LoaderTrainVersion(year: 26, month: 11, week: 1)!,
+                            architectureBaselineSupported: true,
+                            trustedFeatures: trusted,
+                            processVScale: 2,
+                            kernelAdmission: { file, notes in
+                              events.append(
+                                physical[0x22000] == 0x54 ? "kernelAfterHandoff" : "kernelBeforeHandoff")
+                              return file.count == kernelBytes.count && notes.signature != nil
+                            })
+                          body(result)
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Test func soCKernelBootPublishesMapAndBootInfoBeforeInstallingKernel() {
+  let fixture = SoCPreparationFixture()
+  var events: [String] = []
+  var memory: [UInt8] = []
+  var prepared: PreparedSoCKernelBoot?
+  withSoCKernelBootResult(fixture, events: &events, memory: &memory) { result in
+    guard case .prepared(let value) = result else {
+      Issue.record("expected prepared raw-SoC kernel boot, got \(String(describing: result))")
+      return
+    }
+    prepared = value
+  }
+
+  #expect(events == [
+    "signature", "measure", "entropyVirtual", "entropyPhysical", "kernelAfterHandoff",
+  ])
+  #expect(prepared?.installed.physicalBase == 0x26000)
+  #expect(prepared?.installed.entryPhysical == 0x26002)
+  #expect(prepared?.bootInfo.kernelVirtual == 0xffff_8000_0000_0000)
+  #expect(prepared?.bootInfo.kernelPhysical == 0x26000)
+  #expect(prepared?.bootInfo.bootSet == 0x1000)
+  #expect(prepared?.bootInfo.bootSetSize == UInt64(fixture.archive.data.count))
+  #expect(prepared?.bootInfo.mapAddress == 0x23000)
+  #expect(prepared?.bootInfo.mapCount == UInt64(prepared?.memoryMapCount ?? 0))
+
+  memory.withUnsafeBytes { physical in
+    let block = UnsafeRawBufferPointer(rebasing: physical[0x22000..<0x23000])
+    let map = UnsafeRawBufferPointer(rebasing: physical[0x23000..<0x26000])
+    #expect(readHandoff(block: block, at: 0x22000, map: map, at: 0x23000) != nil)
+  }
+  #expect(Array(memory[0x26000..<0x26004]) == [1, 2, 3, 4])
+  #expect(Array(memory[0x28000..<0x28008]) == [
+    0x10, 0x00, 0x00, 0x00, 0x00, 0x80, 0xff, 0xff,
+  ])
+}
+
+@Test func soCKernelBootRefusesUnpinnedOrUnmeasurableBootBeforePlacement() {
+  let fixture = SoCPreparationFixture()
+  var events: [String] = []
+  var memory: [UInt8] = []
+  var invalidLayout = false
+  withSoCKernelBootResult(
+    fixture, omitPinnedBootInformation: true, events: &events, memory: &memory
+  ) { result in
+    if case .invalidMemoryLayout = result { invalidLayout = true }
+  }
+  #expect(invalidLayout)
+  #expect(events.isEmpty)
+  #expect(memory[0x26000...].allSatisfy { $0 == 0xa5 })
+
+  events = []
+  var measurementRefused = false
+  withSoCKernelBootResult(
+    fixture, measurementSucceeds: false, events: &events, memory: &memory
+  ) { result in
+    if case .measurementFailed = result { measurementRefused = true }
+  }
+  #expect(measurementRefused)
+  #expect(events == ["signature", "measure"])
+  #expect(memory[0x26000...].allSatisfy { $0 == 0xa5 })
+}
+
+@Test func soCKernelBootDoesNotInstallWhenBootInfoCannotBePublished() {
+  let fixture = SoCPreparationFixture()
+  var events: [String] = []
+  var memory: [UInt8] = []
+  var handoffRefused = false
+  withSoCKernelBootResult(
+    fixture, initialBootInfo: soCInitialBootInfo(year: 0), events: &events, memory: &memory
+  ) { result in
+    if case .handoffPreparationRefused = result { handoffRefused = true }
+  }
+  #expect(handoffRefused)
+  #expect(events == [
+    "signature", "measure", "entropyVirtual", "entropyPhysical",
+  ])
+  #expect(memory[0x26000..<0x29000].allSatisfy { $0 == 0xa5 })
+}
+
+@Test func soCKernelBootRefusesNonNativeEarlyImageBeforeMeasurement() {
+  let fixture = SoCPreparationFixture(
+    nativeMembers: bootSetNativeImageMembers(initProcess: [1, 2, 3]))
+  var events: [String] = []
+  var memory: [UInt8] = []
+  var refusedRole: BootSetMemberRole?
+  withSoCKernelBootResult(fixture, events: &events, memory: &memory) { result in
+    if case .nativeImageRefused(let role) = result { refusedRole = role }
+  }
+  #expect(refusedRole == .initProcess)
+  #expect(events == ["signature"])
+  #expect(memory[0x26000...].allSatisfy { $0 == 0xa5 })
+}

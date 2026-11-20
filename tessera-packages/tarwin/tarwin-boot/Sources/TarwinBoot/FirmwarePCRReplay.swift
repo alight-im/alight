@@ -24,6 +24,18 @@ func validMeasurementInput(_ bytes: UnsafeRawBufferPointer) -> Bool {
   return UInt(bytes.count) <= UInt.max - UInt(bitPattern: base)
 }
 
+/// SHA-256 of one pinned boot measurement input.
+///
+/// This is the software hash used by raw-payload and DICE compositions. UEFI
+/// TCG2 normally hashes the same bytes inside its HashLogExtend call, so that
+/// path must not hash them again. Nil input, an empty measurement and an
+/// extent whose address arithmetic can wrap are rejected.
+@available(macOS 26, *)
+public func bootMeasurementSHA256(_ bytes: UnsafeRawBufferPointer) -> InlineArray<32, UInt8>? {
+  guard validMeasurementInput(bytes) else { return nil }
+  return firmwareSHA256(bytes)
+}
+
 @available(macOS 26, *)
 private func rotate(_ word: UInt32, _ count: Int) -> UInt32 {
   (word >> count) | (word << (32 - count))

@@ -1,0 +1,426 @@
+import Tarboot
+import TarwinBoot
+
+import Testing
+
+private func singleX64ProcessorHold() -> SecondaryProcessorHold {
+  let admitted = [FirmwareProcessor.empty].withUnsafeBufferPointer { inventory in
+    admitX64ApplicationProcessorHold(inventory: inventory, bootHardwareID: 0) { id in
+      id == 0 ? .running : .notStarted
+    }
+  }
+  guard let admitted else { preconditionFailure("single-processor x64 hold must admit") }
+  return .x64(admitted)
+}
+
+private func singleAArch64ProcessorHold() -> SecondaryProcessorHold {
+  let admitted = [FirmwareProcessor.empty].withUnsafeBufferPointer { inventory in
+    admitAArch64SecondaryCPUHold(
+      inventory: inventory, bootHardwareID: 0, packedPSCIVersion: 0x0001_0001) { id in
+        id == 0 ? .on : .off
+      }
+  }
+  guard let admitted else { preconditionFailure("single-processor aarch64 hold must admit") }
+  return .aarch64(admitted)
+}
+
+private func singleRV64ProcessorHold() -> SecondaryProcessorHold {
+  let admitted = [FirmwareProcessor.empty].withUnsafeBufferPointer { inventory in
+    admitRV64SecondaryHartHold(inventory: inventory, bootHardwareID: 0) { id in
+      id == 0 ? .started : .stopped
+    }
+  }
+  guard let admitted else { preconditionFailure("single-processor rv64 hold must admit") }
+  return .rv64(admitted)
+}
+
+private func realDigestInventoryArchive(extraMembers: [InventoryMember]) -> ArchiveBytes {
+  var archive = inventoryArchive(extraMembers: extraMembers)
+  var scratch = BootBlake3Scratch()
+  for path in [
+    "kernel", "boot.json", "tessera.init", "devicekit.manager", "LibTessera",
+    "system.trfs.root", "drivers/nvme", "drivers/ufs",
+  ] {
+    let name = ArchiveBytes(data: Array(path.utf8), size: UInt64(path.utf8.count))
+    let member = findBootMember(archive, name: name)
+    guard member.validArchive, member.found,
+      let digest = bootBlake3(
+        archive, offset: member.offset, length: member.size, scratch: &scratch)
+    else { preconditionFailure("test inventory must be complete") }
+    for index in 0..<32 { archive.set(member.digestAt + UInt64(index), value: digest[index]) }
+  }
+  return archive
+}
+
+private func preparationLE(_ value: UInt64) -> [UInt8] {
+  (0..<8).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }
+}
+
+private struct PreparationFixture {
+  var archive: ArchiveBytes
+  var kernel: [UInt8]
+  var nvme: [UInt8]
+  var ufs: [UInt8]
+
+  init(nativeMembers: [InventoryMember]? = nil) {
+    kernel = kernelImageFixture()
+    let drivers = validInventoryDrivers()
+    nvme = drivers.nvme
+    ufs = drivers.ufs
+    archive = realDigestInventoryArchive(
+      extraMembers: (nativeMembers ?? bootSetNativeImageMembers())
+        + [InventoryMember(path: "kernel", payload: kernel)])
+  }
+}
+
+private func withPreparedKernelResult(
+  _ fixture: borrowing PreparationFixture,
+  selection: ProtectedBootSelection = .slot(.a),
+  securityFloor: UInt64? = 7,
+  measurementSucceeds: Bool = true,
+  memoryCount: Int = 0x3000,
+  virtualBase: UInt64 = 0xffff_8000_0000_0000,
+  physicalBase: UInt64 = 0x4000_0000,
+  events: inout [String],
+  memory: inout [UInt8],
+  body: (KernelBootPreparation) -> Void
+) {
+  memory = [UInt8](repeating: 0xa5, count: memoryCount)
+  fixture.archive.data.withUnsafeBytes { archiveBytes in
+    fixture.kernel.withUnsafeBytes { kernelBytes in
+      kernelX64FeatureSet.withUnsafeBytes { trusted in
+        memory.withUnsafeMutableBytes { memoryBytes in
+          fixture.nvme.withUnsafeBytes { first in
+            fixture.ufs.withUnsafeBytes { second in
+              [first, second].withUnsafeBufferPointer { drivers in
+                var configScratch = [UInt8](repeating: 0, count: 4096)
+                configScratch.withUnsafeMutableBytes { scratch in
+                  var digestScratch = BootBlake3Scratch()
+                  let result = prepareMeasuredKernelBoot(
+                    platform: admittedTestPlatform(),
+                    selection: selection,
+                    archive: archiveBytes,
+                    securityFloor: securityFloor,
+                    driverNames: drivers,
+                    scratch: scratch,
+                    digestScratch: &digestScratch,
+                    allowedKernelOptions: 0,
+                    flagBit: { _ in nil },
+                    archiveSignature: { bytes in
+                      events.append("signature")
+                      return bytes.count == fixture.archive.data.count
+                        && bytes.baseAddress == archiveBytes.baseAddress
+                    },
+                    measure: { bootSet, configuration in
+                      events.append("measure")
+                      return measurementSucceeds && bootSet.count == archiveBytes.count
+                        && configuration.count > 0 && configuration[0] == 123
+                    },
+                    machine: ElfMachine.x64,
+                    currentTrain: LoaderTrainVersion(year: 26, month: 11, week: 1)!,
+                    architectureBaselineSupported: true,
+                    trustedFeatures: trusted,
+                    processVScale: 2,
+                    kernelAdmission: { file, notes in
+                      events.append("kernel")
+                      return file.count == kernelBytes.count && notes.signature != nil
+                    },
+                    reserveKernel: { geometry in
+                      events.append("reserve")
+                      guard geometry.bytes == 0x3000, geometry.alignment == 0x1000 else {
+                        return nil
+                      }
+                      return KernelReservation(
+                        memory: memoryBytes, virtualBase: virtualBase,
+                        physicalBase: physicalBase)
+                    })
+                  body(result)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Test func measuredKernelPreparationFixesProofOrderingAndInstalls() {
+  let fixture = PreparationFixture()
+  var events: [String] = []
+  var memory: [UInt8] = []
+  var installed: InstalledMeasuredKernel?
+  withPreparedKernelResult(
+    fixture, events: &events, memory: &memory,
+    body: { result in
+      guard case .prepared(let kernel) = result else {
+        Issue.record("expected prepared measured kernel")
+        return
+      }
+      installed = kernel
+    })
+
+  #expect(events == ["signature", "measure", "reserve", "kernel"])
+  #expect(installed?.entryPhysical == 0x4000_0002)
+  #expect(installed?.virtualBase == 0xffff_8000_0000_0000)
+  #expect(installed?.physicalBase == 0x4000_0000)
+  #expect(Array(memory[0..<4]) == [1, 2, 3, 4])
+  #expect(Array(memory[0x2000..<0x2008]) == preparationLE(0xffff_8000_0000_0010))
+  #expect(memory[0x2010...].allSatisfy { $0 == 0 })
+}
+
+@Test func measuredKernelPreparationRefusesBeforeSideEffects() {
+  let fixture = PreparationFixture()
+
+  var tampered = fixture.archive
+  let kernelName = ArchiveBytes(data: Array("kernel".utf8), size: 6)
+  let kernel = findBootMember(tampered, name: kernelName)
+  tampered.set(kernel.offset, value: tampered.byteAt(kernel.offset) ^ 1)
+  var events: [String] = []
+  var memory: [UInt8] = []
+  var tamperedRefusal = false
+  let tamperedFixture = PreparationFixture()
+  var tamperedCopy = tamperedFixture
+  tamperedCopy.archive = tampered
+  withPreparedKernelResult(
+    tamperedCopy, events: &events, memory: &memory,
+    body: { result in
+      if case .authenticationRefused(.digestInvalid(.kernel)) = result { tamperedRefusal = true }
+    })
+  #expect(tamperedRefusal)
+  #expect(events == ["signature"])
+  #expect(memory.allSatisfy { $0 == 0xa5 })
+
+  events = []
+  var measurementRefused = false
+  withPreparedKernelResult(
+    fixture, measurementSucceeds: false, events: &events, memory: &memory,
+    body: { result in
+      if case .measurementFailed = result { measurementRefused = true }
+    })
+  #expect(measurementRefused)
+  #expect(events == ["signature", "measure"])
+  #expect(memory.allSatisfy { $0 == 0xa5 })
+
+  events = []
+  var reservationRefused = false
+  withPreparedKernelResult(
+    fixture, memoryCount: 0x4000, events: &events, memory: &memory,
+    body: { result in
+      if case .kernelReservationUnavailable = result { reservationRefused = true }
+    })
+  #expect(reservationRefused)
+  #expect(events == ["signature", "measure", "reserve"])
+  #expect(memory.allSatisfy { $0 == 0xa5 })
+
+  events = []
+  var installationRefused = false
+  withPreparedKernelResult(
+    fixture, virtualBase: 0xffff_8000_0000_0001, events: &events, memory: &memory,
+    body: { result in
+      if case .kernelInstallationRefused = result { installationRefused = true }
+    })
+  #expect(installationRefused)
+  #expect(events == ["signature", "measure", "reserve", "kernel"])
+  #expect(memory.allSatisfy { $0 == 0xa5 })
+}
+
+@Test func measuredKernelPreparationRefusesNonNativeEarlyImagesBeforeMeasurement() {
+  let cases: [(members: [InventoryMember], role: BootSetMemberRole)] = [
+    (bootSetNativeImageMembers(initProcess: [1, 2, 3]), .initProcess),
+    (
+      bootSetNativeImageMembers(deviceKitManager: kernelImageFixture(profile: [2, 0])),
+      .deviceKitManager
+    ),
+    (
+      bootSetNativeImageMembers(libTessera: kernelImageFixture(profile: [1, 1])),
+      .libTessera
+    ),
+    (
+      bootSetNativeImageMembers(driverImage: kernelImageFixture(profile: [2, 0])),
+      .bootDriver(0)
+    ),
+  ]
+
+  for scenario in cases {
+    let fixture = PreparationFixture(nativeMembers: scenario.members)
+    var events: [String] = []
+    var memory: [UInt8] = []
+    var refusedRole: BootSetMemberRole?
+    withPreparedKernelResult(fixture, events: &events, memory: &memory) { result in
+      if case .nativeImageRefused(let role) = result { refusedRole = role }
+    }
+    #expect(refusedRole == scenario.role)
+    #expect(events == ["signature"])
+    #expect(memory.allSatisfy { $0 == 0xa5 })
+  }
+}
+
+private func handoffTestRegion(_ base: UInt64, _ length: UInt64, type: UInt32 = 2, attrs: UInt64 = 8)
+  -> FirmwareRegion
+{
+  FirmwareRegion(base: base, length: length, type: type, attributes: attrs)
+}
+
+@Test func measuredKernelHandoffPublishesProofBoundTBIBAndMap() {
+  let fixture = PreparationFixture()
+  let page: UInt64 = 4096
+  let kernelBase = 4 * page
+  let archiveLength = (UInt64(fixture.archive.data.count) + page - 1) & ~(page - 1)
+  var events: [String] = []
+  var memory: [UInt8] = []
+
+  withPreparedKernelResult(
+    fixture, physicalBase: kernelBase, events: &events, memory: &memory,
+    body: { result in
+      var initial = emptyBootInfo()
+      initial.year = 26
+      initial.month = 11
+      initial.week = 1
+      initial.rsdp = page
+      initial.uefiTable = 5 * page
+      initial.security = 2
+
+      var handoff = [UInt8](repeating: 0xaa, count: 8192)
+      handoff.withUnsafeMutableBytes { handoffMemory in
+        let regions = [handoffTestRegion(page, 40 * page)]
+        regions.withUnsafeBufferPointer { regionBuffer in
+          guard
+            let published = publishMeasuredKernelHandoffAfterFirmwareExit(
+              preparation: result,
+              processorHold: singleX64ProcessorHold(),
+              initialBootInfo: initial,
+              regions: regionBuffer,
+              handoffMemory: handoffMemory,
+              handoffPhysicalBase: 2 * page,
+              archive: KernelPhysicalAllocation(base: 8 * page, length: archiveLength),
+              kernel: KernelPhysicalAllocation(base: kernelBase, length: 0x3000))
+          else {
+            Issue.record("expected measured handoff publication")
+            return
+          }
+
+          #expect(published.tbibPhysical == 2 * page)
+          #expect(published.entryPhysical == kernelBase + 2)
+          #expect(published.bootInfo.kernelVirtual == 0xffff_8000_0000_0000)
+          #expect(published.bootInfo.kernelPhysical == kernelBase)
+          #expect(published.bootInfo.bootSet == 8 * page)
+          #expect(published.bootInfo.bootSetSize == UInt64(fixture.archive.data.count))
+          #expect(published.bootInfo.slot == 0)
+          #expect(published.bootInfo.mapAddress == 3 * page)
+          #expect(published.memoryMapCount == Int(published.bootInfo.mapCount))
+
+          let block = UnsafeRawBufferPointer(rebasing: handoffMemory[..<4096])
+          let map = UnsafeRawBufferPointer(rebasing: handoffMemory[4096..<8192])
+          [TarwinTrainVersion.current].withUnsafeBufferPointer { history in
+            guard
+              let decoded = TarwinBoot.readHandoff(
+                block: block, at: 2 * page, map: map, at: 3 * page,
+                currentTrain: .current, trainHistory: history)
+            else {
+              Issue.record("published handoff must read back")
+              return
+            }
+            #expect(decoded.bootSet == published.bootInfo.bootSet)
+            #expect(decoded.bootSetSize == published.bootInfo.bootSetSize)
+            #expect(decoded.kernelVirtual == published.bootInfo.kernelVirtual)
+            #expect(decoded.kernelPhysical == published.bootInfo.kernelPhysical)
+            #expect(decoded.mapCount == published.bootInfo.mapCount)
+          }
+        }
+      }
+    })
+
+  #expect(events == ["signature", "measure", "reserve", "kernel"])
+}
+
+@Test func measuredKernelHandoffRefusesBeforeChangingOutput() {
+  let fixture = PreparationFixture()
+  let page: UInt64 = 4096
+  let kernelBase = 4 * page
+  let archiveLength = (UInt64(fixture.archive.data.count) + page - 1) & ~(page - 1)
+  var events: [String] = []
+  var memory: [UInt8] = []
+
+  withPreparedKernelResult(
+    fixture, physicalBase: kernelBase, events: &events, memory: &memory,
+    body: { result in
+      var initial = emptyBootInfo()
+      initial.year = 26
+      initial.month = 11
+      initial.week = 1
+      initial.rsdp = page
+      initial.uefiTable = 5 * page
+      let handoffArchiveLength = archiveLength
+
+      func attempt(
+        kernel: KernelPhysicalAllocation,
+        archive: KernelPhysicalAllocation = KernelPhysicalAllocation(base: 8 * page, length: handoffArchiveLength),
+        handoffBase: UInt64 = 2 * page,
+        handoffBytes: Int = 8192,
+        regions: [FirmwareRegion]? = nil,
+        preparation: KernelBootPreparation? = nil,
+        processorHold: SecondaryProcessorHold? = nil
+      ) -> (published: Bool, bytes: [UInt8]) {
+        var handoff = [UInt8](repeating: 0xaa, count: handoffBytes)
+        let published = handoff.withUnsafeMutableBytes { handoffMemory in
+          let mapRegions = regions ?? [handoffTestRegion(page, 40 * page)]
+          return mapRegions.withUnsafeBufferPointer { regionBuffer in
+            publishMeasuredKernelHandoffAfterFirmwareExit(
+              preparation: preparation ?? result,
+              processorHold: processorHold ?? singleX64ProcessorHold(),
+              initialBootInfo: initial,
+              regions: regionBuffer,
+              handoffMemory: handoffMemory,
+              handoffPhysicalBase: handoffBase,
+              archive: archive,
+              kernel: kernel) != nil
+          }
+        }
+        return (published, handoff)
+      }
+
+      let exact = KernelPhysicalAllocation(base: kernelBase, length: 0x3000)
+      for bad in [
+        KernelPhysicalAllocation(base: kernelBase + page, length: 0x3000),
+        KernelPhysicalAllocation(base: kernelBase, length: 0x2000),
+        KernelPhysicalAllocation(base: kernelBase, length: 0x4000),
+      ] {
+        let attemptResult = attempt(kernel: bad)
+        #expect(!attemptResult.published)
+        #expect(attemptResult.bytes.allSatisfy { $0 == 0xaa })
+      }
+
+      for wrongArchitecture in [singleAArch64ProcessorHold(), singleRV64ProcessorHold()] {
+        let wrongProof = attempt(kernel: exact, processorHold: wrongArchitecture)
+        #expect(!wrongProof.published)
+        #expect(wrongProof.bytes.allSatisfy { $0 == 0xaa })
+      }
+
+      let overlapping = attempt(
+        kernel: exact,
+        archive: KernelPhysicalAllocation(base: 2 * page, length: page))
+      #expect(!overlapping.published && overlapping.bytes.allSatisfy { $0 == 0xaa })
+
+      let outsideMap = attempt(
+        kernel: exact,
+        regions: [handoffTestRegion(page, 7 * page)])
+      #expect(!outsideMap.published && outsideMap.bytes.allSatisfy { $0 == 0xaa })
+
+      let short = attempt(kernel: exact, handoffBytes: 4096)
+      #expect(!short.published && short.bytes.allSatisfy { $0 == 0xaa })
+
+      let originalRSDP = initial.rsdp
+      initial.rsdp = 0
+      let noACPI = attempt(kernel: exact)
+      #expect(!noACPI.published && noACPI.bytes.allSatisfy { $0 == 0xaa })
+      initial.rsdp = originalRSDP
+      initial.uefiTable = 0
+      let noUEFITable = attempt(kernel: exact)
+      #expect(!noUEFITable.published && noUEFITable.bytes.allSatisfy { $0 == 0xaa })
+      initial.uefiTable = 5 * page
+
+      let unmeasured = attempt(kernel: exact, preparation: .measurementFailed)
+      #expect(!unmeasured.published && unmeasured.bytes.allSatisfy { $0 == 0xaa })
+    })
+}

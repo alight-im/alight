@@ -85,6 +85,7 @@ private func validatedHandoff(block: UnsafeRawBufferPointer, at address: UInt64,
   var blockCovered = false
   var mapCovered = false
   var archiveCovered = false
+  var kernelCovered = false
   var logCovered = info.logAddress == 0 && info.logSize == 0
   for i in 0..<Int(info.mapCount) {
     func word(_ offset: Int) -> UInt64 {
@@ -101,7 +102,13 @@ private func validatedHandoff(block: UnsafeRawBufferPointer, at address: UInt64,
       base >= start && base - start <= length && bytes <= length - (base - start)
     }
     switch UInt32(truncatingIfNeeded: flags) {
-    case 1, 4, 5:
+    case 1:
+      // The kernel extent is reserved memory and is nonempty and page
+      // rounded. TBIB does not carry its length, but the first 4 KiB at
+      // the physical base is necessarily inside it on every architecture.
+      kernelCovered = kernelCovered || covers(info.kernelPhysical, 4096)
+      if info.logSize > 0 && covers(info.logAddress,info.logSize) { logCovered = true }
+    case 4, 5:
       if info.logSize > 0 && covers(info.logAddress,info.logSize) { logCovered = true }
     case 7: archiveCovered = archiveCovered || covers(info.bootSet, info.bootSetSize)
     case 8:
@@ -110,5 +117,6 @@ private func validatedHandoff(block: UnsafeRawBufferPointer, at address: UInt64,
     default: break
     }
   }
-  return completeMemoryMap(cursor) && blockCovered && mapCovered && archiveCovered && logCovered ? info : nil
+  return completeMemoryMap(cursor) && blockCovered && mapCovered && archiveCovered
+    && kernelCovered && logCovered ? info : nil
 }

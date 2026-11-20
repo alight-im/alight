@@ -1,0 +1,225 @@
+import KCore
+import TarwinBoot
+
+/// A contiguous kernel reservation selected only after measured kernel
+/// geometry is known.
+///
+/// `memory` must be the private writable bytes beginning at `physicalBase`.
+/// Firmware compositions ordinarily identity-map that extent for pre-exit
+/// staging; raw compositions already execute on physical memory. The buffer
+/// must remain owned by tarboot until control transfers to the kernel. Its
+/// count is exactly `MeasuredKernelGeometry.bytes`; excess bytes would make
+/// the kernel handoff's extent ambiguous.
+public struct KernelReservation {
+  public let memory: UnsafeMutableRawBufferPointer
+  public let virtualBase: UInt64
+  public let physicalBase: UInt64
+
+  @unsafe public init(
+    memory: UnsafeMutableRawBufferPointer,
+    virtualBase: UInt64,
+    physicalBase: UInt64
+  ) {
+    self.memory = memory
+    self.virtualBase = virtualBase
+    self.physicalBase = physicalBase
+  }
+}
+
+/// Result of the authenticated, measured, reservation-aware kernel-install
+/// half of boot.
+public enum KernelBootPreparation {
+  /// The exact measured kernel image is staged and relocated in the private
+  /// randomized reservation. The proof token inside this value is required
+  /// by boot-info construction and architecture handoff.
+  case prepared(InstalledMeasuredKernel)
+  /// Protected-state persistence is uncertain or the selection cannot boot.
+  case selectionUnavailable
+  /// The selected object is not an authentic complete boot set.
+  case authenticationRefused(BootSetAuthenticationRefusal)
+  /// The authenticated security version is below the monotonic floor.
+  case rollback
+  /// The authenticated canonical configuration names another boot object.
+  case slotMismatch
+  /// No monotonic-floor evidence was available; zero is never assumed.
+  case securityFloorUnavailable
+  /// An authenticated early image is not unfinalized native code for this
+  /// CPU target, or does not carry its role's required profile, kind and
+  /// entry-point shape. The refusal names the first failing inventory role.
+  case nativeImageRefused(BootSetMemberRole)
+  /// PCR/DICE measurement failed after authentication. The platform may
+  /// already have altered measurement state, so this boot cannot continue.
+  case measurementFailed
+  /// The measured kernel member is not a valid boot-profile kernel image or
+  /// has no representable contiguous reservation geometry.
+  case kernelGeometryRefused
+  /// The platform could not reserve private memory and random placement for
+  /// the exact measured geometry. Geometry-dependent allocation failure must
+  /// never fall back to a reused or unmeasured address.
+  case kernelReservationUnavailable
+  /// The randomized reservation was available, but the platform could not
+  /// publish the complete memory map and boot-information state that must
+  /// exist before image bytes are installed. No kernel write was attempted.
+  case handoffPreparationRefused
+  /// Full image, signature, train, target-feature, loader-record or
+  /// relocation validation failed before installation.
+  case kernelInstallationRefused
+}
+
+private struct ContiguousBootArchive: ByteSource {
+  let bytes: UnsafeRawBufferPointer
+
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+
+  func byteAt(_ offset: UInt64) -> UInt8 {
+    precondition(offset < UInt64(bytes.count))
+    return bytes.load(fromByteOffset: Int(offset), as: UInt8.self)
+  }
+}
+
+/// Prepare the measured kernel image of the boot-set object selected through
+/// protected state.
+///
+/// This composition fixes the security ordering of Tarwin §6.2 and §7.5-7.6:
+///
+/// 1. require proof that the section 5 platform and complete CPU inventory
+///    were admitted;
+/// 2. authenticate the complete TIRA boot set and every fixed member with
+///    tarboot's streaming BLAKE3-256 implementation;
+/// 3. admit the canonical configuration against the exact selected path and
+///    monotonic security floor;
+/// 4. require every early process, library and boot-device driver to be an
+///    unfinalized native image for the admitted CPU target in its role's
+///    profile and kind;
+/// 5. measure the pinned archive then the canonical configuration;
+/// 6. re-inspect only the measured kernel member to derive reservation
+///    geometry;
+/// 7. let the platform reserve exactly that private extent and its random
+///    virtual/physical bases;
+/// 8. let handoff composition publish the memory map and boot-information
+///    state for that exact reservation; and
+/// 9. run complete kernel-image validation, signature admission and relative
+///    relocation before any byte is staged.
+///
+/// `platform` must represent the same machine whose firmware supplied the
+/// boot-set bytes, entropy and memory reservation. The archive must be pinned
+/// immutable memory for the whole call and remain unchanged until installation
+/// completes. `archiveSignature` is the platform key-chain boundary and
+/// receives exactly those pinned bytes, not a copied
+/// archive. `measure` is the PCR/DICE boundary and is called at most once.
+/// `reserveKernel` receives only proof-carrying measured geometry; it must
+/// not allocate a candidate before measurement or substitute geometry. Its
+/// returned memory count must equal `geometry.bytes` exactly. Returning nil
+/// after a partial allocation is safe only if the memory is not reused for
+/// another boot attempt. `beforeKernelInstallation` runs once the exact
+/// reservation exists and before any image byte or relocation is written. It
+/// receives the measurement proof, geometry and reservation together so a
+/// raw boot chain can publish the kernel extent in the Appendix A.1 memory
+/// map before installation, as raw-payload placement requires. A false
+/// result is terminal for this boot attempt.
+///
+/// This function deliberately stops before firmware exit, memory-map
+/// finalization, TBIB construction, stopping secondary CPUs and transferring
+/// control. Those steps require architecture- and platform-specific proofs
+/// and are separate composition stages.
+@unsafe public func prepareMeasuredKernelBoot(
+  platform: PlatformAdmission,
+  selection: ProtectedBootSelection,
+  archive: UnsafeRawBufferPointer,
+  securityFloor: UInt64?,
+  driverNames: UnsafeBufferPointer<UnsafeRawBufferPointer>,
+  scratch: UnsafeMutableRawBufferPointer,
+  digestScratch: inout BootBlake3Scratch,
+  allowedKernelOptions: UInt64,
+  flagBit: (UnsafeRawBufferPointer) -> UInt8?,
+  archiveSignature: (UnsafeRawBufferPointer) -> Bool,
+  measure: (_ bootSet: UnsafeRawBufferPointer, _ configuration: UnsafeRawBufferPointer) -> Bool,
+  machine: UInt16,
+  currentTrain: LoaderTrainVersion,
+  architectureBaselineSupported: Bool,
+  trustedFeatures: UnsafeRawBufferPointer,
+  processVScale: UInt8?,
+  kernelAdmission: (UnsafeRawBufferPointer, ImageNotes) -> Bool,
+  beforeKernelInstallation: (
+    MeasuredBootSet, MeasuredKernelGeometry, KernelReservation
+  ) -> Bool = { _, _, _ in true },
+  reserveKernel: (MeasuredKernelGeometry) -> KernelReservation?
+) -> KernelBootPreparation {
+  guard archive.count > 0, archive.baseAddress != nil else {
+    return .authenticationRefused(.invalidArchive)
+  }
+  let source = ContiguousBootArchive(bytes: archive)
+  let admission = admitSelectedBootSet(
+    selection: selection,
+    archive: source,
+    securityFloor: securityFloor,
+    driverNames: driverNames,
+    scratch: scratch,
+    allowedKernelOptions: allowedKernelOptions,
+    flagBit: flagBit,
+    archiveSignature: { _ in archiveSignature(archive) },
+    memberDigest: { source, offset, size, expected in
+      bootMemberDigestMatches(
+        source, offset: offset, length: size, expected: expected,
+        scratch: &digestScratch)
+    })
+
+  switch admission {
+  case .normal, .recovery:
+    break
+  case .authenticationRefused(let refusal):
+    return .authenticationRefused(refusal)
+  case .rollback:
+    return .rollback
+  case .slotMismatch:
+    return .slotMismatch
+  case .securityFloorUnavailable:
+    return .securityFloorUnavailable
+  case .selectionUnavailable:
+    return .selectionUnavailable
+  }
+
+  let admittedSet: AuthenticatedBootSet
+  switch admission {
+  case .normal(_, let bootSet), .recovery(let bootSet):
+    admittedSet = bootSet
+  default:
+    return .selectionUnavailable
+  }
+  switch admitBootSetNativeImages(
+    admittedSet, in: archive, machine: machine,
+    trustedFeatures: trustedFeatures, processVScale: processVScale)
+  {
+  case .admitted:
+    break
+  case .refused(let role):
+    return .nativeImageRefused(role)
+  }
+
+  guard let measured = measureAdmittedBootSet(admission, archive: archive, measure: measure)
+  else { return .measurementFailed }
+  guard let geometry = measuredKernelGeometry(
+    measured: measured, archive: archive, machine: machine)
+  else { return .kernelGeometryRefused }
+  guard geometry.bytes <= UInt64(Int.max),
+    let reservation = reserveKernel(geometry),
+    reservation.memory.count == Int(geometry.bytes),
+    reservation.memory.baseAddress != nil
+  else { return .kernelReservationUnavailable }
+  guard beforeKernelInstallation(measured, geometry, reservation)
+  else { return .handoffPreparationRefused }
+  guard let installed = installMeasuredKernel(
+    measured: measured,
+    archive: archive,
+    memory: reservation.memory,
+    machine: machine,
+    virtualBase: reservation.virtualBase,
+    physicalBase: reservation.physicalBase,
+    currentTrain: currentTrain,
+    architectureBaselineSupported: architectureBaselineSupported,
+    trustedFeatures: trustedFeatures,
+    processVScale: processVScale,
+    kernelAdmission: kernelAdmission)
+  else { return .kernelInstallationRefused }
+  return .prepared(installed)
+}
