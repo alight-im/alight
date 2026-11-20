@@ -16,6 +16,12 @@ final class SVecAdmissionTests: XCTestCase {
     note.withUnsafeBytes { targetSVecIsAdmitted($0, machine: machine, processVScale: scale) }
   }
 
+  private func admission(
+    _ note: [UInt8], machine: UInt16, process scale: UInt8?
+  ) -> LoaderSVecAdmissionResult {
+    note.withUnsafeBytes { targetSVecAdmission($0, machine: machine, processVScale: scale) }
+  }
+
   func testFixedSVecRequiresExactlyTheProcessScale() {
     let note = targetNote("aarch64.v86", aarch64V86Features, 1)
     XCTAssertTrue(admits(note, machine: ElfMachine.aarch64, process: 1))
@@ -26,6 +32,16 @@ final class SVecAdmissionTests: XCTestCase {
     let wide = targetNote("x64.v4", x64V4Features, 4)
     XCTAssertTrue(admits(wide, machine: ElfMachine.x64, process: 4))
     XCTAssertFalse(admits(wide, machine: ElfMachine.x64, process: 2))
+  }
+
+  func testSVecAdmissionCarriesExactProcessScaleCause() {
+    let note = targetNote("aarch64.v86", aarch64V86Features, 1)
+    XCTAssertEqual(admission(note, machine: ElfMachine.aarch64, process: 1), .admitted)
+    XCTAssertEqual(admission(note, machine: ElfMachine.aarch64, process: nil), .incompatibleProcessVScale)
+    XCTAssertEqual(admission(note, machine: ElfMachine.aarch64, process: 2), .incompatibleProcessVScale)
+    XCTAssertEqual(admission(note, machine: ElfMachine.x64, process: 1), .invalid)
+    XCTAssertEqual(
+      admission(Array(note.dropLast()), machine: ElfMachine.aarch64, process: 1), .invalid)
   }
 
   func testAgnosticSVecAdmitsEveryProcessScale() {

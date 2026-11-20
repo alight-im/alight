@@ -20,6 +20,16 @@ private func supported(
   }
 }
 
+private func featureAdmission(
+  _ target: [UInt8], machine: UInt16, trustedFeatures: [UInt8]
+) -> LoaderTargetFeatureAdmissionResult {
+  target.withUnsafeBytes { note in
+    trustedFeatures.withUnsafeBytes { features in
+      targetFeatureSetAdmission(note, machine: machine, trustedFeatures: features)
+    }
+  }
+}
+
 private func little(_ bytes: [UInt8], _ at: Int, _ width: Int) -> UInt64 {
   var value: UInt64 = 0
   for i in 0..<width { value |= UInt64(bytes[at + i]) << UInt64(i * 8) }
@@ -92,6 +102,31 @@ final class TargetSupportTests: XCTestCase {
     XCTAssertFalse(supported(
       targetNote("x64.v3", Array(x64Features.reversed()), 2), machine: ElfMachine.x64,
       trustedFeatures: featureSet(x64Features)))
+  }
+
+  func testFeatureAdmissionCarriesExactUnsupportedCPUCause() {
+    let baseline = targetNote("x64.v3", x64Features, 2)
+    XCTAssertEqual(
+      featureAdmission(baseline, machine: ElfMachine.x64, trustedFeatures: featureSet(x64Features)),
+      .admitted)
+    var missing = x64Features
+    missing.remove(at: 2)
+    XCTAssertEqual(
+      featureAdmission(baseline, machine: ElfMachine.x64, trustedFeatures: featureSet(missing)),
+      .unsupportedCPUFeature)
+    XCTAssertEqual(
+      featureAdmission(
+        baseline, machine: ElfMachine.x64,
+        trustedFeatures: featureSet(Array(x64Features.reversed()))),
+      .invalid)
+    XCTAssertEqual(
+      featureAdmission(baseline, machine: ElfMachine.rv64, trustedFeatures: featureSet(x64Features)),
+      .invalid)
+    XCTAssertEqual(
+      featureAdmission(
+        Array(baseline.dropLast()), machine: ElfMachine.x64,
+        trustedFeatures: featureSet(x64Features)),
+      .invalid)
   }
 
   func testNonbaselineTargetUsesItsExactFeatureClosure() {
