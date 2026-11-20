@@ -1,0 +1,30 @@
+[Unit]
+Description=MeshScale control plane: enrollment, peer registry, network maps
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# systemd resolves a bare name against its own binary search path.
+ExecStart=meshscale-management
+# %E is systemd's configuration directory; remote-install.sh writes this file.
+EnvironmentFile=%E/meshscale/management.env
+DynamicUser=yes
+StateDirectory=meshscale-management
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=2
+MemoryMax=256M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

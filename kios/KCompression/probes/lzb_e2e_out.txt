@@ -1,0 +1,6 @@
+baselen=58
+base: n=512 nonzero@24=41
+secCstreampos=29
+mask04->08: n=512 nonzero@25=41
+mask04->10: n=512 nonzero@26=41
+mask04->0c: FAIL

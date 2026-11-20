@@ -1,0 +1,477 @@
+import Foundation
+
+/// The KiOS modules a build can resolve: the directories they are
+/// searched in and the module names found.
+public struct KiosModuleSet: Sendable {
+  /// Directories added to the compiler's and linker's search paths.
+  public var directories: [URL]
+  /// KiOS module names available to the build.
+  public var modules: Set<String>
+
+  /// An empty set: no directories, no modules.
+  public static let none = KiosModuleSet(directories: [], modules: [])
+
+  /// Creates a set.
+  public init(directories: [URL], modules: Set<String>) {
+    self.directories = directories
+    self.modules = modules
+  }
+}
+
+/// Drives SwiftPM on KCode's behalf: turns a `BuildRequest` into
+/// `swift build` / `swift test` invocations with the KiOS framework
+/// aliases already injected, and reads package manifests for scheme
+/// resolution and `list`.
+public struct SwiftPMDriver: Sendable {
+  /// The toolchains directory KCode resolves Swifts from.
+  public var store: ToolchainStore
+  /// The SDKs directory KCode resolves `-sdk` names from.
+  public var sdkStore: SDKStore
+  /// Where progress is reported.
+  public var console: Console
+
+  /// Creates a driver. `store` and `sdkStore` default to the ambient
+  /// directories (`KCODE_TOOLCHAINS`/`KCODE_HOME`/`~/.kcode/…`).
+  public init(
+    store: ToolchainStore? = nil,
+    sdkStore: SDKStore? = nil,
+    console: Console = .standard
+  ) {
+    self.console = console
+    self.store = store ?? ToolchainStore(console: console)
+    self.sdkStore = sdkStore ?? SDKStore(console: console)
+  }
+
+  /// The toolchain a request builds with, when the resolved `swift` lives
+  /// inside one (a store toolchain, or any `<root>/usr/bin/swift` path —
+  /// the directory three levels up is treated as the toolchain root).
+  /// Nil when `swift` comes bare from `PATH` outside a toolchain layout.
+  ///
+  /// Precedence: `request.toolchain` → `KCODE_TOOLCHAIN` → `KCODE_SWIFT`
+  /// → the selected toolchain → the bundled toolchain → `swift` on
+  /// `PATH`. An explicitly named toolchain that cannot be found is an
+  /// error; falling back to a different Swift would build against the
+  /// wrong SDK.
+  public func toolchain(for request: BuildRequest? = nil) throws -> Toolchain? {
+    let environment = ProcessInfo.processInfo.environment
+    for id in [request?.toolchain, environment["KCODE_TOOLCHAIN"]] {
+      guard let id, !id.isEmpty else { continue }
+      guard let toolchain = store.find(id) else {
+        throw KCodeError.invalidArgument(
+          "unknown toolchain `\(id)`; `kcode toolchain list` shows the installed ones"
+        )
+      }
+      return toolchain
+    }
+    if let swift = environment["KCODE_SWIFT"], !swift.isEmpty {
+      return Toolchain.containing(swiftExecutable: swift, store: store)
+    }
+    if let toolchain = store.selected() ?? store.bundled() {
+      return toolchain
+    }
+    return Toolchain.containing(swiftExecutable: "swift", store: store)
+  }
+
+  /// The `swift` executable a request builds with — `toolchain(for:)`'s
+  /// `usr/bin/swift`, or `swift` when no toolchain applies.
+  public func swiftExecutable(for request: BuildRequest? = nil) throws -> String {
+    try toolchain(for: request)?.swift
+      ?? ProcessInfo.processInfo.environment["KCODE_SWIFT"]
+      ?? "swift"
+  }
+
+  /// The SDK a request compiles against, resolved from `request.sdk` or
+  /// `KCODE_SDK` — a canonical name matched against the resolved
+  /// toolchain's SDKs first, then installed, then bundled; or a path to
+  /// an `.sdk` directory. Nil compiles against the toolchain's default
+  /// sysroot. An explicitly named SDK that cannot be found is an error.
+  public func sdk(for request: BuildRequest) throws -> SDK? {
+    let environment = ProcessInfo.processInfo.environment
+    guard let id = request.sdk ?? environment["KCODE_SDK"].flatMap({ $0.isEmpty ? nil : $0 })
+    else { return nil }
+    let toolchain = try toolchain(for: request)
+    guard let sdk = sdkStore.find(id, in: toolchain) else {
+      throw KCodeError.invalidArgument(
+        "unknown SDK `\(id)`; `kcode sdk list` shows the installed ones"
+      )
+    }
+    return sdk
+  }
+
+  /// The `kcode.klist` of `request`'s package, or nil when absent.
+  /// A config that exists but does not parse is noted on the console and
+  /// treated as absent.
+  public func projectConfig(for request: BuildRequest) -> ProjectConfig? {
+    do {
+      return try ProjectConfig.load(for: request.package)
+    } catch {
+      console("note: could not read \(request.package.path)/\(ProjectConfig.fileName): \(error)")
+      return nil
+    }
+  }
+
+  /// `request` with the package's `kcode.klist` applied: fields the
+  /// command line left unset take the config's values.
+  public func configured(_ request: BuildRequest) throws -> BuildRequest {
+    var request = request
+    try projectConfig(for: request)?.apply(to: &request)
+    return request
+  }
+
+  /// Checks that `package` names a directory holding a `Package.swift`;
+  /// throws `KCodeError.notAPackage` or `.pathMissing` otherwise.
+  public static func requirePackage(at package: URL) throws {
+    guard FileManager.default.fileExists(atPath: package.path) else {
+      throw KCodeError.pathMissing(package.path)
+    }
+    guard FileManager.default.fileExists(atPath: package.appending(path: "Package.swift").path) else {
+      throw KCodeError.notAPackage(package.path)
+    }
+  }
+
+  /// Directories a build can resolve KiOS modules from, in order:
+  /// `request.kiosModules` (an explicit `--kios-modules`), the resolved
+  /// SDK's `usr/lib/kios`, and the resolved toolchain's `usr/lib/kios` —
+  /// the directory a KCode toolchain ships its K modules in, mirroring
+  /// `usr/lib/swift`.
+  public func kiosModuleDirectories(for request: BuildRequest) throws -> [URL] {
+    var directories: [URL] = []
+    if let directory = request.kiosModules {
+      directories.append(directory)
+    }
+    if let sdk = try sdk(for: request),
+       FileManager.default.fileExists(atPath: sdk.kiosModules.path) {
+      directories.append(sdk.kiosModules)
+    }
+    if let toolchain = try toolchain(for: request) {
+      let kios = toolchain.usr.appending(path: "lib/kios", directoryHint: .isDirectory)
+      if FileManager.default.fileExists(atPath: kios.path) {
+        directories.append(kios)
+      }
+    }
+    return directories
+  }
+
+  /// The `*.swiftmodule` module names in `directories`; unreadable
+  /// directories are noted on the console, not fatal.
+  public func modules(in directories: [URL]) -> Set<String> {
+    var modules: Set<String> = []
+    for directory in directories {
+      do {
+        for entry in try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        where entry.hasSuffix(".swiftmodule") {
+          modules.insert(String(entry.dropLast(".swiftmodule".count)))
+        }
+      } catch {
+        console("note: could not list KiOS modules at \(directory.path): \(error)")
+      }
+    }
+    return modules
+  }
+
+  /// What a build can see of KiOS: where the modules live and which they
+  /// are — the modules in the selected product/target's dependency
+  /// closure (or the whole package when nothing is selected), plus
+  /// `*.swiftmodule` entries in `kiosModuleDirectories(for:)`. Only
+  /// those are safe to alias — see
+  /// `FrameworkAliases.swiftPMFlags(availableModules:)`.
+  public func resolvableKiosModules(for request: BuildRequest) async throws -> KiosModuleSet {
+    let manifest = try await manifest(for: request.package, using: request)
+    let directories = try kiosModuleDirectories(for: request)
+    return KiosModuleSet(
+      directories: directories,
+      modules: manifest.dependencyClosure(
+        product: request.product, target: request.target)
+        .union(modules(in: directories))
+    )
+  }
+
+  /// The `swift build` command for `request`, before execution.
+  /// `kiosModules` is the set from `resolvableKiosModules(for:)`; pass
+  /// `.none` to emit no aliases.
+  ///
+  /// `-module-alias` flags come first so `extraSwiftFlags` can add or
+  /// override compiler settings after them.
+  public func buildCommand(
+    for request: BuildRequest,
+    kiosModules: KiosModuleSet = .none
+  ) throws -> Command {
+    var arguments = ["build", "--package-path", request.package.path,
+                     "-c", request.configuration.swiftPMValue]
+    if let product = request.product {
+      arguments += ["--product", product]
+    } else if let target = request.target {
+      arguments += ["--target", target]
+    }
+    if let derivedData = request.derivedData {
+      arguments += ["--scratch-path", derivedData.path]
+    }
+    if let sdk = try sdk(for: request) {
+      arguments += Self.sdkFlags(sdk)
+    }
+    if let destination = request.destination {
+      arguments += destination.swiftPMFlags
+    }
+    if request.kiosAliasing {
+      arguments += FrameworkAliases.swiftPMFlags(
+        availableModules: kiosModules.modules, extra: request.customAliases)
+      for directory in kiosModules.directories {
+        arguments += ["-Xswiftc", "-I", "-Xswiftc", directory.path,
+                      "-Xlinker", "-L", "-Xlinker", directory.path]
+      }
+    }
+    arguments += request.extraSwiftFlags
+    return Command(executable: try swiftExecutable(for: request), arguments: arguments)
+  }
+
+  /// The flags an SDK adds: `-sdk` for swiftc and `-isysroot` for Clang
+  /// modules it pulls in.
+  static func sdkFlags(_ sdk: SDK) -> [String] {
+    ["-Xswiftc", "-sdk", "-Xswiftc", sdk.url.path,
+     "-Xcc", "-isysroot", "-Xcc", sdk.url.path]
+  }
+
+  /// The `swift test` command for `request`; `filter` narrows to matching
+  /// tests and `skip` excludes matching ones (`swift test --filter` /
+  /// `--skip`). `kiosModules` is the set from
+  /// `resolvableKiosModules(for:)`.
+  public func testCommand(
+    for request: BuildRequest,
+    filter: String? = nil,
+    skip: String? = nil,
+    kiosModules: KiosModuleSet = .none
+  ) throws -> Command {
+    var arguments = ["test", "--package-path", request.package.path,
+                     "-c", request.configuration.swiftPMValue]
+    if let filter {
+      arguments += ["--filter", filter]
+    }
+    if let skip {
+      arguments += ["--skip", skip]
+    }
+    if request.codeCoverage {
+      arguments += ["--enable-code-coverage"]
+    }
+    if let derivedData = request.derivedData {
+      arguments += ["--scratch-path", derivedData.path]
+    }
+    if let sdk = try sdk(for: request) {
+      arguments += Self.sdkFlags(sdk)
+    }
+    if let destination = request.destination {
+      arguments += destination.swiftPMFlags
+    }
+    if request.kiosAliasing {
+      arguments += FrameworkAliases.swiftPMFlags(
+        availableModules: kiosModules.modules, extra: request.customAliases)
+      for directory in kiosModules.directories {
+        arguments += ["-Xswiftc", "-I", "-Xswiftc", directory.path,
+                      "-Xlinker", "-L", "-Xlinker", directory.path]
+      }
+    }
+    arguments += request.extraSwiftFlags
+    return Command(executable: try swiftExecutable(for: request), arguments: arguments)
+  }
+
+  /// The `swift run` command for `request`: a build's flags (minus
+  /// `--product`/`--target`, which `run` takes as a positional
+  /// executable), plus `--` and the program's own `arguments`.
+  public func runCommand(
+    for request: BuildRequest,
+    arguments programArguments: [String] = [],
+    kiosModules: KiosModuleSet = .none
+  ) throws -> Command {
+    var arguments = ["run", "--package-path", request.package.path,
+                     "-c", request.configuration.swiftPMValue]
+    if let executable = request.product ?? request.target {
+      arguments.append(executable)
+    }
+    if let derivedData = request.derivedData {
+      arguments += ["--scratch-path", derivedData.path]
+    }
+    if let sdk = try sdk(for: request) {
+      arguments += Self.sdkFlags(sdk)
+    }
+    if let destination = request.destination {
+      arguments += destination.swiftPMFlags
+    }
+    if request.kiosAliasing {
+      arguments += FrameworkAliases.swiftPMFlags(
+        availableModules: kiosModules.modules, extra: request.customAliases)
+      for directory in kiosModules.directories {
+        arguments += ["-Xswiftc", "-I", "-Xswiftc", directory.path,
+                      "-Xlinker", "-L", "-Xlinker", directory.path]
+      }
+    }
+    arguments += request.extraSwiftFlags
+    if !programArguments.isEmpty {
+      arguments += ["--"] + programArguments
+    }
+    // The program gets the terminal: stdin works and output is not
+    // captured.
+    return Command(
+      executable: try swiftExecutable(for: request),
+      arguments: arguments, inheritsTerminal: true)
+  }
+
+  /// A `swift package <verb>` command for `request`'s package — the
+  /// dependency-management passthroughs (`resolve`, `update`,
+  /// `show-dependencies`, `init`).
+  public func packageCommand(
+    _ arguments: [String], for request: BuildRequest
+  ) throws -> Command {
+    Command(
+      executable: try swiftExecutable(for: request),
+      arguments: ["package"] + arguments + ["--package-path", request.package.path]
+    )
+  }
+
+  /// The directory `swift build` puts products in (`--show-bin-path`).
+  public func binPath(for request: BuildRequest) async throws -> URL {
+    let lines = try await ProcessRunner.output(
+      of: Command(
+        executable: try swiftExecutable(for: request),
+        arguments: [
+          "build", "--show-bin-path", "-c", request.configuration.swiftPMValue,
+          "--package-path", request.package.path,
+        ]))
+    guard let last = lines.last?.trimmingCharacters(in: .whitespaces), !last.isEmpty else {
+      throw KCodeError.invalidArgument("swift gave no binary path for \(request.package.path)")
+    }
+    return URL(fileURLWithPath: last)
+  }
+
+  /// `swift package resolve` for the package.
+  public func resolveDependencies(for request: BuildRequest) async throws {
+    let command = try packageCommand(["resolve"], for: request)
+    console(command.display)
+    let status = try await ProcessRunner.run(command) { console($0) }
+    guard status == 0 else {
+      throw KCodeError.commandFailed(command: command.display, status: status)
+    }
+  }
+
+  /// Builds and runs the package's executable, streaming output to
+  /// `console`. The program inherits the terminal.
+  public func run(_ request: BuildRequest, arguments programArguments: [String] = []) async throws {
+    try Self.requirePackage(at: request.package)
+    let command = try runCommand(
+      for: request, arguments: programArguments,
+      kiosModules: try await resolvableKiosModules(for: request))
+    console(command.display)
+    let status = try await ProcessRunner.run(command)
+    guard status == 0 else {
+      throw KCodeError.commandFailed(command: command.display, status: status)
+    }
+  }
+
+  /// The settings `-showBuildSettings` and `kcode settings` print:
+  /// `KEY = value` pairs in xcodebuild's shape.
+  public func buildSettings(
+    for request: BuildRequest, manifest: PackageManifest
+  ) throws -> [(String, String)] {
+    var lines: [(String, String)] = [
+      ("ACTION", "build"),
+      ("BUILD_DIR", request.package.appending(path: ".build").path),
+      ("CONFIGURATION", request.configuration.rawValue),
+      ("KIOS_ALIASING", request.kiosAliasing ? "YES" : "NO"),
+      ("PACKAGE_NAME", manifest.name),
+      ("PACKAGE_PATH", request.package.path),
+      ("PRODUCT_NAME", request.product ?? request.target ?? manifest.name),
+      ("SRCROOT", request.package.path),
+      ("SWIFT_EXEC", try swiftExecutable(for: request)),
+      ("SWIFT_VERSION", "6.4"),
+      ("TOOLCHAIN", "kcode"),
+    ]
+    let sdk = try sdk(for: request)
+    if let sdk {
+      lines.append(("SDKROOT", sdk.url.path))
+      lines.append(("SDK_NAME", sdk.name))
+      if let version = sdk.version {
+        lines.append(("SDK_VERSION", version))
+      }
+      if let platform = sdk.platformName {
+        lines.append(("PLATFORM_NAME", platform))
+      }
+    }
+    if let destination = request.destination {
+      if sdk?.platformName == nil {
+        lines.append(("PLATFORM_NAME", destination.platform.rawValue))
+      }
+      if sdk?.version == nil {
+        lines.append(("SDK_VERSION", destination.osVersion))
+      }
+      lines.append(("TARGET_TRIPLE", destination.platform.triple(osVersion: destination.osVersion) ?? "host"))
+    }
+    for (key, value) in request.settings.sorted(by: { $0.key < $1.key }) {
+      lines.append((key, value))
+    }
+    return lines
+  }
+
+  /// The `swift package clean` command for `request`.
+  public func cleanCommand(for request: BuildRequest) throws -> Command {
+    Command(
+      executable: try swiftExecutable(for: request),
+      arguments: ["package", "--package-path", request.package.path, "clean"]
+    )
+  }
+
+  /// Builds `request`, streaming the compiler's output to `console`.
+  /// Throws `KCodeError.commandFailed` on a nonzero exit.
+  public func build(_ request: BuildRequest) async throws {
+    try Self.requirePackage(at: request.package)
+    let command = try buildCommand(
+      for: request, kiosModules: try await resolvableKiosModules(for: request))
+    console(command.display)
+    let status = try await ProcessRunner.run(command) { console($0) }
+    guard status == 0 else {
+      throw KCodeError.commandFailed(command: command.display, status: status)
+    }
+  }
+
+  /// Runs the package's tests, optionally narrowed by `filter` and
+  /// excluding tests matching `skip`.
+  public func test(_ request: BuildRequest, filter: String? = nil, skip: String? = nil) async throws {
+    try Self.requirePackage(at: request.package)
+    let command = try testCommand(
+      for: request, filter: filter, skip: skip,
+      kiosModules: try await resolvableKiosModules(for: request))
+    console(command.display)
+    let status = try await ProcessRunner.run(command) { console($0) }
+    guard status == 0 else {
+      throw KCodeError.commandFailed(command: command.display, status: status)
+    }
+  }
+
+  /// Removes the package's build products.
+  public func clean(_ request: BuildRequest) async throws {
+    try Self.requirePackage(at: request.package)
+    let command = try cleanCommand(for: request)
+    console(command.display)
+    let status = try await ProcessRunner.run(command) { console($0) }
+    guard status == 0 else {
+      throw KCodeError.commandFailed(command: command.display, status: status)
+    }
+  }
+
+  /// The package's declared products and targets, from
+  /// `swift package dump-package`. `request` carries the toolchain that
+  /// should answer; the ambient resolution applies when it is nil.
+  public func manifest(for package: URL, using request: BuildRequest? = nil) async throws -> PackageManifest {
+    try Self.requirePackage(at: package)
+    let command = Command(
+      executable: try swiftExecutable(for: request),
+      arguments: ["package", "dump-package", "--package-path", package.path]
+    )
+    let lines = try await ProcessRunner.output(of: command)
+    let data = Data(lines.joined(separator: "\n").utf8)
+    do {
+      return try JSONDecoder().decode(PackageManifest.self, from: data)
+    } catch {
+      throw KCodeError.invalidArgument(
+        "could not read the manifest of \(package.path): \(error)"
+      )
+    }
+  }
+}

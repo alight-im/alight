@@ -1,0 +1,14 @@
+LZMESH platform encoder output probes (COMPRESSION_LZMESH, 512-byte inputs):
+
+sparse len=31: 01000200001400140000410007870fffdc01000000000200060003000000ff
+zeros len=27: 0100020000100010000007fff601000009000100050001000000ff
+ramp len=285: 01000200000d01120100010203040506070809... (verbatim-ish payload)
+
+structure: 01 = type-1 compressed segment; next 4 bytes LE32 uncompressed
+size (0x200 = 512); then compressed payload; stream ends with ff terminator.
+payload internal structure shows offset-like LE16 pairs (14 00 14 00 = 20,20)
+and a literal pool — structurally parallel to LZBITMAP compressed blocks
+but 16-bit oriented. This is the next reverse-engineering target now that
+the LZBITMAP pipeline is fully cracked; the same lldb harness methodology
+applies (lzbitmap internal symbols visible in dyld cache — check for mesh
+decode helpers in the same shared cache).

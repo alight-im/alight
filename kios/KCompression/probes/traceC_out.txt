@@ -1,0 +1,12 @@
+hit0: w9(slot)=3 w12(lowbyte)=400 w11(2bit)=0 x13=16fdfc263 x12=400 w10(bitpos)=0
+hit1: w9(slot)=4 w12(lowbyte)=3c01 w11(2bit)=0 x13=16fdfc264 x12=3c01 w10(bitpos)=10
+hit2: w9(slot)=5 w12(lowbyte)=ff w11(2bit)=0 x13=16fdfc265 x12=ff w10(bitpos)=20
+hit3: w9(slot)=6 w12(lowbyte)=0 w11(2bit)=0 x13=16fdfc266 x12=0 w10(bitpos)=30
+hit4: w9(slot)=7 w12(lowbyte)=0 w11(2bit)=0 x13=16fdfc267 x12=0 w10(bitpos)=40
+hit5: w9(slot)=8 w12(lowbyte)=0 w11(2bit)=0 x13=16fdfc268 x12=0 w10(bitpos)=50
+hit6: w9(slot)=9 w12(lowbyte)=0 w11(2bit)=0 x13=16fdfc269 x12=0 w10(bitpos)=60
+hit7: w9(slot)=10 w12(lowbyte)=0 w11(2bit)=0 x13=16fdfc26a x12=0 w10(bitpos)=70
+hit8: w9(slot)=11 w12(lowbyte)=0 w11(2bit)=0 x13=16fdfc26b x12=0 w10(bitpos)=80
+hit9: w9(slot)=12 w12(lowbyte)=0 w11(2bit)=0 x13=16fdfc26c x12=0 w10(bitpos)=90
+hit10: w9(slot)=13 w12(lowbyte)=0 w11(2bit)=0 x13=16fdfc26d x12=0 w10(bitpos)=100
+hit11: w9(slot)=14 w12(lowbyte)=0 w11(2bit)=0 x13=16fdfc26e x12=0 w10(bitpos)=110

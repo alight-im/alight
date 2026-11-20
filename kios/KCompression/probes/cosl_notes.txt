@@ -1,0 +1,28 @@
+cosl / cosmix — working notes (listings: cosl_api_asm.txt; harness: cosloracle.c)
+===============================================================================
+
+API (confirmed end to end with cosloracle.c):
+  void   *cosl_model_create(int level)                 level 0..5, else NULL
+  long    cosl_model_update(void *model, const void *bytes, size_t count)
+  long    cosl_model_save_codec(void *model, const char *path, uint32_t id)   0 = success
+  void   *cosl_codec_map(const char *path)             open + fstat + mmap; NULL on bad file
+  void    cosl_codec_unmap(void *codec)
+  void    cosl_model_destroy(void *model)
+  uint32_t cosl_codec_get_id(void *codec)              id from the codec header
+  size_t  cosl_codec_encode(void *codec, void *dst, size_t cap, const void *src, size_t count)
+  size_t  cosl_codec_get_decoded_size(void *codec, const void *src, size_t count)
+  size_t  cosl_codec_decode(void *codec, void *dst, size_t cap, const void *src, size_t count)
+  cosmix_* has the same ten entry points.
+
+Model (cosl_model_create): 0x100030-byte object; hash table of (0x40000 << level) | 0x100
+8-byte entries; context hashing multiplies by 0x9e3779b1.
+
+cosl codec file (cosl_codec_map):
+  +0  LE32 id      +4 LE16 0x1000      +6 LE16 level (<= 5)
+  +8  hashed table: ((0x40000 << level) | 0x100) 4-bit entries, two per byte
+  then 0x8000 bytes (table A), then 0x10000 bytes (table B); file size must equal exactly
+  8 + entries/2 + 0x18000 (level 0: 229512).
+Sample (level 0, 20 KB training text): codec begins cd ab 34 12 00 10 00 00 08 e8 cc e8 ...
+
+cosmix codec file: header cd ab 34 12 01 00 00 00 ... (1126664 bytes at level 0) — layout TBD.
+Encoded streams of both families begin 5b f7 for the same 7159-byte input.

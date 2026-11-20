@@ -1,0 +1,214 @@
+import Foundation
+
+/// A KiOS source tree: a `kios/` directory whose `K*` children are
+/// SwiftPM packages — the frameworks `--kios-modules`, SDKs and the
+/// framework aliases are made of.
+///
+/// Located by `kcode kios` and `kcode.klist`'s `KiOSTree` key; building it
+/// produces a real `.sdk` (a `usr/lib/kios` of `.swiftmodule`s plus an
+/// `SDKSettings.klist`) a build can compile against.
+public struct KiosTree: Sendable {
+  /// The tree's root directory.
+  public var url: URL
+
+  /// A tree at `url`, or nil when it does not look like one (a directory
+  /// holding at least one `K*` directory with a `Package.swift`).
+  public init?(at url: URL) {
+    guard !Self.packages(in: url).isEmpty else { return nil }
+    self.url = url
+  }
+
+  /// The framework packages in the tree, sorted by name.
+  public var packages: [URL] { Self.packages(in: url) }
+
+  /// The `K*` directories inside `directory` that hold a `Package.swift`.
+  static func packages(in directory: URL) -> [URL] {
+    let entries: [String]
+    do {
+      entries = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+    } catch {
+      return []
+    }
+    return entries
+      .filter { $0.hasPrefix("K") && !$0.hasPrefix(".") }
+      .map { directory.appending(path: $0, directoryHint: .isDirectory) }
+      .filter {
+        FileManager.default.fileExists(atPath: $0.appending(path: "Package.swift").path)
+      }
+      .sorted { $0.lastPathComponent < $1.lastPathComponent }
+  }
+
+  /// Finds the KiOS tree for a package: `KCODE_KIOS`, then `kcode.klist`'s
+  /// `KiOSTree`, then a `kios/` directory beside the package or any of
+  /// its ancestors (a package at `…/tessera/apps/foo` finds
+  /// `…/tessera/kios`).
+  public static func locate(
+    from package: URL,
+    config: ProjectConfig? = nil,
+    environment: [String: String] = ProcessInfo.processInfo.environment
+  ) -> KiosTree? {
+    for path in [environment["KCODE_KIOS"], config?.kiosTree] {
+      guard let path, !path.isEmpty else { continue }
+      return KiosTree(at: URL(fileURLWithPath: path))
+    }
+    var ancestor = package.standardizedFileURL
+    while true {
+      if let tree = KiosTree(at: ancestor.appending(path: "kios", directoryHint: .isDirectory)) {
+        return tree
+      }
+      guard ancestor.pathComponents.count > 1 else { return nil }
+      let parent = ancestor.deletingLastPathComponent().standardizedFileURL
+      guard parent.pathComponents.count < ancestor.pathComponents.count else { return nil }
+      ancestor = parent
+    }
+  }
+
+  /// Builds every framework package in the tree and collects its
+  /// `.swiftmodule`s and libraries into `<sdk>/usr/lib/kios`, writing an
+  /// `SDKSettings.klist` at `<sdk>` when it has none — the output is an
+  /// SDK `kcode sdk list` and `--sdk` can use immediately.
+  ///
+  /// The tree is built as ONE SwiftPM graph: a generated umbrella package
+  /// (`umbrellaPackage(in:)`) depends on every framework's library
+  /// products, so each module — and shared dependencies like swift-syntax —
+  /// compiles once. Building each package on its own recompiled every
+  /// dependency per package, which for a tree this size never finished.
+  ///
+  /// `configuration` and `extraSwiftFlags` (raw `swift build` arguments,
+  /// such as `-Xswiftc -O`) apply to the whole graph.
+  ///
+  /// Returns the package names that built.
+  @discardableResult
+  public func build(
+    into sdk: URL, using driver: SwiftPMDriver, configuration: BuildConfiguration = .debug,
+    extraSwiftFlags: [String] = []
+  ) async throws -> [String] {
+    let modules = sdk.appending(path: "usr/lib/kios", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: modules, withIntermediateDirectories: true)
+    let umbrella = try await umbrellaPackage(using: driver)
+    var request = BuildRequest(package: umbrella.directory, configuration: configuration)
+    request.kiosAliasing = false
+    request.extraSwiftFlags = extraSwiftFlags
+    driver.console("Building \(umbrella.packages.count) packages as one graph")
+    try await driver.build(request)
+    let bin = try await driver.binPath(for: request)
+    for pattern in ["Modules", "."] {
+      let source = pattern == "." ? bin : bin.appending(path: pattern, directoryHint: .isDirectory)
+      let entries: [String]
+      do {
+        entries = try FileManager.default.contentsOfDirectory(atPath: source.path)
+      } catch {
+        continue
+      }
+      for entry in entries
+      where entry.hasSuffix(".swiftmodule") || entry.hasSuffix(".a")
+            || entry.hasSuffix(".so") || entry.hasSuffix(".dylib") {
+        let destination = modules.appending(path: entry)
+        if FileManager.default.fileExists(atPath: destination.path) {
+          try FileManager.default.removeItem(at: destination)
+        }
+        try FileManager.default.copyItem(at: source.appending(path: entry), to: destination)
+      }
+    }
+    let built = umbrella.packages
+    let settings = sdk.appending(path: "SDKSettings.klist")
+    if !FileManager.default.fileExists(atPath: settings.path) {
+      let name = sdk.deletingPathExtension().lastPathComponent
+      try Data("""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <klist version="1">
+        <dict>
+            <string key="CanonicalName">\(name.lowercased())</string>
+            <string key="DisplayName">\(name)</string>
+            <string key="ProductVersion">1.0</string>
+            <string key="PlatformName">kios</string>
+        </dict>
+        </klist>
+        """.utf8).write(to: settings)
+    }
+    return built
+  }
+
+  /// Writes `<tree>/.kcode/sdk-umbrella/Package.swift`: one executable-free
+  /// package whose single target depends on every library product of every
+  /// framework package. Answers its directory and the packages it covers.
+  func umbrellaPackage(using driver: SwiftPMDriver) async throws -> (directory: URL, packages: [String]) {
+    let directory = url.appending(path: ".kcode/sdk-umbrella", directoryHint: .isDirectory)
+    let sources = directory.appending(path: "Sources/KiOSSDK", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
+    var packageLines: [String] = []
+    var productLines: [String] = []
+    var names: [String] = []
+    for package in packages {
+      let libraries = try await libraryProducts(of: package, using: driver)
+      guard !libraries.isEmpty else { continue }
+      let identity = package.lastPathComponent
+      packageLines.append("    .package(path: \"../../\(identity)\"),")
+      // A package only for some platforms (its kcode.klist `SDKPlatforms`)
+      // joins the graph only there.
+      let condition = try ProjectConfig.load(for: package)?.sdkPlatforms.map { platforms in
+        ", condition: .when(platforms: [\(platforms.map { ".\($0)" }.joined(separator: ", "))])"
+      } ?? ""
+      for product in libraries {
+        productLines.append("        .product(name: \"\(product)\", package: \"\(identity)\"\(condition)),")
+      }
+      names.append(identity)
+    }
+    let manifest = """
+      // swift-tools-version: 6.4
+      // Generated by `kcode kios build`: builds the whole KiOS tree as one graph.
+      import PackageDescription
+
+      let package = Package(
+        name: "KiOSSDK",
+        platforms: [.macOS("27.0"), .iOS("27.0"), .macCatalyst("27.0")],
+        dependencies: [
+      \(packageLines.joined(separator: "\n"))
+        ],
+        targets: [
+          .target(
+            name: "KiOSSDK",
+            dependencies: [
+      \(productLines.joined(separator: "\n"))
+            ]
+          )
+        ]
+      )
+
+      """
+    try Data(manifest.utf8).write(to: directory.appending(path: "Package.swift"))
+    try Data("// Generated: the umbrella's only source; the SDK is its dependencies.\n".utf8)
+      .write(to: sources.appending(path: "KiOSSDK.swift"))
+    return (directory, names)
+  }
+
+  /// A package's library products (no executable or test targets), read
+  /// from its manifest once and then from `<tree>/.kcode/manifests/`, keyed
+  /// by `Package.swift`'s size and modification time: SwiftPM takes about a
+  /// second per manifest, so reading 86 of them on every build cost a
+  /// minute before compiling started.
+  func libraryProducts(of package: URL, using driver: SwiftPMDriver) async throws -> [String] {
+    let manifestFile = package.appending(path: "Package.swift")
+    let attributes = try FileManager.default.attributesOfItem(atPath: manifestFile.path)
+    let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+    let stamp = "\(attributes[.size] as? Int ?? 0) \(modified)"
+    let cacheDirectory = url.appending(path: ".kcode/manifests", directoryHint: .isDirectory)
+    let cache = cacheDirectory.appending(path: "\(package.lastPathComponent).products")
+    if FileManager.default.fileExists(atPath: cache.path) {
+      let cached = try String(contentsOf: cache, encoding: .utf8)
+      var lines = cached.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+      if lines.first == stamp {
+        lines.removeFirst()
+        return lines.filter { !$0.isEmpty }
+      }
+    }
+    let manifest = try await driver.manifest(for: package)
+    let executables = Set(manifest.targets.filter { $0.type == "executable" || $0.type == "test" }.map(\.name))
+    let libraries = manifest.products
+      .filter { !($0.targets ?? []).contains(where: executables.contains) }
+      .map(\.name)
+    try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+    try Data(([stamp] + libraries).joined(separator: "\n").utf8).write(to: cache, options: .atomic)
+    return libraries
+  }
+}

@@ -1,0 +1,61 @@
+libcompression.dylib[0x1917721fc] <+660>:  ldrh   w11, [x26, x11]
+libcompression.dylib[0x191772200] <+664>:  and    w12, w10, #0x6
+libcompression.dylib[0x191772204] <+668>:  lsr    w12, w11, w12
+libcompression.dylib[0x191772208] <+672>:  ubfx   w11, w12, #8, #2
+libcompression.dylib[0x19177220c] <+676>:  cmp    w11, #0x3
+libcompression.dylib[0x191772210] <+680>:  b.eq   0x1917727d8               ; <+2160>
+libcompression.dylib[0x191772214] <+684>:  str    q25, [sp, #0x90]
+libcompression.dylib[0x191772218] <+688>:  add    x13, sp, #0x90
+libcompression.dylib[0x19177221c] <+692>:  bfxil  x13, x9, #0, #4
+libcompression.dylib[0x191772220] <+696>:  strb   w12, [x13]
+libcompression.dylib[0x191772224] <+700>:  add    x12, sp, #0xa0
+libcompression.dylib[0x191772228] <+704>:  bfxil  x12, x9, #0, #4
+libcompression.dylib[0x19177222c] <+708>:  ldr    q25, [sp, #0x90]
+libcompression.dylib[0x191772230] <+712>:  str    q27, [sp, #0xa0]
+libcompression.dylib[0x191772234] <+716>:  strb   w11, [x12]
+libcompression.dylib[0x191772238] <+720>:  ldr    q27, [sp, #0xa0]
+libcompression.dylib[0x19177223c] <+724>:  add    w9, w9, #0x1
+libcompression.dylib[0x191772240] <+728>:  add    w11, w4, w9
+libcompression.dylib[0x191772244] <+732>:  add    w10, w10, #0xa
+libcompression.dylib[0x191772248] <+736>:  cmp    w11, #0x3
+libcompression.dylib[0x19177224c] <+740>:  b.ne   0x1917721f4               ; <+652>
+libcompression.dylib[0x191772250] <+744>:  sub    w9, w14, w8
+libcompression.dylib[0x191772254] <+748>:  ldr    w10, [sp, #0x24]
+libcompression.dylib[0x191772258] <+752>:  cbnz   w10, 0x191772308          ; <+928>
+libcompression.dylib[0x19177225c] <+756>:  ldr    w10, [sp, #0x20]
+libcompression.dylib[0x191772260] <+760>:  cmp    w9, w10
+libcompression.dylib[0x191772264] <+764>:  b.hi   0x1917727d8               ; <+2160>
+libcompression.dylib[0x191772268] <+768>:  str    x17, [sp]
+libcompression.dylib[0x19177226c] <+772>:  stp    w2, w5, [sp, #0x10]
+libcompression.dylib[0x191772270] <+776>:  str    x30, [sp, #0x68]
+libcompression.dylib[0x191772274] <+780>:  stp    q27, q25, [sp, #0x70]
+libcompression.dylib[0x191772278] <+784>:  stp    w4, w3, [sp, #0x18]
+libcompression.dylib[0x19177227c] <+788>:  add    x10, x22, x8
+libcompression.dylib[0x191772280] <+792>:  str    w14, [sp, #0xc]
+libcompression.dylib[0x191772284] <+796>:  cmp    w14, w8
+libcompression.dylib[0x191772288] <+800>:  b.eq   0x1917722b0               ; <+840>
+libcompression.dylib[0x19177228c] <+804>:  mov    x8, #0x0                  ; =0 
+libcompression.dylib[0x191772290] <+808>:  ldr    q0, [x10, x8]
+libcompression.dylib[0x191772294] <+812>:  and.16b v1, v0, v21
+libcompression.dylib[0x191772298] <+816>:  ushr.16b v2, v0, #0x4
+libcompression.dylib[0x19177229c] <+820>:  add    x11, x24, x8, lsl #1
+libcompression.dylib[0x1917722a0] <+824>:  st2.16b { v1, v2 }, [x11]
+libcompression.dylib[0x1917722a4] <+828>:  add    x8, x8, #0x10
+libcompression.dylib[0x1917722a8] <+832>:  cmp    x8, x9
+libcompression.dylib[0x1917722ac] <+836>:  b.lo   0x191772290               ; <+808>
+libcompression.dylib[0x1917722b0] <+840>:  mov    x0, x19
+libcompression.dylib[0x1917722b4] <+844>:  mov    x1, x28
+libcompression.dylib[0x1917722b8] <+848>:  mov    x2, x24
+libcompression.dylib[0x1917722bc] <+852>:  bl     0x191782738               ; lzbitmap_decode_rle_unsafe
+libcompression.dylib[0x1917722c0] <+856>:  movi.16b v21, #0xf
+libcompression.dylib[0x1917722c4] <+860>:  ldr    x8, [sp]
+libcompression.dylib[0x1917722c8] <+864>:  add    x8, x22, w8, uxtw
+libcompression.dylib[0x1917722cc] <+868>:  ldr    w1, [sp, #0x64]
+libcompression.dylib[0x1917722d0] <+872>:  ldp    w4, w3, [sp, #0x18]
+libcompression.dylib[0x1917722d4] <+876>:  ldp    w2, w5, [sp, #0x10]
+libcompression.dylib[0x1917722d8] <+880>:  ldp    q23, q22, [sp, #0x40]
+libcompression.dylib[0x1917722dc] <+884>:  ldr    q24, [sp, #0x30]
+libcompression.dylib[0x1917722e0] <+888>:  ldp    q27, q25, [sp, #0x70]
+libcompression.dylib[0x1917722e4] <+892>:  adrp   x6, 148
+libcompression.dylib[0x1917722e8] <+896>:  add    x6, x6, #0x8e0            ; lzbitmap_unpack_perm_table
+libcompression.dylib[0x1917722ec] <+900>:  movi.2d v26, #0xffffffffffffffff

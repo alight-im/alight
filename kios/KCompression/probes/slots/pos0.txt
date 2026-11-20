@@ -1,0 +1,12 @@
+slot=3 lowbyte=0 halfword=1024 twobit=0 bitpos=0
+slot=4 lowbyte=1 halfword=15361 twobit=0 bitpos=10
+slot=5 lowbyte=255 halfword=255 twobit=0 bitpos=20
+slot=6 lowbyte=0 halfword=0 twobit=0 bitpos=30
+slot=7 lowbyte=0 halfword=0 twobit=0 bitpos=40
+slot=8 lowbyte=0 halfword=0 twobit=0 bitpos=50
+slot=9 lowbyte=0 halfword=0 twobit=0 bitpos=60
+slot=10 lowbyte=0 halfword=0 twobit=0 bitpos=70
+slot=11 lowbyte=0 halfword=0 twobit=0 bitpos=80
+slot=12 lowbyte=0 halfword=0 twobit=0 bitpos=90
+slot=13 lowbyte=0 halfword=0 twobit=0 bitpos=100
+slot=14 lowbyte=0 halfword=0 twobit=0 bitpos=110

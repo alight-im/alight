@@ -1,0 +1,30 @@
+hit0: x8(slotcur)=16fdfd3f5 x28=40
+  modes@x19: 05030304040303030303030303030303
+  v9 = None
+  v27 = None
+  v25 = None
+  v21 = None
+  v22 = None
+  v23 = None
+  v24 = None
+  v26 = None
+hit1: x8(slotcur)=16fdfd3f5 x28=40
+  modes@x19: 00000000000000000303030303030303
+  v9 = None
+  v27 = None
+  v25 = None
+  v21 = None
+  v22 = None
+  v23 = None
+  v24 = None
+  v26 = None
+hit2: x8(slotcur)=16fdfd3f5 x28=40
+  modes@x19: 00000000000000000000000000000000
+  v9 = None
+  v27 = None
+  v25 = None
+  v21 = None
+  v22 = None
+  v23 = None
+  v24 = None
+  v26 = None

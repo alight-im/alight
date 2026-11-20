@@ -1,0 +1,128 @@
+import Foundation
+import KCompression
+
+// KCompressionBenchmark: compares KCompression with /usr/lib/libcompression.dylib.
+//
+//   KCompressionBenchmark run [filters]   prints one CSV line per cell as it completes
+//   KCompressionBenchmark report FILE...  turns CSV results into Markdown tables
+//   KCompressionBenchmark list            lists the algorithm values benchmarked
+//
+// Filters (comma-separated): --group buffer,stream-4K,stream-64K,yzip,cosl,cosmix,touchpad
+// --algorithm 0x205,... --operation encode,decode,train --kind text,binary,...
+// --size 4K,64K,1M,16M; --budget SECONDS sets the minimum time per side and cell.
+// Build with `swift build -c release`.
+
+setvbuf(stdout, nil, _IOLBF, 0)
+
+func usage() -> Never {
+    FileHandle.standardError.write(Data("usage: KCompressionBenchmark run|report|list [options]\n".utf8))
+    exit(2)
+}
+
+var arguments = Array(CommandLine.arguments.dropFirst())
+guard let command = arguments.first else { usage() }
+arguments.removeFirst()
+
+if command == "report" {
+    var results = [BenchmarkResult]()
+    for path in arguments {
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
+        results += text.split(separator: "\n").compactMap { BenchmarkResult(csv: String($0)) }
+    }
+    print(BenchmarkReport.markdown(results), terminator: "")
+    exit(0)
+}
+
+guard let platform = PlatformLibrary() else {
+    FileHandle.standardError.write(Data("libcompression.dylib or one of its symbols is unavailable\n".utf8))
+    exit(1)
+}
+
+if command == "probe" {
+    guard arguments.count == 3, let value = UInt32(arguments[0]), let kind = BenchmarkCorpus.Kind(rawValue: arguments[1]),
+        let size = Int(arguments[2])
+    else { usage() }
+    BufferBenchmarks(platform: platform, measurement: BenchmarkMeasurement()).probe(value, BenchmarkCorpus.input(kind, size: size))
+    exit(0)
+}
+
+var selection = BenchmarkSelection()
+var measurement = BenchmarkMeasurement()
+var index = 0
+while index < arguments.count {
+    let option = arguments[index]
+    guard index + 1 < arguments.count else { usage() }
+    let values = Set(arguments[index + 1].split(separator: ",").map { String($0) })
+    switch option {
+    case "--group": selection.groups = values
+    case "--algorithm": selection.algorithms = Set(values.map { $0.lowercased() })
+    case "--operation": selection.operations = values
+    case "--kind": selection.kinds = values
+    case "--size": selection.sizes = Set(values.compactMap(BenchmarkCorpus.size(label:)))
+    case "--budget": measurement.budget = Double(arguments[index + 1]) ?? measurement.budget
+    default: usage()
+    }
+    index += 2
+}
+
+let buffer = BufferBenchmarks(platform: platform, measurement: measurement)
+let stream = StreamBenchmarks(platform: platform, measurement: measurement)
+
+@MainActor func selected(_ value: BufferBenchmarks.AlgorithmValue) -> Bool {
+    selection.includes(algorithm: value.label) || selection.includes(algorithm: String(format: "0x%03x", value.value))
+}
+
+if command == "list" {
+    for value in buffer.acceptedValues() { print("buffer", value.label) }
+    for value in stream.acceptedValues() { print("stream", String(format: "0x%03X", value)) }
+    exit(0)
+}
+guard command == "run" else { usage() }
+
+print(BenchmarkResult.csvHeader)
+let sizes = BenchmarkCorpus.sizes.filter(selection.includes(size:))
+let kinds = BenchmarkCorpus.Kind.allCases.filter { selection.includes(kind: $0.rawValue) }
+let wantsBuffer = selection.includes(group: "buffer")
+let streamGroups = StreamBenchmarks.chunkSizes.filter { selection.includes(group: "stream-\(BenchmarkCorpus.label(size: $0))") }
+let bufferValues =
+    wantsBuffer
+    ? buffer.acceptedValues(including: { value in
+        // A range label such as 0xD00-0xDFF is selected through its first value.
+        selection.algorithms == nil || selection.includes(algorithm: String(format: "0x%03x", value))
+            || selection.algorithms!.contains { $0.hasPrefix(String(format: "0x%03x-", value)) }
+    }).filter(selected)
+    : []
+let streamValues = streamGroups.isEmpty ? [] : stream.acceptedValues().filter { selection.includes(algorithm: String(format: "0x%03x", $0)) }
+let contextFamilies = ["cosl", "cosmix"].filter(selection.includes(group:))
+
+for size in sizes {
+    for kind in kinds {
+        let input = BenchmarkCorpus.input(kind, size: size)
+        for value in bufferValues {
+            for result in buffer.run(value, input: input, selection: selection) { print(result.csvLine) }
+        }
+        for value in streamValues {
+            for chunk in streamGroups {
+                for result in stream.run(algorithm: value, chunk: chunk, input: input, selection: selection) { print(result.csvLine) }
+            }
+        }
+        for family in contextFamilies {
+            for level in ContextModelBenchmarks.levels where selection.includes(algorithm: "\(family)-level\(level)") {
+                let benchmarks = ContextModelBenchmarks(platform: platform, measurement: measurement)
+                for result in benchmarks.run(family: family, level: level, input: input, selection: selection) { print(result.csvLine) }
+            }
+        }
+    }
+    if selection.includes(group: "yzip") {
+        let benchmarks = YZipBenchmarks(platform: platform, measurement: measurement)
+        for configuration in YZipBenchmarks.configurations where selection.includes(kind: configuration.name) || selection.kinds == nil {
+            for result in benchmarks.run(configuration, size: size, selection: selection) { print(result.csvLine) }
+        }
+    }
+    if selection.includes(group: "touchpad") {
+        let benchmarks = TouchpadBenchmarks(platform: platform, measurement: measurement)
+        for pattern in TouchpadBenchmarks.Pattern.allCases where selection.includes(kind: pattern.rawValue) || selection.kinds == nil {
+            for result in benchmarks.run(pattern: pattern, size: size, selection: selection) { print(result.csvLine) }
+        }
+    }
+}
