@@ -511,7 +511,9 @@ public func inspectImageExceptionTables(
                       let pad = uleb(length.next), let action = uleb(pad.next)
                     else { return nil }
                     guard start.value >= previousEnd, start.value <= range.value,
-                      length.value <= range.value - start.value
+                      length.value <= range.value - start.value,
+                      pad.value == 0 || pad.value < range.value,
+                      action.value <= counts[1]
                     else { return nil }
                     previousEnd = start.value &+ length.value
                     cursor = action.next

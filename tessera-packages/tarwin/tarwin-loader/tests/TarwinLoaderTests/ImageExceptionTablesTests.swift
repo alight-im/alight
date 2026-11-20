@@ -226,6 +226,12 @@ final class ImageExceptionTablesTests: XCTestCase {
     var beyondFunction = sited
     beyondFunction[0x20c7] = 0x40
     XCTAssertNil(inspect(beyondFunction))
+    var padBeyond = sited
+    padBeyond[0x20c9] = 0x30
+    XCTAssertNil(inspect(padBeyond))
+    var actionBeyond = sited
+    actionBeyond[0x20ca] = 1
+    XCTAssertNil(inspect(actionBeyond))
   }
 
   func testValidatesRV64TrapCodeSequence() throws {
