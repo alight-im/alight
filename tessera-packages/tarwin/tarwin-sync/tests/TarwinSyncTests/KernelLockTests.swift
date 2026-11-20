@@ -35,20 +35,16 @@ final class KernelLockTests: XCTestCase {
 
   private func withMutex(_ body: (borrowing KernelMutex) -> Void) {
     let waiters = UnsafeMutableBufferPointer<MutexWaiter>.allocate(capacity: 4)
-    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let state = UnsafeMutablePointer<MutexQueueState>.allocate(capacity: 1)
     waiters.initialize(repeating: MutexWaiter())
-    head.initialize(to: -1)
-    tail.initialize(to: -1)
+    state.initialize(to: MutexQueueState())
     defer {
       waiters.deinitialize()
       waiters.deallocate()
-      head.deinitialize(count: 1)
-      head.deallocate()
-      tail.deinitialize(count: 1)
-      tail.deallocate()
+      state.deinitialize(count: 1)
+      state.deallocate()
     }
-    guard let mutex = KernelMutex(waiters: waiters, head: head, tail: tail) else {
+    guard let mutex = KernelMutex(waiters: waiters, state: state) else {
       return XCTFail("mutex setup")
     }
     body(mutex)
@@ -93,24 +89,73 @@ final class KernelLockTests: XCTestCase {
     }
   }
 
+
+  func testMutexHandoffStaysFifoAcrossCancelledSlotReuse() {
+    withMutex { mutex in
+      XCTAssertEqual(mutex.lock(thread: 1, context: 101, precedence: 5, spinLimit: 0), .acquired)
+      var tickets: [MutexTicket] = []
+      for thread: UInt64 in [2, 3, 4] {
+        guard case .queued(let ticket, _) = mutex.lock(
+          thread: thread, context: thread * 100 + 3, precedence: 6, spinLimit: 0)
+        else { return XCTFail("thread did not queue") }
+        tickets.append(ticket)
+      }
+      XCTAssertTrue(mutex.cancel(tickets[0]))
+      guard case .queued = mutex.lock(thread: 5, context: 503, precedence: 6, spinLimit: 0)
+      else { return XCTFail("cancelled slot was not reusable") }
+
+      guard case .handedOff(let first) = mutex.unlock(thread: 1)
+      else { return XCTFail("missing first handoff") }
+      XCTAssertEqual(first.thread, 3)
+      guard case .handedOff(let second) = mutex.unlock(thread: 3)
+      else { return XCTFail("missing second handoff") }
+      XCTAssertEqual(second.thread, 4)
+      guard case .handedOff(let third) = mutex.unlock(thread: 4)
+      else { return XCTFail("missing third handoff") }
+      XCTAssertEqual(third.thread, 5)
+      XCTAssertEqual(mutex.unlock(thread: 5), .unlocked)
+    }
+  }
+
+  func testMutexInheritanceFollowsHighestRemainingWaiterAfterHeapRemovals() {
+    withMutex { mutex in
+      XCTAssertEqual(mutex.lock(thread: 1, context: 101, precedence: 5, spinLimit: 0), .acquired)
+      var tickets: [MutexTicket] = []
+      let arrivals: [(UInt64, UInt64, UInt32)] = [(2, 202, 5), (3, 303, 9), (4, 404, 7), (5, 505, 8)]
+      for item in arrivals {
+        guard case .queued(let ticket, _) = mutex.lock(
+          thread: item.0, context: item.1, precedence: item.2, spinLimit: 0)
+        else { return XCTFail("thread did not queue") }
+        tickets.append(ticket)
+      }
+      XCTAssertEqual(mutex.currentInheritedPrecedence(), 9)
+      XCTAssertTrue(mutex.cancel(tickets[1]))
+      XCTAssertEqual(mutex.currentInheritedPrecedence(), 8)
+      XCTAssertEqual(mutex.currentInheritedContext(), 505)
+      XCTAssertTrue(mutex.cancel(tickets[3]))
+      XCTAssertEqual(mutex.currentInheritedPrecedence(), 7)
+      XCTAssertEqual(mutex.currentInheritedContext(), 404)
+      XCTAssertTrue(mutex.cancel(tickets[2]))
+      XCTAssertEqual(mutex.currentInheritedPrecedence(), 5)
+      XCTAssertEqual(mutex.currentInheritedContext(), 101)
+    }
+  }
+
   /// Concurrent exercise rig for a primitive whose correctness is the test
   /// subject. The pointer is shared only because Foundation threads require a
   /// sendable capture; every thread is joined before storage is deinitialized.
   private final class MutexStressRig: @unchecked Sendable {
     let mutex: UnsafeMutablePointer<KernelMutex>
     let waiters: UnsafeMutableBufferPointer<MutexWaiter>
-    let head: UnsafeMutablePointer<Int>
-    let tail: UnsafeMutablePointer<Int>
+    let state: UnsafeMutablePointer<MutexQueueState>
     let failure = Atomic<UInt64>(0)
 
     init?() {
       waiters = UnsafeMutableBufferPointer<MutexWaiter>.allocate(capacity: 4)
-      head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-      tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+      state = UnsafeMutablePointer<MutexQueueState>.allocate(capacity: 1)
       waiters.initialize(repeating: MutexWaiter())
-      head.initialize(to: -1)
-      tail.initialize(to: -1)
-      guard let value = KernelMutex(waiters: waiters, head: head, tail: tail) else {
+      state.initialize(to: MutexQueueState())
+      guard let value = KernelMutex(waiters: waiters, state: state) else {
         return nil
       }
       mutex = UnsafeMutablePointer<KernelMutex>.allocate(capacity: 1)
@@ -122,10 +167,8 @@ final class KernelLockTests: XCTestCase {
       mutex.deallocate()
       waiters.deinitialize()
       waiters.deallocate()
-      head.deinitialize(count: 1)
-      head.deallocate()
-      tail.deinitialize(count: 1)
-      tail.deallocate()
+      state.deinitialize(count: 1)
+      state.deallocate()
     }
 
     func exercise(thread: UInt64, context: UInt64, iterations: Int) {

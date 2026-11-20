@@ -7,6 +7,21 @@ public struct MutexWaiter {
   fileprivate var serial: UInt64 = 0
   fileprivate var queued = false
   fileprivate var next = -1
+  fileprivate var previous = -1
+  /// Position of this waiter in the intrusive maximum-precedence heap.
+  fileprivate var heapIndex = -1
+  /// The waiter slot at the heap position numbered by this entry's own index.
+  /// The waiter array therefore carries both nodes and heap storage without an
+  /// allocation or a second fixed array at the composition boundary.
+  fileprivate var heapSlot = -1
+  public init() {}
+}
+
+public struct MutexQueueState {
+  fileprivate var head = -1
+  fileprivate var tail = -1
+  fileprivate var freeHead = -1
+  fileprivate var heapCount = 0
   public init() {}
 }
 
@@ -54,28 +69,21 @@ public struct KernelMutex: ~Copyable {
   private let inheritedPrecedence = Atomic<UInt32>(0)
   private let gate = KernelSpinLock()
   private let waiters: UnsafeMutableBufferPointer<MutexWaiter>
-  private let head: UnsafeMutablePointer<Int>
-  private let tail: UnsafeMutablePointer<Int>
+  private let queue: UnsafeMutablePointer<MutexQueueState>
 
   public init?(
     waiters: UnsafeMutableBufferPointer<MutexWaiter>,
-    head: UnsafeMutablePointer<Int>,
-    tail: UnsafeMutablePointer<Int>
+    state: UnsafeMutablePointer<MutexQueueState>
   ) {
     guard !waiters.isEmpty else { return nil }
-    head.pointee = -1
-    tail.pointee = -1
+    state.pointee = MutexQueueState()
+    state.pointee.freeHead = 0
     for i in waiters.indices {
-      waiters[i].thread = 0
-      waiters[i].context = 0
-      waiters[i].precedence = 0
-      waiters[i].serial = 0
-      waiters[i].queued = false
-      waiters[i].next = -1
+      waiters[i] = MutexWaiter()
+      waiters[i].next = i + 1 == waiters.count ? -1 : i + 1
     }
     self.waiters = waiters
-    self.head = head
-    self.tail = tail
+    self.queue = state
   }
 
   public static func adaptiveSpinLimit(ownerRunning: Bool) -> Int {
@@ -136,25 +144,19 @@ public struct KernelMutex: ~Copyable {
     waitForPublication()
     if owner() == thread { return .invalid }
     if tryAcquire(thread: thread, context: context, precedence: precedence) { return .acquired }
-    for i in waiters.indices where waiters[i].queued && waiters[i].thread == thread {
-      return .invalid
-    }
-    var slot = -1
-    for i in waiters.indices where slot == -1 && !waiters[i].queued { slot = i }
-    guard slot != -1, waiters[slot].serial != .max else { return .full }
+    // A thread that receives .queued is owned by the scheduler until wake,
+    // timeout or cancellation, so it cannot synchronously queue here again.
+    // Policing that contract by scanning every waiter would make admission
+    // capacity-dependent on the lock hot path.
+    guard let slot = takeFreeSlot(), waiters[slot].serial != .max else { return .full }
 
     waiters[slot].serial += 1
     waiters[slot].thread = thread
     waiters[slot].context = context
     waiters[slot].precedence = precedence
     waiters[slot].queued = true
-    waiters[slot].next = -1
-    if tail.pointee == -1 {
-      head.pointee = slot
-    } else {
-      waiters[tail.pointee].next = slot
-    }
-    tail.pointee = slot
+    append(slot)
+    heapInsert(slot)
 
     var donation: MutexDonation?
     if precedence > inheritedPrecedence.load(ordering: .acquiring) {
@@ -165,45 +167,130 @@ public struct KernelMutex: ~Copyable {
     return .queued(MutexTicket(slot: slot, serial: waiters[slot].serial), donation: donation)
   }
 
-  private func unlink(_ slot: Int) -> (thread: UInt64, context: UInt64, precedence: UInt32, serial: UInt64)? {
-    var previous = -1
-    var current = head.pointee
-    while current != -1 {
-      if current == slot {
-        let next = sleepNext(current)
-        if previous == -1 { head.pointee = next } else { waiters[previous].next = next }
-        if tail.pointee == current { tail.pointee = previous }
-        let found = (
-          waiters[current].thread, waiters[current].context, waiters[current].precedence,
-          waiters[current].serial
-        )
-        waiters[current].thread = 0
-        waiters[current].context = 0
-        waiters[current].precedence = 0
-        waiters[current].queued = false
-        waiters[current].next = -1
-        return found
-      }
-      previous = current
-      current = sleepNext(current)
-    }
-    return nil
+  private func takeFreeSlot() -> Int? {
+    let slot = queue.pointee.freeHead
+    guard slot != -1 else { return nil }
+    queue.pointee.freeHead = waiters[slot].next
+    waiters[slot].next = -1
+    return slot
   }
 
-  private func sleepNext(_ slot: Int) -> Int {
-    waiters[slot].next
+  private func retireSlot(_ slot: Int) {
+    let serial = waiters[slot].serial
+    // This entry may simultaneously carry heap-array position `slot`; that
+    // storage belongs to the queue, not to the waiter being retired.
+    let heapStorage = waiters[slot].heapSlot
+    waiters[slot] = MutexWaiter()
+    waiters[slot].serial = serial
+    waiters[slot].heapSlot = heapStorage
+    guard serial != .max else { return }
+    waiters[slot].next = queue.pointee.freeHead
+    queue.pointee.freeHead = slot
+  }
+
+  private func append(_ slot: Int) {
+    let previous = queue.pointee.tail
+    waiters[slot].previous = previous
+    waiters[slot].next = -1
+    if previous == -1 { queue.pointee.head = slot } else { waiters[previous].next = slot }
+    queue.pointee.tail = slot
+  }
+
+  private func heapHigher(_ first: Int, _ second: Int) -> Bool {
+    waiters[first].precedence > waiters[second].precedence
+  }
+
+  private func heapSwap(_ first: Int, _ second: Int) {
+    let firstSlot = waiters[first].heapSlot
+    let secondSlot = waiters[second].heapSlot
+    waiters[first].heapSlot = secondSlot
+    waiters[second].heapSlot = firstSlot
+    waiters[firstSlot].heapIndex = second
+    waiters[secondSlot].heapIndex = first
+  }
+
+  private func heapSiftUp(_ position: Int) {
+    var child = position
+    while child > 0 {
+      let parent = (child - 1) / 2
+      guard heapHigher(waiters[child].heapSlot, waiters[parent].heapSlot) else { return }
+      heapSwap(child, parent)
+      child = parent
+    }
+  }
+
+  private func heapSiftDown(_ position: Int) {
+    var parent = position
+    while true {
+      let left = parent * 2 + 1
+      let right = left + 1
+      guard left < queue.pointee.heapCount else { return }
+      var largest = parent
+      if heapHigher(waiters[left].heapSlot, waiters[largest].heapSlot) { largest = left }
+      if right < queue.pointee.heapCount,
+        heapHigher(waiters[right].heapSlot, waiters[largest].heapSlot)
+      {
+        largest = right
+      }
+      guard largest != parent else { return }
+      heapSwap(parent, largest)
+      parent = largest
+    }
+  }
+
+  private func heapInsert(_ slot: Int) {
+    let position = queue.pointee.heapCount
+    queue.pointee.heapCount += 1
+    waiters[position].heapSlot = slot
+    waiters[slot].heapIndex = position
+    heapSiftUp(position)
+  }
+
+  private func heapRemove(_ slot: Int) {
+    let position = waiters[slot].heapIndex
+    guard position != -1 else { return }
+    let lastPosition = queue.pointee.heapCount - 1
+    let lastSlot = waiters[lastPosition].heapSlot
+    queue.pointee.heapCount -= 1
+    waiters[lastPosition].heapSlot = -1
+    if position != lastPosition {
+      waiters[position].heapSlot = lastSlot
+      waiters[lastSlot].heapIndex = position
+      if position > 0,
+        heapHigher(lastSlot, waiters[(position - 1) / 2].heapSlot)
+      {
+        heapSiftUp(position)
+      } else {
+        heapSiftDown(position)
+      }
+    }
+    waiters[slot].heapIndex = -1
+  }
+
+  private func unlink(_ slot: Int) -> (thread: UInt64, context: UInt64, precedence: UInt32, serial: UInt64)? {
+    guard waiters.indices.contains(slot), waiters[slot].queued else { return nil }
+    let previous = waiters[slot].previous
+    let next = waiters[slot].next
+    if previous == -1 { queue.pointee.head = next } else { waiters[previous].next = next }
+    if next == -1 { queue.pointee.tail = previous } else { waiters[next].previous = previous }
+    heapRemove(slot)
+    let found = (
+      waiters[slot].thread, waiters[slot].context, waiters[slot].precedence,
+      waiters[slot].serial
+    )
+    retireSlot(slot)
+    return found
   }
 
   private func recomputeInheritedLocked() {
     var precedence = ownerBasePrecedence.load(ordering: .acquiring)
     var context = ownerBaseContext.load(ordering: .acquiring)
-    var current = head.pointee
-    while current != -1 {
-      if waiters[current].precedence > precedence {
-        precedence = waiters[current].precedence
-        context = waiters[current].context
+    if queue.pointee.heapCount != 0 {
+      let highest = waiters[0].heapSlot
+      if waiters[highest].precedence > precedence {
+        precedence = waiters[highest].precedence
+        context = waiters[highest].context
       }
-      current = waiters[current].next
     }
     inheritedPrecedence.store(precedence, ordering: .releasing)
     inheritedContext.store(context, ordering: .releasing)
@@ -227,7 +314,7 @@ public struct KernelMutex: ~Copyable {
     gate.lock()
     defer { gate.unlock() }
     guard ownerWord.load(ordering: .acquiring) == Self.word(thread) else { return .invalid }
-    if head.pointee == -1 {
+    if queue.pointee.head == -1 {
       ownerWord.store(Self.word(thread, publishing: true), ordering: .releasing)
       ownerBaseContext.store(0, ordering: .releasing)
       ownerBasePrecedence.store(0, ordering: .releasing)
@@ -236,7 +323,7 @@ public struct KernelMutex: ~Copyable {
       ownerWord.store(0, ordering: .releasing)
       return .unlocked
     }
-    let slot = head.pointee
+    let slot = queue.pointee.head
     guard let next = unlink(slot) else { return .invalid }
     ownerWord.store(Self.word(next.thread, publishing: true), ordering: .releasing)
     ownerBaseContext.store(next.context, ordering: .releasing)
