@@ -159,6 +159,11 @@ public struct MetalPresentationLane: ~Copyable {
   private let grant: MosaicGrant
   private var issued: UInt64 = 0, current: MetalSurfaceCommand?, rendered = false, retired = false
   public var reusable: Bool { !retired && current == nil }
+  /// Exact command whose backing, source and scanout references must drain
+  /// after failure, an indeterminate submission or revocation. Normal
+  /// compositor release clears it; a terminal lane never reuses or hides it.
+  public var outstanding: MetalSurfaceCommand? { current }
+  public var isRetired: Bool { retired }
   public init(_ g: MosaicGrant) { grant = g }
 
   #if !hasFeature(Embedded)

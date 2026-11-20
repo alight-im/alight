@@ -1,3 +1,4 @@
+#if canImport(Metal)
 import Metal
 import MosaicMetal
 import TvGpuGuest
@@ -88,3 +89,4 @@ final class CompositionTests: XCTestCase {
     XCTAssertNil(scene.hit(x: 44, y: 30))
   }
 }
+#endif
