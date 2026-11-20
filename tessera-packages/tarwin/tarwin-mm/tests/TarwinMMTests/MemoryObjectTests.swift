@@ -140,7 +140,11 @@ private func withMemorySpace(
     let sealedResize = space.resize(parent, pages: 2)
     #expect(!sealedResize)
     let sealedCommit = space.commit(parent, pageRange: 2..<3)
-    #expect(!sealedCommit)
+    outputMemory[0] = 0xff
+    let sealedZeroRead = space.read(
+      parent, offset: 8192, into: UnsafeMutableRawBufferPointer(start: outputMemory, count: 1))
+    let sealedDecommit = space.decommit(parent, pageRange: 2..<3)
+    #expect(sealedCommit && sealedZeroRead && outputMemory[0] == 0 && !sealedDecommit)
     let destroyed = space.destroy(clone)
     #expect(destroyed)
   }
@@ -175,7 +179,9 @@ private func withMemorySpace(
     let allowedOutside = space.write(parent, offset: 0, from: input)
     let deniedPin = space.pin(parent, pageRange: 1..<2)
     let deniedDecommit = space.decommit(parent, pageRange: 1..<2)
+    let committedSealedWindow = space.commit(parent, pageRange: 1..<2)
     #expect(!deniedParent && !deniedSecond && allowedOutside && !deniedPin && !deniedDecommit)
+    #expect(committedSealedWindow)
     guard let clone = space.clone(first) else {
       Issue.record("private snapshot")
       return
@@ -246,6 +252,16 @@ private func withMemorySpace(
     #expect(overlappingPhysical == nil)
     let physicalPurpose = space.physicalUse(physical)
     #expect(physicalPurpose == .mmioRange)
+    let physicalIsDeviceMemory = space.isDeviceMemory(physical)
+    let ramIsDeviceMemory = space.isDeviceMemory(contiguous)
+    guard let physicalWindow = space.sliceShared(physical, offset: 0, count: 1) else {
+      Issue.record("device memory window")
+      return
+    }
+    let windowIsDeviceMemory = space.isDeviceMemory(physicalWindow)
+    let destroyedPhysicalWindow = space.destroy(physicalWindow)
+    #expect(physicalIsDeviceMemory && !ramIsDeviceMemory && windowIsDeviceMemory)
+    #expect(destroyedPhysicalWindow)
     let physicalResident = space.pageDebugState(physical, page: 0)?.resident
     let physicalResize = space.resize(physical, pages: 2)
     let physicalDecommit = space.decommit(physical, pageRange: 0..<1)
@@ -1008,6 +1024,59 @@ private func withMemorySpace(
           // The ciphertext in the swap image is not the plaintext frame.
           let imageNonzero = swapImage.contains { $0 != 0 }
           #expect(imageNonzero)
+
+          let missingSwap = space.commit(
+            object, pageRange: 0..<2, frameScratch: scratch,
+            compressedPool: &pool, ledger: &ledger, key: swapKey,
+            swapInput: { _ in nil }, compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          let stillSwapped = space.faultBacking(object, page: 0)
+          let stillHole = space.faultBacking(object, page: 1)
+          #expect(!missingSwap && stillSwapped == .swapped && stillHole == .demandZero)
+          let providerCommit = swapImage.withUnsafeBufferPointer { image in
+            space.commit(
+              object, pageRange: 0..<2, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          }
+          let committed = space.committedBytes(object, pageRange: 0..<2)
+          let committedTag = space.memoryTag(object, page: 0, granule: 0)
+          var committedByte: UInt8 = 0
+          let committedRead = withUnsafeMutableBytes(of: &committedByte) {
+            space.read(object, offset: 0, into: $0)
+          }
+          #expect(providerCommit && committed == 8192 && committedTag == 9)
+          #expect(committedRead && committedByte == 0x51)
+          let recompressedForClone = space.compressPage(
+            object, page: 0, tagged: true, scratch: scratch, pool: &pool, table: &table)
+          let reswappedForClone = swapImage.withUnsafeMutableBufferPointer { image in
+            space.swapOutCompressedPage(
+              object, page: 0, ledger: &ledger, key: swapKey, pool: &pool,
+              compressedScratch: scratch, swapOutput: { _ in image }, nonceScratch: nonceScratch)
+          }
+          #expect(recompressedForClone && reswappedForClone)
+
+          guard let slice = space.sliceCopyOnWrite(
+            object, offset: 0, count: 1, compressedPool: &pool, swapLedger: &ledger)
+          else {
+            Issue.record("swapped slice")
+            return
+          }
+          let sliceRestored = swapImage.withUnsafeBufferPointer { image in
+            space.commit(
+              slice, pageRange: 0..<1, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          }
+          var sliceByte: UInt8 = 0
+          let sliceRead = withUnsafeMutableBytes(of: &sliceByte) {
+            space.read(slice, offset: 0, into: $0)
+          }
+          let originalStillSwapped = space.faultBacking(object, page: 0)
+          let destroyedSlice = space.destroy(slice, compressedPool: &pool, swapLedger: &ledger)
+          #expect(sliceRestored && sliceRead && sliceByte == 0x51 && originalStillSwapped == .swapped)
+          #expect(destroyedSlice)
 
           guard let clone = space.clone(object, compressedPool: &pool, swapLedger: &ledger) else {
             Issue.record("clone")

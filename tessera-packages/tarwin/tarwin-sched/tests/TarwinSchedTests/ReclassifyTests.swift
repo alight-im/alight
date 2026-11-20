@@ -248,4 +248,35 @@ final class ReclassifyTests: XCTestCase {
       1, budget: 500_000, period: 1_000_000, deadline: 1_000_000, now: 10_000_000,
       jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
   }
+
+  func testRevokedDeadlineCooldownSurvivesMigration() {
+    var source = BootstrapCPU(now: 0, identity: 1)
+    var destination = BootstrapCPU(now: 0, identity: 2)
+    XCTAssertTrue(source.createDeadline(
+      id: 1, budget: 2_000_000, period: 10_000_000, deadline: 10_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(source.wake(1, now: 0))
+    XCTAssertEqual(source.select(now: 0), 1)
+    XCTAssertTrue(source.sleep(1, now: 2_000_000))
+    XCTAssertTrue(source.reclassify(1, qos: SchedClass.normal, now: 2_000_000))
+
+    guard let migration = source.migrationSnapshot(1, now: 2_000_000) else {
+      return XCTFail("revoked realtime thread must remain migratable")
+    }
+    XCTAssertEqual(migration.realtimeReservationPpb, 0)
+    XCTAssertTrue(destination.canImportMigration(
+      migration, now: 2_000_000, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000,
+      entitled: true))
+    XCTAssertTrue(source.exportMigration(migration, now: 2_000_000))
+    XCTAssertTrue(destination.importMigration(
+      migration, now: 2_000_000, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000,
+      entitled: true))
+
+    XCTAssertFalse(destination.canReclassifyDeadline(
+      1, budget: 500_000, period: 1_000_000, deadline: 1_000_000, now: 2_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(destination.canReclassifyDeadline(
+      1, budget: 500_000, period: 1_000_000, deadline: 1_000_000, now: 10_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+  }
 }

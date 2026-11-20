@@ -1,5 +1,11 @@
+import KCore
 import TarwinBoot
 import Testing
+
+private struct ForbiddenProcessorSource: ByteSource {
+  func byteCount() -> UInt64 { preconditionFailure("invalid scratch must not read the source") }
+  func byteAt(_ offset: UInt64) -> UInt8 { preconditionFailure("invalid scratch must not read the source") }
+}
 
 private func madt(_ records: [UInt8]) -> [UInt8] {
   var table = Array(repeating: UInt8(0), count: 44) + records
@@ -8,6 +14,20 @@ private func madt(_ records: [UInt8]) -> [UInt8] {
   table[8] = 5
   table[9] = 0 &- table.reduce(0, &+)
   return table
+}
+
+private func x2APIC(_ id: UInt32) -> [UInt8] {
+  let bytes = [
+    UInt8(truncatingIfNeeded: id), UInt8(truncatingIfNeeded: id >> 8),
+    UInt8(truncatingIfNeeded: id >> 16), UInt8(truncatingIfNeeded: id >> 24),
+  ]
+  return [9, 16, 0, 0] + bytes + [1, 0, 0, 0] + bytes
+}
+
+private func x2APICRecords(_ count: Int) -> [UInt8] {
+  var records: [UInt8] = []
+  for i in 0..<count { records += x2APIC(UInt32(i)) }
+  return records
 }
 
 private func ids(_ data: [UInt8], _ family: ProcessorFamily, capacity: Int = 4) -> [UInt64]? {
@@ -38,6 +58,24 @@ private func ids(_ data: [UInt8], _ family: ProcessorFamily, capacity: Int = 4) 
   var corrupt = good
   corrupt[9] ^= 1
   #expect(ids(corrupt, .x64) == nil && ids(madt(disabled), .x64) == nil)
+}
+
+@Test func firmwareProcessorInventoryEnforcesTheTarwinCPULimit() {
+  #expect(FirmwareProcessor.maximumCount == 4096)
+  #expect(ids(madt(x2APICRecords(4096)), .x64, capacity: 4096)?.count == 4096)
+  #expect(ids(madt(x2APICRecords(4097)), .x64, capacity: 4097) == nil)
+}
+
+@Test func processorScratchExtentAndAlignment() {
+  let valid = HostBytes(madt([0, 8, 7, 11, 1, 0, 0, 0]))
+  let wrapping = UnsafeMutableBufferPointer(
+    start: UnsafeMutablePointer<FirmwareProcessor>(bitPattern: UInt.max - 7), count: 1)
+  let unaligned = UnsafeMutableBufferPointer(
+    start: UnsafeMutablePointer<FirmwareProcessor>(bitPattern: 1), count: 1)
+  #expect(madtProcessors(valid, family: .x64, into: wrapping) == nil)
+  #expect(madtProcessors(valid, family: .x64, into: unaligned) == nil)
+  #expect(treeProcessors(ForbiddenProcessorSource(), family: .arm64, into: wrapping) == nil)
+  #expect(treeProcessors(ForbiddenProcessorSource(), family: .arm64, into: unaligned) == nil)
 }
 
 @Test func armAffinitiesAndRiscvHartIDs() {

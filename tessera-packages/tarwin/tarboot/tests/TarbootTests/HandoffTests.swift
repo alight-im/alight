@@ -3,6 +3,28 @@ import Testing
 
 @testable import Tarboot
 
+private func currentReadHandoff(
+  block: UnsafeRawBufferPointer, at blockAddress: UInt64,
+  map: UnsafeRawBufferPointer, at mapAddress: UInt64
+) -> BootInfo? {
+  [TarwinTrainVersion.current].withUnsafeBufferPointer {
+    TarwinBoot.readHandoff(
+      block: block, at: blockAddress, map: map, at: mapAddress,
+      currentTrain: .current, trainHistory: $0)
+  }
+}
+
+private func currentReadFixedDebugQEMUHandoff(
+  block: UnsafeRawBufferPointer, at blockAddress: UInt64,
+  map: UnsafeRawBufferPointer, at mapAddress: UInt64
+) -> (boot: BootInfo, generation: DebugQEMUFixedGeneration)? {
+  [TarwinTrainVersion.current].withUnsafeBufferPointer {
+    TarwinBoot.readFixedDebugQEMUHandoff(
+      block: block, at: blockAddress, map: map, at: mapAddress,
+      currentTrain: .current, trainHistory: $0)
+  }
+}
+
 private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt64 = 8)
   -> FirmwareRegion
 {
@@ -80,6 +102,8 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
   info.bootSetSize = p - 1
   info.mapAddress = 4 * p
   info.mapCount = 2
+  info.kernelVirtual = 0xffff_8000_0000_0000
+  info.kernelPhysical = 9 * p
   let block = (0..<4096).map { bootInfoByte(info, offset: UInt64($0)) }
   let entries = [
     PhysicalRegion(base: 3 * p, length: 2 * p, kind: 8, attributes: 8),
@@ -89,16 +113,16 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
   let wrappingBlock = UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: 4096)
   let wrappingMap = UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: 64)
   map.withUnsafeBytes {
-    #expect(readHandoff(block: wrappingBlock, at: 3 * p, map: $0, at: 4 * p) == nil)
-    #expect(readFixedDebugQEMUHandoff(block: wrappingBlock, at: 3 * p, map: $0, at: 4 * p) == nil)
+    #expect(currentReadHandoff(block: wrappingBlock, at: 3 * p, map: $0, at: 4 * p) == nil)
+    #expect(currentReadFixedDebugQEMUHandoff(block: wrappingBlock, at: 3 * p, map: $0, at: 4 * p) == nil)
   }
   block.withUnsafeBytes {
-    #expect(readHandoff(block: $0, at: 3 * p, map: wrappingMap, at: 4 * p) == nil)
+    #expect(currentReadHandoff(block: $0, at: 3 * p, map: wrappingMap, at: 4 * p) == nil)
   }
   func accepts(_ b: [UInt8], _ m: [UInt8], blockAt: UInt64 = 12288, mapAt: UInt64 = 16384) -> Bool {
     b.withUnsafeBytes { raw in
       m.withUnsafeBytes {
-        readHandoff(block: raw, at: blockAt, map: $0, at: mapAt) != nil
+        currentReadHandoff(block: raw, at: blockAt, map: $0, at: mapAt) != nil
       }
     }
   }
@@ -113,7 +137,7 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
   #expect(debug.withUnsafeMutableBytes { fixed.encode(in: $0) })
   func claim(_ b: [UInt8], _ m: [UInt8]) -> DebugQEMUFixedGeneration? {
     b.withUnsafeBytes { raw in m.withUnsafeBytes {
-      readFixedDebugQEMUHandoff(block: raw, at: 3*p, map: $0, at: 4*p)?.generation
+      currentReadFixedDebugQEMUHandoff(block: raw, at: 3*p, map: $0, at: 4*p)?.generation
     } }
   }
   #expect(claim(debug, map) == fixed && !accepts(debug, map))
@@ -140,6 +164,12 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
     bad[i] ^= 1
     #expect(!accepts(block, bad))
   }
+  var oldTrain = block
+  oldTrain[4] = 25
+  #expect(!accepts(oldTrain, map))
+  var futureTrain = block
+  futureTrain[4] = 27
+  #expect(!accepts(futureTrain, map))
   var bad = block
   bad[88 + 1] = 0xff
   #expect(!accepts(bad, map))
