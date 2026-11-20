@@ -38,7 +38,8 @@ func prepareW1(_ boot: inout FirmwareBootServices, input: borrowing FirmwareBoot
   let envelope = UnsafeRawBufferPointer(start: src + capacity, count: m)
   let scratch = UnsafeMutableRawBufferPointer(start: UnsafeMutableRawPointer(bitPattern: UInt(k.scratch)), count: 16384)
   guard withW1Authority(floor: floor, work: scratch, { policy, pin, system, contract in
-    authorizeW1(bytes, envelope, policy, pin, system, contract, scratch) != nil
+    authorizeW1(bytes, envelope, policy, pin, system, contract, scratch,
+      UnsafeMutableRawBufferPointer(start: src + capacity + m, count: 65536 - m)) != nil
   }) == true else { return nil }
   guard let cfg = configurationBytes(bytes), boot.measureBootSet(bytes, configuration: cfg) else { return nil }
   dst.copyMemory(from: src, byteCount: n)
@@ -56,12 +57,13 @@ private func configurationBytes(_ bytes: UnsafeRawBufferPointer) -> UnsafeRawBuf
 
 private func authorizeW1(_ bytes: UnsafeRawBufferPointer, _ envelope: UnsafeRawBufferPointer,
   _ policy: W0Policy, _ pin: UnsafeRawBufferPointer, _ system: UnsafeRawBufferPointer,
-  _ contract: EarlyRIDLContract, _ scratch: UnsafeMutableRawBufferPointer) -> W1BootSet? {
+  _ contract: EarlyRIDLContract, _ scratch: UnsafeMutableRawBufferPointer,
+  _ chainWork: UnsafeMutableRawBufferPointer) -> W1BootSet? {
   let h = 54 * MemoryLayout<BlakeCv>.stride
   return authorizeQEMUStage1(archive: bytes, signature: envelope, enrollment: pin, systemEnrollment: system,
     policy: policy, contract: contract, hashes: UnsafeMutableRawBufferPointer(rebasing: scratch[..<h]).bindMemory(to: BlakeCv.self),
     polynomials: UnsafeMutableRawBufferPointer(rebasing: scratch[h..<h+8192]).bindMemory(to: Int32.self),
-    message: .init(rebasing: scratch[h+8192..<h+8192+1024]))
+    message: .init(rebasing: scratch[h+8192..<h+8192+1024]), chainWork: chainWork)
 }
 
 func fenceBeforeW1(_ fence: borrowing FirmwareBootServices.ColdWorkspace, layout k: ColdKernelLayout,
@@ -139,7 +141,10 @@ func transferW1(handoff: UInt64, image: borrowing FirmwareBootServices.LoaderPag
       matchesFirmwarePCRs(&port, archive: replay.archive, configuration: replay.configuration)
     else { _ = reportFixedMarker("TARBOOT-W1-REFUSED-MEASUREMENT\r\n"); return nil }
     guard let verified = withW1Authority(port: &port, work: work, { policy, boot, system, contract in
-      let set = authorizeW1(frozen, envelope, policy, boot, system, contract, work)
+      let set = authorizeW1(frozen, envelope, policy, boot, system, contract, work,
+        UnsafeMutableRawBufferPointer(
+          start: UnsafeMutableRawPointer(bitPattern: UInt(signature.base) + UInt(signatureBytes)),
+          count: Int(signature.length) - signatureBytes))
       #if TARBOOT_TEST_W1_CHANGED_ENVELOPE
         if set == nil { _ = reportFixedMarker("TARBOOT-W1-REFUSED-CHANGED-ENVELOPE\r\n") }
       #endif
