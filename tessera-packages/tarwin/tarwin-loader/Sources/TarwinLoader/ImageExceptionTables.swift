@@ -171,6 +171,66 @@ private func containedInReadOnlyLoad(
   return false
 }
 
+
+private func validEHEncodingByte(_ encoding: UInt8) -> Bool {
+  if encoding == 0xff { return true }
+  if encoding & 0x60 == 0x60 { return false }
+  switch encoding & 0x0f {
+  case 0x00, 0x01, 0x02, 0x03, 0x04, 0x09, 0x0a, 0x0b, 0x0c: return true
+  default: return false
+  }
+}
+
+private func ehFixedSize(_ encoding: UInt8) -> Int? {
+  switch encoding & 0x0f {
+  case 0x00, 0x04, 0x0c: return 8
+  case 0x02, 0x0a: return 2
+  case 0x03, 0x0b: return 4
+  default: return nil
+  }
+}
+
+/// Decode one GNU exception-header encoded value. Returns the raw value, whether
+/// it is signed, and the position after it, or nil when truncated or omitted.
+private func decodeEHValue(
+  _ encoding: UInt8, at: Int, end: Int, sectionStart: Int, imageAddress: UInt64,
+  file: UnsafeRawBufferPointer
+) -> (value: UInt64, signed: Bool, start: Int, next: Int)? {
+  guard encoding != 0xff else { return nil }
+  var pos = at
+  let low = encoding & 0x0f
+  if let size = ehFixedSize(encoding), encoding & 0x50 == 0x50 {
+    let memory = imageAddress + UInt64(pos - sectionStart)
+    let aligned = (memory + UInt64(size) - 1) / UInt64(size) * UInt64(size)
+    pos += Int(aligned - memory)
+  }
+  if low == 0x01 || low == 0x09 {
+    let valueStart = pos
+    var value = UInt64(0)
+    var shift = 0
+    var byte = UInt8(0)
+    repeat {
+      guard pos < end, shift < 64 else { return nil }
+      byte = file[pos]
+      pos += 1
+      value |= UInt64(byte & 0x7f) << shift
+      shift += 7
+    } while byte & 0x80 != 0
+    if low == 0x09, shift < 64, byte & 0x40 != 0 {
+      value |= UInt64.max << shift
+    }
+    return (value, low == 0x09, valueStart, pos)
+  }
+  guard let size = ehFixedSize(encoding), pos + size <= end else { return nil }
+  var value = UInt64(0)
+  for i in 0..<size { value |= UInt64(file[pos + i]) << UInt64(8 * i) }
+  let signed = low == 0x0a || low == 0x0b || low == 0x0c
+  if signed, size < 8, value & (UInt64(1) << UInt64(size * 8 - 1)) != 0 {
+    value |= UInt64.max << UInt64(size * 8)
+  }
+  return (value, signed, pos, pos + size)
+}
+
 /// Inspect trap and unwind table sections without copying them.
 ///
 /// Section lookup requires ordinary production sections in non-writable,
@@ -198,7 +258,62 @@ public func inspectImageExceptionTables(
     return nil
   }
   if let section = unwindIndex {
-    guard section.fileRange.count >= 4, file[section.fileRange.lowerBound] == 1 else { return nil }
+    let start = section.fileRange.lowerBound
+    let end = section.fileRange.upperBound
+    guard section.fileRange.count >= 4, file[start] == 1 else { return nil }
+    let pointerEncoding = file[start + 1]
+    let countEncoding = file[start + 2]
+    let tableEncoding = file[start + 3]
+    guard validEHEncodingByte(pointerEncoding), validEHEncodingByte(countEncoding),
+      validEHEncodingByte(tableEncoding), pointerEncoding != 0xff,
+      let pointer = decodeEHValue(
+        pointerEncoding, at: start + 4, end: end, sectionStart: start,
+        imageAddress: section.imageAddress, file: file)
+    else { return nil }
+    if let frame = unwindFrame, pointerEncoding & 0x80 == 0 {
+      let application = pointerEncoding & 0x70
+      var target: UInt64?
+      if application == 0x00 {
+        target = pointer.value
+      } else if application == 0x10 {
+        let fieldMemory = section.imageAddress + UInt64(pointer.start - start)
+        target = fieldMemory &+ pointer.value
+      }
+      if let target {
+        let frameStart = frame.imageAddress
+        let frameEnd = frameStart + UInt64(frame.fileRange.count)
+        guard target >= frameStart, target < frameEnd else { return nil }
+      }
+    }
+    if countEncoding == 0xff {
+      guard pointer.next == end else { return nil }
+    } else {
+      guard let count = decodeEHValue(
+        countEncoding, at: pointer.next, end: end, sectionStart: start,
+        imageAddress: section.imageAddress, file: file)
+      else { return nil }
+      var pos = count.next
+      var previous: (value: UInt64, signed: Bool)?
+      for _ in 0..<count.value {
+        guard tableEncoding != 0xff,
+          let location = decodeEHValue(
+            tableEncoding, at: pos, end: end, sectionStart: start,
+            imageAddress: section.imageAddress, file: file),
+          let target = decodeEHValue(
+            tableEncoding, at: location.next, end: end, sectionStart: start,
+            imageAddress: section.imageAddress, file: file)
+        else { return nil }
+        if let previous {
+          let ordered = previous.signed
+            ? Int64(bitPattern: previous.value) <= Int64(bitPattern: location.value)
+            : previous.value <= location.value
+          guard ordered else { return nil }
+        }
+        previous = (location.value, location.signed)
+        pos = target.next
+      }
+      guard pos == end else { return nil }
+    }
   }
   if let section = unwindFrame {
     var at = section.fileRange.lowerBound
