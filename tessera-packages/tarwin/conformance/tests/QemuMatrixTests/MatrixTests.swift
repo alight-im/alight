@@ -5,7 +5,7 @@ import Testing
 
 @Test func matrixCoversEveryDevelopmentDiagnosticOnThreeQemuArchitectures() {
   let rows = matrixCases()
-  #expect(rows.count == 14)
+  #expect(rows.count == 20)
   #expect(Set(rows.map(\.arch)) == ["aarch64", "x64", "rv64"])
   for arch in ["aarch64", "x64", "rv64"] {
     let keys = rows.filter { $0.arch == arch }.map(\.key)
@@ -13,6 +13,8 @@ import Testing
     #expect(keys.contains("development.memory.allocator"))
     #expect(keys.contains("development.sched.boot-cpu"))
     #expect(keys.contains("development.platform.console"))
+    #expect(keys.contains("development.storage.trfs-intact-page"))
+    #expect(keys.contains("development.storage.trfs-payload-fault-rejection"))
   }
   #expect(rows.contains(MatrixCase(arch: "aarch64", key: "development.hv.interrupt-timer", profile: "irq")))
   #expect(rows.contains(MatrixCase(arch: "rv64", key: "development.hv.interrupt-timer", profile: "irq")))
@@ -21,6 +23,11 @@ import Testing
   #expect(qemuExecutable("x64") == "qemu-system-x86_64")
   #expect(qemuExecutable("rv64") == "qemu-system-riscv64")
   #expect(scriptISA("aarch64") == "arm")
+  #expect(
+    rows.contains(
+      MatrixCase(
+        arch: "rv64", key: "development.storage.trfs-payload-fault-rejection", profile: "storage",
+        fault: "payload")))
 }
 
 @Test func toolchainDiscoveryRequiresTheCompleteFreestandingDriverSet() throws {
