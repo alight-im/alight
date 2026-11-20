@@ -125,7 +125,7 @@ public struct KernelMutex: ~Copyable {
   }
 
   public borrowing func lock(
-    thread: UInt64, context: UInt64, precedence: UInt32, spinLimit: Int
+    thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool
   ) -> MutexAcquireResult {
     guard thread != 0, thread <= UInt64(UInt32.max), context != 0 else { return .invalid }
     if owner() == thread { return .invalid }
@@ -134,7 +134,7 @@ public struct KernelMutex: ~Copyable {
     // with unlock, handoff and cancellation: a lock-word CAS alone cannot
     // carry the owner's context pair, and a half-published inheritance state
     // is a correctness bug rather than a performance optimization.
-    var spins = max(0, spinLimit)
+    var spins = Self.adaptiveSpinLimit(ownerRunning: ownerRunning)
     while ownerWord.load(ordering: .acquiring) != 0, spins != 0 {
       spins -= 1
     }

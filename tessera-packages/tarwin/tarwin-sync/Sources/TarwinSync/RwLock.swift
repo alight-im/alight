@@ -15,6 +15,11 @@ public struct RwWaiter {
   // both, so one intrusive link pair can serve the two kind-specific FIFOs.
   fileprivate var next = -1
   fileprivate var previous = -1
+  /// Position of this waiter in the intrusive maximum-precedence heap.
+  fileprivate var heapIndex = -1
+  /// The waiter slot at the heap position numbered by this entry's own index,
+  /// so the fixed array carries both nodes and heap storage without allocation.
+  fileprivate var heapSlot = -1
   public init() {}
 }
 
@@ -31,6 +36,15 @@ public struct RwReader {
   fileprivate var inheritedPrecedence: UInt32 = 0
   fileprivate var active = false
   fileprivate var nextFree = -1
+  // Owner lookup is a treap in the active records themselves: thread ids are
+  // search keys and mixed values are heap priorities. The active chain lets
+  // inheritance publication visit owners without walking inactive capacity.
+  fileprivate var activeNext = -1
+  fileprivate var activePrevious = -1
+  fileprivate var indexLeft = -1
+  fileprivate var indexRight = -1
+  fileprivate var indexParent = -1
+  fileprivate var indexPriority: UInt64 = 0
   public init() {}
 }
 
@@ -41,12 +55,16 @@ public struct RwLockState {
   fileprivate var writerInheritedContext: UInt64 = 0
   fileprivate var writerInheritedPrecedence: UInt32 = 0
   fileprivate var activeReaders = 0
+  fileprivate var activeReaderHead = -1
+  fileprivate var activeReaderTail = -1
+  fileprivate var readerIndexRoot = -1
   fileprivate var readerFreeHead = -1
   fileprivate var waiterFreeHead = -1
   fileprivate var readHead = -1
   fileprivate var readTail = -1
   fileprivate var writeHead = -1
   fileprivate var writeTail = -1
+  fileprivate var waiterHeapCount = 0
   public init() {}
 }
 
@@ -123,14 +141,138 @@ public struct KernelRwLock: ~Copyable {
     thread != 0 && context != 0
   }
 
+  private static func indexPriority(_ thread: UInt64) -> UInt64 {
+    var h = thread &* 0x9E37_79B9_7F4A_7C15
+    h = (h ^ (h >> 30)) &* 0xBF58_476D_1CE4_E5B9
+    h = (h ^ (h >> 27)) &* 0x94D0_49BB_1331_11EB
+    return h ^ (h >> 31)
+  }
+
   private func readerIndex(_ thread: UInt64) -> Int? {
-    // Explicit loops are part of the kernel contract: the standard library's
-    // higher-order collection search can instantiate contiguous-array support
-    // in Embedded Swift, which is forbidden in the no-allocation kernel image.
-    for i in readers.indices {
-      if readers[i].active && readers[i].thread == thread { return i }
+    var current = state.pointee.readerIndexRoot
+    while current != -1 {
+      if readers[current].thread == thread { return current }
+      current = thread < readers[current].thread ? readers[current].indexLeft : readers[current].indexRight
     }
     return nil
+  }
+
+  private func readerRotateUp(_ slot: Int) {
+    let parent = readers[slot].indexParent
+    guard parent != -1 else {
+      state.pointee.readerIndexRoot = slot
+      return
+    }
+    let grandparent = readers[parent].indexParent
+    if readers[parent].indexLeft == slot {
+      let middle = readers[slot].indexRight
+      readers[slot].indexRight = parent
+      readers[parent].indexLeft = middle
+      if middle != -1 { readers[middle].indexParent = parent }
+    } else {
+      let middle = readers[slot].indexLeft
+      readers[slot].indexLeft = parent
+      readers[parent].indexRight = middle
+      if middle != -1 { readers[middle].indexParent = parent }
+    }
+    readers[parent].indexParent = slot
+    readers[slot].indexParent = grandparent
+    if grandparent == -1 {
+      state.pointee.readerIndexRoot = slot
+    } else if readers[grandparent].indexLeft == parent {
+      readers[grandparent].indexLeft = slot
+    } else {
+      readers[grandparent].indexRight = slot
+    }
+  }
+
+  private func readerIndexInsert(_ slot: Int, thread: UInt64) {
+    readers[slot].indexLeft = -1
+    readers[slot].indexRight = -1
+    readers[slot].indexParent = -1
+    readers[slot].indexPriority = Self.indexPriority(thread)
+    if state.pointee.readerIndexRoot == -1 {
+      state.pointee.readerIndexRoot = slot
+      return
+    }
+    var current = state.pointee.readerIndexRoot
+    while true {
+      if thread < readers[current].thread {
+        if readers[current].indexLeft == -1 {
+          readers[current].indexLeft = slot
+          readers[slot].indexParent = current
+          break
+        }
+        current = readers[current].indexLeft
+      } else {
+        if readers[current].indexRight == -1 {
+          readers[current].indexRight = slot
+          readers[slot].indexParent = current
+          break
+        }
+        current = readers[current].indexRight
+      }
+    }
+    while readers[slot].indexParent != -1,
+      readers[slot].indexPriority > readers[readers[slot].indexParent].indexPriority
+    {
+      readerRotateUp(slot)
+    }
+  }
+
+  private func readerIndexRemove(_ slot: Int) {
+    while readers[slot].indexLeft != -1 || readers[slot].indexRight != -1 {
+      let left = readers[slot].indexLeft
+      let right = readers[slot].indexRight
+      let child: Int
+      if left == -1 {
+        child = right
+      } else if right == -1 || readers[left].indexPriority >= readers[right].indexPriority {
+        child = left
+      } else {
+        child = right
+      }
+      readerRotateUp(child)
+    }
+    let parent = readers[slot].indexParent
+    if parent == -1 {
+      state.pointee.readerIndexRoot = -1
+    } else if readers[parent].indexLeft == slot {
+      readers[parent].indexLeft = -1
+    } else {
+      readers[parent].indexRight = -1
+    }
+    readers[slot].indexParent = -1
+  }
+
+  private func activateReader(
+    _ slot: Int, thread: UInt64, context: UInt64, precedence: UInt32,
+    inheritedContext: UInt64, inheritedPrecedence: UInt32
+  ) {
+    readers[slot].thread = thread
+    readers[slot].context = context
+    readers[slot].precedence = precedence
+    readers[slot].inheritedContext = inheritedContext
+    readers[slot].inheritedPrecedence = inheritedPrecedence
+    readers[slot].active = true
+    readerIndexInsert(slot, thread: thread)
+    let tail = state.pointee.activeReaderTail
+    readers[slot].activePrevious = tail
+    readers[slot].activeNext = -1
+    if tail == -1 { state.pointee.activeReaderHead = slot } else { readers[tail].activeNext = slot }
+    state.pointee.activeReaderTail = slot
+    state.pointee.activeReaders += 1
+  }
+
+  private func deactivateReader(_ slot: Int) {
+    readerIndexRemove(slot)
+    let previous = readers[slot].activePrevious
+    let next = readers[slot].activeNext
+    if previous == -1 { state.pointee.activeReaderHead = next } else { readers[previous].activeNext = next }
+    if next == -1 { state.pointee.activeReaderTail = previous } else { readers[next].activePrevious = previous }
+    readers[slot] = RwReader()
+    retireReaderSlot(slot)
+    state.pointee.activeReaders -= 1
   }
 
   private func writerQueued() -> Bool {
@@ -147,8 +289,12 @@ public struct KernelRwLock: ~Copyable {
 
   private func retireWaiterSlot(_ slot: Int) {
     let serial = waiters[slot].serial
+    // This entry may simultaneously carry heap-array position `slot`; that
+    // storage belongs to the queue rather than to the waiter being retired.
+    let heapStorage = waiters[slot].heapSlot
     waiters[slot] = RwWaiter()
     waiters[slot].serial = serial
+    waiters[slot].heapSlot = heapStorage
     guard serial != .max else { return }
     waiters[slot].next = state.pointee.waiterFreeHead
     state.pointee.waiterFreeHead = slot
@@ -165,6 +311,77 @@ public struct KernelRwLock: ~Copyable {
   private func retireReaderSlot(_ slot: Int) {
     readers[slot].nextFree = state.pointee.readerFreeHead
     state.pointee.readerFreeHead = slot
+  }
+
+  private func heapHigher(_ first: Int, _ second: Int) -> Bool {
+    waiters[first].precedence > waiters[second].precedence
+  }
+
+  private func heapSwap(_ first: Int, _ second: Int) {
+    let firstSlot = waiters[first].heapSlot
+    let secondSlot = waiters[second].heapSlot
+    waiters[first].heapSlot = secondSlot
+    waiters[second].heapSlot = firstSlot
+    waiters[firstSlot].heapIndex = second
+    waiters[secondSlot].heapIndex = first
+  }
+
+  private func heapSiftUp(_ position: Int) {
+    var child = position
+    while child > 0 {
+      let parent = (child - 1) / 2
+      guard heapHigher(waiters[child].heapSlot, waiters[parent].heapSlot) else { return }
+      heapSwap(child, parent)
+      child = parent
+    }
+  }
+
+  private func heapSiftDown(_ position: Int) {
+    var parent = position
+    while true {
+      let left = parent * 2 + 1
+      let right = left + 1
+      guard left < state.pointee.waiterHeapCount else { return }
+      var largest = parent
+      if heapHigher(waiters[left].heapSlot, waiters[largest].heapSlot) { largest = left }
+      if right < state.pointee.waiterHeapCount,
+        heapHigher(waiters[right].heapSlot, waiters[largest].heapSlot)
+      {
+        largest = right
+      }
+      guard largest != parent else { return }
+      heapSwap(parent, largest)
+      parent = largest
+    }
+  }
+
+  private func heapInsert(_ slot: Int) {
+    let position = state.pointee.waiterHeapCount
+    state.pointee.waiterHeapCount += 1
+    waiters[position].heapSlot = slot
+    waiters[slot].heapIndex = position
+    heapSiftUp(position)
+  }
+
+  private func heapRemove(_ slot: Int) {
+    let position = waiters[slot].heapIndex
+    guard position != -1 else { return }
+    let lastPosition = state.pointee.waiterHeapCount - 1
+    let lastSlot = waiters[lastPosition].heapSlot
+    state.pointee.waiterHeapCount -= 1
+    waiters[lastPosition].heapSlot = -1
+    if position != lastPosition {
+      waiters[position].heapSlot = lastSlot
+      waiters[lastSlot].heapIndex = position
+      if position > 0,
+        heapHigher(lastSlot, waiters[(position - 1) / 2].heapSlot)
+      {
+        heapSiftUp(position)
+      } else {
+        heapSiftDown(position)
+      }
+    }
+    waiters[slot].heapIndex = -1
   }
 
   private func appendWaiter(_ slot: Int, kind: RwWaitKind) {
@@ -197,6 +414,7 @@ public struct KernelRwLock: ~Copyable {
       if previous == -1 { state.pointee.writeHead = next } else { waiters[previous].next = next }
       if next == -1 { state.pointee.writeTail = previous } else { waiters[next].previous = previous }
     }
+    heapRemove(slot)
     let result = (waiters[slot].thread, waiters[slot].context, waiters[slot].precedence)
     retireWaiterSlot(slot)
     return result
@@ -219,6 +437,7 @@ public struct KernelRwLock: ~Copyable {
     waiters[slot].inheritedPrecedence = precedence
     waiters[slot].queued = true
     appendWaiter(slot, kind: kind)
+    heapInsert(slot)
     return .queued(RwTicket(slot: slot, serial: waiters[slot].serial))
   }
 
@@ -233,12 +452,15 @@ public struct KernelRwLock: ~Copyable {
       }
       return
     }
-    for i in readers.indices where readers[i].active {
-      if precedence > readers[i].inheritedPrecedence {
-        readers[i].inheritedContext = context
-        readers[i].inheritedPrecedence = precedence
-        donate(RwDonation(owner: readers[i].thread, context: context, precedence: precedence))
+    var current = state.pointee.activeReaderHead
+    while current != -1 {
+      let next = readers[current].activeNext
+      if precedence > readers[current].inheritedPrecedence {
+        readers[current].inheritedContext = context
+        readers[current].inheritedPrecedence = precedence
+        donate(RwDonation(owner: readers[current].thread, context: context, precedence: precedence))
       }
+      current = next
     }
   }
 
@@ -253,13 +475,9 @@ public struct KernelRwLock: ~Copyable {
     if state.pointee.writerThread == 0 && !writerQueued() && state.pointee.readHead == -1,
       let slot = takeFreeReaderSlot()
     {
-      readers[slot].thread = thread
-      readers[slot].context = context
-      readers[slot].precedence = precedence
-      readers[slot].inheritedContext = context
-      readers[slot].inheritedPrecedence = precedence
-      readers[slot].active = true
-      state.pointee.activeReaders += 1
+      activateReader(
+        slot, thread: thread, context: context, precedence: precedence,
+        inheritedContext: context, inheritedPrecedence: precedence)
       return .acquired
     }
     let result = enqueue(.read, thread: thread, context: context, precedence: precedence)
@@ -299,13 +517,9 @@ public struct KernelRwLock: ~Copyable {
   }
 
   private func highestWaiter() -> (context: UInt64, precedence: UInt32)? {
-    var best: (context: UInt64, precedence: UInt32)?
-    for i in waiters.indices where waiters[i].queued {
-      if best == nil || waiters[i].precedence > best!.precedence {
-        best = (waiters[i].context, waiters[i].precedence)
-      }
-    }
-    return best
+    guard state.pointee.waiterHeapCount != 0 else { return nil }
+    let slot = waiters[0].heapSlot
+    return (waiters[slot].context, waiters[slot].precedence)
   }
 
   private func inherited(baseContext: UInt64, basePrecedence: UInt32) -> (context: UInt64, precedence: UInt32) {
@@ -326,14 +540,10 @@ public struct KernelRwLock: ~Copyable {
         retireReaderSlot(slot)
         break
       }
-      readers[slot].thread = reader.thread
-      readers[slot].context = reader.context
-      readers[slot].precedence = reader.precedence
       let inheritedState = inherited(baseContext: reader.context, basePrecedence: reader.precedence)
-      readers[slot].inheritedContext = inheritedState.context
-      readers[slot].inheritedPrecedence = inheritedState.precedence
-      readers[slot].active = true
-      state.pointee.activeReaders += 1
+      activateReader(
+        slot, thread: reader.thread, context: reader.context, precedence: reader.precedence,
+        inheritedContext: inheritedState.context, inheritedPrecedence: inheritedState.precedence)
       wake(RwWake(kind: .read, thread: reader.thread, context: reader.context))
       granted = true
     }
@@ -370,9 +580,7 @@ public struct KernelRwLock: ~Copyable {
     gate.lock()
     defer { gate.unlock() }
     guard let slot = readerIndex(thread) else { return .invalid }
-    readers[slot] = RwReader()
-    retireReaderSlot(slot)
-    state.pointee.activeReaders -= 1
+    deactivateReader(slot)
     if state.pointee.activeReaders == 0 { return grantAfterUnlock(wake: wake) }
     // Owner-slot capacity is not a semantic reader limit. Once a slot frees,
     // admit queued readers immediately while no writer is waiting instead of
@@ -392,14 +600,17 @@ public struct KernelRwLock: ~Copyable {
         state.pointee.writerInheritedPrecedence = state.pointee.writerPrecedence
       }
     }
-    for i in readers.indices where readers[i].active {
-      if let high, high.precedence > readers[i].precedence {
-        readers[i].inheritedContext = high.context
-        readers[i].inheritedPrecedence = high.precedence
+    var current = state.pointee.activeReaderHead
+    while current != -1 {
+      let next = readers[current].activeNext
+      if let high, high.precedence > readers[current].precedence {
+        readers[current].inheritedContext = high.context
+        readers[current].inheritedPrecedence = high.precedence
       } else {
-        readers[i].inheritedContext = readers[i].context
-        readers[i].inheritedPrecedence = readers[i].precedence
+        readers[current].inheritedContext = readers[current].context
+        readers[current].inheritedPrecedence = readers[current].precedence
       }
+      current = next
     }
   }
 
@@ -458,12 +669,15 @@ public struct KernelRwLock: ~Copyable {
         inheritedContext: state.pointee.writerInheritedContext,
         inheritedPrecedence: state.pointee.writerInheritedPrecedence))
     }
-    for i in readers.indices where readers[i].active {
+    var current = state.pointee.activeReaderHead
+    while current != -1 {
+      let next = readers[current].activeNext
       visit(RwOwnerState(
-        thread: readers[i].thread, context: readers[i].context,
-        basePrecedence: readers[i].precedence,
-        inheritedContext: readers[i].inheritedContext,
-        inheritedPrecedence: readers[i].inheritedPrecedence))
+        thread: readers[current].thread, context: readers[current].context,
+        basePrecedence: readers[current].precedence,
+        inheritedContext: readers[current].inheritedContext,
+        inheritedPrecedence: readers[current].inheritedPrecedence))
+      current = next
     }
   }
 }

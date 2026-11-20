@@ -70,11 +70,9 @@ public struct PowerCalls<C: PowerCallContext>: CallProvider {
     case TarwinCall.powerRead:
       let address = words[0]
       guard userBufferInRange(
-        address, 64, context.userRange.lowerBound, context.userRange.upperBound),
-        address % 8 == 0
+        address, 64, context.userRange.lowerBound, context.userRange.upperBound)
       else { return Self.error(1) }
-      var storage: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
-        (0, 0, 0, 0, 0, 0, 0, 0)
+      var storage = InlineArray<64, UInt8>(repeating: 0)
       let copied = withUnsafeMutableBytes(of: &storage) { raw -> Bool in
         context.copyPowerInfo(into: raw)
         return context.writeBytes(to: address, from: UnsafeRawBufferPointer(raw))

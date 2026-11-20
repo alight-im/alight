@@ -7,6 +7,13 @@ public protocol HandleRetirement {
   mutating func retire(_ header: UnsafePointer<ObjectHeader>)
   /// Arrange cancellation for this removed name, even when duplicates exist.
   mutating func invalidate(_ name: UInt64)
+  /// Called exactly once when the final closeable handle to an object leaves
+  /// every table and in-transit transfer. The identity is a value copied before
+  /// the close dropped its object reference, so implementations never have to
+  /// dereference potentially retired storage. This one transition drives every
+  /// handle-owned lifecycle: job kill-on-close policy and object-specific peer
+  /// closure such as EventPair's PEER_CLOSED publication.
+  mutating func lastHandleClosed(koid: UInt64, kind: UInt32)
 }
 
 public protocol HandleCallContext {
@@ -14,7 +21,11 @@ public protocol HandleCallContext {
   var userRange: Range<UInt64> { get }
   /// Must resolve user faults and enforce user permissions. No table lock is held.
   mutating func readWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool
-  mutating func writeWords(to: UInt64, from: UnsafeBufferPointer<UInt64>) -> Bool
+  /// Fault-recoverable unprivileged byte output. HandleInfo is a byte-granular
+  /// user buffer: the destination need not be eight-byte aligned. There is no
+  /// whole-word fallback: every composition must implement Tarwin §10.3's
+  /// user-permission-checked copy primitive directly.
+  mutating func writeBytes(to: UInt64, from: UnsafeRawBufferPointer) -> Bool
   mutating func withWriter<R>(_ body: (inout HandleTable, inout Retirement) -> R) -> R
   /// Hold the current process table's read epoch across body.
   mutating func withRead<R>(_ body: (HandleReadView, inout Retirement) -> R) -> R
@@ -43,8 +54,14 @@ public struct HandleCalls<C: HandleCallContext>: CallProvider {
 
   private mutating func close(_ name: UInt64) -> Bool {
     context.withWriter { table, lifecycle in
-      guard table.close(name, retire: { lifecycle.retire($0) }) else { return false }
-      lifecycle.invalidate(name)
+      let outcome = table.closeDetailed(
+        name,
+        invalidate: { lifecycle.invalidate($0) },
+        retire: { lifecycle.retire($0) })
+      guard outcome.closed else { return false }
+      if outcome.lastHandle {
+        lifecycle.lastHandleClosed(koid: outcome.koid, kind: outcome.kind)
+      }
       return true
     }
   }
@@ -94,19 +111,25 @@ public struct HandleCalls<C: HandleCallContext>: CallProvider {
     default:
       let address = words[1]
       let r = context.userRange
-      guard syscallTailInRange(address, 32, r.lowerBound, r.upperBound) else {
+      guard userBufferInRange(address, 32, r.lowerBound, r.upperBound) else {
         return Self.error(1)
       }
-      let info = context.withRead { view, lifecycle -> (UInt64, UInt64, UInt64, UInt64)? in
+      let info = context.withRead { view, lifecycle -> (kind: UInt64, rights: UInt64, koid: UInt64)? in
         guard case .found(let g) = view.pinWithinEpoch(name, kind: 0, need: 0) else { return nil }
-        let result = (UInt64(g.header.pointee.kind), g.rights, g.header.pointee.koid, UInt64(0))
+        let result = (UInt64(g.header.pointee.kind), g.rights, g.header.pointee.koid)
         g.drop { lifecycle.retire($0) }
         return result
       }
-      guard var info else { return Self.error(2) }
-      return withUnsafeBytes(of: &info) { bytes in
-        context.writeWords(to: address, from: bytes.bindMemory(to: UInt64.self))
-          ? CallResult() : Self.error(1)
+      guard let info else { return Self.error(2) }
+      // Serialize the four ABI words explicitly. In particular word zero is
+      // type u32 @0 plus reserved u32 @4; never rely on Swift tuple layout.
+      var wire = InlineArray<4, UInt64>(repeating: 0)
+      wire[0] = info.kind
+      wire[1] = info.rights
+      wire[2] = info.koid
+      wire[3] = 0
+      return withUnsafeBytes(of: &wire) { bytes in
+        context.writeBytes(to: address, from: bytes) ? CallResult() : Self.error(1)
       }
     }
   }

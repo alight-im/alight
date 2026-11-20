@@ -42,4 +42,3 @@ MmioRange.grantDoorbell
 DmaBuffer.create
 Interrupt.complete
 Fence.wait
-Fence.signal

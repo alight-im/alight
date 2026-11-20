@@ -36,7 +36,9 @@ public struct JobPolicy: Equatable, Sendable {
   ) {
     guard cpuLimitPpb <= 1_000_000_000,
       cpuLimitPpb == 1_000_000_000 || cpuWindowNS != 0,
-      maximumProcesses != 0, maximumThreadsPerProcess != 0, maximumHandlesPerProcess != 0
+      maximumProcesses != 0, maximumProcesses <= 1_048_576,
+      maximumThreadsPerProcess != 0, maximumThreadsPerProcess <= 65_536,
+      maximumHandlesPerProcess != 0, maximumHandlesPerProcess <= 1_048_576
     else { return nil }
     self.memoryLimit = memoryLimit
     self.jetsamBand = jetsamBand
@@ -85,6 +87,20 @@ public struct JobSlot {
   fileprivate var cpuUsedInWindow: UInt64 = 0
   fileprivate var realtimeUsedPpb: UInt64 = 0
   fileprivate var exceptionChannel: UInt64 = 0
+  // Intrusive job-index, child and allocation links. Job ids are kernel-issued
+  // and unique for the boot; mixed values are treap heap priorities. Keeping
+  // every link in the fixed slot avoids allocation and makes lookup, admission
+  // and subtree walks proportional to the live ancestry/subtree rather than
+  // the table's capacity or the unrelated job population.
+  fileprivate var parentSlot = -1
+  fileprivate var firstChild = -1
+  fileprivate var nextSibling = -1
+  fileprivate var previousSibling = -1
+  fileprivate var indexLeft = -1
+  fileprivate var indexRight = -1
+  fileprivate var indexParent = -1
+  fileprivate var indexPriority: UInt64 = 0
+  fileprivate var nextFree = -1
 
   public init() {}
 }
@@ -102,27 +118,167 @@ public enum JobCloseResult: Equatable, Sendable {
 public struct JobTable: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<JobSlot>
   private var root: UInt64 = 0
+  private var rootSlot = -1
+  private var freeHead = -1
+  private var indexRoot = -1
 
   @unsafe public init(storage: UnsafeMutableBufferPointer<JobSlot>) {
     slots = storage
-    for i in slots.indices { slots[i] = JobSlot() }
+    for i in slots.indices {
+      slots[i] = JobSlot()
+      slots[i].nextFree = i + 1 == slots.count ? -1 : i + 1
+    }
+    freeHead = slots.isEmpty ? -1 : 0
   }
 
   private func index(of id: UInt64) -> Int? {
     guard id != 0 else { return nil }
-    for i in slots.indices where slots[i].id == id { return i }
+    var current = indexRoot
+    while current != -1 {
+      if slots[current].id == id { return current }
+      current = id < slots[current].id ? slots[current].indexLeft : slots[current].indexRight
+    }
     return nil
+  }
+
+  private static func indexPriority(_ id: UInt64) -> UInt64 {
+    var h = id &* 0x9E37_79B9_7F4A_7C15
+    h = (h ^ (h >> 30)) &* 0xBF58_476D_1CE4_E5B9
+    h = (h ^ (h >> 27)) &* 0x94D0_49BB_1331_11EB
+    return h ^ (h >> 31)
+  }
+
+  private mutating func rotateUp(_ slot: Int) {
+    let parent = slots[slot].indexParent
+    guard parent != -1 else {
+      indexRoot = slot
+      return
+    }
+    let grandparent = slots[parent].indexParent
+    if slots[parent].indexLeft == slot {
+      let middle = slots[slot].indexRight
+      slots[slot].indexRight = parent
+      slots[parent].indexLeft = middle
+      if middle != -1 { slots[middle].indexParent = parent }
+    } else {
+      let middle = slots[slot].indexLeft
+      slots[slot].indexLeft = parent
+      slots[parent].indexRight = middle
+      if middle != -1 { slots[middle].indexParent = parent }
+    }
+    slots[parent].indexParent = slot
+    slots[slot].indexParent = grandparent
+    if grandparent == -1 {
+      indexRoot = slot
+    } else if slots[grandparent].indexLeft == parent {
+      slots[grandparent].indexLeft = slot
+    } else {
+      slots[grandparent].indexRight = slot
+    }
+  }
+
+  private mutating func insertIndex(_ slot: Int, id: UInt64) {
+    slots[slot].indexPriority = Self.indexPriority(id)
+    var parent = -1
+    var current = indexRoot
+    while current != -1 {
+      parent = current
+      current = id < slots[current].id ? slots[current].indexLeft : slots[current].indexRight
+    }
+    slots[slot].indexParent = parent
+    if parent == -1 {
+      indexRoot = slot
+    } else if id < slots[parent].id {
+      slots[parent].indexLeft = slot
+    } else {
+      slots[parent].indexRight = slot
+    }
+    while slots[slot].indexParent != -1,
+      slots[slot].indexPriority > slots[slots[slot].indexParent].indexPriority
+    {
+      rotateUp(slot)
+    }
+  }
+
+  private mutating func removeIndex(_ slot: Int) {
+    while slots[slot].indexLeft != -1 || slots[slot].indexRight != -1 {
+      let left = slots[slot].indexLeft
+      let right = slots[slot].indexRight
+      let child: Int
+      if left == -1 {
+        child = right
+      } else if right == -1
+        || slots[left].indexPriority >= slots[right].indexPriority
+      {
+        child = left
+      } else {
+        child = right
+      }
+      rotateUp(child)
+    }
+    let parent = slots[slot].indexParent
+    if parent == -1 {
+      if indexRoot == slot { indexRoot = -1 }
+    } else if slots[parent].indexLeft == slot {
+      slots[parent].indexLeft = -1
+    } else {
+      slots[parent].indexRight = -1
+    }
+    slots[slot].indexLeft = -1
+    slots[slot].indexRight = -1
+    slots[slot].indexParent = -1
+    slots[slot].indexPriority = 0
+  }
+
+  private mutating func takeFreeSlot() -> Int? {
+    let slot = freeHead
+    guard slot != -1 else { return nil }
+    freeHead = slots[slot].nextFree
+    slots[slot].nextFree = -1
+    return slot
+  }
+
+  private mutating func retireSlot(_ slot: Int) {
+    slots[slot] = JobSlot()
+    slots[slot].nextFree = freeHead
+    freeHead = slot
+  }
+
+  private mutating func linkChild(_ slot: Int, parent parentSlot: Int) {
+    slots[slot].parentSlot = parentSlot
+    let sibling = slots[parentSlot].firstChild
+    slots[slot].previousSibling = -1
+    slots[slot].nextSibling = sibling
+    if sibling != -1 { slots[sibling].previousSibling = slot }
+    slots[parentSlot].firstChild = slot
+  }
+
+  private mutating func unlinkChild(_ slot: Int) {
+    let parent = slots[slot].parentSlot
+    guard parent != -1 else { return }
+    let previous = slots[slot].previousSibling
+    let next = slots[slot].nextSibling
+    if previous == -1 {
+      slots[parent].firstChild = next
+    } else {
+      slots[previous].nextSibling = next
+    }
+    if next != -1 { slots[next].previousSibling = previous }
+    slots[slot].parentSlot = -1
+    slots[slot].previousSibling = -1
+    slots[slot].nextSibling = -1
   }
 
   private func live(_ i: Int) -> Bool { slots[i].policy != nil }
 
   private func ancestors(of id: UInt64, body: (Int) -> Bool) -> Bool {
-    var current = id
+    guard var current = index(of: id) else { return false }
     var steps = 0
-    while let i = index(of: current), live(i), steps <= slots.count {
-      if !body(i) { return false }
-      if current == root { return true }
-      current = slots[i].parent
+    while live(current), steps <= slots.count {
+      if !body(current) { return false }
+      if current == rootSlot { return true }
+      current = slots[current].parentSlot
+      guard current != -1 else { return false }
       steps += 1
     }
     return false
@@ -135,32 +291,49 @@ public struct JobTable: ~Copyable {
 
   @discardableResult
   public mutating func createRoot(id: UInt64, policy: JobPolicy) -> Bool {
-    guard id != 0, root == 0, index(of: id) == nil else { return false }
-    for i in slots.indices where !live(i) {
-      slots[i].id = id
-      slots[i].parent = 0
-      slots[i].policy = policy
-      slots[i].handles = 1
-      root = id
-      return true
-    }
-    return false
+    guard id != 0, root == 0, index(of: id) == nil, let slot = takeFreeSlot() else { return false }
+    slots[slot].id = id
+    slots[slot].parent = 0
+    slots[slot].parentSlot = -1
+    slots[slot].policy = policy
+    slots[slot].handles = 1
+    insertIndex(slot, id: id)
+    root = id
+    rootSlot = slot
+    return true
   }
 
   @discardableResult
   public mutating func createJob(parent: UInt64, id: UInt64, policy: JobPolicy) -> Bool {
     guard id != 0, parent != 0, id != parent, contains(parent), index(of: id) == nil,
       let parentIndex = index(of: parent), let parentPolicy = slots[parentIndex].policy,
-      policy.isWithinCeiling(parentPolicy)
+      policy.isWithinCeiling(parentPolicy), let slot = takeFreeSlot()
     else { return false }
-    for i in slots.indices where !live(i) {
-      slots[i].id = id
-      slots[i].parent = parent
-      slots[i].policy = policy
-      slots[i].handles = 1
-      return true
-    }
-    return false
+    slots[slot].id = id
+    slots[slot].parent = parent
+    slots[slot].policy = policy
+    slots[slot].handles = 1
+    insertIndex(slot, id: id)
+    linkChild(slot, parent: parentIndex)
+    return true
+  }
+
+  /// Destroy the table record for one empty leaf job after object lifetime
+  /// has already reached its last close. Children, processes, outstanding
+  /// handles and realtime charges are live ownership, so any one of them
+  /// keeps the record resident; clearing any of that state here would orphan
+  /// authority rather than destroy it.
+  @discardableResult
+  public mutating func removeJob(_ job: UInt64) -> Bool {
+    guard job != root, let slot = index(of: job), live(slot),
+      slots[slot].firstChild == -1, slots[slot].processes == 0,
+      slots[slot].memory == 0, slots[slot].handles == 0,
+      slots[slot].realtimeUsedPpb == 0
+    else { return false }
+    unlinkChild(slot)
+    removeIndex(slot)
+    retireSlot(slot)
+    return true
   }
 
   public func policy(of id: UInt64) -> JobPolicy? {
@@ -169,24 +342,37 @@ public struct JobTable: ~Copyable {
   }
 
   public func isDescendant(_ candidate: UInt64, of job: UInt64) -> Bool {
-    guard contains(candidate), contains(job) else { return false }
-    var current = candidate
+    guard var current = index(of: candidate), let target = index(of: job),
+      live(current), live(target)
+    else { return false }
     var steps = 0
     while steps <= slots.count {
-      if current == job { return true }
-      guard let i = index(of: current), live(i), current != root else { return false }
-      current = slots[i].parent
+      if current == target { return true }
+      if current == rootSlot { return false }
+      current = slots[current].parentSlot
+      guard current != -1 else { return false }
       steps += 1
     }
     return false
   }
 
-  /// Visit the job and every descendant once. The order is stable storage
-  /// order, not a semantic ordering.
+  /// Visit the job and every descendant once through the intrusive child
+  /// links. Iteration is iterative preorder and costs exactly the live
+  /// subtree, never the whole job-table capacity.
   public func forEachJobInSubtree(_ job: UInt64, body: (UInt64) -> Void) -> Bool {
-    guard contains(job) else { return false }
-    for i in slots.indices where live(i) && isDescendant(slots[i].id, of: job) {
-      body(slots[i].id)
+    guard let start = index(of: job), live(start) else { return false }
+    var current = start
+    while true {
+      body(slots[current].id)
+      if slots[current].firstChild != -1 {
+        current = slots[current].firstChild
+        continue
+      }
+      while current != start && slots[current].nextSibling == -1 {
+        current = slots[current].parentSlot
+      }
+      if current == start { break }
+      current = slots[current].nextSibling
     }
     return true
   }
@@ -446,8 +632,11 @@ public struct JobTable: ~Copyable {
       let used = rolledCPUUse(i, now: now)
       guard runtime <= .max - used else { return false }
       if policy.cpuLimitPpb != 1_000_000_000 {
-        let permitted = policy.cpuWindowNS / 1_000_000_000 * policy.cpuLimitPpb
-          + policy.cpuWindowNS % 1_000_000_000 * policy.cpuLimitPpb / 1_000_000_000
+        // Exact floor(window * ppb / 1e9). The wide product can overflow a
+        // single word for valid policy windows, but the quotient cannot: ppb
+        // is itself bounded by the divisor.
+        let product = policy.cpuWindowNS.multipliedFullWidth(by: policy.cpuLimitPpb)
+        let permitted = UInt64(1_000_000_000).dividingFullWidth(product).quotient
         if used > permitted || runtime > permitted - used { return false }
       }
       return true
@@ -500,13 +689,13 @@ public struct JobTable: ~Copyable {
   }
 
   public func isFrozen(_ job: UInt64) -> Bool {
-    guard contains(job) else { return false }
-    var current = job
+    guard var current = index(of: job), live(current) else { return false }
     var steps = 0
-    while let i = index(of: current), live(i), steps <= slots.count {
-      if slots[i].frozen { return true }
-      if current == root { return false }
-      current = slots[i].parent
+    while steps <= slots.count {
+      if slots[current].frozen { return true }
+      if current == rootSlot { return false }
+      current = slots[current].parentSlot
+      guard current != -1 else { return false }
       steps += 1
     }
     return false

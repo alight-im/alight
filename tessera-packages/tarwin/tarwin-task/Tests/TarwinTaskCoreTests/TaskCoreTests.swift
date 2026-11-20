@@ -12,7 +12,7 @@ private func identity() -> ProcessIdentity {
 }
 
 private func launchContract(_ isa: TaskISA, channel: UInt64 = 55, features: UInt64 = 0) -> ProcessLaunchContract {
-  let range = SyscallRange(first: 1, last: 200)!
+  let range = SyscallRange(lowerBound: 1, upperBound: 200)!
   return ProcessLaunchContract(
     isa: isa, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
     keys: keys(), memoryTagging: .disabled, vscale: 0, syscallRange: range,
@@ -149,8 +149,22 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     userShadowStack: shadowProof) == nil)
 }
 
+@Test func processKeysAreKernelGeneratedAndWeakEntropyIsRefused() {
+  var stream = (1...10).map(UInt64.init).makeIterator()
+  let generated = ProcessKeySet.generate { stream.next() }
+  #expect(generated?.ia == ProcessKey128(low: 1, high: 2))
+  #expect(generated?.ib == ProcessKey128(low: 3, high: 4))
+  #expect(generated?.da == ProcessKey128(low: 5, high: 6))
+  #expect(generated?.db == ProcessKey128(low: 7, high: 8))
+  #expect(generated?.ga == ProcessKey128(low: 9, high: 10))
+  #expect(ProcessKeySet.generate { nil } == nil)
+  #expect(ProcessKeySet.generate { UInt64(0) } == nil)
+  // Constant nonzero entropy must not become five copied signing keys.
+  #expect(ProcessKeySet.generate { UInt64(1) } == nil)
+}
+
 @Test func launchRequiresLaunchResourceAndFreshKernelObjects() {
-  let range = SyscallRange(first: 1, last: 200)!
+  let range = SyscallRange(lowerBound: 1, upperBound: 200)!
   #expect(ProcessLaunchContract(
     isa: .x64, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
     keys: keys(), memoryTagging: .disabled, vscale: 0, syscallRange: range,
@@ -162,6 +176,23 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     keys: keys(), memoryTagging: .disabled, vscale: 0, syscallRange: range,
     bootstrapChannel: 55, startupHandles: 2,
     launchResource: 77, addressSpace: 0, handleTable: 62,
+    processHandle: 63, launcherChannel: 64) == nil)
+
+  let zero = ProcessKey128(low: 0, high: 0)
+  let zeroKeys = ProcessKeySet(ia: zero, ib: zero, da: zero, db: zero, ga: zero)
+  #expect(ProcessLaunchContract(
+    isa: .aarch64, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
+    keys: zeroKeys, memoryTagging: .disabled, vscale: 0, syscallRange: range,
+    bootstrapChannel: 55, startupHandles: 2,
+    launchResource: 77, addressSpace: 61, handleTable: 62,
+    processHandle: 63, launcherChannel: 64) == nil)
+  let copied = key(7)
+  let copiedKeys = ProcessKeySet(ia: copied, ib: copied, da: copied, db: copied, ga: copied)
+  #expect(ProcessLaunchContract(
+    isa: .aarch64, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
+    keys: copiedKeys, memoryTagging: .disabled, vscale: 0, syscallRange: range,
+    bootstrapChannel: 55, startupHandles: 2,
+    launchResource: 77, addressSpace: 61, handleTable: 62,
     processHandle: 63, launcherChannel: 64) == nil)
 }
 
@@ -252,7 +283,7 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     contract: contract, channelInHandleTable: contract.bootstrapChannel,
     startupMessagePresent: true, handlesInMessage: 65))
 
-  let range = SyscallRange(first: 1, last: 200)!
+  let range = SyscallRange(lowerBound: 1, upperBound: 200)!
   let empty = ProcessLaunchContract(
     isa: .x64, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
     keys: keys(), memoryTagging: .disabled, vscale: 0, syscallRange: range,
@@ -391,6 +422,23 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   }
 }
 
+@Test func jobPolicyRejectsValuesAboveArchitecturalProcessThreadAndHandleLimits() {
+  func make(
+    processes: UInt32 = 8, threads: UInt32 = 4, handles: UInt32 = 8
+  ) -> JobPolicy? {
+    JobPolicy(
+      memoryLimit: 1_000_000, jetsamBand: 3, qosCeiling: 5,
+      cpuLimitPpb: 1_000_000_000, cpuWindowNS: 1_000, ioCeiling: 5,
+      maximumProcesses: processes, maximumThreadsPerProcess: threads,
+      maximumHandlesPerProcess: handles, entitlementCeiling: .max,
+      killOnClose: false)
+  }
+  #expect(make(processes: 1_048_576, threads: 65_536, handles: 1_048_576) != nil)
+  #expect(make(processes: 1_048_577) == nil)
+  #expect(make(threads: 65_537) == nil)
+  #expect(make(handles: 1_048_577) == nil)
+}
+
 @Test func jobCpuLimitAppliesAcrossTheAncestorChain() throws {
   try withJobTable { table in
     let rootCreated = table.createRoot(id: 1, policy: policy(cpuPpb: 500_000_000, cpuWindow: 1_000))
@@ -420,6 +468,19 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     #expect(fullCharge)
     #expect(!beforeFirstWindowEnds)
     #expect(nextWindowCharge)
+  }
+}
+
+@Test func jobCpuLimitWideWindowProductDoesNotOverflowOrOveradmit() throws {
+  try withJobTable { table in
+    let created = table.createRoot(
+      id: 1, policy: policy(cpuPpb: 500_000_000, cpuWindow: UInt64.max))
+    #expect(created)
+    // floor((2^64 - 1) * 500_000_000 / 1_000_000_000) == 2^63 - 1.
+    let exactCharge = table.consumeCPU(in: 1, runtime: UInt64.max / 2, now: 10)
+    let overcharge = table.consumeCPU(in: 1, runtime: 1, now: 11)
+    #expect(exactCharge)
+    #expect(!overcharge)
   }
 }
 
@@ -644,6 +705,62 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   }
 }
 
+@Test func emptyLeafJobRemovalUnlinksIndexesAndReusesSlots() throws {
+  try withJobTable { table in
+    let rootCreated = table.createRoot(id: 1, policy: policy())
+    let childCreated = table.createJob(parent: 1, id: 2, policy: policy())
+    let grandchildCreated = table.createJob(parent: 2, id: 3, policy: policy())
+    #expect(rootCreated)
+    #expect(childCreated)
+    #expect(grandchildCreated)
+
+    // A child, charged process or outstanding handle is live ownership and
+    // keeps the job record resident.
+    let removeParentWithChild = table.removeJob(2)
+    let processAdded = table.addProcess(to: 3, initialFootprint: 10)
+    let removeChargedJob = table.removeJob(3)
+    let processRemoved = table.removeProcess(from: 3, finalFootprint: 10)
+    let removeOpenJob = table.removeJob(3)
+    #expect(!removeParentWithChild)
+    #expect(processAdded)
+    #expect(!removeChargedJob)
+    #expect(processRemoved)
+    #expect(!removeOpenJob)
+
+    let closeGrandchild = table.closeHandle(to: 3)
+    let grandchildRemoved = table.removeJob(3)
+    let grandchildContains = table.contains(3)
+    var subtree: [UInt64] = []
+    let subtreeWalked = table.forEachJobInSubtree(2) { subtree.append($0) }
+    #expect(closeGrandchild == .closedWithoutKill)
+    #expect(grandchildRemoved)
+    #expect(!grandchildContains)
+    #expect(subtreeWalked)
+    #expect(subtree == [2])
+
+    // Reusing the freed slot must rebuild both the koid treap node and the
+    // intrusive sibling links rather than inheriting either one.
+    let replacementCreated = table.createJob(parent: 2, id: 4, policy: policy())
+    let replacementContains = table.contains(4)
+    let replacementDescendant = table.isDescendant(4, of: 2)
+    let closeReplacement = table.closeHandle(to: 4)
+    let replacementRemoved = table.removeJob(4)
+    let closeChild = table.closeHandle(to: 2)
+    let childRemoved = table.removeJob(2)
+    #expect(replacementCreated)
+    #expect(replacementContains)
+    #expect(replacementDescendant)
+    #expect(closeReplacement == .closedWithoutKill)
+    #expect(replacementRemoved)
+    #expect(closeChild == .closedWithoutKill)
+    #expect(childRemoved)
+
+    // The root is the permanent system job anchor, not a removable leaf.
+    let rootRemoved = table.removeJob(1)
+    #expect(!rootRemoved)
+  }
+}
+
 @Test func exceptionRoutingFollowsThreadProcessJobCrashHandlerOrder() {
   var registers = [UInt64](repeating: 0, count: 31)
   let backtrace: [UInt64] = [0x100, 0x200]
@@ -699,6 +816,7 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   #expect(SynchronousFaultKind.controlFlow.runtimeCode == nil)
   #expect(SynchronousFaultKind.shadowStack.runtimeCode == TIRRuntimeFault.returnAddressIntegrity)
   #expect(SynchronousFaultKind.tagCheck.runtimeCode == TIRRuntimeFault.tagCheck)
+  #expect(SynchronousFaultKind.tirTrap(code: UInt16.max).runtimeCode == UInt32(UInt16.max))
 }
 
 @Test func shadowStackProofRequiresPrivateGuardedThreadStorage() {
@@ -853,6 +971,27 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   ])
 }
 
+@Test func syscallRangeKeepsArchitecturalWidthAndWholeInstructionBoundaries() {
+  let low = SyscallRange(lowerBound: 0x1_0000, upperBound: 0x1_0100)!
+  #expect(low.containsInstruction(at: 0x1_0000, width: 4))
+  #expect(low.containsInstruction(at: 0x1_00fc, width: 4))
+  #expect(!low.containsInstruction(at: 0x1_00fd, width: 4))
+  #expect(!low.containsInstruction(at: 0xffff, width: 4))
+  #expect(!low.containsInstruction(at: 0x1_0000, width: 8))
+
+  // High half of the architecturally valid user range on every target. A
+  // 32-bit representation would collapse this range to zero.
+  let highBase = UInt64(1) << 46
+  let high = SyscallRange(lowerBound: highBase, upperBound: highBase + 0x4000)!
+  #expect(high.containsInstruction(at: highBase + 0x3ffc, width: 4))
+  #expect(high.containsInstruction(at: highBase + 0x3ffe, width: 2))
+  #expect(!high.containsInstruction(at: highBase + 0x3fff, width: 2))
+  #expect(!high.containsInstruction(at: 0, width: 4))
+  #expect(SyscallRange(lowerBound: 0, upperBound: 0x1000) == nil)
+  #expect(SyscallRange(lowerBound: 0x1000, upperBound: 0x1000) == nil)
+  #expect(SyscallRange(lowerBound: 0x1001, upperBound: 0x1000) == nil)
+}
+
 @Test func machineContextRestoreCarriesProcessAccessControlExactlyOncePerProcess() {
   func contract(
     process: UInt64, isa: TaskISA, range: SyscallRange? = nil
@@ -864,7 +1003,7 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
         signingSource: .tessera, developerMode: false),
       entitlements: 0x33, entitlementCeiling: 0xff,
       keys: keys(), memoryTagging: .disabled, vscale: 0,
-      syscallRange: range ?? SyscallRange(first: 1, last: 200)!,
+      syscallRange: range ?? SyscallRange(lowerBound: 1, upperBound: 200)!,
       bootstrapChannel: 55, startupHandles: 2,
       launchResource: 77, addressSpace: 61, handleTable: 62,
       processHandle: 63, launcherChannel: 64)!
@@ -901,7 +1040,7 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   #expect(other?.processInstall(after: restore?.accessControl) == .installProcessState)
 
   let inconsistent = contract(
-    process: 108, isa: .aarch64, range: SyscallRange(first: 1, last: 199)!)
+    process: 108, isa: .aarch64, range: SyscallRange(lowerBound: 1, upperBound: 199)!)
   let inconsistentRestore = MachineContextRestoreContract(
     process: inconsistent, thread: thread, runtime: runtime)
   #expect(inconsistentRestore?.processInstall(after: restore?.accessControl) == nil)

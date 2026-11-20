@@ -30,11 +30,13 @@ private final class QueueContext: WaitCallContext, ObjectWaitParkContext {
   var targetValue: UInt64 = 0
   var liveOwners: Set<UInt64> = []
   var movedOwners: [(oldOwner: UInt64, newOwner: UInt64)] = []
+  var blockedOwners: [UInt64] = []
   var fault = false
   var now: UInt64 = 1
   var threadSlot = 0
   var completed: [(SleepTicket, WaitEnd)] = []
   var parked = 0
+  var parkedObjectSignals: UInt32 = 8
   let source = KoidSource()
   let object = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
   init() {
@@ -51,9 +53,10 @@ private final class QueueContext: WaitCallContext, ObjectWaitParkContext {
   }
   func critical<R>(_ body: () -> R) -> R { body() }
   func monotonic() -> UInt64 { now }
-  func owner(of word: Word, ifEqualTo expected: UInt32) -> UInt64 {
-    guard word.load() == UInt64(expected), let owner = WaitAddress.owner32(UInt64(expected)),
-      liveOwners.contains(owner)
+  var ownerWordSamples: [UInt32] = []
+  func liveOwner32(encodedWord: UInt32) -> UInt64 {
+    ownerWordSamples.append(encodedWord)
+    guard let owner = WaitAddress.owner32(UInt64(encodedWord)), liveOwners.contains(owner)
     else { return 0 }
     return owner
   }
@@ -61,14 +64,22 @@ private final class QueueContext: WaitCallContext, ObjectWaitParkContext {
     switch event {
     case .ready(let ticket, _, _, let reason): completed.append((ticket, reason))
     case .move(_, _, _, let oldOwner, let newOwner): movedOwners.append((oldOwner, newOwner))
-    case .block: break
+    case .block(_, _, let owner): blockedOwners.append(owner)
     }
   }
   func park(_ ticket: SleepTicket) -> WaitEnd {
     parked += 1
-    let target = objectWaitActive ? objectQueue : queue
-    _ = target.pointee.finish(ticket, reason: .woken, change: { change($0, deadline: .max) })
-    objectWaitActive = false
+    if objectWaitActive {
+      // The production path is signal publication followed by wakeObject. A
+      // direct scheduler wake cannot manufacture the satisfying signal word.
+      _ = object.pointee.updateSignals(clear: .max, set: parkedObjectSignals)
+      _ = wakeObjectWaiters(objectQueue, object: UnsafePointer(object)) {
+        change($0, deadline: .max)
+      }
+      objectWaitActive = false
+      return .woken
+    }
+    _ = queue.pointee.finish(ticket, reason: .woken, change: { change($0, deadline: .max) })
     return .woken
   }
   func withWaitObject(name: UInt64, mask: UInt32,
@@ -79,7 +90,6 @@ private final class QueueContext: WaitCallContext, ObjectWaitParkContext {
     if case .blocked = result { objectWaitActive = true }
     return result
   }
-  func observed(_ ticket: SleepTicket) -> UInt32 { UInt32(value) }
   deinit {
     _ = object.pointee.release(); object.deinitialize(count: 1); object.deallocate()
     queue.deinitialize(count: 1); queue.deallocate()
@@ -433,6 +443,31 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(synchronous.code, 0)
     XCTAssertEqual(c.parked, 2)
   }
+  func testObjectWaitResultIsSnapshotFromSatisfyingPublication() {
+    let c = QueueContext()
+    let calls = ObjectWaitCalls(context: c)
+    c.value = 0
+    let blocked = [UInt64(7), 8, 100].withUnsafeBufferPointer {
+      calls.begin(number: TarwinCall.objectWait, words: $0)
+    }
+    guard case .blocked(let ticket) = blocked else { return XCTFail() }
+
+    _ = c.object.pointee.updateSignals(clear: .max, set: 8)
+    XCTAssertEqual(wakeObjectWaiters(
+      c.objectWaits, object: UnsafePointer(c.object), change: { c.change($0, deadline: .max) }), 1)
+    // A clear can beat the woken thread's return to user space. The wait had
+    // already completed at the publication, so that later state must not
+    // rewrite the successful result into an empty or unrelated signal sample.
+    _ = c.object.pointee.updateSignals(clear: .max, set: 0)
+    c.value = 0
+
+    let result = calls.complete(ticket, reason: .woken)
+    XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(result.first, 8)
+    XCTAssertEqual(calls.complete(ticket, reason: .timeout).status, syscallStatus(25, 1))
+    XCTAssertEqual(calls.complete(ticket, reason: .cancelled).status, syscallStatus(26, 1))
+  }
+
   func testObjectWaitWakeUsesEachWaitersSignalMask() {
     let c = QueueContext()
     let calls = ObjectWaitCalls(context: c)
@@ -474,6 +509,19 @@ final class ProviderTests: XCTestCase {
       if code == 0 { XCTAssertEqual(r.first, 42 + words[0]) }
     }
   }
+  func testSyncWait32PriorityInheritanceUsesTheEqualityCheckedWord() {
+    let c = QueueContext()
+    let expected = UInt64(0x8000_0000) | 41
+    c.value = expected
+    c.liveOwners = [41]
+    let result = [UInt64(4096), expected, 100].withUnsafeBufferPointer {
+      SplitWaitCalls(context: c).begin(number: TarwinCall.syncWait32, words: $0)
+    }
+    guard case .blocked = result else { return XCTFail("PI waiter did not block") }
+    XCTAssertEqual(c.ownerWordSamples, [UInt32(expected)])
+    XCTAssertEqual(c.blockedOwners, [41])
+  }
+
   func testSyncRequeueMovesPriorityInheritanceToTargetOwner() {
     let c = QueueContext()
     c.value = 0
@@ -488,7 +536,9 @@ final class ProviderTests: XCTestCase {
     }
     guard case .completed(let completed) = result else { return XCTFail("requeue did not complete") }
     XCTAssertEqual(completed.code, 0)
-    XCTAssertEqual(completed.first, 1)
+    // LibTessera names the result out_woken: requeued sleepers remain asleep
+    // on the target and are not included in it.
+    XCTAssertEqual(completed.first, 0)
     XCTAssertEqual(c.movedOwners.map(\.oldOwner), [0])
     XCTAssertEqual(c.movedOwners.map(\.newOwner), [23])
   }
@@ -778,7 +828,7 @@ final class ProviderTests: XCTestCase {
       var state: RealtimeDetailsState? = RealtimeDetailsState(
         monotonicOffset: -42, synchronised: true, lastSet: 777, errorBound: 250)
       let userRange: Range<UInt64> = 0x1000..<0x2000
-      var memory = [UInt8](repeating: 0, count: 64)
+      var memory = [UInt8](repeating: 0, count: 128)
       var writeLimit = Int.max
       func resolution(clock: UInt32) -> UInt64? { resolutions[clock] }
       func realtimeDetails() -> RealtimeDetailsState? { state }
@@ -806,11 +856,11 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(fine.first, 1000)
     XCTAssertEqual(invoke(TarwinCall.timeResolution, [4]).code, 23)
 
-    // details: arity, range, alignment, availability.
+    // details: arity, byte-granular range, availability.
     XCTAssertEqual(invoke(TarwinCall.timeRealtimeDetails, []).code, 1)
     XCTAssertEqual(invoke(TarwinCall.timeRealtimeDetails, [0x800]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.timeRealtimeDetails, [0x1FE8]).code, 1)
-    XCTAssertEqual(invoke(TarwinCall.timeRealtimeDetails, [0x1004]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.timeRealtimeDetails, [0x1045]).status, 0)
     calls.context.state = nil
     XCTAssertEqual(invoke(TarwinCall.timeRealtimeDetails, [0x1000]).code, 23)
     calls.context.state = RealtimeDetailsState(
@@ -831,6 +881,11 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(word(16), 777)
     XCTAssertEqual(word(24), 250)
     for i in 9..<16 { XCTAssertEqual(m[i], 0) }
+    XCTAssertEqual(word(69), UInt64(bitPattern: -42))
+    XCTAssertEqual(m[77], 1)
+    for i in 78..<85 { XCTAssertEqual(m[i], 0) }
+    XCTAssertEqual(word(85), 777)
+    XCTAssertEqual(word(93), 250)
     // Unknown numbers never reach the clock.
     XCTAssertEqual(invoke(TarwinCall.timeRead, [0]).code, 10)
   }
@@ -1198,13 +1253,14 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(calls.argumentCount(for: TarwinCall.powerScheduleWake), 4)
     XCTAssertNil(calls.argumentCount(for: TarwinCall.powerRead + 99))
 
-    // powerRead: range, alignment, then a verbatim 64-byte snapshot.
+    // powerRead: byte-granular range, then a verbatim 64-byte snapshot.
     XCTAssertEqual(invoke(TarwinCall.powerRead, []).code, 1)
     XCTAssertEqual(invoke(TarwinCall.powerRead, [0x800]).code, 1)
-    XCTAssertEqual(invoke(TarwinCall.powerRead, [0x1004]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.powerRead, [0x1FFC0 + 8]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.powerRead, [0x1000]).status, 0)
     for i in 0..<64 { XCTAssertEqual(calls.context.memory[i], UInt8(i)) }
+    XCTAssertEqual(invoke(TarwinCall.powerRead, [0x1101]).status, 0)
+    for i in 0..<64 { XCTAssertEqual(calls.context.memory[0x101 + i], UInt8(i)) }
 
     // wakeLockAcquire: kind range, reason cap and range, fault handling.
     XCTAssertEqual(invoke(TarwinCall.wakeLockAcquire, [4, 0x1000, 2, 0, 9, 5]).code, 1)
@@ -1745,11 +1801,10 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(invoke(TarwinCall.fileLock, [11, 0, 0, 2, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.fileLock, [11, 0, 0, 1, 22, 33]).status, 0)
     XCTAssertEqual(invoke(TarwinCall.fileResize, [11, 8192, 22, 33]).status, 0)
-    XCTAssertEqual(invoke(TarwinCall.fileClone, [11, 55, 22, 33]).status, 0)
     XCTAssertEqual(invoke(TarwinCall.fileUnlock, [11, 0, 4096]).status, 0)
-    // Resize/clone/allocate preflight Write; sync/lock/unlock need no right bit.
-    XCTAssertEqual(calls.context.controls.count, 6)
-    XCTAssertEqual(calls.context.controls[5].0, TarwinCall.fileUnlock)
+    // Resize/allocate preflight Write; sync/lock/unlock need no right bit.
+    XCTAssertEqual(calls.context.controls.count, 5)
+    XCTAssertEqual(calls.context.controls[4].0, TarwinCall.fileUnlock)
 
     // Info: range validation then boundary write.
     XCTAssertEqual(invoke(TarwinCall.fileInfo, [11, 0xFFF0]).code, 1)

@@ -174,6 +174,13 @@ final class JobControlTests: XCTestCase {
     XCTAssertEqual(f.invoke(&calls, TarwinCall.jobCreate, [f.rootName, JobFixture.policyAddress]).code, 1)
     f.policy(qos: 6)
     XCTAssertEqual(f.invoke(&calls, TarwinCall.jobCreate, [f.rootName, JobFixture.policyAddress]).code, 1)
+    // Architectural limits are malformed input, not per-job quota exhaustion.
+    for (processes, threads, handles): (UInt32, UInt32, UInt32) in [
+      (1_048_577, 4, 16), (2, 65_537, 16), (2, 4, 1_048_577),
+    ] {
+      f.policy(processes: processes, threads: threads, handles: handles)
+      XCTAssertEqual(f.invoke(&calls, TarwinCall.jobCreate, [f.rootName, JobFixture.policyAddress]).code, 1)
+    }
     // Every reserved field in the 64-byte public wire policy is validated.
     for word in [1, 4, 5, 6, 7] {
       f.policy()
