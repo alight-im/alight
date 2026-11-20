@@ -85,7 +85,12 @@ internal final class StoreDirectoryLock {
     }
 
     private static func lock(_ descriptor: Int32, operation: Int32) -> Int32 {
-      flock(descriptor, operation)
+      var lock = Glibc.flock()
+      lock.l_type = Int16(operation & LOCK_UN != 0 ? F_UNLCK : F_WRLCK)
+      lock.l_whence = Int16(SEEK_SET)
+      lock.l_start = 0
+      lock.l_len = 0
+      return Glibc.fcntl(descriptor, operation & LOCK_NB != 0 ? F_SETLK : F_SETLKW, &lock)
     }
 
     private static func close(_ descriptor: Int32) -> Int32 { Glibc.close(descriptor) }
