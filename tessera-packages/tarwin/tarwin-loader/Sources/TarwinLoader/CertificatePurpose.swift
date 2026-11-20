@@ -166,7 +166,7 @@ public func certificatePurposeAllows(
         bytes, at: valuePosition, end: item.content.upperBound),
       boolean.tag == 0x01
     {
-      guard let value = purposeBoolean(bytes, boolean) else { return false }
+      guard let value = purposeBoolean(bytes, boolean), value else { return false }
       critical = value
       valuePosition = afterBoolean
     }
