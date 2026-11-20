@@ -67,6 +67,34 @@ final class X509CertificateTests: XCTestCase {
     XCTAssertNil(time("500101000060Z"))
   }
 
+  func testRejectsNonpositiveSerialNumbers() throws {
+    var bytes = der(rootBase64)
+    bytes[15] = 0
+    bytes.withUnsafeBytes { XCTAssertNil(X509Certificate($0)) }
+    bytes[15] = 0x80
+    bytes.withUnsafeBytes { XCTAssertNil(X509Certificate($0)) }
+  }
+
+  func testSerialNumberDERAndLengthBoundaries() throws {
+    func serialPaddedCertificate(_ inserted: [UInt8], length: UInt8) -> [UInt8] {
+      var bytes = der(rootBase64)
+      bytes.insert(contentsOf: inserted, at: 15)
+      bytes[3] += UInt8(inserted.count)
+      bytes[7] += UInt8(inserted.count)
+      bytes[14] = length
+      return bytes
+    }
+    var validPadded = serialPaddedCertificate([0], length: 2)
+    validPadded[16] = 0x80
+    validPadded.withUnsafeBytes { XCTAssertNotNil(X509Certificate($0)) }
+
+    let redundantPadded = serialPaddedCertificate([0], length: 2)
+    redundantPadded.withUnsafeBytes { XCTAssertNil(X509Certificate($0)) }
+
+    let overlong = serialPaddedCertificate(Array(repeating: 0, count: 20), length: 21)
+    overlong.withUnsafeBytes { XCTAssertNil(X509Certificate($0)) }
+  }
+
   func testRejectsTrailingAndTruncatedDER() throws {
     var bytes = der(rootBase64)
     bytes.withUnsafeBytes { XCTAssertNotNil(X509Certificate($0)) }
