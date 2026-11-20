@@ -243,8 +243,11 @@ public final class NetWorker {
   /// part of this interface's RSS shape, so the frame is not accepted into
   /// the input pipeline at all.
   @discardableResult
-  public func deliver(_ frame: [UInt8], queue: Int = 0) -> Bool {
-    ingress.enqueue(frame, arrivalQueue: queue)
+  /// `offloads`/`segmentSize` are the driver's receive-completion report,
+  /// carried verbatim from the ring: a UDP segmentation bit means the frame
+  /// is one coalesced train the pass must split before endpoint demux.
+  public func deliver(_ frame: [UInt8], queue: Int = 0, offloads: UInt32 = 0, segmentSize: UInt32 = 0) -> Bool {
+    ingress.enqueue(frame, arrivalQueue: queue, offloads: offloads, segmentSize: segmentSize)
   }
 
   /// Promoted connection ids in completion order — the accept queue of
@@ -1497,6 +1500,17 @@ public final class NetWorker {
     // 1. ingress: every queued frame through the wire chain.
     while let input = ingress.dequeue() {
       let frame = input.bytes
+      // A driver-reported coalesced train never enters the wire chain as
+      // one frame: its merged payload is not a valid singleton datagram.
+      // Splitting re-heads each slice into an independent wire packet and
+      // admits it through the ordinary mailbox demux — endpoint-visible
+      // semantics are exactly those of uncoalesced traffic.
+      if input.offloads & 4 != 0, input.segmentSize > 0 {
+        _ = pump.inputDatagramTrain(
+          frame, segmentSize: Int(input.segmentSize), interface: interface, epoch: epoch,
+          at: now, permit: datagramPermit)
+        continue
+      }
       _ = pump.inputWire(
         frame, interface: interface, epoch: epoch, mtu: 1500, at: now,
         permit: permit, initial: entropy,

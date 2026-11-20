@@ -243,10 +243,13 @@ quiet-time policy across worker generations remains a composition concern.
     TxPacket into the ring descriptor (invalid shapes are rejected at
     enqueue, never wedging a flow), and receive delivery carries the
     driver's offload report — flags and segment size — verbatim to the
-    consumer. Remaining gap: no composition layer yet decides hardware
-    segmentation or train splitting from interface capabilities, checksum
-    is software-always in the wire codecs, and UDP GSO/GRO remains
-    disconnected from interface offload state.
+    consumer. Receive GRO is now consumed end to end: the worker pass
+    splits a driver-reported coalesced train into independent datagrams
+    through the ordinary mailbox demux, preserving RSS flow affinity.
+    Remaining gap: no composition layer yet decides transmit hardware
+    segmentation from interface capabilities, checksum is software-always
+    in the wire codecs, and endpoint datagrams beyond one MTU never reach
+    the segmentation paths at all.
 
 ## §21.5 Queueing
 
