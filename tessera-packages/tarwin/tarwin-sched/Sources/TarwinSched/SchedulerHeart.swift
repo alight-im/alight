@@ -1,14 +1,22 @@
 /// Architecture boundary for the run queue. The scheduler never knows the
 /// layout of a machine frame; the architecture owns saving the outgoing
 /// thread, restoring the incoming thread and entering the idle context.
-/// Implementations must make the FP/vector part of every user frame eager and
-/// apply their lazy extended-unit mask inside save/restore.
+/// Implementations must make the FP/vector part of every user frame eager,
+/// apply their lazy extended-unit mask inside save/restore, and implement the
+/// kernel-FP bracket without letting kernel register use leak into user state.
 public protocol SchedulerMachine {
   /// Save the complete machine context of a thread that was dispatched on
   /// this CPU. The thread is never destroyed by this call.
   mutating func save(thread: UInt64)
   /// Restore the complete machine context of a thread selected for this CPU.
   mutating func restore(thread: UInt64)
+  /// Enter a strictly paired @KernelFloatingPoint bracket for the thread whose
+  /// user frame is live on this CPU. Implementations own nesting/interruption
+  /// reentrancy and per-CPU save storage; thread zero is the idle context.
+  mutating func saveUserFPForKernel(thread: UInt64)
+  /// Leave the paired @KernelFloatingPoint bracket and restore the exact user
+  /// FP/vector state owned by the same thread before user execution resumes.
+  mutating func restoreUserFPForKernel(thread: UInt64)
   /// Enter the architecture's idle context. No user frame is loaded for the
   /// idle context and no user frame is saved into it.
   mutating func enterIdle()
@@ -77,6 +85,19 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     pendingIdleState = state
   }
 
+  /// Strictly paired kernel-FP brackets used by code marked
+  /// @KernelFloatingPoint. The scheduler supplies the thread whose user frame
+  /// is live; the architecture owns nesting, interrupted-kernel reentrancy and
+  /// the actual register save area. These forwarders deliberately carry no
+  /// depth counter of their own: duplicating that state here could disagree
+  /// with the architecture's per-CPU truth.
+  public mutating func enterKernelFloatingPoint() {
+    machine.saveUserFPForKernel(thread: running)
+  }
+
+  public mutating func leaveKernelFloatingPoint() {
+    machine.restoreUserFPForKernel(thread: running)
+  }
 
   private mutating func steady() -> SchedulerSwitch {
     let current = cpu.running
@@ -408,10 +429,14 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
       clusterCapacityPpb: clusterCapacityPpb)
   }
 
-  /// Install or clear this thread's independent work-interval miss boost.
+  /// Install or clear this thread's independent work-interval miss boost and
+  /// immediately reconsider the incumbent. A boost that waits for the next
+  /// timer or wake cannot meet the interval it was meant to rescue.
   @discardableResult
   public mutating func propagateWorkIntervalBoost(_ id: UInt64, enabled: Bool, now: UInt64) -> Bool {
-    cpu.propagateWorkIntervalBoost(id, enabled: enabled, now: now)
+    guard cpu.propagateWorkIntervalBoost(id, enabled: enabled, now: now) else { return false }
+    _ = dispatch(now: now)
+    return true
   }
 
   /// Mutate the queue without switching. After committing related policy

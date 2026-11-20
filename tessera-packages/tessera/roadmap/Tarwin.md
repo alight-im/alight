@@ -551,7 +551,13 @@ Each CPU has its own run queues. Balancing happens at wake-up (choosing the CPU)
 
 The kernel is fully preemptible. Preemption is disabled only while a spinlock is held and in per-CPU critical sections, which MUST NOT exceed 20 µs on reference devices; the continuous-integration tracing checks this.
 
-### 12.10 Targets
+### 12.10 Floating-point and vector state
+
+1. A user thread's ordinary floating-point and vector state is part of its machine frame and is saved eagerly at every thread switch (section 11.3). Kernel code outside `@KernelFloatingPoint` is compiled without floating-point registers.
+2. A function marked `@KernelFloatingPoint` must bracket its floating-point or vector use with the scheduler/architecture lazy save of the current user state, and must restore that state before any return toward user execution. The bracket must be safe under nesting and interrupted kernel execution; kernel floating-point state must never leak into a user frame.
+3. SVE, SME and AMX state is lazy per thread: first use traps once to enable the unit (on x64 through XFD), and a thread's switch mask contains only units it has actually used. Migration preserves that mask.
+
+### 12.11 Targets
 
 | Measure (reference devices, loaded system) | Target |
 | --- | --- |
@@ -1317,7 +1323,7 @@ Tarwin is LibTessera's native backend. Every LibTessera guarantee is enforced by
 | --- | --- |
 | Objects and IPC | Every object type, right and signal; handle lifetime; channel, port, ring and synchronous-call semantics; cancellation; peer death |
 | System calls | Every call with valid and invalid arguments; continuous coverage-guided fuzzing of the system-call interface and of rings, on all three architectures |
-| Scheduling | Fairness within classes, precedence and starvation bounds, deadline admission and budgets, priority inheritance and donation, work intervals, placement on heterogeneous CPUs, the targets of section 12.10 |
+| Scheduling | Fairness within classes, precedence and starvation bounds, deadline admission and budgets, priority inheritance and donation, work intervals, placement on heterogeneous CPUs, kernel floating-point brackets and lazy extended-vector state, the targets of section 12.11 |
 | Memory | Copy-on-write, file mappings, compression, swap, purgeable memory, jetsam ordering and limits, large pages, tagging preservation, shared virtual addressing |
 | Allocator | Type isolation (no cross-type reuse), zeroing, tagging and quarantine, failure behavior |
 | Loader and code signing | Every relocation kind; tampered images, tampered pages after load, expired and revoked signatures, wrong trains, wrong targets |
@@ -1346,7 +1352,7 @@ Measured on the reference devices of each train against the latest stable mainli
 | Building the corpus of TIR packages with `tirc` | ≥ 0.95× Linux |
 | Guest kernel build in a virtual machine | ≥ 0.95× KVM |
 | Idle and video-playback power on battery devices | ≤ Linux |
-| Interactive targets | Section 12.10 |
+| Interactive targets | Section 12.11 |
 
 A gate missed on any architecture blocks the train.
 

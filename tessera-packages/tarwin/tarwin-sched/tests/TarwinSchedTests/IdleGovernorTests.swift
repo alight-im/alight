@@ -5,6 +5,8 @@ import XCTest
 private final class IdleMachine: SchedulerMachine {
   func save(thread: UInt64) {}
   func restore(thread: UInt64) {}
+  func saveUserFPForKernel(thread: UInt64) {}
+  func restoreUserFPForKernel(thread: UInt64) {}
   func enterIdle() {}
 }
 
@@ -14,6 +16,8 @@ private final class StatefulIdleMachine: SchedulerMachine {
 
   func save(thread: UInt64) {}
   func restore(thread: UInt64) {}
+  func saveUserFPForKernel(thread: UInt64) {}
+  func restoreUserFPForKernel(thread: UInt64) {}
   func enterIdle() { plainEntries += 1 }
   func enterIdle(state: Int?) { states.append(state) }
 }
