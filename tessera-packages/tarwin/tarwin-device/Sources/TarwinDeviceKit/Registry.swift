@@ -320,10 +320,12 @@ public struct DeviceKitRegistry {
   /// the node itself last. Every descendant is included; the caller runs
   /// `prepareForRemoval` in this order for orderly removal (section 8.7).
   public func removalOrder(root id: UInt64) -> [UInt64] {
+    guard nodes[id] != nil else { return [] }
     var order: [UInt64] = []
     var children: [UInt64: [UInt64]] = [:]
-    for record in nodes.values {
-      children[record.info.provider, default: []].append(record.info.id)
+    for nodeID in nodes.keys.sorted() {
+      guard let record = nodes[nodeID] else { continue }
+      children[record.info.provider, default: []].append(nodeID)
     }
     // Iterative post-order over the provider tree.
     var stack: [(UInt64, Bool)] = [(id, false)]
@@ -333,7 +335,9 @@ public struct DeviceKitRegistry {
         continue
       }
       stack.append((current, true))
-      for child in children[current] ?? [] {
+      // The stack is LIFO; pushing children in reverse identifier order makes
+      // removal itself deterministic in ascending sibling order.
+      for child in (children[current] ?? []).sorted(by: >) {
         stack.append((child, false))
       }
     }
