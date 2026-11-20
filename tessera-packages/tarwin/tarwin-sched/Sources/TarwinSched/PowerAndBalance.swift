@@ -121,6 +121,52 @@ public struct ClusterFrequencyGovernor: Equatable, Sendable {
   }
 }
 
+/// CPU-time caps imposed by thermal policy. The power composer chooses the
+/// window and class caps from the platform's thermal state; the scheduler
+/// owns only their enforcement. A nil cap is unrestricted. Caps apply to
+/// Background, Utility and UserInitiated because section 26.4 protects
+/// UserInteractive and Deadline work for as long as hardware limits allow.
+public struct ThermalThrottlePolicy: Equatable, Sendable {
+  public let windowNS: UInt64
+  public let backgroundCapPpb: UInt32?
+  public let utilityCapPpb: UInt32?
+  public let initiatedCapPpb: UInt32?
+
+  public init(
+    windowNS: UInt64, backgroundCapPpb: UInt32? = nil,
+    utilityCapPpb: UInt32? = nil, initiatedCapPpb: UInt32? = nil
+  ) {
+    self.windowNS = windowNS
+    self.backgroundCapPpb = backgroundCapPpb
+    self.utilityCapPpb = utilityCapPpb
+    self.initiatedCapPpb = initiatedCapPpb
+  }
+
+  public var isValid: Bool {
+    windowNS != 0 && [backgroundCapPpb, utilityCapPpb, initiatedCapPpb].allSatisfy {
+      $0.map { $0 <= 1_000_000_000 } ?? true
+    }
+  }
+
+  public func capPpb(for qos: UInt8) -> UInt32? {
+    switch qos {
+    case SchedClass.background: backgroundCapPpb
+    case SchedClass.utility: utilityCapPpb
+    case SchedClass.initiated: initiatedCapPpb
+    default: nil
+    }
+  }
+}
+
+/// Runtime represented by a cap in one window. A cap of one full CPU needs
+/// no scheduler enforcement event and is therefore indistinguishable from no
+/// cap on that CPU.
+func thermalRuntimeLimit(windowNS: UInt64, capPpb: UInt32) -> UInt64? {
+  guard windowNS != 0, capPpb < 1_000_000_000 else { return nil }
+  let product = windowNS.multipliedFullWidth(by: UInt64(capPpb))
+  return UInt64(1_000_000_000).dividingFullWidth(product).quotient
+}
+
 /// A platform idle state. Power is model-relative, latency and residency are
 /// nanoseconds. The caller supplies the tightest wake latency tolerated by
 /// the currently runnable QoS mix.
@@ -139,15 +185,16 @@ public struct IdleState {
 }
 
 /// Choose the deepest idle state predicted to pay back its entry cost without
-/// exceeding the tolerated exit latency. An unrepresentable latency is rejected.
+/// exceeding the tolerated entry-plus-exit wake latency. An unrepresentable
+/// latency is rejected.
 public func selectIdleState(
   _ states: UnsafeBufferPointer<IdleState>, predictedIdleNS: UInt64, wakeLatencyToleranceNS: UInt64
 ) -> Int? {
   var best: Int?
   for i in states.indices {
     let state = states[i]
-    let (_, overflow) = state.entryLatency.addingReportingOverflow(state.exitLatency)
-    guard !overflow, state.exitLatency <= wakeLatencyToleranceNS,
+    let (wakeLatency, overflow) = state.entryLatency.addingReportingOverflow(state.exitLatency)
+    guard !overflow, wakeLatency <= wakeLatencyToleranceNS,
       state.entryLatency <= predictedIdleNS, state.targetResidency <= predictedIdleNS
     else { continue }
     if let oldIndex = best {
@@ -165,6 +212,123 @@ public func selectIdleState(
   return best
 }
 
+/// Wake latency tolerated by one scheduling class. The numeric policy is
+/// supplied by the platform or power composer; the scheduler does not invent
+/// a class-to-latency table because section 12.7 names no values.
+public struct IdleLatencyPolicy: Equatable, Sendable {
+  public let background: UInt64
+  public let utility: UInt64
+  public let normal: UInt64
+  public let initiated: UInt64
+  public let interactive: UInt64
+  public let deadline: UInt64
+
+  public init(
+    background: UInt64, utility: UInt64, normal: UInt64, initiated: UInt64,
+    interactive: UInt64, deadline: UInt64
+  ) {
+    self.background = background
+    self.utility = utility
+    self.normal = normal
+    self.initiated = initiated
+    self.interactive = interactive
+    self.deadline = deadline
+  }
+
+  public func tolerance(for qos: UInt8) -> UInt64? {
+    switch qos {
+    case SchedClass.background: background
+    case SchedClass.utility: utility
+    case SchedClass.normal: normal
+    case SchedClass.initiated: initiated
+    case SchedClass.interactive: interactive
+    case SchedClass.deadline: deadline
+    default: nil
+    }
+  }
+}
+
+/// One idle-entry decision. `wakeAt` is the caller's next programmed wake,
+/// not a periodic tick: section 12.7 makes the kernel tickless while idle.
+/// A nil state means no platform state satisfies both the prediction and the
+/// QoS latency bound.
+public struct IdleGovernorPlan: Equatable, Sendable {
+  public let state: Int?
+  public let wakeAt: UInt64?
+  public let predictedIdleNS: UInt64
+  public let wakeLatencyToleranceNS: UInt64
+
+  public init(
+    state: Int?, wakeAt: UInt64?, predictedIdleNS: UInt64,
+    wakeLatencyToleranceNS: UInt64
+  ) {
+    self.state = state
+    self.wakeAt = wakeAt
+    self.predictedIdleNS = predictedIdleNS
+    self.wakeLatencyToleranceNS = wakeLatencyToleranceNS
+  }
+}
+
+/// Predict idle duration from the next programmed wake. No wake event means
+/// an unbounded prediction; a past or present event predicts no idle time.
+public func predictedIdleDuration(now: UInt64, nextWakeAt: UInt64?) -> UInt64 {
+  guard let nextWakeAt else { return .max }
+  return nextWakeAt > now ? nextWakeAt - now : 0
+}
+
+/// Compute the tightest wake latency tolerated by the CPU's resident class
+/// mix. Every resident thread counts conservatively, including sleeping and
+/// suspended threads. An empty CPU has no constraint; an unknown class fails
+/// closed with zero tolerance.
+public func idleWakeLatencyTolerance<Machine: SchedulerMachine>(
+  heart: inout SchedulerHeart<Machine>, policy: IdleLatencyPolicy
+) -> UInt64 {
+  var sawResident = false
+  var sawUnknownClass = false
+  var tolerance = UInt64.max
+  heart.forEachResidentEffectiveClass { qos in
+    sawResident = true
+    if let classTolerance = policy.tolerance(for: qos) {
+      tolerance = min(tolerance, classTolerance)
+    } else {
+      sawUnknownClass = true
+    }
+  }
+  guard sawResident else { return .max }
+  return sawUnknownClass ? 0 : tolerance
+}
+
+/// Compose section 12.7.2: prediction from the next programmed wake, tightest
+/// QoS latency tolerance from the resident mix, and platform-state selection.
+/// The caller holds the CPU queue lock and applies the plan to the transition
+/// that may enter idle.
+public func idleGovernorPlan<Machine: SchedulerMachine>(
+  heart: inout SchedulerHeart<Machine>, now: UInt64, nextWakeAt: UInt64?,
+  states: UnsafeBufferPointer<IdleState>, latencyPolicy: IdleLatencyPolicy
+) -> IdleGovernorPlan {
+  let prediction = predictedIdleDuration(now: now, nextWakeAt: nextWakeAt)
+  let tolerance = idleWakeLatencyTolerance(heart: &heart, policy: latencyPolicy)
+  return IdleGovernorPlan(
+    state: selectIdleState(
+      states, predictedIdleNS: prediction, wakeLatencyToleranceNS: tolerance),
+    wakeAt: nextWakeAt, predictedIdleNS: prediction, wakeLatencyToleranceNS: tolerance)
+}
+
+/// Compute and arm the next idle transition's state in one composition-lock
+/// operation. The transition itself remains in `SchedulerHeart`, preserving
+/// its accounting-save-restore ordering.
+@discardableResult
+public func prepareIdleGovernor<Machine: SchedulerMachine>(
+  heart: inout SchedulerHeart<Machine>, now: UInt64, nextWakeAt: UInt64?,
+  states: UnsafeBufferPointer<IdleState>, latencyPolicy: IdleLatencyPolicy
+) -> IdleGovernorPlan {
+  let plan = idleGovernorPlan(
+    heart: &heart, now: now, nextWakeAt: nextWakeAt, states: states,
+    latencyPolicy: latencyPolicy)
+  heart.armIdleState(plan.state)
+  return plan
+}
+
 /// One CPU's balancing view. Load is model-relative but uses one ordering
 /// across the system; only the caller's placement filter may make a load
 /// unavailable for a particular thread.
@@ -180,15 +344,16 @@ public struct CpuRunQueue {
   }
 }
 
-/// Find the busiest online CPU in one cluster, or in the whole system when
-/// `cluster` is nil. Balancing calls this first for the idle CPU's cluster
-/// and then with nil; placement filtering happens before migration.
+/// Find the busiest nonempty online CPU in one cluster, or in the whole
+/// system when `cluster` is nil. Balancing calls this first for the idle
+/// CPU's cluster and then with nil; placement filtering happens before
+/// migration.
 public func busiestPullCandidate(
   _ queues: UnsafeBufferPointer<CpuRunQueue>, cluster: UInt32?, excluding: Int
 ) -> Int? {
   var best: Int?
   for i in queues.indices {
-    guard i != excluding, queues[i].online else { continue }
+    guard i != excluding, queues[i].online, queues[i].load != 0 else { continue }
     if let cluster, queues[i].cluster != cluster { continue }
     if let old = best, queues[i].load <= queues[old].load { continue }
     best = i

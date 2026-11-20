@@ -228,8 +228,8 @@ quiet-time policy across worker generations remains a composition concern.
     logical hash lanes, preserves per-lane FIFO and drains lanes
     round-robin rather than as one global FIFO. Remaining gaps: no
     composition object yet owns physical RX-ring posting, completion and
-    buffer refill across those lanes, and queue counts remain constrained
-    by the existing power-of-two `RssKey` indirection model.
+    buffer refill across those lanes. Non-power-of-two queue counts steer
+    through the registered hash-slot indirection table.
 18. `InterfaceOffloads` now enumerates checksum, TCP segmentation, UDP
     segmentation, receive coalescing and VLAN capabilities, and loopback is
     a first-class driverless interface kind. Remaining gap: the endpoint and

@@ -12,6 +12,17 @@ public protocol SchedulerMachine {
   /// Enter the architecture's idle context. No user frame is loaded for the
   /// idle context and no user frame is saved into it.
   mutating func enterIdle()
+  /// Enter idle in the platform state selected by the scheduler's idle
+  /// governor. `nil` means no governor-selected state is available; the
+  /// architecture uses its shallowest compatible wait. Implementations that
+  /// predate idle-state selection use the default forwarding implementation.
+  mutating func enterIdle(state: Int?)
+}
+
+extension SchedulerMachine {
+  public mutating func enterIdle(state: Int?) {
+    enterIdle()
+  }
 }
 
 public enum SchedulerSwitch: Equatable, Sendable {
@@ -30,6 +41,7 @@ public enum SchedulerSwitch: Equatable, Sendable {
 public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   public private(set) var cpu: BootstrapCPU
   public var machine: Machine
+  private var pendingIdleState: Int?
 
   public init(now: UInt64, identity: UInt64, machine: Machine) {
     cpu = BootstrapCPU(now: now, identity: identity)
@@ -40,16 +52,44 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     mutating get { cpu.running }
   }
 
+  /// Instantaneous runnable count for SMP load ordering. This is a balancing
+  /// tiebreak, not a utilization estimate.
+  public var runnableLoad: UInt32 {
+    mutating get { cpu.runnableLoad }
+  }
+
+  /// Observational thread residence used by the SMP composition to find the
+  /// queue that currently owns a sleeping or suspended thread.
+  public mutating func residence(of id: UInt64) -> SchedulerThreadResidence {
+    cpu.residence(of: id)
+  }
+
+  /// Observational resident-class mix used by the idle governor. The closure
+  /// does not outlive the queue lock and is not a mutable snapshot.
+  public mutating func forEachResidentEffectiveClass(_ body: (UInt8) -> Void) {
+    cpu.forEachResidentEffectiveClass(body)
+  }
+
+  /// Arm the governor-selected platform idle state for the next machine
+  /// switch. The value is consumed even when that switch does not enter idle,
+  /// so callers arm it only immediately before the transition they govern.
+  public mutating func armIdleState(_ state: Int?) {
+    pendingIdleState = state
+  }
+
+
   private mutating func steady() -> SchedulerSwitch {
     let current = cpu.running
     return current == 0 ? .remainedIdle : .unchanged(thread: current)
   }
 
   private mutating func performSwitch(from old: UInt64, to next: UInt64) -> SchedulerSwitch {
+    let idleState = pendingIdleState
+    pendingIdleState = nil
     if old == next { return steady() }
     if old != 0 { machine.save(thread: old) }
     if next == 0 {
-      machine.enterIdle()
+      machine.enterIdle(state: idleState)
       return .enteredIdle(from: old)
     }
     machine.restore(thread: next)
@@ -63,6 +103,44 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     let old = cpu.running
     let next = cpu.select(now: now, yield: yield)
     return performSwitch(from: old, to: next)
+  }
+
+  /// Install the thermal class caps and redispatch immediately. A running
+  /// thread whose effective class exhausted or lost its cap is switched out
+  /// under the same accounting-save-restore ordering as every other switch.
+  @discardableResult
+  public mutating func applyThermalThrottlePolicy(
+    _ policy: ThermalThrottlePolicy?, now: UInt64
+  ) -> SchedulerSwitch? {
+    let old = cpu.running
+    guard cpu.setThermalThrottlePolicy(policy, now: now) else { return nil }
+    let next = cpu.select(now: now)
+    return performSwitch(from: old, to: next)
+  }
+
+  /// Mark a thread stopped at its user-return boundary and redispatch. The
+  /// job/first-entry composer calls this only after its own freeze gate has
+  /// committed the stop; the heart then performs the machine switch instead
+  /// of letting the thread execute one more user instruction.
+  @discardableResult
+  public mutating func stopAtUserReturn(_ id: UInt64, now: UInt64) -> SchedulerSwitch? {
+    guard cpu.setStoppedAtUserReturn(id, stopped: true, now: now) else { return nil }
+    return dispatch(now: now)
+  }
+
+  /// Release a job-freeze user-return stop after the whole job ancestry has
+  /// thawed, then redispatch. Releasing never clears a genuine wait state;
+  /// it only removes the independent scheduler veto.
+  @discardableResult
+  public mutating func releaseFromUserReturnStop(_ id: UInt64, now: UInt64) -> SchedulerSwitch? {
+    guard cpu.setStoppedAtUserReturn(id, stopped: false, now: now) else { return nil }
+    return dispatch(now: now)
+  }
+
+  /// Observational stop state used by the job-freeze composition when it
+  /// migrates or tears down a thread.
+  public mutating func isStoppedAtUserReturn(_ id: UInt64) -> Bool? {
+    cpu.isStoppedAtUserReturn(id)
   }
 
   /// Create a suspended thread in the run queue. It cannot dispatch until
