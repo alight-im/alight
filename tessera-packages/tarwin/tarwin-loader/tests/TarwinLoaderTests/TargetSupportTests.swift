@@ -99,7 +99,7 @@ final class TargetSupportTests: XCTestCase {
     let kernel = try signedX64Kernel()
     let zero = BlakeCv(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0)
     var stack = [BlakeCv](repeating: zero, count: 54)
-    func admit(baseline: Bool, features: [String]) -> Bool {
+    func admit(baseline: Bool, features: [String], processVScale: UInt8? = 2) -> Bool {
       let trusted = featureSet(features)
       return kernel.withUnsafeBytes { image in
         trusted.withUnsafeBytes { cpu in
@@ -107,12 +107,14 @@ final class TargetSupportTests: XCTestCase {
             inspectSigningCandidateForCPU(
               image, machine: ElfMachine.x64, addressLimit: UInt64.max, finalized: false,
               requiresEntry: true, architectureBaselineSupported: baseline,
-              trustedFeatures: cpu, scratch: scratch) != nil
+              trustedFeatures: cpu, processVScale: processVScale, scratch: scratch) != nil
           }
         }
       }
     }
     XCTAssertTrue(admit(baseline: true, features: x64Features))
+    XCTAssertFalse(admit(baseline: true, features: x64Features, processVScale: nil))
+    XCTAssertFalse(admit(baseline: true, features: x64Features, processVScale: 4))
     XCTAssertTrue(admit(baseline: true, features: ["aaa"] + x64Features + ["zzz"]))
     XCTAssertFalse(admit(baseline: false, features: x64Features))
     var missing = x64Features
