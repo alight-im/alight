@@ -30,9 +30,9 @@
         })
     else { return nil }
     #if arch(x86_64)
-      let machine = ElfMachine.x64
+      let machine = TarwinLoader.ElfMachine.x64
     #else
-      let machine = ElfMachine.aarch64
+      let machine = TarwinLoader.ElfMachine.aarch64
     #endif
     let policy = W0Policy(
       machine: machine, baselineSupported: baseline, trustedUTC: utc,

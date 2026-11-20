@@ -35,13 +35,16 @@ private func repairCRC(_ bytes: inout [UInt8]) {
       for bTries: UInt8 in 0...3 {
         for aConfirmed in [false, true] {
           for bConfirmed in [false, true] {
-            let state = ProtectedSlotConfiguration(
-              active: active,
-              a: SlotState(tries: aTries, confirmed: aConfirmed),
-              b: SlotState(tries: bTries, confirmed: bConfirmed))
-            #expect(encoded(state) != nil)
-            if let bytes = encoded(state) {
-              #expect(decoded(bytes) == state)
+            for recovery in [false, true] {
+              let state = ProtectedSlotConfiguration(
+                active: active,
+                a: SlotState(tries: aTries, confirmed: aConfirmed),
+                b: SlotState(tries: bTries, confirmed: bConfirmed),
+                recoveryRequested: recovery)
+              #expect(encoded(state) != nil)
+              if let bytes = encoded(state) {
+                #expect(decoded(bytes) == state)
+              }
             }
           }
         }
@@ -55,6 +58,11 @@ private func repairCRC(_ bytes: inout [UInt8]) {
     active: 0, a: SlotState(tries: 2, confirmed: false), b: SlotState(tries: 3, confirmed: true))
   #expect(encoded(state) == [
     0x54, 0x53, 0x4c, 0x54, 1, 0, 2, 0, 3, 1, 0, 0, 0x21, 0x8f, 0xd9, 0x9c,
+  ])
+  var requested = state
+  requested.recoveryRequested = true
+  #expect(encoded(requested) == [
+    0x54, 0x53, 0x4c, 0x54, 1, 0, 2, 0, 3, 1, 1, 0, 0x60, 0xbe, 0xc2, 0x85,
   ])
 
   var larger = [UInt8](repeating: 0xa5, count: protectedSlotFormatBytes + 3)
@@ -77,7 +85,7 @@ private func repairCRC(_ bytes: inout [UInt8]) {
     #expect(decoded(changed) == nil)
   }
 
-  for (index, value) in [(4, 0), (4, 2), (5, 2), (6, 4), (8, 4), (7, 2), (9, 2), (10, 1), (11, 1)] {
+  for (index, value) in [(4, 0), (4, 2), (5, 2), (6, 4), (8, 4), (7, 2), (9, 2), (10, 2), (11, 1)] {
     bytes = good!
     bytes[index] = UInt8(value)
     // Restore the CRC so structural validation, not the checksum, rejects the value.
