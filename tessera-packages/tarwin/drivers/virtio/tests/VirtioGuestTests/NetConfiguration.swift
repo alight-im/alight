@@ -3,6 +3,7 @@ import XCTest
 
 final class NetConfigurationTests: XCTestCase {
   func testOnlyReadsNegotiatedFieldsAndRetriesTornSnapshot() {
+    XCTAssertEqual(NetConfiguration.deviceBits & UInt32(virtioNetGuestChecksumFeature), 2)
     let b: [UInt8] = [2, 1, 2, 3, 4, 5, 1, 0, 0, 0, 0xdc, 5]
     var generation: UInt32 = 0
     let config = NetConfiguration.snapshot(
