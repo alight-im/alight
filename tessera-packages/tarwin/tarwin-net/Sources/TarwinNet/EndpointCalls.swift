@@ -399,7 +399,9 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
             port: port, key: key, error: syscallStatus(32, 6), result0: 0, result1: 0, aux: 0)
           return true
         }
-        guard worker.createEndpoint(koid: minted.koid) else {
+        guard worker.createEndpoint(
+          koid: minted.koid, family: worker.endpointFamily(koid) ?? 0, proto: 0)
+        else {
           ctx.postCompletion(
             port: port, key: key, error: syscallStatus(32, 6), result0: 0, result1: 0, aux: 0)
           return true
