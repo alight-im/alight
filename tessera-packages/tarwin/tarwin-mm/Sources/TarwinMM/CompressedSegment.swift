@@ -129,16 +129,24 @@ public struct CompressedSegment: ~Copyable {
 
   /// Background recompression of one live reclaim-path block. The old block
   /// remains the only published copy until the zstd block is complete; any
-  /// failure leaves it intact. Scratch is the full logical frame plus tags.
+  /// failure leaves it intact and cold. Scratch is the full logical frame plus
+  /// tags. Recompression is pool maintenance, not use of the page: the zstd
+  /// replacement inherits the source block's access age so a long-unused page
+  /// remains eligible for swap selection without another aging epoch.
   public mutating func recompressZstd<D: ByteBuffer, H: MatchTable>(
     _ ref: CompressedPage, scratch: inout D, table: inout H
   ) -> CompressedPage? {
     guard let old = slot(ref), old.codec == .lz4Reclaim,
-      scratch.byteCount() == frameBytes(UInt64(storage.count), tagged: old.tagged),
-      restore(ref, into: &scratch, tagged: old.tagged),
+      scratch.byteCount() == frameBytes(UInt64(storage.count), tagged: old.tagged)
+    else { return nil }
+    let age = old.accessAge
+    guard restore(ref, into: &scratch, tagged: old.tagged, recordsAccess: false),
       let replacement = storeZstd(scratch, tagged: old.tagged, table: &table)
     else { return nil }
-    if discard(ref) { return replacement }
+    if discard(ref) {
+      slots[replacement.slot].accessAge = age
+      return replacement
+    }
     _ = discard(replacement)
     return nil
   }
@@ -153,6 +161,16 @@ public struct CompressedSegment: ~Copyable {
   /// for tagged pages). Keep the old reference on any failure, including a
   /// failed PTE installation after this method returns.
   public func restore<D: ByteBuffer>(_ ref: CompressedPage, into frame: inout D, tagged: Bool) -> Bool {
+    restore(ref, into: &frame, tagged: tagged, recordsAccess: true)
+  }
+
+  /// Compressed-block restore implementation. Fault-driven decompression
+  /// records use; pool maintenance passes `recordsAccess: false` because
+  /// copying bytes between compressed representations must not change the
+  /// page's long-unused evidence.
+  private func restore<D: ByteBuffer>(
+    _ ref: CompressedPage, into frame: inout D, tagged: Bool, recordsAccess: Bool
+  ) -> Bool {
     guard let s = slot(ref), s.tagged == tagged else { return false }
     let logical = frameBytes(UInt64(storage.count), tagged: tagged)
     guard frame.byteCount() == logical else { return false }
@@ -163,9 +181,9 @@ public struct CompressedSegment: ~Copyable {
     } else {
       restored = zstdDecompress(source, stored: UInt64(s.size), output: &frame, logical: logical)
     }
-    // A successful restore is use of the data: the block turns hot for the
-    // background compactor even when other referencers keep it compressed.
-    if restored { slots[ref.slot].accessAge = 255 }
+    // A successful fault restore is use of the data: the block turns hot for
+    // the background compactor even when other referencers keep it compressed.
+    if restored && recordsAccess { slots[ref.slot].accessAge = 255 }
     return restored
   }
 
