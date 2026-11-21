@@ -490,6 +490,19 @@ private struct ContiguousLargePagePager {
     uniformPermissions: false))
   #expect(largePageSize(.aarch64, kind: .aarch64Contiguous2MiB) == twoMiB)
   #expect(largePageSize(.rv64, kind: .rv64Napot64KiB) == 65536)
+  // §13.2's 64 GiB aarch64 block is a direct-map form, not a transparent
+  // user or file-cache promotion candidate. The smaller aarch64 block form
+  // remains available when the ordinary population/containment proof passes.
+  let directBlock = UInt64(64) * 1024 * 1024 * 1024
+  #expect(!canPromoteLargePage(
+    architecture: .aarch64, kind: .aarch64Direct64GiB, mappingBase: 0,
+    mappingSize: directBlock, largeBase: 0, populatedBytes: directBlock,
+    uniformPermissions: true))
+  let block32MiB = UInt64(32) * 1024 * 1024
+  #expect(canPromoteLargePage(
+    architecture: .aarch64, kind: .aarch64Block32MiB, mappingBase: 0,
+    mappingSize: block32MiB, largeBase: 0, populatedBytes: block32MiB,
+    uniformPermissions: true))
   #expect(randomSlide(30, pageSize: 4096, random: 3) == 3 * 4096)
 }
 
