@@ -199,15 +199,17 @@ public struct EnergyLedger: ~Copyable {
     accounts[account.slot].activeCPUs -= 1
   }
 
-  /// Call on dispatch, observed frequency change and entry to idle. An unknown
-  /// OPP records unmodelled time instead of silently using the previous rate.
+  /// Call on dispatch, observed frequency change and entry to idle. Zero is
+  /// the idle sentinel, never a running frequency: a process interval at zero
+  /// hertz is invalid rather than unmodelled work. An unknown nonzero OPP
+  /// records unmodelled time instead of silently using the previous rate.
   public mutating func switchCPU(
     _ i: Int, at now: UInt64, to next: EnergyAccount?,
     frequencyHz: UInt64, model: (Int, UInt64) -> UInt32?
   ) -> Bool {
     if let next, !live(next) { return false }
     guard cpus.indices.contains(i), now >= cpus[i].last,
-      next != nil || frequencyHz == 0
+      (next == nil) == (frequencyHz == 0)
     else { return false }
     let previous = cpus[i].account
     settle(i, to: now)
