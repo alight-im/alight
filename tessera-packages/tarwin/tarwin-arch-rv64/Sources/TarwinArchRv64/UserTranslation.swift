@@ -396,6 +396,17 @@ public struct RvKernelTranslation: ~Copyable {
       cachePolicy: .writeBack, level: level, global: global)
   }
 
+  /// Insert one supervisor shadow-stack page. The Zicfiss write-only leaf is
+  /// deliberately unavailable through ordinary kernel insertion: a data mapping
+  /// must never become control-flow state, and a shadow page must never become
+  /// writable or executable kernel data. The page is PBMT=PMA and non-global.
+  public mutating func insertShadow(virtual: UInt64, physical: UInt64) -> Bool {
+    guard !frozen, kernelVirtualValid(virtual) else { return false }
+    let leaf = rvSupervisorShadowStackPage(physical)
+    guard leaf != 0 else { return false }
+    return root.insert(virtual: virtual, physical: physical, leaf: leaf)
+  }
+
   /// Insert one non-executable MMIO page with PBMT=IO. Device mappings are
   /// never global because hot-plug and remapping must not outlive their root.
   public mutating func insertDevice(virtual: UInt64, physical: UInt64, write: Bool) -> Bool {
