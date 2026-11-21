@@ -12,7 +12,7 @@ private struct Registers: X64DeadlineRegisters {
 }
 
 @Test func tscDeadlineGatesAndDisarm() throws {
-  var words = [UInt64](repeating: 0, count: 28)
+  var words = [UInt64](repeating: 0, count: 32)
   words[0] = 13
   words[4] = 0x80000007
   let required = [(10,21),(10,24),(11,4),(11,5),(11,9),(23,8)]
