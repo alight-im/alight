@@ -13,7 +13,7 @@ func panicCommitIsBoundedAndTornRecordsAreRejected() {
   panicBytes = []
   for _ in 0..<63 { panicBytes.append(0) }
   var writer = PanicWriter(capacity: 63)
-  #expect(writer.begin(putByte, persist) == true)
+  #expect(writer.begin(cpuCount: 1, putByte, persist) == true)
   let causeWritten = writer.section(
     PanicLayout.causeKind, PanicLayout.causeBytes,
     { TarwinDiagnostic.kernelAssertionFailed.codeByte($0) }, putByte)
@@ -74,12 +74,13 @@ func invalidSharedTailCannotAdvancePrivateRingHead() {
 
 @Test
 func panicValidationRequiresCanonicalCpuPairsBeforeTheTails() {
-  func record(reordered: Bool = false, mismatchedCPU: Bool = false, missingBacktrace: Bool = false)
-    -> [UInt8]
-  {
+  func record(
+    reordered: Bool = false, mismatchedCPU: Bool = false, missingBacktrace: Bool = false,
+    declaredCPUs: UInt64 = 1
+  ) -> [UInt8] {
     var bytes = [UInt8](repeating: 0, count: 128)
     var writer = PanicWriter(capacity: 128)
-    var ok = writer.begin({ bytes[Int($0)] = $1 }, {})
+    var ok = writer.begin(cpuCount: declaredCPUs, { bytes[Int($0)] = $1 }, {})
     ok = writer.section(
       PanicLayout.causeKind, PanicLayout.causeBytes,
       { TarwinDiagnostic.kernelAssertionFailed.codeByte($0) }, { bytes[Int($0)] = $1 }) && ok
@@ -106,7 +107,24 @@ func panicValidationRequiresCanonicalCpuPairsBeforeTheTails() {
   #expect(panicSize(128, { record()[Int($0)] }) != 0)
   for variant in [
     record(reordered: true), record(mismatchedCPU: true), record(missingBacktrace: true),
+    record(declaredCPUs: 2),
   ] {
     #expect(panicSize(128, { variant[Int($0)] }) == 0)
   }
+
+  // The writer cannot even start a record outside the architecture's CPU limit,
+  // so an impossible machine description never reaches reserved panic memory.
+  var forbidden = [UInt8](repeating: 0, count: 128)
+  var writes = 0
+  var writer = PanicWriter(capacity: 128)
+  let zeroStarted = writer.begin(cpuCount: 0, { index, byte in
+    writes += 1
+    forbidden[Int(index)] = byte
+  }, {})
+  let tooManyStarted = writer.begin(cpuCount: 4097, { index, byte in
+    writes += 1
+    forbidden[Int(index)] = byte
+  }, {})
+  #expect(!zeroStarted && !tooManyStarted)
+  #expect(writes == 0 && forbidden.allSatisfy { $0 == 0 })
 }

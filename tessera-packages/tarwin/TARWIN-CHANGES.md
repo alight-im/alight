@@ -40,9 +40,13 @@ validated against the target's mandatory and optional section 25.2 outcomes, wit
 feature-derived words available to the compile-service composition. The public probe-attachment
 boundary authenticates the exact registered Probe resource object before reading image bytes;
 performance-session creation separates owned thread/process access from system-wide access
-authorized by the exact registered Debug resource. Bounded fixed-size probe ring writes and
-source-bound Perfetto ring draining are tested in isolation. Live signed probe attachment,
-secure-element private-key operations, PMU delivery and measured hook overhead remain unverified.
+authorized by the exact registered Debug resource. Panic records now bind the online-CPU
+count in their fixed header and checksum and validate exactly that many per-CPU
+register/backtrace pairs before the log and trace tails, so an internally ordered
+prefix capture cannot pass as complete all-CPU evidence. Bounded fixed-size probe
+ring writes and source-bound Perfetto ring draining are tested in isolation. Live
+signed probe attachment, secure-element private-key operations, PMU delivery and
+measured hook overhead remain unverified.
 
 **Hypervisor interrupts:** Fixed nonallocating vGICv3 distributor/redistributor and ITS translation state now covers exact-affinity and deterministic 1-of-N SPI routing, per-CPU SGI/PPI state, LPI translation/acknowledgement/EOI and atomic ITS table transitions. x64 edge-triggered fixed and lowest-priority messages are decoded with reserved-field validation; APICv/AVIC posted-interrupt descriptors use the architectural vector map and outstanding-notification bit. Physical, broadcast, flat-logical and cluster-logical xAPIC destinations now select endpoints by architectural membership, including logical 0xff as the all-cluster broadcast; lowest-priority selection is verified under the controller lock, and hardware posting failure does not fall back through an uncertain ownership boundary. GICv3/ITS production routing remains composition work.
 
