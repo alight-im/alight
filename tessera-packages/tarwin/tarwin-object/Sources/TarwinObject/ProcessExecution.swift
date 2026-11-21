@@ -207,7 +207,8 @@ public struct ProcessExecution: ~Copyable {
   public func effectiveEntitlements(tree: borrowing JobTree) -> UInt64? {
     guard let policy = tree.policy(job) else { return nil }
     return TarwinEntitlement.effective(
-      executable: executableEntitlements, jobCeiling: policy.entitlements)
+      executable: executableEntitlements,
+      jobCeiling: TarwinEntitlement.jobCeiling(policy.entitlements, denials: policy.denials))
   }
   public func permitsEntitlement(_ required: UInt64, tree: borrowing JobTree) -> Bool {
     guard let effective = effectiveEntitlements(tree: tree) else { return false }
