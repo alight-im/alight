@@ -59,16 +59,18 @@ public struct SystemSleep: ~Copyable {
   /// reached blocks admission until the wake is drained and rearmed.
   ///
   /// `timerWake` is the folded `OneShotTimers.nextWake(preparingSleep: true)`
-  /// plan for every timer queue serialized with this admission. It is part of
-  /// the wake-source contract rather than a hint: a plan already at or before
-  /// the current Boot time is a pending wake and must be drained first, while
-  /// `.unavailable` means a live wake-marked timer cannot be preserved across
-  /// deep idle and therefore also refuses admission. `.none` is valid only
-  /// when the folded queues contain no wake source that needs a low-power
-  /// alarm.
+  /// plan for every timer queue serialized with this admission, and
+  /// `timerSleepAdmission` is the OR of their exact `systemSleepAdmission`
+  /// results. They are part of the wake-source contract rather than hints: a
+  /// plan already at or before the current Boot time is a pending wake and
+  /// must be drained first, `.unavailable` means a live wake-marked timer
+  /// cannot be preserved across deep idle, and a monotonic wake-source timer
+  /// refuses entry because no independent low-power alarm can carry a clock
+  /// that stops for the sleep interval. `.none`/`.admissible` are valid only
+  /// when the folded queues contain no wake source requiring either response.
   public mutating func admit(
     _ mode: SleepMode, locks: inout WakeLocks, alarms: borrowing WakeAlarms,
-    timerWake: TimerWakePlan,
+    timerWake: TimerWakePlan, timerSleepAdmission: TimerSleepAdmission,
     maintenanceWake: UInt64? = nil, now: UInt64,
     expired: (WakeHolder) -> Void
   ) -> SleepAdmission {
@@ -79,6 +81,7 @@ public struct SystemSleep: ~Copyable {
       else { return .unsupported }
       guard maintenance.deadline > now else { return .blocked }
     }
+    guard timerSleepAdmission == .admissible else { return .blocked }
     // Every registered Power.scheduleWake alarm is a wake timer. While the
     // alarm is inside its post-deadline tolerance window the platform can
     // still program the window end as the low-power wake. Once that end has
