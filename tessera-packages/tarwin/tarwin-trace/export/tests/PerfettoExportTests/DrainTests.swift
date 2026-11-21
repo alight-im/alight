@@ -4,7 +4,10 @@ import Testing
 @testable import PerfettoExport
 
 @Test func kernelTraceProducerDrainsExactPerfettoBytesAfterBackpressure() throws {
-  var producer = TraceProducer(capacity: 64)
+  guard var producer = TraceProducer(capacity: 64) else {
+    Issue.record("trace producer")
+    return
+  }
   guard var drain = TraceDrain(source: .kernelCPU, capacity: 64, track: 7) else {
     Issue.record("drain")
     return

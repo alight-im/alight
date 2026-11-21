@@ -42,8 +42,25 @@ func storeRecord(_ slot: UInt64, _ value: TraceRecord) { lastSlot = slot }
 func headRelease(_ head: UInt64) { lastHead = head }
 
 @Test
+func traceProducerCapacityIsTheKernelRingLimit() {
+  for capacity: UInt64 in [0, 63, 96, 65_537] {
+    switch TraceProducer(capacity: capacity) {
+    case .some: Issue.record("invalid trace ring capacity accepted")
+    case .none: break
+    }
+  }
+  switch TraceProducer(capacity: 65_536) {
+  case .some: break
+  case .none: Issue.record("maximum valid trace ring rejected")
+  }
+}
+
+@Test
 func invalidSharedTailCannotAdvancePrivateRingHead() {
-  var producer = TraceProducer(capacity: 64)
+  guard var producer = TraceProducer(capacity: 64) else {
+    Issue.record("trace producer")
+    return
+  }
   let event = TraceRecord(monotonicNanos: 3, kind: .contextSwitch, subject: 1, value: 4)
   for _ in 0..<64 { _ = producer.push(event, 0, storeRecord, headRelease) }
   #expect(producer.push(event, 0, storeRecord, headRelease) == false)
