@@ -95,6 +95,44 @@ final class FileLockTests: XCTestCase {
       table.lock(file: 10, offset: .max - 1, length: 2, mode: .exclusive), .invalid)
   }
 
+  func testSameModeExtensionFitsThroughCoalescingInAnExactSlab() {
+    let (locks, waits) = slabs(1, 1)
+    defer { release(locks, waits) }
+    var table = TrfsFileLockTable(segments: locks, waiters: waits)!
+
+    XCTAssertEqual(table.lock(file: 30, offset: 0, length: 10, mode: .exclusive), .acquired)
+    // The final canonical form is one segment [0,20). Capacity admission must
+    // account for that coalescing instead of requiring two transient slots.
+    XCTAssertEqual(table.lock(file: 30, offset: 10, length: 10, mode: .exclusive), .acquired)
+    XCTAssertEqual(table.lock(file: 31, offset: 5, length: 10, mode: .shared), .waiting(1))
+  }
+
+  func testOverlappedSameModeAndModeReplacementCoalesceWithoutTransientSlots() {
+    let (exactLocks, exactWaits) = slabs(1, 1)
+    defer { release(exactLocks, exactWaits) }
+    var exact = TrfsFileLockTable(segments: exactLocks, waiters: exactWaits)!
+    XCTAssertEqual(exact.lock(file: 40, offset: 0, length: 100, mode: .exclusive), .acquired)
+    // Re-locking the middle in the same mode is still one canonical segment.
+    // It neither needs two transient split pieces nor truncates the outer range.
+    XCTAssertEqual(exact.lock(file: 40, offset: 40, length: 20, mode: .exclusive), .acquired)
+    XCTAssertEqual(exact.lock(file: 41, offset: 90, length: 20, mode: .shared), .waiting(1))
+
+    let (locks, waits) = slabs(2, 1)
+    defer { release(locks, waits) }
+    var table = TrfsFileLockTable(segments: locks, waiters: waits)!
+    XCTAssertEqual(table.lock(file: 50, offset: 0, length: 10, mode: .shared), .acquired)
+    XCTAssertEqual(table.lock(file: 50, offset: 10, length: 10, mode: .exclusive), .acquired)
+    // Replacing the exclusive middle mode with the neighboring shared mode
+    // coalesces through it: [0,20) becomes one segment, leaving the second
+    // fixed slot available for an independent owner's disjoint lock.
+    XCTAssertEqual(table.lock(file: 50, offset: 10, length: 10, mode: .shared), .acquired)
+    XCTAssertEqual(table.lock(file: 51, offset: 20, length: 10, mode: .exclusive), .acquired)
+    // No exclusive residue remains inside [0,20): another owner's shared lock
+    // would not conflict, while the independent exclusive lock still owns [20,30).
+    XCTAssertFalse(table.locked(file: 52, offset: 5, length: 10, mode: .shared))
+    XCTAssertTrue(table.locked(file: 52, offset: 20, length: 10, mode: .shared))
+  }
+
   func testAdjacentSameOwnerSameModeRangesCoalesce() {
     let (locks, waits) = slabs(2, 1)
     defer { release(locks, waits) }

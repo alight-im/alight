@@ -124,56 +124,96 @@ public struct TrfsFileLockTable {
     return nil
   }
 
-  /// Number of canonical owner segments after overlaying [start,end). Because
-  /// the table invariant forbids overlapping same-owner segments, only the two
-  /// outside pieces of edge-overlapped segments survive; interior overlapped
-  /// segments are replaced. Merging can only reduce this projection.
+  /// The continuous interval that one inserted mode occupies after absorbing
+  /// touching or overlapping same-owner segments of that same mode. Unlocking
+  /// inserts absence and therefore has no coalesced interval. Because the table
+  /// invariant already forbids adjacent same-owner/same-mode segments, every
+  /// segment in the final connected run touches or overlaps the inserted range
+  /// itself: reaching a farther same-mode segment would require either an
+  /// already-coalesced same-mode neighbor or a different mode that the inserted
+  /// range does not completely replace. One bounded slab pass is therefore exact.
+  private func mergedRange(
+    file: UInt64, start: UInt64, end: UInt64, mode: UInt8
+  ) -> (UInt64, UInt64) {
+    guard mode != 0 else { return (start, end) }
+    var mergedStart = start, mergedEnd = end
+    for i in 0..<segmentCount {
+      let s = segments[i]
+      guard s.file == file, s.mode == mode else { continue }
+      let overlapping = s.start < end && start < s.end
+      let touching = s.end == start || s.start == end
+      guard overlapping || touching else { continue }
+      mergedStart = min(mergedStart, s.start)
+      mergedEnd = max(mergedEnd, s.end)
+    }
+    return (mergedStart, mergedEnd)
+  }
+
+  /// Exact number of canonical owner segments after overlaying [start,end).
+  /// Fully covered segments disappear, partially overlapped different-mode
+  /// segments contribute only their outside pieces, and same-mode coverage is
+  /// part of the one coalesced inserted interval computed by `mergedRange`.
+  /// Capacity admission uses this final representation rather than a larger
+  /// transient split representation.
   private func projectedSegments(
-    file: UInt64, start: UInt64, end: UInt64, inserting: Bool
+    file: UInt64, start: UInt64, end: UInt64, inserting: Bool, mode: UInt8
   ) -> Int {
+    let (overlayStart, overlayEnd) = inserting
+      ? mergedRange(file: file, start: start, end: end, mode: mode) : (start, end)
     var result = inserting ? 1 : 0
     for i in 0..<segmentCount {
       let s = segments[i]
       guard s.file == file else { continue }
-      if !overlaps(s, start, end) {
-        result += 1
+      if s.start >= overlayStart, s.end <= overlayEnd { continue }
+      if overlaps(s, overlayStart, overlayEnd) {
+        if s.start < overlayStart { result += 1 }
+        if s.end > overlayEnd { result += 1 }
       } else {
-        if s.start < start { result += 1 }
-        if s.end > end { result += 1 }
+        result += 1
       }
     }
     return result
   }
 
-  /// Overlay one owner's mode. The caller has already proved that the projected
-  /// canonical representation fits in the fixed slab.
+  /// Overlay one owner's mode. The caller has already proved that the exact
+  /// final canonical representation fits in the fixed slab. Completely covered
+  /// and same-mode-coalesced segments are removed before partial different-mode
+  /// segments split, so the mutation never needs a transient slot that the
+  /// final representation does not need. Insertion still checks capacity
+  /// rather than discarding a segment silently if this invariant is broken.
   private mutating func overlay(file: UInt64, start: UInt64, end: UInt64, mode: UInt8) {
-    // Remove completely covered segments first. Their slots are then available
-    // while edge-overlapped segments split, so a projected fit is also a fit at
-    // every intermediate step of the mutation.
+    let (overlayStart, overlayEnd) = mode != 0
+      ? mergedRange(file: file, start: start, end: end, mode: mode) : (start, end)
+
     var i = 0
     while i < segmentCount {
       let s = segments[i]
-      if s.file == file, s.start >= start, s.end <= end {
+      if s.file == file, s.start >= overlayStart, s.end <= overlayEnd {
         removeSegment(i)
       } else {
         i += 1
       }
     }
+
     i = 0
     while i < segmentCount {
       let s = segments[i]
-      if s.file != file || !overlaps(s, start, end) {
+      if s.file != file || !overlaps(s, overlayStart, overlayEnd) {
         i += 1
         continue
       }
-      let left = s.start < start
-        ? TrfsLockSegment(file: file, start: s.start, end: start, mode: s.mode) : nil
-      let right = s.end > end
-        ? TrfsLockSegment(file: file, start: end, end: s.end, mode: s.mode) : nil
+      let left = s.start < overlayStart
+        ? TrfsLockSegment(file: file, start: s.start, end: overlayStart, mode: s.mode) : nil
+      let right = s.end > overlayEnd
+        ? TrfsLockSegment(file: file, start: overlayEnd, end: s.end, mode: s.mode) : nil
       if let left {
         segments[i] = left
-        if let right { _ = insertSegment(right) }
+        if let right {
+          // A different-mode partial segment is split in place. Exact capacity
+          // projection accounts for both surviving pieces; failure here would
+          // mean the caller and projection disagreed, so do not silently drop it.
+          precondition(insertSegment(right), "lock segment projection underestimated fixed storage")
+        }
         i += 1
       } else if let right {
         segments[i] = right
@@ -182,25 +222,12 @@ public struct TrfsFileLockTable {
         removeSegment(i)
       }
     }
+
     if mode != 0 {
-      // Overlaying removed every overlap, so only ranges touching the two new
-      // edges can merge. Absorb those edges in one linear pass before insertion.
-      var mergedStart = start, mergedEnd = end
-      var scan = 0
-      while scan < segmentCount {
-        let s = segments[scan]
-        if s.file == file, s.mode == mode, s.end == mergedStart {
-          mergedStart = s.start
-          removeSegment(scan)
-        } else if s.file == file, s.mode == mode, s.start == mergedEnd {
-          mergedEnd = s.end
-          removeSegment(scan)
-        } else {
-          scan += 1
-        }
-      }
-      _ = insertSegment(
-        TrfsLockSegment(file: file, start: mergedStart, end: mergedEnd, mode: mode))
+      precondition(
+        insertSegment(
+          TrfsLockSegment(file: file, start: overlayStart, end: overlayEnd, mode: mode)),
+        "lock segment projection underestimated fixed storage")
     }
   }
 
@@ -231,7 +258,8 @@ public struct TrfsFileLockTable {
         ticket: ticket, file: file, start: start, end: end, mode: mode.stored)
       return .waiting(ticket)
     }
-    let projected = projectedSegments(file: file, start: start, end: end, inserting: true)
+    let projected = projectedSegments(
+      file: file, start: start, end: end, inserting: true, mode: mode.stored)
     let otherOwners = segmentCount - ownerSegmentCount(file)
     guard otherOwners + projected <= segments.count else { return .full }
     overlay(file: file, start: start, end: end, mode: mode.stored)
@@ -243,7 +271,7 @@ public struct TrfsFileLockTable {
   /// unlocking a wider range than requested.
   public mutating func unlock(file: UInt64, offset: UInt64, length: UInt64) -> TrfsLockUnlock {
     guard file != 0, let (start, end) = range(offset, length) else { return .invalid }
-    let projected = projectedSegments(file: file, start: start, end: end, inserting: false)
+    let projected = projectedSegments(file: file, start: start, end: end, inserting: false, mode: 0)
     let otherOwners = segmentCount - ownerSegmentCount(file)
     guard otherOwners + projected <= segments.count else { return .full }
     overlay(file: file, start: start, end: end, mode: 0)
@@ -281,7 +309,8 @@ public struct TrfsFileLockTable {
       guard !conflicts(file: waiter.file, start: waiter.start, end: waiter.end, mode: waiter.mode)
       else { continue }
       let projected = projectedSegments(
-        file: waiter.file, start: waiter.start, end: waiter.end, inserting: true)
+        file: waiter.file, start: waiter.start, end: waiter.end, inserting: true,
+        mode: waiter.mode)
       let ownerCount = ownerSegmentCount(waiter.file)
       guard segmentCount - ownerCount + projected <= segments.count else { continue }
       overlay(file: waiter.file, start: waiter.start, end: waiter.end, mode: waiter.mode)
