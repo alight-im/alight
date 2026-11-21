@@ -551,6 +551,38 @@ tarwin_x64_fp_restore:
     ret
 9:  ud2
 
+/* Mask-exact XSAVE/XRSTOR primitives for lazy optional components.  The
+ * composition supplies a validated standard-format area and a mask already
+ * admitted through XCR0; the primitive deliberately performs no feature
+ * policy.  In particular, XFD remains a thread-admission control and is not
+ * changed by moving XTILECFG/XTILEDATA bytes.
+ */
+.balign 16
+.globl tarwin_x64_xsave_mask
+tarwin_x64_xsave_mask:
+    endbr64
+    test $63, %rdi
+    jne 9f
+    mov %rsi, %rax
+    mov %rsi, %rdx
+    shr $32, %rdx
+    xsave64 (%rdi)
+    ret
+9:  ud2
+
+.balign 16
+.globl tarwin_x64_xrstor_mask
+tarwin_x64_xrstor_mask:
+    endbr64
+    test $63, %rdi
+    jne 9f
+    mov %rsi, %rax
+    mov %rsi, %rdx
+    shr $32, %rdx
+    xrstor64 (%rdi)
+    ret
+9:  ud2
+
 /* User-copy primitives.  The access and fixup symbols are the exact expected-
  * fault boundary used by the page-fault dispatcher.  SMAP is mandatory, so
  * every user access is bracketed by STAC/CLAC after composition range checks.
