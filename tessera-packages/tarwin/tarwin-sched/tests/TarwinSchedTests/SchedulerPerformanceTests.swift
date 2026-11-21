@@ -272,6 +272,43 @@ final class SchedulerPerformanceTests: XCTestCase {
     XCTAssertNotNil(observedPoint)
   }
 
+  /// Work-interval placement demand is a membership lookup plus fixed-width
+  /// arithmetic before the existing wake-placement scan. Measure the lookup at
+  /// the scheduler queue's full 64-member interval shape with the contributing
+  /// member last in sorted order; unrelated resident CPUs cannot affect it.
+  func testWorkIntervalPlacementDemandBenchmarkAtMembershipCapacity() {
+    let memberCount = 64
+    let fixture = SMPFixture([SMPTopology(cluster: 0, energy: 1)])
+    var members = [UInt64](repeating: 0, count: memberCount)
+    members.withUnsafeMutableBufferPointer { storage in
+      guard var interval = WorkInterval(owner: 999, referenceCapacity: 100, members: storage)
+      else { return XCTFail() }
+      for id in UInt64(1)...UInt64(memberCount) {
+        XCTAssertTrue(interval.join(id, by: 999))
+      }
+      guard let first = interval.begin(by: 999, start: 0, deadline: 100) else { return XCTFail() }
+      XCTAssertTrue(interval.charge(1, epoch: first, from: 0, to: 80, capacity: 100))
+      XCTAssertTrue(interval.complete(by: 999, epoch: first, now: 100))
+      guard interval.begin(by: 999, start: 100, deadline: 200) != nil else { return XCTFail() }
+
+      let expected = interval.demand(UInt64(memberCount), now: 150)
+      var observed = UInt32(0)
+      fixture.withCoordinator { coordinator in
+        XCTAssertEqual(
+          coordinator.workIntervalPlacementDemand(
+            thread: UInt64(memberCount), baseDemand: 0, interval: interval, now: 150),
+          expected)
+        measure {
+          for _ in 0..<4_096 {
+            observed = coordinator.workIntervalPlacementDemand(
+              thread: UInt64(memberCount), baseDemand: 0, interval: interval, now: 150) ?? 0
+          }
+        }
+      }
+      XCTAssertEqual(observed, expected)
+    }
+  }
+
   /// Work-interval frequency aggregation searches only the selected frequency
   /// cluster. Use the scheduler's full 64-thread resident set against an
   /// eight-CPU cluster: 63 members reside outside it and the one contributing

@@ -167,6 +167,13 @@ public struct WorkInterval: ~Copyable {
     return true
   }
 
+  /// Whether this thread is a live member of the group. Scheduler placement
+  /// composition uses this exact membership test rather than treating a zero
+  /// nonmember demand as an interval-aware choice.
+  public func containsMember(_ thread: UInt64) -> Bool {
+    thread != 0 && slot(thread) != nil
+  }
+
   /// Visit every live member once in storage order. The scheduler uses this
   /// under the interval object lock to propagate one consistent boost decision
   /// for the group; it is not a mutable snapshot and must not outlive the lock.
