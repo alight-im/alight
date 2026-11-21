@@ -27,65 +27,82 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
 
 #if arch(arm64) || arch(riscv64) || (arch(x86_64) && (os(Windows) || TARBOOT_EFI_PE_COFF))
 
-  /// One selected boot-set object held in exactly the loader pages into which
-  /// its open file was read. The reservation is deliberately not released on a
-  /// failed boot attempt: after authentication, measurement or kernel staging
-  /// has begun, memory reuse would make ownership and measurement provenance
-  /// ambiguous. The object remains noncopyable until the post-exit handoff is
-  /// published.
-  public struct UEFIBootSetObject: ~Copyable {
-    public let pages: FirmwareBootServices.LoaderPages
-    public let bytes: Int
+  /// Page-owned selected archive and detached signature bytes. The signature
+  /// remains pinned for authentication but is not part of the measured boot
+  /// set handoff; the archive pages are the same pages later published in the
+  /// Appendix A.1 memory map.
+  public struct UEFIBootSetPair: ~Copyable {
+    public let archivePages: FirmwareBootServices.LoaderPages
+    public let archiveBytes: Int
+    public let signaturePages: FirmwareBootServices.LoaderPages
+    public let signatureBytes: Int
 
-    fileprivate init(pages: consuming FirmwareBootServices.LoaderPages, bytes: Int) {
-      self.pages = pages
-      self.bytes = bytes
+    fileprivate init(
+      archivePages: consuming FirmwareBootServices.LoaderPages, archiveBytes: Int,
+      signaturePages: consuming FirmwareBootServices.LoaderPages, signatureBytes: Int
+    ) {
+      self.archivePages = archivePages
+      self.archiveBytes = archiveBytes
+      self.signaturePages = signaturePages
+      self.signatureBytes = signatureBytes
     }
 
-    /// Exact immutable file bytes. The page-rounded tail is not part of the
-    /// boot set and is never measured or interpreted.
-    @unsafe public var contents: UnsafeRawBufferPointer {
+    @unsafe public var archiveContents: UnsafeRawBufferPointer {
       UnsafeRawBufferPointer(
-        start: UnsafeRawPointer(bitPattern: UInt(pages.base)), count: bytes)
+        start: UnsafeRawPointer(bitPattern: UInt(archivePages.base)), count: archiveBytes)
+    }
+
+    @unsafe public var signatureContents: UnsafeRawBufferPointer {
+      UnsafeRawBufferPointer(
+        start: UnsafeRawPointer(bitPattern: UInt(signaturePages.base)), count: signatureBytes)
     }
   }
 
-  /// Read the object selected by protected state while it is open, allocating
-  /// exactly enough whole UEFI loader pages for that same file instance.
-  ///
-  /// This adapter is small on purpose: `readSelectedBootFile` already keeps
-  /// size measurement and byte transfer inside one file lifetime, while this
-  /// noncopyable result keeps the allocation ownership needed by the post-exit
-  /// handoff. A short or impossible allocation is a boot refusal, never a
-  /// partial object.
-  @unsafe public func readSelectedUEFIBootSetObject(
+  /// Read the selected archive/signature pair into independent exact-size
+  /// loader-page reservations. Recovery pairing is enforced by the firmware
+  /// file scan; normal A/B objects share the launching volume by construction.
+  @unsafe public func readSelectedUEFIBootSetPair(
     firmware: borrowing FirmwareBootServices,
     selection: ProtectedBootSelection,
-    pathScratch: UnsafeMutableBufferPointer<UInt16>,
+    archivePathScratch: UnsafeMutableBufferPointer<UInt16>,
+    signaturePathScratch: UnsafeMutableBufferPointer<UInt16>,
     handleScratch: UnsafeMutableRawBufferPointer
-  ) -> UEFIBootSetObject? {
-    var allocation: FirmwareBootServices.LoaderPages?
+  ) -> UEFIBootSetPair? {
+    var archiveAllocation: FirmwareBootServices.LoaderPages?
+    var signatureAllocation: FirmwareBootServices.LoaderPages?
+    func reserve(
+      _ size: UInt64, storing allocation: inout FirmwareBootServices.LoaderPages?
+    ) -> UnsafeMutableRawBufferPointer? {
+      guard size <= UInt64(Int.max), let count = uefiWholePageCount(bytes: size),
+        let pages = firmware.reserveLoaderPages(count),
+        pages.length <= UInt64(Int.max),
+        let base = UnsafeMutableRawPointer(bitPattern: UInt(pages.base))
+      else { return nil }
+      let length = Int(pages.length)
+      allocation = consume pages
+      return UnsafeMutableRawBufferPointer(start: base, count: length)
+    }
     guard
-      let read = firmware.readSelectedBootFile(
+      let pair = firmware.readSelectedBootSetPair(
         selection: selection,
-        pathScratch: pathScratch,
+        archivePathScratch: archivePathScratch,
+        signaturePathScratch: signaturePathScratch,
         handleScratch: handleScratch,
-        reserve: { size in
-          guard size <= UInt64(Int.max), let count = uefiWholePageCount(bytes: size),
-            let pages = firmware.reserveLoaderPages(count),
-            pages.length <= UInt64(Int.max),
-            let base = UnsafeMutableRawPointer(bitPattern: UInt(pages.base))
-          else { return nil }
-          let length = Int(pages.length)
-          allocation = consume pages
-          return UnsafeMutableRawBufferPointer(start: base, count: length)
-        })
+        reserveArchive: { reserve($0, storing: &archiveAllocation) },
+        reserveSignature: { reserve($0, storing: &signatureAllocation) }),
+      let archivePages = archiveAllocation,
+      let signaturePages = signatureAllocation,
+      pair.archive.bytes > 0, UInt64(pair.archive.bytes) <= archivePages.length,
+      pair.archive.storage.count == Int(archivePages.length),
+      pair.archive.storage.baseAddress == UnsafeMutableRawPointer(bitPattern: UInt(archivePages.base)),
+      pair.signature.bytes > 0, UInt64(pair.signature.bytes) <= signaturePages.length,
+      pair.signature.storage.count == Int(signaturePages.length),
+      pair.signature.storage.baseAddress
+        == UnsafeMutableRawPointer(bitPattern: UInt(signaturePages.base))
     else { return nil }
-    guard let pages = allocation, read.bytes > 0, UInt64(read.bytes) <= pages.length,
-      read.storage.count == Int(pages.length),
-      read.storage.baseAddress == UnsafeMutableRawPointer(bitPattern: UInt(pages.base))
-    else { return nil }
-    return UEFIBootSetObject(pages: pages, bytes: read.bytes)
+    return UEFIBootSetPair(
+      archivePages: archivePages, archiveBytes: pair.archive.bytes,
+      signaturePages: signaturePages, signatureBytes: pair.signature.bytes)
   }
 
   /// Terminal outcomes of the complete UEFI measured-kernel boot composition.
@@ -160,9 +177,11 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
   ///
   /// This is the production ordering that the individual boot proofs encode:
   /// firmware Secure-Boot admission and nonblocking recovery-key input come
-  /// first; protected selection then names exactly one boot object; that same
-  /// open file is measured, page-reserved and read; the independent TBIB seed
-  /// is captured; authentication, configuration/slot/rollback admission,
+  /// first; protected selection then names exactly one boot object and the
+  /// detached signature beside it; those same open files are measured,
+  /// page-reserved and read as one pair (for recovery, necessarily on one
+  /// singleton complete recovery volume); the independent TBIB seed is
+  /// captured; authentication, configuration/slot/rollback admission,
   /// native-image admission and the previous confirmed boot's floor transition
   /// run before PCR 8/9 measurement; measured geometry drives independent
   /// virtual/physical random reservation; complete image validation and
@@ -182,8 +201,9 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
   ///
   /// The scratch buffers are caller-owned fixed storage. `map` and `regions`
   /// receive the final firmware memory map and therefore must be disjoint from
-  /// one another and from every allocated boot object. `pathScratch` and
-  /// `handleScratch` bound file-path and recovery-volume enumeration.
+  /// one another and from every allocated boot object. `archivePathScratch`,
+  /// `signaturePathScratch` and `handleScratch` bound file-path and
+  /// recovery-volume enumeration.
   /// `eventLogPages` is installation policy: capture either covers the complete
   /// pre-exit log plus final-events suffix or the boot fails; no truncated log
   /// is published. `processorHold` is invoked only after successful firmware
@@ -205,7 +225,8 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     eventLogPages: UInt,
     map: UnsafeMutableRawBufferPointer,
     regions: inout UnsafeMutableBufferPointer<FirmwareRegion>,
-    pathScratch: UnsafeMutableBufferPointer<UInt16>,
+    archivePathScratch: UnsafeMutableBufferPointer<UInt16>,
+    signaturePathScratch: UnsafeMutableBufferPointer<UInt16>,
     handleScratch: UnsafeMutableRawBufferPointer,
     securityFloor: UInt64?,
     driverNames: UnsafeBufferPointer<UnsafeRawBufferPointer>,
@@ -213,7 +234,9 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     digestScratch: inout BootBlake3Scratch,
     allowedKernelOptions: UInt64,
     flagBit: (UnsafeRawBufferPointer) -> UInt8?,
-    archiveSignature: (UnsafeRawBufferPointer) -> Bool,
+    archiveSignature: (
+      _ archive: UnsafeRawBufferPointer, _ signature: UnsafeRawBufferPointer
+    ) -> Bool,
     machine: UInt16,
     currentTrain: LoaderTrainVersion,
     architectureBaselineSupported: Bool,
@@ -255,14 +278,17 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
       &protectedStore, recoveryRequested: firmware.recoveryKeyRequested())
     if case .persistenceUncertain = selection { return .selectionUnavailable }
     guard
-      let bootObject = readSelectedUEFIBootSetObject(
+      let bootPair = readSelectedUEFIBootSetPair(
         firmware: firmware,
         selection: selection,
-        pathScratch: pathScratch,
+        archivePathScratch: archivePathScratch,
+        signaturePathScratch: signaturePathScratch,
         handleScratch: handleScratch),
-      let archiveBase = bootObject.contents.baseAddress
+      let archiveBase = bootPair.archiveContents.baseAddress,
+      bootPair.signatureContents.baseAddress != nil
     else { return .bootObjectUnavailable }
-    let archive = UnsafeRawBufferPointer(start: archiveBase, count: bootObject.bytes)
+    let archive = UnsafeRawBufferPointer(start: archiveBase, count: bootPair.archiveBytes)
+    let signature = bootPair.signatureContents
 
     var seed = InlineArray<64, UInt8>(repeating: 0)
     guard
@@ -283,7 +309,7 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
       digestScratch: &digestScratch,
       allowedKernelOptions: allowedKernelOptions,
       flagBit: flagBit,
-      archiveSignature: archiveSignature,
+      archiveSignature: { archiveBytes in archiveSignature(archiveBytes, signature) },
       measure: { bootSet, configuration in
         firmware.measureBootSet(bootSet, configuration: configuration)
       },
@@ -347,7 +373,7 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
         initialBootInfo: info,
         regions: finalRegions,
         storage: handoffPages,
-        archive: bootObject.pages,
+        archive: bootPair.archivePages,
         kernel: kernelPages)
     else { return .handoffPublicationRefused }
 
