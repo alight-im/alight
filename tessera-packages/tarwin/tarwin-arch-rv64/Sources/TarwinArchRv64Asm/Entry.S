@@ -1057,6 +1057,56 @@ tarwin_rv64_ssamoswapd:
 /* SBI 2.0 BASE/HSM and AIA IMSIC primitives. The caller never interprets a
    value when the SBI error word is nonzero. HSM state transitions are
    firmware-owned; these wrappers only issue exact ordered calls. */
+
+/* Read mvendorid, marchid and mimpid through BASE extension function IDs
+ * 4...6. a0 addresses three aligned qwords of caller-pinned memory in the
+ * current supervisor translation context. The result is one only when every
+ * SBI call succeeds; output is written only in that complete-success case.
+ * A partial machine identity must never be interpreted as a CPU table key.
+ * BASE calls follow the ordinary SBI calling convention, so live output
+ * values are carried in callee-saved registers across the three ECALLs.
+ */
+.globl tarwin_sbi_model_identity
+tarwin_sbi_model_identity:
+    beqz a0, 1f
+    andi t0, a0, 7
+    bnez t0, 1f
+    addi sp, sp, -48
+    sd s0, 0(sp)
+    sd s1, 8(sp)
+    sd s2, 16(sp)
+    sd s3, 24(sp)
+    mv s0, a0
+    li a7, 16
+    li a6, 4
+    ecall
+    bnez a0, 2f
+    mv s1, a1
+    li a7, 16
+    li a6, 5
+    ecall
+    bnez a0, 2f
+    mv s2, a1
+    li a7, 16
+    li a6, 6
+    ecall
+    bnez a0, 2f
+    mv s3, a1
+    sd s1, 0(s0)
+    sd s2, 8(s0)
+    sd s3, 16(s0)
+    li a0, 1
+    j 3f
+2:  li a0, 0
+3:  ld s0, 0(sp)
+    ld s1, 8(sp)
+    ld s2, 16(sp)
+    ld s3, 24(sp)
+    addi sp, sp, 48
+    ret
+1:  li a0, 0
+    ret
+
 .globl tarwin_sbi_hsm_present
 tarwin_sbi_hsm_present:
     li a0, 0x48534d

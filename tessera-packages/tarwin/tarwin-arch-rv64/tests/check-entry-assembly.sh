@@ -47,6 +47,7 @@ for symbol in \
   tarwin_rv64_install_percpu_base \
   tarwin_rv64_read_tp \
   tarwin_rv64_write_stimecmp \
+  tarwin_sbi_model_identity \
   tarwin_sbi_hsm_present \
   tarwin_sbi_hsm_status \
   tarwin_sbi_hsm_start \
@@ -127,6 +128,28 @@ grep -Eq 'mv[[:space:]]+tp,[[:space:]]*a0' "$out/disassembly"
 ! grep -q tarwin_rv64_write_sscratch "$defined"
 grep -q "csrrw.*siselect" "$out/disassembly"
 grep -q "csrr.*sireg" "$out/disassembly"
+# Machine identity reads BASE function IDs 4, 5 and 6 in order and publishes
+# the three output qwords only after the third ECALL has succeeded.
+python3 - "$root/Sources/TarwinArchRv64Asm/Entry.S" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+start = text.index('tarwin_sbi_model_identity:')
+end = text.index('.globl tarwin_sbi_hsm_present', start)
+body = [line.split('#')[0].strip() for line in text[start:end].splitlines()]
+body = [line for line in body if line and not line.endswith(':')]
+try:
+    positions = [body.index('li a6, ' + str(fid)) for fid in (4, 5, 6)]
+except ValueError as error:
+    raise SystemExit('machine identity is missing a BASE function selector') from error
+if positions != sorted(positions):
+    raise SystemExit('machine identity BASE function selectors are out of order')
+ecalls = [i for i, line in enumerate(body) if line == 'ecall']
+if len(ecalls) != 3 or not all(fid < call for fid, call in zip(positions, ecalls)):
+    raise SystemExit('machine identity does not perform exactly three ordered BASE ECALLs')
+stores = [body.index('sd s1, 0(s0)'), body.index('sd s2, 8(s0)'), body.index('sd s3, 16(s0)')]
+if stores != sorted(stores) or stores[0] < ecalls[-1]:
+    raise SystemExit('machine identity writes output before complete SBI success')
+PY
 # Both IMSIC indirect-window accesses mask SIE while borrowing siselect and
 # restore the caller's original sstatus rather than enabling interrupts blindly.
 test "$(grep -c 'csrrci t1, sstatus, 2' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
