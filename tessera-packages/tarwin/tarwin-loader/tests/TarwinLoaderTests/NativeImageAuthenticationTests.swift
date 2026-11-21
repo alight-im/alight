@@ -1,0 +1,319 @@
+import Foundation
+import TarwinLoader
+import TarwinSecurity
+import XCTest
+
+private func authenticationRevocationWire(identifiers: [[UInt8]] = []) -> [UInt8] {
+  let train = loaderRevocationTrain()
+  var bytes: [UInt8] = [0x54, 0x52, 0x56, 0x31, train.year, train.month, train.week, 0]
+  for value in [UInt32(identifiers.count), 0, 0] {
+    for shift in stride(from: 0, through: 24, by: 8) {
+      bytes.append(UInt8(truncatingIfNeeded: value >> UInt32(shift)))
+    }
+  }
+  for identifier in identifiers { bytes.append(contentsOf: identifier) }
+  return bytes
+}
+
+private func signedKernelImage() throws -> Data {
+  let root = try XCTUnwrap(Bundle.module.resourceURL)
+    .appendingPathComponent("Fixtures/SignedAArch64")
+  let archive = try Data(contentsOf: root.appendingPathComponent("BOOT.TIR"))
+  let magic = Data([0x7f, 0x45, 0x4c, 0x46])
+  let elfStart = try XCTUnwrap(archive.range(of: magic)?.lowerBound)
+  let remainder = Data(archive[elfStart...])
+  func noteEnd(_ range: Range<Int>?) -> Int {
+    guard let range else { return 0 }
+    return (range.upperBound + 3) & ~3
+  }
+  let end = try remainder.withUnsafeBytes { bytes in
+    let image = try XCTUnwrap(inspectELF(
+      bytes, target: ElfMachine.aarch64, addressLimit: UInt64.max,
+      finalized: false, requiresEntry: true))
+    return [
+      noteEnd(image.notes.buildID), noteEnd(image.notes.signature),
+      noteEnd(image.notes.entitlements), noteEnd(image.notes.train),
+      noteEnd(image.notes.target), noteEnd(image.notes.profile),
+    ].max() ?? 0
+  }
+  return Data(remainder[..<end])
+}
+
+private enum AdmissionFixtureError: Error { case invalid }
+
+private func archiveLittle(_ bytes: [UInt8], _ at: Int, _ width: Int) -> UInt64 {
+  var value: UInt64 = 0
+  for i in 0..<width { value |= UInt64(bytes[at + i]) << UInt64(i * 8) }
+  return value
+}
+
+private func admissionFixtureImage() throws -> [UInt8] {
+  let root = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+  let archive = try Array(Data(contentsOf: root.appendingPathComponent(
+    "w0/Tests/TarwinW0Tests/InteropW1/TEST-ONLY.TIR")))
+  guard archive.count >= 24 else { throw AdmissionFixtureError.invalid }
+  var pos = Int(archiveLittle(archive, 16, 8))
+  let count = Int(archiveLittle(archive, 8, 4))
+  for _ in 0..<count {
+    guard pos < archive.count else { throw AdmissionFixtureError.invalid }
+    let length = Int(archive[pos])
+    pos += 1
+    guard length < 128, pos + length + 57 <= archive.count else { throw AdmissionFixtureError.invalid }
+    let path = Array(archive[pos..<(pos + length)])
+    pos += length
+    let offset = Int(archiveLittle(archive, pos, 8))
+    let size = Int(archiveLittle(archive, pos + 16, 8))
+    let compression = archive[pos + 24]
+    if path == Array("tessera.init".utf8) {
+      guard compression == 0, offset >= 0, size >= 0, offset <= archive.count,
+        size <= archive.count - offset
+      else { throw AdmissionFixtureError.invalid }
+      return Array(archive[offset..<(offset + size)])
+    }
+    pos += 57
+  }
+  throw AdmissionFixtureError.invalid
+}
+
+private func authenticationFeatureSet(_ features: [String]) -> [UInt8] {
+  var bytes = [UInt8(truncatingIfNeeded: features.count), UInt8(truncatingIfNeeded: features.count >> 8)]
+  for feature in features {
+    bytes += [UInt8(truncatingIfNeeded: feature.utf8.count), UInt8(truncatingIfNeeded: feature.utf8.count >> 8)] + Array(feature.utf8)
+  }
+  return bytes
+}
+
+private func withAuthenticationWorkspace<Result>(
+  byteCapacity: Int, _ body: (NativeImageAuthenticationWorkspace) -> Result
+) -> Result {
+  var message = [UInt8](repeating: 0, count: 512)
+  var edCertificate = [UInt8](repeating: 0, count: byteCapacity)
+  var mlCertificate = [UInt8](repeating: 0, count: byteCapacity)
+  var rootCertificate = [UInt8](repeating: 0, count: byteCapacity)
+  var edSubject = [UInt8](repeating: 0, count: byteCapacity)
+  var mlSubject = [UInt8](repeating: 0, count: byteCapacity)
+  var chainWorkA = [UInt8](repeating: 0, count: byteCapacity)
+  var chainWorkB = [UInt8](repeating: 0, count: byteCapacity)
+  var identityScratch = [BlakeCv](
+    repeating: .init(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0), count: 54)
+  var mldsaWork = [Int32](repeating: 0, count: 2048)
+  return message.withUnsafeMutableBytes { message in
+    edCertificate.withUnsafeMutableBytes { edCertificate in
+      mlCertificate.withUnsafeMutableBytes { mlCertificate in
+        rootCertificate.withUnsafeMutableBytes { rootCertificate in
+          edSubject.withUnsafeMutableBytes { edSubject in
+            mlSubject.withUnsafeMutableBytes { mlSubject in
+              chainWorkA.withUnsafeMutableBytes { chainWorkA in
+                chainWorkB.withUnsafeMutableBytes { chainWorkB in
+                  identityScratch.withUnsafeMutableBufferPointer { identityScratch in
+                    mldsaWork.withUnsafeMutableBufferPointer { mldsaWork in
+                      body(NativeImageAuthenticationWorkspace(
+                        signingMessage: message, identityScratch: identityScratch,
+                        ed25519LeafCertificate: edCertificate,
+                        mldsa65LeafCertificate: mlCertificate,
+                        rootCertificate: rootCertificate,
+                        ed25519LeafSubject: edSubject,
+                        mldsa65LeafSubject: mlSubject,
+                        chainWorkA: chainWorkA, chainWorkB: chainWorkB,
+                        mldsaWork: mldsaWork))
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+private func authenticatedClass(
+  _ image: Data,
+  at: Int64 = 1_795_243_200,
+  revocationBytes: [UInt8] = authenticationRevocationWire(),
+  trustAnchorsRoot: Bool = true
+) -> LoaderSignerClass? {
+  withAuthenticationWorkspace(byteCapacity: image.count) { workspace in
+    revocationBytes.withUnsafeBytes { revocationBuffer in
+      guard let revocations = RevocationWireList(revocationBuffer) else { return nil }
+      return image.withUnsafeBytes { bytes in
+        guard let inspected = inspectELF(
+          bytes, target: ElfMachine.aarch64, addressLimit: UInt64.max,
+          finalized: false, requiresEntry: true)
+        else { return nil }
+        return authenticateNativeImageSignature(
+          bytes, image: inspected, revocations: revocations, at: at,
+          workspace: workspace) { root in
+          trustAnchorsRoot && !root.isEmpty ? .userPlatform : nil
+        }
+      }
+    }
+  }
+}
+
+private func admitsAuthenticatedExecution(
+  _ imageBytes: [UInt8], signer: LoaderSignerClass, context: LoaderSignerContext,
+  trustAnchorsRoot: Bool = true
+) -> Bool {
+  guard let scratchCount = imageBytes.withUnsafeBytes({ image in
+    signingInspectionScratchCount(
+      image, machine: ElfMachine.aarch64, addressLimit: UInt64.max,
+      finalized: false, requiresEntry: true)
+  }) else { return false }
+  var structuralScratch = [BlakeCv](
+    repeating: .init(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0),
+    count: scratchCount)
+  let armFeatures =
+    "bti crc dotprod fcma flagm flagm2 fp16 frintts jscvt lse lse2 pauth rcpc rcpc2 rdm sb ssbs"
+    .split(separator: " ").map(String.init).sorted()
+  let trusted = authenticationFeatureSet(armFeatures)
+  let current = LoaderTrainVersion(year: 26, month: 11, week: 1)!
+  guard let entitlementPolicy = imageBytes.withUnsafeBytes({ image -> [UInt8]? in
+    guard let inspected = structuralScratch.withUnsafeMutableBufferPointer({ scratch in
+      inspectSigningCandidate(
+        image, machine: ElfMachine.aarch64, addressLimit: UInt64.max,
+        finalized: false, requiresEntry: true, scratch: scratch)
+    }), let range = inspected.notes.entitlements
+    else { return nil }
+    return Array(image[range])
+  }) else { return false }
+  let revocationBytes = authenticationRevocationWire()
+  return withAuthenticationWorkspace(byteCapacity: imageBytes.count) { authWorkspace in
+    revocationBytes.withUnsafeBytes { revocationBuffer in
+      guard let revocations = RevocationWireList(revocationBuffer) else { return false }
+      return imageBytes.withUnsafeBytes { image in
+        trusted.withUnsafeBytes { cpu in
+          entitlementPolicy.withUnsafeBytes { grants in
+            structuralScratch.withUnsafeMutableBufferPointer { scratch in
+              inspectAuthenticatedSigningCandidateForExecution(
+                image, machine: ElfMachine.aarch64, addressLimit: UInt64.max,
+                finalized: false, requiresEntry: true,
+                architectureBaselineSupported: true,
+                trustedFeatures: cpu, processVScale: 1,
+                authorizedEntitlements: grants,
+                currentTrain: current, revocations: revocations,
+                at: 1_795_243_200,
+                signerContext: context, finalizationEvidence: nil,
+                scratch: scratch, authenticationWorkspace: authWorkspace) { root in
+                trustAnchorsRoot && !root.isEmpty ? signer : nil
+              } != nil
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+final class NativeImageAuthenticationTests: XCTestCase {
+  func testAuthenticatesSignedKernelImageEndToEnd() throws {
+    let image = try signedKernelImage()
+    XCTAssertEqual(authenticatedClass(image), .userPlatform)
+    XCTAssertNil(authenticatedClass(image, trustAnchorsRoot: false))
+  }
+
+
+  func testRejectsOverlappingAuthenticationScratch() throws {
+    let image = try signedKernelImage()
+    withAuthenticationWorkspace(byteCapacity: image.count) { workspace in
+      var overlapping = workspace
+      overlapping.mldsaWork = UnsafeMutableBufferPointer<Int32>(
+        start: workspace.ed25519LeafCertificate.baseAddress?.assumingMemoryBound(to: Int32.self),
+        count: 2048)
+      let revocationBytes = authenticationRevocationWire()
+      revocationBytes.withUnsafeBytes { revocationBuffer in
+        let revocations = RevocationWireList(revocationBuffer)
+        image.withUnsafeBytes { bytes in
+          let inspected = inspectELF(
+            bytes, target: ElfMachine.aarch64, addressLimit: UInt64.max,
+            finalized: false, requiresEntry: true)
+          XCTAssertNotNil(revocations)
+          XCTAssertNotNil(inspected)
+          if let revocations, let inspected {
+            XCTAssertNil(authenticateNativeImageSignature(
+              bytes, image: inspected, revocations: revocations,
+              at: 1_795_243_200, workspace: overlapping) { _ in .userPlatform })
+          }
+        }
+      }
+    }
+  }
+
+  func testRejectsImageAndSignatureTampering() throws {
+    let image = try signedKernelImage()
+    var tamperedCode = image
+    tamperedCode[0x4000] ^= 1
+    XCTAssertNil(authenticatedClass(tamperedCode))
+
+    var tamperedEdSignature = image
+    var tamperedMlSignature = image
+    try image.withUnsafeBytes { bytes in
+      let inspected = try XCTUnwrap(inspectELF(
+        bytes, target: ElfMachine.aarch64, addressLimit: UInt64.max,
+        finalized: false, requiresEntry: true))
+      let envelope = try XCTUnwrap(inspected.notes.signature)
+      let chainBytes = Int(tamperedEdSignature[envelope.lowerBound + 4])
+        | Int(tamperedEdSignature[envelope.lowerBound + 5]) << 8
+        | Int(tamperedEdSignature[envelope.lowerBound + 6]) << 16
+        | Int(tamperedEdSignature[envelope.lowerBound + 7]) << 24
+      tamperedEdSignature[envelope.lowerBound + 8 + chainBytes] ^= 1
+      tamperedMlSignature[envelope.upperBound - 1] ^= 1
+    }
+    XCTAssertNil(authenticatedClass(tamperedEdSignature))
+    XCTAssertNil(authenticatedClass(tamperedMlSignature))
+  }
+
+  func testRejectsExpiredCertificateAndRevokedBuildIdentifier() throws {
+    let image = try signedKernelImage()
+    XCTAssertNil(authenticatedClass(image, at: 1_895_356_800))
+
+    let identifier = try image.withUnsafeBytes { bytes -> [UInt8] in
+      let inspected = try XCTUnwrap(inspectELF(
+        bytes, target: ElfMachine.aarch64, addressLimit: UInt64.max,
+        finalized: false, requiresEntry: true))
+      let range = try XCTUnwrap(inspected.notes.buildID)
+      return Array(bytes[range])
+    }
+    XCTAssertNil(authenticatedClass(
+      image, revocationBytes: authenticationRevocationWire(identifiers: [identifier])))
+  }
+
+  func testAuthenticatedExecutionAdmissionComposesPolicyAndSignatures() throws {
+    let image = try admissionFixtureImage()
+    let certified = LoaderSignerContext(
+      installationKind: .certified, deviceKeyIsThisDevice: true, developerMode: false)
+    let standard = LoaderSignerContext(
+      installationKind: .standard, deviceKeyIsThisDevice: true, developerMode: false)
+    XCTAssertTrue(admitsAuthenticatedExecution(image, signer: .tesseraRelease, context: certified))
+    XCTAssertTrue(admitsAuthenticatedExecution(image, signer: .userPlatform, context: standard))
+    XCTAssertFalse(admitsAuthenticatedExecution(image, signer: .userPlatform, context: certified))
+    XCTAssertFalse(admitsAuthenticatedExecution(
+      image, signer: .tesseraRelease, context: certified, trustAnchorsRoot: false))
+
+    var tamperedSignature = image
+    try image.withUnsafeBytes { bytes in
+      let inspected = try XCTUnwrap(inspectELF(
+        bytes, target: ElfMachine.aarch64, addressLimit: UInt64.max,
+        finalized: false, requiresEntry: true))
+      let envelope = try XCTUnwrap(inspected.notes.signature)
+      let chainBytes = Int(tamperedSignature[envelope.lowerBound + 4])
+        | Int(tamperedSignature[envelope.lowerBound + 5]) << 8
+        | Int(tamperedSignature[envelope.lowerBound + 6]) << 16
+        | Int(tamperedSignature[envelope.lowerBound + 7]) << 24
+      tamperedSignature[envelope.lowerBound + 8 + chainBytes] ^= 1
+    }
+    XCTAssertFalse(admitsAuthenticatedExecution(
+      tamperedSignature, signer: .tesseraRelease, context: certified))
+  }
+
+  func testAuthenticationCostIsFixedPerImage() throws {
+    let image = try signedKernelImage()
+    let started = Date()
+    for _ in 0..<2 {
+      XCTAssertEqual(authenticatedClass(image), .userPlatform)
+    }
+    XCTAssertLessThan(Date().timeIntervalSince(started), 4)
+  }
+}

@@ -99,10 +99,10 @@ public func inspectSigningCandidate(
     requiresEntry: requiresEntry, scratch: scratch)?.0
 }
 
-func parsedSigningCandidate(
+func parsedSigningCandidateWithRoot(
   _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64, finalized: Bool,
   requiresEntry: Bool, scratch: UnsafeMutableBufferPointer<BlakeCv>
-) -> (InspectedImage, LoaderDirectory, Range<Int>)? {
+) -> (InspectedImage, LoaderDirectory, Range<Int>, BlakeCv)? {
   guard
     let image = inspectELF(
       bytes, target: machine, addressLimit: addressLimit, finalized: finalized,
@@ -111,6 +111,17 @@ func parsedSigningCandidate(
     let (directory, section) = validatedMetadata(
       bytes, image: image, machine: machine, addressLimit: addressLimit, finalized: finalized,
       root: root, scratch: UnsafeMutableRawBufferPointer(scratch))
+  else { return nil }
+  return (image, directory, section, root)
+}
+
+func parsedSigningCandidate(
+  _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64, finalized: Bool,
+  requiresEntry: Bool, scratch: UnsafeMutableBufferPointer<BlakeCv>
+) -> (InspectedImage, LoaderDirectory, Range<Int>)? {
+  guard let (image, directory, section, _) = parsedSigningCandidateWithRoot(
+    bytes, machine: machine, addressLimit: addressLimit, finalized: finalized,
+    requiresEntry: requiresEntry, scratch: scratch)
   else { return nil }
   return (image, directory, section)
 }
