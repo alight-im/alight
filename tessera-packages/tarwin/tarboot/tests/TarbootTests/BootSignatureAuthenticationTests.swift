@@ -41,7 +41,8 @@ final class BootSignatureAuthenticationTests: XCTestCase {
   /// default unless `enrolledRoot` is given.
   private func authenticate(
     archive: Data, signature: Data, time: Int64,
-    enrolledRoot: [UInt8]?, capturedRoot: inout [UInt8]
+    enrolledRoot: [UInt8]?, capturedRoot: inout [UInt8],
+    overlappingTranscript: Bool = false
   ) -> BootSignerClass? {
     var result: BootSignerClass?
     archive.withUnsafeBytes { archiveBytes in
@@ -84,7 +85,7 @@ final class BootSignatureAuthenticationTests: XCTestCase {
                               envelope: signatureBytes,
                               revocations: wire,
                               at: time,
-                              transcriptScratch: transcriptBuffer,
+                              transcriptScratch: overlappingTranscript ? edCertBuffer : transcriptBuffer,
                               digestScratch: &digestScratch,
                               workspace: workspace
                             ) { root in
@@ -109,6 +110,28 @@ final class BootSignatureAuthenticationTests: XCTestCase {
       }
     }
     return result
+  }
+
+  func testTranscriptScratchOverlappingAuthenticationWorkspaceIsRefused() throws {
+    let fixture = try fixtureData()
+    let sizes = try XCTUnwrap(
+      fixture.signature.withUnsafeBytes { bootSignatureAuthenticationBufferSizes(envelope: $0) })
+    XCTAssertGreaterThanOrEqual(
+      sizes.ed25519LeafCertificateBytes, bootSetSigningTranscriptBytes)
+    var capturedRoot: [UInt8] = []
+    XCTAssertNil(
+      authenticate(
+        archive: fixture.archive, signature: fixture.signature,
+        time: fixtureTime, enrolledRoot: nil, capturedRoot: &capturedRoot))
+    XCTAssertFalse(capturedRoot.isEmpty)
+
+    var ignored: [UInt8] = []
+    XCTAssertNil(
+      authenticate(
+        archive: fixture.archive, signature: fixture.signature,
+        time: fixtureTime, enrolledRoot: capturedRoot, capturedRoot: &ignored,
+        overlappingTranscript: true))
+    XCTAssertTrue(ignored.isEmpty)
   }
 
   func testRecordedHybridBootSetSignatureAuthenticatesAgainstEnrolledRoot() throws {

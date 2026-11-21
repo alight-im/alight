@@ -168,6 +168,24 @@ private func bootSignatureInputsDisjoint(
   return true
 }
 
+private func bootTranscriptScratchDisjoint(
+  _ transcript: UnsafeMutableRawBufferPointer,
+  envelope: UnsafeRawBufferPointer,
+  workspace: BootSignatureAuthenticationWorkspace
+) -> Bool {
+  guard bootInputScratchDisjoint(envelope, transcript) else { return false }
+  let outputs = [
+    workspace.ed25519LeafCertificate, workspace.mldsa65LeafCertificate,
+    workspace.rootCertificate, workspace.ed25519LeafSubject,
+    workspace.mldsa65LeafSubject, workspace.chainWorkA, workspace.chainWorkB,
+    UnsafeMutableRawBufferPointer(workspace.mldsaWork),
+  ]
+  for output in outputs where !bootMutableScratchDisjoint(transcript, output) {
+    return false
+  }
+  return true
+}
+
 private func bootDecodedCertificate(
   chainBytes: UnsafeRawBufferPointer, encoded range: Range<Int>,
   into output: UnsafeMutableRawBufferPointer
@@ -293,11 +311,13 @@ public func verifyBootSetArchiveSignature<S: ByteSource>(
 ) -> BootSignerClass? {
   let domain = "Tarwin boot set v1"
   guard transcriptScratch.count >= bootSetSigningTranscriptBytes,
-    transcriptScratch.baseAddress != nil,
-    let digest = bootBlake3(archive, offset: 0, length: archive.byteCount(), scratch: &digestScratch)
+    transcriptScratch.baseAddress != nil
   else { return nil }
   let transcript = UnsafeMutableRawBufferPointer(
     start: transcriptScratch.baseAddress, count: bootSetSigningTranscriptBytes)
+  guard bootTranscriptScratchDisjoint(transcript, envelope: envelope, workspace: workspace),
+    let digest = bootBlake3(archive, offset: 0, length: archive.byteCount(), scratch: &digestScratch)
+  else { return nil }
   var position = 0
   for byte in domain.utf8 {
     transcript[position] = byte
