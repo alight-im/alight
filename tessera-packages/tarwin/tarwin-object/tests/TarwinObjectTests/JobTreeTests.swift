@@ -336,4 +336,44 @@ final class JobTreeTests: XCTestCase {
       XCTAssertEqual(tree.returnGate(retry), .run)
     }
   }
+  func testJobInfoValuesReflectTreeAndTerminalState() {
+    graph { tree, ids in
+      let child = tree.create(header(ids, tree.root, TarwinKind.job), under: tree.root, policy: ceiling)!
+      let grand = tree.create(header(ids, child, TarwinKind.job), under: child, policy: ceiling)!
+      let member = tree.attach(header(ids, child, TarwinKind.process), to: child)!
+      let grandMember = tree.attach(header(ids, grand, TarwinKind.process), to: grand)!
+      XCTAssertTrue(tree.resizeFootprint(member, to: 128))
+      let values = tree.infoValues(child, cpuTime: 99)!
+      XCTAssertEqual(values.jobId, child.id)
+      XCTAssertEqual(values.parentJobId, tree.root.id)
+      XCTAssertEqual(values.processCount, 1, "processCount is direct membership, not subtree population")
+      XCTAssertEqual(values.childJobCount, 1)
+      XCTAssertEqual(values.state, 0)
+      XCTAssertEqual(values.residentBytes, 128)
+      XCTAssertEqual(values.cpuTime, 99)
+      XCTAssertEqual(tree.infoValues(tree.root, cpuTime: 0)?.childJobCount, 1)
+      var wire = [UInt8](repeating: 0xaa, count: 48)
+      XCTAssertTrue(wire.withUnsafeMutableBytes {
+        tree.writeInfo(child, version: 1, into: $0, cpuTime: 99)
+      })
+      XCTAssertEqual(wire[16], 1)
+      XCTAssertEqual(wire[24], 0)
+      XCTAssertFalse(wire.withUnsafeMutableBytes {
+        tree.writeInfo(child, version: 2, into: $0, cpuTime: 99)
+      })
+
+      XCTAssertTrue(tree.kill(child))
+      XCTAssertEqual(tree.infoValues(child, cpuTime: 0)?.state, 1)
+      XCTAssertTrue(tree.detach(member))
+      XCTAssertEqual(tree.infoValues(child, cpuTime: 0)?.state, 1, "a descendant process keeps the subtree populated")
+      XCTAssertTrue(tree.detach(grandMember))
+      XCTAssertEqual(tree.infoValues(child, cpuTime: 0)?.state, 2)
+      XCTAssertTrue(tree.remove(grand))
+      XCTAssertTrue(tree.remove(child))
+      XCTAssertNil(tree.infoValues(child, cpuTime: 0))
+      XCTAssertEqual(tree.infoValues(tree.root, cpuTime: 0)?.childJobCount, 0)
+    }
+  }
+
+
 }
