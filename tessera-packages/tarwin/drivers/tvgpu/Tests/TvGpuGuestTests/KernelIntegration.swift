@@ -341,6 +341,9 @@ final class TvGpuKernelIntegrationTests: XCTestCase {
         let driverWorker: UInt64 = 78
         guard var workInterval = PresentationQueue(
           queue: 81, presenter: client.member.id, driver: driverIdentity, slotEpoch: 9,
+          context: contextProof.context, device: contextProof.device,
+          operations: GpuOperationClass.render,
+          registry: contextRegistry, client: client, tree: tree,
           referenceCapacity: 1024, members: intervalMembers)
         else { return XCTFail("presentation work-interval composition rejected") }
         XCTAssertTrue(workInterval.addWorker(driverWorker, owner: driverIdentity, epoch: 9))
@@ -348,7 +351,8 @@ final class TvGpuKernelIntegrationTests: XCTestCase {
         var doorbellHook = IntegrationDoorbell()
         var interruptHook = IntegrationInterrupt()
         guard let frameTicket = workInterval.present(
-          by: client.member.id, epoch: 9, now: 1, deadline: 20)
+          by: client.member.id, epoch: 9, now: 1, deadline: 20,
+          registry: contextRegistry, client: client, tree: tree)
         else { return XCTFail("trusted presentation interval rejected the frame deadline") }
         XCTAssertEqual(frameTicket.deadline, 20)
         guard let command = channel.present(
