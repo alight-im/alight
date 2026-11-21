@@ -675,6 +675,62 @@ final class PacketdrillTests: XCTestCase {
     XCTAssertNil(DrillHarness().run(script))
   }
 
+
+  func testPacketdrillSackFastRetransmitDoesNotRepairSackedFlight() {
+    let scriptText = """
+      // Shape follows packetdrill fast_retransmit/fr-4pkt-sack.pkt, reduced
+      // to the deterministic two-flight loss this harness can schedule.
+      0 socket(2, 1, 6) = 3
+      +0.001 connect(3, 16) = 0
+      +0.001 > S 0:0(0) win 4096
+      +0.001 < S. 0:0(0) ack 1 win 60000 <mss 1460,nop,nop,sackOK>
+      +0.001 > . 1:1(0) ack 1 win 4096
+      +0.001 write(3, x, 1460) = 1460
+      +0.001 > P. 1:1461(1460) ack 1
+      +0.001 write(3, x, 1460) = 1460
+      +0.001 > P. 1461:2921(1460) ack 1
+      +0.001 < . 1:1(0) ack 1 win 60000 <sack 1461:2921,nop,nop>
+      +0.001 < . 1:1(0) ack 1 win 60000 <sack 1461:2921,nop,nop>
+      +0.001 < . 1:1(0) ack 1 win 60000 <sack 1461:2921,nop,nop>
+      +0.001 > P. 1:1461(1460) ack 1
+      +0.001 < . 1:1(0) ack 1461 win 60000 <sack 1461:2921,nop,nop>
+      // The second flight is already SACKed: once the hole repair is
+      // acknowledged, loss recovery must not repair the sacked flight merely
+      // because its retransmission timer expires.
+      +1.500 < . 1:1(0) ack 2921 win 60000
+      """
+    guard let script = DrillParse.script(scriptText) else {
+      return XCTFail("packetdrill SACK fast-retransmit script did not parse")
+    }
+    XCTAssertNil(DrillHarness().run(script))
+  }
+
+  func testPacketdrillTimestampInvalidAckDoesNotAdvanceTsRecent() {
+    let scriptText = """
+      // Shape follows packetdrill ts_recent/invalid_ack.pkt. Tarwin's
+      // RFC 9293 challenge ACK is explicit; its echo must still use the old
+      // TS.Recent rather than the invalid segment's huge TSval.
+      0 socket(2, 1, 6) = 3
+      0.001 bind(3, 16) = 0
+      0.002 listen(3, 4) = 0
+      0.003 < S 0:0(0) win 20000 <mss 1000,sackOK,TS val 100 ecr 0>
+      0.003 > S. 0:0(0) ack 1 <mss 1460,sackOK,TS val 3 ecr 100>
+      0.004 < . 1:1(0) ack 1 win 20000 <nop,nop,TS val 200 ecr 3>
+      0.004 accept(3, 16) = 4
+      0.005 < . 1:1(0) ack 9999 win 20000 <nop,nop,TS val 200000 ecr 3>
+      0.005 > . 1:1(0) ack 1 <nop,nop,TS val 5 ecr 200>
+      0.006 < . 1:1001(1000) ack 1 win 20000 <nop,nop,TS val 201 ecr 3>
+      0.006 > . 1:1(0) ack 1001 <nop,nop,TS val 6 ecr 201>
+      0.006 read(4, x, 1000) = 1000
+      1.006 close(4) = 0
+      1.006 > F. 1:1(0) ack 1001 <nop,nop,TS val 1006 ecr 201>
+      """
+    guard let script = DrillParse.script(scriptText) else {
+      return XCTFail("packetdrill invalid-ACK timestamp script did not parse")
+    }
+    XCTAssertNil(DrillHarness(timestampOffset: 0).run(script))
+  }
+
   func testPacketdrillParserRejectsMalformedSequence() {
     XCTAssertNil(DrillParse.script("+0 > S no-sequence win 4096"))
     XCTAssertNil(DrillParse.script("+0 > S 0:0(0) win 4096 <unknown 1>"))
