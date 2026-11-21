@@ -68,3 +68,50 @@ private func checkTimerScale(_ batchTimes: [UInt64], batch: Int) {
   #expect(events != 0 && checksum != 0)
   checkTimerScale(batchTimes, batch: batch)
 }
+
+/// Routing one timer transition to one PPI is a fixed bit operation. It must
+/// not scan prior timer writes, other virtual CPUs or interrupt history even
+/// when the same vCPU has already generated a long sequence of transitions.
+@Test func armVirtualTimerVgicRoutingCostDoesNotGrowAtScale() {
+  var gic = VGicv3(cpuCount: 2) { cpu in cpu == 0 ? 0x0001_01 : 0x0002_01 }!
+  _ = gic.setRedistributorEnabled(1, true)
+  _ = gic.setGroupEnables(1, group0: true, group1: true)
+  guard let binding = ArmVirtualTimerVgicBinding(cpu: 1, vgic: &gic) else {
+    Issue.record("virtual-timer binding admission failed")
+    return
+  }
+  let lineEnabled = gic.setPrivateEnabled(1, ArmVirtualTimer.interruptID, true)
+  #expect(lineEnabled)
+
+  var timer = ArmVirtualTimer()
+  let iterations = 5_000
+  let batch = 500
+  var batchTimes: [UInt64] = []
+  var failures = 0
+  var checksum: UInt64 = 0
+  var start = monotonicNanoseconds()
+
+  for iteration in 0..<iterations {
+    let time = UInt64(iteration) &* 16
+    let even = iteration & 1 == 0
+    if !binding.writeCompare(
+      &timer, even ? time &+ 32 : time &- 32, at: time, vgic: &gic)
+    {
+      failures += 1
+    }
+    if !binding.writeControl(&timer, even ? 1 : 3, at: time, vgic: &gic) {
+      failures += 1
+    }
+    if !binding.update(&timer, at: time, vgic: &gic) { failures += 1 }
+    checksum = checksum &+ timer.readControl(at: time)
+    if (iteration + 1) % batch == 0 {
+      let end = monotonicNanoseconds()
+      batchTimes.append(end - start)
+      start = end
+    }
+  }
+
+  #expect(failures == 0 && checksum != 0)
+  // Each iteration performs three routed writes/updates plus one control read.
+  checkTimerScale(batchTimes, batch: batch * 4)
+}

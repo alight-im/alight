@@ -164,3 +164,60 @@ private func rvDelta(
   #expect(rvCompare(&timer, 200, at: 100) { lines.append($0); return true })
   #expect(lines == [true, false] && timer.compare == 200)
 }
+
+private func armTimerRoutingGic() -> VGicv3 {
+  var gic = VGicv3(cpuCount: 2) { cpu in cpu == 0 ? 0x0001_01 : 0x0002_01 }!
+  _ = gic.setAffinityRouting(true)
+  gic.setDistributorEnabled(true)
+  _ = gic.setRedistributorEnabled(0, true)
+  _ = gic.setRedistributorEnabled(1, true)
+  _ = gic.setGroupEnables(0, group0: true, group1: true)
+  _ = gic.setGroupEnables(1, group0: true, group1: true)
+  return gic
+}
+
+@Test func armVirtualTimerVgicBindingRoutesTheArchitecturalLevel() throws {
+  var gic = armTimerRoutingGic()
+  let binding = try #require(ArmVirtualTimerVgicBinding(cpu: 1, vgic: &gic))
+  var timer = ArmVirtualTimer()
+  let lineEnabled = gic.setPrivateEnabled(1, ArmVirtualTimer.interruptID, true)
+  #expect(lineEnabled)
+
+  #expect(binding.writeCompare(&timer, 100, at: 0, vgic: &gic))
+  #expect(binding.writeControl(&timer, 1, at: 0, vgic: &gic))
+  #expect(gic.highestInterrupt(for: 1) == nil)
+  #expect(binding.update(&timer, at: 100, vgic: &gic))
+
+  let candidate = try #require(gic.highestInterrupt(for: 1))
+  #expect(candidate.id == ArmVirtualTimer.interruptID && candidate.cpu == 1)
+  #expect(gic.highestInterrupt(for: 0) == nil)
+
+  var listWrites = 0
+  let injected = gic.activateForInjection(1, count: 2, empty: 3) { _, _ in
+    listWrites += 1
+    return true
+  }
+  #expect(injected?.id == ArmVirtualTimer.interruptID && listWrites == 1)
+  let timerEnded = gic.endOfInterrupt(1, ArmVirtualTimer.interruptID)
+  #expect(timerEnded)
+  // The timer input is still high, so the level-triggered PPI is pending
+  // again immediately after deactivation rather than waiting for another edge.
+  #expect(gic.highestInterrupt(for: 1)?.id == ArmVirtualTimer.interruptID)
+
+  #expect(binding.writeCompare(&timer, 200, at: 100, vgic: &gic))
+  #expect(!timer.asserted)
+  #expect(gic.highestInterrupt(for: 1) == nil)
+}
+
+@Test func armVirtualTimerVgicBindingAdmissionRefusesInvalidOrLiveLines() {
+  var gic = armTimerRoutingGic()
+  #expect(ArmVirtualTimerVgicBinding(cpu: -1, vgic: &gic) == nil)
+  #expect(ArmVirtualTimerVgicBinding(cpu: 2, vgic: &gic) == nil)
+
+  // The redistributor's reset configuration is edge-triggered. Once a line is
+  // live, changing it to the timer's level semantics could manufacture or drop
+  // an interrupt, so admission fails closed instead of rebinding in place.
+  let liveSignal = gic.signalPPI(1, ArmVirtualTimer.interruptID, asserted: true)
+  #expect(liveSignal)
+  #expect(ArmVirtualTimerVgicBinding(cpu: 1, vgic: &gic) == nil)
+}
