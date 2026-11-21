@@ -65,8 +65,11 @@ public struct TrfsWalkStorage {
 /// target bytes into the supplied target buffer and returns their length in
 /// the Entry; returning a length that does not describe a valid target fails
 /// the walk rather than being trusted.
-public func scopedLookup(
-  _ root: UInt64, _ relative: [UInt8], _ followLinks: Bool, storage: TrfsWalkStorage,
+/// Kernel spelling of the confined walk. The caller owns the input bytes and
+/// keeps them live for the call; no array or other heap representation is
+/// needed by the resolver itself.
+public func scopedLookupBytes(
+  _ root: UInt64, relative: UnsafeRawBufferPointer, followLinks: Bool, storage: TrfsWalkStorage,
   lookup: (UInt64, UnsafeRawBufferPointer, UnsafeMutableBufferPointer<UInt8>) -> Entry
 ) -> Walk {
   if relative.count == 0 { return .found(root) }
@@ -171,3 +174,17 @@ public func scopedLookup(
   }
   return .found(storage.parent(depth - 1))
 }
+
+#if !hasFeature(Embedded)
+/// Hosted compatibility wrapper. Kernel composition calls scopedLookupBytes
+/// directly so path memory and lifetime remain explicit.
+public func scopedLookup(
+  _ root: UInt64, _ relative: [UInt8], _ followLinks: Bool, storage: TrfsWalkStorage,
+  lookup: (UInt64, UnsafeRawBufferPointer, UnsafeMutableBufferPointer<UInt8>) -> Entry
+) -> Walk {
+  relative.withUnsafeBytes { bytes in
+    scopedLookupBytes(
+      root, relative: bytes, followLinks: followLinks, storage: storage, lookup: lookup)
+  }
+}
+#endif

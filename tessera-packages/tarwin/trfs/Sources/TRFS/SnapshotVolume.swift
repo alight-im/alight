@@ -392,9 +392,15 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// The format-level validity rule for one relative symbolic-link target.
   /// Namespace code uses this before publication rather than treating a bad
   /// caller input as an I/O or transaction failure.
+  /// Kernel spelling of link-target validation over borrowed bytes.
+  public static func validLinkTargetBytes(_ target: UnsafeRawBufferPointer) -> Bool {
+    validTarget(target)
+  }
+#if !hasFeature(Embedded)
   public static func validLinkTarget(_ target: [UInt8]) -> Bool {
     target.withUnsafeBytes { validTarget($0) }
   }
+#endif
   private static func validTarget(_ target: UnsafeRawBufferPointer) -> Bool {
     guard !target.isEmpty, target.count <= 4096 else { return false }
     var n = 0
@@ -409,6 +415,15 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     }
     return n > 0
   }
+  /// Copy one authenticated symlink target into caller-owned output. This is
+  /// the kernel spelling of `readLink`; no heap byte string is constructed.
+  public func readLinkBytes(
+    _ link: UInt64, in root: TrfsSnapshot, into output: UnsafeMutableBufferPointer<UInt8>
+  ) -> Int? {
+    copyTarget(of: link, into: output, in: root)
+  }
+
+#if !hasFeature(Embedded)
   private func target(of link: UInt64, in root: TrfsSnapshot) -> [UInt8]? {
     guard let (kind, length) = inode(link, root), kind == .symlink, length <= 4096,
       read(.init(p, 72)), blank(Int(length), 4096)
@@ -416,6 +431,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     let bytes = Array(p[..<Int(length)])
     return bytes.withUnsafeBytes { Self.validTarget($0) } ? bytes : nil
   }
+#endif
   /// Copy one symlink target into walk scratch. The fixed volume metadata page
   /// remains reusable because the resolver owns the copied bytes afterwards.
   private func copyTarget(
@@ -430,22 +446,29 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     guard let base = output.baseAddress else { return nil }
     return Self.validTarget(UnsafeRawBufferPointer(start: base, count: count)) ? count : nil
   }
+#if !hasFeature(Embedded)
   /// Authenticate and return one symbolic link's exact relative target in one
   /// immutable snapshot. Media corruption, wrong kind and malformed padding or
-  /// components are all failure, never a partial target.
+  /// components are all failure, never a partial target. Hosted-only because
+  /// the returned array allocates; kernel composition uses `readLinkBytes`.
   public func readLink(_ link: UInt64, in root: TrfsSnapshot) -> [UInt8]? {
     target(of: link, in: root)
   }
+#endif
   /// The caller resolves the authorized Node to its volume and local inode
-  /// first. Link targets cannot pop above that original capability.
-  public func resolve(
-    from node: UInt64, relative: [UInt8], followLinks: Bool, storage: TrfsWalkStorage,
-    in root: TrfsSnapshot
+  /// first; link targets cannot pop above that original capability. Resolve
+  /// one caller-owned relative byte path without heap storage. The
+  /// input remains borrowed for the call; the walk itself uses only the
+  /// caller-pinned `TrfsWalkStorage` and the volume scratch page.
+  public func resolveBytes(
+    from node: UInt64, relative: UnsafeRawBufferPointer, followLinks: Bool,
+    storage: TrfsWalkStorage, in root: TrfsSnapshot
   ) -> Walk {
     guard let (kind, _) = inode(node, root) else { return .damaged }
     if relative.isEmpty { return .found(node) }
     guard kind == .directory else { return .notDirectory }
-    return scopedLookup(node, relative, followLinks, storage: storage) { parent, name, targetOut in
+    return scopedLookupBytes(node, relative: relative, followLinks: followLinks, storage: storage) {
+      parent, name, targetOut in
       switch lookup(parent, nameBytes: name, in: root) {
       case .absent: return .missing
       case .damaged: return .damaged
@@ -457,6 +480,20 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
       }
     }
   }
+
+#if !hasFeature(Embedded)
+  /// Hosted compatibility wrapper for tests and user-space tools. Kernel
+  /// composition calls `resolveBytes` directly.
+  public func resolve(
+    from node: UInt64, relative: [UInt8], followLinks: Bool, storage: TrfsWalkStorage,
+    in root: TrfsSnapshot
+  ) -> Walk {
+    relative.withUnsafeBytes { bytes in
+      resolveBytes(
+        from: node, relative: bytes, followLinks: followLinks, storage: storage, in: root)
+    }
+  }
+#endif
   private mutating func appendPage(_ bytes: UnsafeRawBufferPointer) -> TrfsSnapshot? {
     guard bytes.count == 4096 else { return nil }
     guard next < io.blocks else {
@@ -522,7 +559,8 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// Publish target, inode and name together. Targets may be dangling.
   public mutating func createSymlink(_ parent: UInt64, name: [UInt8], target: [UInt8]) -> UInt64? {
     beginMutation()
-    guard let a = writable, Self.validLinkTarget(target),
+    guard let a = writable,
+      target.withUnsafeBytes({ Self.validLinkTargetBytes($0) }),
       lookup(parent, name: name, in: a.head) == .absent
     else { return nil }
     clear()
