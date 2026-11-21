@@ -39,6 +39,18 @@ uint64_t tarwin_aarch64_sve_vector_length(void);
 uint64_t tarwin_aarch64_sve_save(uint64_t storage, uint64_t count);
 uint64_t tarwin_aarch64_sve_restore(uint64_t storage, uint64_t count);
 
+/* Lazy SME copies. SVCR carries only architectural SM/ZA bits. Streaming
+ * z/p storage is 64 + 32*svl + 16*(svl/8) bytes; ZA/ZT storage is
+ * 128 + svl*svl bytes. Valid only after machine-wide SME2 evidence and the
+ * mode/control evidence documented beside the assembly primitives. */
+uint64_t tarwin_aarch64_sme_svcr_read(void);
+uint64_t tarwin_aarch64_sme_svcr_write(uint64_t value);
+uint64_t tarwin_aarch64_streaming_sve_vector_length(void);
+uint64_t tarwin_aarch64_streaming_sve_save(uint64_t storage, uint64_t count);
+uint64_t tarwin_aarch64_streaming_sve_restore(uint64_t storage, uint64_t count);
+uint64_t tarwin_aarch64_sme_za_save(uint64_t storage, uint64_t count);
+uint64_t tarwin_aarch64_sme_za_restore(uint64_t storage, uint64_t count);
+
 /* Expected-fault user copies and their exact fixup-boundary symbols. */
 uint64_t tarwin_aarch64_ldtr8(uint64_t address, uint64_t out);
 uint64_t tarwin_aarch64_sttr8(uint64_t address, uint64_t value);

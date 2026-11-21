@@ -74,6 +74,126 @@ public enum ArmSVEStateLayout {
   }
 }
 
+/// Architectural SVCR state. Only SM (bit 0) and ZA (bit 1) are defined for
+/// the SME2 profile Tarwin exposes; every other bit is outside the exact
+/// per-thread state and is rejected rather than normalized.
+public struct ArmSMEStatusControl: OptionSet, Sendable {
+  public let rawValue: UInt64
+  public init(rawValue: UInt64) { self.rawValue = rawValue }
+
+  public static let streamingMode = Self(rawValue: 1)
+  public static let za = Self(rawValue: 2)
+  public static let architecturalMask = Self(rawValue: 3)
+
+  public static func exactly(_ rawValue: UInt64) -> Self? {
+    rawValue & ~Self.architecturalMask.rawValue == 0 ? Self(rawValue: rawValue) : nil
+  }
+}
+
+/// Dynamic storage layout for streaming-mode z/p state. The layout matches
+/// the non-streaming SVE image except that it has no FFR: Tarwin exposes SME2
+/// with SMCR.FA64 disabled, so FFR is not architectural streaming-mode state.
+public enum ArmStreamingSVEStateLayout {
+  public static let vectorLengthOffset = 0
+  public static let reservedOffset = 8
+  public static let headerBytes = 64
+  public static let z0Offset = 64
+  public static let alignment = 16
+
+  public static func zBytes(vectorLengthBytes bytes: UInt64) -> UInt64? {
+    ArmSVEStateLayout.zBytes(vectorLengthBytes: bytes)
+  }
+
+  public static func predicateBytes(vectorLengthBytes bytes: UInt64) -> UInt64? {
+    ArmSVEStateLayout.predicateBytes(vectorLengthBytes: bytes)
+  }
+
+  public static func predicatesOffset(vectorLengthBytes bytes: UInt64) -> Int? {
+    ArmSVEStateLayout.predicatesOffset(vectorLengthBytes: bytes)
+  }
+
+  /// Complete image bytes: `64 + 32*svl + 16*(svl/8)`.
+  public static func size(vectorLengthBytes bytes: UInt64) -> Int? {
+    guard let predicates = predicatesOffset(vectorLengthBytes: bytes),
+      let predicateBytes = predicateBytes(vectorLengthBytes: bytes),
+      predicateBytes <= UInt64(Int.max / 16)
+    else { return nil }
+    let allPredicates = predicateBytes * 16
+    guard allPredicates <= UInt64(Int.max - predicates) else { return nil }
+    return predicates + Int(allPredicates)
+  }
+
+  public static func validStorage(address: UInt64, count: Int, vectorLengthBytes bytes: UInt64) -> Bool {
+    guard address != 0, address & UInt64(alignment - 1) == 0,
+      let size = size(vectorLengthBytes: bytes)
+    else { return false }
+    return count >= size
+  }
+}
+
+/// Dynamic storage layout for the SME ZA matrix and SME2 ZT0 lookup table.
+/// Byte zero carries the streaming vector length in bytes, bytes 8...63 are
+/// reserved zero, ZA begins at byte 64, and the fixed 64-byte ZT0 image
+/// follows the square matrix. The complete size is `128 + svl*svl` bytes.
+public enum ArmSMEZAStateLayout {
+  public static let vectorLengthOffset = 0
+  public static let reservedOffset = 8
+  public static let headerBytes = 64
+  public static let zaOffset = 64
+  public static let zt0Bytes = 64
+  public static let alignment = 16
+
+  public static func zaBytes(vectorLengthBytes bytes: UInt64) -> UInt64? {
+    guard ArmSVEStateLayout.validVectorLengthBytes(bytes) else { return nil }
+    return bytes * bytes
+  }
+
+  public static func zt0Offset(vectorLengthBytes bytes: UInt64) -> Int? {
+    guard let zaBytes = zaBytes(vectorLengthBytes: bytes),
+      zaBytes <= UInt64(Int.max) - UInt64(zaOffset)
+    else { return nil }
+    return zaOffset + Int(zaBytes)
+  }
+
+  public static func size(vectorLengthBytes bytes: UInt64) -> Int? {
+    guard let zt0 = zt0Offset(vectorLengthBytes: bytes),
+      zt0 <= Int.max - zt0Bytes
+    else { return nil }
+    return zt0 + zt0Bytes
+  }
+
+  public static func validStorage(address: UInt64, count: Int, vectorLengthBytes bytes: UInt64) -> Bool {
+    guard address != 0, address & UInt64(alignment - 1) == 0,
+      let size = size(vectorLengthBytes: bytes)
+    else { return false }
+    return count >= size
+  }
+}
+
+/// SMCR control bits beyond the length field. Tarwin exposes SME2's ZT0
+/// state and deliberately does not expose streaming FA64: leaving FA64 clear
+/// makes the streaming mode z/p register file exact without an FFR component.
+public enum ArmSMEStreamingControl {
+  public static let fa64Mask: UInt64 = UInt64(1) << 31
+  public static let ezt0Mask: UInt64 = UInt64(1) << 30
+
+  public static func fa64Enabled(_ smcr: UInt64) -> Bool { smcr & fa64Mask != 0 }
+  public static func zt0Enabled(_ smcr: UInt64) -> Bool { smcr & ezt0Mask != 0 }
+
+  /// Construct Tarwin's SME2 SMCR value for one machine-wide streaming
+  /// length. All unrelated implementation bits are preserved exactly, ZT0 is
+  /// enabled because it is saved as SME2 lazy state, and FA64 is forced off as
+  /// the documented streaming-state boundary.
+  public static func tarwinSMCRValue(
+    current: UInt64, vectorLengthBits bits: UInt16, maximumImplementedBits: UInt16
+  ) -> UInt64? {
+    guard let lengthValue = armSMCREL2Value(
+      current: current, vectorLengthBits: bits, maximumImplementedBits: maximumImplementedBits)
+    else { return nil }
+    return (lengthValue | ezt0Mask) & ~fa64Mask
+  }
+}
+
 #if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_extern(c, "tarwin_aarch64_sve_vector_length")
   private func readSVEVectorLength() -> UInt64
@@ -114,5 +234,93 @@ public enum ArmSVEStateLayout {
       address: storage, count: count, vectorLengthBytes: vectorLength)
     else { return false }
     return sveRestore(storage, UInt64(count)) == 1
+  }
+
+  @_extern(c, "tarwin_aarch64_sme_svcr_read")
+  private func readSMEStatusControlRaw() -> UInt64
+
+  @_extern(c, "tarwin_aarch64_sme_svcr_write")
+  private func writeSMEStatusControlRaw(_ value: UInt64) -> UInt64
+
+  @_extern(c, "tarwin_aarch64_streaming_sve_vector_length")
+  private func readStreamingSVEVectorLength() -> UInt64
+
+  @_extern(c, "tarwin_aarch64_streaming_sve_save")
+  private func streamingSVESave(_ storage: UInt64, _ count: UInt64) -> UInt64
+
+  @_extern(c, "tarwin_aarch64_streaming_sve_restore")
+  private func streamingSVERestore(_ storage: UInt64, _ count: UInt64) -> UInt64
+
+  @_extern(c, "tarwin_aarch64_sme_za_save")
+  private func smeZASave(_ storage: UInt64, _ count: UInt64) -> UInt64
+
+  @_extern(c, "tarwin_aarch64_sme_za_restore")
+  private func smeZARestore(_ storage: UInt64, _ count: UInt64) -> UInt64
+
+  /// Read the live architectural SVCR value. Valid only after machine-wide
+  /// SME evidence. Unknown upper bits are preserved for the caller to reject;
+  /// this helper does not invent a mode transition.
+  @unsafe public func armSMEReadStatusControlRaw() -> UInt64 {
+    readSMEStatusControlRaw()
+  }
+
+  /// Publish exactly SM/ZA in SVCR. Any other bit is refusal without a write.
+  /// The caller must already have saved any outgoing ZA/ZT and streaming lane
+  /// state that the transition could destroy. After this publication it must
+  /// restore incoming ZA/ZT state before any streaming z/p image, because an
+  /// SM transition can change the architectural vector lane.
+  @unsafe public func armSMEWriteStatusControl(_ value: ArmSMEStatusControl) -> Bool {
+    guard ArmSMEStatusControl.exactly(value.rawValue) != nil else { return false }
+    return writeSMEStatusControlRaw(value.rawValue) == 1
+  }
+
+  /// Current streaming scalable-vector length in bytes. Valid only after
+  /// machine-wide SME evidence; the value is architectural evidence even when
+  /// the lane is not presently in streaming mode.
+  @unsafe public func armStreamingSVEVectorLengthBytes() -> UInt64 {
+    readStreamingSVEVectorLength()
+  }
+
+  /// Save live streaming-mode z0...z31 and p0...p15 state. The assembly
+  /// refuses the call unless PSTATE.SM is active and SMCR.FA64 is clear, so an
+  /// FFR-bearing or non-streaming lane can never be mislabeled as this image.
+  @unsafe public func saveArmStreamingSVEState(storage: UInt64, count: Int) -> Bool {
+    let vectorLength = armStreamingSVEVectorLengthBytes()
+    guard ArmStreamingSVEStateLayout.validStorage(
+      address: storage, count: count, vectorLengthBytes: vectorLength)
+    else { return false }
+    return streamingSVESave(storage, UInt64(count)) == 1
+  }
+
+  /// Restore one streaming z/p image after the incoming thread's SVCR.SM bit
+  /// has been published. Length and reserved-header mismatches are refusal,
+  /// never truncation.
+  @unsafe public func restoreArmStreamingSVEState(storage: UInt64, count: Int) -> Bool {
+    let vectorLength = armStreamingSVEVectorLengthBytes()
+    guard ArmStreamingSVEStateLayout.validStorage(
+      address: storage, count: count, vectorLengthBytes: vectorLength)
+    else { return false }
+    return streamingSVERestore(storage, UInt64(count)) == 1
+  }
+
+  /// Save live ZA and ZT0 state. The assembly refuses unless PSTATE.ZA is
+  /// active and SMCR.EZT0 exposes ZT0; inactive ZA has no matrix state to copy.
+  @unsafe public func saveArmSMEZAState(storage: UInt64, count: Int) -> Bool {
+    let vectorLength = armStreamingSVEVectorLengthBytes()
+    guard ArmSMEZAStateLayout.validStorage(
+      address: storage, count: count, vectorLengthBytes: vectorLength)
+    else { return false }
+    return smeZASave(storage, UInt64(count)) == 1
+  }
+
+  /// Restore one ZA/ZT0 image after the incoming thread's SVCR.ZA bit has
+  /// been published. If publication newly enabled ZA, the architecture's
+  /// zero-filled matrix is completely overwritten by this exact image.
+  @unsafe public func restoreArmSMEZAState(storage: UInt64, count: Int) -> Bool {
+    let vectorLength = armStreamingSVEVectorLengthBytes()
+    guard ArmSMEZAStateLayout.validStorage(
+      address: storage, count: count, vectorLengthBytes: vectorLength)
+    else { return false }
+    return smeZARestore(storage, UInt64(count)) == 1
   }
 #endif
