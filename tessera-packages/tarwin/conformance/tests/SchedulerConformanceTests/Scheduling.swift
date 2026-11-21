@@ -44,6 +44,12 @@ private func key(
   #expect(reservationPpb(0, 1, 1) == 0)
   #expect(reservationPpb(2, 2, 1) == 0)
   #expect(reservationPpb(1, 2, 1) == 500_000_000)
+  // The relative deadline is independent ordering evidence: section 12.3
+  // does not impose the constrained-deadline shortcut deadline <= period.
+  // Utilization remains budget/period even when the deadline crosses later
+  // releases, while a budget that cannot fit in one period is impossible.
+  #expect(reservationPpb(1, 2, 3) == 500_000_000)
+  #expect(reservationPpb(3, 2, 4) == 0)
   // One full core is 1e9 ppb; admission stops at exactly 90 percent.
   #expect(canAdmit(900_000_000, 0, 1_000_000_000, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
   #expect(!canAdmit(900_000_001, 0, 1_000_000_000, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
