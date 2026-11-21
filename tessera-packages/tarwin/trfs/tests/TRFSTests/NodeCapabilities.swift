@@ -5,15 +5,20 @@ import XCTest
 
 private let blank4096 = Data(repeating: 0, count: 4096)
 private final class NamespaceDisk: TrfsMedia {
-  let blocks: UInt64 = 64
-  var data = Array(repeating: blank4096, count: 64)
+  let blocks: UInt64
+  var data: [Data]
+  var failWrites = false
+  init(blocks: Int = 64) {
+    self.blocks = UInt64(blocks)
+    self.data = Array(repeating: blank4096, count: blocks)
+  }
   func read(_ block: UInt64, into dst: UnsafeMutableRawBufferPointer) -> Bool {
     guard block < blocks, dst.count == 4096 else { return false }
     data[Int(block)].copyBytes(to: dst)
     return true
   }
   func write(_ block: UInt64, from src: UnsafeRawBufferPointer) -> Bool {
-    guard block < blocks, src.count == 4096 else { return false }
+    guard !failWrites, block < blocks, src.count == 4096 else { return false }
     data[Int(block)] = Data(src)
     return true
   }
@@ -459,6 +464,63 @@ final class NodeCapabilityTests: XCTestCase {
     XCTAssertNil(namespace.allocateFile(
       in: &volume, file: writer, offset: .max, length: 0,
       options: TrfsAllocateOptions.zeroRange, limit: 100, mergePage: merge))
+  }
+
+  func testCapacityExhaustionIsNoSpaceAndMediaFailureIsNotMisclassified() throws {
+    let disk = NamespaceDisk(blocks: 5)
+    var volume = TrfsVolume(media: disk, scratch: scratch)!
+    let namespace = TrfsNamespace(volume: 0x5150, mount: 7)!
+    XCTAssertTrue(volume.formatBlank())
+    let rootNode = try root(namespace, volume)
+    let fileNode = try namespace.create(
+      in: &volume, directory: rootNode, name: bytes("file"), kind: .file, rights: .max
+    ).get()
+    let committed = try XCTUnwrap(volume.snapshot)
+
+    XCTAssertEqual(
+      namespace.create(
+        in: &volume, directory: rootNode, name: bytes("another"), kind: .file, rights: .max),
+      .failure(.noSpace))
+    XCTAssertEqual(volume.lastFailure, .spaceExhausted)
+    XCTAssertEqual(volume.snapshot, committed)
+    XCTAssertEqual(
+      namespace.lookup(in: volume, base: rootNode, path: bytes("another"), rights: .max),
+      .failure(.notFound))
+
+    let file = try namespace.openFile(
+      in: &volume, node: fileNode, mode: TrfsOpenMode.read | TrfsOpenMode.write,
+      isUnmapped: { _ in true }).get()
+    XCTAssertEqual(
+      [33].withUnsafeBytes {
+        namespace.writeFile(
+          in: &volume, file: file, offset: 0, bytes: $0, mergePage: merge, limit: 4096)
+      },
+      .failure(.noSpace))
+    XCTAssertEqual(volume.snapshot, committed)
+    _ = file
+
+    // A media refusal is not reshaped into NoSpace merely because it happens
+    // during publication; callers can distinguish capacity from I/O failure.
+    let mediaDisk = NamespaceDisk()
+    let mediaScratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+    defer { mediaScratch.deallocate() }
+    var mediaVolume = TrfsVolume(media: mediaDisk, scratch: mediaScratch)!
+    let mediaNamespace = TrfsNamespace(volume: 0x5151, mount: 7)!
+    XCTAssertTrue(mediaVolume.formatBlank())
+    mediaDisk.failWrites = true
+    let mediaRoot = try root(mediaNamespace, mediaVolume)
+    XCTAssertEqual(
+      mediaNamespace.create(
+        in: &mediaVolume, directory: mediaRoot, name: bytes("io"), kind: .file, rights: .max),
+      .failure(.operationFailed))
+    XCTAssertEqual(mediaVolume.lastFailure, .media)
+
+    mediaDisk.failWrites = false
+    XCTAssertNoThrow(
+      try mediaNamespace.create(
+        in: &mediaVolume, directory: mediaRoot, name: bytes("retry"), kind: .file, rights: .max
+      ).get())
+    XCTAssertNil(mediaVolume.lastFailure)
   }
 
   func testDirectoryRenameIsAtomicAndCannotCreateACycle() throws {

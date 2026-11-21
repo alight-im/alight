@@ -654,6 +654,18 @@ final class SnapshotVolumeTests: XCTestCase {
     XCTAssertFalse(Data([33]).withUnsafeBytes { v.writePage(id, index: .max, bytes: $0) })
     XCTAssertFalse(Data([33]).withUnsafeBytes { v.writePage(id, index: 0, bytes: $0) })
     XCTAssertEqual(v.snapshot, before)
+
+    // Growing an empty file needs only the inode publication. Once that last
+    // append-only sector is consumed, the resize itself reports capacity
+    // exhaustion rather than a generic publication failure.
+    let tiny = Disk(Array(repeating: zero, count: 5))
+    var small = TrfsVolume(media: tiny, scratch: scratch)!
+    XCTAssertTrue(small.formatBlank())
+    let smallFile = try XCTUnwrap(small.create(1, name: a, kind: .file))
+    XCTAssertEqual(small.resize(smallFile, to: 1, limit: 4096, isUnmapped: { _ in true }), .ok)
+    XCTAssertEqual(
+      small.resize(smallFile, to: 2, limit: 4096, isUnmapped: { _ in true }), .noSpace)
+    XCTAssertEqual(small.lastFailure, .spaceExhausted)
   }
 
   func testRecursiveDirectoryRemovalPublishesOneCompleteWhiteoutSet() throws {

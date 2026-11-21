@@ -37,6 +37,9 @@ public enum TrfsFileData {
       let size = volume.length(file, in: root)
     else { return nil }
     if bytes.isEmpty { return 0 }
+    // Publication-failure classification belongs to this attempted mutation,
+    // even if a read-modify-write merge fails before its first copy-on-write page.
+    volume.beginMutation()
     // UInt64.max is File.write's append position. The mount owner serializes
     // this whole call, so reading EOF here is the atomic append reservation;
     // no independent file-position state exists or is needed.
@@ -119,6 +122,7 @@ public enum TrfsFileData {
       let root = volume.snapshot, let size = volume.length(file, in: root)
     else { return false }
     if length == 0 { return true }
+    volume.beginMutation()
     let end = offset + length
     if options == 0 {
       let first = offset / 4096
