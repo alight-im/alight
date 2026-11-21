@@ -20,6 +20,7 @@ final class UserCopyGateTests: XCTestCase {
         userRange: user, userAddress: 0x2000,
         kernelRange: kernel, kernelAddress: 0x1_0000_0100,
         byteCount: 32,
+        maskInterrupts: { true },
         openAccess: {
           events.append("open")
           let prior = accessOpen
@@ -33,7 +34,7 @@ final class UserCopyGateTests: XCTestCase {
         closeAccess: { prior in
           events.append("close")
           accessOpen = prior
-        })
+        }, restoreInterrupts: { _ in })
       XCTAssertEqual(outcome, .copied)
       XCTAssertEqual(events, ["open", "copy-inside", "close"])
       XCTAssertFalse(accessOpen)
@@ -44,6 +45,7 @@ final class UserCopyGateTests: XCTestCase {
         userRange: user, userAddress: 0x2000,
         kernelRange: kernel, kernelAddress: 0x1_0000_0100,
         byteCount: 1,
+        maskInterrupts: { true },
         openAccess: {
           events.append("open")
           let prior = accessOpen
@@ -54,7 +56,7 @@ final class UserCopyGateTests: XCTestCase {
         closeAccess: { prior in
           events.append("close")
           accessOpen = prior
-        })
+        }, restoreInterrupts: { _ in })
       XCTAssertEqual(nestedPrior, .copied)
       XCTAssertEqual(events, ["open", "close"])
       XCTAssertTrue(accessOpen, "closing must restore an already-open outer state")
@@ -69,6 +71,7 @@ final class UserCopyGateTests: XCTestCase {
         userRange: user, userAddress: 0x1000,
         kernelRange: kernel, kernelAddress: 0x1_0000_0000,
         byteCount: 8,
+        maskInterrupts: { true },
         openAccess: {
           accessOpen = true
           return false
@@ -77,7 +80,7 @@ final class UserCopyGateTests: XCTestCase {
         closeAccess: { prior in
           closeCount += 1
           accessOpen = prior
-        })
+        }, restoreInterrupts: { _ in })
       XCTAssertEqual(failedCopy, .copyFailed)
       XCTAssertEqual(closeCount, 1)
       XCTAssertFalse(accessOpen)
@@ -87,6 +90,7 @@ final class UserCopyGateTests: XCTestCase {
         userRange: user, userAddress: 0x1000,
         kernelRange: kernel, kernelAddress: 0x1_0000_0000,
         byteCount: 8,
+        maskInterrupts: { true },
         openAccess: { nil as Bool? },
         copyBytes: {
           copyRan = true
@@ -94,7 +98,7 @@ final class UserCopyGateTests: XCTestCase {
         },
         closeAccess: { (_: Bool) in
           XCTFail("no access token exists after a refused open")
-        })
+        }, restoreInterrupts: { _ in })
       XCTAssertEqual(failedOpen, .openFailed)
       XCTAssertFalse(copyRan)
 
@@ -102,9 +106,10 @@ final class UserCopyGateTests: XCTestCase {
         userRange: user, userAddress: 0x1000,
         kernelRange: kernel, kernelAddress: 0x1_0000_0000,
         byteCount: 8,
+        maskInterrupts: { true },
         openAccess: { false },
         copyBytes: { true },
-        closeAccess: { _ in })
+        closeAccess: { _ in }, restoreInterrupts: { _ in })
       XCTAssertEqual(reusable, .copied)
     }
   }
@@ -119,6 +124,7 @@ final class UserCopyGateTests: XCTestCase {
           userRange: userRange ?? user, userAddress: userAddress,
           kernelRange: kernelRange ?? kernel, kernelAddress: kernelAddress,
           byteCount: byteCount,
+          maskInterrupts: { true },
           openAccess: {
             XCTFail("invalid copy opened user access")
             return false
@@ -129,7 +135,7 @@ final class UserCopyGateTests: XCTestCase {
           },
           closeAccess: { _ in
             XCTFail("invalid copy closed access")
-          })
+          }, restoreInterrupts: { _ in })
       }
 
       XCTAssertEqual(
@@ -156,12 +162,13 @@ final class UserCopyGateTests: XCTestCase {
         userRange: user, userAddress: 0x7000,
         kernelRange: kernel, kernelAddress: 0x1_0000_7000,
         byteCount: 0x1000,
+        maskInterrupts: { true },
         openAccess: {
           opened = true
           return false
         },
         copyBytes: { true },
-        closeAccess: { _ in })
+        closeAccess: { _ in }, restoreInterrupts: { _ in })
       XCTAssertEqual(exactEnd, .copied)
       XCTAssertTrue(opened)
     }
@@ -173,6 +180,7 @@ final class UserCopyGateTests: XCTestCase {
         userRange: user, userAddress: UInt64.max,
         kernelRange: kernel, kernelAddress: UInt64.max,
         byteCount: 0,
+        maskInterrupts: { true },
         openAccess: {
           XCTFail("zero-length copy opened user access")
           return false
@@ -183,7 +191,7 @@ final class UserCopyGateTests: XCTestCase {
         },
         closeAccess: { _ in
           XCTFail("zero-length copy closed access")
-        })
+        }, restoreInterrupts: { _ in })
       XCTAssertEqual(outcome, .copied)
     }
   }
@@ -196,6 +204,7 @@ final class UserCopyGateTests: XCTestCase {
         userRange: user, userAddress: 0x2000,
         kernelRange: kernel, kernelAddress: 0x1_0000_0100,
         byteCount: 16,
+        maskInterrupts: { true },
         openAccess: {
           events.append("open-outer")
           return true
@@ -206,6 +215,7 @@ final class UserCopyGateTests: XCTestCase {
             userRange: user, userAddress: 0x2000,
             kernelRange: kernel, kernelAddress: 0x1_0000_0100,
             byteCount: 1,
+            maskInterrupts: { true },
             openAccess: {
               events.append("open-inner")
               return true
@@ -216,12 +226,12 @@ final class UserCopyGateTests: XCTestCase {
             },
             closeAccess: { _ in
               events.append("close-inner")
-            })
+            }, restoreInterrupts: { _ in })
           return true
         },
         closeAccess: { _ in
           events.append("close-outer")
-        })
+        }, restoreInterrupts: { _ in })
       XCTAssertEqual(outerOutcome, .copied)
       XCTAssertEqual(innerOutcome, .busy)
       XCTAssertEqual(events, ["open-outer", "copy-outer", "close-outer"])
@@ -230,10 +240,99 @@ final class UserCopyGateTests: XCTestCase {
         userRange: user, userAddress: 0x2000,
         kernelRange: kernel, kernelAddress: 0x1_0000_0100,
         byteCount: 1,
+        maskInterrupts: { true },
         openAccess: { true },
         copyBytes: { true },
-        closeAccess: { _ in })
+        closeAccess: { _ in }, restoreInterrupts: { _ in })
       XCTAssertEqual(reusable, .copied)
     }
   }
+
+  func testInterruptMaskingBracketsTheWholeWindowOnEveryPath() {
+    withGate { gate in
+      var events: [String] = []
+      var masked = false
+      func copy(
+        byteCount: UInt64, copyResult: Bool = true, openResult: Bool? = false,
+        userAddress: UInt64 = 0x2000
+      ) -> UserCopyOutcome {
+        gate.copy(
+          userRange: user, userAddress: userAddress,
+          kernelRange: kernel, kernelAddress: 0x1_0000_0100,
+          byteCount: byteCount,
+          maskInterrupts: {
+            events.append(masked ? "mask-nested" : "mask")
+            let prior = masked
+            masked = true
+            return prior
+          },
+          openAccess: {
+            events.append(masked ? "open-masked" : "open-unmasked")
+            return openResult
+          },
+          copyBytes: {
+            events.append(masked ? "copy-masked" : "copy-unmasked")
+            return copyResult
+          },
+          closeAccess: { _ in
+            events.append(masked ? "close-masked" : "close-unmasked")
+          },
+          restoreInterrupts: { prior in
+            events.append("restore")
+            masked = prior
+          })
+      }
+
+      XCTAssertEqual(copy(byteCount: 8, copyResult: false), .copyFailed)
+      XCTAssertEqual(
+        events, ["mask", "open-masked", "copy-masked", "close-masked", "restore"])
+      XCTAssertFalse(masked, "the prior unmasked state is restored, not forced on")
+
+      events = []
+      XCTAssertEqual(copy(byteCount: 8, openResult: nil), .openFailed)
+      XCTAssertEqual(events, ["mask", "open-masked", "restore"])
+
+      // An invalid range never touches interrupt state; a zero-length copy
+      // neither masks nor opens.
+      events = []
+      XCTAssertEqual(copy(byteCount: 0x9000, userAddress: 0x1000), .invalidRange)
+      XCTAssertEqual(copy(byteCount: 0), .copied)
+      XCTAssertEqual(events, [])
+
+      // A nested copy inside the window is rejected with interrupt state
+      // restored and the outer window undisturbed.
+      events = []
+      var innerOutcome: UserCopyOutcome?
+      let outer = gate.copy(
+        userRange: user, userAddress: 0x2000,
+        kernelRange: kernel, kernelAddress: 0x1_0000_0100,
+        byteCount: 8,
+        maskInterrupts: {
+          events.append("mask-outer")
+          masked = true
+          return false
+        },
+        openAccess: {
+          events.append("open-outer")
+          return false
+        },
+        copyBytes: {
+          innerOutcome = copy(byteCount: 1)
+          return true
+        },
+        closeAccess: { _ in
+          events.append(masked ? "close-outer-masked" : "close-outer-unmasked")
+        },
+        restoreInterrupts: { _ in
+          events.append("restore-outer")
+          masked = false
+        })
+      XCTAssertEqual(outer, .copied)
+      XCTAssertEqual(innerOutcome, .busy)
+      XCTAssertEqual(
+        events,
+        ["mask-outer", "open-outer", "mask-nested", "restore", "close-outer-masked", "restore-outer"])
+    }
+  }
 }
+
