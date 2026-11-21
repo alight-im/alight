@@ -69,4 +69,6 @@ and production snapshot restore are not established.
 
 **Boot protocol:** Revision 1 handoff uses Appendix A.1 TBIB; producer train requires the 52-train acceptance check. Firmware handoff and cross-train soft reboot are not verified.
 
+**Android bridge:** Host-to-guest input on the app-bound window channel now has a canonical complete-evdev-update payload with keyboard, pointer, absolute-tablet and type-B multitouch constructors. Input ordering is strict and exactly-once: host send failure and guest injection backpressure retain the frame for retry, while replay, gaps, malformed partial updates and closed-window input are rejected. Compositor/Binder integration and a running Android image remain open.
+
 **Security:** No passthrough without isolated MMIO, nested DMA translation and guest interrupt routing. Unavailable protected-guest modes must be refused. Probe publication requires scoped authority and authenticated immutable code. No security claim for an unbooted configuration.

@@ -45,11 +45,18 @@ public struct GuestWindows {
     return true
   }
 
-  public mutating func input(_ record: [UInt8], deliver: (UInt64, [UInt8]) -> Bool) -> Bool {
+  public mutating func input(
+    _ record: [UInt8], deliver: (UInt64, AndroidInputBatch) -> Bool
+  ) -> Bool {
     guard !disconnected, let m = WindowMessage(record: record), m.operation == .input,
-      m.epoch == epoch, m.sequence > lastInput, windows.contains(m.window)
+      m.epoch == epoch, lastInput != .max, m.sequence == lastInput + 1,
+      windows.contains(m.window), let update = AndroidInputBatch(payload: m.payload)
     else { return false }
+    // The host input stream is ordered and exactly-once. Delivery backpressure
+    // therefore consumes no sequence position: the same frame is retried after
+    // the Android input service becomes ready.
+    guard deliver(m.window, update) else { return false }
     lastInput = m.sequence
-    return deliver(m.window, m.payload)
+    return true
   }
 }
