@@ -78,8 +78,8 @@ quiet-time policy across worker generations remains a composition concern.
    initial mapping stays on that path even under publication backpressure.
    TCP Fast Open adoption preserves the accepted prefix outside DSS space
    and maps an unaccepted SYN suffix as the first session flight. Empty-stream
-   close after a lost third ACK, mapping-spanning input, large TFO suffix
-   segmentation and early server TFO output remain open. MP_JOIN
+   close confirmation, mapping-spanning input, large TFO suffix segmentation
+   and early server TFO output are implemented and regression-tested. MP_JOIN
    handshakes validate HMAC both directions on active and passive sides;
    a missing or invalid active SYN/ACK proof schedules a retryable
    MPTCP-specific RST. Active joins wait for confirmation and retransmit
@@ -108,7 +108,8 @@ quiet-time policy across worker generations remains a composition concern.
    single-use PRF nonces on both sides and stable source-address IDs;
    the initial address has ID zero, ADD_ADDR uses the same local bindings,
    and exhaustion rejects new addresses. IDs remain reserved after
-   REMOVE_ADDR; peer address-ID tracking and removal handling remain open.
+   REMOVE_ADDR; peer address-ID withdrawal now arms path-validation probes,
+   cancels closure on fresh peer activity and closes truly dead paths.
    Lower-level listeners with custom join policy must supply their
    own nonce and address-ID discipline. A backpressured
    mapping arms a retry deadline; if its unpublished slice no longer fits
@@ -116,35 +117,40 @@ quiet-time policy across worker generations remains a composition concern.
    DATA_FIN for later assignment. DSS option space is reserved inside the
    path MTU. When a zero
    window blocks unscheduled session data, one mapped byte enters TCP's
-   persist machinery and is retransmitted until the window opens. Probing
-   and resegmenting an already-published multi-byte mapping remain open.
-   Joined subflows inherit the MP_CAPABLE checksum decision in both
+   persist machinery and is retransmitted until the window opens. A published
+   multi-byte mapping keeps its immutable DSS length while the probe carries
+   only the first byte, and unpublished mappings resegment to the smaller
+   writable allowance. Joined subflows inherit the MP_CAPABLE checksum decision in both
    directions. Multi-subflow checksum
    failure now closes the affected subflow with a TCP RST carrying MP_FAIL
    at the exact failing DSN. A checksum failure stops further payload on
    that subflow and discards buffered connection-level data from the failed
    DSN onward. Missing or unexpected mapping checksums cause a retryable
    MPTCP-specific TCP reset and reinjection on surviving subflows.
-   Checksum validation still assumes each mapping is contained
-   in one segment; mapping-spanning reassembly remains open.
+   Mapping-spanning checksum input is reassembled in subflow sequence
+   order, including out-of-order fragments, before validation.
    A valid inbound MP_FASTCLOSE terminates the endpoint and schedules
    retryable TCP resets on the remaining subflows; outbound fast close uses
    option R with a retryable MP_FASTCLOSE RST on each active subflow.
    Pending session control output arms a retry deadline when egress is full.
-   A sole subflow now requests checksum fallback with an MP_FAIL ACK carrying
-   the exact failing DSN. Remaining: MP_FAIL retransmission and the rest of
-   the single-subflow infinite-mapping exchange, including reverse-direction
-   MP_FAIL handling. An unconfirmed joined subflow, or initial subflow
+   A sole subflow requests checksum fallback with an MP_FAIL ACK carrying
+   the exact failing DSN, retransmits it with backoff until the reverse
+   MP_FAIL arrives, answers unsolicited peer MP_FAIL in reverse, and completes
+   the connection-wide infinite-mapping fallback exchange. An unconfirmed joined subflow, or initial subflow
    after any join, whose data is acknowledged without DSS is removed from
    scheduling and closed with a retryable middlebox-interference MP_TCPRST.
-9. RACK-TLP is integrated, but timestamp freshness is not tracked when
-   feeding AccECN feedback (conservative: feedback on pure duplicate ACKs is
-   ignored). Prague alpha may lag on dupack-heavy loss patterns.
+9. ~~AccECN feedback freshness~~ FIXED. RACK-TLP is integrated, and
+   RFC 7323 timestamp echoes distinguish fresh duplicate acknowledgments
+   before Prague consumes CE feedback; superseded duplicates conservatively
+   do not shrink alpha.
 10. ~~No SYN-data / TCP Fast Open~~ FIXED. RFC 7413 wire handling,
     passive and active promotion/fallback behavior, composition-owned key
     rotation, exact remote cookie caching, endpoint option 20 and
-    pre-handshake mutation rules are implemented and tested. Packetdrill
-    conformance remains absent. Loopback now exists as a driverless
+    pre-handshake mutation rules are implemented and tested. A deterministic
+    packetdrill-notation harness now covers core open/close, loss recovery,
+    SACK, timestamps, zero-window probes and AccECN/L4S wire markings;
+    importing the unmodified upstream corpus remains future conformance work.
+    Loopback now exists as a driverless
     `NetInterface` kind whose worker transmit path is the same bounded
     departure-time/fair-queue bridge shape as a ring-backed interface;
     due frames reinject in the serialized pass and future departures form
