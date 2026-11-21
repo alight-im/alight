@@ -249,6 +249,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "objects.core", suite: "objects-ipc", package: "tarwin-object",
     filter: "TarwinObjectTests", relatedCases: objectCases),
   HostSuiteEntry(
+    "objects.coverage", suite: "objects-ipc", package: "tarwin-object",
+    filter: "ObjectCoverageTests", relatedCases: ["objects.types-rights-signals"]),
+  HostSuiteEntry(
     "ipc.core", suite: "objects-ipc", package: "tarwin-ipc",
     filter: "TarwinIPCTests", relatedCases: ipcCases),
   HostSuiteEntry(
