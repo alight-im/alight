@@ -174,6 +174,30 @@ public enum TarwinDiagnostic: Sendable {
   }
 }
 
+/// Parse exactly one canonical twelve-byte `TARWIN-<AREA><NNNN>` code without
+/// accepting prefix matches, trailing bytes, unknown areas or numbers outside
+/// the section 35 catalogue.
+public func parseTarwinDiagnosticCode(
+  length: UInt64, byte: (UInt64) -> UInt8
+) -> TarwinDiagnostic? {
+  guard length == 12 else { return nil }
+  var index: UInt64 = 0
+  while index < 7 {
+    guard byte(index) == TarwinDiagnostic.unexpectedKernelFault.codeByte(index) else { return nil }
+    index += 1
+  }
+  guard let area = TarwinDiagnosticArea(rawValue: byte(7)) else { return nil }
+  var number: UInt16 = 0
+  index = 8
+  while index < 12 {
+    let digit = byte(index)
+    guard digit >= 48 && digit <= 57 else { return nil }
+    number = number * 10 + UInt16(digit - 48)
+    index += 1
+  }
+  return tarwinDiagnostic(area: area, number: number)
+}
+
 public func tarwinDiagnostic(
   area: TarwinDiagnosticArea, number: UInt16
 ) -> TarwinDiagnostic? {

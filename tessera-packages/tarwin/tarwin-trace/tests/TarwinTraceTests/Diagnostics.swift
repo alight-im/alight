@@ -47,6 +47,22 @@ func diagnosticCatalogueIsExactAndRoundTrips() {
 }
 
 @Test
+func diagnosticParserAcceptsOnlyExactCatalogueSpellings() {
+  let valid = Array("TARWIN-P0003".utf8)
+  #expect(
+    parseTarwinDiagnosticCode(length: UInt64(valid.count), byte: { valid[Int($0)] })
+      == .kernelMemoryCorruption)
+  #expect(
+    parseTarwinDiagnosticCode(length: UInt64(valid.count - 1), byte: { valid[Int($0)] }) == nil)
+  #expect(
+    parseTarwinDiagnosticCode(length: UInt64(valid.count + 1), byte: { valid[Int($0)] }) == nil)
+  for spelling in ["TARWIN-X0001", "TARWIN-P0008", "TARWIN-P000a"] {
+    let bytes = Array(spelling.utf8)
+    #expect(parseTarwinDiagnosticCode(length: UInt64(bytes.count), byte: { bytes[Int($0)] }) == nil)
+  }
+}
+
+@Test
 func diagnosticsUseTheirOwningLogCategories() {
   #expect(TarwinDiagnostic.writableExecutableMapping.logCategory == .security)
   #expect(TarwinDiagnostic.slotTriesExhausted.logCategory == .boot)
