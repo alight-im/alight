@@ -41,9 +41,22 @@ public enum ArmTlbiRangeOp: UInt8, Equatable, Sendable {
   case rvale1is = 6
 }
 
+/// True when `va` is a canonical address of Tarwin's fixed 48-bit non-LPA2
+/// stage-one input halves. Lower-half addresses have bits [63:48] zero;
+/// upper-half TTBR1 addresses have them all one. The architected TLBI field
+/// sign-extends bit 55, so a canonical high-half encoding is required for
+/// kernel direct-map invalidation and the noncanonical hole must fail closed.
+public func armStage1NonLPA2CanonicalAddress(_ va: UInt64) -> Bool {
+  let lowMask = (UInt64(1) << 48) - 1
+  let high = va & ~lowMask
+  return high == 0 || high == ~lowMask
+}
+
 /// TLBI register operand: ASID in bits [63:48], VA[55:12] in bits [43:0].
 /// TTL stays zero — a level hint is an optimization, never correctness.
-/// vmalle1is carries no operand at all.
+/// vmalle1is carries no operand at all. The input address is the canonical
+/// non-LPA2 form above; high bits outside the architectural field are not
+/// simply shifted into the ASID field.
 public func armTlbiOperand(_ op: ArmTlbiOp, va: UInt64, asid: UInt16) -> UInt64? {
   switch op {
   case .vmalle1is:
@@ -52,8 +65,8 @@ public func armTlbiOperand(_ op: ArmTlbiOp, va: UInt64, asid: UInt16) -> UInt64?
     guard va == 0 else { return nil }
     return UInt64(asid) << 48
   case .vae1is, .vale1is:
-    guard va < (UInt64(1) << 56), va & 16383 == 0 else { return nil }
-    return (UInt64(asid) << 48) | (va >> 12)
+    guard armStage1NonLPA2CanonicalAddress(va), va & 16383 == 0 else { return nil }
+    return (UInt64(asid) << 48) | ((va >> 12) & ((UInt64(1) << 44) - 1))
   }
 }
 
