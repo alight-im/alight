@@ -1110,6 +1110,108 @@ private func withMemorySpace(
   }
 }
 
+@Test func cloneSharedCompressedBlockSwapsOutForEveryOwner() {
+  withMemorySpace { space in
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 4)
+    var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 2)
+    let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+    let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+    let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+    let secondScratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+    defer {
+      keyMemory.deallocate()
+      nonceMemory.deallocate()
+      scratchMemory.deallocate()
+      secondScratchMemory.deallocate()
+    }
+    for i in 0..<32 { keyMemory[i] = UInt8(i &+ 11) }
+    let keyBuffer = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+    let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+    let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+    let secondScratch = UnsafeMutableBufferPointer(start: secondScratchMemory, count: 4096)
+    guard let swapKey = BootSwapKey(key: keyBuffer) else {
+      Issue.record("key")
+      return
+    }
+
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { compressedSlotBuffer in
+        swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+          guard var pool = CompressedSegment(
+            identity: 43, storage: poolStorage, slots: compressedSlotBuffer)
+          else {
+            Issue.record("pool")
+            return
+          }
+          var ledger = SwapLedger(slots: swapSlotBuffer)
+          guard let object = space.create(kind: .anonymous, pages: 1) else {
+            Issue.record("create")
+            return
+          }
+          let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+          defer { inputMemory.deallocate() }
+          for i in 0..<4096 { inputMemory[i] = 0x73 }
+          let written = space.write(
+            object, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 4096))
+          #expect(written)
+          var table = TestTable()
+          let compressed = space.compressPage(
+            object, page: 0, tagged: false, scratch: scratch, pool: &pool, table: &table)
+          #expect(compressed)
+          guard let clone = space.clone(object, compressedPool: &pool, swapLedger: &ledger) else {
+            Issue.record("clone")
+            return
+          }
+
+          var swapImage = [UInt8](repeating: 0, count: 4096)
+          let migrated = swapImage.withUnsafeMutableBufferPointer { image in
+            space.swapOutCompressedPage(
+              object, page: 0, ledger: &ledger, key: swapKey, pool: &pool,
+              compressedScratch: scratch, swapOutput: { _ in image }, nonceScratch: nonceScratch)
+          }
+          #expect(migrated)
+          #expect(pool.usedBytes == 0)
+          #expect(space.pageSwapped(object, page: 0) == true)
+          #expect(space.pageSwapped(clone, page: 0) == true)
+          #expect(space.pageCompressed(object, page: 0) == false)
+          #expect(space.pageCompressed(clone, page: 0) == false)
+
+          // Restoring one owner retires only its reference: the clone still
+          // owns the same encrypted publication and can restore it later.
+          let originalRestored = swapImage.withUnsafeBufferPointer { image in
+            space.swapInPage(
+              object, page: 0, ledger: &ledger, key: swapKey,
+              swapInput: UnsafeRawBufferPointer(image),
+              frameScratch: scratch, compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          }
+          #expect(originalRestored)
+          #expect(space.pageSwapped(object, page: 0) == false)
+          #expect(space.pageSwapped(clone, page: 0) == true)
+          let originalDestroyed = space.destroy(object, compressedPool: &pool, swapLedger: &ledger)
+          #expect(originalDestroyed)
+          #expect(space.pageSwapped(clone, page: 0) == true)
+
+          let cloneRestored = swapImage.withUnsafeBufferPointer { image in
+            space.swapInPage(
+              clone, page: 0, ledger: &ledger, key: swapKey,
+              swapInput: UnsafeRawBufferPointer(image),
+              frameScratch: scratch, compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          }
+          #expect(cloneRestored)
+          var byte: UInt8 = 0
+          let readBack = withUnsafeMutableBytes(of: &byte) {
+            space.read(clone, offset: 0, into: $0)
+          }
+          #expect(readBack && byte == 0x73)
+          let cloneDestroyed = space.destroy(clone, compressedPool: &pool, swapLedger: &ledger)
+          #expect(cloneDestroyed)
+        }
+      }
+    }
+  }
+}
+
 @Test func objectLevelZstdRecompressionConvertsReferences() {
   withMemorySpace { space in
     var compressedBytes = [UInt8](repeating: 0, count: 4096)
@@ -2816,12 +2918,13 @@ private func withMemorySpace(
         }
         #expect(swapCandidate.page == 0)
 
-        // Clone-shared compressed blocks are not private, so not swappable.
+        // Clone-shared compressed blocks remain swappable: the exact owner
+        // index retargets every reference to one shared encrypted swap slot.
         guard let clone = space.clone(object, compressedPool: &pool) else {
           Issue.record("clone")
           return
         }
-        #expect(space.swapCandidate(pool: pool, coldThreshold: 255) == nil)
+        #expect(space.swapCandidate(pool: pool, coldThreshold: 255) != nil)
         let destroyedClone = space.destroy(clone, compressedPool: &pool)
         #expect(destroyedClone)
         #expect(space.swapCandidate(pool: pool, coldThreshold: 255) != nil)

@@ -73,17 +73,17 @@ import Testing
             #expect(memoryIndex.lastCompressedCandidateVisits == 1)
 
             // Copy-on-write clones explicitly retain a second compressed-block
-            // reference in the same exact-block hash chain. A shared block is
-            // not private, so the fixed pool candidate scan rejects it before
-            // any owner lookup; zstd recompression still resolves one owner
-            // with one exact hash probe.
+            // reference in the same exact-block hash chain. The shared block
+            // remains a legitimate swap candidate because migration retargets
+            // every owner; zstd recompression likewise resolves one owner with
+            // one exact hash probe.
             guard let clone = space.clone(handles[0], compressedPool: &pool) else {
               Issue.record("clone")
               return
             }
             #expect(memoryIndex.compressedEntryCount == 2)
-            #expect(space.swapCandidate(pool: pool, coldThreshold: 255) == nil)
-            #expect(memoryIndex.lastCompressedCandidateVisits == 0)
+            #expect(space.swapCandidate(pool: pool, coldThreshold: 255) != nil)
+            #expect(memoryIndex.lastCompressedCandidateVisits == 1)
             #expect(space.zstdRecompressionCandidate(pool: pool, coldThreshold: 255) != nil)
             #expect(memoryIndex.lastCompressedCandidateVisits == 1)
 
@@ -119,6 +119,115 @@ import Testing
             for object in handles {
               let destroyed = space.destroy(object, compressedPool: &pool)
               #expect(destroyed)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Test func sharedCompressedSwapOutCostFollowsExactOwnerCountAtScale() {
+  let objectCount = 40
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: objectCount)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: objectCount)
+  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 4)
+  var memoryIndex = MemoryObjectSpaceIndex()
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: 4 * 4096, alignment: 4096)
+  defer { backing.deallocate() }
+
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageSlots.withUnsafeMutableBufferPointer { pages in
+        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 4 * 4096)
+        guard let space = MemoryObjectSpace(
+          objects: objects, entries: entries, pages: pages, bytes: bytes,
+          index: &memoryIndex, pageCapacity: 1, pageSize: 4096)
+        else {
+          Issue.record("space")
+          return
+        }
+
+        var compressedBytes = [UInt8](repeating: 0, count: 4096)
+        var compressedSlots = [CompressedSlot](repeating: CompressedSlot(), count: 4)
+        var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 1)
+        compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+          compressedSlots.withUnsafeMutableBufferPointer { compressedSlotBuffer in
+            swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+              guard var pool = CompressedSegment(
+                identity: 154, storage: poolStorage, slots: compressedSlotBuffer)
+              else {
+                Issue.record("compressed pool")
+                return
+              }
+              var ledger = SwapLedger(slots: swapSlotBuffer)
+              guard let parent = space.create(kind: .anonymous, pages: 1) else {
+                Issue.record("parent")
+                return
+              }
+              let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+              let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+              let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+              let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+              defer {
+                inputMemory.deallocate()
+                scratchMemory.deallocate()
+                keyMemory.deallocate()
+                nonceMemory.deallocate()
+              }
+              for i in 0..<4096 { inputMemory[i] = 0x5d }
+              for i in 0..<32 { keyMemory[i] = UInt8(i &+ 3) }
+              let input = UnsafeRawBufferPointer(start: inputMemory, count: 4096)
+              let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+              let keyBuffer = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+              let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+              guard let key = BootSwapKey(key: keyBuffer) else {
+                Issue.record("swap key")
+                return
+              }
+              let parentWritten = space.write(parent, offset: 0, from: input)
+              #expect(parentWritten)
+              var table = TestTable()
+              let parentCompressed = space.compressPage(
+                parent, page: 0, tagged: false, scratch: scratch, pool: &pool, table: &table)
+              #expect(parentCompressed)
+
+              var clones: [MemoryObjectHandle] = []
+              for _ in 0..<31 {
+                guard let clone = space.clone(parent, compressedPool: &pool, swapLedger: &ledger) else {
+                  Issue.record("clone")
+                  return
+                }
+                clones.append(clone)
+              }
+              #expect(memoryIndex.compressedEntryCount == 32)
+
+              var swapImage = [UInt8](repeating: 0, count: 4096)
+              let migrated = swapImage.withUnsafeMutableBufferPointer { image in
+                space.swapOutCompressedPage(
+                  parent, page: 0, ledger: &ledger, key: key, pool: &pool,
+                  compressedScratch: scratch, swapOutput: { _ in image }, nonceScratch: nonceScratch)
+              }
+              #expect(migrated)
+              #expect(memoryIndex.compressedEntryCount == 0)
+              #expect(memoryIndex.lastSwapOutCompressedOwners == 32)
+              // One validation pass plus one serialized retargeting pass over
+              // exactly the block's 32-owner chain; unrelated resident history
+              // and compressed-pool capacity are never visited.
+              #expect(memoryIndex.lastSwapOutCompressedOwnerVisits == 64)
+              let parentSwapped = space.pageSwapped(parent, page: 0)
+              #expect(parentSwapped == true)
+              for clone in clones {
+                let cloneSwapped = space.pageSwapped(clone, page: 0)
+                #expect(cloneSwapped == true)
+              }
+
+              let parentDestroyed = space.destroy(parent, compressedPool: &pool, swapLedger: &ledger)
+              #expect(parentDestroyed)
+              for clone in clones {
+                let cloneDestroyed = space.destroy(clone, compressedPool: &pool, swapLedger: &ledger)
+                #expect(cloneDestroyed)
+              }
             }
           }
         }
