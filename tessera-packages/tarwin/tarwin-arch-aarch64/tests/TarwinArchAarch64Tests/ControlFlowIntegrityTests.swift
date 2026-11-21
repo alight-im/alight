@@ -41,7 +41,7 @@ import Testing
   words.withUnsafeBufferPointer { nonzero in
     #expect(ArmKernelPACKeyLayout.keyMaterialIsNonzero(nonzero))
   }
-  var short = [UInt64](repeating: 1, count: 9)
+  let short = [UInt64](repeating: 1, count: 9)
   short.withUnsafeBufferPointer { slice in
     #expect(!ArmKernelPACKeyLayout.keyMaterialIsNonzero(slice))
   }
@@ -87,7 +87,7 @@ import Testing
 }
 
 @Test func keyDerivationRejectsZeroSeedAndShortStorage() {
-  var zero = [UInt64](repeating: 0, count: 8)
+  let zero = [UInt64](repeating: 0, count: 8)
   var out = [UInt64](repeating: 0, count: 10)
   zero.withUnsafeBufferPointer { seed in
     let ok = out.withUnsafeMutableBufferPointer { target in
@@ -97,7 +97,7 @@ import Testing
     #expect(out == [UInt64](repeating: 0, count: 10))
   }
 
-  var seed = [UInt64](repeating: 1, count: 8)
+  let seed = [UInt64](repeating: 1, count: 8)
   seed.withUnsafeBufferPointer { buffer in
     var short = [UInt64](repeating: 0, count: 9)
     let ok = short.withUnsafeMutableBufferPointer { target in
@@ -105,7 +105,7 @@ import Testing
     }
     #expect(!ok)
 
-    var shortSeed = [UInt64](repeating: 1, count: 7)
+    let shortSeed = [UInt64](repeating: 1, count: 7)
     shortSeed.withUnsafeBufferPointer { truncated in
       let wrong = out.withUnsafeMutableBufferPointer { target in
         ArmKernelPACKeyDerivation.derive(seed: truncated, into: target)
@@ -116,15 +116,26 @@ import Testing
 }
 
 @Test func derivationInputPairsCoverEverySeedWord() {
-  #expect(ArmKernelPACKeyDerivation.separationConstants.count == 10)
-  #expect(ArmKernelPACKeyDerivation.inputPairs.count == 10)
-  #expect(Set(ArmKernelPACKeyDerivation.separationConstants).count == 10)
-  #expect(!ArmKernelPACKeyDerivation.separationConstants.contains(0))
+  #expect(ArmKernelPACKeyDerivation.outputWordCount == 10)
+  var constants = Set<UInt64>()
   var covered = Set<Int>()
-  for (a, b) in ArmKernelPACKeyDerivation.inputPairs {
-    #expect(a >= 0 && a < 8 && b >= 0 && b < 8 && a != b)
-    covered.insert(a)
-    covered.insert(b)
+  for index in 0..<ArmKernelPACKeyDerivation.outputWordCount {
+    let constant = ArmKernelPACKeyDerivation.separationConstant(at: index)
+    let pair = ArmKernelPACKeyDerivation.inputPair(at: index)
+    #expect(constant != nil)
+    #expect(pair != nil)
+    if let constant {
+      #expect(constant != 0)
+      constants.insert(constant)
+    }
+    if let (a, b) = pair {
+      #expect(a >= 0 && a < 8 && b >= 0 && b < 8 && a != b)
+      covered.insert(a)
+      covered.insert(b)
+    }
   }
+  #expect(constants.count == ArmKernelPACKeyDerivation.outputWordCount)
   #expect(covered.count == 8)
+  #expect(ArmKernelPACKeyDerivation.separationConstant(at: ArmKernelPACKeyDerivation.outputWordCount) == nil)
+  #expect(ArmKernelPACKeyDerivation.inputPair(at: ArmKernelPACKeyDerivation.outputWordCount) == nil)
 }

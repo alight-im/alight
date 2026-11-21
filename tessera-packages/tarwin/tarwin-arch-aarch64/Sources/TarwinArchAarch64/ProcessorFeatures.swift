@@ -98,9 +98,14 @@ public struct ArmProcessorFeatures {
     // FPAC is encoded independently in each pointer-authentication field.
     // FPACCOMBINE includes the architected fault-on-corruption behavior;
     // PAuth_LR is a separate later feature and is not treated as evidence.
-    for (index, shift) in [(4, 4), (4, 8), (5, 12)] {
+    func fpacFieldHasFaulting(_ index: Int, _ shift: Int) -> Bool {
       let value = field(index, shift)
-      if value == 4 || value == 5 { optional.insert(.fpac) }
+      return value == 4 || value == 5
+    }
+    if fpacFieldHasFaulting(4, 4) || fpacFieldHasFaulting(4, 8)
+      || fpacFieldHasFaulting(5, 12)
+    {
+      optional.insert(.fpac)
     }
     if panField == 3 { optional.insert(.epan) }
     if gicField == 3 { optional.insert(.gicv4_1) }
