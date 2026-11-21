@@ -175,6 +175,11 @@ final class PortSubmissionTests: XCTestCase {
   func testRingMappingInitializesExactHeaderAndEndpoints() {
     let count: UInt32 = 64
     let stride: UInt32 = 64
+    let wideBytes = Int(RingFormat.records) + 2 * Int(count) * 128
+    let wide = UnsafeMutableRawBufferPointer.allocate(byteCount: wideBytes, alignment: 4096)
+    defer { wide.deallocate() }
+    XCTAssertNil(RingMapping(initializing: wide, count: count, stride: 128))
+
     let bytes = Int(RingFormat.records) + 2 * Int(count) * Int(stride)
     let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 4096)
     defer { raw.deallocate() }
