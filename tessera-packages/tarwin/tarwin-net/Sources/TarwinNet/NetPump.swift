@@ -280,6 +280,12 @@ public final class NetPump {
   /// multipath state can appear at connect, disappear at fallback and end
   /// at a terminal state; rearm is the single synchronization point.
   private var connectionMultipathTokens: [UInt64: UInt32] = [:]
+  /// Connections whose kernel-owned output last reached egress and was
+  /// refused. They are retried once per serialized pass; inbox/timer events
+  /// and bridge departure wakeups already provide the pass boundaries, so
+  /// this set does not fabricate a spinning timer while a tunnel or ring
+  /// remains full.
+  private var egressRetry: Set<UInt64> = []
   private struct SessionKeyPair: Hashable {
     let localKey: UInt64, peerKey: UInt64
   }
@@ -318,6 +324,7 @@ public final class NetPump {
       multipathTokens.release(token)
     }
     pendingJoinSessions.removeValue(forKey: id)
+    egressRetry.remove(id)
     pacers[id] = nil
     background.remove(id)
     states[id] = nil
@@ -364,7 +371,7 @@ public final class NetPump {
     let state = table.withConnection(id) {
       (
         deadline: $0.nextDeadline, rate: $0.pacingBytesPerSecond, tcpState: $0.state,
-        multipathKey: $0.multipathLocalKey
+        multipathKey: $0.multipathLocalKey, outputRetry: $0.outputEgressBackpressured
       )
     }
     if let state {
@@ -373,6 +380,7 @@ public final class NetPump {
       syncConnectionMultipathToken(id, state: nil, key: nil)
     }
     if let state { pacers[id]?.setRate(state.rate) }
+    if state?.outputRetry == true { egressRetry.insert(id) } else { egressRetry.remove(id) }
     if let current = state?.tcpState, let previous = states[id], previous != current {
       transitions.append((id, previous, current))
       states[id] = current
@@ -412,6 +420,19 @@ public final class NetPump {
     } else {
       timers.disarm(id)
     }
+  }
+
+  /// Retry connections whose accepted output last reached a full transmit
+  /// path. Each pass attempts them once; publication state in rearm removes
+  /// connections that are now inhibited for ordinary transport reasons.
+  @discardableResult
+  public func serviceEgressRetry(at now: UInt64, publish: (NetEgress) -> Bool) -> Int {
+    var serviced = 0
+    for id in egressRetry.sorted() {
+      guard pump(id, at: now, publish: publish) || table.withConnection(id, { _ in true }) != nil else { continue }
+      serviced += 1
+    }
+    return serviced
   }
 
   /// The earliest deadline across all connections — the runtime's next
@@ -558,7 +579,7 @@ public final class NetPump {
     guard let ctx = egressContext(id) else { return 0 }
     defer { rearm(id) }
     return table.withConnection(id) { conn in
-      conn.write(bytes, at: now) { wire in
+      conn.writeBuffered(bytes, at: now) { wire in
         self.emitPacket(id, now, ctx.flow, ctx.background, wire, publish, tcpSegmentSize: ctx.tcpSegmentSize)
       }
     } ?? 0

@@ -136,6 +136,8 @@ final class TcpAccEcnTests: XCTestCase {
 
   func testCeFeedbackShrinksPragueWindow() {
     var c = pragueOpened()
+    // Congestion-law growth is under test, not Nagle admission inhibition.
+    c.corkSmallWrites = false
     _ = c.pump(at: 2) { _ in true }
     // Grow the window with clean acknowledgments first.
     var sent = 0

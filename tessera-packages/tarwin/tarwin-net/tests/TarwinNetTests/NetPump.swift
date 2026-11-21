@@ -58,6 +58,21 @@ final class NetPumpTests: XCTestCase {
     XCTAssertEqual(second.notBefore, 20 + UInt64(first.bytes.count))
   }
 
+  func testBackpressuredAcceptedOutputRetriesAtPassBoundary() {
+    let pump = NetPump(capacity: 4)
+    let id = pump.add(connection())!
+    established(pump, id)
+    _ = pump.pump(id, at: 2) { _ in true }  // settle the handshake ACK first
+    XCTAssertEqual(pump.write(id, [1, 2, 3][...], at: 3) { _ in false }, 3)
+    // Acceptance owns the bytes even though the transmit path refused them;
+    // the retry boundary must publish them once space returns.
+    XCTAssertEqual(pump.serviceEgressRetry(at: 4) { _ in false }, 1)
+    let sink = BoxSink()
+    _ = pump.serviceEgressRetry(at: 5) { e in sink.publish(e) }
+    let payloads = sink.packets.compactMap { tcpSegment($0.bytes)?.payload }.filter { !$0.isEmpty }
+    XCTAssertEqual(payloads.map(Array.init), [[1, 2, 3]])
+  }
+
   func testTimerExpiryPumpsDueConnection() {
     let pump = NetPump(capacity: 4)
     let id = pump.add(connection())!

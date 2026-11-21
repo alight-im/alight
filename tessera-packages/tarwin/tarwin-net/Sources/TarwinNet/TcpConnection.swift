@@ -225,6 +225,10 @@ public struct TcpConnection: ~Copyable {
   private var ackRetryPending = false
   private var rto: UInt64 = 1_000_000_000, srtt: UInt64?, rttvar: UInt64 = 0
   private var deferred: DeferredSend?, persist: PersistTimer?
+  /// The last output-drain publication attempt reached egress and was refused.
+  /// This is distinct from Nagle/congestion inhibition: composition must retry
+  /// the already accepted bytes when transmit space returns.
+  private(set) var outputEgressBackpressured = false
   private var crossed: TcpPeerSyn?
   private var output: ArraySlice<UInt8> = [], corkUntil: UInt64?
   private var fastOpenStart: TcpFastOpenStart = .disabled
@@ -616,8 +620,14 @@ public struct TcpConnection: ~Copyable {
       deferred == nil, !retransmitNeeded
     else { return 0 }
     let payload = tcpSegmentationActive ? tcpSegmentationPayloadLimit : outputLimit
-    return max(0, min(sendAllowance, payload, sendBufferRemaining))
+    return nagleEmission(max(0, min(sendAllowance, payload, sendBufferRemaining)))
   }
+  /// Bytes a buffered endpoint write can accept into kernel ownership right
+  /// now. Unlike `writableBytes` this is not a one-shot transmission size:
+  /// Nagle or congestion may keep already accepted bytes in `output`, while
+  /// the application-facing send buffer can continue to admit memory up to
+  /// its configured occupancy budget.
+  var bufferedWritableBytes: Int { outputRoom }
   /// One byte can be retained for a zero-window probe without publishing
   /// it yet. The ordinary persist timer owns subsequent retransmissions.
   var canQueuePersistByte: Bool {
@@ -1938,7 +1948,7 @@ public struct TcpConnection: ~Copyable {
       bytesSent += 1
       return 1
     }
-    let n = min(sendAllowance, payload, bytes.count, sendBufferRemaining)
+    let n = nagleEmission(min(sendAllowance, payload, bytes.count, sendBufferRemaining))
     guard n > 0 else { return 0 }
     if tcpSegmentationActive, n > outputLimit {
       guard startTsoBatch(Array(bytes.prefix(n)), at: now, emit: emit) else { return 0 }
@@ -1949,6 +1959,32 @@ public struct TcpConnection: ~Copyable {
     bytesSent += UInt64(n)
     return n
   }
+
+  /// Endpoint-facing buffered write. Acceptance means the kernel owns the
+  /// prefix independent of immediate wire emission; RFC 9293 small-segment
+  /// avoidance may hold it in `output` behind unacknowledged payload. This
+  /// is deliberately separate from `write`, whose exact one-shot emission
+  /// contract MPTCP uses to preserve DSS mapping boundaries.
+  public mutating func writeBuffered(
+    _ bytes: ArraySlice<UInt8>, at now: UInt64, emit: ([UInt8]) -> Bool
+  ) -> Int {
+    // Session subflows assign DSS mappings to the exact sequence span a
+    // one-shot write publishes. They must never mix with arbitrarily
+    // resegmented buffered output. A negotiation that already fell back to
+    // plain TCP has no such boundary and uses the ordinary buffered path.
+    if mpJoin != nil || mpJoinPassive != nil || mpExternalMappings || mpSendIdsn != 0
+      || (multipathOutcome != nil && multipathOutcome != .fallback)
+    {
+      return write(bytes, at: now, emit: emit)
+    }
+    guard outputStateAllowed, !writeShut, stamp(now) else { return 0 }
+    let n = min(bytes.count, outputRoom)
+    guard n > 0 else { return 0 }
+    enqueueOutput(bytes.prefix(n), flags: 0, at: now)
+    _ = drainOutput(at: now, emit: emit)
+    return n
+  }
+
   public mutating func finish(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
     if !output.isEmpty {
       corkUntil = nil
@@ -2724,15 +2760,30 @@ public struct TcpConnection: ~Copyable {
   var sendAllowance: Int {
     max(0, min(peerWindow, congestionBytes) - congestionInflight)
   }
+  /// RFC 9293's small-segment avoidance (the Nagle algorithm) as an
+  /// emission rule: while any payload byte remains unacknowledged, fresh
+  /// output is emitted only in whole effective-MSS segments. A writer can
+  /// always start a small first flight when nothing is outstanding, and
+  /// TCP_NODELAY (`corkSmallWrites == false`) disables the inhibition.
+  /// Bytes that fail this test stay kernel-owned in `output`; they are not
+  /// rejected back to the endpoint after acceptance.
+  private var hasUnacknowledgedPayload: Bool {
+    flights.contains { !$0.data.isEmpty }
+  }
+  private func nagleEmission(_ bytes: Int) -> Int {
+    guard bytes > 0, corkSmallWrites, hasUnacknowledgedPayload else { return bytes }
+    let segment = outputLimit
+    guard segment > 0 else { return 0 }
+    return bytes - bytes % segment
+  }
   var outputRoom: Int {
-    // Once publication starts, drain this backing store before extending it.
     // SendBuffer is a payload-occupancy budget, so already staged bytes count
-    // once and only the remaining budget admits fresh application bytes.
-    let emissionLimit = tcpSegmentationActive ? tcpSegmentationPayloadLimit : outputLimit
-    let mechanical = joinCanSend && !mpJoinRejectPending && !multipathProtocolResetPending
-      && emptyCloseProof == nil && output.startIndex == 0
-      ? max(0, emissionLimit - output.count) : 0
-    return min(mechanical, sendBufferRemaining)
+    // once and only the remaining budget admits fresh application bytes. An
+    // ArraySlice can append after a nonzero start index, and keeping partially
+    // drained output does not duplicate occupancy: output and flights are
+    // disjoint ownership stages, both counted in sendBufferedBytes.
+    joinCanSend && !mpJoinRejectPending && !multipathProtocolResetPending
+      && emptyCloseProof == nil && outputStateAllowed && !writeShut ? sendBufferRemaining : 0
   }
   /// Called only at send commit under the stream lock. No transport callback
   /// runs while the client's completion port is locked.
@@ -2751,7 +2802,16 @@ public struct TcpConnection: ~Copyable {
   }
   private mutating func consumeOutput(_ count: Int) {
     output.removeFirst(count)
-    if output.isEmpty { output = [] }
+    if output.isEmpty {
+      output = []
+    } else if output.startIndex >= 4096 && output.startIndex >= output.count {
+      // ArraySlice removal does not release the backing prefix. Now that the
+      // endpoint send buffer can hold a long Nagle backlog, compact at the
+      // half-drained point; the geometric trigger keeps the copy amortized
+      // rather than turning every segment into an O(buffer) move.
+      let compacted = Array(output)
+      output = compacted[...]
+    }
     corkUntil = nil
   }
   /// Frame one retransmission within the current MTU and option budget. A
@@ -2769,6 +2829,51 @@ public struct TcpConnection: ~Copyable {
     var flags = f.flags
     if count < f.data.count { flags &= ~1 }
     return (flags, Array(f.data.prefix(count)))
+  }
+
+  /// Drain kernel-owned output as wire transmissions permit. Returning false
+  /// means nothing new published; accepted bytes can remain buffered by Nagle,
+  /// congestion, the peer window or egress backpressure.
+  @discardableResult
+  private mutating func drainOutput(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
+    outputEgressBackpressured = false
+    guard deferred == nil, let first = output.first, now >= (corkUntil ?? 0) else { return false }
+    if peerWindow == 0 {
+      deferred = .byte(first)
+      consumeOutput(1)
+      updatePersist(now)
+      return false
+    }
+    // Pipeline: drain as much of the backing store as the lesser of the
+    // peer and congestion windows admits. Without segmentation offload
+    // each flight is one segment. With TSO the first publication may be
+    // one superframe, but startTsoBatch still installs MSS-granular
+    // flights underneath it, preserving loss and acknowledgment behavior.
+    let payload = max(1, outputLimit)
+    var progressed = false
+    while !output.isEmpty {
+      let tsoLimit = tcpSegmentationActive ? tcpSegmentationPayloadLimit : payload
+      let allowance = min(sendAllowance, tsoLimit)
+      let n = nagleEmission(min(allowance, output.count))
+      guard n > 0 else { break }
+      if tcpSegmentationActive, n > payload {
+        guard startTsoBatch(Array(output.prefix(n)), at: now, emit: emit) else {
+          outputEgressBackpressured = true
+          return progressed
+        }
+        consumeOutput(n)
+        progressed = true
+        continue
+      }
+      let ordinary = min(n, payload)
+      guard ordinary > 0, start(0x18, Array(output.prefix(ordinary)), now, emit) else {
+        outputEgressBackpressured = true
+        return progressed
+      }
+      consumeOutput(ordinary)
+      progressed = true
+    }
+    return progressed
   }
 
   /// Called at incoming events, writable-device notifications and timer expiry.
@@ -3026,42 +3131,7 @@ public struct TcpConnection: ~Copyable {
       ackPending = false
       return true
     }
-    if deferred == nil, let first = output.first, now >= (corkUntil ?? 0) {
-      if peerWindow == 0 {
-        deferred = .byte(first)
-        consumeOutput(1)
-        updatePersist(now)
-      } else {
-        // Pipeline: drain as much of the backing store as the lesser of the
-        // peer and congestion windows admits. Without segmentation offload
-        // each flight is one segment. With TSO the first publication may be
-        // one superframe, but startTsoBatch still installs MSS-granular
-        // flights underneath it, preserving loss and acknowledgment behavior.
-        let payload = max(1, outputLimit)
-        var progressed = false
-        while !output.isEmpty {
-          let tsoLimit = tcpSegmentationActive ? tcpSegmentationPayloadLimit : payload
-          let allowance = min(sendAllowance, tsoLimit)
-          let n = min(allowance, output.count)
-          guard n > 0 else { break }
-          if tcpSegmentationActive, n > payload {
-            guard startTsoBatch(Array(output.prefix(n)), at: now, emit: emit) else {
-              return progressed
-            }
-            consumeOutput(n)
-            progressed = true
-            continue
-          }
-          let ordinary = min(n, payload)
-          guard ordinary > 0, start(0x18, Array(output.prefix(ordinary)), now, emit) else {
-            return progressed
-          }
-          consumeOutput(ordinary)
-          progressed = true
-        }
-        if progressed { return true }
-      }
-    }
+    if drainOutput(at: now, emit: emit) { return true }
     if writeShut, output.isEmpty, flights.isEmpty, deferred == nil,
       state == .established || state == .closeWait
     {
