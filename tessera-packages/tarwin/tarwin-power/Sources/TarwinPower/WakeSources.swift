@@ -121,6 +121,12 @@ public struct WakeSourceSlot {
   /// Intrusive owner hash chain used by process teardown. The chain contains
   /// only live registrations; unrelated empty slots are never visited.
   fileprivate var ownerPrevious: Int = -1, ownerNext: Int = -1
+  /// The suspend token for which platform wake hardware is armed, or zero
+  /// while disarmed. A process teardown during that suspend interval is
+  /// deferred until the platform disarm succeeds; retiring the registration
+  /// earlier would make its own pending wake impossible to validate.
+  fileprivate var armedToken: UInt64 = 0
+  fileprivate var dropAfterDisarm = false
   public init() {}
 }
 
@@ -153,7 +159,8 @@ public struct WakeSourceRegistry: ~Copyable {
     for i in 0..<slots.count {
       guard slots[i].generation == 0, slots[i].nextFree == 0, slots[i].source == nil,
         slots[i].activePrevious == -1, slots[i].activeNext == -1,
-        slots[i].ownerPrevious == -1, slots[i].ownerNext == -1
+        slots[i].ownerPrevious == -1, slots[i].ownerNext == -1,
+        slots[i].armedToken == 0, !slots[i].dropAfterDisarm
       else { return nil }
     }
     for i in 0..<slots.count {
@@ -244,6 +251,8 @@ public struct WakeSourceRegistry: ~Copyable {
     unlinkActive(slot)
     unlinkOwner(slot, owner: slots[slot].source!.owner)
     slots[slot].source = nil
+    slots[slot].armedToken = 0
+    slots[slot].dropAfterDisarm = false
     if slots[slot].generation == UInt64.max {
       // A generation that cannot advance is retired permanently rather than
       // ever allowing an old interrupt or packet filter ID to alias.
@@ -295,14 +304,25 @@ public struct WakeSourceRegistry: ~Copyable {
     return 0
   }
 
+  /// Unregister a source while the machine is running. An armed source cannot
+  /// disappear immediately: its platform hardware may still be the wake that
+  /// resumes the machine, and the registration is needed to validate that
+  /// event. The caller therefore receives false and retries after resume;
+  /// mandatory process teardown uses the deferred path in `dropProcess`.
   public mutating func unregister(owner: UInt64, id: UInt64) -> Bool {
-    guard let slot = liveSlot(id), slots[slot].source?.owner == owner else { return false }
+    guard let slot = liveSlot(id), slots[slot].source?.owner == owner,
+      slots[slot].armedToken == 0
+    else { return false }
     retireSlot(slot)
     return true
   }
 
+  /// Enable or disable future arming. A currently armed registration is part
+  /// of the suspend contract and cannot be reconfigured until the platform is
+  /// disarmed during resume; the serialized power service defers that change.
   public mutating func setEnabled(owner: UInt64, id: UInt64, enabled: Bool) -> Bool {
-    guard let slot = liveSlot(id), var source = slots[slot].source, source.owner == owner
+    guard let slot = liveSlot(id), var source = slots[slot].source, source.owner == owner,
+      slots[slot].armedToken == 0
     else { return false }
     source.enabled = enabled
     slots[slot].source = source
@@ -331,14 +351,101 @@ public struct WakeSourceRegistry: ~Copyable {
   /// that owner's registrations plus colliding live registrations rather than
   /// every wake source in the machine. It is intentionally not the interrupt
   /// hot path; direct activation by an old ID fails as soon as each slot
-  /// generation advances.
+  /// generation advances. A registration already armed for the current suspend
+  /// cycle is the exception: it remains valid until platform disarm so its own
+  /// wake cannot be dropped while the machine depends on it, then retires.
   public mutating func dropProcess(_ owner: UInt64) {
     var slot = ownerBuckets[ownerBucket(owner)]
     while slot >= 0 {
       let next = slots[slot].ownerNext
-      if slots[slot].source?.owner == owner { retireSlot(slot) }
+      if slots[slot].source?.owner == owner {
+        if slots[slot].armedToken == 0 {
+          retireSlot(slot)
+        } else {
+          slots[slot].dropAfterDisarm = true
+        }
+      }
       slot = next
     }
+  }
+
+  /// Arm every enabled live registration for one admitted suspend token.
+  /// `scratch` is caller-pinned storage with at least `count` words and is
+  /// used only to roll back the armed prefix in reverse order if a platform
+  /// operation refuses. A false return from `arm` must mean that source was
+  /// left unarmed; rollback disarm is infallible because no system sleep effect
+  /// has happened yet. The registry must not be mutated from either callback.
+  /// Armed state is explicit so resume disarms exactly the sources that were
+  /// armed even if a registration is already pending process teardown.
+  public mutating func armForSleep(
+    token: UInt64, scratch: UnsafeMutableBufferPointer<UInt64>,
+    arm: (WakeSource, UInt64) -> Bool, disarm: (WakeSource, UInt64) -> Void
+  ) -> Bool {
+    guard token != 0, scratch.count >= count else { return false }
+    var armed = 0
+    var failed = false
+    var slot = activeHead
+    while slot >= 0 {
+      let current = slot
+      slot = slots[current].activeNext
+      guard !failed, let source = slots[current].source else { continue }
+      // A still-armed source means the previous suspend recovery has not
+      // drained. Treat it as an arming failure rather than silently entering
+      // another cycle with an untracked wake source.
+      guard slots[current].armedToken == 0 else {
+        failed = true
+        continue
+      }
+      guard source.enabled else { continue }
+      if arm(source, token) {
+        slots[current].armedToken = token
+        scratch[armed] = source.id
+        armed += 1
+      } else {
+        failed = true
+      }
+    }
+    guard !failed else {
+      while armed > 0 {
+        armed -= 1
+        guard let rollback = liveSlot(scratch[armed]), slots[rollback].armedToken == token,
+          let source = slots[rollback].source
+        else { continue }
+        disarm(source, token)
+        slots[rollback].armedToken = 0
+      }
+      return false
+    }
+    return true
+  }
+
+  /// Disarm exactly the registrations still marked for this suspend token.
+  /// A false platform result leaves that registration marked so the serialized
+  /// recovery path retries it rather than losing track of armed hardware; a
+  /// successful disarm also completes any process teardown deferred while the
+  /// machine was suspended. Registration order is not a power dependency and
+  /// the operations are independent, so no scratch storage is needed here.
+  public mutating func disarmForSleep(
+    token: UInt64, disarm: (WakeSource, UInt64) -> Bool
+  ) -> Bool {
+    var complete = true
+    var slot = activeHead
+    while slot >= 0 {
+      let current = slot
+      let next = slots[current].activeNext
+      if slots[current].armedToken == token, let source = slots[current].source {
+        if disarm(source, token) {
+          slots[current].armedToken = 0
+          if slots[current].dropAfterDisarm {
+            retireSlot(current)
+          }
+        } else {
+          complete = false
+        }
+      }
+      slot = next
+    }
+    return complete
   }
 
   /// Validate an interrupt, timer or exact packet bytes against a still live,
