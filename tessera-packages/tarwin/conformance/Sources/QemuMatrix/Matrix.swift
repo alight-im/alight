@@ -18,14 +18,12 @@ struct MatrixCase: Equatable {
 // the runner never converts a host unit test or a missing emulator into one.
 func matrixCases() -> [MatrixCase] {
   var rows: [MatrixCase] = []
-  for (arch, irq) in [("aarch64", true), ("x64", false), ("rv64", true)] {
+  for arch in ["aarch64", "x64", "rv64"] {
     rows.append(MatrixCase(arch: arch, key: "development.hv.stage-two", profile: "probe"))
     rows.append(MatrixCase(arch: arch, key: "development.memory.allocator", profile: "kernel"))
     rows.append(MatrixCase(arch: arch, key: "development.sched.boot-cpu", profile: "kernel"))
     rows.append(MatrixCase(arch: arch, key: "development.platform.console", profile: "kernel"))
-    if irq {
-      rows.append(MatrixCase(arch: arch, key: "development.hv.interrupt-timer", profile: "irq"))
-    }
+    rows.append(MatrixCase(arch: arch, key: "development.hv.interrupt-timer", profile: "irq"))
     rows.append(
       MatrixCase(
         arch: arch, key: "development.storage.trfs-intact-page", profile: "storage", fault: "none"))
