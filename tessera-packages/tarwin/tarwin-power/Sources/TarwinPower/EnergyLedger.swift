@@ -30,6 +30,37 @@ public struct EnergyAccount: Equatable {
 public struct EnergyCounter: Equatable {
   fileprivate let book: UInt64, generation: UInt64, slot: Int
 }
+
+/// One settled process-energy row in the power service's battery-usage view.
+/// `processSlot` is the object-table slot the kernel composition supplied to
+/// `openProcess`; the opaque account token remains proof of the generation.
+public struct EnergyAccountReport: Equatable {
+  public let account: EnergyAccount
+  public let processSlot: Int
+  public let usage: EnergyUsage
+
+  public init(account: EnergyAccount, processSlot: Int, usage: EnergyUsage) {
+    self.account = account
+    self.processSlot = processSlot
+    self.usage = usage
+  }
+}
+
+/// Counts from one battery-usage scan. An unavailable row is never silently
+/// treated as zero energy: the service can retry or surface the accounting
+/// gap instead of publishing a falsely low battery report.
+public struct EnergyAccountScan: Equatable {
+  public let activeAccounts: Int
+  public let sampledAccounts: Int
+  public let unavailableAccounts: Int
+
+  public init(activeAccounts: Int, sampledAccounts: Int, unavailableAccounts: Int) {
+    self.activeAccounts = activeAccounts
+    self.sampledAccounts = sampledAccounts
+    self.unavailableAccounts = unavailableAccounts
+  }
+}
+
 public struct EnergyAccountSlot {
   fileprivate var generation: UInt64 = 0, usage: EnergyUsage?
   /// Inverse fixed-storage indexes used by sampling and teardown. They keep
@@ -37,6 +68,9 @@ public struct EnergyAccountSlot {
   /// this process rather than to every CPU or driver slot in the machine.
   fileprivate var activeCPUs: Int = 0, activeCounters: Int = 0
   fileprivate var cpuHead: Int = -1
+  /// Intrusive open-account list. Battery usage reporting follows live process
+  /// accounts rather than scanning empty capacity or recycled account history.
+  fileprivate var activePrevious: Int = -1, activeNext: Int = -1
   public init() {}
 }
 public struct EnergyCPUSlot {
@@ -56,6 +90,8 @@ public struct EnergyLedger: ~Copyable {
   private let book: UInt64, accounts: UnsafeMutableBufferPointer<EnergyAccountSlot>
   private let cpus: UnsafeMutableBufferPointer<EnergyCPUSlot>,
     counters: UnsafeMutableBufferPointer<EnergyCounterSlot>
+  private var activeHead: Int = -1, activeTail: Int = -1
+  public private(set) var activeAccountCount: Int = 0
   public init?(
     id: UInt64, accounts: UnsafeMutableBufferPointer<EnergyAccountSlot>,
     cpus: UnsafeMutableBufferPointer<EnergyCPUSlot>,
@@ -66,6 +102,7 @@ public struct EnergyLedger: ~Copyable {
     where accounts[i].generation != 0 || accounts[i].usage != nil
       || accounts[i].activeCPUs != 0 || accounts[i].activeCounters != 0
       || accounts[i].cpuHead != -1
+      || accounts[i].activePrevious != -1 || accounts[i].activeNext != -1
     {
       return nil
     }
@@ -86,12 +123,43 @@ public struct EnergyLedger: ~Copyable {
       && accounts[a.slot].generation == a.generation
       && accounts[a.slot].usage != nil
   }
+  private mutating func linkAccount(_ slot: Int) {
+    accounts[slot].activePrevious = activeTail
+    accounts[slot].activeNext = -1
+    if activeTail >= 0 {
+      accounts[activeTail].activeNext = slot
+    } else {
+      activeHead = slot
+    }
+    activeTail = slot
+    activeAccountCount += 1
+  }
+
+  private mutating func unlinkAccount(_ slot: Int) {
+    let previous = accounts[slot].activePrevious
+    let next = accounts[slot].activeNext
+    if previous >= 0 {
+      accounts[previous].activeNext = next
+    } else {
+      activeHead = next
+    }
+    if next >= 0 {
+      accounts[next].activePrevious = previous
+    } else {
+      activeTail = previous
+    }
+    accounts[slot].activePrevious = -1
+    accounts[slot].activeNext = -1
+    activeAccountCount -= 1
+  }
+
   public mutating func openProcess(at slot: Int) -> EnergyAccount? {
     guard accounts.indices.contains(slot), accounts[slot].usage == nil,
       accounts[slot].generation != .max
     else { return nil }
     accounts[slot].generation += 1
     accounts[slot].usage = EnergyUsage()
+    linkAccount(slot)
     return EnergyAccount(book: book, generation: accounts[slot].generation, slot: slot)
   }
   private mutating func settle(_ i: Int, to now: UInt64) {
@@ -217,6 +285,39 @@ public struct EnergyLedger: ~Copyable {
     }
     return accounts[a.slot].usage
   }
+
+  /// Sample every open process account at one Boot-time instant for the power
+  /// service's battery-usage report. The open-account intrusive list keeps the
+  /// scan proportional to live processes; empty fixed slots and accounts already
+  /// closed after final export are never visited. Rows whose CPU accounting is
+  /// unavailable (for example because a CPU clock input regressed) are counted
+  /// rather than being republished as zero-energy work. `yield` is serialized
+  /// with the ledger and must not mutate it.
+  @discardableResult
+  public mutating func sampleActiveAccounts(
+    at now: UInt64, yield: (EnergyAccountReport) -> Void
+  ) -> EnergyAccountScan {
+    var active = 0
+    var sampled = 0
+    var unavailable = 0
+    var slot = activeHead
+    while slot >= 0 {
+      let current = slot
+      slot = accounts[current].activeNext
+      guard accounts[current].usage != nil else { continue }
+      active += 1
+      let account = EnergyAccount(
+        book: book, generation: accounts[current].generation, slot: current)
+      if let usage = sample(account, at: now) {
+        sampled += 1
+        yield(EnergyAccountReport(account: account, processSlot: current, usage: usage))
+      } else {
+        unavailable += 1
+      }
+    }
+    return EnergyAccountScan(
+      activeAccounts: active, sampledAccounts: sampled, unavailableAccounts: unavailable)
+  }
   /// Archive the returned summary before recycling the process slot. A live
   /// device binding or CPU interval prevents reuse even after process exit.
   /// The inverse counts make that proof direct rather than a scan of every
@@ -225,6 +326,7 @@ public struct EnergyLedger: ~Copyable {
     guard live(a), accounts[a.slot].activeCPUs == 0, accounts[a.slot].activeCounters == 0
     else { return nil }
     let u = accounts[a.slot].usage
+    unlinkAccount(a.slot)
     accounts[a.slot].usage = nil
     return u
   }

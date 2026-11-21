@@ -831,6 +831,19 @@ private func withThermalZones<Result>(
         }
         let reported = ledger.report(gpu, sequence: 1, cumulative: 150)
         #expect(reported)
+        // Battery usage reporting enumerates open process accounts without
+        // scanning capacity or closed history, and every row is settled at the
+        // same Boot-time instant before the power service publishes it.
+        var reportRows: [EnergyAccountReport] = []
+        let scan = ledger.sampleActiveAccounts(at: 500_000_000) { reportRows.append($0) }
+        #expect(scan.activeAccounts == 1)
+        #expect(scan.sampledAccounts == 1)
+        #expect(scan.unavailableAccounts == 0)
+        #expect(reportRows.count == 1)
+        #expect(reportRows.first?.processSlot == 0)
+        #expect(reportRows.first?.usage.runtimeNs == 500_000_000)
+        #expect(reportRows.first?.usage.cpu.microjoules == 500_000)
+        #expect(reportRows.first?.usage.gpu == 50)
         let finished = ledger.finish(gpu, sequence: 2, cumulative: 175)
         #expect(finished)
         let idled = ledger.switchCPU(0, at: 1_000_000_000, to: nil, frequencyHz: 0) { _, _ in
