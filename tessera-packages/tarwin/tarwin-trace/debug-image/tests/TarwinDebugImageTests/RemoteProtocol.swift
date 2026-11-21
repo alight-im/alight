@@ -28,7 +28,8 @@ private struct Machine {
 }
 
 private func runBytes(
-  _ bytes: [UInt8], _ machine: inout Machine, xml: [UInt8] = [], session: RemoteStop
+  _ bytes: [UInt8], _ machine: inout Machine, xml: [UInt8] = [], session: RemoteStop,
+  xmlByte: ((UInt64) -> UInt8?)? = nil
 ) -> (DebugPacketResult, [UInt8]) {
   var output: [UInt8] = []
   let result = handleDebugPacket(
@@ -70,7 +71,10 @@ private func runBytes(
       return machine.breakpointResult
     },
     targetXmlBytes: UInt64(xml.count),
-    targetXmlByte: { index in index < xml.count ? xml[Int(index)] : nil },
+    targetXmlByte: { index in
+      if let xmlByte { return xmlByte(index) }
+      return index < xml.count ? xml[Int(index)] : nil
+    },
     send: { output.append($0) })
   return (result, output)
 }
@@ -132,6 +136,23 @@ func remoteProtocolAdvertisesAndTransfersTheComposedTargetDescriptionInChunks() 
   #expect(result.0 == .replied && unpack(result.1) == "l")
   result = run("qXfer:features:read:target.xml:0,0", &machine, xml: xml, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "")
+}
+
+@Test
+func targetXmlReadFailureProducesAnEmptyPacketNeverATornPartialPacket() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  let xml = packetBytes("<target/>")
+  let session = stoppedSession()
+  var reads = 0
+  let result = runBytes(
+    packetBytes("qXfer:features:read:target.xml:0,8"), &machine, xml: xml, session: session,
+    xmlByte: { index in
+      reads += 1
+      return index == 2 ? nil : xml[Int(index)]
+    })
+  #expect(result.0 == .replied)
+  #expect(reads > 0)
+  #expect(result.1 == [36, 35, 48, 48])  // a complete empty reply, never "$m..."
 }
 
 @Test
