@@ -70,7 +70,9 @@ public struct KernelRandom: ~Copyable {
       for i in 0..<64 { buf[i] = bootSeed[i] }
       for i in 0..<32 { buf[64 + i] = hardware[i] }
       Self.suffix(.init(rebasing: buf[96...]), generation, policy)
-      return deriveSmallBlakeKey(context: "Tarwin 1.0 kernel random boot", material: .init(buf))
+      let derived = deriveSmallBlakeKey(context: "Tarwin 1.0 kernel random boot", material: .init(buf))
+      volatileZeroBytes(buf)
+      return derived
     }
     guard let cv else { return nil }
     stream = ChaChaStream(keyWords: Self.words(cv))
@@ -103,12 +105,15 @@ public struct KernelRandom: ~Copyable {
       stream.fill(.init(rebasing: buf[..<32]))
       for i in 0..<32 { buf[32 + i] = hardware[i] }
       Self.suffix(.init(rebasing: buf[64...]), generation, policy)
-      return deriveSmallBlakeKey(context: "Tarwin 1.0 kernel random reseed", material: .init(buf))
+      let derived = deriveSmallBlakeKey(context: "Tarwin 1.0 kernel random reseed", material: .init(buf))
+      volatileZeroBytes(buf)
+      return derived
     }
     guard let cv else {
       epoch = nil
       return false
     }
+    stream.erase()
     stream = ChaChaStream(keyWords: Self.words(cv))
     epoch = generation
     remainingBlocks = Self.blocksPerSample

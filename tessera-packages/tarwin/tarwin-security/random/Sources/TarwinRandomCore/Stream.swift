@@ -39,6 +39,12 @@ func chachaBlock(
 public struct ChaChaStream: ~Copyable {
   private var key: InlineArray<8, UInt32>
   public init(keyWords: InlineArray<8, UInt32>) { key = keyWords }
+  /// Erase the key while the stream storage is still exclusively mutable.
+  /// Owners call this before replacing or discarding a stream; Swift cannot
+  /// promise stable mutable storage for an inline value inside `deinit`.
+  public mutating func erase() {
+    withUnsafeMutableBytes(of: &key) { volatileZeroBytes($0) }
+  }
   public init?(seed: UnsafeRawBufferPointer) {
     guard seed.count == 32 else { return nil }
     key = .init(repeating: 0)
