@@ -61,6 +61,8 @@ for symbol in \
   tarwin_x64_ltr \
   tarwin_x64_reload_kernel_segments \
   tarwin_x64_cpuid \
+  tarwin_x64_rdseed_checked \
+  tarwin_x64_rdrand_checked \
   tarwin_x64_read_msr \
   tarwin_x64_write_msr \
   tarwin_x64_read_gs_base \

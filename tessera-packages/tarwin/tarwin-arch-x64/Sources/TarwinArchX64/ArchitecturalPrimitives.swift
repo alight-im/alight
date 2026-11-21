@@ -1,6 +1,8 @@
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_extern(c, "tarwin_x64_cpuid")
   private func cpuid(_ leaf: UInt64, _ subleaf: UInt64, _ out: UInt64)
+  @_extern(c, "tarwin_x64_rdseed_checked") private func readRDSEEDChecked(_ out: UInt64) -> UInt64
+  @_extern(c, "tarwin_x64_rdrand_checked") private func readRDRANDChecked(_ out: UInt64) -> UInt64
   @_extern(c, "tarwin_x64_read_msr") private func readMSR(_ number: UInt64) -> UInt64
   @_extern(c, "tarwin_x64_write_msr") private func writeMSR(_ number: UInt64, _ value: UInt64)
   @_extern(c, "tarwin_x64_read_gs_base") private func readGSBase() -> UInt64
@@ -38,6 +40,29 @@
     else { return false }
     cpuid(UInt64(leaf), UInt64(subleaf), UInt64(UInt(bitPattern: base)))
     return true
+  }
+
+  /// Read one RDSEED word into caller-owned aligned storage. RDSEED is the
+  /// seed-grade entropy source named by Tarwin §5.2. The primitive performs
+  /// exactly one architectural attempt and returns false for its transient
+  /// underflow indication without changing the output word. Machine-wide
+  /// x64.v3 admission supplies the feature evidence; retry/backoff policy is
+  /// composition work and never hidden in an interrupt-disabled primitive.
+  @unsafe public func x64HardwareRandomSeedWord(
+    into word: UnsafeMutablePointer<UInt64>
+  ) -> Bool {
+    guard UInt(bitPattern: word) & 7 == 0 else { return false }
+    return readRDSEEDChecked(UInt64(UInt(bitPattern: word))) != 0
+  }
+
+  /// Read one RDRAND word. RDRAND is a conditioned hardware DRBG output, not
+  /// seed-grade entropy, so it is suitable for random words but not as the
+  /// sole evidence for reseeding another generator.
+  @unsafe public func x64HardwareRandomWord(
+    into word: UnsafeMutablePointer<UInt64>
+  ) -> Bool {
+    guard UInt(bitPattern: word) & 7 == 0 else { return false }
+    return readRDRANDChecked(UInt64(UInt(bitPattern: word))) != 0
   }
 
   public func x64MSR(_ number: UInt32) -> UInt64 { readMSR(UInt64(number)) }
