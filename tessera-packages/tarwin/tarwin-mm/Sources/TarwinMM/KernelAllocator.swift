@@ -49,51 +49,78 @@ public struct KernelAllocatorWeakToken {
   public init() {}
 }
 
-/// §14 allocator entry surface consumed through kcore's `KernelAllocator`
-/// protocol. The class boundary owns no virtual memory itself: composition
-/// supplies fixed small/large backing, object metadata, job-charge metadata,
-/// the current CPU and job providers, the destruction operation for counted
-/// and unique Swift objects, and a sleepable reclamation operation. As with
-/// kcore's mutating protocol contract, composition serializes calls with the
-/// kernel lock discipline appropriate to the calling context; the reclaimer
-/// is invoked only outside those serialized allocation attempts.
-///
-/// `AnyContext` requests make one immediate attempt and never invoke the
-/// reclaimer. `Sleepable` requests retry only after the reclaimer reports
-/// progress or a completed wait. The reclaimer runs between attempts, never
-/// while allocator metadata mutation is in flight; it may use the public
-/// quarantine operations on the passed surface and may also reclaim memory
-/// elsewhere in the kernel. Returning false means no further reclamation or
-/// wait can make progress and lets allocation fail.
-public final class TarwinKernelAllocator: KernelAllocator {
-  public typealias CPUProvider = () -> Int
-  public typealias JobProvider = () -> UInt64
-  public typealias Reclaimer = (TarwinKernelAllocator) -> Bool
-  public typealias Destructor = (
-    _ pointer: UnsafeMutableRawPointer, _ typeID: UInt64, _ descriptor: UInt64
+/// External scheduler/type-runtime facts used by the allocator entry points.
+/// Each operation is a noncapturing C-convention function with explicit
+/// context. That is the same fixed binding shape firmware and architecture
+/// code already use: no escaping Swift closure is stored in kernel metadata,
+/// so the allocator itself remains valid in the no-allocation kernel profile.
+public struct KernelAllocatorEnvironment {
+  public typealias CPUProvider = @convention(c) (UnsafeRawPointer?) -> Int
+  public typealias JobProvider = @convention(c) (UnsafeRawPointer?) -> UInt64
+  public typealias Destructor = @convention(c) (
+    UnsafeRawPointer?, UnsafeMutableRawPointer, UInt64, UInt64
   ) -> Void
 
+  public let context: UnsafeRawPointer?
+  private let cpuProvider: CPUProvider
+  private let jobProvider: JobProvider
+  private let destructorOperation: Destructor
+
+  public init(
+    context: UnsafeRawPointer? = nil,
+    cpuProvider: CPUProvider,
+    jobProvider: JobProvider,
+    destructor: Destructor
+  ) {
+    self.context = context
+    self.cpuProvider = cpuProvider
+    self.jobProvider = jobProvider
+    destructorOperation = destructor
+  }
+
+  public func currentCPU() -> Int {
+    cpuProvider(context)
+  }
+
+  public func currentJob() -> UInt64 {
+    jobProvider(context)
+  }
+
+  public func destroy(
+    _ pointer: UnsafeMutableRawPointer, typeID: UInt64, descriptor: UInt64
+  ) {
+    destructorOperation(context, pointer, typeID, descriptor)
+  }
+}
+
+/// §14 allocator entry surface consumed through kcore's `KernelAllocator`
+/// protocol. The noncopyable struct boundary owns no virtual memory itself:
+/// composition supplies fixed small/large backing, object metadata,
+/// job-charge metadata and the current CPU/job/destruction environment. As
+/// with kcore's mutating protocol contract, composition serializes calls
+/// with the kernel lock discipline appropriate to the calling context.
+///
+/// Every entry point is a single immediate attempt (MM-045). Sleepable
+/// waiting and reclaim are caller-composed outside allocator ownership: the
+/// caller reclaims or sleeps, then invokes the entry point again. This keeps
+/// exclusive metadata access finite and makes `AnyContext` exactly one
+/// non-sleeping attempt.
+public struct TarwinKernelAllocator: ~Copyable, KernelAllocator {
   private var heap: HeapArena
   private var cache: PerCPUCaches
   private var large: LargeObjectAllocator
   private var objects: AllocatorObjectTable
   private let weakTokens: UnsafeMutableBufferPointer<KernelAllocatorWeakToken>
   private var weakFreeHead = -1
-  private let cpuProvider: CPUProvider
-  private let jobProvider: JobProvider
-  private let reclaimer: Reclaimer
-  private let destructor: Destructor
+  private let environment: KernelAllocatorEnvironment
 
   public init?(
     backing: KernelAllocatorBacking,
     cpuCount: Int, linesPerCPU: Int, capacityPerLine: Int,
     largePageSize: Int, smallPolicy: HeapTagPolicy = .noHardwareTags,
     largePolicy: HeapTagPolicy = .noHardwareTags,
-    randomTag: (() -> UInt8)? = nil,
-    cpuProvider: @escaping CPUProvider,
-    jobProvider: @escaping JobProvider,
-    reclaimer: @escaping Reclaimer,
-    destructor: @escaping Destructor
+    randomTag: MemoryTagEntropy? = nil,
+    environment: KernelAllocatorEnvironment
   ) {
     guard !backing.objectSlots.isEmpty, !backing.chargeSlots.isEmpty,
       let heap = HeapArena(
@@ -117,14 +144,11 @@ public final class TarwinKernelAllocator: KernelAllocator {
       weakTokens[index].nextFree = index + 1 == weakTokens.count ? -1 : index + 1
     }
     self.weakFreeHead = weakTokens.isEmpty ? -1 : 0
-    self.cpuProvider = cpuProvider
-    self.jobProvider = jobProvider
-    self.reclaimer = reclaimer
-    self.destructor = destructor
+    self.environment = environment
   }
 
   private func currentCPU() -> Int? {
-    let cpu = cpuProvider()
+    let cpu = environment.currentCPU()
     guard cpu >= 0, cpu < cache.cpuCount else { return nil }
     return cpu
   }
@@ -142,7 +166,7 @@ public final class TarwinKernelAllocator: KernelAllocator {
   /// Slab population is bounded by the fixed 64-slot bitmap. Trying smaller
   /// populations is at most 64 constant steps and lets edge fragments serve
   /// one exact zone without ever changing that zone's type key.
-  private func provisionSmall(typeID: UInt64, sizeClass: Int) -> Bool {
+  private mutating func provisionSmall(typeID: UInt64, sizeClass: Int) -> Bool {
     guard typeID != 0, sizeClass > 0 else { return false }
     let preferred = max(1, min(64, 4_096 / sizeClass))
     for slots in stride(from: preferred, through: 1, by: -1) {
@@ -151,7 +175,7 @@ public final class TarwinKernelAllocator: KernelAllocator {
     return false
   }
 
-  private func allocateOnce(
+  private mutating func allocateOnce(
     kind: AllocatorObjectKind, size: Int, alignment: Int, descriptor: UInt64,
     typeID: UInt64, job: UInt64, cpu: Int, context: AllocatorContext
   ) -> UnsafeMutableRawPointer? {
@@ -182,13 +206,13 @@ public final class TarwinKernelAllocator: KernelAllocator {
       size: UInt64(size), alignment: UInt64(alignment), pageSize: UInt64(large.pageSize)) != nil
   }
 
-  private func allocateObject(
+  private mutating func allocateObject(
     kind: AllocatorObjectKind, size: Int, alignment: Int, descriptor: UInt64,
     typeID: UInt64, context: AllocatorContext
   ) -> UnsafeMutableRawPointer? {
     guard let cpu = currentCPU(), typeID != 0, validAllocationShape(size: size, alignment: alignment)
     else { return nil }
-    let job = jobProvider()
+    let job = environment.currentJob()
     guard job != 0 else { return nil }
 
     if let pointer = allocateOnce(
@@ -207,13 +231,9 @@ public final class TarwinKernelAllocator: KernelAllocator {
         typeID: typeID, job: job, cpu: cpu, context: context)
     { return pointer }
 
-    guard context == .sleepable else { return nil }
-    while reclaimer(self) {
-      if let pointer = allocateOnce(
-        kind: kind, size: size, alignment: alignment, descriptor: descriptor,
-        typeID: typeID, job: job, cpu: cpu, context: context)
-      { return pointer }
-    }
+    // A sleepable caller may reclaim or wait outside allocator ownership and
+    // then make another single-attempt entry call. No closure runs while the
+    // allocator's mutable heap state is exclusively active.
     return nil
   }
 
@@ -222,7 +242,7 @@ public final class TarwinKernelAllocator: KernelAllocator {
     return Int(value)
   }
 
-  private func allocateRequest(
+  private mutating func allocateRequest(
     kind: AllocatorObjectKind, request: KernelAllocationRequest, descriptor: UInt64
   ) -> UnsafeMutableRawPointer? {
     guard let size = intSize(request.size), let alignment = intSize(request.alignment),
@@ -241,7 +261,7 @@ public final class TarwinKernelAllocator: KernelAllocator {
   /// §14.1 raw entry in the vocabulary kcore's `KernelAllocator` protocol
   /// fixes for every kernel subsystem. The job is the current-job composition
   /// evidence rather than a caller-controlled integer.
-  public func allocate(
+  public mutating func allocate(
     size: UInt64, alignment: UInt64, type: UInt64, flags: KernelAllocationContext
   ) -> UnsafeMutableRawPointer? {
     guard let sizeInt = intSize(size), let alignmentInt = intSize(alignment)
@@ -251,7 +271,7 @@ public final class TarwinKernelAllocator: KernelAllocator {
       typeID: type, context: AllocatorContext(flags))
   }
 
-  public func allocateCounted(
+  public mutating func allocateCounted(
     size: UInt64, alignment: UInt64, descriptor: UnsafeRawPointer, type: UInt64,
     flags: KernelAllocationContext
   ) -> UnsafeMutableRawPointer? {
@@ -263,7 +283,7 @@ public final class TarwinKernelAllocator: KernelAllocator {
       typeID: type, context: AllocatorContext(flags))
   }
 
-  public func allocateUnique(
+  public mutating func allocateUnique(
     size: UInt64, alignment: UInt64, descriptor: UnsafeRawPointer, type: UInt64,
     flags: KernelAllocationContext
   ) -> UnsafeMutableRawPointer? {
@@ -275,28 +295,27 @@ public final class TarwinKernelAllocator: KernelAllocator {
       typeID: type, context: AllocatorContext(flags))
   }
 
-  public func allocate(_ request: KernelAllocationRequest) -> UnsafeMutableRawPointer? {
+  public mutating func allocate(_ request: KernelAllocationRequest) -> UnsafeMutableRawPointer? {
     allocateRequest(kind: .raw, request: request, descriptor: 0)
   }
 
-  public func allocateCounted(
+  public mutating func allocateCounted(
     _ request: KernelAllocationRequest, descriptor: UnsafeRawPointer
   ) -> UnsafeMutableRawPointer? {
     allocateRequest(
       kind: .counted, request: request, descriptor: UInt64(UInt(bitPattern: descriptor)))
   }
 
-  public func allocateUnique(
+  public mutating func allocateUnique(
     _ request: KernelAllocationRequest, descriptor: UnsafeRawPointer
   ) -> UnsafeMutableRawPointer? {
     allocateRequest(
       kind: .unique, request: request, descriptor: UInt64(UInt(bitPattern: descriptor)))
   }
 
-  /// §14.1 reallocation entry. The execution context is part of the contract:
-  /// `AnyContext` reallocation makes one immediate attempt and never invokes
-  /// the reclaimer, exactly like allocation.
-  public func reallocate(
+  /// §14.1 reallocation entry. The execution context is part of the contract;
+  /// like allocation, every entry call makes one immediate attempt.
+  public mutating func reallocate(
     _ pointer: UnsafeMutableRawPointer, size: UInt64, alignment: UInt64,
     flags: KernelAllocationContext
   ) -> UnsafeMutableRawPointer? {
@@ -304,7 +323,7 @@ public final class TarwinKernelAllocator: KernelAllocator {
   }
 
   /// Concrete reallocation entry with the context required by §14.1.
-  public func reallocate(
+  public mutating func reallocate(
     _ pointer: UnsafeMutableRawPointer, size: UInt64, alignment: UInt64,
     context: AllocatorContext
   ) -> UnsafeMutableRawPointer? {
@@ -314,46 +333,53 @@ public final class TarwinKernelAllocator: KernelAllocator {
       original.kind == .raw
     else { return nil }
 
-    func attempt() -> UnsafeMutableRawPointer? {
-      objects.reallocate(
-        pointer, size: sizeInt, alignment: alignmentInt,
-        heap: &heap, cpu: cpu, cache: &cache, large: &large, context: context)
-    }
-
-    if let replacement = attempt() { return replacement }
+    if let replacement = objects.reallocate(
+      pointer, size: sizeInt, alignment: alignmentInt,
+      heap: &heap, cpu: cpu, cache: &cache, large: &large, context: context)
+    { return replacement }
     if sizeInt <= 65_536, alignmentInt <= 65_536,
       let info = objects.objectInfo(pointer),
       let sizeClass = smallSizeClass(size: sizeInt, alignment: alignmentInt),
       provisionSmall(typeID: info.typeID, sizeClass: sizeClass),
-      let replacement = attempt()
+      let replacement = objects.reallocate(
+        pointer, size: sizeInt, alignment: alignmentInt,
+        heap: &heap, cpu: cpu, cache: &cache, large: &large, context: context)
     { return replacement }
 
-    guard context == .sleepable else { return nil }
-    while reclaimer(self) {
-      if let replacement = attempt() { return replacement }
-    }
     return nil
   }
 
   private func destroyIfObject(_ pointer: UnsafeMutableRawPointer) {
     guard let info = objects.objectDestructionInfo(pointer) else { return }
-    destructor(pointer, info.typeID, info.descriptor)
+    environment.destroy(pointer, typeID: info.typeID, descriptor: info.descriptor)
   }
 
-  public func free(_ pointer: UnsafeMutableRawPointer) {
+  public mutating func free(_ pointer: UnsafeMutableRawPointer) {
+    let destruction = objects.objectDestructionInfo(pointer)
+    let environment = self.environment
     _ = objects.free(
       pointer, heap: &heap, large: &large,
-      destroy: { pointer in destroyIfObject(pointer) })
+      destroy: { pointer in
+        if let destruction {
+          environment.destroy(pointer, typeID: destruction.typeID, descriptor: destruction.descriptor)
+        }
+      })
   }
 
-  public func retain(_ pointer: UnsafeMutableRawPointer) {
+  public mutating func retain(_ pointer: UnsafeMutableRawPointer) {
     _ = objects.retain(pointer)
   }
 
-  public func release(_ pointer: UnsafeMutableRawPointer) {
+  public mutating func release(_ pointer: UnsafeMutableRawPointer) {
+    let destruction = objects.objectDestructionInfo(pointer)
+    let environment = self.environment
     _ = objects.release(
       pointer, heap: &heap, large: &large,
-      destroy: { pointer in destroyIfObject(pointer) })
+      destroy: { pointer in
+        if let destruction {
+          environment.destroy(pointer, typeID: destruction.typeID, descriptor: destruction.descriptor)
+        }
+      })
   }
 
   private func tokenPointer(_ index: Int) -> UnsafeMutableRawPointer? {
@@ -374,7 +400,7 @@ public final class TarwinKernelAllocator: KernelAllocator {
     return Int(index)
   }
 
-  public func weakNew(_ pointer: UnsafeMutableRawPointer) -> UnsafeMutableRawPointer? {
+  public mutating func weakNew(_ pointer: UnsafeMutableRawPointer) -> UnsafeMutableRawPointer? {
     let index = weakFreeHead
     guard index >= 0, weakTokens.indices.contains(index) else { return nil }
     weakFreeHead = weakTokens[index].nextFree
@@ -389,14 +415,14 @@ public final class TarwinKernelAllocator: KernelAllocator {
     return tokenPointer(index)
   }
 
-  public func weakLoad(_ token: UnsafeMutableRawPointer) -> UnsafeMutableRawPointer? {
+  public mutating func weakLoad(_ token: UnsafeMutableRawPointer) -> UnsafeMutableRawPointer? {
     guard let index = tokenIndex(token), weakTokens[index].active,
       let reference = weakTokens[index].reference
     else { return nil }
     return objects.weakLoad(reference)
   }
 
-  public func weakRelease(_ token: UnsafeMutableRawPointer) {
+  public mutating func weakRelease(_ token: UnsafeMutableRawPointer) {
     guard let index = tokenIndex(token), weakTokens[index].active else { return }
     let reference = weakTokens[index].reference
     weakTokens[index].active = false
@@ -409,19 +435,19 @@ public final class TarwinKernelAllocator: KernelAllocator {
   /// Begin the small heap's next external quarantine epoch. The caller that
   /// owns reclamation time completes the returned batch only after its grace
   /// interval; allocation itself never fabricates that interval.
-  public func beginSmallQuarantine() -> HeapQuarantineBatch? {
+  public mutating func beginSmallQuarantine() -> HeapQuarantineBatch? {
     heap.beginQuarantine()
   }
 
-  public func completeSmallQuarantine(_ batch: HeapQuarantineBatch) -> Bool {
+  public mutating func completeSmallQuarantine(_ batch: HeapQuarantineBatch) -> Bool {
     heap.completeQuarantine(batch)
   }
 
-  public func beginLargeQuarantine() -> LargeQuarantineBatch? {
+  public mutating func beginLargeQuarantine() -> LargeQuarantineBatch? {
     large.beginQuarantine()
   }
 
-  public func completeLargeQuarantine(_ batch: LargeQuarantineBatch) -> Bool {
+  public mutating func completeLargeQuarantine(_ batch: LargeQuarantineBatch) -> Bool {
     large.completeQuarantine(batch)
   }
 
