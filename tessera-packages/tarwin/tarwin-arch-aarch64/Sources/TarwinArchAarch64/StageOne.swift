@@ -38,8 +38,26 @@ public func armUserPage(_ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool) ->
 /// Tarwin §13.2's 32 MiB level-two block granularity for the 16 KiB granule.
 /// A level-two block covers 2^11 final-level pages of 2^14 bytes.
 public let armBlock32MiBSize: UInt64 = 32 * 1024 * 1024
+public let armBlock64GiBSize: UInt64 = 64 * 1024 * 1024 * 1024
 public let armContiguous2MiBSize: UInt64 = 2 * 1024 * 1024
 public let armContiguous2MiBPageCount = 128
+
+/// Privileged read-write, non-executable level-one block for Tarwin §13.14's
+/// direct map. For the mandatory 16 KiB granule a level-one block covers
+/// 64 GiB. Bit zero alone is the block descriptor type; AttrIndx zero selects
+/// normal write-back memory in `armCacheMair`, while inner shareability and
+/// AF use the same leaf encodings as small kernel pages. PXN and UXN are both
+/// set under direct permissions, and select the privileged-RW PIIndex under
+/// the guarded permission-indirection layout. No writable-executable,
+/// user-accessible or device-memory form exists. Physical frame zero is a
+/// legitimate frame here: unlike a null optional address, a valid descriptor
+/// remains nonzero because its type and attribute bits are set.
+public func armKernelDirectMapBlock64GiB(_ pa: UInt64) -> UInt64 {
+  if pa & (armBlock64GiBSize - 1) != 0 || pa >= UInt64(1) << 48
+    || pa > (UInt64(1) << 48) - armBlock64GiBSize
+  { return 0 }
+  return pa | 1 | 0x700 | (UInt64(1) << 53) | (UInt64(1) << 54)
+}
 
 /// EL1&0 stage-1 level-two user block, 16 KiB granule, 48-bit output
 /// addresses. The permission, shareability, access-flag, non-global and MAIR
