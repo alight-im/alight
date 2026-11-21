@@ -241,7 +241,13 @@ final class ProcessTests: XCTestCase {
         p.stopped(id, code: 14, tree: tree, notify: { _ in }, retire: { _ in XCTFail() }))
       XCTAssertEqual(p.exit, TaskExit(.jobKilled, code: 0))
       XCTAssertTrue(p.beginCleanup())
-      XCTAssertTrue(p.finishCleanup(tree: tree, notify: { _ in }))
+      var terminalJobs: [UInt64] = []
+      XCTAssertTrue(
+        p.finishCleanup(
+          tree: tree, notify: { _ in }, jobTerminated: { terminalJobs.append($0) }))
+      XCTAssertEqual(terminalJobs, [tree.root.id])
+      XCTAssertTrue(tree.kill(tree.root, terminationReady: { terminalJobs.append($0) }))
+      XCTAssertEqual(terminalJobs, [tree.root.id], "the root job's Dead transition happens once")
     }
   }
   func testTightenedHandleBudgetAndExitDrainInvalidateOutstandingNames() {
