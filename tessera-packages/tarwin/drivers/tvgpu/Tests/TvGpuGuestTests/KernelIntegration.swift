@@ -100,11 +100,12 @@ private func bytes(_ memory: UnsafeMutableRawPointer, _ offset: Int) -> [UInt8] 
 
 final class TvGpuKernelIntegrationTests: XCTestCase {
   /// W4's portable evidence chain in one test: Tarwin charges and composes
-  /// the queue memory, doorbell, context and entitlement proofs; the exact
-  /// paravirtual contract then carries a frame through the user-mode rings,
-  /// software execution, compositor copy, distinct release and a fault-
-  /// injected transport violation. This is not a booted-guest or physical
-  /// scanout result.
+  /// the queue memory, doorbell, context, entitlement and presentation
+  /// work-interval proofs; the exact paravirtual contract then carries the
+  /// same frame deadline through the user-mode rings, software execution,
+  /// compositor copy, distinct release and a fault-injected transport
+  /// violation. This is not a booted-guest, physical-scanout or deadline
+  /// latency measurement result.
   func testKernelValidatedParavirtualPresentationEndToEnd() {
     let render = TarwinEntitlement.ember(0)!
     let performance = TarwinEntitlement.ember(6)!
@@ -329,15 +330,38 @@ final class TvGpuKernelIntegrationTests: XCTestCase {
         guard let acquisition = outputManager.acquire(slot: 0, backing: outputBacking)
         else { return XCTFail("unscanned compositor backbuffer was not acquired") }
 
+        let intervalMemberPointer = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
+        intervalMemberPointer.initialize(to: 0)
+        defer {
+          intervalMemberPointer.deinitialize(count: 1)
+          intervalMemberPointer.deallocate()
+        }
+        let intervalMembers = UnsafeMutableBufferPointer(start: intervalMemberPointer, count: 1)
+        let driverIdentity: UInt64 = 77
+        let driverWorker: UInt64 = 78
+        guard var workInterval = PresentationQueue(
+          queue: 81, presenter: client.member.id, driver: driverIdentity, slotEpoch: 9,
+          referenceCapacity: 1024, members: intervalMembers)
+        else { return XCTFail("presentation work-interval composition rejected") }
+        XCTAssertTrue(workInterval.addWorker(driverWorker, owner: driverIdentity, epoch: 9))
+
         var doorbellHook = IntegrationDoorbell()
         var interruptHook = IntegrationInterrupt()
+        guard let frameTicket = workInterval.present(
+          by: client.member.id, epoch: 9, now: 1, deadline: 20)
+        else { return XCTFail("trusted presentation interval rejected the frame deadline") }
+        XCTAssertEqual(frameTicket.deadline, 20)
         guard let command = channel.present(
-          by: client.member.id, epoch: 9, now: 1, deadline: 20,
+          by: client.member.id, epoch: 9, now: 1, deadline: frameTicket.deadline,
           operation: .clear(0xff20_1040), canRead: { _ in false },
           doorbell: &doorbellHook)
         else { return XCTFail("the kernel-validated lane rejected its first frame") }
+        XCTAssertEqual(command.deadline, frameTicket.deadline)
         XCTAssertEqual(doorbellHook.rings, 1)
         XCTAssertEqual(deviceLane.pollCommand(resolveRead: { _ in nil }), .accepted)
+        XCTAssertTrue(
+          workInterval.charge(frameTicket, worker: driverWorker, from: 1, to: 4, capacity: 1024),
+          "driver worker presentation slice was not charged to its interval")
         XCTAssertEqual(bytes(targetMemoryPointer, 0), [0x40, 0x10, 0x20, 0xff])
         XCTAssertEqual(deviceLane.pollRendered(interrupt: &interruptHook), .published)
         XCTAssertEqual(interruptHook.raises, 1)
@@ -383,6 +407,9 @@ final class TvGpuKernelIntegrationTests: XCTestCase {
         XCTAssertEqual(interruptHook.raises, 2)
         XCTAssertEqual(channel.pollCompletion(), .completed)
         XCTAssertTrue(channel.reusable)
+        XCTAssertTrue(
+          workInterval.complete(frameTicket, by: driverIdentity, now: 12),
+          "driver completion did not finish the exact presentation interval")
         frame.retire()
         XCTAssertTrue(outputManager.releaseScanout())
         XCTAssertTrue(
