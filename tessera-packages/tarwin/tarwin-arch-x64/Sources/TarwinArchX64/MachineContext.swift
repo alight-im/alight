@@ -50,6 +50,33 @@ public enum X64PerCPULayout {
   }
 }
 
+/// Initialize every assembly-owned word in one validated per-CPU control
+/// block before GS base, the IDT or SYSCALL entry is published. The scratch
+/// words start at zero because no user frame is active; user CS/SS are the
+/// fixed Tarwin segment facts consumed on the syscall return path. The two
+/// stack tops are architecture evidence only here: their backing topology and
+/// page-table ownership remain composition obligations.
+@unsafe public func initializeX64PerCPUControlBlock(
+  _ words: UnsafeMutableBufferPointer<UInt64>,
+  exceptionStackTop: UInt64, syscallStackTop: UInt64, la57: Bool = false
+) -> Bool {
+  guard words.count >= X64PerCPULayout.minimumSize / 8,
+    let base = words.baseAddress,
+    X64PerCPULayout.validBlock(
+      address: UInt64(UInt(bitPattern: base)), count: X64PerCPULayout.minimumSize),
+    exceptionStackTop & 15 == 0, syscallStackTop & 15 == 0,
+    x64CanonicalKernelAddress(exceptionStackTop, la57: la57),
+    x64CanonicalKernelAddress(syscallStackTop, la57: la57)
+  else { return false }
+  words[X64PerCPULayout.exceptionStackTop / 8] = exceptionStackTop
+  words[X64PerCPULayout.exceptionNesting / 8] = 0
+  words[X64PerCPULayout.syscallStackTop / 8] = syscallStackTop
+  words[X64PerCPULayout.userStackScratch / 8] = 0
+  words[X64PerCPULayout.userSS / 8] = X64SegmentLayout.userData
+  words[X64PerCPULayout.userCS / 8] = X64SegmentLayout.userCode
+  return true
+}
+
 /// Tarwin's x64 GDT layout.  User returns use IRET, so the SYSCALL/SYSRET
 /// adjacency rules do not define these values; the composition publishes the
 /// same facts in the per-CPU block consumed by the syscall entry.
