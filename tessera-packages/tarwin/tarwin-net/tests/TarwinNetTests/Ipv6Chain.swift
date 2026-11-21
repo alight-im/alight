@@ -57,6 +57,170 @@ final class Ipv6ChainTests: XCTestCase {
     XCTAssertEqual(Array(segment.payload), [4])
   }
 
+
+  private func pumpInput(
+    _ packet: [UInt8], emitted: inout [[UInt8]],
+    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)? = nil
+  ) -> NetPump.WireInput {
+    NetPump(capacity: 4).inputWire(
+      packet, interface: 1, epoch: 1, mtu: 1500, at: 10,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true },
+      publish: { egress in emitted.append(egress.bytes); return true },
+      icmp6ErrorSource: icmp6ErrorSource)
+  }
+
+  func testDiscardWithIcmpOptionEmitsParameterProblem() {
+    let packet = insertExtension(
+      wire(7, [], flags: 0x10, v6: true), type: 0,
+      options: [0x80, 0, 0, 0, 0, 0])
+    var emitted: [[UInt8]] = []
+    XCTAssertEqual(pumpInput(packet, emitted: &emitted), .unsupported)
+    guard emitted.count == 1 else {
+      return XCTFail("expected one Parameter Problem, got \(emitted.count)")
+    }
+    let reply = emitted[0]
+    XCTAssertEqual(reply[0] >> 4, 6)
+    XCTAssertEqual(reply[6], 58)
+    XCTAssertEqual(reply[40], 4)  // Parameter Problem
+    XCTAssertEqual(reply[41], 2)  // unrecognized option
+    XCTAssertEqual(Array(reply[44..<48]), [0, 0, 0, 42])
+    XCTAssertEqual(Array(reply[8..<24]), Array(packet[24..<40]))
+    XCTAssertEqual(Array(reply[24..<40]), Array(packet[8..<24]))
+    XCTAssertEqual(Array(reply[48..<(48 + packet.count)]), packet)
+    XCTAssertTrue(
+      icmpChecksumValid(
+        reply[40...], v6: true, source: Array(reply[8..<24]),
+        destination: Array(reply[24..<40])))
+  }
+
+  func testOptionDiscardActionsHonorIcmpAndMulticastRules() {
+    for type: UInt8 in [0x40, 0xc0] {
+      let packet = insertExtension(
+        wire(7, [], flags: 0x10, v6: true), type: 0,
+        options: [type, 0, 0, 0, 0, 0])
+      var emitted: [[UInt8]] = []
+      _ = pumpInput(packet, emitted: &emitted)
+      XCTAssertEqual(emitted.count, type == 0x40 ? 0 : 1)
+    }
+
+    var multicast = insertExtension(
+      wire(7, [], flags: 0x10, v6: true), type: 0,
+      options: [0xc0, 0, 0, 0, 0, 0])
+    multicast[24] = 0xff
+    var emitted: [[UInt8]] = []
+    _ = pumpInput(multicast, emitted: &emitted)
+    XCTAssertEqual(emitted.count, 0)
+  }
+
+
+  func testMulticastIcmpOptionUsesCompositionSelectedUnicastSource() {
+    var packet = insertExtension(
+      wire(7, [], flags: 0x10, v6: true), type: 0,
+      options: [0x80, 0, 0, 0, 0, 0])
+    packet[24] = 0xff
+    var emitted: [[UInt8]] = []
+    _ = pumpInput(packet, emitted: &emitted)
+    XCTAssertEqual(emitted.count, 0, "without address inventory the error must fail closed")
+
+    let selected: [UInt8] = [0xfd] + Array(repeating: 0, count: 14) + [9]
+    var evidence: (replyDestination: [UInt8], originalDestination: [UInt8])?
+    emitted = []
+    _ = pumpInput(packet, emitted: &emitted) { replyDestination, originalDestination in
+      evidence = (replyDestination, originalDestination)
+      return selected
+    }
+    guard emitted.count == 1 else { return XCTFail("no sourced multicast Parameter Problem") }
+    XCTAssertEqual(evidence?.replyDestination, Array(packet[8..<24]))
+    XCTAssertEqual(evidence?.originalDestination, Array(packet[24..<40]))
+    XCTAssertEqual(Array(emitted[0][8..<24]), selected)
+    XCTAssertNotEqual(emitted[0][8], 0xff)
+  }
+
+  func testParameterProblemNeverAnswersNonUniqueSource() {
+    for firstSourceByte: UInt8 in [0, 0xff] {
+      var packet = insertExtension(
+        wire(7, [], flags: 0x10, v6: true), type: 0,
+        options: [0x80, 0, 0, 0, 0, 0])
+      if firstSourceByte == 0 {
+        for i in 8..<24 { packet[i] = 0 }
+      } else {
+        packet[8] = firstSourceByte
+      }
+      var emitted: [[UInt8]] = []
+      _ = pumpInput(packet, emitted: &emitted)
+      XCTAssertEqual(emitted.count, 0)
+    }
+  }
+
+
+  func testParameterProblemNeverAnswersIcmpErrorBehindExtension() {
+    let first = insertExtension(
+      wire(7, [], flags: 0x10, v6: true), type: 0,
+      options: [0x80, 0, 0, 0, 0, 0])
+    var emitted: [[UInt8]] = []
+    _ = pumpInput(first, emitted: &emitted)
+    guard emitted.count == 1 else { return XCTFail("no initial Parameter Problem") }
+
+    // Put the generated ICMPv6 error itself behind a Hop-by-Hop header whose
+    // option would otherwise require code 2. RFC 4443's no-error-for-error
+    // rule takes precedence even though the malformed option is encountered
+    // before the ICMP payload.
+    let offendingError = insertExtension(
+      emitted[0], type: 0, options: [0x80, 0, 0, 0, 0, 0])
+    emitted = []
+    _ = pumpInput(offendingError, emitted: &emitted)
+    XCTAssertEqual(emitted.count, 0)
+  }
+
+  func testMalformedOptionPaddingDropsWithoutParameterProblem() {
+    let packet = insertExtension(
+      wire(7, [], flags: 0x10, v6: true), type: 0,
+      options: [1, 2, 9, 9, 0, 0])
+    var emitted: [[UInt8]] = []
+    XCTAssertEqual(pumpInput(packet, emitted: &emitted), .malformed)
+    XCTAssertEqual(emitted.count, 0)
+  }
+
+
+  func testZeroSegmentsLeftRoutingHeaderIsSkipped() {
+    let base = wire(13, [6], flags: 0x18, v6: true)
+    // Routing type 7 is unrecognized here, but Segments Left zero means
+    // RFC 8200 requires the header to be ignored like padding between
+    // extension headers.
+    let packet = insertExtension(base, type: 43, options: [7, 0, 0, 0, 0, 0])
+    guard let segment = tcpSegment(packet) else {
+      return XCTFail("zero-segments routing header blocked TCP delivery")
+    }
+    XCTAssertEqual(segment.sequence, 13)
+    XCTAssertEqual(Array(segment.payload), [6])
+  }
+
+  func testLiveUnrecognizedRoutingTypeEmitsParameterProblem() {
+    let packet = insertExtension(
+      wire(13, [], flags: 0x10, v6: true), type: 43,
+      options: [7, 1, 0, 0, 0, 0])
+    var emitted: [[UInt8]] = []
+    XCTAssertEqual(pumpInput(packet, emitted: &emitted), .unsupported)
+    guard emitted.count == 1 else {
+      return XCTFail("expected one routing Parameter Problem, got \(emitted.count)")
+    }
+    XCTAssertEqual(emitted[0][40], 4)
+    XCTAssertEqual(emitted[0][41], 0)
+    XCTAssertEqual(Array(emitted[0][44..<48]), [0, 0, 0, 42])
+  }
+
+  func testRepeatedDestinationOptionsRemainDeliverable() {
+    let base = wire(17, [8], flags: 0x18, v6: true)
+    let first = insertExtension(base, type: 60, options: [1, 0, 1, 0, 0, 0])
+    let packet = insertExtension(first, type: 60, options: [5, 2, 3, 4, 0, 0])
+    guard let segment = tcpSegment(packet) else {
+      return XCTFail("repeated destination options blocked TCP delivery")
+    }
+    XCTAssertEqual(segment.sequence, 17)
+    XCTAssertEqual(Array(segment.payload), [8])
+  }
+
   func testWorkerDemuxesUdpAfterDestinationOptions() {
     let local: [UInt8] = [0xfd] + Array(repeating: 0, count: 14) + [1]
     let remote: [UInt8] = [0xfd] + Array(repeating: 0, count: 14) + [2]

@@ -257,6 +257,21 @@ public final class NetWorker {
       ?? candidates.first
   }
 
+  /// RFC 4443 §2.2 source selection for ICMPv6 errors originated by this
+  /// interface. A unicast destination that is still valid interface inventory
+  /// is reused exactly; multicast, anycast-like or foreign destinations use
+  /// the same composition-owned unicast selection as originated traffic.
+  private func icmp6ErrorSource(
+    replyDestination: [UInt8], originalDestination: [UInt8], at now: UInt64
+  ) -> [UInt8]? {
+    guard replyDestination.count == 16, originalDestination.count == 16 else { return nil }
+    let assigned = interfaceAddresses.contains {
+      $0.family == .v6 && $0.bytes == originalDestination && $0.valid(at: now)
+    }
+    if assigned { return originalDestination }
+    return sourceAddress(forRemote: replyDestination, at: now)
+  }
+
   /// Resolve the wire source for an endpoint whose binding may be wildcard.
   /// An explicit non-wildcard binding wins. Every wildcard or unbound output
   /// uses assigned interface inventory and fails closed when no usable source
@@ -2473,7 +2488,11 @@ public final class NetWorker {
         canPromote: { true },
         accept: { self.promotions.append((connection: $0, listener: $1)) }, datagramPermit: datagramPermit,
         publish: publish,
-        checksumValidated: checksumReceiveOffload && input.offloads & 1 != 0)
+        checksumValidated: checksumReceiveOffload && input.offloads & 1 != 0,
+        icmp6ErrorSource: { replyDestination, originalDestination in
+          self.icmp6ErrorSource(
+            replyDestination: replyDestination, originalDestination: originalDestination, at: now)
+        })
     }
 
     adoptPumpSessions()
@@ -2515,7 +2534,12 @@ public final class NetWorker {
         permit: permit, initial: entropy,
         initialForPath: { (self.initialSequence(for: $0, at: now), self.entropy().1) },
         canPromote: { true },
-        accept: { self.promotions.append((connection: $0, listener: $1)) }, datagramPermit: datagramPermit, publish: publish)
+        accept: { self.promotions.append((connection: $0, listener: $1)) },
+        datagramPermit: datagramPermit, publish: publish,
+        icmp6ErrorSource: { replyDestination, originalDestination in
+          self.icmp6ErrorSource(
+            replyDestination: replyDestination, originalDestination: originalDestination, at: now)
+        })
     }
 
     adoptPumpSessions()

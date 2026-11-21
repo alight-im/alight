@@ -10,15 +10,16 @@ within each section.
 
 ### Real divergences from the spec text
 
-1. **ICMP wire integration now exists; the remaining gap is service shape,
-   not mechanism.** `NetPump.input` decodes ICMP/ICMPv6 errors from the wire
-   and feeds `inputIcmpError`: embedded-tuple demux applies PMTUD, hardens
-   SYN-SENT unreachables into connect failure, and records UDP fatal or
-   extended errors. Generation is wired for UDP port-unreachable, TCP reset
-   generation answers unclaimed TCP input, and echo requests receive paced
-   replies subject to the anti-smurf rules, and system-only Raw/ICMP copy-tap
-   endpoint objects exist. The remaining absent piece is a dedicated ping
-   client/service surface above the kernel packet mechanism.
+1. ~~ICMP wire integration incomplete~~ FIXED. `NetPump.input` decodes
+   ICMP/ICMPv6 errors from the wire and feeds `inputIcmpError`:
+   embedded-tuple demux applies PMTUD, hardens SYN-SENT unreachables into
+   connect failure, and records UDP fatal or extended errors. Generation is
+   wired for UDP port-unreachable, TCP reset generation answers unclaimed
+   TCP input, echo requests receive paced replies subject to the anti-smurf
+   rules, RFC 8200 Parameter Problems carry exact extension evidence, and
+   system-only Raw/ICMP copy-tap endpoint objects exist. The kernel ping
+   client/service surface emits paced requests, validates replies and sweeps
+   bounded timeouts through NetPump/NetWorker.
 2. ~~Urgent data~~ FIXED this pass, pending spec confirmation of the
    semantic: RFC 9293 urgent-pointer processing with in-stream delivery (the
    only consistent reading — LibTessera §15 exposes no out-of-band surface).
