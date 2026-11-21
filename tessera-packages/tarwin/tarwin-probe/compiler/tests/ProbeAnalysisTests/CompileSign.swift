@@ -6,7 +6,7 @@ import Testing
 private let x64ProbeHardening = ProbeHardeningPolicy.minimumWord(for: .x64)
 
 private let compileSignTrain = ProbeTrainVersion(year: 26, month: 11, week: 1)
-private let compileSignCode: [UInt8] = [0x90, 0x90, 0x90, 0xc3]
+private let compileSignCode: [UInt8] = [0x90, 0x90, 0x90, 0xf3, 0x0f, 0x1e, 0xfa, 0xc3]
 
 @Test func compileAndSignPipelineProducesOneVerifiableArtifactPair() {
   let shape = ProbeMapShape(kind: .arrayMap, capacity: 4, elementSize: 8)
@@ -105,6 +105,34 @@ private let compileSignCode: [UInt8] = [0x90, 0x90, 0x90, 0xc3]
     return
   }
   #expect(failure == .forbidden)
+  #expect(imageBytes == 0 && signatureBytes == 0 && signCalls == 0)
+
+  let unpaddedCode: [UInt8] = [0x90, 0x90, 0x90, 0xc3]
+  let unpadded = compileAndSignVerifiedProbeImage(
+    terms: [.definedScalar], hook: .tracepoint, hookIdentifier: 77,
+    maps: [], architecture: .x64, train: compileSignTrain, hardening: x64ProbeHardening,
+    codeBytes: UInt64(unpaddedCode.count), codeByte: { unpaddedCode[Int($0)] },
+    entryOffset: 3, elfFlags: 0,
+    ed25519Sign: { _ in
+      signCalls += 1
+      return [UInt8](repeating: 0x45, count: 64)
+    },
+    mldsa65Sign: { _ in
+      signCalls += 1
+      return [UInt8](repeating: 0x4d, count: 3309)
+    },
+    writeImage: { _, _ in
+      imageBytes += 1
+      return true
+    },
+    writeSignature: { _, _ in
+      signatureBytes += 1
+      return true
+    })
+  guard case .imageInvalid = unpadded else {
+    Issue.record("unpadded probe entry reached signing")
+    return
+  }
   #expect(imageBytes == 0 && signatureBytes == 0 && signCalls == 0)
 
   let unsigned = compileAndSignVerifiedProbeImage(
