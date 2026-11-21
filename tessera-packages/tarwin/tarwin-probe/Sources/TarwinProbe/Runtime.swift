@@ -8,6 +8,7 @@ public enum ProbeHitResult {
   case inactive, wrongHook, invalidVerdict, budgetExceeded, completed(ProbeVerdict)
 }
 
+@inlinable @inline(__always)
 public func verdictAllowed(_ hook: ProbeHook, _ verdict: ProbeVerdict) -> Bool {
   switch verdict {
   case .none:
@@ -27,6 +28,7 @@ public func verdictAllowed(_ hook: ProbeHook, _ verdict: ProbeVerdict) -> Bool {
 /// when its identifier names a resolved endpoint object in the network
 /// composition. The callback is intentionally outside the probe entry so probe
 /// code cannot influence what counts as an endpoint.
+@inlinable @inline(__always)
 public func verdictAccepted(
   _ hook: ProbeHook, _ verdict: ProbeVerdict,
   redirectEndpointValid: (UInt64) -> Bool
@@ -42,6 +44,7 @@ public func verdictAccepted(
 // architecture's closest exact retired-instruction counter; composition brackets
 // only the probe entry, not dispatcher validation. A wrapped or decreasing meter
 // fails closed. The static bound is part of the signed manifest recorded at attach.
+@inlinable @inline(__always)
 public func runProbe(
   _ attachment: borrowing ProbeAttachment,
   _ hook: ProbeHook,
