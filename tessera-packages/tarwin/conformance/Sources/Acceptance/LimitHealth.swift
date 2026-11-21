@@ -4,6 +4,10 @@ struct LimitHealth: Equatable {
   let cleanupComplete: Bool
   let partialSuccessNone: Bool
   let overrideExercised: Bool
+  let concurrentActors: UInt64
+  let concurrentUseExercised: Bool
+  let concurrentOvercommitNone: Bool
+  let concurrentCleanupComplete: Bool
   let maximumBoundaryAccepted: UInt64?
   let maximumBeyondRejected: UInt64?
   let rangeLowerAccepted: UInt64?
@@ -13,7 +17,9 @@ struct LimitHealth: Equatable {
   let rangeNonPowerRejected: UInt64?
 
   func healthy(_ requirement: LimitRequirement) -> Bool {
-    guard cleanupComplete, partialSuccessNone else { return false }
+    guard cleanupComplete, partialSuccessNone, concurrentUseExercised,
+      concurrentOvercommitNone, concurrentCleanupComplete, concurrentActors >= 2
+    else { return false }
     let needsOverride =
       requirement.key == "limits.threads-policy" || requirement.key == "limits.handles-policy"
       || requirement.key == "limits.queue-option"
@@ -56,8 +62,10 @@ private func limitLogURL(_ root: String, _ ref: Reference, _ key: String) -> URL
 // Parses the machine-readable prefix of one §32 limit capture. The expected
 // numeric boundaries come from the controller's sealed definitions; the
 // capture must state which actual count was accepted or rejected, whether a
-// specified policy/option override was exercised, and that rejection cleaned
-// up without partial success. Raw target output may follow the terminator.
+// specified policy/option override was exercised, that rejection cleaned up
+// without partial success, and that simultaneous actors exercised the limit
+// without overcommit or leaked cleanup. Raw target output may follow the
+// terminator.
 func limitHealth(root: String, ref: Reference, key: String, collection: UUID) -> LimitHealth? {
   guard let requirement = limitRequirements.first(where: { $0.key == key }) else { return nil }
   let url = limitLogURL(root, ref, key)
@@ -68,7 +76,7 @@ func limitHealth(root: String, ref: Reference, key: String, collection: UUID) ->
   guard let end = data.range(of: marker) else { return nil }
   guard let text = String(data: data.prefix(end.upperBound), encoding: .utf8) else { return nil }
   var lines = text.components(separatedBy: .newlines).makeIterator()
-  guard lines.next() == "tarwin-limit-health\tv1\t26.11.1" else { return nil }
+  guard lines.next() == "tarwin-limit-health\tv2\t26.11.1" else { return nil }
 
   var singles: [String: String] = [:]
   var terminated = false
@@ -85,7 +93,8 @@ func limitHealth(root: String, ref: Reference, key: String, collection: UUID) ->
 
   let common = [
     "collection", "key", "arch", "build", "rule", "unit", "override", "cleanup",
-    "partial-success",
+    "partial-success", "concurrent-actors", "concurrent-use", "concurrent-overcommit",
+    "concurrent-cleanup",
   ]
   let numeric: [String]
   if requirement.rule == "maximum" {
@@ -105,7 +114,15 @@ func limitHealth(root: String, ref: Reference, key: String, collection: UUID) ->
     singles["unit"] == requirement.unit,
     let override = singles["override"], override == "exercised" || override == "not-applicable",
     let cleanup = singles["cleanup"], cleanup == "complete" || cleanup == "incomplete",
-    let partial = singles["partial-success"], partial == "none" || partial == "present"
+    let partial = singles["partial-success"], partial == "none" || partial == "present",
+    let concurrentUse = singles["concurrent-use"],
+    concurrentUse == "exercised" || concurrentUse == "not-exercised",
+    let concurrentOvercommit = singles["concurrent-overcommit"],
+    concurrentOvercommit == "none" || concurrentOvercommit == "present",
+    let concurrentCleanup = singles["concurrent-cleanup"],
+    concurrentCleanup == "complete" || concurrentCleanup == "incomplete"
+  else { return nil }
+  guard let concurrentActors = singles["concurrent-actors"].flatMap(limitDecimal)
   else { return nil }
 
   func number(_ name: String) -> UInt64?? {
@@ -121,6 +138,10 @@ func limitHealth(root: String, ref: Reference, key: String, collection: UUID) ->
     cleanupComplete: cleanup == "complete",
     partialSuccessNone: partial == "none",
     overrideExercised: override == "exercised",
+    concurrentActors: concurrentActors,
+    concurrentUseExercised: concurrentUse == "exercised",
+    concurrentOvercommitNone: concurrentOvercommit == "none",
+    concurrentCleanupComplete: concurrentCleanup == "complete",
     maximumBoundaryAccepted: values["boundary-accepted"],
     maximumBeyondRejected: values["beyond-rejected"],
     rangeLowerAccepted: values["lower-boundary-accepted"],
