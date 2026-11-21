@@ -4,7 +4,7 @@ import TarwinSyscall
 /// resource; thread and process forms are bound to their creating owner. The
 /// returned object itself retains that ownership because handle transfer must
 /// not silently transfer access to another owner's PMU data.
-public func createPerformanceSession(
+func createPerformanceSession(
   _ call: UInt64, _ scope: CounterScope, _ target: UInt64, _ targetOwner: UInt64,
   _ caller: UInt64, _ debugResource: Bool
 ) -> PerformanceSession? {
