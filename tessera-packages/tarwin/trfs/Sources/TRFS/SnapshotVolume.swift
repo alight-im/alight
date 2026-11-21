@@ -393,9 +393,9 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// Namespace code uses this before publication rather than treating a bad
   /// caller input as an I/O or transaction failure.
   public static func validLinkTarget(_ target: [UInt8]) -> Bool {
-    validTarget(target)
+    target.withUnsafeBytes { validTarget($0) }
   }
-  private static func validTarget(_ target: [UInt8]) -> Bool {
+  private static func validTarget(_ target: UnsafeRawBufferPointer) -> Bool {
     guard !target.isEmpty, target.count <= 4096 else { return false }
     var n = 0
     for b in target {
@@ -410,11 +410,25 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     return n > 0
   }
   private func target(of link: UInt64, in root: TrfsSnapshot) -> [UInt8]? {
-    guard let (kind, length) = inode(link, root), kind == .symlink,
+    guard let (kind, length) = inode(link, root), kind == .symlink, length <= 4096,
       read(.init(p, 72)), blank(Int(length), 4096)
     else { return nil }
     let bytes = Array(p[..<Int(length)])
-    return Self.validTarget(bytes) ? bytes : nil
+    return bytes.withUnsafeBytes { Self.validTarget($0) } ? bytes : nil
+  }
+  /// Copy one symlink target into walk scratch. The fixed volume metadata page
+  /// remains reusable because the resolver owns the copied bytes afterwards.
+  private func copyTarget(
+    of link: UInt64, into output: UnsafeMutableBufferPointer<UInt8>, in root: TrfsSnapshot
+  ) -> Int? {
+    guard let (kind, length) = inode(link, root), kind == .symlink, length <= 4096,
+      read(.init(p, 72))
+    else { return nil }
+    let count = Int(length)
+    guard count <= output.count, blank(count, 4096) else { return nil }
+    for index in 0..<count { output[index] = p[index] }
+    guard let base = output.baseAddress else { return nil }
+    return Self.validTarget(UnsafeRawBufferPointer(start: base, count: count)) ? count : nil
   }
   /// Authenticate and return one symbolic link's exact relative target in one
   /// immutable snapshot. Media corruption, wrong kind and malformed padding or
@@ -425,20 +439,21 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// The caller resolves the authorized Node to its volume and local inode
   /// first. Link targets cannot pop above that original capability.
   public func resolve(
-    from node: UInt64, relative: [UInt8], followLinks: Bool, in root: TrfsSnapshot
+    from node: UInt64, relative: [UInt8], followLinks: Bool, storage: TrfsWalkStorage,
+    in root: TrfsSnapshot
   ) -> Walk {
     guard let (kind, _) = inode(node, root) else { return .damaged }
     if relative.isEmpty { return .found(node) }
     guard kind == .directory else { return .notDirectory }
-    return scopedLookup(node, relative, followLinks) { parent, name in
-      switch lookup(parent, name: name, in: root) {
+    return scopedLookup(node, relative, followLinks, storage: storage) { parent, name, targetOut in
+      switch lookup(parent, nameBytes: name, in: root) {
       case .absent: return .missing
       case .damaged: return .damaged
       case .directory(let id): return .directory(id)
       case .file(let id): return .file(id)
       case .symlink(let id):
-        guard let bytes = target(of: id, in: root) else { return .damaged }
-        return .symlink(id, bytes)
+        guard let count = copyTarget(of: id, into: targetOut, in: root) else { return .damaged }
+        return .symlink(id, count)
       }
     }
   }
@@ -507,7 +522,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// Publish target, inode and name together. Targets may be dangling.
   public mutating func createSymlink(_ parent: UInt64, name: [UInt8], target: [UInt8]) -> UInt64? {
     beginMutation()
-    guard let a = writable, Self.validTarget(target),
+    guard let a = writable, Self.validLinkTarget(target),
       lookup(parent, name: name, in: a.head) == .absent
     else { return nil }
     clear()

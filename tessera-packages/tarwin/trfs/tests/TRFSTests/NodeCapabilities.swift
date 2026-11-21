@@ -28,9 +28,13 @@ private final class NamespaceDisk: TrfsMedia {
 final class NodeCapabilityTests: XCTestCase {
   let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
   let merge = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+  let walkBytes = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: TrfsWalkStorage.byteCount, alignment: 8)
+  lazy var walk = TrfsWalkStorage(bytes: walkBytes)!
   deinit {
     scratch.deallocate()
     merge.deallocate()
+    walkBytes.deallocate()
   }
   private func bytes(_ string: String) -> [UInt8] { Array(string.utf8) }
   private func root(
@@ -59,31 +63,31 @@ final class NodeCapabilityTests: XCTestCase {
 
     // Naming a direct child does not itself descend; descending to its child does.
     XCTAssertEqual(
-      try namespace.lookup(in: volume, base: base, path: bytes("dir"), rights: .max).get().object,
+      try namespace.lookup(in: volume, base: base, path: bytes("dir"), storage: walk, rights: .max).get().object,
       dir.object)
     XCTAssertEqual(
-      namespace.lookup(in: volume, base: base, path: bytes("dir/file"), rights: .max),
+      namespace.lookup(in: volume, base: base, path: bytes("dir/file"), storage: walk, rights: .max),
       .failure(.accessDenied))
 
     let traversing = try root(namespace, volume)
     XCTAssertEqual(
-      try namespace.lookup(in: volume, base: traversing, path: bytes("dir/file"), rights: .max)
+      try namespace.lookup(in: volume, base: traversing, path: bytes("dir/file"), storage: walk, rights: .max)
         .get().object,
       file.object)
     // Requested rights are capped by the source Node, never widened.
     let narrowed = try namespace.lookup(
-      in: volume, base: traversing, path: bytes("dir"), rights: TrfsRights.read | TrfsRights.traverse
+      in: volume, base: traversing, path: bytes("dir"), storage: walk, rights: TrfsRights.read | TrfsRights.traverse
     ).get()
     XCTAssertEqual(narrowed.rights, TrfsRights.read | TrfsRights.traverse)
     XCTAssertEqual(
       namespace.lookup(
-        in: volume, base: narrowed, path: [], rights: TrfsRights.read | TrfsRights.write),
+        in: volume, base: narrowed, path: [], storage: walk, rights: TrfsRights.read | TrfsRights.write),
       .failure(.accessDenied))
     XCTAssertEqual(
-      namespace.lookup(in: volume, base: traversing, path: bytes("dir/../file"), rights: .max),
+      namespace.lookup(in: volume, base: traversing, path: bytes("dir/../file"), storage: walk, rights: .max),
       .failure(.invalidPath))
     XCTAssertEqual(
-      namespace.lookup(in: volume, base: traversing, path: bytes("missing"), rights: .max),
+      namespace.lookup(in: volume, base: traversing, path: bytes("missing"), storage: walk, rights: .max),
       .failure(.notFound))
   }
 
@@ -126,10 +130,10 @@ final class NodeCapabilityTests: XCTestCase {
     let confined = TrfsNodeCapability(
       volume: namespace.volume, mount: namespace.mount, object: dir.object, rights: noTraverse)
     XCTAssertEqual(
-      namespace.lookup(in: volume, base: confined, path: bytes("up"), rights: .max),
+      namespace.lookup(in: volume, base: confined, path: bytes("up"), storage: walk, rights: .max),
       .failure(.accessDenied))
     let unfollowed = try namespace.lookup(
-      in: volume, base: confined, path: bytes("up"), rights: .max, followLinks: false
+      in: volume, base: confined, path: bytes("up"), storage: walk, rights: .max, followLinks: false
     ).get()
     XCTAssertEqual(unfollowed.object, up.object)
     XCTAssertEqual(try namespace.readLink(in: volume, node: unfollowed).get(), bytes("../outside"))
@@ -139,13 +143,13 @@ final class NodeCapabilityTests: XCTestCase {
     // The target exists outside dir. Resolution remains under dir, so the
     // confined capability never obtains it.
     XCTAssertEqual(
-      namespace.lookup(in: volume, base: traversing, path: bytes("up"), rights: .max),
+      namespace.lookup(in: volume, base: traversing, path: bytes("up"), storage: walk, rights: .max),
       .failure(.accessDenied))
     XCTAssertEqual(
-      namespace.lookup(in: volume, base: traversing, path: bytes("loop"), rights: .max),
+      namespace.lookup(in: volume, base: traversing, path: bytes("loop"), storage: walk, rights: .max),
       .failure(.accessDenied))
     XCTAssertEqual(
-      try namespace.lookup(in: volume, base: all, path: bytes("outside"), rights: .max).get().object,
+      try namespace.lookup(in: volume, base: all, path: bytes("outside"), storage: walk, rights: .max).get().object,
       outside.object)
   }
 
@@ -157,7 +161,7 @@ final class NodeCapabilityTests: XCTestCase {
     XCTAssertTrue(volume.formatBlank())
     let base = try root(namespace, volume)
     let createOnly = try namespace.lookup(
-      in: volume, base: base, path: [], rights: TrfsRights.create | TrfsRights.write
+      in: volume, base: base, path: [], storage: walk, rights: TrfsRights.create | TrfsRights.write
     ).get()
     let file = try namespace.create(
       in: &volume, directory: createOnly, name: bytes("file"), kind: .file, rights: .max
@@ -175,7 +179,7 @@ final class NodeCapabilityTests: XCTestCase {
     // Create alone does not grant data Write on the created Node unless the
     // directory capability itself carries Write.
     let madeWithoutWrite = try namespace.lookup(
-      in: volume, base: base, path: [], rights: TrfsRights.create).get()
+      in: volume, base: base, path: [], storage: walk, rights: TrfsRights.create).get()
     let weak = try namespace.create(
       in: &volume, directory: madeWithoutWrite, name: bytes("weak"), kind: .file, rights: .max
     ).get()
@@ -190,7 +194,7 @@ final class NodeCapabilityTests: XCTestCase {
     XCTAssertTrue(listing.contains(where: { $0.name == bytes("file") }))
     XCTAssertNil(namespace.delete(in: &volume, directory: base, name: bytes("file")))
     XCTAssertEqual(
-      namespace.lookup(in: volume, base: base, path: bytes("file"), rights: .max),
+      namespace.lookup(in: volume, base: base, path: bytes("file"), storage: walk, rights: .max),
       .failure(.notFound))
   }
 
@@ -240,7 +244,7 @@ final class NodeCapabilityTests: XCTestCase {
     XCTAssertEqual(written, payload.count)
     XCTAssertNil(namespace.delete(in: &volume, directory: base, name: bytes("data")))
     XCTAssertEqual(
-      namespace.lookup(in: volume, base: base, path: bytes("data"), rights: .max),
+      namespace.lookup(in: volume, base: base, path: bytes("data"), storage: walk, rights: .max),
       .failure(.notFound))
 
     var output = Data(repeating: 0, count: payload.count)
@@ -510,7 +514,7 @@ final class NodeCapabilityTests: XCTestCase {
     XCTAssertEqual(volume.lastFailure, .spaceExhausted)
     XCTAssertEqual(volume.snapshot, committed)
     XCTAssertEqual(
-      namespace.lookup(in: volume, base: rootNode, path: bytes("another"), rights: .max),
+      namespace.lookup(in: volume, base: rootNode, path: bytes("another"), storage: walk, rights: .max),
       .failure(.notFound))
 
     let file = try namespace.openFile(
@@ -572,11 +576,11 @@ final class NodeCapabilityTests: XCTestCase {
         in: &volume, fromDirectory: rootNode, fromName: bytes("outer"), toDirectory: sibling,
         toName: bytes("moved"), mode: .noReplace))
     XCTAssertEqual(
-      namespace.lookup(in: volume, base: rootNode, path: bytes("outer"), rights: .max),
+      namespace.lookup(in: volume, base: rootNode, path: bytes("outer"), storage: walk, rights: .max),
       .failure(.notFound))
     XCTAssertEqual(
       try namespace.lookup(
-        in: volume, base: rootNode, path: bytes("sibling/moved/inner"), rights: .max).get().object,
+        in: volume, base: rootNode, path: bytes("sibling/moved/inner"), storage: walk, rights: .max).get().object,
       inner.object)
     // The retained snapshot still describes the old tree.
     XCTAssertEqual(volume.lookup(1, name: bytes("outer"), in: before), .directory(outer.object))
@@ -585,7 +589,7 @@ final class NodeCapabilityTests: XCTestCase {
     // cycle and is refused before publication. Replacing or exchanging a
     // directory is outside the v1 atomic file/link exchange rules.
     let moved = try namespace.lookup(
-      in: volume, base: rootNode, path: bytes("sibling/moved"), rights: .max).get()
+      in: volume, base: rootNode, path: bytes("sibling/moved"), storage: walk, rights: .max).get()
     XCTAssertEqual(
       namespace.rename(
         in: &volume, fromDirectory: sibling, fromName: bytes("moved"), toDirectory: inner,
@@ -641,10 +645,10 @@ final class NodeCapabilityTests: XCTestCase {
         in: &volume, fromDirectory: base, fromName: bytes("first"), toDirectory: base,
         toName: bytes("second"), mode: .replace))
     XCTAssertEqual(
-      try namespace.lookup(in: volume, base: base, path: bytes("second"), rights: .max).get().object,
+      try namespace.lookup(in: volume, base: base, path: bytes("second"), storage: walk, rights: .max).get().object,
       first.object)
     XCTAssertEqual(
-      namespace.lookup(in: volume, base: base, path: bytes("first"), rights: .max),
+      namespace.lookup(in: volume, base: base, path: bytes("first"), storage: walk, rights: .max),
       .failure(.notFound))
 
     // OpenExisting returns only an existing file and requires Read in the
