@@ -223,6 +223,20 @@ Leaf permissions follow the pin's DMA direction. Clearing a leaf's permissions l
 
 See the optional virtio QTest for a device-model readback with a fresh IOVA and a same-IOVA remap. Real platform route/group discovery, cache management, pinning, physical DMA and restart-time budgets remain unverified.
 
+## Arm SMMUv3: stage 1 translation
+
+`Smmuv3Unit`, `Smmuv3Domain` and `Smmuv3Binding` are the kernel-only SMMUv3 backend for Tarwin.md §19.4 on aarch64 (DV-082). The unit is probed from its identification registers and refused unless it offers stage 1 with AArch64 4 KiB tables, software-placed little-endian structures and a fault model that can terminate. `start` is a cold start: it refuses an enabled unit, a unit that would let untranslated traffic through, a latched global error, or unblocked requesters, and it writes nothing when it refuses. It installs a linear or two-level stream table whose entries are all invalid (abort), enables the command queue, invalidates all cached configuration and translations, and only then enables the event queue and translation. The abort policy for untranslated traffic is never relaxed and no bypass entry is ever written.
+
+Each slot's domain is one stage 1 context (context 0 of the group's context table) with its own nonzero ASID, a 39-bit IOVA space and 4 KiB leaves. Stream entries become reachable only after `Smmuv3Binding.activate` has seen the unit consume the configuration invalidation. Unmapping follows the rule of §19.4(3): `detach` makes the leaf invalid but keeps it nonzero, `drainDetached` clears it only after the unit completed the address invalidation and its sync, and a failed or timed-out batch leaves the IOVA quarantined; a new batch is never queued behind an unfinished one. Device ATCs are invalidated with `invalidateDeviceCache`, whose completion is the device's answer; a device that does not answer latches a command error, which is acknowledged so the queue keeps working while the operation still reports failure. Binding retirement is the same resumable sequence — invalidate the entry, configuration cache, the ASID's translations, the device's whole ATC when ATS was offered — and the stream cannot be bound again before it finishes.
+
+AArch64 stage 1 has no write-only permission, so a device-write mapping is also device-readable. `mapPage` therefore refuses `.deviceWrite` unless the caller states it holds read authority over the same memory; composition passes whether the Memory handle carries Read.
+
+Substreams carry §19.4(5): `installContext` binds a process's own pinned stage 1 tables to a kernel-chosen PASID, and `detachContext`, `invalidateContext` (per bound stream) and `releaseContext` are the idempotent steps `SvaDomain` sequences. Context tables are linear up to 64 substreams and two-level beyond when the unit implements it.
+
+`nextEvent` consumes the event queue without allocating: translation, permission, address-size, access, ATS and substream violations (including a substream nothing is bound to) are `outsideDomain` with the stream, substream, address and direction (composition raises TARWIN-D0003 and restarts the group); a transaction from a stream without an entry is `unassigned`; anything about the unit's own structures is `integrity` and is never attributed to a driver. Overflow is reported, never hidden.
+
+The suite drives these against an independent model of the architectural stream → context → table walk, so "a device reaches only what its domain maps" is checked by walking what was written rather than by reading it back. Nested stage 2 for guests, PRI queue service, MSI routing of the unit's own interrupts, stream-ID discovery (IORT or device tree `iommu-map`) and execution against a physical or emulated unit remain composition and integration evidence.
+
 ## Physical device registry
 
 The PCI walker takes reusable scratch for all 256 bus numbers and streams
