@@ -14,7 +14,7 @@ private struct CompositionRecords {
   var tables: [[UInt8]]
   var counts: [UInt32]
 
-  init(tlsSymbol: UInt64 = 128) {
+  init(tlsSymbol: UInt64 = 128, gpuEntryCount: UInt32 = 0) {
     let tag = compositionLE(0x1234_5678, 4)
     let module = compositionText("module")
     let symbol = compositionText("symbol")
@@ -27,7 +27,7 @@ private struct CompositionRecords {
       compositionLE(40, 8) + tag + compositionLE(1, 2)
         + compositionLE(64, 8) + compositionLE(0, 2),
       compositionLE(48, 8) + compositionLE(tlsSymbol, 8),
-      compositionLE(0, 4),
+      compositionLE(UInt64(gpuEntryCount), 4),
       compositionLE(96, 8) + compositionText("feature"),
     ]
     counts = [1, 1, 1, 1, 1, 1, 1, 1]
@@ -91,6 +91,7 @@ final class PlainImageBindingInstallationTests: XCTestCase {
     overlapRollbackWithMemory: Bool = false,
     overlapExceptionScratchWithMemory: Bool = false,
     install: Bool = false,
+    gpuEntryCount: UInt32 = 0,
     fileOverride: [UInt8]? = nil,
     shortProtectionOutput: Bool = false,
     placementOverride: ImagePlacementReservation? = nil,
@@ -99,7 +100,8 @@ final class PlainImageBindingInstallationTests: XCTestCase {
     expectedProtectionOutput: [UInt8] = [11, 9]
   ) -> Bool {
     let file = fileOverride ?? compositionFile()
-    let section = CompositionRecords(tlsSymbol: install ? 0 : 128).serialized()
+    let section = CompositionRecords(
+      tlsSymbol: install ? 0 : 128, gpuEntryCount: gpuEntryCount).serialized()
     let notes = profileRange.map {
       ImageNotes(
         buildID: nil, signature: nil, buildIDRecord: nil, signatureRecord: nil,
@@ -191,6 +193,7 @@ final class PlainImageBindingInstallationTests: XCTestCase {
                                   && registration.systemCallRange == expectedRange
                                   && registration.initializers.count == 0
                                   && registration.initializers.context == .loadingThread
+                                  && registration.gpuEntryCount == gpuEntryCount
                               }
                             }
                           }
@@ -323,6 +326,14 @@ final class PlainImageBindingInstallationTests: XCTestCase {
       memory: &memory, provider: &provider, install: true, fileOverride: installableFile(),
       shortProtectionOutput: true))
     XCTAssertEqual(memory, [UInt8](repeating: 0xcc, count: 8192))
+  }
+
+  func testFullPlainInstallationReturnsGPUEntryCountForRuntimeRegistration() {
+    var memory = [UInt8](repeating: 0xcc, count: 8192)
+    var provider = CompositionProvider()
+    XCTAssertTrue(run(
+      memory: &memory, provider: &provider, install: true, gpuEntryCount: 3,
+      fileOverride: installableFile()))
   }
 
   func testFailedFullPlainInstallationLeavesOnlyStagedBytes() {
