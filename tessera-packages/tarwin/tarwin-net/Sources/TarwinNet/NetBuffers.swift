@@ -33,6 +33,22 @@ struct NetScatter {
   }
 }
 
+/// The IPv4 bytes of an IPv4-mapped IPv6 address (::ffff/96), nil for any
+/// other spelling. RFC 4291's mapped form is endpoint-surface evidence only:
+/// the wire transport remains IPv4.
+func ipv4MappedBytes(_ address: [UInt8]) -> [UInt8]? {
+  guard address.count == 16, address[10] == 0xff, address[11] == 0xff,
+    address[..<10].allSatisfy({ $0 == 0 })
+  else { return nil }
+  return Array(address[12..<16])
+}
+
+/// IPv4-mapped IPv6 surface spelling of one IPv4 wire address.
+func ipv4MappedAddress(_ ipv4: [UInt8]) -> [UInt8] {
+  precondition(ipv4.count == 4)
+  return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] + ipv4
+}
+
 /// LibTessera §15.2: store scalar fields little-endian and address octets in network order.
 func storePeer(
   _ address: [UInt8], port: UInt16, interface: UInt32, to b: UnsafeMutableRawBufferPointer
