@@ -577,6 +577,28 @@ private func withMemorySpace(
   #expect(!exceedsFootprint(6, bytes: UInt64.max, limit: 100))
 }
 
+@Test func memorySuiteJetsamTerminationPreflightsEventCapacity() {
+  // §13.10.3/4: every jetsam termination must have a jetsam event. When the
+  // fixed evidence ledger is full, enforcement fails before termination rather
+  // than creating a termination that can never be recorded.
+  var storage = [JetsamEvent](repeating: JetsamEvent(), count: 1)
+  storage.withUnsafeMutableBufferPointer { entries in
+    var ledger = JetsamEventLedger(entries: entries)
+    #expect(ledger.record(koid: 6, band: 0, bytes: 100, reason: .memoryPressure) == 1)
+    var terminations = 0
+    let outcome = enforceFootprintLimit(
+      PressureCandidate(koid: 7, band: 1, bytes: 200), limit: 100,
+      events: &ledger
+    ) { _ in
+      terminations += 1
+      return true
+    }
+    #expect(outcome == .eventRecordingFailed(7))
+    #expect(terminations == 0)
+    #expect(ledger.count() == 1)
+  }
+}
+
 @Test func memorySuiteJetsamEventLedgerIsMonotonicAndFailsClosed() {
   let entriesMemory = UnsafeMutablePointer<JetsamEvent>.allocate(capacity: 2)
   defer { entriesMemory.deallocate() }

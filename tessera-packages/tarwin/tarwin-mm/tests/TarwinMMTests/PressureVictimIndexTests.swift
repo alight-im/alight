@@ -219,10 +219,17 @@ private func expectVictim(
     }
     #expect(systemCritical == .withinLimit)
 
+    var fullLedgerTerminations = 0
     let ledgerFull = enforceFootprintLimit(
       candidate, limit: 4096, events: &events
-    ) { _ in true }
+    ) { _ in
+      fullLedgerTerminations += 1
+      return true
+    }
     #expect(ledgerFull == .eventRecordingFailed(77))
+    // Event evidence is preflighted: an unrecordable jetsam never becomes a
+    // process termination without the event §13.10 requires.
+    #expect(fullLedgerTerminations == 0)
   }
 
   var storage = [PressureVictimSlot](repeating: PressureVictimSlot(), count: 2)
@@ -263,6 +270,24 @@ private func expectVictim(
         terminate: { _ in true })
       #expect(exhausted == .jetsam(.terminated(koid: 88, serial: 1)))
       #expect(index.liveCount() == 0)
+
+      // Once the only event slot is full, critical pressure neither terminates
+      // the next victim nor consumes it. The victim remains available after the
+      // caller supplies event evidence capacity.
+      #expect(index.insert(koid: 89, band: 0, bytes: 100) != nil)
+      var unrecordableTerminations = 0
+      let unrecordable = memoryPressureServiceStep(
+        freeMemory: 0, criticalThreshold: 1,
+        victims: &index, events: &events,
+        reclaim: { .exhausted },
+        terminate: { _ in
+          unrecordableTerminations += 1
+          return true
+        })
+      #expect(unrecordable == .jetsam(.eventRecordingFailed(89)))
+      #expect(unrecordableTerminations == 0)
+      #expect(index.liveCount() == 1)
+      #expect(index.removeVictim()?.koid == 89)
 
       let panic = memoryPressureServiceStep(
         freeMemory: 0, criticalThreshold: 1,
