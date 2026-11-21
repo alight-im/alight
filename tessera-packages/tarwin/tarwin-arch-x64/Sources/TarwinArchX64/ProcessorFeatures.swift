@@ -58,6 +58,10 @@ public struct X64TargetFeatures {
   /// the AMD extended feature leaf. This is mechanism availability, not a
   /// CPU-vulnerability model decision.
   public let indirectBranchPredictionBarrier: Bool
+  /// CPUID.7.0:ECX[31], Protection Keys for Supervisor. This optional fact
+  /// becomes usable only after machine-wide intersection and CR4.PKS
+  /// activation; it is never part of the mandatory admission closure.
+  public let supervisorProtectionKeys: Bool
 
   /// Every non-virtualization CPU fact §5.1 makes mandatory for x64.
   public var nonVirtualizationMandatoryComplete: Bool {
@@ -92,6 +96,7 @@ public struct X64TargetFeatures {
     // absence of evidence, never a substitute row.
     let amdIBPB = v.count >= 40 && v[4] >= 0x8000_0008 && v[37] & (UInt64(1) << 12) != 0
     indirectBranchPredictionBarrier = has(15, 1 << 26) || amdIBPB
+    supervisorProtectionKeys = has(14, UInt64(1) << 31)
     // CPUID.1:ECX (SSE3,PCLMUL,SSSE3,FMA,CX16,SSE4.1/2,MOVBE,POPCNT,
     // AES,XSAVE,AVX,F16C,RDRAND). 7:EBX (BMI1/2,AVX2,ERMS,RDSEED).
     // SMEP, SMAP, UMIP, supervisor shadow stacks and IBT are Tarwin-mandatory

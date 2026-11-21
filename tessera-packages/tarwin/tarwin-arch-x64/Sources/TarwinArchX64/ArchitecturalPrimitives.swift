@@ -43,6 +43,22 @@
   public func x64MSR(_ number: UInt32) -> UInt64 { readMSR(UInt64(number)) }
   public func x64WriteMSR(_ number: UInt32, _ value: UInt64) { writeMSR(UInt64(number), value) }
 
+  /// IA32_PKRS access for the gated writer. The caller must first prove PKS
+  /// on every CPU and enable CR4.PKS locally; on hardware without PKS either
+  /// operation is an architectural #GP, so these functions intentionally do
+  /// not probe or fall back. The write publishes only a representable 32-bit
+  /// pair image and verifies the exact post-write machine state before the
+  /// writer performs its protected access.
+  public func x64ReadSupervisorProtectionKeys() -> UInt64 {
+    x64MSR(X64SupervisorProtectionKeys.msr)
+  }
+
+  public func x64WriteSupervisorProtectionKeys(_ value: UInt64) -> Bool {
+    guard X64SupervisorProtectionKeys.pkrsTarwinValid(value) else { return false }
+    x64WriteMSR(X64SupervisorProtectionKeys.msr, value)
+    return x64ReadSupervisorProtectionKeys() == value
+  }
+
   /// GS base is Tarwin's x64 per-CPU base.  The block must satisfy
   /// X64PerCPULayout before IDT or SYSCALL entry is enabled.
   public func x64PerCPUBase() -> UInt64 { readGSBase() }
