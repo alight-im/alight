@@ -31,6 +31,17 @@ public struct ObjectGrant: ~Copyable {
     ObjectGrant(header: header, rights: rights, countsHandle: true)
   }
 
+  /// Move installation is the boundary at which a boot Resource reaches its
+  /// one service. The receiving capability keeps Inspect but loses Transfer,
+  /// so the service cannot forward the singleton authority onward into an
+  /// application or another service. Other objects retain their moved rights.
+  public consuming func narrowingRightsForMoveInstall() -> ObjectGrant {
+    let narrowed =
+      header.pointee.kind == TarwinKind.resource
+      ? rights & ~TarwinRights.transfer : rights
+    return ObjectGrant(header: header, rights: narrowed, countsHandle: countsHandle)
+  }
+
   // The final releaser schedules destruction; storage is freed after the epoch.
   // The result is true when this drop closed the object's last closeable
   // handle, including handles in transit that were dropped rather than moved.
@@ -313,7 +324,7 @@ public struct HandleTable: ~Copyable {
 
   public mutating func installMoved(_ grant: consuming ObjectGrant) -> MoveInstallResult {
     guard freeCount > 0 else { return .limit(grant) }
-    return .installed(publish(grant))
+    return .installed(publish(grant.narrowingRightsForMoveInstall()))
   }
 
   public mutating func closeDetailed(

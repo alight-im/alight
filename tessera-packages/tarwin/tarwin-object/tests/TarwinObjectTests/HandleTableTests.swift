@@ -132,6 +132,62 @@ final class HandleTableTests: XCTestCase {
     pin.drop { _ in XCTFail("table still owns object") }
   }
 
+  func testMovedResourceHandleCannotBeForwardedAgain() {
+    let sourceStorage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 1)
+    let targetStorage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 1)
+    var source = HandleTable(storage: sourceStorage, salt: 31)!
+    var target = HandleTable(storage: targetStorage, salt: 32)!
+    let resource = object(
+      KoidSource(), kind: TarwinKind.resource, rights: ResourceDirectory.maximumRights)
+    defer {
+      source.drain { _ in XCTFail("creator reference remains") }
+      target.drain { _ in XCTFail("creator reference remains") }
+      XCTAssertEqual(resource.pointee.release(), .destroy)
+      resource.deinitialize(count: 1)
+      resource.deallocate()
+      sourceStorage.deinitialize()
+      sourceStorage.deallocate()
+      targetStorage.deinitialize()
+      targetStorage.deallocate()
+    }
+    func noRetire(_: UnsafePointer<ObjectHeader>) { XCTFail("creator reference remains") }
+
+    let initial = installed(source.install(resource, rights: ResourceDirectory.maximumRights))
+    guard case .found(let bootPin) = source.reader.pinWithinEpoch(
+      initial, kind: TarwinKind.resource, need: TarwinRights.transfer)
+    else { return XCTFail("boot resource cannot make its one service transfer") }
+    XCTAssertEqual(bootPin.rights, ResourceDirectory.maximumRights)
+    bootPin.drop(retire: noRetire)
+
+    var movedName: UInt64 = 0
+    [initial].withUnsafeBufferPointer { batch in
+      XCTAssertEqual(
+        source.moveForChannel(batch) { (grant: consuming ObjectGrant) in
+          guard case .installed(let name) = target.installMoved(grant) else {
+            return XCTFail("target had reserved capacity")
+          }
+          movedName = name
+        }, .allowed)
+    }
+    XCTAssertNotEqual(movedName, 0)
+
+    guard case .found(let servicePin) = target.reader.pinWithinEpoch(
+      movedName, kind: TarwinKind.resource, need: TarwinRights.inspect)
+    else { return XCTFail("service lost the resource's inspection capability") }
+    XCTAssertEqual(servicePin.rights, TarwinRights.inspect)
+    servicePin.drop(retire: noRetire)
+    if case .accessDenied = target.reader.pinWithinEpoch(
+      movedName, kind: TarwinKind.resource, need: TarwinRights.transfer)
+    {} else {
+      XCTFail("a service resource handle remained forwardable")
+    }
+    [movedName].withUnsafeBufferPointer { batch in
+      XCTAssertEqual(
+        target.moveForChannel(batch) { _ in XCTFail("resource authority forwarded") },
+        .accessDenied)
+    }
+  }
+
   func testHostileRandomDerivationAndClosePreservesNamesRightsAndReferences() {
     final class Box {
       var state: UInt64 = 0x853c_49e6_748f_e9c5
