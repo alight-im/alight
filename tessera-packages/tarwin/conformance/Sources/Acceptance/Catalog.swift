@@ -280,6 +280,11 @@ func budgets(_ battery: Bool) -> [Budget] {
       all.append(Budget(name: key, baseline: "linux", limit: 1, lower: true, unit: "watts"))
     }
   }
+  all.append(Budget(name: "ipc.service-call-64b-us", baseline: "absolute", limit: 0.6, lower: true, unit: "microseconds"))
+  all.append(Budget(name: "device.interrupt-wake-us", baseline: "absolute", limit: 5, lower: true, unit: "microseconds"))
+  all.append(Budget(name: "net.loopback-tcp-rr-us", baseline: "absolute", limit: 8, lower: true, unit: "microseconds"))
+  all.append(Budget(name: "net.udp-small-packet-per-core", baseline: "linux-io_uring", limit: 0.95, lower: false, unit: "packets-per-second-per-core"))
+  all.append(Budget(name: "boot.soft-reboot-services-us", baseline: "absolute", limit: 3_000_000, lower: true, unit: "microseconds"))
   all.append(Budget(name: "interactive.wake-p99-us", baseline: "absolute", limit: 50, lower: true, unit: "microseconds"))
   all.append(Budget(name: "deadline.release-p999-us", baseline: "absolute", limit: 20, lower: true, unit: "microseconds"))
   all.append(Budget(name: "switch.same-process-us", baseline: "absolute", limit: 0.8, lower: true, unit: "microseconds"))
