@@ -4,8 +4,8 @@ import XCTest
 private final class BenchmarkMachine: SchedulerMachine {
   func save(thread: UInt64) {}
   func restore(thread: UInt64) {}
-  func saveUserFPForKernel(thread: UInt64) {}
-  func restoreUserFPForKernel(thread: UInt64) {}
+  func saveUserFPForKernel(thread: UInt64, depth: Int) {}
+  func restoreUserFPForKernel(thread: UInt64, depth: Int) {}
   func enterIdle() {}
   func endCPUAccounting(executing: UInt64, charging: UInt64) {}
   func beginCPUAccounting(executing: UInt64, charging: UInt64) {}
@@ -98,6 +98,37 @@ final class SchedulerPerformanceTests: XCTestCase {
       }
     }
     XCTAssertEqual(observedMask, ExtendedVectorUnit.sme.bit)
+  }
+
+  /// Kernel floating-point brackets sit on interrupted kernel hot paths.
+  /// Enter/leave must remain a fixed-depth LIFO operation even at the portable
+  /// nesting ceiling; there must be no allocation, scan or deferred queue work
+  /// when no preemption arrived. This exercises the maximum-depth worst case.
+  func testKernelFloatingPointMaximumDepthBenchmark() {
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: BenchmarkMachine())
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    let depth = SchedulerHeart<BenchmarkMachine>.maximumKernelFloatingPointDepth
+    var observed = 0
+    measure {
+      for iteration in 0..<256 {
+        for _ in 0..<depth {
+          if !heart.enterKernelFloatingPoint() { observed = -1 }
+        }
+        while heart.kernelFloatingPointDepth != 0 {
+          guard let exit = heart.leaveKernelFloatingPoint(now: UInt64(iteration + 1)) else {
+            observed = -1
+            break
+          }
+          switch exit {
+          case .nested(let remaining): observed = remaining
+          case .completed(.unchanged): observed = 0
+          case .completed: observed = -1
+          }
+        }
+      }
+    }
+    XCTAssertEqual(observed, 0)
   }
 
   /// Late deadline accounting must remain constant however many tiny periods
