@@ -1,6 +1,28 @@
+import Synchronization
 import XCTest
 
 @testable import TvGpuGuest
+
+
+private struct RecordingDoorbell: TvGpuDoorbellHook {
+  let producer: UnsafePointer<Atomic<UInt64>>
+  var rings = 0
+  var positions = [UInt64]()
+  mutating func ring() {
+    rings += 1
+    positions.append(producer.pointee.load(ordering: .acquiring))
+  }
+}
+
+private struct RecordingInterrupt: TvGpuCompletionInterruptHook {
+  let producer: UnsafePointer<Atomic<UInt64>>
+  var raises = 0
+  var positions = [UInt64]()
+  mutating func raise() {
+    raises += 1
+    positions.append(producer.pointee.load(ordering: .acquiring))
+  }
+}
 
 final class TvGpuTransportTests: XCTestCase {
   private func memory(
@@ -145,4 +167,66 @@ final class TvGpuTransportTests: XCTestCase {
       { XCTFail("identical ring storage accepted") }
     }
   }
+
+  func testNotificationEdgesFollowOnlySuccessfulReleasePublication() {
+    guard let commandBytes = TvGpuTransportLayout.commandBytes(capacity: 64),
+      let receiptBytes = TvGpuTransportLayout.receiptBytes(capacity: 64)
+    else {
+      XCTFail("valid transport geometry rejected")
+      return
+    }
+    memory(commandBytes) { commandMemory in
+      memory(receiptBytes) { receiptMemory in
+        guard var guest = TvGpuGuestEndpoint.initialize(
+          commandMemory: commandMemory, receiptMemory: receiptMemory,
+          commandCapacity: 64, receiptCapacity: 64),
+          var device = TvGpuDeviceEndpoint(
+            openingCommandMemory: commandMemory, receiptMemory: receiptMemory,
+            commandCapacity: 64, receiptCapacity: 64),
+          let commandBase = commandMemory.baseAddress,
+          let receiptBase = receiptMemory.baseAddress
+        else {
+          XCTFail("valid paired transport rejected")
+          return
+        }
+        var doorbell = RecordingDoorbell(
+          producer: UnsafePointer(commandBase.assumingMemoryBound(to: Atomic<UInt64>.self)))
+        var interrupt = RecordingInterrupt(
+          producer: UnsafePointer(receiptBase.assumingMemoryBound(to: Atomic<UInt64>.self)))
+        let slot = [UInt8](repeating: 1, count: 64)
+        XCTAssertEqual(
+          slot.withUnsafeBytes { guest.submitCommand($0, doorbell: &doorbell) }, .written)
+        XCTAssertEqual(doorbell.rings, 1)
+        XCTAssertEqual(doorbell.positions, [1], "doorbell fired before command publication")
+        for _ in 1..<64 {
+          XCTAssertEqual(slot.withUnsafeBytes { guest.submitCommand($0) }, .written)
+        }
+        XCTAssertEqual(
+          slot.withUnsafeBytes { guest.submitCommand($0, doorbell: &doorbell) }, .full)
+        XCTAssertEqual(doorbell.rings, 1, "full command ring produced a doorbell edge")
+        XCTAssertEqual(doorbell.positions, [1])
+        commandBase.assumingMemoryBound(to: Atomic<UInt64>.self).pointee.store(63, ordering: .relaxed)
+        XCTAssertEqual(
+          slot.withUnsafeBytes { guest.submitCommand($0, doorbell: &doorbell) }, .violation)
+        XCTAssertEqual(doorbell.rings, 1, "corrupt command positions produced a doorbell edge")
+
+        XCTAssertEqual(
+          slot.withUnsafeBytes { device.complete($0, interrupt: &interrupt) }, .written)
+        XCTAssertEqual(interrupt.raises, 1)
+        XCTAssertEqual(interrupt.positions, [1], "interrupt fired before completion publication")
+        for _ in 1..<64 {
+          XCTAssertEqual(slot.withUnsafeBytes { device.complete($0) }, .written)
+        }
+        XCTAssertEqual(
+          slot.withUnsafeBytes { device.complete($0, interrupt: &interrupt) }, .full)
+        XCTAssertEqual(interrupt.raises, 1, "full completion ring produced an interrupt")
+        XCTAssertEqual(interrupt.positions, [1])
+        receiptBase.assumingMemoryBound(to: Atomic<UInt64>.self).pointee.store(63, ordering: .relaxed)
+        XCTAssertEqual(
+          slot.withUnsafeBytes { device.complete($0, interrupt: &interrupt) }, .violation)
+        XCTAssertEqual(interrupt.raises, 1, "corrupt completion positions produced an interrupt")
+      }
+    }
+  }
+
 }

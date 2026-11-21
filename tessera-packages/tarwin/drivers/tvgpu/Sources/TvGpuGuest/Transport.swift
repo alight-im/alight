@@ -62,6 +62,30 @@ private enum TvGpuTransportMemory {
   }
 }
 
+/// Platform edge for a granted submission doorbell. The implementation owns
+/// the MMIO or paravirtual write mechanism and its exact granted byte range;
+/// this protocol only fixes the ordering boundary after ring publication.
+/// Implementations must not synchronously reenter the serialized lane that is
+/// invoking them.
+public protocol TvGpuDoorbellHook: ~Copyable {
+  mutating func ring()
+}
+
+/// Platform edge for the interrupt bound to completion publication. The
+/// implementation owns interrupt masking, coalescing and delivery evidence,
+/// and must not synchronously reenter the serialized lane invoking it.
+public protocol TvGpuCompletionInterruptHook: ~Copyable {
+  mutating func raise()
+}
+
+/// Serialized device-lane implementations use this when a caller polls
+/// without a notification edge. It keeps one implementation rather than
+/// duplicating a second command/completion state machine.
+public struct TvGpuNoCompletionInterruptHook: TvGpuCompletionInterruptHook {
+  public init() {}
+  public mutating func raise() {}
+}
+
 /// The guest side of the fixed two-ring transport. It is the only command
 /// producer and the only receipt consumer. Doorbell and interrupt generation
 /// remain properties of the device binding that owns the shared memory.
@@ -122,6 +146,18 @@ public struct TvGpuGuestEndpoint: ~Copyable {
   /// quarantine the lane rather than being retried as ordinary fullness.
   public mutating func submitCommand(_ bytes: UnsafeRawBufferPointer) -> TvGpuRingWrite {
     commands.write(bytes)
+  }
+
+  /// Submit and ring the exact caller-bound doorbell only after `.written`'s
+  /// release publication. Fullness, caller misuse and corruption produce no
+  /// device-visible edge. The hook implements the platform MMIO write; this
+  /// method is the ordering composition, not doorbell authority by itself.
+  public mutating func submitCommand<D: TvGpuDoorbellHook & ~Copyable>(
+    _ bytes: UnsafeRawBufferPointer, doorbell: inout D
+  ) -> TvGpuRingWrite {
+    let result = submitCommand(bytes)
+    if result == .written { doorbell.ring() }
+    return result
   }
 
   /// Copy out one 64-byte completion slot. `.empty` means none was
@@ -201,5 +237,16 @@ public struct TvGpuDeviceEndpoint: ~Copyable {
   /// interrupt or doorbell.
   public mutating func complete(_ bytes: UnsafeRawBufferPointer) -> TvGpuRingWrite {
     receipts.write(bytes)
+  }
+
+  /// Complete and raise the caller-bound interrupt only after `.written`'s
+  /// release publication. Backpressure and corruption have no guest-visible
+  /// completion edge because no new completion position exists.
+  public mutating func complete<I: TvGpuCompletionInterruptHook & ~Copyable>(
+    _ bytes: UnsafeRawBufferPointer, interrupt: inout I
+  ) -> TvGpuRingWrite {
+    let result = complete(bytes)
+    if result == .written { interrupt.raise() }
+    return result
   }
 }

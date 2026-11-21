@@ -3,6 +3,17 @@ import XCTest
 
 @testable import TvGpuGuest
 
+
+private struct CountingDoorbell: TvGpuDoorbellHook {
+  var rings = 0
+  mutating func ring() { rings += 1 }
+}
+
+private struct CountingInterrupt: TvGpuCompletionInterruptHook {
+  var raises = 0
+  mutating func raise() { raises += 1 }
+}
+
 final class TvGpuSoftwareDeviceTests: XCTestCase {
   private func allocation(_ bytes: Int) -> UnsafeMutableRawPointer {
     let pointer = UnsafeMutableRawPointer.allocate(byteCount: bytes, alignment: 64)
@@ -118,15 +129,20 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
       XCTFail("channel or device lane rejected")
       return
     }
+    var doorbell = CountingDoorbell()
     guard let command = channel.present(
       by: 5, epoch: 7, now: 1, deadline: 20, operation: .clear(0xff20_1040),
-      canRead: { _ in false })
+      canRead: { _ in false }, doorbell: &doorbell)
     else {
       XCTFail("present rejected")
       return
     }
+    XCTAssertEqual(doorbell.rings, 1)
 
-    XCTAssertEqual(lane.pollCommand { _ in nil }, .accepted)
+    var interrupt = CountingInterrupt()
+    XCTAssertEqual(
+      lane.pollCommand(resolveRead: { _ in nil }, interrupt: &interrupt), .accepted)
+    XCTAssertEqual(interrupt.raises, 0, "accepted work is not completion evidence")
     XCTAssertEqual(lane.performanceCounters(performanceEntitled: true)?.submissions, 1)
     XCTAssertNil(lane.performanceCounters(performanceEntitled: false))
     for pixelIndex in 0..<16 {
@@ -139,7 +155,8 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
       XCTAssertEqual(
         fixture.surfaceMemory.load(fromByteOffset: pixelIndex * 4 + 3, as: UInt8.self), 0xff)
     }
-    XCTAssertEqual(lane.pollRendered(), .published)
+    XCTAssertEqual(lane.pollRendered(interrupt: &interrupt), .published)
+    XCTAssertEqual(interrupt.raises, 1)
     XCTAssertEqual(lane.performanceCounters(performanceEntitled: true)?.completions, 1)
     XCTAssertEqual(channel.pollCompletion(), .completed)
     XCTAssertFalse(channel.reusable)
@@ -150,7 +167,10 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
     }
     lane.holdForCopy()
     lane.endCopy()
-    XCTAssertEqual(lane.publishRelease(by: 9, epoch: grant.epoch, serial: command.serial), .published)
+    XCTAssertEqual(
+      lane.publishRelease(
+        by: 9, epoch: grant.epoch, serial: command.serial, interrupt: &interrupt), .published)
+    XCTAssertEqual(interrupt.raises, 2)
     XCTAssertEqual(lane.performanceCounters(performanceEntitled: true)?.completions, 2)
     XCTAssertEqual(channel.pollCompletion(), .completed)
     XCTAssertTrue(channel.reusable)
@@ -209,7 +229,9 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
       return
     }
     XCTAssertEqual(lane.pollCommand { _ in nil }, .accepted)
-    XCTAssertEqual(lane.pollRendered(), .pending)
+    var interrupt = CountingInterrupt()
+    XCTAssertEqual(lane.pollRendered(interrupt: &interrupt), .pending)
+    XCTAssertEqual(interrupt.raises, 0, "backpressured completion raised an early interrupt")
     XCTAssertEqual(lane.pendingCompletion, MosaicReceipt(.rendered, command: command))
     XCTAssertEqual(lane.performanceCounters(performanceEntitled: true)?.completions, 0)
 
@@ -226,7 +248,8 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
     }
     XCTAssertEqual(completionRing.read(into: drain), .empty)
 
-    XCTAssertEqual(lane.pollRendered(), .published)
+    XCTAssertEqual(lane.pollRendered(interrupt: &interrupt), .published)
+    XCTAssertEqual(interrupt.raises, 1)
     XCTAssertNil(lane.pendingCompletion)
     XCTAssertEqual(lane.performanceCounters(performanceEntitled: true)?.completions, 1)
     XCTAssertEqual(completionRing.read(into: drain), .copied)
@@ -317,7 +340,10 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
       XCTFail("second device lane rejected")
       return
     }
-    XCTAssertEqual(lane2.pollCommand { _ in nil }, .rejected)
+    var failureInterrupt = CountingInterrupt()
+    XCTAssertEqual(
+      lane2.pollCommand(resolveRead: { _ in nil }, interrupt: &failureInterrupt), .rejected)
+    XCTAssertEqual(failureInterrupt.raises, 1, "published terminal failure did not raise the interrupt")
     XCTAssertTrue(lane2.isQuarantined)
     XCTAssertEqual(
       lane2.takeFaultReport(),
