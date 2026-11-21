@@ -7,6 +7,8 @@
  * GICD at 0x08000000, CPU0 RD_base at 0x080a0000 and SGI_base at 0x080b0000.
  */
 
+#include "../../Sources/TarwinArchAarch64Asm/include/TarwinArchAarch64Layout.h"
+
 .equ GICD_BASE, 0x08000000
 .equ GICR_SGI_BASE, 0x080b0000
 .equ TIMER_PPI, 26
@@ -31,10 +33,10 @@ _start:
      */
     adr x9, percpu_control
     adr x10, exception_stack_top
-    str x10, [x9, #0]
-    str xzr, [x9, #8]
-    str xzr, [x9, #16]
-    str xzr, [x9, #24]
+    str x10, [x9, #TARWIN_PERCPU_EXCEPTION_TOP]
+    str xzr, [x9, #TARWIN_PERCPU_EXCEPTION_NESTING]
+    str xzr, [x9, #TARWIN_PERCPU_USER_GCS]
+    str xzr, [x9, #TARWIN_PERCPU_MTE]
     msr tpidr_el1, x9
 
     adr x0, tarwin_aarch64_vectors
@@ -299,7 +301,7 @@ exit_block: .quad 0x20026, 0
 
 .section .bss,"aw",%nobits
 .balign 16
-percpu_control: .space 32
+percpu_control: .space TARWIN_PERCPU_CONTROL_SIZE
 irq_count: .space 8
 last_interrupt: .space 8
 .balign 16
