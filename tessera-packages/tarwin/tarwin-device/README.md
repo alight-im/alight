@@ -238,11 +238,13 @@ bus zero. Width, alignment, BDF and register bounds are checked per access.
 Hot-plug reconciliation is indexed cold-path decision logic (DV-054). It keys
 transaction-local membership, provider-child and IOMMU-alias adjacency tables
 by the already unique device location, node identifier or group while still
-using complete `HardwareDevice` equality as the preservation test. The indexes
-are discarded with the transaction; they never become user-visible registry
-state. The 4,096-device whole-chain replacement benchmark proves validation,
-revocation propagation and event construction cost follows the input size
-rather than a full-registry scan per device or descendant.
+using complete `HardwareDevice` equality as the preservation test. Each group's
+membership list is expanded at most once even when many members join or are
+invalidated together. The indexes are discarded with the transaction; they
+never become user-visible registry state. The 4,096-device whole-chain
+replacement benchmark proves validation, revocation propagation and event
+construction cost follows the input size rather than a full-registry scan per
+device or descendant, or repeated membership scans per group member.
 
 On a Mac with swift.org Swift 6.3.3, QEMU's EDK II images and built EDK II
 edk2-stable202408 BaseTools, set `EMBEDDED_SWIFTC`, `QEMU_FIRMWARE` and
