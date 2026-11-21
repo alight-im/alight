@@ -102,4 +102,70 @@ final class JobTablePerformanceTests: XCTestCase {
       XCTAssertFalse(failed)
     }
   }
+
+  /// Thread freeze state is consulted on every kernel entry and user return.
+  /// Resolve resident threads through the intrusive thread-id treap rather
+  /// than scanning caller-pinned freeze slots.
+  func testJobFreezeThreadLookupBenchmarkAtScale() {
+    withTable(2) { table in
+      XCTAssertTrue(table.createRoot(id: 1, policy: benchmarkPolicy()))
+      var freezeStorage = [JobFreezeSlot](repeating: JobFreezeSlot(), count: 2048)
+      freezeStorage.withUnsafeMutableBufferPointer { buffer in
+        var controller = JobFreezeController(storage: buffer)
+        for thread in 1...UInt64(1800) {
+          XCTAssertTrue(controller.addThread(thread, to: 1, in: table))
+        }
+        var random: UInt64 = 0x9E37_79B9_7F4A_7C15
+        var failed = false
+        measure {
+          for _ in 0..<4096 {
+            random ^= random << 13
+            random ^= random >> 7
+            random ^= random << 17
+            let thread = 1 + random % 1800
+            if controller.location(of: thread) == nil {
+              failed = true
+            }
+          }
+        }
+        XCTAssertFalse(failed)
+      }
+    }
+  }
+
+  /// A thaw has to visit exactly the threads committed to a user-return stop.
+  /// Resident threads still running outside the kernel, and empty backing
+  /// capacity, are not release candidates and must not enlarge the walk.
+  func testJobFreezeThawBenchmarkAtScale() {
+    withTable(2) { table in
+      XCTAssertTrue(table.createRoot(id: 1, policy: benchmarkPolicy()))
+      var freezeStorage = [JobFreezeSlot](repeating: JobFreezeSlot(), count: 768)
+      freezeStorage.withUnsafeMutableBufferPointer { buffer in
+        var controller = JobFreezeController(storage: buffer)
+        for thread in 1...UInt64(512) {
+          XCTAssertTrue(controller.addThread(thread, to: 1, in: table))
+        }
+        var failed = false
+        measure {
+          if !controller.freeze(1, in: &table) {
+            failed = true
+            return
+          }
+          for thread in 1...UInt64(128) {
+            if !controller.enterKernel(thread, in: table)
+              || controller.returnToUser(thread, in: table) != .stoppedByFreeze
+            {
+              failed = true
+            }
+          }
+          if controller.thaw(1, in: &table, releaseStop: { _ in true })
+            != .complete(released: 128)
+          {
+            failed = true
+          }
+        }
+        XCTAssertFalse(failed)
+      }
+    }
+  }
 }

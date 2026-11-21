@@ -545,6 +545,94 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   }
 }
 
+@Test func jobFreezeThawReleasesStoppedChainsAcrossTheLiveJobSubtree() throws {
+  try withJobTable { table in
+    let rootCreated = table.createRoot(id: 1, policy: policy())
+    let childCreated = table.createJob(parent: 1, id: 2, policy: policy())
+    let siblingCreated = table.createJob(parent: 1, id: 3, policy: policy())
+    #expect(rootCreated)
+    #expect(childCreated)
+    #expect(siblingCreated)
+    var freezeSlots = [JobFreezeSlot](repeating: JobFreezeSlot(), count: 8)
+    freezeSlots.withUnsafeMutableBufferPointer { buffer in
+      var controller = JobFreezeController(storage: buffer)
+      var setupSucceeded = true
+      for (thread, job) in [(UInt64(10), UInt64(2)), (11, 2), (12, 3), (13, 1)] {
+        setupSucceeded = controller.addThread(thread, to: job, in: table) && setupSucceeded
+      }
+      let frozen = controller.freeze(1, in: &table)
+      var stopsSucceeded = frozen
+      for thread in [UInt64(10), 11, 12, 13] {
+        let entered = controller.enterKernel(thread, in: table)
+        let returned = controller.returnToUser(thread, in: table)
+        stopsSucceeded = entered && returned == .stoppedByFreeze && stopsSucceeded
+      }
+      #expect(setupSucceeded)
+      #expect(stopsSucceeded)
+
+      let childThaw = controller.thaw(2, in: &table) { _ in true }
+      let firstLocation = controller.location(of: 10)
+      let siblingLocation = controller.location(of: 12)
+      let rootThaw = controller.thaw(1, in: &table) { _ in true }
+      #expect(childThaw == .complete(released: 0))
+      #expect(firstLocation == .stoppedAtUserReturn)
+      #expect(siblingLocation == .stoppedAtUserReturn)
+      #expect(rootThaw == .complete(released: 4))
+      var allReleased = true
+      for thread in [UInt64(10), 11, 12, 13] {
+        allReleased = controller.location(of: thread) == .outsideKernel && allReleased
+      }
+      #expect(allReleased)
+    }
+  }
+}
+
+@Test func jobFreezeRemovalAndReuseKeepsStoppedChainsIndexed() throws {
+  try withJobTable { table in
+    let rootCreated = table.createRoot(id: 1, policy: policy())
+    #expect(rootCreated)
+    var freezeSlots = [JobFreezeSlot](repeating: JobFreezeSlot(), count: 4)
+    freezeSlots.withUnsafeMutableBufferPointer { buffer in
+      var controller = JobFreezeController(storage: buffer)
+      let firstAdded = controller.addThread(10, to: 1, in: table)
+      let secondAdded = controller.addThread(11, to: 1, in: table)
+      let frozen = controller.freeze(1, in: &table)
+      var stopsSucceeded = firstAdded && secondAdded && frozen
+      for thread in [UInt64(10), 11] {
+        let entered = controller.enterKernel(thread, in: table)
+        let returned = controller.returnToUser(thread, in: table)
+        stopsSucceeded = entered && returned == .stoppedByFreeze && stopsSucceeded
+      }
+      let removed = controller.removeThread(10)
+      let removedLocation = controller.location(of: 10)
+      let remainingLocation = controller.location(of: 11)
+      let replacementAdded = controller.addThread(12, to: 1, in: table)
+      let duplicateAdded = controller.addThread(11, to: 1, in: table)
+      let thawed = controller.thaw(1, in: &table) { $0 == 11 }
+      let releasedLocation = controller.location(of: 11)
+      let outsideLocation = controller.location(of: 12)
+      #expect(stopsSucceeded)
+      #expect(removed)
+      #expect(removedLocation == nil)
+      #expect(remainingLocation == .stoppedAtUserReturn)
+      #expect(replacementAdded)
+      #expect(!duplicateAdded)
+      #expect(thawed == .complete(released: 1))
+      #expect(releasedLocation == .outsideKernel)
+      #expect(outsideLocation == .outsideKernel)
+
+      var reuseSucceeded = true
+      for round in UInt64(0)..<64 {
+        let thread = 100 + round
+        let added = controller.addThread(thread, to: 1, in: table)
+        let removedAgain = controller.removeThread(thread)
+        reuseSucceeded = added && removedAgain && reuseSucceeded
+      }
+      #expect(reuseSucceeded)
+    }
+  }
+}
+
 @Test func jobRealtimeAccountingChargesAndReleasesWholeAncestryAtomically() throws {
   try withJobTable { table in
     let rootCreated = table.createRoot(id: 1, policy: policy(realtimePpb: 500_000_000))
