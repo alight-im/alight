@@ -397,6 +397,75 @@ private func withThermalZones<Result>(
   }
 }
 
+@Test func suspendPlatformOrdersSecondaryMemoryAndBootCPUBeforeDeviceResume() {
+  let gate = UnsafeMutablePointer<WakeGate>.allocate(capacity: 1)
+  gate.initialize(to: WakeGate())
+  defer {
+    gate.deinitialize(count: 1)
+    gate.deallocate()
+  }
+
+  withWakeLocks(0) { locks in
+    withSystemSleepHarness(
+      nodes: 2,
+      dependencies: [PowerEdge(dependent: 0, provider: 1)],
+      gate: UnsafePointer(gate)
+    ) { controller, alarms in
+      let admission = controller.admit(
+        .suspendToIdle, locks: &locks, alarms: alarms, now: 0,
+        expired: { _ in Issue.record("unexpected wake-lock expiry") })
+      guard case .admitted(let token) = admission else {
+        Issue.record("suspend-to-idle was not admitted")
+        return
+      }
+
+      var trace: [String] = []
+      let result = controller.suspendWithPlatform(
+        token,
+        arm: { _, _ in
+          trace.append("arm")
+          return true
+        },
+        sleep: { device in
+          trace.append("down\(device)")
+          return true
+        },
+        resume: { device in
+          trace.append("up\(device)")
+          return true
+        },
+        disarmAndDrain: { _ in
+          trace.append("drain")
+          return true
+        },
+        parkSecondaryCPUs: { _, _ in
+          trace.append("secondary-down")
+          return true
+        },
+        prepareMemorySelfRefresh: {
+          trace.append("memory-prepare")
+          return true
+        },
+        parkBootCPU: { _, armedToken in
+          trace.append("boot-idle")
+          #expect(gate.pointee.signal(armedToken, cause: .timer) {})
+        },
+        finishMemorySelfRefresh: { trace.append("memory-finish") },
+        resumeSecondaryCPUs: { trace.append("secondary-up") })
+
+      #expect(result == .finished(.wake(.timer)))
+      // Devices are low-power first and resume last. While they are down the
+      // platform order is secondary CPUs, memory self-refresh, boot-CPU deep
+      // idle, then the exact reverse before the provider/dependent chain.
+      #expect(
+        trace == [
+          "arm", "down0", "down1", "secondary-down", "memory-prepare", "boot-idle",
+          "memory-finish", "secondary-up", "up1", "up0", "drain",
+        ])
+    }
+  }
+}
+
 @Test func suspendAdmissionHonorsWakeLocksAndExpiry() {
   let gate = UnsafeMutablePointer<WakeGate>.allocate(capacity: 1)
   gate.initialize(to: WakeGate())
