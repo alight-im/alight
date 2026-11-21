@@ -251,9 +251,11 @@ public struct MemoryObjectSpaceIndex {
   /// entry records themselves, so lookup needs no side allocation.
   public fileprivate(set) var compressedEntryCount = 0
   /// Hash-chain entries inspected by the most recent candidate owner lookup.
-  /// Pool cold-block selection is bounded separately by the fixed 64-slot
-  /// compressed segment.
+  /// Pool cold-block selection is indexed separately by compressed access age.
   public fileprivate(set) var lastCompressedCandidateVisits = 0
+  /// Cursor candidates examined by the most recent compressed owner or swap
+  /// retry scan. This count is capped independently of compressed-pool scale.
+  public fileprivate(set) var lastCompressedCandidateAttempts = 0
   /// Heads of the 256 fixed access-age lists for resident compression
   /// candidates. Age is architecturally a UInt8 in this memory manager, so
   /// candidate selection is bounded by the age domain rather than memory or
@@ -2482,19 +2484,24 @@ public struct MemoryObjectSpace: ~Copyable {
   public borrowing func swapCandidate(
     pool: borrowing CompressedSegment, coldThreshold: UInt8
   ) -> (handle: MemoryObjectHandle, page: Int)? {
-    var visited: UInt64 = 0
     var ownerProbes = 0
-    while let compressed = pool.swapCandidate(coldThreshold: coldThreshold, excluding: visited) {
-      visited |= UInt64(1) << UInt64(UInt(bitPattern: compressed.slot))
+    var compressed = pool.swapCandidate(coldThreshold: coldThreshold)
+    var candidateAttempts = 0
+    index.pointee.lastCompressedCandidateAttempts = 0
+    while let candidate = compressed, candidateAttempts < 64 {
+      candidateAttempts += 1
+      index.pointee.lastCompressedCandidateAttempts = candidateAttempts
       var probes = 0
-      let owner = compressedOwner(compressed, probes: &probes)
+      let owner = compressedOwner(candidate, probes: &probes)
       ownerProbes += probes
-      guard let owner,
+      if let owner,
         objects[owner.object].kind == .anonymous || objects[owner.object].kind == .clone
-      else { continue }
-      index.pointee.lastCompressedCandidateVisits = ownerProbes
-      return (MemoryObjectHandle(
-        slot: owner.object, generation: objects[owner.object].generation), owner.page)
+      {
+        index.pointee.lastCompressedCandidateVisits = ownerProbes
+        return (MemoryObjectHandle(
+          slot: owner.object, generation: objects[owner.object].generation), owner.page)
+      }
+      compressed = pool.swapCandidate(coldThreshold: coldThreshold, after: candidate)
     }
     index.pointee.lastCompressedCandidateVisits = ownerProbes
     return nil
@@ -2535,20 +2542,24 @@ public struct MemoryObjectSpace: ~Copyable {
   public borrowing func zstdRecompressionCandidate(
     pool: borrowing CompressedSegment, coldThreshold: UInt8
   ) -> (handle: MemoryObjectHandle, page: Int)? {
-    var visited: UInt64 = 0
     var ownerProbes = 0
-    while let compressed = pool.recompressCandidate(coldThreshold: coldThreshold, excluding: visited)
-    {
-      visited |= UInt64(1) << UInt64(UInt(bitPattern: compressed.slot))
+    var compressed = pool.recompressCandidate(coldThreshold: coldThreshold)
+    var candidateAttempts = 0
+    index.pointee.lastCompressedCandidateAttempts = 0
+    while let candidate = compressed, candidateAttempts < 64 {
+      candidateAttempts += 1
+      index.pointee.lastCompressedCandidateAttempts = candidateAttempts
       var probes = 0
-      let owner = compressedOwner(compressed, probes: &probes)
+      let owner = compressedOwner(candidate, probes: &probes)
       ownerProbes += probes
-      guard let owner,
+      if let owner,
         objects[owner.object].kind == .anonymous || objects[owner.object].kind == .clone
-      else { continue }
-      index.pointee.lastCompressedCandidateVisits = ownerProbes
-      return (MemoryObjectHandle(
-        slot: owner.object, generation: objects[owner.object].generation), owner.page)
+      {
+        index.pointee.lastCompressedCandidateVisits = ownerProbes
+        return (MemoryObjectHandle(
+          slot: owner.object, generation: objects[owner.object].generation), owner.page)
+      }
+      compressed = pool.recompressCandidate(coldThreshold: coldThreshold, after: candidate)
     }
     index.pointee.lastCompressedCandidateVisits = ownerProbes
     return nil
@@ -2795,30 +2806,35 @@ public struct MemoryObjectSpace: ~Copyable {
     }
     index.pointee.lastCompressionCandidateVisits = compressionVisits
     if swapAllowed(device) {
-      // The compressed segment itself orders its fixed slots coldest-first;
-      // object memory contributes only exact owner-hash probes. A failed swap
-      // write therefore hides neither warmer candidates nor independent
-      // objects, and never scans uncompressed object history.
-      var visited: UInt64 = 0
+      // The compressed pool orders live blocks coldest-first through its age
+      // indexes; object memory contributes only exact owner-hash probes. Retry
+      // keeps the original fixed 64-candidate bound so one pressure step never
+      // grows with compressed-pool capacity or history.
       var ownerProbes = 0
-      while let compressed = pool.swapCandidate(coldThreshold: coldThreshold, excluding: visited) {
-        visited |= UInt64(1) << UInt64(UInt(bitPattern: compressed.slot))
+      var compressed = pool.swapCandidate(coldThreshold: coldThreshold)
+      var candidateAttempts = 0
+      index.pointee.lastCompressedCandidateAttempts = 0
+      while let candidate = compressed, candidateAttempts < 64 {
+        candidateAttempts += 1
+        index.pointee.lastCompressedCandidateAttempts = candidateAttempts
         var probes = 0
-        let owner = compressedOwner(compressed, probes: &probes)
+        let owner = compressedOwner(candidate, probes: &probes)
         ownerProbes += probes
-        guard let owner,
+        if let owner,
           objects[owner.object].kind == .anonymous || objects[owner.object].kind == .clone
-        else { continue }
-        let handle = MemoryObjectHandle(
-          slot: owner.object, generation: objects[owner.object].generation)
-        if swapOutCompressedPage(
-          handle, page: owner.page, ledger: &ledger, key: key, pool: &pool,
-          compressedScratch: compressedScratch, swapOutput: swapOutput,
-          nonceScratch: nonceScratch)
         {
-          index.pointee.lastCompressedCandidateVisits = ownerProbes
-          return .swap
+          let handle = MemoryObjectHandle(
+            slot: owner.object, generation: objects[owner.object].generation)
+          if swapOutCompressedPage(
+            handle, page: owner.page, ledger: &ledger, key: key, pool: &pool,
+            compressedScratch: compressedScratch, swapOutput: swapOutput,
+            nonceScratch: nonceScratch)
+          {
+            index.pointee.lastCompressedCandidateVisits = ownerProbes
+            return .swap
+          }
         }
+        compressed = pool.swapCandidate(coldThreshold: coldThreshold, after: candidate)
       }
       index.pointee.lastCompressedCandidateVisits = ownerProbes
     }
