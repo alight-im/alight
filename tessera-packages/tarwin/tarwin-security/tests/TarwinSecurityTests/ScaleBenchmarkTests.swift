@@ -226,6 +226,11 @@ final class ScaleBenchmarkTests: XCTestCase {
       | (UInt64(1) << KernelEntitlement.networkServer.rawValue)
       | (UInt64(1) << KernelEntitlement.networkLocal.rawValue)
       | (UInt64(1) << KernelEntitlement.networkVPN.rawValue)
+    let allKernelEntitlements = allNetwork
+      | (UInt64(1) << KernelEntitlement.dynamicTIR.rawValue)
+      | (UInt64(1) << KernelEntitlement.hypervisor.rawValue)
+      | (UInt64(1) << KernelEntitlement.realtimeScheduling.rawValue)
+      | (UInt64(1) << KernelEntitlement.extendedMemoryLimit.rawValue)
     let best = bestOf(3) {
       var admitted = 0
       for _ in 0..<1_000_000 {
@@ -244,8 +249,24 @@ final class ScaleBenchmarkTests: XCTestCase {
         {
           admitted += 1
         }
+        if deadlineSchedulingPermitted(
+          signedMask: allKernelEntitlements, jobCeiling: allKernelEntitlements)
+        {
+          admitted += 1
+        }
+        if virtualMachineCreationPermitted(
+          signedMask: allKernelEntitlements, jobCeiling: allKernelEntitlements,
+          hypervisorResourceAuthorized: false)
+        {
+          admitted += 1
+        }
+        if extendedMemoryFootprintLimitPermitted(
+          signedMask: allKernelEntitlements, jobCeiling: allKernelEntitlements)
+        {
+          admitted += 1
+        }
       }
-      XCTAssertEqual(admitted, 3_000_000)
+      XCTAssertEqual(admitted, 6_000_000)
     }
     XCTAssertLessThan(best, 1_000_000_000, "fixed-cost security admissions at 1M operations")
   }

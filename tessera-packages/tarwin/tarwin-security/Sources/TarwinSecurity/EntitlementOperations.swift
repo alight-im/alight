@@ -1,0 +1,37 @@
+// Kernel operation admission for the fixed entitlement names of Tarwin.md
+// section 25.4. These functions are deliberately operation-specific: a
+// caller cannot turn one bit test into authority for a different governed
+// object, and every decision uses the process's effective entitlement mask
+// (the signed image mask intersected with its job ceiling) rather than the
+// image's unbounded claims.
+
+/// Admission for entering the Deadline scheduling class. Section 12.3 has no
+/// privileged-resource substitute for `tessera.scheduling.realtime`; the job
+/// policy's separate budget cap is scheduler state, not entitlement evidence.
+public func deadlineSchedulingPermitted(signedMask: UInt64, jobCeiling: UInt64) -> Bool {
+  entitlementGranted(.realtimeScheduling, signedMask: signedMask, jobCeiling: jobCeiling)
+}
+
+/// Admission for creating a virtual machine. Section 23.1 admits either the
+/// process's effective `tessera.hypervisor` entitlement or the boot-time
+/// Hypervisor resource. `hypervisorResourceAuthorized` is the object layer's
+/// evidence that the presented handle is that exact live resource; a bare
+/// service identity, process identifier or entitlement-shaped integer is not
+/// resource authority.
+public func virtualMachineCreationPermitted(
+  signedMask: UInt64, jobCeiling: UInt64, hypervisorResourceAuthorized: Bool
+) -> Bool {
+  if hypervisorResourceAuthorized { return true }
+  return entitlementGranted(.hypervisor, signedMask: signedMask, jobCeiling: jobCeiling)
+}
+
+/// The higher application footprint limit of section 13.10 exists only when
+/// the effective entitlement carries `tessera.memory.extended-limit`. Without
+/// it composition uses the device-class policy limit; there is no partial or
+/// temporary grant form.
+public func extendedMemoryFootprintLimitPermitted(
+  signedMask: UInt64, jobCeiling: UInt64
+) -> Bool {
+  entitlementGranted(.extendedMemoryLimit, signedMask: signedMask, jobCeiling: jobCeiling)
+}
+
