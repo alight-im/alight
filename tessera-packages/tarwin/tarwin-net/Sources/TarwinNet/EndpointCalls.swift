@@ -584,7 +584,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
               port: port, key: key, error: syscallStatus(1, 6), result0: 0, result1: 0, aux: 0)
             return true
           }
-          let n = worker.writeStream(koid, bytes[...], at: now)
+          let n = worker.writeStream(koid, bytes[...], at: now, drain: false)
           if n == 0 { break }
           if n == span.length {
             box.spans.removeFirst()
@@ -593,6 +593,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
             break
           }
         }
+        _ = worker.serviceStream(koid, at: now)
         if box.spans.isEmpty {
           ctx.postCompletion(port: port, key: key, error: 0, result0: total, result1: 0, aux: 0)
           return true
