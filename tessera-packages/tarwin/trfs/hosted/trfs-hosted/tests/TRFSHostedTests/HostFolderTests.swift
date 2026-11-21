@@ -85,7 +85,10 @@ final class HostFolderTests: XCTestCase {
     XCTAssertEqual(attr, FsEntry(id: a, size: 5, directory: false, name: Array("a.txt".utf8)))
     let first = FsEntry(bytes: call(.readDirectory, docs, offset: 0, out: 300).1)
     XCTAssertEqual(first?.name, Array("a.txt".utf8))
-    XCTAssertEqual(call(.readDirectory, docs, offset: 1, out: 300).1, [], "symlinks are hidden")
+    let linkEntry = FsEntry(bytes: call(.readDirectory, docs, offset: 1, out: 300).1)
+    XCTAssertEqual(linkEntry?.name, Array("link".utf8))
+    XCTAssertEqual(linkEntry?.type, .symlink)
+    XCTAssertEqual(call(.readDirectory, docs, offset: 2, out: 300).1, [])
     XCTAssertEqual(call(.lookup, docs, input: Array("missing".utf8), out: 8).0, .notFound)
   }
 
@@ -111,8 +114,13 @@ final class HostFolderTests: XCTestCase {
 
   func testNeverLeavesGrantedFolder() throws {
     let docs = try XCTUnwrap(lookup(1, "docs"))
-    XCTAssertEqual(call(.lookup, docs, input: Array("link".utf8), out: 8).0, .denied)
-    XCTAssertEqual(call(.lookup, 1, input: Array("escape".utf8), out: 8).0, .denied)
+    let link = try XCTUnwrap(lookup(docs, "link"))
+    let escape = try XCTUnwrap(lookup(1, "escape"))
+    XCTAssertEqual(call(.read, link, out: 64).0, .denied)
+    XCTAssertEqual(call(.lookup, escape, input: Array("secret".utf8), out: 8).0, .notDirectory)
+    let target = call(.readLink, link, out: 4096)
+    XCTAssertEqual(target.0, .ok)
+    XCTAssertEqual(target.1, Array((outside + "/secret").utf8))
     XCTAssertEqual(call(.lookup, docs, input: Array("..".utf8), out: 8).0, .invalid)
     XCTAssertEqual(call(.lookup, 1, input: Array("docs/a.txt".utf8), out: 8).0, .invalid)
     XCTAssertEqual(
@@ -124,6 +132,53 @@ final class HostFolderTests: XCTestCase {
     symlink(outside + "/secret", dir + "/docs/a.txt")
     XCTAssertEqual(call(.read, a, out: 64).0, .denied)
     XCTAssertEqual(readFile(outside + "/secret"), "nope")
+  }
+
+  func testSymbolicLinkCreateReadRenameRemove() throws {
+    let docs = try XCTUnwrap(lookup(1, "docs"))
+    let target = Array("../docs/a.txt".utf8)
+    let payload = Array("created".utf8) + [0] + target
+    let createdReply = call(.symbolicLink, docs, input: payload, out: 8)
+    XCTAssertEqual(createdReply.0, .ok)
+    let created = id(createdReply.1)
+    XCTAssertEqual(lookup(docs, "created"), created)
+    let attributes = FsEntry(bytes: call(.getAttributes, created, out: 300).1)
+    XCTAssertEqual(attributes?.type, .symlink)
+    XCTAssertEqual(attributes?.size, UInt64(target.count))
+    XCTAssertEqual(call(.readLink, created, out: 4096).1, target)
+    let short = call(.readLink, created, out: UInt32(target.count - 1))
+    XCTAssertEqual(short.0, .noSpace)
+    XCTAssertEqual(shares.output, [], "a short share never receives a target prefix")
+    XCTAssertEqual(call(.read, created, out: 64).0, .denied)
+    XCTAssertEqual(
+      call(.symbolicLink, docs, input: Array("empty".utf8) + [0], out: 8).0, .invalid)
+    XCTAssertEqual(
+      call(.symbolicLink, docs, input: Array("bad".utf8) + [0] + Array("a".utf8) + [0] + Array("b".utf8), out: 8).0,
+      .invalid)
+    let ro = try XCTUnwrap(HostFolderVolume(path: dir, readOnly: true))
+    let roDocs = try XCTUnwrap(
+      id(call(.lookup, 1, input: Array("docs".utf8), out: 8, on: ro).1))
+    XCTAssertEqual(
+      call(.symbolicLink, roDocs, input: payload, out: 8, on: ro).0, .readOnly)
+    XCTAssertEqual(
+      call(.rename, docs, other: 1, input: Array("created".utf8) + [0] + Array("moved".utf8)).0,
+      .ok)
+    XCTAssertEqual(call(.readLink, created, out: 4096).1, target, "the node follows rename")
+    XCTAssertEqual(call(.remove, 1, input: Array("moved".utf8)).0, .ok)
+    XCTAssertEqual(readFile(dir + "/docs/a.txt"), "alpha", "removing a link never opens its target")
+  }
+
+  func testSpecialFilesAreNotMisrepresentedAsFiles() throws {
+    let docs = try XCTUnwrap(lookup(1, "docs"))
+    XCTAssertEqual(mkfifo(dir + "/docs/pipe", 0o644), 0)
+    XCTAssertEqual(call(.lookup, docs, input: Array("pipe".utf8), out: 8).0, .denied)
+    var listed = false
+    for offset in UInt64(0)..<8 {
+      let bytes = call(.readDirectory, docs, offset: offset, out: 300).1
+      if bytes.isEmpty { break }
+      if FsEntry(bytes: bytes)?.name == Array("pipe".utf8) { listed = true }
+    }
+    XCTAssertFalse(listed)
   }
 
   func testCreateWriteRenameRemove() throws {
@@ -244,7 +299,9 @@ final class HostFolderTests: XCTestCase {
     let vol = try XCTUnwrap(HostFolderVolume(directoryFD: got, readOnly: true))
     let docs = try XCTUnwrap(lookupOn(vol, HostFolderVolume.root, "docs"))
     XCTAssertNotNil(lookupOn(vol, docs, "a.txt"))
-    XCTAssertNil(lookupOn(vol, HostFolderVolume.root, "escape"))
+    let escape = try XCTUnwrap(lookupOn(vol, HostFolderVolume.root, "escape"))
+    XCTAssertEqual(
+      call(.lookup, escape, input: Array("secret".utf8), out: 8, on: vol).0, .notDirectory)
     XCTAssertEqual(call(.create, docs, offset: 1, input: Array("n".utf8), out: 8, on: vol).0, .readOnly)
     let file = open(dir + "/docs/a.txt", O_RDONLY)
     XCTAssertNil(HostFolderVolume(directoryFD: file))

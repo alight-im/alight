@@ -15,8 +15,9 @@ import TarwinReadOnlyFS
 /// Request shapes beyond the read-only set: `create` takes the name as input
 /// and the kind in `offset` (1 file, 2 directory) and returns the new node;
 /// `remove` takes the name; `rename` takes `old 0x00 new` from directory
-/// `node` to directory `other`; `setAttributes` sets the file size to
-/// `offset`; `statFileSystem` returns the fixed 64-byte `FsVolumeStatistics`.
+/// `node` to directory `other`; `symbolicLink` takes `name 0x00 target` and
+/// returns the new node; `setAttributes` sets the file size to `offset`;
+/// `statFileSystem` returns the fixed 64-byte `FsVolumeStatistics`.
 public final class HostFolderVolume: @unchecked Sendable {
   public static let root: UInt64 = 1
   public let readOnly: Bool
@@ -123,8 +124,12 @@ public final class HostFolderVolume: @unchecked Sendable {
   private func openFile(_ path: [[UInt8]], _ flags: Int32) -> Int32 {
     atParent(path) { d, n in Self.cstr(n) { openat(d, $0, flags | O_NOFOLLOW | O_CLOEXEC) } } ?? -1
   }
-  private static func kind(_ st: stat) -> (dir: Bool, file: Bool) {
-    (st.st_mode & S_IFMT == S_IFDIR, st.st_mode & S_IFMT == S_IFREG)
+  private static func kind(_ st: stat) -> (dir: Bool, file: Bool, symlink: Bool) {
+    (
+      st.st_mode & S_IFMT == S_IFDIR,
+      st.st_mode & S_IFMT == S_IFREG,
+      st.st_mode & S_IFMT == S_IFLNK
+    )
   }
   static func status(_ e: Int32) -> FsStatus {
     switch e {
@@ -171,11 +176,15 @@ public final class HostFolderVolume: @unchecked Sendable {
   private func le(_ v: UInt64) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: v >> ($0 * 8)) } }
 
   private func entry(_ id: UInt64, _ path: [[UInt8]], _ st: stat) -> [UInt8]? {
-    FsEntry(id: id, size: UInt64(max(0, st.st_size)), directory: Self.kind(st).dir,
+    let kind = Self.kind(st)
+    guard kind.dir || kind.file || kind.symlink else { return nil }
+    let type: FsNodeType = kind.dir ? .directory : kind.symlink ? .symlink : .file
+    return FsEntry(id: id, size: UInt64(max(0, st.st_size)), type: type,
       name: path.last ?? [])?.bytes()
   }
 
-  /// Names in `dir`, sorted, without `.`, `..` and symbolic links.
+  /// Names in `dir`, sorted, without `.` or `..`. Symbolic links are
+  /// metadata-only entries here; including one never follows its target.
   private func names(_ dir: [[UInt8]]) -> [[UInt8]]? {
     let fd = openDir(dir[...])
     guard fd >= 0, let d = fdopendir(fd) else {
@@ -193,7 +202,19 @@ public final class HostFolderVolume: @unchecked Sendable {
       // byte strings, so even a non-UTF-8 name must remain byte exact.
       let n = withUnsafeBytes(of: e.pointee.d_name) { Array($0.prefix(while: { $0 != 0 })) }
       #endif
-      guard Self.validName(n), e.pointee.d_type != DT_LNK else { continue }
+      guard Self.validName(n) else { continue }
+      // Directory entry types avoid one metadata round trip for every name on
+      // filesystems that supply them. `DT_UNKNOWN` is the only case that needs
+      // a stat; other special files cannot be represented by A.5 and are not
+      // misreported as regular files.
+      if e.pointee.d_type == DT_UNKNOWN {
+        guard let st = lstat(dir + [n]) else { return nil }
+        let kind = Self.kind(st)
+        guard kind.dir || kind.file || kind.symlink else { continue }
+      } else {
+        guard e.pointee.d_type == DT_REG || e.pointee.d_type == DT_DIR
+          || e.pointee.d_type == DT_LNK else { continue }
+      }
       out.append(n)
     }
     return out.sorted { $0.lexicographicallyPrecedes($1) }
@@ -204,7 +225,7 @@ public final class HostFolderVolume: @unchecked Sendable {
   ) {
     guard let path = path(r.node) else { return (.notFound, 0) }
     func name() -> [UInt8]? {
-      guard r.inputBytes > 0, r.inputBytes <= 511,
+      guard r.inputBytes > 0, r.inputBytes <= 4352,
         let n = shares.load(request: r.id, share: r.input, length: r.inputBytes),
         n.count == Int(r.inputBytes)
       else { return nil }
@@ -219,7 +240,7 @@ public final class HostFolderVolume: @unchecked Sendable {
       }
       return (.ok, UInt32(bytes.count))
     }
-    let mutating: Set<FsOp> = [.write, .setAttributes, .create, .remove, .rename]
+    let mutating: Set<FsOp> = [.write, .setAttributes, .create, .remove, .rename, .symbolicLink]
     if readOnly && mutating.contains(r.op) { return (.readOnly, 0) }
 
     switch r.op {
@@ -230,7 +251,7 @@ public final class HostFolderVolume: @unchecked Sendable {
       guard let st = lstat(path), Self.kind(st).dir else { return (.notDirectory, 0) }
       guard let child = lstat(path + [n]) else { return (Self.status(errno), 0) }
       let k = Self.kind(child)
-      guard k.dir || k.file else { return (.denied, 0) }
+      guard k.dir || k.file || k.symlink else { return (.denied, 0) }
       return reply(le(id(for: path + [n])))
 
     case .getAttributes:
@@ -316,6 +337,31 @@ public final class HostFolderVolume: @unchecked Sendable {
       guard ok else { return (Self.status(errno), 0) }
       return reply(le(id(for: path + [n])))
 
+    case .symbolicLink:
+      // Input is the exact byte shape `name 0x00 target`. The target is not
+      // a host path this server opens: it is opaque link contents preserved
+      // for the kernel's confined resolver. Embedded NULs are malformed,
+      // not truncated by the host API.
+      guard r.offset == 0, r.outputBytes >= 8 else { return (.invalid, 0) }
+      guard let both = name(), let separator = both.firstIndex(of: 0) else {
+        return (.invalid, 0)
+      }
+      let linkName = Array(both[..<separator])
+      let target = Array(both[(separator + 1)...])
+      guard Self.validName(linkName), !target.isEmpty, target.count <= 4096,
+        !target.contains(0), let parent = lstat(path), Self.kind(parent).dir
+      else { return (.invalid, 0) }
+      let d = openDir(path[...])
+      guard d >= 0 else { return (Self.status(errno), 0) }
+      defer { close(d) }
+      let created = Self.cstr(target) { targetBytes in
+        Self.cstr(linkName) { linkBytes in
+          symlinkat(targetBytes, d, linkBytes)
+        }
+      }
+      guard created == 0 else { return (Self.status(errno), 0) }
+      return reply(le(id(for: path + [linkName])))
+
     case .remove:
       guard r.output == 0, r.offset == 0 else { return (.invalid, 0) }
       guard let n = name() else { return (.denied, 0) }
@@ -324,6 +370,7 @@ public final class HostFolderVolume: @unchecked Sendable {
       guard d >= 0 else { return (Self.status(errno), 0) }
       defer { close(d) }
       let rc = Self.cstr(n) { unlinkat(d, $0, Self.kind(st).dir ? AT_REMOVEDIR : 0) }
+      // Symbolic links themselves are removed here; their target is never opened.
       guard rc == 0 else { return (Self.status(errno), 0) }
       forget(path + [n])
       return (.ok, 0)
@@ -358,6 +405,31 @@ public final class HostFolderVolume: @unchecked Sendable {
       if fcntl(fd, F_FULLFSYNC) == 0 { return (.ok, 0) }
       #endif
       return fsync(fd) == 0 ? (.ok, 0) : (.io, 0)
+
+    case .readLink:
+      // Read the link object itself with readlinkat. Opening the target is
+      // the kernel resolver's job inside the mounted capability, never this
+      // server's; even absolute or parent-relative bytes are inert here.
+      guard r.input == 0, r.offset == 0, r.outputBytes > 0, r.outputBytes <= 4096
+      else { return (.invalid, 0) }
+      guard let st = lstat(path) else { return (Self.status(errno), 0) }
+      guard Self.kind(st).symlink else { return (.invalid, 0) }
+      guard let outcome = atParent(path, { d, n -> (FsStatus, [UInt8]) in
+        var target = [UInt8](repeating: 0, count: Int(r.outputBytes) + 1)
+        var count: Int
+        repeat {
+          count = Self.cstr(n) { linkName in
+            target.withUnsafeMutableBytes { buffer in
+              readlinkat(d, linkName, buffer.baseAddress!, buffer.count)
+            }
+          }
+        } while count < 0 && errno == EINTR
+        if count < 0 { return (Self.status(errno), []) }
+        if count > Int(r.outputBytes) { return (.noSpace, []) }
+        return (.ok, Array(target.prefix(count)))
+      }) else { return (.notFound, 0) }
+      guard outcome.0 == .ok else { return (outcome.0, 0) }
+      return reply(outcome.1)
 
     case .statFileSystem:
       guard r.input == 0, r.offset == 0, r.outputBytes >= 64 else { return (.invalid, 0) }
