@@ -34,10 +34,10 @@ final class TvGpuTransportScaleBenchmarkTests: XCTestCase {
     }
     let commandMemory = UnsafeMutableRawBufferPointer(start: commandPointer, count: commandBytes)
     let receiptMemory = UnsafeMutableRawBufferPointer(start: receiptPointer, count: receiptBytes)
-    guard let guest = TvGpuGuestEndpoint.initialize(
+    guard var guest = TvGpuGuestEndpoint.initialize(
       commandMemory: commandMemory, receiptMemory: receiptMemory,
       commandCapacity: 64, receiptCapacity: 64),
-      let device = TvGpuDeviceEndpoint(
+      var device = TvGpuDeviceEndpoint(
         openingCommandMemory: commandMemory, receiptMemory: receiptMemory,
         commandCapacity: 64, receiptCapacity: 64)
     else {

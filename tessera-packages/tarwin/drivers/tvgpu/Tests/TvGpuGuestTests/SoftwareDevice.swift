@@ -162,10 +162,10 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
       return
     }
     defer { fixture.deallocate() }
-    guard let guest = TvGpuGuestEndpoint.initialize(
+    guard var guest = TvGpuGuestEndpoint.initialize(
       commandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
       commandCapacity: 64, receiptCapacity: 64),
-      let device = TvGpuDeviceEndpoint(
+      var device = TvGpuDeviceEndpoint(
         openingCommandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
         commandCapacity: 64, receiptCapacity: 64),
       let grant = MosaicGrant(
@@ -177,25 +177,22 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
       XCTFail("endpoints rejected")
       return
     }
-    guard var channel = TvGpuPresentationChannel(
-      grant: grant, endpoint: guest,
-      commandScratch: UnsafeMutableRawBufferPointer(start: fixture.commandScratch, count: 64),
-      receiptScratch: UnsafeMutableRawBufferPointer(start: fixture.receiptScratch, count: 64))
-    else {
-      XCTFail("channel rejected")
-      return
-    }
-    guard let command = channel.present(
+    var submitLane = MetalPresentationLane(grant)
+    guard let command = submitLane.present(
       by: 5, epoch: 7, now: 1, deadline: 20, operation: .clear(0xff00_0000),
-      canRead: { _ in false })
+      canRead: { _ in false },
+      submit: { bytes in
+        bytes.withUnsafeBytes { guest.submitCommand($0) } == .written ? .accepted : .notSubmitted
+      })
     else {
       XCTFail("present rejected")
       return
     }
 
     // Fill all 64 completion slots before moving the endpoint into the lane.
-    // They are drained through the raw consumer ring, so the guest lane never
-    // interprets filler records as frame evidence.
+    // The raw consumer below is the first consumer endpoint ever opened for
+    // those positions, so draining them is a legitimate serialized ownership
+    // transfer rather than a bypass of another consumer's position state.
     let filler = MosaicReceipt(.failed, command: command).slotBytes
     for _ in 0..<64 {
       XCTAssertEqual(filler.withUnsafeBytes { device.complete($0) }, .written)
@@ -216,9 +213,9 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
     XCTAssertEqual(lane.pendingCompletion, MosaicReceipt(.rendered, command: command))
     XCTAssertEqual(lane.performanceCounters(performanceEntitled: true)?.completions, 0)
 
-    guard let completionRing = TvGpuSpscRing(
+    guard var completionRing = TvGpuSpscRing(
       opening: fixture.receiptBuffer, capacity: 64,
-      slotBytes: TvGpuTransportLayout.receiptSlotBytes)
+      slotBytes: TvGpuTransportLayout.receiptSlotBytes, role: .consumer)
     else {
       XCTFail("raw completion ring rejected")
       return
@@ -232,8 +229,10 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
     XCTAssertEqual(lane.pollRendered(), .published)
     XCTAssertNil(lane.pendingCompletion)
     XCTAssertEqual(lane.performanceCounters(performanceEntitled: true)?.completions, 1)
-    XCTAssertEqual(channel.pollCompletion(), .completed)
-    XCTAssertFalse(channel.reusable)
+    XCTAssertEqual(completionRing.read(into: drain), .copied)
+    let copied = (0..<64).map { drain.baseAddress!.load(fromByteOffset: $0, as: UInt8.self) }
+    XCTAssertEqual(MosaicReceipt(slotBytes: copied), MosaicReceipt(.rendered, command: command))
+    XCTAssertEqual(completionRing.read(into: drain), .empty)
   }
 
   func testDeviceLaneQuarantinesUnparseableCommandAndFailsInadmissibleCommand() {
@@ -242,7 +241,7 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
       return
     }
     defer { fixture.deallocate() }
-    guard let guest = TvGpuGuestEndpoint.initialize(
+    guard var guest = TvGpuGuestEndpoint.initialize(
       commandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
       commandCapacity: 64, receiptCapacity: 64),
       let device = TvGpuDeviceEndpoint(
@@ -292,7 +291,7 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
       return
     }
     defer { second.deallocate() }
-    guard let guest2 = TvGpuGuestEndpoint.initialize(
+    guard var guest2 = TvGpuGuestEndpoint.initialize(
       commandMemory: second.commandBuffer, receiptMemory: second.receiptBuffer,
       commandCapacity: 64, receiptCapacity: 64),
       let device2 = TvGpuDeviceEndpoint(
@@ -328,15 +327,8 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
     XCTAssertEqual(lane2.performanceCounters(performanceEntitled: true)?.submissions, 1)
     XCTAssertEqual(lane2.performanceCounters(performanceEntitled: true)?.faults, 1)
     XCTAssertEqual(lane2.performanceCounters(performanceEntitled: true)?.completions, 1)
-    guard let completionRing = TvGpuSpscRing(
-      opening: second.receiptBuffer, capacity: 64,
-      slotBytes: TvGpuTransportLayout.receiptSlotBytes)
-    else {
-      XCTFail("second completion ring rejected")
-      return
-    }
     let output = UnsafeMutableRawBufferPointer(start: second.receiptScratch, count: 64)
-    XCTAssertEqual(completionRing.read(into: output), .copied)
+    XCTAssertEqual(guest2.pollReceipt(into: output), .copied)
     let copied = (0..<64).map { output.baseAddress!.load(fromByteOffset: $0, as: UInt8.self) }
     XCTAssertEqual(MosaicReceipt(slotBytes: copied)?.phase, .failed)
     XCTAssertEqual(MosaicReceipt(slotBytes: copied)?.serial, 1)
@@ -347,7 +339,7 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
       return
     }
     defer { fixture.deallocate() }
-    guard let guest = TvGpuGuestEndpoint.initialize(
+    guard var guest = TvGpuGuestEndpoint.initialize(
       commandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
       commandCapacity: 64, receiptCapacity: 64),
       let device = TvGpuDeviceEndpoint(
