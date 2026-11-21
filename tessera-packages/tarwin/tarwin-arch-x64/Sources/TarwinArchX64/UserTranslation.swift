@@ -369,6 +369,17 @@ public struct X64KernelTranslation: ~Copyable {
       cachePolicy: .writeBack, level: level, global: global)
   }
 
+  /// Insert one supervisor shadow-stack page. The encoding is separate from
+  /// ordinary read-only data because CET recognizes Write=0/Dirty=1 as shadow
+  /// memory; no caller can produce it through the ordinary kernel insertion
+  /// interface. Pages are write-back, non-global and kernel-only.
+  public mutating func insertShadow(virtual: UInt64, physical: UInt64) -> Bool {
+    guard !frozen, kernelVirtualValid(virtual) else { return false }
+    let leaf = x64SupervisorShadowStackPage(physical, paBits: paBits)
+    guard leaf != 0 else { return false }
+    return root.insert(virtual: virtual, physical: physical, leaf: leaf)
+  }
+
   /// Insert one non-executable device MMIO page using the device PAT policy.
   /// Device mappings are never global: hot-plug and remapping must not leave
   /// translation state behind a root switch.
