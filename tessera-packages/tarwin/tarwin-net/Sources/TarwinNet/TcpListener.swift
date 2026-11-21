@@ -95,6 +95,10 @@ public struct TcpListener: ~Copyable {
   /// the egress interface completes TCP checksums in hardware; every
   /// promoted connection inherits it on its path (EX-103 contract).
   public var checksumOffload = false
+  /// Largest IP packet bytes the composed transmit path can hand to TCP
+  /// segmentation hardware, zero when unavailable. Promoted connections
+  /// inherit the same generation-local offload fact as checksum offload.
+  public var tcpSegmentationFrameBytes = 0
   private let local: [UInt8], port: UInt16, interface: UInt64, epoch: UInt64, limit: Int,
     capacity: Int, control: TcpControlLaw
   /// True when `local` is the family unspecified address: the listener
@@ -258,6 +262,7 @@ public struct TcpListener: ~Copyable {
     // SYN/ACK replies, promoted connections, join rejections — inherits it.
     var path = path
     path.checksumOffload = checksumOffload
+    path.tcpSegmentationFrameBytes = tcpSegmentationFrameBytes
     guard interface == self.interface, epoch == self.epoch, wildcard || path.local == local,
       path.localPort == port,
       path.matches(p), permit(p), advance(now)

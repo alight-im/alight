@@ -374,6 +374,21 @@ public struct NetworkTunnel {
   private var usedBytes: Int { queuedBytes + injectedBytesInFlight }
   public var writable: Bool { usedPackets < packetLimit && usedBytes < byteLimit }
 
+  /// Whether this queue can accept a batch atomically. TCP superframes are
+  /// expanded into several independent wire packets before tunnel capture;
+  /// the transport can commit that publication only when every expansion is
+  /// accepted, never after a partial prefix.
+  public func canEnqueueAll(_ batch: [NetEgress]) -> Bool {
+    guard usedPackets <= packetLimit - batch.count else { return false }
+    var bytes = 0
+    for packet in batch {
+      guard packet.bytes.count <= byteLimit, bytes <= byteLimit - packet.bytes.count
+      else { return false }
+      bytes += packet.bytes.count
+    }
+    return usedBytes <= byteLimit - bytes
+  }
+
   @discardableResult
   public mutating func enqueue(
     _ packet: NetEgress, finishTcpChecksum: Bool = false, finishUdpChecksum: Bool = false
@@ -388,7 +403,7 @@ public struct NetworkTunnel {
     {
       selected = NetEgress(
         connection: packet.connection, bytes: wireBytes, notBefore: packet.notBefore,
-        flow: packet.flow, background: packet.background)
+        flow: packet.flow, background: packet.background, tcpSegmentSize: packet.tcpSegmentSize)
     }
     packets.append(selected)
     queuedBytes += packet.bytes.count

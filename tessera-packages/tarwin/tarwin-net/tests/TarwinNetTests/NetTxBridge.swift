@@ -90,6 +90,38 @@ final class NetTxBridgeTests: XCTestCase {
     XCTAssertEqual(out, [[1]])
   }
 
+  func testTcpSegmentationFairnessChargesExpandedWireHeaders() {
+    let b = NetTxBridge(slots: 4, slotBytes: 4096, queuePackets: 8, queueFlows: 4) { _ in 100 }!
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
+      mtu: 1500)!
+    let superframe = path.encode(
+      100, 700, 0x18, 60_000, [], [UInt8](repeating: 1, count: 1461),
+      segmentedChecksumSeed: true)
+    // The stored frame is 1501 bytes; hardware emits 1541 bytes because the
+    // first full segment and the one-byte tail each carry IP/TCP headers.
+    // A 1520-byte competitor must therefore win fair-queue ordering even
+    // though it is larger than the stored representation.
+    XCTAssertTrue(
+      b.publish(
+        NetEgress(
+          connection: 1, bytes: superframe, notBefore: 0, flow: 1, background: false,
+          tcpSegmentSize: 1460),
+        offloads: 2, segmentSize: 1460))
+    XCTAssertTrue(
+      b.publish(
+        NetEgress(
+          connection: 2, bytes: [UInt8](repeating: 2, count: 1520), notBefore: 0, flow: 2,
+          background: false)))
+    var order: [UInt64] = []
+    XCTAssertEqual(
+      b.drain(at: 0, congested: false) { _, flow in
+        order.append(flow)
+        return true
+      }, 2)
+    XCTAssertEqual(order, [2, 1])
+  }
+
   func testUnattributedConnectionRejected() {
     let b = NetTxBridge(slots: 4, slotBytes: 2048, queuePackets: 8, queueFlows: 4) { _ in 0 }!
     XCTAssertFalse(b.publish(egress([1], connection: 1, flow: 1)))

@@ -220,10 +220,13 @@ ReuseAddress.
 18. `InterfaceOffloads` enumerates checksum, TCP segmentation, UDP
     segmentation, receive coalescing and VLAN capabilities, and loopback is
     a first-class driverless interface kind. Registration-based workers now
-    consume checksum and UDP segmentation capabilities in both directions and
-    carry exact offload metadata through the ring. TCP segmentation and VLAN
-    capabilities remain unconsumed mechanism, and every offload path still
-    needs real-NIC validation.
+    consume checksum, UDP segmentation and TCP segmentation capabilities and
+    carry exact offload metadata through the ring. TSO publication keeps
+    MSS-granular loss state, is limited to plain-TCP first transmissions
+    (including MP_CAPABLE fallback), and is software-expanded atomically when
+    VPN capture needs real inner packets. VLAN capabilities remain
+    unconsumed mechanism, and every offload path still needs real-NIC
+    validation.
 
 ## §21.5 Queueing
 
