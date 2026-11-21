@@ -14,4 +14,28 @@ final class WireDecodingTests: XCTestCase {
       XCTAssertEqual(wireUInt32(raw, at: 12), 0x3322_11de)
     }
   }
+
+  func testStartupEntryValidationAtFullCapAndReservedBoundaries() {
+    func putTag(_ tag: UInt32, _ bytes: inout [UInt8], _ index: Int) {
+      let at = index * 16
+      for byte in 0..<4 { bytes[at + byte] = UInt8(truncatingIfNeeded: tag >> (byte * 8)) }
+    }
+    var bytes = [UInt8](repeating: 0, count: 256 * 16)
+    for index in 0..<256 { putTag(UInt32(4096 + index), &bytes, index) }
+    bytes.withUnsafeBufferPointer { buffer in
+      let raw = UnsafeRawBufferPointer(buffer)
+      XCTAssertTrue(validParentStartupEntries(raw))
+      XCTAssertFalse(validParentStartupEntries(UnsafeRawBufferPointer(rebasing: raw[..<17])))
+    }
+    for tag in [UInt32(0), 1, 2, 15, 4095] {
+      putTag(tag, &bytes, 255)
+      bytes.withUnsafeBufferPointer {
+        XCTAssertFalse(validParentStartupEntries(UnsafeRawBufferPointer($0)))
+      }
+    }
+    putTag(14, &bytes, 255)
+    bytes.withUnsafeBufferPointer {
+      XCTAssertTrue(validParentStartupEntries(UnsafeRawBufferPointer($0)))
+    }
+  }
 }
