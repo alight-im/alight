@@ -195,6 +195,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "conformance.ipc", suite: "objects-ipc", package: "conformance",
     filter: "IPCConformanceTests", relatedCases: ipcCases),
   HostSuiteEntry(
+    "conformance.ring-fuzz", suite: "objects-ipc", package: "conformance",
+    filter: "RingFuzzTests", relatedCases: ["ipc.ring"]),
+  HostSuiteEntry(
     "conformance.scheduling", suite: "scheduling", package: "conformance",
     filter: "SchedulerConformanceTests", relatedCases: schedulerCases),
   HostSuiteEntry(

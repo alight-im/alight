@@ -63,6 +63,19 @@ Every machine-readable terminator above is an exact line terminated by LF. A suf
 
 The checker compares per-workload geometric means, not an average across devices or workloads. The metadata comparator is the better of separately measured ext4 and btrfs for **each** operation. Missing data, unsupported ISAs, a different serial/build, a failed case, or any missed gate blocks the train. Exit: 0 = catalogued gates passed, 1 = blocked, 2 = invocation/inventory error. A green report still requires review of captures and the coverage ledger; it is not a certificate of full spec conformance.
 
+### Port-ring continuous fuzzer
+
+`ring-fuzz` is the conformance-owned coverage-guided port-ring protocol fuzzer. It drives the production `RingEndpoint` and `PortSubmissions` code with hostile shared-memory headers, valid and invalid ring geometries, monotonic-cursor corruption, varied operation records and completion-capacity backpressure. Its four mutation populations are exactly the sealed `ring.continuous-fuzz` dimensions, and its health output uses the strict prefix above:
+
+```sh
+swift run --package-path conformance ring-fuzz --seed 1 --iterations 10000 \
+  --collection <collection-uuid> --arch x64 --build <tarwin-build> --run <fuzzer-run-id> \
+  --health <root>/<serial>/ring.continuous-fuzz/tarwin-1.log
+swift run --package-path conformance ring-fuzz --replay <256 hex digits>
+```
+
+`--continuous` rewrites the health and bounded corpus snapshot while remaining active. A host run is development evidence only. Acceptance requires the same evaluator, or a guest composition equivalent to it, executing continuously inside the measured aarch64, x64 and rv64 kernel build; a host-only fuzzer cannot satisfy `ring.continuous-fuzz`.
+
 ### Hosted subsystem suite wiring
 
 `tarwin-host-suites` is the development runner for the subsystem tests already present in this tree:

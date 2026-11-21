@@ -26,14 +26,21 @@ let package = Package(
     .target(name: "ProcessControl"),
     .target(name: "HostSuites", dependencies: ["ProcessControl"]),
     .target(name: "QemuMatrix", dependencies: ["ProcessControl"]),
+    .target(
+      name: "RingFuzz",
+      dependencies: [.product(name: "TarwinIPC", package: "tarwin-ipc")]),
     .executableTarget(name: "tarwin-conformance", dependencies: ["Acceptance"]),
     .executableTarget(name: "tarwin-host-suites", dependencies: ["HostSuites"]),
     .executableTarget(name: "tarwin-qemu-matrix", dependencies: ["QemuMatrix"]),
+    .executableTarget(name: "ring-fuzz", dependencies: ["RingFuzz"]),
     .testTarget(
       name: "AcceptanceTests", dependencies: ["Acceptance", "ProcessControl"], path: "tests/AcceptanceTests"),
     .testTarget(
       name: "HostSuitesTests", dependencies: ["Acceptance", "HostSuites"],
       path: "tests/HostSuitesTests"),
+    .testTarget(
+      name: "RingFuzzTests", dependencies: ["Acceptance", "RingFuzz"],
+      path: "tests/RingFuzzTests"),
     .testTarget(
       name: "ProcessControlTests", dependencies: ["ProcessControl"],
       path: "tests/ProcessControlTests"),
