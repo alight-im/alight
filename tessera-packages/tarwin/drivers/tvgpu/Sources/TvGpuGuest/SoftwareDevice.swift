@@ -37,6 +37,12 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
   private let commandScratch: UnsafeMutableRawBufferPointer
   private let completionScratch: UnsafeMutableRawBufferPointer
   private var pending: MosaicReceipt?
+  /// At reset a rendered receipt can already be backpressured while the same
+  /// outstanding frame still needs an exact failure. One serial lane never
+  /// produces more than those two terminal completions, so the second fixed
+  /// slot preserves FIFO ordering without allocation or unbounded history.
+  private var followingPending: MosaicReceipt?
+  private var resetFailureIssued = false
   private var transportFailed = false
   private let identity: TvGpuLaneIdentity
   private var counters = TvGpuLaneCounters()
@@ -67,6 +73,12 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
 
   public var outstanding: MetalSurfaceCommand? { surface.outstanding }
   public var pendingCompletion: MosaicReceipt? { pending }
+  /// Number of exact receipts retained behind valid completion-ring
+  /// backpressure, in publication order. Two is the reset case described at
+  /// `followingPending`; the count never grows with transport history.
+  public var retainedCompletionCount: Int {
+    (pending == nil ? 0 : 1) + (followingPending == nil ? 0 : 1)
+  }
   public var isQuarantined: Bool { transportFailed || surface.isRetired }
 
   /// Context-isolated counter state is visible to a client only when the
@@ -99,13 +111,14 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
   }
 
   private mutating func recordFault(
-    scope: TvGpuFaultScope, kind: TvGpuFaultKind, serial: UInt64
+    scope: TvGpuFaultScope, kind: TvGpuFaultKind, serial: UInt64,
+    recoveryPossible: Bool
   ) {
     counters.recordFault()
     guard let report = TvGpuFaultReport(
       scope: scope, adapter: identity.adapter, context: grant.context,
       queue: identity.queue, serial: serial, kind: kind,
-      addressClass: .none, recoveryPossible: false)
+      addressClass: .none, recoveryPossible: recoveryPossible)
     else { return }
     if firstFaultReport == nil {
       firstFaultReport = report
@@ -117,7 +130,7 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
   private mutating func transportFault() {
     guard !transportFailed else { return }
     transportFailed = true
-    recordFault(scope: .queue, kind: .transportCorruption, serial: 0)
+    recordFault(scope: .queue, kind: .transportCorruption, serial: 0, recoveryPossible: false)
     surface.revoke()
   }
 
@@ -162,7 +175,8 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
     switch endpoint.complete(UnsafeRawBufferPointer(completionScratch)) {
     case .written:
       counters.recordCompletion()
-      pending = nil
+      pending = followingPending
+      followingPending = nil
       interrupt.raise()
       return .published
     case .full:
@@ -205,7 +219,7 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
     counters.recordSubmission()
     let copied = UnsafeRawBufferPointer(commandScratch)
     guard let command = MetalSurfaceCommand(buffer: copied, grant: grant) else {
-      recordFault(scope: .queue, kind: .malformedCommand, serial: 0)
+      recordFault(scope: .queue, kind: .malformedCommand, serial: 0, recoveryPossible: false)
       transportFailed = true
       surface.revoke()
       return .transportFault
@@ -217,7 +231,9 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
       // The wire command names an exact frame but cannot be admitted. The
       // safest honest state is terminal failure for this lane; do not leave
       // its timeline indeterminate or silently drop the consumed submission.
-      recordFault(scope: .command, kind: .admissionFailure, serial: command.serial)
+      recordFault(
+        scope: .command, kind: .admissionFailure, serial: command.serial,
+        recoveryPossible: false)
       surface.revoke()
       _ = publish(MosaicReceipt(.failed, command: command), interrupt: &interrupt)
       return .rejected
@@ -316,10 +332,78 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
   public mutating func holdForCopy() { surface.holdForCopy() }
   public mutating func endCopy() { surface.endCopy() }
 
+  private mutating func publishResetFailure<I: TvGpuCompletionInterruptHook & ~Copyable>(
+    _ receipt: MosaicReceipt, interrupt: inout I
+  ) -> TvGpuDeviceCompletionPoll {
+    guard pending != nil else { return publish(receipt, interrupt: &interrupt) }
+    // FIFO evidence is stronger than reset urgency: the older rendered
+    // completion must be published first, then this exact failure. Retaining
+    // the second receipt avoids both reordering and completion loss.
+    guard followingPending == nil else { return .pending }
+    followingPending = receipt
+    return .pending
+  }
+
   /// Terminal revocation keeps the exact outstanding frame visible as drain
-  /// evidence and stops all further command and completion generation.
-  public mutating func revoke() {
+  /// evidence, stops all further command and normal completion generation,
+  /// and completes that frame's timeline with an exact failure. `.empty`
+  /// means no uncompleted frame needed failure evidence (or it was already
+  /// issued); `.pending` means the failure or an older completion remains in
+  /// fixed backpressure storage and `flushPending` must still be polled.
+  /// Retained receipts are never discarded by revocation.
+  @discardableResult
+  public mutating func revoke() -> TvGpuDeviceCompletionPoll {
+    var noInterrupt = TvGpuNoCompletionInterruptHook()
+    return revoke(kind: .reset, recoveryPossible: false, interrupt: &noInterrupt)
+  }
+
+  /// Revoke with the caller's honest reset/removal classification, raising
+  /// the bound interrupt only when the exact failure receipt is actually
+  /// release-published. Repeated revocation is idempotent and never creates
+  /// a duplicate timeline completion.
+  @discardableResult
+  public mutating func revoke<I: TvGpuCompletionInterruptHook & ~Copyable>(
+    kind: TvGpuRevocationCause, recoveryPossible: Bool, interrupt: inout I
+  ) -> TvGpuDeviceCompletionPoll {
+    guard !transportFailed else { return .transportFault }
     surface.revoke()
-    pending = nil
+    var command = surface.outstanding
+    if command == nil && !resetFailureIssued {
+      // A release-published command already belongs to the device even when
+      // reset wins the race before the normal pump copies it out. Take that
+      // one private copy now so its exact timeline can be failed instead of
+      // leaving the client indeterminate behind ring bytes. This final
+      // ownership transfer never executes the command.
+      switch endpoint.pollCommand(into: commandScratch) {
+      case .empty:
+        break
+      case .malformed, .violation:
+        transportFault()
+        return .transportFault
+      case .copied:
+        counters.recordSubmission()
+        let copied = UnsafeRawBufferPointer(commandScratch)
+        guard let parsed = MetalSurfaceCommand(buffer: copied, grant: grant) else {
+          recordFault(
+            scope: .queue, kind: .malformedCommand, serial: 0,
+            recoveryPossible: false)
+          transportFailed = true
+          return .transportFault
+        }
+        command = parsed
+      }
+    }
+    guard let command else {
+      return pending == nil ? .empty : .pending
+    }
+    guard !resetFailureIssued else {
+      return pending == nil ? .empty : .pending
+    }
+    resetFailureIssued = true
+    recordFault(
+      scope: .command, kind: kind.faultKind, serial: command.serial,
+      recoveryPossible: recoveryPossible)
+    return publishResetFailure(
+      MosaicReceipt(.failed, command: command), interrupt: &interrupt)
   }
 }

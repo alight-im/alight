@@ -31,6 +31,22 @@ public enum TvGpuFaultKind: UInt8, Sendable {
   case removal = 6
 }
 
+/// Terminal lane revocation causes that can honestly be reported as reset or
+/// removal. Keeping this separate from the general fault-kind enumeration
+/// prevents a revocation path from mislabeling itself as a command or
+/// transport fault.
+public enum TvGpuRevocationCause: Equatable, Sendable {
+  case reset
+  case removal
+
+  public var faultKind: TvGpuFaultKind {
+    switch self {
+    case .reset: return .reset
+    case .removal: return .removal
+    }
+  }
+}
+
 /// Address classes use Ember's memory-model names. `.none` is exact for a
 /// command or transport fault that has no faulting address; it is not an
 /// unknown or omitted address class.
