@@ -3,9 +3,9 @@ import Testing
 
 // §34.1 boot/update suite: Appendix A boot-information wire validation,
 // train-window admission, memory-map validation and protected slot-selection
-// mechanics. Rollback execution, recovery execution, soft reboot and update
-// execution on target firmware remain target evidence; these hosted pins only
-// cover the mechanism contracts already present in the tree.
+// mechanics and anti-rollback admission. Counter advancement, recovery execution,
+// soft reboot and update execution on target firmware remain target evidence;
+// these hosted pins only cover the mechanism contracts already present in the tree.
 
 private func conformanceBootInfo() -> BootInfo {
   var info = emptyBootInfo()

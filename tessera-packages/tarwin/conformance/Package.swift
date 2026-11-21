@@ -19,6 +19,7 @@ let package = Package(
     .package(path: "../tarwin-security"),
     .package(path: "../tarwin-power"),
     .package(path: "../tarwin-boot"),
+    .package(path: "../tarboot"),
   ],
   targets: [
     .target(name: "Acceptance", dependencies: ["ProcessControl"]),
@@ -94,7 +95,10 @@ let package = Package(
       path: "tests/PowerConformanceTests"),
     .testTarget(
       name: "BootConformanceTests",
-      dependencies: [.product(name: "TarwinBoot", package: "tarwin-boot")],
+      dependencies: [
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
+        .product(name: "Tarboot", package: "tarboot"),
+      ],
       path: "tests/BootConformanceTests"),
     .testTarget(
       name: "ProbeConformanceTests",
