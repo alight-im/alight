@@ -632,6 +632,96 @@ tarwin_rv64_bad_percpu:
 0:  unimp
     j 0b
 
+/* Standalone ordinary floating-point/vector copies for the scheduler's
+ * @KernelFloatingPoint bracket. Storage layout (qwords unless noted):
+ * f0...f31 at 0...248, fcsr 256, vtype 264, vl 272, vstart 280, vcsr 288,
+ * vlenb 296, then v0...v31 as four whole eight-register groups at byte 320.
+ * The complete allocation is 320 + 32*vlenb bytes and 64-byte aligned.  This
+ * is an exact copy primitive only: interrupt ownership, nesting and the lane
+ * whose state is being borrowed remain scheduler composition invariants.
+ */
+.equ TARWIN_RV64_FP_FCSR, 256
+.equ TARWIN_RV64_FP_VTYPE, 264
+.equ TARWIN_RV64_FP_VL, 272
+.equ TARWIN_RV64_FP_VSTART, 280
+.equ TARWIN_RV64_FP_VCSR, 288
+.equ TARWIN_RV64_FP_VLENB, 296
+.equ TARWIN_RV64_FP_VECTOR, 320
+
+.balign 16
+.globl tarwin_rv64_fp_save
+.type tarwin_rv64_fp_save,@function
+tarwin_rv64_fp_save:
+    lpad 0
+    andi t0, a0, 63
+    bnez t0, 9f
+    csrr t2, vlenb
+    bne t2, a1, 9f                /* storage width evidence must match */
+    beqz t2, 9f
+    addi t0, t2, -1
+    and t0, t0, t2
+    bnez t0, 9f
+    frcsr t0
+    sd t0, TARWIN_RV64_FP_FCSR(a0)
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fsd f\n, 8*\n(a0)
+.endr
+    csrr t0, vtype
+    sd t0, TARWIN_RV64_FP_VTYPE(a0)
+    csrr t0, vl
+    sd t0, TARWIN_RV64_FP_VL(a0)
+    csrr t0, vstart
+    sd t0, TARWIN_RV64_FP_VSTART(a0)
+    csrr t0, vcsr
+    sd t0, TARWIN_RV64_FP_VCSR(a0)
+    sd t2, TARWIN_RV64_FP_VLENB(a0)
+    slli t2, t2, 3                  /* bytes in one eight-register group */
+    addi t3, a0, TARWIN_RV64_FP_VECTOR
+    vs8r.v v0, (t3)
+    add t3, t3, t2
+    vs8r.v v8, (t3)
+    add t3, t3, t2
+    vs8r.v v16, (t3)
+    add t3, t3, t2
+    vs8r.v v24, (t3)
+    ret
+9:  unimp
+
+.balign 16
+.globl tarwin_rv64_fp_restore
+.type tarwin_rv64_fp_restore,@function
+tarwin_rv64_fp_restore:
+    lpad 0
+    andi t0, a0, 63
+    bnez t0, 9f
+    csrr t2, vlenb
+    bne t2, a1, 9f                /* storage width evidence must match */
+    ld t3, TARWIN_RV64_FP_VLENB(a0)
+    bne t2, t3, 9f                /* heterogeneous VLEN cannot receive state */
+    slli t2, t2, 3
+    addi t3, a0, TARWIN_RV64_FP_VECTOR
+    vl8re8.v v0, (t3)
+    add t3, t3, t2
+    vl8re8.v v8, (t3)
+    add t3, t3, t2
+    vl8re8.v v16, (t3)
+    add t3, t3, t2
+    vl8re8.v v24, (t3)
+    ld t0, TARWIN_RV64_FP_VTYPE(a0)
+    ld t1, TARWIN_RV64_FP_VL(a0)
+    vsetvl x0, t1, t0              /* also resets vstart */
+    ld t0, TARWIN_RV64_FP_VSTART(a0)
+    csrw vstart, t0
+    ld t0, TARWIN_RV64_FP_VCSR(a0)
+    csrw vcsr, t0
+    ld t0, TARWIN_RV64_FP_FCSR(a0)
+    fscsr t0
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fld f\n, 8*\n(a0)
+.endr
+    ret
+9:  unimp
+
 /* User-copy primitives. sstatus.SUM is set only around the single user access;
    fixup symbols are exact fault redirection targets supplied by composition. */
 .globl tarwin_rv64_user_load8
