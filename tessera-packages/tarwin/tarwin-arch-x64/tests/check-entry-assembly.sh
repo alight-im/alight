@@ -67,6 +67,8 @@ for symbol in \
   tarwin_x64_read_cr4 \
   tarwin_x64_write_cr3 \
   tarwin_x64_write_cr4 \
+  tarwin_x64_xgetbv0 \
+  tarwin_x64_xsetbv0 \
   tarwin_x64_rdssp \
   tarwin_x64_wrss \
   tarwin_x64_setssbsy \
