@@ -80,11 +80,14 @@ public func nativeImageSignerAdmission(
   }
 }
 
-/// Kernel execution admission using the train's canonical immutable
-/// revocation member. This overload is the no-copy load path; the wire member
+/// Policy-only execution admission using the train's canonical immutable
+/// revocation member. This overload is the no-copy policy path; the wire member
 /// has already been authenticated as part of the train and validated into a
-/// `RevocationWireList` at installation.
-public func inspectSigningCandidateForExecution(
+/// `RevocationWireList` at installation. It does not authenticate the image:
+/// execution must use `inspectAuthenticatedSigningCandidateForExecution` or an
+/// equivalent composition that verifies both signatures and the certificate
+/// chains before applying this policy.
+public func inspectSigningCandidatePolicyForExecution(
   _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64, finalized: Bool,
   requiresEntry: Bool, architectureBaselineSupported: Bool,
   trustedFeatures: UnsafeRawBufferPointer, processVScale: UInt8?,

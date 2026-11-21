@@ -157,7 +157,7 @@ final class SignerAdmissionTests: XCTestCase {
         trusted.withUnsafeBytes { cpu in
           entitlementPolicy.withUnsafeBytes { grants in
             stack.withUnsafeMutableBufferPointer { scratch in
-              inspectSigningCandidateForExecution(
+              inspectSigningCandidatePolicyForExecution(
                 image, machine: ElfMachine.aarch64, addressLimit: UInt64.max, finalized: false,
                 requiresEntry: true, architectureBaselineSupported: true,
                 trustedFeatures: cpu, processVScale: 1,

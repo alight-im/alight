@@ -1,14 +1,16 @@
 import TarwinSecurity
 
-/// Validate a signing candidate for CPU, train, entitlement, revocation and
-/// signer-class admission. `revocations` must be the security package's
-/// currently installed list for the running train; its monotone update rule is
-/// established before this point. Signature and certificate-chain verification
-/// remain separate, but that chain validation must use the same revocation
-/// list through `validateCertificateChainSignaturesWithRevocations`. The
-/// signer class passed here must come from validated trust evidence, never
-/// from image-controlled bytes.
-public func inspectSigningCandidateForExecution(
+/// Validate only CPU, train, entitlement, revocation and signer-class policy
+/// for a signing candidate. This is not image authentication or authority to
+/// execute; use the authenticated composition before relying on admission.
+/// `revocations` must be the security package's currently installed list for
+/// the running train; its monotone update rule is established before this
+/// point. An authenticated composition must validate the certificate chain
+/// against the same list through
+/// `validateCertificateChainSignaturesWithRevocations`. The signer class passed
+/// here must come from validated trust evidence, never from image-controlled
+/// bytes.
+public func inspectSigningCandidatePolicyForExecution(
   _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64, finalized: Bool,
   requiresEntry: Bool, architectureBaselineSupported: Bool,
   trustedFeatures: UnsafeRawBufferPointer, processVScale: UInt8?,
