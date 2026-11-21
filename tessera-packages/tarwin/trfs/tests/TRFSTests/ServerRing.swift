@@ -18,6 +18,9 @@ final class ServerRingTests: XCTestCase {
     var sent: Int = 0
     let post: (FsRecord) -> Bool = { r in
       let wire = fsRequestBytes(r)
+      var fixed = [UInt8](repeating: 0, count: 64)
+      XCTAssertTrue(fixed.withUnsafeMutableBufferPointer { fsEncodeRequest(r, into: $0) })
+      XCTAssertEqual(fixed, wire)
       sent += 1
       return wire.count == 64 && wire[0] == 1 && wire[2] == 4 && wire[8] == 1 && wire[16] == 0xfe
         && wire[48] == 11 && wire[60] == 0 && wire[61] == 1
