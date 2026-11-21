@@ -9,6 +9,7 @@ public enum ProbeVerificationArtifactLayout {
   public static let headerBytes: UInt64 = 16
   public static let termBytes: UInt64 = 40
   public static let maxTerms: UInt64 = 1_000_000
+  public static let bindingBytes: UInt64 = 32
 
   public static func bytes(terms: UInt64) -> UInt64? {
     guard terms <= maxTerms, terms <= (UInt64.max - headerBytes) / termBytes else { return nil }
@@ -64,13 +65,11 @@ func artifactMapAccess(_ a: UInt64, _ b: UInt64, _ c: UInt64, _ d: UInt64) -> Ma
   return MapAccess(map: map, elementBound: b, elementOffset: c, width: d)
 }
 
-/// Decode exactly one canonical verification artifact. Malformed shapes,
-/// trailing bytes, reserved bits, out-of-range scalar indexes and unknown
-/// operations are not repairable analysis input. Forbidden constructs still
-/// decode as their explicit terms so the verifier rejects them for the reason
-/// the compiler reported rather than hiding the diagnostic as a parse error.
-public func parseProbeVerificationArtifact(
-  length: UInt64, byte: (UInt64) -> UInt8
+/// Shared canonical artifact-term decoder. `trailingBytes` is exact rather
+/// than a tolerance: an unbound artifact has none, and a bound artifact has
+/// exactly the fixed compile-binding trailer.
+func parseProbeVerificationArtifactTerms(
+  length: UInt64, byte: (UInt64) -> UInt8, trailingBytes: UInt64
 ) -> [ProbeTerm]? {
   guard length >= ProbeVerificationArtifactLayout.headerBytes,
     byte(0) == 84, byte(1) == 80, byte(2) == 86, byte(3) == 70,  // TPVF
@@ -80,7 +79,7 @@ public func parseProbeVerificationArtifact(
   let count = artifact32(byte, 8)
   guard count <= ProbeVerificationArtifactLayout.maxTerms,
     let expected = ProbeVerificationArtifactLayout.bytes(terms: count),
-    expected == length
+    expected <= length, length - expected == trailingBytes
   else { return nil }
 
   var terms: [ProbeTerm] = []
@@ -174,6 +173,56 @@ public func parseProbeVerificationArtifact(
   return terms
 }
 
+/// Decode exactly one canonical unbound verification artifact. Malformed
+/// shapes, trailing bytes, reserved bits, out-of-range scalar indexes and
+/// unknown operations are not repairable analysis input. Forbidden constructs
+/// still decode as their explicit terms so the verifier rejects them for the
+/// reason the compiler reported rather than hiding the diagnostic as a parse
+/// error.
+public func parseProbeVerificationArtifact(
+  length: UInt64, byte: (UInt64) -> UInt8
+) -> [ProbeTerm]? {
+  parseProbeVerificationArtifactTerms(length: length, byte: byte, trailingBytes: 0)
+}
+
+/// A verification artifact whose term prefix is followed by the SHA-256
+/// compile-input binding. The first `bytes(terms:)` bytes are byte-for-byte
+/// the canonical unbound artifact; the fixed trailer is evidence consistency
+/// metadata, not a second term or a signature.
+public struct BoundProbeVerificationArtifact {
+  public let terms: [ProbeTerm]
+  public let binding: ProbeCompileBinding
+  public let unboundLength: UInt64
+
+  public init(terms: [ProbeTerm], binding: ProbeCompileBinding, unboundLength: UInt64) {
+    self.terms = terms
+    self.binding = binding
+    self.unboundLength = unboundLength
+  }
+}
+
+/// Decode one artifact with exactly one binding trailer and no trailing bytes.
+/// The binding bytes are not interpreted as proof here; the compile/sign
+/// pipeline recomputes them over the canonical evidence prefix and every
+/// compile input before emitting or signing anything.
+public func parseBoundProbeVerificationArtifact(
+  length: UInt64, byte: (UInt64) -> UInt8
+) -> BoundProbeVerificationArtifact? {
+  guard let terms = parseProbeVerificationArtifactTerms(
+    length: length, byte: byte, trailingBytes: ProbeVerificationArtifactLayout.bindingBytes),
+    let unboundLength = ProbeVerificationArtifactLayout.bytes(terms: UInt64(terms.count))
+  else { return nil }
+  var digest = [UInt8](repeating: 0, count: Int(ProbeVerificationArtifactLayout.bindingBytes))
+  var index: UInt64 = 0
+  while index < ProbeVerificationArtifactLayout.bindingBytes {
+    digest[Int(index)] = byte(unboundLength + index)
+    index += 1
+  }
+  guard let binding = ProbeCompileBinding(digestBytes: digest) else { return nil }
+  return BoundProbeVerificationArtifact(
+    terms: terms, binding: binding, unboundLength: unboundLength)
+}
+
 func writeArtifactInteger(
   _ at: UInt64, _ value: UInt64, _ bytes: UInt64, _ write: (UInt64, UInt8) -> Bool
 ) -> Bool {
@@ -218,9 +267,9 @@ func artifactTermIndexesValid(_ term: ProbeTerm) -> Bool {
   }
 }
 
-/// Emit exactly the canonical artifact for one postorder term DAG. The writer
+/// Emit the canonical unbound prefix for one postorder term DAG. The writer
 /// must accept every byte; failure means no artifact exists.
-public func writeProbeVerificationArtifact(
+func writeProbeVerificationArtifactTerms(
   _ terms: [ProbeTerm], write: (UInt64, UInt8) -> Bool
 ) -> Bool {
   guard ProbeVerificationArtifactLayout.bytes(terms: UInt64(terms.count)) != nil,
@@ -302,6 +351,31 @@ public func writeProbeVerificationArtifact(
       writeArtifactInteger(at + 24, c, 8, write),
       writeArtifactInteger(at + 32, d, 8, write)
     else { return false }
+  }
+  return true
+}
+
+
+/// Emit exactly the canonical unbound artifact for one postorder term DAG.
+public func writeProbeVerificationArtifact(
+  _ terms: [ProbeTerm], write: (UInt64, UInt8) -> Bool
+) -> Bool {
+  writeProbeVerificationArtifactTerms(terms, write: write)
+}
+
+/// Emit the canonical term prefix followed by the exact 32-byte compile-input
+/// binding. The caller must treat any false return as absence of the artifact
+/// because output storage may already contain a partial prefix.
+public func writeBoundProbeVerificationArtifact(
+  _ terms: [ProbeTerm], binding: ProbeCompileBinding, write: (UInt64, UInt8) -> Bool
+) -> Bool {
+  guard writeProbeVerificationArtifactTerms(terms, write: write) else { return false }
+  guard let unboundLength = ProbeVerificationArtifactLayout.bytes(terms: UInt64(terms.count))
+  else { return false }
+  var index: UInt64 = 0
+  while index < ProbeVerificationArtifactLayout.bindingBytes {
+    if !write(unboundLength + index, binding.byte(index)) { return false }
+    index += 1
   }
   return true
 }
