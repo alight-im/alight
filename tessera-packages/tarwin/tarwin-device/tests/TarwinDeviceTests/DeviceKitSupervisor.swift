@@ -25,11 +25,11 @@ final class OverrideTests: XCTestCase {
     let pinned = applyOverrides(
       [vendor, generic], overrides: [.pin(package: "generic", driver: "generic")])
     XCTAssertEqual(pinned.map(\.package), ["generic"])
-    // A pin of an uninstalled or excluded driver selects nothing beyond
-    // what remains.
+    // A pin of an uninstalled or excluded driver leaves no fallback: the
+    // policy bound the node to that driver, it did not merely prefer it.
     let missing = applyOverrides(
       [vendor], overrides: [.pin(package: "ghost", driver: "ghost")])
-    XCTAssertEqual(missing.map(\.package), ["vendor"])
+    XCTAssertEqual(missing.map(\.package), [])
     // Prefer-generic reverses the vendor advantage, keeping each group's
     // internal ranked order.
     let ranked = rankedCandidates(
