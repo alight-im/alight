@@ -606,6 +606,185 @@ final class BootstrapTests: XCTestCase {
     }
   }
 
+  func testWaitPropagationCascadeReachesLateUpstreamChainExactlyOnce() {
+    withWaitPropagation(capacity: 4) { propagation in
+      // The downstream edge exists before the interactive waiter arrives.
+      // Beginning the upstream edge must recompute both the direct owner and
+      // every downstream owner; otherwise the second owner remains background.
+      XCTAssertNotNil(propagation.begin(
+        .waitOnAddress, waiter: 2, owner: 3,
+        waiterClass: SchedClass.background, ownerClass: SchedClass.utility))
+      XCTAssertNotNil(propagation.begin(
+        .mutex, waiter: 1, owner: 2,
+        waiterClass: SchedClass.interactive, ownerClass: SchedClass.background))
+
+      var visits: [UInt64: Int] = [:]
+      var classes: [UInt64: UInt8] = [:]
+      XCTAssertTrue(propagation.forEachPropagationUpdate(
+        from: 2,
+        baseClass: { owner in owner == 3 ? SchedClass.utility : SchedClass.background },
+        body: { owner, propagated in
+          visits[owner, default: 0] += 1
+          classes[owner] = propagated
+          return true
+        }))
+      XCTAssertEqual(visits, [2: 1, 3: 1])
+      XCTAssertEqual(classes[2], SchedClass.interactive)
+      XCTAssertEqual(classes[3], SchedClass.interactive)
+    }
+  }
+
+  func testWaitPropagationCascadeCycleValidationAndEarlyStopCleanup() {
+    withWaitPropagation(capacity: 3) { propagation in
+      XCTAssertNotNil(propagation.begin(
+        .mutex, waiter: 1, owner: 2,
+        waiterClass: SchedClass.interactive, ownerClass: SchedClass.background))
+      XCTAssertNotNil(propagation.begin(
+        .mutex, waiter: 2, owner: 3,
+        waiterClass: SchedClass.normal, ownerClass: SchedClass.background))
+      XCTAssertNotNil(propagation.begin(
+        .mutex, waiter: 3, owner: 2,
+        waiterClass: SchedClass.utility, ownerClass: SchedClass.background))
+
+      var visits: [UInt64: Int] = [:]
+      XCTAssertTrue(propagation.forEachPropagationUpdate(
+        from: 2,
+        baseClass: { _ in SchedClass.background },
+        body: { owner, propagated in
+          visits[owner, default: 0] += 1
+          XCTAssertEqual(propagated, SchedClass.interactive)
+          return true
+        }))
+      XCTAssertEqual(visits, [2: 1, 3: 1])
+
+      var applied = 0
+      XCTAssertFalse(propagation.forEachPropagationUpdate(
+        from: 2,
+        baseClass: { _ in SchedClass.background },
+        body: { _, _ in
+          applied += 1
+          return false
+        }))
+      XCTAssertEqual(applied, 1)
+      // Both failed and stopped cascades leave every scratch mark clear, so
+      // ordinary reverse queries and a later cascade still see the full graph.
+      XCTAssertEqual(
+        propagation.propagatedClass(for: 3, baseClass: SchedClass.background),
+        SchedClass.interactive)
+      var retried = 0
+      XCTAssertTrue(propagation.forEachPropagationUpdate(
+        from: 2,
+        baseClass: { _ in SchedClass.background },
+        body: { _, _ in
+          retried += 1
+          return true
+        }))
+      XCTAssertEqual(retried, 2)
+
+      XCTAssertFalse(propagation.forEachPropagationUpdate(
+        from: 2,
+        baseClass: { owner in owner == 3 ? nil : SchedClass.background },
+        body: { _, _ in
+          applied += 1
+          return true
+        }))
+      XCTAssertEqual(applied, 1)
+    }
+  }
+
+  func testWaitPropagationCascadeAfterEdgeEndRecomputesDownstreamOwners() {
+    withWaitPropagation(capacity: 2) { propagation in
+      XCTAssertNotNil(propagation.begin(
+        .mutex, waiter: 1, owner: 2,
+        waiterClass: SchedClass.interactive, ownerClass: SchedClass.background))
+      XCTAssertNotNil(propagation.begin(
+        .mutex, waiter: 2, owner: 3,
+        waiterClass: SchedClass.normal, ownerClass: SchedClass.background))
+      XCTAssertTrue(propagation.end(.mutex, waiter: 1, owner: 2))
+
+      var classes: [UInt64: UInt8] = [:]
+      XCTAssertTrue(propagation.forEachPropagationUpdate(
+        from: 2,
+        baseClass: { _ in SchedClass.background },
+        body: { owner, propagated in
+          classes[owner] = propagated
+          return true
+        }))
+      XCTAssertEqual(classes, [2: SchedClass.background, 3: SchedClass.normal])
+    }
+  }
+
+  func testWaitPropagationCascadeMatchesReferenceAcrossRandomGraph() {
+    withWaitPropagation(capacity: 24) { propagation in
+      var model: [UInt64: (owner: UInt64, qos: UInt8)] = [:]
+      var randomState = UInt64(0x243f_6a88_85a3_08d3)
+      func random() -> UInt64 {
+        randomState = randomState &* 6364_1362_2384_6793 &+ 1442_6950_4088_9665
+        return randomState >> 11
+      }
+      func baseClass(_ thread: UInt64) -> UInt8 {
+        UInt8(SchedClass.background + UInt8(thread % 3))
+      }
+      func reference(target: UInt64) -> UInt8 {
+        var result = baseClass(target)
+        for edge in model.values {
+          var node = edge.owner
+          var seen: Set<UInt64> = []
+          var reaches = node == target
+          while !reaches && seen.insert(node).inserted {
+            guard let next = model[node]?.owner else { break }
+            reaches = next == target
+            node = next
+          }
+          if reaches, edge.qos > result { result = edge.qos }
+        }
+        return result
+      }
+      func referenceOwners(from start: UInt64) -> [UInt64] {
+        var result = [start]
+        var seen: Set<UInt64> = [start]
+        var node = start
+        while let edge = model[node] {
+          let next = edge.owner
+          guard seen.insert(next).inserted else { break }
+          result.append(next)
+          node = next
+        }
+        return result
+      }
+
+      // Build a graph with chains, branching fan-in, replacements and cycles.
+      for step in 0..<72 {
+        let waiter = UInt64(1 + random() % 16)
+        var owner = UInt64(1 + random() % 16)
+        if owner == waiter { owner = owner == 16 ? 1 : owner + 1 }
+        let qos = UInt8(SchedClass.background + UInt8(random() % 5))
+        let channel: WaitPropagationChannel = step % 2 == 0 ? .mutex : .waitOnAddress
+        XCTAssertNotNil(propagation.begin(
+          channel, waiter: waiter, owner: owner,
+          waiterClass: qos, ownerClass: baseClass(owner)))
+        model[waiter] = (owner, qos)
+      }
+
+      for start in UInt64(1)...UInt64(16) {
+        var updates: [UInt64: UInt8] = [:]
+        XCTAssertTrue(propagation.forEachPropagationUpdate(
+          from: start,
+          baseClass: { baseClass($0) },
+          body: { owner, propagated in
+            XCTAssertNil(updates[owner])
+            updates[owner] = propagated
+            return true
+          }))
+        let expectedOwners = referenceOwners(from: start)
+        XCTAssertEqual(Set(updates.keys), Set(expectedOwners))
+        for owner in expectedOwners {
+          XCTAssertEqual(updates[owner], reference(target: owner))
+        }
+      }
+    }
+  }
+
   func testWaitPropagationMatchesReferenceAcrossRandomMutation() {
     withWaitPropagation(capacity: 20) { propagation in
       var model: [UInt64: (owner: UInt64, qos: UInt8, channel: WaitPropagationChannel)] = [:]

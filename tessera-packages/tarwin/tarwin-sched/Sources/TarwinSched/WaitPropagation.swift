@@ -25,6 +25,13 @@ public struct WaitPropagationSlot {
   // its bounded queue instead of allocating or scanning the whole table.
   fileprivate var queued = false
   fileprivate var queueNext = -1
+  // Forward mutation-cascade scratch. It is independent of the reverse-query
+  // scratch because a cascade recomputes reverse reachability while it walks
+  // the affected owner chain. reverseVisitedNext links every edge marked for
+  // one cascade so cleanup never scans unrelated storage.
+  fileprivate var forwardQueued = false
+  fileprivate var forwardNext = -1
+  fileprivate var reverseVisitedNext = -1
 
   public init() {}
 }
@@ -223,6 +230,152 @@ public struct WaitPropagation: ~Copyable {
     guard waiter != 0, valid(qos), let index = waiterSlot(waiter) else { return false }
     edges[index].waiterClass = qos
     return true
+  }
+
+  /// Walk the forward owner chain beginning at the first affected owner,
+  /// visiting each distinct owner at most once. Forward edges are marked
+  /// independently of reverse-reachability scratch, so the body may use the
+  /// reverse index. The chain is deterministic because a waiter has at most
+  /// one edge; cycle detection therefore needs no allocation or node table.
+  /// An owner whose outgoing edge is already marked has already been emitted.
+  private func forEachForwardOwner(from firstOwner: UInt64, _ body: (UInt64) -> Bool) {
+    var current = firstOwner
+    var cleanupHead = -1
+    var first = true
+    while true {
+      if first {
+        first = false
+        if !body(current) { break }
+      }
+      guard let index = waiterSlot(current), !edges[index].forwardQueued else { break }
+      edges[index].forwardQueued = true
+      edges[index].forwardNext = cleanupHead
+      cleanupHead = index
+
+      let owner = edges[index].owner
+      var alreadyVisited = false
+      if let ownerEdge = waiterSlot(owner), edges[ownerEdge].forwardQueued {
+        alreadyVisited = true
+      }
+      if !alreadyVisited, !body(owner) { break }
+      current = owner
+    }
+
+    var cleanup = cleanupHead
+    while cleanup != -1 {
+      let next = edges[cleanup].forwardNext
+      edges[cleanup].forwardQueued = false
+      edges[cleanup].forwardNext = -1
+      cleanup = next
+    }
+  }
+
+  /// Visit every owner whose donated class can change after a wait edge is
+  /// begun, ended or reclassified, passing that owner's complete propagated
+  /// class. `firstOwner` is the owner endpoint of the changed edge; using the
+  /// owner rather than the waiter keeps edge removal cascadeable after the
+  /// edge itself has disappeared. The walk follows the deterministic forward
+  /// owner chain and includes cycles exactly once. For every owner it
+  /// incrementally floods the reverse edge cone: upstream donations are
+  /// monotone along the forward chain, so each fan-in edge reaching the
+  /// cascade is examined at most once rather than once per owner; flooding
+  /// stops early when the monotone maximum reaches UserInteractive, after
+  /// which no donation can change a downstream result. `baseClass` must
+  /// return the owner's un-donated base scheduling class and must be consistent
+  /// for the whole composition-lock operation. Every owner is validated before
+  /// `body` applies the first update; false means validation failed or `body`
+  /// stopped the cascade. The body may update scheduler queues but must not
+  /// mutate this graph.
+  @discardableResult
+  public func forEachPropagationUpdate(
+    from firstOwner: UInt64,
+    baseClass: (UInt64) -> UInt8?,
+    body: (UInt64, UInt8) -> Bool
+  ) -> Bool {
+    guard indexesUsable, firstOwner != 0 else { return false }
+
+    var inputsValid = true
+    forEachForwardOwner(from: firstOwner) { owner in
+      guard let base = baseClass(owner), valid(base) else {
+        inputsValid = false
+        return false
+      }
+      return true
+    }
+    guard inputsValid else { return false }
+
+    var reverseHead = -1
+    var reverseTail = -1
+    var reverseVisitedHead = -1
+    var upstreamMaximum = UInt8(0)
+
+    func enqueueReverseEdges(of node: UInt64) {
+      var index = ownerBuckets[Self.bucket(for: node, count: ownerBuckets.count)]
+      while index != -1 {
+        let next = edges[index].ownerNext
+        if edges[index].owner == node, edges[index].active, !edges[index].queued {
+          edges[index].queued = true
+          edges[index].reverseVisitedNext = reverseVisitedHead
+          reverseVisitedHead = index
+          edges[index].queueNext = -1
+          if reverseTail == -1 {
+            reverseHead = index
+          } else {
+            edges[reverseTail].queueNext = index
+          }
+          reverseTail = index
+        }
+        index = next
+      }
+    }
+
+    func drainReverseEdges() {
+      while reverseHead != -1 {
+        let edgeIndex = reverseHead
+        reverseHead = edges[edgeIndex].queueNext
+        if reverseHead == -1 { reverseTail = -1 }
+        let edge = edges[edgeIndex]
+        if edge.waiterClass > upstreamMaximum { upstreamMaximum = edge.waiterClass }
+        if upstreamMaximum == SchedClass.interactive {
+          // UserInteractive is the highest class this graph can donate. Once
+          // it reaches the monotone cascade maximum, further fan-in cannot
+          // change any downstream result. Already marked edges remain linked
+          // through reverseVisitedNext and are cleaned below.
+          reverseHead = -1
+          reverseTail = -1
+          break
+        }
+        enqueueReverseEdges(of: edge.waiter)
+      }
+    }
+
+    var complete = true
+    forEachForwardOwner(from: firstOwner) { owner in
+      if upstreamMaximum < SchedClass.interactive {
+        enqueueReverseEdges(of: owner)
+        drainReverseEdges()
+      }
+      guard let base = baseClass(owner) else {
+        complete = false
+        return false
+      }
+      let propagated = max(base, upstreamMaximum)
+      if !body(owner, propagated) {
+        complete = false
+        return false
+      }
+      return true
+    }
+
+    var cleanup = reverseVisitedHead
+    while cleanup != -1 {
+      let next = edges[cleanup].reverseVisitedNext
+      edges[cleanup].queued = false
+      edges[cleanup].queueNext = -1
+      edges[cleanup].reverseVisitedNext = -1
+      cleanup = next
+    }
+    return complete
   }
 
   /// Visit the waiter endpoint of every live edge exactly once. Edge order is
