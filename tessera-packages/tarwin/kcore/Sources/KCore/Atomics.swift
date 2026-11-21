@@ -188,6 +188,14 @@ public struct KernelAtomicUInt64: ~Copyable, @unchecked Sendable {
     return (old, old &+ operand)
   }
 
+  /// Add in the architecture's total seq-cst order. Multiword lost-wakeup
+  /// protocols use this when the publication order of independent atomics,
+  /// not just data dependency ordering, is part of their correctness proof.
+  public borrowing func wrappingAddSeqCst(_ operand: UInt64) -> (oldValue: UInt64, newValue: UInt64) {
+    let old = UInt64(Builtin.atomicrmw_add_seqcst_Int64(rawAddress(), operand._value))
+    return (old, old &+ operand)
+  }
+
   public borrowing func wrappingSubAcqRel(_ operand: UInt64) -> (oldValue: UInt64, newValue: UInt64) {
     let old = UInt64(Builtin.atomicrmw_sub_acqrel_Int64(rawAddress(), operand._value))
     return (old, old &- operand)
