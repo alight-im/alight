@@ -181,15 +181,30 @@ func completedCollection(_ root: String, _ ref: Reference, _ run: UUID) -> Bool 
 }
 
 func collect(_ program: String, _ root: String, _ ref: Reference, _ run: UUID) -> Bool {
-  let plan = URL(fileURLWithPath: root).appendingPathComponent(ref.serial + ".plan.tsv")
+  let rootURL = URL(fileURLWithPath: root)
+  let plan = rootURL.appendingPathComponent(ref.serial + ".plan.tsv")
+  let adapterLog = rootURL.appendingPathComponent(ref.serial + ".adapter.log")
   do {
     try requiredDefinitions(ref, run: run).write(
       to: definitionsURL(root, ref), atomically: true, encoding: .utf8)
     try samples(ref).map(\.row).joined().write(to: plan, atomically: true, encoding: .utf8)
+    // Adapter diagnostics are audit output, not the controller's machine-readable
+    // report. Capture both streams in the evidence directory rather than letting
+    // a lab tool interleave prose with PASS/FAIL rows on this process's stdout.
+    if FileManager.default.fileExists(atPath: adapterLog.path) {
+      try FileManager.default.removeItem(at: adapterLog)
+    }
+    guard FileManager.default.createFile(atPath: adapterLog.path, contents: nil),
+      let output = try? FileHandle(forWritingTo: adapterLog)
+    else { return false }
+    defer { try? output.close() }
+
     let child = Process()
     child.executableURL = URL(fileURLWithPath: program)
     child.arguments = [ref.arch, ref.serial, ref.tarwin, ref.linux, root, plan.path]
     child.standardInput = FileHandle.nullDevice
+    child.standardOutput = output
+    child.standardError = output
     try child.run()
     child.waitUntilExit()
     guard child.terminationReason == .exit && child.terminationStatus == 0,
