@@ -519,7 +519,11 @@ public struct InputQueueOwner: ~Copyable {
   public mutating func poll(
     acquire: () -> UInt16, head: (Int) -> UInt32, written: (Int) -> UInt32
   ) -> Completion? {
-    guard !stopped, !broken, !outstanding.isEmpty else { return nil }
+    // Consume even when no driver buffer is live: device-used entries are
+    // untrusted regardless of current occupancy, and an entry outside the
+    // grant set must poison the queue at its interrupt-time position rather
+    // than being left to collide with a later submission.
+    guard !stopped, !broken else { return nil }
     switch ring.consume(acquire, head, written) {
     case .empty:
       return nil
