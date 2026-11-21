@@ -221,12 +221,14 @@ private func plainProtectionStorageIsValid(
   trustedFeatures: UnsafeRawBufferPointer,
   dispatchScratch: UnsafeMutableRawBufferPointer,
   featureScratch: UnsafeMutableRawBufferPointer,
+  exceptionScratch: UnsafeMutableRawBufferPointer,
   rollback: UnsafeMutableRawBufferPointer,
   protection: ImageProtectionPlanBuffers
 ) -> Bool {
   let memoryExtent = mutableInputExtent(memory)
   let dispatchExtent = mutableInputExtent(dispatchScratch)
   let featureExtent = mutableInputExtent(featureScratch)
+  let exceptionExtent = mutableInputExtent(exceptionScratch)
   let rollbackExtent = mutableInputExtent(rollback)
   let fileExtent = rawInputExtent(file)
   let sectionExtent = rawInputExtent(section)
@@ -235,11 +237,22 @@ private func plainProtectionStorageIsValid(
   let trustedExtent = rawInputExtent(trustedFeatures)
   func separateFromImageState(_ extent: Range<UInt>?) -> Bool {
     extentsSeparate(extent, memoryExtent) && extentsSeparate(extent, dispatchExtent)
-      && extentsSeparate(extent, featureExtent) && extentsSeparate(extent, rollbackExtent)
+      && extentsSeparate(extent, featureExtent) && extentsSeparate(extent, exceptionExtent)
+      && extentsSeparate(extent, rollbackExtent)
       && extentsSeparate(extent, fileExtent) && extentsSeparate(extent, sectionExtent)
       && extentsSeparate(extent, importExtent) && extentsSeparate(extent, runtimeExtent)
       && extentsSeparate(extent, trustedExtent)
   }
+  guard extentsSeparate(exceptionExtent, memoryExtent)
+    && extentsSeparate(exceptionExtent, dispatchExtent)
+    && extentsSeparate(exceptionExtent, featureExtent)
+    && extentsSeparate(exceptionExtent, rollbackExtent)
+    && extentsSeparate(exceptionExtent, fileExtent)
+    && extentsSeparate(exceptionExtent, sectionExtent)
+    && extentsSeparate(exceptionExtent, importExtent)
+    && extentsSeparate(exceptionExtent, runtimeExtent)
+    && extentsSeparate(exceptionExtent, trustedExtent)
+  else { return false }
   return separateFromImageState(typedInputExtent(UnsafeBufferPointer(protection.sharingPlan)))
     && separateFromImageState(typedInputExtent(UnsafeBufferPointer(protection.relroPlan)))
     && separateFromImageState(typedInputExtent(UnsafeBufferPointer(protection.coverage)))
@@ -254,11 +267,14 @@ private func plainProtectionStorageIsValid(
 /// reservation indexed by image RVA. All binding inputs have the meanings and
 /// trust requirements of `applyPlainImageBindings`.
 ///
-/// Storage and image geometry are validated before staging. If segment staging
-/// fails, memory is unchanged. If binding fails, binding writes are rolled back
-/// but the staged file bytes may remain; the caller must discard the image and
-/// must never execute or share it. Success still does not create page mappings,
-/// seal RELRO or authorize execution.
+/// Storage and image geometry are validated before staging. `exceptionScratch`
+/// must contain at least `imageExceptionFrameScratchByteCount(image, file:)`
+/// bytes and be disjoint from every image, staging, binding, rollback and
+/// protection buffer. If segment staging fails, memory is unchanged. If
+/// binding fails, binding writes are rolled back but the staged file bytes may
+/// remain; the caller must discard the image and must never execute or share
+/// it. Success still does not create page mappings, seal RELRO or authorize
+/// execution.
 public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
   _ image: InspectedImage, directory: LoaderDirectory,
   file: UnsafeRawBufferPointer, section: UnsafeRawBufferPointer,
@@ -269,6 +285,7 @@ public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
   initializerContext: ImageInitializerContext,
   dispatchScratch: UnsafeMutableRawBufferPointer,
   featureScratch: UnsafeMutableRawBufferPointer,
+  exceptionScratch: UnsafeMutableRawBufferPointer,
   rollback: UnsafeMutableRawBufferPointer,
   protection: ImageProtectionPlanBuffers,
   provider: inout P
@@ -286,13 +303,14 @@ public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
     plainProtectionStorageIsValid(
       file: file, section: section, memory: memory, importAddresses: importAddresses,
       runtimeBindings: runtimeBindings, trustedFeatures: trustedFeatures,
-      dispatchScratch: dispatchScratch, featureScratch: featureScratch, rollback: rollback,
-      protection: protection),
+      dispatchScratch: dispatchScratch, featureScratch: featureScratch,
+      exceptionScratch: exceptionScratch, rollback: rollback, protection: protection),
     planImageLoadProtections(
       image, file: file, machine: machine, reservationBytes: memory.count,
       sharingPlan: protection.sharingPlan, relroPlan: protection.relroPlan,
       coverage: protection.coverage, output: protection.output),
-    let tables = inspectImageExceptionTables(image, file: file, machine: machine),
+    let tables = inspectImageExceptionTables(
+      image, file: file, machine: machine, scratch: exceptionScratch),
     tables.trap != nil, tables.unwindIndex != nil,
     let initializers = inspectImageInitializers(
       image, file: file, machine: machine, context: initializerContext),

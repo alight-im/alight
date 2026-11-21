@@ -12,48 +12,20 @@ public func loaderSigningRole(_ signerClass: LoaderSignerClass) -> SigningRole {
 }
 
 /// True when one strict certificate's serial is listed in the signer's role.
-/// Malformed or out-of-profile serial evidence fails closed. The certificate
-/// parser has already enforced the X.509 positive-serial and length rules;
-/// copying the bounded serial here keeps the lookup value independent of the
-/// image bytes after the callback returns.
+/// Malformed or out-of-profile serial evidence fails closed. The lookup uses
+/// the immutable certificate bytes directly; the kernel loader never copies a
+/// certificate-controlled serial into allocated temporary storage.
 public func certificateSerialRevoked(
   _ certificateBytes: UnsafeRawBufferPointer, certificate: X509Certificate,
   role: SigningRole, revocations: RevocationList
 ) -> Bool {
   guard certificate.serial.lowerBound >= 0,
     certificate.serial.upperBound <= certificateBytes.count,
-    certificate.serial.count <= 20
+    (1...20).contains(certificate.serial.count)
   else { return true }
-  var serialBytes = [UInt8]()
-  serialBytes.reserveCapacity(certificate.serial.count)
-  for at in certificate.serial { serialBytes.append(certificateBytes[at]) }
-  guard let serial = RevokedSerial(role: role, bytes: serialBytes) else { return true }
-  return revocations.serialRevoked(serial)
-}
-
-/// Certificate-admission closure for hybrid chain validation. Both halves of
-/// the hybrid chain are checked in the same signer-role namespace: a listed
-/// serial revokes the image whether it appears in the Ed25519 or ML-DSA-65
-/// certificate chain.
-public func certificateRevocationAdmission(
-  role: SigningRole, revocations: RevocationList
-) -> (CertificateChainAlgorithm, UnsafeRawBufferPointer, X509Certificate) -> Bool {
-  return { _, certificateBytes, certificate in
-    !certificateSerialRevoked(
-      certificateBytes, certificate: certificate, role: role, revocations: revocations)
-  }
-}
-
-/// Certificate-admission closure over the train's immutable canonical wire
-/// member. This is the form kernel loading uses after the train member has
-/// been authenticated and validated; lookup does not allocate per certificate.
-public func certificateRevocationAdmission(
-  role: SigningRole, revocations: RevocationWireList
-) -> (CertificateChainAlgorithm, UnsafeRawBufferPointer, X509Certificate) -> Bool {
-  return { _, certificateBytes, certificate in
-    !certificateSerialRevoked(
-      certificateBytes, certificate: certificate, role: role, revocations: revocations)
-  }
+  return revocations.serialRevoked(
+    role: role,
+    serialBytes: UnsafeRawBufferPointer(rebasing: certificateBytes[certificate.serial]))
 }
 
 /// Validate a hybrid certificate chain and enforce the current train's
@@ -80,7 +52,10 @@ public func validateCertificateChainSignaturesWithRevocations(
     workB: workB,
     at: at,
     limitLeafValidityTo182Days: signerRole == .developer,
-    admitCertificate: certificateRevocationAdmission(role: signerRole, revocations: revocations),
+    admitCertificate: { _, certificateBytes, certificate in
+      !certificateSerialRevoked(
+        certificateBytes, certificate: certificate, role: signerRole, revocations: revocations)
+    },
     verify: verify)
 }
 

@@ -40,6 +40,28 @@ final class RevocationTests: XCTestCase {
     XCTAssertNil(RevokedSerial(role: .device, bytes: []))
   }
 
+  func testDirectSerialLookupFollowsCanonicalLengthAndByteOrder() {
+    let serials = [
+      RevokedSerial(role: .release, bytes: [2])!,
+      RevokedSerial(role: .release, bytes: [1, 0])!,
+      RevokedSerial(role: .device, bytes: [1])!,
+      RevokedSerial(role: .device, bytes: [0xff])!,
+    ]
+    let list = RevocationList(train: revocationTrain(26, 11, 1), buildIdentifiers: [], serials: serials)!
+    func lookup(_ role: SigningRole, _ bytes: [UInt8]) -> Bool {
+      bytes.withUnsafeBytes { list.serialRevoked(role: role, serialBytes: $0) }
+    }
+    XCTAssertTrue(lookup(.release, [2]))
+    XCTAssertTrue(lookup(.release, [1, 0]))
+    XCTAssertTrue(lookup(.device, [1]))
+    XCTAssertTrue(lookup(.device, [0xff]))
+    XCTAssertFalse(lookup(.release, [1]))
+    XCTAssertFalse(lookup(.release, [2, 0]))
+    XCTAssertFalse(lookup(.developer, [1]))
+    XCTAssertFalse(lookup(.device, []))
+    XCTAssertFalse(lookup(.device, [UInt8](repeating: 0, count: 21)))
+  }
+
   func testInstallRequiresMonotoneSuperset() {
     let base = RevocationList(train: revocationTrain(26, 11, 1), buildIdentifiers: [id(1, 0, 0, 0)], serials: [])!
     var installed = InstalledRevocations(initial: base)

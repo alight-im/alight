@@ -131,6 +131,133 @@ public struct ImageExceptionTables {
   public let lsda: ImageSectionExtent?
 }
 
+/// Number of scratch bytes exception-table inspection needs for one
+/// `.eh_frame` section. Validation keeps two compact sorted indexes in
+/// caller-owned storage: one u64 image start for each possible FDE and one
+/// 20-byte encoding record for each possible CIE. A nonempty frame record is
+/// at least eight bytes, so `bytes / 8 + 1` is a strict upper bound on the
+/// combined record population. FDE entries grow forward and CIE entries grow
+/// backward within that one bound: an all-CIE frame needs twenty bytes per
+/// possible record, while every FDE uses only eight. The indexes make lookup
+/// logarithmic without implicit kernel allocation; the storage is transient
+/// and never becomes registration data.
+public func imageExceptionScratchByteCount(frameSectionBytes bytes: Int) -> Int? {
+  guard bytes >= 0 else { return nil }
+  if bytes == 0 { return 0 }
+  let capacity = bytes / 8 + 1
+  let (entries, overflow) = capacity.multipliedReportingOverflow(by: 20)
+  return overflow ? nil : entries
+}
+
+private func imageExceptionScratchLayout(
+  frameSectionBytes bytes: Int, scratchBytes: Int
+) -> (capacity: Int, bytes: Int)? {
+  guard let total = imageExceptionScratchByteCount(frameSectionBytes: bytes),
+    scratchBytes >= total
+  else { return nil }
+  if bytes == 0 { return (0, 0) }
+  return (bytes / 8 + 1, total)
+}
+
+private func scratchIndexesFit(fdeCount: Int, cieCount: Int, totalBytes: Int) -> Bool {
+  guard fdeCount <= totalBytes / 8 else { return false }
+  return cieCount <= (totalBytes - fdeCount * 8) / 20
+}
+
+private func scratchWrite64(
+  _ scratch: UnsafeMutableRawBufferPointer, at: Int, value: UInt64
+) {
+  for index in 0..<8 {
+    scratch[at + index] = UInt8(truncatingIfNeeded: value >> UInt64(index * 8))
+  }
+}
+
+private func scratchRead64(_ scratch: UnsafeRawBufferPointer, at: Int) -> UInt64 {
+  var value = UInt64(0)
+  for index in 0..<8 {
+    value |= UInt64(scratch[at + index]) << UInt64(index * 8)
+  }
+  return value
+}
+
+private func scratchMutableView(
+  _ scratch: UnsafeMutableRawBufferPointer
+) -> UnsafeRawBufferPointer {
+  UnsafeRawBufferPointer(start: scratch.baseAddress, count: scratch.count)
+}
+
+private typealias ExceptionCIEEntry = (
+  start: UInt64, encoding: UInt8, augmented: Bool, lsda: UInt8?, factor: UInt64
+)
+
+private func scratchCIEOffset(totalBytes: Int, index: Int) -> Int {
+  totalBytes - (index + 1) * 20
+}
+
+private func scratchWriteCIE(
+  _ scratch: UnsafeMutableRawBufferPointer, totalBytes: Int, index: Int, entry: ExceptionCIEEntry
+) {
+  let at = scratchCIEOffset(totalBytes: totalBytes, index: index)
+  scratchWrite64(scratch, at: at, value: entry.start)
+  scratchWrite64(scratch, at: at + 8, value: entry.factor)
+  scratch[at + 16] = entry.encoding
+  scratch[at + 17] = (entry.augmented ? 1 : 0) | (entry.lsda == nil ? 0 : 2)
+  scratch[at + 18] = entry.lsda ?? 0
+  scratch[at + 19] = 0
+}
+
+private func scratchReadCIE(
+  _ scratch: UnsafeRawBufferPointer, totalBytes: Int, index: Int
+) -> ExceptionCIEEntry {
+  let at = scratchCIEOffset(totalBytes: totalBytes, index: index)
+  let flags = scratch[at + 17]
+  return (
+    start: scratchRead64(scratch, at: at),
+    encoding: scratch[at + 16],
+    augmented: flags & 1 != 0,
+    lsda: flags & 2 == 0 ? nil : scratch[at + 18],
+    factor: scratchRead64(scratch, at: at + 8)
+  )
+}
+
+private func scratchFindCIE(
+  _ scratch: UnsafeRawBufferPointer, totalBytes: Int, count: Int, start: UInt64
+) -> ExceptionCIEEntry? {
+  var low = 0
+  var high = count
+  while low < high {
+    let mid = (low + high) / 2
+    let entry = scratchReadCIE(scratch, totalBytes: totalBytes, index: mid)
+    if entry.start < start {
+      low = mid + 1
+    } else if entry.start > start {
+      high = mid
+    } else {
+      return entry
+    }
+  }
+  return nil
+}
+
+private func scratchFDEStartExists(
+  _ scratch: UnsafeRawBufferPointer, count: Int, start: UInt64
+) -> Bool {
+  var low = 0
+  var high = count
+  while low < high {
+    let mid = (low + high) / 2
+    let value = scratchRead64(scratch, at: mid * 8)
+    if value < start {
+      low = mid + 1
+    } else if value > start {
+      high = mid
+    } else {
+      return true
+    }
+  }
+  return false
+}
+
 private func imageSection(
   _ reader: ELFReader, _ name: StaticString, image: InspectedImage
 ) -> ImageSectionExtent?? {
@@ -345,14 +472,33 @@ private func validCFIStream(
   return true
 }
 
+/// Exact scratch bytes needed to inspect this image's exception tables.
+/// Section lookup is read-only and allocation-free. Nil means the section
+/// inventory itself is malformed; zero means there is no `.eh_frame` section.
+public func imageExceptionFrameScratchByteCount(
+  _ image: InspectedImage, file: UnsafeRawBufferPointer
+) -> Int? {
+  guard file.count >= 64, relocationExtent(file.baseAddress, file.count) != nil else { return nil }
+  let reader = ELFReader(bytes: file)
+  guard let frame = imageSection(reader, ".eh_frame", image: image) else { return nil }
+  return imageExceptionScratchByteCount(frameSectionBytes: frame?.fileRange.count ?? 0)
+}
+
 /// Inspect trap and unwind table sections without copying them.
 ///
 /// Section lookup requires ordinary production sections in non-writable,
 /// non-executable load data or non-loaded metadata. Nil means malformed or
 /// inconsistent layout; absent optional members mean the architecture profile
-/// legitimately has no such table.
+/// legitimately has no such table. The caller authenticates the image and
+/// adds the final load bias when registering the image addresses.
+///
+/// `scratch` is caller-owned transient storage sized by
+/// `imageExceptionScratchByteCount(frameSectionBytes:)`. It must not overlap
+/// the immutable image. Inspection uses it for sorted FDE/CIE indexes and
+/// leaves no ownership or security state in it.
 public func inspectImageExceptionTables(
-  _ image: InspectedImage, file: UnsafeRawBufferPointer, machine: UInt16
+  _ image: InspectedImage, file: UnsafeRawBufferPointer, machine: UInt16,
+  scratch: UnsafeMutableRawBufferPointer
 ) -> ImageExceptionTables? {
   guard file.count >= 64, relocationExtent(file.baseAddress, file.count) != nil else { return nil }
   let reader = ELFReader(bytes: file)
@@ -371,87 +517,27 @@ public func inspectImageExceptionTables(
   if let section = unwindFrame, !containedInReadOnlyLoad(section, image: image, file: file) {
     return nil
   }
-  var tableTargets: [UInt64] = []
-  var fdeStarts: Set<UInt64> = []
-  if let section = unwindIndex {
-    let start = section.fileRange.lowerBound
-    let end = section.fileRange.upperBound
-    guard section.fileRange.count >= 4, file[start] == 1 else { return nil }
-    let pointerEncoding = file[start + 1]
-    let countEncoding = file[start + 2]
-    let tableEncoding = file[start + 3]
-    guard validEHEncodingByte(pointerEncoding), validEHEncodingByte(countEncoding),
-      validEHEncodingByte(tableEncoding), pointerEncoding != 0xff,
-      let pointer = decodeEHValue(
-        pointerEncoding, at: start + 4, end: end, sectionStart: start,
-        imageAddress: section.imageAddress, file: file)
-    else { return nil }
-    if let frame = unwindFrame, pointerEncoding & 0x80 == 0 {
-      let application = pointerEncoding & 0x70
-      var target: UInt64?
-      if application == 0x00 {
-        target = pointer.value
-      } else if application == 0x10 {
-        let fieldMemory = section.imageAddress + UInt64(pointer.start - start)
-        target = fieldMemory &+ pointer.value
-      }
-      if let target {
-        let frameStart = frame.imageAddress
-        let frameEnd = frameStart + UInt64(frame.fileRange.count)
-        guard target >= frameStart, target < frameEnd else { return nil }
-      }
-    }
-    if countEncoding == 0xff {
-      guard pointer.next == end else { return nil }
-    } else {
-      guard let count = decodeEHValue(
-        countEncoding, at: pointer.next, end: end, sectionStart: start,
-        imageAddress: section.imageAddress, file: file)
-      else { return nil }
-      var pos = count.next
-      var previous: (value: UInt64, signed: Bool)?
-      for _ in 0..<count.value {
-        guard tableEncoding != 0xff,
-          let location = decodeEHValue(
-            tableEncoding, at: pos, end: end, sectionStart: start,
-            imageAddress: section.imageAddress, file: file),
-          let target = decodeEHValue(
-            tableEncoding, at: location.next, end: end, sectionStart: start,
-            imageAddress: section.imageAddress, file: file)
-        else { return nil }
-        if let previous {
-          let ordered = previous.signed
-            ? Int64(bitPattern: previous.value) <= Int64(bitPattern: location.value)
-            : previous.value <= location.value
-          guard ordered else { return nil }
-        }
-        previous = (location.value, location.signed)
-        if tableEncoding & 0x80 == 0 {
-          let application = tableEncoding & 0x70
-          var locationTarget: UInt64?
-          if application == 0x00 {
-            tableTargets.append(target.value)
-            locationTarget = location.value
-          } else if application == 0x10 {
-            tableTargets.append(
-              (section.imageAddress + UInt64(target.start - start)) &+ target.value)
-            locationTarget =
-              (section.imageAddress + UInt64(location.start - start)) &+ location.value
-          }
-          if let locationTarget, !executableLoadContains(image, file: file, rva: locationTarget) {
-            return nil
-          }
-        }
-        pos = target.next
-      }
-      guard pos == end else { return nil }
-    }
-  }
+
+  let frameBytes = unwindFrame?.fileRange.count ?? 0
+  guard let layout = imageExceptionScratchLayout(
+    frameSectionBytes: frameBytes, scratchBytes: scratch.count),
+    let fileExtent = relocationExtent(file.baseAddress, file.count),
+    let scratchExtent = relocationExtent(
+      UnsafeRawPointer(scratch.baseAddress), scratch.count),
+    !fileExtent.overlaps(scratchExtent)
+  else { return nil }
+  let capacity = layout.capacity
+  let scratchIndexBytes = layout.bytes
+  let scratchBytes = scratchMutableView(scratch)
+  var fdeCount = 0
+  var cieCount = 0
+
+  // Validate `.eh_frame` first and build compact sorted indexes in scratch.
+  // Record starts are encountered in increasing file order, so both indexes
+  // remain sorted without allocating a sort or hash table.
   if let section = unwindFrame {
     var at = section.fileRange.lowerBound
     let end = section.fileRange.upperBound
-    var cieStarts: Set<Int> = []
-    var cieEncodings: [Int: (encoding: UInt8, augmented: Bool, lsda: UInt8?, factor: UInt64)] = [:]
     while at < end {
       guard end - at >= 4 else { return nil }
       let length = Int(reader.u32(at))
@@ -563,16 +649,26 @@ public func inspectImageExceptionTables(
             }
             instructions = dataStart + Int(augBytes)
           }
-          guard validCFIStream(file, at: instructions, end: recordEnd, encoding: fdeEncoding)
+          guard validCFIStream(file, at: instructions, end: recordEnd, encoding: fdeEncoding),
+            cieCount < capacity,
+            scratchIndexesFit(
+              fdeCount: fdeCount, cieCount: cieCount + 1, totalBytes: scratchIndexBytes)
           else { return nil }
-          cieStarts.insert(at)
-          cieEncodings[at] = (fdeEncoding, file[at + 9] == 0x7a, lsdaEncoding, codeAlignment.value)
+          scratchWriteCIE(
+            scratch, totalBytes: scratchIndexBytes, index: cieCount,
+            entry: (
+              start: UInt64(at), encoding: fdeEncoding,
+              augmented: file[at + 9] == 0x7a, lsda: lsdaEncoding,
+              factor: codeAlignment.value
+            ))
+          cieCount += 1
         } else {
-          fdeStarts.insert(section.imageAddress + UInt64(at - section.fileRange.lowerBound))
           let idPosition = at + 4
           let cieStart = idPosition - Int(identifier)
           guard UInt64(identifier) <= UInt64(idPosition - section.fileRange.lowerBound),
-            cieStarts.contains(cieStart), let cie = cieEncodings[cieStart]
+            cieStart >= section.fileRange.lowerBound,
+            let cie = scratchFindCIE(
+              scratchBytes, totalBytes: scratchIndexBytes, count: cieCount, start: UInt64(cieStart))
           else { return nil }
           let recordEnd = at + 4 + length
           guard let location = decodeEHValue(
@@ -597,6 +693,16 @@ public func inspectImageExceptionTables(
               return nil
             }
           }
+          let displacement = UInt64(at - section.fileRange.lowerBound)
+          let (fdeStart, startOverflow) = section.imageAddress.addingReportingOverflow(
+            displacement)
+          guard !startOverflow, fdeCount < capacity,
+            scratchIndexesFit(
+              fdeCount: fdeCount + 1, cieCount: cieCount, totalBytes: scratchIndexBytes)
+          else { return nil }
+          scratchWrite64(scratch, at: fdeCount * 8, value: fdeStart)
+          fdeCount += 1
+
           var instructions = range.next
           if cie.augmented {
             guard let dataLength = decodeEHValue(
@@ -633,13 +739,17 @@ public func inspectImageExceptionTables(
                     file[fileAt + 2] == 0, file[fileAt + 3] == 0
                   else { return nil }
                   var cursor = fileAt + 4
-                  var counts = [UInt64]()
-                  for _ in 0..<3 {
+                  var landingCount = UInt64(0)
+                  var actionCount = UInt64(0)
+                  var typeCount = UInt64(0)
+                  for index in 0..<3 {
                     guard let count = decodeEHValue(
                       0x01, at: cursor, end: sectionEnd, sectionStart: lsdaSection.fileRange.lowerBound,
                       imageAddress: lsdaSection.imageAddress, file: file)
                     else { return nil }
-                    counts.append(count.value)
+                    if index == 0 { landingCount = count.value }
+                    if index == 1 { actionCount = count.value }
+                    if index == 2 { typeCount = count.value }
                     cursor = count.next
                   }
                   func sleb(_ at: Int) -> (value: UInt64, next: Int)? {
@@ -655,40 +765,54 @@ public func inspectImageExceptionTables(
                       .map { ($0.value, $0.next) }
                   }
                   var previousEnd = UInt64(0)
-                  for _ in 0..<counts[0] {
+                  for _ in 0..<landingCount {
                     guard let start = uleb(cursor), let length = uleb(start.next),
                       let pad = uleb(length.next), let action = uleb(pad.next)
                     else { return nil }
                     guard start.value >= previousEnd, start.value <= range.value,
                       length.value <= range.value - start.value,
                       pad.value == 0 || pad.value < range.value,
-                      action.value <= counts[1]
+                      action.value <= actionCount
                     else { return nil }
                     previousEnd = start.value &+ length.value
                     cursor = action.next
                   }
-                  var filterReferences = [UInt64]()
-                  for _ in 0..<counts[1] {
+                  let actionTablePosition = cursor
+                  for _ in 0..<actionCount {
                     guard let clause = sleb(cursor), let next = sleb(clause.next) else { return nil }
                     let signed = Int64(bitPattern: clause.value)
                     if signed > 0 {
-                      guard UInt64(signed) <= counts[2] else { return nil }
-                    } else if signed < 0 {
-                      filterReferences.append(UInt64(0 &- signed) - 1)
+                      guard UInt64(signed) <= typeCount else { return nil }
                     }
                     cursor = next.next
                   }
-                  for _ in 0..<counts[2] {
+                  for _ in 0..<typeCount {
                     guard cursor + 8 <= sectionEnd else { return nil }
                     cursor += 8
                   }
-                  for index in filterReferences {
-                    guard index <= (UInt64.max - UInt64(cursor)) / 4 else { return nil }
-                    let entry = cursor + Int(index) * 4
-                    guard entry + 4 <= sectionEnd else { return nil }
-                    var rva = UInt64(0)
-                    for i in 0..<4 { rva |= UInt64(file[entry + i]) << UInt64(8 * i) }
-                    guard executableLoadContains(image, file: file, rva: rva) else { return nil }
+                  let filterTablePosition = cursor
+
+                  // Negative action values refer into the filter table, which
+                  // follows the action and type tables. Re-scan the fixed-size
+                  // action sequence after reaching that table rather than
+                  // allocating a growable list of references.
+                  var actionCursor = actionTablePosition
+                  for _ in 0..<actionCount {
+                    guard let clause = sleb(actionCursor), let next = sleb(clause.next)
+                    else { return nil }
+                    let signed = Int64(bitPattern: clause.value)
+                    if signed < 0 {
+                      let index = UInt64(0 &- signed) - 1
+                      let remaining = UInt64(sectionEnd - filterTablePosition)
+                      guard remaining >= 4, index <= (remaining - 4) / 4 else { return nil }
+                      let entry = filterTablePosition + Int(index * 4)
+                      var rva = UInt64(0)
+                      for byteIndex in 0..<4 {
+                        rva |= UInt64(file[entry + byteIndex]) << UInt64(8 * byteIndex)
+                      }
+                      guard executableLoadContains(image, file: file, rva: rva) else { return nil }
+                    }
+                    actionCursor = next.next
                   }
                 }
               }
@@ -703,9 +827,91 @@ public func inspectImageExceptionTables(
       }
     }
   }
-  for target in tableTargets where !fdeStarts.contains(target) {
-    return nil
+
+  // Validate `.eh_frame_hdr` in a second pass. Its FDE target values are
+  // resolved exactly as before, but each is now a logarithmic lookup in the
+  // scratch FDE index rather than a retained growable array.
+  if let section = unwindIndex {
+    let start = section.fileRange.lowerBound
+    let end = section.fileRange.upperBound
+    guard section.fileRange.count >= 4, file[start] == 1 else { return nil }
+    let pointerEncoding = file[start + 1]
+    let countEncoding = file[start + 2]
+    let tableEncoding = file[start + 3]
+    guard validEHEncodingByte(pointerEncoding), validEHEncodingByte(countEncoding),
+      validEHEncodingByte(tableEncoding), pointerEncoding != 0xff,
+      let pointer = decodeEHValue(
+        pointerEncoding, at: start + 4, end: end, sectionStart: start,
+        imageAddress: section.imageAddress, file: file)
+    else { return nil }
+    if let frame = unwindFrame, pointerEncoding & 0x80 == 0 {
+      let application = pointerEncoding & 0x70
+      var target: UInt64?
+      if application == 0x00 {
+        target = pointer.value
+      } else if application == 0x10 {
+        let fieldMemory = section.imageAddress + UInt64(pointer.start - start)
+        target = fieldMemory &+ pointer.value
+      }
+      if let target {
+        let frameStart = frame.imageAddress
+        let frameEnd = frameStart + UInt64(frame.fileRange.count)
+        guard target >= frameStart, target < frameEnd else { return nil }
+      }
+    }
+    if countEncoding == 0xff {
+      guard pointer.next == end else { return nil }
+    } else {
+      guard let count = decodeEHValue(
+        countEncoding, at: pointer.next, end: end, sectionStart: start,
+        imageAddress: section.imageAddress, file: file)
+      else { return nil }
+      var pos = count.next
+      var previous: (value: UInt64, signed: Bool)?
+      for _ in 0..<count.value {
+        guard tableEncoding != 0xff,
+          let location = decodeEHValue(
+            tableEncoding, at: pos, end: end, sectionStart: start,
+            imageAddress: section.imageAddress, file: file),
+          let target = decodeEHValue(
+            tableEncoding, at: location.next, end: end, sectionStart: start,
+            imageAddress: section.imageAddress, file: file)
+        else { return nil }
+        if let previous {
+          let ordered = previous.signed
+            ? Int64(bitPattern: previous.value) <= Int64(bitPattern: location.value)
+            : previous.value <= location.value
+          guard ordered else { return nil }
+        }
+        previous = (location.value, location.signed)
+        if tableEncoding & 0x80 == 0 {
+          let application = tableEncoding & 0x70
+          var locationTarget: UInt64?
+          var frameTarget: UInt64?
+          if application == 0x00 {
+            frameTarget = target.value
+            locationTarget = location.value
+          } else if application == 0x10 {
+            frameTarget =
+              (section.imageAddress + UInt64(target.start - start)) &+ target.value
+            locationTarget =
+              (section.imageAddress + UInt64(location.start - start)) &+ location.value
+          }
+          if let locationTarget, !executableLoadContains(image, file: file, rva: locationTarget) {
+            return nil
+          }
+          if let frameTarget,
+            !scratchFDEStartExists(scratchBytes, count: fdeCount, start: frameTarget)
+          {
+            return nil
+          }
+        }
+        pos = target.next
+      }
+      guard pos == end else { return nil }
+    }
   }
+
   if let section = lsda, !containedInReadOnlyLoad(section, image: image, file: file) {
     return nil
   }

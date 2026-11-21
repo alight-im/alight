@@ -109,6 +109,54 @@ public struct RevocationList {
     binarySearch(serials, serial)
   }
 
+  /// Lookup one immutable certificate serial without copying it into a
+  /// `RevokedSerial`. This is the kernel path: certificate bytes remain
+  /// image-owned immutable input, and the comparison consumes list entries
+  /// in place. A serial outside the X.509 profile has no canonical list
+  /// entry; loader admission validates the certificate range separately and
+  /// fails closed before relying on this lookup.
+  public func serialRevoked(role: SigningRole, serialBytes: UnsafeRawBufferPointer) -> Bool {
+    guard !serialBytes.isEmpty, serialBytes.count <= 20 else { return false }
+    var low = 0
+    var high = serials.count
+    while low < high {
+      let mid = (low + high) / 2
+      let candidate = serials[mid]
+      if candidate.role.order < role.order {
+        low = mid + 1
+        continue
+      }
+      if candidate.role.order > role.order {
+        high = mid
+        continue
+      }
+      if candidate.bytes.count < serialBytes.count {
+        low = mid + 1
+        continue
+      }
+      if candidate.bytes.count > serialBytes.count {
+        high = mid
+        continue
+      }
+      var less = false
+      var greater = false
+      for index in 0..<serialBytes.count {
+        let left = candidate.bytes[index]
+        let right = serialBytes[index]
+        if left < right { less = true; break }
+        if left > right { greater = true; break }
+      }
+      if less {
+        low = mid + 1
+      } else if greater {
+        high = mid
+      } else {
+        return true
+      }
+    }
+    return false
+  }
+
   /// True when every entry of `self` also appears in `later`. Used when a
   /// train update installs a new list: revocation is monotone, so the new
   /// list must be a superset of the one it replaces.

@@ -171,11 +171,13 @@ private func armProtectionStorageIsValid(
   runtimeBindings: UnsafeBufferPointer<ResolvedArmRuntimeBinding>,
   trustedFeatures: UnsafeRawBufferPointer,
   scratch: UnsafeMutableRawBufferPointer,
+  exceptionScratch: UnsafeMutableRawBufferPointer,
   rollback: UnsafeMutableRawBufferPointer,
   protection: ImageProtectionPlanBuffers
 ) -> Bool {
   let memoryExtent = armMutableExtent(memory)
   let scratchExtent = armMutableExtent(scratch)
+  let exceptionExtent = armMutableExtent(exceptionScratch)
   let rollbackExtent = armMutableExtent(rollback)
   let fileExtent = armRawExtent(file)
   let sectionExtent = armRawExtent(section)
@@ -184,10 +186,16 @@ private func armProtectionStorageIsValid(
   let trustedExtent = armRawExtent(trustedFeatures)
   func separateFromImageState(_ extent: Range<UInt>?) -> Bool {
     armSeparate(extent, memoryExtent) && armSeparate(extent, scratchExtent)
-      && armSeparate(extent, rollbackExtent) && armSeparate(extent, fileExtent)
+      && armSeparate(extent, exceptionExtent) && armSeparate(extent, rollbackExtent)
+      && armSeparate(extent, fileExtent)
       && armSeparate(extent, sectionExtent) && armSeparate(extent, importExtent)
       && armSeparate(extent, runtimeExtent) && armSeparate(extent, trustedExtent)
   }
+  guard armSeparate(exceptionExtent, memoryExtent) && armSeparate(exceptionExtent, scratchExtent)
+    && armSeparate(exceptionExtent, rollbackExtent) && armSeparate(exceptionExtent, fileExtent)
+    && armSeparate(exceptionExtent, sectionExtent) && armSeparate(exceptionExtent, importExtent)
+    && armSeparate(exceptionExtent, runtimeExtent) && armSeparate(exceptionExtent, trustedExtent)
+  else { return false }
   return separateFromImageState(armTypedInputExtent(UnsafeBufferPointer(protection.sharingPlan)))
     && separateFromImageState(armTypedInputExtent(UnsafeBufferPointer(protection.relroPlan)))
     && separateFromImageState(armTypedInputExtent(UnsafeBufferPointer(protection.coverage)))
@@ -209,8 +217,11 @@ private func armProtectionStorageIsValid(
 /// authorize execution.
 ///
 /// A finalized user image must carry `.tirtrap` and paired unwind tables. They
-/// are validated before staging and returned for the process owner to register
-/// with the final load bias. Nil means installation failed or required tables
+/// are validated before staging in `exceptionScratch`, which must contain at
+/// least `imageExceptionFrameScratchByteCount(image, file:)` bytes and be
+/// disjoint from every image, staging, binding, rollback and protection buffer.
+/// The validated tables are returned for the process owner to register with the
+/// final load bias. Nil means installation failed or required tables
 /// are absent or malformed. `protection.output` is valid only after a non-nil
 /// return and describes the permissions the mapping owner must apply after all
 /// loader writes and copy-on-write setup.
@@ -223,6 +234,7 @@ private func armProtectionStorageIsValid(
   trustedFeatures: UnsafeRawBufferPointer, tls: ImageTLSReservation,
   initializerContext: ImageInitializerContext,
   scratch: UnsafeMutableRawBufferPointer,
+  exceptionScratch: UnsafeMutableRawBufferPointer,
   rollback: UnsafeMutableRawBufferPointer,
   protection: ImageProtectionPlanBuffers,
   signer: inout S, provider: inout P
@@ -242,12 +254,14 @@ private func armProtectionStorageIsValid(
     armProtectionStorageIsValid(
       file: file, section: section, memory: memory, importAddresses: importAddresses,
       runtimeBindings: runtimeBindings, trustedFeatures: trustedFeatures,
-      scratch: scratch, rollback: rollback, protection: protection),
+      scratch: scratch, exceptionScratch: exceptionScratch,
+      rollback: rollback, protection: protection),
     planImageLoadProtections(
       image, file: file, machine: ElfMachine.aarch64, reservationBytes: memory.count,
       sharingPlan: protection.sharingPlan, relroPlan: protection.relroPlan,
       coverage: protection.coverage, output: protection.output),
-    let tables = inspectImageExceptionTables(image, file: file, machine: ElfMachine.aarch64),
+    let tables = inspectImageExceptionTables(
+      image, file: file, machine: ElfMachine.aarch64, scratch: exceptionScratch),
     tables.trap != nil, tables.unwindIndex != nil,
     let initializers = inspectImageInitializers(
       image, file: file, machine: ElfMachine.aarch64, context: initializerContext),

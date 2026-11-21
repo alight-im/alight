@@ -19,6 +19,79 @@ private func bestOf(_ repetitions: Int, _ body: () -> Void) -> UInt64 {
   return best
 }
 
+// Scale the shared exception fixture without changing its ELF profile. The
+// generated image has 64 CIEs followed by `fdeCount` fixed-size FDEs and a
+// binary `.eh_frame_hdr` table referencing every FDE. Frame contents live far
+// above the original small fixture so the enlarged index cannot overlap them.
+private func scaledExceptionFixture(fdeCount: Int) -> [UInt8] {
+  let indexFile = 0x10000
+  let indexImage = 0xf000
+  let frameFile = 0x30000
+  let frameImage = 0x2f000
+  let fileEnd = 0x62000
+  let cieCount = 64
+  var file = loaderExceptionFixture()
+  file.append(contentsOf: [UInt8](repeating: 0, count: fileEnd - file.count))
+  func put(_ value: UInt64, _ at: Int, _ bytes: Int) {
+    for i in 0..<bytes { file[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+  }
+  // The read-only program header spans the enlarged metadata file. Its
+  // executable program header is unchanged; table locations are monotonically
+  // increasing small code offsets inside that range.
+  let readOnlyBytes = UInt64(fileEnd - 0x2000)
+  put(readOnlyBytes, 152, 8)
+  put(readOnlyBytes, 160, 8)
+
+  func unsignedLEB128(_ value: Int) -> [UInt8] {
+    var remaining = value
+    var encoded: [UInt8] = []
+    repeat {
+      var byte = UInt8(remaining & 0x7f)
+      remaining >>= 7
+      if remaining != 0 { byte |= 0x80 }
+      encoded.append(byte)
+    } while remaining != 0
+    return encoded
+  }
+
+  let countBytes = unsignedLEB128(fdeCount)
+  let indexBytes = 4 + 4 + countBytes.count + fdeCount * 8
+  file[indexFile..<indexFile + 4] = [1, 3, 1, 3]
+  put(UInt64(frameImage), indexFile + 4, 4)
+  var at = indexFile + 8
+  for byte in countBytes {
+    file[at] = byte
+    at += 1
+  }
+  let firstFDEFrameOffset = cieCount * 13
+  for index in 0..<fdeCount {
+    put(UInt64(index / 64), at, 4)
+    put(UInt64(frameImage + firstFDEFrameOffset + index * 24), at + 4, 4)
+    at += 8
+  }
+  put(UInt64(indexImage), 0x30d0, 8)
+  put(UInt64(indexFile), 0x30d8, 8)
+  put(UInt64(indexBytes), 0x30e0, 8)
+
+  let cie = Array(file[0x2080..<0x208d])
+  for index in 0..<cieCount {
+    let target = frameFile + index * 13
+    file[target..<target + 13] = cie[...]
+  }
+  let fdeBase = frameFile + firstFDEFrameOffset
+  for index in 0..<fdeCount {
+    let record = fdeBase + index * 24
+    let cie = frameFile + (index % cieCount) * 13
+    put(20, record, 4)
+    put(UInt64(record + 4 - cie), record + 4, 4)
+  }
+  let frameBytes = firstFDEFrameOffset + fdeCount * 24
+  put(UInt64(frameImage), 0x3110, 8)
+  put(UInt64(frameFile), 0x3118, 8)
+  put(UInt64(frameBytes), 0x3120, 8)
+  return file
+}
+
 final class LoaderScaleBenchmarkTests: XCTestCase {
   // A signed aarch64 fixture whose single executable PT_LOAD spans
   // `codeBytes` of file content, notes placed after the rounded segment.
@@ -184,6 +257,32 @@ final class LoaderScaleBenchmarkTests: XCTestCase {
     // an unoptimized shared-machine test run this is a small fraction of a
     // second. Ten seconds is the gate; a rescanning implementation is hours.
     XCTAssertLessThan(largeBest, 10_000_000_000, "512-page verify of an 8 MiB image")
+  }
+
+  func testExceptionValidationIsLinearAtLargeFrameScale() throws {
+    // 8,192 FDEs distributed over 64 CIEs make table construction and
+    // `.eh_frame_hdr` cross-validation visit hundreds of thousands of bytes.
+    // Scratch indexes are built in one ordered pass and then probed in
+    // logarithmic time. A validation strategy that scans all FDEs or CIEs for
+    // every table entry performs tens of millions of comparisons here.
+    let file = scaledExceptionFixture(fdeCount: 8_192)
+    try file.withUnsafeBytes { bytes in
+      let image = InspectedImage(
+        entry: 0x10, notes: ImageNotes(), programHeaders: 64..<176, loaderRecords: nil)
+      let scratchBytes = try XCTUnwrap(imageExceptionFrameScratchByteCount(image, file: bytes))
+      var storage = [UInt8](repeating: 0, count: scratchBytes)
+      func validate() -> Bool {
+        storage.withUnsafeMutableBytes { scratch in
+          inspectImageExceptionTables(
+            image, file: bytes, machine: ElfMachine.x64, scratch: scratch) != nil
+        }
+      }
+      XCTAssertTrue(validate())
+      let best = bestOf(2) {
+        XCTAssertTrue(validate())
+      }
+      XCTAssertLessThan(best, 1_000_000_000, "8k-FDE exception-table validation")
+    }
   }
 
   func testDependencyPlanningIsLinearAtLargeGraphScale() {
