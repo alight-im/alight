@@ -229,6 +229,7 @@ private func armProtectionStorageIsValid(
   _ image: InspectedImage, directory: LoaderDirectory,
   file: UnsafeRawBufferPointer, section: UnsafeRawBufferPointer,
   memory: UnsafeMutableRawBufferPointer, placement: ImagePlacementReservation,
+  imageRole: ImageLoadRole,
   importAddresses: UnsafeBufferPointer<UInt64>,
   runtimeBindings: UnsafeBufferPointer<ResolvedArmRuntimeBinding>,
   trustedFeatures: UnsafeRawBufferPointer, tls: ImageTLSReservation,
@@ -240,6 +241,18 @@ private func armProtectionStorageIsValid(
   signer: inout S, provider: inout P
 ) -> ImageLoadRegistration? {
   let imageBase = placement.range.lowerBound
+  let systemCallRange: Range<UInt64>?
+  switch imageRole {
+  case .ordinary:
+    systemCallRange = nil
+  case .libTessera:
+    guard
+      let range = libTesseraSystemCallRange(
+        image, file: file, machine: ElfMachine.aarch64, imageBase: imageBase,
+        reservationBytes: memory.count)
+    else { return nil }
+    systemCallRange = range
+  }
   guard imagePlacementReservationMatches(
     placement, image: image, file: file, machine: ElfMachine.aarch64,
     reservationBytes: memory.count),
@@ -273,5 +286,6 @@ private func armProtectionStorageIsValid(
       tlsBlockOffset: tls.blockOffset, scratch: scratch, rollback: rollback,
       signer: &signer, provider: &provider)
   else { return nil }
-  return ImageLoadRegistration(exceptionTables: tables, initializers: initializers)
+  return ImageLoadRegistration(
+    exceptionTables: tables, initializers: initializers, systemCallRange: systemCallRange)
 }

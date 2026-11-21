@@ -464,4 +464,45 @@ final class LoaderScaleBenchmarkTests: XCTestCase {
       XCTAssertLessThan(evictCost, 10_000_000_000, "sharing-cache eviction at 100k images")
     }
   }
+
+  func testSystemCallRangeRegistrationAtScale() {
+    // System-call-range registration is fixed loader metadata work for one
+    // already bounded program-header table: it must not allocate or rescan
+    // image bytes proportional to the image's code or dependency history.
+    var file = [UInt8](repeating: 0, count: 512)
+    func put(_ value: UInt64, at: Int, bytes: Int) {
+      for index in 0..<bytes { file[at + index] = UInt8(truncatingIfNeeded: value >> (8 * index)) }
+    }
+    put(UInt64(ElfMachine.x64), at: 18, bytes: 2)
+    put(1, at: 64, bytes: 4)
+    put(5, at: 68, bytes: 4)
+    put(0x100, at: 80, bytes: 8)
+    put(0x40, at: 96, bytes: 8)
+    put(0x40, at: 104, bytes: 8)
+    put(4096, at: 112, bytes: 8)
+    file[400] = 1
+    file[401] = 1
+    let image = InspectedImage(
+      entry: 0,
+      notes: ImageNotes(
+        buildID: nil, signature: nil, buildIDRecord: nil, signatureRecord: nil,
+        entitlements: nil, train: nil, target: nil, finalizer: nil, profile: 400..<402),
+      programHeaders: 64..<120, loaderRecords: nil)
+    let best = file.withUnsafeBytes { bytes in
+      bestOf(3) {
+        var registered = 0
+        for index in 0..<100_000 {
+          if libTesseraSystemCallRange(
+            image, file: bytes, machine: UInt16(ElfMachine.x64),
+            imageBase: 0x20_0000 + UInt64(index), reservationBytes: 4096) != nil
+          {
+            registered += 1
+          }
+        }
+        XCTAssertEqual(registered, 100_000)
+      }
+    }
+    XCTAssertLessThan(best, 1_000_000_000, "fixed-cost system-call range registration at 100k loads")
+  }
+
 }
