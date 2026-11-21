@@ -16,6 +16,7 @@ public enum FirmwareInterruptControllerBinding: Equatable, Sendable {
   case armGicV2
   case armGicV3
   case riscvPlic
+  case riscvAplic
   /// A valid controller whose specifier format is binding-specific. It is not
   /// malformed firmware, but this generic enumerator must not invent a meaning.
   case bindingSpecific
@@ -29,10 +30,13 @@ public struct FirmwareInterruptControllerDescription: Equatable, Sendable {
   public let node: UInt64
   public let cells: UInt32
   public let binding: FirmwareInterruptControllerBinding
+  /// Binding-specific implemented-source capacity. APLIC requires it from
+  /// `riscv,num-sources`; other bindings may leave it nil.
+  public let sourceLimit: UInt32?
 
   public init?(
     phandle: UInt32, node: UInt64, cells: UInt32,
-    binding: FirmwareInterruptControllerBinding
+    binding: FirmwareInterruptControllerBinding, sourceLimit: UInt32? = nil
   ) {
     guard phandle != 0, phandle != .max, (1...8).contains(cells) else { return nil }
     switch binding {
@@ -42,6 +46,8 @@ public struct FirmwareInterruptControllerDescription: Equatable, Sendable {
       guard cells == 3 || cells == 4 else { return nil }
     case .riscvPlic:
       guard cells == 1 else { return nil }
+    case .riscvAplic:
+      guard cells == 2, let sourceLimit, (1...1023).contains(sourceLimit) else { return nil }
     case .bindingSpecific:
       break
     }
@@ -49,6 +55,7 @@ public struct FirmwareInterruptControllerDescription: Equatable, Sendable {
     self.node = node
     self.cells = cells
     self.binding = binding
+    self.sourceLimit = sourceLimit
   }
 }
 
@@ -133,6 +140,8 @@ public struct FirmwareGicInterrupt: Equatable, Sendable {
 public enum FirmwareDecodedInterrupt: Equatable, Sendable {
   case armGic(FirmwareGicInterrupt)
   case riscvPlic(source: UInt32)
+  /// A RISC-V AIA APLIC wired source and its trigger/sense evidence.
+  case riscvAplic(source: UInt32, trigger: FirmwareInterruptTrigger)
 }
 
 public enum FirmwareInterruptDecode: Equatable, Sendable {
@@ -214,18 +223,27 @@ public func firmwareInterruptControllers<S: ByteSource>(
       || compatibleContains(source, node.compatible, "riscv,plic1")
       || compatibleContains(source, node.compatible, "sifive,plic-1.0.0")
       || compatibleContains(source, node.compatible, "thead,c900-plic")
+    let aplic = compatibleContains(source, node.compatible, "riscv,aplic")
 
     var matches = 0
     if v2 { matches += 1 }
     if v3 { matches += 1 }
     if plic { matches += 1 }
+    if aplic { matches += 1 }
     guard matches <= 1 else { return nil }
     let binding: FirmwareInterruptControllerBinding =
-      if v2 { .armGicV2 } else if v3 { .armGicV3 } else if plic { .riscvPlic } else {
+      if v2 { .armGicV2 } else if v3 { .armGicV3 } else if plic { .riscvPlic } else if aplic {
+        .riscvAplic
+      } else {
         .bindingSpecific
       }
+    // APLIC's implemented source count is mandatory binding evidence. A
+    // controller without it cannot reject a source its hardware does not
+    // implement, so extraction fails rather than widening the aperture.
+    if aplic, node.riscvNumSources == nil { return nil }
     guard let description = FirmwareInterruptControllerDescription(
-      phandle: phandle, node: node.node, cells: cells, binding: binding)
+      phandle: phandle, node: node.node, cells: cells, binding: binding,
+      sourceLimit: aplic ? node.riscvNumSources : nil)
     else { return nil }
     result.append(description)
   }
@@ -316,6 +334,20 @@ private func decodePlic(_ words: [UInt32]) -> FirmwareDecodedInterrupt? {
   return .riscvPlic(source: words[0])
 }
 
+private func decodeAplic(
+  _ words: [UInt32], sourceLimit: UInt32?
+) -> FirmwareDecodedInterrupt? {
+  guard words.count == 2, let sourceLimit else { return nil }
+  let source = words[0], flags = words[1]
+  // APLIC uses the standard two-cell form `<source flags>`. Only the four
+  // architectural sense encodings occupy bits 3...0; every other flag bit is
+  // reserved and must not be dropped by a mask.
+  guard (1...sourceLimit).contains(source), flags & ~UInt32(0xf) == 0,
+    let trigger = decodeTrigger(flags)
+  else { return nil }
+  return .riscvAplic(source: source, trigger: trigger)
+}
+
 private struct InterruptEvidence {
   let controller: FirmwareInterruptControllerDescription
   let words: [UInt32]
@@ -390,6 +422,8 @@ public func decodeFirmwareInterrupts<S: ByteSource>(
       interrupt = decodeGicV3(item.words)
     case .riscvPlic:
       interrupt = decodePlic(item.words)
+    case .riscvAplic:
+      interrupt = decodeAplic(item.words, sourceLimit: item.controller.sourceLimit)
     case .bindingSpecific:
       return .unsupportedBinding(controller: item.controller.phandle)
     }

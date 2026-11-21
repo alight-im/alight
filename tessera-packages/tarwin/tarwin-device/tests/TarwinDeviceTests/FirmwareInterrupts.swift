@@ -293,6 +293,82 @@ final class FirmwareInterruptDecodingTests: XCTestCase {
     }
   }
 
+  private func aplicTree(sources: UInt32 = 63, cells: UInt32 = 2) -> InterruptTree {
+    var tree = InterruptTree()
+    tree.root()
+    tree.begin("interrupt-controller@c000000")
+    tree.prop("compatible", Array("qemu,aplic\0riscv,aplic\0".utf8))
+    tree.prop("interrupt-controller", [])
+    tree.prop("#interrupt-cells", interruptCellsBE(cells))
+    tree.prop("phandle", interruptCellsBE(17))
+    tree.prop("riscv,num-sources", interruptCellsBE(sources))
+    tree.end()
+    return tree
+  }
+
+  func testRiscvAplicDecodesExactSourceAndSenseWithinFirmwareCapacity() {
+    var tree = aplicTree()
+    tree.begin("device")
+    tree.prop("compatible", Array("vendor,device\0".utf8))
+    tree.prop("interrupts", interruptCellsBE(9, 4, 63, 8))
+    tree.end()
+    tree.end()
+    let (blob, nodes) = inventory(tree)
+    guard let device = nodes.last else { return XCTFail() }
+    let controllers = firmwareInterruptControllers(blob, nodes)
+    XCTAssertEqual(controllers?.descriptions.first?.binding, .riscvAplic)
+    switch decodeFirmwareInterrupts(blob, node: device, controllers: controllers!) {
+    case .decoded(let interrupts):
+      XCTAssertEqual(interrupts, [
+        .riscvAplic(source: 9, trigger: .activeHighLevel),
+        .riscvAplic(source: 63, trigger: .activeLowLevel),
+      ])
+    default:
+      XCTFail("APLIC interrupts did not decode")
+    }
+  }
+
+  func testRiscvAplicMalformedSourceAndFlagsFailClosed() {
+    let shapes: [[UInt32]] = [
+      [0, 4],  // source zero is never a wired interrupt
+      [64, 4],  // outside this domain's 63 implemented sources
+      [9, 0],  // no sense
+      [9, 3],  // not one exact sense encoding
+      [9, 4 | 0x100],  // reserved flag bits must not be masked away
+    ]
+    for (index, interrupt) in shapes.enumerated() {
+      var tree = aplicTree()
+      tree.begin("device")
+      tree.prop("compatible", Array("vendor,device\0".utf8))
+      tree.prop("interrupts", interruptCellsBE(contentsOf: interrupt))
+      tree.end()
+      tree.end()
+      let (blob, nodes) = inventory(tree)
+      guard let device = nodes.last else { return XCTFail("case \(index)") }
+      XCTAssertEqual(
+        decodeFirmwareInterrupts(
+          blob, node: device, controllers: firmwareInterruptControllers(blob, nodes)!),
+        .malformed, "case \(index)")
+    }
+  }
+
+  func testRiscvAplicRequiresNumSourcesAndTwoCells() {
+    for kind in 0...1 {
+      var tree = InterruptTree()
+      tree.root()
+      tree.begin("interrupt-controller@c000000")
+      tree.prop("compatible", Array("riscv,aplic\0".utf8))
+      tree.prop("interrupt-controller", [])
+      tree.prop("#interrupt-cells", interruptCellsBE(kind == 1 ? 3 : 2))
+      tree.prop("phandle", interruptCellsBE(17))
+      if kind == 1 { tree.prop("riscv,num-sources", interruptCellsBE(63)) }
+      tree.end()
+      tree.end()
+      let (blob, nodes) = inventory(tree)
+      XCTAssertNil(firmwareInterruptControllers(blob, nodes), "case \(kind)")
+    }
+  }
+
   func testBindingSpecificControllerIsUnsupportedRatherThanGuessed() {
     var tree = InterruptTree()
     tree.root()
@@ -393,6 +469,22 @@ final class FirmwareInterruptDecodingTests: XCTestCase {
       }
       tree.end()
       XCTAssertNil(firmwarePlatformNodes(tree.blob()), "case \(kind)")
+    }
+  }
+
+  func testMalformedRiscvNumSourcesRejectsWholeInventory() {
+    for sources in [UInt32(0), UInt32(1024)] {
+      var tree = InterruptTree()
+      tree.root()
+      tree.begin("interrupt-controller@c000000")
+      tree.prop("compatible", Array("riscv,aplic\0".utf8))
+      tree.prop("interrupt-controller", [])
+      tree.prop("#interrupt-cells", interruptCellsBE(2))
+      tree.prop("phandle", interruptCellsBE(17))
+      tree.prop("riscv,num-sources", interruptCellsBE(sources))
+      tree.end()
+      tree.end()
+      XCTAssertNil(firmwarePlatformNodes(tree.blob()), "sources \(sources)")
     }
   }
 

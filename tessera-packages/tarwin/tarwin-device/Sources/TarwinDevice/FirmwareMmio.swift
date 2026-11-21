@@ -74,6 +74,9 @@ public struct FirmwarePlatformNode: Equatable {
   public let phandle: UInt32?
   public let interruptController: Bool
   public let interruptCells: UInt32?
+  /// The APLIC domain's exact implemented source count when firmware carries
+  /// `riscv,num-sources`. This is controller-capacity evidence, not a grant.
+  public let riscvNumSources: UInt32?
 
   public init(
     node: UInt64, parent: UInt64, name: FdtBytes, path: [UInt8], compatible: FdtBytes,
@@ -81,7 +84,7 @@ public struct FirmwarePlatformNode: Equatable {
     interruptsExtended: FdtBytes?, power: FirmwarePowerResources, iommus: FdtBytes?,
     iommuMap: FdtBytes?, iommuMapMask: UInt32?, dmaCoherent: Bool?, isSimpleBus: Bool,
     isVirtioMmio: Bool, phandle: UInt32? = nil, interruptController: Bool = false,
-    interruptCells: UInt32? = nil
+    interruptCells: UInt32? = nil, riscvNumSources: UInt32? = nil
   ) {
     self.node = node
     self.parent = parent
@@ -102,6 +105,7 @@ public struct FirmwarePlatformNode: Equatable {
     self.phandle = phandle
     self.interruptController = interruptController
     self.interruptCells = interruptCells
+    self.riscvNumSources = riscvNumSources
   }
 }
 
@@ -132,6 +136,7 @@ private struct Frame {
   var linuxPhandle: UInt32?
   var interruptController = false
   var interruptCells: UInt32?
+  var riscvNumSources: UInt32?
   var seen: UInt64 = 0, simple = false, virtio = false
 
   init(node: UInt64, name: FdtBytes, enabled: Bool, interruptParent: UInt32?, addressCells: UInt64, sizeCells: UInt64) {
@@ -296,6 +301,13 @@ private func property<S: ByteSource>(_ s: S, _ item: FdtItem, _ f: inout Frame) 
     // width; wider binding-specific data is not silently truncated.
     guard (1...8).contains(cells) else { return false }
     f.interruptCells = cells
+  } else if isName("riscv,num-sources") {
+    guard f.take(1 << 23), n == 4 else { return false }
+    let sources = UInt32(number(s, p, 4))
+    // The AIA APLIC architecture and DT binding both end source numbers at
+    // 1023; source zero is never a wired interrupt.
+    guard (1...1023).contains(sources) else { return false }
+    f.riscvNumSources = sources
   }
   return true
 }
@@ -470,7 +482,7 @@ private func inventory<S: ByteSource>(_ s: S) -> [InventoryEntry]? {
               iommuMapMask: frame.iommuMapMask, dmaCoherent: frame.dmaCoherent,
               isSimpleBus: frame.simple, isVirtioMmio: frame.virtio,
               phandle: phandle, interruptController: frame.interruptController,
-              interruptCells: frame.interruptCells),
+              interruptCells: frame.interruptCells, riscvNumSources: frame.riscvNumSources),
             depth: stack.count - 1))
       } else if frame.enabled, frame.reg != nil {
         // Even an enabled node which is not emitted must have well-formed
