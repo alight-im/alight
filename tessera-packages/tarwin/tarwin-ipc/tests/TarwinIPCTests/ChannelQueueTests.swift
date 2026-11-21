@@ -135,7 +135,7 @@ final class ChannelQueueTests: XCTestCase {
 
       XCTAssertTrue(
         call.reply(
-          transaction: 7, channel: q, now: 2, cpu: &cpu,
+          transaction: 7, channel: &q, now: 2, cpu: &cpu,
           message: wireReplyMessage(7, byteCount: 64, fill: 29), sender: &pair.dst,
           receiver: &pair.src, invalidate: { _ in XCTFail() }))
       XCTAssertEqual(call.state, .replied)
@@ -374,12 +374,12 @@ final class ChannelQueueTests: XCTestCase {
         names: .init(start: names.baseAddress! + 4, count: 1))
       XCTAssertFalse(
         call.reply(
-          transaction: 8, channel: q, now: 6, cpu: &cpu, message: reply,
+          transaction: 8, channel: &q, now: 6, cpu: &cpu, message: reply,
           sender: &pair.dst, receiver: &pair.src, invalidate: { _ in XCTFail() }))
       XCTAssertEqual(bytes[0], 0xcc)
       XCTAssertTrue(
         call.reply(
-          transaction: 9, channel: q, now: 7, cpu: &cpu, message: reply,
+          transaction: 9, channel: &q, now: 7, cpu: &cpu, message: reply,
           sender: &pair.dst, receiver: &pair.src, invalidate: { XCTAssertEqual($0, names[4]) }))
       XCTAssertEqual(call.state, .replied)
       XCTAssertEqual(size[0].bytes, 128)
@@ -411,7 +411,7 @@ final class ChannelQueueTests: XCTestCase {
         }
         XCTAssertFalse(
           pending.reply(
-            transaction: 5, channel: q,
+            transaction: 5, channel: &q,
             now: terminal == .timedOut ? now + 2 : now + 1, cpu: &cpu, message: wireReplyMessage(5),
             sender: &pair.dst, receiver: &pair.src, invalidate: { _ in XCTFail() }))
         if terminal == .peerClosed {
@@ -498,7 +498,7 @@ final class ChannelQueueTests: XCTestCase {
       XCTAssertEqual(cpu.charging, 2)
       XCTAssertTrue(
         call.reply(
-          transaction: 1, channel: q, now: 2, cpu: &cpu, message: wireReplyMessage(1),
+          transaction: 1, channel: &q, now: 2, cpu: &cpu, message: wireReplyMessage(1),
           sender: &pair.dst, receiver: &pair.src, invalidate: { _ in XCTFail() }))
       XCTAssertEqual(call.state, .replied)
       XCTAssertEqual(cpu.running, 2)
@@ -515,7 +515,7 @@ final class ChannelQueueTests: XCTestCase {
       q.close(.b, retire: { _ in XCTFail() }, notify: { _ in })
       XCTAssertFalse(
         second.reply(
-          transaction: 2, channel: q, now: 4, cpu: &cpu, message: wireReplyMessage(2),
+          transaction: 2, channel: &q, now: 4, cpu: &cpu, message: wireReplyMessage(2),
           sender: &pair.dst, receiver: &pair.src, invalidate: { _ in XCTFail() }))
       XCTAssertEqual(second.state, .serving)
       XCTAssertEqual(cpu.running, 1)

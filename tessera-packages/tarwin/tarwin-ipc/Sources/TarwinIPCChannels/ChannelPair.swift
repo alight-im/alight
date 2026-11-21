@@ -40,6 +40,16 @@ public struct ChannelPair: ~Copyable {
     end == .a ? a.pointee.koid : b.pointee.koid
   }
 
+  /// Transport-only bounded-queue preflight for a write from `end`. It never
+  /// moves handles; callers use it when a failed atomic fast-path delivery must
+  /// leave the sender's handle list intact for a later retry.
+  func canSend(from end: ChannelEnd, byteCount: Int, handleCount: Int) -> Bool {
+    switch end {
+    case .a: return toB.canWrite(byteCount: byteCount, handleCount: handleCount)
+    case .b: return toA.canWrite(byteCount: byteCount, handleCount: handleCount)
+    }
+  }
+
   public func peek(at end: ChannelEnd, size: inout ChannelSize) -> ChannelStatus {
     if let next = peek(at: end) {
       size = next
@@ -111,7 +121,8 @@ public struct ChannelPair: ~Copyable {
     else { return nil }
     return DirectServiceCall<CPU>(
       loan: loan, transaction: transaction, deadline: deadline,
-      replyArea: area, serverTable: waiting.area.table, openService: service.endpoint)
+      replyArea: area, serverTable: waiting.area.table, openService: service.endpoint,
+      serverEnd: service.end)
   }
 
   /// Compatibility edge for bootstrap and older composition code that has no
@@ -135,7 +146,8 @@ public struct ChannelPair: ~Copyable {
     else { return nil }
     return DirectServiceCall<CPU>(
       loan: loan, transaction: transaction, deadline: deadline,
-      replyArea: area, serverTable: waiting.area.table, openService: endpoint)
+      replyArea: area, serverTable: waiting.area.table, openService: endpoint,
+      serverEnd: end == .a ? .b : .a)
   }
 
   /// Exclusively owned, unpublished pair. The caller holds the child task,
