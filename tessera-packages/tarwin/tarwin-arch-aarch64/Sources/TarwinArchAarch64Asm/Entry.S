@@ -1992,21 +1992,35 @@ tarwin_aarch64_write_cnthp_tval:
 /* FEAT_RNG architectural entropy registers.  These entry points are valid
  * only after machine-wide feature admission; executing them without that
  * proof is a composition bug because the register encodings do not exist on
- * earlier hardware.  RNDRRS is the reseeding form used when the kernel needs
- * fresh-conditioned entropy rather than merely another output word.
+ * earlier hardware.  A read can transiently fail: the architecture reports
+ * success as NZCV=0 and failure as NZCV=0b0100, while the output register is
+ * unspecified on failure.  x0 therefore names one aligned output word and the
+ * returned value is the exact success boolean sampled before any subsequent
+ * flag-changing instruction.  The output word is written only after a
+ * successful read; callers must ignore it when zero is returned.  RNDRRS is
+ * the reseeding form used when the kernel needs fresh-conditioned entropy
+ * rather than merely another output word.
  */
 .balign 16
-.globl tarwin_aarch64_rndr
-tarwin_aarch64_rndr:
+.globl tarwin_aarch64_rndr_checked
+tarwin_aarch64_rndr_checked:
     bti c
-    mrs x0, rndr
+    mrs x2, rndr
+    cset x1, ne
+    cbz x1, 1f
+    str x2, [x0]
+1:  mov x0, x1
     ret
 
 .balign 16
-.globl tarwin_aarch64_rndrrs
-tarwin_aarch64_rndrrs:
+.globl tarwin_aarch64_rndrrs_checked
+tarwin_aarch64_rndrrs_checked:
     bti c
-    mrs x0, rndrrs
+    mrs x2, rndrrs
+    cset x1, ne
+    cbz x1, 1f
+    str x2, [x0]
+1:  mov x0, x1
     ret
 
 /* Fill seventeen words in the exact order consumed by ArmProcessorFeatures:

@@ -97,8 +97,8 @@ void tarwin_aarch64_write_cnthp_ctl(uint64_t value);
 uint64_t tarwin_aarch64_read_cnthp_cval(void);
 void tarwin_aarch64_write_cnthp_cval(uint64_t value);
 void tarwin_aarch64_write_cnthp_tval(uint64_t value);
-uint64_t tarwin_aarch64_rndr(void);
-uint64_t tarwin_aarch64_rndrrs(void);
+uint64_t tarwin_aarch64_rndr_checked(uint64_t outWord);
+uint64_t tarwin_aarch64_rndrrs_checked(uint64_t outWord);
 void tarwin_aarch64_read_id_registers(uint64_t out17Words);
 
 /* EL2 control state.  Complete values are constructed and validated in Swift. */
