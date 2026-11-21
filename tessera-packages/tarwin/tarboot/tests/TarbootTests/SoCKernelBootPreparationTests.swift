@@ -153,6 +153,11 @@ private func withSoCKernelBootResult(
                               events.append(
                                 physical[0x22000] == 0x54 ? "kernelAfterHandoff" : "kernelBeforeHandoff")
                               return file.count == kernelBytes.count && notes.signature != nil
+                            },
+                            afterAdmission: { admission in
+                              events.append("floor")
+                              if case .normal(.a, _) = admission { return true }
+                              return false
                             })
                           body(result)
                         }
@@ -183,7 +188,7 @@ private func withSoCKernelBootResult(
   }
 
   #expect(events == [
-    "signature", "measure", "entropyVirtual", "entropyPhysical", "kernelAfterHandoff",
+    "signature", "floor", "measure", "entropyVirtual", "entropyPhysical", "kernelAfterHandoff",
   ])
   #expect(prepared?.installed.physicalBase == 0x26000)
   #expect(prepared?.installed.entryPhysical == 0x26002)
@@ -227,7 +232,7 @@ private func withSoCKernelBootResult(
     if case .measurementFailed = result { measurementRefused = true }
   }
   #expect(measurementRefused)
-  #expect(events == ["signature", "measure"])
+  #expect(events == ["signature", "floor", "measure"])
   #expect(memory[0x26000...].allSatisfy { $0 == 0xa5 })
 }
 
@@ -243,7 +248,7 @@ private func withSoCKernelBootResult(
   }
   #expect(handoffRefused)
   #expect(events == [
-    "signature", "measure", "entropyVirtual", "entropyPhysical",
+    "signature", "floor", "measure", "entropyVirtual", "entropyPhysical",
   ])
   #expect(memory[0x26000..<0x29000].allSatisfy { $0 == 0xa5 })
 }
