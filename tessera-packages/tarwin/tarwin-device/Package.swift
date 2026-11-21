@@ -8,6 +8,7 @@ let package = Package(
     .library(name: "TarwinIoCompletion", targets: ["TarwinIoCompletion"]),
     .library(name: "TarwinDevice", targets: ["TarwinDevice"]),
     .library(name: "TarwinDeviceKit", targets: ["TarwinDeviceKit"]),
+    .library(name: "TarwinDeviceSimulation", targets: ["TarwinDeviceSimulation"]),
   ],
   dependencies: [
     .package(path: "../kcore"), .package(path: "../tarwin-boot"), .package(path: "../tarwin-ipc"),
@@ -31,10 +32,13 @@ let package = Package(
     .target(
       name: "TarwinDeviceKit",
       swiftSettings: [.enableExperimentalFeature("Volatile")]),
+    .target(
+      name: "TarwinDeviceSimulation",
+      dependencies: ["TarwinDevice", "TarwinDeviceKit"]),
     .testTarget(
       name: "TarwinDeviceTests",
       dependencies: [
-        "TarwinDevice", "TarwinDeviceKit", "TarwinIoCompletion",
+        "TarwinDevice", "TarwinDeviceKit", "TarwinDeviceSimulation", "TarwinIoCompletion",
         .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
       ], path: "tests/TarwinDeviceTests"),
