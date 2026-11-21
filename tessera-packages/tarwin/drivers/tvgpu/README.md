@@ -15,3 +15,5 @@ Commands and receipts move through a pair of shared-memory single-producer/singl
 Platform bindings still supply charged nonaliasing allocations, retained context grants, completion signaling and the physical scanout latch/drain evidence consumed by the portable output pool. No whole-API compatibility, physical scanout or latency result is claimed.
 
 Surface-local IDs are unique only with their authenticated context identity; revocation keeps the exact outstanding command available for resource drain.
+
+`TvGpuKernelIntegrationTests` is the portable W4 evidence chain: it composes Tarwin's charged allocation, live context, exact DMA/IOMMU/device, doorbell and queue-pair proofs with this package's negotiated rings, then drives clear/present through the software device, ring receipts, compositor copy, latched pixels, distinct release and a fault-injected position regression. The test target links `TarwinGPU` only to assemble that conformance composition; the production `TvGpuGuest` target remains independent of kernel implementation internals. Hosted evidence is not a booted Tessera guest or physical scanout result.
