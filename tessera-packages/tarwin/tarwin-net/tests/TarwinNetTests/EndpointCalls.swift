@@ -670,8 +670,12 @@ final class EndpointAcceptProviderTests: XCTestCase {
     ctx.setup()
     ctx.entitlements = (1 << 1) | (1 << 2)
     var provider = EndpointSyncCalls(ctx)
-    // listener
+    // listener, with stream buffer template options fixed before listen
     let server = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x1200] = [0x00, 0x80, 0, 0]  // 32768 LE
+    XCTAssertEqual(invoke(&provider, TarwinCall.endpointSetOption, [server.first, 5, 0x1200, 4]).status, 0)
+    ctx.userMemory[0x1200] = [0x39, 0x30, 0, 0]  // 12345 LE
+    XCTAssertEqual(invoke(&provider, TarwinCall.endpointSetOption, [server.first, 6, 0x1200, 4]).status, 0)
     ctx.userMemory[0x1000] = netAddress(0, 80, [127, 0, 0, 1])
     _ = invoke(&provider, TarwinCall.endpointBind, [server.first, 0x1000])
     _ = invoke(&provider, TarwinCall.endpointListen, [server.first, 8])
@@ -708,8 +712,13 @@ final class EndpointAcceptProviderTests: XCTestCase {
       XCTFail("child handle does not pin")
     }
     guard let childKoid = ctx.lastChildKoid,
-      case .stream? = ctx.worker.binding(of: childKoid)
+      case .stream(let childConnection, _)? = ctx.worker.binding(of: childKoid)
     else { return XCTFail("child not bound as stream") }
+    let inherited = ctx.worker.pump.withConnectionAccess(childConnection) {
+      (receive: $0.receiveBufferBytes, send: $0.sendBufferLimit)
+    }
+    XCTAssertEqual(inherited?.receive, 32_768)
+    XCTAssertEqual(inherited?.send, 12_345)
   }
 
   func testAcceptOnNonListenerIsBadState() {
@@ -1510,6 +1519,59 @@ final class EndpointDatagramProviderTests: XCTestCase {
     XCTAssertEqual(ctx.worker.pumpMailbox(koid)?.count, 0)
   }
 
+  func testStreamBufferOptionsReachLiveTcpState() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    func u32(_ value: UInt32) -> [UInt8] {
+      [
+        UInt8(value & 0xff), UInt8((value >> 8) & 0xff), UInt8((value >> 16) & 0xff),
+        UInt8((value >> 24) & 0xff),
+      ]
+    }
+    func setOption(_ endpoint: UInt64, _ option: UInt64, _ value: UInt32) -> CallResult {
+      ctx.userMemory[0x1200] = u32(value)
+      return invoke(TarwinCall.endpointSetOption, [endpoint, option, 0x1200, 4])
+    }
+    func optionValue(_ endpoint: UInt64, _ option: UInt64) -> UInt32? {
+      ctx.userMemory[0x1300] = [0, 0, 0, 0]
+      let result = invoke(TarwinCall.endpointGetOption, [endpoint, option, 0x1300, 4])
+      guard result.status == 0, result.first == 4, let raw = ctx.userMemory[0x1300] else { return nil }
+      return UInt32(raw[0]) | UInt32(raw[1]) << 8 | UInt32(raw[2]) << 16 | UInt32(raw[3]) << 24
+    }
+
+    let endpoint = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+    XCTAssertNotNil(optionValue(endpoint.first, 5))
+    XCTAssertNotNil(optionValue(endpoint.first, 6))
+    XCTAssertNotEqual(setOption(endpoint.first, 5, 0).status, 0)
+    XCTAssertEqual(setOption(endpoint.first, 5, 32_768).status, 0)
+    XCTAssertEqual(setOption(endpoint.first, 6, 12_345).status, 0)
+    XCTAssertEqual(optionValue(endpoint.first, 5), 32_768)
+    XCTAssertEqual(optionValue(endpoint.first, 6), 12_345)
+
+    ctx.userMemory[0x2000] = netAddress(0, 80, [192, 0, 2, 1])
+    XCTAssertEqual(invoke(TarwinCall.endpointConnect, [endpoint.first, 0x2000, 55, 99]).status, 0)
+    // Receive capacity and window scaling are wire-bound at connect: resizing
+    // afterwards is a wrong-state error, not a silent no-op.
+    XCTAssertEqual(setOption(endpoint.first, 5, 65_536).status, 23 | (6 << 32))
+    XCTAssertEqual(setOption(endpoint.first, 6, 20_000).status, 0)
+    let koid = ctx.koidByHandle[endpoint.first]!
+    guard case .stream(let connection, _)? = ctx.worker.binding(of: koid) else {
+      return XCTFail("connect did not bind a stream")
+    }
+    let observed = ctx.worker.pump.withConnectionAccess(connection) {
+      (receive: $0.receiveBufferBytes, send: $0.sendBufferLimit)
+    }
+    XCTAssertEqual(observed?.receive, 32_768)
+    XCTAssertEqual(observed?.send, 20_000)
+    XCTAssertEqual(optionValue(endpoint.first, 5), 32_768)
+    XCTAssertEqual(optionValue(endpoint.first, 6), 20_000)
+  }
+
   func testDatagramBufferOptionsPersistAcrossBindAndGateQueues() {
     let ctx = MockContext()
     ctx.setup()
@@ -1542,7 +1604,8 @@ final class EndpointDatagramProviderTests: XCTestCase {
     }
 
     let stream = invoke(TarwinCall.endpointCreate, [0, 0, 0])
-    XCTAssertEqual(setOption(stream.first, 5, 4).status, 10 | (6 << 32))
+    XCTAssertEqual(setOption(stream.first, 5, 4).status, 0)
+    XCTAssertEqual(optionValue(stream.first, 5), 4)
 
     let receiver = invoke(TarwinCall.endpointCreate, [0, 1, 0])
     XCTAssertEqual(optionValue(receiver.first, 5), 1 << 20)

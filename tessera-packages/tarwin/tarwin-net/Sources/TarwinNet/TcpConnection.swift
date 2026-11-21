@@ -254,6 +254,16 @@ public struct TcpConnection: ~Copyable {
   /// unacknowledged. Nil (the default) means no ceiling: the retry budget
   /// alone bounds the connection, as before.
   public var userTimeout: UInt64?
+  /// Endpoint SendBuffer at mechanism level: the largest amount of
+  /// application payload this stream may hold unacknowledged or not yet
+  /// committed to sequence space. A live shrink never discards old bytes;
+  /// it only stops fresh admission until acknowledgment drains the excess.
+  /// The endpoint-standard default is one MiB, matching datagram endpoints.
+  public private(set) var sendBufferLimit = 1 << 20
+  /// Receive capacity fixed for this connection's handshake window scaling.
+  /// Endpoint getOption reports it; mutation after negotiation is impossible
+  /// without changing already wire-bound window scaling, so no setter exists.
+  public var receiveBufferBytes: Int { capacity }
   /// EndpointInfo counters (§15.2): application-level payload bytes.
   /// bytesSent counts what write/enqueue accepted from the application —
   /// retransmission never inflates it; bytesReceived counts what read
@@ -268,6 +278,32 @@ public struct TcpConnection: ~Copyable {
     path.dscp = dscp
     return true
   }
+
+  /// Resize the stream payload budget. Zero is exact — it admits no new
+  /// payload — while bytes already accepted remain owned until acknowledged.
+  @discardableResult
+  public mutating func setSendBufferLimit(_ bytes: Int) -> Bool {
+    guard (0...16 * 1024 * 1024).contains(bytes) else { return false }
+    sendBufferLimit = bytes
+    return true
+  }
+
+  /// Application payload bytes currently owned by the stream. Control-only
+  /// sequence space (SYN/FIN) is not application memory and does not count;
+  /// retransmission never duplicates a byte because flights partition the
+  /// unacknowledged payload sequence exactly.
+  var sendBufferedBytes: Int {
+    // Flights partition committed sequence space exactly. Their payload total
+    // is therefore next-una minus the at-most-two control units (SYN/FIN),
+    // which are ordered at the head and tail when still unacknowledged. This
+    // keeps every write-admission query independent of flight count.
+    var controlUnits = 0
+    if (flights.first?.flags ?? 0) & 2 != 0 { controlUnits += 1 }
+    if (flights.last?.flags ?? 0) & 1 != 0 { controlUnits += 1 }
+    let committedPayload = max(0, Int(next &- una) - controlUnits)
+    return output.count + (deferred?.data.count ?? 0) + committedPayload
+  }
+  var sendBufferRemaining: Int { max(0, sendBufferLimit - sendBufferedBytes) }
 
   /// Time of the last acceptable peer segment, never our own output.
   private var lastInput: UInt64 = 0
@@ -559,7 +595,7 @@ public struct TcpConnection: ~Copyable {
       deferred == nil, !retransmitNeeded
     else { return 0 }
     let payload = outputLimit
-    return max(0, min(sendAllowance, payload))
+    return max(0, min(sendAllowance, payload, sendBufferRemaining))
   }
   /// One byte can be retained for a zero-window probe without publishing
   /// it yet. The ordinary persist timer owns subsequent retransmissions.
@@ -567,6 +603,7 @@ public struct TcpConnection: ~Copyable {
     joinCanSend && !mpJoinRejectPending && !multipathProtocolResetPending && emptyCloseProof == nil
       && !writeShut && output.isEmpty && outputStateAllowed
       && deferred == nil && flights.isEmpty && !retransmitNeeded && peerWindow == 0 && outputLimit > 0
+      && sendBufferRemaining > 0
   }
   /// The earliest time at which pump() can produce new work, for the
   /// composition runtime's timer registry. Deliberately conservative: a
@@ -1807,6 +1844,7 @@ public struct TcpConnection: ~Copyable {
         return false
       }
     }
+    guard data.count <= sendBufferLimit else { return false }
     fastOpenDataBytes = data.count
     guard stamp(now), start(2, Array(data), now, emit) else {
       fastOpenStart = .disabled
@@ -1827,13 +1865,13 @@ public struct TcpConnection: ~Copyable {
       deferred == nil, !retransmitNeeded, stamp(now)
     else { return 0 }
     let payload = outputLimit
-    if peerWindow == 0, payload > 0, let byte = bytes.first {
+    if peerWindow == 0, payload > 0, sendBufferRemaining > 0, let byte = bytes.first {
       deferred = .byte(byte)
       updatePersist(now)
       bytesSent += 1
       return 1
     }
-    let n = min(sendAllowance, payload, bytes.count)
+    let n = min(sendAllowance, payload, bytes.count, sendBufferRemaining)
     guard n > 0, start(0x18, Array(bytes.prefix(n)), now, emit) else { return 0 }
     bytesSent += UInt64(n)
     return n
@@ -2583,9 +2621,12 @@ public struct TcpConnection: ~Copyable {
   }
   var outputRoom: Int {
     // Once publication starts, drain this backing store before extending it.
-    joinCanSend && !mpJoinRejectPending && !multipathProtocolResetPending
+    // SendBuffer is a payload-occupancy budget, so already staged bytes count
+    // once and only the remaining budget admits fresh application bytes.
+    let mechanical = joinCanSend && !mpJoinRejectPending && !multipathProtocolResetPending
       && emptyCloseProof == nil && output.startIndex == 0
       ? max(0, outputLimit - output.count) : 0
+    return min(mechanical, sendBufferRemaining)
   }
   /// Called only at send commit under the stream lock. No transport callback
   /// runs while the client's completion port is locked.

@@ -768,8 +768,24 @@ public final class NetPump {
     return true
   }
 
+  /// Session send-buffer budget inspection/mutation. These are endpoint
+  /// backpressure facts; the pipe enforces them against unfreed connection-
+  /// level payload, never against retransmitted subflow bytes.
+  public func sessionSendBufferRemaining(_ session: UInt64) -> Int? {
+    sessions[session]?.pipe.sendBufferRemaining
+  }
+  public func sessionSendBufferLimit(_ session: UInt64) -> Int? {
+    sessions[session]?.pipe.sendBufferLimit
+  }
+  @discardableResult
+  public func setSessionSendBufferLimit(_ session: UInt64, bytes: Int) -> Bool {
+    guard let box = sessions[session] else { return false }
+    return box.pipe.setSendBufferLimit(bytes)
+  }
+
   /// Endpoint surface: append connection-level bytes to the session's
-  /// send buffer. False after fin/fast-close.
+  /// send buffer. False after fin/fast-close or when the whole slice does
+  /// not fit the endpoint budget; composition sizes partial writes.
   @discardableResult
   public func writeSession(_ session: UInt64, _ bytes: ArraySlice<UInt8>) -> Bool {
     guard let box = sessions[session], box.pipe.write(bytes) else { return false }

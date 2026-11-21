@@ -17,6 +17,10 @@ public struct MpPipe {
   public private(set) var session: MpSession
   private var scheduler: MpScheduler
   private var plane: MpReceivePlane
+  /// Endpoint SendBuffer budget for this session's connection-level send
+  /// plane. Shrinking never discards already accepted data; it only stops
+  /// further admission until subflow/data acknowledgments drain the excess.
+  public private(set) var sendBufferLimit = 1 << 20
   /// Assignments consumed from the plane but not yet fully written into
   /// their subflow. TcpConnection.write has cork semantics — it refuses
   /// while output is pending — so a service cycle can meet a full pipe.
@@ -279,10 +283,26 @@ public struct MpPipe {
 
   // MARK: endpoint surface
 
-  /// Append connection-level data. False after the fin or fast-close.
+  /// Resize the session payload budget. Zero is exact: no fresh payload
+  /// enters the plane, while previously accepted bytes drain normally.
+  @discardableResult
+  public mutating func setSendBufferLimit(_ bytes: Int) -> Bool {
+    guard (0...16 * 1024 * 1024).contains(bytes) else { return false }
+    sendBufferLimit = bytes
+    return true
+  }
+  public var sendBufferRemaining: Int {
+    max(0, sendBufferLimit - scheduler.bufferedBytes)
+  }
+
+  /// Append connection-level data. False after the fin or fast-close, and
+  /// false when the endpoint SendBuffer budget cannot own every byte — the
+  /// caller writes only a prefix it already sized through
+  /// `sendBufferRemaining`, so accepting part of `data` here would hide the
+  /// exact backpressure boundary.
   @discardableResult
   public mutating func write<C: Collection>(_ data: C) -> Bool where C.Element == UInt8 {
-    guard !fastClosed else { return false }
+    guard !fastClosed, data.count <= sendBufferRemaining else { return false }
     return scheduler.write(data)
   }
   @discardableResult
