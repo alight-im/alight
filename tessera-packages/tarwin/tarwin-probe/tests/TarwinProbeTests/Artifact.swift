@@ -253,6 +253,21 @@ private func parseBytes(_ bytes: [UInt8]) -> ProbeManifest? {
     !ProbeHardeningPolicy.word(
       x64, matches: .x64, features: x64Features.subtracting(.tscDeadline)))
 
+  let x64Overlay = x64
+    | TarwinSecurity.KernelHardening.protectedDataPermissionOverlay.rawValue
+    | TarwinSecurity.KernelHardening.enhancedUserAccessSeparation.rawValue
+  #expect(
+    ProbeHardeningPolicy.requiredWord(
+      for: .x64, features: x64Features.union([.pks, .lass])) == x64Overlay)
+  #expect(
+    !ProbeHardeningPolicy.validWord(
+      x64 | TarwinSecurity.KernelHardening.faultingPointerAuthentication.rawValue,
+      architecture: .x64))
+  #expect(
+    !ProbeHardeningPolicy.validWord(
+      x64 | TarwinSecurity.KernelHardening.hardwareShadowStack.rawValue,
+      architecture: .x64))
+
   let aarch64Features: TarwinSecurity.CpuFeatures = [
     .aarch64Base, .aarch64VHE, .aarch64PAN, .aarch64PAN2, .aarch64TGran16,
     .gicv3, .genericTimer, .psci11,
@@ -264,6 +279,19 @@ private func parseBytes(_ bytes: [UInt8]) -> ProbeManifest? {
     ProbeHardeningPolicy.requiredWord(
       for: .aarch64, features: aarch64Features.union(.mte)) == tagged)
   #expect(!ProbeHardeningPolicy.word(tagged, matches: .aarch64, features: aarch64Features))
+  let aarch64Optional = tagged
+    | TarwinSecurity.KernelHardening.faultingPointerAuthentication.rawValue
+    | TarwinSecurity.KernelHardening.hardwareShadowStack.rawValue
+    | TarwinSecurity.KernelHardening.protectedDataPermissionOverlay.rawValue
+    | TarwinSecurity.KernelHardening.enhancedUserAccessSeparation.rawValue
+  #expect(
+    ProbeHardeningPolicy.requiredWord(
+      for: .aarch64,
+      features: aarch64Features.union([.mte, .fpac, .gcs, .s1poe, .aarch64EPAN])) == aarch64Optional)
+  #expect(
+    !ProbeHardeningPolicy.validWord(
+      aarch64 | TarwinSecurity.KernelHardening.userModeInstructionPrevention.rawValue,
+      architecture: .aarch64))
   #expect(!encodeProbeManifest(
     hook: .audit, hookIdentifier: 5, architecture: .x64, train: artifactTrain, hardening: 0,
     worstCaseCost: 10, mapCount: 0, map: { _ in nil }, write: { _, _ in true }))
