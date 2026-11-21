@@ -8,6 +8,24 @@ public enum ProbeDeviceSignatureVerification: Equatable {
   case signatureInvalid
 }
 
+/// Exact byte-range disjointness for verification storage. Returning false on
+/// malformed arithmetic is deliberate: an unrepresentable workspace is not a
+/// sound place to write cryptographic input before verification.
+func probeByteStorageDisjoint(
+  _ firstBase: UnsafeRawPointer?, _ firstCount: UInt64,
+  _ secondBase: UnsafeRawPointer?, _ secondCount: UInt64
+) -> Bool {
+  guard let firstBase, let secondBase, firstCount != 0, secondCount != 0 else {
+    return false
+  }
+  let firstStart = UInt64(UInt(bitPattern: firstBase))
+  let secondStart = UInt64(UInt(bitPattern: secondBase))
+  let firstEnd = firstStart.addingReportingOverflow(firstCount)
+  let secondEnd = secondStart.addingReportingOverflow(secondCount)
+  if firstEnd.overflow || secondEnd.overflow { return false }
+  return firstEnd.partialValue <= secondStart || secondEnd.partialValue <= firstStart
+}
+
 func verifyProbeDeviceSignatureHybrid(
   imageLength: UInt64, imageByte: (UInt64) -> UInt8,
   signature: UnsafeRawBufferPointer,
@@ -22,19 +40,48 @@ func verifyProbeDeviceSignatureHybrid(
     UnsafeRawBufferPointer, UnsafeMutableBufferPointer<Int32>
   ) -> Bool
 ) -> ProbeDeviceSignatureVerification {
+  let workBytes = UInt64(work.count).multipliedReportingOverflow(
+    by: UInt64(MemoryLayout<Int32>.stride))
+  var workBase: UnsafeRawPointer?
+  if let base = work.baseAddress { workBase = UnsafeRawPointer(base) }
   guard signature.count == Int(ProbeDeviceSignatureLayout.bytes),
     ed25519Key.count == 32, mldsa65Key.count == 1952, work.count >= 2048,
+    !workBytes.overflow,
     let messageBytes = probeSigningInputBytes(imageLength),
-    messageBytes <= UInt64(scratch.count), scratch.baseAddress != nil
+    messageBytes <= UInt64(scratch.count), scratch.baseAddress != nil,
+    // Mutable verification storage must not rewrite any immutable input, and
+    // the message workspace must not rewrite the primitive workspace. The
+    // image itself is exposed only by an accessor, so physical image memory
+    // remains pinned disjoint by the composition behind that abstraction.
+    probeByteStorageDisjoint(
+      scratch.baseAddress, UInt64(scratch.count),
+      signature.baseAddress, UInt64(signature.count)),
+    probeByteStorageDisjoint(
+      scratch.baseAddress, UInt64(scratch.count),
+      ed25519Key.baseAddress, UInt64(ed25519Key.count)),
+    probeByteStorageDisjoint(
+      scratch.baseAddress, UInt64(scratch.count),
+      mldsa65Key.baseAddress, UInt64(mldsa65Key.count)),
+    probeByteStorageDisjoint(
+      scratch.baseAddress, UInt64(scratch.count), workBase, workBytes.partialValue),
+    probeByteStorageDisjoint(
+      workBase, workBytes.partialValue,
+      signature.baseAddress, UInt64(signature.count)),
+    probeByteStorageDisjoint(
+      workBase, workBytes.partialValue,
+      ed25519Key.baseAddress, UInt64(ed25519Key.count)),
+    probeByteStorageDisjoint(
+      workBase, workBytes.partialValue,
+      mldsa65Key.baseAddress, UInt64(mldsa65Key.count))
   else { return .invalid }
   guard signerPermitted(
     .device, .probe, true, false, thisDevice, 0, revoked)
   else { return .policyRejected }
 
   // Build the contiguous input required by the cryptographic primitives in
-  // caller-pinned scratch. The composition must supply scratch disjoint from
-  // the immutable image and signature objects, just as it does for loader
-  // verification workspaces. No heap or probe-writable memory is involved.
+  // caller-pinned scratch. Disjointness is proven above, so creating that
+  // input cannot rewrite the signature, either trusted public key or the
+  // primitive work buffer. No heap or probe-writable memory is involved.
   var index: UInt64 = 0
   while index < messageBytes {
     scratch[Int(index)] = probeSigningInputByte(

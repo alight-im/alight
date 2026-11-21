@@ -35,7 +35,9 @@ New acceptance receipts bind W0/W1 QEMU runs separately from physical devices. v
 **Probes and tracing:** Probe images are one canonical ELF64 container with an exact signed
 `.tarwin.probe` manifest, signed as a detached hybrid Ed25519/ML-DSA-65 device-role
 signature over the complete immutable bytes, and the compile pipeline re-analyzes canonical
-postorder verification artifacts before emitting any byte. Manifest hardening words are
+postorder verification artifacts before emitting any byte. Verification now proves that its
+mutable canonical-message and ML-DSA workspaces cannot overlap the signature or trusted key
+bytes before invoking cryptographic code. Manifest hardening words are
 validated against the target's mandatory and optional section 25.2 outcomes, with exact
 feature-derived words available to the compile-service composition. The public probe-attachment
 boundary authenticates the exact registered Probe resource object before reading image bytes;
