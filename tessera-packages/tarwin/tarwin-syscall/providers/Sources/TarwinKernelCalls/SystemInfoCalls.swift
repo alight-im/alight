@@ -12,8 +12,20 @@ public protocol SystemInfoContext {
   mutating func copyInfo(topic: UInt32, version: UInt32, into: UnsafeMutableRawBufferPointer)
 }
 
-/// Struct sizes per topic, in InfoTopic order.
-public let systemInfoTopicSizes: [UInt64] = [32, 64, 32, 32, 96, 32]
+/// Struct size for one validated topic. The table is a jump-free constant
+/// function rather than a Swift array so the kernel provider remains usable in
+/// the no-allocation Embedded Swift profile.
+public func systemInfoTopicSize(_ topic: UInt32) -> UInt64 {
+  switch topic {
+  case 0: return 32
+  case 1: return 64
+  case 2: return 32
+  case 3: return 32
+  case 4: return 96
+  case 5: return 32
+  default: return 0
+  }
+}
 
 /// System.info is synchronous: the structs live in a shared read-only page
 /// and the call copies the requested one out. Version 1 is the only version
@@ -37,7 +49,7 @@ public struct SystemInfoCalls<C: SystemInfoContext>: CallProvider {
     guard words.count == 4, let topic = UInt32(exactly: words[0]), topic <= 5,
       let version = UInt32(exactly: words[1]), version == 1
     else { return Self.error(1) }
-    let required = systemInfoTopicSizes[Int(topic)]
+    let required = systemInfoTopicSize(topic)
     let address = words[2], available = words[3]
     guard userBufferInRange(
       address, min(available, required), context.userRange.lowerBound, context.userRange.upperBound)
