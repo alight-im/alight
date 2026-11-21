@@ -73,13 +73,13 @@ import Testing
 
   var instant = [UInt8](repeating: 0, count: 256)
   #expect(encodeUserTraceRecord(
-    10, .instant, 78, 0,
+    10, .instant, 0, 0,
     3, { UInt8(97 + Int($0)) },
     4, { UInt8(110 + Int($0)) },
     2, { UInt8(1 + Int($0)) },
     { instant[Int($0)] = $1 }))
   let expectedInstant = perfettoEvent(
-    4, 10, .instant, "abc", "nopq", 78, argsHex: "0102")
+    4, 10, .instant, "abc", "nopq", 0, argsHex: "0102")
   #expect(drain.stepUser(
     head: 2, copyByte: { slot, index in slot == 1 ? instant[Int(index)] : nil },
     counterTrack: { _, _ in nil }, sink: { $0 == expectedInstant }, releaseTail: { tail = $0 })

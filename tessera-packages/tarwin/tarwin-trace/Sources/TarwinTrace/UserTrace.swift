@@ -30,7 +30,7 @@ public struct UserTraceRecordHeader: Sendable {
 }
 
 public func userTraceShape(
-  _ kind: UserTraceKind, _ categoryBytes: UInt64, _ nameBytes: UInt64,
+  _ kind: UserTraceKind, _ value: UInt64, _ categoryBytes: UInt64, _ nameBytes: UInt64,
   _ argsBytes: UInt64, _ phase: UInt8
 ) -> Bool {
   if categoryBytes == 0 || categoryBytes > UserTraceLayout.maxCategory
@@ -38,10 +38,21 @@ public func userTraceShape(
   {
     return false
   }
-  if kind == .end && (nameBytes != 0 || argsBytes != 0) { return false }
-  if kind != .flow && phase != 0 { return false }
-  if kind == .flow && (phase > 2 || argsBytes != 0) { return false }
-  if kind != .end && nameBytes == 0 { return false }
+  // The shape is the exact LibTessera operation, not a generic event bag:
+  // begin/instant/end carry no scalar value, counter carries a value but no
+  // encoded argument list, and flow carries a flow identifier and phase but no
+  // argument list. Bytes outside the operation are canonical zero rather than
+  // a covert or accidentally exported payload.
+  switch kind {
+  case .begin, .instant:
+    if value != 0 || phase != 0 || nameBytes == 0 { return false }
+  case .end:
+    if value != 0 || phase != 0 || nameBytes != 0 || argsBytes != 0 { return false }
+  case .counter:
+    if phase != 0 || nameBytes == 0 || argsBytes != 0 { return false }
+  case .flow:
+    if phase > 2 || nameBytes == 0 || argsBytes != 0 { return false }
+  }
   return argsBytes
     <= UserTraceLayout.recordBytes - UserTraceLayout.payloadBase - categoryBytes - nameBytes
 }
@@ -81,7 +92,7 @@ public func encodeUserTraceRecord(
   _ argsBytes: UInt64, _ argsByte: (UInt64) -> UInt8,
   _ put: (UInt64, UInt8) -> Void
 ) -> Bool {
-  if !userTraceShape(kind, categoryBytes, nameBytes, argsBytes, phase) { return false }
+  if !userTraceShape(kind, value, categoryBytes, nameBytes, argsBytes, phase) { return false }
   var index: UInt64 = 0
   while index < UserTraceLayout.recordBytes {
     put(
@@ -103,18 +114,18 @@ public func parseUserTraceRecord(
   let nameBytes = UInt64(get(4))
   let phase = get(5)
   let argsBytes = UInt64(get(6)) | (UInt64(get(7)) << 8)
-  if !userTraceShape(kind, categoryBytes, nameBytes, argsBytes, phase) { return nil }
-  var index: UInt64 = 24
-  while index < UserTraceLayout.payloadBase {
-    if get(index) != 0 { return nil }
-    index += 1
-  }
   var monotonic: UInt64 = 0
   var value: UInt64 = 0
-  index = 0
+  var index: UInt64 = 0
   while index < 8 {
     monotonic |= UInt64(get(8 + index)) << (index * 8)
     value |= UInt64(get(16 + index)) << (index * 8)
+    index += 1
+  }
+  if !userTraceShape(kind, value, categoryBytes, nameBytes, argsBytes, phase) { return nil }
+  index = 24
+  while index < UserTraceLayout.payloadBase {
+    if get(index) != 0 { return nil }
     index += 1
   }
   let paddingStart = UserTraceLayout.payloadBase + categoryBytes + nameBytes + argsBytes
@@ -169,7 +180,7 @@ public struct UserTraceProducer: ~Copyable {
   ) -> UserTraceWriteResult {
     if !enabled { return .disabled }
     if currentThread != thread { return .wrongThread }
-    if !userTraceShape(kind, categoryBytes, nameBytes, argsBytes, phase) { return .invalid }
+    if !userTraceShape(kind, value, categoryBytes, nameBytes, argsBytes, phase) { return .invalid }
     guard let slot = cursor.reserve(tail()) else { return .full }
     let time = monotonic()
     var index: UInt64 = 0
