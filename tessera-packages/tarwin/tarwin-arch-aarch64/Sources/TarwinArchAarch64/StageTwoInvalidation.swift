@@ -10,14 +10,16 @@ public enum ArmStage2TlbiOp: UInt8, Equatable, Sendable {
 }
 
 /// Stage-2 TLBI operand. IPA[55:12] sits in bits [43:0]; the hosted model
-/// caps IPA at 36 bits (ArmStageTwo.ipaLimit), so the operand is exact with
+/// caps IPA at 36 bits. Guest-physical zero is a valid page operand: the
+/// operation selector, not the operand value, distinguishes it from
+/// vmalls12e1is. (ArmStageTwo.ipaLimit), so the operand is exact with
 /// the upper bits zero. vmalls12e1is carries no operand.
 public func armStage2TlbiOperand(_ op: ArmStage2TlbiOp, ipa: UInt64) -> UInt64? {
   switch op {
   case .vmalls12e1is:
     return ipa == 0 ? 0 : nil
   case .ipas2e1is:
-    guard ipa != 0, ipa < (UInt64(1) << 36), ipa & 16383 == 0 else { return nil }
+    guard ipa < (UInt64(1) << 36), ipa & 16383 == 0 else { return nil }
     return ipa >> 12
   }
 }
