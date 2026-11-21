@@ -61,3 +61,60 @@ public func evaluateRegisterFamily(
   guard !existingFamilies.contains(family) else { return .duplicateEndpoint }
   return nil
 }
+
+public enum DriverFamilyConnectionRejection: Equatable, Sendable {
+  /// The family name is empty.
+  case malformedFamily
+  /// The consumer node identity is zero and therefore cannot own a launch
+  /// grant.
+  case zeroConsumerNode
+  /// The family is absent from the Driver API catalog being served.
+  case unknownFamily
+  /// The family exists but section 18.4 does not allow any driver to consume
+  /// it, regardless of what a malformed manifest declares.
+  case familyNotDriverAccessible
+  /// The selected driver entry did not declare the family in `uses`.
+  case undeclaredUse
+  /// The launch inventory has no exact endpoint grant for this consumer node
+  /// and family. A grant belonging to another node of the same shared process
+  /// is not authority for this node (section 8.6).
+  case endpointNotGranted
+  /// The target node handle does not resolve to a live registry node.
+  case unknownTargetNode
+  /// The target existed when the handle was minted but has since been removed.
+  case targetNodeRemoved
+  /// The target node is live but has no registered endpoint for this family.
+  case endpointUnavailable
+}
+
+/// Validate one driver-side `DriverContext.connect(family:node:)` request.
+///
+/// The shell must already have authenticated the caller as the driver context
+/// bound to `consumerNode`; this evaluator does not prove that principal. It
+/// then requires the exact driver entry's `uses` set and the launch
+/// inventory's endpoint grants. Authority is evaluated before target
+/// lookup so an unauthorized driver cannot use connection errors to probe
+/// the registry. A live target must actually have registered the family:
+/// connecting never fabricates an endpoint for a device whose driver has not
+/// published one. Provider-plane suitability and family-specific session
+/// policy remain family composition decisions above this boundary.
+public func evaluateDriverConnectFamily(
+  family: String,
+  consumerNode: UInt64,
+  target: NodeInfo?,
+  apiFamilies: Set<String>,
+  usedFamilies: Set<String>,
+  endpointGrants: Set<DriverFamilyEndpointGrant>
+) -> DriverFamilyConnectionRejection? {
+  guard !family.isEmpty else { return .malformedFamily }
+  guard consumerNode != 0 else { return .zeroConsumerNode }
+  guard apiFamilies.contains(family) else { return .unknownFamily }
+  guard FamilyAuthority.admitsDriverUse(family) else { return .familyNotDriverAccessible }
+  guard usedFamilies.contains(family) else { return .undeclaredUse }
+  guard endpointGrants.contains(DriverFamilyEndpointGrant(node: consumerNode, family: family))
+  else { return .endpointNotGranted }
+  guard let target, target.id != 0 else { return .unknownTargetNode }
+  guard target.state != .removed else { return .targetNodeRemoved }
+  guard target.families.contains(family) else { return .endpointUnavailable }
+  return nil
+}

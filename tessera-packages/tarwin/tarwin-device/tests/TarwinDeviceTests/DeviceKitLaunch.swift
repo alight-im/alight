@@ -101,18 +101,18 @@ final class DeviceKitLaunchTests: XCTestCase {
   func testSharedModelFirstLaunchThenPerNodeAttachments() {
     var registry = DriverProcessRegistry()
     let manifest = launchManifest(
-      model: .shared, offered: ["Input"], used: ["UsbHost"], firmware: [])
+      model: .shared, offered: ["Input"], used: ["UsbDevice"], firmware: [])
     let firstSlot = DriverSlotGrant(node: 1, group: 10, epoch: 1)
     let first = planLaunch(
       registry: &registry, manifest: manifest, node: 1, slot: firstSlot,
-      endpoints: [DriverFamilyEndpointGrant(node: 1, family: "UsbHost")])
+      endpoints: [DriverFamilyEndpointGrant(node: 1, family: "UsbDevice")])
     guard case .planned(.launch(let launch)) = first else {
       return XCTFail("expected shared first launch, got \(first)")
     }
     XCTAssertEqual(launch.qosCeiling, .userInteractive)
 
     let secondSlot = DriverSlotGrant(node: 2, group: 11, epoch: 1)
-    let endpoints = [DriverFamilyEndpointGrant(node: 2, family: "UsbHost")]
+    let endpoints = [DriverFamilyEndpointGrant(node: 2, family: "UsbDevice")]
     let second = planLaunch(
       registry: &registry, manifest: manifest, node: 2, slot: secondSlot,
       endpoints: endpoints, processIdentity: 78)
@@ -145,18 +145,18 @@ final class DeviceKitLaunchTests: XCTestCase {
 
     let undeclaredEndpoint = planLaunch(
       registry: &registry, manifest: launchManifest(), node: 7, slot: validSlot,
-      endpoints: [DriverFamilyEndpointGrant(node: 7, family: "UsbHost")])
+      endpoints: [DriverFamilyEndpointGrant(node: 7, family: "UsbDevice")])
     XCTAssertTrue(rejections(of: undeclaredEndpoint).contains(.endpointFamilyNotDeclared))
 
     let wrongEndpointNode = planLaunch(
       registry: &registry,
-      manifest: launchManifest(used: ["UsbHost"]), node: 7, slot: validSlot,
-      endpoints: [DriverFamilyEndpointGrant(node: 8, family: "UsbHost")])
+      manifest: launchManifest(used: ["UsbDevice"]), node: 7, slot: validSlot,
+      endpoints: [DriverFamilyEndpointGrant(node: 8, family: "UsbDevice")])
     XCTAssertTrue(rejections(of: wrongEndpointNode).contains(.endpointNodeMismatch))
 
     let missingEndpoint = planLaunch(
       registry: &registry,
-      manifest: launchManifest(used: ["UsbHost"]), node: 7, slot: validSlot)
+      manifest: launchManifest(used: ["UsbDevice"]), node: 7, slot: validSlot)
     XCTAssertTrue(rejections(of: missingEndpoint).contains(.missingUsedFamilyEndpoint))
 
     let outsideWindow = planLaunch(
