@@ -80,15 +80,18 @@ private func rejectedPerformanceSession(
         releases.append(token)
         return 12
       }) == 0)
-  #expect(session.close(caller: 8) { _ in 99 } == false)
-  #expect(releases.isEmpty && session.hardware == 41 && !session.closed)
-  #expect(session.close(caller: 7) { token in
+  // Destruction is not a second owner-checking counter operation: even when
+  // the last reference disappears through a transferred handle, the kernel
+  // must release the hardware exactly once.
+  #expect(session.closeForObjectDestruction { token in
     releases.append(token)
     return 12
   })
   #expect(releases == [41] && session.total == 12 && session.hardware == 0 && session.closed)
-  #expect(session.close(caller: 7) { _ in 1 } == false)
+  #expect(!session.closeForObjectDestruction { _ in 1 })
   #expect(session.read(caller: 7) { _ in 1 } == nil)
+  #expect(!session.start(caller: 7) { _ in 99 })
+  #expect(session.hardware == 0)
   #expect(
     usePerformanceSession(
       TarwinCall.performanceSessionStop, &session, caller: 7,
