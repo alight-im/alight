@@ -25,14 +25,16 @@ _start:
     mov sp, x9
     mov fp, xzr
 
-    /* Publish the exact three-word TPIDR_EL1 control block consumed by the
-     * vector entry: exception-stack top, zero nesting and no user GCS gate.
+    /* Publish the exact four-word TPIDR_EL1 control block consumed by the
+     * vector entry: exception-stack top, zero nesting, no user GCS gate and
+     * no MTE gate.
      */
     adr x9, percpu_control
     adr x10, exception_stack_top
     str x10, [x9, #0]
     str xzr, [x9, #8]
     str xzr, [x9, #16]
+    str xzr, [x9, #24]
     msr tpidr_el1, x9
 
     adr x0, tarwin_aarch64_vectors
@@ -297,7 +299,7 @@ exit_block: .quad 0x20026, 0
 
 .section .bss,"aw",%nobits
 .balign 16
-percpu_control: .space 24
+percpu_control: .space 32
 irq_count: .space 8
 last_interrupt: .space 8
 .balign 16
