@@ -24,9 +24,12 @@ public protocol ProcessLaunchContext {
   var userRange: Range<UInt64> { get }
   mutating func readBytes(from: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool
   /// §9.3.2 ordering: resolve the executable (node, Read | Execute) and the
-  /// completion port before any user memory is copied. Returns nil when both
-  /// are usable. The job handle lives inside the options struct, so `launch`
-  /// re-validates it against the copied value.
+  /// completion port before any user memory is copied. Returns nil when every
+  /// nonzero handle is usable. The job handle lives inside the options struct,
+  /// so the provider first calls this with job 0 (the caller's job needs no
+  /// handle resolution), copies the fixed options record, then calls it again
+  /// with the copied job value before copying variable-length user input or
+  /// submitting the launch.
   mutating func preflight(executable: UInt64, job: UInt64, port: UInt64) -> ProcessLaunchOutcome?
   mutating func launch(
     executable: UInt64, name: UnsafeRawBufferPointer, arguments: UInt64,
@@ -54,6 +57,19 @@ public struct ProcessLaunchCalls<C: ProcessLaunchContext>: CallProvider {
     CallResult(status: syscallStatus(code, 1))
   }
 
+  private static func preflightError(_ failure: ProcessLaunchOutcome) -> CallResult {
+    switch failure {
+    case .invalidHandle: return error(2)
+    case .wrongType: return error(3)
+    case .accessDenied: return error(4)
+    case .notEntitled: return error(5)
+    case .notFound: return error(20)
+    case .quotaExceeded: return error(32)
+    case .outOfMemory: return error(30)
+    default: return error(1)
+    }
+  }
+
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard number == TarwinCall.processLaunch else { return Self.error(10) }
     guard words.count == 4 else { return Self.error(1) }
@@ -63,15 +79,7 @@ public struct ProcessLaunchCalls<C: ProcessLaunchContext>: CallProvider {
     else { return Self.error(1) }
     var storage = InlineArray<64, UInt8>(repeating: 0)
     if let failure = context.preflight(executable: words[0], job: 0, port: words[2]) {
-      switch failure {
-      case .invalidHandle: return Self.error(2)
-      case .wrongType: return Self.error(3)
-      case .accessDenied: return Self.error(4)
-      case .notEntitled: return Self.error(5)
-      case .notFound: return Self.error(20)
-      case .quotaExceeded: return Self.error(32)
-      default: return Self.error(1)
-      }
+      return Self.preflightError(failure)
     }
     let copied = withUnsafeMutableBytes(of: &storage) { raw in
       context.readBytes(from: optionsAddress, into: raw)
@@ -98,6 +106,13 @@ public struct ProcessLaunchCalls<C: ProcessLaunchContext>: CallProvider {
         fields.initialHandles, initialCount64 &* 16, context.userRange.lowerBound, context.userRange.upperBound),
       flags & ~7 == 0, fields.reserved == 0
     else { return Self.error(1) }
+    // The fixed options copy is the only way to learn which job handle the
+    // caller named. Prove that exact handle's type and rights now, before
+    // copying variable-length user input or letting the launch boundary move
+    // startup handles out of the caller's table.
+    if let failure = context.preflight(executable: words[0], job: fields.job, port: words[2]) {
+      return Self.preflightError(failure)
+    }
     var nameStorage = InlineArray<64, UInt8>(repeating: 0)
     return withUnsafeMutableBytes(of: &nameStorage) { raw in
       let scratch = UnsafeMutableRawBufferPointer(rebasing: raw[..<Int(nameCount)])
