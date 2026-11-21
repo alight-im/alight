@@ -30,6 +30,37 @@ public struct TvGpuSoftwareImage {
   }
 }
 
+/// Trusted retained-source proof resolved in one authenticated context. The
+/// driver registry returns this value only while the backing remains retained
+/// and readable for the duration of device execution. The portable executor
+/// still proves that the proof names the exact wire-local image and belongs to
+/// the same client, authenticated context and live epoch as the destination
+/// grant; the numerical image ID alone is never authority.
+public struct TvGpuSoftwareSourceGrant {
+  public let image: UInt64
+  public let client: UInt64
+  public let context: UInt64
+  public let epoch: UInt64
+  public let pixels: TvGpuSoftwareImage
+
+  public init?(
+    image: UInt64, client: UInt64, context: UInt64, epoch: UInt64,
+    pixels: TvGpuSoftwareImage
+  ) {
+    guard image != 0, client != 0, context != 0, epoch != 0 else { return nil }
+    self.image = image
+    self.client = client
+    self.context = context
+    self.epoch = epoch
+    self.pixels = pixels
+  }
+
+  func binds(image: UInt64, grant: MosaicGrant) -> Bool {
+    self.image == image && client == grant.client && context == grant.context
+      && epoch == grant.epoch
+  }
+}
+
 /// A portable software execution backend for the MosaicDisplay surface
 /// profile. Execution is synchronous inside the device model, but completion
 /// is still reported only through `poll`; queueing never signals the exported
@@ -54,22 +85,26 @@ public struct TvGpuSoftwareSurface: ~Copyable {
   }
 
   private static func exactSource(
-    _ source: TvGpuSoftwareImage, _ grant: MosaicGrant, _ target: TvGpuSoftwareImage
+    _ source: TvGpuSoftwareSourceGrant, image: UInt64,
+    grant: MosaicGrant, target: TvGpuSoftwareImage
   ) -> Bool {
-    source.width == grant.width && source.height == grant.height
-      && !TvGpuSoftwareImage.overlaps(source.readOnly, target.readOnly)
+    source.binds(image: image, grant: grant)
+      && source.pixels.width == grant.width && source.pixels.height == grant.height
+      && !TvGpuSoftwareImage.overlaps(source.pixels.readOnly, target.readOnly)
   }
 
   /// Consume one private copy of a command. `resolveRead` is the driver
   /// registry's retained-object lookup for this authenticated context; the ID
-  /// itself is not authority. Rejection before this call's device work starts
-  /// is definite non-submission. Software execution cannot produce a partial
-  /// clear or copy: bytes are written only after the complete command and all
-  /// backing ranges validate.
+  /// itself is not authority. The returned proof must bind the same image,
+  /// client, context and live epoch before its exact disjoint BGRA8 backing is
+  /// read. Rejection before this call's device work starts is definite
+  /// non-submission. Software execution cannot produce a partial clear or
+  /// copy: bytes are written only after the complete command and all backing
+  /// ranges validate.
   public mutating func submit(
     buffer commandBytes: UnsafeRawBufferPointer,
     by client: UInt64,
-    resolveRead: (UInt64) -> TvGpuSoftwareImage?
+    resolveRead: (UInt64) -> TvGpuSoftwareSourceGrant?
   ) -> MosaicSubmission {
     guard !retired, submitted == nil, client == grant.client,
       let command = MetalSurfaceCommand(buffer: commandBytes, grant: grant),
@@ -85,8 +120,10 @@ public struct TvGpuSoftwareSurface: ~Copyable {
         base.advanced(by: index).storeBytes(of: UInt8(truncatingIfNeeded: color >> (8 * (index & 3))), as: UInt8.self)
       }
     case .blit(let image):
-      guard let source = resolveRead(image), Self.exactSource(source, grant, target),
-        let sourceBase = source.bytes.baseAddress, let targetBase = target.bytes.baseAddress
+      guard let source = resolveRead(image),
+        Self.exactSource(source, image: image, grant: grant, target: target),
+        let sourceBase = source.pixels.bytes.baseAddress,
+        let targetBase = target.bytes.baseAddress
       else { return .notSubmitted }
       issued = command.serial
       submitted = command

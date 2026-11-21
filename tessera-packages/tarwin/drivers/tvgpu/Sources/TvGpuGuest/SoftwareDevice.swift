@@ -189,7 +189,7 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
   }
 
   private mutating func pollCommandImpl<I: TvGpuCompletionInterruptHook & ~Copyable>(
-    resolveRead: (UInt64) -> TvGpuSoftwareImage?, interrupt: inout I
+    resolveRead: (UInt64) -> TvGpuSoftwareSourceGrant?, interrupt: inout I
   ) -> TvGpuDeviceCommandPoll {
     guard !transportFailed else { return .transportFault }
     guard !surface.isRetired else { return .rejected }
@@ -231,7 +231,7 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
   /// never retried in place; its exact failure receipt is published when the
   /// completion ring accepts it or retained as backpressure otherwise.
   public mutating func pollCommand(
-    resolveRead: (UInt64) -> TvGpuSoftwareImage?
+    resolveRead: (UInt64) -> TvGpuSoftwareSourceGrant?
   ) -> TvGpuDeviceCommandPoll {
     var noInterrupt = TvGpuNoCompletionInterruptHook()
     return pollCommandImpl(resolveRead: resolveRead, interrupt: &noInterrupt)
@@ -242,7 +242,7 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
   /// is actually release-published; an admission failure retained behind a
   /// full completion ring produces no early edge.
   public mutating func pollCommand<I: TvGpuCompletionInterruptHook & ~Copyable>(
-    resolveRead: (UInt64) -> TvGpuSoftwareImage?, interrupt: inout I
+    resolveRead: (UInt64) -> TvGpuSoftwareSourceGrant?, interrupt: inout I
   ) -> TvGpuDeviceCommandPoll {
     pollCommandImpl(resolveRead: resolveRead, interrupt: &interrupt)
   }

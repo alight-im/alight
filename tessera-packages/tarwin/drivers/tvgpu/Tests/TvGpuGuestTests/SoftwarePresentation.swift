@@ -32,6 +32,14 @@ final class TvGpuSoftwarePresentationTests: XCTestCase {
     return bytes
   }
 
+  private func sourceGrant(
+    image: UInt64 = 77, client: UInt64 = 5, context: UInt64 = 44, epoch: UInt64 = 7,
+    pixels: TvGpuSoftwareImage
+  ) -> TvGpuSoftwareSourceGrant? {
+    TvGpuSoftwareSourceGrant(
+      image: image, client: client, context: context, epoch: epoch, pixels: pixels)
+  }
+
   private func allocation(_ bytes: Int) -> UnsafeMutableRawPointer {
     let pointer = UnsafeMutableRawPointer.allocate(byteCount: bytes, alignment: 64)
     pointer.initializeMemory(as: UInt8.self, repeating: 0, count: bytes)
@@ -94,7 +102,9 @@ final class TvGpuSoftwarePresentationTests: XCTestCase {
       return
     }
     XCTAssertEqual(blitWire.withUnsafeBytes {
-      surface.submit(buffer: $0, by: 5, resolveRead: { id in id == 77 ? sourceImage : nil })
+      surface.submit(buffer: $0, by: 5, resolveRead: { id in
+        id == 77 ? sourceGrant(pixels: sourceImage) : nil
+      })
     }, .accepted)
     for index in 0..<bytes {
       XCTAssertEqual(
@@ -108,7 +118,33 @@ final class TvGpuSoftwarePresentationTests: XCTestCase {
     let aliasWire = wireCommand(grant: grant, serial: 3, operation: .blit(78))
     target.storeBytes(of: UInt8(0xa5), as: UInt8.self)
     XCTAssertEqual(aliasWire.withUnsafeBytes {
-      surface.submit(buffer: $0, by: 5, resolveRead: { id in id == 78 ? targetImage : nil })
+      surface.submit(buffer: $0, by: 5, resolveRead: { id in
+        id == 78 ? sourceGrant(image: 78, pixels: targetImage) : nil
+      })
+    }, .notSubmitted)
+    XCTAssertEqual(target.load(as: UInt8.self), 0xa5)
+
+    // A resolver proof from another client, context or epoch, or one naming a
+    // different local image, cannot borrow the destination lane's authority.
+    XCTAssertEqual(aliasWire.withUnsafeBytes {
+      surface.submit(buffer: $0, by: 5, resolveRead: { id in
+        id == 78 ? sourceGrant(image: 78, client: 6, pixels: sourceImage) : nil
+      })
+    }, .notSubmitted)
+    XCTAssertEqual(aliasWire.withUnsafeBytes {
+      surface.submit(buffer: $0, by: 5, resolveRead: { id in
+        id == 78 ? sourceGrant(image: 78, context: 45, pixels: sourceImage) : nil
+      })
+    }, .notSubmitted)
+    XCTAssertEqual(aliasWire.withUnsafeBytes {
+      surface.submit(buffer: $0, by: 5, resolveRead: { id in
+        id == 78 ? sourceGrant(image: 78, epoch: 8, pixels: sourceImage) : nil
+      })
+    }, .notSubmitted)
+    XCTAssertEqual(aliasWire.withUnsafeBytes {
+      surface.submit(buffer: $0, by: 5, resolveRead: { id in
+        id == 78 ? sourceGrant(image: 79, pixels: sourceImage) : nil
+      })
     }, .notSubmitted)
     XCTAssertEqual(target.load(as: UInt8.self), 0xa5)
   }
