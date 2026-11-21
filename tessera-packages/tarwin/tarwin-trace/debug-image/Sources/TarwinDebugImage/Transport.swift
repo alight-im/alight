@@ -31,6 +31,16 @@ public struct DebugTransport: ~Copyable {
     reader = PacketReader()
   }
 
+  /// Report the synchronous all-CPU stop that follows continue, step or a
+  /// breakpoint. The stub publishes the protocol stop reply only after the
+  /// session state proves that this event belongs to a machine the debugger
+  /// had resumed; after it, stopped-machine packets are honored again.
+  public mutating func machineStopped(send: (UInt8) -> Void) -> Bool {
+    guard connected, stop.stopEvent() else { return false }
+    finishSimpleReply(3, send)  // S05 stop reply
+    return true
+  }
+
   /// Consume one byte from the serial or network stream. The scratch callbacks
   /// must denote the same composition-owned 4,096-byte packet buffer for the
   /// whole connection; nothing is allocated or copied outside that buffer.
@@ -65,7 +75,7 @@ public struct DebugTransport: ~Copyable {
     case .packet:
       send(43)  // '+'
       let result = handleDebugPacket(
-        stop, reader.length, packetByte,
+        &stop, reader.length, packetByte,
         registerBytes: registerBytes,
         getRegisterByte: getRegisterByte,
         setRegisterByte: setRegisterByte,
