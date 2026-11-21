@@ -109,6 +109,7 @@ final class FirmwareInterruptDecodingTests: XCTestCase {
     tree.prop("interrupt-controller", [])
     tree.prop("#interrupt-cells", interruptCellsBE(1))
     tree.prop("phandle", interruptCellsBE(33))
+    tree.prop("riscv,ndev", interruptCellsBE(1024))
     tree.end()
     tree.begin("bus")
     tree.prop("compatible", Array("simple-bus\0".utf8))
@@ -139,6 +140,7 @@ final class FirmwareInterruptDecodingTests: XCTestCase {
     tree.prop("interrupt-controller", [])
     tree.prop("#interrupt-cells", interruptCellsBE(1))
     tree.prop("phandle", interruptCellsBE(33))
+    tree.prop("riscv,ndev", interruptCellsBE(1024))
     tree.end()
     tree.begin("device")
     tree.prop("compatible", Array("vendor,device\0".utf8))
@@ -232,6 +234,7 @@ final class FirmwareInterruptDecodingTests: XCTestCase {
     tree.prop("interrupt-controller", [])
     tree.prop("#interrupt-cells", interruptCellsBE(1))
     tree.prop("phandle", interruptCellsBE(33))
+    tree.prop("riscv,ndev", interruptCellsBE(1024))
     tree.end()
     tree.begin("device")
     tree.prop("compatible", Array("vendor,device\0".utf8))
@@ -304,6 +307,123 @@ final class FirmwareInterruptDecodingTests: XCTestCase {
     tree.prop("riscv,num-sources", interruptCellsBE(sources))
     tree.end()
     return tree
+  }
+
+  func testRiscvPlicSourceBeyondNdevIsMalformed() {
+    var tree = InterruptTree()
+    tree.root()
+    tree.begin("plic@a000000")
+    tree.prop("compatible", Array("riscv,plic0\0".utf8))
+    tree.prop("interrupt-controller", [])
+    tree.prop("#interrupt-cells", interruptCellsBE(1))
+    tree.prop("phandle", interruptCellsBE(33))
+    tree.prop("riscv,ndev", interruptCellsBE(10))
+    tree.end()
+    tree.begin("device")
+    tree.prop("compatible", Array("vendor,device\0".utf8))
+    tree.prop("interrupt-parent", interruptCellsBE(33))
+    tree.prop("interrupts", interruptCellsBE(11))
+    tree.end()
+    tree.end()
+    let (blob, nodes) = inventory(tree)
+    guard let device = nodes.last else { return XCTFail() }
+    XCTAssertEqual(
+      decodeFirmwareInterrupts(
+        blob, node: device, controllers: firmwareInterruptControllers(blob, nodes)!),
+      .malformed)
+  }
+
+  func testRiscvPlicNdevIsInclusiveAndMandatory() {
+    for missingNdev in [false, true] {
+      var tree = InterruptTree()
+      tree.root()
+      tree.begin("plic@a000000")
+      tree.prop("compatible", Array("riscv,plic0\0".utf8))
+      tree.prop("interrupt-controller", [])
+      tree.prop("#interrupt-cells", interruptCellsBE(1))
+      tree.prop("phandle", interruptCellsBE(33))
+      if !missingNdev { tree.prop("riscv,ndev", interruptCellsBE(10)) }
+      tree.end()
+      tree.begin("device")
+      tree.prop("compatible", Array("vendor,device\0".utf8))
+      tree.prop("interrupt-parent", interruptCellsBE(33))
+      tree.prop("interrupts", interruptCellsBE(10))
+      tree.end()
+      tree.end()
+      let (blob, nodes) = inventory(tree)
+      if missingNdev {
+        XCTAssertNil(firmwareInterruptControllers(blob, nodes))
+      } else {
+        guard let device = nodes.last else { return XCTFail() }
+        XCTAssertEqual(
+          decodeFirmwareInterrupts(
+            blob, node: device, controllers: firmwareInterruptControllers(blob, nodes)!),
+          .decoded([.riscvPlic(source: 10)]))
+      }
+    }
+  }
+
+  func testTwoCellTHeadPlicDecodesExplicitTriggerExactly() {
+    var tree = InterruptTree()
+    tree.root()
+    tree.begin("plic@a000000")
+    tree.prop("compatible", Array("thead,th1520-plic\0thead,c900-plic\0".utf8))
+    tree.prop("interrupt-controller", [])
+    tree.prop("#interrupt-cells", interruptCellsBE(2))
+    tree.prop("phandle", interruptCellsBE(33))
+    tree.prop("riscv,ndev", interruptCellsBE(32))
+    tree.end()
+    tree.begin("device")
+    tree.prop("compatible", Array("vendor,device\0".utf8))
+    tree.prop("interrupt-parent", interruptCellsBE(33))
+    tree.prop("interrupts", interruptCellsBE(9, 2, 32, 8))
+    tree.end()
+    tree.end()
+    let (blob, nodes) = inventory(tree)
+    guard let device = nodes.last else { return XCTFail() }
+    XCTAssertEqual(
+      decodeFirmwareInterrupts(
+        blob, node: device, controllers: firmwareInterruptControllers(blob, nodes)!),
+      .decoded([
+        .riscvPlicWithTrigger(source: 9, trigger: .highToLowEdge),
+        .riscvPlicWithTrigger(source: 32, trigger: .activeLowLevel),
+      ]))
+  }
+
+  func testPlicSpecifierWidthMustMatchItsBindingFamily() {
+    for (compatible, cells) in [
+      ("sifive,fu540-c000-plic\0sifive,plic-1.0.0\0", UInt32(2)),
+      ("thead,th1520-plic\0thead,c900-plic\0", UInt32(1)),
+    ] {
+      var tree = InterruptTree()
+      tree.root()
+      tree.begin("plic@a000000")
+      tree.prop("compatible", Array(compatible.utf8))
+      tree.prop("interrupt-controller", [])
+      tree.prop("#interrupt-cells", interruptCellsBE(cells))
+      tree.prop("phandle", interruptCellsBE(33))
+      tree.prop("riscv,ndev", interruptCellsBE(32))
+      tree.end()
+      tree.end()
+      let (blob, nodes) = inventory(tree)
+      XCTAssertNil(firmwareInterruptControllers(blob, nodes), compatible)
+    }
+  }
+
+  func testMalformedRiscvNdevRejectsWholeInventory() {
+    for ndev in [UInt32(0), UInt32(1025)] {
+      var tree = InterruptTree()
+      tree.root()
+      tree.begin("plic@a000000")
+      tree.prop("compatible", Array("riscv,plic0\0".utf8))
+      tree.prop("interrupt-controller", [])
+      tree.prop("#interrupt-cells", interruptCellsBE(1))
+      tree.prop("phandle", interruptCellsBE(33))
+      tree.prop("riscv,ndev", interruptCellsBE(ndev))
+      tree.end()
+      tree.end()
+      XCTAssertNil(firmwarePlatformNodes(tree.blob()), "ndev \(ndev)")
+    }
   }
 
   func testRiscvAplicDecodesExactSourceAndSenseWithinFirmwareCapacity() {
