@@ -27,10 +27,9 @@ private struct Machine {
   var breakpointKinds: [UInt64] = []
 }
 
-private func run(
-  _ text: String, _ machine: inout Machine, xml: [UInt8] = [], session: RemoteStop
+private func runBytes(
+  _ bytes: [UInt8], _ machine: inout Machine, xml: [UInt8] = [], session: RemoteStop
 ) -> (DebugPacketResult, [UInt8]) {
-  let bytes = packetBytes(text)
   var output: [UInt8] = []
   let result = handleDebugPacket(
     session, UInt64(bytes.count), { bytes[Int($0)] },
@@ -74,6 +73,12 @@ private func run(
     targetXmlByte: { index in index < xml.count ? xml[Int(index)] : nil },
     send: { output.append($0) })
   return (result, output)
+}
+
+private func run(
+  _ text: String, _ machine: inout Machine, xml: [UInt8] = [], session: RemoteStop
+) -> (DebugPacketResult, [UInt8]) {
+  runBytes(packetBytes(text), &machine, xml: xml, session: session)
 }
 
 private func stoppedSession() -> RemoteStop {
@@ -145,6 +150,20 @@ func remoteProtocolReadsWritesMemoryAndResumesWithoutPartialErrorReplies() {
   #expect(machine.memory[0x90] == 1 && machine.memory[0x91] == 0x37)
   result = run("M90,1:0x", &machine, session: session)
   #expect(unpack(result.1) == "E01" && machine.memory[0x90] == 1)
+
+  // X carries decoded binary bytes rather than hexadecimal text. Zero, '#' and
+  // '}' are ordinary memory contents at this layer because PacketReader has
+  // already unescaped the wire representation.
+  let xWrite = packetBytes("Xa0,3:") + [0, 35, 125]
+  result = runBytes(xWrite, &machine, session: session)
+  #expect(result.0 == .replied && unpack(result.1) == "OK")
+  #expect(machine.memory[0xa0] == 0 && machine.memory[0xa1] == 35 && machine.memory[0xa2] == 125)
+  result = runBytes(packetBytes("Xa0,2:") + [1], &machine, session: session)
+  #expect(unpack(result.1) == "E01")
+  #expect(machine.memory[0xa0] == 0)
+  result = runBytes(packetBytes("Xffff,1:") + [1], &machine, session: session)
+  #expect(unpack(result.1) == "E01")
+
   result = run("c", &machine, session: session)
   #expect(result.0 == .resumed && result.1.isEmpty && machine.continued)
   result = run("s", &machine, session: session)
