@@ -40,6 +40,7 @@ let objectTypeDefinitions = [
   ObjectTypeDefinition(code: 29, name: "Ring", disposition: "defined"),
   ObjectTypeDefinition(code: 30, name: "WorkInterval", disposition: "defined"),
   ObjectTypeDefinition(code: 31, name: "PerformanceSession", disposition: "defined"),
+  ObjectTypeDefinition(code: 32, name: "Fence", disposition: "defined"),
 ]
 
 struct ObjectRightDefinition: Equatable {
