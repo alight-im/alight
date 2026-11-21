@@ -45,6 +45,14 @@ import Testing
   #expect(words[0] == valid.stackTop)
   #expect(words[1] == 0)
   #expect(words[2] == 0)
+  #expect(words[3] == 0)
+
+  #expect(valid.writeMemoryTaggingControl(words, value: 1))
+  #expect(words[3] == 1)
+  #expect(valid.writeMemoryTaggingControl(words, value: 3))
+  #expect(words[3] == 3)
+  #expect(!valid.writeMemoryTaggingControl(words, value: 4))
+  #expect(words[3] == 3)
 
   // Every negative case mutates one architectural invariant and fails closed.
   #expect(

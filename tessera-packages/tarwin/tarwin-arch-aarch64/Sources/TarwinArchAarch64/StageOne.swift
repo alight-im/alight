@@ -7,6 +7,15 @@ import KCore
 // normal type and the only merger-tolerant encoding short of device memory.
 public let armCacheMair: UInt64 = 0x0000_0000_0444_00ff
 
+// MAIR index 4 is the architected normal tagged write-back memory type
+// (0xf0). It is programmed only by a composition that has proved FEAT_MTE2
+// machine-wide; before that proof the encoding is not a usable memory type.
+// Tag-capable user heap and kernel-heap leaves select this index rather than
+// inventing a second cache policy: tagging is memory-type evidence on aarch64,
+// not an ordering or cacheability policy shared with x64/rv64.
+public let armTaggedCacheMair: UInt64 = 0x0000_00f0_0444_00ff
+public let armTaggedMemoryAttrIndex: UInt64 = 4
+
 public func armCacheAttrIndex(_ policy: MemoryCachePolicy) -> UInt64 {
   switch policy {
   case .writeBack: return 0
@@ -35,6 +44,24 @@ public func armUserPage(_ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool) ->
   armUserPageCached(pa, write: write, execute: execute, lpa2: lpa2, cachePolicy: .writeBack)
 }
 
+/// A tagged-normal-write-back final-level user page. Tagged memory is exact:
+/// it is not a device, noncacheable or write-combining mapping, so the only
+/// valid base policy is write-back and the AttrIndx field is replaced with
+/// the tagged-memory index. This constructor performs no MTE feature proof;
+/// composition must require machine-wide FEAT_MTE2 before publishing it.
+public func armUserTaggedPage(_ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool) -> UInt64 {
+  let page = armUserPage(pa, write: write, execute: execute, lpa2: lpa2)
+  guard page != 0 else { return 0 }
+  return (page & ~(UInt64(7) << 2)) | (armTaggedMemoryAttrIndex << 2)
+}
+
+/// Whether a published leaf is a tagged-normal-memory translation. This is
+/// deliberately independent of cache-policy matching: index four has different
+/// tag-storage side effects and is never interchangeable with ordinary WB.
+public func armStageOneLeafIsTaggedMemory(_ leaf: UInt64) -> Bool {
+  leaf & 1 != 0 && (leaf >> 2) & 7 == armTaggedMemoryAttrIndex
+}
+
 /// Tarwin §13.2's 32 MiB level-two block granularity for the 16 KiB granule.
 /// A level-two block covers 2^11 final-level pages of 2^14 bytes.
 public let armBlock32MiBSize: UInt64 = 32 * 1024 * 1024
@@ -59,6 +86,17 @@ public func armKernelDirectMapBlock64GiB(_ pa: UInt64) -> UInt64 {
   return pa | 1 | 0x700 | (UInt64(1) << 53) | (UInt64(1) << 54)
 }
 
+/// Tagged-normal-write-back form of the privileged direct-map block. Kernel
+/// heap pages reached through this mapping can carry allocation tags as §14.3
+/// requires; the permissions remain privileged read-write/non-executable and
+/// composition may publish it only after machine-wide MTE proof and tagged
+/// MAIR/TCR programming.
+public func armKernelTaggedDirectMapBlock64GiB(_ pa: UInt64) -> UInt64 {
+  let block = armKernelDirectMapBlock64GiB(pa)
+  guard block != 0 else { return 0 }
+  return (block & ~(UInt64(7) << 2)) | (armTaggedMemoryAttrIndex << 2)
+}
+
 /// EL1&0 stage-1 level-two user block, 16 KiB granule, 48-bit output
 /// addresses. The permission, shareability, access-flag, non-global and MAIR
 /// fields are exactly those of a final-level page; only the descriptor type
@@ -80,6 +118,15 @@ public func armUserBlock32MiBCached(
 /// MAIR index 0 = normal WB form of armUserBlock32MiBCached.
 public func armUserBlock32MiB(_ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool) -> UInt64 {
   armUserBlock32MiBCached(pa, write: write, execute: execute, lpa2: lpa2, cachePolicy: .writeBack)
+}
+
+/// Tagged-normal-write-back form of the 32 MiB user block. Its permission,
+/// shareability and contiguity fields are exactly those of the ordinary WB
+/// block; only AttrIndx selects the tagged memory type.
+public func armUserTaggedBlock32MiB(_ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool) -> UInt64 {
+  let block = armUserBlock32MiB(pa, write: write, execute: execute, lpa2: lpa2)
+  guard block != 0 else { return 0 }
+  return (block & ~(UInt64(7) << 2)) | (armTaggedMemoryAttrIndex << 2)
 }
 
 /// Whether a published leaf carries exactly the MAIR index a policy requires.
