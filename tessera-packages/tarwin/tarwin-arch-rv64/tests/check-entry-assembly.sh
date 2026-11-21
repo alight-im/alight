@@ -26,6 +26,19 @@ for symbol in \
   tarwin_rv64_user_store8 \
   tarwin_rv64_user_store8_access \
   tarwin_rv64_user_store8_fixup \
+  tarwin_rv64_copyin \
+  tarwin_rv64_copyin_head_access \
+  tarwin_rv64_copyin_chunk_access \
+  tarwin_rv64_copyin_tail_access \
+  tarwin_rv64_copyin_byte_access \
+  tarwin_rv64_copyin_fixup \
+  tarwin_rv64_copyout \
+  tarwin_rv64_copyout_head_access \
+  tarwin_rv64_copyout_chunk_access \
+  tarwin_rv64_copyout_tail_access \
+  tarwin_rv64_copyout_byte_access \
+  tarwin_rv64_copyout_fixup \
+  tarwin_rv64_populate_user_copy_faults \
   tarwin_rv64_sfence_vma \
   tarwin_rv64_sinval_vma \
   tarwin_rv64_hfence_gvma \
@@ -204,6 +217,25 @@ if body.count('tarwin_rv64_bad_boot') < 7:
 tail = lines[satp + 2:]
 if any(l.startswith(('ld ', 'lw ', 'sd ', 'sw ')) for l in tail):
     raise SystemExit('secondary veneer loads or stores after the satp fence')
+PY
+# Bulk user copies keep sstatus.SUM bracketed around the whole copy and publish
+# fourteen exact fault-boundary addresses. Input-shape failure stays outside
+# the SUM bracket; only user-access labels may redirect to a fixup.
+python3 - "$root/Sources/TarwinArchRv64Asm/Entry.S" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+for name in ('copyin', 'copyout'):
+    start = text.index('tarwin_rv64_' + name + ':')
+    end = text.index('tarwin_rv64_' + ('copyout' if name == 'copyin' else 'populate_user_copy_faults') + ':', start)
+    body = text[start:end]
+    if body.count('csrs sstatus, t2') != 1:
+        raise SystemExit(name + ' does not set SUM exactly once')
+    if body.count('csrc sstatus, t2') != 2:
+        raise SystemExit(name + ' does not clear SUM on success and fault fixup')
+publisher = text[text.index('tarwin_rv64_populate_user_copy_faults:'):]
+publisher = publisher[:publisher.index('/* Translation and ordering primitives. */')]
+if publisher.count('sd t0,') != 14:
+    raise SystemExit('rv64 user-copy fault publisher does not write exactly fourteen words')
 PY
 
 echo "rv64 entry assembly: cross-assembled and link boundary checked"
