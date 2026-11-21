@@ -172,7 +172,7 @@ extension CertificateChainJSON {
   }
 }
 
-private func canonicalBase64Padding(_ bytes: UnsafeRawBufferPointer, _ range: Range<Int>) -> Int? {
+func canonicalBase64Padding(_ bytes: UnsafeRawBufferPointer, _ range: Range<Int>) -> Int? {
   let count = range.count
   guard count > 0, count & 3 == 0 else { return nil }
   var padding = 0

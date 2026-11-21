@@ -85,16 +85,20 @@ private func authenticationFeatureSet(_ features: [String]) -> [UInt8] {
 }
 
 private func withAuthenticationWorkspace<Result>(
-  byteCapacity: Int, _ body: (NativeImageAuthenticationWorkspace) -> Result
+  byteCapacity: Int, sizes: NativeImageAuthenticationBufferSizes? = nil,
+  rootCertificateBytesOverride: Int? = nil,
+  _ body: (NativeImageAuthenticationWorkspace) -> Result
 ) -> Result {
-  var message = [UInt8](repeating: 0, count: 512)
-  var edCertificate = [UInt8](repeating: 0, count: byteCapacity)
-  var mlCertificate = [UInt8](repeating: 0, count: byteCapacity)
-  var rootCertificate = [UInt8](repeating: 0, count: byteCapacity)
-  var edSubject = [UInt8](repeating: 0, count: byteCapacity)
-  var mlSubject = [UInt8](repeating: 0, count: byteCapacity)
-  var chainWorkA = [UInt8](repeating: 0, count: byteCapacity)
-  var chainWorkB = [UInt8](repeating: 0, count: byteCapacity)
+  var message = [UInt8](repeating: 0, count: sizes?.signingMessageBytes ?? 512)
+  var edCertificate = [UInt8](repeating: 0, count: sizes?.ed25519LeafCertificateBytes ?? byteCapacity)
+  var mlCertificate = [UInt8](repeating: 0, count: sizes?.mldsa65LeafCertificateBytes ?? byteCapacity)
+  var rootCertificate = [UInt8](
+    repeating: 0,
+    count: rootCertificateBytesOverride ?? sizes?.rootCertificateBytes ?? byteCapacity)
+  var edSubject = [UInt8](repeating: 0, count: sizes?.ed25519LeafSubjectBytes ?? byteCapacity)
+  var mlSubject = [UInt8](repeating: 0, count: sizes?.mldsa65LeafSubjectBytes ?? byteCapacity)
+  var chainWorkA = [UInt8](repeating: 0, count: sizes?.chainWorkBytes ?? byteCapacity)
+  var chainWorkB = [UInt8](repeating: 0, count: sizes?.chainWorkBytes ?? byteCapacity)
   var identityScratch = [BlakeCv](
     repeating: .init(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0), count: 54)
   var mldsaWork = [Int32](repeating: 0, count: 2048)
@@ -133,9 +137,19 @@ private func authenticatedClass(
   _ image: Data,
   at: Int64 = 1_795_243_200,
   revocationBytes: [UInt8] = authenticationRevocationWire(),
-  trustAnchorsRoot: Bool = true
+  trustAnchorsRoot: Bool = true,
+  rootCertificateBytesOverride: Int? = nil
 ) -> LoaderSignerClass? {
-  withAuthenticationWorkspace(byteCapacity: image.count) { workspace in
+  guard let sizes = image.withUnsafeBytes({ bytes in
+    inspectELF(
+      bytes, target: ElfMachine.aarch64, addressLimit: UInt64.max,
+      finalized: false, requiresEntry: true).flatMap {
+        nativeImageAuthenticationBufferSizes(bytes, image: $0)
+      }
+  }) else { return nil }
+  return withAuthenticationWorkspace(
+    byteCapacity: image.count, sizes: sizes,
+    rootCertificateBytesOverride: rootCertificateBytesOverride) { workspace in
     revocationBytes.withUnsafeBytes { revocationBuffer in
       guard let revocations = RevocationWireList(revocationBuffer) else { return nil }
       return image.withUnsafeBytes { bytes in
@@ -214,6 +228,20 @@ final class NativeImageAuthenticationTests: XCTestCase {
     XCTAssertNil(authenticatedClass(image, trustAnchorsRoot: false))
   }
 
+
+
+  func testExactAuthenticationStorageSizesAreSufficientAndRequired() throws {
+    let image = try signedKernelImage()
+    let sizes = try image.withUnsafeBytes { bytes in
+      let inspected = try XCTUnwrap(inspectELF(
+        bytes, target: ElfMachine.aarch64, addressLimit: UInt64.max,
+        finalized: false, requiresEntry: true))
+      return try XCTUnwrap(nativeImageAuthenticationBufferSizes(bytes, image: inspected))
+    }
+    XCTAssertEqual(authenticatedClass(image), .userPlatform)
+    XCTAssertNil(authenticatedClass(
+      image, rootCertificateBytesOverride: sizes.rootCertificateBytes - 1))
+  }
 
   func testRejectsOverlappingAuthenticationScratch() throws {
     let image = try signedKernelImage()
