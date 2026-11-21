@@ -85,12 +85,16 @@ public struct DriverBinding: Equatable, Sendable {
 }
 
 /// A Driver API version `YY.M` (section 19.1). The first version is 26.11;
-/// versions compare by recency (section 6.2 rule 4).
+/// earlier months are not versions at all, and versions compare by recency
+/// (section 6.2 rule 4). `year` is the two-digit YY component, so values
+/// outside 26...99 cannot be the manifest's exact version form.
 public struct DriverAPIVersion: Equatable, Comparable, Sendable {
   public let year: UInt16
   public let month: UInt16
   public init?(year: UInt16, month: UInt16) {
-    guard year >= 26, (1...12).contains(month) else { return nil }
+    guard (26...99).contains(year), (1...12).contains(month),
+      year != 26 || month >= 11
+    else { return nil }
     self.year = year
     self.month = month
   }
