@@ -36,6 +36,11 @@ struct DrillTcpOptions {
 struct DrillPacket {
   enum Direction { case inbound, outbound }
   let direction: Direction
+  /// Optional wire annotations in packetdrill's leading bracket form.
+  /// nil means the script did not constrain the field; inbound injection
+  /// uses the ordinary zero defaults.
+  let ipEcn: UInt8?
+  let ae: Bool?
   let flags: UInt8
   let sequence: UInt32
   let end: UInt32
@@ -64,6 +69,8 @@ enum DrillParse {
       case "R": out |= 4
       case "P": out |= 8
       case ".": out |= 16
+      case "E": out |= 0x40
+      case "W": out |= 0x80
       case "-": break
       default: return nil
       }
@@ -200,11 +207,29 @@ enum DrillParse {
       now = eventTime
       let actionText = parts.dropFirst().joined(separator: " ")
       if actionText.hasPrefix("<") || actionText.hasPrefix(">") {
-        guard parts.count >= 4 else { return nil }
+        var flagIndex = 2
+        var ipEcn: UInt8?
+        var ae: Bool?
+        if parts.count > 2, parts[2].hasPrefix("[") {
+          guard parts[2].hasSuffix("]") else { return nil }
+          for item in parts[2].dropFirst().dropLast().split(separator: ",") {
+            switch item {
+            case "not-ect": ipEcn = 0
+            case "ect1": ipEcn = 1
+            case "ect0": ipEcn = 2
+            case "ce": ipEcn = 3
+            case "ae": ae = true
+            default: return nil
+            }
+          }
+          flagIndex = 3
+        }
+        guard parts.count >= flagIndex + 2 else { return nil }
         let direction: DrillPacket.Direction = parts[1] == "<" ? .inbound : .outbound
-        guard let flags = flags(parts[2]), let seq = sequence(parts[3]) else { return nil }
+        guard let flags = flags(parts[flagIndex]), let seq = sequence(parts[flagIndex + 1])
+        else { return nil }
         var ack: UInt32?, window: UInt16?, packetOptions: DrillTcpOptions?
-        var i = 4
+        var i = flagIndex + 2
         while i < parts.count {
           if parts[i] == "ack", i + 1 < parts.count, let value = UInt32(parts[i + 1]) {
             ack = value
@@ -222,8 +247,9 @@ enum DrillParse {
           }
         }
         events.append(DrillEvent(time: eventTime, action: .packet(DrillPacket(
-          direction: direction, flags: flags, sequence: seq.start, end: seq.end,
-          payloadLength: seq.length, ack: ack, window: window, options: packetOptions))))
+          direction: direction, ipEcn: ipEcn, ae: ae, flags: flags, sequence: seq.start,
+          end: seq.end, payloadLength: seq.length, ack: ack, window: window,
+          options: packetOptions))))
       } else {
         let known = [
           "socket(", "connect(", "write(", "read(", "close(", "bind(", "listen(",
@@ -250,10 +276,12 @@ final class DrillHarness {
   private let localBase: UInt32 = 1000
   private let peerBase: UInt32 = 70
   private let timestampOffset: UInt32?
+  private let control: TcpControlLaw
   private(set) var failure: String?
 
-  init(timestampOffset: UInt32? = nil) {
+  init(timestampOffset: UInt32? = nil, control: TcpControlLaw = .cubic) {
     self.timestampOffset = timestampOffset
+    self.control = control
   }
 
   private func emit(_ bytes: [UInt8]) -> Bool {
@@ -286,7 +314,7 @@ final class DrillHarness {
     if text.hasPrefix("listen(") {
       listener = TcpListener(
         serverEntitled: true, local: [192, 0, 2, 2], port: 0x8144, interface: 1, epoch: 1,
-        backlog: 4, receiveBytes: 4096, control: .cubic)
+        backlog: 4, receiveBytes: 4096, control: control)
       if listener == nil { failure = failure ?? "listen fixture was rejected" }
       return
     }
@@ -296,7 +324,7 @@ final class DrillHarness {
         remotePort: 80, mtu: 1500)!
       connection = TcpConnection(
         path: path, initialSequence: localBase, receiveBytes: 4096, retries: 3,
-        timestampOffset: timestampOffset, control: .cubic)
+        timestampOffset: timestampOffset, control: control)
       guard connection?.connect(at: now, emit: emit) == true else {
         failure = failure ?? "connect did not emit"
         return
@@ -349,7 +377,7 @@ final class DrillHarness {
     let bytes = wire(
       peerBase + packet.sequence, [UInt8](repeating: 0, count: packet.payloadLength),
       flags: packet.flags, options: optionBytes, ack: ack,
-      window: packet.window ?? 4096)
+      window: packet.window ?? 4096, ae: packet.ae ?? false, ecn: packet.ipEcn ?? 0)
     guard let segment = tcpSegment(bytes) else {
       failure = failure ?? "harness generated an invalid inbound packet"
       return
@@ -404,6 +432,14 @@ final class DrillHarness {
     }
     guard actual.sequence &- localBase == packet.sequence else {
       failure = failure ?? "outbound seq \(actual.sequence &- localBase), expected \(packet.sequence)"
+      return
+    }
+    if let expectedEcn = packet.ipEcn, actual.ecn.rawValue != expectedEcn {
+      failure = failure ?? "outbound IP ECN \(actual.ecn.rawValue), expected \(expectedEcn)"
+      return
+    }
+    if let expectedAe = packet.ae, actual.ae != expectedAe {
+      failure = failure ?? "outbound AE \(actual.ae), expected \(expectedAe)"
       return
     }
     guard actual.payload.count == packet.payloadLength else {
@@ -729,6 +765,26 @@ final class PacketdrillTests: XCTestCase {
       return XCTFail("packetdrill invalid-ACK timestamp script did not parse")
     }
     XCTAssertNil(DrillHarness(timestampOffset: 0).run(script))
+  }
+
+
+  func testPacketdrillAccEcnNegotiatesAceAndMarksL4SData() {
+    let scriptText = """
+      // RFC 9768 AccECN does not exist in upstream packetdrill's flag
+      // vocabulary; the leading [ae]/[ect1] annotations are the harness's
+      // exact wire assertions for the AE bit and IP-ECN field.
+      0 socket(2, 1, 6) = 3
+      +0.001 connect(3, 16) = 0
+      +0.001 > [ae,not-ect] SEW 0:0(0) win 4096
+      +0.001 < [not-ect] SW. 0:0(0) ack 1 win 60000 <mss 1460,nop,nop,sackOK>
+      +0.001 > [ect1] W. 1:1(0) ack 1
+      +0.001 write(3, x, 100) = 100
+      +0.001 > [ae,ect1] PE. 1:101(100) ack 1
+      """
+    guard let script = DrillParse.script(scriptText) else {
+      return XCTFail("packetdrill AccECN script did not parse")
+    }
+    XCTAssertNil(DrillHarness(control: .prague).run(script))
   }
 
   func testPacketdrillParserRejectsMalformedSequence() {
