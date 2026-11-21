@@ -63,6 +63,47 @@ final class BalloonTests: XCTestCase {
     XCTAssertEqual(ledger.actual, 0)
   }
 
+  func testPagePoisonGatesDeflatedPageReuseUntilExplicitWrite() {
+    var ledger = VirtioBalloonLedger(mustTellHost: true, pagePoison: true)
+    guard
+      let inflate = ledger.submitInflate(physicalAddresses: [0x20_0000], publish: { _ in true }),
+      ledger.acknowledgeInflate(inflate),
+      let deflate = ledger.submitDeflate(physicalAddresses: [0x20_0000], publish: { _ in true }),
+      ledger.acknowledgeDeflate(deflate)
+    else { return XCTFail("balloon deflate setup failed") }
+
+    XCTAssertEqual(ledger.actual, 0)
+    XCTAssertFalse(ledger.mayUse(physicalAddress: 0x20_0000))
+    XCTAssertFalse(ledger.prepareDeflatedPageForReuse(physicalAddress: 0x21_0000, writePoison: { _ in true }))
+    var written: [UInt64] = []
+    XCTAssertFalse(
+      ledger.prepareDeflatedPageForReuse(physicalAddress: 0x20_0000, writePoison: { _ in false }))
+    XCTAssertTrue(
+      ledger.prepareDeflatedPageForReuse(physicalAddress: 0x20_0000, writePoison: { address in
+        written.append(address)
+        return true
+      }))
+    XCTAssertEqual(written, [0x20_0000])
+    XCTAssertTrue(ledger.mayUse(physicalAddress: 0x20_0000))
+  }
+
+  func testPagePoisonAllowsPreparedEarlyReuseWithoutMustTellHost() {
+    var ledger = VirtioBalloonLedger(mustTellHost: false, pagePoison: true)
+    guard
+      let inflate = ledger.submitInflate(physicalAddresses: [0x22_0000], publish: { _ in true }),
+      ledger.acknowledgeInflate(inflate),
+      let deflate = ledger.submitDeflate(physicalAddresses: [0x22_0000], publish: { _ in true })
+    else { return XCTFail("balloon deflate setup failed") }
+
+    XCTAssertFalse(ledger.mayUse(physicalAddress: 0x22_0000))
+    XCTAssertTrue(
+      ledger.prepareDeflatedPageForReuse(physicalAddress: 0x22_0000, writePoison: { _ in true }))
+    XCTAssertTrue(ledger.mayUse(physicalAddress: 0x22_0000))
+    XCTAssertTrue(ledger.acknowledgeDeflate(deflate))
+    XCTAssertTrue(ledger.mayUse(physicalAddress: 0x22_0000))
+    XCTAssertEqual(ledger.actual, 0)
+  }
+
   func testMalformedDuplicateAndBusyPagesNeverReachPublication() {
     var ledger = VirtioBalloonLedger(mustTellHost: true)
     guard
@@ -130,5 +171,175 @@ final class BalloonTests: XCTestCase {
     XCTAssertFalse(ledger.mayUse(physicalAddress: 0x9000))
     XCTAssertTrue(ledger.acknowledgeInflate(second))
     XCTAssertEqual(ledger.actual, 2)
+  }
+
+  func testPageReportingOwnershipAcknowledgementAndHighAddresses() {
+    var ledger = VirtioBalloonLedger(mustTellHost: true, pageReporting: true)
+    let high = UInt64(1) << 38
+    var published = 0
+
+    guard
+      let report = ledger.submitPageReport(
+        physicalAddresses: [0xa000, high],
+        publish: { submission in
+          published += 1
+          XCTAssertEqual(submission.physicalAddresses, [0xa000, high])
+          XCTAssertEqual(submission.byteCount, 8192)
+          return true
+        })
+    else { return XCTFail("valid page report was rejected") }
+
+    XCTAssertEqual(published, 1)
+    XCTAssertEqual(ledger.actual, 0)
+    XCTAssertFalse(ledger.mayUse(physicalAddress: 0xa000))
+    XCTAssertFalse(ledger.mayUse(physicalAddress: high))
+    XCTAssertFalse(ledger.acknowledgeDeflate(report))
+    XCTAssertTrue(ledger.acknowledgePageReport(report))
+    XCTAssertFalse(ledger.acknowledgePageReport(report))
+    XCTAssertTrue(ledger.mayUse(physicalAddress: 0xa000))
+    XCTAssertTrue(ledger.mayUse(physicalAddress: high))
+    XCTAssertEqual(ledger.actual, 0)
+  }
+
+  func testPageReportingRequiresFeatureAndExactUntrackedPages() {
+    var disabled = VirtioBalloonLedger(mustTellHost: true)
+    var invoked = false
+    XCTAssertNil(
+      disabled.submitPageReport(physicalAddresses: [0xb000], publish: { _ in
+        invoked = true
+        return true
+      }))
+    XCTAssertFalse(invoked)
+
+    var ledger = VirtioBalloonLedger(mustTellHost: true, pageReporting: true)
+    guard
+      let inflate = ledger.submitInflate(physicalAddresses: [0xc000], publish: { _ in true }),
+      ledger.acknowledgeInflate(inflate)
+    else { return XCTFail("inflate setup failed") }
+
+    for addresses in [
+      [UInt64](),
+      [0xc000],
+      [0xd001],
+      [0xd000, 0xd000],
+    ] {
+      invoked = false
+      XCTAssertNil(
+        ledger.submitPageReport(physicalAddresses: addresses, publish: { _ in
+          invoked = true
+          return true
+        }))
+      XCTAssertFalse(invoked)
+    }
+    XCTAssertEqual(ledger.actual, 1)
+    XCTAssertFalse(ledger.mayUse(physicalAddress: 0xc000))
+  }
+
+  func testFailedPageReportPublicationRollsBackOwnership() {
+    var ledger = VirtioBalloonLedger(mustTellHost: true, pageReporting: true)
+    var failedOperation: VirtioBalloonOperation?
+    XCTAssertNil(
+      ledger.submitPageReport(physicalAddresses: [0xe000], publish: { submission in
+        failedOperation = submission.operation
+        return false
+      }))
+    XCTAssertTrue(ledger.mayUse(physicalAddress: 0xe000))
+    if let failedOperation { XCTAssertFalse(ledger.acknowledgePageReport(failedOperation)) }
+    XCTAssertNotNil(ledger.submitPageReport(physicalAddresses: [0xe000], publish: { _ in true }))
+  }
+
+  func testPagePoisonRequiresPreparationBeforeReportPublication() {
+    var ledger = VirtioBalloonLedger(mustTellHost: true, pageReporting: true, pagePoison: true)
+    var published = false
+    XCTAssertNil(
+      ledger.submitPageReport(physicalAddresses: [0xf000], publish: { _ in
+        published = true
+        return true
+      }))
+    XCTAssertFalse(published)
+
+    var prepared: [UInt64] = []
+    guard
+      let report = ledger.submitPageReport(
+        physicalAddresses: [0xf000, 0x10_0000],
+        prepareForReport: { address in
+          XCTAssertFalse(published)
+          prepared.append(address)
+          return true
+        },
+        publish: { _ in
+          published = true
+          return true
+        })
+    else { return XCTFail("poisoned report with preparation was rejected") }
+    XCTAssertEqual(prepared, [0xf000, 0x10_0000])
+    XCTAssertTrue(published)
+    XCTAssertTrue(ledger.acknowledgePageReport(report))
+
+    published = false
+    XCTAssertNil(
+      ledger.submitPageReport(
+        physicalAddresses: [0x11_0000],
+        prepareForReport: { _ in false },
+        publish: { _ in
+          published = true
+          return true
+        }))
+    XCTAssertFalse(published)
+    XCTAssertTrue(ledger.mayUse(physicalAddress: 0x11_0000))
+  }
+
+  /// A report-batch validation touches only its own pages. Cost must not grow
+  /// with unrelated balloon ownership: the ledger is consulted on memory
+  /// pressure and can sit beside a large ballooned population.
+  func testPageReportValidationBenchmarkAtBalloonScale() {
+    func populated(_ count: Int) -> VirtioBalloonLedger {
+      var ledger = VirtioBalloonLedger(mustTellHost: true, pageReporting: true)
+      for index in 0..<count {
+        let address = UInt64(0x10_0000 + index * 0x1000)
+        guard
+          let operation = ledger.submitInflate(physicalAddresses: [address], publish: { _ in true }),
+          ledger.acknowledgeInflate(operation)
+        else {
+          XCTFail("benchmark balloon population was rejected")
+          return ledger
+        }
+      }
+      return ledger
+    }
+    func measure(_ input: VirtioBalloonLedger, iterations: Int) -> UInt64 {
+      var ledger = input
+      var completed = 0
+      let reportPages = (0..<16).map { UInt64(0x1000_0000 + $0 * 0x1000) }
+      let start = Self.nanoseconds()
+      for _ in 0..<iterations {
+        guard
+          let operation = ledger.submitPageReport(physicalAddresses: reportPages, publish: { _ in true }),
+          ledger.acknowledgePageReport(operation)
+        else {
+          XCTFail("benchmark report cycle was rejected")
+          return 0
+        }
+        completed += 1
+      }
+      let elapsed = Self.nanoseconds() - start
+      XCTAssertEqual(completed, iterations)
+      return elapsed
+    }
+
+    let iterations = 2_048
+    let small = measure(populated(512), iterations: iterations)
+    let large = measure(populated(4096), iterations: iterations)
+    print(
+      "virtio-balloon report validation benchmark: \(small) ns small, \(large) ns large for \(iterations) cycles")
+    XCTAssertLessThanOrEqual(
+      large, small * 3 + 1_000_000,
+      "page-report validation cost grew toward a scan of unrelated balloon pages")
+  }
+
+  private static func nanoseconds() -> UInt64 {
+    var timespec = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &timespec)
+    return UInt64(timespec.tv_sec) * 1_000_000_000 + UInt64(timespec.tv_nsec)
   }
 }
