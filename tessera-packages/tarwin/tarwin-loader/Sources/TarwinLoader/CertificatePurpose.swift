@@ -1,8 +1,8 @@
-private let purposeBasicConstraints: [UInt8] = [0x55, 0x1d, 0x13]
-private let purposeKeyUsage: [UInt8] = [0x55, 0x1d, 0x0f]
-private let purposeExtendedKeyUsage: [UInt8] = [0x55, 0x1d, 0x25]
-private let purposeCodeSigning: [UInt8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03]
-private let purposeAnyExtendedKeyUsage: [UInt8] = [0x55, 0x1d, 0x25, 0x00]
+private let purposeBasicConstraints = DERFixedBytes(count: 3, bytes: (0x55, 0x1d, 0x13, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00))
+private let purposeKeyUsage = DERFixedBytes(count: 3, bytes: (0x55, 0x1d, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00))
+private let purposeExtendedKeyUsage = DERFixedBytes(count: 3, bytes: (0x55, 0x1d, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00))
+private let purposeCodeSigning = DERFixedBytes(count: 8, bytes: (0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03, 0x00, 0x00, 0x00))
+private let purposeAnyExtendedKeyUsage = DERFixedBytes(count: 4, bytes: (0x55, 0x1d, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00))
 
 private func purposeElement(
   _ bytes: UnsafeRawBufferPointer, at pos: Int, end: Int
@@ -20,10 +20,8 @@ private func purposeExact(_ bytes: UnsafeRawBufferPointer, _ range: Range<Int>) 
   return element
 }
 
-private func purposeOID(_ bytes: UnsafeRawBufferPointer, _ range: Range<Int>, _ oid: [UInt8]) -> Bool {
-  guard range.count == oid.count else { return false }
-  for i in oid.indices where bytes[range.lowerBound + i] != oid[i] { return false }
-  return true
+private func purposeOID(_ bytes: UnsafeRawBufferPointer, _ range: Range<Int>, _ oid: DERFixedBytes) -> Bool {
+  derFixedBytesEqual(bytes, range, oid)
 }
 
 private func purposeSame(_ bytes: UnsafeRawBufferPointer, _ left: Range<Int>, _ right: Range<Int>) -> Bool {
