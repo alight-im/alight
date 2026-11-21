@@ -112,3 +112,20 @@ drain failure and reset positions; the oracle requires exact pin ownership,
 drain-before-release behavior and fail-closed poisoning. This is portable CI
 fuzzing evidence, not continuous watchdog-protected deployment coverage. No
 QTest device-model run or MosaicDisplay integration is claimed here.
+
+### virtio-balloon page ownership
+
+`Balloon.swift` implements the traditional memory balloon's driver-side page
+ledger (device 5): physical addresses are validated as exact 4 KiB virtio PFNs,
+encoded as little-endian output arrays, and tracked through inflate, ballooned
+and deflate ownership. Duplicate, unaligned, overflowing, unknown or still-busy
+pages are rejected before publication; a failed atomic queue publication rolls
+the ledger back. Inflate acknowledgement is exact-operation evidence and is
+required before deflation. With MUST_TELL_HOST a deflating page remains
+unusable until its exact deflate acknowledgement; without it the page becomes
+usable at publication as the virtio specification permits. `actual` changes
+only on acknowledgement and outstanding inflates count against the UInt32 wire
+ceiling before submission. The split-ring publication, DMA pinning, config
+`num_pages` policy, page poisoning, statistics, free-page hinting/reporting and
+the memory manager's page selection remain integration obligations; no QTest
+or reset-interaction evidence is claimed for this ledger yet.
