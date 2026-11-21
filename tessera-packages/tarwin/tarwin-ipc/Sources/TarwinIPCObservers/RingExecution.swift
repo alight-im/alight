@@ -182,7 +182,7 @@ public struct CorePortRingWork<Backend: PortRingBackend & PortNotifications & ~C
       let mode: SignalWaitMode
       switch wait.options {
       case .once: mode = .once
-      case .repeat: mode = .level
+      case .repeat: mode = .repeating
       case .edge: mode = .edge
       }
       let result = backend.waitSignal(
