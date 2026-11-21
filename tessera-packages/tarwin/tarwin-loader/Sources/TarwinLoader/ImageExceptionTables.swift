@@ -380,7 +380,8 @@ private func executableLoadContains(
 /// treated as opaque. `encoding` sizes `DW_CFA_set_loc` addresses.
 private func validCFIStream(
   _ file: UnsafeRawBufferPointer, at: Int, end: Int, encoding: UInt8,
-  factor: UInt64 = 1, limit: UInt64? = nil
+  factor: UInt64 = 1, limit: UInt64? = nil, sectionStart: Int = 0,
+  imageAddress: UInt64 = 0, functionStart: UInt64? = nil
 ) -> Bool {
   var pos = at
   var location = UInt64(0)
@@ -422,8 +423,33 @@ private func validCFIStream(
     return false
   }
   func address() -> Bool {
-    if let size = ehFixedSize(encoding) { return bytes(size) }
-    return uleb()
+    guard let decoded = decodeEHValue(
+      encoding, at: pos, end: end, sectionStart: sectionStart,
+      imageAddress: imageAddress, file: file)
+    else { return false }
+    if encoding & 0x80 == 0, let start = functionStart {
+      let application = encoding & 0x70
+      var target: UInt64?
+      if application == 0x00 {
+        target = decoded.value
+      } else if application == 0x10 {
+        let fieldMemory = imageAddress + UInt64(decoded.start - sectionStart)
+        target = fieldMemory &+ decoded.value
+      }
+      if let target {
+        // DW_CFA_set_loc replaces the row location rather than advancing it.
+        // When the format fixes the application base, exactness at every
+        // instruction includes proving that the replacement still names the
+        // same function extent. Implementation-defined bases carry no such
+        // proof in the image and remain structurally decoded only.
+        guard target >= start, let limit else { return false }
+        let displacement = target - start
+        guard displacement <= limit else { return false }
+        location = displacement
+      }
+    }
+    pos = decoded.next
+    return true
   }
   while pos < end {
     let opcode = file[pos]
@@ -649,7 +675,9 @@ public func inspectImageExceptionTables(
             }
             instructions = dataStart + Int(augBytes)
           }
-          guard validCFIStream(file, at: instructions, end: recordEnd, encoding: fdeEncoding),
+          guard validCFIStream(
+            file, at: instructions, end: recordEnd, encoding: fdeEncoding,
+            sectionStart: section.fileRange.lowerBound, imageAddress: section.imageAddress),
             cieCount < capacity,
             scratchIndexesFit(
               fdeCount: fdeCount, cieCount: cieCount + 1, totalBytes: scratchIndexBytes)
@@ -679,17 +707,19 @@ public func inspectImageExceptionTables(
               imageAddress: section.imageAddress, file: file),
             range.next <= recordEnd
           else { return nil }
+          var functionStart: UInt64?
           if cie.encoding & 0x80 == 0 {
             let application = cie.encoding & 0x70
-            var target: UInt64?
             if application == 0x00 {
-              target = location.value
+              functionStart = location.value
             } else if application == 0x10 {
               let fieldMemory = section.imageAddress
                 + UInt64(location.start - section.fileRange.lowerBound)
-              target = fieldMemory &+ location.value
+              functionStart = fieldMemory &+ location.value
             }
-            if let target, !executableLoadContains(image, file: file, rva: target) {
+            if let target = functionStart,
+              !executableLoadContains(image, file: file, rva: target)
+            {
               return nil
             }
           }
@@ -820,7 +850,9 @@ public func inspectImageExceptionTables(
           }
           guard validCFIStream(
             file, at: instructions, end: recordEnd, encoding: cie.encoding,
-            factor: cie.factor == 0 ? 1 : cie.factor, limit: range.value)
+            factor: cie.factor == 0 ? 1 : cie.factor, limit: range.value,
+            sectionStart: section.fileRange.lowerBound, imageAddress: section.imageAddress,
+            functionStart: functionStart)
           else { return nil }
         }
         at += 4 + length
