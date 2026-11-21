@@ -85,19 +85,36 @@ public func writeFilesystemVolumeKeyContext(
 /// used in its derivation. The wrapper is the mount-time enforcement point:
 /// handing the object to a different partition, geometry or key epoch would
 /// silently decrypt with the wrong key, so only an exact identity can use it.
-public struct FilesystemVolumeKey {
-  private let object: KernelKey
+public struct FilesystemVolumeKey: ~Copyable {
+  private var object: KernelKey
   public let identity: FilesystemVolumeIdentity
 
-  init(object: KernelKey, identity: FilesystemVolumeIdentity) {
+  init(object: consuming KernelKey, identity: FilesystemVolumeIdentity) {
     self.object = object
     self.identity = identity
   }
 
-  /// Return the nonexportable object only for the exact trusted mount identity
-  /// it was derived for. No weaker or prefix comparison exists.
-  public func object(forMount mountIdentity: FilesystemVolumeIdentity) -> KernelKey? {
-    mountIdentity == identity ? object : nil
+  /// The kernel object's identity. This is not the backend reference and
+  /// carrying it to another object grants no operation authority.
+  public var objectID: UInt64 { object.id }
+
+  /// Run one trusted backend operation only when the trusted mount identity
+  /// is exactly the identity whose bits derived this key. The non-copyable
+  /// object itself never leaves the wrapper; the backend receives only its
+  /// opaque reference and the caller receives only the operation result.
+  public func operate<Result>(
+    forMount mountIdentity: FilesystemVolumeIdentity,
+    _ operation: (UInt64) -> Result?
+  ) -> Result? {
+    guard mountIdentity == identity else { return nil }
+    return object.operate(operation)
+  }
+
+  /// Retire the unique key object owned by this wrapper. As with `KernelKey`,
+  /// false reports uncertain backend zeroization but never leaves the object
+  /// usable.
+  public mutating func retireKey(zeroizeReference: (UInt64) -> Bool) -> Bool {
+    object.retire(zeroizeReference: zeroizeReference)
   }
 
   /// Encode one partition-relative sector index as the 128-bit little-endian
@@ -142,7 +159,7 @@ public func filesystemXTSTweak(
 /// key after unsealing, or an unlocked per-user key; an existing filesystem
 /// key is never a derivation parent. The context is erased before return.
 public func deriveFilesystemVolumeKey(
-  parent: KernelKey,
+  parent: borrowing KernelKey,
   identity: FilesystemVolumeIdentity,
   objectID: UInt64,
   contextStorage: UnsafeMutableRawBufferPointer,
