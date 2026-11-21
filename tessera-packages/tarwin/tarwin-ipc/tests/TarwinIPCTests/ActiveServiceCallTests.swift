@@ -231,6 +231,60 @@ final class ActiveServiceCallTests: XCTestCase {
     XCTAssertEqual(fixture.areaSizes[0].bytes, 0)
   }
 
+  func testLateReplyDoesNotStealDeadlineVictim() {
+    let fixture = ActiveFixture()
+    var cpu = harness()
+    let storage = slots(capacity: 1)
+    defer { destroy(storage) }
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: storage)!
+    var call = makeCall(fixture: fixture, cpu: &cpu, transaction: 32, deadline: 5)
+    install(call, into: &active, service: fixture.service, transaction: 32)
+    call = nil
+
+    XCTAssertEqual(
+      active.reply(
+        service: fixture.service, transaction: 32, channel: fixture.pair, now: 5, cpu: &cpu,
+        message: wireReplyMessage(32), sender: &fixture.receiver, receiver: &fixture.sender,
+        invalidate: { _ in XCTFail() }), .rejected)
+    XCTAssertEqual(active.count, 1)
+    XCTAssertEqual(cpu.running, 1)
+    XCTAssertEqual(fixture.areaSizes[0].bytes, 0)
+    XCTAssertEqual(active.expireNext(now: 5, cpu: &cpu), .cancelled(transaction: 32))
+    XCTAssertEqual(active.count, 0)
+    XCTAssertEqual(cpu.running, 2)
+    XCTAssertEqual(
+      active.reply(
+        service: fixture.service, transaction: 32, channel: fixture.pair, now: 5, cpu: &cpu,
+        message: wireReplyMessage(32), sender: &fixture.receiver, receiver: &fixture.sender,
+        invalidate: { _ in XCTFail() }), .notFound)
+  }
+
+  func testLateReplyDoesNotStealPeerCloseVictim() {
+    let fixture = ActiveFixture()
+    var cpu = harness()
+    let storage = slots(capacity: 1)
+    defer { destroy(storage) }
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: storage)!
+    var call = makeCall(fixture: fixture, cpu: &cpu, transaction: 33)
+    install(call, into: &active, service: fixture.service, transaction: 33)
+    call = nil
+
+    fixture.pair.close(.b, retire: { _ in XCTFail() }, notify: { _ in })
+    XCTAssertEqual(
+      active.reply(
+        service: fixture.service, transaction: 33, channel: fixture.pair, now: 2, cpu: &cpu,
+        message: wireReplyMessage(33), sender: &fixture.receiver, receiver: &fixture.sender,
+        invalidate: { _ in XCTFail() }), .rejected)
+    XCTAssertEqual(active.count, 1)
+    XCTAssertEqual(cpu.running, 1)
+    XCTAssertEqual(fixture.areaSizes[0].bytes, 0)
+    XCTAssertEqual(
+      active.cancelNextOnPeerClose(endpoint: fixture.service.endpoint, now: 2, cpu: &cpu),
+      .cancelled(transaction: 33))
+    XCTAssertEqual(active.count, 0)
+    XCTAssertEqual(cpu.running, 2)
+  }
+
   func testPeerCloseAndServerExitCancelExactlyOnce() {
     let fixture = ActiveFixture()
     var cpu = harness()
