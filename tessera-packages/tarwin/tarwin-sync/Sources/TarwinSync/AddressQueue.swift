@@ -284,7 +284,10 @@ public struct AddressQueue: ~Copyable {
     var n: UInt32 = 0
     while i >= 0 && n < limit {
       let next = sleepers[i].next
-      if sleepers[i].key.same(key) {
+      // Object waits share this table for scheduling but are a distinct key
+      // space: a physical-address wake must never consume one merely because
+      // a koid numerically collides with a physical frame number.
+      if sleepers[i].key.same(key), sleepers[i].objectMask == 0 {
         ready(i, b, .woken, change)
         n += 1
       }
@@ -322,7 +325,7 @@ public struct AddressQueue: ~Copyable {
     var wakePreview: UInt32 = 0
     var movePreview: UInt32 = 0
     while scan >= 0, movePreview < move {
-      if sleepers[scan].key.same(from) {
+      if sleepers[scan].key.same(from), sleepers[scan].objectMask == 0 {
         if wakePreview < wake {
           wakePreview += 1
         } else {
@@ -339,7 +342,7 @@ public struct AddressQueue: ~Copyable {
     let last = buckets[a].last
     while i >= 0 && moved < move {
       let next = sleepers[i].next
-      if sleepers[i].key.same(from) {
+      if sleepers[i].key.same(from), sleepers[i].objectMask == 0 {
         let old = sleepers[i].owner
         // Priority inheritance through owner identifiers is defined only for
         // the 32-bit PI word. Requeueing must not manufacture a donation for

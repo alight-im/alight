@@ -855,4 +855,41 @@ final class KernelLockTests: XCTestCase {
     }
   }
 
+  func testPhysicalWakeAndRequeueDoNotTouchCollidingObjectWaiters() {
+    let colliding = WaitAddress(frame: 31, offset: 0)
+    let target = WaitAddress(frame: 32, offset: 0)
+    withAddressQueue { queue in
+      var readySlots: [Int] = []
+      let change: (AddressChange) -> Void = { event in
+        if case .ready(let ticket, _, _, _) = event { readySlots.append(ticket.slot) }
+      }
+      guard case .blocked(let objectTicket) = queue.armObject(
+        slot: 0, key: colliding, objectMask: 0x4, deadline: .max,
+        load: { 0 }, now: { 0 }, change: change)
+      else { return XCTFail("colliding object waiter did not block") }
+      guard case .blocked = queue.arm(
+        slot: 1, key: colliding, width: 4, expected: 5, deadline: .max,
+        load: { 5 }, now: { 0 }, change: change)
+      else { return XCTFail("colliding physical waiter did not block") }
+
+      XCTAssertEqual(queue.wake(colliding, count: 1, change: change), 1)
+      XCTAssertEqual(readySlots, [1])
+      XCTAssertTrue(queue.finish(objectTicket, reason: .cancelled, change: change))
+      readySlots.removeAll()
+
+      guard case .blocked(let rearmedObject) = queue.armObject(
+        slot: 0, key: colliding, objectMask: 0x4, deadline: .max,
+        load: { 0 }, now: { 0 }, change: change)
+      else { return XCTFail("object waiter did not rearm") }
+      let moved = queue.requeue(
+        from: colliding, wake: 1, to: target, move: 1, change: change)
+      XCTAssertEqual(moved?.woken, 0)
+      XCTAssertEqual(moved?.moved, 0)
+      XCTAssertEqual(readySlots, [])
+      XCTAssertEqual(queue.wakeObject(colliding, signals: 0x4, change: change), 1)
+      XCTAssertEqual(readySlots, [0])
+      XCTAssertFalse(queue.finish(rearmedObject, reason: .timeout, change: change))
+    }
+  }
+
 }
