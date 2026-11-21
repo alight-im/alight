@@ -23,7 +23,10 @@
   public func setX64TscCompare(_ target: UInt64?) -> Bool {
     disarm()
     guard let target else { return true }
-    guard target != .max else { return false }
+    // Zero is the architectural disarm encoding, not an armed immediate
+    // deadline. Every nonzero UInt64 value — including UInt64.max — is a
+    // representable TSC-deadline compare word.
+    guard target != 0 else { return false }
     deadline(target)
     return true
   }
