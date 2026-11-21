@@ -1175,55 +1175,55 @@ tarwin_imsic_write:
     csrs sstatus, t1
     ret
 
-/* MMIO: ordinary scalar accesses with a following fence. Device-memory page
-   attributes supply the architectural ordering domain. */
+/* MMIO scalar accesses carry the minimum architectural cross-domain fences:
+   an input access is ordered before dependent/following device input and
+   ordinary-memory reads, while prior ordinary-memory writes are ordered before
+   an output access. Device-memory attributes order accesses inside one device's
+   I/O domain; these directional fences are what connect that domain to normal
+   memory without paying a full-machine fence on every register access. */
 .globl tarwin_rv64_mmio_load8
 tarwin_rv64_mmio_load8:
     lbu a0, 0(a0)
-    fence io, io
+    fence i, ir
     ret
 .globl tarwin_rv64_mmio_load16
 tarwin_rv64_mmio_load16:
     lhu a0, 0(a0)
-    fence io, io
+    fence i, ir
     ret
 .globl tarwin_rv64_mmio_load32
 tarwin_rv64_mmio_load32:
     lwu a0, 0(a0)
-    fence io, io
+    fence i, ir
     ret
 .globl tarwin_rv64_mmio_load64
 tarwin_rv64_mmio_load64:
     ld a0, 0(a0)
-    fence io, io
+    fence i, ir
     ret
 .globl tarwin_rv64_mmio_store8
 tarwin_rv64_mmio_store8:
-    fence io, io
+    fence w, o
     sb a1, 0(a0)
-    fence io, io
     ret
 .globl tarwin_rv64_mmio_store16
 tarwin_rv64_mmio_store16:
-    fence io, io
+    fence w, o
     sh a1, 0(a0)
-    fence io, io
     ret
 .globl tarwin_rv64_mmio_store32
 tarwin_rv64_mmio_store32:
-    fence io, io
+    fence w, o
     sw a1, 0(a0)
-    fence io, io
     ret
 .globl tarwin_rv64_mmio_store64
 tarwin_rv64_mmio_store64:
-    fence io, io
+    fence w, o
     sd a1, 0(a0)
-    fence io, io
     ret
 .globl tarwin_rv64_mmio_order
 tarwin_rv64_mmio_order:
-    fence io, io
+    fence iorw, iorw
     ret
 
 .section .bss.tarwin_rv64_boot_stack,"aw",@nobits
