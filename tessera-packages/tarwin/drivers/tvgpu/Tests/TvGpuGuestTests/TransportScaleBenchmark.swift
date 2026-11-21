@@ -36,10 +36,10 @@ final class TvGpuTransportScaleBenchmarkTests: XCTestCase {
     let receiptMemory = UnsafeMutableRawBufferPointer(start: receiptPointer, count: receiptBytes)
     guard var guest = TvGpuGuestEndpoint.initialize(
       commandMemory: commandMemory, receiptMemory: receiptMemory,
-      commandCapacity: 64, receiptCapacity: 64),
+      negotiation: tvGpuTestNegotiation()!),
       var device = TvGpuDeviceEndpoint(
         openingCommandMemory: commandMemory, receiptMemory: receiptMemory,
-        commandCapacity: 64, receiptCapacity: 64)
+        negotiation: tvGpuTestNegotiation()!)
     else {
       XCTFail("valid paired transport rejected")
       return
@@ -88,6 +88,48 @@ final class TvGpuTransportScaleBenchmarkTests: XCTestCase {
       second, first * 3,
       "round-trip minimum batch cost grew from \(first) to \(second) ns over \(iterations) iterations")
     XCTAssertLessThan(perOperation, 200_000)
+  }
+
+  func testNegotiationCostDoesNotGrowAtScale() {
+    guard let capabilities = TvGpuParavirtualCapabilities(
+      device: 31, slotEpoch: 7, features: TvGpuParavirtualFeature.validMask,
+      maximumCommandCapacity: 65_536, maximumReceiptCapacity: 65_536)
+    else {
+      XCTFail("valid capability snapshot rejected")
+      return
+    }
+    let iterations = 4000
+    let batch = 500
+    var batchTimes: [UInt64] = []
+    var failures = 0
+    var evidence: UInt64 = 0
+    var start = Self.nanoseconds()
+    for iteration in 0..<iterations {
+      guard let negotiation = TvGpuQueueNegotiation.negotiate(
+        capabilities: capabilities, client: 5, context: 44, profileVersion: 1,
+        requestedFeatures: TvGpuParavirtualFeature.contextCounters,
+        commandCapacity: 64, receiptCapacity: 64)
+      else {
+        failures &+= 1
+        continue
+      }
+      evidence = evidence &+ negotiation.features &+ UInt64(negotiation.commandCapacity)
+      if (iteration + 1) % batch == 0 {
+        let end = Self.nanoseconds()
+        batchTimes.append(end - start)
+        start = end
+      }
+    }
+    XCTAssertEqual(failures, 0)
+    XCTAssertNotEqual(evidence, 0)
+    XCTAssertEqual(batchTimes.count, iterations / batch)
+    let half = batchTimes.count / 2
+    guard let first = batchTimes[..<half].min(), let second = batchTimes[half...].min()
+    else { return }
+    print("tvgpu queue negotiation batch times (ns per \(batch)): \(batchTimes)")
+    XCTAssertLessThanOrEqual(
+      second, first * 3,
+      "negotiation minimum batch cost grew from \(first) to \(second) ns over \(iterations) iterations")
   }
 
   func testQueueTeardownPollCostDoesNotGrowAtScale() {

@@ -44,10 +44,10 @@ final class TvGpuTransportTests: XCTestCase {
       memory(receiptBytes) { receiptMemory in
         guard var guest = TvGpuGuestEndpoint.initialize(
           commandMemory: commandMemory, receiptMemory: receiptMemory,
-          commandCapacity: 64, receiptCapacity: 64),
+          negotiation: tvGpuTestNegotiation()!),
           var device = TvGpuDeviceEndpoint(
             openingCommandMemory: commandMemory, receiptMemory: receiptMemory,
-            commandCapacity: 64, receiptCapacity: 64)
+            negotiation: tvGpuTestNegotiation()!)
         else {
           XCTFail("valid paired transport rejected")
           return
@@ -96,20 +96,18 @@ final class TvGpuTransportTests: XCTestCase {
     }
     memory(commandBytes) { commandMemory in
       memory(receiptBytes) { receiptMemory in
-        if case .some = TvGpuGuestEndpoint.initialize(
-          commandMemory: commandMemory, receiptMemory: receiptMemory,
-          commandCapacity: 3, receiptCapacity: 64)
-        { XCTFail("non-power-of-two command capacity accepted") }
-        if case .some = TvGpuGuestEndpoint.initialize(
-          commandMemory: commandMemory, receiptMemory: receiptMemory,
-          commandCapacity: 64, receiptCapacity: 32)
-        { XCTFail("undersized Ember receipt capacity accepted") }
+        XCTAssertNil(
+          tvGpuTestNegotiation(commandCapacity: 3),
+          "non-power-of-two command capacity negotiated")
+        XCTAssertNil(
+          tvGpuTestNegotiation(receiptCapacity: 32),
+          "undersized Ember receipt capacity negotiated")
         guard var device = TvGpuDeviceEndpoint.initialize(
           commandMemory: commandMemory, receiptMemory: receiptMemory,
-          commandCapacity: 64, receiptCapacity: 64),
+          negotiation: tvGpuTestNegotiation()!),
           var guest = TvGpuGuestEndpoint(
             openingCommandMemory: commandMemory, receiptMemory: receiptMemory,
-            commandCapacity: 64, receiptCapacity: 64)
+            negotiation: tvGpuTestNegotiation()!)
         else {
           XCTFail("valid paired transport rejected")
           return
@@ -139,10 +137,10 @@ final class TvGpuTransportTests: XCTestCase {
         start: base.advanced(by: commandBytes), count: receiptBytes)
       guard TvGpuGuestEndpoint.initialize(
         commandMemory: commands, receiptMemory: disjointReceipts,
-        commandCapacity: 64, receiptCapacity: 64) != nil,
+        negotiation: tvGpuTestNegotiation()!) != nil,
         TvGpuDeviceEndpoint(
           openingCommandMemory: commands, receiptMemory: disjointReceipts,
-          commandCapacity: 64, receiptCapacity: 64) != nil
+          negotiation: tvGpuTestNegotiation()!) != nil
       else {
         XCTFail("disjoint command/completion subranges rejected")
         return
@@ -155,15 +153,15 @@ final class TvGpuTransportTests: XCTestCase {
         start: base.advanced(by: commandBytes - 64), count: receiptBytes)
       if case .some = TvGpuGuestEndpoint.initialize(
         commandMemory: commands, receiptMemory: overlappingReceipts,
-        commandCapacity: 64, receiptCapacity: 64)
+        negotiation: tvGpuTestNegotiation()!)
       { XCTFail("overlapping initialized rings accepted") }
       if case .some = TvGpuDeviceEndpoint(
         openingCommandMemory: commands, receiptMemory: overlappingReceipts,
-        commandCapacity: 64, receiptCapacity: 64)
+        negotiation: tvGpuTestNegotiation()!)
       { XCTFail("overlapping opened rings accepted") }
       if case .some = TvGpuGuestEndpoint.initialize(
         commandMemory: commands, receiptMemory: commands,
-        commandCapacity: 64, receiptCapacity: 64)
+        negotiation: tvGpuTestNegotiation()!)
       { XCTFail("identical ring storage accepted") }
     }
   }
@@ -179,10 +177,10 @@ final class TvGpuTransportTests: XCTestCase {
       memory(receiptBytes) { receiptMemory in
         guard var guest = TvGpuGuestEndpoint.initialize(
           commandMemory: commandMemory, receiptMemory: receiptMemory,
-          commandCapacity: 64, receiptCapacity: 64),
+          negotiation: tvGpuTestNegotiation()!),
           var device = TvGpuDeviceEndpoint(
             openingCommandMemory: commandMemory, receiptMemory: receiptMemory,
-            commandCapacity: 64, receiptCapacity: 64),
+            negotiation: tvGpuTestNegotiation()!),
           let commandBase = commandMemory.baseAddress,
           let receiptBase = receiptMemory.baseAddress
         else {

@@ -54,7 +54,8 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
       completionScratch.count == TvGpuTransportLayout.receiptSlotBytes,
       commandScratch.baseAddress != nil, completionScratch.baseAddress != nil,
       !TvGpuSoftwareImage.overlaps(
-        UnsafeRawBufferPointer(commandScratch), UnsafeRawBufferPointer(completionScratch))
+        UnsafeRawBufferPointer(commandScratch), UnsafeRawBufferPointer(completionScratch)),
+      endpoint.negotiation.binds(grant: surface.grant)
     else { return nil }
     grant = surface.grant
     self.surface = consume surface

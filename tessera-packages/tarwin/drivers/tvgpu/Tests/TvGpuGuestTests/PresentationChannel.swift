@@ -25,10 +25,10 @@ final class TvGpuPresentationChannelTests: XCTestCase {
   ) {
     guard let guest = TvGpuGuestEndpoint.initialize(
       commandMemory: commandMemory, receiptMemory: receiptMemory,
-      commandCapacity: 64, receiptCapacity: 64),
+      negotiation: tvGpuTestNegotiation()!),
       var device = TvGpuDeviceEndpoint(
         openingCommandMemory: commandMemory, receiptMemory: receiptMemory,
-        commandCapacity: 64, receiptCapacity: 64)
+        negotiation: tvGpuTestNegotiation()!)
     else {
       XCTFail("valid paired transport rejected")
       return
@@ -101,10 +101,10 @@ final class TvGpuPresentationChannelTests: XCTestCase {
   ) {
     guard let guest = TvGpuGuestEndpoint.initialize(
       commandMemory: commandMemory, receiptMemory: receiptMemory,
-      commandCapacity: 64, receiptCapacity: 64),
+      negotiation: tvGpuTestNegotiation()!),
       var device = TvGpuDeviceEndpoint(
         openingCommandMemory: commandMemory, receiptMemory: receiptMemory,
-        commandCapacity: 64, receiptCapacity: 64)
+        negotiation: tvGpuTestNegotiation()!)
     else {
       XCTFail("valid paired transport rejected")
       return
@@ -165,7 +165,7 @@ final class TvGpuPresentationChannelTests: XCTestCase {
   ) {
     guard var guest = TvGpuGuestEndpoint.initialize(
       commandMemory: commandMemory, receiptMemory: receiptMemory,
-      commandCapacity: 64, receiptCapacity: 64)
+      negotiation: tvGpuTestNegotiation()!)
     else {
       XCTFail("valid transport rejected")
       return

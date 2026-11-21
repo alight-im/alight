@@ -24,7 +24,8 @@ public struct TvGpuPresentationChannel: ~Copyable {
   ) {
     guard commandScratch.count == TvGpuTransportLayout.commandSlotBytes,
       receiptScratch.count == TvGpuTransportLayout.receiptSlotBytes,
-      commandScratch.baseAddress != nil, receiptScratch.baseAddress != nil
+      commandScratch.baseAddress != nil, receiptScratch.baseAddress != nil,
+      endpoint.negotiation.binds(grant: grant)
     else { return nil }
     lane = MetalPresentationLane(grant)
     self.endpoint = endpoint
