@@ -17,6 +17,18 @@ public enum ArmTlbiOp: UInt8, Equatable, Sendable {
   case vmalle1is = 4
 }
 
+/// Width-validated stage-one operand construction. `armTlbiOperand` is the
+/// architectural field encoder and intentionally has no machine-width input;
+/// composition must use this wrapper so an eight-bit-ASID machine can never
+/// publish nonzero reserved upper ASID bits. Sixteen-bit machines accept the
+/// full UInt16 ASID space.
+public func armTlbiOperandForASIDWidth(
+  _ op: ArmTlbiOp, va: UInt64, asid: UInt16, asidBits: UInt8
+) -> UInt64? {
+  guard armASIDWidthValid(asidBits), armASIDValid(asid, bits: asidBits) else { return nil }
+  return armTlbiOperand(op, va: va, asid: asid)
+}
+
 /// Range forms of the same stage-one invalidation operations. They are
 /// optional FEAT_TLBIRANGE instructions; use requires the machine-wide
 /// `ArmOptionalProcessorFeatures.tlbiRange` intersection. The numeric values
@@ -175,7 +187,7 @@ public struct ArmTlbiInvalidationPlan: Sendable {
       }
     }
 
-    guard let operand = armTlbiOperand(singleOp, va: va, asid: asid) else { return nil }
+    guard let operand = armTlbiOperandForASIDWidth(singleOp, va: va, asid: asid, asidBits: asidBits) else { return nil }
     nextVirtualAddress = va + 16384
     return .single(operation: singleOp, virtualAddress: va, operand: operand)
   }
