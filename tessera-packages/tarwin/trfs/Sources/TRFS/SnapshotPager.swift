@@ -56,7 +56,14 @@ public struct TrfsSnapshotStore<M: TrfsMedia, F: TrfsSnapshotFrames>: TrfsPageSt
       guard
         volume.pointee.readPage(file, index: (offset + UInt64(n)) / 4096, in: root, into: part)
           == min(4096, Int(valid) - n)
-      else { return false }
+      else {
+        // A frame that cannot be published must not retain a prefix of the
+        // file pages already read into it. Scrub at the store boundary too;
+        // the pager's release path is a second line of erasure, not the only
+        // one.
+        for index in dst.indices { dst[index] = 0 }
+        return false
+      }
       n += 4096
     }
     return true
