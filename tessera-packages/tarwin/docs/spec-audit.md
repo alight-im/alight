@@ -605,17 +605,25 @@ The goals are measured by section 34.2; see §34.
 - Scheduler events: `tarwin-sched` raises every committed switch, wake-up
   and migration through `SchedulerMachine.schedulerEvent`
   (`tarwin-sched/Sources/TarwinSched/SchedulerEvents.swift:11`, TS-100); the
-  cases map one-to-one onto `ProbeSchedulerEvent`. No kernel composition
-  forwards them to a `ProbeHookPoint` or the `tarwin-trace` rings yet.
+  cases map one-to-one onto `ProbeSchedulerEvent`.
+  `KernelObserver.schedulerEvent`
+  (`tarwin-trace/observe/Sources/TarwinObserveSites/Sites.swift`) forwards
+  them to the scheduler hook point and the reporting CPU's trace ring.
 - Block and file events: `tarwin-block` raises every request that reached a
   driver and every accepted completion as a `BlockEvent`
   (`tarwin-block/Sources/TarwinBlock/Queue.swift`, `PortBlockQueue.swift`),
   and `trfs` raises file-system server requests and completions as an
   `FsEvent` (`trfs/Sources/TRFS/FsRingSession.swift`) and carries a kernel
   volume's block events through `TrfsBlockLink.observe` (ST-046). The fields
-  are those of `ProbeContext.block` and `ProbeContext.file`. No kernel
-  composition forwards them to a `ProbeHookPoint` or the `tarwin-trace`
-  rings yet.
+  are those of `ProbeContext.block` and `ProbeContext.file`. `KernelObserver.blockEvent` and `fileEvent` (same file) forward them to
+  the block and file hook points, and block events to the trace ring.
+- Observation points: `KernelObserver`
+  (`tarwin-trace/observe/Sources/TarwinObserve/Observer.swift`, OB-039) owns
+  the hook directory and the trace rings, registers the six kernel-wide
+  points and has one report function per §27.3 hook and §28.2 event.
+  **Gap:** no booted kernel image constructs it yet; the scheduler, block
+  and file sites are adapted, the system-call, page-fault, interrupt,
+  network, fence and audit paths do not call their report functions.
 - **Gap:** `tarwin-net`, `tarwin-syscall` and `tarwin-object` register no
   `ProbeHookPoint`, so §27.3's other hook types do not fire in a kernel
   path.
@@ -629,10 +637,16 @@ The goals are measured by section 34.2; see §34.
   `PanicCapture.swift`. §28.4 rule 3:
   `tarwin-trace/debug-image/Sources/TarwinDebugImage/KernelDump.swift`.
   §28.5: `tarwin-trace/debug-image/Sources/TarwinDebugImage/RemoteProtocol.swift`.
-- **Gap:** §28.2's kernel events ("context switches, wake-ups, interrupts,
-  system calls, page faults, block and network I/O, fence signals, power
-  state changes") are emitted by no package: only the exporter imports
-  `TarwinTrace`.
+- §28.2 shared rings: `tarwin-trace/Sources/TarwinTrace/RingMemory.swift`
+  (`KernelTraceRingLayout`, kernel side `KernelTraceRingMemory`, service side
+  `KernelTraceRingView`, all CPUs behind one gate `KernelTraceRings`; OB-037,
+  OB-038). Every §28.2 kernel event has an emit function on `KernelObserver`
+  (`tarwin-trace/observe/Sources/TarwinObserve/Observer.swift`); scheduler,
+  block and power events are adapted from their packages' own event types
+  (`TarwinObserveSites/Sites.swift`).
+- **Gap:** no booted kernel image constructs the observer and maps the ring
+  regions into a trace service; the interrupt, system-call, page-fault,
+  network and fence paths do not call their emit functions yet.
 
 ### §29 Updates and soft reboot — Gap
 

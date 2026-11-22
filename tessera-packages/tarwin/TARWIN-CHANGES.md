@@ -65,7 +65,11 @@ snapshot the complete bounded range before framing a reply, so unstable stopped-
 translation cannot produce torn packets or mixed evidence. Bounded fixed-size probe
 ring writes and source-bound Perfetto ring draining are tested in isolation. Live
 signed probe attachment, secure-element private-key operations, PMU delivery and
-measured hook overhead remain unverified.
+measured hook overhead remain unverified. The kernel's observation points are now one composition, `KernelObserver` in
+`tarwin-trace/observe`: it owns self-describing per-CPU trace ring regions shared with the trace
+service and the probe hook directory, and each kernel event is reported once to reach both the
+trace ring and the attached probe. Scheduler, block, file-system and power events are adapted from
+their packages' own event types.
 
 **Hypervisor interrupts:** Fixed nonallocating vGICv3 distributor/redistributor and ITS translation state now covers exact-affinity and deterministic 1-of-N SPI routing, per-CPU SGI/PPI state, LPI translation/acknowledgement/EOI and atomic ITS table transitions. x64 edge-triggered fixed and lowest-priority messages are decoded with reserved-field validation; APICv/AVIC posted-interrupt descriptors use the architectural vector map and outstanding-notification bit. Physical, broadcast, flat-logical and cluster-logical xAPIC destinations now select endpoints by architectural membership, including logical 0xff as the all-cluster broadcast; lowest-priority selection is verified under the controller lock, and hardware posting failure does not fall back through an uncertain ownership boundary. GICv3/ITS production routing remains composition work.
 
