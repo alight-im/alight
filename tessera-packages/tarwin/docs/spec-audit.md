@@ -313,6 +313,9 @@ The goals are measured by section 34.2; see §34.
   copy-on-write transfer from 16 KiB `ChannelTransfers.swift:51`.
 - §16.2: `tarwin-object/Sources/TarwinObject/EventEndpoints.swift`.
 - §16.3: `tarwin-ipc/Sources/TarwinIPCObservers/PortCalls.swift:9`.
+  A thread blocked on a port raises the threads working on that port's
+  asynchronous calls to its class (§12.2 rule 3) through
+  `tarwin-ipc/Sources/TarwinIPCChannels/PortCompletionWaits.swift` (IP-051).
 - §16.4: 128 bytes and 4 handles in registers `DirectServiceCall.swift:19`.
   A request queued from a CPU other than the parked server's wakes it through
   `tarwin-ipc/Sources/TarwinIPCChannels/ServiceParking.swift` (IP-049).
