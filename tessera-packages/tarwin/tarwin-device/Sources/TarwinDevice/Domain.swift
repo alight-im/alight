@@ -222,7 +222,7 @@ public struct SlotDomain: ~Copyable {
     for i in 0..<count {
       if entries[i].id == id {
         let peer = entries[i].peer != nil
-        let releasePin = { (token: UInt64) in
+        func releasePin(_ token: UInt64) -> Bool {
           releaseReservation(peer ? .peerConsent(token) : .memoryPin(token))
         }
         return retireEntry(i, detach, invalidate, drainAtcs, drainWrites, releasePin)
@@ -261,7 +261,7 @@ public struct SlotDomain: ~Copyable {
       let id = entries[i].id
       let buffer = entries[i].buffer
       let peer = entries[i].peer != nil
-      let releasePin = { (token: UInt64) in
+      func releasePin(_ token: UInt64) -> Bool {
         releaseReservation(peer ? .peerConsent(token) : .memoryPin(token))
       }
       guard retireEntry(i, detach, invalidate, drainAtcs, drainWrites, releasePin) else { return false }

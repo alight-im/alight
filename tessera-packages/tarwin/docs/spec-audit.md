@@ -33,8 +33,7 @@ terms listed in the entry.
 2. So no section is implemented in the sense of section 1.4 rule 3, and no
    milestone exit of section 36.2 has been met, including W0.
 3. The largest gaps by subject, each detailed below: the compiler-checked
-   context rules of section 8.1; ACPI namespace enumeration, the AMD and
-   RISC-V IOMMUs (section 19); the AMD SVM world switch, guest-time scaling
+   context rules of section 8.1; the AMD IOMMU (section 19); the AMD SVM world switch, guest-time scaling
    and the guest side (section 23); kernel hook sites for probes and trace
    events (sections 27, 28.2); updates and soft reboot (section 29); lockup
    detectors (section 30.2); NUMA and the allocator's CPU count (section 32).
@@ -319,20 +318,21 @@ The goals are measured by section 34.2; see §34.
 ### §19 Device access and the kernel side of DeviceKit — Partial
 
 - §19.1: hardware registry and unplug
-  `tarwin-device/Sources/TarwinDevice/HardwareRegistry.swift:42`. **Gap:**
-  "The kernel enumerates the firmware-described devices (ACPI namespace or
-  device tree)": the sources read fixed ACPI tables (`Mcfg.swift`,
-  `Dmar.swift`) and the device tree, and contain no AML interpreter, so no
-  ACPI namespace device is enumerated.
+  `tarwin-device/Sources/TarwinDevice/HardwareRegistry.swift:42`. ACPI namespace
+  enumeration by an AML interpreter checked against ACPICA
+  `AcpiDevices.swift` (`devices`), `AcpiNamespace.swift` (`load`) (DV-085,
+  DV-086); device tree `FirmwareMmio.swift`. **Gap:** no composition yet
+  feeds the ACPI inventory into the registry on a booted machine, and
+  `_PRT` interrupt routing is not interpreted.
 - §19.2: write filter `PciConfigWriteFilter.swift:13`; power and reset
   `PowerReset.swift:6`; firmware calls `FirmwareCall.swift:6`.
 - §19.3: cache policies `kcore/Sources/KCore/CachePolicy.swift:7`.
 - §19.4: random IOVA and invalidation before reuse
   `tarwin-device/Sources/TarwinDevice/Dma.swift:9`; peer DMA `PeerDma.swift:15`;
-  Intel VT-d tables. **Gaps:** AMD-Vi and the RISC-V IOMMU are named
-  only as policy cases
-  (`tarwin-security/Sources/TarwinSecurity/IommuSecurity.swift:9`, `:12`),
-  with no table or command code.
+  Intel VT-d tables. SMMUv3 `Smmuv3.swift`, RISC-V IOMMU `RiscvIommu.swift`.
+  **Gap:** AMD-Vi is named only as a policy case
+  (`tarwin-security/Sources/TarwinSecurity/IommuSecurity.swift:9`), with no
+  table or command code.
 - §19.5: see §37 A.4. §19.6: backoff
   `tarwin-device/Sources/TarwinDeviceKit/RestartBudget.swift:20`; replay
   `tarwin-block/Sources/TarwinBlock/PortBlockQueue.swift:131`. Gap: the
