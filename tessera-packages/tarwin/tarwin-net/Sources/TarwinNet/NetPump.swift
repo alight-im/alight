@@ -26,10 +26,14 @@ public struct NetEgress: Equatable {
   /// TSO superframe; zero for an ordinary packet. The transport keeps its
   /// own loss state MSS-granular — this field is only the interface action.
   public let tcpSegmentSize: UInt32
+  /// Opaque kernel packet metadata produced by a packet-filter mark verdict.
+  /// Zero means unmarked. The mark is kernel policy metadata, not wire bytes
+  /// or driver-ring offload state; tunnel handoff preserves it exactly.
+  public let packetMark: UInt64
 
   public init(
     connection: UInt64, bytes: [UInt8], notBefore: UInt64, flow: UInt64, background: Bool,
-    tcpSegmentSize: UInt32 = 0
+    tcpSegmentSize: UInt32 = 0, packetMark: UInt64 = 0
   ) {
     self.connection = connection
     self.bytes = bytes
@@ -37,6 +41,7 @@ public struct NetEgress: Equatable {
     self.flow = flow
     self.background = background
     self.tcpSegmentSize = tcpSegmentSize
+    self.packetMark = packetMark
   }
 }
 
@@ -2152,7 +2157,8 @@ public final class NetPump {
     initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
     accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
     publish: (NetEgress) -> Bool,
-    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)? = nil
+    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)? = nil,
+    inputFilter: ([UInt8]) -> Bool = { _ in true }
   ) -> Int {
     var count = 0
     while !loopbackQueue.isEmpty {
@@ -2160,6 +2166,10 @@ public final class NetPump {
       // at the tail and is picked up by this same loop when composition
       // routes it here — recursion bounded by the wire's own logic.
       let frame = loopbackQueue.removeFirst()
+      // Interface packet-filter hooks sit outside transport demux. A false
+      // verdict consumes the looped interface unit without feeding the wire
+      // chain; redirect side effects belong to the composition closure.
+      guard inputFilter(frame) else { continue }
       _ = inputWire(
         frame, interface: interface, epoch: epoch, mtu: mtu, at: now,
         permit: permit, initial: initial, initialForPath: initialForPath,

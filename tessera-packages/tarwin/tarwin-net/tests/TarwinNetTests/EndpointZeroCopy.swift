@@ -458,4 +458,21 @@ final class EndpointZeroCopyTests: XCTestCase {
     XCTAssertEqual(ctx.completions[0].result0, UInt64(payload.count))
     XCTAssertGreaterThan(ctx.copyInPayloadBytes, 0)
   }
+
+  func testFilteredEgressFallsBackToCopyMode() {
+    let ctx = ZeroCopyContext()
+    ctx.setup()
+    XCTAssertTrue(ctx.worker.attachPacketFilter(hookToken: 70, direction: .egress) { _ in .pass })
+    var provider = EndpointSyncCalls(ctx)
+    let handle = udpEndpoint(&provider, ctx)
+    let payload = [UInt8](repeating: 3, count: 600)
+    submitSendTo(&provider, ctx, handle: handle, payload: payload)
+
+    XCTAssertTrue(ctx.pins.isEmpty, "a packet-filtered interface cannot bypass policy with scatter")
+    ctx.worker.runPass(at: 1)
+    XCTAssertEqual(ctx.completions.count, 1)
+    XCTAssertEqual(ctx.completions[0].error, 0)
+    XCTAssertEqual(ctx.completions[0].result0, UInt64(payload.count))
+    XCTAssertGreaterThan(ctx.copyInPayloadBytes, 0)
+  }
 }

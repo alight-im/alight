@@ -230,9 +230,13 @@ ReuseAddress.
     preserving pacing/QoS metadata, fail-closed capture backpressure and
     decapsulated reinjection into ordinary input. The remaining VPN gap is
     syscall/ring serialization and multi-interface network-service routing
-    composition, not the kernel packet mechanism. Packet-filter probes are
-    the worker's permit hooks; the signed-probe implementation belongs to
-    section 27's probe package.
+    composition, not the kernel packet mechanism. Packet-filter composition
+    now exists as bounded ordered ingress/egress hook chains on the worker:
+    exact contiguous interface units, pass/drop/redirect/mark verdicts,
+    fail-closed redirect validation against live tunnel endpoints, preserved
+    packet-mark metadata, loopback coverage and zero-copy fallback when a
+    filter is attached. Probe verification, signatures, instruction budgets
+    and userspace attachment policy remain section 27/composition work.
 
 ## §21.4 Interfaces and drivers
 
