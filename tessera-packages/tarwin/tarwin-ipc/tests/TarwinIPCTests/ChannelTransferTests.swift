@@ -196,6 +196,39 @@ final class ChannelTransferTests: XCTestCase {
     XCTAssertEqual(fixture.provider.released, [1])
   }
 
+  /// Looking at the head of the queue takes nothing: neither a captured
+  /// message nor a copied one is consumed, released or reordered by it.
+  func testPeekingTheHeadLeavesCapturedAndCopiedMessagesQueued() {
+    let fixture = TransferFixture()
+    let byteCount = 16 * 1024
+    let source = alignedSource(byteCount)
+    for index in 0..<byteCount { source[index] = UInt8(truncatingIfNeeded: index * 5 + 1) }
+    let original = Array(UnsafeRawBufferPointer(source))
+    let address = UInt64(UInt(bitPattern: source.baseAddress!))
+    defer { source.deallocate() }
+    XCTAssertEqual(fixture.writeTransfer(address: address, byteCount: byteCount), .ok)
+    XCTAssertEqual(fixture.writeCopy([1, 2, 3, 4, 5]), .ok)
+
+    let header = UnsafeMutableRawBufferPointer.allocate(byteCount: 24, alignment: 8)
+    defer { header.deallocate() }
+    XCTAssertEqual(fixture.queue.peekPrefix(into: header, transfers: &fixture.provider), 24)
+    XCTAssertEqual(Array(header), Array(original.prefix(24)))
+    XCTAssertTrue(fixture.provider.released.isEmpty)
+    XCTAssertEqual(fixture.queue.usedBytes, byteCount + 5)
+
+    let first = fixture.readTransfer(byteCount)
+    XCTAssertEqual(first.0, .ok)
+    XCTAssertEqual(Array(first.1.prefix(first.2.bytes)), original)
+
+    // A message shorter than the window yields exactly its own bytes.
+    XCTAssertEqual(fixture.queue.peekPrefix(into: header, transfers: &fixture.provider), 5)
+    XCTAssertEqual(Array(header.prefix(5)), [1, 2, 3, 4, 5])
+    let second = fixture.readTransfer(5)
+    XCTAssertEqual(second.0, .ok)
+    XCTAssertEqual(Array(second.1.prefix(second.2.bytes)), [1, 2, 3, 4, 5])
+    XCTAssertNil(fixture.queue.peekPrefix(into: header, transfers: &fixture.provider))
+  }
+
   func testReceiverCloseReleasesEveryUnreadCaptureExactlyOnce() {
     let fixture = TransferFixture()
     let byteCount = 16 * 1024

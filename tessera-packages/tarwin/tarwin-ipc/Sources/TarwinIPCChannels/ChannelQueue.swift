@@ -328,6 +328,34 @@ public struct ChannelQueue: ~Copyable {
     return (.ok, true)
   }
 
+  /// Copy the leading bytes of the next message into `bytes` without
+  /// consuming it or touching its handles: at most `bytes.count`, fewer when
+  /// the message is shorter. Nil when nothing is readable or a copy-on-write
+  /// snapshot could not be read. A reader that was refused for size or handle
+  /// room uses this to learn whose message is at the head.
+  public mutating func peekPrefix<Transfers: ChannelPageTransfers & ~Copyable>(
+    into bytes: UnsafeMutableRawBufferPointer, transfers: inout Transfers
+  ) -> Int? {
+    guard let next = nextSize else { return nil }
+    let wanted = min(next.bytes, bytes.count)
+    guard wanted != 0 else { return 0 }
+    let token = transferSlots?[first] ?? 0
+    if token == 0 {
+      let leading = min(wanted, payload.count - readOffset)
+      bytes.baseAddress!.copyMemory(from: payload.baseAddress! + readOffset, byteCount: leading)
+      if leading != wanted {
+        (bytes.baseAddress! + leading).copyMemory(
+          from: payload.baseAddress!, byteCount: wanted - leading)
+      }
+    } else if !transfers.readCopyOnWrite(
+      token, byteCount: wanted,
+      into: UnsafeMutableRawBufferPointer(start: bytes.baseAddress, count: wanted))
+    {
+      return nil
+    }
+    return wanted
+  }
+
   private mutating func pop() {
     let n = lengths[first].bytes
     usedBytes -= n

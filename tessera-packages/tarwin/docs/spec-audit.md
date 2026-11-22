@@ -858,9 +858,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   direct switch, the donation and both size boundaries on QEMU machines.
   The asynchronous `Channel.call` system call is
   `tarwin-ipc/Sources/TarwinIPCObservers/AsyncChannelCalls.swift`, over the
-  submission path ring records use (IP-054). Gap: no system call reaches the
-  blocking call (`ActiveServiceCalls.submitTracked`, `QueuedServiceWaits`);
-  only the conformance guest composes it.
+  submission path ring records use (IP-054). The blocking form of the same
+  call is `tarwin-ipc/Sources/TarwinIPCObservers/BlockingChannelCalls.swift`
+  (a zero port word selects it; `ChannelCalls` registers both forms), over
+  `tarwin-ipc/Sources/TarwinIPCChannels/BlockingChannelCall.swift`, which
+  composes `ActiveServiceCalls.submitTracked`, `QueuedServiceWaits` and the
+  reply's two ways back (IP-056). Gap: no kernel composition implements
+  `BlockingChannelCallCaller` yet, and LibTessera has no wrapper for the
+  blocking form; host tests and the conformance guest are the only callers.
 - §16.5: `tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift:32`; the
   guest's `ipc.cancel` and `ipc.peer-death` cases run it on QEMU machines.
 

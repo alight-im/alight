@@ -290,6 +290,17 @@ public struct ChannelPair: ~Copyable {
       transfers: &transfers, validate: { _ in true }, notify: notify).0
   }
 
+  /// The leading bytes of the message at the head of `end`'s queue, left
+  /// queued with its handles. See `ChannelQueue.peekPrefix`.
+  public mutating func peekPrefix<Transfers: ChannelPageTransfers & ~Copyable>(
+    at end: ChannelEnd, into bytes: UnsafeMutableRawBufferPointer, transfers: inout Transfers
+  ) -> Int? {
+    switch end {
+    case .a: return toA.peekPrefix(into: bytes, transfers: &transfers)
+    case .b: return toB.peekPrefix(into: bytes, transfers: &transfers)
+    }
+  }
+
   /// Transfer-aware receive with an admission predicate. The service path uses
   /// this to leave ordinary channel input queued rather than consuming it as a
   /// malformed service request; a false admission result means no handle moved
