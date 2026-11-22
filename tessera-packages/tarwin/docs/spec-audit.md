@@ -413,7 +413,8 @@ The goals are measured by section 34.2; see §34.
   the kernel side owns: output protection (`OutputProtection.swift`),
   program admission (`Program.swift`), recovery and epochs
   (`Recovery.swift`), counter access, capture and debugging rules
-  (`Observability.swift`, GP-042).
+  (`Observability.swift`, GP-042), shared virtual addressing admission
+  and retirement order (`SharedVirtual.swift`, GP-043).
 - Gap: the donation and deadline paths run against a host scheduler
   observer, not blocked kernel threads on a target.
 - Evidence on a target: a mock VM only (coverage.md).
