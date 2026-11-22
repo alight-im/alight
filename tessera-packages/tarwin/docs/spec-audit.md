@@ -1747,6 +1747,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-trace/observe/Sources/TarwinObserve/Observer.swift`); scheduler,
   block and power events are adapted from their packages' own event types
   (`TarwinObserveSites/Sites.swift`).
+- §28.1 shared ring and writer: `tarwin-trace/Sources/TarwinTrace/LogMemory.swift`
+  (`KernelLogRingLayout`, service side `KernelLogRingView`, any-CPU writer
+  `KernelLog` with the one-compare disabled site, counted losses and the
+  panic log tail; OB-044, OB-045).
 - **Gap:** no booted kernel image constructs the observer and maps the ring
   regions into a trace service; the interrupt, page-fault,
   network and fence paths do not call their emit functions yet.
@@ -2109,6 +2113,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   kernel raises none (it halts; see §30).
 - Gap: `TARWIN-D0001` to `-D0003` appear almost only in the catalogue: the device
   paths do not yet call the report.
+- Reports from the detecting packages' own values, logged through
+  `KernelLog`: `tarwin-trace/observe/Sources/TarwinObserveSites/Diagnostics.swift`
+  (`DeviceDiagnostic` to `TARWIN-D0001`, `-D0002` with cause and `-D0003`;
+  `DispatchResult.terminateBadOrigin` to `TARWIN-S0001`; `PanicCause` to its
+  `TARWIN-P` code; OB-046). **Gap:** no booted image constructs a
+  `KernelLog`, so the trap path, the device restart path and the panic path
+  do not call these yet; `TARWIN-S0002` to `-S0010` and `-H0001` have no
+  adapter.
 - Read at 2464, **Gap:** this holds for every run-time code, not only the
   `D` ones. `TarwinDiagnosticReport` and `KernelLogProducer.report`
   (`tarwin-trace/Sources/TarwinTrace/DiagnosticReport.swift:33`, `:133`)
