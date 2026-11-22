@@ -33,10 +33,14 @@ public struct X64MMIOAccess {
   /// (read), 1 (write), 2 (instruction fetch) and 6 (linear address valid).
   /// The exact instruction length must be the length reported by the hardware;
   /// accepting a prefix would let trailing bytes become a second instruction.
+  /// SVM reports no length for a nested page fault (nRIP is defined only for
+  /// instruction intercepts), so its caller passes `nil`: the length is then
+  /// the decoded length, bounded by the bytes the VMCB's decode assist holds
+  /// (`fetch` returns nil past them), and `instructionLength` reports it.
   public init?(
     qualification: UInt64,
     guestPhysicalAddress: UInt64,
-    instructionLength: UInt64,
+    instructionLength reportedLength: UInt64?,
     longMode: Bool,
     defaultOperand16: Bool,
     readGPR: (UInt64) -> UInt64,
@@ -48,7 +52,7 @@ public struct X64MMIOAccess {
     guard readFault != writeFault,
       qualification & 4 == 0,
       qualification & (1 << 6) != 0,
-      instructionLength != 0, instructionLength <= 15
+      reportedLength.map({ $0 != 0 && $0 <= 15 }) ?? true
     else { return nil }
 
     var byteOffset = 0
@@ -249,6 +253,7 @@ public struct X64MMIOAccess {
       immediate = value
     }
 
+    let instructionLength = reportedLength ?? UInt64(byteOffset)
     guard byteOffset == Int(instructionLength) else { return nil }
     width = accessWidth
     guard width == 1 || width == 2 || width == 4 || width == 8,

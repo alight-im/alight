@@ -334,10 +334,14 @@ The goals are measured by section 34.2; see §34.
 - §23.4: posted interrupts `X64Interrupts.swift:1`; Intel VMX
   `VMXControls.swift:18`. §23.5: `Assignment.swift:16`.
   Nested page tables for NPT `GuestRadixTables.swift:4`.
-- **Gaps:** the SVM world switch has no code (no VMCB, no `vmrun`), though
-  §5.1 accepts "SVM with NPT and AVIC" and §23.1 says "in VMX root or SVM
-  host mode on x64"; §23.4's "TSC offset and scaling" and "the paravirtual
-  clock" have no source match; §23.4's "GICv4.1 direct injection where
+  SVM host mode: VMCB layout, admission, control area, ASID pool, exit
+  classification, AVIC table entries and exits `SVMHost.swift:1`; TSC offset
+  and scaling in both hardware encodings `SVMHost.swift` (`X64TscScaling`).
+  The x64 QEMU stage-two probe classifies its real VMMCALL and nested-fault
+  exits through `svmExit`.
+- **Gaps:** the `vmrun` entry sequence itself belongs to `tarwin-arch-x64`
+  and exists only in the QEMU probe; §23.4's "the paravirtual clock" has no
+  source match; §23.4's "GICv4.1 direct injection where
   present" is not used (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/GICv3ITS.swift:29`);
   §23.7 ("steal-time accounting and paravirtual spin and yield hints") has no
   code; §23.8 targets are unmeasured.

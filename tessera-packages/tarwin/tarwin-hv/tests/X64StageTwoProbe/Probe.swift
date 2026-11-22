@@ -49,20 +49,35 @@ public func runNPTProbe(
 
   configureSVM(vmcb, root: root, cr3: cr3, rip: 0x10000)
 
+  // Every exit goes through the kernel's SVM classifier: a VMMCALL must be
+  // a hypercall exit and a nested page fault must name the faulting
+  // guest-physical address with the access kind the hardware reported.
+  var fault: UInt64 = 0
   func run(_ expected: UInt64) -> Bool {
     let r = runCpu(
       TarwinCall.virtualCpuRun, thread: 1, arm: { cpu.begin($0) },
       enter: {
-        put(0x5c, UInt8(1))  // flush every ASID before this test guest resumes
+        put(VMCB.tlbControl, UInt8(1))  // flush every ASID before this test guest resumes
         enter()
-        return ExitRecord(
-          reason: get(0x70) == 0x81 ? .hypercall : .exception, address: get(0x80),
-          width: 0, write: false, data: 0, registerIndex: 0)
+        let state = SVMExitState(
+          code: get(VMCB.exitCode), info1: get(VMCB.exitInfo1), info2: get(VMCB.exitInfo2))
+        switch svmExit(state, kernelHandles: { _, _ in false }) {
+        case .exit(let record): return record
+        case .nestedFault(let qualification, let address):
+          fault = qualification
+          return ExitRecord(
+            reason: .exception, address: address, width: 0, write: false, data: 0,
+            registerIndex: 0)
+        default:
+          return ExitRecord(
+            reason: .shutdown, address: 0, width: 0, write: false, data: 0, registerIndex: 0)
+        }
       }, finish: { cpu.finish($0) })
     if case .success(let exit) = r {
-      return get(0x70) == expected
-        && (expected == 0x81
-          ? exit.reason == .hypercall : (exit.reason == .exception && exit.address == dataIPA))
+      return get(VMCB.exitCode) == expected
+        && (expected == SVMExitCode.vmmcall
+          ? exit.reason == .hypercall && exit.hypercall?.kind == .vmmcall
+          : (exit.reason == .exception && exit.address == dataIPA))
     }
     return false
   }
@@ -70,26 +85,26 @@ public func runNPTProbe(
   // SVM's TLB_CONTROL takes effect only at the next VMRUN. Do NOT report
   // shootdown to GuestExtent.retire or release real backing on a queued flush.
   guard run(0x81), data.pointee == 0x5347 else { return 0 }
-  put(0x578, get(0x578) + 3)  // the controlled VMMCALL encoding
+  put(VMCB.rip, get(VMCB.rip) + 3)  // the controlled VMMCALL encoding
   guard let ints = GuestIntegerRegisters.x64(
     spills: .init(start: spills(), count: 14),
-    rax: (vmcb + 0x5f8).assumingMemoryBound(to: UInt64.self),
-    rsp: (vmcb + 0x5d8).assumingMemoryBound(to: UInt64.self))
+    rax: (vmcb + VMCB.rax).assumingMemoryBound(to: UInt64.self),
+    rsp: (vmcb + VMCB.rsp).assumingMemoryBound(to: UInt64.self))
   else { return 0 }
   var check = IntegerCheck(ints, stack: 4, ram: dataIPA)
   guard check.stage(cpu), run(0x81), check.restore(cpu, sum: 11, lhs: 6, rhs: 15) else { return 0 }
-  put(0x578, get(0x578) + 3)
+  put(VMCB.rip, get(VMCB.rip) + 3)
   guard tables.detach(ipa: dataIPA, bytes: 4096),
     tables.install(ipa: dataIPA, bytes: 4096, pinnedPA: dataPA, permissions: 1),
-    run(0x400), get(0x78) & 3 == 3, data.pointee == 0x5347
+    run(0x400), get(VMCB.exitInfo1) & 3 == 3, fault & 3 == 2, data.pointee == 0x5347
   else { return 0 }
-  var next = nextPC(get(0x578))
+  var next = nextPC(get(VMCB.rip))
   guard next != 0, tables.detach(ipa: dataIPA, bytes: 4096) else { return 0 }
-  put(0x578, next)
-  guard run(0x400), get(0x78) & 3 == 0 else { return 0 }
-  next = nextPC(get(0x578))
+  put(VMCB.rip, next)
+  guard run(0x400), get(VMCB.exitInfo1) & 3 == 0, fault & 7 == 1 else { return 0 }
+  next = nextPC(get(VMCB.rip))
   guard next != 0, tables.install(ipa: dataIPA, bytes: 4096, pinnedPA: dataPA, permissions: 3)
   else { return 0 }
-  put(0x578, next)
-  return run(0x400) && get(0x78) & 0x11 == 0x11 ? 1 : 0
+  put(VMCB.rip, next)
+  return run(0x400) && get(VMCB.exitInfo1) & 0x11 == 0x11 && fault & 7 == 4 ? 1 : 0
 }
