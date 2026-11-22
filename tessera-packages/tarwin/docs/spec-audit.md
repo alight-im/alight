@@ -475,8 +475,9 @@ The goals are measured by section 34.2; see §34.
   encodings, vPE residency and doorbell) is not yet driven by a physical ITS
   command queue (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/GICv3ITS.swift:29`
   owns that queue) and QEMU 6.2 models no GICv4, so it has host tests only;
-  the paravirtual records are computed and decoded but no scheduler calls
-  `StealTimeAccount` yet (that wiring is `tarwin-sched`'s vCPU thread hook);
+  the paravirtual records are computed and decoded, and the scheduler's
+  events now carry the three transitions `StealTimeAccount` takes (decision
+  TS-105), but no kernel composition forwards them to it yet;
   §23.8 targets are unmeasured.
 
 ### §24 The reference virtual machine monitor — Partial
