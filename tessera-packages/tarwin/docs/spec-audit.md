@@ -122,7 +122,9 @@ The goals are measured by section 34.2; see §34.
   relative relocations `tarboot/Sources/Tarboot/BootLoader/RelativeRelocations.swift:69`;
   independent region slides `tarwin-mm/Sources/TarwinMM/AddressSpace.swift:1471`.
 - §7.4: compile-service role and sealed Code objects
-  `tarwin-security/Sources/TarwinSecurity/CompileService.swift` (policy and
+  `tarwin-security/Sources/TarwinSecurity/CompileService.swift`; page-in of
+  sealed pages through the image BLAKE3 tree
+  `tarwin-loader/Sources/TarwinLoader/SealedCodePaging.swift` (policy and
   object state, hosted tests; not yet called by the memory-object or process
   packages).
 - Gaps: §7.4: no kernel path creates a `SealedCodeObject` or assigns the
