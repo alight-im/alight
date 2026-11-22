@@ -77,6 +77,10 @@ the code it would run on hardware in its host tests:
   frames; accounting runs are charged in counter ticks. A thread may
   continue on a `HostedMachineContext` of its own: `restore` selects it and
   `completeSwitch()` changes the stack once the scheduler is done.
+- Panic support (section 30): `requestStop(excluding:)` and `forceStop(_:)`
+  halt the other CPUs without waiting, first maskably, then non-maskably;
+  `HostedWatchdog` is the platform watchdog, counting against the machine
+  counter and recording a reset when it is not serviced in time.
 - `HostedAddressSpace` and `HostedUserCopy`: user pages over host memory,
   checked access that fails instead of faulting, per-CPU translation
   caches tagged by space, invalidation by inter-processor interrupt.
@@ -84,7 +88,7 @@ the code it would run on hardware in its host tests:
   host can guarantee; memory tagging and shadow stacks are not offered.
 
 Higher layers' boundaries (`SchedulerMachine`, `SchedulerCounterSource`,
-`UserCopyPrimitive`) are matched member for member without importing them,
+`UserCopyPrimitive`, `PlatformWatchdog`) are matched member for member without importing them,
 so the conformance is an empty extension in the higher package. Choices
 the specification leaves open are rows `AH-001` onward in
 `../docs/decisions.md`.
