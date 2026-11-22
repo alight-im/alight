@@ -30,13 +30,13 @@ private final class JobFixture: JobControlContext {
   var fault = false
   let userRange: Range<UInt64> = 0x4000..<0x4040
 
-  init?(denials: UInt32 = 0) {
+  init?(denials: UInt32 = 0, limits: JobLimits = ceiling) {
     jobs.initialize(repeating: JobNode())
     members.initialize(repeating: JobMember())
     slab.initialize(repeating: 0)
     extra.initialize(
       to: ObjectHeader(source: source, ownerJob: 0, kind: TarwinKind.job, maximumRights: TarwinRights.defaultCreated)!)
-    var rootLimits = ceiling
+    var rootLimits = limits
     rootLimits.denials = denials
     guard let tree = JobTree(
       jobs: jobs, members: members, root: extra.pointee, limits: rootLimits)
@@ -238,6 +238,57 @@ final class JobControlTests: XCTestCase {
       f.invoke(&calls, TarwinCall.jobSetPolicy, [created.first, JobFixture.policyAddress]).status, 0)
     XCTAssertEqual(f.tree.policy(key)?.processes, 1)
     XCTAssertEqual(f.tree.policy(key)?.footprint, 1 << 20)
+  }
+
+  /// §32 and §9.3.3: a job whose policy states no width gets the default; a
+  /// policy may state a wider one up to what its parent allows.
+  func testUnstatedWidthsGetTheDefaultAndAPolicyMayRaiseThem() {
+    var wide = ceiling
+    wide.threadsPerProcess = ThreadLayout.maximumPerProcess
+    wide.handlesPerProcess = HandleLayout.maximumSlots
+    let f = JobFixture(limits: wide)!
+    var calls = JobControlCalls(context: f)
+    f.policy(threads: 0, handles: 0)
+    let plain = f.invoke(&calls, TarwinCall.jobCreate, [f.rootName, JobFixture.policyAddress])
+    XCTAssertEqual(plain.status, 0)
+    guard let plainKey = f.childKey(of: plain.first), let plainPolicy = f.tree.policy(plainKey)
+    else { return XCTFail() }
+    XCTAssertEqual(plainPolicy.threadsPerProcess, ThreadLayout.defaultPerProcess)
+    XCTAssertEqual(plainPolicy.handlesPerProcess, HandleLayout.defaultSlots)
+    XCTAssertLessThan(plainPolicy.threadsPerProcess, wide.threadsPerProcess)
+    XCTAssertLessThan(plainPolicy.handlesPerProcess, wide.handlesPerProcess)
+
+    f.policy(threads: wide.threadsPerProcess, handles: wide.handlesPerProcess)
+    let raised = f.invoke(&calls, TarwinCall.jobCreate, [f.rootName, JobFixture.policyAddress])
+    XCTAssertEqual(raised.status, 0)
+    guard let raisedKey = f.childKey(of: raised.first) else { return XCTFail() }
+    XCTAssertEqual(f.tree.policy(raisedKey)?.threadsPerProcess, wide.threadsPerProcess)
+    XCTAssertEqual(f.tree.policy(raisedKey)?.handlesPerProcess, wide.handlesPerProcess)
+
+    // The default is not a way around the parent: a job beneath the plain
+    // one cannot state more than the plain job got.
+    f.policy(threads: plainPolicy.threadsPerProcess + 1, handles: 0)
+    XCTAssertEqual(
+      f.invoke(&calls, TarwinCall.jobCreate, [plain.first, JobFixture.policyAddress]).code, 4)
+
+    // Job.setPolicy with unstated widths keeps what the job has.
+    f.policy(processes: 1, threads: 0, handles: 0)
+    XCTAssertEqual(
+      f.invoke(&calls, TarwinCall.jobSetPolicy, [raised.first, JobFixture.policyAddress]).status, 0)
+    XCTAssertEqual(f.tree.policy(raisedKey)?.processes, 1)
+    XCTAssertEqual(f.tree.policy(raisedKey)?.threadsPerProcess, wide.threadsPerProcess)
+    XCTAssertEqual(f.tree.policy(raisedKey)?.handlesPerProcess, wide.handlesPerProcess)
+  }
+
+  func testUnstatedWidthsNeverExceedANarrowerAncestor() {
+    let f = JobFixture()!
+    var calls = JobControlCalls(context: f)
+    f.policy(threads: 0, handles: 0)
+    let created = f.invoke(&calls, TarwinCall.jobCreate, [f.rootName, JobFixture.policyAddress])
+    XCTAssertEqual(created.status, 0)
+    guard let key = f.childKey(of: created.first) else { return XCTFail() }
+    XCTAssertEqual(f.tree.policy(key)?.threadsPerProcess, ceiling.threadsPerProcess)
+    XCTAssertEqual(f.tree.policy(key)?.handlesPerProcess, ceiling.handlesPerProcess)
   }
 
   func testDenialsAreUnionedFromTheCeiling() {
