@@ -46,8 +46,11 @@ terms listed in the entry.
 - §1.4 rule 1 (Swift only, Embedded Swift, strict concurrency): the kernel
   packages are Swift; the freestanding gate is
   `conformance/check-embedded.sh`. Gap: coverage.md records that
-  `TarwinDevice`, `TarwinNet` and `TRFS` fail the no-allocation embedded gate
-  on all three targets.
+  `TarwinDevice` and `TarwinNet` fail the no-allocation embedded gate on all
+  three targets. `TRFS`, `TRFSBlock` and `TarwinBlock` compile under the
+  gate's flags on all three, and their generic paths are instantiated by
+  `trfs/tests/BlockVolumeProfile/check.sh` and
+  `tarwin-block/tests/BlockProfile/check.sh`.
 - §1.4 rule 3 ("A section is implemented when its conformance tests (section
   34) pass on aarch64, x64 and rv64"): not met by any section.
 - §1.4 rule 5 (choices recorded in Appendix B format): met,
