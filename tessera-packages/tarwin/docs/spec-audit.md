@@ -1064,7 +1064,13 @@ The goals are measured by section 34.2; see §34.
   §23.4 "local APICs" as the guest sees them: xAPIC page and x2APIC MSRs,
   interrupt-command routing across vCPUs and INIT/startup bring-up,
   `X64ApicRegisters.swift` (`X64LocalApicRegisters`, `X64ApicBus`; HV-024).
-  To verify: its use from an x64 run path with a real guest; host tests only.
+  The Intel run path composing these (control-register, CPUID, MSR, port,
+  halt, hypercall and stage-two exits, interrupt and NMI injection, the APIC
+  timer by preemption timer): `VMXGuestCpu.swift`, `X64GuestCpuid.swift`,
+  `X64GuestWalk.swift` (HV-025), proven by replayed exits in
+  `tests/TarwinHVTests/VMXGuestCpuTests.swift`.
+  To verify: `VMXGuestCpu` on a VMX processor with a real guest; nothing has
+  executed it outside host tests.
 - **Gaps:** nothing in `tarwin-hv` calls the x64 or rv64 guest-entry routines
   yet (its stage-two probes still carry their own entry stubs); aarch64 has
   no guest-entry routine in its architecture package; GICv4.1 direct injection
