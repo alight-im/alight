@@ -11,6 +11,7 @@ let package = Package(
     .library(name: "TarwinReadOnlyFS", targets: ["TarwinReadOnlyFS"]),
     .library(name: "TRFS", targets: ["TRFS"]),
     .library(name: "TRFSBlock", targets: ["TRFSBlock"]),
+    .library(name: "TRFSCpuAes", targets: ["TRFSCpuAes"]),
   ],
   dependencies: [
     .package(path: "../tarwin-ipc"), .package(path: "../tarwin-mm"),
@@ -45,6 +46,10 @@ let package = Package(
         "TarwinFsWire", .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinMM", package: "tarwin-mm"),
       ]),
+    .target(name: "TRFSAesAsm"),
+    .target(
+      name: "TRFSCpuAes", dependencies: ["TRFS", "TRFSAesAsm"],
+      swiftSettings: [.enableExperimentalFeature("Extern")]),
     .target(
       name: "TRFSBlock",
       dependencies: [
@@ -62,7 +67,8 @@ let package = Package(
     .testTarget(
       name: "TRFSTests",
       dependencies: [
-        "TRFS", "TarwinFsWire", .product(name: "TarwinDevice", package: "tarwin-device"),
+        "TRFS", "TRFSCpuAes", "TarwinFsWire",
+        .product(name: "TarwinDevice", package: "tarwin-device"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
       ], path: "tests/TRFSTests"),
   ]

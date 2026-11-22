@@ -17,6 +17,37 @@ public protocol XtsCipher: ~Copyable {
   var keyObject: UInt64 { get }
   mutating func encryptTweak(_ block: CipherBlock) -> CipherBlock?
   mutating func data(_ block: CipherBlock, decrypt: Bool) -> CipherBlock?
+  /// Transform one whole data unit of 16-byte blocks; `tweak` is the unit's
+  /// number before encryption. The ranges are equal or disjoint. False
+  /// leaves the destination unspecified. A cipher that works on many blocks
+  /// at once implements this; the default takes one block at a time.
+  mutating func unit(
+    from source: UnsafeRawBufferPointer, to destination: UnsafeMutableRawBufferPointer,
+    tweak: UInt64, decrypt: Bool
+  ) -> Bool
+}
+extension XtsCipher where Self: ~Copyable {
+  public mutating func unit(
+    from src: UnsafeRawBufferPointer, to dst: UnsafeMutableRawBufferPointer,
+    tweak number: UInt64, decrypt: Bool
+  ) -> Bool {
+    guard src.count == dst.count, src.count % 16 == 0,
+      var tweak = encryptTweak(CipherBlock(low: number, high: 0))
+    else { return false }
+    var i = 0
+    while i < src.count {
+      let b = CipherBlock(
+        low: UInt64(littleEndian: src.loadUnaligned(fromByteOffset: i, as: UInt64.self)),
+        high: UInt64(littleEndian: src.loadUnaligned(fromByteOffset: i + 8, as: UInt64.self)))
+      guard let transformed = data(b.xor(tweak), decrypt: decrypt) else { return false }
+      let out = transformed.xor(tweak)
+      dst.storeBytes(of: out.low.littleEndian, toByteOffset: i, as: UInt64.self)
+      dst.storeBytes(of: out.high.littleEndian, toByteOffset: i + 8, as: UInt64.self)
+      tweak = tweak.nextTweak
+      i += 16
+    }
+    return true
+  }
 }
 
 /// Allocator-verified contiguous physical range and its private CPU mapping.
@@ -57,24 +88,10 @@ public struct XtsSector: ~Copyable {
     stage = staging
   }
   private func transform<C: XtsCipher & ~Copyable>(decrypt: Bool, cipher: inout C) -> Bool {
-    guard cipher.keyObject == unit.keyObject,
-      var tweak = cipher.encryptTweak(CipherBlock(low: unit.tweak, high: 0))
-    else { return false }
-    let src = (decrypt ? stage : cache).bytes
-    let dst = (decrypt ? cache : stage).bytes
-    var i = 0
-    while i < src.count {
-      let b = CipherBlock(
-        low: UInt64(littleEndian: src.loadUnaligned(fromByteOffset: i, as: UInt64.self)),
-        high: UInt64(littleEndian: src.loadUnaligned(fromByteOffset: i + 8, as: UInt64.self)))
-      guard let transformed = cipher.data(b.xor(tweak), decrypt: decrypt) else { return false }
-      let out = transformed.xor(tweak)
-      dst.storeBytes(of: out.low.littleEndian, toByteOffset: i, as: UInt64.self)
-      dst.storeBytes(of: out.high.littleEndian, toByteOffset: i + 8, as: UInt64.self)
-      tweak = tweak.nextTweak
-      i += 16
-    }
-    return true
+    guard cipher.keyObject == unit.keyObject else { return false }
+    return cipher.unit(
+      from: UnsafeRawBufferPointer((decrypt ? stage : cache).bytes),
+      to: (decrypt ? cache : stage).bytes, tweak: unit.tweak, decrypt: decrypt)
   }
   public mutating func begin<C: XtsCipher & ~Copyable>(
     read: Bool, cipher: inout C,

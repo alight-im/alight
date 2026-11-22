@@ -572,7 +572,12 @@ The goals are measured by section 34.2; see §34.
   `QueueIndex.swift`, checked against the rule in
   `tarwin-block/tests/TarwinBlockTests/SchedulerModel.swift`.
 - §20.3: `trfs/Sources/TRFS/EncryptedVolume.swift:86`, sector encryption
-  `XtsSector.swift`; the kernel volume's path through scheduler and ring to
+  `XtsSector.swift`; AES-256-XTS with the CPU's AES instructions
+  `trfs/Sources/TRFSCpuAes/CpuAesXtsCipher.swift` over
+  `trfs/Sources/TRFSAesAsm` (ST-051), compared with the portable cipher on
+  x64 in `trfs/tests/TRFSTests/CpuAes.swift` and on aarch64 and rv64 under
+  QEMU by `trfs/tests/CpuAesGuest/check.sh`; the kernel volume's path
+  through scheduler and ring to
   a driver that receives only ciphertext, with a power cut at every device
   write, `trfs/Sources/TRFSBlock/BlockChannel.swift`,
   `trfs/tests/TRFSBlockTests/BlockVolume.swift`. §20.4: `trfs/Sources/TRFS/ScopedLookup.swift:17`,
