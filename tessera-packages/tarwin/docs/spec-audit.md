@@ -711,6 +711,11 @@ The goals are measured by section 34.2; see §34.
   reference device. The conformance guest's `ipc.call` case
   (`conformance/guest/Sources/GuestCases/SynchronousIPC.swift`) runs the
   direct switch, the donation and both size boundaries on QEMU machines.
+  The asynchronous `Channel.call` system call is
+  `tarwin-ipc/Sources/TarwinIPCObservers/AsyncChannelCalls.swift`, over the
+  submission path ring records use (IP-054). Gap: no system call reaches the
+  blocking call (`ActiveServiceCalls.submitTracked`, `QueuedServiceWaits`);
+  only the conformance guest composes it.
 - §16.5: `tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift:32`; the
   guest's `ipc.cancel` and `ipc.peer-death` cases run it on QEMU machines.
 

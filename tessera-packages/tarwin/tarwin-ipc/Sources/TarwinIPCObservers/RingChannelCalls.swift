@@ -27,6 +27,13 @@ private enum RingChannelCallParametersStep {
   case memoryFailed
 }
 
+/// Where a call's eight operands are: in a user parameter block still to be
+/// copied, or already in kernel storage.
+private enum RingChannelCallOperands {
+  case block(UInt64)
+  case registers(ChannelCallParameters)
+}
+
 private enum RingChannelCallSubmitStep {
   case finished(error: UInt32, detail: UInt64)
   case submitted(wake: Int)
@@ -56,7 +63,7 @@ public struct RingChannelCallExecutor<
   Transfers: ChannelPageTransfers & ~Copyable,
   Events: RingChannelEvents & ~Copyable,
   Wake: RingChannelCallWake & ~Copyable
->: PortRingCallBackend, ~Copyable {
+>: PortRingCallBackend, ChannelCallSubmitter, ~Copyable {
   public var lookup: Lookup
   public var memory: Memory
   public var transfers: Transfers
@@ -94,12 +101,19 @@ public struct RingChannelCallExecutor<
     guard copied == true else { return .memoryFailed }
     let words = UnsafeBufferPointer(start: base, count: 8)
     guard let parameters = ChannelCallParameters(words: words),
-      parameters.responseByteCapacity <= UInt64(Int.max),
-      parameters.responseHandleCapacity <= UInt64(Int.max),
-      parameters.requestHandleCount == 0 || parameters.requestHandlesAddress & 7 == 0,
-      parameters.responseHandleCapacity == 0 || parameters.responseHandlesAddress & 7 == 0
+      Self.addressable(parameters)
     else { return .malformed }
     return .parameters(parameters)
+  }
+
+  /// Capacities the kernel can index and handle arrays it can address as
+  /// words. The rule is the same whether the eight operands arrived in a
+  /// ring parameter block or in system-call registers.
+  private static func addressable(_ parameters: ChannelCallParameters) -> Bool {
+    parameters.responseByteCapacity <= UInt64(Int.max)
+      && parameters.responseHandleCapacity <= UInt64(Int.max)
+      && (parameters.requestHandleCount == 0 || parameters.requestHandlesAddress & 7 == 0)
+      && (parameters.responseHandleCapacity == 0 || parameters.responseHandlesAddress & 7 == 0)
   }
 
   private static func serviceRequestTransaction(
@@ -167,14 +181,43 @@ public struct RingChannelCallExecutor<
     key: UInt64, table: inout HandleTable, at now: UInt64,
     port: UInt64, queue: inout CompletionPort
   ) -> RingOperationOutcome {
+    submit(
+      process: process, object: object, operands: .block(parameterBlock), deadline: deadline,
+      key: key, table: &table, at: now, port: port, queue: &queue)
+  }
+
+  /// The same submission with the eight operands already in kernel storage:
+  /// the `Channel.call` system call passes them in registers, so there is no
+  /// parameter block to copy. Everything after that is one code path.
+  public mutating func callChannel(
+    process: UInt64, object: UInt64, parameters: ChannelCallParameters, deadline: UInt64,
+    key: UInt64, table: inout HandleTable, at now: UInt64,
+    port: UInt64, queue: inout CompletionPort
+  ) -> RingOperationOutcome {
+    submit(
+      process: process, object: object, operands: .registers(parameters), deadline: deadline,
+      key: key, table: &table, at: now, port: port, queue: &queue)
+  }
+
+  private mutating func submit(
+    process: UInt64, object: UInt64, operands: RingChannelCallOperands, deadline: UInt64,
+    key: UInt64, table: inout HandleTable, at now: UInt64,
+    port: UInt64, queue: inout CompletionPort
+  ) -> RingOperationOutcome {
     let looked = lookup.withChannelCall(
       process: process, object: object, right: TarwinRights.write, table: &table
     ) { pair, end, calls, table -> RingChannelCallSubmitStep in
       let parameters: ChannelCallParameters
-      switch Self.copyParameters(memory: &memory, scratch: scratch, address: parameterBlock) {
-      case .malformed: return ringChannelCallImmediate(1)
-      case .memoryFailed: return ringChannelCallImmediate(1)
-      case .parameters(let copied): parameters = copied
+      switch operands {
+      case .registers(let given):
+        guard Self.addressable(given) else { return ringChannelCallImmediate(1) }
+        parameters = given
+      case .block(let address):
+        switch Self.copyParameters(memory: &memory, scratch: scratch, address: address) {
+        case .malformed: return ringChannelCallImmediate(1)
+        case .memoryFailed: return ringChannelCallImmediate(1)
+        case .parameters(let copied): parameters = copied
+        }
       }
 
       let header = Self.serviceRequestTransaction(
