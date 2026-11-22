@@ -20,6 +20,9 @@ public protocol WaitQueueContext {
   /// Disable preemption and prevent interrupts taking a queue lock on this CPU;
   /// restore the previous state on return. Never covers a VM fault or park.
   func critical<R>(_ body: () -> R) -> R
+  /// The monotonic clock. A queue reads it with its lock held to decide
+  /// whether a deadline has passed, so it must not sleep.
+  @_semantics("tarwin.context.any")
   func monotonic() -> UInt64
   /// Resolve the owner bits of one already sampled 32-bit PI word to a live
   /// thread; ordinary or dead owners return 0. This deliberately receives the
@@ -136,7 +139,7 @@ public struct SplitWaitCalls<C: WaitQueueContext> {
             slot: context.threadSlot, key: word.physical, width: width, expected: expected,
             deadline: deadline,
             owner: width == 4 ? context.liveOwner32(encodedWord: UInt32(expected)) : 0,
-            load: word.load, now: context.monotonic,
+            load: { word.load() }, now: { context.monotonic() },
             change: { context.change($0, deadline: deadline) })
         }
       }

@@ -393,17 +393,24 @@ The goals are measured by section 34.2; see §34.
   a CPU polls `tarwin-ipc/Sources/TarwinIPC/RingPollDirectory.swift:108`.
 - On a target: `tarwin-syscall/tests/UserTrapProbe/run.sh` enters an
   unprivileged process under QEMU on aarch64, x64 and rv64; its system
-  calls reach the trap decoders, `dispatchCall`, `HandleCalls` and
-  `UserCopy`. It checks the result registers and preservation of every
-  other register (§10.2), InvalidArgument for a faulting buffer (§10.3)
-  and termination for a call outside LibTessera's code (§10.1).
+  calls reach the trap decoders, `dispatchCall`, `UserCopy` and five
+  providers composed with `CallProviderRouter` inside `UserCopyProvider`
+  (`HandleCalls`, `EventCalls`, `ObjectWaitCalls`, `WaitCalls`,
+  `NamespaceCalls`), compiled against a concrete context with allocation
+  forbidden. It checks the result registers and preservation of every
+  other register (§10.2), the argument block of a nine-argument call
+  (§10.2 rule 2), InvalidArgument for a faulting buffer or block (§10.3),
+  termination for a call outside LibTessera's code (§10.1), signals and
+  level-triggered Object.wait on an Event and an EventPair (§9.6), and
+  the non-sleeping outcomes of Sync.wait32 and Sync.wake (§15.2).
 - Gap: that probe's entry code is its own. The linked kernel installs each
   architecture package's trap vectors
   (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Arch{Aarch64,X64,Rv64}.swift`
   `archInstallTraps`, IM-015), but its exception dispatch classifies and
-  halts: no system call is dispatched from it, there is no user process to
-  make one, and only the handle calls have been made from a user process
-  (in the probe).
+  halts: no system call is dispatched from it and there is no user process
+  to make one. The probe has one thread and no timer, so no call made from
+  a user process has slept and been woken, and only the calls of those
+  five providers have been made from one.
 - Gap, read at 2430: a call provider under
   `tarwin-syscall/providers/Sources/` decodes and validates the wire shape
   and hands the operation to a context protocol. No source under
@@ -1385,7 +1392,7 @@ The goals are measured by section 34.2; see §34.
   `dispatchCall` and call providers on the host for all three instruction
   sets.
 - Gaps: no LibTessera call has reached the kernel on a target through this
-  surface (the only user-process calls on a target are the handle calls of
+  surface (the only user-process calls on a target are those of
   `tarwin-syscall/tests/UserTrapProbe`, see §10). Rows whose kernel
   mechanism is a system service ("The System channel", "Grants and
   presence", "Namespace" service side) have the client methods only; the
