@@ -1,0 +1,135 @@
+// One PS/2 device presented to the input service as a HID device: the
+// transport the bus-independent HID driver talks to, and the pump that
+// turns the port's bytes into reports on the Input ring.
+
+import HIDInput
+import TarwinDeviceKit
+import TarwinIPC
+
+public struct PS2HIDTransport: HIDTransport {
+  public let controller: I8042Controller
+  public let port: PS2Port
+  public let kind: PS2DeviceKind
+  /// PS/2 devices carry no vendor; the product is the identity the device
+  /// gave when asked.
+  public var vendor: UInt16 { 0 }
+  public let product: UInt16
+
+  var descriptor: [UInt8] {
+    kind == .keyboard ? PS2KeyboardFormat.descriptor : PS2MouseFormat.descriptor
+  }
+  public var reportDescriptorLength: Int { descriptor.count }
+  public mutating func readReportDescriptor() -> Result<[UInt8], DriverError> {
+    .success(descriptor)
+  }
+  public mutating func getReport(_ kind: HIDReportKind, reportID: UInt8, length: Int)
+    -> Result<[UInt8], DriverError>
+  {
+    // The lights are the one thing that can be read back.
+    guard self.kind == .keyboard, kind == .output, length == 1 else {
+      return .failure(.unsupported("the device cannot be asked for this report"))
+    }
+    return .success([Self.report(lights: controller.lights)])
+  }
+  public mutating func setReport(_ kind: HIDReportKind, reportID: UInt8, _ bytes: [UInt8])
+    -> Result<Void, DriverError>
+  {
+    guard self.kind == .keyboard, kind == .output, bytes.count == 1 else {
+      return .failure(.unsupported("the device takes no such report"))
+    }
+    // The report has num, caps, scroll from bit 0; the keyboard wants
+    // scroll, num, caps.
+    let value = bytes[0]
+    do throws(DriverError) {
+      try controller.setLights(port, value >> 2 & 1 | (value & 1) << 1 | (value & 2) << 1)
+      return .success(())
+    } catch { return .failure(error) }
+  }
+  static func report(lights: UInt8) -> UInt8 { lights >> 1 & 3 | (lights & 1) << 2 }
+  public mutating func setIdleIndefinite() -> Result<Void, DriverError> { .success(()) }
+  public mutating func selectReportProtocol() -> Result<Void, DriverError> { .success(()) }
+}
+
+/// What became of a byte.
+public enum PS2ByteOutcome: Equatable, Sendable {
+  /// Part of a report not yet whole, or nothing the input service sees.
+  case absorbed
+  /// A report went to the input ring; `notifyPeer` says its reader sleeps.
+  case delivered(notifyPeer: Bool)
+  /// The device reset itself or was exchanged and is no longer the kind
+  /// this driver was made for (or nothing answers): retire this driver and
+  /// make one for `now`.
+  case replaced(now: PS2DeviceKind?)
+}
+
+public struct PS2HIDDriver: ~Copyable {
+  public var device: HIDInputDevice<PS2HIDTransport>
+  public let port: PS2Port
+  public let kind: PS2DeviceKind
+  private let controller: I8042Controller
+  private var keyboard = PS2KeyboardDecoder()
+  private var mouse: PS2MouseDecoder
+
+  /// The ACPI identities of the controller's two device nodes.
+  public static let keyboardHardwareIDs = ["PNP0303", "PNP030B"]
+  public static let mouseHardwareIDs = ["PNP0F03", "PNP0F13"]
+
+  /// Presents the device on `port`. Fails when nothing usable is there.
+  public init(controller: I8042Controller, port: PS2Port, writer: consuming InputReportWriter)
+    throws(DriverError)
+  {
+    guard let kind = controller.devices[port] else { throw .deviceRemoved }
+    let device = try HIDInputDevice(
+      transport: PS2HIDTransport(
+        controller: controller, port: port, kind: kind,
+        product: controller.identities[port] ?? 0),
+      writer: writer)
+    self.controller = controller
+    self.port = port
+    self.kind = kind
+    if case .mouse(let wheel, let extraButtons) = kind {
+      mouse = PS2MouseDecoder(wheel: wheel, extraButtons: extraButtons)
+    } else {
+      mouse = PS2MouseDecoder(wheel: false, extraButtons: false)
+    }
+    self.device = device
+  }
+
+  /// Takes one byte `poll` returned for this driver's port.
+  public mutating func received(_ byte: UInt8, timestampNanoseconds: UInt64)
+    -> Result<PS2ByteOutcome, DriverError>
+  {
+    let event = kind == .keyboard ? keyboard.accept(byte) : mouse.accept(byte)
+    switch event {
+    case nil: return .success(.absorbed)
+    case .report(let bytes): return .success(deliver(bytes, timestampNanoseconds))
+    case .announced:
+      // A keyboard forgets what was held when it resets.
+      var outcome = PS2ByteOutcome.absorbed
+      if kind == .keyboard, case .report(let bytes)? = keyboard.releaseAll() {
+        outcome = deliver(bytes, timestampNanoseconds)
+      }
+      switch controller.replugged(port) {
+      case .failure(let error): return .failure(error)
+      case .success(let now): return .success(now == kind ? outcome : .replaced(now: now))
+      }
+    }
+  }
+
+  /// After the system slept: nothing is known to be held any more, and a
+  /// half-read packet is not finished by what comes next.
+  public mutating func resumed(timestampNanoseconds: UInt64) -> PS2ByteOutcome {
+    mouse.resynchronize()
+    guard case .report(let bytes)? = keyboard.releaseAll() else { return .absorbed }
+    return deliver(bytes, timestampNanoseconds)
+  }
+
+  private mutating func deliver(_ bytes: [UInt8], _ timestamp: UInt64) -> PS2ByteOutcome {
+    switch device.received(bytes, timestampNanoseconds: timestamp) {
+    case .success(let notify): .delivered(notifyPeer: notify)
+    // A full ring loses the report, as for every input device; the ring
+    // marks the loss for its reader.
+    case .failure: .absorbed
+    }
+  }
+}
