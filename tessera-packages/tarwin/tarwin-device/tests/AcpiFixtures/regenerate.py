@@ -124,6 +124,7 @@ def main():
         ("acpiMachine", machine),
         ("acpiLimits", open(os.path.join(here, "limits.asl")).read()),
         ("acpiRouting", open(os.path.join(here, "routing.asl")).read()),
+        ("acpiLinks", open(os.path.join(here, "links.asl")).read()),
     ]
     for name, text in variants:
         names = re.findall(r"Method \((T\d\d\d)\)", text)

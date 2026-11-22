@@ -32,4 +32,7 @@ final class AcpiParityTests: XCTestCase {
   func testMatchesAcpicaOnInterruptRouting() {
     check(acpiRoutingTable, acpiRoutingExpected, initialize: true)
   }
+  func testMatchesAcpicaOnInterruptLinks() {
+    check(acpiLinksTable, acpiLinksExpected, initialize: true)
+  }
 }

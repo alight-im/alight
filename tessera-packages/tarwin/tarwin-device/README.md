@@ -285,6 +285,10 @@ Tests model the unit independently, including its device-entry, page and device 
 
 Not implemented: interrupt remapping and the page-request log (process pages a device reaches must stay pinned). The bit layouts are unverified: nothing has run on physical hardware.
 
+## Interrupt link programming
+
+`interruptRouting(of:)` reads a bridge's `_PRT` and changes nothing; a link firmware left disabled is a pin that delivers nothing. `interruptRouting(of:programming:)` also sets each such link to the least loaded interrupt its `_PRS` offers, through `_SRS`, and routes what `_CRS` reports afterwards (DV-094). The `AcpiInterruptLoad` it takes counts routed pins per interrupt and is carried across bridges. `tests/AcpiFixtures/links.asl` is the corpus (checked against ACPICA like the others) and `AcpiRouting.swift` the tests, with a benchmark showing the choice does not cost more as interrupts in use grow.
+
 ## Machine inventory
 
 `enumerateMachine` (`Sources/TarwinFirmware/MachineInventory.swift`, DV-093) composes what section 19.1 asks the registry to hold. Its inputs are the firmware devices (`MachineFirmwareDevice`, made from an `AcpiDevice` or a device-tree `FirmwarePlatformNode`), the host bridges (`MachinePciHost`: segment, bus range, forwarded windows, requester aliases), each bus owner's interrupt routing (`MachinePciRouting`, from `_PRT`), the ranges the kernel keeps, configuration access (`PciEnumerationAccess`) and the identity owner's derivation. Its output is a `MachineInventory`: the parent-first `[HardwareDevice]` for `HardwareRegistry.stage`, each device's wired interrupts in slot order, the firmware companion of each PCI function, and every resource it withheld with the reason.
