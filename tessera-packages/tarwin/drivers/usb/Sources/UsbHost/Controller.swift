@@ -26,6 +26,21 @@ struct PendingTransfer {
   let setupTRB: UInt64?
   let trbCount: Int
   var shortTransferred: Int?
+  /// Isochronous transfers only: one entry per packet, in bus order, and
+  /// the packet each transfer descriptor's address stands for.
+  var packets: [IsochronousPacket] = []
+  var packetIndex: [UInt64: Int] = [:]
+}
+
+/// One packet of an isochronous transfer: a transfer descriptor of its own.
+struct IsochronousPacket {
+  /// Where the packet lies in the DMA buffer and in the caller's data.
+  let bufferOffset: Int
+  let dataOffset: Int
+  let length: Int
+  /// Unset until the controller reports the packet's outcome.
+  var status: UsbTransferStatus?
+  var moved = 0
 }
 
 final class Slot {
@@ -44,6 +59,10 @@ final class Slot {
   var pending: [UInt8: [PendingTransfer]] = [:]
   var halted: Set<UInt8> = []
   var endpoints: [UInt8: UsbEndpointDescription] = [:]
+  /// The selected configuration and each interface's current alternate
+  /// setting (absent means zero).
+  var configuration: UsbConfigurationDescription?
+  var alternates: [UInt8: UInt8] = [:]
   var hub: HubState?
   var published = false
 
@@ -89,6 +108,8 @@ public final class XHCIController {
   var rootSlots: [UInt8: UInt8] = [:]
   var refusedRootPorts: Set<UInt8> = []
   var changedPorts: Set<UInt8> = []
+  /// Slots whose control endpoint halted with other requests still queued.
+  var controlRestarts: Set<UInt8> = []
   var commandResults: [UInt64: (code: UInt32, slot: UInt8)] = [:]
   var finished: [UInt64: UsbCompletion] = [:]
   var completions: [UsbCompletion] = []
@@ -376,6 +397,28 @@ public final class XHCIController {
       try write32(interrupter, 0b11)
       try write32(operational + 0x04, 1 << 3)
     }
+    // Commands take events of their own, so this runs once the batch is done.
+    while let id = controlRestarts.popFirst() {
+      if let slot = slots[id] { try restartControl(slot) }
+    }
+  }
+
+  /// Resets a halted control endpoint and resumes it at the first request
+  /// still queued, leaving those requests in place.
+  private func restartControl(_ slot: Slot) throws(DriverError) {
+    guard slot.halted.contains(1), let ring = slot.rings[1],
+      let first = slot.pending[1]?.first?.setupTRB
+    else { return }
+    try run(TRB(type: TRBType.resetEndpoint, flags: UInt32(slot.id) << 24 | 1 << 16))
+    // The ring is one segment: a request at a higher address than the
+    // enqueue point was written before the ring last wrapped and toggled.
+    let cycle = first < ring.enqueueAddress ? ring.cycle : ring.cycle ^ 1
+    try run(
+      TRB(
+        parameter: first | UInt64(cycle), type: TRBType.setDequeue,
+        flags: UInt32(slot.id) << 24 | 1 << 16))
+    slot.halted.remove(1)
+    try write32(doorbells + 4 * UInt64(slot.id), 1)
   }
 
   private func transferEvent(
@@ -385,9 +428,16 @@ public final class XHCIController {
     guard let slot = slots[slotID], let queue = slot.pending[dci],
       let position = queue.firstIndex(where: { transfer in
         transfer.lastTRB == pointer || transfer.setupTRB == pointer
+          || transfer.packetIndex[pointer] != nil
           || transfer.dataTRBs.contains { $0.address == pointer }
       })
     else { return }
+    if let packet = queue[position].packetIndex[pointer] {
+      try isochronousEvent(
+        slot, dci: dci, position: position, packet: packet, code: code, residual: residual,
+        microframe: microframe)
+      return
+    }
     var transfer = queue[position]
     var moved = 0
     let onData = transfer.dataTRBs.contains { $0.address == pointer }
@@ -425,6 +475,11 @@ public final class XHCIController {
     }
     if status != .completed, !onData { moved = transfer.shortTransferred ?? 0 }
     slot.pending[dci]!.remove(at: position)
+    // A control endpoint's halt ends with the request that caused it: the
+    // requests queued behind it are other callers' and still run.
+    if dci == 1, slot.halted.contains(dci), !slot.pending[dci]!.isEmpty {
+      controlRestarts.insert(slotID)
+    }
     try finish(transfer, slot: slot, dci: dci, status: status, moved: moved, microframe: microframe)
   }
 
@@ -434,14 +489,41 @@ public final class XHCIController {
   ) throws(DriverError) {
     slot.rings[dci]?.outstanding -= transfer.trbCount
     var data: [UInt8] = []
-    let moved = min(moved, transfer.length)
-    if transfer.isInput, moved > 0, status != .deviceRemoved {
+    var moved = min(moved, transfer.length)
+    var packets: [UsbPacketResult] = []
+    if !transfer.packets.isEmpty {
+      // A packet the controller never reported takes the transfer's fate;
+      // in a transfer that otherwise ran, its service interval was missed.
+      let unreported: UsbTransferStatus = status == .completed ? .missed : status
+      moved = 0
+      var image: [UInt8] = []
+      if transfer.isInput, status != .deviceRemoved,
+        transfer.packets.contains(where: { $0.moved > 0 })
+      {
+        let last = transfer.packets[transfer.packets.count - 1]
+        image = try memory.read(transfer.buffer, count: last.bufferOffset + last.length).get()
+        data = [UInt8](repeating: 0, count: transfer.length)
+      }
+      packets.reserveCapacity(transfer.packets.count)
+      for packet in transfer.packets {
+        let count = min(packet.moved, packet.length)
+        if count > 0, !image.isEmpty {
+          data.replaceSubrange(
+            packet.dataOffset..<packet.dataOffset + count,
+            with: image[packet.bufferOffset..<packet.bufferOffset + count])
+        }
+        moved += count
+        packets.append(
+          UsbPacketResult(
+            status: packet.status ?? unreported, offset: packet.dataOffset, transferred: count))
+      }
+    } else if transfer.isInput, moved > 0, status != .deviceRemoved {
       data = try memory.read(transfer.buffer, count: moved).get()
     }
     releaseBuffer(transfer.buffer, transfer.bufferBytes)
     let completion = UsbCompletion(
       tag: transfer.tag, slot: slot.id, endpoint: transfer.endpoint, status: status, data: data,
-      transferred: moved, microframe: microframe)
+      transferred: moved, microframe: microframe, packets: packets)
     if transfer.synchronous {
       finished[transfer.id] = completion
     } else if slot.hub != nil, transfer.tag == HubState.statusTag, dci != 1 {
@@ -552,6 +634,9 @@ public final class XHCIController {
     if setup == nil {
       guard let description = slot.endpoints[endpoint & 0x8f], description.isInput == isInput
       else { throw .invalidRequest("transfer direction does not match the endpoint") }
+      guard description.transferType != .isochronous else {
+        throw .invalidRequest("an isochronous endpoint takes isochronous transfers only")
+      }
     } else {
       guard length <= 0xffff else { throw .invalidRequest("control data exceeds wLength") }
     }
@@ -635,7 +720,7 @@ public final class XHCIController {
     return id
   }
 
-  private func perform(
+  func perform(
     _ slot: Slot, endpoint: UInt8, setup: UsbSetup?, data: UsbTransferData,
     timeout: UInt64
   ) throws(DriverError) -> UsbCompletion {
@@ -649,7 +734,7 @@ public final class XHCIController {
       if let late = finished.removeValue(forKey: id), late.status != .cancelled { return late }
       return UsbCompletion(
         tag: 0, slot: slot.id, endpoint: endpoint, status: .timedOut, data: [], transferred: 0,
-        microframe: try microframe)
+        microframe: try microframe, packets: [])
     }
     return finished.removeValue(forKey: id)!
   }
@@ -693,6 +778,21 @@ public final class XHCIController {
     guard endpoint & 0x0f != 0 else { return .failure(.invalidRequest("not a data endpoint")) }
     do throws(DriverError) {
       _ = try enqueue(slot, endpoint: endpoint, setup: nil, data: data, tag: tag, synchronous: false)
+      return .success(())
+    } catch { return .failure(error) }
+  }
+
+  /// Queues a control transfer on the default endpoint; its completion comes
+  /// back from `service()` carrying `tag`.
+  public func submitControl(
+    slot: UInt8, _ setup: UsbSetup, _ data: UsbTransferData = .output([]), tag: UInt64
+  ) -> Result<Void, DriverError> {
+    guard let slot = slots[slot] else { return .failure(.deviceRemoved) }
+    if case .input = data, setup.requestType & 0x80 == 0 {
+      return .failure(.invalidRequest("request direction does not match its data"))
+    }
+    do throws(DriverError) {
+      _ = try enqueue(slot, endpoint: 0, setup: setup, data: data, tag: tag, synchronous: false)
       return .success(())
     } catch { return .failure(error) }
   }
