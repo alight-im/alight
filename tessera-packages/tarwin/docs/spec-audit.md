@@ -353,6 +353,12 @@ The goals are measured by section 34.2; see §34.
   A kernel-address fault is attributed to a kernel stack's guard, shadow or
   retired extent by `KernelStackTable.diagnoseFault`
   (`tarwin-mm/Sources/TarwinMM/KernelStacks.swift`, MM-187).
+- §13.2 ("use large pages transparently when a mapping is aligned and fully
+  populated"): the fault entry tells the frame pool which extent a page
+  belongs to and the pool places its frame so the finished extent is
+  aligned and consecutive (`MemoryObject.swift` "Ordinary frame pool",
+  `PageFaultEntry.swift` `largePagePlacement`, MM-188). Covered by
+  `faultsIntoAFragmentedPoolStillCompleteALargePage` on all three ISAs.
 - Gap: no architecture trap handler decodes its syndrome into `PageFault`
   and calls that entry, or the stack diagnosis, in a running kernel.
 
@@ -363,6 +369,10 @@ The goals are measured by section 34.2; see §34.
 - §14.4: per-CPU caches and per-CPU page lists both take the §32 limit of
   4,096 CPUs (`AllocatorStructure.swift:36`, `BuddySet.swift`); page-list
   fallback to another CPU is indexed, not a walk of every CPU (MM-184).
+- §14.4 ("the page allocator is a buddy allocator"): the memory-object
+  frame pool is a buddy allocator too, with orders up to 2^18 frames
+  (MM-188); `frameAllocationAndReleaseCostFollowsBuddyOrdersNotPoolSize`
+  holds each allocation and release to one list operation per order.
 - §14.2 ("Virtual address ranges given to a zone are never reused by another
   zone"): small zones only ever gain slabs (`HeapZone.swift` `provision`;
   no slab is returned or re-typed), and a retired large-object range is
