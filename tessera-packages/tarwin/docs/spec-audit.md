@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2471** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2473** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -20,7 +20,7 @@ were re-read clause by clause at 2456, and the change of 2456 was folded
 into sections 19 and 26; section 25 was re-read by entitlement at 2461;
 sections 2 and 3 and Appendix A were re-read at 2462, sections 32, 33 and 35 row by
 row at 2464, section 31 at 2465, the change of 2466 was folded into
-section 30, the package layering of section 36.1 was rechecked at 2471, and the change of
+section 30, the package layering of section 36.1 was rechecked at 2471, the change of 2467 was folded into section 19, and the change of
 2460 was folded into section 18). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -914,6 +914,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-device/tests/TarwinDeviceTests/DriverRestart.swift`, so nothing
   joins the coordinator to the block queue's replay or the network
   queues, and the restart times (500 ms and 1 s) are unmeasured.
+- At 2467: `drivers/ps2` drives the 8042 controller and translates PS/2
+  keyboards and mice to HID (decisions PD-024, PD-025). It reaches the
+  controller through `PS2PortBackend`
+  (`drivers/ps2/Sources/PS2Input/Controller.swift:14`), byte loads and
+  stores on x64 I/O ports. **Gap:** nothing conforms to that protocol
+  outside the package's tests, and the specification gives a driver no way
+  to hold an I/O port: §19.2's `DeviceSlot` operations are MMIO ranges,
+  interrupts, the IOMMU domain, configuration space, power, reset and
+  firmware calls. The firmware inventory does read the ranges
+  (`tarwin-device/Sources/TarwinFirmware/AcpiResources.swift:33`), and
+  the x64 task state segment is written with its I/O map base at the
+  segment's end, that is with no permission bitmap
+  (`tarwin-arch-x64/Sources/TarwinArchX64/Segmentation.swift:62`), so
+  user mode can reach no port. See open question 8.
 - User-space USB (DeviceKit.md section 10.2), at 2443: `drivers/usb`
   holds the xHCI driver and USB core (`Sources/UsbHost`), with alternate
   settings (`Interfaces.swift`) and isochronous transfers
@@ -1870,3 +1884,15 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    should be that profile, a slot grant, or a named entitlement added to
    §25.4. Not changed in the specification, since the three give different
    authority to non-driver system images.
+8. x64 I/O ports. §19.2 lists what a `DeviceSlot` gives (MMIO ranges,
+   interrupts, IOMMU domain, configuration access, power, reset, firmware
+   calls) and DeviceKit.md's driver interface has the same resources; none
+   is an I/O port range. Devices that decode only ports on x64 (the 8042
+   of `drivers/ps2`, legacy serial ports, the CMOS clock, PCI I/O BARs)
+   therefore have no specified access path, while §23.3 already names
+   port I/O as a guest exit. Open: whether a slot grants port ranges that
+   the kernel enforces through the task's I/O permission bitmap, or the
+   kernel performs each access by a call, or such devices are served by a
+   kernel-side shim. Not changed in the specification: each choice adds a
+   kernel object or call that LibTessera's object-type list (16-libtessera.md
+   section 3.2) would have to carry.
