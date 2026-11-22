@@ -948,8 +948,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and the stopped CPU is then off. On x64
   `tarwin-arch-x64/tests/IPIProbe/run.sh` does the same between two QEMU
   CPUs through `x64SendKernelIPI` and `x64BroadcastStop` (AX-050): stop is
-  an NMI and arrives while the target has interrupts off. Gap: rv64 has no
-  two-hart probe. To verify: the scheduler and the
+  an NMI and arrives while the target has interrupts off. On rv64
+  `tarwin-arch-rv64/tests/IPIProbe/run.sh` does the same between two QEMU
+  harts through `rvSendKernelIPI`, `rvClaimExternalInterrupt` and
+  `Rv64OrdinaryInterruptMask` (AR-054), on interrupt files its firmware
+  performs: stop arrives while the target holds every other interrupt
+  back, and the hart, started through `tarwin_rv64_secondary_entry`, is
+  then stopped in firmware. To verify: the scheduler and the
   shootdown path posting to these queues in a linked kernel.
 - §18.5: page retirement `tarwin-mm/Sources/TarwinMM/PageHealth.swift:4`.
   Error classification per architecture

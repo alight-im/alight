@@ -58,6 +58,7 @@ for symbol in \
   tarwin_rv64_read_sstatus \
   tarwin_rv64_set_sie \
   tarwin_rv64_clear_sie \
+  tarwin_rv64_take_sie \
   tarwin_rv64_wfi \
   tarwin_rv64_pause \
   tarwin_sbi_model_identity \
@@ -67,6 +68,7 @@ for symbol in \
   tarwin_sbi_hsm_stop \
   tarwin_imsic_read \
   tarwin_imsic_write \
+  tarwin_imsic_claim \
   tarwin_rv64_read_time \
   tarwin_rv64_read_vlenb \
   tarwin_rv64_seed_csr \
@@ -145,6 +147,8 @@ grep -Eq 'mv[[:space:]]+tp,[[:space:]]*a0' "$out/disassembly"
 ! grep -q tarwin_rv64_write_sscratch "$defined"
 grep -q "csrrw.*siselect" "$out/disassembly"
 grep -q "csrr.*sireg" "$out/disassembly"
+# Claiming is one instruction: stopei read and written together.
+grep -Eq "csrrw[[:space:]]+a0, *(stopei|0x15c|348), *zero" "$out/disassembly"
 # Machine identity reads BASE function IDs 4, 5 and 6 in order and publishes
 # the three output qwords only after the third ECALL has succeeded.
 python3 - "$root/Sources/TarwinArchRv64Asm/Entry.S" <<'PY'
