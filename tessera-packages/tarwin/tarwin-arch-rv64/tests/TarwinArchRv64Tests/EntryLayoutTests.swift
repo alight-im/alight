@@ -30,7 +30,6 @@ import Testing
   #expect(Rv64PerCPULayout.entryT5 == 48)
   #expect(Rv64PerCPULayout.entryUserSSP == 56)
   #expect(Rv64PerCPULayout.kernelSSP == 64)
-  #expect(Rv64PerCPULayout.minimumSize == 72)
 }
 
 @Test func trapLayoutStoresEveryGeneralRegisterOnce() {

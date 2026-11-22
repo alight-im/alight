@@ -53,6 +53,13 @@ for symbol in \
   tarwin_rv64_install_percpu_base \
   tarwin_rv64_read_tp \
   tarwin_rv64_write_stimecmp \
+  tarwin_rv64_mask_interrupts \
+  tarwin_rv64_restore_interrupts \
+  tarwin_rv64_read_sstatus \
+  tarwin_rv64_set_sie \
+  tarwin_rv64_clear_sie \
+  tarwin_rv64_wfi \
+  tarwin_rv64_pause \
   tarwin_sbi_model_identity \
   tarwin_sbi_hsm_present \
   tarwin_sbi_hsm_status \
@@ -84,6 +91,7 @@ llvm-nm -u "$out/Entry.o" | awk '{print $2}' | sort >"$out/undefined"
 cat >"$out/expected" <<'EOT'
 tarwin_kernel_bootstrap
 tarwin_rv64_exception_dispatch
+tarwin_rv64_thread_work
 EOT
 cmp "$out/expected" "$out/undefined"
 

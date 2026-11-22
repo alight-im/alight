@@ -12,9 +12,11 @@ import Testing
 
   let kernelBase = rvKernelHalfBase(sv57: false)
   let controlPageVA = kernelBase + (UInt64(1) << 33)
-  let controlVA = controlPageVA + 4032
+  // The smallest control block, placed so it crosses into a second page.
+  let controlBytes = UInt64(Rv64PerCPULayout.minimumSize)
+  let controlVA = controlPageVA + 4096 - UInt64(Rv64PerCPULayout.alignment)
   let controlPagePA: UInt64 = 0x610000
-  let controlPA = controlPagePA + 4032
+  let controlPA = controlPagePA + (controlVA - controlPageVA)
   let insertedControl0 = kernel.insert(virtual: controlPageVA, physical: controlPagePA, write: true, execute: false)
   let insertedControl1 = kernel.insert(virtual: controlPageVA + 4096, physical: controlPagePA + 4096, write: true, execute: false)
   #expect(insertedControl0 && insertedControl1)
@@ -37,7 +39,7 @@ import Testing
 
   #expect(RvPerCPUExceptionStack(
     tables: kernel,
-    controlVA: controlVA, controlPA: controlPA, controlBytes: 72,
+    controlVA: controlVA, controlPA: controlPA, controlBytes: controlBytes,
     stackVA: stackVA, stackPA: stackPA,
     shadowVA: shadowVA, shadowPA: shadowPA, shadowBytes: 8192) == nil)
 
@@ -48,27 +50,27 @@ import Testing
 
   guard let valid = RvPerCPUExceptionStack(
     tables: kernel,
-    controlVA: controlVA, controlPA: controlPA, controlBytes: 72,
+    controlVA: controlVA, controlPA: controlPA, controlBytes: controlBytes,
     stackVA: stackVA, stackPA: stackPA,
     shadowVA: shadowVA, shadowPA: shadowPA, shadowBytes: 8192)
   else {
     Issue.record("valid rv64 per-CPU exception stack rejected")
     return
   }
-  #expect(valid.control == controlVA..<(controlVA + 72))
-  #expect(valid.controlPhysical == controlPA..<(controlPA + 72))
+  #expect(valid.control == controlVA..<(controlVA + controlBytes))
+  #expect(valid.controlPhysical == controlPA..<(controlPA + controlBytes))
   #expect(valid.stack == stackVA..<(stackVA + 24576))
   #expect(valid.shadow == shadowVA..<(shadowVA + 8192))
   #expect(valid.stackTop == stackVA + 24576)
 
   #expect(RvPerCPUExceptionStack(
     tables: kernel,
-    controlVA: controlVA, controlPA: controlPA + 4096, controlBytes: 72,
+    controlVA: controlVA, controlPA: controlPA + 4096, controlBytes: controlBytes,
     stackVA: stackVA, stackPA: stackPA,
     shadowVA: shadowVA, shadowPA: shadowPA, shadowBytes: 8192) == nil)
   #expect(RvPerCPUExceptionStack(
     tables: kernel,
-    controlVA: controlVA, controlPA: controlPA, controlBytes: 72,
+    controlVA: controlVA, controlPA: controlPA, controlBytes: controlBytes,
     stackVA: stackVA, stackPA: stackPA,
     shadowVA: shadowVA, shadowPA: shadowPA + 4096, shadowBytes: 8192) == nil)
 
@@ -84,7 +86,7 @@ import Testing
   #expect(aliasControl0 && aliasControl1)
   #expect(RvPerCPUExceptionStack(
     tables: kernel,
-    controlVA: aliasControlPageVA + 4032, controlPA: stackPA + 4032, controlBytes: 72,
+    controlVA: aliasControlPageVA + 4032, controlPA: stackPA + 4032, controlBytes: controlBytes,
     stackVA: stackVA, stackPA: stackPA,
     shadowVA: shadowVA, shadowPA: shadowPA, shadowBytes: 8192) == nil)
 
@@ -92,7 +94,7 @@ import Testing
   #expect(insertedGuard)
   #expect(RvPerCPUExceptionStack(
     tables: kernel,
-    controlVA: controlVA, controlPA: controlPA, controlBytes: 72,
+    controlVA: controlVA, controlPA: controlPA, controlBytes: controlBytes,
     stackVA: stackVA, stackPA: stackPA,
     shadowVA: shadowVA, shadowPA: shadowPA, shadowBytes: 8192) == nil)
 }
@@ -136,7 +138,7 @@ import Testing
 
   #expect(RvPerCPUExceptionStack(
     tables: kernel,
-    controlVA: controlVA, controlPA: controlPA, controlBytes: 72,
+    controlVA: controlVA, controlPA: controlPA, controlBytes: UInt64(Rv64PerCPULayout.minimumSize),
     stackVA: stackVA, stackPA: stackPA,
     shadowVA: shadowVA, shadowPA: shadowPA, shadowBytes: 4096) == nil)
 }

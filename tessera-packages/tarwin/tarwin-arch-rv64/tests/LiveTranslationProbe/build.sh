@@ -68,4 +68,5 @@ ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/LiveTranslationProb
   "$out/TarwinArchRv64.o" "$out/KCore.o" "$out/Entry.o" "$out/Memory.o" \
   --defsym=tarwin_kernel_bootstrap=probe_fail \
   --defsym=tarwin_rv64_exception_dispatch=probe_fail \
+  --defsym=tarwin_rv64_thread_work=probe_fail \
   -o "$out/live-translation-probe.elf"

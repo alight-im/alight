@@ -577,15 +577,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-arch-aarch64/tests/PreemptionProbe/run.sh` preempts kernel and
   user threads and sleeps in a system call on QEMU). x64 has the same path
   (decision AX-049, `tarwin-arch-x64/tests/PreemptionProbe/run.sh`, on the
-  local APIC timer).
+  local APIC timer). rv64 has it too (decision AR-053,
+  `tarwin-arch-rv64/tests/PreemptionProbe/run.sh`, on the supervisor timer).
   `tarwin-sched/tests/Aarch64SchedulingProbe/run.sh` runs kernel threads
   under `SchedulerHeart` on that path on QEMU, preempted only by the EL2
   timer programmed from the scheduler's next event and the timer queue's
   next wake (TS-108): no timer interrupt for a lone or idle CPU, equal and
   weighted shares, a higher class running at once on wake, the Default
   starvation bound, deadline releases ahead of UserInteractive, budget
-  exhaustion and the 90% refusal. Gap: rv64 has no such path, the x64 path
-  is not yet under `SchedulerHeart`, and the probe is one CPU with kernel
+  exhaustion and the 90% refusal. Gap: the x64 and rv64 paths are not
+  yet under `SchedulerHeart`, and the probe is one CPU with kernel
   threads only. §12.10:
   `LazyExtendedVector.swift:3`.
 - §25.8 core scheduling: sibling run queues share

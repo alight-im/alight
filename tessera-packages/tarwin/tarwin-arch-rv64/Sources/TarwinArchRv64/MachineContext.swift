@@ -56,7 +56,12 @@ public enum Rv64PerCPULayout {
   public static let entryT5 = 48
   public static let entryUserSSP = 56
   public static let kernelSSP = 64
-  public static let minimumSize = 72
+  /// Nonzero when the trap exit path owes this hart's thread a call of
+  /// `tarwin_rv64_thread_work` (Tarwin sections 8.3 and 12.9).
+  public static let threadWork = 72
+  /// Top of the kernel stack of the thread this hart runs.
+  public static let threadStackTop = 80
+  public static let minimumSize = 88
   public static let alignment = 16
 
   /// The block is kernel-private, pinned, aligned and large enough for every
@@ -100,6 +105,8 @@ public enum Rv64PerCPULayout {
   unsafe words[Rv64PerCPULayout.entryT5 / 8] = 0
   unsafe words[Rv64PerCPULayout.entryUserSSP / 8] = 0
   unsafe words[Rv64PerCPULayout.kernelSSP / 8] = kernelSSP
+  unsafe words[Rv64PerCPULayout.threadWork / 8] = 0
+  unsafe words[Rv64PerCPULayout.threadStackTop / 8] = 0
   return true
 }
 
