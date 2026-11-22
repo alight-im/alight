@@ -18,6 +18,8 @@ public enum GuestRegisterSet {
   public static let completion: UInt64 = 2
   public static let programWordCount = 2
   public static let completionWordCount = 1
+  /// x64 only (X64SystemState.swift); other architectures refuse it.
+  public static let system: UInt64 = 3
 }
 
 /// What the kernel owes a stopped vCPU before it re-enters the guest.

@@ -399,8 +399,8 @@ The goals are measured by section 34.2; see §34.
 - Gaps: the `tvmm` executable still runs on Apple's Virtualization framework
   (`tvmm/Sources/tvmm-cli/VZRunner.swift:4`); the native backend's
   `TvmmHypervisorPort` has no LibTessera binding and no guest has run through
-  it on Tarwin (§24.1); x64 guests need a system-register set the kernel does
-  not yet define; §24.2's UEFI firmware with Secure Boot for other guests
+  it on Tarwin (§24.1); the native backend does not yet program the
+  x64 system state (register set 3) for a direct boot; §24.2's UEFI firmware with Secure Boot for other guests
   has no source match in `tvmm`; Venus (§24.3) is absent;
   §24.5 Android has hosted tests only.
 

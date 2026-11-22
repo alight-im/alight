@@ -127,7 +127,7 @@ private func call(
     let before = Array(b)
     let user = Array(p.context.memory)
     for number in [get, set] {
-      call(number, handle, &p, selector: 3, error: 10)
+      call(number, handle, &p, selector: 4, error: 10)
       #expect(p.context.events == [.lookup])
       for count in [UInt64(0), 16, 31, 33, 256, .max] {
         call(number, handle, &p, count: count, error: 1)
@@ -254,7 +254,7 @@ private func mmioLoad() -> ExitRecord {
     // No program-state slots wired: the set is unavailable, not invented.
     call(get, name, &p, selector: 1, count: 2, error: 10)
     call(set, name, &p, selector: 2, count: 1, error: 10)
-    call(get, name, &p, selector: 3, count: 1, error: 10)
+    call(get, name, &p, selector: 4, count: 1, error: 10)
     var slots: [UInt64] = [0x4008_0000, 0x3c5]
     slots.withUnsafeMutableBufferPointer { state in
       p.context.program = state.baseAddress
@@ -340,5 +340,149 @@ private func mmioLoad() -> ExitRecord {
       call(set, name, &p, selector: 1, count: 2)
       #expect(p.context.completion.resume() == .enter && state[0] == 0x4400_0000)
     }
+  }
+}
+
+// MARK: - x64 system state (set 3)
+
+private func descriptor(_ selector: UInt64, _ attributes: UInt64, limit: UInt64 = 0xffff) -> UInt64 {
+  selector | attributes << 16 | limit << 32
+}
+
+/// A flat 64-bit kernel state: paging, PAE, long mode, 64-bit CS.
+private func longMode() -> [UInt64] {
+  var words = [UInt64](repeating: 0, count: 24)
+  words.withUnsafeMutableBufferPointer { X64SystemRegisters.reset(into: $0) }
+  words[0] = 0x8000_0011
+  words[1] = 0x10_0000
+  words[2] = 1 << 5
+  words[3] = 1 << 8 | 1 << 10 | 1 << 11
+  words[8] = descriptor(8, 0x29b)
+  words[9] = 0
+  return words
+}
+
+@Test func systemStateRoundTripsResetAndLongModeAndIsX64Only() {
+  withFixture(.x64) { p, name, _ in
+    // Without an x64 save area (another architecture) the set does not exist.
+    call(get, name, &p, selector: 3, count: 24, error: 10)
+
+    var area = [UInt64](repeating: 0, count: 24)
+    area.withUnsafeMutableBufferPointer { saved in
+      X64SystemRegisters.reset(into: saved)
+      p.context.system = saved.baseAddress
+      call(get, name, &p, selector: 3, count: 24)
+      let reset = Array(p.context.memory[..<24])
+      #expect(reset == Array(saved))
+      // What the kernel hands out is something it accepts back.
+      call(set, name, &p, selector: 3, count: 24)
+
+      let long = longMode()
+      for i in 0..<24 { p.context.memory[i] = long[i] }
+      call(set, name, &p, selector: 3, count: 24)
+      #expect(Array(saved) == long)
+
+      // Wrong count, and a running vCPU, change nothing.
+      for i in 0..<24 { p.context.memory[i] = reset[i] }
+      call(set, name, &p, selector: 3, count: 16, error: 1)
+      p.context.runAtPin = true
+      call(set, name, &p, selector: 3, count: 24, error: 22)
+      p.context.runAtPin = true
+      call(get, name, &p, selector: 3, count: 24, error: 22)
+      #expect(Array(saved) == long)
+    }
+  }
+}
+
+@Test func systemStateTheProcessorWouldRefuseNeverReachesTheSaveArea() throws {
+  var area = [UInt64](repeating: 0, count: 24)
+  try area.withUnsafeMutableBufferPointer { saved in
+    let registers = try #require(
+      X64SystemRegisters(words: saved.baseAddress!, cr4Allowed: 0x0037_07ff, physicalBits: 40))
+    func accepts(_ change: (inout [UInt64]) -> Void) -> Bool {
+      var words = longMode()
+      change(&words)
+      return words.withUnsafeMutableBufferPointer { registers.valid($0) }
+    }
+    #expect(accepts { _ in })
+    // Kernel-owned and reserved control bits.
+    #expect(!accepts { $0[3] |= 1 << 12 })  // EFER.SVME
+    #expect(!accepts { $0[2] |= 1 << 13 })  // CR4.VMXE
+    #expect(!accepts { $0[2] |= 1 << 14 })  // CR4.SMXE
+    #expect(!accepts { $0[0] |= 1 << 40 })
+    // Inconsistent modes.
+    #expect(!accepts { $0[0] &= ~1 })  // paging without protection
+    #expect(!accepts { $0[3] &= ~(1 << 10) })  // LME+PG without LMA
+    #expect(!accepts { $0[2] = 0 })  // long mode without PAE
+    #expect(!accepts { $0[0] |= 1 << 29 })  // NW without CD
+    // Addresses outside the guest's space.
+    #expect(!accepts { $0[1] = 1 << 40 })
+    #expect(!accepts { $0[1] |= 1 })  // PCID without CR4.PCIDE
+    #expect(accepts {
+      $0[2] |= 1 << 17
+      $0[1] |= 1
+    })
+    #expect(!accepts { $0[4] = 0x8000_0000_0000 })  // non-canonical GDTR base
+    #expect(!accepts { $0[5] = 0x1_0000 })
+    #expect(!accepts { $0[9 + 2 * 3] = 0x8000_0000_0000 })  // FS base
+    // Segments.
+    #expect(!accepts { $0[8] = descriptor(8, 0x69b) })  // L and D together
+    #expect(!accepts { $0[8] = descriptor(8, 0x293) })  // CS is data
+    #expect(!accepts { $0[8] = descriptor(8, 0x21b) })  // CS not present
+    #expect(!accepts { $0[8 + 2 * 6] = descriptor(0, 0x83) })  // 16-bit TSS in long mode
+    #expect(!accepts { $0[8 + 2 * 5] = descriptor(0x10, 0xf3) })  // SS.DPL 3 under CS.DPL 0
+    #expect(!accepts { $0[8 + 2 * 1] = descriptor(0x10, 0x99) })  // DS execute-only
+    #expect(!accepts { $0[8] |= 1 << 28 })  // attribute bits past G
+
+    // A machine that was not given a feature cannot set its CR4 bit, and
+    // the kernel-owned bits cannot be offered at all.
+    let narrow = try #require(
+      X64SystemRegisters(words: saved.baseAddress!, cr4Allowed: 1 << 5, physicalBits: 40))
+    var pcid = longMode()
+    pcid[2] |= 1 << 17
+    #expect(!pcid.withUnsafeMutableBufferPointer { narrow.valid($0) })
+    #expect(
+      X64SystemRegisters(words: saved.baseAddress!, cr4Allowed: 1 << 13, physicalBits: 40) == nil)
+
+    // Protected mode without long mode: 32-bit bases and CR3.
+    var protected = [UInt64](repeating: 0, count: 24)
+    protected.withUnsafeMutableBufferPointer { X64SystemRegisters.reset(into: $0) }
+    protected[0] |= 1
+    protected[8] = descriptor(8, 0xc9b, limit: 0xf_ffff)
+    protected[9] = 0
+    #expect(protected.withUnsafeMutableBufferPointer { registers.valid($0) })
+    protected[9] = 1 << 32
+    #expect(!protected.withUnsafeMutableBufferPointer { registers.valid($0) })
+  }
+}
+
+/// Validation is a fixed amount of work per call however many times the
+/// state has been rewritten.
+@Test func systemStateValidationCostDoesNotGrowAtScale() throws {
+  var area = [UInt64](repeating: 0, count: 24)
+  try area.withUnsafeMutableBufferPointer { saved in
+    let registers = try #require(
+      X64SystemRegisters(words: saved.baseAddress!, cr4Allowed: 0x0037_07ff, physicalBits: 40))
+    var words = longMode()
+    let cpu = VirtualCpuState(creator: 1)
+    var times: [UInt64] = []
+    var accepted = 0
+    let clock = ContinuousClock()
+    for _ in 0..<10 {
+      let start = clock.now
+      for i in 0..<100_000 {
+        words[1] = UInt64(i & 0xffff) << 12
+        let status = words.withUnsafeMutableBufferPointer {
+          registers.transfer(TarwinCall.virtualCpuSetRegisters, cpu: cpu, words: $0)
+        }
+        if status == .ok { accepted += 1 }
+      }
+      let d = clock.now - start
+      times.append(UInt64(d.components.seconds) * 1_000_000_000 + UInt64(d.components.attoseconds / 1_000_000_000))
+    }
+    print("x64 system state set batch times (ns per 100000): \(times)")
+    #expect(accepted == 1_000_000)
+    let early = times[..<5].sorted()[2], late = times[5...].sorted()[2]
+    #expect(late <= max(early * 2, 5_000_000))
   }
 }
