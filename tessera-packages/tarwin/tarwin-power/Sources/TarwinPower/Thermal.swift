@@ -80,6 +80,8 @@ public struct ClusterGovernor: ~Copyable {
   private let limits: ClusterThermalLimits
   public private(set) var band: ThermalBand = .critical
   public private(set) var maximumHz: UInt64 = 0
+  /// The cluster's uncapped maximum frequency.
+  public var nominalHz: UInt64 { limits.nominal }
   private var start: UInt64, last: UInt64, lowUsed: UInt64 = 0, initiatedUsed: UInt64 = 0
   public init(limits: ClusterThermalLimits, now: UInt64) {
     self.limits = limits
