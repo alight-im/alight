@@ -141,7 +141,7 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
 
     var interrupt = CountingInterrupt()
     XCTAssertEqual(
-      lane.pollCommand(resolveRead: { _ in nil }, interrupt: &interrupt), .accepted)
+      lane.pollCommand(now: 1, resolveRead: { _ in nil }, interrupt: &interrupt), .accepted)
     XCTAssertEqual(interrupt.raises, 0, "accepted work is not completion evidence")
     XCTAssertEqual(lane.performanceCounters(performanceEntitled: true)?.submissions, 1)
     XCTAssertNil(lane.performanceCounters(performanceEntitled: false))
@@ -174,6 +174,66 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
     XCTAssertEqual(lane.performanceCounters(performanceEntitled: true)?.completions, 2)
     XCTAssertEqual(channel.pollCompletion(), .completed)
     XCTAssertTrue(channel.reusable)
+  }
+
+  func testExpiredDeadlineFailsExplicitlyWithoutExecutingPixels() {
+    guard let fixture = RingFixture.make() else {
+      XCTFail("fixture rejected")
+      return
+    }
+    defer { fixture.deallocate() }
+    guard let guest = TvGpuGuestEndpoint.initialize(
+      commandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
+      negotiation: tvGpuTestNegotiation()!),
+      let device = TvGpuDeviceEndpoint(
+        openingCommandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
+        negotiation: tvGpuTestNegotiation()!),
+      let grant = MosaicGrant(
+        client: 5, context: 44, compositor: 9, epoch: 7, surface: 19, width: 4, height: 4,
+        chargedBytes: 4 * 4 * 4),
+      let image = fixture.surfaceImage,
+      let surface = TvGpuSoftwareSurface(grant: grant, target: image)
+    else {
+      XCTFail("endpoints rejected")
+      return
+    }
+    guard var channel = TvGpuPresentationChannel(
+      grant: grant, endpoint: guest,
+      commandScratch: UnsafeMutableRawBufferPointer(start: fixture.commandScratch, count: 64),
+      receiptScratch: UnsafeMutableRawBufferPointer(start: fixture.receiptScratch, count: 64)),
+      var lane = TvGpuSoftwareDeviceLane(
+        surface: surface, endpoint: device,
+        identity: TvGpuLaneIdentity(adapter: 31, queue: 41)!,
+        commandScratch: UnsafeMutableRawBufferPointer(start: fixture.deviceCommandScratch, count: 64),
+        completionScratch: UnsafeMutableRawBufferPointer(start: fixture.deviceCompletionScratch, count: 64))
+    else {
+      XCTFail("channel or device lane rejected")
+      return
+    }
+    fixture.surfaceMemory.initializeMemory(as: UInt8.self, repeating: 0x7f, count: 4 * 4 * 4)
+    var doorbell = CountingDoorbell()
+    guard let command = channel.present(
+      by: 5, epoch: 7, now: 1, deadline: 5, operation: .clear(0xff20_1040),
+      canRead: { _ in false }, doorbell: &doorbell)
+    else {
+      XCTFail("unexpired frame rejected at presentation")
+      return
+    }
+    var interrupt = CountingInterrupt()
+    XCTAssertEqual(
+      lane.pollCommand(now: 5, resolveRead: { _ in nil }, interrupt: &interrupt), .rejected,
+      "a frame consumed at its deadline executed instead of failing explicitly")
+    XCTAssertEqual(interrupt.raises, 1)
+    XCTAssertEqual(lane.pollRendered(interrupt: &interrupt), .empty)
+    XCTAssertEqual(channel.pollCompletion(), .completed)
+    XCTAssertTrue(channel.isRetired)
+    XCTAssertEqual(channel.outstanding, command)
+    XCTAssertEqual(lane.takeFaultReport()?.kind, .admissionFailure)
+    for byte in 0..<(4 * 4 * 4) {
+      XCTAssertEqual(
+        fixture.surfaceMemory.load(fromByteOffset: byte, as: UInt8.self), 0x7f,
+        "expired frame wrote pixel byte \(byte)")
+    }
   }
 
   func testAdapterCountersAggregateLaneEventsWithoutBecomingContextState() {
@@ -229,7 +289,7 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
       return
     }
     var interrupt = CountingInterrupt()
-    XCTAssertEqual(lane.pollCommand(resolveRead: { _ in nil }, interrupt: &interrupt), .accepted)
+    XCTAssertEqual(lane.pollCommand(now: 1, resolveRead: { _ in nil }, interrupt: &interrupt), .accepted)
     XCTAssertEqual(lane.pollRendered(interrupt: &interrupt), .published)
     XCTAssertEqual(channel.pollCompletion(), .completed)
     lane.holdForCopy()
@@ -248,7 +308,7 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
       XCTFail("reused lane rejected its second frame")
       return
     }
-    XCTAssertEqual(lane.pollCommand(resolveRead: { _ in nil }, interrupt: &interrupt), .accepted)
+    XCTAssertEqual(lane.pollCommand(now: 1, resolveRead: { _ in nil }, interrupt: &interrupt), .accepted)
     XCTAssertEqual(lane.revoke(kind: .reset, recoveryPossible: false, interrupt: &interrupt), .published)
 
     lane.recordReset()
@@ -365,7 +425,7 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
       XCTFail("device lane rejected")
       return
     }
-    XCTAssertEqual(lane.pollCommand { _ in nil }, .accepted)
+    XCTAssertEqual(lane.pollCommand(now: 1) { _ in nil }, .accepted)
     var interrupt = CountingInterrupt()
     XCTAssertEqual(lane.pollRendered(interrupt: &interrupt), .pending)
     XCTAssertEqual(interrupt.raises, 0, "backpressured completion raised an early interrupt")
@@ -431,7 +491,7 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
       XCTFail("device lane rejected")
       return
     }
-    XCTAssertEqual(lane.pollCommand { _ in nil }, .transportFault)
+    XCTAssertEqual(lane.pollCommand(now: 1) { _ in nil }, .transportFault)
     XCTAssertTrue(lane.isQuarantined)
     XCTAssertNil(lane.pendingCompletion)
     XCTAssertEqual(lane.performanceCounters(performanceEntitled: true)?.submissions, 1)
@@ -479,7 +539,7 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
     }
     var failureInterrupt = CountingInterrupt()
     XCTAssertEqual(
-      lane2.pollCommand(resolveRead: { _ in nil }, interrupt: &failureInterrupt), .rejected)
+      lane2.pollCommand(now: 1, resolveRead: { _ in nil }, interrupt: &failureInterrupt), .rejected)
     XCTAssertEqual(failureInterrupt.raises, 1, "published terminal failure did not raise the interrupt")
     XCTAssertTrue(lane2.isQuarantined)
     XCTAssertEqual(
@@ -536,7 +596,7 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
       XCTFail("device lane rejected")
       return
     }
-    XCTAssertEqual(lane.pollCommand { _ in nil }, .rejected)
+    XCTAssertEqual(lane.pollCommand(now: 1) { _ in nil }, .rejected)
     XCTAssertTrue(lane.isQuarantined)
     XCTAssertEqual(
       lane.takeFaultReport(),
@@ -667,7 +727,7 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
       XCTFail("device lane rejected")
       return
     }
-    XCTAssertEqual(lane.pollCommand { _ in nil }, .accepted)
+    XCTAssertEqual(lane.pollCommand(now: 1) { _ in nil }, .accepted)
     var interrupt = CountingInterrupt()
     XCTAssertEqual(lane.pollRendered(interrupt: &interrupt), .pending)
     XCTAssertEqual(lane.pendingCompletion, MosaicReceipt(.rendered, command: command))

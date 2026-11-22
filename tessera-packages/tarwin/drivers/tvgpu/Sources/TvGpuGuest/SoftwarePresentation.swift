@@ -97,18 +97,21 @@ public struct TvGpuSoftwareSurface: ~Copyable {
   /// registry's retained-object lookup for this authenticated context; the ID
   /// itself is not authority. The returned proof must bind the same image,
   /// client, context and live epoch before its exact disjoint BGRA8 backing is
-  /// read. Rejection before this call's device work starts is definite
+  /// read. `now` is the device service's trusted monotonic clock in the same
+  /// domain as the work-interval deadline; at or after that deadline the frame
+  /// cannot be presented safely, so it is explicit failure evidence rather
+  /// than executable work. Rejection before this call's device work starts is definite
   /// non-submission. Software execution cannot produce a partial clear or
   /// copy: bytes are written only after the complete command and all backing
   /// ranges validate.
   public mutating func submit(
     buffer commandBytes: UnsafeRawBufferPointer,
-    by client: UInt64,
+    by client: UInt64, now: UInt64,
     resolveRead: (UInt64) -> TvGpuSoftwareSourceGrant?
   ) -> MosaicSubmission {
     guard !retired, submitted == nil, client == grant.client,
       let command = MetalSurfaceCommand(buffer: commandBytes, grant: grant),
-      command.serial > issued
+      command.serial > issued, now < command.deadline
     else { return .notSubmitted }
     switch command.operation {
     case .clear(let color):

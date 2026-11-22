@@ -83,7 +83,7 @@ final class TvGpuSoftwareScaleBenchmarkTests: XCTestCase {
     for iteration in 0..<iterations {
       let serial = UInt64(iteration + 1)
       writeWireSerial(serial, at: wireMemory)
-      if surface.submit(buffer: wire, by: 5, resolveRead: { _ in nil }) != .accepted { failures &+= 1 }
+      if surface.submit(buffer: wire, by: 5, now: 1, resolveRead: { _ in nil }) != .accepted { failures &+= 1 }
       if surface.poll() == nil { failures &+= 1 }
       if surface.release(by: 9, epoch: grant.epoch, serial: serial) == nil { failures &+= 1 }
       if (iteration + 1) % batch == 0 {

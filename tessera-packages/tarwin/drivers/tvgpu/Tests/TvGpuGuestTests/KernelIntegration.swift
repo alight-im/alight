@@ -362,7 +362,7 @@ final class TvGpuKernelIntegrationTests: XCTestCase {
         else { return XCTFail("the kernel-validated lane rejected its first frame") }
         XCTAssertEqual(command.deadline, frameTicket.deadline)
         XCTAssertEqual(doorbellHook.rings, 1)
-        XCTAssertEqual(deviceLane.pollCommand(resolveRead: { _ in nil }), .accepted)
+        XCTAssertEqual(deviceLane.pollCommand(now: 1, resolveRead: { _ in nil }), .accepted)
         XCTAssertTrue(
           workInterval.charge(frameTicket, worker: driverWorker, from: 1, to: 4, capacity: 1024),
           "driver worker presentation slice was not charged to its interval")

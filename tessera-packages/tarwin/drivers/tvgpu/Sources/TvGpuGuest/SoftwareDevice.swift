@@ -233,7 +233,7 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
   }
 
   private mutating func pollCommandImpl<I: TvGpuCompletionInterruptHook & ~Copyable>(
-    resolveRead: (UInt64) -> TvGpuSoftwareSourceGrant?, interrupt: inout I
+    now: UInt64, resolveRead: (UInt64) -> TvGpuSoftwareSourceGrant?, interrupt: inout I
   ) -> TvGpuDeviceCommandPoll {
     guard !transportFailed else { return .transportFault }
     guard !surface.isRetired else { return .rejected }
@@ -254,7 +254,7 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
       surface.revoke()
       return .transportFault
     }
-    switch surface.submit(buffer: copied, by: grant.client, resolveRead: resolveRead) {
+    switch surface.submit(buffer: copied, by: grant.client, now: now, resolveRead: resolveRead) {
     case .accepted:
       return .accepted
     case .notSubmitted, .indeterminate:
@@ -271,16 +271,18 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
   }
 
   /// Consume at most one copied command slot and execute it synchronously in
-  /// the software surface. Unparseable bytes are transport corruption: no
-  /// exact epoch/serial exists for a failure receipt, so the lane is
-  /// quarantined. A parseable but inadmissible command is definitely failed,
-  /// never retried in place; its exact failure receipt is published when the
-  /// completion ring accepts it or retained as backpressure otherwise.
+  /// the software surface. `now` is the trusted monotonic clock in the frame
+  /// deadline's domain, not a client field. Unparseable bytes are transport
+  /// corruption: no exact epoch/serial exists for a failure receipt, so the
+  /// lane is quarantined. A parseable but inadmissible or already expired
+  /// command is definitely failed, never retried in place; its exact failure
+  /// receipt is published when the completion ring accepts it or retained as
+  /// backpressure otherwise.
   public mutating func pollCommand(
-    resolveRead: (UInt64) -> TvGpuSoftwareSourceGrant?
+    now: UInt64, resolveRead: (UInt64) -> TvGpuSoftwareSourceGrant?
   ) -> TvGpuDeviceCommandPoll {
     var noInterrupt = TvGpuNoCompletionInterruptHook()
-    return pollCommandImpl(resolveRead: resolveRead, interrupt: &noInterrupt)
+    return pollCommandImpl(now: now, resolveRead: resolveRead, interrupt: &noInterrupt)
   }
 
   /// Command consumption with the lane's bound completion interrupt. The
@@ -288,9 +290,9 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
   /// is actually release-published; an admission failure retained behind a
   /// full completion ring produces no early edge.
   public mutating func pollCommand<I: TvGpuCompletionInterruptHook & ~Copyable>(
-    resolveRead: (UInt64) -> TvGpuSoftwareSourceGrant?, interrupt: inout I
+    now: UInt64, resolveRead: (UInt64) -> TvGpuSoftwareSourceGrant?, interrupt: inout I
   ) -> TvGpuDeviceCommandPoll {
-    pollCommandImpl(resolveRead: resolveRead, interrupt: &interrupt)
+    pollCommandImpl(now: now, resolveRead: resolveRead, interrupt: &interrupt)
   }
 
   private mutating func pollRenderedImpl<I: TvGpuCompletionInterruptHook & ~Copyable>(
