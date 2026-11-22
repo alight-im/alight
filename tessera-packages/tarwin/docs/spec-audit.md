@@ -861,6 +861,13 @@ The goals are measured by section 34.2; see §34.
   `tarwin-security/Sources/TarwinSecurity/MLDSA65Signing.swift:1`.
 - §25.8: prediction barrier on process switch
   `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:431`.
+  The model table's class half `tarwin-security/Sources/TarwinSecurity/CpuMitigationTable.swift`
+  covers every model the aarch64 and x64 entry-sequence halves know
+  (SE-050), held together by
+  `conformance/tests/SecurityConformanceTests/SpeculationModels.swift`.
+  Machine-wide admission against the table
+  `tarwin-security/Sources/TarwinSecurity/SpeculationAdmission.swift`
+  (SE-051; no boot path calls it yet).
 - §25.2, §34.1 "Security" on target:
   `tarwin-security/tests/SecurityExecutionProbe/run.sh` runs the freestanding
   security module in a bare-metal guest for each ISA with the hardware
