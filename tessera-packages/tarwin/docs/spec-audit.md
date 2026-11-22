@@ -237,6 +237,8 @@ The goals are measured by section 34.2; see §34.
   Swift to the budget: the live-translation probe, which is the architecture
   package and kcore as Embedded Swift kernel objects linked in the upper half
   with the entry assembly (decision AA-045).
+  `tarwin-arch-x64/tests/check-stack-depth.sh` does the same for x64 with its
+  live-translation probe image (decision AX-047).
   Gap: no whole kernel image is linked yet, so no kernel build runs the check.
 - §8.2: `kcore` has the listed pieces (`kcore/Sources/KCore/`: intrusive
   lists, trees, locks, atomics, per-CPU, checked arithmetic, allocator).

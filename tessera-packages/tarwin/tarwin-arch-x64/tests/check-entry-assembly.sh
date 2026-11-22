@@ -75,6 +75,10 @@ for symbol in \
   tarwin_x64_read_cr3 \
   tarwin_x64_read_cr4 \
   tarwin_x64_write_cr3 \
+  tarwin_x64_enter_translation \
+  tarwin_x64_enter_translation_start_address \
+  tarwin_x64_enter_translation_end_address \
+  tarwin_x64_retire_transition_root \
   tarwin_x64_write_cr4 \
   tarwin_x64_xgetbv0 \
   tarwin_x64_xsetbv0 \

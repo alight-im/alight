@@ -122,6 +122,62 @@ private struct X64PrivateRoot: ~Copyable {
     return true
   }
 
+  /// Table pages a run of leaves at `targetLevel` would allocate, counting
+  /// each missing table once however many leaves of the run share it. nil
+  /// when any destination entry is occupied or a path is not table pointers.
+  /// Leaves are visited in ascending address order, so a missing table
+  /// shared with the previous leaf is recognized by its address prefix.
+  // Invariant: `table` is 0 or a `childIndex` result, which is below
+  // `usedPages`, and `usedPages` never exceeds `words.count / 512`; a walk
+  // index is below 512, so every cell read is inside `words`.
+  @_semantics("tarwin.context.any")
+  func missingTablesForRun(virtual: UInt64, count: UInt64, targetLevel: UInt8) -> Int? {
+    guard targetLevel < topLevel, count != 0 else { return nil }
+    let shift = 12 + UInt64(targetLevel) * 9
+    var counted = InlineArray<5, UInt64>(repeating: UInt64.max)
+    var missing = 0
+    var index: UInt64 = 0
+    while index < count {
+      let va = virtual &+ index << shift
+      var table: UInt64 = 0
+      var level = topLevel
+      var present = true
+      while level > targetLevel {
+        let cell = Int(table) * 512 + Int(x64WalkIndex(va, levelFromLeaf: level, la57: la57))
+        let value = unsafe words[cell]
+        if value == 0 { present = false; break }
+        guard let child = childIndex(value), child > table else { return nil }
+        table = child
+        level -= 1
+      }
+      if present {
+        let entry = Int(table) * 512
+          + Int(x64WalkIndex(va, levelFromLeaf: targetLevel, la57: la57))
+        guard unsafe words[entry] == 0 else { return nil }
+      } else {
+        // The link at `level` is absent: the tables of every level from
+        // `level - 1` down to `targetLevel` are new, each named by the
+        // address bits above its own span.
+        var below = level
+        while below > targetLevel {
+          let prefix = va >> (12 + UInt64(below) * 9)
+          if counted[Int(below)] != prefix {
+            counted[Int(below)] = prefix
+            missing += 1
+          }
+          below -= 1
+        }
+      }
+      index += 1
+    }
+    return missing
+  }
+
+  // Invariant: Reads only the buffer's count; `usedPages` never exceeds
+  // `words.count / 512`.
+  @_semantics("tarwin.context.any")
+  var freeTablePages: Int { unsafe words.count / 512 - usedPages }
+
   // nil = corrupt path, -1 = missing intermediate table.
   // Invariant: `table` is 0 or a `childIndex` result, which is below
   // `usedPages`, and `usedPages` never exceeds `words.count / 512`; a walk
@@ -168,9 +224,11 @@ private struct X64PrivateRoot: ~Copyable {
   // of this root's and of the source's backing, each proved by its
   // initializer to be at least one page.
   @_semantics("tarwin.context.any")
-  mutating func importUpperHalf(from source: borrowing X64PrivateRoot) -> Bool {
+  mutating func importUpperHalf(
+    from source: borrowing X64PrivateRoot, transition: Bool = false
+  ) -> Bool {
     guard source.physicalRoot != physicalRoot, source.la57 == la57,
-      tableFlags == 7, source.tableFlags == 3
+      tableFlags == (transition ? 3 : 7), source.tableFlags == 3
     else { return false }
     var present = false
     for index in 256..<512 {
@@ -435,6 +493,88 @@ public struct X64KernelTranslation: ~Copyable {
       cachePolicy: .writeBack, level: level, global: global)
   }
 
+  /// Insert the direct map of one physical extent (Tarwin section 13.14,
+  /// decision AX-047): supervisor read-write, never executable, global,
+  /// write-back. The extent is mapped with 1 GiB leaves where `gigabytePages`
+  /// (CPUID.80000001H:EDX bit 26) allows and both addresses are 1 GiB
+  /// aligned with at least 1 GiB left, and with 2 MiB leaves elsewhere.
+  /// `virtual`, `physical` and `byteCount` are multiples of 2 MiB, and
+  /// `virtual` and `physical` are congruent modulo 1 GiB when 1 GiB leaves
+  /// are to be used at all. The physical extent is disjoint from this root's
+  /// table reservation: the direct map never covers the tables that describe
+  /// it. Insertion is all-or-nothing: alignment, bounds, occupancy of every
+  /// destination entry and table capacity are proved before the first store,
+  /// so a refusal leaves the root unchanged. It costs one store per leaf and
+  /// one table page per 1 GiB of 2 MiB leaves or 512 GiB of 1 GiB leaves.
+  @_semantics("tarwin.context.any")
+  public mutating func insertDirectMap(
+    virtual: UInt64, physical: UInt64, byteCount: UInt64, gigabytePages: Bool
+  ) -> Bool {
+    let small = X64LargePageLevel.page2MiB.bytes
+    let large = X64LargePageLevel.page1GiB.bytes
+    let limit = UInt64(1) << UInt64(paBits)
+    guard !frozen, byteCount != 0, (virtual | physical | byteCount) & (small - 1) == 0,
+      kernelVirtualRangeValid(virtual, bytes: byteCount),
+      physical < limit, byteCount <= limit - physical
+    else { return false }
+    let tables = root.tableReservation
+    guard physical + byteCount <= tables.lowerBound || physical >= tables.upperBound
+    else { return false }
+    // Three runs: 2 MiB leaves up to the first 1 GiB boundary, 1 GiB leaves,
+    // then 2 MiB leaves for what is left.
+    var headBytes = byteCount
+    var middleBytes: UInt64 = 0
+    if gigabytePages, (virtual ^ physical) & (large - 1) == 0 {
+      let toBoundary = (large - physical & (large - 1)) & (large - 1)
+      if toBoundary <= byteCount, byteCount - toBoundary >= large {
+        headBytes = toBoundary
+        middleBytes = (byteCount - toBoundary) & ~(large - 1)
+      }
+    }
+    let tailBytes = byteCount - headBytes - middleBytes
+    let middleVirtual = virtual &+ headBytes
+    let tailVirtual = middleVirtual &+ middleBytes
+    var missing = 0
+    if headBytes != 0 {
+      guard let count = root.missingTablesForRun(
+        virtual: virtual, count: headBytes >> 21, targetLevel: 1)
+      else { return false }
+      missing += count
+    }
+    if middleBytes != 0 {
+      guard let count = root.missingTablesForRun(
+        virtual: middleVirtual, count: middleBytes >> 30, targetLevel: 2)
+      else { return false }
+      missing += count
+    }
+    if tailBytes != 0 {
+      guard let count = root.missingTablesForRun(
+        virtual: tailVirtual, count: tailBytes >> 21, targetLevel: 1)
+      else { return false }
+      missing += count
+    }
+    // The three runs lie in different 1 GiB slots, so the only table two of
+    // them can both lack is one above the 1 GiB level; counting it twice can
+    // only overstate the need.
+    guard missing <= root.freeTablePages else { return false }
+    var offset: UInt64 = 0
+    while offset < byteCount {
+      let inMiddle = offset >= headBytes && offset < headBytes + middleBytes
+      let level: X64LargePageLevel = inMiddle ? .page1GiB : .page2MiB
+      let leaf = x64KernelLargePageCached(
+        physical + offset, paBits: paBits, write: true, execute: false,
+        cachePolicy: .writeBack, level: level, global: true)
+      // The preflight proved every entry free and every table affordable.
+      guard leaf != 0,
+        root.insert(
+          virtual: virtual &+ offset, physical: physical + offset, leaf: leaf,
+          targetLevel: level.rawValue)
+      else { return false }
+      offset += level.bytes
+    }
+    return true
+  }
+
   /// Insert one supervisor shadow-stack page. The encoding is separate from
   /// ordinary read-only data because CET recognizes Write=0/Dirty=1 as shadow
   /// memory; no caller can produce it through the ordinary kernel insertion
@@ -468,9 +608,11 @@ public struct X64KernelTranslation: ~Copyable {
   }
 
   @_semantics("tarwin.context.any")
-  fileprivate func importUpperHalf(into userRoot: inout X64PrivateRoot) -> Bool {
+  fileprivate func importUpperHalf(
+    into userRoot: inout X64PrivateRoot, transition: Bool = false
+  ) -> Bool {
     guard frozen else { return false }
-    return userRoot.importUpperHalf(from: root)
+    return userRoot.importUpperHalf(from: root, transition: transition)
   }
 
   /// Read a kernel leaf through the template walk for composition audit.
@@ -503,6 +645,92 @@ public struct X64KernelTranslation: ~Copyable {
   public consuming func finish() -> X64FinishedKernelRoot? {
     guard frozen, usedPages > 1 else { return nil }
     return X64FinishedKernelRoot(physical: physicalRoot, la57: la57, paBits: paBits)
+  }
+}
+
+/// The root in force only while `x64EnterKernelTranslation` moves the boot
+/// CPU from the boot loader's identity map (Tarwin section 6.6) to the
+/// kernel's own tables. Its lower half maps the pages holding the entry
+/// trampoline at their physical addresses, supervisor read-execute and not
+/// global, and nothing else; its upper half is the frozen kernel template's.
+/// The instruction after the CR3 load is therefore fetched through this root
+/// at the address it already had, and the trampoline can jump to the kernel's
+/// upper-half address. `x64RetireTransitionRoot` then loads the kernel root,
+/// which drops every identity translation (decision AX-047).
+public struct X64TransitionTranslation: ~Copyable {
+  private var root: X64PrivateRoot
+  public let la57: Bool
+  public let paBits: UInt8
+  @_semantics("tarwin.context.any")
+  public var physicalRoot: UInt64 { root.physicalRoot }
+  @_semantics("tarwin.context.any")
+  public var usedPages: Int { root.usedPages }
+
+  // Invariant: Passes the caller's backing to the private root's `@unsafe`
+  // initializer, which validates it; the caller of this `@unsafe` initializer
+  // vouches the backing is pinned, exclusively owned for this builder's
+  // lifetime and at `physical`.
+  @_semantics("tarwin.context.any")
+  @unsafe public init?(
+    backing: UnsafeMutableRawBufferPointer, physical: UInt64, paBits: UInt8, la57: Bool = false
+  ) {
+    guard paBits >= 32, paBits <= 52,
+      let root = unsafe X64PrivateRoot(backing: backing, physical: physical, la57: la57, tableFlags: 3)
+    else { return nil }
+    self.root = root
+    self.la57 = la57
+    self.paBits = paBits
+  }
+
+  @_semantics("tarwin.context.any")
+  private func identityLeaf(_ physical: UInt64) -> UInt64 {
+    // The lower canonical half ends where the kernel half's mask begins.
+    guard physical != 0, physical <= ~x64KernelHalfBase(la57: la57) else { return 0 }
+    return x64KernelPageCached(
+      physical, paBits: paBits, write: false, execute: true, cachePolicy: .writeBack,
+      global: false)
+  }
+
+  /// Map one 4 KiB page of trampoline code at its own physical address.
+  @_semantics("tarwin.context.any")
+  public mutating func insertIdentityCode(physical: UInt64) -> Bool {
+    let leaf = identityLeaf(physical)
+    guard leaf != 0 else { return false }
+    return root.insert(virtual: physical, physical: physical, leaf: leaf)
+  }
+
+  @_semantics("tarwin.context.any")
+  public func mapsIdentityCode(_ physical: UInt64) -> Bool {
+    let leaf = identityLeaf(physical)
+    return leaf != 0 && root.leafValue(physical) == leaf
+  }
+
+  /// Share the frozen kernel template's upper half. One-shot.
+  @_semantics("tarwin.context.any")
+  public mutating func importKernelHalf(_ kernel: borrowing X64KernelTranslation) -> Bool {
+    kernel.la57 == la57 && kernel.paBits == paBits
+      && kernel.importUpperHalf(into: &root, transition: true)
+  }
+
+  @_semantics("tarwin.context.any")
+  public func topLevelEntry(_ index: UInt16) -> UInt64? { root.topLevelEntry(index) }
+
+  /// A transition root is finished once it has both the trampoline and the
+  /// kernel half; anything less cannot carry the switch.
+  @_semantics("tarwin.context.any")
+  public consuming func finish() -> X64FinishedTransitionRoot? {
+    guard usedPages > 1, root.importedUpperHalf else { return nil }
+    return X64FinishedTransitionRoot(physical: physicalRoot, la57: la57)
+  }
+}
+
+public struct X64FinishedTransitionRoot: ~Copyable {
+  public let physical: UInt64
+  public let la57: Bool
+  @_semantics("tarwin.context.any")
+  fileprivate init(physical: UInt64, la57: Bool) {
+    self.physical = physical
+    self.la57 = la57
   }
 }
 

@@ -66,4 +66,78 @@ extension X64FinishedUserRoot {
       rootPhysical: root.physical, paBits: root.paBits, pcid: pcid,
       pcidEnabled: pcidEnabled, noFlush: noFlush)
   }
+  @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_x64_enter_translation") private func enterTranslation(
+    _ transitionRoot: UInt64, _ continuation: UInt64, _ stackTop: UInt64, _ argument: UInt64
+  ) -> UInt64
+  @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_x64_enter_translation_start_address")
+  private func enterTranslationStart() -> UInt64
+  @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_x64_enter_translation_end_address")
+  private func enterTranslationEnd() -> UInt64
+  @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_x64_retire_transition_root") private func retireTransitionRoot(
+    _ kernelRoot: UInt64, _ transitionRoot: UInt64
+  ) -> UInt64
+  @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_x64_read_cr4") private func readCR4ForRootSwitch() -> UInt64
+
+  /// Map the pages holding the enter-translation trampoline into the
+  /// transition root at the addresses they run at now. Called while the CPU
+  /// still runs on the boot loader's identity map, where those addresses are
+  /// physical.
+  @_semantics("tarwin.context.any")
+  public func x64MapEnterTrampoline(into transition: inout X64TransitionTranslation) -> Bool {
+    var page = enterTranslationStart() & ~4095
+    let last = (enterTranslationEnd() - 1) & ~4095
+    while page <= last {
+      guard transition.mapsIdentityCode(page) || transition.insertIdentityCode(physical: page)
+      else { return false }
+      page += 4096
+    }
+    return true
+  }
+
+  /// Leave the boot loader's identity map (Tarwin section 6.6) for the
+  /// kernel's own tables: load `transition`, whose lower half identity-maps
+  /// the trampoline and whose upper half is the kernel template's, and
+  /// continue at `continuation` on `stackTop` with `argument`. Both are
+  /// canonical kernel-half addresses the kernel root maps; `continuation`
+  /// begins with a landing pad and never returns. Does not return on
+  /// success. false means nothing changed: the paging mode of the root is
+  /// not the CPU's, an address is not a kernel-half address, or the
+  /// trampoline refused (interrupts on, PCIDs on, no execute-disable).
+  // Invariant: The caller of this `@unsafe` function vouches that the kernel
+  // half of `transition` maps `continuation` executable and the stack below
+  // `stackTop` writable, and that nothing still needs the boot loader's
+  // tables. The root is a finished transition root, so the trampoline's
+  // pages are identity-mapped in it.
+  @_semantics("tarwin.context.any")
+  @unsafe public func x64EnterKernelTranslation(
+    transition: borrowing X64FinishedTransitionRoot, continuation: UInt64, stackTop: UInt64,
+    argument: UInt64
+  ) -> Bool {
+    let la57 = readCR4ForRootSwitch() & (1 << 12) != 0
+    guard la57 == transition.la57,
+      x64CanonicalKernelAddress(continuation, la57: la57),
+      stackTop != 0, x64CanonicalKernelAddress(stackTop &- 1, la57: la57)
+    else { return false }
+    return enterTranslation(transition.physical, continuation, stackTop, argument) != 0
+  }
+
+  /// Drop the transition root's identity map by loading the kernel root.
+  /// Refused, with nothing changed, unless `transitionRoot` is the live root
+  /// and the CPU already runs entirely in the upper half (code, stack, GDT
+  /// and IDT). The roots are plain physical addresses: this runs after the
+  /// switch of stacks, where only the continuation's integer argument is
+  /// left of the builders.
+  // Invariant: The assembly verifies the live root and that execution, the
+  // stack and the descriptor tables are in the upper half; the caller of
+  // this `@unsafe` function vouches `kernelRoot` is the template the
+  // transition root imported, so every upper-half translation is unchanged.
+  @_semantics("tarwin.context.any")
+  @unsafe public func x64RetireTransitionRoot(transitionRoot: UInt64, kernelRoot: UInt64) -> Bool {
+    retireTransitionRoot(kernelRoot, transitionRoot) != 0
+  }
 #endif

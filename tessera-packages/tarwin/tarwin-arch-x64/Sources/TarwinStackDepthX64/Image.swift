@@ -104,10 +104,13 @@ public func stackFunctions(elf bytes: [UInt8]) throws -> [StackFunction] {
     let text = try name(u32(base))
     // Assembler-local labels (`.L…`) are positions inside a function.
     guard !text.isEmpty, !text.hasPrefix(".L") else { continue }
+    // A linker script can define a symbol relative to a section but outside
+    // it (`physical_start = _start - OFFSET` for an image linked in the upper
+    // half and loaded low). It names no instruction of the section.
     let address = try u64(base + 8)
     guard address >= sections[section].address,
       address - sections[section].address <= sections[section].size
-    else { throw StackImageError.truncated }
+    else { continue }
     marks.append(Mark(address: address, name: text, section: section, kind: kind))
   }
   // At one address a mapping symbol sorts first so it applies to the function.
