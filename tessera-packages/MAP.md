@@ -68,6 +68,7 @@ services, drivers, tools and apps.
 | `tarwin/drivers/tvgpu/` | The paravirtual GPU guest driver and hosted/portable MosaicDisplay presentation providers |
 | `tarwin/drivers/input/` | The bus-independent HID input driver: report descriptor parsing, report checking, and the Input family's ring records |
 | `tarwin/drivers/rtc/` | Real-time clock drivers for the time service: PL031, Goldfish RTC and the PC CMOS clock |
+| `tarwin/drivers/usb/` | The xHCI host controller driver with the USB core (enumeration, configuration, hubs, transfers), and the USB HID binding to the input driver |
 
 ## Command-line tools
 

@@ -1,0 +1,727 @@
+import TarwinDeviceKit
+
+// The xHCI host controller driver: the `UsbHost` family and DeviceKit's USB
+// core (DeviceKit.md section 10.2). This file owns the controller: bring-up,
+// the command and event rings, device slots and their transfer rings. The
+// USB core (enumeration, configuration, hubs) is in Core.swift.
+//
+// The controller is hardware in the driver's slot and its event ring is
+// device-written memory: an event naming a slot, endpoint or TRB the driver
+// did not hand out is ignored, never indexed with.
+
+struct PendingTransfer {
+  let id: UInt64
+  let tag: UInt64
+  let synchronous: Bool
+  let endpoint: UInt8
+  let isInput: Bool
+  let isControl: Bool
+  let buffer: UInt64
+  let bufferBytes: Int
+  let length: Int
+  /// Data-carrying TRBs in order, and the last TRB of the run.
+  let dataTRBs: [(address: UInt64, length: Int)]
+  let lastTRB: UInt64
+  /// The setup stage's TRB, which an error event may name.
+  let setupTRB: UInt64?
+  let trbCount: Int
+  var shortTransferred: Int?
+}
+
+final class Slot {
+  let id: UInt8
+  let rootPort: UInt8
+  let route: UInt32
+  let path: [UInt8]
+  let speed: UsbSpeed
+  /// The transaction translator serving this low- or full-speed device.
+  let translator: (slot: UInt8, port: UInt8)?
+  let parent: UInt8?
+  let context: UInt64
+  let input: UInt64
+  var slotWords: [UInt32] = []
+  var rings: [UInt8: ProducerRing] = [:]
+  var pending: [UInt8: [PendingTransfer]] = [:]
+  var halted: Set<UInt8> = []
+  var endpoints: [UInt8: UsbEndpointDescription] = [:]
+  var hub: HubState?
+  var published = false
+
+  init(
+    id: UInt8, rootPort: UInt8, route: UInt32, path: [UInt8], speed: UsbSpeed,
+    translator: (slot: UInt8, port: UInt8)?, parent: UInt8?, context: UInt64, input: UInt64
+  ) {
+    self.id = id
+    self.rootPort = rootPort
+    self.route = route
+    self.path = path
+    self.speed = speed
+    self.translator = translator
+    self.parent = parent
+    self.context = context
+    self.input = input
+  }
+}
+
+public final class XHCIController {
+  let mmio: any MmioRegisterBackend
+  let memory: any UsbDmaMemory
+  let delay: any UsbDelay
+
+  let operational: UInt64
+  let runtime: UInt64
+  let doorbells: UInt64
+  let contextBytes: Int
+  public let slotCount: Int
+  public let portCount: Int
+  /// USB major revision of each root port (index 0 is port 1); 0 when no
+  /// supported-protocol capability names the port.
+  private(set) var portRevision: [UInt8]
+
+  var command: ProducerRing
+  let eventBase: UInt64
+  static let eventSlots = 256
+  var eventIndex = 0
+  var eventCycle: UInt32 = 1
+  let dcbaa: UInt64
+
+  var slots: [UInt8: Slot] = [:]
+  var rootSlots: [UInt8: UInt8] = [:]
+  var refusedRootPorts: Set<UInt8> = []
+  var changedPorts: Set<UInt8> = []
+  var commandResults: [UInt64: (code: UInt32, slot: UInt8)] = [:]
+  var finished: [UInt64: UsbCompletion] = [:]
+  var completions: [UsbCompletion] = []
+  var hubsToScan: Set<UInt8> = []
+  var nextTransfer: UInt64 = 1
+  var frameEpoch: UInt64 = 0
+  var lastFrame: UInt32 = 0
+  var wrapCounted = false
+  var bufferCache: [Int: [UInt64]] = [:]
+  var dead = false
+
+  // MARK: Register access
+
+  func read32(_ offset: UInt64) throws(DriverError) -> UInt32 {
+    UInt32(truncatingIfNeeded: try mmio.load(offset: offset, width: .u32, ordering: .relaxed).get())
+  }
+  func write32(_ offset: UInt64, _ value: UInt32) throws(DriverError) {
+    try mmio.store(offset: offset, width: .u32, value: UInt64(value), ordering: .relaxed).get()
+  }
+  /// 64-bit registers are written low half first; the controller latches on
+  /// the high half (xHCI 1.2 section 5.1).
+  func write64(_ offset: UInt64, _ value: UInt64) throws(DriverError) {
+    try write32(offset, UInt32(truncatingIfNeeded: value))
+    try write32(offset + 4, UInt32(truncatingIfNeeded: value >> 32))
+  }
+  func portRegister(_ port: UInt8) -> UInt64 { operational + 0x400 + 0x10 * UInt64(port - 1) }
+
+  /// Polls `done`, taking events in between, for at most `timeout`.
+  func waitFor(
+    _ timeout: UInt64 = UsbHostLimits.timeoutMicroseconds, _ done: () -> Bool
+  ) throws(DriverError) {
+    var waited: UInt64 = 0
+    while true {
+      try takeEvents()
+      if done() { return }
+      guard waited < timeout else { throw .deviceNotResponding }
+      delay.wait(microseconds: 1000)
+      waited += 1000
+      let status = try read32(operational + 0x04)
+      if status & (1 << 2 | 1 << 12) != 0 {
+        dead = true
+        throw .hardware(status, "host controller reported a fatal error")
+      }
+    }
+  }
+  func awaitRegister(
+    _ offset: UInt64, mask: UInt32, equals: UInt32, timeout: UInt64 = 1_000_000
+  ) throws(DriverError) {
+    var waited: UInt64 = 0
+    while try read32(offset) & mask != equals {
+      guard waited < timeout else { throw .deviceNotResponding }
+      delay.wait(microseconds: 1000)
+      waited += 1000
+    }
+  }
+
+  // MARK: Bring-up
+
+  /// Takes the controller from firmware, resets it and starts it. Devices
+  /// already connected are reported by the first `service()`.
+  public init(
+    registers: any MmioRegisterBackend, memory: any UsbDmaMemory, delay: any UsbDelay
+  ) throws(DriverError) {
+    mmio = registers
+    self.memory = memory
+    self.delay = delay
+    func load(_ offset: UInt64) throws(DriverError) -> UInt32 {
+      UInt32(
+        truncatingIfNeeded: try registers.load(offset: offset, width: .u32, ordering: .relaxed)
+          .get())
+    }
+    func store(_ offset: UInt64, _ value: UInt32) throws(DriverError) {
+      try registers.store(offset: offset, width: .u32, value: UInt64(value), ordering: .relaxed)
+        .get()
+    }
+    func settle(_ offset: UInt64, _ mask: UInt32, _ equals: UInt32) throws(DriverError) {
+      var waited = 0
+      while try load(offset) & mask != equals {
+        guard waited < 1_000_000 else { throw .deviceNotResponding }
+        delay.wait(microseconds: 1000)
+        waited += 1000
+      }
+    }
+    let size = registers.byteCount
+    guard size >= 0x40 else { throw .unsupported("register block is too small for xHCI") }
+    let capability = try load(0)
+    let length = UInt64(capability & 0xff)
+    let structural1 = try load(0x04)
+    let structural2 = try load(0x08)
+    let parameters = try load(0x10)
+    let doorbellOffset = UInt64(try load(0x14) & ~3)
+    let runtimeOffset = UInt64(try load(0x18) & ~0x1f)
+    let slotCount = Int(structural1 & 0xff)
+    let portCount = Int(structural1 >> 24)
+    // Every offset comes from the device: check each against the block.
+    guard length >= 0x20, slotCount > 0, portCount > 0,
+      length + 0x400 + 0x10 * UInt64(portCount) <= size,
+      runtimeOffset >= 0x20, runtimeOffset + 0x40 <= size,
+      doorbellOffset >= 0x20, doorbellOffset + 4 * UInt64(slotCount + 1) <= size
+    else { throw .unsupported("xHCI capability registers describe an impossible layout") }
+    operational = length
+    runtime = runtimeOffset
+    doorbells = doorbellOffset
+    contextBytes = parameters & 1 << 2 != 0 ? 64 : 32
+    self.slotCount = slotCount
+    self.portCount = portCount
+
+    // Extended capabilities: firmware handoff and the protocol of each port.
+    var revisions = [UInt8](repeating: 0, count: portCount)
+    var pointer = UInt64(parameters >> 16) << 2
+    var visited = 0
+    while pointer != 0, visited < 64 {
+      guard pointer + 4 <= size else {
+        throw .unsupported("xHCI extended capability lies outside the register block")
+      }
+      let header = try load(pointer)
+      switch header & 0xff {
+      case 1:
+        // USB legacy support: claim ownership and wait for firmware to let go.
+        if header & 1 << 16 != 0 || header & 1 << 24 == 0 {
+          try store(pointer, header | 1 << 24)
+          try settle(pointer, 1 << 16, 0)
+        }
+        if pointer + 8 <= size {
+          // No SMI may reach firmware once the OS owns the controller.
+          let enables: UInt32 = 1 | 1 << 4 | 0xf << 13
+          try store(pointer + 4, try load(pointer + 4) & ~enables | 0xe000_0000)
+        }
+      case 2:
+        guard pointer + 12 <= size else { break }
+        let ports = try load(pointer + 8)
+        let first = Int(ports & 0xff)
+        let count = Int(ports >> 8 & 0xff)
+        if first >= 1, first + count - 1 <= portCount {
+          for port in first..<first + count { revisions[port - 1] = UInt8(header >> 24) }
+        }
+      default: break
+      }
+      let next = UInt64(header >> 8 & 0xff) << 2
+      if next == 0 { break }
+      pointer += next
+      visited += 1
+    }
+    portRevision = revisions
+
+    // Halt, reset, and wait for the controller to be ready.
+    try store(length, try load(length) & ~1)
+    try settle(length + 0x04, 1, 1)
+    try store(length, 1 << 1)
+    try settle(length, 1 << 1, 0)
+    try settle(length + 0x04, 1 << 11, 0)
+    guard try load(length + 0x08) & 1 != 0 else {
+      throw .unsupported("controller does not support 4 KiB pages")
+    }
+
+    try store(length + 0x38, UInt32(slotCount))
+    let dcbaa = try memory.allocate(bytes: 4096).get()
+    self.dcbaa = dcbaa
+    let scratch = Int(structural2 >> 27 & 0x1f | (structural2 >> 21 & 0x1f) << 5)
+    if scratch > 0 {
+      let array = try memory.allocate(bytes: (scratch * 8 + 4095) & ~4095).get()
+      var entries = [UInt8]()
+      for _ in 0..<scratch {
+        let page = try memory.allocate(bytes: 4096).get()
+        for shift in stride(from: 0, to: 64, by: 8) {
+          entries.append(UInt8(truncatingIfNeeded: page >> UInt64(shift)))
+        }
+      }
+      try memory.write(array, entries).get()
+      try memory.write(
+        dcbaa, (0..<8).map { UInt8(truncatingIfNeeded: array >> UInt64($0 * 8)) }
+      ).get()
+    }
+    try store(length + 0x30, UInt32(truncatingIfNeeded: dcbaa))
+    try store(length + 0x34, UInt32(truncatingIfNeeded: dcbaa >> 32))
+
+    let commandBase = try memory.allocate(bytes: ProducerRing.bytes).get()
+    command = ProducerRing(base: commandBase)
+    try store(length + 0x18, UInt32(truncatingIfNeeded: commandBase) | 1)
+    try store(length + 0x1c, UInt32(truncatingIfNeeded: commandBase >> 32))
+
+    // One event ring segment on interrupter 0.
+    let events = try memory.allocate(bytes: Self.eventSlots * 16).get()
+    eventBase = events
+    let table = try memory.allocate(bytes: 4096).get()
+    try memory.write(
+      table,
+      words([
+        UInt32(truncatingIfNeeded: events), UInt32(truncatingIfNeeded: events >> 32),
+        UInt32(Self.eventSlots), 0,
+      ])
+    ).get()
+    let interrupter = runtimeOffset + 0x20
+    try store(interrupter + 0x08, 1)
+    try store(interrupter + 0x18, UInt32(truncatingIfNeeded: events))
+    try store(interrupter + 0x1c, UInt32(truncatingIfNeeded: events >> 32))
+    try store(interrupter + 0x10, UInt32(truncatingIfNeeded: table))
+    try store(interrupter + 0x14, UInt32(truncatingIfNeeded: table >> 32))
+    try store(interrupter, 0b11)
+    // Run, with interrupts and with an event each time the frame counter wraps.
+    try store(length, 1 | 1 << 2 | 1 << 10)
+    try settle(length + 0x04, 1, 0)
+
+    // Power every port, then look at all of them on the first service.
+    for port in 1...UInt8(portCount) {
+      let register = length + 0x400 + 0x10 * UInt64(port - 1)
+      let value = try load(register)
+      if value & 1 << 9 == 0 { try store(register, value & Self.portPreserve | 1 << 9) }
+      changedPorts.insert(port)
+    }
+  }
+
+  /// Bits of PORTSC that must be written back unchanged; the rest are
+  /// write-one-to-clear or commands and are written only on purpose.
+  static let portPreserve: UInt32 = 1 << 9 | 3 << 14 | 7 << 25
+  static let portChanges: UInt32 = 0x7f << 17
+
+  // MARK: Events
+
+  var microframe: UInt64 {
+    get throws(DriverError) {
+      // The counter wraps every two seconds. Each wrap raises an event, so
+      // none is missed however long the bus was idle; a wrap seen here
+      // before its event arrives is counted once and the event then skipped.
+      let now = try read32(runtime) & 0x3fff
+      if now < lastFrame, !wrapCounted {
+        frameEpoch += 1 << 14
+        wrapCounted = true
+      }
+      lastFrame = now
+      return frameEpoch + UInt64(now)
+    }
+  }
+
+  func takeEvents() throws(DriverError) {
+    guard !dead else { throw .deviceNotResponding }
+    let startIndex = eventIndex
+    // Take everything pending first: the batch's frame-counter wraps are
+    // counted before any of its transfers is stamped, whatever order the
+    // controller wrote them in.
+    var batch: [TRB] = []
+    while batch.count < Self.eventSlots {
+      let raw = try memory.read(eventBase + UInt64(eventIndex * 16), count: 16).get()
+      guard raw.count == 16 else { throw .hardware(0, "event ring memory is unreadable") }
+      let event = TRB(bytes: raw)
+      guard event.control & 1 == eventCycle else { break }
+      eventIndex += 1
+      if eventIndex == Self.eventSlots {
+        eventIndex = 0
+        eventCycle ^= 1
+      }
+      if event.type == TRBType.frameWrap {
+        if wrapCounted {
+          wrapCounted = false
+        } else {
+          frameEpoch += 1 << 14
+          lastFrame = 0
+        }
+      } else {
+        batch.append(event)
+      }
+    }
+    let consumed = !batch.isEmpty || eventIndex != startIndex
+    var stamp: UInt64?
+    for event in batch {
+      let code = event.status >> 24
+      switch event.type {
+      case TRBType.commandCompletion:
+        commandResults[event.parameter] = (code, UInt8(event.control >> 24))
+      case TRBType.portStatusChange:
+        let port = UInt8(truncatingIfNeeded: event.parameter >> 24)
+        if port >= 1, Int(port) <= portCount { changedPorts.insert(port) }
+      case TRBType.transferEvent:
+        if stamp == nil { stamp = try microframe }
+        try transferEvent(
+          slot: UInt8(event.control >> 24), dci: UInt8(event.control >> 16 & 0x1f),
+          pointer: event.parameter, code: code, residual: Int(event.status & 0xff_ffff),
+          microframe: stamp!)
+      default: break
+      }
+    }
+    if consumed {
+      let interrupter = runtime + 0x20
+      try write64(interrupter + 0x18, eventBase + UInt64(eventIndex * 16) | 1 << 3)
+      try write32(interrupter, 0b11)
+      try write32(operational + 0x04, 1 << 3)
+    }
+  }
+
+  private func transferEvent(
+    slot slotID: UInt8, dci: UInt8, pointer: UInt64, code: UInt32, residual: Int,
+    microframe: UInt64
+  ) throws(DriverError) {
+    guard let slot = slots[slotID], let queue = slot.pending[dci],
+      let position = queue.firstIndex(where: { transfer in
+        transfer.lastTRB == pointer || transfer.setupTRB == pointer
+          || transfer.dataTRBs.contains { $0.address == pointer }
+      })
+    else { return }
+    var transfer = queue[position]
+    var moved = 0
+    let onData = transfer.dataTRBs.contains { $0.address == pointer }
+    if let index = transfer.dataTRBs.firstIndex(where: { $0.address == pointer }) {
+      for earlier in transfer.dataTRBs[..<index] { moved += earlier.length }
+      moved += transfer.dataTRBs[index].length - min(residual, transfer.dataTRBs[index].length)
+    } else {
+      moved = transfer.shortTransferred ?? transfer.length
+    }
+    let status: UsbTransferStatus
+    switch code {
+    case Completion.success, Completion.shortPacket:
+      if pointer == transfer.setupTRB { return }  // a setup stage does not complete a transfer
+      if transfer.isControl, pointer != transfer.lastTRB {
+        // The data stage ended short; the status stage still follows.
+        transfer.shortTransferred = moved
+        slot.pending[dci]![position] = transfer
+        return
+      }
+      status = .completed
+    case Completion.stall:
+      status = .stalled
+      slot.halted.insert(dci)
+    case Completion.transaction:
+      status = .transactionError
+      slot.halted.insert(dci)
+    case Completion.babble:
+      status = .babble
+      slot.halted.insert(dci)
+    case Completion.stopped, Completion.stoppedLengthInvalid:
+      status = .cancelled
+    default:
+      status = .controller(code)
+      slot.halted.insert(dci)
+    }
+    if status != .completed, !onData { moved = transfer.shortTransferred ?? 0 }
+    slot.pending[dci]!.remove(at: position)
+    try finish(transfer, slot: slot, dci: dci, status: status, moved: moved, microframe: microframe)
+  }
+
+  func finish(
+    _ transfer: PendingTransfer, slot: Slot, dci: UInt8, status: UsbTransferStatus, moved: Int,
+    microframe: UInt64
+  ) throws(DriverError) {
+    slot.rings[dci]?.outstanding -= transfer.trbCount
+    var data: [UInt8] = []
+    let moved = min(moved, transfer.length)
+    if transfer.isInput, moved > 0, status != .deviceRemoved {
+      data = try memory.read(transfer.buffer, count: moved).get()
+    }
+    releaseBuffer(transfer.buffer, transfer.bufferBytes)
+    let completion = UsbCompletion(
+      tag: transfer.tag, slot: slot.id, endpoint: transfer.endpoint, status: status, data: data,
+      transferred: moved, microframe: microframe)
+    if transfer.synchronous {
+      finished[transfer.id] = completion
+    } else if slot.hub != nil, transfer.tag == HubState.statusTag, dci != 1 {
+      if status == .completed { hubsToScan.insert(slot.id) }
+    } else {
+      completions.append(completion)
+    }
+  }
+
+  // MARK: Commands
+
+  @discardableResult
+  func run(_ trb: TRB) throws(DriverError) -> UInt8 {
+    guard command.hasRoom(1) else { throw .outOfMemory }
+    let address = try command.push(trb, chain: false, memory: memory)
+    try write32(doorbells, 0)
+    defer { command.outstanding -= 1 }
+    try waitFor { self.commandResults[address] != nil }
+    let result = commandResults.removeValue(forKey: address)!
+    guard result.code == Completion.success else {
+      throw .hardware(result.code, "xHCI command \(trb.type) failed")
+    }
+    return result.slot
+  }
+
+  // MARK: Buffers
+
+  func takeBuffer(_ bytes: Int) throws(DriverError) -> (address: UInt64, bytes: Int) {
+    let rounded = max(4096, (bytes + 4095) & ~4095)
+    if let cached = bufferCache[rounded]?.popLast() { return (cached, rounded) }
+    return (try memory.allocate(bytes: rounded).get(), rounded)
+  }
+  func releaseBuffer(_ address: UInt64, _ bytes: Int) {
+    if bytes <= 65536, (bufferCache[bytes]?.count ?? 0) < 8 {
+      bufferCache[bytes, default: []].append(address)
+    } else {
+      memory.release(address, bytes: bytes)
+    }
+  }
+
+  // MARK: Transfers
+
+  static func dci(_ endpoint: UInt8) -> UInt8 {
+    endpoint & 0x0f == 0 ? 1 : (endpoint & 0x0f) * 2 + (endpoint & 0x80 != 0 ? 1 : 0)
+  }
+
+  /// Clears a halt left by a failed transfer: resets the endpoint and moves
+  /// its dequeue pointer past everything queued, cancelling what is left.
+  func recover(_ slot: Slot, dci: UInt8) throws(DriverError) {
+    guard let ring = slot.rings[dci] else { return }
+    try run(
+      TRB(type: TRBType.resetEndpoint, flags: UInt32(slot.id) << 24 | UInt32(dci) << 16))
+    try discard(slot, dci: dci, status: .cancelled)
+    try run(
+      TRB(
+        parameter: ring.enqueueAddress | UInt64(ring.cycle), type: TRBType.setDequeue,
+        flags: UInt32(slot.id) << 24 | UInt32(dci) << 16))
+    slot.halted.remove(dci)
+  }
+
+  func discard(_ slot: Slot, dci: UInt8, status: UsbTransferStatus) throws(DriverError) {
+    let stamp = dead ? 0 : try microframe
+    for transfer in slot.pending[dci] ?? [] {
+      try finish(
+        transfer, slot: slot, dci: dci, status: status, moved: transfer.shortTransferred ?? 0,
+        microframe: stamp)
+    }
+    slot.pending[dci] = []
+    slot.rings[dci]?.outstanding = 0
+  }
+
+  /// Stops an endpoint and cancels every transfer queued on it.
+  func stop(_ slot: Slot, dci: UInt8) throws(DriverError) {
+    guard let ring = slot.rings[dci] else { return }
+    try run(TRB(type: TRBType.stopEndpoint, flags: UInt32(slot.id) << 24 | UInt32(dci) << 16))
+    try discard(slot, dci: dci, status: .cancelled)
+    try run(
+      TRB(
+        parameter: ring.enqueueAddress | UInt64(ring.cycle), type: TRBType.setDequeue,
+        flags: UInt32(slot.id) << 24 | UInt32(dci) << 16))
+  }
+
+  private func enqueue(
+    _ slot: Slot, endpoint: UInt8, setup: UsbSetup?, data: UsbTransferData, tag: UInt64,
+    synchronous: Bool
+  ) throws(DriverError) -> UInt64 {
+    let dci = Self.dci(endpoint)
+    guard slot.rings[dci] != nil else { throw .invalidRequest("no such endpoint") }
+    if slot.halted.contains(dci) {
+      // Control endpoints recover from a protocol stall on their own; other
+      // endpoints stay halted until the class driver clears the halt.
+      guard dci == 1 else { throw .invalidRequest("endpoint is halted") }
+      try recover(slot, dci: dci)
+    }
+    let length: Int
+    let isInput: Bool
+    switch data {
+    case .input(let count):
+      length = count
+      isInput = true
+    case .output(let bytes):
+      length = bytes.count
+      isInput = false
+    }
+    guard length >= 0, length <= UsbHostLimits.transferBytes else {
+      throw .invalidRequest("transfer is larger than the host accepts")
+    }
+    if setup == nil {
+      guard let description = slot.endpoints[endpoint & 0x8f], description.isInput == isInput
+      else { throw .invalidRequest("transfer direction does not match the endpoint") }
+    } else {
+      guard length <= 0xffff else { throw .invalidRequest("control data exceeds wLength") }
+    }
+    let (buffer, bufferBytes) = try takeBuffer(length)
+    if case .output(let bytes) = data, !bytes.isEmpty {
+      if case .failure(let error) = memory.write(buffer, bytes) {
+        releaseBuffer(buffer, bufferBytes)
+        throw error
+      }
+    }
+    var ring = slot.rings[dci]!
+    // Split data at 64 KiB boundaries, as a TRB's buffer may not cross one.
+    var chunks: [(address: UInt64, length: Int)] = []
+    var offset = 0
+    while offset < length {
+      let address = buffer + UInt64(offset)
+      let chunk = min(length - offset, 0x10000 - Int(address & 0xffff))
+      chunks.append((address, chunk))
+      offset += chunk
+    }
+    let trbCount = setup == nil ? max(1, chunks.count) : 2 + (length > 0 ? 1 : 0)
+    guard ring.hasRoom(trbCount) else {
+      releaseBuffer(buffer, bufferBytes)
+      throw .outOfMemory
+    }
+    var dataTRBs: [(address: UInt64, length: Int)] = []
+    var last: UInt64 = 0
+    var setupTRB: UInt64?
+    do throws(DriverError) {
+      if let setup {
+        guard chunks.count <= 1 else { throw .invalidRequest("control data too long") }
+        let packet =
+          UInt64(setup.requestType) | UInt64(setup.request) << 8 | UInt64(setup.value) << 16
+          | UInt64(setup.index) << 32 | UInt64(length) << 48
+        let direction: UInt32 = length == 0 ? 0 : isInput ? 3 : 2
+        setupTRB = try ring.push(
+          TRB(parameter: packet, status: 8, type: TRBType.setup, flags: 1 << 6 | direction << 16),
+          chain: false, memory: memory)
+        if length > 0 {
+          let address = try ring.push(
+            TRB(
+              parameter: buffer, status: UInt32(length), type: TRBType.data,
+              flags: 1 << 2 | (isInput ? 1 << 16 : 0)), chain: false, memory: memory)
+          dataTRBs.append((address, length))
+        }
+        last = try ring.push(
+          TRB(type: TRBType.status, flags: 1 << 5 | (length > 0 && isInput ? 0 : 1 << 16)),
+          chain: false, memory: memory)
+      } else {
+        let packet = max(1, Int(slot.endpoints[endpoint & 0x8f]!.maxPacketBytes))
+        if chunks.isEmpty { chunks.append((buffer, 0)) }
+        var remaining = length
+        for (index, chunk) in chunks.enumerated() {
+          remaining -= chunk.length
+          let final = index == chunks.count - 1
+          let packetsLeft = UInt32(min(31, (remaining + packet - 1) / packet))
+          last = try ring.push(
+            TRB(
+              parameter: chunk.address, status: UInt32(chunk.length) | packetsLeft << 17,
+              type: TRBType.normal, flags: 1 << 2 | (final ? 1 << 5 : 1 << 4)),
+            chain: !final, memory: memory)
+          dataTRBs.append((last, chunk.length))
+        }
+      }
+    } catch {
+      // A ring write failed part-way: the controller has not been told, and
+      // the cycle bits written so far are not yet followed by a doorbell.
+      releaseBuffer(buffer, bufferBytes)
+      dead = true
+      throw error
+    }
+    slot.rings[dci] = ring
+    let id = nextTransfer
+    nextTransfer += 1
+    slot.pending[dci, default: []].append(
+      PendingTransfer(
+        id: id, tag: tag, synchronous: synchronous, endpoint: endpoint, isInput: isInput,
+        isControl: setup != nil, buffer: buffer, bufferBytes: bufferBytes, length: length,
+        dataTRBs: dataTRBs, lastTRB: last, setupTRB: setupTRB, trbCount: trbCount, shortTransferred: nil))
+    try write32(doorbells + 4 * UInt64(slot.id), UInt32(dci))
+    return id
+  }
+
+  private func perform(
+    _ slot: Slot, endpoint: UInt8, setup: UsbSetup?, data: UsbTransferData,
+    timeout: UInt64
+  ) throws(DriverError) -> UsbCompletion {
+    let id = try enqueue(slot, endpoint: endpoint, setup: setup, data: data, tag: 0, synchronous: true)
+    do throws(DriverError) {
+      try waitFor(timeout) { self.finished[id] != nil }
+    } catch {
+      guard error == .deviceNotResponding, !dead else { throw error }
+      // Timed out: take the transfer back from the controller.
+      try stop(slot, dci: Self.dci(endpoint))
+      if let late = finished.removeValue(forKey: id), late.status != .cancelled { return late }
+      return UsbCompletion(
+        tag: 0, slot: slot.id, endpoint: endpoint, status: .timedOut, data: [], transferred: 0,
+        microframe: try microframe)
+    }
+    return finished.removeValue(forKey: id)!
+  }
+
+  // MARK: The UsbDevice family
+
+  /// A control transfer on the default endpoint, waited for.
+  public func control(
+    slot: UInt8, _ setup: UsbSetup, _ data: UsbTransferData = .output([]),
+    timeoutMicroseconds: UInt64 = UsbHostLimits.timeoutMicroseconds
+  ) -> Result<UsbCompletion, DriverError> {
+    guard let slot = slots[slot] else { return .failure(.deviceRemoved) }
+    if case .input = data, setup.requestType & 0x80 == 0 {
+      return .failure(.invalidRequest("request direction does not match its data"))
+    }
+    do throws(DriverError) {
+      return .success(
+        try perform(slot, endpoint: 0, setup: setup, data: data, timeout: timeoutMicroseconds))
+    } catch { return .failure(error) }
+  }
+
+  /// A bulk or interrupt transfer, waited for.
+  public func transfer(
+    slot: UInt8, endpoint: UInt8, _ data: UsbTransferData,
+    timeoutMicroseconds: UInt64 = UsbHostLimits.timeoutMicroseconds
+  ) -> Result<UsbCompletion, DriverError> {
+    guard let slot = slots[slot] else { return .failure(.deviceRemoved) }
+    guard endpoint & 0x0f != 0 else { return .failure(.invalidRequest("not a data endpoint")) }
+    do throws(DriverError) {
+      return .success(
+        try perform(slot, endpoint: endpoint, setup: nil, data: data, timeout: timeoutMicroseconds))
+    } catch { return .failure(error) }
+  }
+
+  /// Queues a bulk or interrupt transfer; its completion comes back from
+  /// `service()` carrying `tag`.
+  public func submit(slot: UInt8, endpoint: UInt8, _ data: UsbTransferData, tag: UInt64)
+    -> Result<Void, DriverError>
+  {
+    guard let slot = slots[slot] else { return .failure(.deviceRemoved) }
+    guard endpoint & 0x0f != 0 else { return .failure(.invalidRequest("not a data endpoint")) }
+    do throws(DriverError) {
+      _ = try enqueue(slot, endpoint: endpoint, setup: nil, data: data, tag: tag, synchronous: false)
+      return .success(())
+    } catch { return .failure(error) }
+  }
+
+  /// Cancels everything queued on an endpoint; each transfer completes with
+  /// `cancelled` (or its real outcome, if it finished first).
+  public func cancel(slot: UInt8, endpoint: UInt8) -> Result<Void, DriverError> {
+    guard let slot = slots[slot] else { return .failure(.deviceRemoved) }
+    do throws(DriverError) {
+      try stop(slot, dci: Self.dci(endpoint))
+      return .success(())
+    } catch { return .failure(error) }
+  }
+
+  /// Recovers a halted endpoint: resets it in the controller and clears
+  /// ENDPOINT_HALT on the device, which also resets the data toggle.
+  public func clearHalt(slot: UInt8, endpoint: UInt8) -> Result<Void, DriverError> {
+    guard let state = slots[slot] else { return .failure(.deviceRemoved) }
+    do throws(DriverError) {
+      let dci = Self.dci(endpoint)
+      if state.halted.contains(dci) { try recover(state, dci: dci) }
+      let cleared = try perform(
+        state, endpoint: 0,
+        setup: UsbSetup(requestType: 0x02, request: 1, value: 0, index: UInt16(endpoint)),
+        data: .output([]), timeout: UsbHostLimits.timeoutMicroseconds)
+      guard cleared.status == .completed else {
+        return .failure(.hardware(0, "device refused to clear the endpoint halt"))
+      }
+      return .success(())
+    } catch { return .failure(error) }
+  }
+}
