@@ -1,0 +1,156 @@
+import BootChainEvidence
+import Foundation
+
+// Host evaluator of the end-to-end boot harness.
+//
+//   tarwin-boot-e2e evaluate <architecture> <configuration> <console capture> [<ledger>] [--record]
+//   tarwin-boot-e2e kernel-entry <architecture> <configuration> <outcome> [<ledger>] [--record]
+//   tarwin-boot-e2e benchmark [<megabytes>]
+//
+// `evaluate` reads the firmware console capture of one QEMU boot, prints where
+// the section 6 chain stopped and, given a ledger, compares it with the
+// recorded boundary. `kernel-entry` does the same for the outcome of the
+// signed kernel entry, which `run.sh` establishes. Both exit 0 when they agree (or the boot was recorded
+// with `--record`), 1 when they differ and 2 when it could not run.
+
+func fail(_ message: String) -> Never {
+  FileHandle.standardError.write(Data(("tarwin-boot-e2e: " + message + "\n").utf8))
+  exit(2)
+}
+
+func describe(_ result: ChainResult) -> String {
+  guard let boundary = result.boundary else { return "complete boot chain" }
+  let reached = result.reached.map { "reached " + $0.rawValue } ?? "reached nothing"
+  return reached + ", stopped before " + boundary.rawValue + " ("
+    + result.reasons.map(\.rawValue).joined(separator: ", ") + ")"
+}
+
+let ledgerHeader = """
+  # Recorded boundary of each end-to-end QEMU boot (see README.md).
+  # architecture, firmware configuration, last stage reached, boundary stage, reasons.
+  # Written by `run.sh --record`; do not edit by hand.
+
+  """
+
+/// Compare `result` with the ledger at `path`, or record it there.
+func settle(_ result: ChainResult, for key: BoundaryLedger.Key, ledger path: String, record: Bool)
+  -> Never
+{
+  var ledger = BoundaryLedger()
+  if let existing = FileManager.default.contents(atPath: path) {
+    do { ledger = try BoundaryLedger(text: String(decoding: existing, as: UTF8.self)) } catch {
+      fail("malformed ledger " + path + ": \(error)")
+    }
+  } else if !record {
+    fail("cannot read ledger " + path)
+  }
+  if record {
+    ledger.record(result, for: key)
+    do {
+      try Data((ledgerHeader + ledger.text).utf8).write(
+        to: URL(fileURLWithPath: path), options: .atomic)
+    } catch { fail("cannot write ledger " + path + ": \(error)") }
+    print("recorded")
+    exit(0)
+  }
+  switch ledger.compare(result, for: key) {
+  case .agrees:
+    print("agrees with the recorded boundary")
+    exit(0)
+  case .advanced(let from):
+    print("ADVANCED past the recorded boundary: was " + describe(from))
+  case .regressed(let from):
+    print("REGRESSED from the recorded boundary: was " + describe(from))
+  case .reasonsChanged(let from):
+    print("REASONS CHANGED at the recorded boundary: was " + describe(from))
+  case .unrecorded:
+    print("UNRECORDED: the ledger has no entry for this boot")
+  }
+  exit(1)
+}
+
+func split(_ arguments: [String]) -> (positional: [String], record: Bool) {
+  (arguments.filter { $0 != "--record" }, arguments.contains("--record"))
+}
+
+func evaluate(_ arguments: [String]) -> Never {
+  let (positional, record) = split(arguments)
+  guard positional.count == 3 || positional.count == 4,
+    let architecture = Architecture(rawValue: positional[0])
+  else { fail("usage: evaluate <aarch64|x64|rv64> <configuration> <console> [<ledger>] [--record]") }
+  let key = BoundaryLedger.Key(architecture: architecture, configuration: positional[1])
+  guard let console = FileManager.default.contents(atPath: positional[2]) else {
+    fail("cannot read console capture " + positional[2])
+  }
+  let report = GuestReport(console: console)
+  let result = report.chainResult()
+  for marker in report.markers {
+    print("  " + marker.name + (marker.value.map { " 0x" + String($0, radix: 16) } ?? ""))
+  }
+  print(key.architecture.rawValue + " " + key.configuration + ": " + describe(result))
+  guard positional.count == 4 else { exit(0) }
+  settle(result, for: key, ledger: positional[3], record: record)
+}
+
+func kernelEntry(_ arguments: [String]) -> Never {
+  let (positional, record) = split(arguments)
+  guard positional.count == 3 || positional.count == 4,
+    let architecture = Architecture(rawValue: positional[0]),
+    let outcome = KernelEntryOutcome(rawValue: positional[2])
+  else {
+    fail(
+      "usage: kernel-entry <aarch64|x64|rv64> <configuration> <"
+        + KernelEntryOutcome.allCases.map(\.rawValue).joined(separator: "|")
+        + "> [<ledger>] [--record]")
+  }
+  let key = BoundaryLedger.Key(architecture: architecture, configuration: positional[1])
+  print(key.architecture.rawValue + " " + key.configuration + ": " + describe(outcome.chainResult))
+  guard positional.count == 4 else { exit(0) }
+  settle(outcome.chainResult, for: key, ledger: positional[3], record: record)
+}
+
+/// Reading a console capture is one pass over its bytes: the time per byte
+/// does not grow with the capture. Measures two sizes and reports both rates.
+func benchmark(_ arguments: [String]) -> Never {
+  let megabytes = arguments.first.flatMap { Int($0) } ?? 64
+  guard megabytes >= 2 else { fail("benchmark needs at least 2 megabytes") }
+  func capture(_ bytes: Int) -> [UInt8] {
+    // Firmware chatter with a marker line every few hundred bytes, and many
+    // partial prefix matches (the worst case for the scanner).
+    let noise = Array("\u{1b}[2J\u{1b}[01;01HBdsDxe: loading Boot0001 TARWIN-E TARWIN-E2 T\r\n".utf8)
+    let marker = Array("TARWIN-E2E uefi-revision 20046\r\n".utf8)
+    var out: [UInt8] = []
+    out.reserveCapacity(bytes + noise.count * 4 + marker.count)
+    while out.count < bytes {
+      for _ in 0..<4 { out.append(contentsOf: noise) }
+      out.append(contentsOf: marker)
+    }
+    return out
+  }
+  var rates: [Double] = []
+  for size in [megabytes / 2, megabytes] {
+    let bytes = capture(size << 20)
+    let clock = ContinuousClock()
+    var count = 0
+    let elapsed = clock.measure { count = GuestReport(console: bytes).markers.count }
+    let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+    let rate = Double(bytes.count) / seconds / 1_048_576
+    rates.append(rate)
+    print("\(size) MiB capture, \(count) markers: \(String(format: "%.3f", seconds)) s, \(String(format: "%.0f", rate)) MiB/s")
+  }
+  // Linear: doubling the capture must not halve the rate.
+  if rates[1] < rates[0] / 2 {
+    print("FAIL: rate fell from \(Int(rates[0])) to \(Int(rates[1])) MiB/s as the capture doubled")
+    exit(1)
+  }
+  print("rate holds as the capture doubles")
+  exit(0)
+}
+
+let arguments = Array(CommandLine.arguments.dropFirst())
+switch arguments.first {
+case "evaluate": evaluate(Array(arguments.dropFirst()))
+case "kernel-entry": kernelEntry(Array(arguments.dropFirst()))
+case "benchmark": benchmark(Array(arguments.dropFirst()))
+default: fail("usage: tarwin-boot-e2e evaluate|kernel-entry|benchmark …")
+}
