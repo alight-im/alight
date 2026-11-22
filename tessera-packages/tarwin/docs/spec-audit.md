@@ -1156,18 +1156,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   position, presentation deadlines, and Ember presenting through the
   paravirtual GPU with the device model and compositor path on a second
   processor. Emulator evidence only. The waiters there are processors
-  parked on the fence, not threads of a kernel scheduler, and
-  `gpu.doorbell-revocation` has no on-target case: the image runs without
-  an address space, so the mapping and its revocation are evidenced only by
-  the mock VM (coverage.md).
+  parked on the fence, not threads of a kernel scheduler.
+  `gpu.doorbell-revocation` runs on the aarch64 machine
+  (`conformance/guest/Sources/GuestCases/GpuDoorbell.swift`, GP-046): the
+  image hosts a kernel at EL1 and a client at EL0 under a stage 2 that
+  leaves the doorbell page unbacked, and hands each access to
+  `TvGpuDoorbellPage`. The client's leaf is the one
+  `armUserPageCached` makes, the grant goes through `DoorbellEnforcement`,
+  `grantDoorbell` and `DoorbellMappings`, and the kernel's own exception
+  registers show stores completing, loads and fetches faulting, and a
+  translation fault with nothing reaching the device after
+  `DoorbellMappings.revoke`. Gap: no x64 or rv64 case; the image boots
+  there with nothing beneath it to trap the page.
 - §22.3 attributes: `tarwin-gpu/Sources/TarwinGPU/Doorbell.swift`
   (`DoorbellEnforcement`, GP-044). No supported instruction set can make a
   native process's page store-only, so ordinary device memory is refused as
   a doorbell and only a page trapped by a device model that faults loads
   and fetches is granted; the paravirtual GPU's doorbell page is specified
   that way (`drivers/tvgpu/Sources/TvGpuGuest/Doorbell.swift`, GP-045).
-  Gap: no architecture port or VM hook consults the decision yet, and tvmm
-  does not yet expose the paravirtual doorbell page to a guest.
+  Gap: outside the conformance guest's aarch64 case no architecture port or
+  VM hook consults the decision yet, and tvmm does not yet expose the
+  paravirtual doorbell page to a guest.
 
 ### §23 The hypervisor — Partial
 

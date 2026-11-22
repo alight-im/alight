@@ -165,3 +165,233 @@ guest_interrupt_send:
 guest_processor_affinity:
     mrs     x0, mpidr_el1
     ret
+
+    // A hosted world for the doorbell case (Gpu.swift, `gpu.doorbell-revocation`):
+    // the image, at EL2, is the hosting machine of a kernel at EL1 and a
+    // client at EL0 that run under its stage-2 translation. `guest_world_enter`
+    // runs the world from the register file at x0 until it traps to EL2, stores
+    // the registers and the trap syndrome back, and returns. Word offsets in
+    // the file: x0..x30 at 0..30, SP_EL0 31, PC 32, PSTATE 33, ESR_EL2 34,
+    // FAR_EL2 35, HPFAR_EL2 36, the host stack 37, the vector taken 38.
+    .section .text.world, "ax"
+    .global guest_world_enter
+guest_world_enter:
+    stp     x29, x30, [sp, #-112]!
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    str     x18, [sp, #96]
+    mov     x9, sp
+    str     x9, [x0, #296]
+    msr     tpidr_el2, x0
+    adrp    x9, guest_world_vectors
+    add     x9, x9, :lo12:guest_world_vectors
+    msr     vbar_el2, x9
+    ldr     x9, [x0, #248]
+    msr     sp_el0, x9
+    ldr     x9, [x0, #256]
+    msr     elr_el2, x9
+    ldr     x9, [x0, #264]
+    msr     spsr_el2, x9
+    isb
+    mov     x30, x0
+    ldp     x0, x1, [x30, #0]
+    ldp     x2, x3, [x30, #16]
+    ldp     x4, x5, [x30, #32]
+    ldp     x6, x7, [x30, #48]
+    ldp     x8, x9, [x30, #64]
+    ldp     x10, x11, [x30, #80]
+    ldp     x12, x13, [x30, #96]
+    ldp     x14, x15, [x30, #112]
+    ldp     x16, x17, [x30, #128]
+    ldp     x18, x19, [x30, #144]
+    ldp     x20, x21, [x30, #160]
+    ldp     x22, x23, [x30, #176]
+    ldp     x24, x25, [x30, #192]
+    ldp     x26, x27, [x30, #208]
+    ldp     x28, x29, [x30, #224]
+    ldr     x30, [x30, #240]
+    eret
+
+guest_world_leave:
+    mrs     x0, tpidr_el2
+    str     x1, [x0, #304]
+    stp     x2, x3, [x0, #16]
+    stp     x4, x5, [x0, #32]
+    stp     x6, x7, [x0, #48]
+    stp     x8, x9, [x0, #64]
+    stp     x10, x11, [x0, #80]
+    stp     x12, x13, [x0, #96]
+    stp     x14, x15, [x0, #112]
+    stp     x16, x17, [x0, #128]
+    stp     x18, x19, [x0, #144]
+    stp     x20, x21, [x0, #160]
+    stp     x22, x23, [x0, #176]
+    stp     x24, x25, [x0, #192]
+    stp     x26, x27, [x0, #208]
+    stp     x28, x29, [x0, #224]
+    str     x30, [x0, #240]
+    ldp     x2, x3, [sp], #16
+    stp     x2, x3, [x0, #0]
+    mrs     x9, sp_el0
+    str     x9, [x0, #248]
+    mrs     x9, elr_el2
+    str     x9, [x0, #256]
+    mrs     x9, spsr_el2
+    str     x9, [x0, #264]
+    mrs     x9, esr_el2
+    str     x9, [x0, #272]
+    mrs     x9, far_el2
+    str     x9, [x0, #280]
+    mrs     x9, hpfar_el2
+    str     x9, [x0, #288]
+    adrp    x9, guest_vectors
+    add     x9, x9, :lo12:guest_vectors
+    msr     vbar_el2, x9
+    isb
+    ldr     x9, [x0, #296]
+    mov     sp, x9
+    ldr     x18, [sp, #96]
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #112
+    ret
+
+    .macro  guest_world_vector index
+    .balign 0x80
+    stp     x0, x1, [sp, #-16]!
+    mov     x1, #\index
+    b       guest_world_leave
+    .endm
+
+    .balign 0x800
+guest_world_vectors:
+    .set    index, 0
+    .rept   16
+    guest_world_vector index
+    .set    index, index + 1
+    .endr
+
+    // The world's translation and control registers, from eight words at x0:
+    // VTTBR_EL2, VTCR_EL2, HCR_EL2, TTBR0_EL1, TCR_EL1, MAIR_EL1, SCTLR_EL1,
+    // VBAR_EL1. Returns the HCR_EL2 it replaced.
+    .global guest_world_configure
+guest_world_configure:
+    mrs     x1, hcr_el2
+    ldr     x9, [x0, #0]
+    msr     vttbr_el2, x9
+    ldr     x9, [x0, #8]
+    msr     vtcr_el2, x9
+    ldr     x9, [x0, #24]
+    msr     ttbr0_el1, x9
+    ldr     x9, [x0, #32]
+    msr     tcr_el1, x9
+    ldr     x9, [x0, #40]
+    msr     mair_el1, x9
+    ldr     x9, [x0, #56]
+    msr     vbar_el1, x9
+    ldr     x9, [x0, #48]
+    msr     sctlr_el1, x9
+    ldr     x9, [x0, #16]
+    msr     hcr_el2, x9
+    isb
+    tlbi    alle1is
+    dsb     ish
+    isb
+    mov     x0, x1
+    ret
+    // Leave the world: stage-1 translation off again, the saved HCR_EL2 back.
+    .global guest_world_restore
+guest_world_restore:
+    msr     sctlr_el1, x1
+    msr     hcr_el2, x0
+    isb
+    tlbi    alle1is
+    dsb     ish
+    isb
+    ret
+    // Every stage-1 and stage-2 translation of the world, on every processor.
+    .global guest_world_invalidate
+guest_world_invalidate:
+    dsb     ish
+    tlbi    alle1is
+    dsb     ish
+    isb
+    ret
+    // The world kernel's exception registers, to four words at x0:
+    // ESR_EL1, FAR_EL1, ELR_EL1, SPSR_EL1.
+    .global guest_world_kernel_exception
+guest_world_kernel_exception:
+    mrs     x9, esr_el1
+    str     x9, [x0, #0]
+    mrs     x9, far_el1
+    str     x9, [x0, #8]
+    mrs     x9, elr_el1
+    str     x9, [x0, #16]
+    mrs     x9, spsr_el1
+    str     x9, [x0, #24]
+    ret
+    // What the hosting machine sets to deliver a synchronous exception to the
+    // world's kernel: x0 = ESR_EL1, x1 = FAR_EL1, x2 = ELR_EL1, x3 = SPSR_EL1.
+    .global guest_world_deliver
+guest_world_deliver:
+    msr     esr_el1, x0
+    msr     far_el1, x1
+    msr     elr_el1, x2
+    msr     spsr_el1, x3
+    isb
+    ret
+    .global guest_world_kernel_page
+guest_world_kernel_page:
+    adrp    x0, guest_world_kernel_vectors
+    add     x0, x0, :lo12:guest_world_kernel_vectors
+    ret
+    .global guest_world_client_page
+guest_world_client_page:
+    adrp    x0, guest_world_client
+    add     x0, x0, :lo12:guest_world_client
+    ret
+
+    // The world kernel's vector table, on a translation page of its own.
+    // Each vector reports to the hosting machine which one was taken; the
+    // case reads the kernel's exception registers there and never resumes it.
+    .balign 0x4000
+guest_world_kernel_vectors:
+    .set    index, 0
+    .rept   16
+    .balign 0x80
+    hvc     #index
+    b       .
+    .set    index, index + 1
+    .endr
+
+    // The client, on a page of its own: one access to the address in x0,
+    // then a system call that names the routine. Routines are 16 bytes apart.
+    .balign 0x4000
+guest_world_client:
+    str     w1, [x0]                // 0: the notification store
+    svc     #0
+    b       .
+    nop
+    ldr     w1, [x0]                // 1: a load
+    svc     #1
+    b       .
+    nop
+    str     w1, [x0, #8]            // 2: a store beside the notification bytes
+    svc     #2
+    b       .
+    nop
+    strb    w1, [x0]                // 3: a store of the wrong width
+    svc     #3
+    b       .
+    nop
+    br      x0                      // 4: a fetch
+    svc     #4
+    b       .
+    nop
+    .balign 0x4000

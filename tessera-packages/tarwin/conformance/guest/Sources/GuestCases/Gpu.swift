@@ -14,12 +14,8 @@ import TvGpuGuest
 // booted image; the cross-processor parts put the two ends of a shared
 // structure on different processors, connected only by that structure.
 //
-// `gpu.doorbell-revocation` has no case here: what it has to show on a target
-// is a write-only, uncached page in a client's page tables going away with
-// the driver's slot. This image runs without an address space to map it
-// into, and a page can be write-only only over a device model that faults
-// loads (decision GP-044), which these machines do not have. Its plan key
-// gets no frame, so a run that plans it ends `incomplete`.
+// `gpu.doorbell-revocation` is in GpuDoorbell.swift: it needs a kernel and a
+// client beneath the image, which only the aarch64 machine can host.
 
 // MARK: - Shared fixtures
 

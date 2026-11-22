@@ -61,16 +61,23 @@ process until CPU unmap and translation invalidation are acknowledged. That resu
 uses a mock VM, not native page tables or GPU hardware. Whether a doorbell page may
 be granted at all is decided from what the client's translation and the page's
 backing enforce: ordinary device memory is refused for a native process, and the
-paravirtual GPU's trapped page is granted. Both are host-test results against the
-device-model type; no hosting machine traps the page for a guest yet.
+paravirtual GPU's trapped page is granted. Those are host-test results against the
+device-model type. On the aarch64 QEMU machine the conformance guest is the hosting
+machine itself (below); tvmm does not trap the page for a guest yet.
 
 `sh conformance/check-gpu-guest.sh` boots the conformance guest on the aarch64, x64
 and rv64 QEMU machines and runs the §22 GPU cases there (memory charging, the
 device-local aperture, fences, address spaces, the user-mode queue pair, presentation
 deadlines) and Ember presenting through the paravirtual GPU, with waiters, the queue's
 device end and Ember's device model on processors of their own. This is emulator
-evidence with no address space and no GPU hardware; the doorbell mapping has no case
-there.
+evidence with no address space and no GPU hardware. The same script then runs
+`gpu.doorbell-revocation` on the aarch64 machine alone: the image, at EL2, runs a
+kernel at EL1 and a client at EL0 under a stage-2 translation that leaves the
+doorbell page unbacked and gives each access to the paravirtual GPU's doorbell
+model. The client's stores complete as one coalesced edge, its load and its fetch
+come back to the kernel as faults, and after the slot's grant record revokes the
+mapping a store is a translation fault that reaches no device. The x64 and rv64
+machines have no such case (decision GP-046).
 
 | Hosted QEMU (arm64, x64, rv64) | Demonstrated | Still unverified |
 | --- | --- | --- |
