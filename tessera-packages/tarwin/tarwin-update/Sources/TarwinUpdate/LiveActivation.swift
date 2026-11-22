@@ -118,14 +118,22 @@ public struct LiveSnapshots: Sendable {
   }
 }
 
+public enum SnapshotMount: Equatable, Sendable {
+  case mounted
+  /// No volume publishes the snapshot; nothing was measured.
+  case absent
+  /// The extension of PCR 11 is not known to have happened exactly once, or
+  /// the mount failed after it.
+  case failed
+}
+
 /// The kernel and service manager as live activation uses them.
-public protocol LiveActivationPlatform {
-  /// Extend PCR 11 with the new system root, before it is mounted, so the
-  /// measurement log keeps describing the running software. False when the
-  /// extension is not known to have happened.
-  mutating func measureSystemRoot(_ root: Digest256) -> Bool
-  /// Mount the published snapshot `root` beside the current one.
-  mutating func mountSnapshot(_ root: Digest256) -> Bool
+/// A platform may own its mounted volumes, which cannot be copied.
+public protocol LiveActivationPlatform: ~Copyable {
+  /// Mount the published snapshot `root` beside the current one by TRFS's
+  /// system mount: find the snapshot, extend PCR 11 with its root so the
+  /// measurement log keeps describing the running software, then mount it.
+  mutating func mountMeasured(_ root: Digest256) -> SnapshotMount
   /// Unmount a snapshot that was mounted but never activated.
   mutating func unmountSnapshot(_ root: Digest256)
   /// Restart every system service. Each stopped service releases its binding
@@ -152,7 +160,7 @@ public enum LiveActivationResult: Equatable, Sendable {
 ///
 /// `path` is the decision `installTrain` returned for this train. The new
 /// boot set stays in the armed slot and is used at the next boot.
-public func activateSystemSnapshot<P: LiveActivationPlatform>(
+public func activateSystemSnapshot<P: LiveActivationPlatform & ~Copyable>(
   manifest: TrainManifest, path: UpdatePath, snapshots: inout LiveSnapshots,
   platform: inout P
 ) -> LiveActivationResult {
@@ -165,8 +173,11 @@ public func activateSystemSnapshot<P: LiveActivationPlatform>(
   }
   // TRFS measures a system root before mounting it. Once PCR 11 may have been
   // extended the log names a snapshot, so any later failure needs a reboot.
-  guard platform.measureSystemRoot(root) else { return .rebootRequired }
-  guard platform.mountSnapshot(root) else { return .rebootRequired }
+  switch platform.mountMeasured(root) {
+  case .mounted: break
+  case .absent: return .refused
+  case .failed: return .rebootRequired
+  }
   switch snapshots.activate(root) {
   case .activated(let retired):
     if let retired { platform.retireSnapshot(retired) }

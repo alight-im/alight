@@ -18,6 +18,8 @@ struct ModelRebootPlatform: SoftRebootPlatform {
   var blockCapacity = 4096
   var deadline: UInt64 = 0
   var measured: Digest256? = nil
+  /// When set, PCR 12 is extended through the kernel's measurement state.
+  var machine: MeasuredMachine? = nil
   var enteredAt: UInt64? = nil
   var quiesceStarted: UInt64 = 0
   let reserved = UnsafeMutableRawBufferPointer.allocate(byteCount: 1 << 14, alignment: 8)
@@ -53,6 +55,9 @@ struct ModelRebootPlatform: SoftRebootPlatform {
   mutating func extendPCR12(bootSet: UnsafeRawBufferPointer, digest: Digest256) -> Bool {
     events.append("pcr12")
     guard !failMeasure else { return false }
+    if let machine, !machine.measurements.extendPCR12(bootSet: bootSet, digest: digest) {
+      return false
+    }
     measured = digest
     return true
   }
