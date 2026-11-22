@@ -593,6 +593,19 @@ public struct Smmuv3Domain: ~Copyable {
       .contextConfiguration(stream, substream), .addressSpace(process), registers: &registers,
       memory: &memory)
   }
+  /// After the process removed or narrowed one page of a live context: drop
+  /// the unit's cached translation of it. The process's own shootdown does
+  /// not complete before this and the device-cache step have.
+  public func invalidateContextPage<M: Smmuv3Memory & ~Copyable, R: Smmuv3Registers & ~Copyable>(
+    substream: UInt32, asid process: UInt16, address: UInt64, unit: Smmuv3Unit, memory: inout M,
+    registers: inout R
+  ) -> Bool {
+    guard substream != 0, process != 0, process != asid, address & 4095 == 0,
+      let context = context(substream, create: false, memory: &memory),
+      let control = memory.word(context), control >> 48 == UInt64(process)
+    else { return false }
+    return unit.execute(.address(process, address), nil, registers: &registers, memory: &memory)
+  }
   /// After every stream's `invalidateContext` (and device-cache
   /// invalidation) succeeded: make the substream reusable.
   public func releaseContext<M: Smmuv3Memory & ~Copyable>(substream: UInt32, memory: inout M)

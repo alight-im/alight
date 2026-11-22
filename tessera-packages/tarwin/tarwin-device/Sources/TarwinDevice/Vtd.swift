@@ -11,7 +11,7 @@ public protocol VtdTableMemory: ~Copyable {
 /// pass-through, large-page, ATS, PRI, PASID or peer assignment support.
 public struct VtdDomain: ~Copyable {
   public let root: UInt64, id: UInt16
-  private let maximum: UInt64
+  let maximum: UInt64
   public init?<M: VtdTableMemory & ~Copyable>(id: UInt16, physicalBits: UInt8, memory: inout M) {
     guard id != 0, (32...52).contains(physicalBits) else { return nil }
     let maximum = (UInt64(1) << physicalBits) - 1
@@ -20,10 +20,10 @@ public struct VtdDomain: ~Copyable {
     self.id = id
     self.maximum = maximum
   }
-  private static func page(_ p: UInt64, _ maximum: UInt64) -> Bool {
+  static func page(_ p: UInt64, _ maximum: UInt64) -> Bool {
     p != 0 && (p & 4095) == 0 && p <= maximum - 4095
   }
-  private func leaf<M: VtdTableMemory & ~Copyable>(_ iova: UInt64, create: Bool, memory: inout M)
+  func leaf<M: VtdTableMemory & ~Copyable>(_ iova: UInt64, create: Bool, memory: inout M)
     -> UInt64?
   {
     guard iova != 0, iova & 4095 == 0, iova < (1 << 39) else { return nil }

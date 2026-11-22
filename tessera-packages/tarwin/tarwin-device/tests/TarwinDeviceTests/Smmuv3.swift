@@ -349,6 +349,13 @@ final class Smmuv3Tests: XCTestCase {
     XCTAssertFalse(d.installContext(substream: 0, tables: tables(7), unit: unit, memory: &m))
     XCTAssertFalse(d.installContext(substream: 1 << 16, tables: tables(7), unit: unit, memory: &m))
     XCTAssertTrue(d.installContext(substream: pasid, tables: tables(7), unit: unit, memory: &m))
+    XCTAssertTrue(
+      d.invalidateContextPage(substream: pasid, asid: 7, address: 0x3000, unit: unit, memory: &m, registers: &r))
+    XCTAssertFalse(
+      d.invalidateContextPage(substream: pasid, asid: 8, address: 0x3000, unit: unit, memory: &m, registers: &r),
+      "another address space")
+    XCTAssertFalse(
+      d.invalidateContextPage(substream: pasid + 1, asid: 7, address: 0x3000, unit: unit, memory: &m, registers: &r))
     XCTAssertEqual(machine.reach(9, 0x3000, write: true, substream: pasid), 0x6000_0000)
     XCTAssertEqual(machine.reach(9, 0x3000, write: true), 0x5000_0000, "plain traffic keeps the DMA domain")
     XCTAssertNil(machine.reach(9, 0x3000, write: false, substream: pasid + 1))
