@@ -369,7 +369,7 @@ public func idleWakeLatencyTolerance<Machine: SchedulerMachine>(
   var sawResident = false
   var sawUnknownClass = false
   var tolerance = UInt64.max
-  heart.forEachResidentEffectiveClass { qos in
+  heart.forEachResidentClass { qos in
     sawResident = true
     if let classTolerance = policy.tolerance(for: qos) {
       tolerance = min(tolerance, classTolerance)
