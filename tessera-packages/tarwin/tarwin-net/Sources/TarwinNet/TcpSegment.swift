@@ -33,6 +33,10 @@ public struct TcpSegment {
   /// 12, low bit — RFC 9768). flags already carries CWR/ECE in 0x80/0x40.
   public let ecn: IpEcn
   public let ae: Bool
+  /// How many wire segments this one stands for: more than one only for a
+  /// receive-coalesced train (§21.4), which is acknowledged as the run of
+  /// segments the peer sent.
+  public var coalescedSegments: Int = 1
 }
 private func tcpLong(_ b: [UInt8], _ at: Int) -> UInt32 { word(b, at) << 16 | word(b, at + 2) }
 /// Complete IP packet, without Ethernet. No checksum-offload exemption:

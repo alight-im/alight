@@ -121,6 +121,9 @@ public final class NetWorker {
   /// drop rather than being reinterpreted as wire bytes.
   private let checksumReceiveOffload: Bool
   private let udpReceiveOffload: Bool
+  /// Whether the driver contract includes merging a stream's in-order
+  /// segments into one receive frame (§21.4 receive coalescing).
+  private let tcpReceiveCoalescing: Bool
   /// Independent, unpredictable 32-bit draws for the ISS secret, MPTCP
   /// keys and join nonce seeds. Test compositions may inject fixed draws.
   private let entropy: () -> (UInt32, UInt32?)
@@ -204,6 +207,7 @@ public final class NetWorker {
     self.linkMtu = linkMtu
     checksumReceiveOffload = !loopback && (interfaceOffloads?.contains(.checksum) ?? false)
     udpReceiveOffload = !loopback && (interfaceOffloads?.contains(.udpSegmentation) ?? false)
+    tcpReceiveCoalescing = !loopback && (interfaceOffloads?.contains(.receiveCoalescing) ?? false)
     ingress = rssIngress ?? RssIngress(queueCount: 1)!
     if loopback, bridge == nil {
       // Loopback is still an interface under §21.5: even without driver
@@ -3133,8 +3137,29 @@ public final class NetWorker {
         }
         continue
       }
+      // A coalesced TCP train is one stream's in-order run under the first
+      // segment's headers. It enters the wire chain once, as the single
+      // segment it stands for, so demux, option parsing and the receive
+      // queue are paid once for the run. The per-segment checksums are gone,
+      // so the driver's checksum report is the only proof the bytes arrived
+      // intact: without the negotiated capabilities or that report the
+      // frame is outside the driver contract and drops.
+      var wire = frame
+      var coalescedSegmentSize = 0
+      var validated = checksumReceiveOffload && input.offloads & 1 != 0
+      // A coalescing report that does not say what was merged cannot be
+      // read as one packet either.
+      if input.offloads & 8 != 0, input.offloads & 6 == 0 { continue }
+      if input.offloads & 0xa == 0xa, input.segmentSize > 0 {
+        guard tcpReceiveCoalescing, validated,
+          let packet = tcpTrainPacket(frame, segmentSize: Int(input.segmentSize))
+        else { continue }
+        wire = packet
+        coalescedSegmentSize = Int(input.segmentSize)
+        validated = true
+      }
       _ = pump.inputWire(
-        frame, interface: interface, epoch: epoch, mtu: Int(linkMtu), at: now,
+        wire, interface: interface, epoch: epoch, mtu: Int(linkMtu), at: now,
         permit: permit, initial: entropy,
         initialForPath: { (self.initialSequence(for: $0, at: now), self.entropy().1) },
         canPromote: { true },
@@ -3143,11 +3168,11 @@ public final class NetWorker {
           self.queuePromotion(connection: connection, listener: listener)
         }, datagramPermit: datagramPermit,
         publish: publish,
-        checksumValidated: checksumReceiveOffload && input.offloads & 1 != 0,
+        checksumValidated: validated,
         icmp6ErrorSource: { replyDestination, originalDestination in
           self.icmp6ErrorSource(
             replyDestination: replyDestination, originalDestination: originalDestination, at: now)
-        }, endpointFilter: endpointFilter)
+        }, endpointFilter: endpointFilter, coalescedSegmentSize: coalescedSegmentSize)
     }
 
     adoptPumpSessions()
