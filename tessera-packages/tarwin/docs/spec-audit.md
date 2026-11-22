@@ -1668,7 +1668,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §29 Updates and soft reboot — Mechanism
 
-- Package `tarwin-update` (decisions UP-001 to UP-022), host tests
+- Package `tarwin-update` (decisions UP-001 to UP-025), host tests
   `tarwin-update/tests/TarwinUpdateTests`, benchmark
   `tarwin-update/Sources/tarwin-update-bench`.
 - §29.1: `tarwin-update/Sources/TarwinUpdate/TrainInstall.swift`
@@ -1690,7 +1690,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `SystemSnapshotStore` over TRFS media, applying a delta as sectors appended
   past the published tail and publishing by the anchor; its tests install
   onto a real `TrfsVolume`. The others are implemented only in the package's
-  tests: no update service (§29.1 "The update service downloads …"), no
+  tests. The update service's own work exists as `TrainDownload` and
+  `applyDownloadedTrain` (`UpdateService.swift`, UP-023, UP-024: resumable
+  download checked against the signed manifest, install, live activation),
+  but no process runs it and no transport implements `TrainTransport`; no
   block device handed to `TrfsSlotVolumes` in a running kernel, no service
   restart on the new snapshot (§29.2), and for §29.3 no DeviceKit quiesce.
   The memory reserved for soft reboot, the next kernel's memory map
@@ -1891,8 +1894,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   UP-015).
 - Gaps: the 52-train window exists twice (`tarwin-boot` and
   `tarwin-update`); nothing proves the two agree. `admitLibTessera` is not
-  called by the loader or the system-call entry. No build step runs
-  `checkChangeLog` on `TARWIN-CHANGES.md`. Rechecked at 2464: outside
+  called by the loader or the system-call entry. `checkChangeLog` runs on `TARWIN-CHANGES.md` through
+  `tarwin-update/Sources/tarwin-changes-check` (UP-025), but no train build
+  invokes that tool yet. Rechecked at 2464: outside
   tests, `admitLibTessera`, `admitBootBlock` and `checkChangeLog`
   (`Versioning.swift:289`, `:178`, `ChangeLog.swift:65`) are called only
   by the package's benchmark

@@ -13,6 +13,7 @@ is a generic protocol.
 | `Sources/TarwinUpdate/SystemDelta.swift` | The system image delta (`TDLT`): the sectors a train appended to the system volume; reader and writer. |
 | `Sources/TarwinUpdate/SystemVolume.swift` | The slot system volumes on TRFS media: snapshot selection, delta application published by the anchor, and the release-side delta packer. |
 | `Sources/TarwinUpdate/TrainInstall.swift` | §29.1: verify, apply to the inactive slot, arm. |
+| `Sources/TarwinUpdate/UpdateService.swift` | §29.1 and §29.2: the resumable, verified download of a train into staging memory, and install-then-activate for a completed download. |
 | `Sources/TarwinUpdate/UpdatePath.swift` | Choice between live activation, soft reboot and full reboot. |
 | `Sources/TarwinUpdate/LiveActivation.swift` | §29.2: snapshot table and activation without reboot. |
 | `Sources/TarwinUpdate/SoftReboot.swift` | §29.3: the soft-reboot sequence and its boot information block. |
@@ -21,11 +22,13 @@ is a generic protocol.
 | `trampoline/` | The reserved trampoline for aarch64, x64 and rv64, and the routine that copies it to its page. |
 | `Sources/TarwinUpdate/Measurement.swift` | §6.4.3: PCR 11 for a system snapshot and PCR 12 for a soft-reboot boot set, through TarwinBoot's TPM port and event log. |
 | `Sources/TarwinUpdate/Digest.swift` | SHA-256 and the 256-bit digest value. |
+| `Sources/tarwin-changes-check` | §33.6: the build step that checks `TARWIN-CHANGES.md` for the train being built. |
 | `Sources/tarwin-update-bench` | Benchmarks; costs are printed per unit at two sizes. |
 | `tests/SoftRebootProbe` | A soft reboot on QEMU's reference machine for each ISA: an old kernel loads, verifies, measures and enters the kernel of a boot set, which checks how it was entered. |
 
 Integration points with other kernel packages are the protocols in
-`TrainInstall.swift`, `LiveActivation.swift` and `SoftReboot.swift`.
+`TrainInstall.swift`, `LiveActivation.swift`, `SoftReboot.swift` and
+`UpdateService.swift` (`TrainTransport`).
 `UpdateMeasurements` satisfies `SoftRebootPlatform.extendPCR12` and the measure
 step of `LiveActivationPlatform.mountMeasured` (TRFS's system mount) over
 TarwinBoot's `TpmPort`; slot state uses TarwinBoot's `ProtectedSlotStore`.
@@ -37,6 +40,7 @@ Choices where the specification is silent are in [`decisions.md`](decisions.md).
 ```
 nice -n 10 swift test -j 2 --filter TarwinUpdateTests
 nice -n 10 swift run -j 2 -c release tarwin-update-bench
+nice -n 10 swift run -j 2 tarwin-changes-check 26.11.1
 ```
 
 The library also compiles freestanding for the three reference ISAs with the
