@@ -1081,10 +1081,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   starts from its slot, registers the `RealTimeClock` family, services its
   interrupt, and answers stop, suspend, resume and removal
   (`tests/RealTimeClockDriverTests/DriverTests.swift`, on QEMU's PL031 and
-  CMOS models). Gap: `ClockSlot`, which resolves the slot handle, has no
-  conformer outside the tests, because the driver runtime that would
-  supply it does not exist; the PS/2, USB and platform packages are still
-  libraries without a `Driver`.
+  CMOS models). The keyboard controller does too:
+  `drivers/ps2/Sources/PS2Input/Driver.swift` (`PS2ControllerDriver`,
+  decision PD-028) publishes a child per device, registers the `Input`
+  family (`drivers/input/Sources/HIDInput/Family.swift`) on it, takes both
+  ports' interrupts, and maps suspend and resume onto the controller's
+  wake arming (`tests/PS2InputTests/DriverTests.swift`, on QEMU's 8042).
+  Gap: `ClockSlot` and `PS2DriverEnvironment`, which resolve the slot
+  handle, have no conformer outside the tests, because the driver runtime
+  that would supply them does not exist; the USB and platform packages
+  are still libraries without a `Driver`.
 
 ### §20 Storage — Partial
 
