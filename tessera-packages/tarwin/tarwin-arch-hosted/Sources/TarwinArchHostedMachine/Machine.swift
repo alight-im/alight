@@ -1,0 +1,776 @@
+import KCore
+
+/// What a delivered interrupt is.
+public enum HostedInterruptSource: Equatable, Sendable {
+  /// Another CPU asked this CPU to run its scheduler (section 18.3).
+  case reschedule
+  /// This CPU is about to stop because another CPU stopped it (section 18.3).
+  case stop
+  /// This CPU's deadline comparator fired.
+  case timer
+  /// A device line, acknowledged and masked until `completeLine` (section 18.2).
+  case line(Int)
+}
+
+/// One interrupt delivered to the machine's handler on the receiving CPU.
+public struct HostedInterrupt: Equatable, Sendable {
+  public let source: HostedInterruptSource
+  /// The virtual CPU the interrupt was delivered on.
+  public let cpu: Int
+  /// For a line, the delivery's identity: `completeLine` takes it back so a
+  /// completion from before a driver restart cannot unmask a later delivery.
+  public let sequence: UInt64
+  /// True when delivered while ordinary interrupts were masked.
+  public let nonMaskable: Bool
+}
+
+/// How a device line signals.
+public enum HostedLineTrigger: Sendable { case edge, level }
+
+/// A line's delivery class. Non-maskable lines stay deliverable while
+/// ordinary interrupts are masked, as the watchdog and profiling interrupts
+/// of section 18.1 do.
+public enum HostedLineClass: Sendable { case ordinary, nonMaskable }
+
+/// Where the machine's invariant counter comes from.
+public enum HostedCounterKind: Sendable {
+  /// The host's monotonic clock, in nanoseconds.
+  case host
+  /// A counter that moves only through `HostedMachine.advanceCounter`,
+  /// for tests that need exact time.
+  case manual(start: UInt64)
+}
+
+struct HostedLineState {
+  var enabled = false
+  var target = 0
+  var trigger = HostedLineTrigger.edge
+  var lineClass = HostedLineClass.ordinary
+  /// Acknowledged and waiting for `completeLine`.
+  var inService = false
+  /// Raised while disabled or in service; delivered once deliverable.
+  var latched = false
+  /// A level line's current input.
+  var asserted = false
+  var sequence: UInt64 = 0
+}
+
+final class HostedRemoteCall: @unchecked Sendable {
+  let body: @Sendable (Int) -> Void
+  let remaining = KernelAtomicUInt64(0)
+  let waiter: HostMonitor
+  init(body: @escaping @Sendable (Int) -> Void, waiter: HostMonitor) {
+    self.body = body
+    self.waiter = waiter
+  }
+}
+
+/// One virtual CPU. Fields under "owner" are touched only by the host thread
+/// currently executing for this CPU; the rest are guarded by `monitor`.
+final class HostedCPU: @unchecked Sendable {
+  let index: Int
+  let monitor = HostMonitor()
+  /// Nonzero while anything is pending, so a poll with nothing to do is one load.
+  let attention = KernelAtomicUInt32(0)
+  var ordinary: HostedVectorSet
+  var nonMaskable: HostedVectorSet
+  var calls: [HostedRemoteCall] = []
+  var online = false
+  var stopped = false
+  var stopReleased = false
+  // Owner state.
+  var mask: UInt64 = 0
+  var inNonMaskable = false
+  var perCPUBase: UInt = 0
+  var deadline = UInt64.max
+  var space: HostedAddressSpace?
+  var tlb = HostedTLB()
+
+  init(index: Int, vectors: Int) {
+    self.index = index
+    ordinary = HostedVectorSet(vectors: vectors)
+    nonMaskable = HostedVectorSet(vectors: vectors)
+  }
+
+  /// Marks a vector pending and wakes the CPU if it is waiting.
+  func post(_ vector: Int, nonMaskable isNonMaskable: Bool) {
+    monitor.lock()
+    if isNonMaskable { nonMaskable.insert(vector) } else { ordinary.insert(vector) }
+    attention.storeSeqCst(1)
+    monitor.broadcast()
+    monitor.unlock()
+  }
+}
+
+/// A hosted machine: a fixed set of virtual CPUs, each executed by one host
+/// thread at a time, with an interrupt controller, inter-processor
+/// interrupts, per-CPU deadline comparators and one invariant counter.
+///
+/// Interrupts are delivered on the receiving CPU's own host thread at its
+/// delivery points: when it unmasks interrupts, when it polls, and when it
+/// waits for an interrupt. Nothing is delivered asynchronously inside
+/// arbitrary host code, so kernel code under test sees exactly the
+/// preemption points it would see between instructions on hardware, at the
+/// places it allows them.
+public final class HostedMachine: @unchecked Sendable {
+  public static let maximumCPUCount = 512
+  /// Vectors below the private range are inter-processor interrupts.
+  static let rescheduleVector = 0
+  static let remoteCallVector = 1
+  static let stopVector = 2
+  /// Per-CPU private vectors start here; the deadline comparator is the first.
+  static let timerVector = 16
+  /// Device lines follow the private vectors.
+  static let firstLineVector = 32
+  public static let maximumLineCount = HostedVectorSet.capacity - firstLineVector
+
+  public let cpuCount: Int
+  public let lineCount: Int
+  let cpus: [HostedCPU]
+  let manual: Bool
+  private let manualCounter: KernelAtomicUInt64
+  private static let stripeCount = 64
+  private let stripes: [HostMonitor]
+  private let lines: UnsafeMutablePointer<HostedLineState>
+  private let handlerLock = HostMonitor()
+  private var handler: (@Sendable (HostedInterrupt) -> Void)?
+  private let stopOwner = KernelAtomicUInt64(0)
+  private let spurious = KernelAtomicUInt64(0)
+  private let spaceIdentities = KernelAtomicUInt64(0)
+  func nextSpaceIdentity() -> UInt64 { spaceIdentities.wrappingAddAcquire(1).newValue }
+
+  /// Nil when the geometry is outside what the machine can represent.
+  public init?(cpuCount: Int, lineCount: Int = 0, counter: HostedCounterKind = .host) {
+    guard cpuCount > 0, cpuCount <= Self.maximumCPUCount,
+      lineCount >= 0, lineCount <= Self.maximumLineCount
+    else { return nil }
+    self.cpuCount = cpuCount
+    self.lineCount = lineCount
+    switch counter {
+    case .host:
+      manual = false
+      manualCounter = KernelAtomicUInt64(0)
+    case .manual(let start):
+      manual = true
+      manualCounter = KernelAtomicUInt64(start)
+    }
+    stripes = (0..<Self.stripeCount).map { _ in HostMonitor() }
+    lines = .allocate(capacity: max(lineCount, 1))
+    lines.initialize(repeating: HostedLineState(), count: max(lineCount, 1))
+    let vectors = Self.firstLineVector + lineCount
+    cpus = (0..<cpuCount).map { HostedCPU(index: $0, vectors: vectors) }
+  }
+
+  deinit {
+    lines.deinitialize(count: max(lineCount, 1))
+    lines.deallocate()
+  }
+
+  // MARK: Counter and deadline comparator
+
+  /// Counter ticks per second. The hosted counter counts nanoseconds.
+  public var counterFrequency: UInt64 { 1_000_000_000 }
+
+  /// The machine's invariant counter. It never goes backwards.
+  public func counter() -> UInt64 {
+    manual ? manualCounter.loadAcquire() : hostMonotonicNanos()
+  }
+
+  /// Moves a manual counter forward and wakes every CPU whose deadline it
+  /// may have passed. False on a host-counter machine or on overflow.
+  @discardableResult
+  public func advanceCounter(by ticks: UInt64) -> Bool {
+    guard manual else { return false }
+    while true {
+      let old = manualCounter.loadAcquire()
+      let (new, overflow) = old.addingReportingOverflow(ticks)
+      guard !overflow else { return false }
+      if manualCounter.compareExchangeSeqCst(expected: old, desired: new).exchanged { break }
+    }
+    for cpu in cpus {
+      cpu.monitor.lock()
+      cpu.monitor.broadcast()
+      cpu.monitor.unlock()
+    }
+    return true
+  }
+
+  /// Arms the calling CPU's comparator: a timer interrupt is delivered on
+  /// this CPU once the counter reaches `deadline`. Arming replaces the
+  /// previous deadline. False when the caller executes for no CPU.
+  @discardableResult
+  public func armDeadline(_ deadline: UInt64) -> Bool {
+    guard let cpu = current() else { return false }
+    cpu.deadline = deadline
+    return true
+  }
+
+  /// Disarms the calling CPU's comparator. A timer interrupt that already
+  /// became pending is withdrawn too, so none arrives after this returns.
+  @discardableResult
+  public func disarmDeadline() -> Bool {
+    guard let cpu = current() else { return false }
+    cpu.deadline = .max
+    cpu.monitor.lock()
+    cpu.ordinary.remove(Self.timerVector)
+    cpu.monitor.unlock()
+    return true
+  }
+
+  // MARK: CPUs
+
+  /// The CPU the calling host thread executes for on this machine.
+  func current() -> HostedCPU? {
+    let record = hostedThreadRecord()
+    guard record.machine === self else { return nil }
+    return record.cpu
+  }
+
+  /// The index of the virtual CPU the calling host thread executes for.
+  public var currentCPU: Int? { current()?.index }
+
+  /// True while a host thread executes for the CPU and it is not stopped.
+  public func isOnline(_ cpu: Int) -> Bool {
+    guard cpu >= 0, cpu < cpuCount else { return false }
+    let target = cpus[cpu]
+    return target.monitor.withLock { target.online && !target.stopped }
+  }
+
+  /// True while the CPU is parked by a stop request.
+  public func isStopped(_ cpu: Int) -> Bool {
+    guard cpu >= 0, cpu < cpuCount else { return false }
+    let target = cpus[cpu]
+    return target.monitor.withLock { target.stopped }
+  }
+
+  /// Brings a CPU online on the calling host thread. The CPU starts with
+  /// ordinary interrupts masked, as section 6.6 enters the kernel. False
+  /// when the index is invalid, the CPU is already online, or the thread
+  /// already executes for a CPU.
+  public func enter(cpu index: Int) -> Bool {
+    guard index >= 0, index < cpuCount else { return false }
+    let record = hostedThreadRecord()
+    guard record.cpu == nil else { return false }
+    let cpu = cpus[index]
+    cpu.monitor.lock()
+    guard !cpu.online else {
+      cpu.monitor.unlock()
+      return false
+    }
+    cpu.online = true
+    cpu.monitor.unlock()
+    cpu.mask = 1
+    cpu.inNonMaskable = false
+    cpu.deadline = .max
+    cpu.perCPUBase = 0
+    cpu.space = nil
+    cpu.tlb.flushAll()
+    record.cpu = cpu
+    record.machine = self
+    return true
+  }
+
+  /// Takes the calling thread's CPU offline. Remote calls already queued on
+  /// it run first, so no waiting CPU is left behind; pending interrupts
+  /// stay latched for the next thread that brings the CPU online.
+  public func leave() {
+    let record = hostedThreadRecord()
+    guard record.machine === self, let cpu = record.cpu else { return }
+    cpu.monitor.lock()
+    cpu.online = false
+    let calls = cpu.calls
+    cpu.calls.removeAll(keepingCapacity: true)
+    cpu.ordinary.remove(Self.remoteCallVector)
+    cpu.monitor.broadcast()
+    cpu.monitor.unlock()
+    run(calls, on: cpu)
+    cpu.space = nil
+    record.cpu = nil
+    record.machine = nil
+    record.context = nil
+  }
+
+  /// Runs `body` as the CPU on the calling thread, then takes it offline.
+  /// Nil when the CPU could not be entered.
+  public func run<R>(cpu index: Int, _ body: () throws -> R) rethrows -> R? {
+    guard enter(cpu: index) else { return nil }
+    defer { leave() }
+    return try body()
+  }
+
+  /// Starts a host thread that executes `body` as the CPU. The CPU is
+  /// online before this returns. Nil when it could not be started.
+  public func start(cpu index: Int, _ body: @escaping @Sendable () -> Void) -> HostedCPUThread? {
+    guard index >= 0, index < cpuCount else { return nil }
+    let gate = HostMonitor()
+    let state = StartState()
+    let thread = HostThreadHandle(stack: nil) { [self] in
+      let entered = enter(cpu: index)
+      gate.lock()
+      state.entered = entered
+      state.reported = true
+      gate.broadcast()
+      gate.unlock()
+      guard entered else { return }
+      body()
+      leave()
+    }
+    guard let thread else { return nil }
+    gate.lock()
+    while !state.reported { gate.wait() }
+    let entered = state.entered
+    gate.unlock()
+    guard entered else {
+      thread.join()
+      return nil
+    }
+    return HostedCPUThread(thread: thread)
+  }
+
+  private final class StartState: @unchecked Sendable {
+    var entered = false
+    var reported = false
+  }
+
+  // MARK: Per-CPU base (section 8.4)
+
+  /// The calling CPU's per-CPU base, or zero before one is installed.
+  public func perCPUBase() -> UInt { current()?.perCPUBase ?? 0 }
+
+  /// Installs the per-CPU block of the calling CPU. The caller owns the
+  /// block and keeps it pinned while the CPU is online. False for a null or
+  /// misaligned base, or when the caller executes for no CPU.
+  public func installPerCPUBase(_ base: UInt) -> Bool {
+    guard base != 0, base & 15 == 0, let cpu = current() else { return false }
+    cpu.perCPUBase = base
+    return true
+  }
+
+  // MARK: Interrupt mask
+
+  /// Masks ordinary interrupts on the calling CPU and returns the prior
+  /// state. A thread that executes for no CPU keeps its own mask word, so
+  /// lock code behaves the same there; it simply has no interrupts.
+  public func maskInterrupts() -> UInt64 {
+    let record = hostedThreadRecord()
+    if record.machine === self, let cpu = record.cpu {
+      let prior = cpu.mask
+      cpu.mask = 1
+      return prior
+    }
+    let prior = record.unboundMask
+    record.unboundMask = 1
+    return prior
+  }
+
+  /// Restores a state returned by `maskInterrupts`. Unmasking is a delivery
+  /// point: everything pending is delivered before this returns.
+  public func restoreInterrupts(_ token: UInt64) {
+    let record = hostedThreadRecord()
+    if record.machine === self, let cpu = record.cpu {
+      cpu.mask = token
+      if token == 0 { deliver(on: cpu) }
+      return
+    }
+    record.unboundMask = token
+  }
+
+  /// True when ordinary interrupts are masked on the calling CPU or thread.
+  public var interruptsMasked: Bool {
+    let record = hostedThreadRecord()
+    if record.machine === self, let cpu = record.cpu { return cpu.mask != 0 }
+    return record.unboundMask != 0
+  }
+
+  // MARK: Delivery
+
+  /// Installs the kernel's interrupt dispatch. It runs on the receiving
+  /// CPU's host thread with ordinary interrupts masked.
+  public func setInterruptHandler(_ handler: (@Sendable (HostedInterrupt) -> Void)?) {
+    handlerLock.lock()
+    self.handler = handler
+    handlerLock.unlock()
+  }
+
+  /// Interrupts acknowledged for a line that could no longer take them
+  /// (disabled or rerouted in between), the hosted spurious count.
+  public var spuriousInterruptCount: UInt64 { spurious.loadAcquire() }
+
+  /// A delivery point: delivers everything deliverable on the calling CPU.
+  /// With nothing pending this is one atomic load and, when a deadline is
+  /// armed, one counter read.
+  public func pollInterrupts() {
+    guard let cpu = current() else { return }
+    deliver(on: cpu)
+  }
+
+  /// Waits until an interrupt is pending for the calling CPU or its
+  /// deadline is reached, then delivers what the mask allows. Like the
+  /// hardware wait, a masked pending interrupt ends the wait undelivered.
+  public func waitForInterrupt() {
+    guard let cpu = current() else { return }
+    cpu.monitor.lock()
+    while cpu.attention.loadSeqCst() == 0 {
+      if cpu.deadline != .max {
+        if counter() >= cpu.deadline { break }
+        if manual { cpu.monitor.wait() } else { cpu.monitor.wait(untilHostNanos: cpu.deadline) }
+      } else {
+        cpu.monitor.wait()
+      }
+    }
+    cpu.monitor.unlock()
+    deliver(on: cpu)
+  }
+
+  private func deliver(on cpu: HostedCPU) {
+    while true {
+      if cpu.deadline != .max, counter() >= cpu.deadline {
+        cpu.deadline = .max
+        cpu.post(Self.timerVector, nonMaskable: false)
+      }
+      guard cpu.attention.loadSeqCst() != 0 else { return }
+      cpu.monitor.lock()
+      var vector: Int?
+      var isNonMaskable = false
+      if !cpu.inNonMaskable {
+        if let found = cpu.nonMaskable.popLowest() {
+          vector = found
+          isNonMaskable = true
+        } else if cpu.mask == 0 {
+          vector = cpu.ordinary.popLowest()
+        }
+      }
+      var calls: [HostedRemoteCall] = []
+      if vector == Self.remoteCallVector {
+        calls = cpu.calls
+        cpu.calls.removeAll(keepingCapacity: true)
+      }
+      if cpu.ordinary.isEmpty, cpu.nonMaskable.isEmpty { cpu.attention.storeSeqCst(0) }
+      cpu.monitor.unlock()
+      guard let vector else { return }
+
+      let priorMask = cpu.mask
+      cpu.mask = 1
+      if isNonMaskable { cpu.inNonMaskable = true }
+      dispatch(vector, calls: calls, nonMaskable: isNonMaskable, on: cpu)
+      if isNonMaskable { cpu.inNonMaskable = false }
+      cpu.mask = priorMask
+    }
+  }
+
+  private func dispatch(
+    _ vector: Int, calls: [HostedRemoteCall], nonMaskable: Bool, on cpu: HostedCPU
+  ) {
+    switch vector {
+    case Self.remoteCallVector:
+      run(calls, on: cpu)
+    case Self.rescheduleVector:
+      handle(HostedInterrupt(source: .reschedule, cpu: cpu.index, sequence: 0, nonMaskable: nonMaskable))
+    case Self.timerVector:
+      handle(HostedInterrupt(source: .timer, cpu: cpu.index, sequence: 0, nonMaskable: nonMaskable))
+    case Self.stopVector:
+      handle(HostedInterrupt(source: .stop, cpu: cpu.index, sequence: 0, nonMaskable: nonMaskable))
+      park(cpu)
+    default:
+      let line = vector - Self.firstLineVector
+      let stripe = stripes[line % Self.stripeCount]
+      stripe.lock()
+      guard lines[line].enabled, lines[line].target == cpu.index, !lines[line].inService else {
+        stripe.unlock()
+        _ = spurious.wrappingAddRelease(1)
+        return
+      }
+      // Section 18.2: acknowledged and masked until the driver completes it.
+      lines[line].inService = true
+      lines[line].sequence &+= 1
+      let sequence = lines[line].sequence
+      stripe.unlock()
+      handle(HostedInterrupt(source: .line(line), cpu: cpu.index, sequence: sequence, nonMaskable: nonMaskable))
+    }
+  }
+
+  private func handle(_ interrupt: HostedInterrupt) {
+    handlerLock.lock()
+    let handler = self.handler
+    handlerLock.unlock()
+    handler?(interrupt)
+  }
+
+  private func run(_ calls: [HostedRemoteCall], on cpu: HostedCPU) {
+    for call in calls {
+      call.body(cpu.index)
+      if call.remaining.wrappingSubAcqRel(1).newValue == 0 {
+        call.waiter.lock()
+        call.waiter.broadcast()
+        call.waiter.unlock()
+      }
+    }
+  }
+
+  /// Parks a stopped CPU until it is released. Remote calls queued before
+  /// the stop run first; later ones skip a stopped CPU.
+  private func park(_ cpu: HostedCPU) {
+    cpu.monitor.lock()
+    cpu.stopped = true
+    let calls = cpu.calls
+    cpu.calls.removeAll(keepingCapacity: true)
+    cpu.ordinary.remove(Self.remoteCallVector)
+    cpu.monitor.broadcast()
+    cpu.monitor.unlock()
+    run(calls, on: cpu)
+    cpu.monitor.lock()
+    while !cpu.stopReleased { cpu.monitor.wait() }
+    cpu.stopReleased = false
+    cpu.stopped = false
+    // Invalidations sent while stopped skipped this CPU.
+    cpu.tlb.flushAll()
+    cpu.monitor.broadcast()
+    cpu.monitor.unlock()
+  }
+
+  // MARK: Inter-processor interrupts (section 18.3)
+
+  /// Asks a CPU to run its scheduler. The request stays pending while the
+  /// CPU is offline or masked. False for an invalid index.
+  @discardableResult
+  public func sendReschedule(to cpu: Int) -> Bool {
+    guard cpu >= 0, cpu < cpuCount else { return false }
+    cpus[cpu].post(Self.rescheduleVector, nonMaskable: false)
+    return true
+  }
+
+  /// Runs `body` on each listed online CPU, with ordinary interrupts
+  /// masked there, and returns how many CPUs ran or will run it. Offline
+  /// and stopped CPUs are skipped: they execute nothing the call could
+  /// affect. With `wait`, returns after every one of them has finished;
+  /// while waiting, the calling CPU keeps running remote calls sent to it,
+  /// so two CPUs calling each other cannot deadlock.
+  @discardableResult
+  public func remoteCall(
+    on targets: some Sequence<Int>, wait: Bool, _ body: @escaping @Sendable (Int) -> Void
+  ) -> Int {
+    let caller = current()
+    let call = HostedRemoteCall(body: body, waiter: caller?.monitor ?? HostMonitor())
+    // Hold one reference for the sender so no target can finish the call early.
+    call.remaining.storeSeqCst(1)
+    var accepted = 0
+    var runsHere = false
+    var seen = HostedVectorSet(vectors: Self.maximumCPUCount)
+    for index in targets where index >= 0 && index < cpuCount && seen.insert(index) {
+      if let caller, caller.index == index {
+        runsHere = true
+        accepted += 1
+        continue
+      }
+      let target = cpus[index]
+      target.monitor.lock()
+      if target.online, !target.stopped {
+        _ = call.remaining.wrappingAddAcquire(1)
+        target.calls.append(call)
+        target.ordinary.insert(Self.remoteCallVector)
+        target.attention.storeSeqCst(1)
+        target.monitor.broadcast()
+        accepted += 1
+      }
+      target.monitor.unlock()
+    }
+    if runsHere, let caller {
+      let prior = caller.mask
+      caller.mask = 1
+      body(caller.index)
+      caller.mask = prior
+    }
+    let outstanding = call.remaining.wrappingSubAcqRel(1).newValue
+    guard wait, outstanding != 0 else { return accepted }
+    let waiter = call.waiter
+    while true {
+      waiter.lock()
+      while call.remaining.loadSeqCst() != 0, caller?.calls.isEmpty ?? true,
+        caller.map({ $0.nonMaskable.isEmpty || $0.inNonMaskable }) ?? true
+      { waiter.wait() }
+      let finished = call.remaining.loadSeqCst() == 0
+      var mine: [HostedRemoteCall] = []
+      if !finished, let caller {
+        mine = caller.calls
+        caller.calls.removeAll(keepingCapacity: true)
+      }
+      waiter.unlock()
+      if finished { return accepted }
+      if let caller {
+        let prior = caller.mask
+        caller.mask = 1
+        run(mine, on: caller)
+        // A stop or another non-maskable interrupt is taken here too, so a
+        // CPU waiting on a remote call can still be stopped.
+        if !caller.inNonMaskable { deliver(on: caller) }
+        caller.mask = prior
+      }
+    }
+  }
+
+  /// Runs `body` on every online CPU, the caller's included.
+  @discardableResult
+  public func remoteCallAll(wait: Bool, _ body: @escaping @Sendable (Int) -> Void) -> Int {
+    remoteCall(on: 0..<cpuCount, wait: wait, body)
+  }
+
+  /// Stops every other online CPU and waits until each is parked. The stop
+  /// is non-maskable: a CPU inside a masked section stops at its next
+  /// delivery point. When two CPUs stop the machine at once, one wins and
+  /// the other gets false and is stopped at its next delivery point. A CPU
+  /// brought online after this returns is not part of the stop.
+  public func stopOthers() -> Bool {
+    let me = current()
+    let identity = UInt64((me?.index ?? cpuCount) + 1)
+    guard stopOwner.compareExchangeSeqCst(expected: 0, desired: identity).exchanged else { return false }
+    for cpu in cpus where cpu !== me {
+      cpu.monitor.lock()
+      while cpu.online, !cpu.stopped {
+        // Posted here, under the CPU's monitor, so a CPU that came online
+        // while the stop was being sent is stopped as well.
+        if cpu.nonMaskable.insert(Self.stopVector) { cpu.attention.storeSeqCst(1) }
+        cpu.monitor.broadcast()
+        cpu.monitor.wait()
+      }
+      cpu.monitor.unlock()
+    }
+    return true
+  }
+
+  /// Lets every stopped CPU continue and ends the stop. Only the CPU (or
+  /// thread) that stopped the machine may release it.
+  @discardableResult
+  public func releaseStopped() -> Bool {
+    let identity = UInt64((current()?.index ?? cpuCount) + 1)
+    guard stopOwner.loadSeqCst() == identity else { return false }
+    for cpu in cpus {
+      cpu.monitor.lock()
+      if cpu.stopped {
+        cpu.stopReleased = true
+        cpu.monitor.broadcast()
+      } else {
+        // A stop that was posted but not yet taken is withdrawn.
+        cpu.nonMaskable.remove(Self.stopVector)
+      }
+      cpu.monitor.unlock()
+    }
+    for cpu in cpus {
+      cpu.monitor.lock()
+      while cpu.stopped { cpu.monitor.wait() }
+      cpu.monitor.unlock()
+    }
+    stopOwner.storeSeqCst(0)
+    return true
+  }
+
+  // MARK: Device lines (sections 18.1 and 18.2)
+
+  private func withLine<R>(_ line: Int, _ body: (inout HostedLineState) -> R) -> R? {
+    guard line >= 0, line < lineCount else { return nil }
+    let stripe = stripes[line % Self.stripeCount]
+    stripe.lock()
+    defer { stripe.unlock() }
+    return body(&lines[line])
+  }
+
+  /// Pends a line on its target when it is enabled and not in service.
+  /// Called with the line's stripe held.
+  private func pendIfDeliverable(_ line: Int, _ state: inout HostedLineState) {
+    guard state.enabled, !state.inService else { return }
+    guard state.latched || (state.trigger == .level && state.asserted) else { return }
+    state.latched = false
+    cpus[state.target].post(Self.firstLineVector + line, nonMaskable: state.lineClass == .nonMaskable)
+  }
+
+  /// Routes a line to a CPU with a trigger and class, and enables it. A
+  /// raise that arrived while it was disabled is delivered now.
+  @discardableResult
+  public func enableLine(
+    _ line: Int, target: Int, trigger: HostedLineTrigger = .edge,
+    lineClass: HostedLineClass = .ordinary
+  ) -> Bool {
+    guard target >= 0, target < cpuCount else { return false }
+    return withLine(line) { state -> Bool in
+      state.enabled = true
+      state.target = target
+      state.trigger = trigger
+      state.lineClass = lineClass
+      pendIfDeliverable(line, &state)
+      return true
+    } ?? false
+  }
+
+  /// Disables a line. A delivery already pending on a CPU is dropped there
+  /// as spurious; an in-service delivery still needs its completion.
+  @discardableResult
+  public func disableLine(_ line: Int) -> Bool {
+    withLine(line) { state -> Bool in
+      state.enabled = false
+      return true
+    } ?? false
+  }
+
+  /// An edge on the line's input. While the line is disabled or in service
+  /// the edge is latched (once) and delivered when it can be.
+  @discardableResult
+  public func raiseLine(_ line: Int) -> Bool {
+    withLine(line) { state -> Bool in
+      state.latched = true
+      pendIfDeliverable(line, &state)
+      return true
+    } ?? false
+  }
+
+  /// Sets a level line's input. An asserted level is delivered again after
+  /// each completion until it is deasserted.
+  @discardableResult
+  public func setLineLevel(_ line: Int, asserted: Bool) -> Bool {
+    withLine(line) { state -> Bool in
+      state.asserted = asserted
+      pendIfDeliverable(line, &state)
+      return true
+    } ?? false
+  }
+
+  /// The driver finished handling delivery `sequence`: the line is unmasked
+  /// and anything that arrived meanwhile is delivered. False when the line
+  /// is not in service or `sequence` names another delivery.
+  public func completeLine(_ line: Int, sequence: UInt64) -> Bool {
+    withLine(line) { state -> Bool in
+      guard state.inService, state.sequence == sequence else { return false }
+      state.inService = false
+      pendIfDeliverable(line, &state)
+      return true
+    } ?? false
+  }
+
+  /// True while the line is acknowledged and waiting for its completion.
+  public func lineInService(_ line: Int) -> Bool {
+    withLine(line) { $0.inService } ?? false
+  }
+}
+
+/// A host thread executing as one virtual CPU.
+public final class HostedCPUThread: Sendable {
+  private let thread: HostThreadHandle
+  init(thread: HostThreadHandle) { self.thread = thread }
+  /// Waits until the CPU's body has returned and the CPU is offline.
+  public func join() { thread.join() }
+}
+
+/// `KernelInterruptMask` over one hosted machine, for kcore's
+/// interrupt-masking locks. The token is the complete prior mask state.
+public struct HostedInterruptMask: KernelInterruptMask {
+  public let machine: HostedMachine
+  public init(machine: HostedMachine) { self.machine = machine }
+  public borrowing func maskInterrupts() -> UInt64 { machine.maskInterrupts() }
+  public borrowing func restoreInterrupts(_ token: UInt64) { machine.restoreInterrupts(token) }
+}
+
+/// The machine counter in the shape the scheduler samples at its execution
+/// boundaries (`SchedulerCounterSource` in tarwin-sched).
+public struct HostedCounterSource: Sendable {
+  public let machine: HostedMachine
+  public init(machine: HostedMachine) { self.machine = machine }
+  public mutating func sample() -> UInt64 { machine.counter() }
+}
