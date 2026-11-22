@@ -570,6 +570,15 @@ The goals are measured by section 34.2; see §34.
   `tarwin-security/Sources/TarwinSecurity/Keyring.swift:60`.
 - §25.8: prediction barrier on process switch
   `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:431`.
+- §25.2, §34.1 "Security" on target:
+  `tarwin-security/tests/SecurityExecutionProbe/run.sh` runs the freestanding
+  security module in a bare-metal guest for each ISA with the hardware
+  controls on: kernel access to and execution of user pages, the
+  `UserCopyGate` window, and page-table edits through `GatedWriter` against
+  tables the hardware is walking, on all three; forged return address,
+  mid-function indirect branch and code-pointer substitution on aarch64
+  only. On x64 and rv64 those three report `not-run` (QEMU has no CET,
+  Zicfiss or Zicfilp). No speculative-execution suite exists.
 - Gaps: §25.8 "Core scheduling: SMT siblings run threads of the same job or
   idle" (see §12); the stack protector of §25.2 has a
   runtime and a build gate
