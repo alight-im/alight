@@ -69,44 +69,93 @@ public enum SvaCompletion: Equatable {
 /// never skipped, and a faulting or timed-out step quarantines the PASID
 /// and its page-table pin rather than risking reuse while the device may
 /// still translate (DV-017).
-public struct SvaDomain: Equatable {
+///
+/// A domain of `capacity` bindings only ever hands out PASIDs 1...capacity:
+/// the lowest free PASID cannot exceed the number of bindings plus one. So a
+/// binding lives in the slot its PASID names, the free PASID is the lowest
+/// clear bit of an occupancy map, and the binding of a process is one probe
+/// of an index. Nothing here allocates or walks the bindings.
+public struct SvaDomain: ~Copyable {
+  public static let maximumCapacity = 1024
   public let group: UInt64
-  public private(set) var bindings: [SvaBinding]
   public let capacity: Int
+  // Invariant: both regions lie in the storage given at construction, which
+  // outlives the domain; `slots` holds `capacity` initialized bindings and
+  // slot `p - 1` is meaningful exactly when bit `p - 1` of `occupied` is set.
+  private let slots: UnsafeMutablePointer<SvaBinding>
+  private let byProcess: IndexTable
+  private var occupied = InlineArray<16, UInt64>(repeating: 0)
+  public private(set) var count = 0
+  private let ownedStorage: UnsafeMutableRawPointer?
 
-  public init?(group: UInt64, capacity: Int) {
-    guard group != 0, capacity > 0, capacity <= 1024 else { return nil }
+  public static func storageBytes(capacity: Int) -> Int? {
+    guard capacity > 0, capacity <= maximumCapacity else { return nil }
+    return StorageCarver.bytes(SvaBinding.self, capacity)
+      + StorageCarver.bytes(Int32.self, StorageCarver.tableSlots(capacity))
+  }
+
+  /// `storage` is exclusively the domain's from here on: at least
+  /// `storageBytes(capacity:)` bytes at a 16-byte aligned address, kept
+  /// mapped for as long as the domain exists.
+  public init?(group: UInt64, capacity: Int, storage: UnsafeMutableRawBufferPointer) {
+    self.init(group: group, capacity: capacity, storage: storage, owned: nil)
+  }
+
+  init?(
+    group: UInt64, capacity: Int, storage: UnsafeMutableRawBufferPointer,
+    owned: UnsafeMutableRawPointer?
+  ) {
+    guard group != 0, let bytes = Self.storageBytes(capacity: capacity),
+      let base = storage.baseAddress, storage.count >= bytes, UInt(bitPattern: base) & 15 == 0
+    else { return nil }
     self.group = group
     self.capacity = capacity
-    self.bindings = []
+    var carver = StorageCarver(base: base)
+    slots = carver.carve(SvaBinding.self, capacity, SvaBinding(pasid: 0, process: 0))
+    byProcess = carver.table(capacity)
+    ownedStorage = owned
+  }
+
+  deinit {
+    // Invariant: non-nil only for the hosted constructor, which allocated
+    // exactly this region and gave it to no one else.
+    ownedStorage?.deallocate()
+  }
+
+  private func isOccupied(_ slot: Int) -> Bool {
+    occupied[slot >> 6] & (1 << UInt64(slot & 63)) != 0
+  }
+
+  /// The lowest occupied slot, or nil when the domain is empty.
+  private func firstOccupied() -> Int? {
+    for word in 0..<16 where occupied[word] != 0 {
+      return word * 64 + occupied[word].trailingZeroBitCount
+    }
+    return nil
   }
 
   /// The lowest nonzero PASID not bound or quarantined in this domain. A
   /// PASID is never reused while any binding record still names it, so a
   /// quarantined PASID stays occupied until its retirement completes.
   public func freePasid() -> UInt32? {
-    var candidate: UInt32 = 1
-    while candidate < pasidArchitecturalSpace {
-      var taken = false
-      for binding in bindings where binding.pasid == candidate {
-        taken = true
-        break
-      }
-      if !taken { return candidate }
-      candidate &+= 1
+    for word in 0..<16 where occupied[word] != .max {
+      let slot = word * 64 + (~occupied[word]).trailingZeroBitCount
+      return slot < capacity ? UInt32(slot + 1) : nil
     }
     return nil
   }
 
   public func binding(forPasid pasid: UInt32) -> SvaBinding? {
-    for binding in bindings where binding.pasid == pasid { return binding }
-    return nil
+    guard pasid != 0, pasid <= UInt32(capacity), isOccupied(Int(pasid) - 1) else { return nil }
+    return slots[Int(pasid) - 1]
   }
 
   public func binding(forProcess process: UInt64) -> SvaBinding? {
-    for binding in bindings where binding.process == process { return binding }
-    return nil
+    byProcess.find(mix(process)) { slots[Int($0)].process == process }.map { slots[Int($0)] }
   }
+
+  /// The binding with the lowest PASID, or nil when the domain is empty.
+  public var firstBinding: SvaBinding? { firstOccupied().map { slots[$0] } }
 
   /// Bind a process's page tables to a fresh PASID. `attach` programs the
   /// IOMMU (substream on SMMUv3, scalable-mode context on VT-d) for exactly
@@ -120,12 +169,14 @@ public struct SvaDomain: Equatable {
   ) -> Result<SvaBinding, SvaBindRejection> {
     guard process != 0 else { return .failure(.attachFailed) }
     guard binding(forProcess: process) == nil else { return .failure(.duplicateProcess) }
-    guard bindings.count < capacity, let pasid = freePasid() else {
-      return .failure(.capacity)
-    }
+    guard let pasid = freePasid() else { return .failure(.capacity) }
     guard attach(pasid) else { return .failure(.attachFailed) }
     let binding = SvaBinding(pasid: pasid, process: process)
-    bindings.append(binding)
+    let slot = Int(pasid) - 1
+    slots[slot] = binding
+    occupied[slot >> 6] |= 1 << UInt64(slot & 63)
+    byProcess.insert(mix(process), Int32(slot))
+    count += 1
     return .success(binding)
   }
 
@@ -143,9 +194,8 @@ public struct SvaDomain: Equatable {
     drainWrites: (UInt64, UInt32) -> SvaCompletion,
     releasePageTables: (UInt64, UInt32) -> SvaCompletion
   ) -> Bool {
-    guard let index = bindings.firstIndex(where: { $0.pasid == pasid }) else { return false }
-    var binding = bindings[index]
-    if case .released = binding.phase { return false }
+    guard let binding = binding(forPasid: pasid) else { return false }
+    let slot = Int(pasid) - 1
     // A quarantined binding resumes at its failed step; a fresh retirement
     // starts at the first step. Completed steps are never repeated.
     let start: Int
@@ -157,33 +207,25 @@ public struct SvaDomain: Equatable {
     case .released:
       return false
     }
-    func run(
-      _ step: SvaStep, _ action: (UInt64, UInt32) -> SvaCompletion
-    ) -> Bool {
-      switch action(group, pasid) {
-      case .complete:
-        return true
-      case .uncertain, .fault:
-        binding.phase = .quarantined(step)
-        bindings[index] = binding
+    for stepIndex in start..<6 {
+      let step = SvaStep(rawValue: UInt8(stepIndex))!
+      let completion: SvaCompletion
+      switch step {
+      case .stoppingRequests: completion = stopRequests(group, pasid)
+      case .detaching: completion = detach(group, pasid)
+      case .invalidatingIotlb: completion = invalidateIotlb(group, pasid)
+      case .invalidatingAtc: completion = invalidateAtc(group, pasid)
+      case .drainingWrites: completion = drainWrites(group, pasid)
+      case .releasingPageTables: completion = releasePageTables(group, pasid)
+      }
+      guard completion == .complete else {
+        slots[slot].phase = .quarantined(step)
         return false
       }
     }
-    for stepIndex in start..<6 {
-      let step = SvaStep(rawValue: UInt8(stepIndex))!
-      let done: Bool
-      switch step {
-      case .stoppingRequests: done = run(step, stopRequests)
-      case .detaching: done = run(step, detach)
-      case .invalidatingIotlb: done = run(step, invalidateIotlb)
-      case .invalidatingAtc: done = run(step, invalidateAtc)
-      case .drainingWrites: done = run(step, drainWrites)
-      case .releasingPageTables: done = run(step, releasePageTables)
-      }
-      guard done else { return false }
-    }
-    binding.phase = .released
-    bindings.remove(at: index)
+    byProcess.remove(mix(binding.process), Int32(slot)) { mix(slots[Int($0)].process) }
+    occupied[slot >> 6] &= ~(1 << UInt64(slot & 63))
+    count -= 1
     return true
   }
 
@@ -199,22 +241,35 @@ public struct SvaDomain: Equatable {
     drainWrites: (UInt64, UInt32) -> SvaCompletion,
     releasePageTables: (UInt64, UInt32) -> SvaCompletion
   ) -> Bool {
-    var all = true
-    while let pasid = bindings.first?.pasid {
-      if !retire(
-        pasid: pasid, stopRequests: stopRequests, detach: detach,
-        invalidateIotlb: invalidateIotlb, invalidateAtc: invalidateAtc,
-        drainWrites: drainWrites, releasePageTables: releasePageTables)
-      {
-        all = false
-        break
-      }
+    while let slot = firstOccupied() {
+      guard
+        retire(
+          pasid: UInt32(slot + 1), stopRequests: stopRequests, detach: detach,
+          invalidateIotlb: invalidateIotlb, invalidateAtc: invalidateAtc,
+          drainWrites: drainWrites, releasePageTables: releasePageTables)
+      else { return false }
     }
-    return all && bindings.isEmpty
+    return true
   }
 
-  public var isEmpty: Bool { bindings.isEmpty }
+  public var isEmpty: Bool { count == 0 }
 }
+
+#if !hasFeature(Embedded)
+  extension SvaDomain {
+    /// Hosted convenience: a domain over storage it allocates and frees.
+    public init?(group: UInt64, capacity: Int) {
+      guard let bytes = Self.storageBytes(capacity: capacity) else { return nil }
+      let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 16)
+      self.init(group: group, capacity: capacity, storage: storage, owned: storage.baseAddress)
+    }
+
+    /// Every binding in ascending PASID order.
+    public var bindings: [SvaBinding] {
+      (1...UInt32(capacity)).compactMap { binding(forPasid: $0) }
+    }
+  }
+#endif
 
 /// Validation of one device page request (PRI) before it is translated into
 /// a memory fault of the bound process. The composition's fault service

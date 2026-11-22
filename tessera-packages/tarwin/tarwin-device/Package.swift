@@ -8,6 +8,7 @@ let package = Package(
     .library(name: "TarwinIoCompletion", targets: ["TarwinIoCompletion"]),
     .library(name: "TarwinDevice", targets: ["TarwinDevice"]),
     .library(name: "TarwinDeviceKit", targets: ["TarwinDeviceKit"]),
+    .library(name: "TarwinFirmware", targets: ["TarwinFirmware"]),
     .library(name: "TarwinDeviceSimulation", targets: ["TarwinDeviceSimulation"]),
   ],
   dependencies: [
@@ -23,11 +24,16 @@ let package = Package(
       name: "TarwinDevice",
       dependencies: [
         "TarwinIoCompletion", .product(name: "KCore", package: "kcore"),
-        .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
+      ]),
+    .target(
+      name: "TarwinFirmware",
+      dependencies: [
+        "TarwinDevice", .product(name: "KCore", package: "kcore"),
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
       ]),
     .target(
       name: "TarwinDeviceKit",
@@ -38,7 +44,7 @@ let package = Package(
     .testTarget(
       name: "TarwinDeviceTests",
       dependencies: [
-        "TarwinDevice", "TarwinDeviceKit", "TarwinDeviceSimulation", "TarwinIoCompletion",
+        "TarwinFirmware", "TarwinDevice", "TarwinDeviceKit", "TarwinDeviceSimulation", "TarwinIoCompletion",
         .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
       ], path: "tests/TarwinDeviceTests"),

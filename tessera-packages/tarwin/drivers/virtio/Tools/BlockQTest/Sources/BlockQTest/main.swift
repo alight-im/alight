@@ -6,6 +6,7 @@ import KCore
 import TarwinBlock
 import TarwinBlockWire
 import TarwinDevice
+import TarwinFirmware
 import TarwinIPC
 import TarwinIoCompletion
 import VirtioBlockService

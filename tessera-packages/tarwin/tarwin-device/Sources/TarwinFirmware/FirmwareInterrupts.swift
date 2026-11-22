@@ -1,3 +1,4 @@
+import TarwinDevice
 import KCore
 
 // Device-tree wired-interrupt decoding for Tarwin.md section 19.1. The

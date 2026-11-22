@@ -115,7 +115,7 @@ and rotating generation. A TBIB reservation or probe result does none of this.
 
 ## Swift profiles
 
-Build the library as Embedded Swift; host tests run as regular Swift. IRQ delivery, revocation, range selection, DMA mapping/retirement with a caller-owned registry slab, and filtered config access can be checked separately without allocation:
+Build the library as Embedded Swift; host tests run as regular Swift. `TarwinDevice` never allocates (DV-091): the registry, the recorder and an SVA domain run over storage their owner supplies (`storageBytes`, then `init(…storage:)`), answer every lookup from an index, and batch operations read caller buffers. The array-taking forms (`HardwareRegistry(limit:)`, `stage(_: [HardwareDevice])`, `changes`, `DeviceRecorder(capacity:)`, `events()`, `enumerateEcam`, …) exist only in hosted builds, for tests and tools. Firmware interpretation — the AML interpreter and the device-tree inventory — is the separate `TarwinFirmware` module (DV-092); it allocates and is compiled for the kernel profile without that restriction. The package gate compiles the whole of `TarwinDevice` with allocation disabled for the three targets, then `TarwinFirmware` and the profile probes:
 
 ```sh
 SWIFTC=/path/to/swift-6.3.3/usr/bin/swiftc ./check-profile.sh
@@ -227,7 +227,7 @@ Device-tree wired-interrupt evidence is decoded one layer closer to the registry
 
 Host obligations: serve `SystemMemory` accesses only inside `AcpiMemoryFence` ranges built from the boot memory map's firmware-reserved, ACPI NVS and device ranges, never RAM; serve `PCI_Config` through the same ECAM the registry uses; hold one lock around every interpreter call, since one evaluation runs at a time and no host callback may re-enter it; deliver `notify` to the registry's hot-plug reconciliation after the call returns.
 
-Behaviour is checked against ACPICA: `tests/AcpiFixtures/*.asl` are compiled by `iasl` and evaluated by `acpiexec` through `regenerate.py`, which writes the tables and ACPICA's results into `AcpiParityFixtures.swift`; the tests need neither tool. Run `python3 tests/AcpiFixtures/regenerate.py` after changing a corpus. Budgets, rollback, single-byte table mutation and the host's refusals are tested in `AcpiLimits.swift`, with benchmarks showing method evaluation flat from 64 to 20,000 devices and load plus enumeration linear in table size. `tests/AcpiProfile.swift` instantiates the interpreter for the kernel profile in `check-profile.sh`.
+Behaviour is checked against ACPICA: `tests/AcpiFixtures/*.asl` are compiled by `iasl` and evaluated by `acpiexec` through `regenerate.py`, which writes the tables and ACPICA's results into `AcpiParityFixtures.swift`; the tests need neither tool. Run `python3 tests/AcpiFixtures/regenerate.py` after changing a corpus. Budgets, rollback, single-byte table mutation and the host's refusals are tested in `AcpiLimits.swift`, with benchmarks showing method evaluation flat from 64 to 20,000 devices and load plus enumeration linear in table size. `tests/AcpiProfile.swift` instantiates the interpreter for the kernel profile in `check-profile.sh`. The interpreter and the device-tree inventory live in the `TarwinFirmware` module.
 
 Not implemented: dynamic table loading, serial-bus and IPMI regions (refused), programming interrupt link devices (`_PRS`/`_SRS`), `_DSD` interpretation, embedded-controller and GPE event dispatch, and the sleep-state methods of §26; nothing has run on physical firmware.
 

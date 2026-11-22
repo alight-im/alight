@@ -1,3 +1,5 @@
+import TarwinDevice
+
 // DeviceKit.md section 20.3 recordings replayed with response matching.
 // This is the deterministic decision core behind a simulated device: the
 // simulator owns device models, memory contents, timing and the driver-facing

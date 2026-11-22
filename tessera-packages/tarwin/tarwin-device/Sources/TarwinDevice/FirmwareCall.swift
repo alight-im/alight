@@ -38,11 +38,13 @@ public struct FirmwareService: Equatable, Sendable {
 public struct SlotFirmwareServices {
   public let slot: UnsafePointer<ObjectHeader>
   public let lease: GroupLease
-  public let services: [FirmwareService]
+  // Invariant: addresses enumeration's initialized, immutable service table
+  // for at least as long as the lease can be active.
+  public let services: UnsafeBufferPointer<FirmwareService>
 
   public init?(
     slot: UnsafePointer<ObjectHeader>, lease: GroupLease,
-    services: [FirmwareService]
+    services: UnsafeBufferPointer<FirmwareService>
   ) {
     guard slot.pointee.kind == TarwinKind.deviceSlot, lease.epoch != 0,
       services.count <= 256
@@ -53,6 +55,67 @@ public struct SlotFirmwareServices {
   }
 }
 
+/// The scalar words of one firmware answer, held inline: a service returns at
+/// most `maximumFirmwareServiceWords` words, so an answer is a fixed value.
+public struct FirmwareWords: Equatable, Sendable {
+  private var words = InlineArray<16, UInt64>(repeating: 0)
+  public private(set) var count = 0
+  /// A word was offered beyond the bound. Such an answer is malformed
+  /// whatever the service declares.
+  public private(set) var overflowed = false
+
+  public init() {}
+
+  public init(_ source: UnsafeBufferPointer<UInt64>) {
+    for index in 0..<source.count { append(source[index]) }
+  }
+
+  public mutating func append(_ word: UInt64) {
+    guard count < maximumFirmwareServiceWords else {
+      overflowed = true
+      return
+    }
+    words[count] = word
+    count += 1
+  }
+
+  public subscript(index: Int) -> UInt64 {
+    precondition(index >= 0 && index < count, "firmware word index outside the answer")
+    return words[index]
+  }
+
+  /// Run `body` over the words as contiguous memory.
+  public func withWords<R>(_ body: (UnsafeBufferPointer<UInt64>) -> R) -> R {
+    var copy = words
+    return withUnsafeMutablePointer(to: &copy) { pointer in
+      // Invariant: an InlineArray of sixteen UInt64 is sixteen contiguous
+      // words, and `count` never exceeds sixteen.
+      pointer.withMemoryRebound(to: UInt64.self, capacity: 16) {
+        body(UnsafeBufferPointer(start: $0, count: count))
+      }
+    }
+  }
+
+  public static func == (left: FirmwareWords, right: FirmwareWords) -> Bool {
+    guard left.count == right.count, left.overflowed == right.overflowed else { return false }
+    for index in 0..<left.count where left.words[index] != right.words[index] { return false }
+    return true
+  }
+}
+
+#if !hasFeature(Embedded)
+  extension FirmwareWords: ExpressibleByArrayLiteral {
+    public init(arrayLiteral elements: UInt64...) {
+      self.init()
+      for word in elements { append(word) }
+    }
+    public init(_ source: [UInt64]) {
+      self.init()
+      for word in source { append(word) }
+    }
+  }
+#endif
+
 /// The platform binding's answer to one invocation. `completed` carries
 /// exactly the service's declared output words; any other count is a
 /// malformed platform answer and is reported as a fault with nothing
@@ -61,7 +124,7 @@ public struct SlotFirmwareServices {
 /// not kernel evidence. It is reported as a distinct definite error and the
 /// driver decides through DeviceKit's published service description.
 public enum FirmwareInvocation: Equatable {
-  case completed([UInt64])
+  case completed(FirmwareWords)
   case unsupported
   case uncertain
   case fault
@@ -126,23 +189,27 @@ public struct SlotFirmwareCallQuery {
         let entry = binding.services[Int(service)]
         guard inputCount == UInt64(entry.inputs), outputCapacity == UInt64(entry.outputs)
         else { return firmwareError(1) }
-        var inputWords = [UInt64](repeating: 0, count: Int(inputCount))
-        if inputCount != 0 {
-          let copied = inputWords.withUnsafeMutableBufferPointer { buffer in
-            copyIn(input, buffer)
+        // The input count was bounded above, so the words fit this frame.
+        var inputWords = InlineArray<16, UInt64>(repeating: 0)
+        let result: FirmwareInvocation? = withUnsafeMutablePointer(to: &inputWords) { pointer in
+          // Invariant: sixteen contiguous words, of which the first
+          // `inputCount` (at most sixteen) are handed out.
+          pointer.withMemoryRebound(to: UInt64.self, capacity: 16) { words in
+            let buffer = UnsafeMutableBufferPointer(start: words, count: Int(inputCount))
+            if inputCount != 0, !copyIn(input, buffer) { return nil }
+            return invoke(
+              binding.lease.group, binding.lease.epoch, UInt32(service),
+              UnsafeBufferPointer(buffer))
           }
-          guard copied else { return firmwareError(1) }
         }
-        let result = inputWords.withUnsafeBufferPointer { words in
-          invoke(binding.lease.group, binding.lease.epoch, UInt32(service), words)
-        }
+        guard let result else { return firmwareError(1) }
         switch result {
         case .completed(let outputs):
-          guard outputs.count == Int(entry.outputs) else { return firmwareError(70) }
+          guard !outputs.overflowed, outputs.count == Int(entry.outputs) else {
+            return firmwareError(70)
+          }
           if outputCapacity != 0 {
-            let written = outputs.withUnsafeBufferPointer { buffer in
-              copyOut(output, UnsafeRawBufferPointer(buffer))
-            }
+            let written = outputs.withWords { copyOut(output, UnsafeRawBufferPointer($0)) }
             guard written else { return firmwareError(1) }
           }
           return CallResult(first: outputCapacity, second: 0)

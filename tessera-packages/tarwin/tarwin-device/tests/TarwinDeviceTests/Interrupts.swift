@@ -44,6 +44,7 @@ private final class InterruptHarness: InterruptsCallContext {
         guard let inventory, inventory.slot == header else { return nil }
         return inventory
       },
+      names: scratchWords(Int(maximumDeviceInterrupts)),
       copyOut: { [self] _, bytes in
         copies += 1
         copiedBytes += bytes.count
@@ -67,6 +68,7 @@ private final class InterruptHarness: InterruptsCallContext {
         return SlotVectorAllocation(lease: lease, vectors: vectorObjects, count: count)
       },
       releaseAllocation: { [self] _ in releaseCalls += 1 },
+      names: scratchWords(Int(maximumDeviceInterrupts)),
       copyOut: { [self] _, bytes in
         copies += 1
         copiedBytes += bytes.count

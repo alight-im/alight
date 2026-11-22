@@ -1,5 +1,7 @@
 /// ACPI resource templates (ACPI 6.5 §6.4): the byte stream `_CRS` returns.
 
+import TarwinDevice
+
 public enum AcpiAddressKind: UInt8, Equatable, Sendable {
   case memory = 0
   case io = 1

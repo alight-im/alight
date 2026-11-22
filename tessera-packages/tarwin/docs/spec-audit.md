@@ -61,16 +61,17 @@ terms listed in the entry.
 
 - §1.4 rule 1 (Swift only, Embedded Swift, strict concurrency): the kernel
   packages are Swift; the freestanding gate is
-  `conformance/check-embedded.sh`. Gap: `Tarboot`, `TarwinDevice` and
-  `TarwinNet` fail the no-allocation embedded gate; `TRFS` and `TRFSBlock`
-  pass it.
+  `conformance/check-embedded.sh`. Gap: `Tarboot` and `TarwinNet` fail the
+  no-allocation embedded gate; `TarwinDevice` (DV-091), `TRFS` and
+  `TRFSBlock` pass it. `tarwin-device/Sources/TarwinFirmware` (AML and
+  device-tree interpretation, DV-092) allocates and is outside the gate.
 - §1.4 rule 3 ("A section is implemented when its conformance tests (section
   34) pass on aarch64, x64 and rv64"): not met by any section.
 - §1.4 rule 5 (choices recorded in Appendix B format): met,
   [decisions.md](decisions.md).
 - §1.4 rule 1, in the linked image: `tessera/build/tarwin-kernel/build-kernel.sh`
   compiles every listed module with `-enable-experimental-feature Embedded
-  -no-allocations` and fails on `TarwinDevice` and `TarwinNet` unless
+  -no-allocations` and fails on `TarwinNet` unless
   `TARWIN_KERNEL_PARTIAL=1` (its README, "What is not composed yet").
 - Packages not named in §36.1's table: see §36.
 
@@ -532,13 +533,16 @@ The goals are measured by section 34.2; see §34.
 ### §19 Device access and the kernel side of DeviceKit — Partial
 
 - §19.1: hardware registry and unplug
-  `tarwin-device/Sources/TarwinDevice/HardwareRegistry.swift:42`. ACPI namespace
-  enumeration by an AML interpreter checked against ACPICA
-  `AcpiDevices.swift` (`devices`), `AcpiNamespace.swift` (`load`) (DV-085,
-  DV-086); PCI wired-interrupt routing from `_PRT` `AcpiRouting.swift`
-  (DV-090); device tree `FirmwareMmio.swift`. **Gap:** no composition yet
-  feeds the ACPI inventory and routing into the registry on a booted
-  machine; interrupt link devices are read, not programmed.
+  `tarwin-device/Sources/TarwinDevice/HardwareRegistry.swift`, over caller
+  storage with indexed lookups (DV-091). ACPI namespace enumeration by an AML
+  interpreter checked against ACPICA
+  `tarwin-device/Sources/TarwinFirmware/AcpiDevices.swift` (`devices`),
+  `AcpiNamespace.swift` (`load`) (DV-085, DV-086); PCI wired-interrupt
+  routing from `_PRT` `AcpiRouting.swift` (DV-090); device tree
+  `FirmwareMmio.swift`. **Gap:** no composition yet feeds the ACPI inventory
+  and routing into the registry on a booted machine; interrupt link devices
+  are read, not programmed; `TarwinFirmware` uses allocating containers and
+  is not held to the allocation-disabled compile (DV-092).
 - §19.2: write filter `PciConfigWriteFilter.swift:13`; power and reset
   `PowerReset.swift:6`; firmware calls `FirmwareCall.swift:6`.
 - §19.3: cache policies `kcore/Sources/KCore/CachePolicy.swift:7`.
