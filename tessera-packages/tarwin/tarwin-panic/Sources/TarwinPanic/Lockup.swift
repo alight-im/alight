@@ -282,4 +282,14 @@ public struct LockupDetector: ~Copyable, @unchecked Sendable {
     guard let cpu = neighbour(of: observer) else { return .healthy }
     return judge(.hard, cpu: cpu, observer: observer, now: now)
   }
+
+  /// The whole of `cpu`'s timer-interrupt duty: stamp its interrupt
+  /// heartbeat, check that it has scheduled, then check its neighbour's
+  /// interrupts. The first unhealthy verdict is returned.
+  public borrowing func timerInterrupt(cpu: UInt32, now: UInt64) -> LockupVerdict {
+    noteInterrupt(cpu: cpu, now: now)
+    let own = checkSoft(cpu: cpu, now: now)
+    guard own == .healthy else { return own }
+    return checkNeighbour(observer: cpu, now: now)
+  }
 }

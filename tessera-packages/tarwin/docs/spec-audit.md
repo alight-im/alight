@@ -808,14 +808,25 @@ The goals are measured by section 34.2; see §34.
 
 ### §30 Panics, watchdogs and recovery — Partial
 
-- §30.1: panic causes `tarwin-trace/Sources/TarwinTrace/Diagnostics.swift:48`;
-  orchestration `PanicOrchestration.swift`.
-- §30.2 rule 1: Arm generic watchdog
-  `tarwin-arch-aarch64/Sources/TarwinArchAarch64/GenericWatchdog.swift`;
-  rule 2: lockup classification `tarwin-time/Sources/TarwinTime/Counters.swift:72`.
-- Gaps: §30.2 rule 1 for "the chipset watchdog, or the SoC's" (x64 and rv64
-  have no watchdog driver); rule 2's detectors are not driven by a timer or
-  NMI in a running kernel. §30.3: no recovery boot set (see §6).
+- §30.1: panic causes `tarwin-trace/Sources/TarwinTrace/Diagnostics.swift:48`
+  and `tarwin-panic/Sources/TarwinPanic/PanicCause.swift`; the
+  stop/record/reset sequence `tarwin-panic/Sources/TarwinPanic/PanicCoordinator.swift`;
+  record orchestration `PanicOrchestration.swift`.
+- §30.2 rule 1: servicing tied to scheduling progress
+  `tarwin-panic/Sources/TarwinPanic/Watchdog.swift`; drivers for the Arm
+  generic watchdog (`GenericWatchdog.swift`, and
+  `tarwin-arch-aarch64/Sources/TarwinArchAarch64/GenericWatchdog.swift`),
+  the chipset watchdog (`ChipsetWatchdog.swift`, ACPI WDAT) and the SoC's
+  (`SoCWatchdog.swift`, DesignWare APB), all in `tarwin-panic`.
+  Rule 2: detectors `tarwin-panic/Sources/TarwinPanic/Lockup.swift`;
+  classification `tarwin-time/Sources/TarwinTime/Counters.swift:72`.
+  Rule 3: `tarwin-panic/Sources/TarwinPanic/CriticalServices.swift`.
+- §30.3: repair, reinstall, erase and export rules
+  `tarwin-panic/Sources/TarwinPanic/Recovery.swift`.
+- Gaps: no booted kernel calls any of this: the watchdog drivers have run
+  only against host models, rule 2's detectors are not driven by a timer or
+  NMI in a running kernel, and the panic sequence has no `PanicPlatform`
+  composition. §30.3: no recovery boot set (see §6).
 
 ### §31 LibTessera on Tarwin — Partial
 
