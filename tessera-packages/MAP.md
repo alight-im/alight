@@ -19,6 +19,7 @@ services, drivers, tools and apps.
 | `init/` | Init |
 | `bootstrap/` | The service broker every named service checks in with |
 | `libtessera/` | LibTessera, the services library apps link against |
+| `ember/` | Ember, the graphics and accelerator API: client contexts, textures, shared events and presentation queues, with the paravirtual-GPU (`tessera.tvgpu`) backend |
 | `apps/tessera-mac/` | Tessera.app, the tarwind XPC service, and the hosted TRFS system image packer and boot tests |
 | `recovery/` | Recovery: install Tessera, Disk Utility, Startup Disk and Terminal |
 | `installer/` | Installs a system onto a volume |

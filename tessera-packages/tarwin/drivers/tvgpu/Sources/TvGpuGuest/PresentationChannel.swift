@@ -4,6 +4,15 @@ public enum TvGpuCompletionPoll: Equatable {
   case rejected
 }
 
+/// One consumed completion with the exact frame it concerns.
+public enum TvGpuCompletionEvent: Equatable {
+  case empty
+  case rendered(MetalSurfaceCommand)
+  case released(MetalSurfaceCommand)
+  case failed(MetalSurfaceCommand)
+  case rejected
+}
+
 /// One bound presentation lane using the shared-memory transport. The lane
 /// remains the serial and ownership authority; the rings are only a copied
 /// transport. Scratch memory is caller-owned, used only for the duration of
@@ -84,11 +93,14 @@ public struct TvGpuPresentationChannel: ~Copyable {
     return command
   }
 
-  /// Consume at most one completion slot. A malformed or nonmatching
-  /// authenticated receipt is not left in the ring to be retried forever. It is a transport
-  /// violation: quarantine the lane while retaining the exact outstanding
-  /// frame for resource drain rather than guessing at missing fields.
-  public mutating func pollCompletion() -> TvGpuCompletionPoll {
+  /// Consume at most one completion slot and report which ownership
+  /// transition of which exact frame it was. GPU completion (`rendered`)
+  /// hands the frame to the compositor; only `released` makes the surface
+  /// reusable. A malformed or nonmatching authenticated receipt is not left
+  /// in the ring to be retried forever. It is a transport violation:
+  /// quarantine the lane while retaining the exact outstanding frame for
+  /// resource drain rather than guessing at missing fields.
+  public mutating func pollEvent() -> TvGpuCompletionEvent {
     switch endpoint.pollReceipt(into: receiptScratch) {
     case .empty: return .empty
     case .malformed, .violation:
@@ -98,11 +110,26 @@ public struct TvGpuPresentationChannel: ~Copyable {
     }
     let bytes = UnsafeRawBufferPointer(
       start: receiptScratch.baseAddress, count: receiptScratch.count)
-    guard lane.completeSlot(bytes) else {
+    guard let frame = lane.outstanding, let receipt = MosaicReceipt(slotBuffer: bytes),
+      lane.completeSlot(bytes)
+    else {
       lane.revoke()
       return .rejected
     }
-    return .completed
+    switch receipt.phase {
+    case .rendered: return .rendered(frame)
+    case .released: return .released(frame)
+    case .failed: return .failed(frame)
+    }
+  }
+
+  /// Consume at most one completion slot without distinguishing the phase.
+  public mutating func pollCompletion() -> TvGpuCompletionPoll {
+    switch pollEvent() {
+    case .empty: return .empty
+    case .rejected: return .rejected
+    case .rendered, .released, .failed: return .completed
+    }
   }
 
   /// Teardown owns outstanding resources until GPU, CPU and scanout access
