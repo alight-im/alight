@@ -392,9 +392,15 @@ The goals are measured by section 34.2; see §34.
 - §24.3: device models under `tvmm/Sources/TVMM/` (`Vsock`, `FileSystem`,
   `Pmem`, `Iommu`, `Audio`, `Rtc`). §24.4: `Checkpoint.swift:43`,
   `MigrationWire.swift:3`.
-- Gaps: `tvmm` runs on Apple's Virtualization framework
-  (`tvmm/Sources/tvmm-cli/VZRunner.swift:4`), not on §23.3's API in a Tarwin
-  process (§24.1); §24.2's UEFI firmware with Secure Boot for other guests
+- §24.1: `tvmm/Sources/TVMM/NativeHypervisor.swift` is the vCPU backend over
+  §23.3's calls (exit-record decode, register sets 0 to 2, per-vCPU run loop
+  into `TvmmMachineRuntime.service`), tested against a model of the kernel's
+  side of the contract.
+- Gaps: the `tvmm` executable still runs on Apple's Virtualization framework
+  (`tvmm/Sources/tvmm-cli/VZRunner.swift:4`); the native backend's
+  `TvmmHypervisorPort` has no LibTessera binding and no guest has run through
+  it on Tarwin (§24.1); x64 guests need a system-register set the kernel does
+  not yet define; §24.2's UEFI firmware with Secure Boot for other guests
   has no source match in `tvmm`; Venus (§24.3) is absent;
   §24.5 Android has hosted tests only.
 
