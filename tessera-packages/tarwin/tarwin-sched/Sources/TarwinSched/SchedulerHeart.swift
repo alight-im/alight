@@ -219,6 +219,26 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     return current == 0 ? .remainedIdle : .unchanged(thread: current)
   }
 
+  /// Whether this CPU is a hardware thread of an isolated core (§25.8).
+  public var enforcesCoreIsolation: Bool { cpu.enforcesCoreIsolation }
+
+  /// Join an isolated core as hardware thread `lane` while idle.
+  @unsafe public mutating func attachIsolatedCore(
+    _ core: UnsafeMutablePointer<SchedulerIsolatedCore>, lane: Int
+  ) -> Bool {
+    guard kernelFPDepth == 0 else { return false }
+    return unsafe cpu.attachIsolatedCore(core, lane: lane)
+  }
+
+  /// Record the job of a resident thread that is not runnable.
+  @discardableResult
+  public mutating func assignJob(_ id: UInt64, job: UInt64) -> Bool {
+    cpu.assignJob(id, job: job)
+  }
+
+  /// Job recorded for a resident thread.
+  public mutating func job(of id: UInt64) -> UInt64? { cpu.job(of: id) }
+
   /// Stable identity of the CPU this heart schedules.
   public var cpuIdentity: UInt64 { cpu.identity }
 
@@ -544,7 +564,10 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     guard let loan = cpu.call(service, waiting: receiver, now: now, deliver: deliver) else {
       return nil
     }
-    _ = performSwitch(from: old, charging: oldCharging, to: cpu.running, at: now)
+    // On an isolated core the executing job just changed with the loan, so
+    // the sibling rule is applied again before the machine switch.
+    let next = cpu.enforcesCoreIsolation ? cpu.select(now: now) : cpu.running
+    _ = performSwitch(from: old, charging: oldCharging, to: next, at: now)
     return loan
   }
 
@@ -557,7 +580,10 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     let old = cpu.running
     let oldCharging = cpu.charging
     guard cpu.reply(loan, now: now, deliver: deliver) else { return false }
-    _ = performSwitch(from: old, charging: oldCharging, to: cpu.running, at: now)
+    // On an isolated core the executing job just changed with the loan, so
+    // the sibling rule is applied again before the machine switch.
+    let next = cpu.enforcesCoreIsolation ? cpu.select(now: now) : cpu.running
+    _ = performSwitch(from: old, charging: oldCharging, to: next, at: now)
     return true
   }
 

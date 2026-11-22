@@ -208,10 +208,14 @@ The goals are measured by section 34.2; see §34.
   `FirmwareModel.swift:2`. §12.7: `SchedulerHeart.swift:200`. §12.8:
   `PowerAndBalance.swift:511`. §12.9: `PreemptionBudget.swift:17`. §12.10:
   `LazyExtendedVector.swift:3`.
-- Gaps: §12.11 targets are unmeasured (no target run). §25.8's "Core
-  scheduling: SMT siblings run threads of the same job or idle" is a
-  hardening flag only (`tarwin-security/Sources/TarwinSecurity/Hardening.swift:108`);
-  the scheduler has no sibling rule.
+- §25.8 core scheduling: sibling run queues share
+  `tarwin-sched/Sources/TarwinSched/CoreIsolation.swift:22` and apply
+  "same job or idle" at selection (`BootstrapCPU.admitToCore`, TS-101);
+  wake placement prefers a same-job core (`Placement.swift:38`).
+- Gaps: §12.11 targets are unmeasured (no target run). No kernel
+  composition yet attaches sibling queues to an isolated core from the
+  hardening flag (`tarwin-security/Sources/TarwinSecurity/Hardening.swift:108`)
+  and the firmware topology.
 
 ### §13 Virtual memory — Mechanism
 
