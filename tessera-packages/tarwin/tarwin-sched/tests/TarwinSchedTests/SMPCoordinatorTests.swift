@@ -199,7 +199,7 @@ final class SMPCoordinatorTests: XCTestCase {
       XCTAssertEqual(second, 2)
 
       fixture.withCoordinator { coordinator in
-        XCTAssertTrue(coordinator.applyWorkIntervalBoosts(interval, now: 181))
+        XCTAssertTrue(coordinator.applyWorkIntervalBoosts(interval, now: 181) { thread in fixture.residentIfAny(of: thread) })
       }
       var classes: [UInt8] = []
       fixture.heart(0).pointee.forEachResidentEffectiveClass { classes.append($0) }
@@ -208,7 +208,7 @@ final class SMPCoordinatorTests: XCTestCase {
 
       XCTAssertTrue(interval.complete(by: 9, epoch: second, now: 190))
       fixture.withCoordinator { coordinator in
-        XCTAssertTrue(coordinator.applyWorkIntervalBoosts(interval, now: 190))
+        XCTAssertTrue(coordinator.applyWorkIntervalBoosts(interval, now: 190) { thread in fixture.residentIfAny(of: thread) })
       }
       classes = []
       fixture.heart(0).pointee.forEachResidentEffectiveClass { classes.append($0) }
@@ -357,7 +357,7 @@ final class SMPCoordinatorTests: XCTestCase {
       guard let second = interval.begin(by: 9, start: 100, deadline: 200) else { return XCTFail() }
       XCTAssertEqual(second, 2)
       fixture.withCoordinator { coordinator in
-        XCTAssertFalse(coordinator.applyWorkIntervalBoosts(interval, now: 181))
+        XCTAssertFalse(coordinator.applyWorkIntervalBoosts(interval, now: 181) { thread in fixture.residentIfAny(of: thread) })
       }
       var classes: [UInt8] = []
       fixture.heart(0).pointee.forEachResidentEffectiveClass { classes.append($0) }
@@ -618,13 +618,13 @@ final class SMPCoordinatorTests: XCTestCase {
         XCTAssertEqual(ledger.usedPpb(of: 0), old)
 
         let reclassified = coordinator.reclassifyDeadline(
-          thread: 6, budget: 2_000_000, period: 10_000_000, deadline: 6_000_000,
+          thread: 6, resident: fixture.resident(of: 6), budget: 2_000_000, period: 10_000_000, deadline: 6_000_000,
           now: 0, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true, ledger: &ledger)
         XCTAssertEqual(reclassified, .reclassified(cpu: 0, transition: .remainedIdle))
         XCTAssertEqual(ledger.usedPpb(of: 0), new)
         XCTAssertEqual(fixture.heart(0).pointee.realtimeReservationPpb(of: 6), new)
 
-        let removed = coordinator.removeThread(6, now: 1, ledger: &ledger)
+        let removed = coordinator.removeThread(6, resident: fixture.resident(of: 6), now: 1, ledger: &ledger)
         XCTAssertEqual(removed, .removed(cpu: 0, transition: .remainedIdle))
         XCTAssertEqual(ledger.usedPpb(of: 0), 0)
         XCTAssertEqual(fixture.heart(0).pointee.residence(of: 6), .absent)
@@ -642,7 +642,7 @@ final class SMPCoordinatorTests: XCTestCase {
         XCTAssertEqual(created, .admitted(cpu: 0))
         let old = reservationPpb(1_000_000, 10_000_000, 5_000_000)
         let rejected = coordinator.reclassifyDeadline(
-          thread: 7, budget: 9_000_000, period: 10_000_000, deadline: 9_000_000,
+          thread: 7, resident: fixture.resident(of: 7), budget: 9_000_000, period: 10_000_000, deadline: 9_000_000,
           now: 0, jobUsedPpb: 0, jobLimitPpb: 100_000_000, entitled: true, ledger: &ledger)
         XCTAssertEqual(rejected, .rejected(.admissionRejected))
         XCTAssertEqual(ledger.usedPpb(of: 0), old)
@@ -664,7 +664,7 @@ final class SMPCoordinatorTests: XCTestCase {
         XCTAssertEqual(fixture.heart(0).pointee.wake(8, now: 0), .switched(from: 1, to: 8))
 
         let reclassified = coordinator.reclassifyDeadline(
-          thread: 8, budget: 1_000_000, period: 10_000_000, deadline: 10_000_000,
+          thread: 8, resident: fixture.resident(of: 8), budget: 1_000_000, period: 10_000_000, deadline: 10_000_000,
           now: 1_000_000, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true, ledger: &ledger)
         XCTAssertEqual(reclassified, .reclassified(cpu: 0, transition: .switched(from: 8, to: 1)))
         XCTAssertEqual(fixture.heart(0).pointee.running, 1)
@@ -685,7 +685,7 @@ final class SMPCoordinatorTests: XCTestCase {
         XCTAssertEqual(ledger.usedPpb(of: 0), old)
 
         let revoked = coordinator.reclassify(
-          thread: 8, qos: SchedClass.normal, now: 2_000_000, ledger: &ledger)
+          thread: 8, resident: fixture.resident(of: 8), qos: SchedClass.normal, now: 2_000_000, ledger: &ledger)
         XCTAssertEqual(revoked, .reclassified(cpu: 0, transition: .unchanged(thread: 8)))
         XCTAssertEqual(ledger.usedPpb(of: 0), 0)
         XCTAssertEqual(fixture.heart(0).pointee.realtimeReservationPpb(of: 8), 0)
