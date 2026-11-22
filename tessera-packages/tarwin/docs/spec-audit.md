@@ -278,6 +278,8 @@ The goals are measured by section 34.2; see §34.
   with the entry assembly (decision AA-045).
   `tarwin-arch-x64/tests/check-stack-depth.sh` does the same for x64 with its
   live-translation probe image (decision AX-047).
+  `tarwin-arch-rv64/tests/check-stack-depth.sh` does it for rv64 the same
+  way (decision AR-051).
   Gap: the whole kernel image is now linked
   (`tessera/build/tarwin-kernel/build-kernel.sh`), but that script runs no
   `tarwin-stack-depth-*` tool on it, so no kernel build fails with

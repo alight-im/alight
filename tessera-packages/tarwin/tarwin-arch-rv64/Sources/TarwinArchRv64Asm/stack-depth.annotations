@@ -17,3 +17,9 @@ frame tarwin_rv64_trap_entry 576
 # guest runs and takes it back in the exit vector, so the exchange is not a
 # change of depth.
 frame tarwin_rv64_guest_run 160
+# Entering the kernel's tables stores nothing on the stack it was called on
+# and loads sp with the continuation's stack top before its one indirect
+# jump. The continuation is the root of that new stack, not a callee charged
+# to this one.
+frame tarwin_rv64_enter_translation 0
+jumps tarwin_rv64_enter_translation

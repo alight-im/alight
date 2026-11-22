@@ -44,6 +44,11 @@ for symbol in \
   tarwin_rv64_hfence_gvma \
   tarwin_rv64_guest_run \
   tarwin_rv64_write_satp \
+  tarwin_rv64_read_satp \
+  tarwin_rv64_enter_translation \
+  tarwin_rv64_enter_translation_start_address \
+  tarwin_rv64_enter_translation_end_address \
+  tarwin_rv64_retire_transition_root \
   tarwin_rv64_write_stvec \
   tarwin_rv64_install_percpu_base \
   tarwin_rv64_read_tp \
@@ -105,7 +110,9 @@ grep -q sfence.vma "$out/disassembly"
 python3 - "$root/Sources/TarwinArchRv64Asm/Entry.S" <<'PY'
 import sys
 lines = [line.strip() for line in open(sys.argv[1])]
-index = lines.index('csrw satp, a0')
+index = lines.index('tarwin_rv64_write_satp:') + 1
+if lines[index] != 'csrw satp, a0':
+    raise SystemExit('tarwin_rv64_write_satp does not begin with the satp write')
 following = [line for line in lines[index + 1:] if line and not line.startswith('/*')]
 if not following or following[0] != 'ret':
     raise SystemExit('csrw satp is not followed immediately by ret')
