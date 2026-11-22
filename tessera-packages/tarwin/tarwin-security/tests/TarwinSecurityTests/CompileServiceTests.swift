@@ -217,6 +217,100 @@ final class CompileServiceTests: XCTestCase {
       attempt(pageCount: 5, digest: digest, train: train) == (.signatureInvalid, .invalid))
   }
 
+  /// The whole device path: both halves of a keyring-held device key sign
+  /// the seal, and the seal holds only when both halves verify under this
+  /// device's public identity.
+  func testSealHoldsOnlyUnderThisDevicesHybridSignature() {
+    let role = heldRole()
+    let proof = role.proof(for: 7)!
+    let storage = UnsafeMutableBufferPointer<KeyringSlot>.allocate(capacity: 8)
+    defer { storage.deallocate() }
+    var keyring = KernelKeyring(storage: storage)!
+    var work = [Int32](repeating: 0, count: mldsa65SeedSigningWorkCount)
+    func device(_ byte: UInt8) -> (classical: UInt64, postQuantum: UInt64, publicKey: [UInt8]) {
+      var root = [UInt8](repeating: byte, count: 32)
+      let parent = root.withUnsafeMutableBytes { keyring.install(material: $0, as: .derivation) }!
+      let context = Array("device".utf8)
+      let classical = context.withUnsafeBytes {
+        keyring.derive(from: parent, context: $0, as: .signing)
+      }!
+      let postQuantum = context.withUnsafeBytes {
+        keyring.derive(from: parent, context: $0, as: .postQuantumSigning)
+      }!
+      var publicKey = [UInt8](repeating: 0, count: devicePublicKeyByteCount)
+      XCTAssertTrue(
+        publicKey.withUnsafeMutableBytes { publicKey in
+          work.withUnsafeMutableBufferPointer {
+            keyring.copyDevicePublicKey(
+              classical: classical, postQuantum: postQuantum, into: publicKey, work: $0)
+          }
+        })
+      return (classical, postQuantum, publicKey)
+    }
+    let here = device(0x11)
+    let elsewhere = device(0x22)
+
+    var transcript = [UInt8](repeating: 0, count: sealedCodeTranscriptByteCount)
+    XCTAssertTrue(
+      transcript.withUnsafeMutableBytes {
+        writeSealedCodeTranscript(
+          kind: .dynamicTIR, architecture: .aarch64, train: train, pageBytes: 16384,
+          pageCount: 4, digest: digest, into: $0)
+      })
+    var signature = [UInt8](repeating: 0, count: deviceSignatureByteCount)
+    let random = [UInt8](repeating: 0x5A, count: 32)
+    func sign(classical: UInt64, postQuantum: UInt64) -> Bool {
+      transcript.withUnsafeBytes { message in
+        random.withUnsafeBytes { random in
+          signature.withUnsafeMutableBytes { signature in
+            work.withUnsafeMutableBufferPointer {
+              keyring.signAsDevice(
+                message, classical: classical, postQuantum: postQuantum, random: random,
+                into: signature, work: $0)
+            }
+          }
+        }
+      }
+    }
+    // The halves are not interchangeable, and a refused signing leaves nothing.
+    XCTAssertFalse(sign(classical: here.postQuantum, postQuantum: here.classical))
+    XCTAssertFalse(sign(classical: here.classical, postQuantum: here.classical))
+    XCTAssertTrue(signature.allSatisfy { $0 == 0 })
+    XCTAssertTrue(sign(classical: here.classical, postQuantum: here.postQuantum))
+
+    func seal(_ signature: [UInt8], under publicKey: [UInt8]) -> SealedCodeSealResult {
+      var object = SealedCodeObject(
+        id: 1, kind: .dynamicTIR, architecture: .aarch64, pageCount: 4, creator: proof,
+        role: role)!
+      XCTAssertEqual(object.freeze(by: proof, role: role), .frozen)
+      var verifyWork = [Int32](repeating: 0, count: 2048)
+      return object.seal(by: proof, role: role, train: train, digest: digest) { message in
+        publicKey.withUnsafeBytes { publicKey in
+          signature.withUnsafeBytes { signature in
+            verifyWork.withUnsafeMutableBufferPointer {
+              deviceSignatureValid(
+                publicKey: publicKey, message: message, signature: signature, work: $0)
+            }
+          }
+        }
+      }
+    }
+    XCTAssertEqual(seal(signature, under: here.publicKey), .sealed)
+    XCTAssertEqual(seal(signature, under: elsewhere.publicKey), .signatureInvalid)
+    // Each half is needed: break one and keep the other.
+    var classicalBroken = signature
+    classicalBroken[10] ^= 1
+    XCTAssertEqual(seal(classicalBroken, under: here.publicKey), .signatureInvalid)
+    var postQuantumBroken = signature
+    postQuantumBroken[64 + 100] ^= 1
+    XCTAssertEqual(seal(postQuantumBroken, under: here.publicKey), .signatureInvalid)
+    // A signature whose post-quantum half comes from another device.
+    let genuine = signature
+    XCTAssertTrue(sign(classical: here.classical, postQuantum: elsewhere.postQuantum))
+    XCTAssertEqual(seal(signature, under: here.publicKey), .signatureInvalid)
+    XCTAssertEqual(seal([UInt8](genuine.dropLast()), under: here.publicKey), .signatureInvalid)
+  }
+
   func testFailedSealIsNeverExecutable() {
     let role = heldRole()
     let proof = role.proof(for: 7)!

@@ -198,6 +198,36 @@ final class MLDSA65SigningTests: XCTestCase {
     var signature: [UInt8]?
     let largeTime = clock.measure { signature = sign(key.sk, large, []) }
     XCTAssertTrue(verifies(key.pk, large, [], try XCTUnwrap(signature)))
+    // The device signature as the keyring makes it: both halves, from seeds.
+    let storage = UnsafeMutableBufferPointer<KeyringSlot>.allocate(capacity: 4)
+    defer { storage.deallocate() }
+    var keyring = KernelKeyring(storage: storage)!
+    let classical = keyring.generate(as: .signing) { $0.initializeMemory(as: UInt8.self, repeating: 1); return true }!
+    let postQuantum = keyring.generate(as: .postQuantumSigning) {
+      $0.initializeMemory(as: UInt8.self, repeating: 2)
+      return true
+    }!
+    var deviceSignature = [UInt8](repeating: 0, count: deviceSignatureByteCount)
+    var work = [Int32](repeating: 0, count: mldsa65SeedSigningWorkCount)
+    let random = [UInt8](repeating: 4, count: 32)
+    let deviceTime = clock.measure {
+      for round in 0..<rounds {
+        message[0] = UInt8(round)
+        let done = message.withUnsafeBytes { message in
+          random.withUnsafeBytes { random in
+            deviceSignature.withUnsafeMutableBytes { signature in
+              work.withUnsafeMutableBufferPointer {
+                keyring.signAsDevice(
+                  message, classical: classical, postQuantum: postQuantum, random: random,
+                  into: signature, work: $0)
+              }
+            }
+          }
+        }
+        XCTAssertTrue(done)
+      }
+    }
+    print("device signature \(deviceTime / rounds) per 64-byte message")
     print(
       "mldsa65 keygen \(keyTime / rounds) per key, sign \(signTime / rounds) per 64-byte message, 1 MiB message \(largeTime)"
     )
