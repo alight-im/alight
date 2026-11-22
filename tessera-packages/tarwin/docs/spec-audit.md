@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2470** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2471** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -20,7 +20,7 @@ were re-read clause by clause at 2456, and the change of 2456 was folded
 into sections 19 and 26; section 25 was re-read by entitlement at 2461;
 sections 2 and 3 and Appendix A were re-read at 2462, sections 32, 33 and 35 row by
 row at 2464, section 31 at 2465, the change of 2466 was folded into
-section 30, and the change of
+section 30, the package layering of section 36.1 was rechecked at 2471, and the change of
 2460 was folded into section 18). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -1704,11 +1704,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   target (`tarwin-mm/Package.swift:8`, `:10`). The other upward references
   are test-only: `tarwin-hv` to `tvmm` (`tarwin-hv/Package.swift:13`,
   stated there) and `tarwin-power` to `tarwin-trace` (test target
-  `TarwinPowerCallsTests`).
+  `TarwinPowerCallsTests`). Rechecked on every `Package.swift` at 2471: unchanged
+  (`tarwin-mm/Package.swift:8`, `:10`; `tarwin-power/Package.swift:37` is
+  in the test target).
 - Packages the table did not name, with what each depends on:
-  `tarwin-panic` (kcore), `tarwin-update` (`tarwin-boot`), `tarwin-image`
+  `tarwin-panic` (kcore), `tarwin-update` (`tarwin-boot`; `trfs` only in
+  its test target, `tarwin-update/Package.swift:20`), `tarwin-image`
   (`tarboot`, `tarwin-boot`, `tarwin-loader`, `tarwin-security`),
-  `tarwin-task` (none of the kernel packages), `tarwin-arch-hosted`
+  `tarwin-task` (none of the kernel packages; on macOS the hosted gate
+  `tarwin-syscall/hosted`, `tarwin-task/Package.swift:51`), `tarwin-arch-hosted`
   (kcore), the composition `tessera/build/tarwin-kernel` (all of them) and
   the user-space `drivers/`. §36.1 now states the rule for such packages
   (decision TW-024).
