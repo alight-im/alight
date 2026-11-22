@@ -224,9 +224,9 @@ The goals are measured by section 34.2; see §34.
 
 - §14.1: `tarwin-mm/Sources/TarwinMM/AllocatorEntries.swift:305`.
   §14.3: quarantine and retagging `AllocatorStructure.swift:22`, `:193`.
-- Gap: §14.4 per-CPU caches accept at most 64 CPUs
-  (`AllocatorStructure.swift:36`), while §32 sets "CPUs | 4,096" and the
-  scheduler is sized for it (`tarwin-sched/Sources/TarwinSched/SMPCoordinator.swift:164`).
+- §14.4: per-CPU caches and per-CPU page lists both take the §32 limit of
+  4,096 CPUs (`AllocatorStructure.swift:36`, `BuddySet.swift`); page-list
+  fallback to another CPU is indexed, not a walk of every CPU (MM-184).
 - To verify: §14.2 ("Virtual address ranges given to a zone are never reused
   by another zone").
 
@@ -448,9 +448,10 @@ The goals are measured by section 34.2; see §34.
 ### §32 Limits — Partial
 
 - Enforced in source: handles (`tarwin-object/Sources/TarwinObject/Handle.swift:2`),
-  channel queue, ring entries, CPUs in the scheduler, probe budget.
+  channel queue, ring entries, CPUs in the scheduler and the allocator
+  (see §14), probe budget.
 - **Gaps:** "NUMA nodes | 64": no NUMA code anywhere (only the conformance
-  catalogue key); "CPUs | 4,096" is not met by the allocator caches (see §14).
+  catalogue key).
 
 ### §33 Versioning — Partial
 

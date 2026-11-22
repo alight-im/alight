@@ -321,7 +321,8 @@ private func withScaledAllocator(
     assignmentStorage.withUnsafeMutableBufferPointer { assignments in
       headStorage.withUnsafeMutableBufferPointer { listHeads in
         guard var buddy = PerCPUBuddySet(
-          arenas: arenas, assignments: assignments, listHeads: listHeads, cpuCount: cpuCount)
+          arenas: arenas, assignments: assignments, listHeads: listHeads,
+          cpuAvailability: buddyAvailability(cpuCount), cpuCount: cpuCount)
         else {
           Issue.record("scaled buddy setup")
           return
@@ -366,6 +367,129 @@ private func withScaledAllocator(
   }
 }
 
+/// Zeroed CPU-availability storage sized for a buddy set of `cpuCount` CPUs.
+/// The set keeps the buffer for its lifetime; tests let it live to exit.
+func buddyAvailability(_ cpuCount: Int) -> UnsafeMutableBufferPointer<UInt64> {
+  let count = PerCPUBuddySet.availabilityWordCount(cpuCount: cpuCount) ?? 0
+  let storage = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: count)
+  storage.initialize(repeating: 0)
+  return storage
+}
+
+/// §32: 4,096 CPUs. A CPU with no free page finds the one remote CPU that
+/// has some through the availability index, wherever that CPU sits, without
+/// visiting the thousands of empty CPUs between them.
+@Test func perCPUBuddyRemoteFallbackIsIndexedAtTheCPULimit() {
+  let cpuCount = 4096
+  let donors = [0, 63, 64, 2047, 4095]
+  var arenaStorage = [PageArena]()
+  for i in donors.indices {
+    arenaStorage.append(makeArena(0x100000 + UInt64(i) * 0x40000, pageSize: 4096, usable: .max))
+  }
+  var assignmentStorage = [ArenaAssignment](repeating: ArenaAssignment(), count: donors.count)
+  var headStorage = [Int](repeating: -1, count: cpuCount * 14)
+  arenaStorage.withUnsafeMutableBufferPointer { arenas in
+    assignmentStorage.withUnsafeMutableBufferPointer { assignments in
+      headStorage.withUnsafeMutableBufferPointer { listHeads in
+        guard var buddy = PerCPUBuddySet(
+          arenas: arenas, assignments: assignments, listHeads: listHeads,
+          cpuAvailability: buddyAvailability(cpuCount), cpuCount: cpuCount)
+        else {
+          Issue.record("4,096-CPU buddy setup")
+          return
+        }
+        for (arena, cpu) in donors.enumerated() {
+          let assigned = buddy.assign(arena, cpu: cpu, use: .ordinary)
+          #expect(assigned)
+        }
+        func leafBase(_ donor: Int) -> UInt64 { 0x100000 + UInt64(donor) * 0x40000 }
+
+        // Each requester takes a whole leaf, so every donor is used once and
+        // the next request must find a different CPU. Fallback goes to the
+        // next CPU after the requester, cyclically.
+        let requests: [(cpu: Int, donor: Int)] = [
+          (1, 1),  // later bit of the requester's own word: CPU 63
+          (65, 3),  // a later word: CPU 2047
+          (3000, 4),  // a later word: CPU 4095
+          (4094, 0),  // wraps to the first word: CPU 0
+          (100, 2),  // only an earlier bit of the requester's own word is left: CPU 64
+        ]
+        var taken: [UInt64] = []
+        for request in requests {
+          let allocation = buddy.allocate(cpu: request.cpu, order: 6)
+          #expect(allocation.ok)
+          #expect(allocation.address == leafBase(request.donor))
+          // The requester's own empty list, then exactly the donor's.
+          #expect(buddy.lastAllocationCPUProbes == 2)
+          #expect(buddy.lastAllocationArenaProbes == 1)
+          taken.append(allocation.address)
+        }
+        // Nothing left anywhere: refusal consults only the requester.
+        let exhausted = buddy.allocate(cpu: 2048, order: 0)
+        #expect(!exhausted.ok)
+        #expect(buddy.lastAllocationCPUProbes == 1)
+        // The contiguous reserve is a separate class and was never assigned.
+        let reserve = buddy.allocateContiguous(cpu: 0, order: 0)
+        #expect(!reserve.ok)
+
+        // A freed leaf is findable again from any CPU, at every order.
+        let freed = buddy.free(address: taken[1], order: 6)
+        #expect(freed)
+        let small = buddy.allocate(cpu: 7, order: 0)
+        #expect(small.ok)
+        #expect(small.address == leafBase(3))
+        #expect(buddy.lastAllocationCPUProbes == 2)
+        // The leaf no longer holds a whole run, and no other CPU does.
+        let whole = buddy.allocate(cpu: 7, order: 6)
+        #expect(!whole.ok)
+        #expect(buddy.lastAllocationCPUProbes == 1)
+        let half = buddy.allocate(cpu: 4000, order: 5)
+        #expect(half.ok)
+        #expect(buddy.lastAllocationCPUProbes == 2)
+      }
+    }
+  }
+}
+
+/// The per-CPU cache fronts take the §32 CPU count: the last CPU's lines are
+/// its own, and an object cached there is not visible from another CPU.
+@Test func perCPUCachesCoverTheCPULimit() {
+  let cpuCount = 4096
+  var lineStorage = [CacheLine](repeating: CacheLine(), count: cpuCount * 2)
+  var objectStorage = [UInt](repeating: 0, count: cpuCount * 2 * 2)
+  lineStorage.withUnsafeMutableBufferPointer { lines in
+    objectStorage.withUnsafeMutableBufferPointer { objects in
+      guard let cache = PerCPUCaches(
+        lines: lines, objects: objects, cpuCount: cpuCount, linesPerCPU: 2, capacityPerLine: 2)
+      else {
+        Issue.record("4,096-CPU cache setup")
+        return
+      }
+      let pushed = cache.push(cpu: 4095, typeID: 9, sizeClass: 32, pointer: 0x1000)
+      #expect(pushed)
+      #expect(cache.pop(cpu: 0, typeID: 9, sizeClass: 32) == nil)
+      #expect(cache.pop(cpu: 4094, typeID: 9, sizeClass: 32) == nil)
+      #expect(cache.pop(cpu: 4095, typeID: 9, sizeClass: 32) == 0x1000)
+      #expect(cache.pop(cpu: 4095, typeID: 9, sizeClass: 32) == nil)
+      let outside = cache.push(cpu: 4096, typeID: 9, sizeClass: 32, pointer: 0x2000)
+      #expect(!outside)
+    }
+  }
+  var oneLine = [CacheLine](repeating: CacheLine(), count: 4097)
+  var oneObject = [UInt](repeating: 0, count: 4097)
+  oneLine.withUnsafeMutableBufferPointer { lines in
+    oneObject.withUnsafeMutableBufferPointer { objects in
+      var refused = false
+      if PerCPUCaches(
+        lines: lines, objects: objects, cpuCount: 4097, linesPerCPU: 1, capacityPerLine: 1) == nil
+      {
+        refused = true
+      }
+      #expect(refused)
+    }
+  }
+}
+
 @Test func perCPUBuddySixteenKiBInteriorLookupToleratesReplicaCollisions() {
   var arenaStorage = [makeArena(0x200000, pageSize: 16384, usable: .max)]
   var assignmentStorage = [ArenaAssignment](repeating: ArenaAssignment(), count: 1)
@@ -374,7 +498,8 @@ private func withScaledAllocator(
     assignmentStorage.withUnsafeMutableBufferPointer { assignments in
       headStorage.withUnsafeMutableBufferPointer { listHeads in
         guard var buddy = PerCPUBuddySet(
-          arenas: arenas, assignments: assignments, listHeads: listHeads, cpuCount: 1)
+          arenas: arenas, assignments: assignments, listHeads: listHeads,
+          cpuAvailability: buddyAvailability(1), cpuCount: 1)
         else {
           Issue.record("16 KiB buddy setup")
           return
