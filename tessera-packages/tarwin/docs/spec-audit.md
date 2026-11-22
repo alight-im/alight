@@ -646,6 +646,11 @@ The goals are measured by section 34.2; see §34.
 ### §25 Security — Partial
 
 - §25.2: gated writer `tarwin-security/Sources/TarwinSecurity/GatedWriter.swift:2`;
+  record layouts and write invariants for code-signing state, entitlement
+  records and rights of resources
+  `tarwin-security/Sources/TarwinSecurity/ProtectedRecords.swift` (SE-049);
+  page-in against a protected code-signing record
+  `tarwin-loader/Sources/TarwinLoader/ProtectedCodeSigningState.swift` (LD-120);
   PKS access `tarwin-arch-x64/Sources/TarwinArchX64/ArchitecturalPrimitives.swift:71`.
 - §25.3: page-in verification
   `tarwin-loader/Sources/TarwinLoader/NativeCodeFaultState.swift:23`;
@@ -671,7 +676,10 @@ The goals are measured by section 34.2; see §34.
   the runtime's `__stack_chk_fail` on all three; the failure entry there is
   the probe's, not the panic package's. No speculative-execution suite
   exists.
-- Gaps: §25.8 "Core scheduling: SMT siblings run threads of the same job or
+- Gaps: no kernel path yet keeps its state in the protected records of
+  §25.2: process start does not allocate a code-signing or entitlement
+  record, and `tarwin-object`'s `ResourceDirectory` and entitlement masks
+  are ordinary kernel memory; §25.8 "Core scheduling: SMT siblings run threads of the same job or
   idle" (see §12); the stack protector of §25.2 has a
   runtime and a build gate
   (`tarwin-security/stack-protector/StackProtectorRuntime.swift`,
