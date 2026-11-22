@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2476** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2480** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -20,7 +20,7 @@ were re-read clause by clause at 2456, and the change of 2456 was folded
 into sections 19 and 26; section 25 was re-read by entitlement at 2461;
 sections 2 and 3 and Appendix A were re-read at 2462, sections 32, 33 and 35 row by
 row at 2464, section 31 at 2465, the change of 2466 was folded into
-section 30, the package layering of section 36.1 was rechecked at 2471, the change of 2467 was folded into section 19, that of 2475 into sections 30 and 34, and the change of
+section 30, the package layering of section 36.1 was rechecked at 2471, the change of 2467 was folded into section 19, that of 2475 into sections 30 and 34, that of 2474 into section 18, and the change of
 2460 was folded into section 18). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -802,6 +802,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `MsiConfigPlatform` and `MsiXTablePlatform` have conformers only in host
   tests and the virtio qtest tool. No architecture interrupt handler calls
   `DriverInterrupt.deliver`. Rule 2 (5 µs wake-up latency) is unmeasured.
+  At 2474 the hosted machine models rule 3 (AH-021):
+  `allocateMessageVectors(slot:count:target:)`, `signalMessage` and
+  `routeMessageVector`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/MessageVectors.swift:50`,
+  `:121`, `:133`) allocate per device slot, route to a CPU, and refuse
+  a message from a slot that does not hold the vector, the hosted form of
+  remapping. **Gap:** none of them is called outside `tarwin-arch-hosted`,
+  so it is not yet the `allocate` closure above.
 - §18.3: `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:1444`,
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/Invalidation.swift`.
   Address-space identifiers come from kcore
@@ -1688,8 +1696,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`check-scheduling-guest.sh`), three Allocator cases
   (`check-allocator-guest.sh`), the seven Memory cases
   (`check-memory-guest.sh`), the GPU cases and Ember on the paravirtual
-  GPU (`check-gpu-guest.sh`) and `power.10000-cycles`
-  (`check-power-guest.sh`). That is emulator evidence about the packages
+  GPU (`check-gpu-guest.sh`) and `power.10000-cycles`, and since 2479
+  `power.wake` and `power.thermal` (`check-power-guest.sh`). That is emulator evidence about the packages
   linked into a test guest, not the kernel image of
   `tessera/build/tarwin-kernel`, and not a suite pass. No on-target case
   exists for the System calls, Loader and code signing, Security (probes
