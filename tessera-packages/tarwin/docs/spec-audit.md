@@ -234,8 +234,15 @@ The goals are measured by section 34.2; see §34.
 - §14.4: per-CPU caches and per-CPU page lists both take the §32 limit of
   4,096 CPUs (`AllocatorStructure.swift:36`, `BuddySet.swift`); page-list
   fallback to another CPU is indexed, not a walk of every CPU (MM-184).
-- To verify: §14.2 ("Virtual address ranges given to a zone are never reused
-  by another zone").
+- §14.2 ("Virtual address ranges given to a zone are never reused by another
+  zone"): small zones only ever gain slabs (`HeapZone.swift` `provision`;
+  no slab is returned or re-typed), and a retired large-object range is
+  reused only for the same complete type id (`BuddySet.swift`
+  `LargeObjectAllocator`). Covered by
+  `smallZonesNeverChangeTypeAndNeverDrainOnExhaustion` and
+  `perCPUBuddyReserveAndLargeGuardedAllocations`.
+- §14.1, §14.5: the object table's pointer index and the job ledger cost
+  the load factor however many objects and jobs have been freed (MM-185).
 
 ### §15 Synchronization — Mechanism
 
