@@ -192,9 +192,10 @@ The goals are measured by section 34.2; see §34.
   `tarwin-security/random/Sources/TarwinProcessKeys/ArmProcessKeys.swift:7`.
 - §11.3: guard size `tarwin-task/Sources/TarwinTaskCore/ThreadSpawnLayout.swift:27`.
 - §11.4: handler chain `tarwin-object/Sources/TarwinObject/ExceptionDelivery.swift:80`;
-  backtrace `ExceptionBacktrace.swift:22`. Gap: rule 2 ("Each message carries the TIR runtime
-  code when the fault maps to one") has no mapping from fault kind to
-  `TIR-RT-0012`, `-0013`, `-0014`, `-0021` or `-0032` in any package.
+  backtrace `ExceptionBacktrace.swift:22`. Rule 2's runtime codes
+  (`TIR-RT-0012`, `-0013`, `-0014`, `-0021`, `-0032`, and the trap-site code)
+  come from the fault cause: `ExceptionDelivery.swift:24`,
+  `tarwin-task/Sources/TarwinTaskCore/ExceptionRouting.swift:25`.
 
 ### §12 Scheduling — Mechanism
 
@@ -238,6 +239,10 @@ The goals are measured by section 34.2; see §34.
 
 - §15.1: `kcore/Sources/KCore/{Locks,RwLock,SeqLock,SleepLocks,InterruptLocks}.swift`;
   lock-order cycles `LockOrder.swift:5`.
+  `tarwin-sync` holds the primitives the object and call layers use:
+  per-CPU epoch reader slots `tarwin-sync/Sources/TarwinSync/Epoch.swift:30`
+  (SY-017), deferred reclamation `EpochReclaim.swift`, and the epoch entry of
+  §9.3.4's handle lookup `TarwinSyncObjects/HandleEpoch.swift:8`.
 - §15.2: `tarwin-sync/Sources/TarwinSync/WaitAddress.swift:17`.
 
 ### §16 Inter-process communication — Mechanism
