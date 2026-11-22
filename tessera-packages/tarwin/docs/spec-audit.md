@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2465** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2468** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -19,7 +19,8 @@ sections 29 and 30; section 6 was re-cited at 2453; sections 7, 23 and 24
 were re-read clause by clause at 2456, and the change of 2456 was folded
 into sections 19 and 26; section 25 was re-read by entitlement at 2461;
 sections 2 and 3 and Appendix A were re-read at 2462, sections 32, 33 and 35 row by
-row at 2464, section 31 at 2465, and the change of
+row at 2464, section 31 at 2465, the change of 2466 was folded into
+section 30, and the change of
 2460 was folded into section 18). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -1528,6 +1529,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   AH-014), and a hardware watchdog with the member shapes of
   `PlatformWatchdog` (`Watchdog.swift`, AH-015). It does not conform to
   `PanicPlatform`; nothing joins it to `PanicCoordinator` yet.
+- At 2466: the hosted machine resets (`reset(_:)`,
+  `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/Reset.swift:148`,
+  AH-019); a `HostedResetDomain` (`:37`) keeps a reserved memory region
+  across a warm reset and zeroes it on a cold one, which is where §30.1's
+  panic record would survive; `HostedPanicHardware` (`:186`, AH-020) has
+  the members of `PanicPlatform` that need only the machine. **Gap:**
+  neither type is named outside `tarwin-arch-hosted`, so the statement
+  above stands: no hosted kernel panics through `PanicCoordinator`.
 
 ### §31 LibTessera on Tarwin — Partial
 
@@ -1643,10 +1652,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`check-power-guest.sh`). That is emulator evidence about the packages
   linked into a test guest, not the kernel image of
   `tessera/build/tarwin-kernel`, and not a suite pass. No on-target case
-  exists for the Boot, Loader and code signing, Devices, Storage
+  exists for the System calls, Loader and code signing, Security (probes
+  outside the guest, see §25), Devices, Storage
   (`check-storage-guest.sh` reads a read-only virtual disk only), Network,
-  Hypervisor, Security (probes outside the guest, see §25), Probes and
-  tracing, and Stress and fault injection suites.
+  Hypervisor (`check-guest-entry.sh` runs the stage-two entry diagnostics
+  of `tarwin-hv/tests/StageTwoHarness` under emulation; no guest boot),
+  Boot and update, and Probes suites (the suite names are
+  those of §34.1's table, re-read at 2468; the scripts present are the
+  `check-*-guest.sh` files of `conformance/`).
   §34.2: no gate has been measured against Linux.
 
 ### §35 Diagnostics — Partial
