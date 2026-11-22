@@ -64,7 +64,10 @@ public struct UsbDeviceDescriptor: Equatable, Sendable {
     guard bytes.count == 18, bytes[0] == 18, bytes[1] == 1 else { return nil }
     let usbVersion = usbLE16(bytes, 2)
     let deviceVersion = usbLE16(bytes, 12)
-    guard usbValidBcd(usbVersion), usbValidBcd(deviceVersion), usbVersion >= 0x0100
+    // A device release of 0.00 is legal and common (bcdDevice is the
+    // manufacturer's own number); only the specification release must be set.
+    guard usbValidBcd(usbVersion), deviceVersion == 0 || usbValidBcd(deviceVersion),
+      usbVersion >= 0x0100
     else { return nil }
 
     let rawPacketZero = bytes[7]
