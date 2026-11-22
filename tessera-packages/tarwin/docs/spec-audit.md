@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2480** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2481** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -20,7 +20,7 @@ were re-read clause by clause at 2456, and the change of 2456 was folded
 into sections 19 and 26; section 25 was re-read by entitlement at 2461;
 sections 2 and 3 and Appendix A were re-read at 2462, sections 32, 33 and 35 row by
 row at 2464, section 31 at 2465, the change of 2466 was folded into
-section 30, the package layering of section 36.1 was rechecked at 2471, the change of 2467 was folded into section 19, that of 2475 into sections 30 and 34, that of 2474 into section 18, and the change of
+section 30, the package layering of section 36.1 was rechecked at 2471, the change of 2467 was folded into section 19, that of 2475 into sections 30 and 34, that of 2474 into section 18, section 9 was re-read clause by clause at 2481, and the change of
 2460 was folded into section 18). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -403,6 +403,49 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - §9.6: observers in arming order `SignalObservers.swift:77`.
 - §31 row "Grants and presence": `ObjectHeader.swift:52` strips `Transfer`
   and `Duplicate` from `Presence`.
+- Re-read clause by clause at 2481 (files are in
+  `tarwin-object/Sources/TarwinObject/`).
+  §9.1: the header is `ObjectHeader` (`ObjectHeader.swift:29` to `:39`:
+  koid, owning job, kind, maximum rights, references, handle references,
+  signal bits); koids come from `KoidSource` (`:4`), a counter that is
+  never reused. In-flight operations and their `Cancelled` completion:
+  `OperationCancellation.swift:9`. Outside tests and tools, headers are
+  constructed by the hosted kernel
+  (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Kernel.swift:117`,
+  `MemoryObjects.swift:106`) and for services
+  (`tarwin-ipc/Sources/TarwinIPCChannels/ServiceBindings.swift:128`); the
+  linked kernel image creates no object.
+  §9.2: all codes 19 to 32 are constants in `ObjectKind.swift`. **Gap:**
+  no source outside that file (tests aside) names `TarwinKind.stream`
+  (14), `.wakeLock` (15), `.ring` (29), `.workInterval` (30) or
+  `.performanceSession` (31), and none passes those codes as a literal
+  `kind:`; so no source creates a header of those five types or checks a
+  handle for them (the ring, work-interval and counter mechanisms exist
+  without being objects a handle can name).
+  §9.3 rule 1: `Handle.swift:39` is the stated expression; 0 is refused at
+  `:60`. Rule 3: `Handle.swift:2`, `:3`, and the job ceiling
+  `JobTree.swift:42`, `:80`. Rule 4: lookups under a read epoch and a
+  writer lock for changes, `HandleTable.swift:161` to `:164`. **Gap, rule
+  1 "`salt` (8 bits) is chosen randomly when the process is created":**
+  `HandleTable.init(storage:salt:)` (`HandleTable.swift:186`) takes the
+  salt from its caller, and the one kernel that creates processes passes
+  the process counter
+  (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Kernel.swift:244`,
+  `LaunchExecution.swift:38`, `:231`: `UInt8(truncatingIfNeeded:
+  nextProcess)`), which is predictable.
+  §9.4: the ten kinds `Resource.swift:3`; `ResourceDirectory` (`:37`)
+  registers resource objects until sealed and answers `authorizes`
+  (`:95`). **Gap:** three kinds are checked through it, `network`
+  (`tarwin-net/Sources/TarwinNet/ApplicationPolicy.swift:10`), `probe`
+  (`tarwin-probe/Sources/TarwinProbe/ObjectAuthority.swift:44`) and
+  `debug` (`tarwin-trace/Sources/TarwinTrace/ObjectAuthority.swift:22`);
+  no source constructs a `ResourceDirectory` outside tests, so no
+  resource is "created by the kernel at boot and given to `tessera.init`",
+  and no call checks `Launch`, `DeviceRoot`, `Namespace`, `Power`,
+  `Clock`, `Security` or `Hypervisor` through it.
+  §9.5: see §25 (the entitlement functions are not called outside tests).
+  §9.6: `SignalObserverSet` (`SignalObservers.swift:85`), one-shot and
+  repeating modes (`:4`).
 
 ### §10 System calls — Mechanism
 
