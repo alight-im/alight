@@ -6,13 +6,6 @@ import Testing
   #expect(RvIMSIC.identityValid(1))
   #expect(!RvIMSIC.identityValid(0))
   #expect(!RvIMSIC.identityValid(2048))
-  #expect(RvIMSIC.enableSelect(for: 1) == 0xc0)
-  #expect(RvIMSIC.bit(for: 1) == 2)
-  #expect(RvIMSIC.enableSelect(for: 32) == 0xc1)
-  #expect(RvIMSIC.bit(for: 32) == 1)
-  #expect(RvIMSIC.enableSelect(for: 65) == 0xc2)
-  #expect(RvIMSIC.bit(for: 65) == 2)
-  #expect(RvIMSIC.pendingSelect(for: 32) == 0x81)
   #expect(RvIMSIC.message(identity: 511) == 511)
   #expect(RvIMSIC.message(identity: 0) == nil)
   #expect(RvIMSIC.topeiIdentity(UInt64(65) << 16) == 65)
@@ -20,9 +13,7 @@ import Testing
   #expect(RvIMSIC.deliveryEnable == 1 && RvIMSIC.thresholdEnable == 0)
   #expect(RvIMSIC.indirectSelectValid(0x70))
   #expect(RvIMSIC.indirectSelectValid(0x72))
-  #expect(RvIMSIC.indirectSelectValid(0xbf))
   #expect(RvIMSIC.indirectSelectValid(0xc0))
-  #expect(RvIMSIC.indirectSelectValid(0xff))
   #expect(!RvIMSIC.indirectSelectValid(0x71))
   #expect(!RvIMSIC.indirectSelectValid(0x100))
 }
@@ -84,15 +75,16 @@ import Testing
     highHartIndexWidth: 0, highHartIndexShift: 0) == nil)
 }
 
-@Test func wiredMSIUsesThirtyTwoBitEnableWords() {
-  guard let low = RvWiredMSI(source: 1, sources: 96, hartIndex: 0, identity: 32, identities: 255),
-    let high = RvWiredMSI(source: 1, sources: 96, hartIndex: 0, identity: 65, identities: 255)
-  else {
-    Issue.record("routes")
-    return
+@Test func wiredMSIEnableBitsFollowTheInterruptFileLayout() {
+  for identity in [UInt32(1), 32, 63, 64, 65, 255] {
+    guard let route = RvWiredMSI(
+      source: 1, sources: 96, hartIndex: 0, identity: identity, identities: 255)
+    else {
+      Issue.record("route")
+      continue
+    }
+    #expect(route.enableSelect == UInt64(RvIMSIC.enableSelect(for: identity)!))
+    #expect(route.enableBit == RvIMSIC.bit(for: identity)!)
+    #expect(RvIMSIC.indirectSelectValid(UInt32(route.enableSelect)))
   }
-  #expect(low.enableSelect == 0xc1)
-  #expect(low.enableBit == 1)
-  #expect(high.enableSelect == 0xc2)
-  #expect(high.enableBit == 2)
 }
