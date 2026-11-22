@@ -42,6 +42,14 @@ public func x64UserShadowStackPage(_ pa: UInt64, paBits: UInt8) -> UInt64 {
   return pa | 1 | (1 << 2) | (1 << 6) | (UInt64(1) << 63)
 }
 
+private func x64UserPageUnmapped(tables: borrowing X64UserTranslation, _ va: UInt64) -> Bool {
+  let base2MiB = va & ~(X64LargePageLevel.page2MiB.bytes - 1)
+  let base1GiB = va & ~(X64LargePageLevel.page1GiB.bytes - 1)
+  return tables.leaf(va) == nil
+    && tables.largeLeaf(base2MiB, level: .page2MiB) == nil
+    && tables.largeLeaf(base1GiB, level: .page1GiB) == nil
+}
+
 /// First thread only: validate the private, unpublished user shadow-stack
 /// mapping.  x64 starts it empty at the page-aligned end; the first user CALL
 /// decrements SSP before storing its return address.  The composition owns
@@ -62,8 +70,8 @@ public struct X64InitialControlStack {
       shadow.upperBound <= limit - page,
       (shadow.lowerBound | shadow.upperBound | physical) & (page - 1) == 0,
       bytes <= physicalLimit, physical != 0, physical <= physicalLimit - bytes,
-      tables.leaf(shadow.lowerBound - page) == nil,
-      tables.leaf(shadow.upperBound) == nil
+      x64UserPageUnmapped(tables: tables, shadow.lowerBound - page),
+      x64UserPageUnmapped(tables: tables, shadow.upperBound)
     else { return nil }
     var offset: UInt64 = 0
     while offset < bytes {
