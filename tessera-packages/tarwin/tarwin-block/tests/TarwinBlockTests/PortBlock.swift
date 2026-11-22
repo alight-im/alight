@@ -5,6 +5,12 @@ import TarwinIPC
 import TarwinIoCompletion
 import XCTest
 
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
 private struct Ports: IoPorts, ~Copyable {
   var a: CompletionPort, b: CompletionPort, retained = 0, woken = 0
   mutating func retainPort(_ k: UInt64) -> Bool {
@@ -187,4 +193,111 @@ final class PortBlockTests: XCTestCase {
     XCTAssertEqual(ports.retained, 0)
   }
 
+
+  /// One port and one queue with `standing` operations left pending, then
+  /// `cycles` rounds of submit, cancel and release of one more.
+  private func cancelCost(standing: Int, cycles: Int) -> UInt64 {
+    let a = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: standing + 2)
+    let b = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 1)
+    a.initialize(repeating: PortSlot())
+    b.initialize(repeating: PortSlot())
+    let slots = UnsafeMutableBufferPointer<BlockPortSlot>.allocate(capacity: standing + 2)
+    for i in slots.indices { slots.baseAddress!.advanced(by: i).initialize(to: BlockPortSlot()) }
+    defer {
+      a.deinitialize()
+      a.deallocate()
+      b.deinitialize()
+      b.deallocate()
+      slots.deinitialize()
+      slots.deallocate()
+    }
+    var ports = Ports(a: CompletionPort(storage: a)!, b: CompletionPort(storage: b)!)
+    var q = PortBlockQueue(limits: limits(1 << 40), queueCount: 1, depth: 4, slots: slots)!
+    func read(_ lba: UInt64) -> BlockCommand {
+      BlockCommand(op: .read, lba: lba, blocks: 1, qos: .utility, queue: 0)
+    }
+    for index in 0..<standing {
+      XCTAssertNotEqual(
+        q.submit(read(UInt64(index)), object: 9, key: UInt64(index) + 1, port: 7, ports: &ports), 0)
+    }
+    var failures = 0
+    var best = UInt64.max
+    var key = UInt64(standing) + 1
+    for _ in 0..<5 {
+      var time = timespec()
+      clock_gettime(CLOCK_MONOTONIC, &time)
+      let start = UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+      for _ in 0..<cycles {
+        key += 1
+        // Another object than the standing operations: a port delivers one
+        // object's completions in submission order.
+        let id = q.submit(read(key), object: 10, key: key, port: 7, ports: &ports)
+        var token: PortOperation?
+        let found = ports.a.cancel(key: key) { token = $0 }
+        if id == 0 || found != 1 { failures += 1 }
+        if let token, q.cancel(port: 7, operation: token) == id,
+          q.release(id: id, at: key, ports: &ports, retireBuffers: { _ in true }),
+          let packet = ports.a.take(), packet.key == key
+        {
+          continue
+        }
+        failures += 1
+      }
+      clock_gettime(CLOCK_MONOTONIC, &time)
+      best = min(best, UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec) - start)
+    }
+    XCTAssertEqual(failures, 0)
+    return best
+  }
+
+  func testCancelCostDoesNotGrowWithTheStandingOperations() {
+    let cycles = 5_000
+    let small = cancelCost(standing: 64, cycles: cycles)
+    let large = cancelCost(standing: 32_768, cycles: cycles)
+    print(
+      "block cancel: \(Double(small) / Double(cycles)) ns beside 64 operations, "
+        + "\(Double(large) / Double(cycles)) ns beside 32,768")
+    // 512 times the operations; a cancel that reads the slab costs hundreds
+    // of times more.
+    XCTAssertLessThanOrEqual(large, small * 6)
+  }
+
+  func testCancelTakesOnlyTheTokenOfTheLiveOperationOnItsPort() {
+    let a = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 4)
+    let b = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 4)
+    a.initialize(repeating: PortSlot())
+    b.initialize(repeating: PortSlot())
+    let slots = UnsafeMutableBufferPointer<BlockPortSlot>.allocate(capacity: 4)
+    for i in slots.indices { slots.baseAddress!.advanced(by: i).initialize(to: BlockPortSlot()) }
+    defer {
+      a.deinitialize()
+      a.deallocate()
+      b.deinitialize()
+      b.deallocate()
+      slots.deinitialize()
+      slots.deallocate()
+    }
+    var ports = Ports(a: CompletionPort(storage: a)!, b: CompletionPort(storage: b)!)
+    var q = PortBlockQueue(limits: limits(64), queueCount: 1, depth: 4, slots: slots)!
+    func read(_ lba: UInt64) -> BlockCommand {
+      BlockCommand(op: .read, lba: lba, blocks: 1, qos: .interactive, queue: 0)
+    }
+    let first = q.submit(read(0), object: 9, key: 1, port: 7, ports: &ports)
+    let other = q.submit(read(1), object: 9, key: 1, port: 8, ports: &ports)
+    XCTAssertNotEqual(first, 0)
+    XCTAssertNotEqual(other, 0)
+    var token: PortOperation?
+    XCTAssertEqual(ports.a.cancel(key: 1) { token = $0 }, 1)
+    // The token belongs to port 7; port 8 holds another operation under the same key.
+    XCTAssertNil(q.cancel(port: 8, operation: token!))
+    XCTAssertEqual(q.cancel(port: 7, operation: token!), first)
+    XCTAssertTrue(q.release(id: first, at: 1, ports: &ports, retireBuffers: { _ in true }))
+    // The operation is gone; its token cancels nothing, whatever took its slot.
+    let next = q.submit(read(2), object: 9, key: 2, port: 7, ports: &ports)
+    XCTAssertNotEqual(next, 0)
+    XCTAssertNil(q.cancel(port: 7, operation: token!))
+    var otherToken: PortOperation?
+    XCTAssertEqual(ports.b.cancel(key: 1) { otherToken = $0 }, 1)
+    XCTAssertEqual(q.cancel(port: 8, operation: otherToken!), other)
+  }
 }
