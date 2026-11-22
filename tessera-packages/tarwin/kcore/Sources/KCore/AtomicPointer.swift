@@ -83,6 +83,20 @@ public struct KernelAtomicRawPointer: ~Copyable, @unchecked Sendable {
       UInt64(Builtin.atomicrmw_xchg_release_Int64(rawAddress(), Self.bits(desired)._value)))
   }
 
+  /// Atomically exchange the pointer and return the previous value, with
+  /// acq_rel ordering: the caller both publishes what it initialized before
+  /// the exchange and observes everything published with the value it takes.
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func exchangeAcqRel(
+    _ desired: UnsafeMutableRawPointer?
+  ) -> UnsafeMutableRawPointer? {
+    unsafe Self.pointer(
+      UInt64(Builtin.atomicrmw_xchg_acqrel_Int64(rawAddress(), Self.bits(desired)._value)))
+  }
+
   // Invariant: `rawAddress()` is this cell's own storage word, alive while
   // `self` is borrowed, and is touched only through atomic builtins; the
   // pointer value moved in or out is never dereferenced here.

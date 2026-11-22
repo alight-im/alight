@@ -439,6 +439,14 @@ The goals are measured by section 34.2; see §34.
 - §18.2: `tarwin-device/Sources/TarwinDevice/InterruptCall.swift:44`.
 - §18.3: `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:1444`,
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/Invalidation.swift`.
+  Remote function calls queue in kcore
+  `kcore/Sources/KCore/RemoteCall.swift` (KC-024). On aarch64
+  `tarwin-arch-aarch64/tests/IPIProbe/run.sh` sends reschedule, remote-call
+  and stop IPIs between two QEMU CPUs through
+  `ArmGICRedistributorMMIO.installKernelIPIs` and `armSendKernelIPI`
+  (AA-048): stop is delivered while the target masks ordinary interrupts
+  and the stopped CPU is then off. To verify: the scheduler and the
+  shootdown path posting to these queues in a linked kernel.
 - §18.5: page retirement `tarwin-mm/Sources/TarwinMM/PageHealth.swift:4`.
   Arm error classification
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/RAS.swift:250`. To verify:
