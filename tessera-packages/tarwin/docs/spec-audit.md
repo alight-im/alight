@@ -451,6 +451,12 @@ The goals are measured by section 34.2; see §34.
   QEMU's GICv3 and the EL2 timer with the package's Swift code and takes
   timer interrupts through it; a kcore interrupt-masking spin lock over the
   priority mask holds a due interrupt off for its critical section.
+  `tarwin-arch-aarch64/tests/LPIProbe/run.sh` programs QEMU's ITS and LPI
+  tables through `ArmGICRedistributorMMIO.enableLPIs` and
+  `ArmGICITSCommandQueue` (AA-049) and takes ITS-translated events as LPIs:
+  delivered, held by the interrupt mask, disabled, cleared and unmapped. To
+  verify: a device raising its own MSI through GITS_TRANSLATER, and GICv4.1
+  direct injection, which QEMU 6.2 does not model.
 - §18.2: `tarwin-device/Sources/TarwinDevice/InterruptCall.swift:44`.
 - §18.3: `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:1444`,
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/Invalidation.swift`.
