@@ -410,10 +410,14 @@ The goals are measured by section 34.2; see §34.
   `PanicCapture.swift`. §28.4 rule 3:
   `tarwin-trace/debug-image/Sources/TarwinDebugImage/KernelDump.swift`.
   §28.5: `tarwin-trace/debug-image/Sources/TarwinDebugImage/RemoteProtocol.swift`.
+  §28.2 event payloads, per-class gate and emit site:
+  `tarwin-trace/Sources/TarwinTrace/KernelEvents.swift` (`KernelEvent`,
+  `KernelTraceGate`, `KernelTraceProducer.emit`); export by class and phase
+  `tarwin-trace/export/Sources/PerfettoExport/Drain.swift`.
 - **Gap:** §28.2's kernel events ("context switches, wake-ups, interrupts,
   system calls, page faults, block and network I/O, fence signals, power
-  state changes") are emitted by no package: only the exporter imports
-  `TarwinTrace`.
+  state changes") have a defined payload and emit site, but no kernel path
+  calls it yet: only the exporter imports `TarwinTrace`.
 
 ### §29 Updates and soft reboot — Gap
 

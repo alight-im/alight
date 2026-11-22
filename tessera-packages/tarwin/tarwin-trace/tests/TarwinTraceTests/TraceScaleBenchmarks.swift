@@ -172,3 +172,66 @@ private func traceBenchmarkNanoseconds() -> UInt64 {
   #expect(last <= first * 5)
   #expect(perOperation < 20_000)
 }
+
+private func threadCPUNanoseconds() -> UInt64 {
+  var time = timespec()
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)
+  return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+}
+
+/// Scale benchmark for the §28.2 kernel emit site. A class nobody traces must
+/// cost its site only the gate test, and a traced class one fixed record;
+/// neither may depend on how many events the ring has carried.
+@Test func kernelEmitSiteCostIsFlatAndAnUntracedClassIsNearlyFree() {
+  guard var ring = KernelTraceProducer(cpu: 0, capacity: 64) else {
+    Issue.record("kernel trace producer initialization")
+    return
+  }
+  let gate = KernelTraceGate()
+  var backing = [UInt8](repeating: 0, count: 64 * 32)
+  var now: UInt64 = 0
+  var stored = 0
+  var evaluated = 0
+  func batch(_ count: Int) -> UInt64 {
+    var best = UInt64.max
+    for _ in 0..<4 {
+      let start = threadCPUNanoseconds()
+      for _ in 0..<count {
+        let produced = ring.produced
+        let result = ring.emit(
+          .contextSwitch, gate: gate, currentCpu: 0,
+          event: {
+            evaluated += 1
+            return .contextSwitch(previousThread: 7, nextThread: 8)
+          },
+          monotonic: {
+            now += 1
+            return now
+          },
+          consumed: { produced > 32 ? produced - 32 : 0 },
+          writeByte: { slot, index, byte in backing[Int(slot * 32 + index)] = byte },
+          releaseHead: { _ in })
+        if result == .stored { stored += 1 }
+      }
+      best = min(best, threadCPUNanoseconds() - start)
+    }
+    return best
+  }
+  let count = 20_000
+  let untraced = batch(count)
+  #expect(stored == 0 && evaluated == 0)
+  let enabled = gate.set(.contextSwitch, enabled: true)
+  #expect(enabled)
+  let early = batch(count)
+  for _ in 0..<6 { _ = batch(count) }
+  let late = batch(count)
+  let produced = ring.produced
+  #expect(stored == count * 4 * 8 && produced == UInt64(stored))
+  print(
+    "kernel emit site: untraced \(Double(untraced) / Double(count)) ns, "
+      + "traced \(Double(late) / Double(count)) ns per event")
+  // After 640,000 events the site costs what it did after 80,000.
+  #expect(late <= early * 5)
+  // The untraced site does none of the traced site's work.
+  #expect(untraced * 4 <= late)
+}
