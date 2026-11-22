@@ -96,6 +96,52 @@ final class HandleCallsTests: XCTestCase {
     XCTAssertEqual(fixture.lifecycle.lastClosed.count, 1, "the one-to-zero transition is not repeated")
   }
 
+  /// Handle.replace: one atomic step gives a new name with reduced rights
+  /// and ends the old name, without the object ever being unreferenced.
+  func testReplaceReducesRightsAndInvalidatesTheOldName() {
+    let fixture = HandleFixture()!
+    var calls = HandleCalls(context: fixture)
+    let original = fixture.installObject()
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { calls.invoke(number: number, words: $0) }
+    }
+    let reduced = TarwinRights.wait | TarwinRights.duplicate
+    let replaced = invoke(TarwinCall.handleReplace, [original, reduced])
+    XCTAssertEqual(replaced.status, 0)
+    XCTAssertNotEqual(replaced.first, original)
+    XCTAssertEqual(fixture.object.pointee.handleReferenceCount, 1)
+    XCTAssertEqual(fixture.lifecycle.invalidated, [original])
+    XCTAssertEqual(fixture.lifecycle.lastClosed, [], "the object never lost its last handle")
+    // The old name is dead for every call.
+    XCTAssertEqual(invoke(TarwinCall.handleClose, [original]).code, 2)
+    XCTAssertEqual(invoke(TarwinCall.handleReplace, [original, reduced]).code, 2)
+    XCTAssertEqual(invoke(TarwinCall.handleDuplicate, [original, UInt64.max]).code, 2)
+
+    // Rights only shrink: asking for one the handle no longer has is refused
+    // and leaves the handle as it was.
+    let wider = reduced | TarwinRights.write
+    XCTAssertEqual(invoke(TarwinCall.handleReplace, [replaced.first, wider]).code, 4)
+    XCTAssertEqual(invoke(TarwinCall.handleDuplicate, [replaced.first, wider]).code, 4)
+    // "The same rights as the source" is valid only when duplicating.
+    XCTAssertNotEqual(invoke(TarwinCall.handleReplace, [replaced.first, UInt64.max]).status, 0)
+    XCTAssertEqual(fixture.lifecycle.invalidated, [original])
+    let same = invoke(TarwinCall.handleReplace, [replaced.first, reduced])
+    XCTAssertEqual(same.status, 0)
+    XCTAssertNotEqual(same.first, replaced.first)
+    XCTAssertEqual(invoke(TarwinCall.handleReplace, [same.first]).code, 1)
+
+    // Replacing does not need a free slot: a full table can still narrow.
+    var extra: [UInt64] = []
+    while fixture.table.freeCount > 0 { extra.append(fixture.installObject()) }
+    let full = invoke(TarwinCall.handleReplace, [same.first, TarwinRights.wait])
+    XCTAssertEqual(full.status, 0)
+    XCTAssertEqual(fixture.object.pointee.handleReferenceCount, UInt64(extra.count) + 1)
+
+    XCTAssertEqual(invoke(TarwinCall.handleClose, [full.first]).status, 0)
+    for name in extra { XCTAssertEqual(invoke(TarwinCall.handleClose, [name]).status, 0) }
+    XCTAssertEqual(fixture.lifecycle.lastClosed, [fixture.object.pointee.koid])
+  }
+
   func testHandleInfoSerializesExactWireRecordAtUnalignedAddress() {
     let fixture = HandleFixture()!
     var calls = HandleCalls(context: fixture)
