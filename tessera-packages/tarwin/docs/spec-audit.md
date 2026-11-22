@@ -1496,8 +1496,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tessera/build/tarwin-hosted/Sources/TarwindKernel/EndpointRegistration.swift:16`,
   `MemoryObjects.swift:152`), not from the image. (2) The bit assignment
   is written twice, in `TarwinObject/Entitlements.swift:4` and in
-  `TarwinSecurity/CodeImage.swift:72`; the two agree on bits 0 to 9, and
-  no test holds them together.
+  `TarwinSecurity/CodeImage.swift:72`. They agree on bits 0 to 9, and
+  `tarwin-security/tests/EntitlementParityTests` holds them together:
+  each governed name, translated from a signed note, passes the object
+  layer's check for its own authority and no other.
 - §25.5: installation kind, developer mode and debug image in the
   attestation statement
   `tarwin-security/Sources/TarwinSecurityService/Attestation.swift:36`,
