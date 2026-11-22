@@ -2591,6 +2591,10 @@ public final class NetPump {
     icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)? = nil,
     endpointFilter: ((EndpointDelivery, [UInt8]) -> Bool)? = nil
   ) -> WireInput {
+    // Neither IPv4 nor IPv6 is no packet of ours at all: a failed decode,
+    // not a packet outside the implemented profile.
+    guard let version = packet.first.map({ $0 >> 4 }), version == 4 || version == 6
+    else { return .malformed }
     var packet = packet
     switch reassembler.input(packet, at: now) {
     case .notFragment:

@@ -1888,6 +1888,17 @@ final class NetPumpSessionFinTests: XCTestCase {
     XCTAssertTrue(pump.finishSession(session))
     let sink = Sink()
     _ = pump.pump(id, at: 5) { e in sink.publish(e) }
+    // The first data rides MP_CAPABLE, which has no room for a DATA_FIN;
+    // the peer's Data ACK of it is what lets the fin's own mapping leave.
+    let dataAck = DssOption(
+      dataAck: mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 41,
+      dataSequence: nil, subflowSequence: nil, dataLevelLength: nil, checksum: nil, dataFin: false
+    ).encode(ack64: true, dsn64: false)
+    var options: [UInt8] = [30, UInt8(2 + dataAck.count)] + dataAck
+    while options.count % 4 != 0 { options.append(1) }
+    let ack = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1041, window: 60000))!
+    XCTAssertTrue(pump.input(ack, at: 6))
+    _ = pump.pump(id, at: 7) { e in sink.publish(e) }
     // some frame carries a DSS mapping whose data-level length exceeds
     // its payload by exactly one — the fin position
     var finSeen = false
