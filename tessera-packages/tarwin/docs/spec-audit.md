@@ -188,6 +188,8 @@ The goals are measured by section 34.2; see §34.
   `tarwin-sched/tests/check-kernel-profile.sh` does the same for the
   scheduler, checked together with the time functions it calls (decision
   TS-104).
+  `tarwin-sync/tests/check-kernel-profile.sh` holds `TarwinSync` to rules 1
+  to 5 the same way, compiled with strict memory safety (decision SY-019).
   To do: the other kernel packages declare no contexts yet and are not yet
   run through the check.
 - §8.1 rule 5 and §8.3 ("The build computes the maximum stack depth of every

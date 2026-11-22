@@ -18,8 +18,10 @@ public enum TarwinSyncDiagnostic {
 public struct KernelSpinLock: ~Copyable, Sendable {
   private let locked = Atomic<Bool>(false)
 
+  @_semantics("tarwin.context.any")
   public init() {}
 
+  @_semantics("tarwin.context.any")
   public borrowing func lock() {
     while true {
       if locked.compareExchange(expected: false, desired: true, ordering: .acquiring).exchanged {
@@ -29,25 +31,30 @@ public struct KernelSpinLock: ~Copyable, Sendable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func tryLock() -> Bool {
     locked.compareExchange(expected: false, desired: true, ordering: .acquiring).exchanged
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func unlock() {
     locked.store(false, ordering: .releasing)
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func lockInterrupts(mask: () -> UInt64) -> SpinInterruptTicket {
     let token = mask()
     lock()
     return SpinInterruptTicket(token: token)
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func unlockInterrupts(_ ticket: SpinInterruptTicket, restore: (UInt64) -> Void) {
     unlock()
     restore(ticket.token)
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func withLock<R: ~Copyable>(_ body: () throws -> R) rethrows -> R {
     lock()
     defer { unlock() }

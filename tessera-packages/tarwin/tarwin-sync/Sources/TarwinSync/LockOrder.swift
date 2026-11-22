@@ -4,6 +4,7 @@ import Synchronization
 /// while nested is taken" has been validated and recorded.
 public struct LockOrderEdge: ~Copyable {
   fileprivate let known = Atomic<UInt8>(0)
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -38,11 +39,11 @@ public enum LockOrderEntry: Equatable, Sendable {
 /// of an image.
 public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
   private let gate = KernelSpinLock()
-  private let edges: UnsafeMutableBufferPointer<LockOrderEdge>
+  private let edges: PinnedSlab<LockOrderEdge>
   // First half: breadth-first queue. Second half: visited marks. Gate-held.
-  private let search: UnsafeMutableBufferPointer<UInt16>
-  private let depths: UnsafeMutableBufferPointer<UInt16>
-  private let stacks: UnsafeMutableBufferPointer<UInt16>
+  private let search: PinnedSlab<UInt16>
+  private let depths: PinnedSlab<UInt16>
+  private let stacks: PinnedSlab<UInt16>
   public let classCount: Int
   public let contextCount: Int
   public let depthLimit: Int
@@ -51,6 +52,10 @@ public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
   /// holds `classCount * classCount` freshly initialized cells, `search`
   /// `2 * classCount` words, `depths` one word per context and `stacks`
   /// `depthLimit` words per context.
+  // Invariant: The caller's promise, taken once (see the type's comment):
+  // the storage is initialized, pinned and reached only through this value
+  // for as long as it exists.
+  @_semantics("tarwin.context.any")
   public init?(
     edges: UnsafeMutableBufferPointer<LockOrderEdge>,
     search: UnsafeMutableBufferPointer<UInt16>,
@@ -63,6 +68,8 @@ public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
     let words = Int(UInt16.max)
     guard (1...words).contains(classCount), contextCount >= 1,
       (1...words).contains(depthLimit),
+      let edges = unsafe PinnedSlab(edges), let search = unsafe PinnedSlab(search),
+      let depths = unsafe PinnedSlab(depths), let stacks = unsafe PinnedSlab(stacks),
       edges.count == classCount * classCount,
       search.count == 2 * classCount,
       depths.count == contextCount,
@@ -79,12 +86,14 @@ public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
     self.depthLimit = depthLimit
   }
 
+  @_semantics("tarwin.context.any")
   private func known(_ outer: Int, _ nested: Int) -> Bool {
     edges[outer &* classCount &+ nested].known.load(ordering: .acquiring) != 0
   }
 
   // Gate held. Breadth-first over recorded edges; the queue and marks are the
   // caller's storage, so validation never allocates inside a lock path.
+  @_semantics("tarwin.context.any")
   private func reaches(_ from: Int, _ to: Int) -> Bool {
     if from == to { return true }
     for i in classCount..<(2 &* classCount) { search[i] = 0 }
@@ -109,6 +118,7 @@ public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
     return false
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func enter(context: Int, class lockClass: Int) -> LockOrderEntry {
     guard context >= 0, context < contextCount, lockClass >= 0, lockClass < classCount else {
       return .invalid
@@ -136,6 +146,7 @@ public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
   }
 
   /// False when `lockClass` is not the context's innermost held class.
+  @_semantics("tarwin.context.any")
   public borrowing func exit(context: Int, class lockClass: Int) -> Bool {
     guard context >= 0, context < contextCount, lockClass >= 0, lockClass < classCount else {
       return false
@@ -149,12 +160,14 @@ public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
   }
 
   /// Number of classes the context holds. Called from that context.
+  @_semantics("tarwin.context.any")
   public borrowing func heldDepth(context: Int) -> Int? {
     guard context >= 0, context < contextCount else { return nil }
     return Int(depths[context])
   }
 
   /// Whether `nested` has been taken directly inside `outer` by any context.
+  @_semantics("tarwin.context.any")
   public borrowing func hasEdge(outer: Int, nested: Int) -> Bool {
     guard outer >= 0, outer < classCount, nested >= 0, nested < classCount else { return false }
     return known(outer, nested)
@@ -164,6 +177,7 @@ public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
   /// the image panics rather than entering a cycle-forming critical section.
   /// `report` receives the held and acquiring classes of a cycle so the
   /// composition can write the `TARWIN-P0004` panic record before the trap.
+  @_semantics("tarwin.context.any")
   public borrowing func enterOrPanic(
     context: Int, class lockClass: Int, report: (_ held: Int, _ acquiring: Int) -> Void = { _, _ in }
   ) {
