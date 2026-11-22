@@ -1,0 +1,149 @@
+/*
+ * Soft-reboot probe, aarch64: entry and machine primitives of the old and
+ * the new kernel.  The old kernel (PROBE_OLD) is entered by QEMU at EL2 with
+ * the MMU off; the new kernel is entered by the reserved trampoline and
+ * records the state it was entered in before it changes anything.  The
+ * PL011 and semihosting are the harness's reporting path.
+ */
+.arch armv8.5-a
+
+.section .text.boot,"ax"
+.globl _start
+_start:
+    adr x9, probe_evidence_words
+    mrs x10, CurrentEL
+    str x10, [x9]
+    mrs x10, sctlr_el2
+    str x10, [x9, #8]
+    mrs x10, daif
+    str x10, [x9, #16]
+    str x0, [x9, #24]
+    msr daifset, #0xf
+    adrp x9, probe_stack_top
+    add x9, x9, :lo12:probe_stack_top
+    mov sp, x9
+    mov x29, xzr
+    bl probe_main
+0:  b 0b
+
+.section .text,"ax"
+.macro function name
+.balign 16
+.globl \name
+.type \name,%function
+\name:
+    bti c
+.endm
+
+function probe_putc
+    mov x1, #0x09000000
+    strb w0, [x1]
+    ret
+
+/* Never returns: semihosting SYS_EXIT_EXTENDED with the status. */
+function probe_exit
+    adrp x1, probe_exit_block
+    add x1, x1, :lo12:probe_exit_block
+    str x0, [x1, #8]
+    mov x0, #0x20
+    hlt #0xf000
+0:  b 0b
+
+function probe_ticks
+    mrs x0, cntpct_el0
+    ret
+
+function probe_ticks_hz
+    mrs x0, cntfrq_el0
+    ret
+
+function probe_evidence
+    adrp x1, probe_evidence_words
+    add x1, x1, :lo12:probe_evidence_words
+    ldr x0, [x1, x0, lsl #3]
+    ret
+
+.macro address_of name, symbol
+function \name
+    adrp x0, \symbol
+    add x0, x0, :lo12:\symbol
+    ret
+.endm
+address_of probe_image_start, probe_image_start_symbol
+address_of probe_data_start, probe_data_start_symbol
+address_of probe_image_end, probe_image_end_symbol
+
+function probe_smc
+    smc #0
+    ret
+
+function probe_mask
+    msr daifset, #0xf
+    ret
+
+#ifdef PROBE_OLD
+address_of probe_table, probe_table_page
+address_of probe_secondary_entry, probe_secondary
+address_of probe_bootset_start, probe_bootset
+address_of probe_bootset_end, probe_bootset_limit
+address_of probe_bootset_digest, probe_bootset_sha256
+
+/* void probe_mmu_on(table): 39-bit stage-one translation at EL2 with the
+ * data and instruction caches on. */
+function probe_mmu_on
+    mov x1, #0x04ff               /* attribute 0 normal write-back, 1 device */
+    msr mair_el2, x1
+    ldr x1, =0x80823519           /* T0SZ 25, 4 KiB granule, write-back, inner shareable, 40-bit PA */
+    msr tcr_el2, x1
+    msr ttbr0_el2, x0
+    isb
+    tlbi alle2
+    dsb sy
+    isb
+    mrs x1, sctlr_el2
+    mov x2, #0x1005               /* M, C, I */
+    orr x1, x1, x2
+    bic x1, x1, #(1 << 19)        /* WXN off */
+    msr sctlr_el2, x1
+    isb
+    ret
+.ltorg
+
+/* A second processor, started through PSCI with x0 = the state page: it
+ * reports that it runs, then waits for the park request and turns itself
+ * off. */
+.balign 16
+probe_secondary:
+    mov x9, x0
+    mov x1, #1
+    str x1, [x9, #80]
+1:  ldr x1, [x9, #72]
+    cbnz x1, 2f
+    yield
+    b 1b
+2:  ldr x0, =0x84000002           /* CPU_OFF */
+    smc #0
+0:  b 0b
+.ltorg
+
+.section .rodata,"a"
+.balign 4096
+probe_bootset:
+    .incbin "bootset.bin"
+probe_bootset_limit:
+.balign 8
+probe_bootset_sha256:
+#include "bootset-digest.inc"
+#endif
+
+.section .data,"aw"
+.balign 8
+probe_evidence_words: .zero 64
+probe_exit_block:
+    .quad 0x20026                 /* ADP_Stopped_ApplicationExit */
+    .quad 0
+.balign 4096
+probe_table_page: .zero 4096
+.balign 16
+probe_stack_bottom: .zero 65536
+probe_stack_top:

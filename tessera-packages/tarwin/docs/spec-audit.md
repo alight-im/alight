@@ -1592,7 +1592,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §29 Updates and soft reboot — Mechanism
 
-- Package `tarwin-update` (decisions UP-001 to UP-017), host tests
+- Package `tarwin-update` (decisions UP-001 to UP-022), host tests
   `tarwin-update/tests/TarwinUpdateTests`, benchmark
   `tarwin-update/Sources/tarwin-update-bench`.
 - §29.1: `tarwin-update/Sources/TarwinUpdate/TrainInstall.swift`
@@ -1616,11 +1616,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   onto a real `TrfsVolume`. The others are implemented only in the package's
   tests: no update service (§29.1 "The update service downloads …"), no
   block device handed to `TrfsSlotVolumes` in a running kernel, no service
-  restart on the new snapshot (§29.2), and
-  for §29.3 no reserved memory for the new boot set, no DeviceKit quiesce,
-  no CPU parking and no "reserved trampoline into the new kernel" in any
-  `tarwin-arch-*` package. No soft reboot has run on a target, so step 4's
-  target is unmeasured.
+  restart on the new snapshot (§29.2), and for §29.3 no DeviceKit quiesce.
+  The memory reserved for soft reboot, the next kernel's memory map
+  (`SoftRebootMemory.swift`, UP-020), the reserved trampoline for the three
+  ISAs (`tarwin-update/trampoline/`, `SoftRebootJump.swift`, UP-021) exist in
+  the package, and `tarwin-update/tests/SoftRebootProbe/run.sh` performs a
+  soft reboot on QEMU for aarch64, x64 and rv64 with a second processor
+  parked through PSCI, INIT and SBI HSM (UP-022). That probe uses a model
+  TPM and slot variable, a probe boot-set container instead of the §6.3
+  archive, and stops the clock when the new kernel has accepted the handoff,
+  so step 4's target up to "system services running again" is unmeasured.
+  Nothing in the kernel image reserves the range or calls `softReboot`.
 - At 2450: the PCR 11 and PCR 12 measurements of an update go through
   TarwinBoot's TPM port (`tarwin-update/Sources/TarwinUpdate/Measurement.swift`,
   `UpdateMeasurements`, UP-019), and live activation mounts the system
