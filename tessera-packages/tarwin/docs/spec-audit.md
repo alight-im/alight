@@ -524,8 +524,13 @@ The goals are measured by section 34.2; see §34.
   The kernel side of `Power.read`, `WakeLock.acquire` and
   `Power.scheduleWake` (authority, timeout policy, completions):
   `PowerCalls.swift`.
-- Gap: no kernel composition implements `PowerCallHost`, so the power
-  system calls do not reach `PowerCallBackend` in a running kernel yet.
+  The provider's `PowerCallContext` over that backend (one pinned
+  `PowerCallState`, a `PowerCallBridge` per trapping process):
+  `tarwin-power/Sources/TarwinPowerCalls/PowerCallBridge.swift`.
+- Gap: no kernel composition implements `PowerCallHost` and
+  `PowerCallUserMemory` or routes the power call numbers to `PowerCalls`
+  over a `PowerCallBridge`, so the power system calls do not run in a
+  booted kernel yet.
 - Gap: no suspend or wake on a target. No architecture or board implements
   `SuspendPlatform` yet, so the 10,000-cycle gate of §34.1 ran through the
   real admission and suspend path against a host platform only.
