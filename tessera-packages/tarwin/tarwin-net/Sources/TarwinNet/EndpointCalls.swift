@@ -12,6 +12,10 @@ public protocol EndpointCallContext: AnyObject {
   func pinCaller(_ visit: (HandleReadView) -> PinResult) -> PinResult
   /// The caller's effective entitlement bits (TarwinEntitlement.effective).
   func callerEntitlements() -> UInt64
+  /// The application the caller belongs to, as the network service names it
+  /// in per-application policy (Tarwin §21.3 rule 2). Zero means the caller
+  /// has no application identity; the service can still set policy for 0.
+  func callerApplication() -> UInt64
   /// Copy bytes in from user memory; nil on fault. Implementations must
   /// use the platform's fault-recoverable unprivileged copy (§10.3).
   func copyIn(address: UInt64, bytes: Int) -> [UInt8]?
@@ -70,6 +74,9 @@ public protocol EndpointCallContext: AnyObject {
 }
 
 extension EndpointCallContext {
+  /// A composition that does not attribute callers puts every endpoint
+  /// under application 0, which policy addresses like any other.
+  public func callerApplication() -> UInt64 { 0 }
   func copyOutSlice(address: UInt64, bytes: ArraySlice<UInt8>) -> Bool {
     copyOut(address: address, bytes: Array(bytes))
   }
@@ -193,7 +200,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     guard let minted = context.mintEndpoint(rights: TarwinRights.defaultCreated) else { return endpointCallError(32) }
     guard context.worker.createEndpoint(
       koid: minted.koid, family: UInt32(family), proto: UInt32(proto),
-      dualStack: options & 2 != 0)
+      dualStack: options & 2 != 0, application: context.callerApplication())
     else { return endpointCallError(32) }
     // §15.2 EndpointOptions: ReuseAddress bit0 permits port sharing when
     // both endpoints carry it.

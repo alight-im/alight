@@ -314,11 +314,13 @@ The goals are measured by section 34.2; see §34.
 - §21.2: registered receive buffers `Receive.swift:36`.
 - §21.3 rule 1: entitlement checks `NetWorker.swift:445`.
 - §21.5: departure-time queueing `InterfaceTx.swift:112`.
-- Gaps: §21.3 rule 2 ("which interfaces an application may use") has no
-  source match in `tarwin-net`; §21.3's packet-filter
-  probes are not called from the stack (see §27); group membership reports
-  are left to an owner outside the stack (`Receive.swift:152`); §21.6 targets
-  are unmeasured.
+- §21.3 rule 2: per-application interface policy
+  `tarwin-net/Sources/TarwinNet/ApplicationPolicy.swift` (NET-027); filters
+  run on the packet-filter hook chain (NET-026); group membership reports are
+  owned by `NetPump`.
+- Gaps: the hosted composition does not yet supply
+  `EndpointCallContext.callerApplication()`, so its endpoints are all
+  application 0; §21.6 targets are unmeasured.
 
 ### §22 GPU and accelerator support — Partial
 
