@@ -175,17 +175,23 @@ conditions are implemented and regression-tested.
 
 ## §21.2 Endpoints — zero copy
 
-11. **Zero-copy transmit is partial, not absent.** Spec: "Sends of large
-    buffers pin pages and transmit without copying." Vectored UDP payloads
-    now have an end-to-end path: every nonempty payload span is pinned in
-    wire order and the logical concatenation is checksummed in place across
-    odd vector boundaries, the kernel owns only the IP/UDP header, scatter
-    DMA vectors publish by reference through `NetTxBridge`, and completion
-    waits for pin release. Corked, oversize and non-pinning datagrams remain
-    copy-mode by design. TCP stream emission still materializes contiguous
-    wire bytes because retransmission needs pinned scatter storage and
-    resegmentation support; that stream half remains the largest structural
-    gap against §21.2.
+11. **Zero-copy transmit.** Spec: "Sends of large buffers pin pages and
+    transmit without copying." Vectored UDP payloads: every nonempty payload
+    span is pinned in wire order and the logical concatenation is
+    checksummed in place across odd vector boundaries, the kernel owns only
+    the IP/UDP header, scatter DMA vectors publish by reference through
+    `NetTxBridge`, and completion waits for pin release. Corked, oversize
+    and non-pinning datagrams remain copy-mode by design. TCP streams
+    (decision NET-029): a send span at or above
+    `NetWorker.streamReferenceThreshold` is queued on the connection as a
+    range of the caller's memory; every transmission and retransmission pins
+    that range for one scatter packet (kernel header plus payload vectors),
+    with TSO superframes when the interface segments, and the send completes
+    when the peer has acknowledged every byte. Loopback, tunnel-routed and
+    filtered egress, interfaces without a transmit bridge, multipath
+    sessions and Fast Open data copy. A cancelled send copies what the
+    stream still needs once. Not done: one retention pin for the whole send
+    (each transmission pins its own range through `pinTransmit`).
 12. Receive is closer: `EndpointReceive`/`DatagramReceive` fill pinned
     scatter buffers directly, but "buffers registered in advance, which the
     network stack fills directly" implies a registered-buffer ring the stack

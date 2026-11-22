@@ -2,7 +2,9 @@
 /// IP/TCP header per emitted segment. The stored frame contains only the
 /// first header, while pacing and fair-queue accounting must charge what
 /// actually leaves the interface.
-func tcpSegmentationWireBytes(_ packet: [UInt8], segmentSize: Int) -> Int? {
+func tcpSegmentationWireBytes(
+  _ packet: [UInt8], segmentSize: Int, referencedBytes: Int = 0
+) -> Int? {
   guard segmentSize > 0, packet.count >= 40 else { return nil }
   let ipHeader: Int
   switch packet[0] >> 4 {
@@ -16,8 +18,8 @@ func tcpSegmentationWireBytes(_ packet: [UInt8], segmentSize: Int) -> Int? {
   }
   let tcpHeader = Int(packet[ipHeader + 12] >> 4) * 4
   let payloadStart = ipHeader + tcpHeader
-  guard tcpHeader >= 20, packet.count > payloadStart else { return nil }
-  let payloadBytes = packet.count - payloadStart
+  guard tcpHeader >= 20, packet.count + referencedBytes > payloadStart else { return nil }
+  let payloadBytes = packet.count + referencedBytes - payloadStart
   guard payloadBytes > segmentSize else { return nil }
   let segments = (payloadBytes + segmentSize - 1) / segmentSize
   return payloadBytes + segments * payloadStart

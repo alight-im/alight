@@ -136,7 +136,7 @@ public final class NetWorker {
   /// traffic into it. Routes are worker-generation state: a driver epoch
   /// change discards them with every other binding of the old interface.
   private var tunnels: [UInt64: NetworkTunnel] = [:]
-  private var tunnelRoutes = NetworkTunnelTable()
+  var tunnelRoutes = NetworkTunnelTable()
   /// Valid addresses composition has assigned to this interface generation.
   /// They are the only source inventory a wildcard or unbound endpoint may
   /// use; the network service updates them whenever address policy changes.
@@ -158,7 +158,7 @@ public final class NetWorker {
   public static let packetFilterLimit = 64
   private var packetFilters: [PacketFilterAttachment] = []
   private var ingressPacketFilterCount = 0
-  private var egressPacketFilterCount = 0
+  var egressPacketFilterCount = 0
   /// Composition consumer for mark metadata. The worker invokes it once for
   /// the mark verdict that terminates a chain; the mark also travels in
   /// NetEgress for egress/tunnel consumers. It is intentionally opaque —
@@ -1137,6 +1137,28 @@ public final class NetWorker {
   public func referencedTransmitVectors(pin: UInt64) -> [NetDmaVector]? {
     referencedTransmitVectorLists.lists[pin]
   }
+  func registerReferencedTransmit(pin: UInt64, vectors: [NetDmaVector]) {
+    referencedTransmitVectorLists.lists[pin] = vectors
+  }
+  /// Removes one registered list without retaining the worker.
+  func referencedTransmitForgetter() -> (UInt64) -> Void {
+    let lists = referencedTransmitVectorLists
+    return { lists.lists[$0] = nil }
+  }
+
+  /// Pinned sources of stream sends in progress, by token (§21.2), and the
+  /// sink their connections report finished sources to.
+  var streamSources: [UInt64: StreamSendSource] = [:]
+  var streamSourceConnections: [UInt64: UInt64] = [:]
+  let streamReferenceSink = TcpReferenceSink()
+  var nextStreamSource: UInt64 = 0
+  /// Smallest span a stream send transmits by reference. Below it the copy
+  /// costs less than pinning and a scatter list per segment.
+  public var streamReferenceThreshold = 16 * 1024
+  /// Stream segments published by reference, and segments of referenced
+  /// sends that had to be copied into a contiguous packet.
+  public internal(set) var referencedStreamSegments: UInt64 = 0
+  public internal(set) var copiedStreamSegments: UInt64 = 0
 
   /// True for link-local or multicast destinations — the only tuples a
   /// `tessera.network.local`-only endpoint may use (§21.3.1).
@@ -2980,7 +3002,7 @@ public final class NetWorker {
   /// polling or explicit mutation); a quiet pass costs no endpoint-table scan.
   private var dirtySignalEndpoints: Set<UInt64> = []
 
-  private func markSignalDirty(_ koid: UInt64) {
+  func markSignalDirty(_ koid: UInt64) {
     guard signalSink != nil else { return }
     dirtySignalEndpoints.insert(koid)
   }
@@ -2995,6 +3017,9 @@ public final class NetWorker {
   /// metadata — the connection has already done its part and may have no
   /// retransmission timer of its own.
   public func nextDeadline() -> UInt64? {
+    // A stream finished with a pinned source after this pass polled its
+    // send: the next pass is due now so the send completes.
+    if !streamReferenceSink.released.isEmpty { return clock }
     let transport = pump.nextDeadline()
     guard let departure = bridge?.nextDeparture() else { return transport }
     guard let transport else { return departure }
@@ -3064,6 +3089,7 @@ public final class NetWorker {
     // 2. timers: retransmission, persist, TLP, keepalive, cork, sessions.
     pump.expire(at: now, publish: publish)
     pump.serviceMemberships(at: now, publish: publish)
+    drainStreamReleases()
     serviceClosingStreams(at: now)
 
     // 3. operations: poll each once; drop the completed.
@@ -3162,7 +3188,7 @@ public final class NetWorker {
 
   /// Egress publication seam: with a bridge attached, frames enter the
   /// fair queue; without one they accumulate for direct driver drain.
-  private func publishEgress(_ egress: NetEgress) -> Bool {
+  func publishEgress(_ egress: NetEgress) -> Bool {
     publishEgressWithProvenance(egress, checksumSeed: true)
   }
 
@@ -3172,6 +3198,16 @@ public final class NetWorker {
   /// data rather than kernel checksum seeds.
   private func publishEgressWithProvenance(_ original: NetEgress, checksumSeed: Bool) -> Bool {
     var egress = original
+    if let range = original.payloadReference {
+      // A segment naming a source the stream already gave up has nowhere to
+      // read from. It is consumed: the connection is past needing it.
+      guard let source = streamSources[range.source] else { return true }
+      if let outcome = publishReferencedStream(original, range, source) { return outcome }
+      // Unreadable memory is refused like a full queue; the connection's
+      // retransmission limit then ends it.
+      guard let whole = materializeReferencedStream(original, range) else { return false }
+      egress = whole
+    }
     // §21.3 packet filters run before VPN selection or interface queueing.
     // A drop is intentional filter loss and therefore a consumed publication
     // (true), never transport backpressure that would retry the same packet
