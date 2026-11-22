@@ -426,8 +426,11 @@ The goals are measured by section 34.2; see §34.
   §16.4.4 round trip: `tarwin-ipc/tests/TarwinIPCTests/DirectSwitchBenchmarkTests.swift`
   times it on the host through the production scheduler boundary and, apart
   from that, the IPC state machine alone (IP-052). Gap: no measurement on a
-  reference device.
-- §16.5: `tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift:32`.
+  reference device. The conformance guest's `ipc.call` case
+  (`conformance/guest/Sources/GuestCases/SynchronousIPC.swift`) runs the
+  direct switch, the donation and both size boundaries on QEMU machines.
+- §16.5: `tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift:32`; the
+  guest's `ipc.cancel` and `ipc.peer-death` cases run it on QEMU machines.
 
 ### §17 Time and timers — Mechanism
 
@@ -838,7 +841,7 @@ The goals are measured by section 34.2; see §34.
   README). It states that host and QEMU results "are not … §34 suite passes".
 - §34.1: no suite has run on a reference device. On aarch64, x64 and rv64
   QEMU machines the conformance guest (`conformance/guest`) runs 18 of the
-  21 §32 limit cases and five Objects and IPC cases against the kernel
+  21 §32 limit cases and eight Objects and IPC cases against the kernel
   packages; that is emulator evidence about the packages, not a suite pass.
   §34.2: no gate has been measured against Linux.
 

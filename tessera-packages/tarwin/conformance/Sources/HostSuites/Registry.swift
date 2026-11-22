@@ -563,7 +563,7 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     path: "conformance/check-objects-ipc-guest.sh",
     relatedCases: [
       "objects.types-rights-signals", "objects.handle-lifetime", "ipc.channel", "ipc.port",
-      "ipc.ring",
+      "ipc.ring", "ipc.call", "ipc.cancel", "ipc.peer-death",
     ],
     requirements: [.qemu]),
   HostSuiteEntry(

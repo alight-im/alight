@@ -4,7 +4,7 @@ import Testing
 
 // Central section 34 IPC conformance pins for implemented channel/ring
 // primitives. Passing these host tests is component evidence only; the
-// ipc.channel and ipc.ring acceptance keys still require on-target execution.
+// ipc.* acceptance keys still require on-target execution.
 
 @Test func ringWireFormatOffsetsAreSpecExact() {
   #expect(RingFormat.magic == 0x474e_5254)
