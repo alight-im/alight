@@ -159,8 +159,11 @@ public enum TvmmExitAction: Equatable, Sendable {
   /// The stopped vCPU was completed successfully and may be entered again.
   case resume
   /// The guest executed wait-for-interrupt with nothing pending. The outer
-  /// event loop owns blocking and must re-enter only after an interrupt or an
-  /// explicit cancellation; re-entering immediately would spin.
+  /// loop decides whether the machine is still running; if it is, it enters
+  /// the vCPU again and the kernel holds that entry until its interrupt
+  /// controller has something for the guest or an exit is requested. The
+  /// interrupts and timers are the kernel's (section 23.4), so only it
+  /// knows when the wait is over.
   case park
   /// CPU_OFF committed. The backend has already quiesced this vCPU.
   case stoppedCpu(Int)

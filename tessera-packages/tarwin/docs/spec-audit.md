@@ -440,6 +440,10 @@ The goals are measured by section 34.2; see §34.
 
 - §23.3: calls `tarwin-hv/Sources/TarwinHVCalls/MachineCalls.swift:53`; all
   ten exit kinds `tarwin-hv/Sources/TarwinHV/Guest.swift:150`.
+  A vCPU stopped at a wait exit is re-entered only when its controller has
+  an interrupt; `run` sleeps meanwhile (`Guest.swift`
+  `begin(_:interruptPending:)`, `Native.swift` `runIdleAwareCpu`, HV-023).
+  No architecture run path calls it yet: the probes still use `runCpu`.
 - §23.4: posted interrupts `X64Interrupts.swift:1`; Intel VMX
   `VMXControls.swift:18`. §23.5: `Assignment.swift:16`.
   Nested page tables for NPT `GuestRadixTables.swift:4`.
