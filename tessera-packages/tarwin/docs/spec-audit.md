@@ -1732,9 +1732,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `libtessera/Tests/LibTesseraNativeTests` runs it against the kernel's
   `dispatchCall` and call providers on the host for all three instruction
   sets.
-- Gaps: no LibTessera call has reached the kernel on a target through this
-  surface (the only user-process calls on a target are those of
-  `tarwin-syscall/tests/UserTrapProbe`, see §10). Rows whose kernel
+- On a target: `libtessera/Tests/TargetProbe/run.sh` runs an unprivileged
+  process under QEMU on aarch64, x64 and rv64 whose calls go through
+  `LibTessera<NativeHardwareGate>` and LibTessera's generated gate into the
+  trap decoders, `dispatchCall` and the handle, log, time and
+  system-information providers (LT-018). That covers the register path, the
+  argument-block path, records written to and read from process memory,
+  typed errors and the §10.1 origin check.
+  `libtessera/Tests/check-embedded.sh` compiles the whole surface for the
+  native gate as Embedded Swift with allocation forbidden on the three
+  kernel targets (LT-017).
+- Gaps: on a target only the calls of the target probe have been made
+  through this surface; every other row has been exercised on the host
+  only. Rows whose kernel
   mechanism is a system service ("The System channel", "Grants and
   presence", "Namespace" service side) have the client methods only; the
   Launcher, Namespace and Presence services do not exist.

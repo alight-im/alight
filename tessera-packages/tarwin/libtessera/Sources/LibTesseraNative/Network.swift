@@ -151,7 +151,7 @@ public struct Datagram: Sendable {
 
 extension LibTessera {
   public mutating func endpointCreate(
-    family: AddressFamily, protocol proto: NetProtocol, options: EndpointOptions = []
+    family: AddressFamily, protocol proto: NetProtocol, options: EndpointOptions = EndpointOptions(rawValue: 0)
   ) throws(TesseraError) -> Handle {
     // Dual-stack is a property of IPv6 endpoints only.
     guard !options.contains(.dualStack) || family == .ipv6 else {
@@ -203,7 +203,7 @@ extension LibTessera {
 
   /// result0 = bytes sent. Buffers must stay valid until the completion.
   public mutating func endpointSend(
-    _ endpoint: Handle, buffers: UnsafeBufferPointer<Buffer>, flags: SendFlags = [],
+    _ endpoint: Handle, buffers: UnsafeBufferPointer<Buffer>, flags: SendFlags = SendFlags(rawValue: 0),
     port: Handle, key: UInt64
   ) throws(TesseraError) {
     guard !buffers.isEmpty else { throw TesseraError(.invalidArgument) }
@@ -214,7 +214,7 @@ extension LibTessera {
 
   /// result0 = bytes received; 0 on a stream means the peer finished.
   public mutating func endpointReceive(
-    _ endpoint: Handle, buffers: UnsafeBufferPointer<Buffer>, flags: ReceiveFlags = [],
+    _ endpoint: Handle, buffers: UnsafeBufferPointer<Buffer>, flags: ReceiveFlags = ReceiveFlags(rawValue: 0),
     port: Handle, key: UInt64
   ) throws(TesseraError) {
     guard !buffers.isEmpty else { throw TesseraError(.invalidArgument) }
@@ -225,7 +225,7 @@ extension LibTessera {
 
   public mutating func endpointSendTo(
     _ endpoint: Handle, buffers: UnsafeBufferPointer<Buffer>, address destination: NetAddress,
-    flags: SendFlags = [], port: Handle, key: UInt64
+    flags: SendFlags = SendFlags(rawValue: 0), port: Handle, key: UInt64
   ) throws(TesseraError) {
     guard !buffers.isEmpty else { throw TesseraError(.invalidArgument) }
     var copy = destination
@@ -246,7 +246,7 @@ extension LibTessera {
   /// `source` receives the sender's address at completion.
   public mutating func endpointReceiveFrom(
     _ endpoint: Handle, buffers: UnsafeBufferPointer<Buffer>,
-    source: UnsafeMutablePointer<NetAddress>, flags: ReceiveFlags = [], port: Handle, key: UInt64
+    source: UnsafeMutablePointer<NetAddress>, flags: ReceiveFlags = ReceiveFlags(rawValue: 0), port: Handle, key: UInt64
   ) throws(TesseraError) {
     guard !buffers.isEmpty else { throw TesseraError(.invalidArgument) }
     _ = try callWide(
@@ -259,7 +259,7 @@ extension LibTessera {
 
   /// Sends a batch of datagrams in one entry; result0 = messages sent.
   public mutating func endpointSendMany(
-    _ endpoint: Handle, messages: UnsafeMutableBufferPointer<Datagram>, flags: SendFlags = [],
+    _ endpoint: Handle, messages: UnsafeMutableBufferPointer<Datagram>, flags: SendFlags = SendFlags(rawValue: 0),
     port: Handle, key: UInt64
   ) throws(TesseraError) {
     guard !messages.isEmpty else { throw TesseraError(.invalidArgument) }
@@ -270,7 +270,7 @@ extension LibTessera {
 
   public mutating func endpointReceiveMany(
     _ endpoint: Handle, messages: UnsafeMutableBufferPointer<Datagram>,
-    flags: ReceiveFlags = [], port: Handle, key: UInt64
+    flags: ReceiveFlags = ReceiveFlags(rawValue: 0), port: Handle, key: UInt64
   ) throws(TesseraError) {
     guard !messages.isEmpty else { throw TesseraError(.invalidArgument) }
     _ = try call(

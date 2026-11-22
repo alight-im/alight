@@ -32,9 +32,10 @@ public struct Rights: OptionSet, Sendable {
   /// "The same rights as the source"; valid only where a call says so.
   public static let same = Rights(rawValue: .max)
   /// The rights an object gets when the calling process creates it.
-  public static let defaults: Rights = [
-    .duplicate, .transfer, .read, .write, .signal, .wait, .inspect, .manage, .setProperty,
-  ]
+  public static let defaults = Rights(
+    rawValue: Rights.duplicate.rawValue | Rights.transfer.rawValue | Rights.read.rawValue
+      | Rights.write.rawValue | Rights.signal.rawValue | Rights.wait.rawValue
+      | Rights.inspect.rawValue | Rights.manage.rawValue | Rights.setProperty.rawValue)
 }
 
 /// LibTessera.md section 3.4.

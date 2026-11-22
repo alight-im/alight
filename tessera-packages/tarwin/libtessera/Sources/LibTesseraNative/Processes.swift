@@ -57,7 +57,7 @@ public struct StartupEntry: Sendable {
 public struct LaunchOptions: Sendable {
   /// Memory object holding the encoded `LaunchInfo`, or invalid for none.
   public var arguments: Handle = .invalid
-  public var flags: LaunchFlags = []
+  public var flags = LaunchFlags(rawValue: 0)
   /// Job to place the child in; invalid selects the caller's job.
   public var job: Handle = .invalid
   /// Zero selects the default stack size.
@@ -115,7 +115,7 @@ public struct JobPolicy: Equatable, Sendable {
   public var memoryLimit: UInt64 = 0
   public var cpuShare: UInt32 = 0
   public var maxQos: UInt32 = 0
-  public var flags: Flags = []
+  public var flags = Flags(rawValue: 0)
   public static let byteCount = 64
   public init() {}
   func encode(into b: UnsafeMutableRawBufferPointer) {
@@ -165,9 +165,10 @@ extension LibTessera {
       throw TesseraError(.invalidArgument)
     }
     let entryBytes = max(initialHandles.count, 1) * StartupEntry.byteCount
-    try withRecord(LaunchOptions.byteCount + entryBytes) { (bytes) throws(TesseraError) in
+    try withLaunchRecord(LaunchOptions.byteCount + entryBytes) { (bytes) throws(TesseraError) in
       let entries = UnsafeMutableRawBufferPointer(rebasing: bytes[LaunchOptions.byteCount...])
-      for (i, entry) in initialHandles.enumerated() {
+      for i in 0..<initialHandles.count {
+        let entry = initialHandles[i]
         Wire.put(entry.tag.rawValue, entries, i * 16)
         Wire.put(entry.rights, entries, i * 16 + 4)
         Wire.put(entry.handle.raw, entries, i * 16 + 8)

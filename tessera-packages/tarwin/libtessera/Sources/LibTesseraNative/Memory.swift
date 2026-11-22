@@ -78,7 +78,7 @@ public struct MappingInfo: Equatable, Sendable {
 }
 
 extension LibTessera {
-  public mutating func memoryCreate(size: UInt64, options: MemoryOptions = [])
+  public mutating func memoryCreate(size: UInt64, options: MemoryOptions = MemoryOptions(rawValue: 0))
     throws(TesseraError) -> Handle
   {
     guard size != 0 else { throw TesseraError(.invalidArgument) }
@@ -117,9 +117,9 @@ extension LibTessera {
   /// (W^X), so the request cannot succeed.
   public mutating func memoryMap(
     _ source: Handle, offset: UInt64, length: UInt64, protection: Protection,
-    options: MapOptions = [], hint: UInt64 = 0
+    options: MapOptions = MapOptions(rawValue: 0), hint: UInt64 = 0
   ) throws(TesseraError) -> UInt64 {
-    guard length != 0, !protection.isSuperset(of: [.write, .execute]) else {
+    guard length != 0, !protection.isSuperset(of: Protection.write.union(.execute)) else {
       throw TesseraError(.invalidArgument)
     }
     return try call(
@@ -135,7 +135,7 @@ extension LibTessera {
   public mutating func memoryProtect(base: UInt64, length: UInt64, protection: Protection)
     throws(TesseraError)
   {
-    guard !protection.isSuperset(of: [.write, .execute]) else {
+    guard !protection.isSuperset(of: Protection.write.union(.execute)) else {
       throw TesseraError(.invalidArgument)
     }
     _ = try call(TarwinCall.memoryProtect, base, length, UInt64(protection.rawValue))
