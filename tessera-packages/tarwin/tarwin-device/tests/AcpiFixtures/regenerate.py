@@ -123,6 +123,7 @@ def main():
         ("acpiParity32", source.replace('"DSDT", 2,', '"DSDT", 1,')),
         ("acpiMachine", machine),
         ("acpiLimits", open(os.path.join(here, "limits.asl")).read()),
+        ("acpiRouting", open(os.path.join(here, "routing.asl")).read()),
     ]
     for name, text in variants:
         names = re.findall(r"Method \((T\d\d\d)\)", text)

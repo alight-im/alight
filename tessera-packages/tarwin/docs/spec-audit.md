@@ -385,9 +385,10 @@ The goals are measured by section 34.2; see §34.
   `tarwin-device/Sources/TarwinDevice/HardwareRegistry.swift:42`. ACPI namespace
   enumeration by an AML interpreter checked against ACPICA
   `AcpiDevices.swift` (`devices`), `AcpiNamespace.swift` (`load`) (DV-085,
-  DV-086); device tree `FirmwareMmio.swift`. **Gap:** no composition yet
-  feeds the ACPI inventory into the registry on a booted machine, and
-  `_PRT` interrupt routing is not interpreted.
+  DV-086); PCI wired-interrupt routing from `_PRT` `AcpiRouting.swift`
+  (DV-090); device tree `FirmwareMmio.swift`. **Gap:** no composition yet
+  feeds the ACPI inventory and routing into the registry on a booted
+  machine; interrupt link devices are read, not programmed.
 - §19.2: write filter `PciConfigWriteFilter.swift:13`; power and reset
   `PowerReset.swift:6`; firmware calls `FirmwareCall.swift:6`.
 - §19.3: cache policies `kcore/Sources/KCore/CachePolicy.swift:7`.
