@@ -498,6 +498,11 @@ The goals are measured by section 34.2; see §34.
   `EnergyLedger.swift:6`. §34.1 Power suite: the cycle runner, the
   `SuspendPlatform` boundary and the `power.10000-cycles` counter record
   `SuspendCycleSuite.swift`.
+  The kernel side of `Power.read`, `WakeLock.acquire` and
+  `Power.scheduleWake` (authority, timeout policy, completions):
+  `PowerCalls.swift`.
+- Gap: no kernel composition implements `PowerCallHost`, so the power
+  system calls do not reach `PowerCallBackend` in a running kernel yet.
 - Gap: no suspend or wake on a target. No architecture or board implements
   `SuspendPlatform` yet, so the 10,000-cycle gate of §34.1 ran through the
   real admission and suspend path against a host platform only.
