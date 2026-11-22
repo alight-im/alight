@@ -181,6 +181,14 @@ The goals are measured by section 34.2; see §34.
   Gap: no build feeds it a compiler-emitted call graph.
 - §8.2: `kcore` has the listed pieces (`kcore/Sources/KCore/`: intrusive
   lists, trees, locks, atomics, per-CPU, checked arithmetic, allocator).
+  "Only the Embedded Swift core library is linked into the kernel": the
+  memory routines that library and compiled Swift call (`memcpy`, `memmove`,
+  `memset`, `memcmp`, `bcmp`) are the kernel's own on aarch64,
+  `tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/Memory.S` (decision
+  AR-045), run on QEMU with alignment checking on by
+  `tarwin-arch-aarch64/tests/MemoryRoutinesProbe/run.sh`. To do: x64 and rv64
+  have no such routines yet; the stage-0 build and three probes carry their
+  own Swift copies.
 - §8.4: per-CPU base `tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/Entry.S:65`;
   `kcore/Sources/KCore/PerCPU.swift`.
 
