@@ -1,0 +1,51 @@
+// swift-tools-version: 6.2
+import PackageDescription
+
+// LibTessera on Tarwin (Tarwin.md section 31): the typed user-facing surface
+// of the kernel. It sits on the train-generated call numbers and the word
+// transport of the native backend and adds every LibTessera domain.
+let package = Package(
+  name: "TarwinLibTessera",
+  platforms: [.macOS(.v26)],
+  products: [.library(name: "LibTesseraNative", targets: ["LibTesseraNative"])],
+  dependencies: [
+    .package(path: "../tarwin-syscall"),
+    .package(path: "../tarwin-time"),
+    .package(name: "TarwinProviders", path: "../tarwin-syscall/providers"),
+    .package(name: "TarwinRandom", path: "../tarwin-security/random"),
+    .package(name: "LibTesseraTarwin", path: "../../libtessera/app/Backend/Tarwin"),
+    .package(
+      name: "LibTesseraPortRings", path: "../../libtessera/app/Backend/Tarwin/ring-backend"),
+    .package(
+      name: "LibTesseraRandom", path: "../../libtessera/app/Backend/Tarwin/random-backend"),
+  ],
+  targets: [
+    .target(
+      name: "LibTesseraNative",
+      dependencies: [
+        .product(name: "TarwinABI", package: "tarwin-syscall"),
+        .product(name: "TarwinTime", package: "tarwin-time"),
+        .product(name: "TarwinRandomCore", package: "TarwinRandom"),
+        .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
+        .product(name: "LibTesseraPortRings", package: "LibTesseraPortRings"),
+        .product(name: "LibTesseraRandom", package: "LibTesseraRandom"),
+      ]),
+    .executableTarget(
+      name: "libtessera-bench",
+      dependencies: [
+        "LibTesseraNative",
+        .product(name: "TarwinABI", package: "tarwin-syscall"),
+        .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
+      ],
+      path: "Benchmarks/LibTesseraBench"),
+    .testTarget(
+      name: "LibTesseraNativeTests",
+      dependencies: [
+        "LibTesseraNative",
+        .product(name: "TarwinSyscall", package: "tarwin-syscall"),
+        .product(name: "TarwinKernelCalls", package: "TarwinProviders"),
+        .product(name: "TarwinRandomCore", package: "TarwinRandom"),
+        .product(name: "TarwinABI", package: "tarwin-syscall"),
+        .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
+      ]),
+  ])
