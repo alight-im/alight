@@ -93,3 +93,75 @@ guest_vectors:
     guest_vector 13
     guest_vector 14
     guest_vector 15
+
+    // Low-power idle and its wake sources, for the power cases. The guest
+    // keeps interrupts masked: WFI still returns when an enabled interrupt is
+    // pending at the interrupt controller, and the caller then acknowledges
+    // it through the CPU interface instead of taking an exception.
+    .section .text.idle, "ax"
+    .global guest_idle_wait
+guest_idle_wait:
+    wfi
+    ret
+    .global guest_counter
+guest_counter:
+    isb
+    mrs     x0, cntpct_el0
+    ret
+    .global guest_counter_frequency
+guest_counter_frequency:
+    mrs     x0, cntfrq_el0
+    ret
+    // The EL2 physical timer: compare value in x0, enabled and unmasked.
+    .global guest_wake_timer_set
+guest_wake_timer_set:
+    msr     cnthp_cval_el2, x0
+    mov     x9, #1
+    msr     cnthp_ctl_el2, x9
+    isb
+    ret
+    .global guest_wake_timer_off
+guest_wake_timer_off:
+    msr     cnthp_ctl_el2, xzr
+    isb
+    ret
+    // Bit 2 is the timer condition: enabled and the compare value reached.
+    .global guest_wake_timer_status
+guest_wake_timer_status:
+    mrs     x0, cnthp_ctl_el2
+    ret
+    // This processor's GICv3 CPU interface: system-register access, every
+    // priority admitted, group 1 delivered.
+    .global guest_interrupt_interface_enable
+guest_interrupt_interface_enable:
+    mrs     x9, S3_4_C12_C9_5       // ICC_SRE_EL2
+    orr     x9, x9, #0x1            // SRE
+    orr     x9, x9, #0x8            // Enable
+    msr     S3_4_C12_C9_5, x9
+    isb
+    mov     x9, #0xff
+    msr     S3_0_C4_C6_0, x9        // ICC_PMR_EL1
+    mov     x9, #1
+    msr     S3_0_C12_C12_7, x9      // ICC_IGRPEN1_EL1
+    isb
+    ret
+    // Acknowledge the highest-priority pending group 1 interrupt (1023 when
+    // none is pending), and end one.
+    .global guest_interrupt_take
+guest_interrupt_take:
+    mrs     x0, S3_0_C12_C12_0      // ICC_IAR1_EL1
+    ret
+    .global guest_interrupt_end
+guest_interrupt_end:
+    msr     S3_0_C12_C12_1, x0      // ICC_EOIR1_EL1
+    isb
+    ret
+    .global guest_interrupt_send
+guest_interrupt_send:
+    msr     S3_0_C12_C11_5, x0      // ICC_SGI1R_EL1
+    isb
+    ret
+    .global guest_processor_affinity
+guest_processor_affinity:
+    mrs     x0, mpidr_el1
+    ret

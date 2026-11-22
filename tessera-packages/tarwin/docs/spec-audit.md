@@ -692,9 +692,17 @@ The goals are measured by section 34.2; see §34.
   `PowerCallUserMemory` or routes the power call numbers to `PowerCalls`
   over a `PowerCallBridge`, so the power system calls do not run in a
   booted kernel yet.
-- Gap: no suspend or wake on a target. No architecture or board implements
-  `SuspendPlatform` yet, so the 10,000-cycle gate of §34.1 ran through the
-  real admission and suspend path against a host platform only.
+  On the three QEMU machines the conformance guest implements
+  `SuspendPlatform` (`conformance/guest/Sources/GuestCases/Power.swift`,
+  hardware in `conformance/guest/Sources/GuestPlatform/Idle.swift`) and
+  `conformance/check-power-guest.sh` runs the 10,000 cycles of §34.1 there:
+  secondaries parked in WFI/HLT and resumed by IPI, the boot processor idle
+  until its wake timer interrupt.
+- Gap: no suspend or wake on a reference device. No board implements
+  `SuspendPlatform`, so memory self-refresh, device power states, drain and
+  wake by device interrupt or network pattern have not run on hardware; the
+  emulated machines have a wake timer only. `power.wake` and `power.thermal`
+  have no on-target case.
 
 ### §27 Probes — Partial
 

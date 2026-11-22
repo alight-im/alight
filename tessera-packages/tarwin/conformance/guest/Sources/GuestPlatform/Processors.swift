@@ -14,6 +14,9 @@ private let finished = KernelAtomicUInt32(0)
 nonisolated(unsafe) private var wanted = 0
 nonisolated(unsafe) private var body: ((Int) -> Void)? = nil
 nonisolated(unsafe) private var started = false
+/// How the machine addresses each started processor, by actor index less one:
+/// the aarch64 affinity, the rv64 hart or the x64 local APIC identifier.
+nonisolated(unsafe) var startedProcessors: [UInt64] = []
 
 #if arch(arm64)
   @_silgen_name("guest_psci")
@@ -76,6 +79,7 @@ public func guestStartProcessors(bootProcessor: UInt) -> Int {
       if psci(0xc400_0003, affinity, entry, UInt64(top)) == 0,  // CPU_ON
         waitFor(online: UInt32(index &+ 1), spins: 200_000_000)
       {
+        startedProcessors.append(affinity)
         index &+= 1
       }
       processor &+= 1
@@ -90,6 +94,7 @@ public func guestStartProcessors(bootProcessor: UInt) -> Int {
         if sbi(UInt64(hart), entry, UInt64(top), 0, 0x48_534d) == 0,
           waitFor(online: UInt32(index &+ 1), spins: 200_000_000)
         {
+          startedProcessors.append(UInt64(hart))
           index &+= 1
         }
       }
@@ -146,7 +151,10 @@ public func guestStartProcessors(bootProcessor: UInt) -> Int {
           up = waitFor(online: UInt32(index &+ 1), spins: 50_000_000)
           attempt &+= 1
         }
-        if up { index &+= 1 }
+        if up {
+          startedProcessors.append(UInt64(processor))
+          index &+= 1
+        }
       }
       processor &+= 1
     }
@@ -163,10 +171,12 @@ public func guestStartProcessors(bootProcessor: UInt) -> Int {
 /// The actor loop of a started processor, entered from the entry stub.
 public func guestSecondary(_ index: UInt) -> Never {
   var seen = round.loadAcquire()
+  var idleReady = false
   _ = online.wrappingAddRelease(1)
   while true {
     let current = round.loadAcquire()
     if current == seen {
+      secondaryParkPoint(&idleReady)
       guestRelax()
       continue
     }

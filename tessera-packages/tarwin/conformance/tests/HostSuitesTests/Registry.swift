@@ -75,7 +75,7 @@ private func tarwinRoot() -> URL {
   }
   #expect(Set(scripts.map(\.id)) == [
     "platform.embedded-compile", "platform.entry-assembly", "integration.qemu-stage-two", "integration.qemu-storage",
-    "integration.qemu-metal-guest", "integration.qemu-limits-guest",
+    "integration.qemu-metal-guest", "integration.qemu-limits-guest", "integration.qemu-power-guest",
     "integration.qemu-objects-ipc-guest", "integration.qemu-scheduling-guest",
     "integration.qemu-allocator-guest", "integration.qemu-gpu-guest",
   ])
