@@ -26,7 +26,19 @@ private func header(_ r: borrowing RingRecord, used: Int) -> NetDirection? {
 /// every emitted segment except the last, and the device replicates the
 /// TCP/IP headers while rewriting sequence numbers, lengths and checksums.
 /// No other bits exist.
+///
+/// VLAN (bit 16) moves one 802.1Q tag out of the frame bytes and into the
+/// entry's `vlanTag` (the 16-bit tag control information: priority, drop
+/// eligibility and VLAN identifier). On transmit the device inserts that tag
+/// after the source address; on receive completion the driver reports the
+/// tag it removed. Without the bit the field is zero and any tag is in the
+/// frame bytes.
 public let netFrameOffloadMask: UInt32 = 0x1f
+public let netFrameOffloadVlan: UInt32 = 16
+
+public func netFrameVlanValid(_ offloads: UInt32, _ vlanTag: UInt16) -> Bool {
+  offloads & netFrameOffloadVlan != 0 || vlanTag == 0
+}
 
 public func netFrameOffloadsValid(_ offloads: UInt32, _ segmentSize: UInt32) -> Bool {
   guard offloads & ~netFrameOffloadMask == 0 else { return false }
@@ -60,10 +72,12 @@ public struct NetFrame: Equatable {
   /// Zero in both fields is the legacy contiguous-frame encoding and the only
   /// encoding a receive post uses.
   public let scatterList: UInt64, scatterVectors: UInt32
+  /// The 802.1Q tag the device inserts; meaningful only with the VLAN bit.
+  public let vlanTag: UInt16
   public init?(
     direction: NetDirection, queue: UInt32, id: UInt64, epoch: UInt64, iova: UInt64, bytes: UInt32,
     offloads: UInt32 = 0, segmentSize: UInt32 = 0, scatterList: UInt64 = 0,
-    scatterVectors: UInt32 = 0
+    scatterVectors: UInt32 = 0, vlanTag: UInt16 = 0
   ) {
     let scatterBytes = UInt64(scatterVectors) * 16
     let scatterValid =
@@ -72,10 +86,12 @@ public struct NetFrame: Equatable {
       : scatterList != 0 && scatterList % 8 == 0 && scatterVectors <= 65_536
         && scatterBytes - 1 <= UInt64.max - scatterList
     guard id != 0, epoch != 0, bytes >= 14, bytes <= 65553, UInt64(bytes) - 1 <= .max - iova,
-      netFrameOffloadsValid(offloads, segmentSize), scatterValid
+      netFrameOffloadsValid(offloads, segmentSize), scatterValid,
+      netFrameVlanValid(offloads, vlanTag)
     else {
       return nil
     }
+    self.vlanTag = vlanTag
     self.direction = direction
     self.queue = queue
     self.id = id
@@ -88,11 +104,12 @@ public struct NetFrame: Equatable {
     self.scatterVectors = scatterVectors
   }
   public init?(record r: borrowing RingRecord) {
-    guard let d = header(r, used: 14) else { return nil }
+    guard let d = header(r, used: 15), r.words[14] <= 0xffff else { return nil }
     self.init(
       direction: d, queue: r.words[1], id: get(r, 2), epoch: get(r, 4), iova: get(r, 6),
       bytes: r.words[8], offloads: r.words[9], segmentSize: r.words[10],
-      scatterList: get(r, 11), scatterVectors: r.words[13])
+      scatterList: get(r, 11), scatterVectors: r.words[13],
+      vlanTag: UInt16(r.words[14]))
   }
   public func record() -> RingRecord {
     var r = RingRecord()
@@ -106,6 +123,7 @@ public struct NetFrame: Equatable {
     r.words[10] = segmentSize
     put(&r, 11, scatterList)
     r.words[13] = scatterVectors
+    r.words[14] = UInt32(vlanTag)
     return r
   }
 }
@@ -114,13 +132,16 @@ public struct NetFrameDone: Equatable {
   /// What the driver reports doing with the frame: checksum validation,
   /// coalescing or segmentation applied. Same bit meanings as NetFrame.
   public let offloads: UInt32, segmentSize: UInt32
+  /// The 802.1Q tag the driver removed; meaningful only with the VLAN bit.
+  public let vlanTag: UInt16
   public init?(
     direction: NetDirection, queue: UInt32, id: UInt64, epoch: UInt64, bytes: UInt32,
-    offloads: UInt32 = 0, segmentSize: UInt32 = 0
+    offloads: UInt32 = 0, segmentSize: UInt32 = 0, vlanTag: UInt16 = 0
   ) {
     guard id != 0, epoch != 0, (14...65553).contains(bytes),
-      netFrameOffloadsValid(offloads, segmentSize)
+      netFrameOffloadsValid(offloads, segmentSize), netFrameVlanValid(offloads, vlanTag)
     else { return nil }
+    self.vlanTag = vlanTag
     self.direction = direction
     self.queue = queue
     self.id = id
@@ -130,10 +151,10 @@ public struct NetFrameDone: Equatable {
     self.segmentSize = segmentSize
   }
   public init?(record r: borrowing RingRecord) {
-    guard let d = header(r, used: 9) else { return nil }
+    guard let d = header(r, used: 10), r.words[9] <= 0xffff else { return nil }
     self.init(
       direction: d, queue: r.words[1], id: get(r, 2), epoch: get(r, 4), bytes: r.words[6],
-      offloads: r.words[7], segmentSize: r.words[8])
+      offloads: r.words[7], segmentSize: r.words[8], vlanTag: UInt16(r.words[9]))
   }
   public func record() -> RingRecord {
     var r = RingRecord()
@@ -144,6 +165,7 @@ public struct NetFrameDone: Equatable {
     r.words[6] = bytes
     r.words[7] = offloads
     r.words[8] = segmentSize
+    r.words[9] = UInt32(vlanTag)
     return r
   }
 }

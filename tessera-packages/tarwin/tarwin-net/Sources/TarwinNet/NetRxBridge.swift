@@ -105,11 +105,25 @@ public final class NetRxBridge {
     queue: Int, id: UInt64, sync: (UInt64) -> Bool,
     consume: (UInt64, UInt64, UInt32, UInt32, UInt32) -> Void
   ) -> Bool {
-    guard let box = box(queue) else { return false }
-    return box.queue.deliver(id: id, sync: sync) { pin, iova, bytes, offloads, segmentSize in
-      pinOwners.removeValue(forKey: pin)
+    deliver(queue: queue, id: id, sync: sync) { pin, iova, bytes, offloads, segmentSize, _ in
       consume(pin, iova, bytes, offloads, segmentSize)
     }
+  }
+
+  /// As `deliver(queue:id:sync:consume:)`, with the 802.1Q tag the driver
+  /// reported removing as the last argument (zero without the VLAN bit).
+  @discardableResult
+  public func deliver(
+    queue: Int, id: UInt64, sync: (UInt64) -> Bool,
+    consumeTagged consume: (UInt64, UInt64, UInt32, UInt32, UInt32, UInt16) -> Void
+  ) -> Bool {
+    guard let box = box(queue) else { return false }
+    return box.queue.deliver(
+      id: id, sync: sync,
+      consumeTagged: { pin, iova, bytes, offloads, segmentSize, vlanTag in
+        pinOwners.removeValue(forKey: pin)
+        consume(pin, iova, bytes, offloads, segmentSize, vlanTag)
+      })
   }
 
   /// Stop every queue before driver teardown or restart.
