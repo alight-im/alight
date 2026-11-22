@@ -372,10 +372,11 @@ The goals are measured by section 34.2; see §34.
 - §19.4: random IOVA and invalidation before reuse
   `tarwin-device/Sources/TarwinDevice/Dma.swift:9`; peer DMA `PeerDma.swift:15`;
   Intel VT-d tables. SMMUv3 `Smmuv3.swift`, RISC-V IOMMU `RiscvIommu.swift`,
-  AMD-Vi `AmdVi.swift` and `Ivrs.swift` (DV-088). **Gap:** AMD-Vi uses
-  version 1 host tables only: the v2 tables section 5 requires of the
-  hardware, and the PASID process contexts of item 5 that need them, are
-  not implemented, nor is interrupt remapping.
+  AMD-Vi `AmdVi.swift` and `Ivrs.swift` (DV-088), with v2 tables and
+  PASID process contexts in `AmdViShared.swift` (DV-089). **Gap:** no
+  backend services device page requests (PRI), so a shared process page
+  must be pinned; AMD-Vi interrupt remapping is not implemented; the
+  AMD-Vi bit layouts are unverified against hardware.
 - §19.5: see §37 A.4. §19.6: backoff
   `tarwin-device/Sources/TarwinDeviceKit/RestartBudget.swift:20`; replay
   `tarwin-block/Sources/TarwinBlock/PortBlockQueue.swift:131`. Gap: the
