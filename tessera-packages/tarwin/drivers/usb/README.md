@@ -49,14 +49,32 @@ The controller and its event ring are untrusted: an event that names a
 slot, endpoint or TRB the driver did not hand out is ignored, and every
 offset the capability registers give is checked against the register block.
 
-Not implemented: bulk streams, link power management and selective suspend.
+Power (DeviceKit.md 16). `suspend(slot:remoteWakeup:)` puts one device's
+link in U3: its queued transfers complete as `cancelled`, new ones are
+refused, and it is armed to wake itself when asked and able. A hub goes
+after everything below it and is armed whenever something below it is.
+`resume(slot:)` brings a device back; one that wakes itself is brought
+back by `service()`, which reports `wokeUp` (the hub first when the
+wakeup came through one). The class driver then asks for its transfers
+again (`UsbHIDDriver.resumed()`).
+
+For system sleep, `suspendController(wake:)` suspends every running
+device deepest first, arms the root ports for the wake events the policy
+names, stops the controller and has it save its state;
+`resumeController()` restores it, reports what left, arrived or woke
+while asleep, and resumes the devices it had suspended. A controller
+that did not keep its state is brought up from reset: every device is
+reported `detached` and the next `service()` enumerates the bus again.
+
+Not implemented: bulk streams and link power management (U1/U2, L1).
 
 ## UsbDeviceRing
 
 The `UsbDevice` family for class drivers in other processes. A driver
 shares an A.4 ring pair and a transfer region with the host;
 `UsbDeviceRingClient` writes request records (control, bulk or interrupt
-transfer, isochronous transfer, cancel, clear-halt, set-interface) naming
+transfer, isochronous transfer, cancel, clear-halt, set-interface, and
+suspend and resume for the session bound to the device itself) naming
 ranges of the region, and reads completion records. `UsbDeviceRingHost`
 holds the sessions of one controller. The driver's loop is
 

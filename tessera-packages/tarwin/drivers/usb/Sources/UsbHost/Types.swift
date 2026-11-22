@@ -86,6 +86,9 @@ public struct UsbDeviceInfo: Sendable {
 public enum UsbBusEvent: Sendable {
   case attached(UsbDeviceInfo)
   case detached(slot: UInt8)
+  /// A suspended device resumed itself by remote wakeup; it is running
+  /// again and its transfers have to be submitted afresh.
+  case wokeUp(slot: UInt8)
   /// Something is connected at this path that could not be brought up; it
   /// stays unpublished until it is unplugged.
   case refused(path: [UInt8], DriverError)

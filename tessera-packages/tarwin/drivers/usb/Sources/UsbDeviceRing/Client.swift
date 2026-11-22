@@ -74,6 +74,14 @@ public struct UsbDeviceRingClient: ~Copyable {
     send(.setInterface, endpoint: interface, tag: tag, count: UInt32(alternate))
   }
 
+  /// Suspends the device; `remoteWakeup` asks that it be armed to wake itself.
+  public mutating func suspend(remoteWakeup: Bool, tag: UInt64) -> RingStep {
+    send(.suspend, endpoint: 0, tag: tag, count: remoteWakeup ? 1 : 0)
+  }
+  public mutating func resume(tag: UInt64) -> RingStep {
+    send(.resume, endpoint: 0, tag: tag)
+  }
+
   /// The next completion. With none, `step` is the ring's reason: `.wait`
   /// when the host has published nothing more.
   public mutating func next() -> (completion: UsbRingCompletion?, step: RingStep) {
