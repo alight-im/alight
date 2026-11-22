@@ -753,17 +753,22 @@ The goals are measured by section 34.2; see §34.
   (`tarwin-trace/observe/Sources/TarwinObserve/Observer.swift`, OB-039) owns
   the hook directory and the trace rings, registers the six kernel-wide
   points and has one report function per §27.3 hook and §28.2 event.
-  **Gap:** no booted kernel image constructs it yet; the scheduler, block
-  and file sites are adapted, the system-call, page-fault, interrupt,
+  System calls: `dispatchCall` and the three architecture entries
+  (`tarwin-syscall/Sources/TarwinSyscall/Dispatch.swift`, EX-132) report
+  entry and exit to a `CallObserver`; `KernelCallObserver`
+  (`TarwinObserveSites/Sites.swift`, OB-042) forwards them to the calling
+  CPU's trace ring and the system-call hook points.
+  **Gap:** no booted kernel image constructs it yet; the scheduler,
+  system-call, block and file sites are adapted, the page-fault, interrupt,
   network, fence and audit paths do not call their report functions.
 - Network hook seams: `tarwin-net/Sources/TarwinNet/PacketFilter.swift`
   (packet filter, NET-026) and `EndpointFilter.swift` (endpoint filter,
   NET-034) take the handlers a `ProbeHookPoint` supplies; the composition
   that registers the points and passes `filterPacket`/`filterEndpoint` as
   those handlers is not built yet.
-- **Gap:** `tarwin-net`, `tarwin-syscall` and `tarwin-object` register no
-  `ProbeHookPoint`, so §27.3's other hook types do not fire in a kernel
-  path.
+- **Gap:** `tarwin-net` and `tarwin-object` register no
+  `ProbeHookPoint` and raise no event for one, so §27.3's packet and
+  endpoint filters and security audit do not fire in a kernel path.
 
 ### §28 Observability and debugging — Partial
 
@@ -782,7 +787,7 @@ The goals are measured by section 34.2; see §34.
   block and power events are adapted from their packages' own event types
   (`TarwinObserveSites/Sites.swift`).
 - **Gap:** no booted kernel image constructs the observer and maps the ring
-  regions into a trace service; the interrupt, system-call, page-fault,
+  regions into a trace service; the interrupt, page-fault,
   network and fence paths do not call their emit functions yet.
 
 ### §29 Updates and soft reboot — Gap

@@ -201,7 +201,7 @@ extension KernelObserver {
   /// and runs only for an attached probe.
   @inlinable @inline(__always)
   public borrowing func systemCallEntry(
-    cpu: UInt64, thread: UInt64, number: UInt16, argument: (UInt64) -> UInt64
+    cpu: UInt64, thread: UInt64, number: UInt32, argument: (UInt64) -> UInt64
   ) {
     _ = trace.emit(.syscall, cpu: cpu, at: { platform.monotonicNanos() }) {
       .systemCall(thread: thread, number: number, phase: .entry, status: 0)
@@ -211,19 +211,21 @@ extension KernelObserver {
     }
   }
 
-  /// `thread` is leaving call `number` with the reply's status, detail and
-  /// two result words.
+  /// `thread` is leaving call `number` with the reply's status word, detail
+  /// and two result words. The trace record carries the status word's error
+  /// code (its low 32 bits); a probe reads the whole word.
   @inlinable @inline(__always)
   public borrowing func systemCallExit(
-    cpu: UInt64, thread: UInt64, number: UInt16, argument: (UInt64) -> UInt64,
-    status: UInt32, detail: UInt64, first: UInt64, second: UInt64
+    cpu: UInt64, thread: UInt64, number: UInt32, argument: (UInt64) -> UInt64,
+    status: UInt64, detail: UInt64, first: UInt64, second: UInt64
   ) {
     _ = trace.emit(.syscall, cpu: cpu, at: { platform.monotonicNanos() }) {
-      .systemCall(thread: thread, number: number, phase: .exit, status: status)
+      .systemCall(
+        thread: thread, number: number, phase: .exit, status: UInt32(truncatingIfNeeded: status))
     }
     observe(systemCallExitPoint, cpu: cpu) {
       .systemCallExit(
-        number: UInt64(number), argument: argument, status: UInt64(status), detail: detail,
+        number: UInt64(number), argument: argument, status: status, detail: detail,
         first: first, second: second)
     }
   }

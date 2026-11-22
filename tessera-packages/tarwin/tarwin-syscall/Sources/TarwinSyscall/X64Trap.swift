@@ -18,16 +18,31 @@ public struct X64SyscallFrame {
 /// Dispatch one x64 `syscall`. Only rax, rdx, rsi and rdi carry results back;
 /// every other architectural register in the frame is preserved. rcx/r11 are
 /// already defined as clobbered by the instruction and are not result words.
-// Invariant: `scratch` is the entry's private kernel storage, handed on under
-// dispatchCall's contract.
+// Invariant: The buffers are handed on unchanged under the observed entry's
+// contract.
 public func dispatchX64Syscall<P: CallProvider>(
   frame: inout X64SyscallFrame, libraryCode: Range<UInt64>, userRange: Range<UInt64>,
   scratch: UnsafeMutableBufferPointer<UInt64>, provider: inout P
 ) -> X64SyscallOutcome {
+  var observer = NoCallObserver()
+  return unsafe dispatchX64Syscall(
+    frame: &frame, libraryCode: libraryCode, userRange: userRange, scratch: scratch,
+    provider: &provider, observer: &observer)
+}
+
+/// `dispatchX64Syscall` with the call reported to `observer` (`CallObserver`).
+// Invariant: `scratch` is the entry's private kernel storage, handed on under
+// dispatchCall's contract.
+@inlinable @inline(__always)
+public func dispatchX64Syscall<P: CallProvider, O: CallObserver>(
+  frame: inout X64SyscallFrame, libraryCode: Range<UInt64>, userRange: Range<UInt64>,
+  scratch: UnsafeMutableBufferPointer<UInt64>, provider: inout P, observer: inout O
+) -> X64SyscallOutcome {
   let arguments = CallRegisters(frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9)
   switch unsafe dispatchCall(
     isa: .x64, savedPC: frame.rcx, libraryCode: libraryCode, userRange: userRange,
-    number: frame.rax, registers: arguments, scratch: scratch, provider: &provider)
+    number: frame.rax, registers: arguments, scratch: scratch, provider: &provider,
+    observer: &observer)
   {
   case .terminateBadOrigin: return .terminateBadOrigin
   case .stopCaller: return .stopCaller

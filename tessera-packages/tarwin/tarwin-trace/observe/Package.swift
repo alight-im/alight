@@ -5,7 +5,7 @@ import PackageDescription
 // event to the per-CPU trace rings (section 28.2) and to the probes attached
 // to that event's hook (section 27.3). `TarwinObserve` depends only on the
 // trace and probe packages; `TarwinObserveSites` adapts the event types the
-// scheduler, block, file-system and power packages already raise.
+// scheduler, system-call, block, file-system and power packages already raise.
 let package = Package(
   name: "TarwinObserve",
   platforms: [.macOS("26.0")],
@@ -17,6 +17,7 @@ let package = Package(
     .package(path: ".."),
     .package(path: "../../tarwin-probe"),
     .package(path: "../../tarwin-sched"),
+    .package(path: "../../tarwin-syscall"),
     .package(path: "../../tarwin-block"),
     .package(path: "../../tarwin-power"),
     .package(path: "../../trfs"),
@@ -35,6 +36,8 @@ let package = Package(
         .product(name: "TarwinTrace", package: "tarwin-trace"),
         .product(name: "TarwinProbe", package: "tarwin-probe"),
         .product(name: "TarwinSched", package: "tarwin-sched"),
+        .product(name: "TarwinABI", package: "tarwin-syscall"),
+        .product(name: "TarwinSyscall", package: "tarwin-syscall"),
         .product(name: "TarwinBlock", package: "tarwin-block"),
         .product(name: "TarwinBlockWire", package: "tarwin-block"),
         .product(name: "TarwinPower", package: "tarwin-power"),
@@ -56,6 +59,8 @@ let package = Package(
         .product(name: "TarwinTrace", package: "tarwin-trace"),
         .product(name: "TarwinProbe", package: "tarwin-probe"),
         .product(name: "TarwinSched", package: "tarwin-sched"),
+        .product(name: "TarwinABI", package: "tarwin-syscall"),
+        .product(name: "TarwinSyscall", package: "tarwin-syscall"),
         .product(name: "TarwinBlock", package: "tarwin-block"),
         .product(name: "TarwinBlockWire", package: "tarwin-block"),
         .product(name: "TarwinPower", package: "tarwin-power"),

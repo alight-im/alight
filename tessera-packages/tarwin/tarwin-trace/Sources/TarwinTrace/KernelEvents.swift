@@ -47,9 +47,10 @@ public enum KernelEvent: Equatable, Sendable {
   case wakeUp(thread: UInt64, wakerThread: UInt64)
   /// subject: interrupt number, value: phase.
   case interrupt(number: UInt64, phase: KernelEventPhase)
-  /// subject: thread. value: phase in bits 0-7, call number in bits 8-23,
-  /// status in bits 32-63. An entry has no status.
-  case systemCall(thread: UInt64, number: UInt16, phase: KernelEventPhase, status: UInt32)
+  /// subject: thread. value: phase in bits 0-7, call number in bits 8-31,
+  /// status in bits 32-63. An entry has no status. The number field holds
+  /// every train's numbering, the Tarwin-only calls above 0x10000 included.
+  case systemCall(thread: UInt64, number: UInt32, phase: KernelEventPhase, status: UInt32)
   /// subject: thread. value: the faulting page's address with the access in
   /// bits 0-1 and the user-mode flag in bit 2.
   case pageFault(thread: UInt64, page: UInt64, access: KernelFaultAccess, user: Bool)
@@ -69,6 +70,8 @@ public enum KernelEvent: Equatable, Sendable {
 
   public static let pageMask: UInt64 = 0xfff
   public static let packedFieldLimit: UInt64 = 1 << 48
+  /// System-call numbers are below this.
+  public static let callNumberLimit: UInt32 = 1 << 24
 
   /// A page-fault event for any faulting address: the trace records the page.
   @inlinable
@@ -108,7 +111,9 @@ public enum KernelEvent: Equatable, Sendable {
     case .interrupt(let number, let phase):
       (subject, value) = (number, UInt64(phase.rawValue))
     case .systemCall(let thread, let number, let phase, let status):
-      guard phase == .exit || status == 0 else { return nil }
+      guard phase == .exit || status == 0, number < KernelEvent.callNumberLimit else {
+        return nil
+      }
       subject = thread
       value = UInt64(phase.rawValue) | UInt64(number) << 8 | UInt64(status) << 32
     case .pageFault(let thread, let page, let access, let user):
@@ -148,13 +153,12 @@ public enum KernelEvent: Equatable, Sendable {
       guard value < 256, let phase = KernelEventPhase(rawValue: low) else { return nil }
       self = .interrupt(number: subject, phase: phase)
     case .syscall:
-      guard let phase = KernelEventPhase(rawValue: low), (value >> 24) & 0xff == 0 else {
-        return nil
-      }
+      guard let phase = KernelEventPhase(rawValue: low) else { return nil }
       let status = UInt32(truncatingIfNeeded: value >> 32)
       guard phase == .exit || status == 0 else { return nil }
       self = .systemCall(
-        thread: subject, number: UInt16(truncatingIfNeeded: value >> 8), phase: phase,
+        thread: subject, number: UInt32(truncatingIfNeeded: value >> 8) & (KernelEvent.callNumberLimit - 1),
+        phase: phase,
         status: status)
     case .fault:
       guard let access = KernelFaultAccess(rawValue: low & 3), value & 0xff8 == 0 else {
