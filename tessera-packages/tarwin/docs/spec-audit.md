@@ -321,10 +321,15 @@ The goals are measured by section 34.2; see §34.
 - §22.1: `tarwin-gpu/Sources/TarwinGPU/Memory.swift:40`. §22.2:
   `FenceObject.swift:12`. §22.3: `Doorbell.swift:2`,
   `tarwin-device/Sources/TarwinDevice/DoorbellCall.swift`.
-- Gap: §22.4 ("Fence waits propagate the waiter's QoS to the driver's
-  completion handling threads"): `tarwin-gpu` carries no quality-of-service
-  value; wait propagation exists only inside the scheduler
-  (`tarwin-sched/Sources/TarwinSched/WaitPropagation.swift`).
+- §22.4: fence waits carry the waiter's priority into a per-timeline heap
+  and donate the maximum to the driver's completion threads
+  (`Timeline.swift`, `FenceObject.swift`); presentation deadlines become
+  work-interval deadlines (`Presentation.swift`). Ember.md contract pieces
+  the kernel side owns: output protection (`OutputProtection.swift`),
+  program admission (`Program.swift`), recovery and epochs
+  (`Recovery.swift`).
+- Gap: the donation and deadline paths run against a host scheduler
+  observer, not blocked kernel threads on a target.
 - Evidence on a target: a mock VM only (coverage.md).
 
 ### §23 The hypervisor — Partial
