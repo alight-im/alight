@@ -1155,8 +1155,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   with remote wakeup, a hub only after everything below it, and `:267`
   (`suspendController(wake:)`) puts the controller to sleep with its root
   ports armed and brings it back, from reset when it lost its state
-  (`tests/UsbHostTests/PowerTests.swift`, on QEMU's xHCI model). Gap:
-  nothing outside the package calls either (see §26.3).
+  (`tests/UsbHostTests/PowerTests.swift`, on QEMU's xHCI model).
+  `XHCIHostDriver` calls both, from the `UsbHost` family and from the
+  driver's `suspend` and `resume` (next entry). Gap: no system sleep
+  sequence calls the driver's `suspend` yet (see §26.3).
 - DeviceKit `Driver` conformers (DeviceKit.md section 8.2), at 2467: no
   driver in the tree conformed to `Driver` or took a `DriverContext`. The
   clocks now do: `drivers/rtc/Sources/RealTimeClockDriver/Driver.swift`
@@ -1170,10 +1172,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   family (`drivers/input/Sources/HIDInput/Family.swift`) on it, takes both
   ports' interrupts, and maps suspend and resume onto the controller's
   wake arming (`tests/PS2InputTests/DriverTests.swift`, on QEMU's 8042).
-  Gap: `ClockSlot` and `PS2DriverEnvironment`, which resolve the slot
-  handle, have no conformer outside the tests, because the driver runtime
-  that would supply them does not exist; the USB and platform packages
-  are still libraries without a `Driver`.
+  So does the xHCI controller:
+  `drivers/usb/Sources/UsbHostDriver/Driver.swift` (`XHCIHostDriver`,
+  decision PD-029) publishes device and interface nodes as the bus
+  changes, registers `UsbHost`, `UsbDevice` and (for HID interfaces)
+  `Input`, and maps `suspend` and `resume` onto `suspendController` and
+  `resumeController`
+  (`tests/UsbHostTests/DriverTests.swift`, on QEMU's xHCI).
+  Gap: `ClockSlot`, `PS2DriverEnvironment` and `UsbHostEnvironment`, which
+  resolve the slot handle, have no conformer outside the tests, because
+  the driver runtime that would supply them does not exist; the platform
+  package is still a library without a `Driver`. DeviceKit's match forms
+  compare a whole property, so a manifest entry cannot match one string of
+  a multi-string `dt.compatible`; the drivers' `probe` accepts such nodes
+  but the manager would never offer them (`tarwin-device`'s
+  `MatchForm.matches`, not this area's).
 
 ### §20 Storage — Partial
 

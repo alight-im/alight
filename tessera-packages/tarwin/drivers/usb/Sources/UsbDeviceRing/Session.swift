@@ -31,7 +31,8 @@ public struct UsbRingPump: Equatable, Sendable {
 /// them against the session's authority and the transfer region, hands
 /// them to the controller, and publishes the completions.
 public final class UsbDeviceRingSession {
-  let id: UInt16
+  /// The session's number at its host; the top sixteen bits of its tags.
+  public let id: UInt16
   public let device: UsbDeviceInfo
   public let scope: UsbRingScope
   private let controller: XHCIController
@@ -453,6 +454,21 @@ public final class UsbDeviceRingHost {
       session.wokeUp(&pump)
       touched[id] = pump
     }
+  }
+
+  /// Pumps every session `deliver` or `wokeUp` published something for
+  /// since it was last pumped, and no other: a driver serving many idle
+  /// sessions pays only for the ones with news.
+  public func pumpTouched() -> [(session: UInt16, pump: UsbRingPump)] {
+    var results: [(session: UInt16, pump: UsbRingPump)] = []
+    for id in Array(touched.keys) {
+      guard let session = sessions[id] else {
+        touched[id] = nil
+        continue
+      }
+      results.append((id, pump(session)))
+    }
+    return results
   }
 
   /// Pumps one session and reports what `deliver` published for it since
