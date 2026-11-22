@@ -338,11 +338,13 @@ The goals are measured by section 34.2; see §34.
   frames, not the depth of a call chain.
 - Gaps: §12.11 targets are unmeasured (no target run). The aarch64 probe
   prints wake-up latency, release jitter and switch cost in
-  instruction-counted emulator time at 16 ns an instruction (about 71 µs
-  from wake-up to running, 87 µs release jitter and 54 µs for a yield and
-  its timer reprogramming, in `-Osize` code); these are not the reference
-  device figures, and they say the wake and switch paths run thousands of
-  instructions, which the targets leave no room for. The boot path does
+  instruction-counted emulator time, 16 ns an instruction, so they are
+  instruction counts of `-Osize` code and not reference-device times:
+  about 4,400 instructions from the timer interrupt to the woken thread
+  running, 5,400 to a deadline release, and 3,400 for a yield, of which
+  about 1,400 are the scheduler's choice, 600 its next-event computation
+  (`competitorEventEnd` alone near 300) and the rest clock conversion and
+  timer programming. The boot path does
   not call `SchedulerCoreTopology.build` yet: it has to pass the required
   `coreScheduling` mitigation
   (`tarwin-security/Sources/TarwinSecurity/Hardening.swift:132`) and each
