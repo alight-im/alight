@@ -305,7 +305,10 @@ The goals are measured by section 34.2; see §34.
 - §20.1: operations `tarwin-block/Sources/TarwinBlockWire/Records.swift:7`.
   §20.2: `tarwin-block/Sources/TarwinBlock/Queue.swift:61`.
 - §20.3: `trfs/Sources/TRFS/EncryptedVolume.swift:86`, sector encryption
-  `XtsSector.swift`. §20.4: `trfs/Sources/TRFS/ScopedLookup.swift:17`,
+  `XtsSector.swift`; the kernel volume's path through scheduler and ring to
+  a driver that receives only ciphertext, with a power cut at every device
+  write, `trfs/Sources/TRFSBlock/BlockChannel.swift`,
+  `trfs/tests/TRFSBlockTests/BlockVolume.swift`. §20.4: `trfs/Sources/TRFS/ScopedLookup.swift:17`,
   `NodeCapabilities.swift:427`.
 - §20.5: wire operations, including extended attributes,
   `trfs/Sources/TarwinFsWire/Record.swift:6`, `:22`.
