@@ -89,10 +89,10 @@ public func chooseKernelStartupBase(
 /// The four separately randomized kernel ranges of one boot.
 public struct KernelStartupLayout: Equatable, Sendable {
   public let architecture: KernelImageArchitecture
-  public private(set) var directMapBase: UInt64 = 0
-  public private(set) var allocatorBase: UInt64 = 0
-  public private(set) var perCPUBase: UInt64 = 0
-  public private(set) var kernelStacksBase: UInt64 = 0
+  public let directMapBase: UInt64
+  public let allocatorBase: UInt64
+  public let perCPUBase: UInt64
+  public let kernelStacksBase: UInt64
   public let directMapBytes: UInt64
   public let allocatorBytes: UInt64
   public let perCPUBytes: UInt64
@@ -125,34 +125,37 @@ public struct KernelStartupLayout: Equatable, Sendable {
     architecture: KernelImageArchitecture, directMapBytes: UInt64, allocatorBytes: UInt64,
     perCPUBytes: UInt64, kernelStacksBytes: UInt64, nextWord: () -> UInt64?
   ) {
+    guard
+      let directMap = Self.draw(architecture, .directMap, directMapBytes, nextWord),
+      let allocator = Self.draw(architecture, .allocator, allocatorBytes, nextWord),
+      let perCPU = Self.draw(architecture, .perCPU, perCPUBytes, nextWord),
+      let kernelStacks = Self.draw(architecture, .kernelStacks, kernelStacksBytes, nextWord)
+    else { return nil }
     self.architecture = architecture
     self.directMapBytes = directMapBytes
     self.allocatorBytes = allocatorBytes
     self.perCPUBytes = perCPUBytes
     self.kernelStacksBytes = kernelStacksBytes
-    for raw in 0..<KernelStartupRange.count {
-      guard let range = KernelStartupRange(rawValue: raw) else { return nil }
-      var chosen: UInt64 = 0
-      var placed = false
-      var attempts = 0
-      while !placed {
-        guard attempts < 8, let word = nextWord() else { return nil }
-        attempts += 1
-        switch chooseKernelStartupBase(architecture, range, bytes: bytes(range), word: word) {
-        case .base(let base):
-          chosen = base
-          placed = true
-        case .redraw: continue
-        case .unfit: return nil
-        }
-      }
-      switch range {
-      case .directMap: directMapBase = chosen
-      case .allocator: allocatorBase = chosen
-      case .perCPU: perCPUBase = chosen
-      case .kernelStacks: kernelStacksBase = chosen
+    directMapBase = directMap
+    allocatorBase = allocator
+    perCPUBase = perCPU
+    kernelStacksBase = kernelStacks
+  }
+
+  /// One range's base from its own words: at most eight, each used once.
+  private static func draw(
+    _ architecture: KernelImageArchitecture, _ range: KernelStartupRange, _ bytes: UInt64,
+    _ nextWord: () -> UInt64?
+  ) -> UInt64? {
+    for _ in 0..<8 {
+      guard let word = nextWord() else { return nil }
+      switch chooseKernelStartupBase(architecture, range, bytes: bytes, word: word) {
+      case .base(let base): return base
+      case .redraw: continue
+      case .unfit: return nil
       }
     }
+    return nil
   }
 
   /// The startup range containing `address`, if any.

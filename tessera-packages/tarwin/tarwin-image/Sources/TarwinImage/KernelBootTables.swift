@@ -18,12 +18,21 @@ public struct KernelTableFormat: Equatable, Sendable {
   /// Largest level, counted from the leaf (0 is one page), at which a leaf
   /// may be installed.
   public let largestLeafLevel: Int
+  /// Address bits resolved by the root table, which may be narrower than a
+  /// full table (one bit for a 48-bit address under a 16 KiB granule).
+  public let rootIndexBits: UInt64
 
-  public init?(pageShift: UInt64, indexBits: UInt64, levels: Int, largestLeafLevel: Int) {
+  public init?(
+    pageShift: UInt64, indexBits: UInt64, levels: Int, largestLeafLevel: Int,
+    rootIndexBits: UInt64? = nil
+  ) {
+    let rootBits = rootIndexBits ?? indexBits
     guard pageShift >= 12, pageShift <= 16, indexBits == pageShift - 3,
       levels >= 2, levels <= 5, largestLeafLevel >= 0, largestLeafLevel < levels - 1,
-      pageShift + indexBits * UInt64(levels) <= 64
+      rootBits >= 1, rootBits <= indexBits,
+      pageShift + indexBits * UInt64(levels - 1) + rootBits <= 64
     else { return nil }
+    self.rootIndexBits = rootBits
     self.pageShift = pageShift
     self.indexBits = indexBits
     self.levels = levels
@@ -38,7 +47,8 @@ public struct KernelTableFormat: Equatable, Sendable {
 
   /// Index of `address` in the table at `level` from the leaf.
   public func index(_ address: UInt64, level: Int) -> Int {
-    Int((address >> (pageShift + indexBits * UInt64(level))) & ((1 << indexBits) - 1))
+    let bits = level == levels - 1 ? rootIndexBits : indexBits
+    return Int((address >> (pageShift + indexBits * UInt64(level))) & ((1 << bits) - 1))
   }
 }
 
@@ -83,6 +93,27 @@ public struct KernelBootTables<Encoding: KernelTableEncoding>: ~Copyable {
     self.physical = physical
     pageCount = storage.count / Int(page)
     for i in 0..<storage.count / 8 { self.storage[i] = 0 }
+  }
+
+  /// Continue with a pool an earlier builder filled: `usedPages` of it hold
+  /// live tables, which are left untouched. This is how the kernel carries
+  /// its tables from its physical placement to its virtual base, where the
+  /// same pool is reached through a different `storage` address.
+  @unsafe public init?(
+    encoding: Encoding, adopting storage: UnsafeMutableRawBufferPointer, physical: UInt64,
+    usedPages: Int
+  ) {
+    let page = encoding.format.pageBytes
+    guard let base = storage.baseAddress, physical != 0, physical & (page - 1) == 0,
+      UInt64(storage.count) >= page, UInt64(storage.count) & (page - 1) == 0,
+      UInt(bitPattern: base) & 7 == 0, physical <= UInt64.max - UInt64(storage.count),
+      usedPages >= 0, usedPages <= storage.count / Int(page)
+    else { return nil }
+    self.encoding = encoding
+    self.storage = base.bindMemory(to: UInt64.self, capacity: storage.count / 8)
+    self.physical = physical
+    pageCount = storage.count / Int(page)
+    self.usedPages = usedPages
   }
 
   private func words(_ table: UInt64) -> UnsafeMutablePointer<UInt64>? {
@@ -168,8 +199,9 @@ public struct KernelBootTables<Encoding: KernelTableEncoding>: ~Copyable {
   /// lets the instruction after enabling translation still execute).
   public mutating func mapImage(root: UInt64, _ image: KernelImageMap, identity: Bool) -> Bool {
     for i in 0..<KernelImageMap.mappingCount {
-      guard let segment = image.mapping(i) else { return false }
-      if segment.bytes == 0 { continue }
+      // An image without one class (no relocated read-only data, say) has
+      // no mapping for it.
+      guard let segment = image.mapping(i) else { continue }
       guard
         map(
           root: root, virtual: identity ? segment.physicalAddress : segment.virtualAddress,
@@ -180,12 +212,17 @@ public struct KernelBootTables<Encoding: KernelTableEncoding>: ~Copyable {
     return true
   }
 
-  /// Remove the root entry covering `virtual`; used to drop the transition
-  /// window once the kernel runs at its virtual base. The caller invalidates
-  /// the stale translations.
-  public mutating func clearRoot(_ root: UInt64, covering virtual: UInt64) -> Bool {
-    guard let slots = words(root) else { return false }
-    slots[encoding.format.index(virtual, level: encoding.format.levels - 1)] = 0
+  /// Remove every root entry covering `bytes` at `virtual`; used to drop the
+  /// transition window once the kernel runs at its virtual base. The caller
+  /// invalidates the stale translations.
+  public mutating func clearRoot(_ root: UInt64, covering virtual: UInt64, bytes: UInt64) -> Bool {
+    let top = encoding.format.levels - 1
+    guard bytes != 0, virtual <= UInt64.max - (bytes - 1), let slots = words(root)
+    else { return false }
+    let first = encoding.format.index(virtual, level: top)
+    let last = encoding.format.index(virtual + (bytes - 1), level: top)
+    guard first <= last else { return false }
+    for index in first...last { slots[index] = 0 }
     return true
   }
 
