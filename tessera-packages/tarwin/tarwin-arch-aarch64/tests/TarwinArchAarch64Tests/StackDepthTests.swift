@@ -75,6 +75,17 @@ private func bl(from: UInt64, to: UInt64) -> UInt32 {
     stackVerdict(functions: indirect, annotations: .init(), stackBytes: 32768)
       == .violations([.indirectCall(function: "i"), .indirectJump(function: "i")]))
 
+  // Calls into code that is no function of the image are charged the stack
+  // the annotation states for them.
+  let external = [function("e", at: 0x1000, [0xd100_43ff, 0xd63f_0260, 0x9100_43ff, 0xd65f_03c0])]
+  #expect(
+    stackVerdict(functions: external, annotations: .init(), stackBytes: 32768)
+      == .violations([.indirectCall(function: "e")]))
+  #expect(
+    stackVerdict(
+      functions: external, annotations: .init(text: "external e 48\n")!, stackBytes: 32768)
+      == .within(.init(maximumDepth: 64, deepest: "e", functionCount: 1, edgeCount: 0)))
+
   let outside = [function("o", at: 0x1000, [bl(from: 0x1000, to: 0x9000)])]
   #expect(
     stackVerdict(functions: outside, annotations: .init(), stackBytes: 32768)
@@ -107,6 +118,8 @@ private func bl(from: UInt64, to: UInt64) -> UInt32 {
   #expect(StackAnnotations(text: "activations a 0\n") == nil)
   #expect(StackAnnotations(text: "calls a\n") == nil)
   #expect(StackAnnotations(text: "exempt a\n") == nil)
+  #expect(StackAnnotations(text: "external a\n") == nil)
+  #expect(StackAnnotations(text: "external a 8\nexternal a 8\n") == nil)
 }
 
 @Test func stackImageRejectsWhatIsNotAnAarch64Image() {

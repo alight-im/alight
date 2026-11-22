@@ -199,7 +199,13 @@ The goals are measured by section 34.2; see §34.
 - §8.1 rule 5 and §8.3 ("The build computes the maximum stack depth of every
   path from the call graph and fails if any exceeds 80% of its stack
   (`TARWIN-K0002`)"): the analysis is `kcore/Sources/KCore/StackAnalysis.swift:11`.
-  Gap: no build feeds it a compiler-emitted call graph.
+  Each architecture's `tarwin-stack-depth-*` tool builds its input from the
+  linked image (decisions AA-041, AX-040, AR-043). On aarch64
+  `tarwin-arch-aarch64/tests/check-stack-depth.sh` holds an image of compiled
+  Swift to the budget: the live-translation probe, which is the architecture
+  package and kcore as Embedded Swift kernel objects linked in the upper half
+  with the entry assembly (decision AA-045).
+  Gap: no whole kernel image is linked yet, so no kernel build runs the check.
 - §8.2: `kcore` has the listed pieces (`kcore/Sources/KCore/`: intrusive
   lists, trees, locks, atomics, per-CPU, checked arithmetic, allocator).
   "Only the Embedded Swift core library is linked into the kernel": the
