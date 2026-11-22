@@ -384,3 +384,46 @@ for megabytes in [8, 256] {
   staging.deallocate()
   payload.deallocate()
 }
+
+// A boot-set partition: replacing and reading back cost per byte, not per
+// partition size.
+final class PartitionDisk: SectorMedia {
+  let blocks: UInt64
+  let bytes: UnsafeMutableRawBufferPointer
+  init(blocks: Int) {
+    self.blocks = UInt64(blocks)
+    bytes = .allocate(byteCount: blocks * 4096, alignment: 4096)
+    bytes.initializeMemory(as: UInt8.self, repeating: 0)
+  }
+  deinit { bytes.deallocate() }
+  func read(_ block: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool {
+    let start = Int(block) * 4096
+    into.copyMemory(from: UnsafeRawBufferPointer(rebasing: bytes[start..<(start + 4096)]))
+    return true
+  }
+  func write(_ block: UInt64, from: UnsafeRawBufferPointer) -> Bool {
+    UnsafeMutableRawBufferPointer(rebasing: bytes[(Int(block) * 4096)...]).copyMemory(from: from)
+    return true
+  }
+  func flush() -> Bool { true }
+}
+
+for megabytes in [4, 64] {
+  let size = megabytes << 20
+  let image = UnsafeMutableRawBufferPointer.allocate(byteCount: size, alignment: 4096)
+  for i in stride(from: 0, to: size, by: 8) {
+    image.storeBytes(of: UInt64(i) &* 0x9e37_79b9_7f4a_7c15, toByteOffset: i, as: UInt64.self)
+  }
+  let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: size, alignment: 4096)
+  // The partition is four times the boot set: the unused part costs nothing.
+  let disk = PartitionDisk(blocks: 4 * (size / 4096))
+  var store = SlotBootSetPartitions(a: disk, b: disk, scratch: scratch)!
+  measure("boot-set partition replace and read back \(megabytes) MiB", units: megabytes, unit: "MiB") {
+    precondition(store.write(UnsafeRawBufferPointer(image), slot: .b))
+    var read: UInt64 = 0
+    precondition(store.read(slot: .b) { read = UInt64($0.count); return true })
+    return read
+  }
+  scratch.deallocate()
+  image.deallocate()
+}
