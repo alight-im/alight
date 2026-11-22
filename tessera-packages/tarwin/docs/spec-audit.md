@@ -254,10 +254,15 @@ The goals are measured by section 34.2; see §34.
   `tarwin-sched/Sources/TarwinSched/CoreIsolation.swift:22` and apply
   "same job or idle" at selection (`BootstrapCPU.admitToCore`, TS-101);
   wake placement prefers a same-job core (`Placement.swift:38`).
-- Gaps: §12.11 targets are unmeasured (no target run). No kernel
-  composition yet attaches sibling queues to an isolated core from the
-  hardening flag (`tarwin-security/Sources/TarwinSecurity/Hardening.swift:108`)
-  and the firmware topology.
+  `tarwin-sched/Sources/TarwinSched/CoreTopology.swift:71` attaches the
+  sibling queues of every multithreaded core of a leaking model from the
+  firmware topology and the hardening decision, and settles one core per
+  scheduler operation (TS-102).
+- Gaps: §12.11 targets are unmeasured (no target run). The boot path does
+  not call `SchedulerCoreTopology.build` yet: it has to pass the required
+  `coreScheduling` mitigation
+  (`tarwin-security/Sources/TarwinSecurity/Hardening.swift:132`) and each
+  CPU's `vulnerableToSiblingLeak` to it.
 
 ### §13 Virtual memory — Mechanism
 

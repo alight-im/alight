@@ -222,6 +222,16 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// Whether this CPU is a hardware thread of an isolated core (§25.8).
   public var enforcesCoreIsolation: Bool { cpu.enforcesCoreIsolation }
 
+  /// Whether `attachIsolatedCore` would accept this queue on a free lane:
+  /// it is idle, belongs to no core and is outside any kernel
+  /// floating-point bracket.
+  public var canAttachIsolatedCore: Bool {
+    kernelFPDepth == 0 && cpu.canAttachIsolatedCore
+  }
+
+  /// Undo `attachIsolatedCore` on a queue that has stayed idle since.
+  mutating func detachIsolatedCore() { cpu.detachIsolatedCore() }
+
   /// Join an isolated core as hardware thread `lane` while idle.
   @unsafe public mutating func attachIsolatedCore(
     _ core: UnsafeMutablePointer<SchedulerIsolatedCore>, lane: Int
