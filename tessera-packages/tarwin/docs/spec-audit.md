@@ -642,8 +642,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `SMPIdlePullTests.testPullCostIsIndependentOfCPUCount`). The
   coordinator's reclassify, remove, deadline and work-interval operations
   take the thread's CPU from its owner and search no queue (TS-111,
-  `SMPResidentTests.testThreadMutationCostIsIndependentOfCPUCount`). Gap:
-  periodic balancing reads every CPU of the cluster it balances. §12.9: `PreemptionBudget.swift:17`; on
+  `SMPResidentTests.testThreadMutationCostIsIndependentOfCPUCount`).
+  Periodic balancing takes its donor and its destination from the board
+  too (TS-112, `SMPCoordinator.swift` `balanceCluster`,
+  `SMPPeriodicBalanceTests.testBalanceCostIsIndependentOfClusterSize`).
+  Gap: an idle pull or a balance that finds no thread it can move visits
+  every ready thread of each donor it tries. §12.9: `PreemptionBudget.swift:17`; on
   aarch64 the exception exit path moves a frame to the interrupted thread's
   kernel stack and runs thread work there (decision AA-046,
   `tarwin-arch-aarch64/tests/PreemptionProbe/run.sh` preempts kernel and

@@ -472,20 +472,11 @@ final class SMPCoordinatorTests: XCTestCase {
     },
     migrateMachineFrame: (UInt64, Int, Int) -> Bool = { _, _, _ in true }
   ) -> SchedulerBalanceOutcome {
-    var queues = [CpuRunQueue](
-      repeating: CpuRunQueue(cluster: 0, load: 0, online: false), count: fixture.count)
-    var offers = [CpuOffer](repeating: emptyOffer(), count: fixture.count)
-    return fixture.withCoordinator { coordinator in
+    fixture.withCoordinator { coordinator in
       environments.withUnsafeBufferPointer { environmentBuffer in
-        queues.withUnsafeMutableBufferPointer { queueBuffer in
-          offers.withUnsafeMutableBufferPointer { offerBuffer in
-            coordinator.balanceCluster(
-              cluster, now: 100, environments: environmentBuffer,
-              queueScratch: queueBuffer, offerScratch: offerBuffer, ledger: &ledger,
-              placement: placement,
-              migrateMachineFrame: migrateMachineFrame)
-          }
-        }
+        coordinator.balanceCluster(
+          cluster, now: 100, environments: environmentBuffer, ledger: &ledger,
+          placement: placement, migrateMachineFrame: migrateMachineFrame)
       }
     }
   }
@@ -1000,7 +991,7 @@ final class SMPCoordinatorTests: XCTestCase {
     threeClusterLedger { ledger in
       let outcome = balanceOutcome(
         fixture: fixture, cluster: 0, environments: fixture.environments(), ledger: &ledger)
-      XCTAssertEqual(outcome, .rejected(.noMigratableThread(cpu: 0)))
+      XCTAssertEqual(outcome, .rejected(.noBalancingCandidate))
       XCTAssertEqual(source.pointee.residence(of: 2), .ready)
       XCTAssertEqual(fixture.heart(1).pointee.residence(of: 2), .absent)
     }
