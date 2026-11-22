@@ -498,8 +498,12 @@ The goals are measured by section 34.2; see §34.
 
 - Every code is catalogued with its response
   (`conformance/Sources/Acceptance/DiagnosticDefinitions.swift`).
+- Run-time reporting of a code with its subject and detail through the
+  kernel log ring, including `TARWIN-D0002`'s cause:
+  `tarwin-trace/Sources/TarwinTrace/DiagnosticReport.swift`.
 - Gap: `TARWIN-K0001` and `TARWIN-K0003` are produced by nothing (see §8);
-  `TARWIN-D0001` to `-D0003` appear almost only in the catalogue.
+  `TARWIN-D0001` to `-D0003` appear almost only in the catalogue: the device
+  paths do not yet call the report.
 
 ### §36 Implementation plan — Partial
 
