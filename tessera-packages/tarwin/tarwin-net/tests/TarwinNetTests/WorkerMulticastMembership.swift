@@ -28,17 +28,17 @@ final class WorkerMulticastMembershipTests: XCTestCase {
         packets: 8, bytes: 4096, entitlements: all))
   }
 
-  /// IGMP type bytes of the IPv4 packets handed to the driver, and MLD type
-  /// bytes of the IPv6 ones.
-  private func drain(_ worker: NetWorker, at now: UInt64) -> (igmp: [[UInt8]], mld: [[UInt8]]) {
+  private typealias Wire = MembershipWire
+  private func joined(_ group: [UInt8]) -> [Wire.Record] { [Wire.Record(type: 4, group: group)] }
+  private func left(_ group: [UInt8]) -> [Wire.Record] { [Wire.Record(type: 3, group: group)] }
+
+  /// The IGMP packets handed to the driver, and the MLD ones.
+  private func drain(_ worker: NetWorker, at now: UInt64) -> (igmp: [Wire.Sent], mld: [Wire.Sent]) {
     worker.runPass(at: now)
-    var igmp: [[UInt8]] = [], mld: [[UInt8]] = []
+    var igmp: [Wire.Sent] = [], mld: [Wire.Sent] = []
     for egress in worker.drainDriver() {
-      let bytes = egress.bytes
-      if bytes.count >= 28, bytes[0] >> 4 == 4, bytes[9] == 2 { igmp.append(bytes) }
-      if bytes.count >= 64, bytes[0] >> 4 == 6, bytes[6] == 58, (130...132).contains(bytes[40]) {
-        mld.append(bytes)
-      }
+      guard let sent = Wire.read(egress.bytes) else { continue }
+      if sent.source.count == 4 { igmp.append(sent) } else { mld.append(sent) }
     }
     return (igmp, mld)
   }
@@ -46,9 +46,9 @@ final class WorkerMulticastMembershipTests: XCTestCase {
   /// Run passes until a report shows up or `limit` is reached.
   private func reports(
     _ worker: NetWorker, from start: UInt64, until limit: UInt64, step: UInt64
-  ) -> (igmp: [[UInt8]], mld: [[UInt8]], at: UInt64) {
+  ) -> (igmp: [Wire.Sent], mld: [Wire.Sent], at: UInt64) {
     var now = start
-    var igmp: [[UInt8]] = [], mld: [[UInt8]] = []
+    var igmp: [Wire.Sent] = [], mld: [Wire.Sent] = []
     while now <= limit {
       let out = drain(worker, at: now)
       igmp += out.igmp
@@ -68,11 +68,12 @@ final class WorkerMulticastMembershipTests: XCTestCase {
 
     XCTAssertTrue(worker.joinGroup(1, group))
     let first = reports(worker, from: 2, until: 100_000_000, step: 1_000_000)
-    XCTAssertEqual(first.igmp.count, 1)
-    guard let report = first.igmp.first else { return }
-    XCTAssertEqual(report[20], 0x16)
-    XCTAssertEqual(Array(report[12..<16]), address)
-    XCTAssertEqual(Array(report[16..<20]), group)
+    // The change report, and whichever of its repeats have come due.
+    XCTAssertTrue(first.igmp.allSatisfy { $0.records == joined(group) })
+    guard let report = first.igmp.first else { return XCTFail("no report of the join") }
+    XCTAssertEqual(report.records, joined(group))
+    XCTAssertEqual(report.source, address)
+    XCTAssertTrue(report.checksumsValid)
 
     // A second endpoint joining, or the first joining again, tells the
     // link nothing new.
@@ -80,21 +81,28 @@ final class WorkerMulticastMembershipTests: XCTestCase {
     XCTAssertTrue(worker.joinGroup(1, group))
     let second = drain(worker, at: first.at + 1)
     XCTAssertTrue(second.igmp.isEmpty)
+    // Let the repeats of the join report go.
+    var settle = first.at + 2
+    while settle < first.at + 3_000_000_000 {
+      XCTAssertTrue(drain(worker, at: settle).igmp.allSatisfy { $0.records == joined(group) })
+      settle += 250_000_000
+    }
 
     // One endpoint leaving keeps the interface a member.
     XCTAssertTrue(worker.leaveGroup(1, group))
-    var now = first.at + 2
-    var leaves = 0
-    while now < first.at + 3_000_000_000 {
-      leaves += drain(worker, at: now).igmp.filter { $0[20] == 0x17 }.count
+    var now = settle
+    var said = 0
+    while now < settle + 3_000_000_000 {
+      said += drain(worker, at: now).igmp.count
       now += 250_000_000
     }
-    XCTAssertEqual(leaves, 0)
+    XCTAssertEqual(said, 0)
 
     // The last endpoint going away leaves the group on the wire.
     worker.destroyEndpoint(koid: 2)
     let last = reports(worker, from: now, until: now + 100_000_000, step: 1_000_000)
-    XCTAssertEqual(last.igmp.filter { $0[20] == 0x17 }.count, 1)
+    XCTAssertFalse(last.igmp.isEmpty)
+    XCTAssertTrue(last.igmp.allSatisfy { $0.records == left(group) })
     XCTAssertEqual(worker.pump.groupHolderCount(group, interface: 1), 0)
   }
 
@@ -111,13 +119,7 @@ final class WorkerMulticastMembershipTests: XCTestCase {
     XCTAssertNil(worker.pump.nextMembershipDeadline())
 
     // General query, maximum response time 1 second.
-    var query: [UInt8] = [0x45, 0, 0, 28, 0, 0, 0, 0, 1, 2, 0, 0, 192, 0, 2, 1, 224, 0, 0, 1]
-    var sum: UInt32 = 0
-    for i in stride(from: 0, to: 20, by: 2) { sum &+= UInt32(query[i]) << 8 | UInt32(query[i + 1]) }
-    while sum > 0xffff { sum = (sum >> 16) + (sum & 0xffff) }
-    query[10] = UInt8(~sum >> 8 & 0xff)
-    query[11] = UInt8(~sum & 0xff)
-    query += [0x11, 10, 0xee, 0xf5, 0, 0, 0, 0]
+    let query = Wire.igmpQuery(version: 3, code: 10)
     XCTAssertTrue(worker.pump.publishLoopback(query))
     worker.runPass(at: now)
     _ = worker.drainDriver()
@@ -125,7 +127,7 @@ final class WorkerMulticastMembershipTests: XCTestCase {
     guard let wake = worker.nextDeadline() else { return XCTFail("no wake for the owed report") }
     XCTAssertLessThanOrEqual(wake, now + 1_000_000_000)
     let answer = reports(worker, from: wake, until: now + 1_100_000_000, step: 10_000_000)
-    XCTAssertEqual(answer.igmp.filter { $0[20] == 0x16 }.count, 1)
+    XCTAssertEqual(answer.igmp.map(\.records), [[Wire.Record(type: 2, group: group)]])
   }
 
   func testBothFamiliesReportOnOneInterface() {
@@ -135,28 +137,106 @@ final class WorkerMulticastMembershipTests: XCTestCase {
     XCTAssertTrue(worker.joinGroup(1, group))
     XCTAssertTrue(worker.joinGroup(2, group6))
     var igmp = 0
-    var mld: [[UInt8]] = []
+    var mld: [Wire.Sent] = []
     var now: UInt64 = 1
-    while now < 200_000_000 {
+    while now < 3_000_000_000 {
       let out = drain(worker, at: now)
       igmp += out.igmp.count
       mld += out.mld
-      now += 1_000_000
+      now += 50_000_000
     }
-    XCTAssertEqual(igmp, 1)
-    XCTAssertEqual(mld.count, 1)
+    // Each family reports its own join, as often as the robustness asks.
+    XCTAssertEqual(igmp, 2)
+    XCTAssertEqual(mld.count, 2)
+    XCTAssertEqual(mld.map(\.records), [joined(group6), joined(group6)])
     guard let report = mld.first else { return }
-    XCTAssertEqual(report[40], 131)
-    XCTAssertEqual(Array(report[8..<24]), linkLocal)
-    XCTAssertEqual(Array(report[48..<64]), group6)
+    XCTAssertEqual(report.records, joined(group6))
+    XCTAssertEqual(report.source, linkLocal)
+    XCTAssertTrue(report.checksumsValid)
+    XCTAssertTrue(report.routerAlert)
+  }
+
+  /// A router's MLD query carries a Hop-by-Hop Router Alert header; it has
+  /// to reach the host state through the worker's ordinary input.
+  func testMldQueryBehindItsRouterAlertHeaderIsAnswered() {
+    let worker = makeWorker()
+    datagram(worker, 2, port: 5000, v6: true)
+    XCTAssertTrue(worker.joinGroup(2, group6))
+    var now: UInt64 = 1
+    while now < 3_000_000_000 {
+      _ = drain(worker, at: now)
+      now += 250_000_000
+    }
+    XCTAssertNil(worker.pump.nextMembershipDeadline())
+    XCTAssertTrue(worker.pump.publishLoopback(Wire.mldQuery(version: 2, code: 1000)))
+    worker.runPass(at: now)
+    _ = worker.drainDriver()
+    guard let wake = worker.nextDeadline() else { return XCTFail("no wake for the owed report") }
+    XCTAssertLessThanOrEqual(wake, now + 1_000_000_000)
+    let answer = reports(worker, from: wake, until: now + 1_100_000_000, step: 10_000_000)
+    XCTAssertEqual(answer.mld.map(\.records), [[Wire.Record(type: 2, group: group6)]])
+  }
+
+  /// The querier's version is learned before anything is joined, so the
+  /// first report is one that querier understands.
+  func testAnOlderQuerierHeardBeforeTheFirstJoinGetsItsOwnVersion() {
+    let worker = makeWorker()
+    XCTAssertTrue(worker.pump.publishLoopback(Wire.igmpQuery(version: 2, code: 100)))
+    _ = drain(worker, at: 1)
+    datagram(worker, 1, port: 5000)
+    XCTAssertTrue(worker.joinGroup(1, group))
+    let first = drain(worker, at: 2)
+    XCTAssertEqual(first.igmp.map(\.type), [0x16])
+    XCTAssertEqual(first.igmp.first?.source, address)
+    XCTAssertEqual(first.igmp.first?.group, group)
+  }
+
+  /// Answering a query about one group costs the same however many groups
+  /// the interface has joined.
+  func testGroupQueryCostDoesNotGrowWithJoinedGroups() {
+    func populated(_ count: Int) -> GroupMembership {
+      var membership = GroupMembership(family: .v6, source: linkLocal)!
+      for i in 0..<count {
+        var g = group6
+        g[1] = 0x05
+        g[12] = UInt8(i >> 16 & 0xff)
+        g[13] = UInt8(i >> 8 & 0xff)
+        g[14] = UInt8(i & 0xff)
+        _ = membership.join(g, at: 0) { $0 - 1 }
+      }
+      _ = membership.timer(at: 2_000_000_000)
+      return membership
+    }
+    var asked = group6
+    asked[1] = 0x05
+    let query = Wire.mldQuery(version: 2, code: 1000, group: asked)
+    func measure(_ membership: inout GroupMembership) -> Duration {
+      var best = Duration.seconds(1)
+      for round in 0..<20 {
+        let base = 3_000_000_000 + UInt64(round) * 2_000_000_000
+        let start = ContinuousClock.now
+        for i in 0..<100 {
+          let now = base + UInt64(i) * 1_000
+          _ = membership.input(query, at: now) { _ in 0 }
+          XCTAssertEqual(membership.timer(at: now).count, 1)
+        }
+        best = min(best, ContinuousClock.now - start)
+      }
+      return best
+    }
+    var small = populated(64)
+    var large = populated(50_000)
+    let few = measure(&small)
+    let many = measure(&large)
+    print("membership: 100 group queries answered \(few) with 64 groups, \(many) with 50k")
+    XCTAssertLessThanOrEqual(many, few * 4 + .microseconds(200))
   }
 
   func testQueryDelayIsBoundedWhateverTheRandomSourceReturns() {
     var membership = GroupMembership(family: .v4, source: address)!
-    _ = membership.join(group, at: 0)
+    _ = membership.join(group, at: 0) { _ in 0 }
     _ = membership.timer(at: 1_000_000_000)
-    let query: [UInt8] =
-      [0x45, 0, 0, 28, 0, 0, 0, 0, 1, 2, 0, 0, 192, 0, 2, 1, 224, 0, 0, 1, 0x11, 10, 0, 0, 0, 0, 0, 0]
+    let query = Wire.igmpQuery(version: 3, code: 10)
     // An out-of-range draw is clamped to the query's response time.
     _ = membership.input(query, at: 5_000_000_000) { _ in .max }
     XCTAssertEqual(membership.timer(at: 6_000_000_000).count, 1)
@@ -166,7 +246,7 @@ final class WorkerMulticastMembershipTests: XCTestCase {
   }
 
   /// A pass with nothing owed costs the same however many groups the
-  /// interface has joined; joining one more group, and sending its one
+  /// interface has joined; joining one more group, and sending its
   /// repeat when it comes due, do not read the others.
   func testIdleTimerAndJoinCostDoNotGrowWithJoinedGroups() {
     func populated(_ count: Int) -> GroupMembership {
@@ -176,7 +256,7 @@ final class WorkerMulticastMembershipTests: XCTestCase {
         g[12] = UInt8(i >> 16 & 0xff)
         g[13] = UInt8(i >> 8 & 0xff)
         g[14] = UInt8(i & 0xff)
-        _ = membership.join(g, at: 0)
+        _ = membership.join(g, at: 0) { $0 - 1 }
       }
       // Let every join repeat fire so nothing is owed.
       _ = membership.timer(at: 2_000_000_000)
@@ -193,7 +273,7 @@ final class WorkerMulticastMembershipTests: XCTestCase {
         g[15] = UInt8(round)
         start = ContinuousClock.now
         let base = 3_000_000_000 + UInt64(round) * 2_000_000_000
-        _ = membership.join(g, at: base)
+        _ = membership.join(g, at: base) { $0 - 1 }
         // The repeat of this one join comes due among all the others.
         let repeated = membership.timer(at: base + 1_000_000_000)
         join = min(join, ContinuousClock.now - start)

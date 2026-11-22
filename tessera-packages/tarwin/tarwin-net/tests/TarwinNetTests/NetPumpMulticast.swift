@@ -38,9 +38,9 @@ final class NetPumpMulticastTests: XCTestCase {
         return true
       })
     XCTAssertEqual(emitted.count, 1)
-    // IGMPv2 membership report is type 0x16, protocol 2 in the IP header
-    XCTAssertEqual(emitted[0][9], 2)
-    XCTAssertTrue([0x16, 0x12].contains(emitted[0][20]))
+    // With no older querier on the link the join is a version 3 change report.
+    XCTAssertEqual(
+      MembershipWire.read(emitted[0])?.records, [MembershipWire.Record(type: 4, group: group)])
   }
 
   func testMulticastDatagramDeliveredOnlyAfterJoin() {
@@ -66,15 +66,8 @@ final class NetPumpMulticastTests: XCTestCase {
     XCTAssertTrue(
       pump.joinGroup(
         99, group, source: local, interface: 5, at: 0, random: { $0 }, publish: { _ in true }))
-    // general IGMP query: v4 proto 2, type 0x11, max-resp 100 (10s)
-    var query = [UInt8](repeating: 0, count: 28)
-    query[0] = 0x45
-    query[2] = 0; query[3] = 28
-    query[8] = 1; query[9] = 2
-    query[12] = 10; query[13] = 0; query[14] = 0; query[15] = 1
-    query[16] = 224; query[17] = 0; query[18] = 0; query[19] = 1
-    query[20] = 0x11  // query
-    query[21] = 100   // max resp 10 seconds
+    // General query with a ten second response time.
+    let query = MembershipWire.igmpQuery(version: 3, code: 100)
     var emitted: [[UInt8]] = []
     pump.inputGroupProtocol(query, interface: 5, at: 0, random: { _ in 50_000_000 }) {
       emitted.append($0.bytes)
@@ -106,8 +99,8 @@ final class NetPumpMulticastTests: XCTestCase {
         return true
       })
     XCTAssertEqual(emitted.count, 1)
-    // IGMP leave group is type 0x17
-    XCTAssertEqual(emitted[0][20], 0x17)
+    XCTAssertEqual(
+      MembershipWire.read(emitted[0])?.records, [MembershipWire.Record(type: 3, group: group)])
   }
 
   func testNonMulticastJoinRejected() {
