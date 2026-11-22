@@ -41,8 +41,8 @@ public protocol FileIoContext {
     file: UInt64, offset: UInt64, memory: UInt64, memoryOffset: UInt64,
     length: UInt64, write: Bool, port: UInt64, key: UInt64
   ) -> FileIoOutcome
-  /// Synchronous control: sync, resize, allocate and lock are submitted
-  /// asynchronous; unlock and info complete inline. `operation` is the exact
+  /// Synchronous control: sync, resize, allocate, clone and lock are
+  /// submitted asynchronous; unlock and info complete inline. `operation` is the exact
   /// call number so the boundary never re-decodes words it did not validate.
   mutating func control(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> FileIoOutcome
   /// Synchronous File.info write of the 48-byte struct through the
@@ -63,7 +63,7 @@ public struct FileIoCalls<C: FileIoContext>: CallProvider {
     switch number {
     case TarwinCall.fileRead, TarwinCall.fileWrite: return 6
     case TarwinCall.fileReadMemory, TarwinCall.fileWriteMemory: return 7
-    case TarwinCall.fileSync, TarwinCall.fileResize: return 4
+    case TarwinCall.fileSync, TarwinCall.fileResize, TarwinCall.fileClone: return 4
     case TarwinCall.fileAllocate, TarwinCall.fileLock: return 6
     case TarwinCall.fileUnlock: return 3
     case TarwinCall.fileInfo: return 2
@@ -130,6 +130,14 @@ public struct FileIoCalls<C: FileIoContext>: CallProvider {
     case TarwinCall.fileAllocate:
       guard words[3] & ~3 == 0 else { return Self.error(1) }
       if let failure = preflightResult(words[0], 8, words[4]) { return failure }
+      return Self.map(context.control(number: number, words: words))
+    case TarwinCall.fileClone:
+      // file, source, port, key. The destination's contents are replaced, so
+      // it needs Write; the source is read, so it needs Read. Both handles
+      // are proved before the boundary runs.
+      guard words[0] != words[1] else { return Self.error(1) }
+      if let failure = preflightResult(words[0], 8, words[2]) { return failure }
+      if let failure = preflightResult(words[1], 4, words[2]) { return failure }
       return Self.map(context.control(number: number, words: words))
     case TarwinCall.fileLock:
       guard words[3] <= 1 else { return Self.error(1) }

@@ -1,4 +1,5 @@
 import TarwinABI
+import TarwinObject
 import TarwinSyscall
 
 public enum NamespaceOutcome {
@@ -54,9 +55,9 @@ public struct NamespaceCalls<C: NamespaceContext>: CallProvider {
   /// The byte-level syntax is the boundary's because it requires copying user
   /// memory.
   public static var maximumPathBytes: UInt64 { 4096 }
-  /// Node kind values for preflight: Node = 11, Watch = 12 (§3.2).
-  public static var nodeKind: UInt64 { 11 }
-  public static var watchKind: UInt64 { 12 }
+  /// Object types for preflight (LibTessera.md §3.2).
+  public static var nodeKind: UInt64 { UInt64(TarwinKind.node) }
+  public static var watchKind: UInt64 { UInt64(TarwinKind.watch) }
 
   public var context: C
   public init(context: C) { self.context = context }
