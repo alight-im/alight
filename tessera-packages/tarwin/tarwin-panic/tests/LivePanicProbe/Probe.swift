@@ -3,7 +3,13 @@
 // (QEMU's sbsa-ref), across warm resets, with the intervals of section 30.2
 // and the train's watchdog policy.
 //
-// The machine is booted four times; a ledger in RAM that survives the warm
+// The panic runs through the linked kernel's entries (`TarwinPanicEntry`):
+// this file defines the `tarwin_panic_platform_*` symbols for the machine,
+// its interrupt handler calls `tarwinPanic` and `tarwin_panic_stop`, and the
+// stack protector's runtime (tarwin-security) reaches
+// `tarwin_stack_check_failed` through `__stack_chk_fail`.
+//
+// The machine is booted five times; a ledger in RAM that survives the warm
 // resets says which boot this is.
 //
 //   1. Every CPU schedules for 60 s, twice the watchdog's timeout: the
@@ -14,18 +20,26 @@
 //   2. The record is found, validated and read back, then collected. CPU 3
 //      stops scheduling but keeps taking interrupts: its own timer interrupt
 //      finds the soft lockup and panics.
-//   3. That record is checked. Then every CPU stops with interrupts masked:
+//   3. That record is checked. Then CPU 1 writes past a buffer in a frame
+//      compiled with the stack protector: the frame's guard check fails
+//      before it returns, and the failure is a memory-corruption panic
+//      raised by running code, not from an interrupt.
+//   4. That record is checked. Then every CPU stops with interrupts masked:
 //      nothing can detect it, nothing services the watchdog, and the
 //      watchdog resets the machine.
-//   4. No panic record exists and the reset came one watchdog timeout after
+//   5. No panic record exists and the reset came one watchdog timeout after
 //      the last service.
 //
 // What stands in for the rest of the kernel: each CPU's loop is its
 // "scheduler" (it stamps the heartbeat and counts a dispatch per pass), CPU
-// 0's loop is also the watchdog thread, and the log tail holds only the
-// encoded panic cause. A failed check prints `FAIL <n>` and exits nonzero.
+// 0's loop is also the watchdog thread, the log tail holds only the
+// encoded panic cause, and the stack guard is drawn from the counter (the
+// machine has no entropy source). A failed check prints `FAIL <n>` and exits nonzero.
 import KCore
+import ProtectedFrame
 import TarwinPanic
+import TarwinPanicEntry
+import TarwinSecurity
 import TarwinTrace
 
 @_extern(c, "probe_read32") func read32(_ address: UInt64) -> UInt32
@@ -50,6 +64,8 @@ import TarwinTrace
 @_extern(c, "probe_stall_start_address") func stallStart() -> UInt64
 @_extern(c, "probe_stall_end_address") func stallEnd() -> UInt64
 @_extern(c, "probe_stacks_address") func stacksBase() -> UInt64
+@_extern(c, "probe_stack_pointer") func stackPointer() -> UInt64
+@_extern(c, "probe_snapshot") func snapshot(_ frame: UnsafeMutablePointer<UInt64>)
 
 // The sbsa-ref machine.
 let cpuCount: UInt32 = 4
@@ -88,11 +104,11 @@ enum Command: UInt32 {
   case spin = 2
   /// Stop with every interrupt masked.
   case hang = 3
+  /// Write past a stack buffer in a protected frame.
+  case overrun = 4
 }
 
 struct Machine: ~Copyable {
-  let panic = PanicState()
-  let area: PanicCaptureArea
   let detector: LockupDetector
   let dispatches = KernelAtomicUInt64(0)
   let online = KernelAtomicUInt32(0)
@@ -222,17 +238,21 @@ func stackBounds(_ cpu: UInt32) -> StackBounds? {
   return StackBounds(low: low, high: low + 65536)
 }
 
+/// The stopped machine as the record writer reads it: the entries' capture
+/// area.
 struct Snapshots: PanicSnapshots {
-  var cpuCount: UInt32 { machine.pointee.area.cpuCount }
+  var cpuCount: UInt32 { withPanicState { _, area in area.cpuCount } ?? 0 }
   func registerByteCount(cpu: UInt32) -> UInt32 {
-    machine.pointee.area.recordRegisterByteCount(cpu: cpu)
+    withPanicState { _, area in area.recordRegisterByteCount(cpu: cpu) } ?? 0
   }
   func registerByte(cpu: UInt32, offset: UInt32) -> UInt8 {
-    machine.pointee.area.recordRegisterByte(cpu: cpu, offset: offset)
+    withPanicState { _, area in area.recordRegisterByte(cpu: cpu, offset: offset) } ?? 0
   }
-  func frameCount(cpu: UInt32) -> UInt16 { UInt16(machine.pointee.area.frameCount(cpu: cpu)) }
+  func frameCount(cpu: UInt32) -> UInt16 {
+    withPanicState { _, area in UInt16(area.frameCount(cpu: cpu)) } ?? 0
+  }
   func frame(cpu: UInt32, index: UInt16) -> UInt64 {
-    machine.pointee.area.frame(cpu: cpu, index: UInt32(index))
+    withPanicState { _, area in area.frame(cpu: cpu, index: UInt32(index)) } ?? 0
   }
   var logBytes: UInt64 { UInt64(PanicCauseEncoding.byteCount) }
   var traceBytes: UInt64 { 0 }
@@ -240,67 +260,97 @@ struct Snapshots: PanicSnapshots {
   func traceByte(_ offset: UInt64) -> UInt8 { 0 }
 }
 
-struct Platform: PanicPlatform {
-  /// The interrupted context this CPU's handler saved.
-  let frame: UnsafePointer<UInt64>
+// What the panic entries link against (`TarwinPanicEntry`).
 
-  mutating func maskInterrupts() { maskAll() }
-  mutating func monotonicNow() -> UInt64 { now() }
-  mutating func relax() { LivePanicProbe.relax() }
-  func isOnline(_ cpu: UInt32) -> Bool { cpu < cpuCount }
+@_cdecl("tarwin_panic_platform_cpu")
+func platformCPU() -> UInt32 { UInt32((stackPointer() - stacksBase()) / 65536) }
+@_cdecl("tarwin_panic_platform_mask_interrupts")
+func platformMaskInterrupts() { maskAll() }
+@_cdecl("tarwin_panic_platform_monotonic_now")
+func platformMonotonicNow() -> UInt64 { now() }
+@_cdecl("tarwin_panic_platform_relax")
+func platformRelax() { relax() }
+@_cdecl("tarwin_panic_platform_is_online")
+func platformIsOnline(_ cpu: UInt32) -> Bool { cpu < cpuCount }
 
-  mutating func capture(cpu: UInt32, into area: borrowing PanicCaptureArea) {
-    var offset: UInt32 = 0
-    while offset < registerBytes {
-      let value = frame[Int(offset / 8)]
-      _ = area.putRegisterByte(
-        cpu: cpu, offset: offset, UInt8(truncatingIfNeeded: value >> UInt64(offset % 8 * 8)))
-      offset += 1
-    }
-    guard let stack = stackBounds(cpu) else { return }
-    _ = walkFrames(
-      pc: frame[32], framePointer: frame[29], stack: stack, layout: .atFramePointer,
-      limit: Int(frameLimit), read: { word($0).pointee },
-      emit: { area.appendFrame(cpu: cpu, $0) })
-  }
-
-  mutating func extendWatchdog() { write32(watchdogRefresh, 0) }
-
-  mutating func publish(_ cause: PanicCause, time: UInt64) {
-    PanicCauseEncoding.encode(cause, time: time) { logTail[$0] = $1 }
-  }
-
-  mutating func requestStop(excluding cpu: UInt32) { sendSGI(1 << 40 | stopInterrupt << 24) }
-  mutating func forceStop(_ cpu: UInt32) { sendSGI(nmiInterrupt << 24 | 1 << UInt64(cpu)) }
-
-  mutating func writeRecord(_ cause: PanicCause, from area: borrowing PanicCaptureArea)
-    -> PanicRecordOutcome
-  {
-    var low: UInt64 = 0
-    var high: UInt64 = 0
-    cause.code.spell { index, value in
-      if index < 8 { low |= UInt64(value) << UInt64(index * 8) } else {
-        high |= UInt64(value) << UInt64((index - 8) * 8)
-      }
-    }
-    guard
-      let diagnostic = parseTarwinDiagnosticCode(
-        length: 12,
-        byte: { UInt8(truncatingIfNeeded: $0 < 8 ? low >> ($0 * 8) : high >> (($0 - 8) * 8)) })
-    else { return .unavailable }
-    let result = capturePanic(
-      diagnostic, Snapshots(), capacity: recordCapacity,
-      put: { byte(recordRegion + $0).pointee = $1 }, persist: {}, mirrorCommitted: { _ in false })
-    switch result {
-    case .unavailable: return .unavailable
-    case .ramOnly: return .ramOnly
-    case .ramAndFirmware: return .ramAndFirmware
+/// Registers and backtrace of the calling CPU: from the interrupted context
+/// its handler saved, or, for a panic raised by running code, from the CPU
+/// as it is here.
+@_cdecl("tarwin_panic_platform_capture")
+func platformCapture(_ cpu: UInt32, _ context: UnsafeRawPointer?) {
+  if let context {
+    capture(cpu, context.assumingMemoryBound(to: UInt64.self))
+  } else {
+    withUnsafeTemporaryAllocation(of: UInt64.self, capacity: Int(registerBytes / 8)) { frame in
+      let registers = frame.baseAddress.unsafelyUnwrapped
+      snapshot(registers)
+      capture(cpu, registers)
     }
   }
-
-  mutating func writeKernelDump() -> Bool { false }
-  mutating func reset() { write32(embeddedController, 2) }
 }
+func capture(_ cpu: UInt32, _ frame: UnsafePointer<UInt64>) {
+  var offset: UInt32 = 0
+  while offset < registerBytes {
+    let value = frame[Int(offset / 8)]
+    _ = tarwinPanicCaptureRegisterByte(
+      cpu, offset, UInt8(truncatingIfNeeded: value >> UInt64(offset % 8 * 8)))
+    offset += 1
+  }
+  guard let stack = stackBounds(cpu) else { return }
+  _ = walkFrames(
+    pc: frame[32], framePointer: frame[29], stack: stack, layout: .atFramePointer,
+    limit: Int(frameLimit), read: { word($0).pointee },
+    emit: { tarwinPanicCaptureFrame(cpu, $0) })
+}
+
+@_cdecl("tarwin_panic_platform_extend_watchdog")
+func platformExtendWatchdog() { write32(watchdogRefresh, 0) }
+
+@_cdecl("tarwin_panic_platform_publish")
+func platformPublish(_ cause: UnsafePointer<UInt8>, _ count: Int) {
+  var index = 0
+  while index < count {
+    logTail[index] = cause[index]
+    index += 1
+  }
+}
+
+@_cdecl("tarwin_panic_platform_request_stop")
+func platformRequestStop(_ cpu: UInt32) { sendSGI(1 << 40 | stopInterrupt << 24) }
+@_cdecl("tarwin_panic_platform_force_stop")
+func platformForceStop(_ cpu: UInt32) { sendSGI(nmiInterrupt << 24 | 1 << UInt64(cpu)) }
+
+@_cdecl("tarwin_panic_platform_write_record")
+func platformWriteRecord(_ cause: UnsafePointer<UInt8>, _ count: Int) -> UInt8 {
+  guard let decoded = PanicCauseEncoding.decode(byteCount: count, { cause[$0] }) else { return 0 }
+  var low: UInt64 = 0
+  var high: UInt64 = 0
+  decoded.cause.code.spell { index, value in
+    if index < 8 { low |= UInt64(value) << UInt64(index * 8) } else {
+      high |= UInt64(value) << UInt64((index - 8) * 8)
+    }
+  }
+  guard
+    let diagnostic = parseTarwinDiagnosticCode(
+      length: 12,
+      byte: { UInt8(truncatingIfNeeded: $0 < 8 ? low >> ($0 * 8) : high >> (($0 - 8) * 8)) })
+  else { return 0 }
+  let result = capturePanic(
+    diagnostic, Snapshots(), capacity: recordCapacity,
+    put: { byte(recordRegion + $0).pointee = $1 }, persist: {}, mirrorCommitted: { _ in false })
+  switch result {
+  case .unavailable: return 0
+  case .ramOnly: return 1
+  case .ramAndFirmware: return 2
+  }
+}
+
+@_cdecl("tarwin_panic_platform_write_kernel_dump")
+func platformWriteKernelDump() -> Bool { false }
+@_cdecl("tarwin_panic_platform_reset")
+func platformReset() { write32(embeddedController, 2) }
+@_cdecl("tarwin_panic_platform_halt")
+func platformHalt() { park() }
 
 // MARK: Interrupts
 
@@ -308,24 +358,17 @@ struct Platform: PanicPlatform {
 func interrupt(_ frame: UnsafePointer<UInt64>) {
   let cpu = currentCPU(frame)
   let id = acknowledge() & 0xff_ffff
-  var platform = Platform(frame: frame)
   switch id {
   case timerInterrupt:
     timerArm(counterHertz() / (second / tick))
     let time = now()
     if case .panic(let report) = machine.pointee.detector.timerInterrupt(cpu: cpu, now: time) {
-      _ = machine.pointee.panic.run(
-        report.cause, cpu: cpu, image: .release, area: machine.pointee.area, platform: &platform)
-      park()
+      tarwinPanic(report.cause, context: UnsafeRawPointer(frame))
     }
     endInterrupt(id)
   case stopInterrupt, nmiInterrupt:
-    if machine.pointee.panic.handleStop(
-      cpu: cpu, source: id == stopInterrupt ? .interrupt : .nonMaskable,
-      area: machine.pointee.area, platform: &platform)
-    {
-      park()
-    }
+    // Returns only when no panic is behind the request.
+    tarwinPanicStop(id == stopInterrupt ? 1 : 2, UnsafeRawPointer(frame))
     endInterrupt(id)
   default:
     break
@@ -372,19 +415,31 @@ func recordWord(_ offset: UInt64) -> UInt64 {
 /// found by `observer`, with every CPU accounted for the way it was stopped.
 /// Returns the stall the detector measured.
 func checkRecord(kind: LockupKind, stalled: UInt32, observer: UInt32, base: UInt64) -> UInt64 {
+  let cause = checkPanicRecord(
+    .lockupDetected, owner: observer, forced: kind == .hard ? stalled : nil, base: base)
+  let expected = PanicCause.lockup(
+    kind, cpu: stalled, detectedBy: observer, stalledNanoseconds: cause.detail)
+  require(cause == expected, base + 5)
+  return cause.detail
+}
+
+/// Check the record the previous boot left and collect it: its section 35
+/// code, and every CPU accounted for the way it was stopped (`owner` ran the
+/// panic, `forced` answered only the pseudo-NMI from inside its stall, the
+/// rest took the stop interrupt). Returns the cause the record's log holds.
+func checkPanicRecord(
+  _ code: TarwinDiagnostic, owner: UInt32, forced: UInt32?, base: UInt64
+) -> PanicCause {
   let get: (UInt64) -> UInt8 = { byte(recordRegion + $0).pointee }
   let length = panicSize(recordCapacity, get)
   require(length > 0, base + 1)
-  require(panicRecordCause(recordCapacity, get) == .lockupDetected, base + 2)
+  require(panicRecordCause(recordCapacity, get) == code, base + 2)
 
   guard let (log, logLength) = section(3, 0, length: length) else { fail(base + 3) }
   guard
     let decoded = PanicCauseEncoding.decode(
       byteCount: Int(logLength), { byte(recordRegion + log + UInt64($0)).pointee })
   else { fail(base + 4) }
-  let expected = PanicCause.lockup(
-    kind, cpu: stalled, detectedBy: observer, stalledNanoseconds: decoded.cause.detail)
-  require(decoded.cause == expected, base + 5)
 
   var cpu: UInt32 = 0
   while cpu < cpuCount {
@@ -394,9 +449,9 @@ func checkRecord(kind: LockupKind, stalled: UInt32, observer: UInt32, base: UInt
     require(registersLength == UInt64(4 + 1 + registerBytes), base + 7)
     let status = byte(recordRegion + registers + 4).pointee
     let source: PanicStopSource
-    if cpu == observer {
+    if cpu == owner {
       source = .panicking
-    } else if cpu == stalled && kind == .hard {
+    } else if cpu == forced {
       source = .nonMaskable
     } else {
       source = .interrupt
@@ -410,7 +465,7 @@ func checkRecord(kind: LockupKind, stalled: UInt32, observer: UInt32, base: UInt
     require(framesLength >= 4 + 8, base + 30 + UInt64(cpu))
     let pc = recordWord(registers + 5 + 32 * 8)
     require(recordWord(frames + 4) == pc, base + 40 + UInt64(cpu))
-    if cpu == stalled && kind == .hard {
+    if cpu == forced {
       // The CPU that had masked interrupts was caught inside its stall,
       // with the mark it left in x19, and its backtrace reaches its caller.
       require(pc >= stallStart() && pc < stallEnd(), base + 50)
@@ -434,7 +489,7 @@ func checkRecord(kind: LockupKind, stalled: UInt32, observer: UInt32, base: UInt
       }, finishArchive: { archived == length },
       { byte(recordRegion + $0).pointee = $1 }, {}), base + 60)
   require(panicSize(recordCapacity, get) == 0, base + 61)
-  return decoded.cause.detail
+  return decoded.cause
 }
 
 // MARK: CPUs
@@ -447,6 +502,12 @@ func runCPU(_ cpu: UInt32) {
       _ = machine.pointee.dispatches.wrappingAddRelease(1)
     case .stall: stall()
     case .spin: break
+    case .overrun:
+      // Eight bytes past the frame's 64-byte buffer. The frame's guard
+      // check fails before it returns; coming back here would mean the
+      // overrun went unnoticed.
+      _ = protectedFrame(72)
+      fail(110)
     case .hang:
       _ = machine.pointee.online.wrappingSubAcqRel(1)
       hang()
@@ -492,12 +553,16 @@ func primary() {
     say(stalled / 1_000_000)
     say(" ms; record survived the reset\n")
   case 4:
+    let cause = checkPanicRecord(.kernelMemoryCorruption, owner: 1, forced: nil, base: 400)
+    require(cause == .stackGuard(cpu: 1), 405)
+    say("stack guard: CPU 1's overrun frame panicked before returning; record survived the reset\n")
+  case 5:
     // The last boot stopped scheduling. It left no record, and it ended one
     // watchdog timeout after the last service.
-    require(panicSize(recordCapacity, { byte(recordRegion + $0).pointee }) == 0, 401)
+    require(panicSize(recordCapacity, { byte(recordRegion + $0).pointee }) == 0, 501)
     let lastService = word(ledger + 16).pointee
     let timeout = WatchdogPolicy.standard.timeoutNanoseconds
-    require(bootTime >= lastService &+ timeout && bootTime < lastService &+ timeout + second, 402)
+    require(bootTime >= lastService &+ timeout && bootTime < lastService &+ timeout + second, 502)
     say("watchdog: machine reset ")
     say((bootTime - lastService) / 1_000_000)
     say(" ms after the last service, no panic record\n")
@@ -509,14 +574,24 @@ func primary() {
     require(panicSize(recordCapacity, { byte(recordRegion + $0).pointee }) == 0, 101)
   }
 
-  // The machine's shared state, in pinned memory.
+  // The kernel's stack guard, before any protected frame runs. A frame
+  // that stays inside its buffer returns.
+  require(
+    installKernelStackGuard(drawEntropy: { counter() &* 0x9e37_79b9_7f4a_7c15 ^ bootTime }), 114)
+  require(kernelStackGuardStorage != 0, 115)
+  require(protectedFrame(64) == 0x41, 116)
+
+  // The machine's shared state, in pinned memory: the panic entries' state
+  // and capture area, and the lockup detector.
   guard
-    let capture = PanicCaptureArea.bytesRequired(
+    let bytes = panicEntryBytesRequired(
       cpuCount: cpuCount, registerCapacity: registerBytes, frameCapacity: frameLimit),
-    let area = PanicCaptureArea(
+    bytes <= 0x3000,
+    installPanicEntry(
       storage: UnsafeMutableRawBufferPointer(
-        start: UnsafeMutableRawPointer(bitPattern: UInt(arena + 0x1000)), count: capture),
-      cpuCount: cpuCount, registerCapacity: registerBytes, frameCapacity: frameLimit),
+        start: UnsafeMutableRawPointer(bitPattern: UInt(arena + 0x1000)), count: bytes),
+      cpuCount: cpuCount, registerCapacity: registerBytes, frameCapacity: frameLimit,
+      image: .release),
     let detector = LockupDetector(
       slots: UnsafeMutableBufferPointer(
         start: UnsafeMutablePointer<LockupSlot>(bitPattern: UInt(arena + 0x4000)),
@@ -526,7 +601,7 @@ func primary() {
         count: LockupDetector.bitmapWords(cpuCount: cpuCount)),
       cpuCount: cpuCount, image: .release)
   else { fail(102) }
-  machine.initialize(to: Machine(area: area, detector: detector))
+  machine.initialize(to: Machine(detector: detector))
 
   // Group 0 with affinity routing.
   write32(distributor, 1 << 4 | 1 << 5)
@@ -553,9 +628,12 @@ func primary() {
   while true {
     runCPU(0)
     let time = now()
-    switch servicer.service(
-      now: time, dispatches: machine.pointee.dispatches.loadAcquire(), panic: machine.pointee.panic)
-    {
+    let dispatches = machine.pointee.dispatches.loadAcquire()
+    let outcome = withPanicState { panic, _ in
+      servicer.service(now: time, dispatches: dispatches, panic: panic)
+    }
+    switch outcome {
+    case nil: fail(113)
     case .serviced:
       services += 1
       lastService = time
@@ -565,16 +643,16 @@ func primary() {
     if let since = staged {
       // The failure must end this boot well before this.
       require(time - since < 40 * second, 107)
-      if stage == 3 && machine.pointee.online.loadAcquire() == 1 {
+      if stage == 4 && machine.pointee.online.loadAcquire() == 1 {
         // Every other CPU has stopped; this one, which runs the watchdog
         // thread, is the last. From here nothing runs that could notice.
-        setLedger(stage: 4, time: lastService)
+        setLedger(stage: 5, time: lastService)
         hang()
       }
     } else if time - phaseStart >= healthy {
       let interval = WatchdogPolicy.standard.serviceIntervalNanoseconds
       require(services + 1 >= healthy / interval && services <= healthy / interval + 1, 108)
-      require(!machine.pointee.panic.isPanicking, 109)
+      require(!tarwinPanicInProgress(), 109)
       if stage == 1 {
         say("healthy for 60 s: ")
         say(services)
@@ -588,6 +666,9 @@ func primary() {
       case 2:
         setLedger(stage: 3, time: time)
         machine.pointee.setCommand(3, .spin)
+      case 3:
+        setLedger(stage: 4, time: time)
+        machine.pointee.setCommand(1, .overrun)
       default:
         var cpu: UInt32 = 1
         while cpu < cpuCount {
