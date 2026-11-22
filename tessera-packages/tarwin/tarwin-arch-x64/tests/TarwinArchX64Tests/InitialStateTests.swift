@@ -96,3 +96,37 @@ private func x64InitialTestTranslation(paBits: UInt8 = 48) -> X64UserTranslation
   #expect(word(X64TrapLayout.xsave) == 0)
   #expect(word(X64TrapLayout.xsave + 512) == 0)
 }
+
+@Test func initialStateRejectsLargeLeafInUserStackGuard() {
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 64 * 4096, alignment: 4096)
+  // The translation consumes this backing for its lifetime; the test leaks it
+  // deliberately rather than risking deallocation while the walk view exists.
+  guard var tables = X64UserTranslation(backing: storage, physical: 0x100000, paBits: 48)
+  else {
+    Issue.record("translation construction failed")
+    return
+  }
+
+  let stackLower = UInt64(0x1_0020_0000)
+  let largeBase = stackLower - 2 * 1024 * 1024
+  let insertedLarge = tables.insertLarge(
+    virtual: largeBase, physical: 0x200000, write: true, execute: false,
+    level: .page2MiB)
+  let insertedEntry = tables.insert(
+    virtual: 0x1_0040_0000, physical: 0x500000, write: false, execute: true)
+  let insertedStack0 = tables.insert(
+    virtual: stackLower, physical: 0x400000, write: true, execute: false)
+  let insertedStack1 = tables.insert(
+    virtual: stackLower + 4096, physical: 0x401000, write: true, execute: false)
+  let insertedTCB = tables.insert(
+    virtual: 0x1_0060_0000, physical: 0x510000, write: true, execute: false)
+  #expect(insertedLarge && insertedEntry && insertedStack0 && insertedStack1 && insertedTCB)
+
+  // The entire 64 KiB guard lies at the end of the transparent 2 MiB leaf,
+  // while the usable stack begins in the following large-page slot.
+  #expect(X64InitialState(
+    tables: tables, entry: 0x1_0040_0100,
+    imageRX: UInt64(0x1_0040_0000)..<UInt64(0x1_0040_1000),
+    bootstrapChannel: 1, stack: stackLower..<(stackLower + 8192),
+    tcb: 0x1_0060_0040) == nil)
+}
