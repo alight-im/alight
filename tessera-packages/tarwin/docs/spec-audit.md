@@ -226,8 +226,15 @@ The goals are measured by section 34.2; see §34.
 - §10.4: time page `tarwin-time/Sources/TarwinTime/TimePage.swift:21`.
 - §10.5: ring bounds `tarwin-ipc/Sources/TarwinIPC/Ring.swift:21`; polling
   `tarwin-ipc/Sources/TarwinIPCObservers/PortCalls.swift:94`.
-- Gap: the traps are not installed in a running kernel; no call has been
-  made from a user process on a target.
+- On a target: `tarwin-syscall/tests/UserTrapProbe/run.sh` enters an
+  unprivileged process under QEMU on aarch64, x64 and rv64; its system
+  calls reach the trap decoders, `dispatchCall`, `HandleCalls` and
+  `UserCopy`. It checks the result registers and preservation of every
+  other register (§10.2), InvalidArgument for a faulting buffer (§10.3)
+  and termination for a call outside LibTessera's code (§10.1).
+- Gap: that probe's entry code is its own; the traps are not installed by
+  `tarwin-arch-*` in a linked kernel, and only the handle calls have been
+  made from a user process.
 
 ### §11 Processes, jobs and threads — Mechanism
 
