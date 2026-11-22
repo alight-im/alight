@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2473** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2476** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -20,7 +20,7 @@ were re-read clause by clause at 2456, and the change of 2456 was folded
 into sections 19 and 26; section 25 was re-read by entitlement at 2461;
 sections 2 and 3 and Appendix A were re-read at 2462, sections 32, 33 and 35 row by
 row at 2464, section 31 at 2465, the change of 2466 was folded into
-section 30, the package layering of section 36.1 was rechecked at 2471, the change of 2467 was folded into section 19, and the change of
+section 30, the package layering of section 36.1 was rechecked at 2471, the change of 2467 was folded into section 19, that of 2475 into sections 30 and 34, and the change of
 2460 was folded into section 18). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -1560,6 +1560,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   AH-014), and a hardware watchdog with the member shapes of
   `PlatformWatchdog` (`Watchdog.swift`, AH-015). It does not conform to
   `PanicPlatform`; nothing joins it to `PanicCoordinator` yet.
+- At 2475: **Gap** (§30.2 rule 1, the chipset watchdog). A firmware
+  WDAT whose timer period times its maximum count, in nanoseconds, does
+  not fit 64 bits is accepted by `ChipsetWatchdog.make`
+  (`tarwin-panic/Sources/TarwinPanic/ChipsetWatchdog.swift:87`; the check
+  at `:110` is only that both are nonzero), and
+  `maximumTimeoutNanoseconds` (`:228`) then multiplies them with trapping
+  arithmetic; `WatchdogServicer` reads it (`Watchdog.swift:82`). Found by
+  the `panic` target of `conformance/fuzz` (its README, "Open findings")
+  and confirmed here by reading the three lines.
 - At 2466: the hosted machine resets (`reset(_:)`,
   `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/Reset.swift:148`,
   AH-019); a `HostedResetDomain` (`:37`) keeps a reserved memory region
@@ -1696,6 +1705,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `conformance/guest/Sources/GuestCases/Probes.swift:543`, run by
   `check-probes-guest.sh`): the same kind of emulator evidence, and
   §34.1's "overhead" for Probes has no case.
+  §34.1 "continuous coverage-guided fuzzing of the system-call interface
+  and of rings, on all three architectures": `conformance/fuzz`
+  (`tarwin-fuzz`) has targets for `syscall-entry` and
+  `ring-peer`, and since 2475 `hardening` and `panic`
+  (`conformance/fuzz/Sources/HardeningFuzz/HardeningFuzz.swift:22`,
+  `Sources/PanicFuzz/PanicFuzz.swift:18`). **Gap:** it is a host program
+  over the packages' public products; its coverage signal is the behavior
+  classes a target reports, not compiler edges (decision FZ-002); nothing
+  here shows it running continuously or on the three kernel targets.
   §34.2: no gate has been measured against Linux.
 
 ### §35 Diagnostics — Partial
