@@ -433,6 +433,10 @@ public func payloadMain(
   guard case .prepared(let boot) = preparation else {
     refusePreparation(console, preparation)
   }
+  // Nothing after tarboot may advance the counter or redefine the indices.
+  guard lockSoCPlatformHierarchy(&tpm.pointee) else {
+    halt(console, "the TPM platform hierarchy could not be closed")
+  }
   console.line("tarboot: kernel measured and installed")
 
   // Section 6.6: prove the live entry state, then leave.
