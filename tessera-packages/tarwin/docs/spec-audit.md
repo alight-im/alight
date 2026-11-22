@@ -1057,8 +1057,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   per operation in `trfs/tests/TRFSTests/IndexScaleBenchmarks.swift`.
 - §20.5: wire operations, including extended attributes,
   `trfs/Sources/TarwinFsWire/Record.swift:6`, `:22`.
-- Gap: TRFS's write path (`trfs/Sources/TRFS/MountedWrite.swift`) is small
-  next to TRFS.md; the guests mount a read-only plaintext fixture only
+- TRFS write path: a file write is one transaction
+  (`trfs/Sources/TRFS/SnapshotVolume.swift` `writeRange`, ST-053); namespace
+  mutations take borrowed names (ST-054). A writable encrypted volume runs
+  without a heap on aarch64 and rv64 under QEMU, on a memory disk, in
+  `trfs/tests/CpuAesGuest/Volume.swift`.
+- Gap: no guest mounts a writable or encrypted TRFS volume through a block
+  driver; the storage guest check mounts a read-only plaintext fixture
   (coverage.md).
 - Re-read at 2443. §20.1: the operation set is complete in
   `tarwin-block/Sources/TarwinBlockWire/Records.swift:6` (read, write, flush,

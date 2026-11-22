@@ -703,17 +703,6 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     return appendPage(p)
   }
 
-  private mutating func append(
-    _ prev: TrfsSnapshot, tag: UInt8, id: UInt64, key: UInt64 = 0,
-    value: UInt64 = 0, name: [UInt8], kind: UInt8 = 0,
-    blob: TrfsSnapshot = .empty, index: TrfsSnapshot? = nil
-  ) -> TrfsSnapshot? {
-    name.withUnsafeBytes { bytes in
-      appendBytes(
-        prev, tag: tag, id: id, key: key, value: value, name: bytes, kind: kind, blob: blob,
-        index: index)
-    }
-  }
   /// Start one transaction on the published head. Sectors past the anchor's
   /// first unused sector are in no snapshot, so whatever a failed transaction
   /// left there is written over. The second value is the head's index, or nil
@@ -750,17 +739,11 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     tree = new
     return key
   }
-  private mutating func indexLink(
-    _ tree: inout TrfsSnapshot?, _ parent: UInt64, _ name: [UInt8], _ child: UInt64,
-    _ kind: UInt8
-  ) -> UInt64? {
-    name.withUnsafeBytes { indexLink(&tree, parent, $0, child, kind) }
-  }
-  private mutating func indexUnlink(_ tree: inout TrfsSnapshot?, _ parent: UInt64, _ name: [UInt8])
-    -> Bool
-  {
+  private mutating func indexUnlink(
+    _ tree: inout TrfsSnapshot?, _ parent: UInt64, _ name: UnsafeRawBufferPointer
+  ) -> Bool {
     guard let old = tree else { return true }
-    switch name.withUnsafeBytes({ indexDirent(old, parent, $0) }) {
+    switch indexDirent(old, parent, name) {
     case .failed: return false
     case .absent: return true
     case .found(let key, _, _):
@@ -812,9 +795,14 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     state = a
     return true
   }
-  public mutating func create(_ parent: UInt64, name: [UInt8], kind: TrfsNodeKind) -> UInt64? {
+  // Names and link targets are borrowed bytes, disjoint from the volume
+  // scratch page, so a kernel caller names an entry without an array. The
+  // array forms below forward here.
+  public mutating func create(
+    _ parent: UInt64, nameBytes name: UnsafeRawBufferPointer, kind: TrfsNodeKind
+  ) -> UInt64? {
     guard kind != .symlink, let (a, base) = begin(),
-      lookup(parent, name: name, in: a.head) == .absent
+      lookup(parent, nameBytes: name, in: a.head) == .absent
     else { return nil }
     var tree = base
     let id = next
@@ -824,20 +812,23 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
         &tree,
         kind == .directory
           ? Self.directoryEntry(id, parent: parent, key: key) : Self.fileEntry(id, length: 0)),
-      let d = append(i, tag: 1, id: parent, value: id, name: name, index: tree),
+      let d = appendBytes(i, tag: 1, id: parent, value: id, name: name, index: tree),
       commit(d, a, tree)
     else { return nil }
     return id
   }
   /// Publish target, inode and name together. Targets may be dangling.
-  public mutating func createSymlink(_ parent: UInt64, name: [UInt8], target: [UInt8]) -> UInt64? {
+  public mutating func createSymlink(
+    _ parent: UInt64, nameBytes name: UnsafeRawBufferPointer,
+    targetBytes target: UnsafeRawBufferPointer
+  ) -> UInt64? {
     guard let (a, base) = begin(),
-      target.withUnsafeBytes({ Self.validLinkTargetBytes($0) }),
-      lookup(parent, name: name, in: a.head) == .absent
+      Self.validLinkTargetBytes(target),
+      lookup(parent, nameBytes: name, in: a.head) == .absent
     else { return nil }
     var tree = base
     clear()
-    for i in target.indices { page[i] = target[i] }
+    for i in 0..<target.count { page[i] = target[i] }
     guard let blob = appendPage(p) else { return nil }
     let id = next
     guard let i = appendBytes(a.head, tag: 2, id: id, value: UInt64(target.count),
@@ -846,7 +837,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
       indexSet(
         &tree,
         .init(key: .init(id, 2, 0), subtype: 3, value: UInt64(target.count), blob: blob)),
-      let d = append(i, tag: 1, id: parent, value: id, name: name, index: tree),
+      let d = appendBytes(i, tag: 1, id: parent, value: id, name: name, index: tree),
       commit(d, a, tree)
     else { return nil }
     return id
@@ -868,18 +859,18 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// The namespace caller checks source Delete, destination Create, and
   /// destination Delete when displacing an entry. Never follow either link.
   public mutating func moveFile(
-    _ parent: UInt64, name: [UInt8], to dir: UInt64, as dest: [UInt8],
-    mode: TrfsRenameMode = .noReplace
+    _ parent: UInt64, nameBytes name: UnsafeRawBufferPointer, to dir: UInt64,
+    asBytes dest: UnsafeRawBufferPointer, mode: TrfsRenameMode = .noReplace
   ) -> Bool {
     guard let (a, base) = begin() else { return false }
-    let source = lookup(parent, name: name, in: a.head)
+    let source = lookup(parent, nameBytes: name, in: a.head)
     guard let id = nonDirectory(source) else { return false }
     var tree = base
     // Replacing or exchanging a name with itself is already in its only
     // possible final state, so it is an atomic no-op. No-replace still fails
     // because that destination is not absent.
-    if parent == dir && name == dest { return mode != .noReplace }
-    let other = lookup(dir, name: dest, in: a.head)
+    if parent == dir && Self.sameBytes(name, dest) { return mode != .noReplace }
+    let other = lookup(dir, nameBytes: dest, in: a.head)
     let replacement: UInt64
     switch (mode, other) {
     case (.noReplace, .absent), (.replace, .absent), (.replace, .file), (.replace, .symlink):
@@ -892,12 +883,12 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     // corruption or a future hard-link facility aliases them, swapping one ID
     // with itself is not the atomic two-name exchange the format specifies.
     if mode == .exchange && replacement == id { return false }
-    guard let first = append(a.head, tag: 1, id: parent, value: replacement, name: name),
+    guard let first = appendBytes(a.head, tag: 1, id: parent, value: replacement, name: name),
       replacement == 0
         ? indexUnlink(&tree, parent, name)
         : indexLink(&tree, parent, name, replacement, kindByte(other)) != nil,
       indexLink(&tree, dir, dest, id, kindByte(source)) != nil,
-      let added = append(first, tag: 1, id: dir, value: id, name: dest, index: tree)
+      let added = appendBytes(first, tag: 1, id: dir, value: id, name: dest, index: tree)
     else { return false }
     return commit(added, a, tree)
   }
@@ -979,30 +970,31 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// would create a cycle that every later snapshot walk would have to carry.
   /// The cycle proof walks the destination's parent lineage in fixed state.
   public mutating func moveDirectory(
-    _ parent: UInt64, name: [UInt8], to dir: UInt64, as dest: [UInt8]
+    _ parent: UInt64, nameBytes name: UnsafeRawBufferPointer, to dir: UInt64,
+    asBytes dest: UnsafeRawBufferPointer
   ) -> Bool {
     guard let (a, base) = begin(),
-      case .directory(let id) = lookup(parent, name: name, in: a.head),
-      id != 1, lookup(dir, name: dest, in: a.head) == .absent,
+      case .directory(let id) = lookup(parent, nameBytes: name, in: a.head),
+      id != 1, lookup(dir, nameBytes: dest, in: a.head) == .absent,
       inode(dir, a.head)?.0 == .directory
     else { return false }
     guard lineageContains(id, start: dir, in: a.head) == false else { return false }
     var tree = base
-    guard let whiteout = append(a.head, tag: 1, id: parent, name: name),
+    guard let whiteout = appendBytes(a.head, tag: 1, id: parent, name: name),
       indexUnlink(&tree, parent, name),
       let key = indexLink(&tree, dir, dest, id, 2),
       indexSet(&tree, Self.directoryEntry(id, parent: dir, key: key)),
-      let added = append(whiteout, tag: 1, id: dir, value: id, name: dest, index: tree)
+      let added = appendBytes(whiteout, tag: 1, id: dir, value: id, name: dest, index: tree)
     else { return false }
     return commit(added, a, tree)
   }
 
-  public mutating func unlinkFile(_ parent: UInt64, name: [UInt8]) -> Bool {
-    guard let (a, base) = begin(), nonDirectory(lookup(parent, name: name, in: a.head)) != nil
+  public mutating func unlinkFile(_ parent: UInt64, nameBytes name: UnsafeRawBufferPointer) -> Bool {
+    guard let (a, base) = begin(), nonDirectory(lookup(parent, nameBytes: name, in: a.head)) != nil
     else { return false }
     var tree = base
     guard indexUnlink(&tree, parent, name),
-      let removed = append(a.head, tag: 1, id: parent, name: name, index: tree)
+      let removed = appendBytes(a.head, tag: 1, id: parent, name: name, index: tree)
     else { return false }
     return commit(removed, a, tree)
   }
@@ -1016,10 +1008,10 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// parent/name pair is whiteouted. Duplicate and already-whiteouted names do
   /// not consume never-recycled v1 sectors.
   public mutating func unlinkDirectory(
-    _ parent: UInt64, name: [UInt8], recursive: Bool = false
+    _ parent: UInt64, nameBytes name: UnsafeRawBufferPointer, recursive: Bool = false
   ) -> Bool {
     guard let (a, base) = begin(),
-      case .directory(let root) = lookup(parent, name: name, in: a.head), root != 1
+      case .directory(let root) = lookup(parent, nameBytes: name, in: a.head), root != 1
     else { return false }
 
     if !recursive {
@@ -1036,7 +1028,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     if let base { return unlinkIndexedTree(parent, name: name, root: root, a, base) }
 
     var head = a.head
-    guard let first = append(head, tag: 1, id: parent, name: name) else { return false }
+    guard let first = appendBytes(head, tag: 1, id: parent, name: name) else { return false }
     head = first
 
     var reference = a.head
@@ -1077,7 +1069,8 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// so the walk keeps no stack. Every live name gets its whiteout record and
   /// each directory's names leave the new index as one range.
   private mutating func unlinkIndexedTree(
-    _ parent: UInt64, name: [UInt8], root: UInt64, _ a: TrfsAnchor, _ base: TrfsSnapshot
+    _ parent: UInt64, name: UnsafeRawBufferPointer, root: UInt64, _ a: TrfsAnchor,
+    _ base: TrfsSnapshot
   ) -> Bool {
     var tree: TrfsSnapshot? = base
     var head = a.head
@@ -1111,7 +1104,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
         else { return false }
         if current == root {
           guard indexUnlink(&tree, parent, name),
-            let last = append(head, tag: 1, id: parent, name: name, index: tree)
+            let last = appendBytes(head, tag: 1, id: parent, name: name, index: tree)
           else { return false }
           return commit(last, a, tree)
         }
@@ -1124,14 +1117,51 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     }
   }
   private mutating func unlinkFileLikeDirectory(
-    _ parent: UInt64, name: [UInt8], id: UInt64, base: TrfsAnchor, _ index: TrfsSnapshot?
+    _ parent: UInt64, name: UnsafeRawBufferPointer, id: UInt64, base: TrfsAnchor,
+    _ index: TrfsSnapshot?
   ) -> Bool {
     var tree = index
     guard indexUnlink(&tree, parent, name),
       indexSet(&tree, Self.directoryEntry(id, parent: 0, key: 0)),
-      let removed = append(base.head, tag: 1, id: parent, name: name, index: tree)
+      let removed = appendBytes(base.head, tag: 1, id: parent, name: name, index: tree)
     else { return false }
     return commit(removed, base, tree)
+  }
+  public mutating func create(_ parent: UInt64, name: [UInt8], kind: TrfsNodeKind) -> UInt64? {
+    name.withUnsafeBytes { create(parent, nameBytes: $0, kind: kind) }
+  }
+  public mutating func createSymlink(_ parent: UInt64, name: [UInt8], target: [UInt8]) -> UInt64? {
+    name.withUnsafeBytes { n in
+      target.withUnsafeBytes { createSymlink(parent, nameBytes: n, targetBytes: $0) }
+    }
+  }
+  public mutating func moveFile(
+    _ parent: UInt64, name: [UInt8], to dir: UInt64, as dest: [UInt8],
+    mode: TrfsRenameMode = .noReplace
+  ) -> Bool {
+    name.withUnsafeBytes { n in
+      dest.withUnsafeBytes { moveFile(parent, nameBytes: n, to: dir, asBytes: $0, mode: mode) }
+    }
+  }
+  public mutating func moveDirectory(
+    _ parent: UInt64, name: [UInt8], to dir: UInt64, as dest: [UInt8]
+  ) -> Bool {
+    name.withUnsafeBytes { n in
+      dest.withUnsafeBytes { moveDirectory(parent, nameBytes: n, to: dir, asBytes: $0) }
+    }
+  }
+  public mutating func unlinkFile(_ parent: UInt64, name: [UInt8]) -> Bool {
+    name.withUnsafeBytes { unlinkFile(parent, nameBytes: $0) }
+  }
+  public mutating func unlinkDirectory(
+    _ parent: UInt64, name: [UInt8], recursive: Bool = false
+  ) -> Bool {
+    name.withUnsafeBytes { unlinkDirectory(parent, nameBytes: $0, recursive: recursive) }
+  }
+  static func sameBytes(_ a: UnsafeRawBufferPointer, _ b: UnsafeRawBufferPointer) -> Bool {
+    guard a.count == b.count else { return false }
+    for i in 0..<a.count where a[i] != b[i] { return false }
+    return true
   }
   /// Whether a mapping record is the newest mapping for its page and is not
   /// suppressed by a truncate barrier newer than the record. The scan uses
