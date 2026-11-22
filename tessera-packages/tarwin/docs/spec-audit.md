@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2481** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2484** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -20,7 +20,7 @@ were re-read clause by clause at 2456, and the change of 2456 was folded
 into sections 19 and 26; section 25 was re-read by entitlement at 2461;
 sections 2 and 3 and Appendix A were re-read at 2462, sections 32, 33 and 35 row by
 row at 2464, section 31 at 2465, the change of 2466 was folded into
-section 30, the package layering of section 36.1 was rechecked at 2471, the change of 2467 was folded into section 19, that of 2475 into sections 30 and 34, that of 2474 into section 18, section 9 was re-read clause by clause at 2481, and the change of
+section 30, the package layering of section 36.1 was rechecked at 2471, the change of 2467 was folded into section 19, that of 2475 into sections 30 and 34, that of 2474 into section 18, section 9 was re-read clause by clause at 2481, the aarch64 kernel image was rebuilt at 2483, and the change of
 2460 was folded into section 18). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -57,9 +57,22 @@ terms listed in the entry.
    only on a processor its speculation admission accepts. The image is
    unsigned and is staged by `tarwin-image-stage`, not booted through
    `tarboot`. [coverage.md](coverage.md) still says "Release: blocked".
-   To verify at 2443: the kernel README still lists `TarwinDevice` as failing
-   the kernel profile, while DV-091 (sequence 2431) records that the module
-   compiles with allocation disabled; the image build was not rerun here.
+   The image build was rerun here for aarch64 with
+   `TARWIN_KERNEL_PARTIAL=1` (`build-kernel.sh aarch64`, under `nice`; the
+   workspace was synced from 2459 to 2483 while the 44 modules compiled, so
+   the sources are of those sequences, the failing modules of 2483). 41
+   modules compile in the kernel profile and link into an image;
+   `TarwinDevice` is among them (DV-091), so the README's statement about
+   it is out of date. Three are excluded: `TarwinNet` (allocating types in
+   41 of its files; NET-036 at 2482 is the first tranche of its
+   conversion), and `TarwinHV` with `TarwinHVCalls`, which the README does
+   not list: `tarwin-hv/Sources/TarwinHV/X64ApicBus.swift:52` and `:136`
+   index Swift arrays ("cannot use allocating type
+   `_ContiguousArrayStorage<X64LocalApicRegisters>` in -no-allocations
+   mode"), and `TarwinHVCalls` then finds no module `TarwinHV`. **Gap
+   (§7.5, §23):** without `TARWIN_KERNEL_PARTIAL=1` the aarch64 kernel
+   build fails, and a linked kernel has no hypervisor and no network
+   stack. x64 and rv64 were not rebuilt here.
 2. So no section is implemented in the sense of section 1.4 rule 3, and no
    milestone exit of section 36.2 has been met, including W0.
 3. The largest gaps by subject, each detailed below: every subsystem after
