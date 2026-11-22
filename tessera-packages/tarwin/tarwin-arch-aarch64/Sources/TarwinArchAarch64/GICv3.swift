@@ -12,6 +12,7 @@ public enum ArmGICInterruptClass: UInt8, Sendable {
 
 /// Classify an architectural INTID. IDs 1020...1023 are special CPU-interface
 /// values (for example spurious interrupt 1023), never wires or MSI IDs.
+@_semantics("tarwin.context.any")
 public func armGICInterruptClass(_ id: UInt32) -> ArmGICInterruptClass? {
   switch id {
   case 0...15: return .sgi
@@ -26,6 +27,7 @@ public func armGICInterruptClass(_ id: UInt32) -> ArmGICInterruptClass? {
   }
 }
 
+@_semantics("tarwin.context.any")
 public func armGICIsSpecialID(_ id: UInt32) -> Bool {
   (1020...1023).contains(id)
 }
@@ -34,6 +36,7 @@ public func armGICIsSpecialID(_ id: UInt32) -> Bool {
 /// field is 24 bits; special IDs are acknowledgment completion states rather
 /// than device or IPI interrupts and must never enter the §18.2 completion
 /// path. Reserved upper bits make the acknowledgement unusable fail-closed.
+@_semantics("tarwin.context.any")
 public func armGICAcknowledgedGroup1Interrupt(_ iar: UInt64) -> UInt32? {
   guard iar <= 0x00ff_ffff, let id = UInt32(exactly: iar),
     armGICInterruptClass(id) != nil, !armGICIsSpecialID(id)
@@ -46,10 +49,12 @@ public func armGICAcknowledgedGroup1Interrupt(_ iar: UInt64) -> UInt32? {
 /// write performs both. Capability fields in ICC_CTLR are CPU-owned read-only
 /// facts, so the update preserves every other bit of a value read from the
 /// current CPU rather than inventing or validating implementation policy here.
+@_semantics("tarwin.context.any")
 public func armGICCPUInterfaceSeparateDeactivationWrite(current: UInt64) -> UInt64 {
   current | (UInt64(1) << 1)
 }
 
+@_semantics("tarwin.context.any")
 public func armGICCPUInterfaceUsesSeparateDeactivation(_ control: UInt64) -> Bool {
   control & (UInt64(1) << 1) != 0
 }
@@ -57,10 +62,12 @@ public func armGICCPUInterfaceUsesSeparateDeactivation(_ control: UInt64) -> Boo
 /// Bit position of a zero-based register index. Extended interrupt register
 /// blocks use this form directly; unlike architectural INTID classification,
 /// indices 1020...1023 are meaningful for the last four extended SPIs.
+@_semantics("tarwin.context.any")
 public func armGICZeroBasedIndexedBit(_ index: UInt32) -> (word: UInt32, mask: UInt32) {
   (index / 32, UInt32(1) << (index & 31))
 }
 
+@_semantics("tarwin.context.any")
 public func armGICIndexedBit(_ id: UInt32) -> (word: UInt32, mask: UInt32)? {
   guard armGICInterruptClass(id) != nil else { return nil }
   return armGICZeroBasedIndexedBit(id)
@@ -102,18 +109,26 @@ public enum ArmGICDistributorOffset: UInt64, Sendable {
 public struct ArmGICDistributorTyper: Equatable, Sendable {
   public let rawValue: UInt32
 
+  @_semantics("tarwin.context.any")
   public init(rawValue: UInt32) { self.rawValue = rawValue }
 
+  @_semantics("tarwin.context.any")
   public var interruptIDBits: UInt8 { UInt8(((rawValue >> 19) & 0x1f) + 1) }
+  @_semantics("tarwin.context.any")
   public var supportsLPIs: Bool { rawValue & (1 << 17) != 0 }
+  @_semantics("tarwin.context.any")
   public var supportsMessageBasedInterrupts: Bool { rawValue & (1 << 16) != 0 }
+  @_semantics("tarwin.context.any")
   public var supportsExtendedSPIs: Bool { rawValue & (1 << 8) != 0 }
+  @_semantics("tarwin.context.any")
   public var rangeSelectorSupport: Bool { rawValue & (1 << 26) != 0 }
 
   /// Number of ordinary SPI interrupt IDs, counting in blocks of 32.
+  @_semantics("tarwin.context.any")
   public var spiCount: UInt32 { ((rawValue & 0x1f) + 1) * 32 }
 
   /// Number of extended SPIs in the extended numbering space, zero when absent.
+  @_semantics("tarwin.context.any")
   public var extendedSPICount: UInt32 {
     guard supportsExtendedSPIs else { return 0 }
     return (((rawValue >> 27) & 0x1f) + 1) * 32
@@ -142,6 +157,7 @@ public struct ArmGICAffinity: Equatable, Sendable {
   public let aff2: UInt8
   public let aff3: UInt8
 
+  @_semantics("tarwin.context.any")
   public init?(aff0: UInt8, aff1: UInt8, aff2: UInt8, aff3: UInt8) {
     self.aff0 = aff0
     self.aff1 = aff1
@@ -151,6 +167,7 @@ public struct ArmGICAffinity: Equatable, Sendable {
 
   /// Extract the architectural affinity fields from MPIDR_EL1. MPIDR bit 31
   /// is the multiprocessing-extension marker and is not part of affinity.
+  @_semantics("tarwin.context.any")
   public init(mpidr: UInt64) {
     aff0 = UInt8(mpidr & 0xff)
     aff1 = UInt8((mpidr >> 8) & 0xff)
@@ -158,6 +175,7 @@ public struct ArmGICAffinity: Equatable, Sendable {
     aff3 = UInt8((mpidr >> 32) & 0xff)
   }
 
+  @_semantics("tarwin.context.any")
   public var routerValue: UInt64 {
     UInt64(aff0) | UInt64(aff1) << 8 | UInt64(aff2) << 16 | UInt64(aff3) << 32
   }
@@ -177,6 +195,7 @@ public struct ArmGICAffinity: Equatable, Sendable {
 /// distributor's RSS capability. A nonzero range without both capabilities is
 /// architecturally constrained-unpredictable on some implementations, so it is
 /// rejected rather than silently truncated to the wrong target cluster.
+@_semantics("tarwin.context.any")
 public func armGICSGI1RTargetListValue(
   interrupt: UInt8, affinity: ArmGICAffinity, targetList: UInt16,
   rangeSelectorsSupported: Bool
@@ -196,6 +215,7 @@ public func armGICSGI1RTargetListValue(
 /// Encode a single-target IPI. This is the common scheduler form and is exact
 /// for every Aff0 width: the low nibble selects the target-list bit and the
 /// high nibble selects the architected range.
+@_semantics("tarwin.context.any")
 public func armGICSGI1RSingleTargetValue(
   interrupt: UInt8, affinity: ArmGICAffinity, rangeSelectorsSupported: Bool
 ) -> UInt64? {
@@ -208,6 +228,7 @@ public func armGICSGI1RSingleTargetValue(
 /// Encode an IRM=1 group-one SGI, routed to every CPU except the sender. The
 /// affinity, target-list and range-selector fields are zero because they do
 /// not participate in IRM=1 routing.
+@_semantics("tarwin.context.any")
 public func armGICSGI1RBroadcastValue(interrupt: UInt8) -> UInt64? {
   guard interrupt < 16 else { return nil }
   return UInt64(interrupt) << 24 | UInt64(1) << 40
@@ -218,22 +239,26 @@ public enum ArmGICSPIMode: UInt8, Sendable {
   case anyTarget = 1
 }
 
+@_semantics("tarwin.context.any")
 public func armGICRouterValue(_ affinity: ArmGICAffinity, mode: ArmGICSPIMode) -> UInt64 {
   affinity.routerValue | (mode == .anyTarget ? UInt64(1) << 31 : 0)
 }
 
 /// GICD_IROUTER is indexed by the architectural SPI interrupt ID (32...1019),
 /// not by the zero-based SPI number. Extended routers use the zero-based ESPI index.
+@_semantics("tarwin.context.any")
 public func armGICRouterOffset(forSPI id: UInt32) -> UInt64? {
   guard armGICInterruptClass(id) == .spi else { return nil }
   return ArmGICDistributorOffset.router.rawValue + UInt64(id) * 8
 }
 
+@_semantics("tarwin.context.any")
 public func armGICExtendedRouterOffset(forExtendedSPI id: UInt32) -> UInt64? {
   guard armGICInterruptClass(id) == .extendedSPI else { return nil }
   return ArmGICDistributorOffset.extendedRouter.rawValue + UInt64(id - 4096) * 8
 }
 
+@_semantics("tarwin.context.any")
 public func armGICPriorityOffset(for id: UInt32) -> UInt64? {
   guard let kind = armGICInterruptClass(id) else { return nil }
   switch kind {
@@ -252,12 +277,14 @@ public func armGICPriorityOffset(for id: UInt32) -> UInt64? {
 /// Priority byte offset in the distributor. With affinity routing enabled,
 /// SGIs, PPIs and extended PPIs live in each redistributor's SGI frame, never
 /// in the distributor; exposing them here would silently write the wrong frame.
+@_semantics("tarwin.context.any")
 public func armGICDistributorPriorityOffset(for id: UInt32) -> UInt64? {
   guard let kind = armGICInterruptClass(id), kind == .spi || kind == .extendedSPI else { return nil }
   return armGICPriorityOffset(for: id)
 }
 
 /// Return the byte offset and mask of an indexed one-bit distributor/redistributor field.
+@_semantics("tarwin.context.any")
 public func armGICIndexedOffset(base: ArmGICDistributorOffset, id: UInt32) -> (offset: UInt64, mask: UInt32)? {
   guard let bit = armGICIndexedBit(id) else { return nil }
   return (base.rawValue + UInt64(bit.word) * 4, bit.mask)
@@ -268,6 +295,7 @@ public func armGICIndexedOffset(base: ArmGICDistributorOffset, id: UInt32) -> (o
 /// extended SPIs are indexed from zero in the extended block. The distinction
 /// matters for IDs 5116...5119: their zero-based indices 1020...1023 are not
 /// valid architectural INTIDs but are valid extended-register bit positions.
+@_semantics("tarwin.context.any")
 public func armGICEnableOffset(for id: UInt32, enabled: Bool) -> (offset: UInt64, mask: UInt32)? {
   guard let kind = armGICInterruptClass(id), kind == .spi || kind == .extendedSPI else { return nil }
   if kind == .extendedSPI {
@@ -286,6 +314,7 @@ public enum ArmGICTrigger: UInt8, Sendable {
 /// GICD_ICFGR holds sixteen two-bit fields. Bit 1 of each field selects edge
 /// trigger; bit 0 is the architectural NSE bit and remains zero for Tarwin's
 /// non-secure Group-1 use.
+@_semantics("tarwin.context.any")
 public func armGICConfigurationWrite(current: UInt32, indexInWord: UInt8, trigger: ArmGICTrigger) -> UInt32? {
   guard indexInWord < 16 else { return nil }
   let shift = UInt32(indexInWord) * 2
@@ -322,8 +351,11 @@ public enum ArmGICRedistributorWaker {
   public static let processorSleep: UInt32 = 1 << 1
   public static let childrenAsleep: UInt32 = 1 << 2
 
+  @_semantics("tarwin.context.any")
   public static func wakeWrite(current: UInt32) -> UInt32 { current & ~processorSleep }
+  @_semantics("tarwin.context.any")
   public static func sleepWrite(current: UInt32) -> UInt32 { current | processorSleep }
+  @_semantics("tarwin.context.any")
   public static func isAwake(_ value: UInt32) -> Bool {
     value & processorSleep == 0 && value & childrenAsleep == 0
   }
@@ -356,6 +388,7 @@ public enum ArmGICPageSize: UInt64, Sendable {
   case page16K = 1
   case page64K = 2
 
+  @_semantics("tarwin.context.any")
   public var bytes: UInt64 {
     switch self {
     case .page4K: return 4096
@@ -365,6 +398,7 @@ public enum ArmGICPageSize: UInt64, Sendable {
   }
 }
 
+@_semantics("tarwin.context.any")
 private func armGICCacheShareFields(
   inner: ArmGICCacheability, outer: ArmGICCacheability, shareability: ArmGICShareability,
   innerShift: UInt64, outerShift: UInt64, shareShift: UInt64
@@ -374,6 +408,7 @@ private func armGICCacheShareFields(
 
 /// Encode GICR_PROPBASER. The LPI property table is one byte per interrupt ID,
 /// 4 KiB aligned at minimum, and idBits is the architectural number of ID bits.
+@_semantics("tarwin.context.any")
 public func armGICRPropertiesBase(
   physical: UInt64, idBits: UInt8,
   inner: ArmGICCacheability = .readWriteAllocateWriteBack,
@@ -395,6 +430,7 @@ public func armGICRPropertiesBase(
 
 /// Encode GICR_PENDBASER. Pending tables are 64 KiB aligned; PTZ is explicit
 /// because passing zero pend bits is a semantic initialization operation.
+@_semantics("tarwin.context.any")
 public func armGICRPendingBase(
   physical: UInt64, passZero: Bool,
   inner: ArmGICCacheability = .readWriteAllocateWriteBack,
@@ -413,6 +449,7 @@ public enum ArmGICLPIProperty {
   public static let group1: UInt8 = 1 << 1
   public static let enabled: UInt8 = 1 << 0
 
+  @_semantics("tarwin.context.any")
   public static func value(priority: UInt8, enabled: Bool) -> UInt8? {
     // Architectural LPI properties store the six implemented priority bits in
     // byte bits [7:2]; bits [1:0] are the group and enable controls, not low
@@ -426,6 +463,7 @@ public enum ArmGICLPIProperty {
 /// covered by a GICR_PROPBASER interrupt-ID width. IDs below 8,192 are not
 /// LPIs and have no table entries, so entry zero belongs to INTID 8,192.
 /// The table allocation may be larger for alignment; it may never be smaller.
+@_semantics("tarwin.context.any")
 public func armGICLPIConfigurationMinimumBytes(interruptIDBits: UInt8) -> UInt64? {
   // Fourteen bits are required to name the first LPI (8,192). The five-bit
   // architectural IDBITS encoding can describe at most 32 identifier bits.
@@ -437,6 +475,7 @@ public func armGICLPIConfigurationMinimumBytes(interruptIDBits: UInt8) -> UInt64
 /// table. `interruptIDBits` is the exact width published through
 /// GICR_PROPBASER; an implemented INTID outside it must never be indexed as
 /// if another redistributor or a wider table owned it.
+@_semantics("tarwin.context.any")
 public func armGICLPIConfigurationOffset(
   interrupt: UInt32, interruptIDBits: UInt8
 ) -> UInt64? {
@@ -454,6 +493,7 @@ public func armGICLPIConfigurationOffset(
 /// against concurrent priority updates, cache maintenance for its chosen
 /// memory attributes, and the subsequent direct/ITS invalidation that makes
 /// redistributors observe the byte. This type performs no allocation.
+@safe
 public struct ArmGICLPIConfigurationTable: ~Copyable {
   private let bytes: UnsafeMutableBufferPointer<UInt8>
   public let interruptIDBits: UInt8
@@ -461,48 +501,69 @@ public struct ArmGICLPIConfigurationTable: ~Copyable {
   /// Pin already initialized configuration-table memory for this value's
   /// lifetime. `bytes.count` may exceed the architectural minimum because a
   /// composition rounds the allocation to pages or cache lines.
+  // Invariant: Stores the buffer after checking its count against the
+  // architectural minimum; nothing is read. The caller of this `@unsafe`
+  // initializer vouches that the table is initialized and pinned for this
+  // value's lifetime.
+  @_semantics("tarwin.context.any")
   @unsafe public init?(
     bytes: UnsafeMutableBufferPointer<UInt8>, interruptIDBits: UInt8
   ) {
     guard let minimum = armGICLPIConfigurationMinimumBytes(interruptIDBits: interruptIDBits),
       UInt64(bytes.count) >= minimum
     else { return nil }
-    self.bytes = bytes
+    unsafe self.bytes = unsafe bytes
     self.interruptIDBits = interruptIDBits
   }
 
+  // Invariant: Reads only the buffer's count.
+  @_semantics("tarwin.context.any")
   private func byteIndex(for interrupt: UInt32) -> Int? {
     guard let offset = armGICLPIConfigurationOffset(
       interrupt: interrupt, interruptIDBits: interruptIDBits),
-      offset < UInt64(bytes.count)
+      unsafe offset < UInt64(bytes.count)
     else { return nil }
     return Int(offset)
   }
 
+  // Invariant: `byteIndex(for:)` returns an offset checked to be below
+  // `bytes.count`; the table is initialized and pinned per the initializer's
+  // contract, and the caller of this `@unsafe` function serializes access to
+  // it.
+  @_semantics("tarwin.context.any")
   @unsafe public func read(_ interrupt: UInt32) -> UInt8? {
     guard let index = byteIndex(for: interrupt) else { return nil }
-    return bytes[index]
+    return unsafe bytes[index]
   }
 
   /// Current kernel virtual address of one validated configuration byte. The
   /// composition uses this only for cache maintenance before invalidation;
   /// exposing the integer does not transfer ownership or make user/DMA access
   /// to the table valid.
+  // Invariant: Converts the base address to an integer; nothing is
+  // dereferenced.
+  @_semantics("tarwin.context.any")
   @unsafe public func memoryAddress(for interrupt: UInt32) -> UInt64? {
-    guard let index = byteIndex(for: interrupt), let base = bytes.baseAddress else { return nil }
+    guard let index = byteIndex(for: interrupt), let base = unsafe bytes.baseAddress
+    else { return nil }
     return UInt64(UInt(bitPattern: base)) + UInt64(index)
   }
 
   /// Write one complete property byte. The priority must already be in the
   /// architectural high-bit form checked by `ArmGICLPIProperty.value`.
+  // Invariant: `byteIndex(for:)` returns an offset checked to be below
+  // `bytes.count`; the table is initialized and pinned per the initializer's
+  // contract, and the caller of this `@unsafe` function serializes access to
+  // it.
   @discardableResult
+  @_semantics("tarwin.context.any")
   @unsafe public mutating func write(
     _ interrupt: UInt32, priority: UInt8, enabled: Bool
   ) -> Bool {
     guard let value = ArmGICLPIProperty.value(priority: priority, enabled: enabled),
       let index = byteIndex(for: interrupt)
     else { return false }
-    bytes[index] = value
+    unsafe bytes[index] = value
     return true
   }
 
@@ -511,12 +572,17 @@ public struct ArmGICLPIConfigurationTable: ~Copyable {
   /// the group bit is republished rather than left to stale table contents.
   /// Returns the byte written, or nil when the interrupt is outside the
   /// validated architectural table.
+  // Invariant: `byteIndex(for:)` returns an offset checked to be below
+  // `bytes.count`; the table is initialized and pinned per the initializer's
+  // contract, and the caller of this `@unsafe` function serializes access to
+  // it.
   @discardableResult
+  @_semantics("tarwin.context.any")
   @unsafe public mutating func setEnabled(_ interrupt: UInt32, enabled: Bool) -> UInt8? {
     guard let index = byteIndex(for: interrupt) else { return nil }
-    let priority = bytes[index] & 0xfc
+    let priority = unsafe bytes[index] & 0xfc
     let value = priority | ArmGICLPIProperty.group1 | (enabled ? ArmGICLPIProperty.enabled : 0)
-    bytes[index] = value
+    unsafe bytes[index] = value
     return value
   }
 }
@@ -526,19 +592,28 @@ public struct ArmGICLPIConfigurationTable: ~Copyable {
 /// composition evidence and is not decoded into CPU identity here.
 public struct ArmGICRedistributorTyper: Equatable, Sendable {
   public let rawValue: UInt64
+  @_semantics("tarwin.context.any")
   public init(rawValue: UInt64) { self.rawValue = rawValue }
 
+  @_semantics("tarwin.context.any")
   public var supportsPhysicalLPIs: Bool { rawValue & 1 != 0 }
+  @_semantics("tarwin.context.any")
   public var supportsVirtualLPIs: Bool { rawValue & 2 != 0 }
+  @_semantics("tarwin.context.any")
   public var supportsDirectLPIInvalidationBit: Bool { rawValue & (1 << 3) != 0 }
+  @_semantics("tarwin.context.any")
   public var isLastRedistributor: Bool { rawValue & (1 << 4) != 0 }
+  @_semantics("tarwin.context.any")
   public var reportsRVPEID: Bool { rawValue & (1 << 7) != 0 }
+  @_semantics("tarwin.context.any")
   public var cpuNumber: UInt16 { UInt16((rawValue >> 8) & 0xffff) }
+  @_semantics("tarwin.context.any")
   public var commonLPIAffinity: UInt8 { UInt8((rawValue >> 24) & 3) }
 
   /// Architectural count of implemented PPIs: 16 normally, 48 or 64 when the
   /// extended-PPI encodings are present. Other encodings are reserved and are
   /// nil rather than silently rounded into a wrong register range.
+  @_semantics("tarwin.context.any")
   public var privatePeripheralInterruptCount: Int? {
     switch (rawValue >> 27) & 0x1f {
     case 0: return 16
@@ -554,6 +629,7 @@ public struct ArmGICRedistributorTyper: Equatable, Sendable {
 /// implementations through GICR_CTLR.IR and, on implementations reporting
 /// RVPEID, through the direct-injection behavior implied by that field. The
 /// composition must still serialize the write and wait for GICR_SYNCR.
+@_semantics("tarwin.context.any")
 public func armGICSupportsDirectLPIInvalidation(
   typer: ArmGICRedistributorTyper, control: UInt32
 ) -> Bool {
@@ -583,20 +659,29 @@ public enum ArmGICITSControl {
 
 public struct ArmGICITSTyper: Equatable, Sendable {
   public let rawValue: UInt64
+  @_semantics("tarwin.context.any")
   public init(rawValue: UInt64) { self.rawValue = rawValue }
 
+  @_semantics("tarwin.context.any")
   public var supportsPhysicalLPIs: Bool { rawValue & 1 != 0 }
+  @_semantics("tarwin.context.any")
   public var supportsVirtualLPIs: Bool { rawValue & 2 != 0 }
+  @_semantics("tarwin.context.any")
   public var ittEntrySize: UInt8 { UInt8(((rawValue >> 4) & 0xf) + 1) }
+  @_semantics("tarwin.context.any")
   public var interruptIDBits: UInt8 { UInt8(((rawValue >> 8) & 0x1f) + 1) }
+  @_semantics("tarwin.context.any")
   public var deviceIDBits: UInt8 { UInt8(((rawValue >> 13) & 0x1f) + 1) }
+  @_semantics("tarwin.context.any")
   public var targetsArePhysicalAddresses: Bool { rawValue & (1 << 19) != 0 }
+  @_semantics("tarwin.context.any")
   public var hardwareCollectionCount: UInt8 { UInt8((rawValue >> 24) & 0xff) }
 }
 
 /// Encode GITS_CBASER for a naturally aligned command queue. Size is in 4 KiB
 /// pages and the architectural field stores pages-1 in bits [7:0], allowing
 /// one through 256 pages.
+@_semantics("tarwin.context.any")
 public func armGICITSCommandBase(
   physical: UInt64, pages: UInt16,
   inner: ArmGICCacheability = .readWriteAllocateWriteBack,
@@ -630,6 +715,7 @@ public enum ArmGICITSTableType: UInt64, Sendable {
 /// address bits [51:48], which is the architecture's only 52-bit table-address
 /// form. Reject a wider address for the smaller page sizes rather than
 /// truncating it onto a different table.
+@_semantics("tarwin.context.any")
 public func armGICITSTableBase(
   type: ArmGICITSTableType, physical: UInt64, entrySize: UInt8, pages: UInt16,
   pageSize: ArmGICPageSize,
@@ -665,6 +751,7 @@ public struct ArmITSCommand: Equatable, Sendable {
   public var word2: UInt64
   public var word3: UInt64
 
+  @_semantics("tarwin.context.any")
   public init(word0: UInt64 = 0, word1: UInt64 = 0, word2: UInt64 = 0, word3: UInt64 = 0) {
     self.word0 = word0
     self.word1 = word1
@@ -690,10 +777,12 @@ public enum ArmITSCommandOpcode: UInt64, Sendable {
   case discard = 0x0f
 }
 
+@_semantics("tarwin.context.any")
 private func armITSCommand(_ opcode: ArmITSCommandOpcode) -> ArmITSCommand {
   ArmITSCommand(word0: opcode.rawValue)
 }
 
+@_semantics("tarwin.context.any")
 private func armITSDeviceEventCommand(
   _ opcode: ArmITSCommandOpcode, device: UInt32, event: UInt32
 ) -> ArmITSCommand {
@@ -703,6 +792,7 @@ private func armITSDeviceEventCommand(
   return command
 }
 
+@_semantics("tarwin.context.any")
 public func armITSMapDeviceCommand(
   device: UInt32, interruptTranslationTablePhysical: UInt64, entriesLog2: UInt8, valid: Bool
 ) -> ArmITSCommand? {
@@ -718,6 +808,7 @@ public func armITSMapDeviceCommand(
   return command
 }
 
+@_semantics("tarwin.context.any")
 public func armITSMapCollectionCommand(
   collection: UInt16, targetRedistributor: UInt64, valid: Bool
 ) -> ArmITSCommand? {
@@ -729,6 +820,7 @@ public func armITSMapCollectionCommand(
   return command
 }
 
+@_semantics("tarwin.context.any")
 public func armITSMapEventCommand(
   device: UInt32, event: UInt32, physicalInterrupt: UInt32, collection: UInt16
 ) -> ArmITSCommand? {
@@ -739,34 +831,41 @@ public func armITSMapEventCommand(
   return command
 }
 
+@_semantics("tarwin.context.any")
 public func armITSMoveInterruptCommand(device: UInt32, event: UInt32, collection: UInt16) -> ArmITSCommand {
   var command = armITSDeviceEventCommand(.moveInterrupt, device: device, event: event)
   command.word2 |= UInt64(collection)
   return command
 }
 
+@_semantics("tarwin.context.any")
 public func armITSDiscardCommand(device: UInt32, event: UInt32) -> ArmITSCommand {
   armITSDeviceEventCommand(.discard, device: device, event: event)
 }
 
+@_semantics("tarwin.context.any")
 public func armITSInvalidateCommand(device: UInt32, event: UInt32) -> ArmITSCommand {
   armITSDeviceEventCommand(.invalidate, device: device, event: event)
 }
 
+@_semantics("tarwin.context.any")
 public func armITSInterruptCommand(device: UInt32, event: UInt32) -> ArmITSCommand {
   armITSDeviceEventCommand(.interrupt, device: device, event: event)
 }
 
+@_semantics("tarwin.context.any")
 public func armITSClearCommand(device: UInt32, event: UInt32) -> ArmITSCommand {
   armITSDeviceEventCommand(.clear, device: device, event: event)
 }
 
+@_semantics("tarwin.context.any")
 public func armITSInvalidateAllCommand(collection: UInt16) -> ArmITSCommand {
   var command = armITSCommand(.invalidateAll)
   command.word2 |= UInt64(collection)
   return command
 }
 
+@_semantics("tarwin.context.any")
 public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSCommand? {
   guard targetRedistributor & 0xffff == 0, targetRedistributor < UInt64(1) << 52 else { return nil }
   var command = armITSCommand(.synchronize)
@@ -784,28 +883,39 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
     /// Program this CPU interface for the explicit EOIR-then-DIR completion
     /// sequence below. The read-modify-write preserves the implementation's
     /// capability fields; only the architectural EOImode control changes.
+    @_semantics("tarwin.context.any")
     public static func enableSeparateDeactivation() {
       ArmGICCPUInterface.writeControl(
         armGICCPUInterfaceSeparateDeactivationWrite(current: ArmGICCPUInterface.readControl()))
     }
 
+    @_semantics("tarwin.context.any")
     public static func acknowledge() -> UInt32? {
       armGICAcknowledgedGroup1Interrupt(ArmGICCPUInterface.acknowledgeGroup1())
     }
 
+    @_semantics("tarwin.context.any")
     public static func finish(_ interrupt: UInt32) {
       ArmGICCPUInterface.endGroup1(UInt64(interrupt))
       ArmGICCPUInterface.deactivate(UInt64(interrupt))
     }
   }
 
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_mmio_load8") private func mmioLoad8(_ address: UInt64) -> UInt8
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_mmio_load32") private func mmioLoad32(_ address: UInt64) -> UInt32
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_mmio_load64") private func mmioLoad64(_ address: UInt64) -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_mmio_store8") private func mmioStore8(_ address: UInt64, _ value: UInt8)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_mmio_store32") private func mmioStore32(_ address: UInt64, _ value: UInt32)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_mmio_store64") private func mmioStore64(_ address: UInt64, _ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_mmio_sync") private func mmioSync()
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_cache_clean_poc") private func cacheCleanPoC(_ address: UInt64)
 
   /// Make one updated LPI property byte visible to redistributors before a
@@ -814,6 +924,7 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
   /// non-cacheable/shareable composition still needs the system barrier that
   /// orders the table write before the subsequent invalidation register or
   /// command-queue write; the cacheable form includes that completion barrier.
+  @_semantics("tarwin.context.any")
   public func armGICPublishLPIConfigurationByte(
     atKernelVirtualAddress address: UInt64, requiresPointOfCoherencyClean: Bool
   ) -> Bool {
@@ -832,37 +943,47 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
   public struct ArmGICDistributorMMIO: ~Copyable {
     public let base: UInt64
 
+    @_semantics("tarwin.context.any")
     public init?(base: UInt64) {
       guard base != 0, base & 4095 == 0 else { return nil }
       self.base = base
     }
 
+    @_semantics("tarwin.context.any")
     private func address(_ offset: UInt64) -> UInt64 { base + offset }
+    @_semantics("tarwin.context.any")
     public func read32(_ offset: ArmGICDistributorOffset) -> UInt32 { mmioLoad32(address(offset.rawValue)) }
+    @_semantics("tarwin.context.any")
     public func write32(_ offset: ArmGICDistributorOffset, _ value: UInt32) {
       mmioStore32(address(offset.rawValue), value)
     }
+    @_semantics("tarwin.context.any")
     public func write64(at offset: UInt64, _ value: UInt64) { mmioStore64(address(offset), value) }
+    @_semantics("tarwin.context.any")
     public func synchronize() { mmioSync() }
 
+    @_semantics("tarwin.context.any")
     public func waitForRegisterWriteComplete() -> Bool {
       // The caller supplies the timeout policy. This single read is the exact
       // completion bit test; polling composition can repeat it with a deadline.
       read32(.control) & ArmGICDistributorControl.registerWritePending == 0
     }
 
+    @_semantics("tarwin.context.any")
     public func setSPIEnabled(_ id: UInt32, enabled: Bool) -> Bool {
       guard let field = armGICEnableOffset(for: id, enabled: enabled) else { return false }
       mmioStore32(address(field.offset), field.mask)
       return true
     }
 
+    @_semantics("tarwin.context.any")
     public func writePriority(_ id: UInt32, _ priority: UInt8) -> Bool {
       guard let offset = armGICDistributorPriorityOffset(for: id) else { return false }
       mmioStore8(address(offset), priority)
       return true
     }
 
+    @_semantics("tarwin.context.any")
     public func routeSPI(_ id: UInt32, affinity: ArmGICAffinity, mode: ArmGICSPIMode) -> Bool {
       guard let offset = armGICRouterOffset(forSPI: id) else { return false }
       write64(at: offset, armGICRouterValue(affinity, mode: mode))
@@ -874,34 +995,43 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
   /// the architecturally adjacent next 64 KiB frame in a GICv3 two-frame layout.
   public struct ArmGICRedistributorMMIO: ~Copyable {
     public let rdBase: UInt64
+    @_semantics("tarwin.context.any")
     public var sgiBase: UInt64 { rdBase + 65536 }
 
+    @_semantics("tarwin.context.any")
     public init?(rdBase: UInt64) {
       guard rdBase != 0, rdBase & 4095 == 0 else { return nil }
       self.rdBase = rdBase
     }
 
+    @_semantics("tarwin.context.any")
     public func read32(_ offset: ArmGICRedistributorOffset) -> UInt32 {
       mmioLoad32(rdBase + offset.rawValue)
     }
+    @_semantics("tarwin.context.any")
     public func write32(_ offset: ArmGICRedistributorOffset, _ value: UInt32) {
       mmioStore32(rdBase + offset.rawValue, value)
     }
+    @_semantics("tarwin.context.any")
     public func read64(_ offset: ArmGICRedistributorOffset) -> UInt64 {
       mmioLoad64(rdBase + offset.rawValue)
     }
+    @_semantics("tarwin.context.any")
     public func write64(_ offset: ArmGICRedistributorOffset, _ value: UInt64) {
       mmioStore64(rdBase + offset.rawValue, value)
     }
 
+    @_semantics("tarwin.context.any")
     public func wakeWrite() {
       write32(.waker, ArmGICRedistributorWaker.wakeWrite(current: read32(.waker)))
     }
 
+    @_semantics("tarwin.context.any")
     public func wakeReadComplete() -> Bool {
       ArmGICRedistributorWaker.isAwake(read32(.waker))
     }
 
+    @_semantics("tarwin.context.any")
     public func setPrivateEnabled(_ id: UInt32, enabled: Bool) -> Bool {
       guard let kind = armGICInterruptClass(id), kind == .sgi || kind == .ppi || kind == .extendedPPI,
         let bit = armGICIndexedBit(kind == .extendedPPI ? id - 1056 + 32 : id)
@@ -911,6 +1041,7 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
       return true
     }
 
+    @_semantics("tarwin.context.any")
     public func writePrivatePriority(_ id: UInt32, _ priority: UInt8) -> Bool {
       guard let offset = armGICPriorityOffset(for: id),
         let kind = armGICInterruptClass(id), kind == .sgi || kind == .ppi || kind == .extendedPPI
@@ -924,6 +1055,7 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
     /// `armGICSupportsDirectLPIInvalidation`, ordered the configuration-table
     /// write for the redistributor's chosen memory type, and then wait with
     /// `synchronizationComplete` before treating the mask/unmask as complete.
+    @_semantics("tarwin.context.any")
     public func invalidateLPI(_ interrupt: UInt32) -> Bool {
       guard armGICInterruptClass(interrupt) == .lpi else { return false }
       write64(.invalidateLPI, UInt64(interrupt))
@@ -933,6 +1065,7 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
     /// One read of GICR_SYNCR's completion state. Repeating it with the
     /// composition's bounded timeout is deliberate: hiding an unbounded loop
     /// here would make an interrupt-mask path non-AnyContext.
+    @_semantics("tarwin.context.any")
     public func synchronizationComplete() -> Bool {
       read32(.synchronize) & ArmGICRedistributorSynchronize.busy == 0
     }
@@ -943,24 +1076,31 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
   public struct ArmGICITSMMIO: ~Copyable {
     public let base: UInt64
 
+    @_semantics("tarwin.context.any")
     public init?(base: UInt64) {
       guard base != 0, base & 4095 == 0 else { return nil }
       self.base = base
     }
 
+    @_semantics("tarwin.context.any")
     public func read32(_ offset: ArmGICITSOffset) -> UInt32 { mmioLoad32(base + offset.rawValue) }
+    @_semantics("tarwin.context.any")
     public func write32(_ offset: ArmGICITSOffset, _ value: UInt32) {
       mmioStore32(base + offset.rawValue, value)
     }
+    @_semantics("tarwin.context.any")
     public func read64(_ offset: ArmGICITSOffset) -> UInt64 { mmioLoad64(base + offset.rawValue) }
+    @_semantics("tarwin.context.any")
     public func write64(_ offset: ArmGICITSOffset, _ value: UInt64) {
       mmioStore64(base + offset.rawValue, value)
     }
+    @_semantics("tarwin.context.any")
     public func writeTableBase(index: UInt8, value: UInt64) -> Bool {
       guard index < 8 else { return false }
       mmioStore64(base + ArmGICITSOffset.tableBase0.rawValue + UInt64(index) * 8, value)
       return true
     }
+    @_semantics("tarwin.context.any")
     public func synchronize() { mmioSync() }
   }
 #endif

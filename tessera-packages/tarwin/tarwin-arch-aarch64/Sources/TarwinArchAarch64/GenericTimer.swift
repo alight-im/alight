@@ -14,6 +14,7 @@ public struct ArmEL2PhysicalTimerControl: Equatable, Sendable {
   /// Decode a read control register. Reserved bits make the value unusable as
   /// timer policy because silently preserving them would invent state the CPU
   /// did not architecturally promise.
+  @_semantics("tarwin.context.any")
   public init?(rawValue: UInt64) {
     guard rawValue & ~Self.knownBits == 0 else { return nil }
     self.rawValue = rawValue
@@ -21,11 +22,15 @@ public struct ArmEL2PhysicalTimerControl: Equatable, Sendable {
 
   /// Construct the exact write value for one timer. ISTATUS is not a write
   /// control and is therefore never set here.
+  @_semantics("tarwin.context.any")
   public init(enable: Bool, interruptMasked: Bool) {
     rawValue = (enable ? Self.enable : 0) | (interruptMasked ? Self.interruptMasked : 0)
   }
 
+  @_semantics("tarwin.context.any")
   public var enabled: Bool { rawValue & Self.enable != 0 }
+  @_semantics("tarwin.context.any")
   public var interruptIsMasked: Bool { rawValue & Self.interruptMasked != 0 }
+  @_semantics("tarwin.context.any")
   public var interruptIsAsserted: Bool { rawValue & Self.interruptStatus != 0 }
 }

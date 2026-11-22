@@ -22,6 +22,7 @@ public enum ArmTlbiOp: UInt8, Equatable, Sendable {
 /// composition must use this wrapper so an eight-bit-ASID machine can never
 /// publish nonzero reserved upper ASID bits. Sixteen-bit machines accept the
 /// full UInt16 ASID space.
+@_semantics("tarwin.context.any")
 public func armTlbiOperandForASIDWidth(
   _ op: ArmTlbiOp, va: UInt64, asid: UInt16, asidBits: UInt8
 ) -> UInt64? {
@@ -46,6 +47,7 @@ public enum ArmTlbiRangeOp: UInt8, Equatable, Sendable {
 /// upper-half TTBR1 addresses have them all one. The architected TLBI field
 /// sign-extends bit 55, so a canonical high-half encoding is required for
 /// kernel direct-map invalidation and the noncanonical hole must fail closed.
+@_semantics("tarwin.context.any")
 public func armStage1NonLPA2CanonicalAddress(_ va: UInt64) -> Bool {
   let lowMask = (UInt64(1) << 48) - 1
   let high = va & ~lowMask
@@ -57,6 +59,7 @@ public func armStage1NonLPA2CanonicalAddress(_ va: UInt64) -> Bool {
 /// vmalle1is carries no operand at all. The input address is the canonical
 /// non-LPA2 form above; high bits outside the architectural field are not
 /// simply shifted into the ASID field.
+@_semantics("tarwin.context.any")
 public func armTlbiOperand(_ op: ArmTlbiOp, va: UInt64, asid: UInt16) -> UInt64? {
   switch op {
   case .vmalle1is:
@@ -73,6 +76,7 @@ public func armTlbiOperand(_ op: ArmTlbiOp, va: UInt64, asid: UInt16) -> UInt64?
 /// Number of 16 KiB pages covered by one range-TLBI encoding. SCALE selects
 /// a power-of-two pair-of-pages unit and NUM selects one through 32 of those
 /// units, so every range instruction covers an even number of pages.
+@_semantics("tarwin.context.any")
 public func armTlbiRangePageCount(scale: UInt8, num: UInt8) -> UInt64? {
   guard scale <= 3, num <= 31 else { return nil }
   return (UInt64(num) + 1) << (UInt64(scale) * 5 + 1)
@@ -84,6 +88,7 @@ public func armTlbiRangePageCount(scale: UInt8, num: UInt8) -> UInt64? {
 /// architected no-level-hint form, matching the single-page operations.
 /// BADDR is the 16 KiB page number because FEAT_LPA2 stage-one translation is
 /// deliberately not admitted by this implementation.
+@_semantics("tarwin.context.any")
 public func armTlbiRangeOperand(
   _ op: ArmTlbiRangeOp, va: UInt64, asid: UInt16, asidBits: UInt8,
   scale: UInt8, num: UInt8
@@ -133,6 +138,7 @@ public struct ArmTlbiInvalidationPlan: Sendable {
   public let leafOnly: Bool
   public let rangeInstructionsAvailable: Bool
 
+  @_semantics("tarwin.context.any")
   public init?(
     startVA: UInt64, endVA: UInt64, asid: UInt16, asidBits: UInt8,
     leafOnly: Bool, rangeInstructionsAvailable: Bool
@@ -154,6 +160,7 @@ public struct ArmTlbiInvalidationPlan: Sendable {
   /// CPU set whose intersection lacks it, every step uses the architecturally
   /// mandatory single-page inner-shareable broadcast rather than emitting an
   /// undefined range instruction.
+  @_semantics("tarwin.context.any")
   public init?(
     startVA: UInt64, endVA: UInt64, asid: UInt16, asidBits: UInt8,
     leafOnly: Bool, optionalFeatures: ArmOptionalProcessorFeatures
@@ -164,12 +171,14 @@ public struct ArmTlbiInvalidationPlan: Sendable {
       rangeInstructionsAvailable: optionalFeatures.contains(.tlbiRange))
   }
 
+  @_semantics("tarwin.context.any")
   public var isFinished: Bool { nextVirtualAddress >= endVirtualAddress }
 
   /// Produce the next exact invalidation. The largest encodable aligned-free
   /// range is selected first; the architectural encoding does not require the
   /// range start to be aligned to its length in the non-LPA2 regime. A final
   /// odd page is never folded into a larger over-invalidating range.
+  @_semantics("tarwin.context.any")
   public mutating func nextStep() -> ArmTlbiInvalidationStep? {
     guard !isFinished else { return nil }
     let va = nextVirtualAddress
@@ -213,6 +222,7 @@ public struct ArmTlbiInvalidationPlan: Sendable {
 /// answer is the leaf-exact operand; a leaf that still matches was never
 /// published with a wrong attribute and must not be invalidated spuriously.
 /// nil means no invalidation is required.
+@_semantics("tarwin.context.any")
 public func armStaleLeafInvalidation(
   leaf: UInt64, va: UInt64, asid: UInt16, cachePolicy: MemoryCachePolicy,
   publishedGeneration: UInt64, currentGeneration: UInt64

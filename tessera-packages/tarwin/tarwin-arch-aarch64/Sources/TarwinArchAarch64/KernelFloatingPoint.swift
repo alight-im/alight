@@ -9,6 +9,7 @@ public enum ArmKernelFloatingPointLayout {
   public static let size = 528
   public static let alignment = 16
 
+  @_semantics("tarwin.context.any")
   public static func validStorage(address: UInt64, count: Int) -> Bool {
     count >= size && address != 0 && address & UInt64(alignment - 1) == 0
   }
@@ -16,9 +17,11 @@ public enum ArmKernelFloatingPointLayout {
 
 #if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_extern(c, "tarwin_aarch64_fp_save")
+  @_semantics("tarwin.context.any")
   private func armFPSave(_ storage: UInt64)
 
   @_extern(c, "tarwin_aarch64_fp_restore")
+  @_semantics("tarwin.context.any")
   private func armFPRestore(_ storage: UInt64)
 
   /// Save the live ordinary q0...q31/FPCR/FPSR register set into pinned
@@ -26,6 +29,7 @@ public enum ArmKernelFloatingPointLayout {
   /// bracket must first prove interrupt/nesting ownership and which user or
   /// kernel lane the saved state belongs to. `count` is caller evidence about
   /// the pinned allocation and is checked before the assembly boundary.
+  @_semantics("tarwin.context.any")
   @unsafe public func saveArmKernelFloatingPointState(
     storage: UInt64, count: Int
   ) -> Bool {
@@ -39,6 +43,7 @@ public enum ArmKernelFloatingPointLayout {
   /// The caller must restore before any return toward the execution lane that
   /// owns the state and must not use this as a user-context reconstruction
   /// operation; user frames remain owned by exception entry/exit.
+  @_semantics("tarwin.context.any")
   @unsafe public func restoreArmKernelFloatingPointState(
     storage: UInt64, count: Int
   ) -> Bool {

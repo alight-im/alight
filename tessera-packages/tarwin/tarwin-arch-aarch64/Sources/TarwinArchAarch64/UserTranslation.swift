@@ -1,14 +1,26 @@
 import KCore
 /// Storage for an unpublished 16 KiB stage-1 root. No LPA2, replacement or
 /// live PTE edits. Never alias or activate a root in build.
+@safe
 private struct ArmPrivateRoot: ~Copyable {
   fileprivate let words: UnsafeMutableBufferPointer<UInt64>
   let physicalRoot: UInt64
-  var tableReservation: Range<UInt64> { physicalRoot..<physicalRoot + UInt64(words.count) * 8 }
+  // Invariant: Reads only the buffer's count.
+  @_semantics("tarwin.context.any")
+  var tableReservation: Range<UInt64> {
+    unsafe physicalRoot..<physicalRoot + UInt64(words.count) * 8
+  }
   let layout: ArmPermissionLayout
   private(set) var usedPages: Int
-  var tablePageCapacity: Int { words.count / 2048 }
+  // Invariant: Reads only the buffer's count.
+  @_semantics("tarwin.context.any")
+  var tablePageCapacity: Int { unsafe words.count / 2048 }
 
+  // Invariant: `backing` is checked to be non-nil, word-aligned and a whole
+  // number of 16 KiB pages; the caller of this `@unsafe` initializer vouches
+  // that it is dedicated RAM that nothing else uses, so binding it to words and
+  // zeroing it is sound.
+  @_semantics("tarwin.context.any")
   @unsafe init?(backing: UnsafeMutableRawBufferPointer, physical: UInt64, layout: ArmPermissionLayout) {
     guard let ptr = backing.baseAddress, UInt(bitPattern: ptr) & 7 == 0,
       backing.count >= 16384, backing.count & 16383 == 0,
@@ -16,13 +28,19 @@ private struct ArmPrivateRoot: ~Copyable {
       UInt64(backing.count) <= (1 << 48) - physical
     else { return nil }
     // The backing is dedicated uninitialized RAM, not active translation tables.
-    self.words = backing.bindMemory(to: UInt64.self)
-    self.words.initialize(repeating: 0)
+    unsafe self.words = unsafe backing.bindMemory(to: UInt64.self)
+    unsafe self.words.initialize(repeating: 0)
     self.physicalRoot = physical
     self.layout = layout
     self.usedPages = 1
   }
 
+  // Invariant: `words` is the root's whole backing, bound and zeroed by the
+  // initializer and owned exclusively by this unpublished root. A cell index is
+  // `table * 2048 + walk index`, where the walk index is below 2048 and `table`
+  // is 0 or a child link validated to be below `usedPages`, which never exceeds
+  // `words.count / 2048`; a negative (absent) cell is tested before use.
+  @_semantics("tarwin.context.any")
   mutating func insert(virtual: UInt64, physical: UInt64, leaf: UInt64) -> Bool {
     guard virtual & 16383 == 0, physical != 0, leaf != 0,
       !tableReservation.contains(physical)
@@ -30,7 +48,7 @@ private struct ArmPrivateRoot: ~Copyable {
     var table = 0
     for level in 0..<3 {
       let cell = table * 2048 + Int(armWalkIndex(virtual, level: UInt8(level)))
-      let value = words[cell]
+      let value = unsafe words[cell]
       if value != 0 {
         guard value & 16383 == 3, value >= physicalRoot + 3 else { return false }
         let child = (value - 3 - physicalRoot) >> 14
@@ -38,15 +56,15 @@ private struct ArmPrivateRoot: ~Copyable {
         table = Int(child)
       } else {
         // Preflight every missing table before changing the first descriptor.
-        guard 3 - level <= words.count / 2048 - usedPages else { return false }
+        guard unsafe 3 - level <= words.count / 2048 - usedPages else { return false }
         table = usedPages
         usedPages += 1
-        words[cell] = physicalRoot + UInt64(table * 16384) + 3
+        unsafe words[cell] = physicalRoot + UInt64(table * 16384) + 3
       }
     }
     let entry = table * 2048 + Int(armWalkIndex(virtual, level: 3))
-    guard words[entry] == 0 else { return false }
-    words[entry] = leaf
+    guard unsafe words[entry] == 0 else { return false }
+    unsafe words[entry] = leaf
     return true
   }
 
@@ -55,12 +73,18 @@ private struct ArmPrivateRoot: ~Copyable {
   /// grain, never a single direct-map block. Validate the complete path,
   /// capacity and destination occupancy before publishing any table link so a
   /// refusal leaves the private root byte-for-byte unchanged.
+  // Invariant: `words` is the root's whole backing, bound and zeroed by the
+  // initializer and owned exclusively by this unpublished root. A cell index is
+  // `table * 2048 + walk index`, where the walk index is below 2048 and `table`
+  // is 0 or a child link validated to be below `usedPages`, which never exceeds
+  // `words.count / 2048`; a negative (absent) cell is tested before use.
+  @_semantics("tarwin.context.any")
   mutating func insertLevel1Block(virtual: UInt64, leaf: UInt64) -> Bool {
     guard virtual & (armBlock64GiBSize - 1) == 0, leaf != 0, leaf & 3 == 1
     else { return false }
 
     let rootCell = Int(armWalkIndex(virtual, level: 0))
-    let link = words[rootCell]
+    let link = unsafe words[rootCell]
     var table: Int
     if link == 0 {
       guard usedPages < tablePageCapacity else { return false }
@@ -72,26 +96,32 @@ private struct ArmPrivateRoot: ~Copyable {
       table = Int(child)
     }
     let entry = table * 2048 + Int(armWalkIndex(virtual, level: 1))
-    guard words[entry] == 0 else { return false }
+    guard unsafe words[entry] == 0 else { return false }
 
     if link == 0 {
       usedPages += 1
-      words[rootCell] = physicalRoot + UInt64(table * 16384) + 3
+      unsafe words[rootCell] = physicalRoot + UInt64(table * 16384) + 3
     }
-    words[entry] = leaf
+    unsafe words[entry] = leaf
     return true
   }
 
   /// Insert one aligned level-two block descriptor. Levels zero and one must
   /// still be tables: a block occupying either of those wider positions is a
   /// completely different translation grain and is never silently replaced.
+  // Invariant: `words` is the root's whole backing, bound and zeroed by the
+  // initializer and owned exclusively by this unpublished root. A cell index is
+  // `table * 2048 + walk index`, where the walk index is below 2048 and `table`
+  // is 0 or a child link validated to be below `usedPages`, which never exceeds
+  // `words.count / 2048`; a negative (absent) cell is tested before use.
+  @_semantics("tarwin.context.any")
   mutating func insertLevel2Block(virtual: UInt64, leaf: UInt64) -> Bool {
     guard virtual & (armBlock32MiBSize - 1) == 0, leaf != 0, leaf & 3 == 1
     else { return false }
     var table = 0
     for level in 0..<2 {
       let cell = table * 2048 + Int(armWalkIndex(virtual, level: UInt8(level)))
-      let value = words[cell]
+      let value = unsafe words[cell]
       if value != 0 {
         guard value & 16383 == 3, value >= physicalRoot + 3 else { return false }
         let child = (value - 3 - physicalRoot) >> 14
@@ -99,25 +129,31 @@ private struct ArmPrivateRoot: ~Copyable {
         table = Int(child)
       } else {
         // Preflight every missing table before changing the first descriptor.
-        guard 2 - level <= words.count / 2048 - usedPages else { return false }
+        guard unsafe 2 - level <= words.count / 2048 - usedPages else { return false }
         table = usedPages
         usedPages += 1
-        words[cell] = physicalRoot + UInt64(table * 16384) + 3
+        unsafe words[cell] = physicalRoot + UInt64(table * 16384) + 3
       }
     }
     let entry = table * 2048 + Int(armWalkIndex(virtual, level: 2))
-    guard words[entry] == 0 else { return false }
-    words[entry] = leaf
+    guard unsafe words[entry] == 0 else { return false }
+    unsafe words[entry] = leaf
     return true
   }
 
   /// State of the final-level table that would hold `va`. A missing link
   /// reports exactly how many table pages insertion of that path will consume;
   /// corruption is distinct so a caller never treats it as free space.
+  // Invariant: `words` is the root's whole backing, bound and zeroed by the
+  // initializer and owned exclusively by this unpublished root. A cell index is
+  // `table * 2048 + walk index`, where the walk index is below 2048 and `table`
+  // is 0 or a child link validated to be below `usedPages`, which never exceeds
+  // `words.count / 2048`; a negative (absent) cell is tested before use.
+  @_semantics("tarwin.context.any")
   fileprivate func leafTableState(_ va: UInt64) -> (table: Int?, missingTables: Int, corrupt: Bool) {
     var table = 0
     for level in 0..<3 {
-      let link = words[table * 2048 + Int(armWalkIndex(va, level: UInt8(level)))]
+      let link = unsafe words[table * 2048 + Int(armWalkIndex(va, level: UInt8(level)))]
       if link == 0 { return (nil, 3 - level, false) }
       guard link & 16383 == 3, link >= physicalRoot + 3 else { return (nil, 0, true) }
       let child = (link - 3 - physicalRoot) >> 14
@@ -130,8 +166,14 @@ private struct ArmPrivateRoot: ~Copyable {
   /// Cell of the level-one entry covering `va`, using the same nil/-1
   /// convention as leafCell. Block and table descriptors are both left for
   /// the caller to interpret; table-shape corruption remains nil.
+  // Invariant: `words` is the root's whole backing, bound and zeroed by the
+  // initializer and owned exclusively by this unpublished root. A cell index is
+  // `table * 2048 + walk index`, where the walk index is below 2048 and `table`
+  // is 0 or a child link validated to be below `usedPages`, which never exceeds
+  // `words.count / 2048`; a negative (absent) cell is tested before use.
+  @_semantics("tarwin.context.any")
   fileprivate func level1Cell(_ va: UInt64) -> Int? {
-    let link = words[Int(armWalkIndex(va, level: 0))]
+    let link = unsafe words[Int(armWalkIndex(va, level: 0))]
     if link == 0 { return -1 }
     guard link & 16383 == 3, link >= physicalRoot + 3 else { return nil }
     let child = (link - 3 - physicalRoot) >> 14
@@ -142,10 +184,16 @@ private struct ArmPrivateRoot: ~Copyable {
   /// Cell of the level-two entry covering `va`, using the same nil/-1
   /// convention as leafCell. Block and small-page descriptors are both left
   /// for the caller to interpret; table-shape corruption remains nil.
+  // Invariant: `words` is the root's whole backing, bound and zeroed by the
+  // initializer and owned exclusively by this unpublished root. A cell index is
+  // `table * 2048 + walk index`, where the walk index is below 2048 and `table`
+  // is 0 or a child link validated to be below `usedPages`, which never exceeds
+  // `words.count / 2048`; a negative (absent) cell is tested before use.
+  @_semantics("tarwin.context.any")
   fileprivate func level2Cell(_ va: UInt64) -> Int? {
     var table = 0
     for level in 0..<2 {
-      let link = words[table * 2048 + Int(armWalkIndex(va, level: UInt8(level)))]
+      let link = unsafe words[table * 2048 + Int(armWalkIndex(va, level: UInt8(level)))]
       if link == 0 { return -1 }
       guard link & 16383 == 3, link >= physicalRoot + 3 else { return nil }
       let child = (link - 3 - physicalRoot) >> 14
@@ -156,10 +204,16 @@ private struct ArmPrivateRoot: ~Copyable {
   }
 
   // nil = corrupt path, -1 = missing intermediate table.
+  // Invariant: `words` is the root's whole backing, bound and zeroed by the
+  // initializer and owned exclusively by this unpublished root. A cell index is
+  // `table * 2048 + walk index`, where the walk index is below 2048 and `table`
+  // is 0 or a child link validated to be below `usedPages`, which never exceeds
+  // `words.count / 2048`; a negative (absent) cell is tested before use.
+  @_semantics("tarwin.context.any")
   fileprivate func leafCell(_ va: UInt64) -> Int? {
     var table = 0
     for level in 0..<3 {
-      let link = words[table * 2048 + Int(armWalkIndex(va, level: UInt8(level)))]
+      let link = unsafe words[table * 2048 + Int(armWalkIndex(va, level: UInt8(level)))]
       if link == 0 { return -1 }
       guard link & 16383 == 3, link >= physicalRoot + 3 else { return nil }
       let child = (link - 3 - physicalRoot) >> 14
@@ -169,18 +223,30 @@ private struct ArmPrivateRoot: ~Copyable {
     return table * 2048 + Int(armWalkIndex(va, level: 3))
   }
 
+  // Invariant: `words` is the root's whole backing, bound and zeroed by the
+  // initializer and owned exclusively by this unpublished root. A cell index is
+  // `table * 2048 + walk index`, where the walk index is below 2048 and `table`
+  // is 0 or a child link validated to be below `usedPages`, which never exceeds
+  // `words.count / 2048`; a negative (absent) cell is tested before use.
+  @_semantics("tarwin.context.any")
   private func mutableUserDataCell(_ va: UInt64) -> Int? {
     guard let cell = leafCell(va), cell >= 0 else { return nil }
-    let leaf = words[cell]
+    let leaf = unsafe words[cell]
     let physical = leaf & 0x0000_ffff_ffff_c000
     guard physical != 0, leaf == armUserPage(physical, write: true, execute: false, lpa2: false)
     else { return nil }
     return cell
   }
 
+  // Invariant: `words` is the root's whole backing, bound and zeroed by the
+  // initializer and owned exclusively by this unpublished root. A cell index is
+  // `table * 2048 + walk index`, where the walk index is below 2048 and `table`
+  // is 0 or a child link validated to be below `usedPages`, which never exceeds
+  // `words.count / 2048`; a negative (absent) cell is tested before use.
+  @_semantics("tarwin.context.any")
   func hasLeaf(_ va: UInt64, _ role: ArmEntryPage) -> Bool {
     guard let cell = leafCell(va) else { return false }
-    let leaf = cell < 0 ? 0 : words[cell]
+    let leaf = unsafe cell < 0 ? 0 : words[cell]
     if role == .guardPage { return leaf == 0 }
     let pa = leaf & 0x0000_ffff_ffff_c000
     guard pa != 0 else { return false }
@@ -189,26 +255,46 @@ private struct ArmPrivateRoot: ~Copyable {
     return leaf == intended | (code ? 1 << 50 : 0)
   }
 
+  // Invariant: `words` is the root's whole backing, bound and zeroed by the
+  // initializer and owned exclusively by this unpublished root. A cell index is
+  // `table * 2048 + walk index`, where the walk index is below 2048 and `table`
+  // is 0 or a child link validated to be below `usedPages`, which never exceeds
+  // `words.count / 2048`; a negative (absent) cell is tested before use.
+  @_semantics("tarwin.context.any")
   func privateWritableFrame(_ va: UInt64) -> UInt64? {
     guard let cell = mutableUserDataCell(va) else { return nil }
-    return words[cell] & 0x0000_ffff_ffff_c000
+    return unsafe words[cell] & 0x0000_ffff_ffff_c000
   }
 
+  // Invariant: `words` is the root's whole backing, bound and zeroed by the
+  // initializer and owned exclusively by this unpublished root. A cell index is
+  // `table * 2048 + walk index`, where the walk index is below 2048 and `table`
+  // is 0 or a child link validated to be below `usedPages`, which never exceeds
+  // `words.count / 2048`; a negative (absent) cell is tested before use.
+  @_semantics("tarwin.context.any")
   func mapsKernelData(_ va: UInt64, physical: UInt64) -> Bool {
     guard let cell = leafCell(va), cell >= 0 else { return false }
-    return words[cell] == physical | 0x703 | (1 << 53) | (1 << 54)
+    return unsafe words[cell] == physical | 0x703 | (1 << 53) | (1 << 54)
   }
 
+  // Invariant: `words` is the root's whole backing, bound and zeroed by the
+  // initializer and owned exclusively by this unpublished root. A cell index is
+  // `table * 2048 + walk index`, where the walk index is below 2048 and `table`
+  // is 0 or a child link validated to be below `usedPages`, which never exceeds
+  // `words.count / 2048`; a negative (absent) cell is tested before use.
+  @_semantics("tarwin.context.any")
   func mapsControl(_ va: UInt64, _ pa: UInt64) -> Bool {
     let leaf = layout.controlLeaf(pa)
     guard leaf != 0, let cell = leafCell(va), cell >= 0 else { return false }
-    return words[cell] == leaf
+    return unsafe words[cell] == leaf
   }
 
+  // Invariant: Reads only the buffer's count.
+  @_semantics("tarwin.context.any")
   func canSeal(_ range: Range<UInt64>) -> Bool {
     let lo = range.lowerBound, hi = range.upperBound
     guard lo < hi, lo >= 1 << 32, hi <= 1 << 47, (lo | hi) & 16383 == 0,
-      (hi - lo) >> 14 <= UInt64(words.count) else { return false }
+      unsafe (hi - lo) >> 14 <= UInt64(words.count) else { return false }
     var va = lo
     while va < hi {
       guard mutableUserDataCell(va) != nil else { return false }
@@ -217,12 +303,21 @@ private struct ArmPrivateRoot: ~Copyable {
     return true
   }
 
+  // Invariant: Called only after `canSeal(_:)` returned true for the same range
+  // with the root held exclusively, so every page has a present writable leaf
+  // and the force-unwrap and its cell index cannot fail. `words` is the root's
+  // whole backing, bound and zeroed by the initializer and owned exclusively by
+  // this unpublished root. A cell index is `table * 2048 + walk index`, where
+  // the walk index is below 2048 and `table` is 0 or a child link validated to
+  // be below `usedPages`, which never exceeds `words.count / 2048`; a negative
+  // (absent) cell is tested before use.
+  @_semantics("tarwin.context.any")
   mutating func sealValidated(_ range: Range<UInt64>) {
     var va = range.lowerBound
     while va < range.upperBound {
       // PIE ignores AP[2] for base permission; select EL0 index 15 (RO)
       // rather than leaving a nominally sealed page at index 13 (RW).
-      words[mutableUserDataCell(va)!] |= (1 << 7) | (layout == .guarded ? 1 << 51 : 0)
+      unsafe words[mutableUserDataCell(va)!] |= (1 << 7) | (layout == .guarded ? 1 << 51 : 0)
       va += 16384
     }
   }
@@ -232,23 +327,32 @@ private struct ArmPrivateRoot: ~Copyable {
 /// arena and frames and enforces rights, including aliases in other mappings.
 public struct ArmUserTranslation: ~Copyable {
   private var root: ArmPrivateRoot
+  @_semantics("tarwin.context.any")
   public var physicalRoot: UInt64 { root.physicalRoot }
+  @_semantics("tarwin.context.any")
   public var usedPages: Int { root.usedPages }
+  @_semantics("tarwin.context.any")
   public var layout: ArmPermissionLayout { root.layout }
 
   /// Consume the writer before exposing this root to a hardware walker.
   /// Borrowers must keep its pinned frames immutable until every CPU retires it.
+  @_semantics("tarwin.context.any")
   public consuming func finish() -> ArmFinishedUserRoot? {
     guard usedPages > 1 else { return nil }
     return ArmFinishedUserRoot(physical: physicalRoot, layout: layout)
   }
 
+  // Invariant: Passes the caller's backing unchanged to the private root, which
+  // validates it; the caller of this `@unsafe` initializer vouches that it is
+  // dedicated, pinned RAM.
+  @_semantics("tarwin.context.any")
   @unsafe public init?(backing: UnsafeMutableRawBufferPointer, physical: UInt64,
     layout: ArmPermissionLayout = .direct) {
-    guard let root = ArmPrivateRoot(backing: backing, physical: physical, layout: layout) else { return nil }
+    guard let root = unsafe ArmPrivateRoot(backing: backing, physical: physical, layout: layout) else { return nil }
     self.root = root
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func insert(virtual: UInt64, physical: UInt64, write: Bool, execute: Bool) -> Bool
   {
     insertCached(
@@ -258,6 +362,7 @@ public struct ArmUserTranslation: ~Copyable {
   /// Insert with the object cache policy encoded in the leaf's MAIR index.
   /// The policy comes from the fault resolution, never from a mapping-time
   /// snapshot: MM-038/MM-049 require the live object attribute at publication.
+  @_semantics("tarwin.context.any")
   public mutating func insertCached(
     virtual: UInt64, physical: UInt64, write: Bool, execute: Bool, cachePolicy: MemoryCachePolicy
   ) -> Bool {
@@ -278,6 +383,11 @@ public struct ArmUserTranslation: ~Copyable {
   /// from the private table reservation. Insertion is all-or-nothing for every
   /// caller-visible error: occupancy and exact table capacity are proved before
   /// the first descriptor is written.
+  // Invariant: Reads the private root's `words` at a cell the root's own walk
+  // returned: a table below `usedPages` times 2048 plus an index below 2048,
+  // inside the backing the initializer bound; an absent cell returns before the
+  // read.
+  @_semantics("tarwin.context.any")
   public mutating func insertContiguous2MiB(
     virtual: UInt64, physical: UInt64, write: Bool, execute: Bool,
     cachePolicy: MemoryCachePolicy = .writeBack
@@ -300,7 +410,7 @@ public struct ArmUserTranslation: ~Copyable {
     else { return false }
     if let table = state.table {
       for entry in firstIndex..<(firstIndex + armContiguous2MiBPageCount) {
-        guard root.words[table * 2048 + entry] == 0 else { return false }
+        guard unsafe root.words[table * 2048 + entry] == 0 else { return false }
       }
     }
 
@@ -322,6 +432,7 @@ public struct ArmUserTranslation: ~Copyable {
   /// coexist outside the block, while any existing translation inside it makes
   /// insertion fail closed. The descriptor is published only in an unpublished
   /// root, so this primitive performs no TLB maintenance.
+  @_semantics("tarwin.context.any")
   public mutating func insertBlock32MiB(
     virtual: UInt64, physical: UInt64, write: Bool, execute: Bool,
     cachePolicy: MemoryCachePolicy = .writeBack
@@ -343,6 +454,11 @@ public struct ArmUserTranslation: ~Copyable {
   /// Exact reader for one contiguous-hint extent. Every one of the 128 small
   /// pages must carry the contiguous bit, the same permissions and the expected
   /// consecutive physical frame; a partial or mixed extent is not a large page.
+  // Invariant: Reads the private root's `words` at a cell the root's own walk
+  // returned: a table below `usedPages` times 2048 plus an index below 2048,
+  // inside the backing the initializer bound; an absent cell returns before the
+  // read.
+  @_semantics("tarwin.context.any")
   public func mapsContiguous2MiB(
     _ va: UInt64, physical: UInt64, write: Bool, execute: Bool,
     cachePolicy: MemoryCachePolicy = .writeBack
@@ -356,12 +472,17 @@ public struct ArmUserTranslation: ~Copyable {
       let leaf = root.layout.userLeafCached(
         physical + offset, write: write, execute: execute, cachePolicy: cachePolicy)
       let expected = leaf | (UInt64(1) << 52) | (execute ? UInt64(1) << 50 : 0)
-      guard leaf != 0, root.words[cell] == expected else { return false }
+      guard leaf != 0, unsafe root.words[cell] == expected else { return false }
     }
     return true
   }
 
   /// Exact reader for one 32 MiB block descriptor.
+  // Invariant: Reads the private root's `words` at a cell the root's own walk
+  // returned: a table below `usedPages` times 2048 plus an index below 2048,
+  // inside the backing the initializer bound; an absent cell returns before the
+  // read.
+  @_semantics("tarwin.context.any")
   public func mapsBlock32MiB(
     _ va: UInt64, physical: UInt64, write: Bool, execute: Bool,
     cachePolicy: MemoryCachePolicy = .writeBack
@@ -374,16 +495,18 @@ public struct ArmUserTranslation: ~Copyable {
       physical, write: write, execute: execute, cachePolicy: cachePolicy)
     guard leaf != 0 else { return false }
     let expected = (leaf & ~UInt64(3)) | 1 | (execute ? UInt64(1) << 50 : 0)
-    return root.words[cell] == expected
+    return unsafe root.words[cell] == expected
   }
 
   /// Dedicated fresh, pinned normal RAM in a private GCS reservation. No
   /// other writable mapping (ordinary, GCS or DMA) may alias this frame.
+  @_semantics("tarwin.context.any")
   public mutating func insertControlPage(virtual: UInt64, physical: UInt64) -> Bool {
     guard virtual >= 1 << 43, virtual < 1 << 46 else { return false }
     return root.insert(virtual: virtual, physical: physical, leaf: layout.controlLeaf(physical))
   }
 
+  @_semantics("tarwin.context.any")
   public func mapsControlPage(_ va: UInt64, physical: UInt64) -> Bool {
     va >= 1 << 43 && va < 1 << 46 && va & 16383 == 0 && root.mapsControl(va, physical)
   }
@@ -391,16 +514,19 @@ public struct ArmUserTranslation: ~Copyable {
   /// Seal complete RELRO pages in an exclusively held, never-active root.
   /// The caller owns the frames and must exclude writable aliases and DMA.
   /// No TLB invalidation: this is not an active address-space edit.
+  @_semantics("tarwin.context.any")
   public mutating func sealReadOnly(_ range: Range<UInt64>) -> Bool {
     guard root.canSeal(range) else { return false }
     root.sealValidated(range)
     return true
   }
 
+  @_semantics("tarwin.context.any")
   func entryPage(_ va: UInt64, is role: ArmEntryPage) -> Bool {
     va >= 1 << 32 && va < 1 << 47 && root.hasLeaf(va, role)
   }
 
+  @_semantics("tarwin.context.any")
   public func mapsPrivateDataPage(_ va: UInt64, physical: UInt64) -> Bool {
     va >= 1 << 32 && va < 1 << 47 && (va | physical) & 16383 == 0
       && root.privateWritableFrame(va) == physical
@@ -410,6 +536,11 @@ public struct ArmUserTranslation: ~Copyable {
   /// segment. `frame` is the kernel's exclusive writable mapping of precisely
   /// `physical` (no aliases to the rest of the process, page tables, or DMA).
   /// Hold that frame and this unpublished root exclusively throughout.
+  // Invariant: `frame` is checked to be exactly one word-aligned 16 KiB page,
+  // and `at` is `slot & 16383` with `slot` a multiple of 8, so the 8-byte store
+  // ends inside the page. The caller of this `@unsafe` function holds the frame
+  // exclusively and the root's own walk proved it backs `slot`.
+  @_semantics("tarwin.context.any")
   @unsafe public mutating func bindPrivateImport(slot: UInt64, target: UInt64, modifier: UInt64,
     libraryCode: Range<UInt64>, relro: Range<UInt64>, frame: UnsafeMutableRawBufferPointer,
     physical: UInt64, sign: (UInt64, UInt64) -> UInt64?) -> Bool {
@@ -425,7 +556,7 @@ public struct ArmUserTranslation: ~Copyable {
       let signed = sign(target, modifier)
     else { return false }
     let at = Int(slot & (page-1))
-    p.storeBytes(of: signed.littleEndian, toByteOffset: at, as: UInt64.self)
+    unsafe p.storeBytes(of: signed.littleEndian, toByteOffset: at, as: UInt64.self)
     root.sealValidated(relro)
     return true
   }
@@ -435,32 +566,44 @@ public struct ArmUserTranslation: ~Copyable {
 /// instruction fetch. Caller pins and owns the arena and all mapped frames.
 public struct ArmKernelTranslation: ~Copyable {
   private var root: ArmPrivateRoot
+  @_semantics("tarwin.context.any")
   public var physicalRoot: UInt64 { root.physicalRoot }
   /// Includes reserved table pages that have not acquired any descriptors yet.
+  @_semantics("tarwin.context.any")
   public var tableReservation: Range<UInt64> { root.tableReservation }
+  @_semantics("tarwin.context.any")
   public var usedPages: Int { root.usedPages }
+  @_semantics("tarwin.context.any")
   public var layout: ArmPermissionLayout { root.layout }
 
+  @_semantics("tarwin.context.any")
   public func mapsPrivateDataPage(_ va: UInt64, physical: UInt64) -> Bool {
     va >= 0xffff_8000_0000_0000 && physical > 0 && physical < 1 << 48
       && (va | physical) & 16383 == 0 && root.mapsKernelData(va, physical: physical)
   }
 
+  @_semantics("tarwin.context.any")
   func isGuard(_ va: UInt64) -> Bool {
     va >= 0xffff_8000_0000_0000 && root.hasLeaf(va, .guardPage)
   }
 
+  @_semantics("tarwin.context.any")
   public consuming func finish() -> ArmFinishedKernelRoot? {
     guard usedPages > 1 else { return nil }
     return ArmFinishedKernelRoot(physical: physicalRoot, layout: layout)
   }
 
+  // Invariant: Passes the caller's backing unchanged to the private root, which
+  // validates it; the caller of this `@unsafe` initializer vouches that it is
+  // dedicated, pinned RAM.
+  @_semantics("tarwin.context.any")
   @unsafe public init?(backing: UnsafeMutableRawBufferPointer, physical: UInt64,
     layout: ArmPermissionLayout = .direct) {
-    guard let root = ArmPrivateRoot(backing: backing, physical: physical, layout: layout) else { return nil }
+    guard let root = unsafe ArmPrivateRoot(backing: backing, physical: physical, layout: layout) else { return nil }
     self.root = root
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func insert(virtual: UInt64, physical: UInt64, write: Bool, execute: Bool) -> Bool
   {
     guard virtual >= 0xffff_8000_0000_0000, physical & 16383 == 0, physical < 1 << 48,
@@ -479,6 +622,7 @@ public struct ArmKernelTranslation: ~Copyable {
   /// activating or changing a live root remains gated-writer composition. The
   /// complete physical extent must be representable in Tarwin's non-LPA2
   /// 48-bit output width and disjoint from the private table reservation.
+  @_semantics("tarwin.context.any")
   public mutating func insertDirectMapBlock64GiB(virtual: UInt64, physical: UInt64) -> Bool {
     let size = armBlock64GiBSize
     guard virtual >= 0xffff_8000_0000_0000,
@@ -498,6 +642,11 @@ public struct ArmKernelTranslation: ~Copyable {
   /// Exact reader for one 64 GiB direct-map block. A missing, split,
   /// small-page, writable-executable, user-accessible, execute-permission or
   /// non-write-back translation is not the §13.14 direct-map block requested.
+  // Invariant: Reads the private root's `words` at a cell the root's own walk
+  // returned: a table below `usedPages` times 2048 plus an index below 2048,
+  // inside the backing the initializer bound; an absent cell returns before the
+  // read.
+  @_semantics("tarwin.context.any")
   public func mapsDirectMapBlock64GiB(_ va: UInt64, physical: UInt64) -> Bool {
     let size = armBlock64GiBSize
     guard va >= 0xffff_8000_0000_0000, va & (size - 1) == 0,
@@ -507,11 +656,12 @@ public struct ArmKernelTranslation: ~Copyable {
       let cell = root.level1Cell(va), cell >= 0
     else { return false }
     let expected = armKernelDirectMapBlock64GiB(physical)
-    return expected != 0 && root.words[cell] == expected
+    return unsafe expected != 0 && root.words[cell] == expected
   }
 
   /// One independently identified read-only MMIO page, never normal RAM.
   /// Pin MAIR[1] = Device-nGnRnE; exclude all writable, cacheable and user aliases.
+  @_semantics("tarwin.context.any")
   public mutating func insertReadOnlyDevice(virtual: UInt64, physical: UInt64) -> Bool {
     guard virtual >= 0xffff_8000_0000_0000, physical & 16383 == 0, physical < 1 << 48
     else { return false }
@@ -526,6 +676,7 @@ public struct ArmKernelTranslation: ~Copyable {
 public struct ArmFinishedUserRoot: ~Copyable {
   public let physical: UInt64
   public let layout: ArmPermissionLayout
+  @_semantics("tarwin.context.any")
   fileprivate init(physical: UInt64, layout: ArmPermissionLayout) {
     self.physical = physical; self.layout = layout
   }
@@ -534,6 +685,7 @@ public struct ArmFinishedUserRoot: ~Copyable {
 public struct ArmFinishedKernelRoot: ~Copyable {
   public let physical: UInt64
   public let layout: ArmPermissionLayout
+  @_semantics("tarwin.context.any")
   fileprivate init(physical: UInt64, layout: ArmPermissionLayout) {
     self.physical = physical; self.layout = layout
   }

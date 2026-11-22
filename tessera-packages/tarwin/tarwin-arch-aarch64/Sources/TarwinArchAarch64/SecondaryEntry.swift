@@ -18,6 +18,7 @@ public enum ArmSecondaryEntryLayout {
   /// before its keys exist. Page ownership, physical contiguity of the
   /// handoff, stack and key block, stack size, guard placement and lifetime
   /// are boot-composition proofs.
+  @_semantics("tarwin.context.any")
   public static func validate(
     handoffPhysical: UInt64,
     stackTopPhysical: UInt64,

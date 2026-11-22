@@ -3,6 +3,7 @@
 /// instead of being collapsed into an incorrect fallback.
 public struct ArmExceptionClass: RawRepresentable, Equatable, Sendable {
   public let rawValue: UInt8
+  @_semantics("tarwin.context.any")
   public init(rawValue: UInt8) { self.rawValue = rawValue }
 
   public static let unknown = ArmExceptionClass(rawValue: 0x00)
@@ -50,35 +51,46 @@ public struct ArmExceptionClass: RawRepresentable, Equatable, Sendable {
 public struct ArmExceptionSyndrome: Equatable, Sendable {
   public let rawValue: UInt64
 
+  @_semantics("tarwin.context.any")
   public init(rawValue: UInt64) { self.rawValue = rawValue }
 
+  @_semantics("tarwin.context.any")
   public var exceptionClass: ArmExceptionClass {
     ArmExceptionClass(rawValue: UInt8((rawValue >> 26) & 0x3f))
   }
 
   /// IL is set for a trapped 32-bit instruction and clear for a 16-bit one.
+  @_semantics("tarwin.context.any")
   public var instructionLength32: Bool { rawValue & (1 << 25) != 0 }
+  @_semantics("tarwin.context.any")
   public var immediate16: UInt16 { UInt16(rawValue & 0xffff) }
+  @_semantics("tarwin.context.any")
   public var syndrome: UInt32 { UInt32(rawValue & 0x1ff_ffff) }
+  @_semantics("tarwin.context.any")
   public var syndrome2: UInt32 { UInt32((rawValue >> 32) & 0xff_ffff) }
 
   /// Bits above ISS2 are RES0 in the architected register. Nonzero bits mean
   /// the value did not come from a conforming exception entry and must not be
   /// interpreted as trusted syndrome data.
+  @_semantics("tarwin.context.any")
   public var hasReservedBits: Bool { rawValue >> 56 != 0 }
 
+  @_semantics("tarwin.context.any")
   public var isInstructionAbort: Bool {
     exceptionClass == .instructionAbortLower || exceptionClass == .instructionAbortCurrent
   }
 
+  @_semantics("tarwin.context.any")
   public var isDataAbort: Bool {
     exceptionClass == .dataAbortLower || exceptionClass == .dataAbortCurrent
   }
 
+  @_semantics("tarwin.context.any")
   public var isSupervisorCall: Bool {
     exceptionClass == .svc32 || exceptionClass == .svc64
   }
 
+  @_semantics("tarwin.context.any")
   public var dataAbort: ArmDataAbortSyndrome? {
     isDataAbort ? ArmDataAbortSyndrome(syndrome: syndrome, syndrome2: syndrome2) : nil
   }
@@ -88,18 +100,27 @@ public struct ArmExceptionSyndrome: Equatable, Sendable {
 /// interpretation is valid only for translation-table faults (codes 0x0...0xf).
 public struct ArmFaultStatus: RawRepresentable, Equatable, Sendable {
   public let rawValue: UInt8
+  @_semantics("tarwin.context.any")
   public init(rawValue: UInt8) { self.rawValue = rawValue }
 
+  @_semantics("tarwin.context.any")
   public var translationTableLevel: Int? {
     rawValue <= 0x0f ? Int(rawValue & 3) : nil
   }
 
+  @_semantics("tarwin.context.any")
   public var isAddressSizeFault: Bool { rawValue <= 0x03 }
+  @_semantics("tarwin.context.any")
   public var isTranslationFault: Bool { (0x04...0x07).contains(rawValue) }
+  @_semantics("tarwin.context.any")
   public var isAccessFlagFault: Bool { (0x08...0x0b).contains(rawValue) }
+  @_semantics("tarwin.context.any")
   public var isPermissionFault: Bool { (0x0c...0x0f).contains(rawValue) }
+  @_semantics("tarwin.context.any")
   public var isSynchronousTagCheckFault: Bool { rawValue == 0x11 }
+  @_semantics("tarwin.context.any")
   public var isTLBConflictAbort: Bool { rawValue == 0x30 }
+  @_semantics("tarwin.context.any")
   public var isUnsupportedAtomicUpdate: Bool { rawValue == 0x35 }
 }
 
@@ -117,6 +138,7 @@ public struct ArmDataAbortSyndrome: Equatable, Sendable {
   public let syndrome: UInt32
   public let syndrome2: UInt32
 
+  @_semantics("tarwin.context.any")
   public init(syndrome: UInt32, syndrome2: UInt32 = 0) {
     self.syndrome = syndrome
     self.syndrome2 = syndrome2
@@ -125,35 +147,53 @@ public struct ArmDataAbortSyndrome: Equatable, Sendable {
   /// Inputs are fields already extracted from ESR. High bits are outside the
   /// architectural fields and are retained so diagnostics can reject a value
   /// that was not assembled as claimed.
+  @_semantics("tarwin.context.any")
   public var hasOutOfRangeBits: Bool {
     syndrome & ~UInt32(0x1ff_ffff) != 0 || syndrome2 & ~UInt32(0xff_ffff) != 0
   }
 
+  @_semantics("tarwin.context.any")
   public var instructionSyndromeValid: Bool { syndrome & (1 << 24) != 0 }
 
+  @_semantics("tarwin.context.any")
   public var accessWidth: ArmMemoryAccessWidth? {
     guard instructionSyndromeValid else { return nil }
     return ArmMemoryAccessWidth(rawValue: UInt8((syndrome >> 22) & 3))
   }
 
+  @_semantics("tarwin.context.any")
   public var signExtended: Bool { syndrome & (1 << 21) != 0 }
+  @_semantics("tarwin.context.any")
   public var syndromeRegister: UInt8 { UInt8((syndrome >> 16) & 0x1f) }
+  @_semantics("tarwin.context.any")
   public var sixtyFourBitRegister: Bool { syndrome & (1 << 15) != 0 }
+  @_semantics("tarwin.context.any")
   public var acquireRelease: Bool { syndrome & (1 << 14) != 0 }
+  @_semantics("tarwin.context.any")
   public var faultNotValid: Bool { syndrome & (1 << 10) != 0 }
+  @_semantics("tarwin.context.any")
   public var externalAbort: Bool { syndrome & (1 << 9) != 0 }
+  @_semantics("tarwin.context.any")
   public var cacheMaintenance: Bool { syndrome & (1 << 8) != 0 }
+  @_semantics("tarwin.context.any")
   public var stageOneTranslationTableWalk: Bool { syndrome & (1 << 7) != 0 }
+  @_semantics("tarwin.context.any")
   public var write: Bool { syndrome & (1 << 6) != 0 }
 
   // Data-abort ISS2 fields. These are zero when unsupported by the CPU or
   // invalid for the fault; they are never inferred.
+  @_semantics("tarwin.context.any")
   public var tagAccess: Bool { syndrome2 & (1 << 9) != 0 }
+  @_semantics("tarwin.context.any")
   public var guardedControlStackAccess: Bool { syndrome2 & (1 << 8) != 0 }
+  @_semantics("tarwin.context.any")
   public var overlay: Bool { syndrome2 & (1 << 6) != 0 }
+  @_semantics("tarwin.context.any")
   public var dirtyBit: Bool { syndrome2 & (1 << 5) != 0 }
+  @_semantics("tarwin.context.any")
   public var extendedSyndromeRegister: UInt8 { UInt8(syndrome2 & 0x1f) }
 
+  @_semantics("tarwin.context.any")
   public var faultStatus: ArmFaultStatus {
     ArmFaultStatus(rawValue: UInt8(syndrome & 0x3f))
   }

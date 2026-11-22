@@ -19,12 +19,14 @@ public enum ArmUserVectorAccessUnit: UInt8, Sendable {
 /// the machine has the optional unit.
 public struct ArmUserVectorAccessMask: OptionSet, Sendable {
   public let rawValue: UInt8
+  @_semantics("tarwin.context.any")
   public init(rawValue: UInt8) { self.rawValue = rawValue }
 
   public static let ordinaryFloatingPoint = Self(rawValue: 1 << 0)
   public static let sve = Self(rawValue: 1 << 1)
   public static let sme = Self(rawValue: 1 << 2)
 
+  @_semantics("tarwin.context.any")
   public init?(trap: ArmExtendedVectorTrap) {
     switch trap {
     case .sve: self = .sve
@@ -32,9 +34,11 @@ public struct ArmUserVectorAccessMask: OptionSet, Sendable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   public static var ordinaryUserThread: Self { .ordinaryFloatingPoint }
 }
 
+@_semantics("tarwin.context.any")
 private func armCPACRPair(for unit: ArmUserVectorAccessUnit) -> UInt64 {
   switch unit {
   case .ordinaryFloatingPoint:
@@ -49,11 +53,13 @@ private func armCPACRPair(for unit: ArmUserVectorAccessUnit) -> UInt64 {
   }
 }
 
+@_semantics("tarwin.context.any")
 private func armCPACRUnitEnabled(_ value: UInt64, _ unit: ArmUserVectorAccessUnit) -> Bool {
   let pair = armCPACRPair(for: unit)
   return value & pair == pair
 }
 
+@_semantics("tarwin.context.any")
 private func armCPACRUnitHasPartialEncoding(_ value: UInt64, _ unit: ArmUserVectorAccessUnit) -> Bool {
   let pair = armCPACRPair(for: unit)
   let bits = value & pair
@@ -65,6 +71,7 @@ private func armCPACRUnitHasPartialEncoding(_ value: UInt64, _ unit: ArmUserVect
 /// fails to provide the requested user access or exposes a control shape that
 /// did not come from this composition. Returning nil lets publication fail
 /// closed instead of silently normalizing unknown machine state.
+@_semantics("tarwin.context.any")
 public func armCPACRUserAccessMask(_ value: UInt64) -> ArmUserVectorAccessMask? {
   if armCPACRUnitHasPartialEncoding(value, .ordinaryFloatingPoint)
     || armCPACRUnitHasPartialEncoding(value, .sve)
@@ -79,6 +86,7 @@ public func armCPACRUserAccessMask(_ value: UInt64) -> ArmUserVectorAccessMask? 
   return result
 }
 
+@_semantics("tarwin.context.any")
 private func armCPACRMaskContains(_ mask: ArmUserVectorAccessMask, _ unit: ArmUserVectorAccessUnit) -> Bool {
   switch unit {
   case .ordinaryFloatingPoint: mask.contains(.ordinaryFloatingPoint)
@@ -87,6 +95,7 @@ private func armCPACRMaskContains(_ mask: ArmUserVectorAccessMask, _ unit: ArmUs
   }
 }
 
+@_semantics("tarwin.context.any")
 private func armCPACRWriteUnit(
   _ value: inout UInt64, unit: ArmUserVectorAccessUnit, enabled: Bool
 ) {
@@ -103,6 +112,7 @@ private func armCPACRWriteUnit(
 /// copied without interpretation. The mask does not by itself authorize an
 /// optional unit: composition calls this only after machine-wide SVE/SME
 /// feature evidence and after choosing the unit's vector-length control.
+@_semantics("tarwin.context.any")
 public func armCPACRValue(
   current: UInt64, userAccess: ArmUserVectorAccessMask
 ) -> UInt64 {
@@ -118,6 +128,7 @@ public func armCPACRValue(
 /// CPACR state for the initial entry of an ordinary user thread. Section
 /// 12.10 makes ordinary floating-point/vector state eager rather than lazy,
 /// while SVE and SME remain disabled until their first architectural trap.
+@_semantics("tarwin.context.any")
 public func armCPACRInitialUserValue(current: UInt64) -> UInt64 {
   armCPACRValue(current: current, userAccess: .ordinaryUserThread)
 }
@@ -126,6 +137,7 @@ public func armCPACRInitialUserValue(current: UInt64) -> UInt64 {
 /// A second trap for an already-enabled unit is idempotent at the control
 /// encoding level; ownership, mask update and state allocation remain the
 /// scheduler's serialized lazy-state operation.
+@_semantics("tarwin.context.any")
 public func armCPACRAfterFirstUseTrap(
   current: UInt64, trap: ArmExtendedVectorTrap
 ) -> UInt64? {

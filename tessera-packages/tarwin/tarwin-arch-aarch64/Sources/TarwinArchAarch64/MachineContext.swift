@@ -32,10 +32,12 @@ public enum ArmMachineContextLayout {
   public static let size = 656
   public static let alignment = 16
 
+  @_semantics("tarwin.context.any")
   public static func validStorage(address: UInt64, count: Int) -> Bool {
     count >= size && address & UInt64(alignment - 1) == 0
   }
 
+  @_semantics("tarwin.context.any")
   public static func validStackTop(_ address: UInt64) -> Bool {
     address != 0 && address & 15 == 0
   }
@@ -61,7 +63,9 @@ public enum ArmExceptionVectorSlot: UInt8, Equatable, Sendable {
   case lowerA32FIQ = 14
   case lowerA32SError = 15
 
+  @_semantics("tarwin.context.any")
   public var isLowerEL: Bool { rawValue >= 8 }
+  @_semantics("tarwin.context.any")
   public var isInterrupt: Bool { rawValue & 3 == 1 || rawValue & 3 == 2 }
 }
 
@@ -75,21 +79,26 @@ public enum ArmExpectedCopyFault {
 
 #if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_extern(c, "tarwin_aarch64_context_init")
+  @_semantics("tarwin.context.any")
   private func armContextInit(
     _ storage: UInt64, _ stackTop: UInt64, _ entry: UInt64, _ argument: UInt64,
     _ shadowStackPointer: UInt64
   ) -> UInt64
 
   @_extern(c, "tarwin_aarch64_context_switch")
+  @_semantics("tarwin.context.any")
   private func armContextSwitch(_ save: UInt64, _ restore: UInt64)
 
   @_extern(c, "tarwin_aarch64_context_switch_gcs")
+  @_semantics("tarwin.context.any")
   private func armContextSwitchGCS(_ save: UInt64, _ restore: UInt64)
 
   @_extern(c, "tarwin_aarch64_install_exception_vectors")
+  @_semantics("tarwin.context.any")
   private func armInstallExceptionVectors(_ table: UInt64) -> UInt64
 
   @_extern(c, "tarwin_aarch64_eret_frame")
+  @_semantics("tarwin.context.any")
   private func armExceptionReturnFrame(_ frame: UInt64, _ kernelStackTop: UInt64)
 
   /// Initialize a first machine context in pinned, private storage.  The
@@ -99,6 +108,7 @@ public enum ArmExpectedCopyFault {
   /// the initial GCSPR_EL2 value for the thread's reserved GCS storage; even
   /// when the machine lacks FEAT_GCS it must be nonzero and 8-byte aligned so
   /// every thread carries the §8.3 shadow-stack fact in the same layout.
+  @_semantics("tarwin.context.any")
   @unsafe public func initializeArmMachineContext(
     storage: UInt64, stackTop: UInt64, entry: UInt64, argument: UInt64,
     shadowStackPointer: UInt64
@@ -114,10 +124,14 @@ public enum ArmExpectedCopyFault {
   /// accidentally pair an arbitrary aligned number with a context and call it
   /// a §8.3 stack. The raw form above remains for the boot composition's
   /// pre-page-table handoff only.
+  // Invariant: Forwards to the raw form, which validates `storage`; the caller
+  // of this `@unsafe` function vouches that `storage` is a pinned, unshared
+  // machine-context block.
+  @_semantics("tarwin.context.any")
   @unsafe public func initializeArmMachineContext(
     storage: UInt64, stack: ArmKernelThreadStack, entry: UInt64, argument: UInt64
   ) -> Bool {
-    initializeArmMachineContext(
+    unsafe initializeArmMachineContext(
       storage: storage, stackTop: stack.stackTop, entry: entry, argument: argument,
       shadowStackPointer: stack.initialShadowPointer)
   }
@@ -125,6 +139,7 @@ public enum ArmExpectedCopyFault {
   /// Switch the current CPU from one valid machine context to another.  The
   /// caller must hold the scheduler's interrupt exclusion for this CPU and
   /// must keep both storage allocations pinned until the switch completes.
+  @_semantics("tarwin.context.any")
   @unsafe public func switchArmMachineContext(save: UInt64, restore: UInt64) {
     armContextSwitch(save, restore)
   }
@@ -133,6 +148,7 @@ public enum ArmExpectedCopyFault {
   /// proven FEAT_GCS machine-wide and enabled EL2 GCS execution; otherwise the
   /// architected register accesses are undefined. The scheduler must use one
   /// form consistently for every thread on the machine.
+  @_semantics("tarwin.context.any")
   @unsafe public func switchArmMachineContextGCS(save: UInt64, restore: UInt64) {
     armContextSwitchGCS(save, restore)
   }
@@ -140,6 +156,7 @@ public enum ArmExpectedCopyFault {
   /// Install the private 2,048-byte vector table.  Interrupts remain masked
   /// across installation until the composition has a dispatcher and per-CPU
   /// exception stack ready.
+  @_semantics("tarwin.context.any")
   @unsafe public func installArmExceptionVectors(table: UInt64) -> Bool {
     table & 2047 == 0 && armInstallExceptionVectors(table) == 1
   }
@@ -149,6 +166,7 @@ public enum ArmExpectedCopyFault {
   /// exception dispatcher; `kernelStackTop` is the top of the interrupted
   /// thread's guarded 32 KiB kernel stack.  The transition consumes both facts
   /// and never returns to the caller.
+  @_semantics("tarwin.context.any")
   @unsafe public func enterArmUserFrame(frame: UInt64, kernelStackTop: UInt64) -> Never {
     precondition(frame != 0 && frame & 15 == 0, "unaligned aarch64 user trap frame")
     precondition(kernelStackTop != 0 && kernelStackTop & 15 == 0, "unaligned aarch64 kernel stack")
