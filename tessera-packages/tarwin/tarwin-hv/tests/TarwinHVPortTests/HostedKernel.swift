@@ -27,12 +27,27 @@ final class HostedCpu {
   let words: UnsafeMutableBufferPointer<UInt64>
   var state: VirtualCpuState
   var completion = ExitCompletion()
-  var script: [ExitRecord] = []
+  var script: [ExitRecord] = [] { didSet { scriptNext = 0 } }
+  private var scriptNext = 0
+  /// The script's next exit, nil once it has been replayed.
+  func nextScripted() -> ExitRecord? {
+    guard scriptNext < script.count else { return nil }
+    scriptNext += 1
+    return script[scriptNext - 1]
+  }
   var lastRegister: UInt64 = 0
   var entries = 0
   /// The in-kernel controller has something deliverable to this vCPU.
   var interruptPending = false
   var interruptsTaken = 0
+  /// With an empty script the guest computes until it is kicked out,
+  /// instead of shutting down.
+  var computesWhenScriptEnds = false
+  /// Wakes this vCPU's thread from its sleep in `run`; latches, so a wake
+  /// posted before the sleep ends it at once.
+  let wake = DispatchSemaphore(value: 0)
+  /// The kick that forces this vCPU out of the guest.
+  let kick = DispatchSemaphore(value: 0)
 
   init(header: UnsafeMutablePointer<ObjectHeader>, architecture: GuestArchitecture, thread: UInt64)
   {
@@ -96,6 +111,13 @@ final class HostedWorld {
   var configuration: VirtualMachineConfiguration?
   var cpus: [HostedCpu] = []
   var thread: UInt64 = 1
+  /// The calling thread's identity when calls come from several threads;
+  /// nil: every call is from `thread`.
+  var threadIdentity: (() -> UInt64)?
+  var caller: UInt64 { threadIdentity?() ?? thread }
+  /// The kernel's own serialization, held across every call and given up
+  /// while a thread sleeps or is in the guest.
+  let lock = NSLock()
   var hostCpuCount: UInt64 = 8
   var mappings: [GuestMapping] = []
   var dirty = Set<UInt64>()
@@ -250,7 +272,7 @@ struct HostedContext: VirtualMachineCallContext, RegisterCallContext {
       // The model controller routes everything to vCPU 0.
       if let target = world.cpus.first {
         target.interruptPending = true
-        _ = target.state.interruptArrived()
+        if target.state.interruptArrived() { target.wake.signal() }
       }
       return .ok
     }
@@ -281,28 +303,33 @@ struct HostedContext: VirtualMachineCallContext, RegisterCallContext {
       let (header, name) = world.install(kind: TarwinKind.virtualCpu)
     else { return .invalid }
     world.cpus.append(
-      HostedCpu(header: header, architecture: configuration.architecture, thread: world.thread))
+      HostedCpu(header: header, architecture: configuration.architecture, thread: world.caller))
     return .created(name)
   }
 
   mutating func runVirtualCpu(_ cpu: UnsafePointer<ObjectHeader>) -> Result<ExitRecord, HvError> {
     let cpu = world.cpu(cpu)
     // An instruction left incomplete is found before the vCPU is armed.
-    if case .load(_, nil) = cpu.completion.pending, cpu.state.creator == world.thread {
+    if case .load(_, nil) = cpu.completion.pending, cpu.state.creator == world.caller {
       return .failure(.invalid)
     }
     let world = self.world
     let result = runIdleAwareCpu(
-      TarwinCall.virtualCpuRun, thread: world.thread,
+      TarwinCall.virtualCpuRun, thread: world.caller,
       arm: { cpu.state.begin($0, interruptPending: cpu.interruptPending) },
       block: {
         // Nothing else runs while this test kernel is in a call, so the
         // sleep is the test's cue to make something happen.
-        guard let whileAsleep = world.whileAsleep else {
+        world.sleeps += 1
+        if let whileAsleep = world.whileAsleep {
+          whileAsleep()
+        } else if world.threadIdentity != nil {
+          world.lock.unlock()
+          cpu.wake.wait()
+          world.lock.lock()
+        } else {
           preconditionFailure("an idle vCPU would sleep forever")
         }
-        world.sleeps += 1
-        whileAsleep()
       },
       enter: {
         switch cpu.completion.resume() {
@@ -318,10 +345,17 @@ struct HostedContext: VirtualMachineCallContext, RegisterCallContext {
           cpu.interruptPending = false
           cpu.interruptsTaken += 1
         }
-        return cpu.script.isEmpty
-          ? ExitRecord(
-            reason: .shutdown, address: 0, width: 0, write: false, data: 0, registerIndex: 0)
-          : cpu.script.removeFirst()
+        if let record = cpu.nextScripted() { return record }
+        if cpu.computesWhenScriptEnds {
+          world.lock.unlock()
+          cpu.kick.wait()
+          world.lock.lock()
+          // The host event that ended the entry; `finish` names it.
+          return ExitRecord(
+            reason: .canceled, address: 0, width: 0, write: false, data: 0, registerIndex: 0)
+        }
+        return ExitRecord(
+          reason: .shutdown, address: 0, width: 0, write: false, data: 0, registerIndex: 0)
       }, finish: { cpu.state.finish($0) })
     if case .success(let record) = result, record.reason != .canceled {
       cpu.lastRegister = record.registerIndex
@@ -331,7 +365,12 @@ struct HostedContext: VirtualMachineCallContext, RegisterCallContext {
   }
 
   mutating func requestVirtualCpuExit(_ cpu: UnsafePointer<ObjectHeader>) -> HvError {
-    _ = world.cpu(cpu).state.requestExitEffect()
+    let cpu = world.cpu(cpu)
+    switch cpu.state.requestExitEffect() {
+    case .latched: break
+    case .kick: cpu.kick.signal()
+    case .wake: cpu.wake.signal()
+    }
     return .ok
   }
 
@@ -380,14 +419,13 @@ struct HostedContext: VirtualMachineCallContext, RegisterCallContext {
 /// Tarwin. One lock stands for the kernel's own serialization.
 final class HostedKernel: TvmmCallGate, @unchecked Sendable {
   let world: HostedWorld
-  private let lock = NSLock()
   private(set) var calls = 0
 
   init(handles: Int = 64) { world = HostedWorld(handles: handles) }
 
   func enter(number: UInt64, registers: CallRegisters) -> CallResult {
-    lock.lock()
-    defer { lock.unlock() }
+    world.lock.lock()
+    defer { world.lock.unlock() }
     calls += 1
     let context = HostedContext(world: world)
     return withUnsafeTemporaryAllocation(of: UInt64.self, capacity: 8) { scratch in
