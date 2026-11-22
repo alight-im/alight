@@ -76,8 +76,12 @@ The goals are measured by section 34.2; see §34.
 - To verify: one admission check per architecture for §5.1 ("A system whose
   CPUs do not all meet the mandatory column is not supported"). The loader
   has a baseline feature set
-  (`tarwin-loader/Sources/TarwinLoader/BaselineFeatureSet.swift`); a kernel
-  start-up check was not located.
+  (`tarwin-loader/Sources/TarwinLoader/BaselineFeatureSet.swift`). On
+  aarch64 the kernel-side check is `ArmProcessorSetFeatures`
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/ProcessorFeatures.swift`):
+  it accumulates each CPU's decoded ID registers and `supportsTarwin` is true
+  only when every CPU meets the mandatory column. Its call from a linked
+  kernel's start-up path is not verified.
 - Gap: no run on a reference device (§5.2, §5.3).
 
 ### §6 Boot — Partial
