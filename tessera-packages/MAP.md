@@ -64,6 +64,7 @@ services, drivers, tools and apps.
 | `tablet-driver/` | A sample user-space driver for QEMU's tablet |
 | `tarwin/drivers/virtio/` | Virtio guest drivers and their QEMU protocol fixtures: block, network, console/entropy byte streams, input, 2D GPU scanout and balloon ownership |
 | `tarwin/drivers/tvgpu/` | The paravirtual GPU guest driver and hosted/portable MosaicDisplay presentation providers |
+| `tarwin/drivers/input/` | The bus-independent HID input driver: report descriptor parsing, report checking, and the Input family's ring records |
 
 ## Command-line tools
 
