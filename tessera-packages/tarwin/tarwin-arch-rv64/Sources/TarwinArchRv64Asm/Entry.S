@@ -1234,6 +1234,203 @@ tarwin_rv64_mmio_order:
     fence iorw, iorw
     ret
 
+/* Guest entry and exit (Tarwin section 23).
+ *
+ * void tarwin_rv64_guest_run(uint64_t *state)
+ *
+ * state is 39 words.  Words 0 to 31 are the guest's x0 to x31 (word 0 is
+ * never read or written), word 32 its pc, word 33 hstatus and word 34
+ * sstatus: all read on entry and written on exit, so after the exit
+ * hstatus.SPVP and GVA and sstatus.SPP describe the trap.  Words 35 to 38
+ * receive scause, stval, htval and htinst.
+ *
+ * The caller has interrupts disabled, has written hgatp, the VS CSRs and
+ * the interrupt-delegation state, and supplies hstatus with SPV set.  The
+ * routine clears sstatus.SIE in the value it installs, so nothing can trap
+ * between the stvec swap and the sret.  Once in the guest every enabled
+ * host interrupt and every non-delegated guest trap arrives at the private
+ * vector below, which is what ends the run.
+ *
+ * While the guest runs, stvec is that private vector and sscratch is the
+ * host stack pointer.  The exit puts back the caller's stvec and sstatus and
+ * the kernel invariant sscratch = 0, restores every callee-saved register,
+ * gp and tp, and clears the remaining registers that held guest values.
+ * Floating-point, vector and shadow-stack state are the hypervisor's to
+ * switch around the call.
+ */
+.equ TARWIN_RV64_GUEST_PC, 256
+.equ TARWIN_RV64_GUEST_HSTATUS, 264
+.equ TARWIN_RV64_GUEST_SSTATUS, 272
+.equ TARWIN_RV64_GUEST_SCAUSE, 280
+.equ TARWIN_RV64_GUEST_STVAL, 288
+.equ TARWIN_RV64_GUEST_HTVAL, 296
+.equ TARWIN_RV64_GUEST_HTINST, 304
+.equ TARWIN_RV64_GUEST_FRAME_STATE, 120
+.equ TARWIN_RV64_GUEST_FRAME_SSTATUS, 128
+.equ TARWIN_RV64_GUEST_FRAME_STVEC, 136
+.equ TARWIN_RV64_GUEST_FRAME_SCRATCH, 144
+.equ TARWIN_RV64_GUEST_FRAME_SIZE, 160
+.equ TARWIN_RV64_CSR_HSTATUS, 0x600
+.equ TARWIN_RV64_CSR_HTVAL, 0x643
+.equ TARWIN_RV64_CSR_HTINST, 0x64a
+
+.globl tarwin_rv64_guest_run
+.type tarwin_rv64_guest_run, @function
+tarwin_rv64_guest_run:
+    addi sp, sp, -TARWIN_RV64_GUEST_FRAME_SIZE
+    sd ra, 0(sp)
+    sd gp, 8(sp)
+    sd tp, 16(sp)
+    sd s0, 24(sp)
+    sd s1, 32(sp)
+    sd s2, 40(sp)
+    sd s3, 48(sp)
+    sd s4, 56(sp)
+    sd s5, 64(sp)
+    sd s6, 72(sp)
+    sd s7, 80(sp)
+    sd s8, 88(sp)
+    sd s9, 96(sp)
+    sd s10, 104(sp)
+    sd s11, 112(sp)
+    sd a0, TARWIN_RV64_GUEST_FRAME_STATE(sp)
+    csrr t0, sstatus
+    sd t0, TARWIN_RV64_GUEST_FRAME_SSTATUS(sp)
+    ld t0, TARWIN_RV64_GUEST_SSTATUS(a0)
+    andi t0, t0, -3                     /* SIE stays clear until the sret */
+    csrw sstatus, t0
+    ld t0, TARWIN_RV64_GUEST_HSTATUS(a0)
+    csrw TARWIN_RV64_CSR_HSTATUS, t0
+    ld t0, TARWIN_RV64_GUEST_PC(a0)
+    csrw sepc, t0
+    la t0, .Ltarwin_rv64_guest_exit
+    csrrw t0, stvec, t0
+    sd t0, TARWIN_RV64_GUEST_FRAME_STVEC(sp)
+    csrw sscratch, sp
+    mv t6, a0
+    ld x1, 8(t6)
+    ld x2, 16(t6)
+    ld x3, 24(t6)
+    ld x4, 32(t6)
+    ld x5, 40(t6)
+    ld x6, 48(t6)
+    ld x7, 56(t6)
+    ld x8, 64(t6)
+    ld x9, 72(t6)
+    ld x10, 80(t6)
+    ld x11, 88(t6)
+    ld x12, 96(t6)
+    ld x13, 104(t6)
+    ld x14, 112(t6)
+    ld x15, 120(t6)
+    ld x16, 128(t6)
+    ld x17, 136(t6)
+    ld x18, 144(t6)
+    ld x19, 152(t6)
+    ld x20, 160(t6)
+    ld x21, 168(t6)
+    ld x22, 176(t6)
+    ld x23, 184(t6)
+    ld x24, 192(t6)
+    ld x25, 200(t6)
+    ld x26, 208(t6)
+    ld x27, 216(t6)
+    ld x28, 224(t6)
+    ld x29, 232(t6)
+    ld x30, 240(t6)
+    ld t6, 248(t6)
+    sret
+
+.balign 4
+.Ltarwin_rv64_guest_exit:
+    csrrw sp, sscratch, sp              /* host frame; sscratch = guest sp */
+    sd t6, TARWIN_RV64_GUEST_FRAME_SCRATCH(sp)
+    ld t6, TARWIN_RV64_GUEST_FRAME_STATE(sp)
+    sd x1, 8(t6)
+    sd x3, 24(t6)
+    sd x4, 32(t6)
+    sd x5, 40(t6)
+    sd x6, 48(t6)
+    sd x7, 56(t6)
+    sd x8, 64(t6)
+    sd x9, 72(t6)
+    sd x10, 80(t6)
+    sd x11, 88(t6)
+    sd x12, 96(t6)
+    sd x13, 104(t6)
+    sd x14, 112(t6)
+    sd x15, 120(t6)
+    sd x16, 128(t6)
+    sd x17, 136(t6)
+    sd x18, 144(t6)
+    sd x19, 152(t6)
+    sd x20, 160(t6)
+    sd x21, 168(t6)
+    sd x22, 176(t6)
+    sd x23, 184(t6)
+    sd x24, 192(t6)
+    sd x25, 200(t6)
+    sd x26, 208(t6)
+    sd x27, 216(t6)
+    sd x28, 224(t6)
+    sd x29, 232(t6)
+    sd x30, 240(t6)
+    ld t0, TARWIN_RV64_GUEST_FRAME_SCRATCH(sp)
+    sd t0, 248(t6)
+    csrrw t0, sscratch, zero            /* the kernel invariant again */
+    sd t0, 16(t6)
+    csrr t0, sepc
+    sd t0, TARWIN_RV64_GUEST_PC(t6)
+    csrr t0, TARWIN_RV64_CSR_HSTATUS
+    sd t0, TARWIN_RV64_GUEST_HSTATUS(t6)
+    csrr t0, sstatus
+    sd t0, TARWIN_RV64_GUEST_SSTATUS(t6)
+    csrr t0, scause
+    sd t0, TARWIN_RV64_GUEST_SCAUSE(t6)
+    csrr t0, stval
+    sd t0, TARWIN_RV64_GUEST_STVAL(t6)
+    csrr t0, TARWIN_RV64_CSR_HTVAL
+    sd t0, TARWIN_RV64_GUEST_HTVAL(t6)
+    csrr t0, TARWIN_RV64_CSR_HTINST
+    sd t0, TARWIN_RV64_GUEST_HTINST(t6)
+    ld t0, TARWIN_RV64_GUEST_FRAME_STVEC(sp)
+    csrw stvec, t0
+    ld t0, TARWIN_RV64_GUEST_FRAME_SSTATUS(sp)
+    csrw sstatus, t0
+    ld ra, 0(sp)
+    ld gp, 8(sp)
+    ld tp, 16(sp)
+    ld s0, 24(sp)
+    ld s1, 32(sp)
+    ld s2, 40(sp)
+    ld s3, 48(sp)
+    ld s4, 56(sp)
+    ld s5, 64(sp)
+    ld s6, 72(sp)
+    ld s7, 80(sp)
+    ld s8, 88(sp)
+    ld s9, 96(sp)
+    ld s10, 104(sp)
+    ld s11, 112(sp)
+    li t0, 0
+    li t1, 0
+    li t2, 0
+    li a0, 0
+    li a1, 0
+    li a2, 0
+    li a3, 0
+    li a4, 0
+    li a5, 0
+    li a6, 0
+    li a7, 0
+    li t3, 0
+    li t4, 0
+    li t5, 0
+    li t6, 0
+    addi sp, sp, TARWIN_RV64_GUEST_FRAME_SIZE
+    ret
+.size tarwin_rv64_guest_run, . - tarwin_rv64_guest_run
+
 .section .bss.tarwin_rv64_boot_stack,"aw",@nobits
 .balign 16
 .globl tarwin_rv64_boot_stack

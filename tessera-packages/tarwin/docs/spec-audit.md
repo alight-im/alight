@@ -467,10 +467,13 @@ The goals are measured by section 34.2; see §34.
   guest-to-host mitigations: `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S`
   (`tarwin_x64_svm_run`, `tarwin_x64_vmx_run`; AX-045), executed by
   `tarwin-arch-x64/tests/GuestEntryProbe/run.sh` (SVM on QEMU, VMX through
-  KVM on an Intel host).
-- **Gaps:** nothing in `tarwin-hv` calls the x64 guest-entry routines yet (its
-  stage-two probe still carries its own `vmrun` stub); aarch64 and rv64 have
-  no guest-entry routine in their architecture packages; GICv4.1 direct injection
+  KVM on an Intel host). The rv64 guest entry and exit:
+  `tarwin-arch-rv64/Sources/TarwinArchRv64Asm/Entry.S`
+  (`tarwin_rv64_guest_run`; AR-049), executed by
+  `tarwin-arch-rv64/tests/GuestEntryProbe/run.sh`.
+- **Gaps:** nothing in `tarwin-hv` calls the x64 or rv64 guest-entry routines
+  yet (its stage-two probes still carry their own entry stubs); aarch64 has
+  no guest-entry routine in its architecture package; GICv4.1 direct injection
   (`GICv4.swift:1`: capability gate, vPE identifiers, VMAPP/VMAPTI/VMOVI/VMOVP
   encodings, vPE residency and doorbell) is not yet driven by a physical ITS
   command queue (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/GICv3ITS.swift:29`
