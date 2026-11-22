@@ -14,9 +14,11 @@ public enum PanicCode: UInt16, Sendable, Equatable {
   case uncorrectableMemoryError = 7
 
   /// Bytes in the ASCII spelling `TARWIN-P<NNNN>`.
+  @_semantics("tarwin.context.any")
   public static var spellingLength: Int { 12 }
 
   /// Emit the ASCII spelling of section 35, one byte per index, in order.
+  @_semantics("tarwin.context.any")
   public func spell(_ put: (Int, UInt8) -> Void) {
     // "TARWIN-P"
     put(0, 0x54)
@@ -70,15 +72,18 @@ public enum PanicReason: UInt8, Sendable, Equatable {
   case hardLockup = 11
   /// An uncorrectable memory error in kernel memory (§18.4).
   case uncorrectableMemoryError = 12
+  /// A kernel frame found its stack guard changed before returning (§25.2).
+  case stackGuard = 13
 
   /// The code this reason reports. A kernel trap carries its site's code, so
   /// it has no single one.
+  @_semantics("tarwin.context.any")
   var fixedCode: PanicCode? {
     switch self {
     case .kernelFault: return .unexpectedKernelFault
     case .kernelTrap: return nil
     case .assertion: return .assertionFailed
-    case .tagCheck, .allocatorCorruption: return .memoryCorruption
+    case .tagCheck, .allocatorCorruption, .stackGuard: return .memoryCorruption
     case .lockOrderCycle: return .lockOrderCycle
     case .criticalProcessExited, .criticalServiceNotRestarted, .criticalProcessJetsam:
       return .systemCriticalProcessLost
@@ -102,6 +107,7 @@ public struct PanicCause: Sendable, Equatable {
   public let subject: UInt64
   public let detail: UInt64
 
+  @_semantics("tarwin.context.any")
   init(
     _ code: PanicCode, _ reason: PanicReason, cpu: UInt32, pc: UInt64 = 0, address: UInt64 = 0,
     subject: UInt64 = 0, detail: UInt64 = 0
@@ -117,9 +123,10 @@ public struct PanicCause: Sendable, Equatable {
 
   /// An unexpected kernel fault. `subject` is the architecture's fault
   /// syndrome (ESR_EL1, the x64 vector and error code, scause).
-  public static func kernelFault(cpu: UInt32, pc: UInt64, address: UInt64, syndrome: UInt64)
-    -> PanicCause
-  {
+  @_semantics("tarwin.context.any")
+  public static func kernelFault(
+    cpu: UInt32, pc: UInt64, address: UInt64, syndrome: UInt64
+  ) -> PanicCause {
     PanicCause(.unexpectedKernelFault, .kernelFault, cpu: cpu, pc: pc, address: address,
       subject: syndrome)
   }
@@ -128,6 +135,7 @@ public struct PanicCause: Sendable, Equatable {
   /// table; a number that is not a section 35 panic code is itself evidence
   /// of a damaged table and is reported as an unexpected kernel fault, with
   /// the number kept in `detail`.
+  @_semantics("tarwin.context.any")
   public static func kernelTrap(cpu: UInt32, pc: UInt64, siteCode: UInt16) -> PanicCause {
     PanicCause(PanicCode(rawValue: siteCode) ?? .unexpectedKernelFault, .kernelTrap, cpu: cpu,
       pc: pc, detail: UInt64(siteCode))
@@ -135,14 +143,16 @@ public struct PanicCause: Sendable, Equatable {
 
   /// A failed assertion. `subject` identifies the assertion site (the build's
   /// assertion identifier).
+  @_semantics("tarwin.context.any")
   public static func assertion(cpu: UInt32, pc: UInt64, site: UInt64) -> PanicCause {
     PanicCause(.assertionFailed, .assertion, cpu: cpu, pc: pc, subject: site)
   }
 
   /// A kernel tag-check fault. `subject` is the fault syndrome.
-  public static func tagCheck(cpu: UInt32, pc: UInt64, address: UInt64, syndrome: UInt64)
-    -> PanicCause
-  {
+  @_semantics("tarwin.context.any")
+  public static func tagCheck(
+    cpu: UInt32, pc: UInt64, address: UInt64, syndrome: UInt64
+  ) -> PanicCause {
     PanicCause(.memoryCorruption, .tagCheck, cpu: cpu, pc: pc, address: address,
       subject: syndrome)
   }
@@ -150,6 +160,7 @@ public struct PanicCause: Sendable, Equatable {
   /// Allocator-detected corruption. `subject` is the allocation type
   /// identifier of the damaged zone and `detail` the allocator's check that
   /// failed.
+  @_semantics("tarwin.context.any")
   public static func allocatorCorruption(
     cpu: UInt32, pc: UInt64, address: UInt64, type: UInt64, check: UInt64
   ) -> PanicCause {
@@ -157,9 +168,19 @@ public struct PanicCause: Sendable, Equatable {
       subject: type, detail: check)
   }
 
+  /// A kernel frame whose stack guard no longer matched when it was about to
+  /// return (§25.2). The frame's saved state cannot be trusted, so `pc` is
+  /// zero unless the failure entry was handed the checking code's address;
+  /// the capture's backtrace starts in the frame that failed.
+  @_semantics("tarwin.context.any")
+  public static func stackGuard(cpu: UInt32, pc: UInt64 = 0) -> PanicCause {
+    PanicCause(.memoryCorruption, .stackGuard, cpu: cpu, pc: pc)
+  }
+
   /// A lock-order cycle between two lock classes. Only debug images build
   /// lock-order validation; a report on a release image cannot come from the
   /// validator, so there it is an unexpected kernel fault.
+  @_semantics("tarwin.context.any")
   public static func lockOrderCycle(
     image: KernelImageKind, cpu: UInt32, pc: UInt64, held: UInt64, acquiring: UInt64
   ) -> PanicCause {
@@ -169,33 +190,37 @@ public struct PanicCause: Sendable, Equatable {
 
   /// A system-critical process was lost. `subject` is the process's kernel
   /// object identifier and `detail` its termination reason.
-  public static func criticalProcessExited(cpu: UInt32, process: UInt64, terminationReason: UInt64)
-    -> PanicCause
-  {
+  @_semantics("tarwin.context.any")
+  public static func criticalProcessExited(
+    cpu: UInt32, process: UInt64, terminationReason: UInt64
+  ) -> PanicCause {
     PanicCause(.systemCriticalProcessLost, .criticalProcessExited, cpu: cpu, subject: process,
       detail: terminationReason)
   }
 
   /// A system-critical service could not be restarted. `subject` is the
   /// service identifier and `detail` the number of restarts attempted.
-  public static func criticalServiceNotRestarted(cpu: UInt32, service: UInt64, attempts: UInt64)
-    -> PanicCause
-  {
+  @_semantics("tarwin.context.any")
+  public static func criticalServiceNotRestarted(
+    cpu: UInt32, service: UInt64, attempts: UInt64
+  ) -> PanicCause {
     PanicCause(.systemCriticalProcessLost, .criticalServiceNotRestarted, cpu: cpu,
       subject: service, detail: attempts)
   }
 
   /// Jetsam would have had to take a system-critical process. `subject` is
   /// that process and `detail` the footprint that could not be reclaimed.
-  public static func criticalProcessJetsam(cpu: UInt32, process: UInt64, footprint: UInt64)
-    -> PanicCause
-  {
+  @_semantics("tarwin.context.any")
+  public static func criticalProcessJetsam(
+    cpu: UInt32, process: UInt64, footprint: UInt64
+  ) -> PanicCause {
     PanicCause(.systemCriticalProcessLost, .criticalProcessJetsam, cpu: cpu, subject: process,
       detail: footprint)
   }
 
   /// A lockup. `cpu` is the stalled CPU, `subject` the CPU that detected it
   /// and `detail` how long it had stalled, in nanoseconds.
+  @_semantics("tarwin.context.any")
   public static func lockup(
     _ kind: LockupKind, cpu: UInt32, detectedBy observer: UInt32, stalledNanoseconds: UInt64
   ) -> PanicCause {
@@ -205,9 +230,10 @@ public struct PanicCause: Sendable, Equatable {
 
   /// An uncorrectable error in kernel memory. `address` is the physical
   /// address and `subject` the architecture's error record.
-  public static func uncorrectableMemoryError(cpu: UInt32, physicalAddress: UInt64, record: UInt64)
-    -> PanicCause
-  {
+  @_semantics("tarwin.context.any")
+  public static func uncorrectableMemoryError(
+    cpu: UInt32, physicalAddress: UInt64, record: UInt64
+  ) -> PanicCause {
     PanicCause(.uncorrectableMemoryError, .uncorrectableMemoryError, cpu: cpu,
       address: physicalAddress, subject: record)
   }
@@ -224,6 +250,7 @@ public enum KernelFaultDisposition: Sendable, Equatable {
 /// `fixup` looks the faulting program counter up in the image's fixup table
 /// and returns the recovery address when the instruction is a registered
 /// user-copy access.
+@_semantics("tarwin.context.any")
 public func classifyKernelFault(
   cpu: UInt32, pc: UInt64, address: UInt64, syndrome: UInt64, fixup: (UInt64) -> UInt64?
 ) -> KernelFaultDisposition {
@@ -251,9 +278,12 @@ public func classifyKernelFault(
 ///
 /// All integers little-endian.
 public enum PanicCauseEncoding {
+  @_semantics("tarwin.context.any")
   public static var byteCount: Int { 56 }
+  @_semantics("tarwin.context.any")
   static var revision: UInt8 { 1 }
 
+  @_semantics("tarwin.context.any")
   static func word(_ cause: PanicCause, _ time: UInt64, _ index: Int) -> UInt64 {
     switch index {
     case 0:
@@ -268,6 +298,7 @@ public enum PanicCauseEncoding {
     }
   }
 
+  @_semantics("tarwin.context.any")
   static func checksum(_ byte: (Int) -> UInt8) -> UInt32 {
     var crc: UInt32 = 0xffff_ffff
     var index = 0
@@ -279,7 +310,9 @@ public enum PanicCauseEncoding {
   }
 
   /// Write the 56 canonical bytes of `cause`.
+  @_semantics("tarwin.context.any")
   public static func encode(_ cause: PanicCause, time: UInt64, _ put: (Int, UInt8) -> Void) {
+    @_semantics("tarwin.context.any")
     func unchecked(_ index: Int) -> UInt8 {
       UInt8(truncatingIfNeeded: word(cause, time, index / 8) >> (UInt64(index % 8) * 8))
     }
@@ -298,10 +331,12 @@ public enum PanicCauseEncoding {
   /// Decode canonical bytes. Returns nil unless the magic, revision,
   /// checksum, reason and code are all valid and the code is one the reason
   /// can report.
-  public static func decode(byteCount count: Int, _ get: (Int) -> UInt8)
-    -> (cause: PanicCause, time: UInt64)?
-  {
+  @_semantics("tarwin.context.any")
+  public static func decode(
+    byteCount count: Int, _ get: (Int) -> UInt8
+  ) -> (cause: PanicCause, time: UInt64)? {
     guard count == byteCount else { return nil }
+    @_semantics("tarwin.context.any")
     func word(_ index: Int) -> UInt64 {
       var value: UInt64 = 0
       var byte = 0
@@ -328,6 +363,7 @@ public enum PanicCauseEncoding {
   }
 }
 
+@_semantics("tarwin.context.any")
 func crc32Step(_ crc: UInt32, _ byte: UInt8) -> UInt32 {
   var value = crc ^ UInt32(byte)
   var bit = 0

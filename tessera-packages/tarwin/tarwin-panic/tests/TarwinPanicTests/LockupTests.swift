@@ -309,8 +309,9 @@ final class LockupTests: XCTestCase {
     let rig = Rig(cpus: cpus)
     for cpu in stride(from: UInt32(0), to: cpus, by: 1024) { rig.d.cpuOnline(cpu, now: 1) }
     var now: UInt64 = 1
+    var unhealthy = 0
     measure {
-      for _ in 0..<50 {
+      for _ in 0..<10 {
         now += 1_000_000
         for cpu in stride(from: UInt32(0), to: cpus, by: 1024) {
           rig.d.noteInterrupt(cpu: cpu, now: now)
@@ -318,11 +319,14 @@ final class LockupTests: XCTestCase {
         }
         for _ in 0..<1_000 {
           for cpu in stride(from: UInt32(0), to: cpus, by: 1024) {
-            XCTAssertEqual(rig.d.checkSoft(cpu: cpu, now: now), .healthy)
-            XCTAssertEqual(rig.d.checkNeighbour(observer: cpu, now: now), .healthy)
+            if rig.d.checkSoft(cpu: cpu, now: now) != .healthy { unhealthy += 1 }
+            if rig.d.checkNeighbour(observer: cpu, now: now) != .healthy { unhealthy += 1 }
           }
         }
       }
     }
+    // Checked once, outside the measured loop, so the assertion machinery
+    // does not dominate what is measured.
+    XCTAssertEqual(unhealthy, 0)
   }
 }

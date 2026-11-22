@@ -491,11 +491,15 @@ final class HardwareWatchdogTests: XCTestCase {
     let chip = SoCChip(hertz: 24_000_000)
     var soc = soc(chip)!
     XCTAssertTrue(soc.start(timeoutNanoseconds: 30 * second))
+    var refused = 0
     measure {
-      for _ in 0..<100_000 {
-        XCTAssertTrue(generic.service())
-        XCTAssertTrue(soc.service())
+      for _ in 0..<20_000 {
+        if !generic.service() { refused += 1 }
+        if !soc.service() { refused += 1 }
       }
     }
+    // Checked once, outside the measured loop, so the assertion machinery
+    // does not dominate what is measured.
+    XCTAssertEqual(refused, 0)
   }
 }

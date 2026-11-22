@@ -17,6 +17,7 @@ public struct CriticalServicePolicy: Sendable, Equatable {
   public let maximumLosses: UInt32
   public let windowNanoseconds: UInt64
 
+  @_semantics("tarwin.context.any")
   public init?(restartDeadlineNanoseconds: UInt64, maximumLosses: UInt32, windowNanoseconds: UInt64)
   {
     guard restartDeadlineNanoseconds > 0, maximumLosses > 0, windowNanoseconds > 0 else {
@@ -28,9 +29,11 @@ public struct CriticalServicePolicy: Sendable, Equatable {
   }
 
   /// The train's policy: 30 s to restart; the fifth loss within 5 min panics.
+  @_semantics("tarwin.context.any")
   public static var standard: CriticalServicePolicy {
     CriticalServicePolicy(unchecked: 30_000_000_000, losses: 5, window: 300_000_000_000)
   }
+  @_semantics("tarwin.context.any")
   private init(unchecked deadline: UInt64, losses: UInt32, window: UInt64) {
     restartDeadlineNanoseconds = deadline
     maximumLosses = losses
@@ -47,6 +50,7 @@ public struct CriticalServiceSlot: Sendable {
   var losses: UInt32 = 0
   var used = false
   var lost = false
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -69,7 +73,7 @@ public enum CriticalServiceRegistration: Sendable, Equatable {
 /// The system-critical processes. Mutated under the composing lock. Only
 /// processes the kernel has flagged system-critical are reported here, so
 /// the table is consulted on the rare loss of one, not on every exit.
-public struct CriticalServiceTable: ~Copyable {
+@safe public struct CriticalServiceTable: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<CriticalServiceSlot>
   public let policy: CriticalServicePolicy
   private var supervisor: UInt64 = 0
@@ -78,37 +82,43 @@ public struct CriticalServiceTable: ~Copyable {
 
   /// `storage` holds one slot per service the system may supervise; it is
   /// initialized here and must stay pinned and exclusively owned.
+  // Invariant: the caller hands the storage over exclusively; it is
+  // initialized here before the table can be used.
+  @_semantics("tarwin.context.any")
   @unsafe public init?(
     storage: UnsafeMutableBufferPointer<CriticalServiceSlot>,
     policy: CriticalServicePolicy = .standard
   ) {
-    guard storage.count > 0, storage.baseAddress != nil else { return nil }
-    // unsafe: exclusive storage handed over by the caller.
+    guard storage.count > 0, unsafe storage.baseAddress != nil else { return nil }
     unsafe storage.initialize(repeating: CriticalServiceSlot())
-    slots = storage
+    unsafe slots = storage
     self.policy = policy
   }
 
-  // unsafe invariant for the subscripts below: every index comes from
-  // `slots.indices`, and the table is the storage's only user.
-
+  // Invariant: every index comes from `slots.indices`, and the table is the
+  // storage's only user.
+  @_semantics("tarwin.context.any")
   private func index(service: UInt64) -> Int? {
-    for i in slots.indices where unsafe slots[i].used && slots[i].service == service {
+    for i in unsafe slots.indices where unsafe slots[i].used && slots[i].service == service {
       return i
     }
     return nil
   }
 
+  // Invariant: every index comes from `slots.indices`, and the table is the
+  // storage's only user.
+  @_semantics("tarwin.context.any")
   private mutating func refreshDeadline() {
     earliestDeadline = .max
     guard lostCount > 0 else { return }
-    for i in slots.indices where unsafe slots[i].used && slots[i].lost {
+    for i in unsafe slots.indices where unsafe slots[i].used && slots[i].lost {
       earliestDeadline = unsafe min(earliestDeadline, slots[i].deadline)
     }
   }
 
   /// `tessera.init` started as `process`. Accepted once; the supervisor is
   /// never replaced, because its loss panics.
+  @_semantics("tarwin.context.any")
   public mutating func registerSupervisor(process: UInt64) -> Bool {
     guard supervisor == 0, process != 0 else { return false }
     supervisor = process
@@ -119,13 +129,16 @@ public struct CriticalServiceTable: ~Copyable {
   /// as the replacement of a lost one. `caller` is the registering process:
   /// only the supervisor may register. A service that is running cannot be
   /// registered again, and one process cannot back two services.
-  public mutating func register(service: UInt64, process: UInt64, caller: UInt64)
-    -> CriticalServiceRegistration
-  {
+  // Invariant: every index comes from `slots.indices`, and the table is the
+  // storage's only user.
+  @_semantics("tarwin.context.any")
+  public mutating func register(
+    service: UInt64, process: UInt64, caller: UInt64
+  ) -> CriticalServiceRegistration {
     guard supervisor != 0, caller == supervisor, service != 0, process != 0,
       process != supervisor
     else { return .refused }
-    for i in slots.indices where unsafe slots[i].used && !slots[i].lost
+    for i in unsafe slots.indices where unsafe slots[i].used && !slots[i].lost
       && slots[i].process == process
     {
       return .refused
@@ -138,7 +151,7 @@ public struct CriticalServiceTable: ~Copyable {
       refreshDeadline()
       return .restarted
     }
-    for i in slots.indices where unsafe !slots[i].used {
+    for i in unsafe slots.indices where unsafe !slots[i].used {
       var slot = CriticalServiceSlot()
       slot.used = true
       slot.service = service
@@ -151,14 +164,17 @@ public struct CriticalServiceTable: ~Copyable {
 
   /// A system-critical process was lost: it exited, was terminated, or
   /// crashed. `reason` is its termination reason.
-  public mutating func processLost(process: UInt64, reason: UInt64, now: UInt64, cpu: UInt32)
-    -> CriticalServiceEvent
-  {
+  // Invariant: every index comes from `slots.indices`, and the table is the
+  // storage's only user.
+  @_semantics("tarwin.context.any")
+  public mutating func processLost(
+    process: UInt64, reason: UInt64, now: UInt64, cpu: UInt32
+  ) -> CriticalServiceEvent {
     guard process != 0 else { return .none }
     if process == supervisor {
       return .panic(.criticalProcessExited(cpu: cpu, process: process, terminationReason: reason))
     }
-    for i in slots.indices where unsafe slots[i].used && !slots[i].lost
+    for i in unsafe slots.indices where unsafe slots[i].used && !slots[i].lost
       && slots[i].process == process
     {
       var slot = unsafe slots[i]
@@ -189,9 +205,12 @@ public struct CriticalServiceTable: ~Copyable {
   }
 
   /// The supervisor reports that it cannot restart `service`.
-  public mutating func restartFailed(service: UInt64, caller: UInt64, cpu: UInt32)
-    -> CriticalServiceEvent
-  {
+  // Invariant: every index comes from `slots.indices`, and the table is the
+  // storage's only user.
+  @_semantics("tarwin.context.any")
+  public mutating func restartFailed(
+    service: UInt64, caller: UInt64, cpu: UInt32
+  ) -> CriticalServiceEvent {
     guard caller == supervisor, supervisor != 0, let i = index(service: service),
       unsafe slots[i].lost
     else { return .none }
@@ -200,13 +219,17 @@ public struct CriticalServiceTable: ~Copyable {
   }
 
   /// The earliest restart deadline outstanding, for arming the kernel timer.
+  @_semantics("tarwin.context.any")
   public var nextDeadline: UInt64? { lostCount > 0 ? earliestDeadline : nil }
 
   /// The restart timer fired. Panics for a service whose replacement did
   /// not arrive in time.
+  // Invariant: every index comes from `slots.indices`, and the table is the
+  // storage's only user.
+  @_semantics("tarwin.context.any")
   public mutating func poll(now: UInt64, cpu: UInt32) -> CriticalServiceEvent {
     guard lostCount > 0, now >= earliestDeadline else { return .none }
-    for i in slots.indices where unsafe slots[i].used && slots[i].lost
+    for i in unsafe slots.indices where unsafe slots[i].used && slots[i].lost
       && slots[i].deadline <= now
     {
       let slot = unsafe slots[i]

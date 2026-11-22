@@ -12,7 +12,9 @@
 /// space (0 system memory, 1 system I/O) and `width` the access size in
 /// bytes (1, 2 or 4). The composition maps memory registers before use.
 public protocol WatchdogRegisterIO: ~Copyable {
+  @_semantics("tarwin.context.any")
   mutating func read(space: UInt8, address: UInt64, width: UInt8) -> UInt32
+  @_semantics("tarwin.context.any")
   mutating func write(space: UInt8, address: UInt64, width: UInt8, _ value: UInt32)
 }
 
@@ -27,6 +29,7 @@ public struct WatchdogInstruction: Sendable, Equatable {
   var address: UInt64 = 0
   var value: UInt32 = 0
   var mask: UInt32 = 0
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -45,22 +48,35 @@ public enum WatchdogTableError: Error, Sendable, Equatable {
   case incomplete
 }
 
-public struct ChipsetWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatchdog, ~Copyable {
+@safe public struct ChipsetWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatchdog, ~Copyable {
   private enum Action {
+    @_semantics("tarwin.context.any")
     static var reset: UInt8 { 0x01 }
+    @_semantics("tarwin.context.any")
     static var setCountdown: UInt8 { 0x06 }
+    @_semantics("tarwin.context.any")
     static var queryRunning: UInt8 { 0x08 }
+    @_semantics("tarwin.context.any")
     static var setRunning: UInt8 { 0x09 }
+    @_semantics("tarwin.context.any")
     static var queryStopped: UInt8 { 0x0a }
+    @_semantics("tarwin.context.any")
     static var setStopped: UInt8 { 0x0b }
+    @_semantics("tarwin.context.any")
     static var setReboot: UInt8 { 0x11 }
+    @_semantics("tarwin.context.any")
     static var queryStatus: UInt8 { 0x20 }
+    @_semantics("tarwin.context.any")
     static var setStatus: UInt8 { 0x21 }
   }
   private enum Operation {
+    @_semantics("tarwin.context.any")
     static var readValue: UInt8 { 0 }
+    @_semantics("tarwin.context.any")
     static var readCountdown: UInt8 { 1 }
+    @_semantics("tarwin.context.any")
     static var writeValue: UInt8 { 2 }
+    @_semantics("tarwin.context.any")
     static var writeCountdown: UInt8 { 3 }
   }
 
@@ -75,16 +91,22 @@ public struct ChipsetWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatch
   public let stopsInSleep: Bool
 
   /// Bytes of the fixed part of the table, before the instruction entries.
+  @_semantics("tarwin.context.any")
   private static var headerBytes: Int { 68 }
+  @_semantics("tarwin.context.any")
   private static var entryBytes: Int { 24 }
 
   /// Parse and validate the table of `length` bytes read through `byte`.
   /// `storage` receives the instructions, grouped by action; it must stay
   /// pinned and exclusively owned.
+  // Invariant: every index written below is under `entries`, which is at
+  // most `storage.count`; the caller hands the storage over exclusively.
+  @_semantics("tarwin.context.any")
   @unsafe public static func make(
     io: consuming IO, storage: UnsafeMutableBufferPointer<WatchdogInstruction>, length: Int,
     byte: (Int) -> UInt8
   ) -> Result<ChipsetWatchdog<IO>, WatchdogTableError> {
+    @_semantics("tarwin.context.any")
     func u32(_ offset: Int) -> UInt32 {
       UInt32(byte(offset)) | UInt32(byte(offset + 1)) << 8 | UInt32(byte(offset + 2)) << 16
         | UInt32(byte(offset + 3)) << 24
@@ -110,8 +132,6 @@ public struct ChipsetWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatch
     guard period > 0, maximum > 0, minimum <= maximum else { return .failure(.incomplete) }
     guard entries <= storage.count else { return .failure(.tooManyInstructions) }
 
-    // unsafe: every index written below is under `entries`, which is at
-    // most `storage.count`; the caller hands the storage over exclusively.
     var stored = 0
     while stored < entries {
       let base = headerBytes + stored * entryBytes
@@ -158,6 +178,9 @@ public struct ChipsetWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatch
     return .success(watchdog)
   }
 
+  // Invariant: `make` initialized `count` entries of `instructions` before
+  // calling this, and hands the storage on from its own caller.
+  @_semantics("tarwin.context.any")
   @unsafe private init(
     io: consuming IO, instructions: UnsafeMutableBufferPointer<WatchdogInstruction>, count: Int,
     period: UInt32, minimum: UInt32, maximum: UInt32, stopsInSleep: Bool
@@ -171,10 +194,10 @@ public struct ChipsetWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatch
     self.stopsInSleep = stopsInSleep
   }
 
-  // unsafe invariant: `count` entries of `instructions` were initialized by
-  // `make`, sorted by action; every index used below is under `count`.
-
   /// Index of the first instruction of `action`, by binary search.
+  // Invariant: `count` entries of `instructions` were initialized by `make`,
+  // and every index used here is below `count`.
+  @_semantics("tarwin.context.any")
   private func first(_ action: UInt8) -> Int {
     var low = 0
     var high = count
@@ -185,6 +208,9 @@ public struct ChipsetWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatch
     return low
   }
 
+  // Invariant: `count` entries of `instructions` were initialized by `make`,
+  // and every index used here is below `count`.
+  @_semantics("tarwin.context.any")
   private func has(_ action: UInt8) -> Bool {
     let index = first(action)
     guard index < count else { return false }
@@ -194,6 +220,9 @@ public struct ChipsetWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatch
   /// Perform `action`. Returns nil when the table does not define it;
   /// otherwise the last value read (a comparison reads as 1 or 0), or 0
   /// for an action that only writes.
+  // Invariant: `count` entries of `instructions` were initialized by `make`,
+  // and every index used here is below `count`.
+  @_semantics("tarwin.context.any")
   private mutating func run(_ action: UInt8, parameter: UInt32 = 0) -> UInt32? {
     var index = first(action)
     guard index < count, unsafe instructions[index].action == action else { return nil }
@@ -225,10 +254,12 @@ public struct ChipsetWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatch
 
   // MARK: PlatformWatchdog
 
+  @_semantics("tarwin.context.any")
   public var maximumTimeoutNanoseconds: UInt64 {
     UInt64(maximumCount) * UInt64(periodMilliseconds) * 1_000_000
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func start(timeoutNanoseconds: UInt64) -> Bool {
     let period = UInt64(periodMilliseconds) * 1_000_000
     // Round up: the hardware must never reset earlier than asked.
@@ -246,8 +277,10 @@ public struct ChipsetWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatch
     return true
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func service() -> Bool { run(Action.reset) != nil }
 
+  @_semantics("tarwin.context.any")
   public mutating func stop() -> Bool {
     guard run(Action.setStopped) != nil else { return stopsInSleep }
     if let stopped = run(Action.queryStopped), stopped == 0 { return stopsInSleep }
@@ -257,6 +290,7 @@ public struct ChipsetWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatch
   /// Whether the previous boot ended in a watchdog reset, clearing the
   /// hardware's indication so that it describes one boot only. Nil when
   /// the chipset does not report it.
+  @_semantics("tarwin.context.any")
   public mutating func takeWatchdogResetIndication() -> Bool? {
     guard let status = run(Action.queryStatus) else { return nil }
     if status != 0 { _ = run(Action.setStatus) }
