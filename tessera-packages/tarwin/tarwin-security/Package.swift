@@ -12,5 +12,5 @@ let package = Package(
     .target(name: "TarwinSecurityService", dependencies: ["TarwinSecurity"]),
     .testTarget(
       name: "TarwinSecurityTests", dependencies: ["TarwinSecurity", "TarwinSecurityService"],
-      path: "tests/TarwinSecurityTests", resources: [.copy("acvp-43.json")]),
+      path: "tests/TarwinSecurityTests", resources: [.copy("acvp-43.json"), .copy("mldsa65-acvp-signing.bin")]),
   ])

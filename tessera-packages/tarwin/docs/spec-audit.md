@@ -602,6 +602,8 @@ The goals are measured by section 34.2; see §34.
   §25.7: key objects `tarwin-security/Sources/TarwinSecurity/Keys.swift:14`;
   in-kernel keyring and its operations
   `tarwin-security/Sources/TarwinSecurity/Keyring.swift:60`.
+  ML-DSA-65 key generation and signing for kernel-held keys
+  `tarwin-security/Sources/TarwinSecurity/MLDSA65Signing.swift:1`.
 - §25.8: prediction barrier on process switch
   `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:431`.
 - §25.2, §34.1 "Security" on target:

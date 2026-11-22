@@ -23,6 +23,8 @@ public enum KeyringKeyClass: UInt8, Sendable {
   case signing = 4
   /// The two independent 32-byte halves of a storage (XTS) key. 64 bytes.
   case storagePair = 5
+  /// An ML-DSA-65 key generation seed. 32 bytes.
+  case postQuantumSigning = 6
 
   var byteCount: Int { self == .storagePair ? 64 : 32 }
 }
@@ -375,6 +377,34 @@ public struct KernelKeyring: ~Copyable {
     return withEd25519SigningKey(seed: UnsafeRawBufferPointer(material(index, 32))) {
       $0.copyPublicKey(into: output)
     } ?? false
+  }
+
+  /// Write the 3309-byte ML-DSA-65 signature of `message` under `context`
+  /// (at most 255 bytes) with a post-quantum signing key. `random` is 32
+  /// fresh random bytes (hedged signing) or zeros (deterministic). `work`
+  /// is a pinned area of `mldsa65SeedSigningWorkCount` words, erased before
+  /// this returns.
+  public func signPostQuantum(
+    _ message: UnsafeRawBufferPointer, context: UnsafeRawBufferPointer, with key: UInt64,
+    random: UnsafeRawBufferPointer, into signature: UnsafeMutableRawBufferPointer,
+    work: UnsafeMutableBufferPointer<Int32>
+  ) -> Bool {
+    guard let index = readyIndex(of: key, .postQuantumSigning) else { return false }
+    return mldsa65Sign(
+      seed: UnsafeRawBufferPointer(material(index, 32)), message: message, context: context,
+      random: random, into: signature, work: work)
+  }
+
+  /// Write the 1952-byte ML-DSA-65 public key of a post-quantum signing
+  /// key. `work` is a pinned area of `mldsa65SigningWorkCount` words.
+  public func copyPostQuantumPublicKey(
+    of key: UInt64, into output: UnsafeMutableRawBufferPointer,
+    work: UnsafeMutableBufferPointer<Int32>
+  ) -> Bool {
+    guard let index = readyIndex(of: key, .postQuantumSigning) else { return false }
+    return mldsa65GenerateKey(
+      seed: UnsafeRawBufferPointer(material(index, 32)), publicKey: output, secretKey: nil,
+      work: work)
   }
 
   /// Lend the two halves of a storage key to the kernel's storage transform
