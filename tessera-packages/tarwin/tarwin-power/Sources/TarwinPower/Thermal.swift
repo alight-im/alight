@@ -82,12 +82,44 @@ public struct ClusterGovernor: ~Copyable {
   public private(set) var maximumHz: UInt64 = 0
   /// The cluster's uncapped maximum frequency.
   public var nominalHz: UInt64 { limits.nominal }
+  /// The power service's frequency ceiling for this cluster (its CPU power
+  /// policy, for example low-power mode), or zero for none. It only ever
+  /// lowers what the thermal band allows.
+  public private(set) var policyCeilingHz: UInt64 = 0
   private var start: UInt64, last: UInt64, lowUsed: UInt64 = 0, initiatedUsed: UInt64 = 0
   public init(limits: ClusterThermalLimits, now: UInt64) {
     self.limits = limits
     start = now
     last = now
   }
+  /// Program the lower of the band's certified maximum and the policy
+  /// ceiling. A refused actuator leaves `maximumHz` zero, which denies new
+  /// dispatch slices.
+  private mutating func program(_ programMaximum: (UInt64) -> Bool) -> Bool {
+    var hz: UInt64
+    switch band {
+    case .nominal: hz = limits.nominal
+    case .fair: hz = limits.fair
+    case .serious: hz = limits.serious
+    case .critical: hz = limits.critical
+    }
+    if policyCeilingHz != 0, policyCeilingHz < hz { hz = policyCeilingHz }
+    maximumHz = 0
+    guard programMaximum(hz) else { return false }
+    maximumHz = hz
+    return true
+  }
+
+  /// Set or clear (zero) the power service's ceiling and reprogram the
+  /// actuator for the band already in force. The thermal band is unchanged:
+  /// a ceiling above what the band allows has no effect.
+  public mutating func setPolicyCeiling(
+    _ hz: UInt64, programMaximum: (UInt64) -> Bool
+  ) -> Bool {
+    policyCeilingHz = hz
+    return program(programMaximum)
+  }
+
   /// Fixed-storage form used by the kernel composition; the zone snapshot
   /// storage needs to live only for this decision because the result is the
   /// worst band, not references to the samples.
@@ -100,17 +132,7 @@ public struct ClusterGovernor: ~Copyable {
     } else {
       band = thermalBand(zones, skin: handheld ? skin : nil)
     }
-    let hz: UInt64
-    switch band {
-    case .nominal: hz = limits.nominal
-    case .fair: hz = limits.fair
-    case .serious: hz = limits.serious
-    case .critical: hz = limits.critical
-    }
-    maximumHz = 0
-    guard programMaximum(hz) else { return false }
-    maximumHz = hz
-    return true
+    return program(programMaximum)
   }
 
   /// Apply the registry's already evaluated zone set. The evaluation owns
@@ -124,17 +146,7 @@ public struct ClusterGovernor: ~Copyable {
     // enforce the same rule here because an evaluation value crossing this
     // boundary may have been composed rather than produced by that registry.
     band = evaluation.complete ? evaluation.band : .critical
-    let hz: UInt64
-    switch band {
-    case .nominal: hz = limits.nominal
-    case .fair: hz = limits.fair
-    case .serious: hz = limits.serious
-    case .critical: hz = limits.critical
-    }
-    maximumHz = 0
-    guard programMaximum(hz) else { return false }
-    maximumHz = hz
-    return true
+    return program(programMaximum)
   }
 
   /// Hosted/test convenience. Kernel callers use the fixed-storage overload

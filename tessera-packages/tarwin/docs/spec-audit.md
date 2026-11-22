@@ -1480,6 +1480,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `PowerCallUserMemory` or routes the power call numbers to `PowerCalls`
   over a `PowerCallBridge`, so the power system calls do not run in a
   booted kernel yet.
+  §9.4 `Power` resource and §10.5 rule 2 (dedicated polling CPU "through
+  the `Power` resource's policy"), read at 2483: authority from the
+  registered resource `tarwin-power/Sources/TarwinPowerPolicy/Authority.swift`;
+  polling allowances, one transition at a time, wake-source selection,
+  wake-lock revocation and the per-cluster frequency ceiling
+  `PowerResourcePolicy.swift`; the `RingPollingPolicy` that tarwin-ipc's
+  `grantRingPolling` asks, and revoking and re-granting around a transition,
+  `RingPolling.swift`. Gap: no kernel composition pins the policy or calls
+  `grantRingPolling` with it, and no system call reaches it (open
+  question 9).
   On the three QEMU machines the conformance guest implements
   `SuspendPlatform` (`conformance/guest/Sources/GuestCases/Power.swift`,
   hardware in `conformance/guest/Sources/GuestPlatform/Idle.swift`) and
@@ -2133,3 +2143,15 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    kernel-side shim. Not changed in the specification: each choice adds a
    kernel object or call that LibTessera's object-type list (16-libtessera.md
    section 3.2) would have to carry.
+9. Calls for the `Power` resource. §9.4 says the resource grants "system
+   sleep, reboot, shutdown, CPU and device power policy" and §10.5 rule 2
+   puts dedicated polling CPUs under its policy, but §10 and
+   16-libtessera.md section 23 number only `Power.read`,
+   `Power.scheduleWake`, `WakeLock.acquire` and `DeviceSlot.setPowerState`
+   (`tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift`). The power
+   service therefore has no specified way to ask for a sleep, a restart, a
+   polling CPU or a frequency ceiling. The kernel side exists behind
+   `PowerAuthority` (`tarwin-power/Sources/TarwinPowerPolicy`, PW-043).
+   Open: whether these are new calls on the resource handle (numbers and
+   LibTessera names to assign) or operations of an existing call. Not
+   changed in the specification: the numbering is LibTessera's contract.
