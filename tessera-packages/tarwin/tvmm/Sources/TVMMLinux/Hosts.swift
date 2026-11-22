@@ -1,0 +1,362 @@
+#if os(Linux) && arch(x86_64)
+import Glibc
+import Synchronization
+import TVMM
+
+// What the machine runtime and the device models need from an embedder on a
+// Linux host: the serialized lane, guest RAM as bytes, threads, and the
+// console and disk the virtio devices are backed by.
+
+/// The machine's lane: one lock and one condition. Work a device schedules
+/// from inside a body (a queue to service again) runs before that body's
+/// caller leaves the lane, never inside the device call that scheduled it.
+final class Lane: TvmmMachineLane, @unchecked Sendable {
+  private var mutex = pthread_mutex_t()
+  private var condition = pthread_cond_t()
+  private var deferred: [() -> Void] = []
+  private var draining = false
+
+  init() {
+    pthread_mutex_init(&mutex, nil)
+    pthread_cond_init(&condition, nil)
+  }
+  deinit {
+    pthread_cond_destroy(&condition)
+    pthread_mutex_destroy(&mutex)
+  }
+
+  func serialized<T>(_ body: () -> T) -> T {
+    pthread_mutex_lock(&mutex)
+    defer { pthread_mutex_unlock(&mutex) }
+    let result = body()
+    drain()
+    return result
+  }
+  func sleep() {
+    drain()
+    pthread_cond_wait(&condition, &mutex)
+  }
+  func wakeAll() { pthread_cond_broadcast(&condition) }
+
+  /// Inside a body: run `work` on the lane after the current device call
+  /// has returned.
+  func later(_ work: @escaping () -> Void) { deferred.append(work) }
+
+  private func drain() {
+    guard !draining else { return }
+    draining = true
+    var next = 0
+    while next < deferred.count {
+      deferred[next]()
+      next += 1
+    }
+    deferred.removeAll(keepingCapacity: true)
+    draining = false
+  }
+}
+
+/// A thread running one closure; `join` waits for it.
+final class HostThread {
+  private var thread = pthread_t()
+  private final class Body {
+    let run: () -> Void
+    init(_ run: @escaping () -> Void) { self.run = run }
+  }
+  init?(_ run: @escaping @Sendable () -> Void) {
+    let body = Unmanaged.passRetained(Body(run))
+    let made = pthread_create(
+      &thread, nil,
+      { argument in
+        Unmanaged<Body>.fromOpaque(argument!).takeRetainedValue().run()
+        return nil
+      }, body.toOpaque())
+    guard made == 0 else {
+      body.release()
+      return nil
+    }
+  }
+  func join() { pthread_join(thread, nil) }
+}
+
+/// Guest RAM, one aperture, as this process sees it. The memory is mapped
+/// for the life of the machine, so every range inside the aperture is
+/// pinned in the sense the device models mean.
+final class GuestRam: @unchecked Sendable {
+  let aperture: GuestAperture
+  private let base: UnsafeMutableRawPointer
+  /// A locked instruction on this word is the full fence the virtio
+  /// notification check needs.
+  private let fence = Atomic<UInt64>(0)
+
+  init(aperture: GuestAperture, base: UnsafeMutableRawPointer) {
+    self.aperture = aperture
+    self.base = base
+  }
+
+  /// The host address of `count` guest bytes, nil unless all are RAM.
+  func pointer(_ guest: UInt64, _ count: UInt64) -> UnsafeMutableRawPointer? {
+    guard guest >= aperture.base, count <= aperture.length,
+      guest - aperture.base <= aperture.length - count
+    else { return nil }
+    return base + Int(guest - aperture.base)
+  }
+
+  // x86-64 loads and stores are already acquire and release.
+  func load16(_ guest: UInt64) -> UInt16 {
+    pointer(guest, 2)?.loadUnaligned(as: UInt16.self) ?? 0
+  }
+  func store16(_ guest: UInt64, _ value: UInt16) {
+    pointer(guest, 2)?.storeBytes(of: value, as: UInt16.self)
+  }
+  func store32(_ guest: UInt64, _ value: UInt32) {
+    pointer(guest, 4)?.storeBytes(of: value, as: UInt32.self)
+  }
+  func read(_ guest: UInt64, count: Int) -> [UInt8] {
+    guard count > 0, let source = pointer(guest, UInt64(count)) else { return [] }
+    return [UInt8](UnsafeRawBufferPointer(start: source, count: count))
+  }
+  func write(_ guest: UInt64, _ bytes: ArraySlice<UInt8>) -> Bool {
+    guard let target = pointer(guest, UInt64(bytes.count)) else { return false }
+    bytes.withUnsafeBytes { source in
+      if let from = source.baseAddress { target.copyMemory(from: from, byteCount: source.count) }
+    }
+    return true
+  }
+  func fullFence() { fence.add(1, ordering: .sequentiallyConsistent) }
+}
+
+/// What every device host shares: RAM, the lane and message delivery.
+class DeviceHost: PinnedQueueMemory {
+  let memory: GuestRam
+  let lane: Lane
+  private let deliver: (UInt64, UInt32) -> Bool
+  var ram: GuestAperture { memory.aperture }
+
+  init(memory: GuestRam, lane: Lane, deliver: @escaping (UInt64, UInt32) -> Bool) {
+    self.memory = memory
+    self.lane = lane
+    self.deliver = deliver
+  }
+
+  func load16Acquire(_ guest: UInt64) -> UInt16 { memory.load16(guest) }
+  func store16Release(_ guest: UInt64, _ value: UInt16) { memory.store16(guest, value) }
+  func read(_ guest: UInt64, count: Int) -> [UInt8] { memory.read(guest, count: count) }
+  func store32(_ guest: UInt64, _ value: UInt32) { memory.store32(guest, value) }
+  func beforeNotificationCheck() { memory.fullFence() }
+
+  func pin(queue: Int, layout: SplitQueueLayout) -> Bool { true }
+  func setBusMaster(_ enabled: Bool) -> Bool { true }
+  func withPinnedPayload(_ spans: [Segment], _ body: () -> QueueTransfer) -> QueueTransfer {
+    for span in spans where span.length != 0 {
+      guard memory.pointer(span.address, span.length) != nil else { return .invalid }
+    }
+    return body()
+  }
+  func readByte(_ address: UInt64) -> UInt8 {
+    memory.pointer(address, 1)?.load(as: UInt8.self) ?? 0
+  }
+  func writeByte(_ address: UInt64, _ value: UInt8) {
+    memory.pointer(address, 1)?.storeBytes(of: value, as: UInt8.self)
+  }
+  func inject(message: UInt64, data: UInt32) -> Bool { deliver(message, data) }
+  /// The machine has no interrupt lines (§23.4: the local APIC only).
+  func setINTx(asserted: Bool) {}
+}
+
+/// The console port: guest output goes to one descriptor, and a thread
+/// feeds guest input from another.
+final class ConsolePort: DeviceHost, ConsoleHost, @unchecked Sendable {
+  private let output: Int32
+  private var input: [UInt8] = []
+  private var inputStart = 0
+  /// Input held for a guest that is not reading; the reader thread waits
+  /// when it is full.
+  private static let inputLimit = 1 << 16
+  var device: VirtioConsole?
+  private var reader: HostThread?
+  private var stopPipe: (read: Int32, write: Int32) = (-1, -1)
+
+  init(
+    memory: GuestRam, lane: Lane, output: Int32,
+    deliver: @escaping (UInt64, UInt32) -> Bool
+  ) {
+    self.output = output
+    super.init(memory: memory, lane: lane, deliver: deliver)
+  }
+
+  func reset() -> Bool { true }
+
+  func receive(_ capacity: Int) -> [UInt8] {
+    let count = min(capacity, input.count - inputStart)
+    guard count > 0 else { return [] }
+    let wasFull = input.count - inputStart >= Self.inputLimit
+    let bytes = Array(input[inputStart..<inputStart + count])
+    inputStart += count
+    if inputStart == input.count {
+      input.removeAll(keepingCapacity: true)
+      inputStart = 0
+    }
+    if wasFull { lane.wakeAll() }
+    return bytes
+  }
+
+  /// The guest's output is written whole: a console that dropped or
+  /// reordered bytes under backpressure would be worse than one that waits.
+  func transmit(_ bytes: [UInt8]) -> Bool {
+    var sent = 0
+    while sent < bytes.count {
+      let result = bytes.withUnsafeBytes { write(output, $0.baseAddress! + sent, bytes.count - sent) }
+      if result > 0 {
+        sent += result
+      } else if errno == EAGAIN {
+        var wait = pollfd(fd: output, events: Int16(POLLOUT), revents: 0)
+        poll(&wait, 1, -1)
+      } else if errno != EINTR {
+        break  // the reader of the console is gone; the guest runs on
+      }
+    }
+    return true
+  }
+
+  func schedule(queue: Int, waitingForPort: Bool) {
+    // Waiting for input: the reader thread resumes the queue when bytes
+    // arrive. Output never waits.
+    guard !waitingForPort else { return }
+    lane.later { [self] in _ = device?.resume(queue: queue) }
+  }
+
+  /// Start feeding the guest from `descriptor` until it ends or `stop`.
+  func read(from descriptor: Int32) -> Bool {
+    var ends: [Int32] = [-1, -1]
+    guard pipe(&ends) == 0 else { return false }
+    stopPipe = (ends[0], ends[1])
+    let stop = ends[0]
+    reader = HostThread { [self] in
+      var buffer = [UInt8](repeating: 0, count: 4096)
+      while true {
+        var waits = [
+          pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0),
+          pollfd(fd: stop, events: Int16(POLLIN), revents: 0),
+        ]
+        let ready = poll(&waits, 2, -1)
+        if ready < 0, errno == EINTR { continue }
+        guard ready > 0, waits[1].revents == 0 else { return }
+        let count = Glibc.read(descriptor, &buffer, buffer.count)
+        if count < 0, errno == EINTR || errno == EAGAIN { continue }
+        guard count > 0 else { return }
+        let stopped: Bool = lane.serialized {
+          while input.count - inputStart >= Self.inputLimit, !stopping { lane.sleep() }
+          guard !stopping else { return true }
+          input.append(contentsOf: buffer[..<count])
+          _ = device?.resume(queue: 0)
+          return false
+        }
+        if stopped { return }
+      }
+    }
+    return reader != nil
+  }
+
+  private var stopping = false
+
+  /// End the reader thread. Outside the lane.
+  func stop() {
+    lane.serialized {
+      stopping = true
+      lane.wakeAll()
+    }
+    if stopPipe.write >= 0 {
+      var byte: UInt8 = 0
+      _ = write(stopPipe.write, &byte, 1)
+      reader?.join()
+      close(stopPipe.read)
+      close(stopPipe.write)
+      stopPipe = (-1, -1)
+    }
+    device = nil
+  }
+}
+
+/// One disk image file behind a virtio-blk device. Requests complete
+/// inside the call: the page cache is the only queue.
+final class DiskImage: DeviceHost, BlockHost {
+  private let descriptor: Int32
+  let features: BlockFeatures
+  var device: VirtioBlock?
+
+  /// Nil unless `path` opens as a regular file or block device of whole
+  /// sectors.
+  init?(
+    path: String, memory: GuestRam, lane: Lane, deliver: @escaping (UInt64, UInt32) -> Bool
+  ) {
+    var readOnly = false
+    var fd = open(path, O_RDWR | O_CLOEXEC)
+    if fd < 0, errno == EACCES || errno == EROFS {
+      fd = open(path, O_RDONLY | O_CLOEXEC)
+      readOnly = true
+    }
+    guard fd >= 0 else { return nil }
+    let length = lseek(fd, 0, SEEK_END)
+    // The device has 4 KiB blocks; a partial last block is not offered.
+    guard length >= 4096 else {
+      close(fd)
+      return nil
+    }
+    descriptor = fd
+    features = BlockFeatures(
+      capacity: UInt64(length) / 4096 * 8, readOnly: readOnly, flush: true, discard: false,
+      zero: false, maxRanges: 0, maxSectors: 0, unmapZeroes: false)
+    super.init(memory: memory, lane: lane, deliver: deliver)
+  }
+  deinit { close(descriptor) }
+
+  func reset() -> Bool { true }
+
+  func writeBytes(_ address: UInt64, _ contents: ArraySlice<UInt8>) {
+    _ = memory.write(address, contents)
+  }
+
+  func readBlocks(offset: UInt64, length: UInt64) -> BlockReadAnswer {
+    guard length <= UInt64(Int32.max), offset <= UInt64(Int64.max) - length else { return .failed }
+    var bytes = [UInt8](repeating: 0, count: Int(length))
+    var done = 0
+    while done < bytes.count {
+      let result = bytes.withUnsafeMutableBytes {
+        pread(descriptor, $0.baseAddress! + done, $0.count - done, off_t(offset) + off_t(done))
+      }
+      if result > 0 {
+        done += result
+      } else if result == 0 || errno != EINTR {
+        return .failed
+      }
+    }
+    return .data(bytes)
+  }
+
+  func writeBlocks(offset: UInt64, bytes: [UInt8]) -> BlockIoAnswer {
+    guard offset <= UInt64(Int64.max) - UInt64(bytes.count) else { return .failed }
+    var done = 0
+    while done < bytes.count {
+      let result = bytes.withUnsafeBytes {
+        pwrite(descriptor, $0.baseAddress! + done, $0.count - done, off_t(offset) + off_t(done))
+      }
+      if result > 0 {
+        done += result
+      } else if result == 0 || errno != EINTR {
+        return .failed
+      }
+    }
+    return .completed
+  }
+
+  func flushBlocks() -> BlockIoAnswer { fdatasync(descriptor) == 0 ? .completed : .failed }
+
+  func applyBlockRanges(operation: BlockOperation, ranges: [BlockRange]) -> BlockIoAnswer {
+    .failed  // neither discard nor write-zeroes is offered
+  }
+
+  func schedule(queue: Int, waiting: Bool) {
+    lane.later { [self] in _ = device?.resume(queue: queue) }
+  }
+}
+#endif
