@@ -50,4 +50,4 @@ What is not composed yet:
   pages (BTI) and rv64 supervisor landing pads are not requested. The Swift
   objects carry no landing pads.
 
-Decisions: IM-009 onward in `../../../tarwin/docs/decisions.md`.
+Decisions: IM-011 to IM-015 in `../../../tarwin/docs/decisions.md`.
