@@ -118,6 +118,7 @@ final class HostedCPU: @unchecked Sendable {
   var tlb = HostedTLB()
   let frames = HostedCPUFrameState()
   var exceptions = HostedCPUExceptionState()
+  var speculation = HostedCPUSpeculationState()
 
   init(index: Int, vectors: Int) {
     self.index = index
@@ -209,6 +210,7 @@ public final class HostedMachine: @unchecked Sendable {
   let frameTable = HostedFrameTable()
   let memoryErrors = HostedMemoryErrorState()
   let exceptionTable = HostedExceptionTable()
+  let speculationConfig = HostedSpeculationConfig()
   let suspend = HostedSuspendState()
   /// What outlives this machine's reset: the reserved memory and the reset
   /// indication the next boot reads.
@@ -374,6 +376,7 @@ public final class HostedMachine: @unchecked Sendable {
     cpu.tlb.flushAll()
     cpu.frames.reset()
     cpu.exceptions = HostedCPUExceptionState()
+    cpu.speculation.model = speculationConfig.monitor.withLock { speculationConfig.model }
     record.cpu = cpu
     record.machine = self
     return true

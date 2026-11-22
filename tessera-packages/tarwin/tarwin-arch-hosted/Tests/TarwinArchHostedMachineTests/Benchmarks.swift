@@ -240,4 +240,38 @@ final class HostedMachineBenchmarks: XCTestCase {
     XCTAssertLessThan(several, one * 8 + 50_000, "parking costs more per CPU as more are parked")
     XCTAssertLessThan(sparse, one * 8 + 50_000, "offline CPUs cost as much as running ones")
   }
+
+  /// The section 25.8 entry mitigation is paid on every system call: its
+  /// cost must not depend on how long the model's clearing sequence or
+  /// history is, nor the barrier on the size of the machine.
+  func testSpeculationMitigationsDoNotGrowWithHistoryOrMachineSize() throws {
+    func measure(cpus: Int, depth: UInt16, clear: Bool) throws -> (Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      machine.installProcessorModel(
+        HostedProcessorModel(
+          identifier: 0, isolatesPrivilege: !clear, hasHistoryClear: clear, hasPredictionBarrier: true,
+          historyDepth: depth))
+      machine.setExceptionHandler { _, _, _ in }
+      return machine.run(cpu: cpus - 1) {
+        machine.admitSpeculation()
+        var frame = HostedTrapFrame(origin: .user)
+        let entry = nanosPerOperation(200_000) {
+          machine.runUserBranches(target: 1)
+          machine.takeException(&frame, cause: .systemCall)
+        }
+        var job: UInt64 = 1
+        let barrier = nanosPerOperation(200_000) {
+          machine.crossProcessBoundary(fromJob: job, toJob: job + 1)
+          job += 1
+        }
+        return (entry, barrier)
+      }!
+    }
+    let plain = try measure(cpus: 1, depth: 1, clear: false)
+    let small = try measure(cpus: 1, depth: 1, clear: true)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount, depth: .max, clear: true)
+    print("benchmark user entry without clearing: \(Int(plain.0)) ns/op")
+    assertFlat("user entry with history clear", small: small.0, large: large.0)
+    assertFlat("process boundary barrier", small: small.1, large: large.1)
+  }
 }
