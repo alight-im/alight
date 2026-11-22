@@ -339,8 +339,8 @@ The goals are measured by section 34.2; see §34.
 - §21.5: departure-time queueing `InterfaceTx.swift:112`.
 - §21.3 rule 2: per-application interface policy
   `tarwin-net/Sources/TarwinNet/ApplicationPolicy.swift` (NET-027); filters
-  run on the packet-filter hook chain (NET-026); group membership reports are
-  owned by `NetPump`.
+  run on the packet-filter hook chain (NET-026); endpoint group membership
+  drives IGMP/MLD reports through the worker (NET-028).
 - Gaps: the hosted composition does not yet supply
   `EndpointCallContext.callerApplication()`, so its endpoints are all
   application 0; §21.6 targets are unmeasured.

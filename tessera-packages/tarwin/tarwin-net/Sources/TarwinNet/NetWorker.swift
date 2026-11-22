@@ -232,6 +232,9 @@ public final class NetWorker {
     pump.sessionEntropy = {
       (UInt64(entropy().0) << 32) | UInt64(entropy().0)
     }
+    pump.membershipRandom = { bound in
+      ((UInt64(entropy().0) << 32) | UInt64(entropy().0)) % max(bound, 1)
+    }
   }
 
   /// Compose a worker directly from its interface registration. This is the
@@ -267,6 +270,8 @@ public final class NetWorker {
   /// stores only the current facts and never derives them from traffic.
   public func updateInterfaceAddresses(_ addresses: [InterfaceAddress]) {
     interfaceAddresses = addresses
+    pump.setMembershipSource(membershipSource(.v4), interface: UInt64(interface), family: .v4)
+    pump.setMembershipSource(membershipSource(.v6), interface: UInt64(interface), family: .v6)
   }
 
   // MARK: - packet-filter hooks (§21.3, §27.3)
@@ -793,6 +798,8 @@ public final class NetWorker {
         listenerEndpointById.removeValue(forKey: alternate)
       }
     case .datagram?:
+      pump.leaveAllGroups(
+        koid, interface: UInt64(interface), at: clock, publish: { self.publishEgress($0) })
       pumpMailbox(koid)?.close()
       pump.removeMailbox(koid)
     case .raw?:
@@ -921,6 +928,7 @@ public final class NetWorker {
         listenerEndpointById.removeValue(forKey: alternate)
       }
     case .datagram?:
+      pump.leaveAllGroups(koid, interface: UInt64(interface), at: clock, publish: nil)
       pumpMailbox(koid)?.close()
       pump.removeMailbox(koid)
     case .raw?:
@@ -2476,12 +2484,31 @@ public final class NetWorker {
   @discardableResult
   public func joinGroup(_ koid: UInt64, _ group: [UInt8]) -> Bool {
     guard !applicationPolicy.refuses(koid) else { return false }
-    return pumpMailbox(koid)?.joinGroup(group) ?? false
+    let family: IpFamily = group.count == 4 ? .v4 : .v6
+    return pump.joinGroup(
+      koid, group, source: membershipSource(family), interface: UInt64(interface), at: clock,
+      random: { _ in 0 }, publish: { self.publishEgress($0) })
   }
 
   @discardableResult
   public func leaveGroup(_ koid: UInt64, _ group: [UInt8]) -> Bool {
-    pumpMailbox(koid)?.leaveGroup(group) ?? false
+    pump.leaveGroup(
+      koid, group, interface: UInt64(interface), at: clock,
+      publish: { self.publishEgress($0) })
+  }
+
+  /// Source of this interface's membership reports: the primary IPv4
+  /// address, or the IPv6 link-local address (RFC 2710 §3). Before the
+  /// interface has one, the unspecified address (RFC 3376 §4.2.13,
+  /// RFC 3590).
+  private func membershipSource(_ family: IpFamily) -> [UInt8] {
+    for address in interfaceAddresses where address.family == family && address.valid(at: clock) {
+      if Self.isUnspecifiedAddress(address.bytes) || Self.isLoopbackAddress(address.bytes) {
+        continue
+      }
+      if family == .v4 || Self.isLinkLocalAddress(address.bytes) { return address.bytes }
+    }
+    return [UInt8](repeating: 0, count: family == .v4 ? 4 : 16)
   }
 
   /// Copy and dequeue the oldest queued datagram, atomically inside the
@@ -3036,6 +3063,7 @@ public final class NetWorker {
 
     // 2. timers: retransmission, persist, TLP, keepalive, cork, sessions.
     pump.expire(at: now, publish: publish)
+    pump.serviceMemberships(at: now, publish: publish)
     serviceClosingStreams(at: now)
 
     // 3. operations: poll each once; drop the completed.

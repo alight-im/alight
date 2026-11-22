@@ -66,7 +66,10 @@ conditions are implemented and regression-tested.
    Remaining boundaries are no RFC 7217 identifiers, no temporary
    addresses, and deliberately restrictive unsolicited-cache update policy.
 6. IGMPv2/MLDv1 only: no v3/v2 source filtering, no querier election, no
-   multicast routing.
+   multicast routing. Endpoint joins and leaves drive the interface's host
+   state through the worker (decision NET-028): the first endpoint holding
+   a group reports it, the last one leaves it, and queries are answered
+   from the worker pass.
 7. UDP GSO/GRO is integrated at the worker and ring metadata level:
    software fallback emits independently valid MTU-sized segments,
    segmentation-capable interfaces carry one merged TX frame with exact
