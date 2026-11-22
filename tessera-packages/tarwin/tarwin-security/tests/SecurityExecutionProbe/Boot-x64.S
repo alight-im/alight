@@ -21,6 +21,7 @@
 .set ADDRESS, 24
 .set VALUE, 32
 .set GADGET, 40
+.set GUARD, 48
 
 .section .text.boot,"ax",@progbits
 .code32
@@ -203,6 +204,7 @@ field probe_trap_cause, CAUSE
 field probe_trap_address, ADDRESS
 field probe_value, VALUE
 field probe_gadget_ran, GADGET
+field probe_guard_failed, GUARD
 
 .globl probe_reset
 probe_reset:
@@ -210,6 +212,7 @@ probe_reset:
     movq $0, probe_state+ADDRESS(%rip)
     movq $0, probe_state+VALUE(%rip)
     movq $0, probe_state+GADGET(%rip)
+    movq $0, probe_state+GUARD(%rip)
     ret
 
 /* uint64_t probe_try(routine, a, b): run one routine below.  Returns 0 when
@@ -275,6 +278,41 @@ routine_landing:
     movq $0x600d, probe_state+VALUE(%rip)
     ret
 
+/* 8: frame(count): a stack-protected frame that writes `count` bytes into
+ * its 64-byte buffer. */
+routine_frame:
+    call probe_protected_frame
+    ret
+
+/* The stack protector's failure entry (the panic package's in the kernel):
+ * record that a frame found its guard changed and abandon the frame, whose
+ * return address is not to be trusted. */
+.globl tarwin_stack_check_failed
+tarwin_stack_check_failed:
+    mov probe_state+RECOVER(%rip), %rax
+    test %rax, %rax
+    jz unexpected
+    movq $0, probe_state+RECOVER(%rip)
+    movq $1, probe_state+GUARD(%rip)
+    mov probe_state+SAVED_SP(%rip), %rsp
+    jmp *%rax
+
+/* uint64_t probe_entropy(void): one draw from the CPU's random number
+ * generator; 0 when it has none or the draw failed. */
+.globl probe_entropy
+probe_entropy:
+    push %rbx
+    mov $1, %eax
+    cpuid
+    xor %eax, %eax
+    bt $30, %ecx
+    jnc 1f
+    rdrand %rax
+    jc 1f
+    xor %eax, %eax
+1:  pop %rbx
+    ret
+
 /* 3, 4 and 7 need shadow stacks, indirect branch tracking and pointer
  * signing; Probe.swift never selects them on this ISA. */
 routine_absent:
@@ -329,6 +367,7 @@ trap_message: .asciz "FAIL unexpected exception\n"
 routines:
     .quad routine_load, routine_store, routine_call, routine_absent
     .quad routine_absent, routine_return, routine_indirect_call, routine_absent
+    .quad routine_frame
 symbols:
     .quad probe_text_start, probe_text_end, probe_rodata_end, probe_data_end
     .quad probe_tables_start, probe_tables_end, probe_alias_table
@@ -367,7 +406,7 @@ boot_l2:
 .section .bss,"aw",@nobits
 .balign 16
 idt: .zero 32 * 16
-probe_state: .zero 48
+probe_state: .zero 56
 .balign 16
 probe_scratch: .zero 32
 .balign 16

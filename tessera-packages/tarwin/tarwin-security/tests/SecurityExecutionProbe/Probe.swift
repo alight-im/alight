@@ -57,6 +57,14 @@ func observedValue() -> UInt64
 @_extern(c, "probe_gadget_ran")
 func gadgetRan() -> UInt64
 
+/// Whether a protected frame reported a changed guard since the last reset.
+@_extern(c, "probe_guard_failed")
+func guardFailed() -> UInt64
+
+/// One draw of entropy for the stack guard; 0 when the draw failed.
+@_extern(c, "probe_entropy")
+func drawEntropy() -> UInt64
+
 @_extern(c, "probe_reset")
 func resetObservations()
 
@@ -76,6 +84,7 @@ enum Routine {
   static var protectedReturn: UInt64 { 5 }
   static var landingPadCall: UInt64 { 6 }
   static var pointerUse: UInt64 { 7 }
+  static var protectedFrame: UInt64 { 8 }
 }
 
 enum Place {
@@ -516,6 +525,38 @@ func controlFlow(_ report: inout Report) {
   #endif
 }
 
+/// Section 25.2 stack protectors: the kernel's guard installation and
+/// failure entry (`stack-protector/StackProtectorRuntime.swift`) under a
+/// frame that is overrun.
+func stackProtector(_ report: inout Report) {
+  let suite: StaticString = "security-stack"
+  let draw: () -> UInt64? = {
+    let value = drawEntropy()
+    return value == 0 ? nil : value
+  }
+  let first = installKernelStackGuard(drawEntropy: draw)
+  let guardValue = kernelStackGuardStorage
+  let second = installKernelStackGuard(drawEntropy: draw)
+  report.check(
+    suite, "guard-installation", "installed-once",
+    first && guardValue != 0 && !second && kernelStackGuardStorage == guardValue)
+  guard first else { return }
+  resetObservations()
+  report.check(
+    suite, "frame-within-bounds", "completed",
+    attempt(Routine.protectedFrame, 64, 0) == 0 && guardFailed() == 0)
+  // One byte past the buffer is the guard's zero byte; a full word replaces
+  // the guard.
+  resetObservations()
+  report.check(
+    suite, "frame-overrun", "detected-before-return",
+    attempt(Routine.protectedFrame, 64 + 8, 0) == 1 && guardFailed() == 1 && trapCause() == 0)
+  resetObservations()
+  report.check(
+    suite, "frame-after-detection", "completed",
+    attempt(Routine.protectedFrame, 64, 0) == 0 && guardFailed() == 0)
+}
+
 func codePointers(_ report: inout Report) {
   let suite: StaticString = "security-code-pointer"
   #if arch(arm64)
@@ -715,6 +756,7 @@ public func probeMain() -> UInt64 {
   userMemory(&report, gate, marker: marker)
   controlFlow(&report)
   codePointers(&report)
+  stackProtector(&report)
   gatedWriter(&report, gate, tables, marker: ~marker)
   return report.failures == 0 ? 0 : 1
 }

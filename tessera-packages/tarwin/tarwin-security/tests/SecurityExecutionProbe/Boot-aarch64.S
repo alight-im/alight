@@ -17,6 +17,7 @@
 .set ADDRESS, 24
 .set VALUE, 32
 .set GADGET, 40
+.set GUARD, 48
 
 .macro state register
     adrp \register, probe_state
@@ -213,6 +214,7 @@ field probe_trap_cause, CAUSE
 field probe_trap_address, ADDRESS
 field probe_value, VALUE
 field probe_gadget_ran, GADGET
+field probe_guard_failed, GUARD
 
 .balign 16
 .globl probe_reset
@@ -223,6 +225,7 @@ probe_reset:
     str xzr, [x1, #ADDRESS]
     str xzr, [x1, #VALUE]
     str xzr, [x1, #GADGET]
+    str xzr, [x1, #GUARD]
     ret
 
 /* void probe_sign_slot(slot, tag): store the landing function's address in
@@ -376,6 +379,43 @@ gadget:
     str x10, [x9, #GADGET]
     brk #1
 
+/* 8: frame(count): a stack-protected frame that writes `count` bytes into
+ * its 64-byte buffer. */
+.balign 16
+routine_frame:
+    bti c
+    b probe_protected_frame
+
+/* The stack protector's failure entry (the panic package's in the kernel):
+ * record that a frame found its guard changed and abandon the frame, whose
+ * return address is not to be trusted. */
+.balign 16
+.globl tarwin_stack_check_failed
+tarwin_stack_check_failed:
+    bti c
+    state x10
+    ldr x9, [x10, #RECOVER]
+    cbz x9, probe_unexpected
+    str xzr, [x10, #RECOVER]
+    mov x11, #1
+    str x11, [x10, #GUARD]
+    ret x9                      /* not an indirect call: no landing pad there */
+
+/* uint64_t probe_entropy(void): one draw from the CPU's random number
+ * generator; 0 when it has none or the draw failed. */
+.balign 16
+.globl probe_entropy
+probe_entropy:
+    bti c
+    mrs x0, id_aa64isar0_el1
+    lsr x0, x0, #60
+    cbz x0, 1f
+    mrs x0, s3_3_c2_c4_0        /* RNDR */
+    b.ne 1f
+    mov x0, #0
+1:  ret
+
+
 /* A synchronous exception from EL2 is expected only inside probe_try.  The
  * handler uses x9-x11, which the routines treat as scratch. */
 probe_synchronous:
@@ -424,6 +464,7 @@ trap_message: .asciz "FAIL unexpected exception\n"
 routines:
     .quad routine_load, routine_store, routine_call, routine_return_attack
     .quad routine_jump_attack, routine_return, routine_indirect_call, routine_pointer_use
+    .quad routine_frame
 symbols:
     .quad probe_text_start, probe_text_end, probe_rodata_end, probe_data_end
     .quad probe_tables_start, probe_tables_end, probe_alias_table
@@ -432,7 +473,7 @@ symbols:
 
 .section .bss,"aw",%nobits
 .balign 16
-probe_state: .skip 48
+probe_state: .skip 56
 .balign 16
 probe_scratch: .skip 32
 .balign 16

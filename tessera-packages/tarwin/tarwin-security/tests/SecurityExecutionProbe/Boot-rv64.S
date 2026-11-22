@@ -16,6 +16,7 @@
 .set ADDRESS, 24
 .set VALUE, 32
 .set GADGET, 40
+.set GUARD, 48
 
 .section .text.boot,"ax",@progbits
 .balign 4
@@ -131,6 +132,7 @@ field probe_trap_cause, CAUSE
 field probe_trap_address, ADDRESS
 field probe_value, VALUE
 field probe_gadget_ran, GADGET
+field probe_guard_failed, GUARD
 
 .globl probe_reset
 probe_reset:
@@ -139,6 +141,7 @@ probe_reset:
     sd zero, ADDRESS(t0)
     sd zero, VALUE(t0)
     sd zero, GADGET(t0)
+    sd zero, GUARD(t0)
     ret
 
 /* uint64_t probe_try(routine, a, b): run one routine below.  Returns 0 when
@@ -213,6 +216,36 @@ routine_landing:
     sd t1, VALUE(t0)
     ret
 
+/* 8: frame(count): a stack-protected frame that writes `count` bytes into
+ * its 64-byte buffer. */
+routine_frame:
+    tail probe_protected_frame
+
+/* The stack protector's failure entry (the panic package's in the kernel):
+ * record that a frame found its guard changed and abandon the frame, whose
+ * return address is not to be trusted. */
+.globl tarwin_stack_check_failed
+tarwin_stack_check_failed:
+    la t0, probe_state
+    ld t1, RECOVER(t0)
+    beqz t1, unexpected
+    sd zero, RECOVER(t0)
+    li t2, 1
+    sd t2, GUARD(t0)
+    ld sp, SAVED_SP(t0)
+    jr t1
+
+/* uint64_t probe_entropy(void): this machine has no random number
+ * generator the guest can reach, so the guard is drawn from the timer.
+ * That is not entropy; it gives the frame cases a guard to check and says
+ * nothing about the guard's unpredictability. */
+.globl probe_entropy
+probe_entropy:
+    rdtime a0
+    li t0, 0x9e3779b97f4a7c15
+    mul a0, a0, t0
+    ret
+
 /* 3, 4 and 7 need Zicfiss, Zicfilp and pointer signing; Probe.swift never
  * selects them on this ISA. */
 routine_absent:
@@ -249,6 +282,7 @@ trap_message: .asciz "FAIL unexpected trap\n"
 routines:
     .quad routine_load, routine_store, routine_call, routine_absent
     .quad routine_absent, routine_return, routine_indirect_call, routine_absent
+    .quad routine_frame
 symbols:
     .quad probe_text_start, probe_text_end, probe_rodata_end, probe_data_end
     .quad probe_tables_start, probe_tables_end, probe_alias_table
@@ -257,7 +291,7 @@ symbols:
 
 .section .bss,"aw",@nobits
 .balign 16
-probe_state: .zero 48
+probe_state: .zero 56
 .balign 16
 probe_scratch: .zero 32
 .balign 16

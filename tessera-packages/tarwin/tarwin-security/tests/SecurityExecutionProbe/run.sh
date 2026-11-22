@@ -43,16 +43,21 @@ for isa in "$@"; do
   esac
   work="$out/$isa"
   mkdir "$work"
+  # The kernel's flags: frames with stack buffers are protected.
   compile="nice -n 10 swiftc -wmo -parse-as-library -target $triple \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
-    -O -no-allocations $flags -Xfrontend -disable-stack-protector \
-    -Xfrontend -function-sections -I $work"
+    -O -no-allocations $flags -Xfrontend -function-sections -I $work"
 
   $assemble -c "$here/Boot-$isa.S" -o "$work/Boot.o"
   $compile -module-name TarwinSecurity \
     -emit-module -emit-module-path "$work/TarwinSecurity.swiftmodule" \
-    "$security/Sources/TarwinSecurity"/*.swift -c -o "$work/Security.o"
-  $compile -module-name SecurityExecutionProbe "$here/Probe.swift" -c -o "$work/Probe.o"
+    "$security/Sources/TarwinSecurity"/*.swift \
+    "$security/stack-protector/StackProtectorRuntime.swift" -c -o "$work/Security.o"
+  $compile -module-name ProtectedFrame "$here/ProtectedFrame.swift" -c -o "$work/Frame.o"
+  # probe_main is live while the guard is installed, as the kernel's boot
+  # entry routine is; unlike it, probe_main returns.
+  $compile -Xfrontend -disable-stack-protector \
+    -module-name SecurityExecutionProbe "$here/Probe.swift" -c -o "$work/Probe.o"
 
   # Code, constants, data, the table pool, the gate's alias table and the
   # user pages each start on their own page, so each gets its own
@@ -90,7 +95,7 @@ SECTIONS {
 }
 LAYOUT
   ld.lld --gc-sections -z max-page-size=$page -T "$work/layout.ld" \
-    "$work/Boot.o" "$work/Probe.o" "$work/Security.o" -o "$work/probe.elf"
+    "$work/Boot.o" "$work/Probe.o" "$work/Frame.o" "$work/Security.o" -o "$work/probe.elf"
 
   log="$work/capture"
   set +e
@@ -131,7 +136,8 @@ LAYOUT
     exit 1
   fi
   grep -Fx "SECURITY-EXECUTION-PROBE $isa" "$work/rows" >/dev/null
-  for suite in security-user-memory security-return security-indirect security-gated-writer; do
+  for suite in security-user-memory security-return security-indirect security-stack \
+    security-gated-writer; do
     grep -q "^$suite	" "$work/rows" || {
       echo "$isa security execution probe: no $suite outcome" >&2
       exit 1

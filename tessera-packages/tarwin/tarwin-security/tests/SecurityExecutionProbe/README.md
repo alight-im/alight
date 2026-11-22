@@ -27,6 +27,7 @@ records the exception it raises.
 | `security-return` | a normal return completes; a return address overwritten on the stack never reaches the gadget |
 | `security-indirect` | an indirect call to a function entry completes; an indirect branch into the middle of a function is refused |
 | `security-code-pointer` | a signed stored pointer authenticates and is called; the same pointer moved to another slot, used under another type tag, or stored unsigned is refused |
+| `security-stack` | the kernel's guard installs once from an entropy draw; a protected frame within bounds returns; one overrun by a word reaches the kernel's `__stack_chk_fail` before it returns; later frames are unaffected |
 | `security-gated-writer` | a direct store to a page table is refused; `GatedWriter.writePageTableEntry` refuses writable-and-executable, a writable mapping of code, kernel data, kernel code or a page table mapped to user, a table pointer naming a data page, and (aarch64) a kernel-executable user page; a valid entry is stored through the alias and the hardware walks it; the alias is unmapped again after the write; removal is walked too |
 
 A passing case prints `suite<TAB>case<TAB>outcome`; a failing one prints
@@ -46,6 +47,12 @@ and is never counted as passing.
   aarch64 only. QEMU's emulated x64 CPU has no CET and its rv64 CPU has no
   Zicfiss or Zicfilp, so the probe carries no code for them; those rows
   need hardware or an emulator that has the features.
+- `security-stack` links the kernel's stack-protector runtime and compiles
+  `TarwinSecurity` and the overrun frame with the protector on. The failure
+  entry `tarwin_stack_check_failed` is the harness's (it records and
+  abandons the frame), not the panic package's. On rv64 the guard is drawn
+  from the timer because the guest has no entropy source, so that row says
+  nothing about the guard's unpredictability there.
 - The speculative-execution suites of section 34.1 are per CPU model and
   cannot be observed under emulation. Nothing here covers them.
 - The guest is not the kernel. Its tables, trap handlers and identity

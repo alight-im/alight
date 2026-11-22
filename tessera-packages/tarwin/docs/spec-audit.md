@@ -587,14 +587,18 @@ The goals are measured by section 34.2; see §34.
   tables the hardware is walking, on all three; forged return address,
   mid-function indirect branch and code-pointer substitution on aarch64
   only. On x64 and rv64 those three report `not-run` (QEMU has no CET,
-  Zicfiss or Zicfilp). No speculative-execution suite exists.
+  Zicfiss or Zicfilp). It also installs the stack guard through
+  `installKernelStackGuard` and overruns a protected frame, which reaches
+  the runtime's `__stack_chk_fail` on all three; the failure entry there is
+  the probe's, not the panic package's. No speculative-execution suite
+  exists.
 - Gaps: §25.8 "Core scheduling: SMT siblings run threads of the same job or
   idle" (see §12); the stack protector of §25.2 has a
   runtime and a build gate
   (`tarwin-security/stack-protector/StackProtectorRuntime.swift`,
   `tarwin-security/check-stack-protector-embedded.sh`), but every kernel
   build script still passes `-Xfrontend -disable-stack-protector` (for
-  example `conformance/e2e/build-guest.sh`), nothing calls
+  example `conformance/e2e/build-guest.sh`), no kernel boot path calls
   `installKernelStackGuard`, and the panic package does not define
   `tarwin_stack_check_failed`; the compile-service role of §25.3 rule 1 is
   not wired into process start (see §7).
