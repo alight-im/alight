@@ -387,9 +387,14 @@ The goals are measured by section 34.2; see §34.
   §27.3: hook kinds `tarwin-probe/Sources/TarwinProbe/Profile.swift:24`.
   §27.4: device-key probe role
   `tarwin-probe/Sources/TarwinProbeSecurity/SignatureVerification.swift:78`.
-- **Gap:** no kernel package calls a probe hook. `tarwin-sched`, `tarwin-net`,
-  `tarwin-block`, `tarwin-syscall`, `tarwin-object` and `trfs` contain no
-  hook site, so none of §27.3's hook types can fire.
+  §27.3 hook sites: `tarwin-probe/Sources/TarwinProbe/HookPoint.swift`
+  (`ProbeHookPoint.hit`, `filterPacket`, `filterEndpoint`, `ProbeHookDirectory`),
+  typed contexts `HookContext.swift`; §27.4 rule 3 publish and drain through a
+  point `HookAttach.swift`.
+- **Gap:** the hook-site interface exists but no kernel package calls it yet.
+  `tarwin-sched`, `tarwin-net`, `tarwin-block`, `tarwin-syscall`,
+  `tarwin-object` and `trfs` register no `ProbeHookPoint`, so none of §27.3's
+  hook types fires in a kernel path.
 
 ### §28 Observability and debugging — Partial
 
