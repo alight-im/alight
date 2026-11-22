@@ -321,13 +321,15 @@ The goals are measured by section 34.2; see §34.
   with no table or command code.
 - §19.5: see §37 A.4. §19.6: backoff
   `tarwin-device/Sources/TarwinDeviceKit/RestartBudget.swift:20`; replay
-  `tarwin-block/Sources/TarwinBlock/PortBlockQueue.swift:148`. Gap: the
+  `tarwin-block/Sources/TarwinBlock/PortBlockQueue.swift:131`. Gap: the
   restart times of §19.6 (500 ms and 1 s) are unmeasured.
 
 ### §20 Storage — Partial
 
 - §20.1: operations `tarwin-block/Sources/TarwinBlockWire/Records.swift:7`.
-  §20.2: `tarwin-block/Sources/TarwinBlock/Queue.swift:61`.
+  §20.2: `tarwin-block/Sources/TarwinBlock/Queue.swift:282`, its index
+  `QueueIndex.swift`, checked against the rule in
+  `tarwin-block/tests/TarwinBlockTests/SchedulerModel.swift`.
 - §20.3: `trfs/Sources/TRFS/EncryptedVolume.swift:86`, sector encryption
   `XtsSector.swift`; the kernel volume's path through scheduler and ring to
   a driver that receives only ciphertext, with a power cut at every device
