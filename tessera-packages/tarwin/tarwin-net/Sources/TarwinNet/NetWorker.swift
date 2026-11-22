@@ -791,6 +791,7 @@ public final class NetWorker {
         trackClosing(connection, deadline: deadline, application: application)
       }
     case .listener(let listener)?:
+      abortUnaccepted(listener: listener)
       pump.removeListener(listener)
       if let alternate = listenerAlternates.removeValue(forKey: listener) {
         pump.removeListener(alternate)
@@ -912,15 +913,10 @@ public final class NetWorker {
     case .listener(let listener)?:
       // Streams promoted but not yet accepted belong to the same
       // application: they go with the listener.
-      var kept: [(connection: UInt64, listener: UInt64)] = []
-      for promotion in promotions {
-        if promotion.listener == listener {
-          silence(connection: promotion.connection, session: nil)
-        } else {
-          kept.append(promotion)
-        }
+      for connection in acceptQueue.takeAll(listener: listener) {
+        silence(connection: connection, session: nil)
       }
-      promotions = kept
+      listenerBacklogs[listener] = nil
       pump.removeListener(listener)
       if let alternate = listenerAlternates.removeValue(forKey: listener) {
         pump.removeListener(alternate)
@@ -1045,28 +1041,69 @@ public final class NetWorker {
       tunnel: tunnelSource)
   }
 
-  /// Promoted connection ids in completion order — the accept queue of
-  /// WORKER.md §3: endpointAccept operations match against these. Filled
-  /// by listener promotion inside inputWire/drainLoopback.
-  private(set) var promotions: [(connection: UInt64, listener: UInt64)] = []
+  /// Streams whose handshake completed and that no accept has taken — the
+  /// accept queue of WORKER.md §3, filled by listener promotion inside
+  /// inputWire/drainLoopback and keyed by canonical pump listener id.
+  private var acceptQueue = AcceptQueue()
+  /// Canonical pump listener id → the backlog its endpoint listened with.
+  /// The same number bounds the streams waiting for accept: a handshake
+  /// that would exceed it stays unfinished until an accept makes room.
+  private var listenerBacklogs: [UInt64: Int] = [:]
+
+  /// The accept queue oldest first. Diagnostic: linear in its length.
+  var promotions: [(connection: UInt64, listener: UInt64)] { acceptQueue.ordered }
 
   /// Take the oldest promoted connection id for one pump listener — the
   /// accept-match of WORKER.md §3: an accept operation on an endpoint
   /// bound to that listener consumes only its own promotions.
   public func takePromotion(forListener listener: UInt64) -> UInt64? {
-    guard let index = promotions.firstIndex(where: { $0.listener == listener }) else {
-      return nil
-    }
+    guard let connection = acceptQueue.take(listener: listener) else { return nil }
     if let koid = listenerEndpointById[listener] { markSignalDirty(koid) }
-    return promotions.remove(at: index).connection
+    return connection
   }
 
   /// Oldest promoted connection regardless of listener.
   public func nextPromotion() -> UInt64? {
-    guard let first = promotions.first else { return nil }
+    guard let first = acceptQueue.take() else { return nil }
     if let koid = listenerEndpointById[first.listener] { markSignalDirty(koid) }
-    _ = promotions.removeFirst()
     return first.connection
+  }
+
+  /// Streams waiting for accept on one pump listener.
+  public func pendingPromotions(forListener listener: UInt64) -> Int {
+    acceptQueue.count(listener: canonicalListeners[listener] ?? listener)
+  }
+
+  /// True while the listener a completed handshake belongs to may queue
+  /// one more stream for accept.
+  private func acceptQueueHasRoom(_ listener: UInt64) -> Bool {
+    let canonical = canonicalListeners[listener] ?? listener
+    guard let backlog = listenerBacklogs[canonical] else { return true }
+    return acceptQueue.count(listener: canonical) < backlog
+  }
+
+  private func queuePromotion(connection: UInt64, listener: UInt64) {
+    acceptQueue.append(
+      connection: connection, listener: canonicalListeners[listener] ?? listener)
+  }
+
+  /// A listener that goes away takes the streams nobody accepted with it:
+  /// no accept can ever name them, so each is reset (one best-effort RST)
+  /// and leaves the pump.
+  private func abortUnaccepted(listener: UInt64) {
+    for connection in acceptQueue.takeAll(listener: listener) {
+      // A multipath-capable stream already has its session; the session
+      // and any joined subflow end with it.
+      let session = pump.session(of: connection)
+      let subflows = session.map { pump.sessionConnections($0) } ?? [connection]
+      for subflow in subflows {
+        _ = pump.reset(subflow, at: clock, publish: { self.publishEgress($0) })
+        pump.remove(subflow)
+      }
+      if let session { pump.removeSession(session) }
+      pump.remove(connection)
+    }
+    listenerBacklogs[listener] = nil
   }
 
   /// Frames the most recent pass published for the driver. Composition
@@ -1386,6 +1423,7 @@ public final class NetWorker {
     listener.checksumOffload = pump.tcpChecksumOffload
     listener.tcpSegmentationFrameBytes = pump.tcpSegmentationFrameBytes
     let id = pump.addListener(consume listener)
+    listenerBacklogs[id] = backlog
     if let shadowLocal, var shadow = makeListener(shadowLocal) {
       shadow.checksumOffload = pump.tcpChecksumOffload
       shadow.tcpSegmentationFrameBytes = pump.tcpSegmentationFrameBytes
@@ -1697,7 +1735,7 @@ public final class NetWorker {
     case .unbound:
       return 0
     case .listener(let id):
-      return promotions.contains(where: { $0.listener == id }) ? readable : 0
+      return acceptQueue.count(listener: id) > 0 ? readable : 0
     case .datagram:
       var bits: UInt32 = writable
       if let mailbox = pumpMailbox(koid), mailbox.count > 0 { bits |= readable }
@@ -3073,8 +3111,9 @@ public final class NetWorker {
         permit: permit, initial: entropy,
         initialForPath: { (self.initialSequence(for: $0, at: now), self.entropy().1) },
         canPromote: { true },
+        canPromoteListener: { self.acceptQueueHasRoom($0) },
         accept: { connection, listener in
-          self.promotions.append((connection: connection, listener: self.canonicalListeners[listener] ?? listener))
+          self.queuePromotion(connection: connection, listener: listener)
         }, datagramPermit: datagramPermit,
         publish: publish,
         checksumValidated: checksumReceiveOffload && input.offloads & 1 != 0,
@@ -3125,8 +3164,9 @@ public final class NetWorker {
         permit: permit, initial: entropy,
         initialForPath: { (self.initialSequence(for: $0, at: now), self.entropy().1) },
         canPromote: { true },
+        canPromoteListener: { self.acceptQueueHasRoom($0) },
         accept: { connection, listener in
-          self.promotions.append((connection: connection, listener: self.canonicalListeners[listener] ?? listener))
+          self.queuePromotion(connection: connection, listener: listener)
         },
         datagramPermit: datagramPermit, publish: publish,
         icmp6ErrorSource: { replyDestination, originalDestination in
