@@ -1,6 +1,7 @@
 #!/bin/sh
 # Tarwin section 8.1: hold the system-call layer's kernel modules (TarwinABI,
-# TarwinSyscall and the three provider modules), compiled as the kernel
+# TarwinSyscall, the three provider modules and the kernel-side call context
+# TarwinCallKernel), compiled as the kernel
 # compiles them (Embedded Swift for each of the three ISAs), to the kernel
 # profile: TARWIN-K0001 context discipline, TARWIN-K0003 unsafe invariants,
 # the floating-point rule and the recursion bound (decision EX-131).
@@ -94,5 +95,6 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
   held "$target" TarwinObjectCalls "$root/providers/Sources/TarwinObjectCalls"
   held "$target" TarwinSyncCalls "$root/providers/Sources/TarwinSyncCalls"
   held "$target" TarwinKernelCalls "$root/providers/Sources/TarwinKernelCalls"
+  held "$target" TarwinCallKernel "$root/providers/Sources/TarwinCallKernel"
 done
 echo "tarwin-syscall kernel profile holds"

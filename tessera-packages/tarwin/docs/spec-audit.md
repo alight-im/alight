@@ -467,7 +467,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   providers composed with `CallProviderRouter` inside `UserCopyProvider`
   (`HandleCalls`, `EventCalls`, `ObjectWaitCalls`, `WaitCalls`,
   `NamespaceCalls`), compiled against a concrete context with allocation
-  forbidden. It checks the result registers and preservation of every
+  forbidden. Since EX-134 the context of the first four is the package's
+  own `KernelCallContext` over a `KernelObjectSpace`
+  (`tarwin-syscall/providers/Sources/TarwinCallKernel/`); only the machine
+  under it (`ProbeMachine`) and the namespace boundary are the probe's. It checks the result registers and preservation of every
   other register (§10.2), the argument block of a nine-argument call
   (§10.2 rule 2), InvalidArgument for a faulting buffer or block (§10.3),
   termination for a call outside LibTessera's code (§10.1), signals and
@@ -512,6 +515,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   matched to these protocols.) So for the native kernel the calls of these
   providers end at a protocol with nothing behind it; section 1.4 rule 3
   does not count that as an implementation of the call.
+- Narrowed by EX-134: `KernelCallContext`
+  (`tarwin-syscall/providers/Sources/TarwinCallKernel/CallContext.swift`)
+  is a package source that conforms to `HandleCallContext`,
+  `EventNamespace`, `WaitCallContext`, `WaitQueueContext`,
+  `ObjectWaitContext` and `ObjectWaitParkContext`, and `KernelRetirement`
+  to `HandleRetirement`. It is held to the kernel profile on the three
+  ISAs (`tarwin-syscall/tests/check-kernel-profile.sh`), its sleeping,
+  waking, cancelling and timing-out paths run on host threads
+  (`providers/Tests/TarwinCallKernelTests`), and the user-trap probe runs
+  its non-sleeping paths on the three targets. Still a **Gap:** nothing in
+  `tessera/build/tarwin-kernel` conforms to `CallMachine` or composes the
+  context, so the linked kernel dispatches none of these calls; and the
+  other protocols listed above are as they were.
 
 ### §11 Processes, jobs and threads — Mechanism
 

@@ -1,0 +1,445 @@
+import Synchronization
+import TarwinObject
+import TarwinSync
+
+/// The space's bookkeeping for one event or one linked pair. The record and
+/// its one or two object headers live in the space's parallel slabs at the
+/// same index.
+public struct EventSlot: ~Copyable {
+  // Handed to the epoch reclaimer when the last end is destroyed.
+  fileprivate var node = EpochRetired()
+  // Serializes publication, signalling and endpoint closure of the record.
+  fileprivate let lock = KernelSpinLock()
+  // Headers of this slot that have not been destroyed yet.
+  fileprivate let liveEnds = Atomic<UInt32>(0)
+  // Under the space's gate: the free chain, then the koid index chains.
+  fileprivate var nextFree = -1
+  fileprivate var chain: (Int, Int) = (-1, -1)
+  fileprivate var koid: (UInt64, UInt64) = (0, 0)
+  @_semantics("tarwin.context.any")
+  public init() {}
+}
+
+/// One thread's synchronous `Object.wait`: the reference that keeps the
+/// object alive while the thread sleeps, and the handle name it came through
+/// so that closing that name cancels the wait (Tarwin §9.1).
+@safe
+public struct WaitPin: ~Copyable {
+  // Invariant: An empty pin; no pointer is formed or followed.
+  fileprivate var object: UnsafePointer<ObjectHeader>? = nil
+  fileprivate var process: UInt64 = 0
+  fileprivate var name: UInt64 = 0
+  fileprivate var ticket: SleepTicket? = nil
+  fileprivate var cancelled = false
+  fileprivate var bucket = -1
+  fileprivate var previous = -1, next = -1
+  @_semantics("tarwin.context.any")
+  public init() {}
+}
+
+/// The kernel's storage for the objects the call layer itself implements
+/// (events and event pairs, Tarwin §9.2 codes 2 and 3), and the state every
+/// process's calls share: the read epoch handle lookups run in, the two wait
+/// tables and the pins of sleeping `Object.wait` callers.
+///
+/// Nothing is allocated. Events come from a fixed pool whose size the
+/// composition chooses at boot; creating one takes a slot from a free chain
+/// and destroying its last end hands the slot to the epoch reclaimer, which
+/// returns it to the chain only after every handle lookup that could still
+/// see its headers has left (Tarwin §9.3, §15.1). An end is found from its
+/// header address by arithmetic and from its koid through a chained index,
+/// so no operation's cost grows with the number of events.
+///
+/// Locks, outermost first: a process's handle-table lock, an event slot's
+/// lock, a wait table's bucket lock, then the gates here (leaves). Every
+/// entry runs with preemption disabled, and a composition that drops object
+/// references from interrupt context masks interrupts around the calls
+/// (the wait tables' own contract).
+@safe
+public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
+  /// Handle lookups enter this domain; object storage is retired through it.
+  public let reclaimer: EpochReclaimer
+  /// `Sync.wait` sleepers, keyed by physical page and offset.
+  public let addressWaits: UnsafePointer<AddressQueue>
+  /// `Object.wait` sleepers, keyed by koid.
+  public let objectWaits: UnsafePointer<AddressQueue>
+  private let koids: UnsafePointer<KoidSource>
+
+  private let slots: PinnedSlab<EventSlot>
+  private let headers: PinnedSlab<ObjectHeader>
+  private let records: PinnedSlab<EventEndpoints>
+  private let index: PinnedSlab<Int>
+  private let gate = KernelSpinLock()
+  private let freeHead = Atomic<Int>(-1)
+  private let liveEvents = Atomic<Int>(0)
+
+  private let pins: PinnedSlab<WaitPin>
+  private let pinIndex: PinnedSlab<Int>
+  private let pinGate = KernelSpinLock()
+
+  /// All storage is the caller's, pinned for the life of the space and
+  /// reached only through it. `eventSlots`, `eventHeaders` (two per slot),
+  /// `eventRecords` (one per slot), `eventIndex`, `waitPins` (one per thread
+  /// slot of the wait tables) and `pinIndex` may be uninitialized; the two
+  /// index slabs have power-of-two counts. `readers` is initialized, one
+  /// slot per CPU. The koid source and the wait tables outlive the space.
+  // Invariant: The caller's promise above, taken once. Every slab index
+  // written below is inside the count just checked.
+  @_semantics("tarwin.context.any")
+  public init?(
+    koids: UnsafePointer<KoidSource>,
+    readers: UnsafeMutableBufferPointer<EpochReaderSlot>,
+    addressWaits: UnsafePointer<AddressQueue>, objectWaits: UnsafePointer<AddressQueue>,
+    eventSlots: UnsafeMutableBufferPointer<EventSlot>,
+    eventHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
+    eventRecords: UnsafeMutableBufferPointer<EventEndpoints>,
+    eventIndex: UnsafeMutableBufferPointer<Int>,
+    waitPins: UnsafeMutableBufferPointer<WaitPin>,
+    pinIndex: UnsafeMutableBufferPointer<Int>
+  ) {
+    guard let reclaimer = unsafe EpochReclaimer(slots: readers),
+      let slots = unsafe PinnedSlab(eventSlots), let headers = unsafe PinnedSlab(eventHeaders),
+      let records = unsafe PinnedSlab(eventRecords), let index = unsafe PinnedSlab(eventIndex),
+      let pins = unsafe PinnedSlab(waitPins), let pinIndex = unsafe PinnedSlab(pinIndex),
+      slots.count <= Int.max / 2, headers.count == slots.count * 2,
+      records.count == slots.count, index.count & (index.count - 1) == 0,
+      pinIndex.count & (pinIndex.count - 1) == 0
+    else { return nil }
+    self.reclaimer = reclaimer
+    unsafe self.koids = koids
+    unsafe self.addressWaits = addressWaits
+    unsafe self.objectWaits = objectWaits
+    self.slots = slots
+    self.headers = headers
+    self.records = records
+    self.index = index
+    self.pins = pins
+    self.pinIndex = pinIndex
+    for slot in 0..<slots.count {
+      slots.initialize(slot, to: EventSlot())
+      slots[slot].nextFree = slot + 1 < slots.count ? slot + 1 : -1
+    }
+    freeHead.store(0, ordering: .relaxed)
+    for bucket in 0..<index.count { index.initialize(bucket, to: -1) }
+    for slot in 0..<pins.count { pins.initialize(slot, to: WaitPin()) }
+    for bucket in 0..<pinIndex.count { pinIndex.initialize(bucket, to: -1) }
+  }
+
+  /// Events and pairs that exist: created and not yet handed back to the pool.
+  public var eventCount: Int {
+    @_semantics("tarwin.context.any") get { liveEvents.load(ordering: .acquiring) }
+  }
+
+  // MARK: Events
+
+  @_semantics("tarwin.context.any")
+  private func bucket(_ koid: UInt64) -> Int {
+    Int(truncatingIfNeeded: (koid &* 0x9e37_79b9_7f4a_7c15) >> 32) & (index.count - 1)
+  }
+
+  // Index entries name one end: slot * 2 + end. Caller holds the gate.
+  @_semantics("tarwin.context.any")
+  private func link(_ entry: Int, _ koid: UInt64) {
+    let b = bucket(koid)
+    if entry & 1 == 0 {
+      slots[entry >> 1].koid.0 = koid
+      slots[entry >> 1].chain.0 = index[b]
+    } else {
+      slots[entry >> 1].koid.1 = koid
+      slots[entry >> 1].chain.1 = index[b]
+    }
+    index[b] = entry
+  }
+
+  @_semantics("tarwin.context.any")
+  private func chained(_ entry: Int) -> (koid: UInt64, next: Int) {
+    entry & 1 == 0
+      ? (slots[entry >> 1].koid.0, slots[entry >> 1].chain.0)
+      : (slots[entry >> 1].koid.1, slots[entry >> 1].chain.1)
+  }
+
+  // Caller holds the gate. Chains are as long as the index is loaded, which
+  // the composition sizes; they do not grow with the pool.
+  @_semantics("tarwin.context.any")
+  private func unlink(_ entry: Int) {
+    let (koid, next) = chained(entry)
+    let b = bucket(koid)
+    var at = index[b]
+    if at == entry {
+      index[b] = next
+      return
+    }
+    while at != -1 {
+      let after = chained(at).next
+      if after == entry {
+        if at & 1 == 0 { slots[at >> 1].chain.0 = next } else { slots[at >> 1].chain.1 = next }
+        return
+      }
+      at = after
+    }
+  }
+
+  /// Take a slot and build its headers and record, or nil when the pool is
+  /// exhausted or koids ran out. The creator owns one reference to each
+  /// header, released with `releaseCreator` after the record is published.
+  // Invariant: The slot was taken from the free chain, so its header and
+  // record storage is this caller's alone until the slot is indexed, and the
+  // header addresses given to the record stay inside the slab.
+  @_semantics("tarwin.context.any")
+  func createEvent(pair: Bool, ownerJob: UInt64) -> Int? {
+    gate.lock()
+    var slot = freeHead.load(ordering: .relaxed)
+    if slot != -1 { freeHead.store(slots[slot].nextFree, ordering: .relaxed) }
+    gate.unlock()
+    if slot == -1 {
+      // The pool may only be waiting for readers to leave.
+      guard reclaim(limit: 8) > 0 else { return nil }
+      gate.lock()
+      slot = freeHead.load(ordering: .relaxed)
+      if slot != -1 { freeHead.store(slots[slot].nextFree, ordering: .relaxed) }
+      gate.unlock()
+      guard slot != -1 else { return nil }
+    }
+    let kind = pair ? TarwinKind.eventPair : TarwinKind.event
+    let rights = EventEndpoints.initialRights
+    guard
+      let first = unsafe ObjectHeader(
+        source: koids.pointee, ownerJob: ownerJob, kind: kind, maximumRights: rights)
+    else {
+      free(slot)
+      return nil
+    }
+    headers.initialize(slot * 2, to: first)
+    if pair {
+      guard
+        let second = unsafe ObjectHeader(
+          source: koids.pointee, ownerJob: ownerJob, kind: kind, maximumRights: rights)
+      else {
+        free(slot)
+        return nil
+      }
+      headers.initialize(slot * 2 + 1, to: second)
+    }
+    let a = unsafe UnsafePointer(headers.address(slot * 2))
+    let b = unsafe pair ? UnsafePointer(headers.address(slot * 2 + 1)) : nil
+    guard let record = unsafe EventEndpoints(first: a, second: b) else {
+      free(slot)
+      return nil
+    }
+    records.initialize(slot, to: record)
+    slots[slot].liveEnds.store(pair ? 2 : 1, ordering: .releasing)
+    gate.lock()
+    link(slot * 2, headers[slot * 2].koid)
+    if pair { link(slot * 2 + 1, headers[slot * 2 + 1].koid) }
+    gate.unlock()
+    liveEvents.wrappingAdd(1, ordering: .relaxed)
+    return slot
+  }
+
+  @_semantics("tarwin.context.any")
+  private func free(_ slot: Int) {
+    gate.lock()
+    slots[slot].nextFree = freeHead.load(ordering: .relaxed)
+    freeHead.store(slot, ordering: .relaxed)
+    gate.unlock()
+  }
+
+  /// Run `body` on a fresh slot's record under its lock, then drop the
+  /// creator's references; `destroy` receives a header nothing kept.
+  // Invariant: `slot` came from `createEvent` and its creator references are
+  // still held, so both headers are alive until they are released here.
+  @_semantics("tarwin.context.any")
+  func publishEvent<R>(
+    _ slot: Int, pair: Bool, destroy: (UnsafePointer<ObjectHeader>) -> Void,
+    _ body: (inout EventEndpoints) -> R
+  ) -> R {
+    slots[slot].lock.lock()
+    let result = body(&records[slot])
+    slots[slot].lock.unlock()
+    for end in 0..<(pair ? 2 : 1) where headers[slot * 2 + end].release() == .destroy {
+      unsafe destroy(UnsafePointer(headers.address(slot * 2 + end)))
+    }
+    return result
+  }
+
+  /// Run `body` on the record `header` belongs to, under its lock, or return
+  /// nil when the header is not one of the space's events. The caller holds
+  /// a reference to the header.
+  // Invariant: The address is only located in the slab, never followed; the
+  // caller's reference keeps the slot from being recycled.
+  @_semantics("tarwin.context.any")
+  func withEvent<R>(
+    _ header: UnsafePointer<ObjectHeader>, _ body: (borrowing EventEndpoints) -> R
+  ) -> R? {
+    guard let end = unsafe headers.slot(of: UnsafeRawPointer(header)) else { return nil }
+    slots[end >> 1].lock.lock()
+    defer { slots[end >> 1].lock.unlock() }
+    return body(records[end >> 1])
+  }
+
+  /// The last closeable handle to the end with this koid has gone: tell the
+  /// peer (Tarwin §9.6 `PEER_CLOSED`). The caller is inside the read epoch,
+  /// so a slot found in the index cannot be recycled before this returns.
+  @_semantics("tarwin.context.any")
+  func eventClosed(koid: UInt64, notify: (UnsafePointer<ObjectHeader>) -> Void) {
+    gate.lock()
+    var entry = index[bucket(koid)]
+    while entry != -1 {
+      let (found, next) = chained(entry)
+      if found == koid { break }
+      entry = next
+    }
+    gate.unlock()
+    guard entry != -1 else { return }
+    let slot = entry >> 1
+    slots[slot].lock.lock()
+    // Invariant: The headers the record names are in a slot the read epoch
+    // keeps from being recycled, handed on under that contract.
+    unsafe records[slot].lastHandleClosed(koid: koid, notify: notify)
+    slots[slot].lock.unlock()
+  }
+
+  /// The last reference to `header` has gone. True when it was one of the
+  /// space's events: its peer learns of the loss if no handle close already
+  /// told it, and once both ends of a slot are destroyed the slot leaves the
+  /// koid index and waits out the read epoch. Never call this with the
+  /// slot's lock held; `notify` runs under it.
+  // Invariant: The address is only located in the slab and handed to the
+  // record, which compares it; the storage stays mapped until `reclaim`. The
+  // slot's node is handed to the reclaimer exactly once, when the count of
+  // live ends reaches zero, and is not touched again until `reclaim`.
+  @_semantics("tarwin.context.any")
+  func retireEvent(
+    _ header: UnsafePointer<ObjectHeader>, notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> Bool {
+    guard let end = unsafe headers.slot(of: UnsafeRawPointer(header)) else { return false }
+    let slot = end >> 1
+    slots[slot].lock.lock()
+    unsafe records[slot].destroy(header, notify: notify)
+    slots[slot].lock.unlock()
+    guard slots[slot].liveEnds.wrappingSubtract(1, ordering: .acquiringAndReleasing).newValue == 0
+    else { return true }
+    let paired = records[slot].paired
+    gate.lock()
+    unlink(slot * 2)
+    if paired { unlink(slot * 2 + 1) }
+    gate.unlock()
+    // The node is the slot's first stored property, which Swift lays out at
+    // offset zero, so the slot's address is the node's.
+    unsafe reclaimer.retire(
+      UnsafeMutableRawPointer(slots.address(slot)).assumingMemoryBound(to: EpochRetired.self))
+    return true
+  }
+
+  /// Drive the read epoch and return at most `limit` destroyed events to the
+  /// pool. Constant work per event; call it from a timer tick or an idle CPU
+  /// while `reclaimer.outstandingCount` is nonzero. Creation calls it when
+  /// the pool is empty.
+  // Invariant: The node is the one `retireEvent` handed over, so its address
+  // lies in the slot slab; it is only located there, never followed.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func reclaim(limit: Int) -> Int {
+    unsafe reclaimer.advance(limit: limit) { node in
+      guard let slot = unsafe slots.slot(of: UnsafeRawPointer(node)) else { return }
+      liveEvents.wrappingSubtract(1, ordering: .relaxed)
+      free(slot)
+    }
+  }
+
+  // MARK: Wait pins
+
+  @_semantics("tarwin.context.any")
+  private func pinBucket(_ process: UInt64, _ name: UInt64) -> Int {
+    let mixed = (process &* 0x9e37_79b9_7f4a_7c15) ^ (name &* 0xc2b2_ae3d_27d4_eb4f)
+    return Int(truncatingIfNeeded: (mixed &* 0x9e37_79b9_7f4a_7c15) >> 32) & (pinIndex.count - 1)
+  }
+
+  /// Record that thread `slot` is about to wait on `object` through `name`.
+  /// The pin takes its own reference. False when the slot is not a thread
+  /// slot, is already pinned, or the object is being destroyed.
+  // Invariant: The caller holds a reference to `object`, so it is alive while
+  // the pin's reference is taken; the address is then stored, not followed.
+  @_semantics("tarwin.context.any")
+  func pin(slot: Int, object: UnsafePointer<ObjectHeader>, process: UInt64, name: UInt64) -> Bool {
+    guard UInt(bitPattern: slot) < UInt(bitPattern: pins.count) else { return false }
+    pinGate.lock()
+    defer { pinGate.unlock() }
+    guard unsafe pins[slot].object == nil, unsafe object.pointee.retainIfLive() else {
+      return false
+    }
+    unsafe pins[slot].object = object
+    pins[slot].process = process
+    pins[slot].name = name
+    pins[slot].ticket = nil
+    pins[slot].cancelled = false
+    let b = pinBucket(process, name)
+    pins[slot].bucket = b
+    pins[slot].previous = -1
+    pins[slot].next = pinIndex[b]
+    if pinIndex[b] != -1 { pins[pinIndex[b]].previous = slot }
+    pinIndex[b] = slot
+    return true
+  }
+
+  /// The wait of thread `slot` is over, or never began: hand back the pinned
+  /// object, whose reference is now the caller's to release, or nil when the
+  /// slot holds no pin.
+  // Invariant: The address is the one `pin` stored with its own reference,
+  // which passes to the caller; it is not followed here.
+  @_semantics("tarwin.context.any")
+  func unpin(slot: Int) -> UnsafePointer<ObjectHeader>? {
+    guard UInt(bitPattern: slot) < UInt(bitPattern: pins.count) else { return nil }
+    pinGate.lock()
+    defer { pinGate.unlock() }
+    guard let object = unsafe pins[slot].object else { return nil }
+    let previous = pins[slot].previous
+    let next = pins[slot].next
+    if previous == -1 { pinIndex[pins[slot].bucket] = next } else { pins[previous].next = next }
+    if next != -1 { pins[next].previous = previous }
+    unsafe pins[slot].object = nil
+    pins[slot].bucket = -1
+    return unsafe object
+  }
+
+  /// The pinned wait of the ticket's thread is now queued under `ticket`.
+  // Invariant: The pin's address is only tested for presence.
+  @_semantics("tarwin.context.any")
+  func blocked(_ ticket: SleepTicket) {
+    guard UInt(bitPattern: ticket.slot) < UInt(bitPattern: pins.count) else { return }
+    pinGate.lock()
+    if unsafe pins[ticket.slot].object != nil { pins[ticket.slot].ticket = ticket }
+    pinGate.unlock()
+  }
+
+  /// Whether the name thread `slot` waits through was closed before its
+  /// wait was queued.
+  // Invariant: The pin's address is only tested for presence.
+  @_semantics("tarwin.context.any")
+  func cancelledBeforeBlocking(slot: Int) -> Bool {
+    guard UInt(bitPattern: slot) < UInt(bitPattern: pins.count) else { return false }
+    pinGate.lock()
+    defer { pinGate.unlock() }
+    return unsafe pins[slot].object != nil && pins[slot].cancelled
+  }
+
+  /// `name` of `process` was closed: mark every wait through it cancelled
+  /// and return one that is already queued and not yet returned, or nil when
+  /// none is left. The walk is one index chain: waits through other names
+  /// are not visited.
+  // Invariant: The pin's address is only tested for presence.
+  @_semantics("tarwin.context.any")
+  func nextCancelled(process: UInt64, name: UInt64) -> SleepTicket? {
+    pinGate.lock()
+    defer { pinGate.unlock() }
+    var slot = pinIndex[pinBucket(process, name)]
+    while slot != -1 {
+      if pins[slot].process == process, pins[slot].name == name, !pins[slot].cancelled {
+        pins[slot].cancelled = true
+        if let ticket = pins[slot].ticket { return ticket }
+      }
+      slot = pins[slot].next
+    }
+    return nil
+  }
+}
