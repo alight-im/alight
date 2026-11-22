@@ -556,7 +556,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   ISAs (`tarwin-syscall/tests/check-kernel-profile.sh`), its sleeping,
   waking, cancelling and timing-out paths run on host threads
   (`providers/Tests/TarwinCallKernelTests`), and the user-trap probe runs
-  its non-sleeping paths on the three targets. Still a **Gap:** nothing in
+  its non-sleeping paths on the three targets. Since EX-135 it also conforms to `ObjectPropertyContext` and `ThreadObjectContext`, with the info record of each type asked of `CallMachine.objectInfo`. Still a **Gap:** nothing in
   `tessera/build/tarwin-kernel` conforms to `CallMachine` or composes the
   context, so the linked kernel dispatches none of these calls; and the
   other protocols listed above are as they were.
