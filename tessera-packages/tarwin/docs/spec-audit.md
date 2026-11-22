@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2530** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2531** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -28,7 +28,9 @@ clause; the changes of 2506, 2511, 2512 and 2516 were folded into
 sections 34, 31, 21 and 26 at 2517; at 2524 section 12 was re-read clause
 by clause, the changes of 2522 and 2523 were folded into sections 34 and
 25, the specification gained TW-032, and the end of this file, cut off at
-2505, was restored: see "Editing this file"). Line numbers
+2505, was restored: see "Editing this file"; the changes of 2525 and 2527 were folded into
+sections 16 and 31 and the call-context conformers of section 10 were
+recounted at 2531). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -597,6 +599,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tessera/build/tarwin-kernel` conforms to `CallMachine` or composes the
   context, so the linked kernel dispatches none of these calls; and the
   other protocols listed above are as they were.
+  Recounted at 2531 by matching each protocol name in the inheritance
+  clause of every type and extension declaration outside tests (generic
+  constraints left out): of the thirty-seven, eight are met by
+  `KernelCallContext` (`EventNamespace`, `HandleCallContext`,
+  `ObjectPropertyContext`, `ThreadObjectContext`, `WaitCallContext` and
+  `ObjectWaitParkContext`, and through those two `WaitQueueContext` and
+  `ObjectWaitContext`), twelve only by the hosted kernel, and seventeen by
+  nothing: `ChannelCallContext`, `CrashReporterContext`,
+  `CurrentProcessContext`, `DebugCallContext`, `EndpointIoContext`,
+  `FileIoContext`, `LogCallContext`, `MemoryObjectContext`,
+  `NamespaceContext`, `ObjectWaitAsyncContext`, `PresenceContext`,
+  `RandomCallContext`, `StreamContext`, `SystemInfoContext`,
+  `ThreadCreationContext`, `TimeDetailsSource`, `TraceCallContext`.
 
 ### §11 Processes, jobs and threads — Mechanism
 
@@ -994,6 +1009,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   blocking form; host tests and the conformance guest are the only callers.
 - §16.5: `tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift:32`; the
   guest's `ipc.cancel` and `ipc.peer-death` cases run it on QEMU machines.
+  Since 2525 `tarwin-ipc/tests/TarwinIPCTests/ChannelCallTableModelTests.swift`
+  runs random histories of replies, deadlines, cancellations and closes
+  against a direct statement of "ends exactly once" (host evidence).
 
 ### §17 Time and timers — Mechanism
 
@@ -2062,6 +2080,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   kernel package code for those rows and adds nothing on a target; the
   target evidence for §31 is still the probe of LT-018, which composes the
   handle, log, time and system-information providers only.
+  At 2527 `ChannelKernelTests.swift` does the same for channels: wire
+  messages and handles through the kernel's channel pair and its write,
+  read and peek handlers, and the kernel-built startup message read from a
+  bootstrap channel (host evidence).
 
 ### §32 Limits — Partial
 
