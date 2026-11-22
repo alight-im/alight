@@ -680,6 +680,17 @@ The goals are measured by section 34.2; see §34.
   (`ProbeHookPoint.hit`, `filterPacket`, `filterEndpoint`, `ProbeHookDirectory`),
   typed contexts `HookContext.swift`; §27.4 rule 3 publish and drain through a
   point `HookAttach.swift`.
+- §27.1/§27.2 front end: `tarwin-probe/compiler/Sources/ProbeFrontend`
+  (`lowerProbeModule`, `verifyProbeModule` in `Lower.swift`) reads the module
+  `swiftc -emit-ir` prints for a probe compiled with
+  `tarwin-probe/compiler/kit/ProbeKit.swift` (`Compile.swift` gives the
+  arguments) and lowers what `tarwin_probe_entry` reaches to the term graph
+  `worstCase` checks: loop bounds and value ranges `Ranges.swift`, control
+  flow `Flow.swift`, PR-035 to PR-038. Tests run on compiler output for all
+  three architectures (`compiler/tests/ProbeFrontendTests`).
+  **Gap:** nothing links a verified module's helper calls into the static
+  probe image, the kernel exports no helper entry points, and no
+  architecture port turns a trap inside a probe image into a failed hit.
 - Scheduler events: `tarwin-sched` raises every committed switch, wake-up
   and migration through `SchedulerMachine.schedulerEvent`
   (`tarwin-sched/Sources/TarwinSched/SchedulerEvents.swift:11`, TS-100); the
