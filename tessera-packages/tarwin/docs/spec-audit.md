@@ -5,8 +5,8 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2422** (first full pass at 2180; sections 1, 4,
-7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422). Line numbers
+**Audited at main sequence 2429** (first full pass at 2180; sections 1, 4,
+7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -691,18 +691,18 @@ The goals are measured by section 34.2; see §34.
   same native stack, with the §23.3 call gate answered by KVM
   (`tvmm/Sources/TVMMLinux/KvmGate.swift`, `LinuxGuest.swift`; ACPI tables
   `tvmm/Sources/TVMM/X64Acpi.swift`, direct boot `LinuxBoot.swift`; VM-038
-  to VM-041). That is the device models and the call contract on another
-  kernel's hypervisor, one vCPU, not evidence for Tarwin's own.
+  to VM-042), with secondary x64 vCPUs started by the guest's INIT and
+  startup messages (VM-042). That is the device models and the call
+  contract on another kernel's hypervisor, not evidence for Tarwin's own.
 - Gaps: on macOS the `tvmm` executable still runs on Apple's Virtualization
   framework (`tvmm/Sources/tvmm-cli/VZRunner.swift:4`); no guest has run through the native
   backend on a booted Tarwin (§24.1): the system-call binding exists and is
   checked against the kernel's call providers, but the executable does not
   yet compose it and the machine owner with a LibTessera gate, guest RAM
-  and threads; the kernel now models the guest-visible x64 local APIC with
-  INIT and startup handling
-  (`tarwin-hv/Sources/TarwinHV/X64ApicRegisters.swift`, HV-024), but `tvmm`
-  starts no x64 application processor through it (the KVM-hosted machine is
-  one vCPU, VM-041); §24.2's UEFI firmware with Secure Boot for other guests
+  and threads; x64 application processors wait for the guest's INIT and
+  startup messages (VM-042), which on Tarwin the kernel's local APIC model
+  answers (`tarwin-hv/Sources/TarwinHV/X64ApicRegisters.swift`, HV-024),
+  but that path has run only under KVM's APIC, not Tarwin's; §24.2's UEFI firmware with Secure Boot for other guests
   has no source match in `tvmm`; Venus (§24.3) is absent;
   §24.5 Android has hosted tests only.
 
@@ -996,12 +996,13 @@ The goals are measured by section 34.2; see §34.
   (`conformance/check-limits-guest.sh`), eight Objects and IPC cases
   (`check-objects-ipc-guest.sh`), eight Scheduling cases
   (`check-scheduling-guest.sh`), three Allocator cases
-  (`check-allocator-guest.sh`), the GPU cases and Ember on the paravirtual
+  (`check-allocator-guest.sh`), the seven Memory cases
+  (`check-memory-guest.sh`), the GPU cases and Ember on the paravirtual
   GPU (`check-gpu-guest.sh`) and `power.10000-cycles`
   (`check-power-guest.sh`). That is emulator evidence about the packages
   linked into a test guest, not the kernel image of
   `tessera/build/tarwin-kernel`, and not a suite pass. No on-target case
-  exists for the Boot, Loader and code signing, Memory, Devices, Storage
+  exists for the Boot, Loader and code signing, Devices, Storage
   (`check-storage-guest.sh` reads a read-only virtual disk only), Network,
   Hypervisor, Security (probes outside the guest, see §25), Probes and
   tracing, and Stress and fault injection suites.
