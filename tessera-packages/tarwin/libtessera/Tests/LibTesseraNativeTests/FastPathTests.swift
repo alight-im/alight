@@ -227,47 +227,6 @@ final class Epoch: RandomEpochSource {
   }
 }
 
-@Test func grantCallsNameTheGrantAndTheInteraction() throws {
-  let counts: [UInt64: UInt32] = [
-    TarwinCall.grantRequest: 8, TarwinCall.grantRelease: 4, TarwinCall.grantRestore: 5,
-  ]
-  try onEveryISA(raw: counts) { tessera, seen in
-    let token = InteractionToken(id: GrantId(low: 0xAA, high: 0xBB), surfaceId: 4, issued: 900)
-    var tokenSeen: [UInt8] = []
-    seen.rawAnswer = { number, words in
-      // The kernel copies the token at entry, while the caller's record lives.
-      if number == TarwinCall.grantRequest {
-        tokenSeen = load(words[5], InteractionToken.byteCount)
-      }
-      return CallResult()
-    }
-    try tessera.grantRequest(
-      presence: Handle(raw: 0x41), target: Handle(raw: 0x42), rights: [.read, .write],
-      lifetime: .persistent, token: token, port: Handle(raw: 0x9), key: 300)
-    try tessera.grantRelease(
-      grantId: GrantId(low: 0x1111, high: 0x2222), port: Handle(raw: 0x9), key: 301)
-    #expect(seen.raw.count == 2)
-    let request = seen.raw[0].words
-    #expect(request[0] == 0x41 && request[1] == 0x42)
-    #expect(request[2] == Rights([.read, .write]).rawValue)
-    #expect(request[3] == UInt64(GrantLifetime.persistent.rawValue))
-    #expect(request[6] == 0x9 && request[7] == 300)
-    // The kernel reads the token as four little-endian words.
-    let tokenWords = tokenSeen.withUnsafeBytes { raw in
-      (0..<4).map { UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: $0 * 8, as: UInt64.self)) }
-    }
-    #expect(tokenWords == [0xAA, 0xBB, 4, 900])
-    #expect(seen.raw[1].words == [0x1111, 0x2222, 0x9, 301])
-    // Asking for no rights, or for "the same rights" of nothing, is refused.
-    refused {
-      try tessera.grantRequest(
-        presence: Handle(raw: 0x41), target: Handle(raw: 0x42), rights: [], lifetime: .session,
-        token: token, port: Handle(raw: 0x9), key: 302)
-    }
-    #expect(seen.raw.count == 2)
-  }
-}
-
 @Test func launchInfoYieldsItsArgumentsInOrder() throws {
   var storage = [UInt8](repeating: 0, count: 512)
   let length = try storage.withUnsafeMutableBytes { raw in

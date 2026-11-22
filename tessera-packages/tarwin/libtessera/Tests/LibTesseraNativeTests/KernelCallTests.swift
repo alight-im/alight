@@ -328,7 +328,7 @@ import Testing
     }
     #expect(names == ["500 new.txt", "501 moved-elsewhere.txt"])
     // A watch for nothing is refused.
-    refused { try tessera.nodeWatch(Handle(raw: 0x10), mask: []) }
+    refused { _ = try tessera.nodeWatch(Handle(raw: 0x10), mask: []) }
   }
 }
 
@@ -383,7 +383,7 @@ import Testing
     #expect(seen.endpoints[0].proto == NetProtocol.udp.rawValue)
     // Dual-stack means nothing on IPv4.
     refused {
-      try tessera.endpointCreate(family: .ipv4, protocol: .udp, options: [.dualStack])
+      _ = try tessera.endpointCreate(family: .ipv4, protocol: .udp, options: [.dualStack])
     }
     #expect(seen.endpoints.count == 1)
 
