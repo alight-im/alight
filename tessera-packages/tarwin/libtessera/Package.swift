@@ -12,6 +12,7 @@ let package = Package(
     .package(path: "../tarwin-syscall"),
     .package(path: "../tarwin-time"),
     .package(path: "../tarwin-ipc"),
+    .package(path: "../tarwin-object"),
     .package(name: "TarwinProviders", path: "../tarwin-syscall/providers"),
     .package(name: "TarwinRandom", path: "../tarwin-security/random"),
     .package(name: "LibTesseraTarwin", path: "../../libtessera/app/Backend/Tarwin"),
@@ -44,6 +45,9 @@ let package = Package(
       dependencies: [
         "LibTesseraNative",
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
+        .product(name: "TarwinIPCObservers", package: "tarwin-ipc"),
+        .product(name: "TarwinObject", package: "tarwin-object"),
+        .product(name: "TarwinObjectCalls", package: "TarwinProviders"),
         .product(name: "TarwinTime", package: "tarwin-time"),
         .product(name: "LibTesseraPortRings", package: "LibTesseraPortRings"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),

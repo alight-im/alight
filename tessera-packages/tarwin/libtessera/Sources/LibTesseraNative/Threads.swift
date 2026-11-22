@@ -67,9 +67,12 @@ public struct ThreadInfo: Equatable, Sendable {
 }
 
 extension LibTessera {
-  /// Starts a thread at `entry(argument)`. The kernel builds the stack as a
-  /// Memory object with guard pages and the TLS block from the options.
-  public mutating func threadSpawn(
+  /// The index's fused `Thread.spawn` call: the kernel builds the stack from
+  /// the options and starts the thread with no thread-local storage of
+  /// LibTessera's. Code compiled from TVISA needs the control block and TLS
+  /// that `threadSpawn(…runtime:)` sets up; this form serves threads that
+  /// touch neither.
+  public mutating func threadSpawnInKernel(
     entry: UInt64, argument: UInt64, options: ThreadOptions = ThreadOptions(),
     name: UnsafeRawBufferPointer = UnsafeRawBufferPointer(start: nil, count: 0)
   ) throws(TesseraError) -> Handle {
