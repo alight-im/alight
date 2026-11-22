@@ -873,7 +873,10 @@ public struct MemoryObjectSpace: ~Copyable {
     !pageReserved(page) && !pagePhysical(page)
   }
 
-  private func ordinaryFreeCount() -> Int {
+  /// Ordinary frames free right now, from the maintained free-list count.
+  /// The fault entry uses it to tell "no frame was available" (wait for
+  /// reclamation and retry) from a fault that can never be resolved.
+  public borrowing func freeOrdinaryPages() -> Int {
     index.pointee.ordinaryFreeCount
   }
 
@@ -2040,7 +2043,7 @@ public struct MemoryObjectSpace: ~Copyable {
     let stride = objects[object].fileAccessStride
     let wanted = readAheadPages(
       pattern: pattern, qos: context.qos, stridePages: stride,
-      freePages: UInt64(ordinaryFreeCount()), reservePages: context.reservePages)
+      freePages: UInt64(freeOrdinaryPages()), reservePages: context.reservePages)
     guard wanted != 0 else { return }
     for step in UInt64(1)...wanted {
       var ahead = step
@@ -3468,7 +3471,7 @@ public struct MemoryObjectSpace: ~Copyable {
         needed += 1
       }
     }
-    let free = ordinaryFreeCount()
+    let free = freeOrdinaryPages()
     guard free >= needed else { return false }
     for page in pageRange {
       guard let location = backingLocation(object, page: page) else { return false }
@@ -3783,7 +3786,7 @@ public struct MemoryObjectSpace: ~Copyable {
         if objects[location.object].kind != .contiguous { needed += 1 }
       }
     }
-    let free = ordinaryFreeCount()
+    let free = freeOrdinaryPages()
     guard free >= needed else { return false }
     for page in pageRange {
       guard let location = backingLocation(object, page: page) else { return false }
@@ -3925,7 +3928,7 @@ public struct MemoryObjectSpace: ~Copyable {
         else { return false }
         copies += 1
       }
-      guard copies <= ordinaryFreeCount() else { return false }
+      guard copies <= freeOrdinaryPages() else { return false }
       for page in 0..<objects[owner].pages {
         let index = entryIndex(owner, page: page)
         let old = entries[index].page

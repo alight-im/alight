@@ -290,9 +290,13 @@ The goals are measured by section 34.2; see §34.
   `:93`. §13.11: `AllocatorStructure.swift:159`. §13.12:
   `SharedVirtualMemory.swift:4`. §13.13: `Footprint.swift`. §13.14:
   `KernelAddressSpace.swift:4`.
-  §13.9: entropy by region `AddressSpace.swift:1534`, slide `:1474`.
-- Gap: no page-fault entry from an architecture trap into §13.5's handling
-  in a running kernel.
+  §13.9: entropy by region `AddressSpace.swift:1583`, slide `:1511`.
+- §13.5: the fault entry is `UserAddressSpace.handlePageFault`
+  (`tarwin-mm/Sources/TarwinMM/PageFaultEntry.swift`, decision MM-186); it
+  classifies guard, permission, tag and kernel-origin faults and returns the
+  translation to publish or the exception to deliver.
+- Gap: no architecture trap handler decodes its syndrome into `PageFault`
+  and calls that entry in a running kernel.
 
 ### §14 Kernel memory allocation — Partial
 
