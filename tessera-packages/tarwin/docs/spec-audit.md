@@ -654,8 +654,11 @@ The goals are measured by section 34.2; see §34.
 
 - The collection and checking harness exists (`conformance/`, see its
   README). It states that host and QEMU results "are not … §34 suite passes".
-- §34.1: no suite has run on a target. §34.2: no gate has been measured
-  against Linux.
+- §34.1: no suite has run on a reference device. On aarch64, x64 and rv64
+  QEMU machines the conformance guest (`conformance/guest`) runs 18 of the
+  21 §32 limit cases and five Objects and IPC cases against the kernel
+  packages; that is emulator evidence about the packages, not a suite pass.
+  §34.2: no gate has been measured against Linux.
 
 ### §35 Diagnostics — Partial
 

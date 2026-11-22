@@ -546,6 +546,14 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     ],
     requirements: [.qemu]),
   HostSuiteEntry(
+    script: "integration.qemu-objects-ipc-guest", suite: "objects-ipc",
+    path: "conformance/check-objects-ipc-guest.sh",
+    relatedCases: [
+      "objects.types-rights-signals", "objects.handle-lifetime", "ipc.channel", "ipc.port",
+      "ipc.ring",
+    ],
+    requirements: [.qemu]),
+  HostSuiteEntry(
     script: "integration.qemu-storage", suite: "storage",
     path: "conformance/check-storage-guest.sh", relatedCases: ["storage.trfs-format-reference"] + qemuStageTwoCases,
     additionalSuites: ["hypervisor"], requirements: [.qemu]),
