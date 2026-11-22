@@ -1362,8 +1362,28 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   Zicfiss or Zicfilp). It also installs the stack guard through
   `installKernelStackGuard` and overruns a protected frame, which reaches
   the runtime's `__stack_chk_fail` on all three; the failure entry there is
-  the probe's, not the panic package's. No speculative-execution suite
-  exists.
+  the probe's, not the panic package's.
+- §25.8 "no kernel data accessed speculatively from user-controlled indices
+  without masking": the mask
+  `tarwin-security/Sources/TarwinSecurity/SpeculativeIndex.swift` (SE-052),
+  held to straight-line code on the three targets by
+  `tarwin-security/check-speculation-index-embedded.sh`. It is applied to the
+  keyring's slots (`tarwin-security/Sources/TarwinSecurity/Keyring.swift`
+  `index(of:)`) and the resource-rights directory
+  (`tarwin-security/Sources/TarwinSecurity/ProtectedRecords.swift`
+  `firstWord(ofSlot:)`). No other kernel package calls it: handle tables,
+  syscall dispatch, descriptor and port tables and every other read indexed
+  by a value from user space are still unmasked, and nothing lists those
+  reads or checks that each is masked.
+- §34.1 "Speculative-execution suites per CPU model":
+  `tarwin-security/tests/SpeculationExecutionProbe/run.sh` (SE-053) runs on
+  an x64 host's own CPU under KVM: the model has a mitigation-table row,
+  admission refuses it without index masking, a bounds-check-bypass attack
+  recovers a secret through an unmasked table read and nothing through the
+  masked one. One model per run (observed here: Intel family 6 model 94);
+  no run on any other supported model, none on aarch64 or rv64, and no
+  attack on the branch-target, return, store-bypass or sibling-thread
+  classes. When the control attack is not observable the case is `not-run`.
 - Gaps: no kernel path yet keeps its state in the protected records of
   §25.2: process start does not allocate a code-signing or entitlement
   record, and `tarwin-object`'s `ResourceDirectory` and entitlement masks

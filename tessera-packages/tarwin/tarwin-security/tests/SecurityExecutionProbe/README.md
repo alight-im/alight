@@ -54,7 +54,8 @@ and is never counted as passing.
   from the timer because the guest has no entropy source, so that row says
   nothing about the guard's unpredictability there.
 - The speculative-execution suites of section 34.1 are per CPU model and
-  cannot be observed under emulation. Nothing here covers them.
+  cannot be observed under emulation. `../SpeculationExecutionProbe` runs
+  the bounds-check-bypass one on an x64 host's own CPU.
 - The guest is not the kernel. Its tables, trap handlers and identity
   mapping are the harness's; what is under test is `GatedWriter`,
   `UserCopyGate`, the entry validation, and the hardware controls
