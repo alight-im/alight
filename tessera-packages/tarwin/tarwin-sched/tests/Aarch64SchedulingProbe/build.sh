@@ -41,7 +41,7 @@ object TarwinTime -emit-module -emit-module-path "$out/TarwinTime.swiftmodule" \
   "$time"/Sources/TarwinTime/*.swift
 object TarwinSched -emit-module -emit-module-path "$out/TarwinSched.swiftmodule" \
   "$root"/Sources/TarwinSched/*.swift
-object SchedulingProbe "$here/Probe.swift"
+object SchedulingProbe "$here/../SchedulingProbe/Scenario.swift" "$here/Platform.swift"
 
 cat >"$out/layout.ld" <<'LAYOUT'
 ENTRY(_start)
