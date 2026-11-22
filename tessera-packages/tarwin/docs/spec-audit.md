@@ -581,9 +581,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-syscall/providers/Sources/TarwinObjectCalls/JobControlCalls.swift:161`.
   Gaps: `JobLimits.cpuShare` has no window ("Maximum share of CPU time over
   a window"; the window is only in `TarwinTaskCore`'s `JobPolicy`), and
-  "frozen processes … are first in line for memory reclamation" has no
-  source match in `tarwin-mm` (searched: `frozen`, `freeze`; the three
-  matches there concern allocator batches and a compressed segment).
+  "frozen processes … are first in line for memory reclamation" is
+  implemented in `tarwin-mm` (`UserAddressSpace.setFrozen`,
+  `MemoryObjectSpace.setReclaimFirst`, decision MM-189; tested by
+  `tarwin-mm/tests/TarwinMMTests/FrozenReclaimTests.swift`) but no caller
+  exists: the `Job.freeze`/`Job.thaw` path does not call `setFrozen` yet.
 - §11.2: **Gap.** The kernel side of process creation is the wire decoder
   `tarwin-syscall/providers/Sources/TarwinKernelCalls/ProcessLaunchCalls.swift`
   and its `ProcessLaunchContext`, which only the hosted kernel implements

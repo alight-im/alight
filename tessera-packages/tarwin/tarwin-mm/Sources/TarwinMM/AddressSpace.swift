@@ -1357,6 +1357,25 @@ public struct UserAddressSpace: ~Copyable {
     index.pointee.activeMappings = 0
   }
 
+  /// §11.1: a frozen process is first in line for memory reclamation. The
+  /// job layer calls this with `true` once the process's threads are stopped
+  /// by `Job.freeze` and with `false` at `Job.thaw`. Every resident page the
+  /// process maps is marked (or unmarked) in the object space, where
+  /// reclamation compresses marked pages before any other (MM-189). Returns
+  /// the number of frames whose mark changed. The work is this process's
+  /// mapped pages, as for its footprint.
+  @discardableResult
+  public borrowing func setFrozen(_ frozen: Bool, objects: borrowing MemoryObjectSpace) -> Int {
+    var changed = 0
+    forEachActiveMapping { i in
+      let firstPage = Int(mappings[i].objectOffset / pageSize)
+      let lastPage = Int((mappings[i].objectOffset + mappings[i].size) / pageSize)
+      changed += objects.setReclaimFirst(
+        mappings[i].object, pageRange: firstPage..<lastPage, frozen)
+    }
+    return changed
+  }
+
   /// The reservation extent containing `address`, for query and release
   /// composition. nil when no active reservation covers it.
   public borrowing func queryReservation(_ address: UInt64) -> (base: UInt64, size: UInt64)? {
