@@ -192,9 +192,13 @@ The goals are measured by section 34.2; see §34.
   `memset`, `memcmp`, `bcmp`) are the kernel's own on aarch64,
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/Memory.S` (decision
   AR-045), run on QEMU with alignment checking on by
-  `tarwin-arch-aarch64/tests/MemoryRoutinesProbe/run.sh`. To do: x64 and rv64
-  have no such routines yet; the stage-0 build and three probes carry their
-  own Swift copies.
+  `tarwin-arch-aarch64/tests/MemoryRoutinesProbe/run.sh`; x64 and rv64 have
+  the same five in `tarwin-arch-x64/Sources/TarwinArchX64Asm/Memory.S`
+  (decision AX-044) and `tarwin-arch-rv64/Sources/TarwinArchRv64Asm/Memory.S`
+  (decision AR-047), each run on QEMU by its package's
+  `tests/MemoryRoutinesProbe/run.sh`. To do: the stage-0 build, the
+  conformance guest and three probes still carry their own Swift copies
+  instead of linking these.
 - §8.4: per-CPU base `tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/Entry.S:65`;
   `kcore/Sources/KCore/PerCPU.swift`.
 
