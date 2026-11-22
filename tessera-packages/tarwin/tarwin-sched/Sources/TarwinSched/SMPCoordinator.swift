@@ -157,7 +157,8 @@ public enum SchedulerDeadlineMutationOutcome: Equatable, Sendable {
 /// caller names the CPU the thread is resident on, which the thread's owner
 /// records at every migration, so no queue is searched for it. CPUs with the
 /// same placement properties form one placement class; the board finds the
-/// lowest unloaded online CPU of a class in a bounded number of word reads,
+/// first unloaded online CPU of a class (lowest cluster, then lowest CPU) in
+/// a bounded number of word reads,
 /// and when a class has none a bounded sample of its CPUs is compared by
 /// published load. Only the resident queue and the candidates actually
 /// examined are touched.
@@ -203,6 +204,11 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// unloaded CPU. A class no larger than this is compared in full.
   @_semantics("tarwin.context.any")
   static var loadedSampleLimit: Int { 8 }
+
+  /// Donor CPUs an idle pull compares in its cluster, and again in the rest
+  /// of the system. Fewer waiting CPUs than this are compared in full.
+  @_semantics("tarwin.context.any")
+  static var pullSampleLimit: Int { 8 }
 
   // Invariant: The caller passes a buffer valid for its count and keeps it,
   // and every heart it names, alive and serialized for the coordinator's
@@ -255,16 +261,24 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     }
     for c in 0..<classes { classStart[c + 1] += classStart[c] }
     classCount = classes
-    // Hand out slots in CPU order. `classStart[c]` is the next free slot of
-    // class `c` while this runs, which leaves it at the start of class
-    // `c + 1`; the shift after restores it.
-    for i in cpus.indices {
-      let c = Int(cpuSlot[i])
-      cpuSlot[i] = classStart[c]
-      classStart[c] += 1
+    // Hand out each class's slots cluster by cluster and, within a cluster,
+    // in CPU order, so the CPUs of one cluster in one class are one slot
+    // range. A cluster's chain runs from its highest CPU down, so walking the
+    // clusters from the last one visits the CPUs in exactly the reverse of
+    // that order, and each class is filled from its end. `classStart[c + 1]`
+    // is the lowest slot of class `c` taken so far, which leaves it at the
+    // start of class `c`; the shift after restores it.
+    for cluster in stride(from: distinctClusters - 1, through: 0, by: -1) {
+      var member = clusterHeads[cluster]
+      while member != .max {
+        let c = Int(cpuSlot[Int(member)])
+        classStart[c + 1] -= 1
+        cpuSlot[Int(member)] = classStart[c + 1]
+        member = nextInCluster[Int(member)]
+      }
     }
-    for c in stride(from: classes, to: 0, by: -1) { classStart[c] = classStart[c - 1] }
-    classStart[0] = 0
+    for c in 0..<classes { classStart[c] = classStart[c + 1] }
+    classStart[classes] = UInt16(cpus.count)
     for i in cpus.indices { slotCPU[Int(cpuSlot[i])] = UInt16(i) }
     for i in cpus.indices {
       unsafe cpus[i].heart.pointee.attachPlacementBoard(board, slot: Int(cpuSlot[i]))
@@ -891,12 +905,14 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
 
   /// Choose the wake CPU in `selectWakeCPU`'s order without visiting every
   /// CPU. Classes are taken tier by tier, best first. Within a tier the
-  /// lowest unloaded CPU that may take the thread wins; when the tier has
+  /// first unloaded CPU that may take the thread wins, by cluster and then
+  /// CPU within a class and lowest CPU across classes; when the tier has
   /// none, the least-loaded of the resident CPU and a bounded sample of each
   /// class wins, the lower CPU on a tie. A tier with no usable CPU yields to
   /// the next.
   ///
-  /// The result is exactly `selectWakeCPU`'s whenever each class of the
+  /// Up to which of several equally ranked unloaded CPUs wins (`selectWakeCPU`
+  /// takes the lowest CPU), the result is `selectWakeCPU`'s whenever each class of the
   /// winning tier either has an unloaded CPU that passes within
   /// `unloadedProbeLimit` candidates or is no larger than
   /// `loadedSampleLimit`. Beyond that it is a legal CPU of the best tier
@@ -1217,31 +1233,125 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     return .migrated(thread: thread, from: source, to: destination, transition: transition)
   }
 
+  /// The CPUs an idle pull may take work from, busiest first.
+  private struct PullDonors {
+    var cpu = InlineArray<8, UInt16>(repeating: 0)
+    var load = InlineArray<8, UInt32>(repeating: 0)
+    var count = 0
+
+    @_semantics("tarwin.context.any")
+    init() {}
+
+    /// Remove and return the busiest donor, the lower CPU on a tie.
+    @_semantics("tarwin.context.any")
+    mutating func takeBusiest() -> Int? {
+      guard count != 0 else { return nil }
+      var best = 0
+      for i in 1..<count
+      where load[i] > load[best] || (load[i] == load[best] && cpu[i] < cpu[best]) {
+        best = i
+      }
+      let result = Int(cpu[best])
+      count -= 1
+      cpu[best] = cpu[count]
+      load[best] = load[count]
+      return result
+    }
+  }
+
+  /// The slots of `cluster` within the class range `start..<end`. Clusters
+  /// ascend along a class's slots, so two binary searches find the range.
+  // Invariant: `start..<end` is a class's slot range, so `slotCPU` yields
+  // indices of `cpus`.
+  @_semantics("tarwin.context.any")
+  private func clusterSlots(
+    _ cluster: UInt32, from start: Int, below end: Int
+  ) -> (start: Int, end: Int) {
+    var low = start
+    var high = end
+    while low < high {
+      let middle = (low + high) >> 1
+      if unsafe cpus[Int(slotCPU[middle])].cluster < cluster { low = middle + 1 } else { high = middle }
+    }
+    let first = low
+    high = end
+    while low < high {
+      let middle = (low + high) >> 1
+      if unsafe cpus[Int(slotCPU[middle])].cluster <= cluster { low = middle + 1 } else { high = middle }
+    }
+    return (first, low)
+  }
+
+  /// Collect up to `pullSampleLimit` online CPUs with waiting work from the
+  /// slots `start..<end`, entering the range at `offset` and wrapping, so a
+  /// range with more waiting CPUs than the sample is not always relieved
+  /// from its low end. Slots in `skipStart..<skipEnd` are passed over whole.
+  // Invariant: `start..<end` is a slot range of the board, so `slotCPU`
+  // yields indices of `cpus`; `environments.count == cpus.count` was checked
+  // by the caller.
+  @_semantics("tarwin.context.any")
+  private func collectPullDonors(
+    _ donors: inout PullDonors, from start: Int, below end: Int, offset: Int,
+    skipping skipStart: Int, below skipEnd: Int, idleCPU: Int,
+    environments: UnsafeBufferPointer<SchedulerCPUEnvironment>
+  ) {
+    let pivot = start + offset
+    var probes = 0
+    var pass = 0
+    while pass < 2 {
+      var from = pass == 0 ? pivot : start
+      let limit = pass == 0 ? end : pivot
+      while donors.count < Self.pullSampleLimit, probes < 4 * Self.pullSampleLimit,
+        let slot = board.firstWaitingOnline(from: from, below: limit)
+      {
+        if slot >= skipStart, slot < skipEnd {
+          from = skipEnd
+          continue
+        }
+        from = slot + 1
+        probes += 1
+        let cpu = Int(slotCPU[slot])
+        guard cpu != idleCPU else { continue }
+        guard unsafe environments[cpu].online else {
+          // The environment is the authority; stop offering this CPU until
+          // the hotplug path reports it back.
+          board.setOnline(slot: slot, false)
+          continue
+        }
+        donors.cpu[donors.count] = UInt16(cpu)
+        donors.load[donors.count] = board.load(slot: slot)
+        donors.count += 1
+      }
+      pass += 1
+    }
+  }
+
   /// Pull one dispatcher-selected ready thread into an idle CPU. Donor order
-  /// is section 12.8's cluster-first then system-wide order, skipping empty
-  /// queues. The destination's hard placement, run-queue import capacity and
-  /// deadline-ledger capacity are all preflighted before machine-frame
-  /// ownership or queue state changes. `migrateMachineFrame` is called before
-  /// export; false must mean frame ownership was left unchanged. The caller
-  /// holds the scheduler composition lock and every per-CPU queue lock in a
-  /// fixed order, and `queueScratch` must have room for one element per CPU.
+  /// is section 12.8's: the busiest CPU of the idle CPU's cluster that has a
+  /// runnable thread waiting, then the busiest such CPU of the rest of the
+  /// system. Donors come from the placement board, so the cost does not grow
+  /// with the number of CPUs: when more than `pullSampleLimit` CPUs of the
+  /// cluster, or of the rest of the system, have waiting work, the busiest of
+  /// a sample that size is taken (TS-110). The destination's hard placement,
+  /// run-queue import capacity and deadline-ledger capacity are all
+  /// preflighted before machine-frame ownership or queue state changes.
+  /// `migrateMachineFrame` is called before export; false must mean frame
+  /// ownership was left unchanged. The caller holds the scheduler composition
+  /// lock.
   // Invariant: `cpus` is the buffer the initializer validated; its caller
   // keeps it and every heart it names alive and serialized under the
   // scheduler composition lock for the coordinator's lifetime. `idleCPU` is
-  // checked against `cpus.indices`, `environments.count == cpus.count` and
-  // `queueScratch.count >= cpus.count` first; `source` is an index
-  // `pullCandidateForIdleCPU` returned for the first `cpus.count` queues.
+  // checked against `cpus.indices` and `environments.count == cpus.count`
+  // first; every donor is an index `collectPullDonors` took from `slotCPU`.
   @_semantics("tarwin.context.any")
   public borrowing func pullIntoIdleCPU(
     _ idleCPU: Int, now: UInt64,
     environments: UnsafeBufferPointer<SchedulerCPUEnvironment>,
-    queueScratch: UnsafeMutableBufferPointer<CpuRunQueue>,
     ledger: inout DeadlineClusterLedger,
     placement: (UInt64, BootstrapCPU.Migration) -> SchedulerThreadPlacement,
     migrateMachineFrame: (UInt64, Int, Int) -> Bool
   ) -> SchedulerBalanceOutcome {
-    guard unsafe cpus.indices.contains(idleCPU), unsafe environments.count == cpus.count,
-      unsafe queueScratch.count >= cpus.count
+    guard unsafe cpus.indices.contains(idleCPU), unsafe environments.count == cpus.count
     else { return balanceRejection(.invalidConfiguration) }
     guard unsafe environments[idleCPU].online else {
       return balanceRejection(.destinationRejected(cpu: idleCPU))
@@ -1249,13 +1359,8 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     guard unsafe cpus[idleCPU].heart.pointee.running == 0 else {
       return balanceRejection(.destinationNotIdle(cpu: idleCPU))
     }
+    board.setOnline(slot: Int(cpuSlot[idleCPU]), true)
 
-    for i in unsafe cpus.indices {
-      unsafe queueScratch[i] = unsafe CpuRunQueue(
-        cluster: cpus[i].cluster, load: cpus[i].heart.pointee.runnableLoad,
-        online: environments[i].online)
-    }
-    let queues = unsafe UnsafeBufferPointer(rebasing: queueScratch[..<cpus.count])
     let environment = unsafe environments[idleCPU]
     let destinationOffer = unsafe CpuOffer(
       online: environment.online,
@@ -1268,63 +1373,88 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
       thermalHeadroom: environment.thermalHeadroom,
       runningSiblingJob: environment.runningSiblingJob,
       isolatedSiblings: cpus[idleCPU].isolatedSiblings)
+    let cluster = unsafe cpus[idleCPU].cluster
+    let mix = (UInt64(idleCPU) &* 0x9E37_79B9_7F4A_7C15 &+ now &* 0xC2B2_AE3D_27D4_EB4F) >> 33
 
     // A placement-ineligible best thread must not strand runnable work behind
     // it. Walk the donor's candidates in dispatch order. Demand is a
     // preference here, not a hard placement rule: the first demand-fitting
     // candidate wins, while the first otherwise legal candidate remains the
     // fallback when no candidate fits this idle CPU. When the donor has no
-    // candidate this idle CPU can legally import, retire only that scratch
-    // donor and reconsider the next busiest CPU in the same cluster-first,
-    // then system-wide order. queueScratch is private to this composition, so
-    // zeroing its load is visit state rather than scheduler state.
+    // candidate this idle CPU can legally import, the next busiest donor is
+    // tried, the cluster's before the rest of the system's.
     var firstDonor: Int?
     var deferredRejection: SchedulerBalanceRejection?
-    while let source = unsafe pullCandidateForIdleCPU(queues, idleCPU: idleCPU) {
-      if firstDonor == nil { firstDonor = source }
-      var chosen: (thread: UInt64, migration: BootstrapCPU.Migration, placement: SchedulerThreadPlacement)?
-      var fallback: (thread: UInt64, migration: BootstrapCPU.Migration, placement: SchedulerThreadPlacement)?
-      let iterationValid = unsafe cpus[source].heart.pointee.forEachReadyMigrationCandidate(now: now) {
-        thread, migration in
-        guard migration.isReady else { return true }
-        let threadPlacement = placement(thread, migration)
-        guard threadPlacement.job != 0 else {
-          if deferredRejection == nil { deferredRejection = .invalidPlacement }
-          return true
+    var stage = 0
+    while stage < 2 {
+      var donors = PullDonors()
+      // Within a class the slots of one cluster are one range, so the
+      // cluster's donors are that range and the rest of the system's are the
+      // class without it. The classes are entered at a point that moves too,
+      // so no kind of CPU is always the last one relieved.
+      let firstClass = Int(mix % UInt64(classCount))
+      for k in 0..<classCount {
+        let c = (firstClass + k) % classCount
+        let start = Int(classStart[c])
+        let end = Int(classStart[c + 1])
+        let own = clusterSlots(cluster, from: start, below: end)
+        if stage == 0 {
+          guard own.start < own.end else { continue }
+          unsafe collectPullDonors(
+            &donors, from: own.start, below: own.end,
+            offset: Int(mix % UInt64(own.end - own.start)),
+            skipping: 0, below: 0, idleCPU: idleCPU, environments: environments)
+        } else {
+          unsafe collectPullDonors(
+            &donors, from: start, below: end, offset: Int(mix % UInt64(end - start)),
+            skipping: own.start, below: own.end, idleCPU: idleCPU, environments: environments)
         }
-        guard cpuEligible(
-          destinationOffer, threadPlacement.requiredFeatures, threadPlacement.job,
-          migration.effectiveSchedulingClass, 0, hasEfficiencyCores)
-        else {
-          if deferredRejection == nil { deferredRejection = .destinationRejected(cpu: idleCPU) }
-          return true
-        }
-        let reservation = migration.realtimeReservationPpb
-        guard unsafe cpus[idleCPU].heart.pointee.canImportMigration(
-          migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
-          jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
-          clusterCapacityPpb: ledger.capacityPpb(of: cpus[idleCPU].cluster) ?? 0),
-          unsafe reservation == 0
-            || ledger.canMove(reservation, from: cpus[source].cluster, to: cpus[idleCPU].cluster)
-        else {
-          if deferredRejection == nil { deferredRejection = .destinationRejected(cpu: idleCPU) }
-          return true
-        }
-        let candidate = (thread, migration, threadPlacement)
-        if fallback == nil { fallback = candidate }
-        guard unsafe threadPlacement.demand <= cpus[idleCPU].capacity else { return true }
-        chosen = candidate
-        return false
       }
-      guard iterationValid else { return balanceRejection(.snapshotFailed(cpu: source)) }
-      if let selected = chosen ?? fallback {
-        return migrateReadyThread(
-          selected.thread, migration: selected.migration, from: source, to: idleCPU, now: now,
-          placement: selected.placement, ledger: &ledger,
-          migrateMachineFrame: migrateMachineFrame)
+      while let source = donors.takeBusiest() {
+        if firstDonor == nil { firstDonor = source }
+        var chosen: (thread: UInt64, migration: BootstrapCPU.Migration, placement: SchedulerThreadPlacement)?
+        var fallback: (thread: UInt64, migration: BootstrapCPU.Migration, placement: SchedulerThreadPlacement)?
+        let iterationValid = unsafe cpus[source].heart.pointee.forEachReadyMigrationCandidate(now: now) {
+          thread, migration in
+          guard migration.isReady else { return true }
+          let threadPlacement = placement(thread, migration)
+          guard threadPlacement.job != 0 else {
+            if deferredRejection == nil { deferredRejection = .invalidPlacement }
+            return true
+          }
+          guard cpuEligible(
+            destinationOffer, threadPlacement.requiredFeatures, threadPlacement.job,
+            migration.effectiveSchedulingClass, 0, hasEfficiencyCores)
+          else {
+            if deferredRejection == nil { deferredRejection = .destinationRejected(cpu: idleCPU) }
+            return true
+          }
+          let reservation = migration.realtimeReservationPpb
+          guard unsafe cpus[idleCPU].heart.pointee.canImportMigration(
+            migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
+            jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
+            clusterCapacityPpb: ledger.capacityPpb(of: cpus[idleCPU].cluster) ?? 0),
+            unsafe reservation == 0
+              || ledger.canMove(reservation, from: cpus[source].cluster, to: cpus[idleCPU].cluster)
+          else {
+            if deferredRejection == nil { deferredRejection = .destinationRejected(cpu: idleCPU) }
+            return true
+          }
+          let candidate = (thread, migration, threadPlacement)
+          if fallback == nil { fallback = candidate }
+          guard unsafe threadPlacement.demand <= cpus[idleCPU].capacity else { return true }
+          chosen = candidate
+          return false
+        }
+        guard iterationValid else { return balanceRejection(.snapshotFailed(cpu: source)) }
+        if let selected = chosen ?? fallback {
+          return migrateReadyThread(
+            selected.thread, migration: selected.migration, from: source, to: idleCPU, now: now,
+            placement: selected.placement, ledger: &ledger,
+            migrateMachineFrame: migrateMachineFrame)
+        }
       }
-      unsafe queueScratch[source] = unsafe CpuRunQueue(
-        cluster: queueScratch[source].cluster, load: 0, online: queueScratch[source].online)
+      stage += 1
     }
     if let deferredRejection { return balanceRejection(deferredRejection) }
     if let firstDonor { return balanceRejection(.noMigratableThread(cpu: firstDonor)) }

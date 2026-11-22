@@ -552,9 +552,12 @@ The goals are measured by section 34.2; see §34.
   `PowerAndBalance.swift:511`; wake-up placement reads the placement board
   (`PlacementBoard.swift:33`, `SMPCoordinator.swift:909`, TS-109) and costs
   the same on 16 and 4,096 CPUs
-  (`SMPWakePlacementTests.testWakeCostIsIndependentOfCPUCount`). Gap: idle
-  pull and the coordinator's reclassify, remove and deadline operations
-  still visit every CPU. §12.9: `PreemptionBudget.swift:17`; on
+  (`SMPWakePlacementTests.testWakeCostIsIndependentOfCPUCount`), and so
+  does idle pull (TS-110,
+  `SMPIdlePullTests.testPullCostIsIndependentOfCPUCount`). Gap: the
+  coordinator's reclassify, remove, deadline and work-interval operations
+  still search every CPU for the thread, and periodic balancing reads
+  every CPU of the cluster it balances. §12.9: `PreemptionBudget.swift:17`; on
   aarch64 the exception exit path moves a frame to the interrupted thread's
   kernel stack and runs thread work there (decision AA-046,
   `tarwin-arch-aarch64/tests/PreemptionProbe/run.sh` preempts kernel and
