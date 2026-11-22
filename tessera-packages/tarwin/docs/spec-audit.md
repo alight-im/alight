@@ -445,14 +445,18 @@ The goals are measured by section 34.2; see §34.
   `Pmem`, `Iommu`, `Audio`, `Rtc`). §24.4: `Checkpoint.swift:43`,
   `MigrationWire.swift:3`.
 - §24.1: `tvmm/Sources/TVMM/NativeHypervisor.swift` is the vCPU backend over
-  §23.3's calls (exit-record decode, register sets 0 to 2, per-vCPU run loop
+  §23.3's calls (exit-record decode, register sets 0 to 3, per-vCPU run loop
   into `TvmmMachineRuntime.service`), tested against a model of the kernel's
   side of the contract.
+- §24.2 direct boot on x64: `tvmm/Sources/TVMM/X64BootEnvironment.swift`
+  composes the §6.6 entry state (descriptor table, exact identity map,
+  register set 3); `DirectBootInstall.swift` installs it and
+  `NativeHypervisor.swift` programs it before the entry address.
 - Gaps: the `tvmm` executable still runs on Apple's Virtualization framework
   (`tvmm/Sources/tvmm-cli/VZRunner.swift:4`); the native backend's
   `TvmmHypervisorPort` has no LibTessera binding and no guest has run through
-  it on Tarwin (§24.1); the native backend does not yet program the
-  x64 system state (register set 3) for a direct boot; §24.2's UEFI firmware with Secure Boot for other guests
+  it on Tarwin (§24.1); x64 application processors are not yet started
+  through the in-kernel local APIC's INIT/SIPI path; §24.2's UEFI firmware with Secure Boot for other guests
   has no source match in `tvmm`; Venus (§24.3) is absent;
   §24.5 Android has hosted tests only.
 

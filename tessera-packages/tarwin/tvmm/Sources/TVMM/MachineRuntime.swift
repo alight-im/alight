@@ -275,25 +275,32 @@ public final class TvmmMachineRuntime {
   /// architecture with the handoff argument state; the backend then owns the
   /// architectural mode, cache, MMU and secondary-CPU facts section 6.6 assigns
   /// to entry preparation. False means no initial entry was committed.
-  public func prepareInitialBoot(entry: UInt64, state: TarwinBootEntryState) -> Bool {
+  public func prepareInitialBoot(
+    entry: UInt64, state: TarwinBootEntryState, system: TvmmX64SystemState? = nil
+  ) -> Bool {
     let architectureMatches: Bool
     switch (topology.architecture, state) {
-    case (.aarch64, .aarch64), (.x64, .x64), (.rv64, .rv64):
-      architectureMatches = true
+    case (.aarch64, .aarch64), (.rv64, .rv64):
+      architectureMatches = system == nil
+    case (.x64, .x64):
+      // Long mode with an identity map is not something a backend can
+      // assume: without the composed system state there is no entry.
+      architectureMatches = system != nil
     default:
       architectureMatches = false
     }
     guard architectureMatches, cpus.indices.contains(0),
       let bootCpu = cpus[0] as? TvmmInitialBootCpuBackend
     else { return false }
-    return bootCpu.prepareInitialBoot(entry: entry, state: state)
+    return bootCpu.prepareInitialBoot(entry: entry, state: state, system: system)
   }
 
   /// Program boot vCPU 0 from one installer-produced direct boot. Accepting
   /// only the installer result keeps the entry address and handoff argument
   /// state tied to the exact bytes admitted into guest memory.
   public func prepareInitialBoot(_ install: TvmmDirectBootInstall) -> Bool {
-    prepareInitialBoot(entry: install.kernelEntry, state: install.entryState)
+    prepareInitialBoot(
+      entry: install.kernelEntry, state: install.entryState, system: install.system)
   }
 
   /// Reset only the CPU power control plane after the machine owner has

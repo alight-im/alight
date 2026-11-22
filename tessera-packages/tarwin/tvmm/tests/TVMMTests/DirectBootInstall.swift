@@ -94,7 +94,8 @@ private struct DirectBootFixture {
     deviceTree: GuestAperture? = nil,
     tree: [UInt8]? = nil,
     hart: UInt64 = 0,
-    template: BootInfo? = nil
+    template: BootInfo? = nil,
+    entryTables: GuestAperture? = nil
   ) -> TvmmDeviceTreeBootImage {
     TvmmDeviceTreeBootImage(
       architecture: architecture,
@@ -107,6 +108,7 @@ private struct DirectBootFixture {
       bootSet: bootSet,
       bootSetBytes: bootSetBytes,
       handoff: handoff,
+      entryTables: entryTables,
       template: template ?? directBootTemplate(),
       hart: hart)
   }
@@ -209,6 +211,111 @@ private func installError(_ result: TvmmDirectBootInstallResult) -> TvmmDirectBo
     return
   }
   #expect(install.entryState == .rv64(a0: 7, a1: fixture.handoff.base))
+}
+
+/// Translate `address` the way a long-mode processor would, reading the
+/// four-level tables out of guest memory. Nil is a page fault.
+private func directBootTranslate(_ memory: DirectBootMemory, root: UInt64, _ address: UInt64)
+  -> UInt64?
+{
+  func entry(_ table: UInt64, _ index: UInt64) -> UInt64 {
+    memory.slice(table + index * 8, count: 8).reversed().reduce(0) { $0 << 8 | UInt64($1) }
+  }
+  var table = root
+  for level in 0..<4 {
+    let shift = UInt64(39 - 9 * level)
+    let value = entry(table, address >> shift & 511)
+    guard value & 1 != 0 else { return nil }
+    let frame = value & 0x000f_ffff_ffff_f000
+    if level == 3 || (level == 2 && value & 0x80 != 0) {
+      let mask = (UInt64(1) << shift) - 1
+      return (frame & ~mask) | (address & mask)
+    }
+    guard value & 0x80 == 0 else { return nil }
+    table = frame
+  }
+  return nil
+}
+
+@Test func directBootX64EntersLongModeOnAnExactIdentityMapOfWhatItLoaded() throws {
+  let fixture = DirectBootFixture()
+  let tables = GuestAperture(base: 0x1a0000, length: 0x8000)
+  let memory = DirectBootMemory()
+  let result = TvmmDirectBootInstaller.install(
+    fixture.image(architecture: .x64, entryTables: tables), writer: memory)
+  guard case .installed(let install) = result else {
+    Issue.record("valid x64 direct-boot image was refused")
+    return
+  }
+  #expect(install.entryState == .x64(rdi: fixture.handoff.base))
+  let system = try #require(install.system).words
+
+  // Long mode with paging on, and the root table inside the machine-owned
+  // extent the memory map withholds from the kernel's allocator.
+  #expect(system[0] & 1 != 0 && system[0] >> 31 & 1 != 0)
+  #expect(system[2] >> 5 & 1 != 0 && system[3] >> 8 & 1 != 0 && system[3] >> 10 & 1 != 0)
+  let root = system[1]
+  #expect(containsSpan(tables, root, 4096))
+  #expect(
+    install.handoff.regions.contains {
+      $0.kind == 1 && $0.base == tables.base && $0.length == tables.length
+    })
+
+  // Every loaded byte, the boot information block and the tables translate
+  // to themselves; the pages around them and unrelated RAM do not translate.
+  let mapped = [fixture.kernel, fixture.deviceTree, fixture.bootSet, fixture.handoff, tables]
+  for extent in mapped {
+    for address in stride(from: extent.base, to: extent.base + extent.length, by: 4096) {
+      #expect(directBootTranslate(memory, root: root, address + 0x123) == address + 0x123)
+    }
+    #expect(directBootTranslate(memory, root: root, extent.base - 1) == nil)
+    #expect(directBootTranslate(memory, root: root, extent.base + extent.length) == nil)
+  }
+  #expect(directBootTranslate(memory, root: root, 0) == nil)
+  #expect(directBootTranslate(memory, root: root, fixture.ram.base) == nil)
+  #expect(directBootTranslate(memory, root: root, 0xffff_8000_0000_0000) == nil)
+
+  // The cached code segment is 64-bit, and the descriptor the table holds
+  // for its selector is the same segment, inside the table's limit.
+  let code = system[8]
+  #expect(code >> 25 & 1 != 0)
+  let selector = code & 0xfff8
+  #expect(selector != 0 && selector + 7 <= system[5])
+  let descriptor = memory.slice(system[4] + selector, count: 8)
+  #expect(descriptor[5] & 0x80 != 0 && descriptor[5] & 0x18 == 0x18 && descriptor[6] & 0x20 != 0)
+  let data = system[8 + 5 * 2] & 0xfff8
+  let stack = memory.slice(system[4] + data, count: 8)
+  #expect(data + 7 <= system[5] && stack[5] & 0x98 == 0x90 && stack[5] & 2 != 0)
+}
+
+@Test func directBootX64RefusesMissingSmallOrUnmappableEntryTablesBeforeAnyWrite() {
+  let fixture = DirectBootFixture()
+  let tables = GuestAperture(base: 0x1a0000, length: 0x8000)
+  func refusal(_ image: TvmmDeviceTreeBootImage) -> TvmmDirectBootInstallError? {
+    let memory = DirectBootMemory()
+    let error = installError(TvmmDirectBootInstaller.install(image, writer: memory))
+    #expect(memory.operations == 0)
+    return error
+  }
+  // x64 cannot enter without its map; the others enter with translation off.
+  #expect(refusal(fixture.image(architecture: .x64)) == .entryTablesMismatch)
+  #expect(refusal(fixture.image(entryTables: tables)) == .entryTablesMismatch)
+  // Too small for the map, and overlapping something already placed.
+  #expect(
+    refusal(
+      fixture.image(
+        architecture: .x64, entryTables: GuestAperture(base: 0x1a0000, length: 0x2000)))
+      == .entryTablesUnusable)
+  #expect(
+    refusal(
+      fixture.image(
+        architecture: .x64, entryTables: GuestAperture(base: 0x17c000, length: 0x8000)))
+      == .invalidBootComposition)
+  #expect(
+    refusal(
+      fixture.image(
+        architecture: .x64, entryTables: GuestAperture(base: 0x300000, length: 0x8000)))
+      == .imageOutsideRam)
 }
 
 private func directBootNanoseconds() -> UInt64 {
