@@ -155,8 +155,8 @@ The goals are measured by section 34.2; see §34.
   statement or an enclosing block up to the function. kcore is compiled with
   strict memory safety, so every unsafe construct in it is written `unsafe`,
   and `kcore/tests/check-kernel-profile.sh` holds all of them to the rule.
-  `tarwin-arch-aarch64`, `tarwin-time` and `tarwin-sched` are each held to the
-  same rule by their own `tests/check-kernel-profile.sh`. To do: the other kernel packages are not
+  `tarwin-arch-aarch64` and `tarwin-time` are each held to the same rule by
+  their own `tests/check-kernel-profile.sh`. To do: the other kernel packages are not
   yet compiled with strict memory safety, so their unsafe constructs are not
   yet written `unsafe`.
 - §8.1 rule 2: save and restore brackets exist per architecture
@@ -185,9 +185,6 @@ The goals are measured by section 34.2; see §34.
   routines state their context on their Swift declaration, decision AR-044).
   `tarwin-time/tests/check-kernel-profile.sh` holds the time package to rules
   1 to 5 as compiled for each of the three ISAs (decision TS-103).
-  `tarwin-sched/tests/check-kernel-profile.sh` does the same for the
-  scheduler, checked together with the time functions it calls (decision
-  TS-104).
   `tarwin-sync/tests/check-kernel-profile.sh` holds `TarwinSync` to rules 1
   to 5 the same way, compiled with strict memory safety (decision SY-019).
   To do: the other kernel packages declare no contexts yet and are not yet
@@ -297,8 +294,11 @@ The goals are measured by section 34.2; see §34.
   (`tarwin-mm/Sources/TarwinMM/PageFaultEntry.swift`, decision MM-186); it
   classifies guard, permission, tag and kernel-origin faults and returns the
   translation to publish or the exception to deliver.
+  A kernel-address fault is attributed to a kernel stack's guard, shadow or
+  retired extent by `KernelStackTable.diagnoseFault`
+  (`tarwin-mm/Sources/TarwinMM/KernelStacks.swift`, MM-187).
 - Gap: no architecture trap handler decodes its syndrome into `PageFault`
-  and calls that entry in a running kernel.
+  and calls that entry, or the stack diagnosis, in a running kernel.
 
 ### §14 Kernel memory allocation — Partial
 
