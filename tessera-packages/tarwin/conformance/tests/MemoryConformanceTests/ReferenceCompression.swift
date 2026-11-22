@@ -141,6 +141,7 @@ private func compressibilityFixture(_ logical: Int) -> [UInt8] {
 }
 
 @Test func memorySuiteZstdOutputIsReferenceDecodable() {
+  var workspace = ZstdWorkspace()
   guard referenceLibrariesPresent() else {
     Issue.record("reference compression libraries unavailable")
     return
@@ -161,7 +162,7 @@ private func compressibilityFixture(_ logical: Int) -> [UInt8] {
     var input = ReferenceBytes(logical)
     for (index, byte) in plaintext.enumerated() { input.putByte(UInt64(index), value: byte) }
     var packed = ReferenceBytes(logical + 512)
-    let result = zstdLevel1Compress(input, output: &packed, table: &table)
+    let result = zstdLevel1Compress(input, output: &packed, table: &table, workspace: &workspace)
     #expect(result.ok)
     let compressed = Array((0..<Int(result.count)).map { packed.byteAt(UInt64($0)) })
     guard let referenceResult = referenceZstdDecompress(compressed, logical: logical),

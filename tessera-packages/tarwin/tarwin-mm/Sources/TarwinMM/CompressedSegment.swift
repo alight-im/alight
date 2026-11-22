@@ -376,7 +376,7 @@ public struct CompressedSegment: ~Copyable {
   /// resulting frame fits below one resident page; otherwise the caller keeps
   /// the older LZ4 block.
   public mutating func storeZstd<S: ByteSource, H: MatchTable>(
-    _ frame: S, tagged: Bool, table: inout H
+    _ frame: S, tagged: Bool, table: inout H, workspace: inout ZstdWorkspace
   ) -> CompressedPage? {
     guard frame.byteCount() == frameBytes(UInt64(shardBytes), tagged: tagged),
       serial != .max, let shardIndex = bestShard()
@@ -385,7 +385,8 @@ public struct CompressedSegment: ~Copyable {
     let capacity = min(shardBytes - shard.usedBytes, shardBytes - 1)
     let tailBase = storage.baseAddress! + shard.storageBase + shard.usedBytes
     var tail = SegmentBytes(bytes: .init(start: tailBase, count: capacity))
-    let result = zstdLevel1Compress(frame, output: &tail, table: &table)
+    let result = zstdLevel1Compress(
+      frame, output: &tail, table: &table, workspace: &workspace)
     return finishStore(result, tagged: tagged, codec: .zstdLevel1Background, shardIndex: shardIndex)
   }
 
@@ -416,14 +417,15 @@ public struct CompressedSegment: ~Copyable {
   /// replacement inherits the source block's access age so a long-unused page
   /// remains eligible for swap selection without another aging epoch.
   public mutating func recompressZstd<D: ByteBuffer, H: MatchTable>(
-    _ ref: CompressedPage, scratch: inout D, table: inout H
+    _ ref: CompressedPage, scratch: inout D, table: inout H, workspace: inout ZstdWorkspace
   ) -> CompressedPage? {
     guard let old = slot(ref), old.codec == .lz4Reclaim,
       scratch.byteCount() == frameBytes(UInt64(shardBytes), tagged: old.tagged)
     else { return nil }
     let age = old.accessAge
     guard restore(ref, into: &scratch, tagged: old.tagged, recordsAccess: false),
-      let replacement = storeZstd(scratch, tagged: old.tagged, table: &table)
+      let replacement = storeZstd(
+        scratch, tagged: old.tagged, table: &table, workspace: &workspace)
     else { return nil }
     if discard(ref) {
       setAccessAge(replacement.slot, age)

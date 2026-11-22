@@ -1213,6 +1213,7 @@ private func withMemorySpace(
 }
 
 @Test func objectLevelZstdRecompressionConvertsReferences() {
+  var workspace = ZstdWorkspace()
   withMemorySpace { space in
     var compressedBytes = [UInt8](repeating: 0, count: 4096)
     var compressedSlots = [CompressedSlot](repeating: .init(), count: 4)
@@ -1255,7 +1256,7 @@ private func withMemorySpace(
         #expect(coldMiss == nil && hotHit != nil)
 
         let recompressed = space.recompressCompressedPage(
-          object, page: 0, pool: &pool, scratch: scratch, table: &table)
+          object, page: 0, pool: &pool, scratch: scratch, table: &table, workspace: &workspace)
         #expect(recompressed)
         guard let afterRef = space.compressedReference(object, page: 0) else {
           Issue.record("converted reference")
@@ -1268,7 +1269,7 @@ private func withMemorySpace(
         // The converted block is already zstd: never a recompression
         // candidate again, and a second conversion attempt fails cleanly.
         let againCandidate = space.zstdRecompressionCandidate(pool: pool, coldThreshold: 255)
-        let again = space.recompressCompressedPage(object, page: 0, pool: &pool, scratch: scratch, table: &table)
+        let again = space.recompressCompressedPage(object, page: 0, pool: &pool, scratch: scratch, table: &table, workspace: &workspace)
         #expect(againCandidate == nil && !again)
 
         // Data survives the lz4 → zstd conversion intact.
@@ -1294,7 +1295,7 @@ private func withMemorySpace(
           return
         }
         let sharedConverted = space.recompressCompressedPage(
-          object, page: 0, pool: &pool, scratch: scratch, table: &table)
+          object, page: 0, pool: &pool, scratch: scratch, table: &table, workspace: &workspace)
         #expect(sharedConverted)
         // The clone still holds the original lz4 block and decompresses it.
         let cloneRef = space.compressedReference(clone, page: 0)
@@ -2137,6 +2138,7 @@ private func withMemorySpace(
           // byte every sample of page p must hold, zero for a hole.
           var expected: [UInt8] = [0, 0, 0, 0]
           var volatileOn = false
+          var workspace = ZstdWorkspace()
           var purgeLost = false
           var rngState: UInt64 = 0x853c49e6748fea9b
           func nextRandom() -> UInt64 {
@@ -2217,7 +2219,7 @@ private func withMemorySpace(
               // zstd conversion of this page compressed block, when cold and
               // lz4: ownership converts in place, content is invariant.
               _ = space.recompressCompressedPage(
-                object, page: page, pool: &pool, scratch: untaggedScratch, table: &table)
+                object, page: page, pool: &pool, scratch: untaggedScratch, table: &table, workspace: &workspace)
             case 8:
               if volatileOn {
                 // Survival must exactly match whether a purge was observed

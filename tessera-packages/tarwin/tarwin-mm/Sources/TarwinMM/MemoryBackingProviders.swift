@@ -27,6 +27,10 @@ public struct MemoryBackingProviders {
   public let swapInput: SwapFrameSource
   public let swapOutput: SwapFrameSink
   public let matchTable: UnsafeMutablePointer<PageMatchTable>
+  /// Pinned working storage of the background zstd encoder. Like the match
+  /// table it serves one compression at a time under the pool lock, and it
+  /// keeps the encoder's tables off the compactor's kernel stack.
+  public let zstdWorkspace: UnsafeMutablePointer<ZstdWorkspace>
   public let pinFilePage: FilePagePin?
   public let unpinFilePage: FilePageUnpin?
   public let upgradeFilePage: FilePageUpgrade?
@@ -41,6 +45,7 @@ public struct MemoryBackingProviders {
     swapInput: @escaping SwapFrameSource,
     swapOutput: @escaping SwapFrameSink,
     matchTable: UnsafeMutablePointer<PageMatchTable>,
+    zstdWorkspace: UnsafeMutablePointer<ZstdWorkspace>,
     pinFilePage: FilePagePin? = nil,
     unpinFilePage: FilePageUnpin? = nil,
     upgradeFilePage: FilePageUpgrade? = nil
@@ -54,6 +59,7 @@ public struct MemoryBackingProviders {
     self.swapInput = swapInput
     self.swapOutput = swapOutput
     self.matchTable = matchTable
+    self.zstdWorkspace = zstdWorkspace
     self.pinFilePage = pinFilePage
     self.unpinFilePage = unpinFilePage
     self.upgradeFilePage = upgradeFilePage
@@ -203,7 +209,8 @@ extension MemoryComposition {
     guard let providers = backingProviders else { return false }
     return objects.recompressCompressedPage(
       object, page: page, pool: &providers.compressedPool.pointee,
-      scratch: providers.frameScratch, table: &providers.matchTable.pointee)
+      scratch: providers.frameScratch, table: &providers.matchTable.pointee,
+      workspace: &providers.zstdWorkspace.pointee)
   }
 
   /// Advance the shared coldness epoch for both sides of compressed-memory
@@ -230,7 +237,8 @@ extension MemoryComposition {
     else { return .noCandidate }
     return objects.recompressCompressedPage(
       candidate.handle, page: candidate.page, pool: &providers.compressedPool.pointee,
-      scratch: providers.frameScratch, table: &providers.matchTable.pointee)
+      scratch: providers.frameScratch, table: &providers.matchTable.pointee,
+      workspace: &providers.zstdWorkspace.pointee)
       ? .recompressed : .failed
   }
 
