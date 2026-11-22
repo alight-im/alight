@@ -631,6 +631,16 @@ The goals are measured by section 34.2; see §34.
 - §18.2: `tarwin-device/Sources/TarwinDevice/InterruptCall.swift:44`.
 - §18.3: `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:1444`,
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/Invalidation.swift`.
+  Address-space identifiers come from kcore
+  `kcore/Sources/KCore/ContextIDGenerations.swift` (KC-025): generations, a
+  lock-free switch while an address space keeps its identifier, and one
+  local flush per CPU when a generation ends. aarch64 binds it in
+  `tarwin-arch-aarch64/Sources/TarwinArchAarch64/AddressSpaceID.swift`
+  (`armAssignASID`, the scheduler form of `switchArmUserRoot`; AA-050), and
+  `tarwin-arch-aarch64/tests/LiveTranslationProbe/run.sh` switches two roots
+  under distinct ASIDs and across a generation change on QEMU. Gap: x64
+  PCIDs and rv64 ASIDs do not use the allocator yet, and no scheduler calls
+  the aarch64 switch.
   Remote function calls queue in kcore
   `kcore/Sources/KCore/RemoteCall.swift` (KC-024). On aarch64
   `tarwin-arch-aarch64/tests/IPIProbe/run.sh` sends reschedule, remote-call

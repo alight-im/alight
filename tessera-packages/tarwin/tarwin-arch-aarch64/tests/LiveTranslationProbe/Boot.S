@@ -93,6 +93,27 @@ probe_memory_features:
     mrs x0, id_aa64mmfr0_el1
     ret
 
+/* void probe_set_pan(value): PSTATE.PAN.  The root switch demands it set;
+ * the probe's own reads of user addresses from EL2 need it clear. */
+.balign 16
+.globl probe_set_pan
+probe_set_pan:
+    bti c
+    cbz x0, 1f
+    msr pan, #1
+    ret
+1:  msr pan, #0
+    ret
+
+/* void probe_set_cpu_block(address): TPIDR_EL1, where a kernel keeps its
+ * per-CPU block; the root switch demands an upper-half address there. */
+.balign 16
+.globl probe_set_cpu_block
+probe_set_cpu_block:
+    bti c
+    msr tpidr_el1, x0
+    ret
+
 /* Accesses that may fault.  Each returns 1 when the access completed and 0
  * when it raised a synchronous exception; the vector resumes at the
  * recovery address the access left in probe_recover.  x9-x11 are scratch.
