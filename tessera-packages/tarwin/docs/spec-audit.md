@@ -1619,13 +1619,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-power/Sources/TarwinPower/PowerPlane.swift:26`, called from
   `SystemSleep.swift:45`); the runtime-idle decision of DeviceKit.md
   section 16.2 (idle delay, power assertions) is
-  `tarwin-device/Sources/TarwinDeviceKit/Power.swift:29`. Gap: the one
+  `tarwin-device/Sources/TarwinDeviceKit/Power.swift:29`. The kernel side
+  of the request is `tarwin-power/Sources/TarwinPowerDevices`: the plane
+  from the device registry (`DevicePowerPlane.swift`), one suspend or
+  resume request per device with bounded waits and the measured phase
+  times (`DeviceSleepDriver.swift`, `DeviceSleepRequests.swift`). Gap: no
+  composition implements `DeviceManagerLink` over the manager's
+  `DeviceRoot`, and no device manager reads the requests. Gap: the one
   driver with a system-sleep path, the xHCI host
   (`drivers/usb/Sources/UsbHost/Power.swift:267`), is called by no device
   manager or `SuspendPlatform`; the only callers of `suspendController`
   and `resumeController` are its own tests, and nothing applies the
   runtime-idle decision to its `suspend(slot:remoteWakeup:)`.
-  DeviceKit.md section 16.3's 300 ms bound is unmeasured.
+  DeviceKit.md section 16.3's 300 ms bound is measured by
+  `DeviceSleepDriver.times` and has not run on a reference device.
 - At 2516 the hosted machine suspends
   (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/Suspend.swift`,
   AH-022): secondary CPUs parked by a maskable interrupt within a bound,
