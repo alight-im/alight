@@ -42,16 +42,21 @@ public struct KernelLockOrderContext: ~Copyable {
   private var classes = InlineArray<64, UInt64>(repeating: 0)
   public private(set) var count = 0
 
+  @_semantics("tarwin.context.any")
   public init() {}
 
+  @_semantics("tarwin.context.any")
   public var isEmpty: Bool { count == 0 }
+  @_semantics("tarwin.context.any")
   public var isFull: Bool { count == Self.maximumHeldLocks }
 
+  @_semantics("tarwin.context.any")
   public func heldClass(at index: Int) -> UInt64? {
     guard index >= 0, index < count else { return nil }
     return classes[index]
   }
 
+  @_semantics("tarwin.context.any")
   public func contains(_ classID: UInt64) -> Bool {
     guard classID != 0 else { return false }
     for index in 0..<count where classes[index] == classID { return true }
@@ -59,6 +64,7 @@ public struct KernelLockOrderContext: ~Copyable {
   }
 
   @discardableResult
+  @_semantics("tarwin.context.any")
   mutating func push(_ classID: UInt64) -> Bool {
     guard classID != 0, count < Self.maximumHeldLocks else { return false }
     classes[count] = classID
@@ -67,6 +73,7 @@ public struct KernelLockOrderContext: ~Copyable {
   }
 
   @discardableResult
+  @_semantics("tarwin.context.any")
   mutating func remove(_ classID: UInt64) -> Bool {
     guard classID != 0 else { return false }
     for index in 0..<count where classes[index] == classID {
@@ -97,11 +104,13 @@ public struct KernelLockOrderDomain: ~Copyable {
   public private(set) var classCount = 0
   public private(set) var edgeCount = 0
 
+  @_semantics("tarwin.context.any")
   public init() {
     precondition(Self.matrixWords == 1_024, "lock-order matrix storage mismatch")
   }
 
   /// Return the interned index for a nonzero class identity.
+  @_semantics("tarwin.context.any")
   public func classIndex(_ classID: UInt64) -> Int? {
     guard classID != 0 else { return nil }
     for index in 0..<classCount where classIDs[index] == classID { return index }
@@ -111,6 +120,7 @@ public struct KernelLockOrderDomain: ~Copyable {
   /// Intern a lock class explicitly. Registration is idempotent; nil means
   /// the identity is invalid or the fixed table is full.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func registerClass(_ classID: UInt64) -> Int? {
     guard classID != 0 else { return nil }
     if let existing = classIndex(classID) { return existing }
@@ -121,11 +131,13 @@ public struct KernelLockOrderDomain: ~Copyable {
     return index
   }
 
+  @_semantics("tarwin.context.any")
   private func matrixBit(row: Int, column: Int) -> Bool {
     let word = row * Self.wordsPerRow + column / 64
     return matrix[word] & (UInt64(1) << UInt64(column & 63)) != 0
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func setMatrixBit(row: Int, column: Int) -> Bool {
     let word = row * Self.wordsPerRow + column / 64
     let bit = UInt64(1) << UInt64(column & 63)
@@ -136,12 +148,14 @@ public struct KernelLockOrderDomain: ~Copyable {
 
   /// Whether an observed order edge exists. Both classes must be interned;
   /// unknown identities produce nil rather than a meaningless negative.
+  @_semantics("tarwin.context.any")
   public func hasEdge(outer: UInt64, inner: UInt64) -> Bool? {
     guard let outerIndex = classIndex(outer), let innerIndex = classIndex(inner)
     else { return nil }
     return matrixBit(row: outerIndex, column: innerIndex)
   }
 
+  @_semantics("tarwin.context.any")
   private func reaches(from source: Int, to target: Int) -> Bool {
     if source == target { return true }
     var reachable = InlineArray<4, UInt64>(repeating: 0)
@@ -182,6 +196,7 @@ public struct KernelLockOrderDomain: ~Copyable {
   /// to `classID`, duplicate edges are coalesced, and the class is present in
   /// the context exactly once.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func acquire(
     _ classID: UInt64, context: inout KernelLockOrderContext
   ) -> KernelLockOrderFailure? {
@@ -223,6 +238,7 @@ public struct KernelLockOrderDomain: ~Copyable {
   /// release is legal for the held set; the already observed order edges stay
   /// in the graph either way.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func release(
     _ classID: UInt64, context: inout KernelLockOrderContext
   ) -> KernelLockOrderFailure? {

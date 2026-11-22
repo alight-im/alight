@@ -4,6 +4,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+"$root/kcore/tests/check-kernel-profile.sh"
 "$root/tarwin-arch-aarch64/tests/check-entry-assembly.sh"
 "$root/tarwin-arch-aarch64/tests/check-stack-depth.sh"
 "$root/tarwin-arch-rv64/tests/check-stack-depth.sh"

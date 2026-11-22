@@ -13,10 +13,12 @@ public protocol KernelInterruptMask {
 
   /// Mask ordinary maskable interrupts on the current CPU and return the
   /// previous architectural mask state. This operation never sleeps.
+  @_semantics("tarwin.context.any")
   borrowing func maskInterrupts() -> Token
 
   /// Restore a token returned by `maskInterrupts` on this same CPU. Passing
   /// any other value is a caller bug because it can drop an outer nested mask.
+  @_semantics("tarwin.context.any")
   borrowing func restoreInterrupts(_ token: Token)
 }
 
@@ -30,6 +32,7 @@ public struct InterruptMaskingSpinLock<Mask: KernelInterruptMask>: ~Copyable {
   private let mask: Mask
   private let primitive = RawSpinLock()
 
+  @_semantics("tarwin.context.any")
   public init(mask: Mask) {
     self.mask = mask
   }
@@ -37,6 +40,7 @@ public struct InterruptMaskingSpinLock<Mask: KernelInterruptMask>: ~Copyable {
   /// Try to enter with interrupts masked. Nil means the lock was already
   /// owned; in that case the temporary mask has already been undone and no
   /// token ownership is transferred to the caller.
+  @_semantics("tarwin.context.any")
   public borrowing func tryLock() -> Mask.Token? {
     let token = mask.maskInterrupts()
     guard primitive.tryLock() else {
@@ -49,6 +53,7 @@ public struct InterruptMaskingSpinLock<Mask: KernelInterruptMask>: ~Copyable {
   /// Acquire the lock and return the interrupt token that must accompany the
   /// matching unlock. The pause operation runs with interrupts masked and must
   /// be the architecture's bounded relaxation primitive, never a sleep.
+  @_semantics("tarwin.context.any")
   public borrowing func lock(pause: () -> Void) -> Mask.Token {
     let token = mask.maskInterrupts()
     primitive.lock(pause: pause)
@@ -56,11 +61,13 @@ public struct InterruptMaskingSpinLock<Mask: KernelInterruptMask>: ~Copyable {
   }
 
   /// Release the lock and then restore the exact prior interrupt state.
+  @_semantics("tarwin.context.any")
   public borrowing func unlock(_ token: Mask.Token) {
     primitive.unlock()
     mask.restoreInterrupts(token)
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func withCritical<R: ~Copyable>(pause: () -> Void, _ body: () -> R) -> R {
     let token = lock(pause: pause)
     defer { unlock(token) }
@@ -75,10 +82,12 @@ public struct InterruptMaskingTicketSpinLock<Mask: KernelInterruptMask>: ~Copyab
   private let mask: Mask
   private let primitive = TicketSpinLock()
 
+  @_semantics("tarwin.context.any")
   public init(mask: Mask) {
     self.mask = mask
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func tryLock() -> Mask.Token? {
     let token = mask.maskInterrupts()
     guard primitive.tryLock() else {
@@ -88,17 +97,20 @@ public struct InterruptMaskingTicketSpinLock<Mask: KernelInterruptMask>: ~Copyab
     return token
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func lock(pause: () -> Void) -> Mask.Token {
     let token = mask.maskInterrupts()
     primitive.lock(pause: pause)
     return token
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func unlock(_ token: Mask.Token) {
     primitive.unlock()
     mask.restoreInterrupts(token)
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func withCritical<R: ~Copyable>(pause: () -> Void, _ body: () -> R) -> R {
     let token = lock(pause: pause)
     defer { unlock(token) }

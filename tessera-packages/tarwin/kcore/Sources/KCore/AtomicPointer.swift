@@ -10,73 +10,115 @@ import Builtin
 @frozen
 @_rawLayout(like: UInt64)
 public struct KernelAtomicRawPointer: ~Copyable, @unchecked Sendable {
+  // Invariant: `self` is the raw-layout storage of exactly one 64-bit word,
+  // written here before anything else can observe the cell.
+  @_semantics("tarwin.context.any")
   public init(_ initialValue: UnsafeMutableRawPointer? = nil) {
-    UnsafeMutablePointer<UInt64>(Builtin.addressOfRawLayout(self))
+    unsafe UnsafeMutablePointer<UInt64>(Builtin.addressOfRawLayout(self))
       .initialize(to: Self.bits(initialValue))
   }
 
+  // Invariant: Converts a pointer to its address bits; nothing is dereferenced.
+  @_semantics("tarwin.context.any")
   private static func bits(_ pointer: UnsafeMutableRawPointer?) -> UInt64 {
-    guard let pointer else { return 0 }
+    guard let pointer = unsafe pointer else { return 0 }
     return UInt64(UInt(bitPattern: pointer))
   }
 
+  // Invariant: Rebuilds a pointer from address bits a caller stored in this
+  // cell. The cell conveys no ownership: whoever dereferences the result holds
+  // the lifetime proof, as the type's documentation requires.
+  @_semantics("tarwin.context.any")
   private static func pointer(_ bits: UInt64) -> UnsafeMutableRawPointer? {
-    UnsafeMutableRawPointer(bitPattern: UInt(bits))
+    unsafe UnsafeMutableRawPointer(bitPattern: UInt(bits))
   }
 
+  @_semantics("tarwin.context.any")
   private borrowing func rawAddress() -> Builtin.RawPointer {
     Builtin.addressOfRawLayout(self)
   }
 
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
   public borrowing func loadRelaxed() -> UnsafeMutableRawPointer? {
-    Self.pointer(UInt64(Builtin.atomicload_monotonic_Int64(rawAddress())))
+    unsafe Self.pointer(UInt64(Builtin.atomicload_monotonic_Int64(rawAddress())))
   }
 
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
   public borrowing func loadAcquire() -> UnsafeMutableRawPointer? {
-    Self.pointer(UInt64(Builtin.atomicload_acquire_Int64(rawAddress())))
+    unsafe Self.pointer(UInt64(Builtin.atomicload_acquire_Int64(rawAddress())))
   }
 
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
   public borrowing func storeRelaxed(_ desired: UnsafeMutableRawPointer?) {
-    Builtin.atomicstore_monotonic_Int64(rawAddress(), Self.bits(desired)._value)
+    unsafe Builtin.atomicstore_monotonic_Int64(rawAddress(), Self.bits(desired)._value)
   }
 
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
   public borrowing func storeRelease(_ desired: UnsafeMutableRawPointer?) {
-    Builtin.atomicstore_release_Int64(rawAddress(), Self.bits(desired)._value)
+    unsafe Builtin.atomicstore_release_Int64(rawAddress(), Self.bits(desired)._value)
   }
 
   /// Atomically exchange the pointer and return the previous value. Release
   /// ordering publishes all initialization performed before the exchange.
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
   public borrowing func exchangeRelease(
     _ desired: UnsafeMutableRawPointer?
   ) -> UnsafeMutableRawPointer? {
-    Self.pointer(
+    unsafe Self.pointer(
       UInt64(Builtin.atomicrmw_xchg_release_Int64(rawAddress(), Self.bits(desired)._value)))
   }
 
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
   public borrowing func compareExchangeAcquire(
     expected: UnsafeMutableRawPointer?, desired: UnsafeMutableRawPointer?
   ) -> (exchanged: Bool, original: UnsafeMutableRawPointer?) {
-    let (old, won) = Builtin.cmpxchg_acquire_acquire_Int64(
+    let (old, won) = unsafe Builtin.cmpxchg_acquire_acquire_Int64(
       rawAddress(), Self.bits(expected)._value, Self.bits(desired)._value)
-    return (Bool(won), Self.pointer(UInt64(old)))
+    return unsafe (Bool(won), Self.pointer(UInt64(old)))
   }
 
   /// Strong compare-and-exchange with acq_rel success ordering and acquire
   /// failure ordering, for ownership-transfer state machines.
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
   public borrowing func compareExchangeAcqRel(
     expected: UnsafeMutableRawPointer?, desired: UnsafeMutableRawPointer?
   ) -> (exchanged: Bool, original: UnsafeMutableRawPointer?) {
-    let (old, won) = Builtin.cmpxchg_acqrel_acquire_Int64(
+    let (old, won) = unsafe Builtin.cmpxchg_acqrel_acquire_Int64(
       rawAddress(), Self.bits(expected)._value, Self.bits(desired)._value)
-    return (Bool(won), Self.pointer(UInt64(old)))
+    return unsafe (Bool(won), Self.pointer(UInt64(old)))
   }
 
   /// Strong compare-and-exchange in the architecture's total seq-cst order.
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
   public borrowing func compareExchangeSeqCst(
     expected: UnsafeMutableRawPointer?, desired: UnsafeMutableRawPointer?
   ) -> (exchanged: Bool, original: UnsafeMutableRawPointer?) {
-    let (old, won) = Builtin.cmpxchg_seqcst_seqcst_Int64(
+    let (old, won) = unsafe Builtin.cmpxchg_seqcst_seqcst_Int64(
       rawAddress(), Self.bits(expected)._value, Self.bits(desired)._value)
-    return (Bool(won), Self.pointer(UInt64(old)))
+    return unsafe (Bool(won), Self.pointer(UInt64(old)))
   }
 }

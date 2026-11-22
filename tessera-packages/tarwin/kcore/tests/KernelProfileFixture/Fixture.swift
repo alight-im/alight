@@ -1,0 +1,141 @@
+// Fixture for check-kernel-profile.sh: one module that keeps the Tarwin
+// section 8.1 profile, and, behind one compilation condition each, the
+// smallest program that breaks each rule.
+
+public enum KernelAllocationContext: UInt8 {
+  case sleepable = 0
+  case anyContext = 1
+}
+
+public protocol Lock {
+  @_semantics("tarwin.context.any")
+  mutating func lock()
+  @_semantics("tarwin.context.sleepable")
+  mutating func lockSleeping()
+}
+
+public struct Spin: Lock {
+  var word: UInt64 = 0
+
+  @_semantics("tarwin.context.any")
+  public init() {}
+
+  @_semantics("tarwin.context.any")
+  public mutating func lock() { word &+= 1 }
+
+  #if WITNESS_SLEEPS
+    @_semantics("tarwin.context.any")
+    public mutating func lockSleeping() { sleeps() }
+  #else
+    public mutating func lockSleeping() { sleeps() }
+  #endif
+
+  @_semantics("tarwin.context.any")
+  public mutating func withLock<R>(_ body: (inout UInt64) -> R) -> R {
+    lock()
+    return body(&word)
+  }
+}
+
+@_silgen_name("fixture_c_routine")
+func cRoutine(_ value: UInt64) -> UInt64
+
+@_semantics("tarwin.context.sleepable")
+public func sleeps() {}
+
+@_semantics("tarwin.context.any")
+public func leaf(_ value: Int) -> Int { value &+ 1 }
+
+/// Everything `@AnyContext` code may do.
+@_semantics("tarwin.context.any")
+public func keepsTheProfile<L: Lock>(_ spin: inout Spin, _ lock: inout L, _ body: () -> Void) -> Int
+{
+  spin.lock()
+  lock.lock()
+  body()
+  defer { _ = leaf(1) }
+  let flags = KernelAllocationContext.anyContext
+  return spin.withLock { word in
+    word &+= UInt64(flags.rawValue)
+    return leaf(3)
+  }
+}
+
+/// `@Sleepable` code may do all of it and block as well.
+public func sleepableCaller(_ spin: inout Spin, _ flags: KernelAllocationContext) -> Bool {
+  sleeps()
+  spin.lockSleeping()
+  var other = Spin()
+  _ = keepsTheProfile(&spin, &other) { _ = leaf(2) }
+  switch flags {
+  case .sleepable: return true
+  case .anyContext: return KernelAllocationContext.sleepable == flags
+  }
+}
+
+@_semantics("tarwin.context.any")
+@_semantics("tarwin.recursion.bound.8")
+public func bounded(_ depth: Int) -> Int { depth >= 7 ? 0 : bounded(depth &+ 1) }
+
+@_semantics("tarwin.floatingpoint")
+public func scaled(_ value: Int) -> Double { Double(value) * 0.5 }
+
+#if DIRECT_CALL
+  @_semantics("tarwin.context.any")
+  public func breaksDirect() { sleeps() }
+#endif
+
+#if CLOSURE_CALL
+  @_semantics("tarwin.context.any")
+  public func breaksInClosure(_ spin: inout Spin) { spin.withLock { _ in sleeps() } }
+#endif
+
+#if PASSED_CLOSURE
+  // The caller may block; the closure it hands to `@AnyContext` code may not.
+  public func breaksPassedClosure(_ spin: inout Spin) { spin.withLock { _ in sleeps() } }
+#endif
+
+#if SLEEPING_FLAGS
+  @_semantics("tarwin.context.any")
+  public func breaksFlags() -> KernelAllocationContext { .sleepable }
+#endif
+
+#if REQUIREMENT
+  @_semantics("tarwin.context.any")
+  public func breaksRequirement<L: Lock>(_ lock: inout L) { lock.lockSleeping() }
+#endif
+
+#if FUNCTION_VALUE
+  public struct Hook {
+    public var run: () -> Void
+  }
+  @_semantics("tarwin.context.any")
+  public func breaksFunctionValue(_ hook: Hook) { hook.run() }
+#endif
+
+#if C_SYMBOL
+  @_semantics("tarwin.context.any")
+  public func callsC() -> UInt64 { cRoutine(1) }
+#endif
+
+#if FLOATING_POINT
+  @_semantics("tarwin.context.any")
+  public func breaksFloatingPoint(_ value: Int) -> Double { Double(value) }
+#endif
+
+#if RECURSION
+  public func unbounded(_ depth: Int) -> Int { depth == 0 ? 0 : unbounded(depth &- 1) }
+#endif
+
+#if MUTUAL_RECURSION
+  @_semantics("tarwin.recursion.bound.4")
+  public func ping(_ depth: Int) -> Int { depth == 0 ? 0 : pong(depth &- 1) }
+  @_semantics("tarwin.recursion.bound.4")
+  public func pong(_ depth: Int) -> Int { depth == 0 ? 0 : ping(depth &- 1) }
+#endif
+
+// Invariant: `pointer` is the caller's to vouch for, as this `@unsafe`
+// function's contract says.
+@unsafe public func stated(_ pointer: UnsafePointer<UInt8>) -> UInt8 {
+  unsafe pointer.pointee
+}

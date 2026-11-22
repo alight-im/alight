@@ -8,6 +8,7 @@ public struct PerCPUVariableOffset<Element>: Sendable {
   public let byteStride: Int
   public let byteAlignment: Int
 
+  @_semantics("tarwin.context.any")
   fileprivate init?(byteOffset: Int, byteStride: Int, byteAlignment: Int) {
     guard byteOffset >= 0, byteStride > 0, byteAlignment > 0,
       byteAlignment & (byteAlignment - 1) == 0, byteOffset % byteAlignment == 0
@@ -21,6 +22,11 @@ public struct PerCPUVariableOffset<Element>: Sendable {
   /// validated. The caller owns interrupt/migration exclusion and block
   /// lifetime; the type performs the exact alignment, overflow and layout
   /// bounds proof that can be checked locally.
+  // Invariant: The address is the caller-vouched block base plus an offset the
+  // section layout was checked to contain, checked here for overflow and
+  // alignment; forming the pointer dereferences nothing, and the caller of this
+  // `@unsafe` function owns the block's lifetime.
+  @_semantics("tarwin.context.any")
   @unsafe public func slot(
     inBlockBase blockBase: UInt64, section: PerCPUSectionLayout
   ) -> UnsafeMutablePointer<Element>? {
@@ -30,7 +36,7 @@ public struct PerCPUVariableOffset<Element>: Sendable {
     let (address, overflow) = blockBase.addingReportingOverflow(UInt64(byteOffset))
     guard !overflow, address % UInt64(byteAlignment) == 0, address <= UInt64(UInt.max)
     else { return nil }
-    return UnsafeMutablePointer<Element>(bitPattern: UInt(address))
+    return unsafe UnsafeMutablePointer<Element>(bitPattern: UInt(address))
   }
 }
 
@@ -42,6 +48,7 @@ public struct PerCPUSectionLayout: Sendable {
   public private(set) var size: Int
   public private(set) var alignment: Int
 
+  @_semantics("tarwin.context.any")
   public init() {
     size = 0
     alignment = 1
@@ -50,6 +57,7 @@ public struct PerCPUSectionLayout: Sendable {
   /// Append one variable in linker-section order. Zero-stride types are
   /// rejected because a per-CPU global must name distinct storage in every
   /// CPU block rather than an overlay invented by the type system.
+  @_semantics("tarwin.context.any")
   public mutating func place<Element>(
     _ type: Element.Type = Element.self
   ) -> PerCPUVariableOffset<Element>? {
@@ -70,12 +78,14 @@ public struct PerCPUSectionLayout: Sendable {
   /// Bytes from one CPU block base to the next. Every block is aligned to the
   /// section's maximum variable alignment, so the replicated layout has the
   /// same meaning on every CPU.
+  @_semantics("tarwin.context.any")
   public var blockStride: Int? {
     let mask = alignment - 1
     guard alignment > 0, alignment & mask == 0, size > 0, size <= Int.max - mask else { return nil }
     return (size + mask) & ~mask
   }
 
+  @_semantics("tarwin.context.any")
   public func contains<Element>(offset: PerCPUVariableOffset<Element>) -> Bool {
     offset.byteStride == MemoryLayout<Element>.stride
       && offset.byteAlignment == MemoryLayout<Element>.alignment
@@ -86,6 +96,7 @@ public struct PerCPUSectionLayout: Sendable {
   }
 
   /// Validate one replicated block base.
+  @_semantics("tarwin.context.any")
   public func validBlockBase(_ address: UInt64) -> Bool {
     address != 0 && alignment > 0 && address % UInt64(alignment) == 0
   }
@@ -93,9 +104,11 @@ public struct PerCPUSectionLayout: Sendable {
   /// Compute the base of one CPU's replicated block from a contiguous array of
   /// blocks. CPU enumeration supplies the logical index; this arithmetic only
   /// proves overflow-free layout, not that the CPU exists.
+  @_semantics("tarwin.context.any")
   public func blockBase(forCPU cpu: Int, firstBlock: UInt64) -> UInt64? {
     guard cpu >= 0, let stride = blockStride, validBlockBase(firstBlock) else { return nil }
-    let (byteDistance, multiplyOverflow) = UInt64(cpu).multipliedReportingOverflow(by: UInt64(stride))
+    let (byteDistance, multiplyOverflow) = UInt64(cpu).multipliedReportingOverflow(
+      by: UInt64(stride))
     guard !multiplyOverflow else { return nil }
     let (base, addOverflow) = firstBlock.addingReportingOverflow(byteDistance)
     guard !addOverflow, validBlockBase(base) else { return nil }
