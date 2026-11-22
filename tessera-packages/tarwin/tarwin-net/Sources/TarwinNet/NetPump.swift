@@ -363,9 +363,6 @@ public final class NetPump {
   /// Connections the table holds, in any state.
   public var connectionCount: Int { table.count }
 
-  /// The multipath session a connection is a subflow of.
-  public func session(of id: UInt64) -> UInt64? { connectionSession[id]?.session }
-
   /// Remove and discard a connection: pacing state and timer die with it.
   public func remove(_ id: UInt64) {
     if let binding = connectionSession[id] {
@@ -1367,13 +1364,16 @@ public final class NetPump {
   /// `canPromoteListener` is asked with the pump listener id a completed
   /// handshake belongs to: false leaves the handshake unfinished, so the
   /// owner of the accept queue can bound it per listener.
+  /// `listenerFilter` is the endpoint filter of the listener that matched
+  /// the segment: false consumes the segment as though it never arrived.
   @discardableResult
   public func inputListening(
     _ segment: TcpSegment, path: TcpPath, interface: UInt64, epoch: UInt64, at now: UInt64,
     permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
     initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
     canPromoteListener: ((UInt64) -> Bool)? = nil,
-    accept: (UInt64, UInt64) -> Void, publish: (NetEgress) -> Bool
+    accept: (UInt64, UInt64) -> Void, publish: (NetEgress) -> Bool,
+    listenerFilter: ((UInt64) -> Bool)? = nil
   ) -> Bool {
     // Token uniqueness queries hit the independently class-boxed multiset:
     // no snapshot, no scan, and no re-entry into the listener being mutated.
@@ -1385,9 +1385,20 @@ public final class NetPump {
         continue
       }
       let nextListener = listenerNext[id]
+      // The listener asks `permit` only for a segment it matched, so the
+      // endpoint filter sees exactly the packets this listener would take.
+      var filtered = false
       let result = box.listener.input(
         segment, path: path, interface: interface, epoch: epoch, at: now,
-        permit: permit, initial: { initialForPath?(path) ?? initial() },
+        permit: { candidate in
+          guard permit(candidate) else { return false }
+          if let listenerFilter, !listenerFilter(id) {
+            filtered = true
+            return false
+          }
+          return true
+        },
+        initial: { initialForPath?(path) ?? initial() },
         canPromote: { canPromote() && (canPromoteListener?(id) ?? true) },
         emit: { p, bytes in
           self.emitPacket(id, now, self.flow(of: p), false, bytes, publish)
@@ -1399,6 +1410,9 @@ public final class NetPump {
       rearmListener(id)
       switch consume result {
       case .ignored:
+        // A filtered segment was delivered and dropped: no other listener
+        // sees it and the caller sends no reset.
+        if filtered { return true }
         listenerCursor = nextListener
         continue
       case .pending:
@@ -1619,7 +1633,8 @@ public final class NetPump {
   public func inputDatagram(
     _ ip: [UInt8], interface: UInt32, epoch: UInt64, at now: UInt64,
     permit: (UInt64, UInt32, [UInt8]) -> Bool, looped: Bool = false,
-    checksumValidated: Bool = false
+    checksumValidated: Bool = false,
+    endpointFilter: ((EndpointDelivery, [UInt8]) -> Bool)? = nil
   ) -> DatagramAdmission {
     // Multicast/broadcast destinations replicate: every matching mailbox
     // gets its own copy (one receive queue per endpoint, never shared
@@ -1635,9 +1650,21 @@ public final class NetPump {
     var best: DatagramAdmission = .ignored
     for koid in udpMailboxCandidates(family: datagram.family, port: datagram.destinationPort) {
       guard let mailbox = mailboxes[koid] else { continue }
-      let result = mailbox.inputAccepted(
-        ip, datagram: datagram, interface: interface, epoch: epoch, at: now,
-        permit: permit, looped: looped)
+      let result: DatagramAdmission
+      if let endpointFilter {
+        // The mailbox asks only for a datagram its binding matched; a
+        // filtered datagram ends as `.denied`, so it is consumed without a
+        // port-unreachable and without reaching another mailbox's queue.
+        result = mailbox.inputAccepted(
+          ip, datagram: datagram, interface: interface, epoch: epoch, at: now,
+          permit: { process, interface, bytes in
+            permit(process, interface, bytes) && endpointFilter(.datagram(koid), bytes)
+          }, looped: looped)
+      } else {
+        result = mailbox.inputAccepted(
+          ip, datagram: datagram, interface: interface, epoch: epoch, at: now,
+          permit: permit, looped: looped)
+      }
       if result != .ignored {
         signalObjects.insert(.datagram(koid))
         if !replicating { return result }
@@ -1788,7 +1815,8 @@ public final class NetPump {
   @discardableResult
   public func inputDatagramTrain(
     _ packet: [UInt8], segmentSize: Int, interface: UInt32, epoch: UInt64, at now: UInt64,
-    permit: (UInt64, UInt32, [UInt8]) -> Bool
+    permit: (UInt64, UInt32, [UInt8]) -> Bool,
+    endpointFilter: ((EndpointDelivery, [UInt8]) -> Bool)? = nil
   ) -> TrainInput {
     guard segmentSize > 0, packet.count >= 28 else { return .invalid }
     let v4 = packet[0] == 0x45
@@ -1817,7 +1845,9 @@ public final class NetPump {
       guard n == segmentSize || offset + n == total else { return .invalid }
       let slice = Array(packet[payloadStart + offset..<payloadStart + offset + n])
       guard case .packet(let datagram) = udpOutput(route, slice) else { return .invalid }
-      _ = inputDatagram(datagram, interface: interface, epoch: epoch, at: now, permit: permit)
+      _ = inputDatagram(
+        datagram, interface: interface, epoch: epoch, at: now, permit: permit,
+        endpointFilter: endpointFilter)
       count += 1
       offset += n
     }
@@ -1863,6 +1893,9 @@ public final class NetPump {
     case fragmentBuffered
     /// A valid fragment dropped because the bounded cache is full.
     case reassemblyFull
+    /// A segment for a connection that the connection's endpoint filter
+    /// dropped on delivery.
+    case endpointFiltered
   }
 
   /// Join a multicast group on a mailbox: endpoint state first, then the
@@ -2307,7 +2340,8 @@ public final class NetPump {
     accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
     publish: (NetEgress) -> Bool,
     icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)? = nil,
-    inputFilter: ([UInt8]) -> Bool = { _ in true }
+    inputFilter: ([UInt8]) -> Bool = { _ in true },
+    endpointFilter: ((EndpointDelivery, [UInt8]) -> Bool)? = nil
   ) -> Int {
     var count = 0
     while !loopbackQueue.isEmpty {
@@ -2324,7 +2358,7 @@ public final class NetPump {
         permit: permit, initial: initial, initialForPath: initialForPath,
         canPromote: canPromote, canPromoteListener: canPromoteListener, accept: accept,
         datagramPermit: datagramPermit, publish: publish, looped: true,
-        icmp6ErrorSource: icmp6ErrorSource)
+        icmp6ErrorSource: icmp6ErrorSource, endpointFilter: endpointFilter)
       count += 1
     }
     return count
@@ -2501,7 +2535,8 @@ public final class NetPump {
   /// and never changes the packet's protocol-demux disposition.
   private func inputRawEndpoints(
     _ packet: [UInt8], interface: UInt32, epoch: UInt64, at now: UInt64,
-    permit: (UInt64, UInt32, [UInt8]) -> Bool
+    permit: (UInt64, UInt32, [UInt8]) -> Bool,
+    endpointFilter: ((EndpointDelivery, [UInt8]) -> Bool)? = nil
   ) {
     guard !rawDemuxIndex.isEmpty, let view = ipPayloadView(packet) else { return }
     forEachRawCandidate(
@@ -2521,6 +2556,7 @@ public final class NetPump {
       guard protocolMatches else { return }
       guard Self.wildcard(mailbox.local) || mailbox.local == view.destination else { return }
       guard permit(mailbox.process, interface, packet) else { return }
+      if let endpointFilter, !endpointFilter(.raw(koid), packet) { return }
       var payload = Array(packet[view.header..<view.end])
       if mailbox.kind == .icmp {
         guard icmpChecksumValid(payload[...], v6: view.family == .v6,
@@ -2552,7 +2588,8 @@ public final class NetPump {
     canPromoteListener: ((UInt64) -> Bool)? = nil,
     accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
     publish: (NetEgress) -> Bool, looped: Bool = false, checksumValidated: Bool = false,
-    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)? = nil
+    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)? = nil,
+    endpointFilter: ((EndpointDelivery, [UInt8]) -> Bool)? = nil
   ) -> WireInput {
     var packet = packet
     switch reassembler.input(packet, at: now) {
@@ -2601,11 +2638,24 @@ public final class NetPump {
         return .unsupported
       }
     }
-    inputRawEndpoints(packet, interface: interface, epoch: epoch, at: now, permit: datagramPermit)
+    inputRawEndpoints(
+      packet, interface: interface, epoch: epoch, at: now, permit: datagramPermit,
+      endpointFilter: endpointFilter)
     switch proto {
     case 6:
       guard let segment = tcpSegment(packet, checksumValidated: checksumValidated)
       else { return .malformed }
+      if let endpointFilter,
+        let id = table.find(
+          TcpTuple(
+            local: segment.destination, remote: segment.source,
+            localPort: segment.destinationPort, remotePort: segment.sourcePort)),
+        !endpointFilter(.connection(id, session: connectionSession[id]?.session), packet)
+      {
+        // Dropped on delivery: the connection never sees the segment, so
+        // the peer's retransmission is what recovers it.
+        return .endpointFiltered
+      }
       if input(segment, at: now, admit: permit) {
         // Owed ACKs — the handshake-completing one above all — are offered
         // in this same pass. Immediate obligations have no timer of their
@@ -2629,7 +2679,8 @@ public final class NetPump {
         segment, path: path, interface: UInt64(interface), epoch: epoch, at: now,
         permit: permit, initial: initial, initialForPath: initialForPath,
         canPromote: canPromote, canPromoteListener: canPromoteListener, accept: accept,
-        publish: publish)
+        publish: publish,
+        listenerFilter: endpointFilter.map { filter in { filter(.listener($0), packet) } })
       if listening { return .listener }
       // No connection, no listener: RFC 793 §3.4 reset, paced like all
       // egress. tcpResetPacket itself declines resets in response to resets.
@@ -2651,7 +2702,7 @@ public final class NetPump {
       // reaches the decoder rather than bypassing any structural check.
       let admission = inputDatagram(
         packet, interface: interface, epoch: epoch, at: now, permit: datagramPermit, looped: looped,
-        checksumValidated: checksumValidated)
+        checksumValidated: checksumValidated, endpointFilter: endpointFilter)
       // A valid datagram nothing claimed gets a port-unreachable, rate
       // limited, when the UDP header itself decodes. Anything malformed
       // drops silently as the wire requires.

@@ -685,6 +685,11 @@ The goals are measured by section 34.2; see §34.
   **Gap:** no booted kernel image constructs it yet; the scheduler, block
   and file sites are adapted, the system-call, page-fault, interrupt,
   network, fence and audit paths do not call their report functions.
+- Network hook seams: `tarwin-net/Sources/TarwinNet/PacketFilter.swift`
+  (packet filter, NET-026) and `EndpointFilter.swift` (endpoint filter,
+  NET-034) take the handlers a `ProbeHookPoint` supplies; the composition
+  that registers the points and passes `filterPacket`/`filterEndpoint` as
+  those handlers is not built yet.
 - **Gap:** `tarwin-net`, `tarwin-syscall` and `tarwin-object` register no
   `ProbeHookPoint`, so §27.3's other hook types do not fire in a kernel
   path.
