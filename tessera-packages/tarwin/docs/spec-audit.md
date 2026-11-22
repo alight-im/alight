@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2484** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2494** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -20,7 +20,7 @@ were re-read clause by clause at 2456, and the change of 2456 was folded
 into sections 19 and 26; section 25 was re-read by entitlement at 2461;
 sections 2 and 3 and Appendix A were re-read at 2462, sections 32, 33 and 35 row by
 row at 2464, section 31 at 2465, the change of 2466 was folded into
-section 30, the package layering of section 36.1 was rechecked at 2471, the change of 2467 was folded into section 19, that of 2475 into sections 30 and 34, that of 2474 into section 18, section 9 was re-read clause by clause at 2481, the aarch64 kernel image was rebuilt at 2483, and the change of
+section 30, the package layering of section 36.1 was rechecked at 2471, the change of 2467 was folded into section 19, that of 2475 into sections 30 and 34, that of 2474 into section 18, section 9 was re-read clause by clause at 2481, the aarch64 kernel image was rebuilt at 2483, the change of 2487 was folded into section 30 and that of 2486 into section 10, and the change of
 2460 was folded into section 18). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -474,6 +474,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   dedicated CPU's pass and Power-policy admission
   `tarwin-ipc/Sources/TarwinIPCObservers/RingPolling.swift:71`, which ports
   a CPU polls `tarwin-ipc/Sources/TarwinIPC/RingPollDirectory.swift:108`.
+  At 2486 (IP-055) a submission record can carry any asynchronous system
+  call, not only the core object set: opcode namespace one holds the
+  train's call number (`tarwin-ipc/Sources/TarwinIPC/PortSubmissions.swift:74`,
+  `:267`) and the ring's work hands it to
+  `PortRingAsyncCallBackend.submitCall`
+  (`tarwin-ipc/Sources/TarwinIPCObservers/RingExecution.swift:76`).
+  **Gap (§10.5 rule 2, "LibTessera writes operations (I/O, timers, waits,
+  channel operations) to the submission ring"):** nothing conforms to
+  `PortRingAsyncCallBackend` or `PortRingBackend` outside
+  `tarwin-ipc/tests/TarwinIPCTests/RingExecutionTests.swift`, so no I/O
+  call of another package is submitted through a ring yet.
 - On a target: `tarwin-syscall/tests/UserTrapProbe/run.sh` enters an
   unprivileged process under QEMU on aarch64, x64 and rv64; its system
   calls reach the trap decoders, `dispatchCall`, `UserCopy` and five
@@ -1712,12 +1723,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - At 2475: **Gap** (§30.2 rule 1, the chipset watchdog). A firmware
   WDAT whose timer period times its maximum count, in nanoseconds, does
   not fit 64 bits is accepted by `ChipsetWatchdog.make`
-  (`tarwin-panic/Sources/TarwinPanic/ChipsetWatchdog.swift:87`; the check
-  at `:110` is only that both are nonzero), and
-  `maximumTimeoutNanoseconds` (`:228`) then multiplies them with trapping
-  arithmetic; `WatchdogServicer` reads it (`Watchdog.swift:82`). Found by
+  (`tarwin-panic/Sources/TarwinPanic/ChipsetWatchdog.swift:105`; the check
+  at `:132` is only that both are nonzero), and
+  `maximumTimeoutNanoseconds` (`:258`) then multiplies them with trapping
+  arithmetic; `WatchdogServicer` reads it (`Watchdog.swift:90`). Lines
+  and finding rechecked at 2493. Found by
   the `panic` target of `conformance/fuzz` (its README, "Open findings")
   and confirmed here by reading the three lines.
+- At 2487: `TarwinPanicEntry`
+  (`tarwin-panic/Sources/TarwinPanicEntry/PanicEntry.swift`) is the one
+  panic instance meant for a kernel image: it defines
+  `tarwin_stack_check_failed` (`:328`) and `tarwin_panic_stop` (`:344`)
+  over `PanicCoordinator` and reaches the machine through
+  `tarwin_panic_platform_*` symbols "which the kernel composition
+  defines". **Gap:** the composition does not: no source outside
+  `tarwin-panic` defines a `tarwin_panic_platform_*` symbol,
+  `build-kernel.sh` compiles neither `TarwinPanic` nor `TarwinPanicEntry`,
+  and the linked kernel's stack-check failure is still its own
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Bootstrap.swift:254`).
+  The first gap of this section stands.
 - At 2466: the hosted machine resets (`reset(_:)`,
   `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/Reset.swift:148`,
   AH-019); a `HostedResetDomain` (`:37`) keeps a reserved memory region
