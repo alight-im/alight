@@ -7,9 +7,9 @@ import KCore
 /// this value; the architecture/translation owner presents it when merging
 /// base translations into one large translation.
 public struct LargePagePromotionProof: Equatable, Sendable {
-  let base: UInt64
-  let kind: LargePageKind
-  let size: UInt64
+  public let base: UInt64
+  public let kind: LargePageKind
+  public let size: UInt64
 
   init(base: UInt64, kind: LargePageKind, size: UInt64) {
     self.base = base

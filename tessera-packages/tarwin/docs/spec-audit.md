@@ -684,6 +684,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   aligned and consecutive (`MemoryObject.swift` "Ordinary frame pool",
   `PageFaultEntry.swift` `largePagePlacement`, MM-188). Covered by
   `faultsIntoAFragmentedPoolStillCompleteALargePage` on all three ISAs.
+- The seven Memory suite keys (`memory.cow`, `.file`, `.compression-swap`,
+  `.purge-jetsam`, `.large-pages`, `.tags`, `.sva`) run on the aarch64, x64
+  and rv64 QEMU machines (`conformance/check-memory-guest.sh`).
+  `conformance/guest/Sources/GuestCases/Memory.swift` drives the
+  memory-object space operation by operation; `MemoryFaultEntry.swift`
+  drives the same keys through an address space, `handlePageFault`, the
+  reclamation step and the device page-request path at each instruction
+  set's page size. They call the package on the machine without address
+  translation, so they are not evidence for the installed translation, the
+  hardware tag fault or an IOMMU.
 - Gap: no architecture trap handler decodes its syndrome into `PageFault`
   and calls that entry, or the stack diagnosis, in a running kernel.
 - Re-read at 2443, clause by clause. Present in `tarwin-mm/Sources/TarwinMM`:
