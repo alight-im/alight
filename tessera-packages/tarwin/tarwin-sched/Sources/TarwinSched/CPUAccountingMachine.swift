@@ -74,6 +74,10 @@ public struct CPUAccountingMachine<
     machine.enterIdle()
   }
 
+  public mutating func schedulerEvent(_ event: SchedulerEvent) {
+    machine.schedulerEvent(event)
+  }
+
   public mutating func enterIdle(state: Int?) {
     machine.enterIdle(state: state)
   }

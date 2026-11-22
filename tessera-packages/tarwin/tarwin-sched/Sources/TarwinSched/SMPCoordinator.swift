@@ -691,7 +691,8 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     guard cpus[destination].heart.pointee.importMigration(
       migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb,
       entitled: entitled,
-      clusterCapacityPpb: ledger.capacityPpb(of: cpus[destination].cluster) ?? 0) != nil
+      clusterCapacityPpb: ledger.capacityPpb(of: cpus[destination].cluster) ?? 0,
+      arrivingFrom: cpus[source].heart.pointee.cpuIdentity) != nil
     else {
       _ = cpus[source].heart.pointee.importMigration(
         migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb,
@@ -800,7 +801,8 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     guard let transition = cpus[destination].heart.pointee.importMigration(
       migration, now: now, jobUsedPpb: placement.jobUsedPpb,
       jobLimitPpb: placement.jobLimitPpb, entitled: placement.entitled,
-      clusterCapacityPpb: destinationCapacity)
+      clusterCapacityPpb: destinationCapacity,
+      arrivingFrom: cpus[source].heart.pointee.cpuIdentity)
     else {
       _ = cpus[source].heart.pointee.importMigration(
         migration, now: now, jobUsedPpb: placement.jobUsedPpb,

@@ -405,10 +405,14 @@ The goals are measured by section 34.2; see §34.
   (`ProbeHookPoint.hit`, `filterPacket`, `filterEndpoint`, `ProbeHookDirectory`),
   typed contexts `HookContext.swift`; §27.4 rule 3 publish and drain through a
   point `HookAttach.swift`.
-- **Gap:** the hook-site interface exists but no kernel package calls it yet.
-  `tarwin-sched`, `tarwin-net`, `tarwin-block`, `tarwin-syscall`,
-  `tarwin-object` and `trfs` register no `ProbeHookPoint`, so none of §27.3's
-  hook types fires in a kernel path.
+- Scheduler events: `tarwin-sched` raises every committed switch, wake-up
+  and migration through `SchedulerMachine.schedulerEvent`
+  (`tarwin-sched/Sources/TarwinSched/SchedulerEvents.swift:11`, TS-100); the
+  cases map one-to-one onto `ProbeSchedulerEvent`. No kernel composition
+  forwards them to a `ProbeHookPoint` or the `tarwin-trace` rings yet.
+- **Gap:** `tarwin-net`, `tarwin-block`, `tarwin-syscall`, `tarwin-object`
+  and `trfs` register no `ProbeHookPoint`, so §27.3's other hook types do not
+  fire in a kernel path.
 
 ### §28 Observability and debugging — Partial
 
