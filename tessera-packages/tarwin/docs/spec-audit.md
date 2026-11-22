@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2464** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2465** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -19,7 +19,7 @@ sections 29 and 30; section 6 was re-cited at 2453; sections 7, 23 and 24
 were re-read clause by clause at 2456, and the change of 2456 was folded
 into sections 19 and 26; section 25 was re-read by entitlement at 2461;
 sections 2 and 3 and Appendix A were re-read at 2462, sections 32, 33 and 35 row by
-row at 2464, and the change of
+row at 2464, section 31 at 2465, and the change of
 2460 was folded into section 18). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -1548,9 +1548,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-syscall/tests/UserTrapProbe`, see §10). Rows whose kernel
   mechanism is a system service ("The System channel", "Grants and
   presence", "Namespace" service side) have the client methods only; the
-  Launcher, Namespace and Presence services do not exist. To verify, row by
-  row: that each method's call has a kernel provider rather than only a
-  decoder (`Stream` objects and `GpuDevice` in particular).
+  Launcher, Namespace and Presence services do not exist.
+- Read at 2465. "Device streams": the provider is `StreamCalls`
+  (`tarwin-syscall/providers/Sources/TarwinKernelCalls/StreamCalls.swift:45`)
+  over a `StreamContext` protocol (`:28`). **Gap:** nothing conforms to
+  `StreamContext` outside tests, so no kernel `Stream` object or
+  kernel-mediated ring stands behind the calls. "GPU": the specification
+  was corrected (TW-031). The row named a `GpuDevice` object that
+  LibTessera's section 17 ("LibTessera has none"), §9.1's type table and
+  §22 do not have; `libtessera/Sources/LibTesseraNative` rightly has no
+  GPU or fence method (only the object-type code, `Types.swift:94`), and
+  the kernel side is `tarwin-gpu` (see §22).
 - At 2436: `Thread.spawn` is composed in the library from `Memory.reserve`,
   `Memory.create`, two fixed maps and the train-private `Thread.create` and
   `Thread.start` (`libtessera/Sources/LibTesseraNative/ThreadCreation.swift`,
@@ -1805,6 +1813,7 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
 | 2443 | §30.1, §35, Appendix B | A kernel stack-protector failure panics with `TARWIN-P0003` (TW-028); neither section named its code |
 | 2461 | §21.3 rule 1, §25.4, Appendix B | `tessera.network.raw` (raw and ICMP endpoints, system images only) added to the endpoint rule and to the list of kernel-enforced entitlements (TW-029); LibTessera named it and `tarwin-net` enforced it (EX-114), but the "complete list" did not have it |
 | 2462 | Appendix A.2, Appendix B | Image region `2^32` to `2^43`, heap spans, stacks and mappings `2^43` to `2^46` (TW-030); the region to `2^40` could not hold the 28 bits of image entropy of §13.9 at either page size |
+| 2465 | §31, Appendix B | The row "GPU and fences" no longer names a `GpuDevice` object; it states that LibTessera has no GPU or fence type and that Tarwin's part is section 22 (TW-031) |
 | 2173 | §8.1, §8.2, §8.4, §14.1, §14.2 | Replaced terms of the superseded TIR kernel profile (`no_fp_regs`, `nounwind`, `percpu` attribute, `std`, `heap.alloc.*`, `typeid`) with their Embedded Swift meaning (TW-023) |
 
 ## Open questions about the specification
