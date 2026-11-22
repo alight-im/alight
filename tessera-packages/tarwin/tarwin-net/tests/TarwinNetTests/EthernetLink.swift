@@ -37,7 +37,7 @@ final class EthernetLinkTests: XCTestCase {
   }
 
   /// A minimal IPv4 packet: the link only reads the fixed header.
-  private func packet4(from source: [UInt8], to destination: [UInt8], payload: [UInt8] = [1, 2, 3])
+  private func packet4(from source: [UInt8], to destination: [UInt8], payload: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 8])
     -> [UInt8]
   {
     let total = 20 + payload.count
@@ -139,6 +139,16 @@ final class EthernetLinkTests: XCTestCase {
     XCTAssertEqual(a.held, 0)
     XCTAssertEqual(a.takeUnreachable(), [b4])
     XCTAssertEqual(a.takeUnreachable(), [])
+    // The sender hears what a router would have told it: an unreachable
+    // quoting the packet it sent.
+    let errors = a.takeErrors()
+    XCTAssertEqual(errors.count, 1)
+    let parsed = icmpError(Array(errors[0][20...]), v6: false)?.error
+    XCTAssertEqual(parsed?.kind, .hostUnreachable)
+    XCTAssertEqual(parsed?.originalSource, a4)
+    XCTAssertEqual(parsed?.originalDestination, b4)
+    XCTAssertEqual(Array(errors[0][16..<20]), a4)
+    XCTAssertEqual(a.takeErrors(), [])
     XCTAssertGreaterThan(probes, 1)
   }
 
@@ -148,6 +158,9 @@ final class EthernetLinkTests: XCTestCase {
     let remote = packet4(from: a4, to: [192, 0, 2, 9])
     XCTAssertEqual(
       a.output(remote, at: 0) { wire.toB.append($0); return true }, .unreachable(.noRoute))
+    XCTAssertEqual(
+      a.takeErrors().first.flatMap { icmpError(Array($0[20...]), v6: false)?.error.kind },
+      .networkUnreachable)
     XCTAssertTrue(a.setGateway(family: .v4, b4))
     XCTAssertEqual(a.output(remote, at: 0) { wire.toB.append($0); return true }, .queued)
     wire.settle(a, b, at: 1)
