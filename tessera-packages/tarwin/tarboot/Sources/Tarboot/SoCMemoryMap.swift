@@ -481,3 +481,42 @@ public func writeSoCMemoryMap<S: ByteSource>(
     cuts: cuts,
     output: output)
 }
+
+/// The normalized physical inventory of a device tree: `banks` sorted and
+/// merged, `reservations` sorted, merged and rounded outward to `pageSize`.
+public struct SoCMemoryInventory: Equatable, Sendable {
+  public let bankCount: Int
+  public let reservationCount: Int
+}
+
+/// Discover the memory banks and static reservations of an immutable
+/// flattened device tree into caller-owned storage, in the normalized form
+/// `SoCBootMemoryLayout`, `chooseSoCPhysicalPlacement` and
+/// `writeSoCMemoryMap` require. The whole tree is validated first; the
+/// storage capacities bound the inventory. Nil means the tree is malformed,
+/// names no memory or does not fit, and the storage contents are then
+/// meaningless.
+public func discoverSoCMemoryInventory<S: ByteSource>(
+  deviceTree tree: S,
+  pageSize: UInt64,
+  banks: UnsafeMutableBufferPointer<SoCMemorySpan>,
+  reservations: UnsafeMutableBufferPointer<SoCMemorySpan>
+) -> SoCMemoryInventory? {
+  guard tree.byteCount() > 0, isPowerOfTwo(pageSize), pageSize >= 4096 else { return nil }
+  var sink = FixedSoCBankSink(banks: banks, reservations: reservations)
+  guard stageMemoryBanks(tree, sink: &sink), sink.bankCount > 0,
+    let bankCount = normalizeBanks(banks, count: sink.bankCount)
+  else { return nil }
+  for index in 0..<sink.reservationCount {
+    let span = reservations[index]
+    guard validSpan(span) else { return nil }
+    let base = alignDown(span.base, alignment: pageSize)
+    guard let end = alignUp(spanEnd(span), alignment: pageSize),
+      validExtent(base, length: end - base)
+    else { return nil }
+    reservations[index] = SoCMemorySpan(base: base, length: end - base)
+  }
+  guard let reservationCount = normalizeReservations(reservations, count: sink.reservationCount)
+  else { return nil }
+  return SoCMemoryInventory(bankCount: bankCount, reservationCount: reservationCount)
+}

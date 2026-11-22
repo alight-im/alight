@@ -133,16 +133,24 @@ private func bootInputScratchDisjoint(
   return !inputRange.overlaps(outputRange)
 }
 
-private func bootSignatureScratchDisjoint(_ workspace: BootSignatureAuthenticationWorkspace) -> Bool {
-  // Every output and work buffer must be pairwise disjoint: certificate
-  // decodes, subject copies, chain-validation work and ML-DSA work overlap in
-  // time, so any aliasing pair could rewrite evidence already validated.
-  let buffers = [
+/// The eight output and work buffers of a workspace, held inline: the boot
+/// half never allocates, so this is not an array.
+private func bootSignatureScratchBuffers(
+  _ workspace: BootSignatureAuthenticationWorkspace
+) -> InlineArray<8, UnsafeMutableRawBufferPointer> {
+  [
     workspace.ed25519LeafCertificate, workspace.mldsa65LeafCertificate,
     workspace.rootCertificate, workspace.ed25519LeafSubject,
     workspace.mldsa65LeafSubject, workspace.chainWorkA, workspace.chainWorkB,
     UnsafeMutableRawBufferPointer(workspace.mldsaWork),
   ]
+}
+
+private func bootSignatureScratchDisjoint(_ workspace: BootSignatureAuthenticationWorkspace) -> Bool {
+  // Every output and work buffer must be pairwise disjoint: certificate
+  // decodes, subject copies, chain-validation work and ML-DSA work overlap in
+  // time, so any aliasing pair could rewrite evidence already validated.
+  let buffers = bootSignatureScratchBuffers(workspace)
   for left in 0..<buffers.count {
     for right in (left + 1)..<buffers.count {
       if !bootMutableScratchDisjoint(buffers[left], buffers[right]) { return false }
@@ -155,14 +163,10 @@ private func bootSignatureInputsDisjoint(
   message: UnsafeRawBufferPointer, envelope: UnsafeRawBufferPointer,
   workspace: BootSignatureAuthenticationWorkspace
 ) -> Bool {
-  let outputs = [
-    workspace.ed25519LeafCertificate, workspace.mldsa65LeafCertificate,
-    workspace.rootCertificate, workspace.ed25519LeafSubject,
-    workspace.mldsa65LeafSubject, workspace.chainWorkA, workspace.chainWorkB,
-    UnsafeMutableRawBufferPointer(workspace.mldsaWork),
-  ]
-  for output in outputs {
-    guard bootInputScratchDisjoint(message, output), bootInputScratchDisjoint(envelope, output)
+  let outputs = bootSignatureScratchBuffers(workspace)
+  for index in outputs.indices {
+    guard bootInputScratchDisjoint(message, outputs[index]),
+      bootInputScratchDisjoint(envelope, outputs[index])
     else { return false }
   }
   return true
@@ -174,13 +178,8 @@ private func bootTranscriptScratchDisjoint(
   workspace: BootSignatureAuthenticationWorkspace
 ) -> Bool {
   guard bootInputScratchDisjoint(envelope, transcript) else { return false }
-  let outputs = [
-    workspace.ed25519LeafCertificate, workspace.mldsa65LeafCertificate,
-    workspace.rootCertificate, workspace.ed25519LeafSubject,
-    workspace.mldsa65LeafSubject, workspace.chainWorkA, workspace.chainWorkB,
-    UnsafeMutableRawBufferPointer(workspace.mldsaWork),
-  ]
-  for output in outputs where !bootMutableScratchDisjoint(transcript, output) {
+  let outputs = bootSignatureScratchBuffers(workspace)
+  for index in outputs.indices where !bootMutableScratchDisjoint(transcript, outputs[index]) {
     return false
   }
   return true
