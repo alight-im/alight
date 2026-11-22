@@ -45,12 +45,8 @@ final class TvGpuLogTests: XCTestCase {
     let a = triple()
     let otherCategory = triple(7, 12, .info)
     let otherLevel = triple(7, 11, .debug)
-    guard let enable = TvGpuLogListEntry(triple: a, action: .enable),
-      let disable = TvGpuLogListEntry(triple: a, action: .disable)
-    else {
-      XCTFail("valid log rules rejected")
-      return
-    }
+    let enable = TvGpuLogListEntry(triple: a, action: .enable)
+    let disable = TvGpuLogListEntry(triple: a, action: .disable)
     withControl { control in
       XCTAssertTrue(control.registerPoint(0, triple: a))
       XCTAssertTrue(control.registerPoint(1, triple: otherCategory))
@@ -84,32 +80,24 @@ final class TvGpuLogTests: XCTestCase {
 
   func testSamplingIsDeterministicAndResetByControlChanges() {
     let identity = triple(8, 4, .debug)
-    guard let sampled = TvGpuLogListEntry(triple: identity, action: .sample, sampleInterval: 3)
-    else {
-      XCTFail("valid sample rule rejected")
-      return
-    }
+    let sampled = TvGpuLogListEntry(triple: identity, action: .sample)
     XCTAssertNil(TvGpuLogTriple(subsystem: 0, category: 1, level: .info))
     XCTAssertNil(TvGpuLogTriple(subsystem: 1, category: 0, level: .info))
-    XCTAssertNil(TvGpuLogListEntry(triple: identity, action: .sample, sampleInterval: 1))
-    XCTAssertNil(TvGpuLogListEntry(triple: identity, action: .enable, sampleInterval: 2))
 
     withControl { control in
       XCTAssertTrue(control.registerPoint(0, triple: identity))
       XCTAssertTrue(control.setEntry(0, entry: sampled))
-      XCTAssertFalse(control.shouldLog(0))
-      XCTAssertFalse(control.shouldLog(0))
-      XCTAssertTrue(control.shouldLog(0))
-      XCTAssertFalse(control.shouldLog(0))
-      XCTAssertFalse(control.shouldLog(0))
-      XCTAssertTrue(control.shouldLog(0))
+      XCTAssertTrue(control.shouldLog(0), "the first sampled occurrence was filtered")
+      for index in 1..<TvGpuLogSampling.interval {
+        XCTAssertFalse(control.shouldLog(0), "sampled occurrence \(index) was admitted")
+      }
+      XCTAssertTrue(control.shouldLog(0), "the sixty-fifth sampled occurrence was filtered")
 
       XCTAssertTrue(control.setEntry(0, entry: nil))
       XCTAssertTrue(control.isDisabled(0))
       XCTAssertTrue(control.setEntry(0, entry: sampled))
-      XCTAssertFalse(control.shouldLog(0), "the sampling cursor survived a control change")
+      XCTAssertTrue(control.shouldLog(0), "the sampling cursor survived a control change")
       XCTAssertFalse(control.shouldLog(0))
-      XCTAssertTrue(control.shouldLog(0))
     }
   }
 

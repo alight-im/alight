@@ -30,13 +30,13 @@ final class TvGpuLogScaleBenchmarkTests: XCTestCase {
   func testLogAdmissionCostDoesNotGrowWithHistory() {
     guard let enabledTriple = TvGpuLogTriple(subsystem: 1, category: 1, level: .info),
       let sampledTriple = TvGpuLogTriple(subsystem: 1, category: 2, level: .debug),
-      let unmatchedTriple = TvGpuLogTriple(subsystem: 1, category: 3, level: .fault),
-      let enable = TvGpuLogListEntry(triple: enabledTriple, action: .enable),
-      let sample = TvGpuLogListEntry(triple: sampledTriple, action: .sample, sampleInterval: 5)
+      let unmatchedTriple = TvGpuLogTriple(subsystem: 1, category: 3, level: .fault)
     else {
       XCTFail("log benchmark rules rejected")
       return
     }
+    let enable = TvGpuLogListEntry(triple: enabledTriple, action: .enable)
+    let sample = TvGpuLogListEntry(triple: sampledTriple, action: .sample)
     let entries = UnsafeMutableBufferPointer<TvGpuLogEntrySlot>.allocate(capacity: 2)
     let points = UnsafeMutableBufferPointer<TvGpuLogPointSlot>.allocate(capacity: 3)
     let decisions = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 3)
@@ -76,7 +76,9 @@ final class TvGpuLogScaleBenchmarkTests: XCTestCase {
         start = end
       }
     }
-    XCTAssertEqual(admitted, UInt64(iterations + iterations / 5))
+    XCTAssertEqual(
+      admitted,
+      UInt64(iterations + (iterations + Int(TvGpuLogSampling.interval) - 1) / Int(TvGpuLogSampling.interval)))
     checkScale(times, batch: batch, iterations: iterations, "log admission")
   }
 }

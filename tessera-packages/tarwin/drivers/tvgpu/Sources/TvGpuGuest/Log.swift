@@ -2,12 +2,20 @@
 /// they are not a verbosity ordering. A rule for one level never enables or
 /// disables another level.
 public enum TvGpuLogLevel: UInt8, Sendable {
-  case fault = 1
-  case error = 2
-  case warning = 3
-  case info = 4
-  case debug = 5
-  case trace = 6
+  case trace = 0
+  case debug = 1
+  case info = 2
+  case notice = 3
+  case warning = 4
+  case error = 5
+  case fault = 6
+}
+
+/// Deterministic one-in-sixty-four sampling, matching Tarwin's canonical log
+/// policy: the first occurrence of a sampled triple is admitted and the next
+/// sixty-three are filtered. The rate is not control input.
+public enum TvGpuLogSampling {
+  public static let interval: UInt64 = 64
 }
 
 /// The action of one ordered log-list rule. Sampling is an explicit control
@@ -35,27 +43,16 @@ public struct TvGpuLogTriple: Equatable, Sendable {
   }
 }
 
-/// One exact ordered rule. `sampleInterval` is meaningful only for `.sample`:
-/// N admits every Nth evaluation of a matching point. Canonical enable and
-/// disable rules carry zero so two spellings of the same decision cannot
-/// diverge.
+/// One exact ordered rule. Sampling has no per-rule rate field: the action
+/// names the spec's sample decision and `TvGpuLogSampling` supplies the one
+/// deterministic rate.
 public struct TvGpuLogListEntry: Equatable, Sendable {
   public let triple: TvGpuLogTriple
   public let action: TvGpuLogAction
-  public let sampleInterval: UInt64
 
-  public init?(
-    triple: TvGpuLogTriple, action: TvGpuLogAction, sampleInterval: UInt64 = 0
-  ) {
-    switch action {
-    case .disable, .enable:
-      guard sampleInterval == 0 else { return nil }
-    case .sample:
-      guard sampleInterval > 1 else { return nil }
-    }
+  public init(triple: TvGpuLogTriple, action: TvGpuLogAction) {
     self.triple = triple
     self.action = action
-    self.sampleInterval = sampleInterval
   }
 }
 
@@ -71,8 +68,7 @@ public struct TvGpuLogEntrySlot {
 /// message, command bytes, pixels, backing memory or a process-private payload.
 public struct TvGpuLogPointSlot {
   internal var triple: TvGpuLogTriple?
-  internal var sampleInterval: UInt64 = 0
-  internal var sampleRemaining: UInt64 = 0
+  internal var sampleCursor: UInt64 = 0
   public init() {}
 }
 
@@ -108,9 +104,7 @@ public struct TvGpuLogControl: ~Copyable {
       guard entries[index].entry == nil else { return nil }
     }
     for index in points.indices {
-      guard points[index].triple == nil,
-        points[index].sampleInterval == 0,
-        points[index].sampleRemaining == 0
+      guard points[index].triple == nil, points[index].sampleCursor == 0
       else { return nil }
       decisions[index] = Self.disabledByte
     }
@@ -123,30 +117,27 @@ public struct TvGpuLogControl: ~Copyable {
     index >= 0 && index < count
   }
 
-  private func resolution(for triple: TvGpuLogTriple) -> (byte: UInt8, interval: UInt64) {
+  private func resolution(for triple: TvGpuLogTriple) -> UInt8 {
     for slotIndex in entries.indices {
       guard let entry = entries[slotIndex].entry, entry.triple == triple else { continue }
       switch entry.action {
-      case .disable: return (Self.disabledByte, 0)
-      case .enable: return (Self.enabledByte, 0)
-      case .sample: return (Self.sampledByte, entry.sampleInterval)
+      case .disable: return Self.disabledByte
+      case .enable: return Self.enabledByte
+      case .sample: return Self.sampledByte
       }
     }
-    return (Self.disabledByte, 0)
+    return Self.disabledByte
   }
 
   private mutating func recompute() {
     for index in points.indices {
       guard let triple = points[index].triple else {
         decisions[index] = Self.disabledByte
-        points[index].sampleInterval = 0
-        points[index].sampleRemaining = 0
+        points[index].sampleCursor = 0
         continue
       }
-      let resolved = resolution(for: triple)
-      decisions[index] = resolved.byte
-      points[index].sampleInterval = resolved.interval
-      points[index].sampleRemaining = resolved.interval
+      decisions[index] = resolution(for: triple)
+      points[index].sampleCursor = 0
     }
   }
 
@@ -157,10 +148,8 @@ public struct TvGpuLogControl: ~Copyable {
     guard Self.valid(index, count: points.count), points[index].triple == nil
     else { return false }
     points[index].triple = triple
-    let resolved = resolution(for: triple)
-    decisions[index] = resolved.byte
-    points[index].sampleInterval = resolved.interval
-    points[index].sampleRemaining = resolved.interval
+    decisions[index] = resolution(for: triple)
+    points[index].sampleCursor = 0
     return true
   }
 
@@ -170,8 +159,7 @@ public struct TvGpuLogControl: ~Copyable {
     guard Self.valid(index, count: points.count), points[index].triple != nil
     else { return false }
     points[index].triple = nil
-    points[index].sampleInterval = 0
-    points[index].sampleRemaining = 0
+    points[index].sampleCursor = 0
     decisions[index] = Self.disabledByte
     return true
   }
@@ -195,22 +183,23 @@ public struct TvGpuLogControl: ~Copyable {
     return decisions[index] == Self.disabledByte
   }
 
-  /// Evaluate one admitted event. Enabled points admit every event; sampled
-  /// points admit every Nth event deterministically and reset that sequence
-  /// when control state changes. The method stores no event and therefore has
-  /// no history-dependent cost.
+  /// Evaluate one admitted event. Enabled points admit every event. A sampled
+  /// point admits the first event after control resolution, filters the next
+  /// sixty-three, and resets that sequence when control state changes. The
+  /// method stores no event and therefore has no history-dependent cost.
   public mutating func shouldLog(_ index: Int) -> Bool {
     if isDisabled(index) { return false }
     guard Self.valid(index, count: points.count), points[index].triple != nil
     else { return false }
     if decisions[index] == Self.enabledByte { return true }
-    guard decisions[index] == Self.sampledByte, points[index].sampleInterval > 1
-    else { return false }
-    if points[index].sampleRemaining > 1 {
-      points[index].sampleRemaining -= 1
-      return false
+    guard decisions[index] == Self.sampledByte else { return false }
+    if points[index].sampleCursor == 0 {
+      points[index].sampleCursor = 1
+      return true
     }
-    points[index].sampleRemaining = points[index].sampleInterval
-    return true
+    points[index].sampleCursor =
+      points[index].sampleCursor + 1 == TvGpuLogSampling.interval
+      ? 0 : points[index].sampleCursor + 1
+    return false
   }
 }
