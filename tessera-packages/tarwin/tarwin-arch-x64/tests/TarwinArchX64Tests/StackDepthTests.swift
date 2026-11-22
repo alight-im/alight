@@ -220,6 +220,17 @@ private let ret: [UInt8] = [0xc3]
   if case .indirectRecursion = found[0] {} else { Issue.record("wrong violation \(found)") }
 }
 
+@Test func stackVerdictTreatsALocalCallAsStackTheImageDoesNotState() {
+  // f: call 1f; ret; 1: ret. The call targets a label inside f.
+  let local = [StackFunction(name: "f", address: 0x1000, code: [0xe8, 0x01, 0x00, 0x00, 0x00] + ret + ret)]
+  #expect(
+    stackVerdict(functions: local, annotations: .init(), stackBytes: 24576)
+      == .violations([.dynamicStackPointer(function: "f")]))
+  #expect(
+    stackVerdict(functions: local, annotations: .init(text: "frame f 16\n")!, stackBytes: 24576)
+      == .within(.init(maximumDepth: 16, deepest: "f", functionCount: 1, edgeCount: 0)))
+}
+
 @Test func stackVerdictRefusesWhatItCannotBound() {
   let dynamic = [StackFunction(name: "d", address: 0x1000, code: [0x48, 0x89, 0xc4] + ret)]
   #expect(

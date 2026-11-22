@@ -162,6 +162,17 @@ private func bnez(from: UInt64, to: UInt64) -> UInt32 {
   if case .indirectRecursion = found[0] {} else { Issue.record("wrong violation \(found)") }
 }
 
+@Test func stackVerdictTreatsALocalCallAsStackTheImageDoesNotState() {
+  // f calls a label inside itself.
+  let local = [function("f", at: 0x1000, [jal(from: 0x1000, to: 0x1008), ret, ret])]
+  #expect(
+    stackVerdict(functions: local, annotations: .init(), stackBytes: 24576)
+      == .violations([.dynamicStackPointer(function: "f")]))
+  #expect(
+    stackVerdict(functions: local, annotations: .init(text: "frame f 16\n")!, stackBytes: 24576)
+      == .within(.init(maximumDepth: 16, deepest: "f", functionCount: 1, edgeCount: 0)))
+}
+
 @Test func stackVerdictSkipsForeignBytes() {
   let data = [StackFunction(name: "table", address: 0x1000, code: [0xff, 0xff, 0xff, 0xff])]
   #expect(

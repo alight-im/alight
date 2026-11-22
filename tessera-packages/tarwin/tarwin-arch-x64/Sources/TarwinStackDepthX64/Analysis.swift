@@ -135,6 +135,10 @@ func scannedFrame(_ function: StackFunction) -> UInt32? {
       depth = deepest
     case .jump(let target):
       if target < function.address || target >= function.end { depth = deepest }
+    case .call(let target):
+      // A call to a label inside the function is not an activation of it;
+      // what its return addresses add up to is for a `frame` annotation.
+      if target > function.address && target < function.end { return nil }
     default:
       break
     }
@@ -291,6 +295,7 @@ public func stackVerdict(
     for effect in function.effects {
       switch effect {
       case .call(let target):
+        if target > function.address && target < function.end { break }
         if let callee = containing(target) {
           edges.append(KernelCallEdge(caller: UInt32(index), callee: UInt32(callee)))
         } else {

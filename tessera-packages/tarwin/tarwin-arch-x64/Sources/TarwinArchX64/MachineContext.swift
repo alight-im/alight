@@ -34,7 +34,7 @@ public enum X64MachineContextLayout {
 
 /// Per-CPU control-block offsets consumed by the privileged entry assembly.
 /// The block is kernel-private, pinned, 64-byte aligned and addressed by GS
-/// base.  The composition publishes all four facts before installing the IDT
+/// base.  The composition publishes every fact before installing the IDT
 /// or enabling SYSCALL.
 public enum X64PerCPULayout {
   public static let exceptionStackTop = 0
@@ -43,6 +43,8 @@ public enum X64PerCPULayout {
   public static let userStackScratch = 24
   public static let userSS = 32
   public static let userCS = 40
+  /// This CPU's `X64EntrySpeculationControl` word (Tarwin section 25.8).
+  public static let speculation = 48
   public static let minimumSize = 64
   public static let alignment = 64
 
@@ -54,12 +56,15 @@ public enum X64PerCPULayout {
 /// Initialize every assembly-owned word in one validated per-CPU control
 /// block before GS base, the IDT or SYSCALL entry is published. The scratch
 /// words start at zero because no user frame is active; user CS/SS are the
-/// fixed Tarwin segment facts consumed on the syscall return path. The two
+/// fixed Tarwin segment facts consumed on the syscall return path. The
+/// speculation word is the one `x64SpeculationAdmission` resolved for this
+/// CPU; there is no default, so a block cannot be published without one. The two
 /// stack tops are architecture evidence only here: their backing topology and
 /// page-table ownership remain composition obligations.
 @unsafe public func initializeX64PerCPUControlBlock(
   _ words: UnsafeMutableBufferPointer<UInt64>,
-  exceptionStackTop: UInt64, syscallStackTop: UInt64, la57: Bool = false
+  exceptionStackTop: UInt64, syscallStackTop: UInt64,
+  speculation: X64EntrySpeculationControl, la57: Bool = false
 ) -> Bool {
   guard words.count >= X64PerCPULayout.minimumSize / 8,
     let base = words.baseAddress,
@@ -75,6 +80,7 @@ public enum X64PerCPULayout {
   words[X64PerCPULayout.userStackScratch / 8] = 0
   words[X64PerCPULayout.userSS / 8] = X64SegmentLayout.userData
   words[X64PerCPULayout.userCS / 8] = X64SegmentLayout.userCode
+  words[X64PerCPULayout.speculation / 8] = speculation.rawValue
   return true
 }
 
