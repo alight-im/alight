@@ -18,6 +18,13 @@ chains kept in the slots themselves, and never scans its slots.
 | `TarwinIPCChannels` | The channel queue and channel pair, copy-on-write transfers, and the synchronous call path: receivers parked in `Service.receive`, the direct switch, active calls with their deadlines, queued calls and port waits that lend their class. |
 | `TarwinIPCObservers` | The system-call layer over both: `Port.*` calls and ring execution, the dedicated polling CPU's pass, signal observers, timer objects, `Service.*` calls, asynchronous `Object.wait`, the `Channel.call` system call. |
 
+A port's submission ring carries the core object operations (signal waits,
+timers, channel write, read and call) and every other asynchronous system
+call by its call number. The second kind goes to
+`PortRingAsyncCallBackend` in `Sources/TarwinIPCObservers/RingExecution.swift`,
+which the package that owns the call implements; the record layout is
+`PortCallSubmission` in `Sources/TarwinIPC/PortSubmissions.swift`.
+
 The scheduler is reached only through the three protocols in
 `Sources/TarwinIPCChannels/DirectSwitch.swift`. `SchedulerBridge.swift`
 conforms `TarwinSched.BootstrapCPU` to them; the tests also run the same code
