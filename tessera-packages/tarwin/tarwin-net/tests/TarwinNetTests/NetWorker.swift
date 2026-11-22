@@ -496,7 +496,7 @@ final class NetWorkerEndpointTests: XCTestCase {
     _ = worker.createEndpoint(koid: 6)
     XCTAssertNil(
       worker.bindEndpoint(6, local: [239, 1, 2, 3], port: 5000, entitlements: local))
-    _ = worker.createEndpoint(koid: 7)
+    _ = worker.createEndpoint(koid: 7, family: 1)
     // v6 link-local fe80::/10
     XCTAssertNil(
       worker.bindEndpoint(
