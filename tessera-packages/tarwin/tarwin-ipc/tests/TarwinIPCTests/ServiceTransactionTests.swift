@@ -268,7 +268,7 @@ final class ServiceTransactionTests: XCTestCase {
         UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec) &- start)
     }
     XCTAssertEqual(batchTimes.count, capacity / batch)
-    guard let first = batchTimes.first, let last = batchTimes.last else { return }
+    guard let (first, last) = steadyEnds(batchTimes) else { return }
     print("service-transaction peer-close drain batch times: \(batchTimes)")
     XCTAssertLessThanOrEqual(
       last, first * 3,

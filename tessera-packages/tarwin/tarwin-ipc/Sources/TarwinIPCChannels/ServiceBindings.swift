@@ -1,3 +1,4 @@
+import TarwinIPC
 import TarwinObject
 
 /// Fixed bookkeeping for one kernel-private Service object binding. The
@@ -67,11 +68,7 @@ public struct ServiceBindingTable: ~Copyable {
   /// The exact endpoint remains authoritative after bucketing; mixing keeps
   /// allocator-order koids from recreating a slot-order scan.
   private func bucket(_ endpoint: UInt64) -> Int {
-    var x = endpoint &+ 0x9e37_79b9_7f4a_7c15
-    x = (x ^ (x >> 30)) &* 0xbf58_476d_1ce4_e5b9
-    x = (x ^ (x >> 27)) &* 0x94d0_49bb_1331_11eb
-    x ^= x >> 31
-    return Int(x % UInt64(slots.count))
+    fixedBucket(endpoint, slots: slots.count)
   }
 
   private mutating func link(_ index: Int, endpoint: UInt64) {

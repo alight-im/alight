@@ -237,7 +237,7 @@ final class PortEnterCallsTests: XCTestCase {
     XCTAssertEqual(failures, 0)
     XCTAssertEqual(f.work.captured, iterations)
     XCTAssertEqual(batchTimes.count, iterations / batch)
-    guard let first = batchTimes.first, let last = batchTimes.last else { return }
+    guard let (first, last) = steadyEnds(batchTimes) else { return }
     let perTurn = Double(last) / Double(batch)
     print("dedicated port-ring poll: \(perTurn) ns per submission-consuming turn")
     print("dedicated port-ring poll batch times (ns per \(batch)): \(batchTimes)")
