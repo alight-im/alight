@@ -297,7 +297,12 @@ The goals are measured by section 34.2; see §34.
 - §12.3: 90% admission `Reservation.swift:8`. §12.4: `WorkInterval.swift:4`.
 - §12.5: donation in `tarwin-sched` and `tarwin-ipc`. §12.6:
   `FirmwareModel.swift:2`. §12.7: `SchedulerHeart.swift:200`. §12.8:
-  `PowerAndBalance.swift:511`. §12.9: `PreemptionBudget.swift:17`. §12.10:
+  `PowerAndBalance.swift:511`. §12.9: `PreemptionBudget.swift:17`; on
+  aarch64 the exception exit path moves a frame to the interrupted thread's
+  kernel stack and runs thread work there (decision AA-046,
+  `tarwin-arch-aarch64/tests/PreemptionProbe/run.sh` preempts kernel and
+  user threads and sleeps in a system call on QEMU). Gap: `tarwin-sched` is
+  not composed with it, and x64 and rv64 have no such path. §12.10:
   `LazyExtendedVector.swift:3`.
 - §25.8 core scheduling: sibling run queues share
   `tarwin-sched/Sources/TarwinSched/CoreIsolation.swift:22` and apply
@@ -396,6 +401,10 @@ The goals are measured by section 34.2; see §34.
 - §18.1: pseudo-NMI plan
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/GICPriority.swift:63`; x64
   remapped messages `tarwin-arch-x64/Sources/TarwinArchX64/InterruptControllers.swift:177`.
+  On aarch64 `tarwin-arch-aarch64/tests/PreemptionProbe/run.sh` programs
+  QEMU's GICv3 and the EL2 timer with the package's Swift code and takes
+  timer interrupts through it; a kcore interrupt-masking spin lock over the
+  priority mask holds a due interrupt off for its critical section.
 - §18.2: `tarwin-device/Sources/TarwinDevice/InterruptCall.swift:44`.
 - §18.3: `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:1444`,
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/Invalidation.swift`.

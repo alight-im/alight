@@ -1500,6 +1500,49 @@ tarwin_vector_common:
     stxr w16, x13, [x14]
     cbnz w16, 1b
 
+    /* Tarwin §12.9: the kernel is fully preemptible, and §8.3 runs exceptions
+     * on this per-CPU stack, where nothing may sleep or switch threads: the
+     * next first-level entry of this CPU reuses it.  So when the outermost
+     * exception of this CPU returns and the composition has requested thread
+     * work, the frame moves to the interrupted thread's own kernel stack and
+     * the work runs there.  Kernel code that had IRQs masked is not
+     * interrupted by thread work: it is in a section that must not be
+     * preempted, and the request stays for the exception that returns to
+     * code that can be.  x13 is the nesting depth just published.
+     */
+    cbnz x13, 6f
+    ldr x10, [x9, #TARWIN_PERCPU_THREAD_WORK]
+    cbz x10, 6f
+    ldr x10, [sp, #TARWIN_FRAME_KIND]
+    cmp x10, #8
+    b.hs 7f
+    cmp x10, #4
+    b.lo 6f                       /* EL2 on SP_EL0 is no thread's state */
+    ldr x11, [sp, #TARWIN_FRAME_SPSR]
+    tbnz x11, #7, 6f              /* SPSR.I: interrupted with IRQs masked */
+    ldr x11, [sp, #TARWIN_FRAME_SP]   /* below the interrupted kernel frame */
+    b 8f
+7:  ldr x11, [x9, #TARWIN_PERCPU_THREAD_STACK_TOP]
+    cbz x11, tarwin_vector_no_percpu
+8:  tst x11, #0xf
+    b.ne tarwin_vector_no_percpu
+    sub x11, x11, #TARWIN_FRAME_ALLOC
+    mov x10, x11
+    mov x12, sp
+    mov x13, #TARWIN_FRAME_ALLOC
+9:  ldp x14, x15, [x12], #16
+    stp x14, x15, [x10], #16
+    subs x13, x13, #16
+    b.ne 9b
+    /* The exception stack is free from here: the nesting count is zero and
+     * the frame no longer lives on it. */
+    mov sp, x11
+    mov x0, sp
+    ldr x1, [sp, #TARWIN_FRAME_KIND]
+    bl tarwin_aarch64_thread_work
+    /* The work may return with interrupts unmasked, and on another CPU. */
+    msr daifset, #0xf
+6:
     mov x9, sp                    /* frame base; x9 is restored last */
     ldr x10, [x9, #TARWIN_FRAME_KIND]
     cmp x10, #8
@@ -1572,8 +1615,9 @@ tarwin_vector_common:
     /* x16 is the final control temporary.  Same-EL exceptions must resume
      * the interrupted kernel SP explicitly: the exception frame was built on
      * the separate per-CPU stack, so eret does not implicitly repair SP_EL2.
-     * Lower-EL returns leave SP_EL2 at the per-CPU exception-stack base of
-     * this frame; the next entry uses the published per-CPU top regardless.
+     * Lower-EL returns leave SP_EL2 at the top of the stack this frame was
+     * on, the per-CPU exception stack or the thread's kernel stack after
+     * thread work; the next entry uses the published per-CPU top regardless.
      */
     ldr x16, [x9, #TARWIN_FRAME_KIND]
     cmp x16, #8

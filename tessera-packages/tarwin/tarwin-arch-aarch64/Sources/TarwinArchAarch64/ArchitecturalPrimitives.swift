@@ -148,6 +148,63 @@ import KCore
     return readPerCPUBase() == base
   }
 
+  // Invariant: The caller of these `@unsafe` functions vouches that TPIDR_EL1
+  // holds this CPU's installed control block, at least
+  // `ArmPerCPUExceptionLayout.minimumSize` bytes of pinned private kernel
+  // memory, and that the thread cannot move to another CPU between the read
+  // of the base and the access (it runs in an exception or with interrupts
+  // masked). The offset is a field of that layout and the base is 16-byte
+  // aligned, so the word is inside the block and aligned.
+  @_semantics("tarwin.context.any")
+  private func perCPUControlWord(_ offset: Int) -> UnsafeMutablePointer<UInt64>? {
+    unsafe UnsafeMutablePointer<UInt64>(bitPattern: UInt(readPerCPUBase()) + UInt(offset))
+  }
+
+  /// Ask the exception exit path to run `tarwin_aarch64_thread_work` on the
+  /// current thread's kernel stack before this CPU next returns to user code
+  /// or to kernel code that had IRQs unmasked (Tarwin §12.9). The dispatcher
+  /// calls this for work that cannot run on the per-CPU exception stack: a
+  /// reschedule an interrupt made due, a system call or a fault that may sleep.
+  // Invariant: The caller of this `@unsafe` function vouches for what
+  // `perCPUControlWord` needs: TPIDR_EL1 holds this CPU's control block and
+  // the thread cannot change CPU during the call.
+  @_semantics("tarwin.context.any")
+  @unsafe public func armRequestThreadWork() {
+    unsafe perCPUControlWord(ArmPerCPUExceptionLayout.threadWork)?.pointee = 1
+  }
+
+  /// Take this CPU's thread-work request: true when one was pending. The
+  /// thread-work function calls it with interrupts masked before it looks for
+  /// work, so a request made afterwards is seen by the next exception exit.
+  // Invariant: The caller of this `@unsafe` function vouches for what
+  // `perCPUControlWord` needs: TPIDR_EL1 holds this CPU's control block and
+  // the thread cannot change CPU during the call.
+  @_semantics("tarwin.context.any")
+  @unsafe public func armTakeThreadWork() -> Bool {
+    guard let word = unsafe perCPUControlWord(ArmPerCPUExceptionLayout.threadWork) else {
+      return false
+    }
+    let pending = unsafe word.pointee != 0
+    unsafe word.pointee = 0
+    return pending
+  }
+
+  /// Publish the kernel stack top of the thread this CPU now runs. The
+  /// scheduler calls it with interrupts masked at every thread switch, before
+  /// the incoming thread can return to user code: thread work for a frame
+  /// taken from user code continues on this stack.
+  // Invariant: The caller of this `@unsafe` function vouches for what
+  // `perCPUControlWord` needs: TPIDR_EL1 holds this CPU's control block and
+  // the thread cannot change CPU during the call.
+  @_semantics("tarwin.context.any")
+  @unsafe public func armPublishThreadStackTop(_ stackTop: UInt64) -> Bool {
+    guard ArmMachineContextLayout.validStackTop(stackTop),
+      let word = unsafe perCPUControlWord(ArmPerCPUExceptionLayout.threadStackTop)
+    else { return false }
+    unsafe word.pointee = stackTop
+    return true
+  }
+
   @_semantics("tarwin.context.any")
   public func armProcessorAffinity() -> UInt64 { readMPIDR() }
   @_semantics("tarwin.context.any")
