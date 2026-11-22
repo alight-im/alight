@@ -277,9 +277,10 @@ public func linkKernelImage(
       readOnlyEnd: readOnlyEnd, relocatedEnd: relocatedEnd, imageEnd: imageEnd)
   else { throw .layout("segments are not ascending page-aligned extents") }
 
-  let entry = r.u64(24)
-  guard entry >= code.start, entry < code.fileEnd else {
-    throw .entry("the entry point is not inside kernel code")
+  // A framework has no entry point; whatever the static link named is dropped.
+  let entry = metadata.role.hasEntry ? r.u64(24) : 0
+  guard !metadata.role.hasEntry || (entry >= code.start && entry < code.fileEnd) else {
+    throw .entry("the entry point is not inside the image's code")
   }
 
   // The image's file bytes mirror its memory: file offset equals RVA.
@@ -375,7 +376,7 @@ public func linkKernelImage(
   notes += note(3, Array("[]".utf8))
   notes += note(4, metadata.trainDescriptor())
   notes += note(5, try metadata.targetDescriptor())
-  notes += note(7, [3, 4])
+  notes += note(7, metadata.role.profileDescriptor)
   let notesAt = out.count
   out += notes
   while out.count % 8 != 0 { out.append(0) }
@@ -471,7 +472,7 @@ public func linkKernelImage(
     guard
       let count = unsignedInspectionScratchCount(
         raw, machine: machine, addressLimit: kernelImageByteLimit, finalized: false,
-        requiresEntry: true)
+        requiresEntry: metadata.role.hasEntry)
     else { return }
     let scratch = UnsafeMutableBufferPointer<BlakeCv>.allocate(capacity: count)
     defer { scratch.deallocate() }
@@ -479,7 +480,7 @@ public func linkKernelImage(
     accepted =
       inspectUnsignedArtifact(
         raw, machine: machine, addressLimit: kernelImageByteLimit, finalized: false,
-        requiresEntry: true, scratch: scratch) != nil
+        requiresEntry: metadata.role.hasEntry, scratch: scratch) != nil
   }
   guard accepted else { throw .rejectedByLoader }
   return LinkedKernelImage(
