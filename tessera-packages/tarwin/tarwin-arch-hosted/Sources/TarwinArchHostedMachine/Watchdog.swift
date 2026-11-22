@@ -27,18 +27,28 @@ final class HostedWatchdogState: @unchecked Sendable {
   var deadline = UInt64.max
   var resets: UInt64 = 0
 
-  /// Latches an expiry that the counter has reached. The caller holds the
-  /// monitor.
-  func settle(at now: UInt64) {
-    guard armed, now >= deadline else { return }
+  /// Latches an expiry that the counter has reached and says whether there
+  /// was one. The caller holds the monitor.
+  func expire(at now: UInt64) -> Bool {
+    guard armed, now >= deadline else { return false }
     // The machine reset: the watchdog comes back unarmed.
     armed = false
     deadline = .max
-    resets &+= 1
+    return true
   }
 }
 
 extension HostedMachine {
+  /// Latches a watchdog expiry and resets the machine for it: a warm reset
+  /// that halts every CPU, the observing one included, at its next delivery
+  /// point. The caller holds the watchdog's monitor.
+  private func settleWatchdog(at now: UInt64) {
+    guard watchdog.expire(at: now) else { return }
+    // Counted only when this expiry is what reset the machine, not when a
+    // software reset got there first.
+    if beginReset(.warm, cause: .watchdog, at: now, excluding: nil) { watchdog.resets &+= 1 }
+  }
+
   /// Replaces the watchdog hardware description. The watchdog is disarmed,
   /// as after a cold start.
   public func installWatchdog(_ hardware: HostedWatchdogHardware) {
@@ -49,12 +59,12 @@ extension HostedMachine {
     watchdog.monitor.unlock()
   }
 
-  /// How many times the watchdog has reset the machine: once for every
-  /// armed interval the counter passed without a service.
+  /// How many times the watchdog has reset the machine: once, when the
+  /// counter passed an armed interval without a service.
   public var watchdogResetCount: UInt64 {
     watchdog.monitor.lock()
     defer { watchdog.monitor.unlock() }
-    watchdog.settle(at: counter())
+    settleWatchdog(at: counter())
     return watchdog.resets
   }
 
@@ -62,7 +72,7 @@ extension HostedMachine {
   public var watchdogArmed: Bool {
     watchdog.monitor.lock()
     defer { watchdog.monitor.unlock() }
-    watchdog.settle(at: counter())
+    settleWatchdog(at: counter())
     return watchdog.armed
   }
 
@@ -72,7 +82,7 @@ extension HostedMachine {
     watchdog.monitor.lock()
     defer { watchdog.monitor.unlock() }
     let now = counter()
-    watchdog.settle(at: now)
+    settleWatchdog(at: now)
     return watchdog.armed ? watchdog.deadline - now : nil
   }
 
@@ -80,8 +90,9 @@ extension HostedMachine {
     watchdog.monitor.lock()
     defer { watchdog.monitor.unlock() }
     let now = counter()
-    watchdog.settle(at: now)
-    guard !watchdog.hardware.firmwareOwned, timeout > 0,
+    settleWatchdog(at: now)
+    // A machine that has reset arms nothing; its next boot does.
+    guard !isReset, !watchdog.hardware.firmwareOwned, timeout > 0,
       timeout <= watchdog.hardware.maximumTimeoutNanoseconds
     else { return false }
     watchdog.armed = true
@@ -95,7 +106,7 @@ extension HostedMachine {
     watchdog.monitor.lock()
     defer { watchdog.monitor.unlock() }
     let now = counter()
-    watchdog.settle(at: now)
+    settleWatchdog(at: now)
     // After an expiry the machine has reset; there is nothing to service.
     guard watchdog.armed else { return false }
     let (deadline, overflow) = now.addingReportingOverflow(watchdog.timeout)
@@ -106,7 +117,7 @@ extension HostedMachine {
   func stopWatchdog() -> Bool {
     watchdog.monitor.lock()
     defer { watchdog.monitor.unlock() }
-    watchdog.settle(at: counter())
+    settleWatchdog(at: counter())
     guard watchdog.hardware.stoppable else { return false }
     watchdog.armed = false
     watchdog.deadline = .max
