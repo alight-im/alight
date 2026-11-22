@@ -21,6 +21,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     "$here/Sources/TvGpuGuest/SoftwarePresentation.swift" \
     "$here/Sources/TvGpuGuest/SoftwareDevice.swift" \
     "$here/Sources/TvGpuGuest/Output.swift" \
+    "$here/Sources/TvGpuGuest/InputRouter.swift" \
     -o "$out/tvgpu-$target.o"
 done
 printf '%s\n' 'embedded objects: aarch64 x86_64 rv64'

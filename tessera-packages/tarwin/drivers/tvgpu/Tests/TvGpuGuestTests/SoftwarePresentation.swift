@@ -260,6 +260,7 @@ final class TvGpuSoftwarePresentationTests: XCTestCase {
     XCTAssertEqual(hit.client, 5)
     XCTAssertEqual(hit.context, 44)
     XCTAssertEqual(hit.surface, 19)
+    XCTAssertEqual(hit.epoch, grant.epoch)
     XCTAssertEqual(hit.x, 1)
     XCTAssertEqual(hit.y, 1)
     XCTAssertEqual(pixel(outputMemory, (2 * 4 + 2) * 4), [0x40, 0x10, 0x20, 0xff])

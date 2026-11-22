@@ -144,6 +144,54 @@ final class TvGpuSoftwareScaleBenchmarkTests: XCTestCase {
     scaleAssertion(times, iterations: iterations, batch: batch, label: "composition generation")
   }
 
+  func testSeatRoutingCostDoesNotGrowWithHistory() {
+    guard let grant = MosaicGrant(
+      client: 5, context: 44, compositor: 9, epoch: 7, surface: 19,
+      width: 2, height: 2, chargedBytes: 16)
+    else {
+      XCTFail("valid input grant rejected")
+      return
+    }
+    var storage = [TvGpuInputGrantSlot](repeating: TvGpuInputGrantSlot(), count: 4)
+    storage.withUnsafeMutableBufferPointer { slots in
+      guard var router = TvGpuSeatRouter(compositor: 9, storage: slots) else {
+        XCTFail("pristine router storage rejected")
+        return
+      }
+      let hit = TvGpuSoftwareHit(
+        client: grant.client, context: grant.context, surface: grant.surface,
+        epoch: grant.epoch, x: 1, y: 1)
+      let iterations = 4000
+      let batch = 500
+      var times: [UInt64] = []
+      var failures = 0
+      var routedTargets: UInt64 = 0
+      var start = Self.nanoseconds()
+      for iteration in 0..<iterations {
+        guard let proof = router.publishInputGrant(grant),
+          router.setFocus(proof),
+          let pointer = router.routePointer(hit: hit, inputGrant: proof),
+          router.validatePending(pointer),
+          let keyboard = router.routeKeyboard(inputGrant: proof),
+          router.validatePending(keyboard),
+          router.revokeInputGrant(proof)
+        else {
+          failures &+= 1
+          continue
+        }
+        routedTargets &+= pointer.target.surface &+ keyboard.target.surface
+        if (iteration + 1) % batch == 0 {
+          let end = Self.nanoseconds()
+          times.append(end - start)
+          start = end
+        }
+      }
+      XCTAssertEqual(failures, 0)
+      XCTAssertEqual(routedTargets, UInt64(iterations) * 19 * 2)
+      scaleAssertion(times, iterations: iterations, batch: batch, label: "seat routing lifecycle")
+    }
+  }
+
   func testCounterRecordingCostDoesNotGrowWithHistory() {
     var counters = TvGpuLaneCounters()
     var adapterCounters = TvGpuAdapterCounters(adapter: 31)!
