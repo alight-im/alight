@@ -630,8 +630,16 @@ The goals are measured by section 34.2; see §34.
   processor. Emulator evidence only. The waiters there are processors
   parked on the fence, not threads of a kernel scheduler, and
   `gpu.doorbell-revocation` has no on-target case: the image runs without
-  an address space, so the write-only uncached mapping and its revocation
-  are evidenced only by the mock VM (coverage.md).
+  an address space, so the mapping and its revocation are evidenced only by
+  the mock VM (coverage.md).
+- §22.3 attributes: `tarwin-gpu/Sources/TarwinGPU/Doorbell.swift`
+  (`DoorbellEnforcement`, GP-044). No supported instruction set can make a
+  native process's page store-only, so ordinary device memory is refused as
+  a doorbell and only a page trapped by a device model that faults loads
+  and fetches is granted; the paravirtual GPU's doorbell page is specified
+  that way (`drivers/tvgpu/Sources/TvGpuGuest/Doorbell.swift`, GP-045).
+  Gap: no architecture port or VM hook consults the decision yet, and tvmm
+  does not yet expose the paravirtual doorbell page to a guest.
 
 ### §23 The hypervisor — Partial
 

@@ -128,6 +128,32 @@ newer completion evidence, and retries publication as the guest consumes
 slots. Internal retention does not signal the client or make the frame
 compositor-ready before the ring publication exists.
 
+### Doorbell page
+
+Each negotiated queue pair has one doorbell page, of the guest's page size,
+in the device's memory aperture. The page is never backed by memory: the
+hosting machine delivers every access to the device model, which handles it
+as follows.
+
+|Access|Result|
+|---|---|
+|32-bit store at offset 0|The queue's notification edge. The stored value is not interpreted.|
+|Any other store|Fault to the accessing processor; the lane is quarantined and the page closes.|
+|Any load or instruction fetch|Fault to the accessing processor. No data is returned and no device state changes.|
+|Any access after the page is stopped or closed|Fault.|
+
+Edges coalesce: the ring positions say how much work there is, an edge only
+says to look. Stopping the page is the first step of queue teardown and the
+device half of revoking the grant; an edge not yet consumed is discarded.
+
+A device that implements this advertises the `trappedDoorbell` capability
+bit, which profile 1 requires. It is what makes the guest's mapping of the
+page write-only: no supported instruction set has a store-only user leaf the
+kernel controls, so a Tarwin guest grants a doorbell page only when the
+device's enumerated contract says loads and fetches fault beneath it (Tarwin
+section 22.3, Ember section 29.4; decisions GP-044 and GP-045). The guest's
+own leaf for the page is still uncached and never executable.
+
 ## Compositing and acceptance
 
 The opaque baseline clears the private target to black and copies each ready

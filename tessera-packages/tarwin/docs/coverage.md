@@ -58,7 +58,11 @@ cleared three interior blocks. A separate DSM discard covered eight blocks at LB
 every byte outside that range was unchanged. Discard does not establish zeroing or
 flash reclamation. The [GPU doorbell grant](../tarwin-gpu/README.md) retains the
 process until CPU unmap and translation invalidation are acknowledged. That result
-uses a mock VM, not native page tables or GPU hardware.
+uses a mock VM, not native page tables or GPU hardware. Whether a doorbell page may
+be granted at all is decided from what the client's translation and the page's
+backing enforce: ordinary device memory is refused for a native process, and the
+paravirtual GPU's trapped page is granted. Both are host-test results against the
+device-model type; no hosting machine traps the page for a guest yet.
 
 `sh conformance/check-gpu-guest.sh` boots the conformance guest on the aarch64, x64
 and rv64 QEMU machines and runs the §22 GPU cases there (memory charging, the

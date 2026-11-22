@@ -9,11 +9,18 @@ public enum TvGpuParavirtualFeature {
   public static let mosaicDisplay1: UInt64 = 1 << 0
   public static let userModeQueue: UInt64 = 1 << 1
   public static let contextCounters: UInt64 = 1 << 2
-  public static let validMask: UInt64 = (1 << 3) - 1
-  /// The transport implemented by this package is a user-mode ring transport;
-  /// without both baseline facts there is no MosaicDisplay version-1 lane to
-  /// publish. Optional features remain explicit bits in the negotiation.
-  public static let requiredProfile1: UInt64 = mosaicDisplay1 | userModeQueue
+  /// The device model receives every access to a queue's doorbell page and
+  /// fails loads and instruction fetches to the accessing processor
+  /// (`TvGpuDoorbellPage`). A guest kernel cannot make a page store-only
+  /// with its own translation, so this is what lets it grant the page as
+  /// write-only (Tarwin.md section 22.3, Ember.md section 29.4).
+  public static let trappedDoorbell: UInt64 = 1 << 3
+  public static let validMask: UInt64 = (1 << 4) - 1
+  /// The transport implemented by this package is a user-mode ring transport
+  /// notified through a granted doorbell page; without all three baseline
+  /// facts there is no MosaicDisplay version-1 lane to publish. Optional
+  /// features remain explicit bits in the negotiation.
+  public static let requiredProfile1: UInt64 = mosaicDisplay1 | userModeQueue | trappedDoorbell
 }
 
 /// Immutable trusted adapter capability snapshot for one device epoch. The

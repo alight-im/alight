@@ -16,8 +16,10 @@ import TvGpuGuest
 //
 // `gpu.doorbell-revocation` has no case here: what it has to show on a target
 // is a write-only, uncached page in a client's page tables going away with
-// the driver's slot, and this image runs without an address space to map it
-// into. Its plan key gets no frame, so a run that plans it ends `incomplete`.
+// the driver's slot. This image runs without an address space to map it
+// into, and a page can be write-only only over a device model that faults
+// loads (decision GP-044), which these machines do not have. Its plan key
+// gets no frame, so a run that plans it ends `incomplete`.
 
 // MARK: - Shared fixtures
 
