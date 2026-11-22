@@ -66,6 +66,7 @@ public enum X64SupervisorCET {
 /// bit zero clear.  Busy is bit zero after SETSSBSY; constructing the token
 /// always produces the clear form.  The token address must be inside the
 /// kernel half and 8-byte aligned.
+@_semantics("tarwin.context.any")
 public func x64SupervisorShadowToken(address: UInt64, la57: Bool = false) -> UInt64? {
   guard address != 0, address & 7 == 0, x64CanonicalKernelAddress(address, la57: la57)
   else { return nil }
@@ -76,6 +77,7 @@ public func x64SupervisorShadowToken(address: UInt64, la57: Bool = false) -> UIn
 /// names the SSP that becomes active after restore (token + 8) and sets bit
 /// zero for 64-bit mode.  The caller writes it with WRSS, never an ordinary
 /// store, while the token's shadow-stack page is inactive.
+@_semantics("tarwin.context.any")
 public func x64ShadowRestoreTokenValue(tokenAddress: UInt64) -> UInt64? {
   guard tokenAddress != 0, tokenAddress & 7 == 0, tokenAddress < UInt64.max - 8
   else { return nil }
@@ -87,6 +89,7 @@ public func x64ShadowRestoreTokenValue(tokenAddress: UInt64) -> UInt64? {
 /// following qword receives `returnAddress`, the thread-entry continuation
 /// consumed by the first RET. Both writes use WRSS while the new stack is
 /// inactive. RSTORSSP/SAVEPREVSSP then leaves SSP exactly on that return word.
+@_semantics("tarwin.context.any")
 public func x64InitialSupervisorShadowStack(
   tokenAddress: UInt64, threadEntry: UInt64, la57: Bool = false
 ) -> (restoreToken: UInt64, returnAddress: UInt64)? {
@@ -100,6 +103,7 @@ public func x64InitialSupervisorShadowStack(
 /// Whether a live RDSSP result proves supervisor shadow stacks are active.
 /// RDSSP is a NOP when inactive; the primitive seeds its output with one, and
 /// every architectural SSP is at least 4-byte aligned, so one cannot be live.
+@_semantics("tarwin.context.any")
 public func x64ShadowStackActive(rdsspResult: UInt64) -> Bool {
   rdsspResult != 1 && rdsspResult & 3 == 0
 }
@@ -107,6 +111,7 @@ public func x64ShadowStackActive(rdsspResult: UInt64) -> Bool {
 /// Required bytes in a user shadow stack for a user stack of `stackBytes`.
 /// §11.1 requires one eighth of the stack, at least 16 KiB, rounded to whole
 /// 4 KiB pages.  Guard pages are additional and owned by the VM composition.
+@_semantics("tarwin.context.any")
 public func x64UserShadowStackBytes(stackBytes: UInt64) -> UInt64? {
   guard stackBytes >= 4096, stackBytes <= UInt64(1) << 47 else { return nil }
   let minimum = max(UInt64(16384), stackBytes / 8)
@@ -118,6 +123,7 @@ public func x64UserShadowStackBytes(stackBytes: UInt64) -> UInt64? {
 /// on x64, one guard page below, and a page-aligned shadow-stack allocation
 /// beside it.  The returned ranges are byte counts, not addresses; placement
 /// and the gated page-table attributes are MM composition work.
+@_semantics("tarwin.context.any")
 public func x64KernelStackAllocation(
   guardBytes: UInt64 = 4096, stackBytes: UInt64 = 24576, shadowBytes: UInt64
 ) -> (guardBytes: UInt64, stackBytes: UInt64, shadowBytes: UInt64, total: UInt64)? {

@@ -25,6 +25,7 @@ public struct X64IotlbWrite: Equatable, Sendable {
 /// stay within the unit's maximum guest-address width (never above 39 bits
 /// for the legacy profile) and never invent coverage beyond the aperture.
 /// Domain IDs must fit the unit's width as validated at unit discovery.
+@_semantics("tarwin.context.any")
 public func x64IotlbInvalidation(
   granularity: X64IotlbGranularity, domain: UInt16, maxDomain: UInt16,
   iova: UInt64, addressMask: UInt64

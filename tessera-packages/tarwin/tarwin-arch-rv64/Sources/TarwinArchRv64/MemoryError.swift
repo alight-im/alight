@@ -28,6 +28,7 @@ public struct RvMemoryErrorAction: Equatable, Sendable {
   public let panic: Bool
   public let diagnosticOnly: Bool
 
+  @_semantics("tarwin.context.any")
   public init(
     physicalPage: UInt64?, countCorrected: Bool = false, retirePage: Bool = false,
     terminateUserMappings: Bool = false, panic: Bool = false, diagnosticOnly: Bool = false
@@ -41,6 +42,7 @@ public struct RvMemoryErrorAction: Equatable, Sendable {
   }
 }
 
+@_semantics("tarwin.context.any")
 private func rvMemoryErrorPage(
   address: UInt64?, granularityLog2: UInt8, physicalBits: UInt8
 ) -> UInt64? {
@@ -58,6 +60,7 @@ private func rvMemoryErrorPage(
 /// panics for uncorrected errors because reverse mappings cannot prove user
 /// confinement. Corrected counting is per page, saturating at `UInt64.max`,
 /// and retirement occurs when the count reaches the composition threshold.
+@_semantics("tarwin.context.any")
 public func rvMemoryErrorAction(
   severity: RvMemoryErrorSeverity, physicalAddress: UInt64?,
   granularityLog2: UInt8, physicalBits: UInt8,

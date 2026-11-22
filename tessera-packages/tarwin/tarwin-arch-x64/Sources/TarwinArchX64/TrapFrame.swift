@@ -25,57 +25,85 @@ public enum X64TrapLayout {
 /// whole use.  Synchronous dispatch may update only the four published syscall
 /// result registers (rax, rdx, rsi, rdi); every other byte of interrupted
 /// state is immutable here unless a deliberate repair path reconstructs it.
+@safe
 public struct X64TrapFrame: ~Copyable {
   private let bytes: UnsafeMutableRawBufferPointer
 
+  // Invariant: Stores the buffer after checking it holds a whole 64-byte-
+  // aligned trap allocation; nothing is read. The caller of this `@unsafe`
+  // initializer vouches that the frame is pinned and exclusively held for
+  // this view's lifetime.
+  @_semantics("tarwin.context.any")
   @unsafe public init?(bytes: UnsafeMutableRawBufferPointer) {
     guard bytes.count >= X64TrapLayout.allocationSize, let base = bytes.baseAddress,
       UInt(bitPattern: base) & UInt(X64TrapLayout.alignment - 1) == 0
     else { return nil }
-    self.bytes = bytes
+    unsafe self.bytes = unsafe bytes
   }
 
+  // Invariant: Only this type's accessors call this, with `X64TrapLayout`
+  // offsets below `X64TrapLayout.allocationSize`, which the initializer
+  // checked against `bytes.count` together with a non-nil, 64-byte-aligned
+  // base.
+  @_semantics("tarwin.context.any")
   private func loadWord(_ offset: Int) -> UInt64 {
-    bytes.baseAddress!.load(fromByteOffset: offset, as: UInt64.self)
+    unsafe bytes.baseAddress!.load(fromByteOffset: offset, as: UInt64.self)
   }
 
+  // Invariant: Only `setCallResults` calls this, with `X64TrapLayout`
+  // register offsets below `X64TrapLayout.allocationSize`, which the
+  // initializer checked against `bytes.count` together with a non-nil,
+  // 64-byte-aligned base.
+  @_semantics("tarwin.context.any")
   private func storeWord(_ offset: Int, _ value: UInt64) {
-    bytes.baseAddress!.storeBytes(of: value, toByteOffset: offset, as: UInt64.self)
+    unsafe bytes.baseAddress!.storeBytes(of: value, toByteOffset: offset, as: UInt64.self)
   }
 
   /// Read one interrupted general register in frame order.  Index seven is
   /// the interrupted stack pointer metadata, not a live kernel stack pointer.
+  @_semantics("tarwin.context.any")
   public func integerRegister(_ index: Int) -> UInt64? {
     guard index >= 0, index < 16 else { return nil }
     return loadWord(index * 8)
   }
 
+  @_semantics("tarwin.context.any")
   public var instructionPointer: UInt64 { loadWord(X64TrapLayout.rip) }
+  @_semantics("tarwin.context.any")
   public var flags: UInt64 { loadWord(X64TrapLayout.rflags) }
+  @_semantics("tarwin.context.any")
   public var codeSegment: UInt64 { loadWord(X64TrapLayout.cs) }
+  @_semantics("tarwin.context.any")
   public var stackSegment: UInt64 { loadWord(X64TrapLayout.ss) }
+  @_semantics("tarwin.context.any")
   public var errorCode: UInt64 { loadWord(X64TrapLayout.error) }
+  @_semantics("tarwin.context.any")
   public var vector: UInt64 { loadWord(X64TrapLayout.vector) }
+  @_semantics("tarwin.context.any")
   public var exceptionVector: X64ExceptionVector? {
     vector <= 31 ? X64ExceptionVector(rawValue: UInt8(vector)) : nil
   }
+  @_semantics("tarwin.context.any")
   public var pageFaultError: X64PageFaultError? {
     exceptionVector == .pageFault ? X64PageFaultError(rawValue: errorCode) : nil
   }
+  @_semantics("tarwin.context.any")
   public var controlProtectionError: X64ControlProtectionError? {
     exceptionVector == .controlProtection ? X64ControlProtectionError(rawValue: errorCode) : nil
   }
+  @_semantics("tarwin.context.any")
   public var faultAddress: UInt64 { loadWord(X64TrapLayout.cr2) }
+  @_semantics("tarwin.context.any")
   public var isUserException: Bool { loadWord(X64TrapLayout.fromUser) == 1 }
+  @_semantics("tarwin.context.any")
   public var isSyscall: Bool { vector == X64TrapLayout.syscallVector }
 
   /// Update the four syscall result registers exactly as §10.2 requires:
   /// rax status, rdx detail, rsi and rdi values.  No other frame mutation is
   /// offered by this bounded interface.
   @discardableResult
-  public mutating func setCallResults(status: UInt64, detail: UInt64, value0: UInt64, value1: UInt64)
-    -> Bool
-  {
+  @_semantics("tarwin.context.any")
+  public mutating func setCallResults(status: UInt64, detail: UInt64, value0: UInt64, value1: UInt64) -> Bool {
     guard isSyscall else { return false }
     storeWord(X64TrapLayout.rax, status)
     storeWord(X64TrapLayout.rdx, detail)
@@ -87,6 +115,7 @@ public struct X64TrapFrame: ~Copyable {
   /// Validate only fixed architectural facts required before resuming user
   /// execution.  This proves frame encoding, never process memory, authority,
   /// CET user state or image integrity.
+  @_semantics("tarwin.context.any")
   public func canResumeUser(la57: Bool) -> Bool {
     isUserException && codeSegment & 3 == 3 && stackSegment & 3 == 3
       && flags & 2 == 2 && x64CanonicalUserAddress(instructionPointer, la57: la57)
@@ -96,6 +125,7 @@ public struct X64TrapFrame: ~Copyable {
 
 /// Whether `address` is canonical in the low user half.  The null guard keeps
 /// every Tarwin user mapping at or above 2^32 regardless of paging level.
+@_semantics("tarwin.context.any")
 public func x64CanonicalUserAddress(_ address: UInt64, la57: Bool) -> Bool {
   address >= UInt64(1) << 32 && address < UInt64(1) << (la57 ? 56 : 47)
 }

@@ -13,6 +13,7 @@ public enum X64InveptType: UInt64, Equatable, Sendable {
 /// EPTP low bits carry memory type 6 (WB) in [2:0] and walk-length-minus-one
 /// 3 in [5:3] for the four-level guest radix walk; the root must be
 /// 4096-aligned in bits [51:12].
+@_semantics("tarwin.context.any")
 public func x64InveptDescriptor(
   _ type: X64InveptType, eptp: UInt64
 ) -> (low: UInt64, high: UInt64)? {

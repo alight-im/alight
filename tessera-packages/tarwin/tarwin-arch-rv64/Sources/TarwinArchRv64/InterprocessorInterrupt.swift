@@ -26,10 +26,12 @@ public enum RvKernelIPI: UInt8, Equatable, Sendable {
   public static let ordinaryMaskThreshold: UInt64 = UInt64(RvKernelIPI.stop.rawValue) + 1
 
   /// The IMSIC interrupt identity that carries this request.
+  @_semantics("tarwin.context.any")
   public var identity: UInt32 { UInt32(rawValue) }
 
   /// Classify an identity claimed from `stopei`. Returns nil for every
   /// identity that is not one of the kernel's IPIs.
+  @_semantics("tarwin.context.any")
   public init?(acknowledged identity: UInt32) {
     guard identity <= UInt32(Self.count), let value = Self(rawValue: UInt8(identity))
     else { return nil }
@@ -38,6 +40,7 @@ public enum RvKernelIPI: UInt8, Equatable, Sendable {
 
   /// Whether the request is delivered while the target holds back ordinary
   /// interrupts with `ordinaryMaskThreshold`.
+  @_semantics("tarwin.context.any")
   public var deliveredWhileOrdinaryInterruptsMasked: Bool {
     UInt64(identity) < Self.ordinaryMaskThreshold
   }
@@ -46,6 +49,7 @@ public enum RvKernelIPI: UInt8, Equatable, Sendable {
   /// the target hart's supervisor interrupt file. There is no broadcast
   /// form: stopping every hart is one write per hart, to file addresses the
   /// sender fixed at boot rather than derives from topology at panic time.
+  @_semantics("tarwin.context.any")
   public var message: UInt32 { identity }
 
   /// All three kernel identities as bits of `eip0`/`eie0`.
@@ -58,6 +62,7 @@ public struct RvIMSICIndirectWrite: Equatable, Sendable {
   public let select: UInt32
   public let value: UInt64
 
+  @_semantics("tarwin.context.any")
   public init(select: UInt32, value: UInt64) {
     self.select = select
     self.value = value
@@ -76,11 +81,13 @@ public struct RvKernelIPIFilePlan: Equatable, Sendable {
   public let currentPending: UInt64
   public let currentEnable: UInt64
 
+  @_semantics("tarwin.context.any")
   public init(currentPending: UInt64, currentEnable: UInt64) {
     self.currentPending = currentPending
     self.currentEnable = currentEnable
   }
 
+  @_semantics("tarwin.context.any")
   public func write(at index: Int) -> RvIMSICIndirectWrite? {
     switch index {
     case 0:
@@ -107,6 +114,7 @@ public struct RvKernelIPIFilePlan: Equatable, Sendable {
 #if arch(riscv64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   /// Make the kernel IPIs deliverable on the running hart. The caller holds
   /// local interrupts masked, as every user of the indirect window does.
+  @_semantics("tarwin.context.any")
   public func rvInstallKernelIPIs() -> Bool {
     guard rvIMSICWriteIndirect(
       select: RvIMSIC.deliverySelect, value: UInt64(RvIMSIC.deliveryDisable)),
@@ -124,6 +132,7 @@ public struct RvKernelIPIFilePlan: Equatable, Sendable {
 
   /// Send one kernel IPI to the hart whose supervisor interrupt file is
   /// mapped at `mappedFileAddress`.
+  @_semantics("tarwin.context.any")
   public func rvSendKernelIPI(
     _ ipi: RvKernelIPI, mappedFileAddress: UInt64, sv57: Bool = false
   ) -> Bool {

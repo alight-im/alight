@@ -5,6 +5,7 @@ import KCore
 // strongly ordered device memory. Svpbmt has no write-combining override, so
 // write combining and uncached share NC; the weak ordering NC permits is the
 // merger tolerance write combining needs.
+@_semantics("tarwin.context.any")
 public func rvCachePbmt(_ policy: MemoryCachePolicy) -> UInt64 {
   switch policy {
   case .writeBack: return 0
@@ -16,6 +17,7 @@ public func rvCachePbmt(_ policy: MemoryCachePolicy) -> UInt64 {
 // Ordinary Sv48/Sv57 final-level user leaf with the cache policy encoded in
 // PBMT, N=0. Start with A/D clear so the MM can account for first access and
 // first write.
+@_semantics("tarwin.context.any")
 public func rvUserPageCached(
   _ pa: UInt64, write: Bool, execute: Bool, cachePolicy: MemoryCachePolicy
 ) -> UInt64 {
@@ -26,6 +28,7 @@ public func rvUserPageCached(
 }
 
 // PBMT=PMA form of rvUserPageCached.
+@_semantics("tarwin.context.any")
 public func rvUserPage(_ pa: UInt64, write: Bool, execute: Bool) -> UInt64 {
   rvUserPageCached(pa, write: write, execute: execute, cachePolicy: .writeBack)
 }
@@ -36,6 +39,7 @@ public enum RvLargePageLevel: UInt8, Equatable, Sendable {
   case page2MiB = 1
   case page1GiB = 2
 
+  @_semantics("tarwin.context.any")
   public var bytes: UInt64 { UInt64(1) << (12 + UInt64(rawValue) * 9) }
 }
 
@@ -43,6 +47,7 @@ public enum RvLargePageLevel: UInt8, Equatable, Sendable {
 /// non-zero R/W/X encoding at a non-final level is the architectural large
 /// leaf, while N remains clear because Svnapot applies only to 64 KiB
 /// final-level translations.
+@_semantics("tarwin.context.any")
 public func rvUserLargePageCached(
   _ pa: UInt64, write: Bool, execute: Bool, cachePolicy: MemoryCachePolicy,
   level: RvLargePageLevel
@@ -59,6 +64,7 @@ public func rvUserLargePageCached(
 }
 
 /// Default PBMT=PMA form of rvUserLargePageCached.
+@_semantics("tarwin.context.any")
 public func rvUserLargePage(
   _ pa: UInt64, write: Bool, execute: Bool, level: RvLargePageLevel
 ) -> UInt64 {
@@ -69,6 +75,7 @@ public func rvUserLargePage(
 /// N=1 with PPN[3:0]=0b1000; the base physical page number is naturally
 /// 64 KiB aligned and therefore has those four low bits clear before the
 /// NAPOT pattern is inserted. A/D start clear exactly like a base-page leaf.
+@_semantics("tarwin.context.any")
 public func rvUserNapot64KiBPageCached(
   _ pa: UInt64, write: Bool, execute: Bool, cachePolicy: MemoryCachePolicy
 ) -> UInt64 {
@@ -80,6 +87,7 @@ public func rvUserNapot64KiBPageCached(
 }
 
 /// Default PBMT=PMA form of rvUserNapot64KiBPageCached.
+@_semantics("tarwin.context.any")
 public func rvUserNapot64KiBPage(_ pa: UInt64, write: Bool, execute: Bool) -> UInt64 {
   rvUserNapot64KiBPageCached(pa, write: write, execute: execute, cachePolicy: .writeBack)
 }
@@ -88,11 +96,13 @@ public func rvUserNapot64KiBPage(_ pa: UInt64, write: Bool, execute: Bool) -> UI
 /// requires. Write-combining and uncached both encode NC, so comparing
 /// encodings rather than decoding overrides keeps the invalidation decision
 /// exact. A leaf without the valid bit is not a translation and never matches.
+@_semantics("tarwin.context.any")
 public func rvUserLeafMatchesCachePolicy(_ leaf: UInt64, cachePolicy: MemoryCachePolicy) -> Bool {
   if leaf & 1 == 0 { return false }
   return (leaf >> 61) & 3 == rvCachePbmt(cachePolicy)
 }
 
+@_semantics("tarwin.context.any")
 public func rvWalkIndex(_ va: UInt64, levelFromLeaf: UInt8, sv57: Bool) -> UInt64 {
   if levelFromLeaf > 4 || (levelFromLeaf == 4 && !sv57) { return 512 }
   return (va >> (12 + UInt64(levelFromLeaf) * 9)) & 511
@@ -101,6 +111,7 @@ public func rvWalkIndex(_ va: UInt64, levelFromLeaf: UInt8, sv57: Bool) -> UInt6
 /// First canonical address in the rv64 kernel half for the selected walk.
 /// This is also the first address whose top-level index is 256, which lets a
 /// process root share upper-half entries without touching a user-half index.
+@_semantics("tarwin.context.any")
 public func rvKernelHalfBase(sv57: Bool) -> UInt64 {
   let bits: UInt64 = sv57 ? 56 : 47
   return ~((UInt64(1) << bits) - 1)
@@ -108,6 +119,7 @@ public func rvKernelHalfBase(sv57: Bool) -> UInt64 {
 
 /// Whether `address` is canonical in the rv64 kernel half for the selected
 /// translation mode. The canonical upper half is contiguous through UInt64.max.
+@_semantics("tarwin.context.any")
 public func rvCanonicalKernelAddress(_ address: UInt64, sv57: Bool) -> Bool {
   address >= rvKernelHalfBase(sv57: sv57)
 }
@@ -116,6 +128,7 @@ public func rvCanonicalKernelAddress(_ address: UInt64, sv57: Bool) -> Bool {
 /// follows writability: kernel mappings are published complete rather than
 /// demand-accounted like user memory. `global` is explicit composition policy
 /// and is valid only for translations identical in every ASID.
+@_semantics("tarwin.context.any")
 public func rvKernelPageCached(
   _ pa: UInt64, write: Bool, execute: Bool, cachePolicy: MemoryCachePolicy,
   global: Bool = false
@@ -129,6 +142,7 @@ public func rvKernelPageCached(
 }
 
 /// Default PBMT=PMA form of rvKernelPageCached.
+@_semantics("tarwin.context.any")
 public func rvKernelPage(_ pa: UInt64, write: Bool, execute: Bool, global: Bool = false) -> UInt64 {
   rvKernelPageCached(pa, write: write, execute: execute, cachePolicy: .writeBack, global: global)
 }
@@ -136,6 +150,7 @@ public func rvKernelPage(_ pa: UInt64, write: Bool, execute: Bool, global: Bool 
 /// A kernel 2 MiB or 1 GiB leaf. RISC-V identifies it by R/W/X at a
 /// non-final level; there is no page-size bit. User is clear and W^X is
 /// enforced exactly as for base pages.
+@_semantics("tarwin.context.any")
 public func rvKernelLargePageCached(
   _ pa: UInt64, write: Bool, execute: Bool, cachePolicy: MemoryCachePolicy,
   level: RvLargePageLevel, global: Bool = false
@@ -154,6 +169,7 @@ public func rvKernelLargePageCached(
 }
 
 /// Default PBMT=PMA form of rvKernelLargePageCached.
+@_semantics("tarwin.context.any")
 public func rvKernelLargePage(
   _ pa: UInt64, write: Bool, execute: Bool, level: RvLargePageLevel, global: Bool = false
 ) -> UInt64 {

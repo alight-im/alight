@@ -7,6 +7,7 @@
 /// processes. "Share a job" means the same job object, not merely a common
 /// ancestor in the job tree; every process otherwise shares the root job and
 /// the mitigation would never run.
+@_semantics("tarwin.context.any")
 public func x64ProcessPredictionBarrierRequired(fromJob: UInt64, toJob: UInt64) -> Bool {
   if fromJob == 0 || toJob == 0 { return true }
   return fromJob != toJob
@@ -14,6 +15,7 @@ public func x64ProcessPredictionBarrierRequired(fromJob: UInt64, toJob: UInt64) 
 
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_extern(c, "tarwin_x64_context_switch_process")
+  @_semantics("tarwin.context.any")
   private func x64ContextSwitchProcess(_ save: UInt64, _ restore: UInt64)
 
   /// Switch machine contexts across a process boundary when the two owning
@@ -24,6 +26,10 @@ public func x64ProcessPredictionBarrierRequired(fromJob: UInt64, toJob: UInt64) 
   /// switching; the scheduler must not place the incoming thread on this CPU
   /// under that evidence. CPUs whose model table proves that no barrier is
   /// required are outside this conservative primitive's availability contract.
+  // Invariant: Forwards the two context addresses the caller of this
+  // `@unsafe` function vouches for to the plain switch; nothing is
+  // dereferenced here.
+  @_semantics("tarwin.context.any")
   @unsafe public func switchX64MachineContextBetweenJobs(
     save: UInt64, restore: UInt64, fromJob: UInt64, toJob: UInt64,
     ibpbAvailable: Bool
@@ -32,7 +38,7 @@ public func x64ProcessPredictionBarrierRequired(fromJob: UInt64, toJob: UInt64) 
       guard ibpbAvailable else { return false }
       x64ContextSwitchProcess(save, restore)
     } else {
-      switchX64MachineContext(save: save, restore: restore)
+      unsafe switchX64MachineContext(save: save, restore: restore)
     }
     return true
   }
@@ -65,6 +71,7 @@ public enum X64PredictorBarrier: UInt8, Equatable, Sendable {
 /// entry would interpret differently.
 public struct X64EntrySpeculationControl: Equatable, Sendable {
   public let rawValue: UInt64
+  @_semantics("tarwin.context.any")
   private init(rawValue: UInt64) { self.rawValue = rawValue }
 
   /// Hardware isolates the kernel's predictions from user training on this
@@ -78,6 +85,7 @@ public struct X64EntrySpeculationControl: Equatable, Sendable {
   ///   - boundaryControl: on CPUs without always-on IBRS, the IA32_SPEC_CTRL
   ///     values to load on entry from user mode and on return to it. The two
   ///     must differ; equal values need no switch and are refused.
+  @_semantics("tarwin.context.any")
   public init?(
     branchHistory: X64BranchHistoryClearing = .none, fillReturnStack: Bool = false,
     barrier: X64PredictorBarrier? = nil,
@@ -98,13 +106,17 @@ public struct X64EntrySpeculationControl: Equatable, Sendable {
     self.init(rawValue: word)
   }
 
+  @_semantics("tarwin.context.any")
   public var branchHistory: X64BranchHistoryClearing {
     rawValue & 16 != 0 ? .long : rawValue & 1 != 0 ? .short : .none
   }
+  @_semantics("tarwin.context.any")
   public var fillsReturnStack: Bool { rawValue & 2 != 0 }
+  @_semantics("tarwin.context.any")
   public var barrier: X64PredictorBarrier? {
     rawValue & 4 != 0 ? X64PredictorBarrier(rawValue: UInt8(truncatingIfNeeded: rawValue >> 24)) : nil
   }
+  @_semantics("tarwin.context.any")
   public var boundaryControl: (kernel: UInt16, user: UInt16)? {
     rawValue & 8 != 0
       ? (UInt16(truncatingIfNeeded: rawValue >> 32), UInt16(truncatingIfNeeded: rawValue >> 48))
@@ -174,6 +186,7 @@ public struct X64SpeculationEvidence: Equatable, Sendable {
   /// IBPB_BRTYPE, bit 29 SRSO_NO, bit 30 SRSO_USER_KERNEL_NO.
   public var extended21EAX: UInt32
 
+  @_semantics("tarwin.context.any")
   public init(
     identity: X64ProcessorIdentity, structured0EDX: UInt32, structured2EDX: UInt32,
     archCapabilities: UInt64, extended8EBX: UInt32, extended21EAX: UInt32
@@ -205,12 +218,14 @@ public struct X64SpeculationModel: Equatable, Sendable {
   /// unless the CPU enumerates otherwise.
   public let trainableReturns: Bool
 
+  @_semantics("tarwin.context.any")
   public func matches(_ identity: X64ProcessorIdentity) -> Bool {
     x64SpeculationVendor(identity) == vendor && identity.family == family
       && identity.model >= firstModel && identity.model <= lastModel
   }
 }
 
+@_semantics("tarwin.context.any")
 public func x64SpeculationVendor(_ identity: X64ProcessorIdentity) -> X64SpeculationVendor? {
   // "GenuineIntel" and "AuthenticAMD" in EBX, EDX, ECX order.
   switch (identity.vendorEBX, identity.vendorEDX, identity.vendorECX) {
@@ -233,12 +248,15 @@ public enum X64SpeculationModelTable {
   public static let train: (year: UInt8, month: UInt8, revision: UInt8) = (26, 11, 1)
   public static let count = 24
 
+  @_semantics("tarwin.context.any")
   public static func model(at index: Int) -> X64SpeculationModel? {
+    @_semantics("tarwin.context.any")
     func intel(_ model: UInt32, _ sequence: X64BranchHistoryClearing) -> X64SpeculationModel {
       X64SpeculationModel(
         vendor: .intel, family: 6, firstModel: model, lastModel: model, branchHistory: sequence,
         trainableReturns: false)
     }
+    @_semantics("tarwin.context.any")
     func amd(_ family: UInt32, returns: Bool) -> X64SpeculationModel {
       X64SpeculationModel(
         vendor: .amd, family: family, firstModel: 0, lastModel: 0xff, branchHistory: .none,
@@ -273,6 +291,7 @@ public enum X64SpeculationModelTable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   public static func lookup(_ identity: X64ProcessorIdentity) -> X64SpeculationModel? {
     var index = 0
     while index < count {
@@ -293,6 +312,7 @@ public enum X64SpeculationModelTable {
 /// the table does not know gets the long sequence, which covers every
 /// published core; an AMD family the table does not know is refused, because
 /// nothing bounds what its return predictor needs.
+@_semantics("tarwin.context.any")
 public func x64SpeculationAdmission(_ evidence: X64SpeculationEvidence) -> X64SpeculationAdmission {
   guard let vendor = x64SpeculationVendor(evidence.identity) else {
     return .unsupported(.unknownModel)
@@ -379,13 +399,18 @@ public func x64SpeculationAdmission(_ evidence: X64SpeculationEvidence) -> X64Sp
   /// Read the executing CPU's speculation enumeration. A leaf beyond the
   /// CPU's maximum reads as zero, which every decision above treats as
   /// "not stated".
+  // Invariant: `row` is a local four-word `InlineArray` that lives for the
+  // whole closure, bound to its own element type; `x64ReadCPUID` writes
+  // exactly four words into it, and `index` is 0 or 3 at every call.
+  @_semantics("tarwin.context.any")
   public func x64ReadSpeculationEvidence() -> X64SpeculationEvidence? {
     guard let identity = x64ReadProcessorIdentity() else { return nil }
+    @_semantics("tarwin.context.any")
     func register(_ leaf: UInt32, _ subleaf: UInt32, _ index: Int) -> UInt32 {
       var row = InlineArray<4, UInt32>(repeating: 0)
       return withUnsafeMutableBytes(of: &row) { raw in
-        let words = raw.bindMemory(to: UInt32.self)
-        return x64ReadCPUID(leaf: leaf, subleaf: subleaf, into: words) ? words[index] : 0
+        let words = unsafe raw.bindMemory(to: UInt32.self)
+        return unsafe x64ReadCPUID(leaf: leaf, subleaf: subleaf, into: words) ? words[index] : 0
       }
     }
     let structured0EDX = register(7, 0, 3)
@@ -404,6 +429,7 @@ public func x64SpeculationAdmission(_ evidence: X64SpeculationEvidence) -> X64Sp
   /// Load the executing CPU's static speculation controls. Run once per CPU
   /// at bring-up, before the per-CPU block carrying `plan.entry` is
   /// published and before user code can run on it.
+  @_semantics("tarwin.context.any")
   public func x64ApplySpeculationPlan(_ plan: X64SpeculationPlan) {
     if plan.automaticIBRS {
       x64WriteMSR(0xc000_0080, x64MSR(0xc000_0080) | 1 << 21)  // EFER.AIBRSE

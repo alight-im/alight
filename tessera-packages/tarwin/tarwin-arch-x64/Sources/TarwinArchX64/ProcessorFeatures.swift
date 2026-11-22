@@ -5,6 +5,7 @@
 /// one bit here.
 public struct X64OptionalProcessorFeatures: OptionSet, Sendable {
   public let rawValue: UInt8
+  @_semantics("tarwin.context.any")
   public init(rawValue: UInt8) { self.rawValue = rawValue }
 
   public static let la57 = Self(rawValue: 1 << 0)
@@ -20,8 +21,10 @@ public struct X64OptionalProcessorFeatures: OptionSet, Sendable {
 public struct X64HypervisorEvidence: Sendable {
   public let vmxMandatory: Bool
   public let svmMandatory: Bool
+  @_semantics("tarwin.context.any")
   public var mandatoryComplete: Bool { vmxMandatory || svmMandatory }
 
+  @_semantics("tarwin.context.any")
   public init(
     vmxCPUID: Bool,
     pinBasedControls: UInt64,
@@ -31,6 +34,7 @@ public struct X64HypervisorEvidence: Sendable {
     svmCPUID: Bool,
     svmFeaturesEDX: UInt64
   ) {
+    @_semantics("tarwin.context.any")
     func allowedOne(_ msr: UInt64, _ bit: UInt64) -> Bool {
       msr & (UInt64(1) << (32 + bit)) != 0
     }
@@ -82,6 +86,7 @@ public struct X64TargetFeatures: Sendable {
   public let optionalFeatures: X64OptionalProcessorFeatures
 
   /// Every non-virtualization CPU fact §5.1 makes mandatory for x64.
+  @_semantics("tarwin.context.any")
   public var nonVirtualizationMandatoryComplete: Bool {
     namedBaseline && invariantCounter && deadlineTimer && hasX2APICAndTSC
   }
@@ -89,13 +94,19 @@ public struct X64TargetFeatures: Sendable {
   /// The complete §5.1 x64 admission decision. Virtualization evidence is
   /// separate because VMX capability lives in MSRs and SVM capability in leaf
   /// 0x8000000A rather than in this fixed CPUID snapshot.
+  @_semantics("tarwin.context.any")
   public func mandatoryComplete(hypervisor: X64HypervisorEvidence) -> Bool {
     nonVirtualizationMandatoryComplete && hypervisor.mandatoryComplete
   }
 
+  // Invariant: `v.count >= 32` is checked before the first read, and every
+  // index read through `has` is below 32. Word 37 is read only after `v.count
+  // >= 40` in the same short-circuit expression.
+  @_semantics("tarwin.context.any")
   public init?(_ v: UnsafeBufferPointer<UInt64>) {
-    guard v.count >= 32, v[0] >= 13, v[4] >= 0x80000007 else { return nil }
-    func has(_ i: Int, _ mask: UInt64) -> Bool { v[i] & mask == mask }
+    guard v.count >= 32, unsafe v[0] >= 13, unsafe v[4] >= 0x80000007 else { return nil }
+    @_semantics("tarwin.context.any")
+    func has(_ i: Int, _ mask: UInt64) -> Bool { unsafe v[i] & mask == mask }
     shadowStack = has(14, 1 << 7)
     indirectBranchTracking = has(15, 1 << 20)
     vectorCarrylessMultiply = has(14, 1 << 10)
@@ -112,7 +123,7 @@ public struct X64TargetFeatures: Sendable {
     // words 28...31 are leaf 8000000A (SVM capabilities), so only the optional
     // extended rows 36...39 may supply the AMD form. A shorter snapshot is
     // absence of evidence, never a substitute row.
-    let amdIBPB = v.count >= 40 && v[4] >= 0x8000_0008 && v[37] & (UInt64(1) << 12) != 0
+    let amdIBPB = unsafe v.count >= 40 && v[4] >= 0x8000_0008 && v[37] & (UInt64(1) << 12) != 0
     indirectBranchPredictionBarrier = has(15, 1 << 26) || amdIBPB
     supervisorProtectionKeys = has(14, UInt64(1) << 31)
     la57 = has(14, UInt64(1) << 16)
@@ -153,10 +164,12 @@ public struct X64AMXFeatureEvidence: Equatable, Sendable {
   /// first-use control and the complete XCR0 pair are present. Arithmetic
   /// subsets remain separate user-visible instruction evidence; they do not
   /// change which machine state the kernel must preserve.
+  @_semantics("tarwin.context.any")
   public var usableLazyAMX: Bool {
     tile && xfd && xcr0Components
   }
 
+  @_semantics("tarwin.context.any")
   public init(cpuid7EDX: UInt64, xsaveSubleaf1EAX: UInt64, xcr0Low32: UInt64) {
     tile = cpuid7EDX & (UInt64(1) << 24) != 0
     bf16 = cpuid7EDX & (UInt64(1) << 22) != 0
@@ -173,11 +186,13 @@ public struct X64CPUFeatureEvidence: Sendable {
   public let target: X64TargetFeatures
   public let hypervisor: X64HypervisorEvidence
 
+  @_semantics("tarwin.context.any")
   public init(target: X64TargetFeatures, hypervisor: X64HypervisorEvidence) {
     self.target = target
     self.hypervisor = hypervisor
   }
 
+  @_semantics("tarwin.context.any")
   public var mandatoryComplete: Bool {
     target.mandatoryComplete(hypervisor: hypervisor)
   }
@@ -203,11 +218,13 @@ public struct X64ProcessorSetFeatures: Sendable {
   public private(set) var svmMandatoryOnEveryCPU = true
   public private(set) var commonOptionalFeatures = X64OptionalProcessorFeatures()
 
+  @_semantics("tarwin.context.any")
   public init() {}
 
   /// Fold one online CPU into the machine-wide evidence. CPU identity and
   /// duplicate exclusion belong to the enumerator; this value treats every
   /// insertion as one distinct CPU and fails closed on count overflow.
+  @_semantics("tarwin.context.any")
   public mutating func insert(_ cpu: X64CPUFeatureEvidence) {
     if cpuCount == UInt32.max {
       nonVirtualizationMandatoryOnEveryCPU = false
@@ -233,6 +250,7 @@ public struct X64ProcessorSetFeatures: Sendable {
   /// Whether the folded machine satisfies §5.1's x64 hardware admission
   /// closure. This is deliberately independent of whether the hypervisor can
   /// use one uniform VMX or SVM implementation on every CPU.
+  @_semantics("tarwin.context.any")
   public var supportsTarwin: Bool {
     cpuCount != 0 && nonVirtualizationMandatoryOnEveryCPU && virtualizationMandatoryOnEveryCPU
   }
@@ -240,12 +258,14 @@ public struct X64ProcessorSetFeatures: Sendable {
   /// A single virtualization interface usable across the machine. Absence on
   /// a supported heterogeneous machine is not license to mix VMX and SVM
   /// execution state in one virtual machine; it is a composition refusal.
+  @_semantics("tarwin.context.any")
   public var machineWideHypervisorInterface: Bool {
     supportsTarwin && (vmxMandatoryOnEveryCPU || svmMandatoryOnEveryCPU)
   }
 
   /// Machine-wide optional-feature evidence. Feature use additionally needs
   /// the controlling composition to enable and validate that feature.
+  @_semantics("tarwin.context.any")
   public func featureIsMachineWide(_ feature: X64OptionalProcessorFeatures) -> Bool {
     supportsTarwin && !feature.isEmpty && commonOptionalFeatures.isSuperset(of: feature)
   }

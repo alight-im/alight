@@ -1,39 +1,57 @@
 #if arch(riscv64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_extern(c, "tarwin_rv64_context_init")
+  @_semantics("tarwin.context.any")
   private func contextInit(_ context: UInt64, _ stackTop: UInt64, _ entry: UInt64, _ argument: UInt64, _ shadowSP: UInt64)
   @_extern(c, "tarwin_rv64_context_switch")
+  @_semantics("tarwin.context.any")
   private func contextSwitch(_ save: UInt64, _ restore: UInt64)
   @_extern(c, "tarwin_rv64_sret_frame")
+  @_semantics("tarwin.context.any")
   private func sretFrame(_ frame: UInt64, _ exceptionTop: UInt64)
   @_extern(c, "tarwin_rv64_write_satp")
+  @_semantics("tarwin.context.any")
   private func writeSatp(_ value: UInt64)
   @_extern(c, "tarwin_rv64_write_stvec")
+  @_semantics("tarwin.context.any")
   private func writeStvec(_ value: UInt64)
   @_extern(c, "tarwin_rv64_install_percpu_base")
+  @_semantics("tarwin.context.any")
   private func installPerCPUBaseAssembly(_ value: UInt64)
   @_extern(c, "tarwin_rv64_read_tp")
+  @_semantics("tarwin.context.any")
   private func readThreadPointer() -> UInt64
   @_extern(c, "tarwin_rv64_sfence_vma")
+  @_semantics("tarwin.context.any")
   private func sfenceVma(_ rs1: UInt64, _ rs2: UInt64)
   @_extern(c, "tarwin_rv64_sinval_vma")
+  @_semantics("tarwin.context.any")
   private func sinvalVma(_ rs1: UInt64, _ rs2: UInt64)
   @_extern(c, "tarwin_rv64_read_time")
+  @_semantics("tarwin.context.any")
   private func readTime() -> UInt64
   @_extern(c, "tarwin_rv64_read_vlenb")
+  @_semantics("tarwin.context.any")
   private func readVectorLengthBytes() -> UInt64
   @_extern(c, "tarwin_rv64_write_stimecmp")
+  @_semantics("tarwin.context.any")
   private func writeSupervisorTimeCompare(_ value: UInt64)
   @_extern(c, "tarwin_rv64_ssrdp")
+  @_semantics("tarwin.context.any")
   private func readShadowStackPointer() -> UInt64
   @_extern(c, "tarwin_rv64_write_ssp")
+  @_semantics("tarwin.context.any")
   private func writeShadowStackPointer(_ value: UInt64)
   @_extern(c, "tarwin_rv64_sspush")
+  @_semantics("tarwin.context.any")
   private func pushShadowStack(_ value: UInt64)
   @_extern(c, "tarwin_rv64_sspopchk")
+  @_semantics("tarwin.context.any")
   private func popCheckShadowStack(_ value: UInt64)
   @_extern(c, "tarwin_rv64_ssamoswapd")
+  @_semantics("tarwin.context.any")
   private func shadowStackAtomicSwapDoubleword(_ address: UInt64, _ value: UInt64) -> UInt64
 
+  @_semantics("tarwin.context.any")
   @unsafe public func initializeRv64MachineContext(
     _ context: UInt64, stackTop: UInt64, entry: UInt64, argument: UInt64, shadowSP: UInt64
   ) {
@@ -44,12 +62,14 @@
     contextInit(context, stackTop, entry, argument, shadowSP)
   }
 
+  @_semantics("tarwin.context.any")
   @unsafe public func switchRv64MachineContext(save: UInt64, restore: UInt64) {
     precondition(save != 0 && save & UInt64(Rv64MachineContextLayout.alignment - 1) == 0)
     precondition(restore != 0 && restore & UInt64(Rv64MachineContextLayout.alignment - 1) == 0)
     contextSwitch(save, restore)
   }
 
+  @_semantics("tarwin.context.any")
   @unsafe public func enterRv64UserFrame(frame: UInt64, exceptionTop: UInt64) -> Never {
     precondition(frame != 0 && frame & UInt64(Rv64TrapLayout.alignment - 1) == 0)
     precondition(exceptionTop != 0 && exceptionTop & 15 == 0)
@@ -57,6 +77,7 @@
     preconditionFailure("tarwin_rv64_sret_frame returned")
   }
 
+  @_semantics("tarwin.context.any")
   @unsafe public func activateRv64UserRoot(
     rootPhysical: UInt64, asid: UInt16, sv57: Bool = false
   ) -> Bool {
@@ -71,6 +92,7 @@
   /// Activate a finished root in the Sv48/Sv57 mode selected when its tables
   /// were built. The composition owns ASID allocation, root lifetime and the
   /// invalidation evidence required before reuse.
+  @_semantics("tarwin.context.any")
   @unsafe public func activateRv64UserRoot(
     _ root: borrowing RvFinishedUserRoot, asid: UInt16
   ) -> Bool {
@@ -79,6 +101,7 @@
     return true
   }
 
+  @_semantics("tarwin.context.any")
   @unsafe public func installRv64TrapVector(address: UInt64, sv57: Bool = false) -> Bool {
     guard rvTrapVectorValid(address, sv57: sv57) else { return false }
     writeStvec(address)
@@ -88,6 +111,7 @@
   /// Install the kernel-mode per-CPU discipline of §8.4: `tp` names the
   /// block and `sscratch` is zero while any kernel text can trap. The user
   /// transition primitive publishes the same base in `sscratch` itself.
+  @_semantics("tarwin.context.any")
   @unsafe public func installRv64PerCPUBase(_ address: UInt64) -> Bool {
     guard address != 0, address & 15 == 0 else { return false }
     installPerCPUBaseAssembly(address)
@@ -96,6 +120,7 @@
 
   /// Whole-address-space or whole-ASID invalidation is SFENCE.VMA even on a
   /// Svinval machine: SINVAL.VMA covers leaf translations only.
+  @_semantics("tarwin.context.any")
   @unsafe public func invalidateRv64Translations(
     va: UInt64, asid: UInt16, sv57: Bool = false
   ) -> Bool {
@@ -108,6 +133,7 @@
   /// machine supplies it. Shootdown coordination remains composition work.
   /// `sv57` must carry the active translation mode: without it an otherwise
   /// valid Sv57 user address above the Sv48 low half would be rejected here.
+  @_semantics("tarwin.context.any")
   @unsafe public func invalidateRv64LeafTranslation(
     va: UInt64, asid: UInt16, svinval: Bool = true, sv57: Bool = false
   ) -> Bool {
@@ -121,16 +147,19 @@
     return true
   }
 
+  @_semantics("tarwin.context.any")
   public func rv64TimeCounter() -> UInt64 { readTime() }
 
   /// Architectural bytes in one vector register on this hart. The SMP boot
   /// composition reads this on every hart and rejects a non-uniform or
   /// malformed value before threads can migrate (decision AR-022).
+  @_semantics("tarwin.context.any")
   public func rv64VectorLengthBytes() -> UInt64 { readVectorLengthBytes() }
 
   /// Program the Sstc supervisor timer comparator with one architectural
   /// time-counter value. Deadline policy and tickless accounting belong to
   /// the scheduler composition; the CSR accepts the raw counter domain.
+  @_semantics("tarwin.context.any")
   public func rv64WriteSupervisorTimeCompare(_ value: UInt64) {
     writeSupervisorTimeCompare(value)
   }
@@ -139,8 +168,10 @@
   /// already own this hart. These primitives deliberately carry no thread or
   /// scheduler policy; writing SSP incorrectly is a control-flow-integrity
   /// violation by construction.
+  @_semantics("tarwin.context.any")
   public func rv64ShadowStackPointer() -> UInt64 { readShadowStackPointer() }
 
+  @_semantics("tarwin.context.any")
   public func rv64WriteShadowStackPointer(_ value: UInt64) -> Bool {
     guard value != 0, value & 7 == 0 else { return false }
     writeShadowStackPointer(value)
@@ -150,6 +181,7 @@
   /// Push one return continuation on the active supervisor shadow stack. The
   /// caller must know the active SSP names the kernel lane being initialized;
   /// do not use this to prepare another inactive thread's stack.
+  @_semantics("tarwin.context.any")
   public func rv64PushShadowStack(_ value: UInt64) -> Bool {
     guard value != 0, value & 1 == 0 else { return false }
     pushShadowStack(value)
@@ -159,6 +191,7 @@
   /// Architectural pop-and-check primitive. A mismatch faults as required by
   /// Zicfiss rather than returning an error, so callers use this only at a
   /// control-transfer boundary whose expected continuation is exact.
+  @_semantics("tarwin.context.any")
   public func rv64PopCheckShadowStack(_ value: UInt64) -> Bool {
     guard value != 0, value & 1 == 0 else { return false }
     popCheckShadowStack(value)
@@ -169,6 +202,7 @@
   /// Zicfiss atomic shadow-store instruction. Ordinary stores fault on the
   /// write-only encoding. Returns the prior architectural word so composition
   /// can audit reuse; fresh shadow memory starts zeroed by allocation policy.
+  @_semantics("tarwin.context.any")
   public func rv64ShadowStackAtomicSwapDoubleword(address: UInt64, value: UInt64) -> UInt64? {
     guard address != 0, address & 7 == 0 else { return nil }
     return shadowStackAtomicSwapDoubleword(address, value)
@@ -178,6 +212,7 @@
   /// stack needs for its first context-switch RET. The helper validates the
   /// kernel-half range and uses `ssamoswap.d`; it never writes through an
   /// ordinary data-store encoding.
+  @_semantics("tarwin.context.any")
   public func rv64PublishInitialSupervisorShadowStack(
     shadow: Range<UInt64>, threadEntry: UInt64, sv57: Bool
   ) -> UInt64? {

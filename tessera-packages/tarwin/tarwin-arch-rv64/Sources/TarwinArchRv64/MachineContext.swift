@@ -23,12 +23,14 @@ public enum Rv64MachineContextLayout {
   /// Bytes occupied by all 32 architectural vector registers. `vlenb` is the
   /// architectural byte length of one register and is power-of-two by the
   /// vector specification; zero or a non-power-of-two discovery is malformed.
+  @_semantics("tarwin.context.any")
   public static func vectorRegisterBytes(vlenb: UInt64) -> UInt64? {
     guard vlenb != 0, vlenb & (vlenb - 1) == 0, vlenb <= UInt64.max / 32 else { return nil }
     return vlenb * 32
   }
 
   /// Complete context storage bytes for one hart whose `vlenb` is known.
+  @_semantics("tarwin.context.any")
   public static func size(vlenb: UInt64) -> Int? {
     guard let vectorBytes = vectorRegisterBytes(vlenb: vlenb),
       vectorBytes <= UInt64(Int.max - fixedHeaderBytes)
@@ -36,6 +38,7 @@ public enum Rv64MachineContextLayout {
     return fixedHeaderBytes + Int(vectorBytes)
   }
 
+  @_semantics("tarwin.context.any")
   public static func validStorage(address: UInt64, count: Int, vlenb: UInt64) -> Bool {
     size(vlenb: vlenb).map { count >= $0 } == true
       && address & UInt64(alignment - 1) == 0
@@ -58,6 +61,7 @@ public enum Rv64PerCPULayout {
 
   /// The block is kernel-private, pinned, aligned and large enough for every
   /// entry-control word before stvec is installed or user execution starts.
+  @_semantics("tarwin.context.any")
   public static func validBlock(address: UInt64, count: Int) -> Bool {
     address != 0 && address & UInt64(alignment - 1) == 0 && count >= minimumSize
   }
@@ -69,6 +73,11 @@ public enum Rv64PerCPULayout {
 /// supervisor shadow-stack pointer belonging to the exception stack; its
 /// backing topology and shadow-page publication remain composition
 /// obligations rather than facts this memory write can prove.
+// Invariant: The guard proved the block holds `Rv64PerCPULayout.minimumSize /
+// 8` words at a non-nil base, and every index written is an
+// `Rv64PerCPULayout` offset below that size. The caller of this `@unsafe`
+// function owns the block before it is published in sscratch.
+@_semantics("tarwin.context.any")
 @unsafe public func initializeRv64PerCPUControlBlock(
   _ words: UnsafeMutableBufferPointer<UInt64>,
   exceptionStackTop: UInt64, kernelSSP: UInt64, sv57: Bool = false
@@ -82,15 +91,15 @@ public enum Rv64PerCPULayout {
     rvCanonicalKernelAddress(exceptionStackTop, sv57: sv57),
     rvCanonicalKernelAddress(kernelSSP, sv57: sv57)
   else { return false }
-  words[Rv64PerCPULayout.exceptionStackTop / 8] = exceptionStackTop
-  words[Rv64PerCPULayout.exceptionNesting / 8] = 0
-  words[Rv64PerCPULayout.entryT6 / 8] = 0
-  words[Rv64PerCPULayout.entrySP / 8] = 0
-  words[Rv64PerCPULayout.userTP / 8] = 0
-  words[Rv64PerCPULayout.entryT4 / 8] = 0
-  words[Rv64PerCPULayout.entryT5 / 8] = 0
-  words[Rv64PerCPULayout.entryUserSSP / 8] = 0
-  words[Rv64PerCPULayout.kernelSSP / 8] = kernelSSP
+  unsafe words[Rv64PerCPULayout.exceptionStackTop / 8] = exceptionStackTop
+  unsafe words[Rv64PerCPULayout.exceptionNesting / 8] = 0
+  unsafe words[Rv64PerCPULayout.entryT6 / 8] = 0
+  unsafe words[Rv64PerCPULayout.entrySP / 8] = 0
+  unsafe words[Rv64PerCPULayout.userTP / 8] = 0
+  unsafe words[Rv64PerCPULayout.entryT4 / 8] = 0
+  unsafe words[Rv64PerCPULayout.entryT5 / 8] = 0
+  unsafe words[Rv64PerCPULayout.entryUserSSP / 8] = 0
+  unsafe words[Rv64PerCPULayout.kernelSSP / 8] = kernelSSP
   return true
 }
 
@@ -105,6 +114,7 @@ public enum Rv64KernelStack {
 /// stack set: exactly one 4 KiB guard, exactly 24 KiB of usable ordinary
 /// stack, and a whole-page Zicfiss allocation beside it. Placement in the
 /// kernel half and the leaf attributes remain translation-composition work.
+@_semantics("tarwin.context.any")
 public func rvKernelStackAllocation(
   guardBytes: UInt64 = 4096, stackBytes: UInt64 = UInt64(Rv64KernelStack.bytes),
   shadowBytes: UInt64

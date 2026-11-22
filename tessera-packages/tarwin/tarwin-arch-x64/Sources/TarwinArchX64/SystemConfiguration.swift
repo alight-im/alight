@@ -32,24 +32,31 @@ public enum X64SyscallMask {
 
 /// Architectural STAR selector packing. Tarwin returns with IRET rather than
 /// SYSRET, but STAR still carries the architectural user/kernel selector facts.
+@_semantics("tarwin.context.any")
 public func x64StarValue(kernelCode: UInt64, userCode: UInt64) -> UInt64? {
   guard kernelCode == X64SegmentLayout.kernelCode, userCode == X64SegmentLayout.userCode
   else { return nil }
   return (kernelCode << 32) | (userCode << 48)
 }
 
+@_semantics("tarwin.context.any")
 public func x64SyscallEntryValid(_ entry: UInt64, la57: Bool = false) -> Bool {
   x64CanonicalKernelAddress(entry, la57: la57) && entry & 3 == 0
 }
 
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_lgdt") private func lgdt(_ pointer: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_lidt") private func lidt(_ pointer: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_ltr") private func ltr(_ selector: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_reload_kernel_segments") private func reloadSegments(_ code: UInt64, _ data: UInt64)
 
   /// Install the caller-serialized fixed GDT, reload flat segments and load
   /// the TSS. Storage must remain pinned forever after this operation.
+  @_semantics("tarwin.context.any")
   @unsafe public func x64InstallSegmentation(
     gdtPointer: UnsafeRawBufferPointer, tssSelector: UInt16
   ) -> Bool {
@@ -64,6 +71,7 @@ public func x64SyscallEntryValid(_ entry: UInt64, la57: Bool = false) -> Bool {
 
   /// Install the caller-serialized 256-entry IDT. Its pseudo-descriptor must
   /// remain pinned forever after this operation.
+  @_semantics("tarwin.context.any")
   @unsafe public func x64InstallIDT(pointer: UnsafeRawBufferPointer) -> Bool {
     guard pointer.count >= 10, let base = pointer.baseAddress else { return false }
     lidt(UInt64(UInt(bitPattern: base)))
@@ -72,6 +80,7 @@ public func x64SyscallEntryValid(_ entry: UInt64, la57: Bool = false) -> Bool {
 
   /// Configure architectural SYSCALL entry. This does not publish per-CPU
   /// stack/selector facts; X64PerCPULayout installation is a separate gate.
+  @_semantics("tarwin.context.any")
   public func x64ConfigureSyscall(entry: UInt64, la57: Bool = false) -> Bool {
     guard x64SyscallEntryValid(entry, la57: la57), let star = x64StarValue(
       kernelCode: X64SegmentLayout.kernelCode, userCode: X64SegmentLayout.userCode)

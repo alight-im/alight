@@ -10,6 +10,7 @@ public struct X64InterruptDescriptor: Equatable, Sendable {
   /// NMI/double-fault/machine-check stacks.  Tarwin's kernel image is in the
   /// upper half, so low-half input is never a valid runtime gate target even
   /// though it is canonical on x64.
+  @_semantics("tarwin.context.any")
   public init?(
     offset: UInt64, selector: UInt64 = X64SegmentLayout.kernelCode, ist: UInt8 = 0,
     la57: Bool = false
@@ -23,14 +24,18 @@ public struct X64InterruptDescriptor: Equatable, Sendable {
     high = offset >> 32
   }
 
+  @_semantics("tarwin.context.any")
   public var offset: UInt64 {
     (low & 0xffff) | (((low >> 48) & 0xffff) << 16) | ((high & 0xffff_ffff) << 32)
   }
 
+  @_semantics("tarwin.context.any")
   public var ist: UInt8 { UInt8((low >> 32) & 7) }
+  @_semantics("tarwin.context.any")
   public var isPresentInterruptGate: Bool { (low >> 40) & 0xff == 0x8e }
 
   /// Byte offsets within a table of 16-byte entries.
+  @_semantics("tarwin.context.any")
   public static func entryAddress(base: UInt64, vector: UInt16) -> UInt64? {
     guard base & 7 == 0 else { return nil }
     return base + UInt64(vector) * 16
@@ -39,14 +44,15 @@ public struct X64InterruptDescriptor: Equatable, Sendable {
 
 /// Encode the pseudodescriptor consumed by LIDT: limit first, then the 64-bit
 /// table base.  The storage itself is the caller's pinned kernel memory.
-public func x64WriteIDTPointer(into bytes: UnsafeMutableRawBufferPointer, base: UInt64, entries: Int)
-  -> Bool
-{
+// Invariant: The guard proved at least ten bytes at a non-nil base; the two
+// stores cover bytes 0...9 and `storeBytes` makes no alignment demand.
+@_semantics("tarwin.context.any")
+public func x64WriteIDTPointer(into bytes: UnsafeMutableRawBufferPointer, base: UInt64, entries: Int) -> Bool {
   guard entries > 0, entries <= 256, bytes.count >= 10, base != 0,
     let p = bytes.baseAddress, UInt(bitPattern: p) & 1 == 0
   else { return false }
-  p.storeBytes(of: UInt16(entries * 16 - 1).littleEndian, toByteOffset: 0, as: UInt16.self)
-  p.storeBytes(of: base.littleEndian, toByteOffset: 2, as: UInt64.self)
+  unsafe p.storeBytes(of: UInt16(entries * 16 - 1).littleEndian, toByteOffset: 0, as: UInt16.self)
+  unsafe p.storeBytes(of: base.littleEndian, toByteOffset: 2, as: UInt64.self)
   return true
 }
 
@@ -83,6 +89,7 @@ public enum X64X2APICMSR {
 /// Validate an x2APIC ICR low-half value for the fixed, physical, edge IPIs
 /// Tarwin uses for reschedule, remote calls and CPU stopping.  Level/deassert
 /// forms, logical destinations and broadcast shorthand are composition errors.
+@_semantics("tarwin.context.any")
 public func x64FixedPhysicalIPI(vector: UInt8, destinationShorthand: UInt8 = 0) -> UInt64? {
   guard vector >= 32, destinationShorthand == 0 else { return nil }
   return UInt64(vector)

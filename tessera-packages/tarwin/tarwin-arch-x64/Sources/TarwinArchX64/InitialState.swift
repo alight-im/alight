@@ -12,16 +12,19 @@ public struct X64InitialState {
   public let cs: UInt64 = X64SegmentLayout.userCode
   public let ss: UInt64 = X64SegmentLayout.userData
 
+  @_semantics("tarwin.context.any")
   private static func executableLeaf(_ leaf: UInt64?) -> Bool {
     guard let leaf else { return false }
     return leaf & 1 != 0 && leaf & 4 != 0 && leaf & 2 == 0 && leaf & (1 << 63) == 0
   }
 
+  @_semantics("tarwin.context.any")
   private static func writableDataLeaf(_ leaf: UInt64?) -> Bool {
     guard let leaf else { return false }
     return leaf & 1 != 0 && leaf & 4 != 0 && leaf & 2 != 0 && leaf & (1 << 63) != 0
   }
 
+  @_semantics("tarwin.context.any")
   private static func unmappedUserPage(tables: borrowing X64UserTranslation, _ va: UInt64) -> Bool {
     let base2MiB = va & ~(X64LargePageLevel.page2MiB.bytes - 1)
     let base1GiB = va & ~(X64LargePageLevel.page1GiB.bytes - 1)
@@ -34,6 +37,7 @@ public struct X64InitialState {
   /// initialized TCB and committed usable stack from the same process under
   /// exclusive map ownership.  This checks descriptors and minimum guard
   /// shape, not image signatures, handle rights, TCB contents or CET policy.
+  @_semantics("tarwin.context.any")
   public init?(
     tables: borrowing X64UserTranslation, entry: UInt64, imageRX: Range<UInt64>,
     bootstrapChannel: UInt64, stack: Range<UInt64>, tcb: UInt64
@@ -72,22 +76,29 @@ public struct X64InitialState {
   /// layout consumed by `tarwin_x64_iret_frame`.  The caller owns pinned,
   /// private, 64-byte-aligned kernel storage and excludes user access, DMA
   /// and every other CPU until the IRET transition has consumed the frame.
+  // Invariant: The guard proved the frame holds
+  // `X64TrapLayout.allocationSize` bytes at a non-nil 64-byte-aligned base.
+  // Every store is below that size: the zero fill, 16 registers from offset
+  // 0, the fixed `X64TrapLayout` offsets, and 128 words from `xsave` (256 +
+  // 1024 = 1280). The caller of this `@unsafe` function owns the frame
+  // exclusively.
+  @_semantics("tarwin.context.any")
   @unsafe public func writeTrapFrame(into frame: UnsafeMutableRawBufferPointer) -> Bool {
     guard frame.count >= X64TrapLayout.allocationSize, let base = frame.baseAddress,
       UInt(bitPattern: base) & UInt(X64TrapLayout.alignment - 1) == 0
     else { return false }
-    for index in 0..<X64TrapLayout.allocationSize { frame[index] = 0 }
+    for index in 0..<X64TrapLayout.allocationSize { unsafe frame[index] = 0 }
     for index in 0..<16 {
-      base.storeBytes(of: gpr[index], toByteOffset: index * 8, as: UInt64.self)
+      unsafe base.storeBytes(of: gpr[index], toByteOffset: index * 8, as: UInt64.self)
     }
-    base.storeBytes(of: rip, toByteOffset: X64TrapLayout.rip, as: UInt64.self)
-    base.storeBytes(of: rflags, toByteOffset: X64TrapLayout.rflags, as: UInt64.self)
-    base.storeBytes(of: cs, toByteOffset: X64TrapLayout.cs, as: UInt64.self)
-    base.storeBytes(of: ss, toByteOffset: X64TrapLayout.ss, as: UInt64.self)
-    base.storeBytes(of: X64TrapLayout.syscallVector, toByteOffset: X64TrapLayout.vector, as: UInt64.self)
-    base.storeBytes(of: 1, toByteOffset: X64TrapLayout.fromUser, as: UInt64.self)
+    unsafe base.storeBytes(of: rip, toByteOffset: X64TrapLayout.rip, as: UInt64.self)
+    unsafe base.storeBytes(of: rflags, toByteOffset: X64TrapLayout.rflags, as: UInt64.self)
+    unsafe base.storeBytes(of: cs, toByteOffset: X64TrapLayout.cs, as: UInt64.self)
+    unsafe base.storeBytes(of: ss, toByteOffset: X64TrapLayout.ss, as: UInt64.self)
+    unsafe base.storeBytes(of: X64TrapLayout.syscallVector, toByteOffset: X64TrapLayout.vector, as: UInt64.self)
+    unsafe base.storeBytes(of: 1, toByteOffset: X64TrapLayout.fromUser, as: UInt64.self)
     for index in 0..<128 {
-      base.storeBytes(
+      unsafe base.storeBytes(
         of: xsaveWords[index], toByteOffset: X64TrapLayout.xsave + index * 8, as: UInt64.self)
     }
     return true
