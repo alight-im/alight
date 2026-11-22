@@ -96,9 +96,16 @@ The goals are measured by section 34.2; see §34.
   boot-set inventory because no producer in the tree yet assembles a set with
   every section 6.3 member (`devicekit.manager`, a boot storage driver); the
   measurement, placement and section 6.6 transfer steps have therefore run
-  only in host tests. Gap: no PE32+ `tarboot` application is built from these
-  sources (only the firmware probe under `tarboot/tests/FirmwareProbe` runs
-  under EDK2); no raw payload for rv64.
+  only in host tests. The PE32+ application for aarch64 is `tarboot/uefi`
+  (`aarch64/Main.swift`, built by `uefi/build.sh`; decisions BO-057, BO-058).
+  Under EDK II on QEMU `virt` at EL2 with Secure Boot enforcing and swtpm
+  (`uefi/qemu/run.sh`) firmware loads it only when signed, it reads the
+  section 5.2 facts (Secure Boot, UEFI and ACPI versions, TPM NV state, NVMe
+  Identify of the boot disk), admits both CPUs through PSCI, and refuses the
+  machine with TARWIN-B0004 because the EDK II builds available here report
+  UEFI 2.70 and ACPI 6.3; everything after platform admission has therefore
+  not run on that path under firmware. Gaps: no PE32+ application for x64 or
+  rv64; UFS boot storage is not read on UEFI; no raw payload for rv64.
 - §6.3: configuration parser `tarboot/Sources/Tarboot/BootConfiguration.swift`;
   member inventory (`tessera.init`, `devicekit.manager`, system image root
   hash) `tarboot/Sources/Tarboot/BootSetInventory.swift:165`.

@@ -255,6 +255,31 @@ func fadtPSCI<S: ByteSource>(_ s: S) -> PSCIConduit? {
   return fadtACPIVersion(fadt)
 }
 
+/// Section 5.2 on UEFI systems: whether ACPI places every DMA-capable device
+/// behind a remapping unit (decision BO-056). Exactly one of DMAR, IVRS and
+/// IORT must be present, reached through the validated RSDP/XSDT chain; DMAR
+/// and IVRS are judged against the sole MCFG. Absent, duplicate or malformed
+/// tables are not coverage.
+@unsafe public func firmwareIOMMUCoversAllDevices(_ locations: FirmwareTableLocations,
+  in map: UnsafeBufferPointer<FirmwareRegion>) -> Bool {
+  guard locations.rsdp != 0, rootDirectory(locations.rsdp, in: map) != nil else { return false }
+  let dmar = childTable(locations.rsdp, signature: 0x5241_4d44, in: map)
+  let ivrs = childTable(locations.rsdp, signature: 0x5352_5649, in: map)
+  let iort = childTable(locations.rsdp, signature: 0x5452_4f49, in: map)
+  let mcfg = childTable(locations.rsdp, signature: 0x4746_434d, in: map)
+  switch (dmar, ivrs, iort) {
+  case (let dmar?, nil, nil):
+    guard let mcfg else { return false }
+    return dmarCoversAllDevices(dmar: dmar, mcfg: mcfg)
+  case (nil, let ivrs?, nil):
+    guard let mcfg else { return false }
+    return ivrsCoversAllDevices(ivrs: ivrs, mcfg: mcfg)
+  case (nil, nil, let iort?):
+    return iortCoversAllDevices(iort: iort)
+  default: return false
+  }
+}
+
 /// Call before reclaiming any pages. Only firmware data in a single validated,
 /// identity-mapped descriptor is readable, never an address from the ESP.
 @unsafe public func inspectFirmwareTables(
