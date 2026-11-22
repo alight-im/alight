@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2462** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2464** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -18,7 +18,8 @@ list of the linked kernel; the changes of 2450 and 2451 were folded into
 sections 29 and 30; section 6 was re-cited at 2453; sections 7, 23 and 24
 were re-read clause by clause at 2456, and the change of 2456 was folded
 into sections 19 and 26; section 25 was re-read by entitlement at 2461;
-sections 2 and 3 and Appendix A were re-read at 2462, and the change of
+sections 2 and 3 and Appendix A were re-read at 2462, sections 32, 33 and 35 row by
+row at 2464, and the change of
 2460 was folded into section 18). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -1568,6 +1569,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-syscall/providers/Sources/TarwinObjectCalls/JobControlCalls.swift`
   (`JobPolicyWire.limits`, EX-130), enforced at thread admission
   `tarwin-object/Sources/TarwinObject/ProcessExecution.swift` (`join`).
+- Row by row at 2464. CPUs:
+  `tarwin-sched/Sources/TarwinSched/SMPCoordinator.swift:182`,
+  `PlacementBoard.swift:42`. Physical memory:
+  `tarwin-mm/Sources/TarwinMM/PhysicalMemoryMap.swift:62`. Processes,
+  threads and handles as job policy ceilings:
+  `tarwin-object/Sources/TarwinObject/JobTree.swift:41`. Channel message:
+  `tarwin-ipc/Sources/TarwinIPC/ServiceCall.swift:106`. Channel queue:
+  `tarwin-ipc/Sources/TarwinIPCChannels/ChannelQueue.swift:45`, `:46`.
+  Port pending packets: `tarwin-ipc/Sources/TarwinIPC/CompletionPort.swift:110`,
+  `PortCredits.swift:11`. Ring entries:
+  `tarwin-ipc/Sources/TarwinIPC/Ring.swift:21`. Memory object size:
+  `tarwin-mm/Sources/TarwinMM/MemoryObject.swift:28`. Timers:
+  `tarwin-time/Sources/TarwinTime/OneShotTimers.swift:148` (a bound on
+  one queue's storage; that a process has one such queue is the
+  composition's to establish). Virtual machines and virtual CPUs:
+  `tarwin-hv/Sources/TarwinHV/Guest.swift:84`, `:246`. Probe budget and
+  map capacity: `tarwin-probe/Sources/TarwinProbe/Profile.swift:6`, `:8`.
+- **Gap:** "Mappings per process | 1,048,576": `UserAddressSpace` takes
+  its mapping records as caller storage of any size
+  (`tarwin-mm/Sources/TarwinMM/AddressSpace.swift:166`, `:171` refuse only
+  empty storage); no source in `tarwin-mm` states the bound.
 - **Gaps:** "NUMA nodes | 64": no NUMA code in any kernel package (only the
   conformance catalogue key, the host-suite registry entry and the guest's
   limit table, `conformance/guest/Sources/GuestCases/Limits.swift`).
@@ -1591,7 +1613,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - Gaps: the 52-train window exists twice (`tarwin-boot` and
   `tarwin-update`); nothing proves the two agree. `admitLibTessera` is not
   called by the loader or the system-call entry. No build step runs
-  `checkChangeLog` on `TARWIN-CHANGES.md`.
+  `checkChangeLog` on `TARWIN-CHANGES.md`. Rechecked at 2464: outside
+  tests, `admitLibTessera`, `admitBootBlock` and `checkChangeLog`
+  (`Versioning.swift:289`, `:178`, `ChangeLog.swift:65`) are called only
+  by the package's benchmark
+  (`tarwin-update/Sources/tarwin-update-bench/main.swift:192`, `:245`).
 
 ### §34 Conformance and performance — Gap
 
@@ -1632,6 +1658,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   kernel raises none (it halts; see §30).
 - Gap: `TARWIN-D0001` to `-D0003` appear almost only in the catalogue: the device
   paths do not yet call the report.
+- Read at 2464, **Gap:** this holds for every run-time code, not only the
+  `D` ones. `TarwinDiagnosticReport` and `KernelLogProducer.report`
+  (`tarwin-trace/Sources/TarwinTrace/DiagnosticReport.swift:33`, `:133`)
+  are constructed and called only in tests. The outcomes exist where the
+  rules are (`terminateBadOrigin` for `TARWIN-S0001`,
+  `tarwin-syscall/Sources/TarwinSyscall/Dispatch.swift:31`; the DMA fault
+  cause for `TARWIN-D0003`,
+  `tarwin-device/Sources/TarwinDevice/DriverRestart.swift:35`), but no
+  `TARWIN-S`, `-D` or `-H` code reaches the kernel log from them.
 
 ### §36 Implementation plan — Partial
 
