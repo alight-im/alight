@@ -872,7 +872,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and stop IPIs between two QEMU CPUs through
   `ArmGICRedistributorMMIO.installKernelIPIs` and `armSendKernelIPI`
   (AA-048): stop is delivered while the target masks ordinary interrupts
-  and the stopped CPU is then off. To verify: the scheduler and the
+  and the stopped CPU is then off. On x64
+  `tarwin-arch-x64/tests/IPIProbe/run.sh` does the same between two QEMU
+  CPUs through `x64SendKernelIPI` and `x64BroadcastStop` (AX-050): stop is
+  an NMI and arrives while the target has interrupts off. Gap: rv64 has no
+  two-hart probe. To verify: the scheduler and the
   shootdown path posting to these queues in a linked kernel.
 - §18.5: page retirement `tarwin-mm/Sources/TarwinMM/PageHealth.swift:4`.
   Error classification per architecture
