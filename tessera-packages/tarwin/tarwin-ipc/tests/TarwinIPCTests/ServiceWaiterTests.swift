@@ -821,3 +821,283 @@ final class ServiceWaiterTests: XCTestCase {
   }
 
 }
+
+/// §16.4 on a multiprocessor: a receiver parked on one CPU must be reachable
+/// from a request queued on another.
+final class ServiceParkingTests: XCTestCase {
+  private func parkSlots(_ capacity: Int) -> UnsafeMutableBufferPointer<ServiceParkSlot> {
+    let storage = UnsafeMutableBufferPointer<ServiceParkSlot>.allocate(capacity: capacity)
+    storage.initialize(repeating: ServiceParkSlot())
+    return storage
+  }
+
+  /// CPU 1 runs the server (thread 1); CPU 0 runs the client (thread 2).
+  private func twoCPUs() -> (client: DirectSwitchHarness, server: DirectSwitchHarness) {
+    var client = DirectSwitchHarness(now: 0, identity: 1)
+    var server = DirectSwitchHarness(now: 0, identity: 2)
+    XCTAssertTrue(server.create(id: 1, qos: 5))
+    XCTAssertTrue(server.wake(1, now: 0))
+    XCTAssertEqual(server.select(now: 0), 1)
+    XCTAssertTrue(client.create(id: 2, qos: 1))
+    XCTAssertTrue(client.wake(2, now: 0))
+    XCTAssertEqual(client.select(now: 0), 2)
+    return (client, server)
+  }
+
+  func testRequestQueuedFromAnotherCPUWakesTheParkedReceiver() {
+    let fixture = WaiterFixture()
+    var (clientCPU, serverCPU) = twoCPUs()
+    let clientStorage = waiterSlots(2)
+    let serverStorage = waiterSlots(2)
+    let parkStorage = parkSlots(4)
+    defer {
+      destroyWaiterSlots(clientStorage)
+      destroyWaiterSlots(serverStorage)
+      parkStorage.deallocate()
+    }
+    var clientWaiters = ServiceWaiters<DirectSwitchHarness>(slots: clientStorage)!
+    var serverWaiters = ServiceWaiters<DirectSwitchHarness>(slots: serverStorage)!
+    var parking = ServiceParking(slots: parkStorage)!
+
+    XCTAssertTrue(
+      serverWaiters.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.serverArea,
+        cpu: &serverCPU, now: 0, parking: &parking, on: 1))
+    XCTAssertEqual(parking.parked(service: fixture.service.service, cpu: 1), 1)
+
+    // The client's CPU has no local receiver: no direct switch, the request
+    // is queued, and the result names the CPU that must be notified.
+    let submission = clientWaiters.submitCall(
+      service: fixture.service, pair: &fixture.pair, from: .a,
+      transaction: 9, deadline: .max, now: 1, cpu: &clientCPU,
+      message: wireRequestMessage(9), replyTo: fixture.clientArea,
+      sender: &fixture.sender, receiver: &fixture.receiver,
+      invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in },
+      parking: &parking, on: 0)
+    switch consume submission {
+    case .queued(let wake): XCTAssertEqual(wake, .remote(cpu: 1))
+    default: XCTFail("a remote receiver cannot be switched to directly")
+    }
+    XCTAssertEqual(clientCPU.running, 2)
+    XCTAssertNotNil(fixture.pair.peek(at: .b))
+    // Still parked until its own CPU handles the notification.
+    XCTAssertEqual(serverCPU.select(now: 1), 0)
+
+    XCTAssertEqual(
+      serverWaiters.wakeForQueuedMessage(
+        service: fixture.service, pair: fixture.pair, cpu: &serverCPU, now: 2,
+        parking: &parking, on: 1), .local)
+    XCTAssertEqual(parking.parked(service: fixture.service.service, cpu: 1), 0)
+    XCTAssertEqual(parking.count, 0)
+    XCTAssertEqual(serverCPU.select(now: 2), 1)
+
+    // A duplicate notification finds nobody parked and is harmless.
+    XCTAssertEqual(
+      serverWaiters.wakeForQueuedMessage(
+        service: fixture.service, pair: fixture.pair, cpu: &serverCPU, now: 3,
+        parking: &parking, on: 1), ServiceQueuedWake.none)
+  }
+
+  func testLocalReceiverIsPreferredAndDirectCallClearsTheDirectory() {
+    let fixture = WaiterFixture()
+    var cpu = DirectSwitchHarness(now: 0, identity: 1)
+    XCTAssertTrue(cpu.create(id: 1, qos: 5))
+    XCTAssertTrue(cpu.create(id: 2, qos: 1))
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 1)
+    let storage = waiterSlots(2)
+    let parkStorage = parkSlots(4)
+    defer {
+      destroyWaiterSlots(storage)
+      parkStorage.deallocate()
+    }
+    var waiters = ServiceWaiters<DirectSwitchHarness>(slots: storage)!
+    var parking = ServiceParking(slots: parkStorage)!
+    XCTAssertTrue(
+      waiters.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.serverArea,
+        cpu: &cpu, now: 0, parking: &parking, on: 3))
+    XCTAssertEqual(parking.parkedCPU(service: fixture.service.service, preferring: 0), 3)
+    XCTAssertTrue(cpu.wake(2, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 2)
+
+    let submission = waiters.submitCall(
+      service: fixture.service, pair: &fixture.pair, from: .a,
+      transaction: 4, deadline: .max, now: 1, cpu: &cpu,
+      message: wireRequestMessage(4), replyTo: fixture.clientArea,
+      sender: &fixture.sender, receiver: &fixture.receiver,
+      invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in },
+      parking: &parking, on: 3)
+    switch consume submission {
+    case .direct(var call):
+      XCTAssertEqual(cpu.running, 1)
+      XCTAssertEqual(parking.count, 0)
+      XCTAssertNil(parking.parkedCPU(service: fixture.service.service, preferring: 0))
+      XCTAssertTrue(
+        call.reply(
+          transaction: 4, channel: &fixture.pair, now: 2, cpu: &cpu,
+          message: wireReplyMessage(4), sender: &fixture.receiver, receiver: &fixture.sender,
+          invalidate: { _ in XCTFail() }))
+      XCTAssertEqual(cpu.running, 2)
+    default: XCTFail("a local receiver takes the direct switch")
+    }
+  }
+
+  func testOversizedLocalRequestWakesLocalReceiverAndClearsDirectory() {
+    let fixture = WaiterFixture()
+    var cpu = DirectSwitchHarness(now: 0, identity: 1)
+    XCTAssertTrue(cpu.create(id: 1, qos: 5))
+    XCTAssertTrue(cpu.create(id: 2, qos: 1))
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 1)
+    let storage = waiterSlots(2)
+    let parkStorage = parkSlots(4)
+    defer {
+      destroyWaiterSlots(storage)
+      parkStorage.deallocate()
+    }
+    var waiters = ServiceWaiters<DirectSwitchHarness>(slots: storage)!
+    var parking = ServiceParking(slots: parkStorage)!
+    XCTAssertTrue(
+      waiters.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.serverArea,
+        cpu: &cpu, now: 0, parking: &parking, on: 0))
+    XCTAssertTrue(cpu.wake(2, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 2)
+    let submission = waiters.submitCall(
+      service: fixture.service, pair: &fixture.pair, from: .a,
+      transaction: 5, deadline: .max, now: 1, cpu: &cpu,
+      message: wireRequestMessage(5, byteCount: 200), replyTo: fixture.clientArea,
+      sender: &fixture.sender, receiver: &fixture.receiver,
+      invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in },
+      parking: &parking, on: 0)
+    switch consume submission {
+    case .queued(let wake): XCTAssertEqual(wake, .local)
+    default: XCTFail("an oversized request uses the channel path")
+    }
+    XCTAssertEqual(parking.count, 0)
+    XCTAssertEqual(waiters.count, 0)
+    XCTAssertEqual(cpu.select(now: 1), 1)
+  }
+
+  func testWithdrawalsKeepTheDirectoryExact() {
+    let fixture = WaiterFixture()
+    var (_, serverCPU) = twoCPUs()
+    XCTAssertTrue(serverCPU.create(id: 3, qos: 4))
+    let storage = waiterSlots(4)
+    let parkStorage = parkSlots(1)
+    defer {
+      destroyWaiterSlots(storage)
+      parkStorage.deallocate()
+    }
+    var waiters = ServiceWaiters<DirectSwitchHarness>(slots: storage)!
+    var parking = ServiceParking(slots: parkStorage)!
+    XCTAssertTrue(
+      waiters.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.serverArea,
+        cpu: &serverCPU, now: 0, parking: &parking, on: 1))
+    XCTAssertTrue(serverCPU.wake(3, now: 0))
+    XCTAssertEqual(serverCPU.select(now: 0), 3)
+    // A second receiver of the same service on the same CPU shares the entry.
+    XCTAssertTrue(
+      waiters.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.clientArea,
+        cpu: &serverCPU, now: 0, parking: &parking, on: 1))
+    XCTAssertEqual(parking.parked(service: fixture.service.service, cpu: 1), 2)
+    XCTAssertEqual(parking.count, 1)
+    // The directory is full for any other (service, CPU): refused, not hidden.
+    XCTAssertFalse(parking.canPark(service: fixture.service.service, cpu: 2))
+
+    XCTAssertFalse(waiters.withdraw(thread: 99, cpu: &serverCPU, now: 1, parking: &parking, on: 1))
+    XCTAssertTrue(waiters.withdraw(thread: 1, cpu: &serverCPU, now: 1, parking: &parking, on: 1))
+    XCTAssertEqual(parking.parked(service: fixture.service.service, cpu: 1), 1)
+    XCTAssertEqual(
+      waiters.withdrawAll(
+        service: fixture.service, pair: fixture.pair, cpu: &serverCPU, now: 2,
+        parking: &parking, on: 1), 1)
+    XCTAssertEqual(parking.count, 0)
+    XCTAssertNil(parking.parkedCPU(service: fixture.service.service, preferring: 1))
+    XCTAssertTrue(parking.canPark(service: fixture.service.service, cpu: 2))
+  }
+
+  func testFullDirectoryRefusesBeforeParking() {
+    let fixture = WaiterFixture()
+    var (_, serverCPU) = twoCPUs()
+    let storage = waiterSlots(2)
+    let parkStorage = parkSlots(1)
+    defer {
+      destroyWaiterSlots(storage)
+      parkStorage.deallocate()
+    }
+    var waiters = ServiceWaiters<DirectSwitchHarness>(slots: storage)!
+    var parking = ServiceParking(slots: parkStorage)!
+    XCTAssertTrue(parking.canPark(service: 77, cpu: 0))
+    XCTAssertTrue(
+      waiters.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.serverArea,
+        cpu: &serverCPU, now: 0, parking: &parking, on: 1))
+    XCTAssertTrue(waiters.withdraw(thread: 1, cpu: &serverCPU, now: 0, parking: &parking, on: 1))
+    XCTAssertEqual(serverCPU.select(now: 0), 1)
+    // Occupy the single entry on another CPU through a second registry.
+    let otherStorage = waiterSlots(1)
+    defer { destroyWaiterSlots(otherStorage) }
+    var other = ServiceWaiters<DirectSwitchHarness>(slots: otherStorage)!
+    var otherCPU = DirectSwitchHarness(now: 0, identity: 3)
+    XCTAssertTrue(otherCPU.create(id: 8, qos: 1))
+    XCTAssertTrue(otherCPU.wake(8, now: 0))
+    XCTAssertEqual(otherCPU.select(now: 0), 8)
+    XCTAssertTrue(
+      other.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.clientArea,
+        cpu: &otherCPU, now: 0, parking: &parking, on: 2))
+    XCTAssertFalse(
+      waiters.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.serverArea,
+        cpu: &serverCPU, now: 1, parking: &parking, on: 1))
+    // The refused thread kept running: it was never parked.
+    XCTAssertEqual(serverCPU.running, 1)
+    XCTAssertEqual(waiters.count, 0)
+    XCTAssertEqual(other.withdrawAll(
+      service: fixture.service, pair: fixture.pair, cpu: &otherCPU, now: 2,
+      parking: &parking, on: 2), 1)
+  }
+
+  func testTrackedSubmissionReportsRemoteWakeWithoutHoldingATableSlot() {
+    let fixture = WaiterFixture()
+    var (clientCPU, serverCPU) = twoCPUs()
+    let clientStorage = waiterSlots(1)
+    let serverStorage = waiterSlots(1)
+    let activeStorage = activeServiceSlots(1)
+    let parkStorage = parkSlots(2)
+    defer {
+      destroyWaiterSlots(clientStorage)
+      destroyWaiterSlots(serverStorage)
+      destroyActiveServiceSlots(activeStorage)
+      parkStorage.deallocate()
+    }
+    var clientWaiters = ServiceWaiters<DirectSwitchHarness>(slots: clientStorage)!
+    var serverWaiters = ServiceWaiters<DirectSwitchHarness>(slots: serverStorage)!
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: activeStorage)!
+    var parking = ServiceParking(slots: parkStorage)!
+    XCTAssertTrue(
+      serverWaiters.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.serverArea,
+        cpu: &serverCPU, now: 0, parking: &parking, on: 1))
+    let (result, wake) = active.submitTracked(
+      service: fixture.service, pair: &fixture.pair, from: .a,
+      transaction: 6, deadline: .max, now: 1, cpu: &clientCPU, waiters: &clientWaiters,
+      message: wireRequestMessage(6), replyTo: fixture.clientArea,
+      sender: &fixture.sender, receiver: &fixture.receiver,
+      invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in },
+      parking: &parking, on: 0)
+    guard case .queued = result else { return XCTFail("remote receiver means a queued call") }
+    XCTAssertEqual(wake, .remote(cpu: 1))
+    XCTAssertEqual(active.count, 0)
+    XCTAssertFalse(active.contains(service: fixture.service, transaction: 6))
+    XCTAssertEqual(
+      serverWaiters.wakeForQueuedMessage(
+        service: fixture.service, pair: fixture.pair, cpu: &serverCPU, now: 2,
+        parking: &parking, on: 1), .local)
+    XCTAssertEqual(serverCPU.select(now: 2), 1)
+  }
+}

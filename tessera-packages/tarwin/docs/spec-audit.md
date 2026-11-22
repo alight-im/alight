@@ -252,6 +252,8 @@ The goals are measured by section 34.2; see §34.
 - §16.2: `tarwin-object/Sources/TarwinObject/EventEndpoints.swift`.
 - §16.3: `tarwin-ipc/Sources/TarwinIPCObservers/PortCalls.swift:9`.
 - §16.4: 128 bytes and 4 handles in registers `DirectServiceCall.swift:19`.
+  A request queued from a CPU other than the parked server's wakes it through
+  `tarwin-ipc/Sources/TarwinIPCChannels/ServiceParking.swift` (IP-049).
 - §16.5: `tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift:32`.
 
 ### §17 Time and timers — Mechanism
