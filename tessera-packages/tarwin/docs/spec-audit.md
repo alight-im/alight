@@ -689,8 +689,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   Periodic balancing takes its donor and its destination from the board
   too (TS-112, `SMPCoordinator.swift` `balanceCluster`,
   `SMPPeriodicBalanceTests.testBalanceCostIsIndependentOfClusterSize`).
-  Gap: an idle pull or a balance that finds no thread it can move visits
-  every ready thread of each donor it tries. §12.9: `PreemptionBudget.swift:17`; on
+  Neither visits more than a bounded number of ready threads of each class
+  on a donor (TS-113, `BootstrapCPU.swift`
+  `forEachReadyMigrationCandidate`,
+  `RunQueueScaleTests.testBoundedMigrationVisitCostIsIndependentOfQueueLength`,
+  `SMPIdlePullTests.testPullReachesAMovableClassBehindManyImmovableThreads`).
+  §12.9: `PreemptionBudget.swift:17`; on
   aarch64 the exception exit path moves a frame to the interrupted thread's
   kernel stack and runs thread work there (decision AA-046,
   `tarwin-arch-aarch64/tests/PreemptionProbe/run.sh` preempts kernel and
@@ -1160,10 +1164,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   starts from its slot, registers the `RealTimeClock` family, services its
   interrupt, and answers stop, suspend, resume and removal
   (`tests/RealTimeClockDriverTests/DriverTests.swift`, on QEMU's PL031 and
-  CMOS models). Gap: `ClockSlot`, which resolves the slot handle, has no
-  conformer outside the tests, because the driver runtime that would
-  supply it does not exist; the PS/2, USB and platform packages are still
-  libraries without a `Driver`.
+  CMOS models). The keyboard controller does too:
+  `drivers/ps2/Sources/PS2Input/Driver.swift` (`PS2ControllerDriver`,
+  decision PD-028) publishes a child per device, registers the `Input`
+  family (`drivers/input/Sources/HIDInput/Family.swift`) on it, takes both
+  ports' interrupts, and maps suspend and resume onto the controller's
+  wake arming (`tests/PS2InputTests/DriverTests.swift`, on QEMU's 8042).
+  Gap: `ClockSlot` and `PS2DriverEnvironment`, which resolve the slot
+  handle, have no conformer outside the tests, because the driver runtime
+  that would supply them does not exist; the USB and platform packages
+  are still libraries without a `Driver`.
 
 ### §20 Storage — Partial
 
