@@ -334,7 +334,10 @@ The goals are measured by section 34.2; see §34.
 - §10.3: `tarwin-syscall/Sources/TarwinSyscall/UserCopy.swift`.
 - §10.4: time page `tarwin-time/Sources/TarwinTime/TimePage.swift:21`.
 - §10.5: ring bounds `tarwin-ipc/Sources/TarwinIPC/Ring.swift:21`; polling
-  `tarwin-ipc/Sources/TarwinIPCObservers/PortCalls.swift:94`.
+  turn `tarwin-ipc/Sources/TarwinIPCObservers/PortCalls.swift:110`, the
+  dedicated CPU's pass and Power-policy admission
+  `tarwin-ipc/Sources/TarwinIPCObservers/RingPolling.swift:71`, which ports
+  a CPU polls `tarwin-ipc/Sources/TarwinIPC/RingPollDirectory.swift:108`.
 - On a target: `tarwin-syscall/tests/UserTrapProbe/run.sh` enters an
   unprivileged process under QEMU on aarch64, x64 and rv64; its system
   calls reach the trap decoders, `dispatchCall`, `HandleCalls` and

@@ -100,14 +100,52 @@ public struct PortObject: ~Copyable {
   public mutating func pollRing<W: PortRingWork & ~Copyable>(
     process: UInt64, table: inout HandleTable, now: UInt64, work: inout W
   ) -> PortEnterDecision {
-    guard !queue.closed else { return .error(2) }
-    guard rings != nil else { return .error(10) }
-    guard rings?.owner == process else { return .error(4) }
-    defer { recordReadiness { work.portEvent($0) } }
-    return rings!.turn(
-      process: process, port: header.pointee.koid, queue: &queue, table: &table,
-      deadline: .max, now: now, work: &work)
+    pollTurn(process: process, table: &table, now: now, work: &work).decision
   }
+
+  /// The polling turn with what it found. The first turn puts the ring pair
+  /// in its polled state: from then on the kernel side never declares itself
+  /// idle, so the process submits and consumes without entering the kernel.
+  /// Whoever polls must keep coming back until `stopPolling`.
+  public mutating func pollTurn<W: PortRingWork & ~Copyable>(
+    process: UInt64, table: inout HandleTable, now: UInt64, work: inout W
+  ) -> RingPollTurn {
+    guard !queue.closed else { return RingPollTurn(decision: .error(2), consumed: 0) }
+    guard rings != nil else { return RingPollTurn(decision: .error(10), consumed: 0) }
+    guard rings?.owner == process else { return RingPollTurn(decision: .error(4), consumed: 0) }
+    defer { recordReadiness { work.portEvent($0) } }
+    rings!.setPolled(true)
+    isPolled = true
+    var consumed: UInt32 = 0
+    let decision = rings!.turn(
+      process: process, port: header.pointee.koid, queue: &queue, table: &table,
+      deadline: .max, now: now, work: &work, consumed: &consumed)
+    return RingPollTurn(decision: decision, consumed: consumed)
+  }
+
+  /// Hand a polled ring pair back to notifications: one ordinary turn, which
+  /// declares the kernel side idle when it finds nothing, so a submission
+  /// written after the last polling turn is either consumed here or
+  /// announced by the process through `Port.enter`. Harmless on a ring that
+  /// was never polled.
+  public mutating func stopPolling<W: PortRingWork & ~Copyable>(
+    process: UInt64, table: inout HandleTable, now: UInt64, work: inout W
+  ) -> RingPollTurn {
+    guard !queue.closed else { return RingPollTurn(decision: .error(2), consumed: 0) }
+    guard rings != nil else { return RingPollTurn(decision: .error(10), consumed: 0) }
+    guard rings?.owner == process else { return RingPollTurn(decision: .error(4), consumed: 0) }
+    defer { recordReadiness { work.portEvent($0) } }
+    rings!.setPolled(false)
+    isPolled = false
+    var consumed: UInt32 = 0
+    let decision = rings!.turn(
+      process: process, port: header.pointee.koid, queue: &queue, table: &table,
+      deadline: .max, now: now, work: &work, consumed: &consumed)
+    return RingPollTurn(decision: decision, consumed: consumed)
+  }
+
+  /// Whether the kernel currently polls this port's rings.
+  public private(set) var isPolled = false
 
   func authorize(_ name: UInt64, need: UInt64, table: borrowing HandleTable) -> UInt32 {
     switch table.reader.pinWithinEpoch(name, kind: TarwinKind.port, need: need) {
