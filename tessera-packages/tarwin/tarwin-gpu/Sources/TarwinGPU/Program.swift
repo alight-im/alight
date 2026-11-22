@@ -45,11 +45,15 @@ public struct GpuProgramEvidence: Equatable {
   public let engine: UInt64
   public let digest: GpuProgramDigest
   public let bytes: UInt64
+  /// Whether the verified binary was built with debug information (Ember.md
+  /// section 18). Shader debugging is offered for no other binary.
+  public let debugInformation: Bool
 
   public init(
     form: GpuProgramForm, verifier: UInt64, family: UInt16, revision: UInt32,
-    engine: UInt64, digest: GpuProgramDigest, bytes: UInt64
+    engine: UInt64, digest: GpuProgramDigest, bytes: UInt64, debugInformation: Bool = false
   ) {
+    self.debugInformation = debugInformation
     self.form = form
     self.verifier = verifier
     self.family = family
@@ -86,6 +90,7 @@ public struct GpuProgramSlot {
   internal var engine: UInt64 = 0
   internal var digest = GpuProgramDigest(0, 0, 0, 0)
   internal var bytes: UInt64 = 0
+  internal var debugInformation = false
 
   public init() {}
 }
@@ -103,6 +108,7 @@ public struct GpuProgramProof: Equatable {
   public let engine: UInt64
   public let digest: GpuProgramDigest
   public let bytes: UInt64
+  public let debugInformation: Bool
 }
 
 /// Admission of GPU, NPU and other accelerator programs. A driver holds no
@@ -127,7 +133,7 @@ public struct GpuProgramRegistry: ~Copyable {
       let slot = slots[index]
       guard !slot.live, slot.generation == 0, slot.process == nil, slot.context == 0,
         slot.device == 0, slot.slotEpoch == 0, slot.allocation == 0, slot.operation == 0,
-        slot.engine == 0, slot.digest.isZero, slot.bytes == 0
+        slot.engine == 0, slot.digest.isZero, slot.bytes == 0, !slot.debugInformation
       else { return nil }
     }
     for index in slots.indices {
@@ -179,6 +185,7 @@ public struct GpuProgramRegistry: ~Copyable {
     slots[index].engine = evidence.engine
     slots[index].digest = evidence.digest
     slots[index].bytes = evidence.bytes
+    slots[index].debugInformation = evidence.debugInformation
     count += 1
     return proofAt(index)
   }
@@ -190,7 +197,8 @@ public struct GpuProgramRegistry: ~Copyable {
       process: process, context: slot.context,
       program: Self.tag | slot.generation << 12 | UInt64(index),
       device: slot.device, slotEpoch: slot.slotEpoch, allocation: slot.allocation,
-      operation: slot.operation, engine: slot.engine, digest: slot.digest, bytes: slot.bytes)
+      operation: slot.operation, engine: slot.engine, digest: slot.digest, bytes: slot.bytes,
+      debugInformation: slot.debugInformation)
   }
 
   private func unpack(_ ticket: UInt64) -> Int? {
