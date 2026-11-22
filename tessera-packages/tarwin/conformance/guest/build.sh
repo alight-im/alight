@@ -70,6 +70,10 @@ tarwin-mm/Sources/TarwinMM
 tarwin-task/Sources/TarwinTaskCore
 tarwin-hv/Sources/TarwinHV
 tarwin-probe/Sources/TarwinProbe
+tarwin-gpu/Sources/TarwinGPU
+drivers/tvgpu/Sources/TvGpuGuest
+../ember/Sources/Ember
+../ember/Sources/EmberTvGpu
 "
 
 for arch in "$@"; do

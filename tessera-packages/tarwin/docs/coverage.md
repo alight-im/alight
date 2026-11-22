@@ -60,6 +60,14 @@ flash reclamation. The [GPU doorbell grant](../tarwin-gpu/README.md) retains the
 process until CPU unmap and translation invalidation are acknowledged. That result
 uses a mock VM, not native page tables or GPU hardware.
 
+`sh conformance/check-gpu-guest.sh` boots the conformance guest on the aarch64, x64
+and rv64 QEMU machines and runs the §22 GPU cases there (memory charging, the
+device-local aperture, fences, address spaces, the user-mode queue pair, presentation
+deadlines) and Ember presenting through the paravirtual GPU, with waiters, the queue's
+device end and Ember's device model on processors of their own. This is emulator
+evidence with no address space and no GPU hardware; the doorbell mapping has no case
+there.
+
 | Hosted QEMU (arm64, x64, rv64) | Demonstrated | Still unverified |
 | --- | --- | --- |
 | [virtio-net](../drivers/virtio/README.md) | Stable MAC, carrier, MTU; isolated two-NIC UDP, including [IPv6 with padding-only Hop-by-Hop and Destination Options](../tarwin-net/README.md); ARP/ND, SLAAC, active/passive TCP against libslirp. | Other IPv6 extension options, multi-queue/RSS, offloads, native guest bindings, full TCP conformance and physical line rate. |
