@@ -26,11 +26,10 @@ private final class Platform: KernelObserverPlatform, @unchecked Sendable {
     return clock
   }
   func retiredInstructions() -> UInt64 { 0 }
-  func enterProbe(image: UInt64, context: borrowing ProbeContext) -> UInt64 {
+  func enterProbe(image: UInt64, context: borrowing ProbeContext, packet: ProbePacket) -> UInt64 {
     entered.append(context.withLanes { Array($0) })
     return 0
   }
-  func redirectEndpointLive(_ endpoint: UInt64) -> Bool { false }
 }
 
 private final class Kernel {

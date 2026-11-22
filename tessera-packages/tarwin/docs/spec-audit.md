@@ -1393,16 +1393,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`TarwinObserveSites/Sites.swift`, OB-042) forwards them to the calling
   CPU's trace ring and the system-call hook points.
   **Gap:** no booted kernel image constructs it yet; the scheduler,
-  system-call, block and file sites are adapted, the page-fault, interrupt,
-  network, fence and audit paths do not call their report functions.
-- Network hook seams: `tarwin-net/Sources/TarwinNet/PacketFilter.swift`
+  system-call, block and file sites and the network filters are adapted,
+  the page-fault, interrupt, network-trace, fence and audit paths do not
+  call their report functions.
+- Network filters: `tarwin-net/Sources/TarwinNet/PacketFilter.swift`
   (packet filter, NET-026) and `EndpointFilter.swift` (endpoint filter,
-  NET-034) take the handlers a `ProbeHookPoint` supplies; the composition
-  that registers the points and passes `filterPacket`/`filterEndpoint` as
-  those handlers is not built yet.
-- **Gap:** `tarwin-net` and `tarwin-object` register no
-  `ProbeHookPoint` and raise no event for one, so §27.3's packet and
-  endpoint filters and security audit do not fire in a kernel path.
+  NET-034) take a handler per hook token; `NetWorker.attachPacketProbe` and
+  `attachEndpointProbe`
+  (`tarwin-trace/observe/Sources/TarwinObserveNet/NetworkFilters.swift`,
+  OB-043) install the armed hook point's `filterPacket`/`filterEndpoint`
+  there, and the probe's packet helper reads the worker's packet through
+  `ProbePacket` (`tarwin-probe/Sources/TarwinProbe/Helpers.swift`, PR-043).
+  Tests: `tarwin-trace/observe/tests/TarwinObserveNetTests/NetworkFilters.swift`.
+  **Gap:** no booted kernel image registers the points and calls the attach
+  functions when a probe is armed.
+- **Gap:** `tarwin-object` and `tarwin-security` raise no audit event, so
+  §27.3's security audit hook does not fire in a kernel path.
 
 ### §28 Observability and debugging — Partial
 

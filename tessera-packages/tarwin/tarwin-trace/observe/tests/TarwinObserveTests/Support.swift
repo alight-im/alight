@@ -13,7 +13,8 @@ final class TestPlatform: KernelObserverPlatform, @unchecked Sendable {
   var instructionsPerProbe: UInt64 = 3
   var verdict: UInt64 = 0
   var entered: [(image: UInt64, hook: ProbeHook, lanes: [UInt64])] = []
-  var liveEndpoints: Set<UInt64> = []
+  /// What the probe found at the first two bytes of each hit's packet.
+  var packetHeads: [UInt64?] = []
 
   func monotonicNanos() -> UInt64 {
     clockReadings += 1
@@ -26,13 +27,12 @@ final class TestPlatform: KernelObserverPlatform, @unchecked Sendable {
     return instructions
   }
 
-  func enterProbe(image: UInt64, context: borrowing ProbeContext) -> UInt64 {
+  func enterProbe(image: UInt64, context: borrowing ProbeContext, packet: ProbePacket) -> UInt64 {
     entered.append((image, context.hook, context.withLanes { Array($0) }))
+    packetHeads.append(packet.read(at: 0, width: 2))
     instructions += instructionsPerProbe
     return verdict
   }
-
-  func redirectEndpointLive(_ endpoint: UInt64) -> Bool { liveEndpoints.contains(endpoint) }
 }
 
 /// A booted observer with the storage it lives in. Tests call

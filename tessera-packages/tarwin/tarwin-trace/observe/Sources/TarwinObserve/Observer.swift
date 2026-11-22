@@ -1,8 +1,8 @@
 import TarwinProbe
 import TarwinTrace
 
-/// What the architecture and the network stack supply to the observation
-/// points. Every member is called only on a path that is being observed.
+/// What the architecture supplies to the observation points. Every member
+/// is called only on a path that is being observed.
 public protocol KernelObserverPlatform {
   /// The Monotonic clock (section 17), for events whose site did not read it.
   func monotonicNanos() -> UInt64
@@ -10,11 +10,10 @@ public protocol KernelObserverPlatform {
   /// probe to enforce its verified bound.
   func retiredInstructions() -> UInt64
   /// Call the pinned native probe image with the hook's context and return
-  /// its verdict word.
-  func enterProbe(image: UInt64, context: borrowing ProbeContext) -> UInt64
-  /// True when `endpoint` names a live endpoint a packet may be redirected
-  /// to.
-  func redirectEndpointLive(_ endpoint: UInt64) -> Bool
+  /// its verdict word. `packet` is the packet at a packet or endpoint filter
+  /// and `.none` at every other hook; it is what the hit's helper frame
+  /// reads for the packet helper and is not valid after the call returns.
+  func enterProbe(image: UInt64, context: borrowing ProbeContext, packet: ProbePacket) -> UInt64
 }
 
 /// The hook points every kernel has, registered before any other. A signed
@@ -115,7 +114,9 @@ public struct KernelObserver<Platform: KernelObserverPlatform>: ~Copyable {
     point.pointee.observe(
       cpu: cpu, context: context,
       meter: { platform.retiredInstructions() },
-      enter: { image, lanes in platform.enterProbe(image: image, context: lanes) })
+      enter: { image, lanes in
+        platform.enterProbe(image: image, context: lanes, packet: .none)
+      })
   }
 }
 
@@ -311,11 +312,14 @@ extension KernelObserver {
   /// Ask the packet filter attached to an interface's `point` what to do
   /// with a packet. No filter passes it; a filter that fails (over its bound,
   /// no acceptable verdict, a redirect to no live endpoint) drops it.
+  /// `packet` is what the probe's packet helper reads; `redirectEndpointLive`
+  /// is the network stack's answer to whether an endpoint can take a
+  /// redirected packet, asked only for a redirect verdict.
   @inlinable @inline(__always)
   public borrowing func filterPacket(
     _ point: UnsafePointer<ProbeHookPoint>, cpu: UInt64, interface: UInt64,
     direction: ProbePacketDirection, byteCount: UInt64, transportProtocol: UInt64,
-    flow: UInt64
+    flow: UInt64, packet: ProbePacket, redirectEndpointLive: (UInt64) -> Bool
   ) -> ProbePacketDecision {
     point.pointee.filterPacket(
       cpu: cpu,
@@ -325,8 +329,10 @@ extension KernelObserver {
           transportProtocol: transportProtocol, flow: flow)
       },
       meter: { platform.retiredInstructions() },
-      enter: { image, lanes in platform.enterProbe(image: image, context: lanes) },
-      redirectEndpointValid: { platform.redirectEndpointLive($0) })
+      enter: { image, lanes in
+        platform.enterProbe(image: image, context: lanes, packet: packet)
+      },
+      redirectEndpointValid: redirectEndpointLive)
   }
 
   /// Ask the filter attached to an endpoint's `point` whether a packet is
@@ -334,7 +340,7 @@ extension KernelObserver {
   @inlinable @inline(__always)
   public borrowing func filterEndpoint(
     _ point: UnsafePointer<ProbeHookPoint>, cpu: UInt64, endpoint: UInt64,
-    byteCount: UInt64, transportProtocol: UInt64, flow: UInt64
+    byteCount: UInt64, transportProtocol: UInt64, flow: UInt64, packet: ProbePacket
   ) -> Bool {
     point.pointee.filterEndpoint(
       cpu: cpu,
@@ -344,7 +350,9 @@ extension KernelObserver {
           flow: flow)
       },
       meter: { platform.retiredInstructions() },
-      enter: { image, lanes in platform.enterProbe(image: image, context: lanes) })
+      enter: { image, lanes in
+        platform.enterProbe(image: image, context: lanes, packet: packet)
+      })
   }
 }
 
