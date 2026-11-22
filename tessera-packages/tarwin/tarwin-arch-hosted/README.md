@@ -109,6 +109,17 @@ the code it would run on hardware in its host tests:
   finds the CPU unsupported; `takeException` from user mode then clears
   the history before the handler runs, and `crossProcessBoundary` takes
   the prediction barrier unless both threads belong to one job.
+- Shadow stacks (sections 8.3 and 11.3): a `HostedShadowStack` beside a
+  kernel stack, with a guard page below and above, held by one context at
+  a time (`HostedMachineContext(stack:shadowStack:)`,
+  `selectShadowStack`). `shadowCall` records a return address and
+  `shadowReturn` refuses any other; running off either end is the fault at
+  the guard page. A user shadow stack is pages mapped `.shadowStack`,
+  which no ordinary user store or kernel copy can write: `userShadowCall`,
+  `userShadowReturn` and restore tokens (`userShadowSaveToken`,
+  `userShadowRestore`, consumed once) are the only writers besides the
+  kernel's `storeUserShadowWord`. `takeShadowStackFault` takes the
+  exception a fault raises.
 - `HostedAddressSpace` and `HostedUserCopy`: user pages over host memory,
   checked access that fails instead of faulting, per-CPU translation
   caches tagged by space, invalidation by inter-processor interrupt.
@@ -124,7 +135,8 @@ the code it would run on hardware in its host tests:
   terminate the mappers, panic) from who holds the page;
   `retirePage` unmaps it everywhere for good.
 - `HostedProcessorFeatures` and `hostedFillEntropy` (section 5): what the
-  host can guarantee; memory tagging and shadow stacks are not offered.
+  host can guarantee; memory tagging is not offered, and host code itself
+  runs without a shadow stack.
 
 Higher layers' boundaries (`SchedulerMachine`, `SchedulerCounterSource`,
 `UserCopyPrimitive`, `PlatformWatchdog`, the hardware members of `PanicPlatform`) are matched member for member without importing them,

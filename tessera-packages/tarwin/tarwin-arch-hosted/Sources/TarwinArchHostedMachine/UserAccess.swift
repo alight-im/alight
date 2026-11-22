@@ -6,6 +6,12 @@ public struct HostedUserAccess: OptionSet, Sendable {
   public init(rawValue: UInt8) { self.rawValue = rawValue }
   public static let read = HostedUserAccess(rawValue: 1)
   public static let write = HostedUserAccess(rawValue: 2)
+  /// Shadow-stack memory (section 11.3): written only by calls, restore
+  /// tokens and the kernel's shadow store, never by an ordinary store, so
+  /// it cannot be combined with `write`.
+  public static let shadowStack = HostedUserAccess(rawValue: 4)
+
+  var isValid: Bool { !(contains(.write) && contains(.shadowStack)) }
 }
 
 struct HostedTranslation {
@@ -53,6 +59,8 @@ public final class HostedAddressSpace: @unchecked Sendable {
   public let identity: UInt64
   let pageShift: Int
   private let monitor = HostMonitor()
+  /// Serialises the consumption of user shadow-stack restore tokens.
+  let shadowTokens = HostMonitor()
   private var pages: [UInt: HostedTranslation] = [:]
 
   public init(machine: HostedMachine) {
@@ -80,13 +88,14 @@ public final class HostedAddressSpace: @unchecked Sendable {
   }
 
   /// Maps `pageCount` user pages at `address` onto host memory. False for
-  /// an unaligned or out-of-range request, when any page is already
-  /// mapped, or when any of the host pages is retired (section 18.5);
-  /// nothing is changed then.
+  /// an unaligned or out-of-range request, an access that is both
+  /// writable and shadow stack, when any page is already mapped, or when
+  /// any of the host pages is retired (section 18.5); nothing is changed
+  /// then.
   public func map(
     _ address: UInt, host: UnsafeMutableRawPointer, pageCount: Int, access: HostedUserAccess
   ) -> Bool {
-    guard let range = range(address, pageCount),
+    guard let range = range(address, pageCount), access.isValid,
       UInt(bitPattern: host) & UInt(pageBytes - 1) == 0
     else { return false }
     monitor.lock()
@@ -139,9 +148,10 @@ public final class HostedAddressSpace: @unchecked Sendable {
   }
 
   /// Replaces the access of mapped pages and invalidates them everywhere.
-  /// False when the range is bad or any page is unmapped; nothing changes then.
+  /// False when the range or the access is bad or any page is unmapped;
+  /// nothing changes then.
   public func protect(_ address: UInt, pageCount: Int, access: HostedUserAccess) -> Bool {
-    guard let range = range(address, pageCount) else { return false }
+    guard let range = range(address, pageCount), access.isValid else { return false }
     monitor.lock()
     for page in range where pages[page] == nil {
       monitor.unlock()
@@ -238,7 +248,7 @@ public struct HostedUserCopy: Sendable {
   public let machine: HostedMachine
   public init(machine: HostedMachine) { self.machine = machine }
 
-  private func pointer(_ address: UInt64, _ need: HostedUserAccess) -> UnsafeMutableRawPointer? {
+  func pointer(_ address: UInt64, _ need: HostedUserAccess) -> UnsafeMutableRawPointer? {
     guard let cpu = machine.current(), let space = cpu.space,
       address < UInt64(HostedAddressSpace.userLimit)
     else { return nil }

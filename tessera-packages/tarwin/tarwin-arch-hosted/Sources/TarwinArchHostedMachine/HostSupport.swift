@@ -106,7 +106,12 @@ final class HostedThreadRecord {
   var context: HostedMachineContext?
   /// Exceptions being handled on this thread's stack.
   var exceptionDepth = 0
-  deinit { if ownerToken != 0 { HostedOwnerTokens.shared.release(ownerToken) } }
+  /// The kernel shadow stack this thread's context records calls on.
+  var shadow: HostedShadowStack?
+  deinit {
+    shadow?.release()
+    if ownerToken != 0 { HostedOwnerTokens.shared.release(ownerToken) }
+  }
 }
 
 private let hostedThreadKey: pthread_key_t = {
