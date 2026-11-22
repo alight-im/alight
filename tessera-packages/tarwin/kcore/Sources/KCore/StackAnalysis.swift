@@ -1,22 +1,37 @@
 /// One function in the static kernel call graph supplied to stack analysis.
 /// `frameBytes` is the compiler's worst activation-frame requirement for the
 /// function after inlining decisions are fixed. `activationLimit` is the
-/// explicitly stated maximum number of activations of this function on one
-/// kernel stack; the default one means non-recursive.
+/// maximum number of activations of this function on one kernel stack; one
+/// means non-recursive. `statesActivationLimit` says the limit was stated for
+/// this function rather than assumed.
 ///
-/// The current checker accepts direct self-recursion when its limit is greater
-/// than one. Indirect cycles are rejected rather than approximated: independent
-/// per-function limits do not determine one exact maximum depth for mutually
-/// recursive activation patterns, and the build must fail closed
-/// (`TARWIN-K0002`) instead of certifying a guess.
+/// Recursion is accepted only under a stated bound (section 8.1 rule 5). A
+/// function that calls itself needs a limit greater than one. Functions that
+/// call each other in a cycle each need a stated limit, and the cycle is then
+/// charged every member's frame times its limit: no stack can hold more of
+/// them than that, whatever order the activations take, so the result never
+/// understates the depth. Without the bounds the build fails closed
+/// (`TARWIN-K0002`).
 public struct KernelStackNode: Equatable, Sendable {
   public var frameBytes: UInt32
   public var activationLimit: UInt32
+  public var statesActivationLimit: Bool
 
+  /// A limit above one is a stated bound; the default one states nothing.
   @_semantics("tarwin.context.any")
   public init(frameBytes: UInt32, activationLimit: UInt32 = 1) {
     self.frameBytes = frameBytes
     self.activationLimit = activationLimit
+    self.statesActivationLimit = activationLimit > 1
+  }
+
+  /// A function whose bound is stated, including a stated bound of one for
+  /// a member of a call cycle that is on the stack at most once.
+  @_semantics("tarwin.context.any")
+  public init(frameBytes: UInt32, statedActivationLimit: UInt32) {
+    self.frameBytes = frameBytes
+    self.activationLimit = statedActivationLimit
+    self.statesActivationLimit = true
   }
 }
 
@@ -39,6 +54,8 @@ public enum KernelStackAnalysisFailure: Equatable, Sendable {
   case invalidNode(Int)
   case invalidEdge(Int)
   case unboundedDirectRecursion(edge: Int)
+  /// `node` is in a call cycle through other functions and states no
+  /// activation limit.
   case unsupportedIndirectRecursion(node: Int)
   case depthOverflow(node: Int)
 }
@@ -50,10 +67,12 @@ public enum KernelStackAnalysisResult: Equatable, Sendable {
 
 /// Fixed caller-owned workspace for exact static kernel-stack analysis.
 ///
-/// The algorithm first builds a compact adjacency representation and then
-/// performs a topological walk, so successful analysis is O(nodeCount +
-/// edgeCount) time and O(nodeCount + edgeCount) workspace. It allocates
-/// nothing and never recurses while analyzing recursion in the input graph.
+/// The algorithm first builds a compact adjacency representation, then finds
+/// the strongly connected components of the graph (Pearce's one-array form of
+/// Tarjan's algorithm, run with an explicit stack) and walks them callees
+/// first, so analysis is O(nodeCount + edgeCount) time and O(nodeCount +
+/// edgeCount) workspace. It allocates nothing and never recurses while
+/// analyzing recursion in the input graph.
 /// All buffers must remain pinned, private and unaliased for the lifetime of
 /// this workspace value. Reusing one workspace is safe: every analysis rewrites
 /// the state it consumes before reading it.
@@ -112,7 +131,8 @@ public struct KernelStackAnalysisWorkspace: ~Copyable {
   }
 
   /// After a successful analysis, the exact worst activation depth starting
-  /// at `node` under the checked direct-recursion rule. This is diagnostic
+  /// at `node` under the checked recursion rules (every member of a call
+  /// cycle reports the depth of the whole cycle). This is diagnostic
   /// output owned by the workspace; the global result is the maximum of these
   /// values. Its contents are meaningless after a failed analysis.
   // Invariant: `node` is checked below against `nodeCount`, the length of
@@ -126,15 +146,16 @@ public struct KernelStackAnalysisWorkspace: ~Copyable {
   /// Analyze one immutable compiler-supplied call graph. The inputs are read
   /// once; their storage need not outlive this call. On success the returned
   /// maximum is the worst activation depth on any statically possible path,
-  /// with direct self-recursion expanded by its explicit activation limit.
-  /// Any malformed input or unsupported recursion shape invalidates the whole
-  /// build result rather than producing a partial maximum.
+  /// with recursion expanded by its stated activation limits. Any malformed
+  /// input or recursion without a stated bound invalidates the whole build
+  /// result rather than producing a partial maximum.
   // Invariant: The node and edge counts are checked first against the workspace
   // capacity fixed by the initializer (`nodeCount + 1` offsets, `edgeCount`
   // targets, `nodeCount` of every other array). Every edge endpoint is checked
   // to be below `nodeCount` before it is used as an index; positions are prefix
-  // sums bounded by `edgeCount`; queue and order positions count nodes and stay
-  // below `nodeCount`.
+  // sums bounded by `edgeCount`; the two stacks held in `queue` together hold
+  // each node at most once, component numbers and group positions count nodes
+  // and stay below `nodeCount`.
   @_semantics("tarwin.context.any")
   public mutating func analyze(
     nodes: UnsafeBufferPointer<KernelStackNode>,
@@ -158,9 +179,8 @@ public struct KernelStackAnalysisWorkspace: ~Copyable {
     unsafe offsets[nodeCount] = 0
 
     // Count non-self outgoing edges while validating every edge and the
-    // explicit bound required for direct recursion. Self edges are analyzed
-    // through activation multipliers, not as ordinary adjacency, so they do
-    // not make an otherwise acyclic call graph look cyclic to Kahn's walk.
+    // explicit bound required for direct recursion. Self edges are charged
+    // through the activation limit, not kept as adjacency.
     for edgeIndex in 0..<edgeCount {
       let edge = unsafe edges[edgeIndex]
       guard edge.caller < UInt32(nodeCount), edge.callee < UInt32(nodeCount) else {
@@ -174,13 +194,11 @@ public struct KernelStackAnalysisWorkspace: ~Copyable {
         }
       } else {
         unsafe offsets[caller] += 1
-        unsafe indegrees[Int(edge.callee)] += 1
       }
     }
 
     // Turn the per-node counts in offsets[0..<nodeCount] into prefix offsets
-    // in place. `order` is a temporary write cursor during adjacency filling
-    // and becomes the topological order afterwards.
+    // in place. `order` is a temporary write cursor during adjacency filling.
     var running = 0
     for node in 0..<nodeCount {
       let count = unsafe offsets[node]
@@ -199,63 +217,124 @@ public struct KernelStackAnalysisWorkspace: ~Copyable {
       unsafe order[caller] = position + 1
     }
 
-    var queueHead = 0
-    var queueTail = 0
-    for node in 0..<nodeCount where unsafe indegrees[node] == 0 {
-      unsafe queue[queueTail] = node
-      queueTail += 1
-    }
-
-    var processed = 0
-    while queueHead < queueTail {
-      let node = unsafe queue[queueHead]
-      queueHead += 1
-      unsafe order[processed] = node
-      processed += 1
-      var position = unsafe offsets[node]
-      while unsafe position < offsets[node + 1] {
-        let callee = unsafe targets[position]
-        unsafe indegrees[callee] -= 1
-        if unsafe indegrees[callee] == 0 {
-          unsafe queue[queueTail] = callee
-          queueTail += 1
+    // Strongly connected components. `indegrees` holds each node's visit
+    // index while it is open and its component number once closed (zero is
+    // unvisited); `order` is the node's cursor into its callees; `queue`
+    // holds the walk's stack from the front and the nodes waiting for their
+    // component's root from the back. Flag bit 2 marks a node that is still
+    // the root of its component. Component numbers count down from
+    // nodeCount - 1 and a component closes after every component it calls,
+    // so a callee's component always has the larger number.
+    for node in 0..<nodeCount { unsafe order[node] = unsafe offsets[node] }
+    var visitIndex = 1
+    var component = nodeCount - 1
+    var front = 0
+    var back = nodeCount
+    for start in 0..<nodeCount where unsafe indegrees[start] == 0 {
+      unsafe queue[front] = start
+      front += 1
+      unsafe indegrees[start] = visitIndex
+      visitIndex += 1
+      unsafe flags[start] |= 2
+      while front != 0 {
+        let node = unsafe queue[front - 1]
+        let cursor = unsafe order[node]
+        if unsafe cursor < offsets[node + 1] {
+          unsafe order[node] = cursor + 1
+          let callee = unsafe targets[cursor]
+          if unsafe indegrees[callee] == 0 {
+            unsafe queue[front] = callee
+            front += 1
+            unsafe indegrees[callee] = visitIndex
+            visitIndex += 1
+            unsafe flags[callee] |= 2
+          } else if unsafe indegrees[callee] < indegrees[node] {
+            unsafe indegrees[node] = unsafe indegrees[callee]
+            unsafe flags[node] &= ~2
+          }
+          continue
         }
-        position += 1
+        front -= 1
+        if front != 0 {
+          // Returning to the caller: it reaches whatever this node reached.
+          let caller = unsafe queue[front - 1]
+          if unsafe indegrees[node] < indegrees[caller] {
+            unsafe indegrees[caller] = unsafe indegrees[node]
+            unsafe flags[caller] &= ~2
+          }
+        }
+        if unsafe flags[node] & 2 != 0 {
+          visitIndex -= 1
+          while unsafe back < nodeCount && indegrees[node] <= indegrees[queue[back]] {
+            unsafe indegrees[queue[back]] = component
+            back += 1
+            visitIndex -= 1
+          }
+          unsafe indegrees[node] = component
+          component -= 1
+        } else {
+          back -= 1
+          unsafe queue[back] = node
+        }
       }
     }
 
-    guard processed == nodeCount else {
-      for node in 0..<nodeCount where unsafe indegrees[node] > 0 {
-        return .failure(.unsupportedIndirectRecursion(node: node))
-      }
-      // Kahn's algorithm can fail only while an indegree remains. This branch
-      // is defensive composition evidence for corrupted foreign storage.
-      return .failure(.unsupportedIndirectRecursion(node: 0))
+    // Group the nodes by component: `order` becomes the end of each
+    // component's run in `queue`.
+    for index in 0..<nodeCount { unsafe order[index] = 0 }
+    for node in 0..<nodeCount { unsafe order[indegrees[node]] += 1 }
+    running = 0
+    for index in 0..<nodeCount {
+      let count = unsafe order[index]
+      unsafe order[index] = running
+      running += count
+    }
+    for node in 0..<nodeCount {
+      let number = unsafe indegrees[node]
+      unsafe queue[order[number]] = node
+      unsafe order[number] += 1
     }
 
+    // Callees first. A component's depth is what its own activations can
+    // hold plus the deepest component it calls.
     var maximum: UInt64 = 0
-    var reverseIndex = nodeCount
-    while reverseIndex != 0 {
-      reverseIndex -= 1
-      let node = unsafe order[reverseIndex]
-      let frame = unsafe UInt64(nodes[node].frameBytes)
-      let activations =
-        unsafe flags[node] & 1 != 0
-        ? UInt64(nodes[node].activationLimit)
-        : UInt64(1)
-      let ownDepth = frame * activations
-
-      var deepestChild: UInt64 = 0
-      var position = unsafe offsets[node]
-      while unsafe position < offsets[node + 1] {
-        let childDepth = unsafe longest[targets[position]]
-        if childDepth > deepestChild { deepestChild = childDepth }
-        position += 1
+    var number = nodeCount
+    while number != 0 {
+      number -= 1
+      let groupStart = unsafe number == 0 ? 0 : order[number - 1]
+      let groupEnd = unsafe order[number]
+      guard groupStart < groupEnd else { continue }
+      let cyclic = groupEnd - groupStart > 1
+      var own: UInt64 = 0
+      var deepestCallee: UInt64 = 0
+      for position in groupStart..<groupEnd {
+        let node = unsafe queue[position]
+        if unsafe cyclic && !nodes[node].statesActivationLimit {
+          return .failure(.unsupportedIndirectRecursion(node: node))
+        }
+        let frame = unsafe UInt64(nodes[node].frameBytes)
+        let activations =
+          unsafe cyclic || flags[node] & 1 != 0
+          ? UInt64(nodes[node].activationLimit)
+          : UInt64(1)
+        let (sum, overflow) = own.addingReportingOverflow(frame * activations)
+        guard !overflow else { return .failure(.depthOverflow(node: node)) }
+        own = sum
+        var edge = unsafe offsets[node]
+        while unsafe edge < offsets[node + 1] {
+          let callee = unsafe targets[edge]
+          if unsafe indegrees[callee] != number {
+            let depth = unsafe longest[callee]
+            if depth > deepestCallee { deepestCallee = depth }
+          }
+          edge += 1
+        }
       }
-
-      let (total, overflow) = ownDepth.addingReportingOverflow(deepestChild)
-      guard !overflow else { return .failure(.depthOverflow(node: node)) }
-      unsafe longest[node] = total
+      let (total, overflow) = own.addingReportingOverflow(deepestCallee)
+      guard !overflow else {
+        return unsafe .failure(.depthOverflow(node: queue[groupStart]))
+      }
+      for position in groupStart..<groupEnd { unsafe longest[queue[position]] = total }
       if total > maximum { maximum = total }
     }
     return .success(maximumDepth: maximum)

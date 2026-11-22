@@ -4,7 +4,11 @@ import KCore
 /// text is one of:
 ///
 ///     frame <symbol> <bytes>         the function's frame, replacing the scan
-///     activations <symbol> <count>   bound on direct self-recursion
+///     activations <symbol> <count>   bound on the symbol's activations on one
+///                                    stack: needed for a function that calls
+///                                    itself and for every function of a call
+///                                    cycle, which is charged each member's
+///                                    frame times its bound
 ///     calls <symbol> <callee>...     every target of the symbol's indirect calls
 ///     external <symbol> <bytes>      the symbol's indirect calls reach code that
 ///                                    is no function of the image (a page the
@@ -12,6 +16,8 @@ import KCore
 ///                                    of stack, charged to the symbol's frame
 ///     jumps <symbol>                 the symbol's `br` stays inside the function
 ///
+/// A function may be named by any symbol at its address. A compiler jump
+/// table needs no `jumps` line: the image reader proves it (`JumpTable.swift`).
 /// `#` starts a comment. An annotation naming a symbol the image does not
 /// define is an error, so a renamed function cannot keep a stale exemption.
 public struct StackAnnotations: Sendable {
@@ -78,7 +84,7 @@ public enum StackViolation: Equatable, Sendable {
     case .unboundedRecursion(let f):
       return "\(f) calls itself without an `activations` bound"
     case .indirectRecursion(let f):
-      return "\(f) is part of a call cycle through other functions"
+      return "\(f) is part of a call cycle through other functions without an `activations` bound"
     case .malformedGraph:
       return "the call graph is malformed"
     case .overBudget(let depth, let budget, let deepest):
@@ -139,8 +145,19 @@ public func stackVerdict(
 ) -> StackVerdict {
   var violations: [StackViolation] = []
   var indexByName: [String: Int] = [:]
+  // A name the image defines twice names the first function; an alias never
+  // displaces a function's own name.
   for (index, function) in functions.enumerated() where indexByName[function.name] == nil {
     indexByName[function.name] = index
+  }
+  for (index, function) in functions.enumerated() {
+    for alias in function.aliases where indexByName[alias] == nil { indexByName[alias] = index }
+  }
+  /// What an annotation states for a function under any of its names.
+  func stated<Fact>(_ facts: [String: Fact], _ function: StackFunction) -> Fact? {
+    if let fact = facts[function.name] { return fact }
+    for alias in function.aliases { if let fact = facts[alias] { return fact } }
+    return nil
   }
   let annotated =
     Array(annotations.frames.keys) + Array(annotations.activations.keys)
@@ -168,21 +185,23 @@ public func stackVerdict(
   var edges: [KernelCallEdge] = []
   for (index, function) in functions.enumerated() {
     let frame: UInt32
-    if let stated = annotations.frames[function.name] {
-      frame = stated
+    if let known = stated(annotations.frames, function) {
+      frame = known
     } else if let scanned = scannedFrame(function) {
       frame = scanned
     } else {
       violations.append(.dynamicStackPointer(function: function.name))
       frame = 0
     }
-    let external = annotations.externals[function.name]
+    let external = stated(annotations.externals, function)
     let (charged, overflow) = frame.addingReportingOverflow(external ?? 0)
     if overflow { violations.append(.malformedGraph) }
-    nodes.append(
-      KernelStackNode(
-        frameBytes: overflow ? frame : charged,
-        activationLimit: annotations.activations[function.name] ?? 1))
+    let bytes = overflow ? frame : charged
+    if let limit = stated(annotations.activations, function) {
+      nodes.append(KernelStackNode(frameBytes: bytes, statedActivationLimit: limit))
+    } else {
+      nodes.append(KernelStackNode(frameBytes: bytes))
+    }
     var sawIndirectCall = false
     var sawIndirectJump = false
     for (address, word) in function.words {
@@ -201,11 +220,12 @@ public func stackVerdict(
           violations.append(.callOutsideImage(function: function.name, target: target))
         }
       case .indirectCall: sawIndirectCall = true
-      case .indirectJump: sawIndirectJump = true
+      case .indirectJump:
+        if !function.localJumps.contains(address) { sawIndirectJump = true }
       default: break
       }
     }
-    let declared = annotations.calls[function.name]
+    let declared = stated(annotations.calls, function)
     for callee in declared ?? [] {
       if let target = indexByName[callee] {
         edges.append(KernelCallEdge(caller: UInt32(index), callee: UInt32(target)))
@@ -214,7 +234,10 @@ public func stackVerdict(
     if sawIndirectCall, declared == nil, external == nil {
       violations.append(.indirectCall(function: function.name))
     }
-    if sawIndirectJump, declared == nil, !annotations.localJumps.contains(function.name) {
+    let jumpsStated =
+      annotations.localJumps.contains(function.name)
+      || function.aliases.contains(where: annotations.localJumps.contains)
+    if sawIndirectJump, declared == nil, !jumpsStated {
       violations.append(.indirectJump(function: function.name))
     }
   }
