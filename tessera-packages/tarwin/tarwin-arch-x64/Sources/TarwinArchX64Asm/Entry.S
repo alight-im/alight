@@ -69,6 +69,8 @@
 .equ TARWIN_X64_PERCPU_USER_SS, 32
 .equ TARWIN_X64_PERCPU_USER_CS, 40
 .equ TARWIN_X64_PERCPU_SPECULATION, 48
+.equ TARWIN_X64_PERCPU_THREAD_WORK, 56
+.equ TARWIN_X64_PERCPU_THREAD_STACK_TOP, 64
 
 .equ TARWIN_X64_SPECULATION_HISTORY_SHORT, 1
 .equ TARWIN_X64_SPECULATION_RETURN_STACK, 2
@@ -1247,6 +1249,19 @@ tarwin_x64_syscall_entry:
     mov %gs:TARWIN_X64_PERCPU_SYSCALL_TOP, %rsp
     test $15, %rsp
     jne tarwin_x64_bad_percpu
+    /* SYSCALL leaves SSP zero when supervisor shadow stacks are on; nothing
+     * may CALL before the thread's supervisor shadow stack is loaded from
+     * IA32_PL0_SSP and its token marked busy, as an interrupt gate does by
+     * itself.  RDSSP is a NOP while shadow stacks are off, so the seeded
+     * one survives exactly then.  IRET to user clears the busy bit.
+     */
+    push %rax
+    mov $1, %eax
+    rdsspq %rax
+    test %rax, %rax
+    jne 0f
+    setssbsy
+0:  pop %rax
     pushq %gs:TARWIN_X64_PERCPU_USER_SS
     pushq %gs:TARWIN_X64_PERCPU_USER_RSP
     pushq %r11
@@ -1381,6 +1396,49 @@ tarwin_x64_exception_common:
     lock xaddq %rax, %gs:TARWIN_X64_PERCPU_EXCEPTION_NESTING
     test %rax, %rax
     je tarwin_x64_bad_percpu
+
+    /* Tarwin section 12.9: the kernel is fully preemptible, and section 8.3
+     * runs exceptions on this per-CPU stack, where nothing may sleep or
+     * switch threads: the next first-level entry of this CPU reuses it.  So
+     * when the outermost exception of this CPU returns and the composition
+     * has requested thread work, the frame moves to the interrupted thread's
+     * own kernel stack and the work runs there.  Kernel code that had
+     * RFLAGS.IF clear is not interrupted by thread work: it is in a section
+     * that must not be preempted, and the request stays for the exception
+     * that returns to code that can be.  rax is the nesting depth this exit
+     * left: one for the outermost.  The shadow stack does not move: an
+     * interrupt gate without IST keeps a kernel thread on its own shadow
+     * stack and loads a user thread's from IA32_PL0_SSP, which the
+     * composition publishes per thread with the stack top.
+     */
+    cmp $1, %rax
+    jne 8f
+    cmpq $0, %gs:TARWIN_X64_PERCPU_THREAD_WORK
+    je 8f
+    cmpq $0, TARWIN_X64_FRAME_FROM_USER(%rsp)
+    jne 6f
+    testq $0x200, TARWIN_X64_FRAME_RFLAGS(%rsp)
+    je 8f
+    mov TARWIN_X64_FRAME_RSP(%rsp), %rdi   /* below the interrupted kernel frame */
+    jmp 7f
+6:  mov %gs:TARWIN_X64_PERCPU_THREAD_STACK_TOP, %rdi
+    test %rdi, %rdi
+    je tarwin_x64_bad_percpu
+7:  sub $TARWIN_X64_FRAME_ALLOC, %rdi
+    and $-64, %rdi
+    mov %rdi, %rdx
+    mov %rsp, %rsi
+    mov $(TARWIN_X64_FRAME_ALLOC / 8), %ecx
+    rep movsq
+    /* The exception stack is free from here: the nesting count is zero and
+     * the frame no longer lives on it. */
+    mov %rdx, %rsp
+    mov %rsp, %rdi
+    mov TARWIN_X64_FRAME_VECTOR(%rsp), %rsi
+    call tarwin_x64_thread_work
+    /* The work may return with interrupts on, and on another CPU. */
+    cli
+8:
 
     /* Construct the architectural IRET frame in the tail of our frame before
      * any register restore can overwrite the source values.
@@ -1599,13 +1657,23 @@ tarwin_x64_iret_frame:
     mov %r8, %rdx
     shr $32, %rdx
     wrmsr
+    /* IA32_PL3_SSP exists only with CET shadow stacks.  RDSSP is a NOP
+     * while supervisor shadow stacks are off, so the seeded one survives
+     * exactly then, as in the context switch; Tarwin turns user shadow
+     * stacks on only together with the supervisor's.
+     */
+    mov $1, %eax
+    rdsspq %rax
+    cmp $1, %rax
+    je 0f
     mov $0x6a7, %ecx                /* IA32_PL3_SSP */
     mov %r9, %rax
     mov %r9, %rdx
     shr $32, %rdx
     wrmsr
-    mov %r10, %rsi
+0:  mov %r10, %rsi
     mov %rsi, %gs:TARWIN_X64_PERCPU_SYSCALL_TOP
+    mov %rsi, %gs:TARWIN_X64_PERCPU_THREAD_STACK_TOP
     mov %rdi, %rsp
     /* FROM_USER was checked to be one above: this is always a user return. */
     TARWIN_X64_SPECULATION_EXIT

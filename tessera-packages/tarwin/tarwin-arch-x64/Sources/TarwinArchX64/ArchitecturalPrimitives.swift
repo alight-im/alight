@@ -131,6 +131,10 @@
     return x64ReadSupervisorProtectionKeys() == value
   }
 
+  /// IA32_PL0_SSP: the shadow-stack pointer an interrupt gate and SETSSBSY
+  /// load when the CPU enters privilege level 0 from user code.
+  public let x64SupervisorShadowStackPointerMSR: UInt32 = 0x6a4
+
   /// GS base is Tarwin's x64 per-CPU base.  The block must satisfy
   /// X64PerCPULayout before IDT or SYSCALL entry is enabled.
   @_semantics("tarwin.context.any")
@@ -140,6 +144,88 @@
     guard X64PerCPULayout.validBlock(address: base, count: bytes) else { return false }
     writeGSBase(base)
     return readGSBase() == base
+  }
+
+  // Invariant: The caller of these `@unsafe` functions vouches that GS base
+  // holds this CPU's installed control block, at least
+  // `X64PerCPULayout.minimumSize` bytes of pinned private kernel memory, and
+  // that the thread cannot move to another CPU between the read of the base
+  // and the access (it runs in an exception or with interrupts masked). The
+  // offset is a field of that layout and the base is 64-byte aligned, so the
+  // word is inside the block and aligned.
+  @_semantics("tarwin.context.any")
+  private func perCPUControlWord(_ offset: Int) -> UnsafeMutablePointer<UInt64>? {
+    unsafe UnsafeMutablePointer<UInt64>(bitPattern: UInt(readGSBase()) + UInt(offset))
+  }
+
+  /// Ask the exception exit path to run `tarwin_x64_thread_work` on the
+  /// current thread's kernel stack before this CPU next returns to user code
+  /// or to kernel code that had interrupts on (Tarwin section 12.9). The
+  /// dispatcher calls this for work that cannot run on the per-CPU exception
+  /// stack: a reschedule an interrupt made due, a system call or a fault
+  /// that may sleep.
+  // Invariant: The caller of this `@unsafe` function vouches for what
+  // `perCPUControlWord` needs: GS base holds this CPU's control block and
+  // the thread cannot change CPU during the call.
+  @_semantics("tarwin.context.any")
+  @unsafe public func x64RequestThreadWork() {
+    unsafe perCPUControlWord(X64PerCPULayout.threadWork)?.pointee = 1
+  }
+
+  /// Take this CPU's thread-work request: true when one was pending. The
+  /// thread-work function calls it with interrupts off before it looks for
+  /// work, so a request made afterwards is seen by the next exception exit.
+  // Invariant: The caller of this `@unsafe` function vouches for what
+  // `perCPUControlWord` needs: GS base holds this CPU's control block and
+  // the thread cannot change CPU during the call.
+  @_semantics("tarwin.context.any")
+  @unsafe public func x64TakeThreadWork() -> Bool {
+    guard let word = unsafe perCPUControlWord(X64PerCPULayout.threadWork) else { return false }
+    let pending = unsafe word.pointee != 0
+    unsafe word.pointee = 0
+    return pending
+  }
+
+  /// Publish the kernel stack of the thread this CPU now runs. The scheduler
+  /// calls it with interrupts off at every thread switch, before the
+  /// incoming thread can return to user code: a system call enters on
+  /// `stackTop`, and thread work for a frame taken from user code continues
+  /// below it. `supervisorShadowToken` is
+  /// the address of the free token at the base of the thread's supervisor
+  /// shadow stack, or zero while supervisor shadow stacks are off; an
+  /// interrupt or system call from user code loads it from IA32_PL0_SSP, so
+  /// the thread enters the kernel on its own shadow stack and may sleep there.
+  /// `tss` is this CPU's task state segment, whose RSP0 becomes `stackTop`:
+  /// the few words the CPU and the entry push for an entry from user code go
+  /// there before the entry moves to the exception stack.
+  // Invariant: The caller of this `@unsafe` function vouches for what
+  // `perCPUControlWord` needs: GS base holds this CPU's control block and
+  // the thread cannot change CPU during the call; and that `tss` is this
+  // CPU's loaded task state segment, `X64GDTLayout`-sized writable memory.
+  @_semantics("tarwin.context.any")
+  @unsafe public func x64PublishThreadStack(
+    top stackTop: UInt64, supervisorShadowToken: UInt64, tss: UnsafeMutableRawPointer,
+    la57: Bool = false
+  ) -> Bool {
+    guard X64MachineContextLayout.validStackTop(stackTop),
+      x64CanonicalKernelAddress(stackTop, la57: la57),
+      let word = unsafe perCPUControlWord(X64PerCPULayout.threadStackTop)
+    else { return false }
+    if supervisorShadowToken != 0 {
+      guard supervisorShadowToken & 7 == 0,
+        x64CanonicalKernelAddress(supervisorShadowToken, la57: la57)
+      else { return false }
+      x64WriteMSR(x64SupervisorShadowStackPointerMSR, supervisorShadowToken)
+      guard x64MSR(x64SupervisorShadowStackPointerMSR) == supervisorShadowToken else {
+        return false
+      }
+    }
+    // RSP0 of this CPU's task state segment, at byte 4: where an interrupt
+    // gate without IST puts the frame of an entry from user code.
+    unsafe tss.storeBytes(of: stackTop, toByteOffset: 4, as: UInt64.self)
+    unsafe word.pointee = stackTop
+    unsafe perCPUControlWord(X64PerCPULayout.syscallStackTop)?.pointee = stackTop
+    return true
   }
 
   @_semantics("tarwin.context.any")

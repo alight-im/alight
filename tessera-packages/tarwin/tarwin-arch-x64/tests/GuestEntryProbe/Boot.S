@@ -658,6 +658,9 @@ probe_write_decimal:
 /* Composition symbols Entry.S references and this probe never reaches. */
 .globl tarwin_kernel_bootstrap, tarwin_x64_exception_dispatch, tarwin_kernel_thread_exit
 tarwin_kernel_bootstrap:
+/* No thread work is ever requested here. */
+.globl tarwin_x64_thread_work
+tarwin_x64_thread_work:
 tarwin_kernel_thread_exit:
 tarwin_x64_exception_dispatch:
     FAIL 0x02

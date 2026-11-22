@@ -119,6 +119,9 @@ rand_after: .quad 0x696a6b6c6d6e6f70
 tarwin_kernel_bootstrap:
     ud2
 .globl tarwin_kernel_thread_exit
+/* No thread work is ever requested here. */
+.globl tarwin_x64_thread_work
+tarwin_x64_thread_work:
 tarwin_kernel_thread_exit:
     ud2
 .globl tarwin_x64_exception_dispatch

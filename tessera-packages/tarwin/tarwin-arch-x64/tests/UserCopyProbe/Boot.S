@@ -240,6 +240,9 @@ write_serial:
 tarwin_kernel_bootstrap:
     jmp fail_copy
 .globl tarwin_kernel_thread_exit
+/* No thread work is ever requested here. */
+.globl tarwin_x64_thread_work
+tarwin_x64_thread_work:
 tarwin_kernel_thread_exit:
     jmp fail_copy
 .globl tarwin_x64_exception_dispatch

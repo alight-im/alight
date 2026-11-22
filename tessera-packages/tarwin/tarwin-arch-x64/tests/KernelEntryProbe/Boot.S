@@ -181,6 +181,9 @@ write_serial:
 /* Other composition-owned symbols referenced by the complete architecture
  * object. This probe does not transfer to them; reaching one is terminal. */
 .globl tarwin_kernel_thread_exit
+/* No thread work is ever requested here. */
+.globl tarwin_x64_thread_work
+tarwin_x64_thread_work:
 tarwin_kernel_thread_exit:
     jmp fail
 .globl tarwin_x64_exception_dispatch
