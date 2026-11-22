@@ -384,11 +384,16 @@ The goals are measured by section 34.2; see §34.
 
 ### §26 Power and thermal management — Mechanism
 
-- §26.1: `tarwin-power/Sources/TarwinPower/SystemSleep.swift:3`. §26.2:
-  `Wake.swift:9`, `WakeSources.swift`. §26.4: `Thermal.swift:2`. §26.5:
-  `EnergyLedger.swift:6`.
-- Gap: no suspend or wake on a target; the 10,000-cycle gate of §34.1 ran as
-  software transactions on the host only.
+- §26.1: `tarwin-power/Sources/TarwinPower/SystemSleep.swift:3`; the state
+  table and connected-standby maintenance phases `PowerState.swift`. §26.2:
+  `Wake.swift:9`, `WakeSources.swift`. §26.4: `Thermal.swift:2`; thresholds
+  from firmware trip points `ThermalFirmware.swift`. §26.5:
+  `EnergyLedger.swift:6`. §34.1 Power suite: the cycle runner, the
+  `SuspendPlatform` boundary and the `power.10000-cycles` counter record
+  `SuspendCycleSuite.swift`.
+- Gap: no suspend or wake on a target. No architecture or board implements
+  `SuspendPlatform` yet, so the 10,000-cycle gate of §34.1 ran through the
+  real admission and suspend path against a host platform only.
 
 ### §27 Probes — Partial
 
