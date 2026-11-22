@@ -6,19 +6,24 @@ public struct StackFunction: Equatable, Sendable {
   /// What each instruction of the function does to the stack pointer and the
   /// call graph, in address order; data ranges are excluded.
   public var effects: [StackEffect]
+  /// The symbol is declared a function (`STT_FUNC`), not a bare label.
+  public var declared: Bool
 
-  public init(name: String, address: UInt64, end: UInt64, effects: [StackEffect]) {
+  public init(
+    name: String, address: UInt64, end: UInt64, effects: [StackEffect], declared: Bool = false
+  ) {
     self.name = name
     self.address = address
     self.end = end
     self.effects = effects
+    self.declared = declared
   }
 
   /// Decode `code`, the function's bytes starting at `address`.
-  public init(name: String, address: UInt64, code: [UInt8]) {
+  public init(name: String, address: UInt64, code: [UInt8], declared: Bool = false) {
     self.init(
       name: name, address: address, end: address + UInt64(code.count),
-      effects: stackEffects(code: code[...], address: address))
+      effects: stackEffects(code: code[...], address: address), declared: declared)
   }
 }
 
@@ -83,7 +88,7 @@ public func stackFunctions(elf bytes: [UInt8]) throws -> [StackFunction] {
     return String(decoding: text, as: UTF8.self)
   }
 
-  struct Mark { var address: UInt64, name: String, section: Int, object: Bool }
+  struct Mark { var address: UInt64, name: String, section: Int, kind: UInt8 }
   var marks: [Mark] = []
   let symbolBase = try offset(symbols.offset)
   for index in 0..<Int(symbols.size / symbols.entry) {
@@ -103,7 +108,7 @@ public func stackFunctions(elf bytes: [UInt8]) throws -> [StackFunction] {
     guard address >= sections[section].address,
       address - sections[section].address <= sections[section].size
     else { throw StackImageError.truncated }
-    marks.append(Mark(address: address, name: text, section: section, object: kind == 1))
+    marks.append(Mark(address: address, name: text, section: section, kind: kind))
   }
   // At one address a mapping symbol sorts first so it applies to the function.
   marks.sort {
@@ -137,13 +142,17 @@ public func stackFunctions(elf bytes: [UInt8]) throws -> [StackFunction] {
       mappedData = true
     } else if mark.name.hasPrefix("$x") {
       mappedData = false
-    } else if mark.object {
+    } else if mark.kind == 1 {
       objectData = true
     } else if current?.address != mark.address || current == nil {
       if let done = current { functions.append(done) }
-      current = StackFunction(name: mark.name, address: mark.address, end: mark.address, effects: [])
+      current = StackFunction(
+        name: mark.name, address: mark.address, end: mark.address, effects: [],
+        declared: mark.kind == 2)
       objectData = false
     } else {
+      // A second name for the same address; declared if either is.
+      if mark.kind == 2 { current?.declared = true }
       objectData = false
     }
     let last = index + 1 == marks.count || marks[index + 1].section != mark.section

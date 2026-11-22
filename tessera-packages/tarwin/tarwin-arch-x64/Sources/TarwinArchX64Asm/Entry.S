@@ -78,48 +78,65 @@ tarwin_x64_boot_stack_top:
 .section .text.tarwin_x64_ap_trampoline, "ax", @progbits
 .balign 4096
 .globl tarwin_x64_ap_trampoline_start
+.type tarwin_x64_ap_trampoline_start, @object
 tarwin_x64_ap_trampoline_start:
     /* Real-mode SIPI enters at page offset zero.  This exact near jump is
      * rel16 +253, landing at offset 0x100.  Bytes 3...0xff are the fixed
      * boot-data header copied with the template. */
     .byte 0xe9, 0xfd, 0x00
     .byte 0
+.type tarwin_x64_ap_magic, @object
 tarwin_x64_ap_magic:
     .long 0x50415854              /* "TXAP" little endian */
+.type tarwin_x64_ap_boot_cr0, @object
 tarwin_x64_ap_boot_cr0:          /* 0x08 */
     .quad 0
+.type tarwin_x64_ap_boot_cr3, @object
 tarwin_x64_ap_boot_cr3:          /* 0x10 */
     .quad 0
+.type tarwin_x64_ap_boot_cr4, @object
 tarwin_x64_ap_boot_cr4:          /* 0x18 */
     .quad 0
+.type tarwin_x64_ap_boot_efer, @object
 tarwin_x64_ap_boot_efer:         /* 0x20 */
     .quad 0
+.type tarwin_x64_ap_supervisor_cet, @object
 tarwin_x64_ap_supervisor_cet:    /* 0x28 */
     .quad 0
+.type tarwin_x64_ap_shadow_token, @object
 tarwin_x64_ap_shadow_token:      /* 0x30 */
     .quad 0
+.type tarwin_x64_ap_stack_top, @object
 tarwin_x64_ap_stack_top:         /* 0x38 */
     .quad 0
+.type tarwin_x64_ap_percpu_base, @object
 tarwin_x64_ap_percpu_base:       /* 0x40 */
     .quad 0
+.type tarwin_x64_ap_entry, @object
 tarwin_x64_ap_entry:             /* 0x48 */
     .quad 0
+.type tarwin_x64_ap_cpu_id, @object
 tarwin_x64_ap_cpu_id:            /* 0x50 */
     .quad 0
+.type tarwin_x64_ap_status, @object
 tarwin_x64_ap_status:            /* 0x58 */
     .quad 0
+.type tarwin_x64_ap_far_target, @object
 tarwin_x64_ap_far_target:        /* 0x60: offset32 + selector16 */
     .long 0
     .word 0
     .word 0
+.type tarwin_x64_ap_gdtr, @object
 tarwin_x64_ap_gdtr:              /* 0x68: limit16 + base32 */
     .word 31
     .long 0
     .word 0
+.type tarwin_x64_ap_gdtr64, @object
 tarwin_x64_ap_gdtr64:            /* 0x70: limit16 + base64 */
     .word 31
     .quad 0
     .space 6, 0
+.type tarwin_x64_ap_gdt, @object
 tarwin_x64_ap_gdt:               /* 0x80 */
     .quad 0
     .quad 0x00cf9b000000ffff      /* 0x08: flat 32-bit code */
@@ -143,6 +160,7 @@ tarwin_x64_ap_gdt:               /* 0x80 */
 .equ TARWIN_X64_AP_MAGIC_VALUE, 0x50415854
 
 .code16
+.type tarwin_x64_ap_real_entry, @function
 tarwin_x64_ap_real_entry:
     cli
     cld
@@ -177,12 +195,14 @@ tarwin_x64_ap_real_entry:
     mov $TARWIN_X64_AP_OFF_FAR, %si
     ljmpl *(%si)
 
+.type tarwin_x64_ap_halt16, @function
 tarwin_x64_ap_halt16:
     cli
 0:  hlt
     jmp 0b
 
 .code32
+.type tarwin_x64_ap32, @function
 tarwin_x64_ap32:
     mov $0x10, %eax
     mov %eax, %ds
@@ -213,6 +233,7 @@ tarwin_x64_ap32:
  * in the low identity-mapped trampoline.  Every dynamic input comes from the
  * copied page through RIP-relative accesses; no static image address is used.
  */
+.type tarwin_x64_ap64, @function
 tarwin_x64_ap64:
     mov $0x10, %eax
     mov %eax, %ds
@@ -231,6 +252,7 @@ tarwin_x64_ap64:
  */
 .globl tarwin_x64_ap_acpi_entry
 .balign 16
+.type tarwin_x64_ap_acpi_entry, @function
 tarwin_x64_ap_acpi_entry:
     lea 0(%rip), %rbx
     sub $TARWIN_X64_AP_OFF_ACPI + 7, %rbx
@@ -275,6 +297,7 @@ tarwin_x64_ap_acpi_entry:
     mov %rax, %cr0
     jmp tarwin_x64_ap64_common
 
+.type tarwin_x64_ap_halt64, @function
 tarwin_x64_ap_halt64:
     cli
 0:  hlt
@@ -286,6 +309,7 @@ tarwin_x64_ap_halt64:
  * store.  The first ordinary kernel entry receives the published x2APIC ID
  * in rdi and is otherwise owned entirely by the composition.
  */
+.type tarwin_x64_ap64_common, @function
 tarwin_x64_ap64_common:
     cmpl $TARWIN_X64_AP_MAGIC_VALUE, tarwin_x64_ap_magic(%rip)
     jne tarwin_x64_ap_halt64
@@ -348,6 +372,7 @@ tarwin_x64_ap_trampoline_end:
 .section .text.tarwin_x64_entry, "ax", @progbits
 .balign 16
 .globl tarwin_x64_ap_trampoline_address
+.type tarwin_x64_ap_trampoline_address, @function
 tarwin_x64_ap_trampoline_address:
     endbr64
     lea tarwin_x64_ap_trampoline_start(%rip), %rax
@@ -355,6 +380,7 @@ tarwin_x64_ap_trampoline_address:
 
 .balign 16
 .globl tarwin_x64_kernel_entry
+.type tarwin_x64_kernel_entry, @function
 tarwin_x64_kernel_entry:
     endbr64
     cli
@@ -379,6 +405,7 @@ tarwin_x64_kernel_entry:
  */
 .balign 16
 .globl tarwin_x64_thread_entry
+.type tarwin_x64_thread_entry, @function
 tarwin_x64_thread_entry:
     endbr64
     mov %rbp, %rdi
@@ -399,6 +426,7 @@ tarwin_x64_thread_entry:
  */
 .balign 16
 .globl tarwin_x64_context_init
+.type tarwin_x64_context_init, @function
 tarwin_x64_context_init:
     test %rdi, %rdi
     je 9f
@@ -438,6 +466,7 @@ tarwin_x64_context_init:
  */
 .balign 16
 .globl tarwin_x64_context_switch_process
+.type tarwin_x64_context_switch_process, @function
 tarwin_x64_context_switch_process:
     endbr64
     test $63, %rdi
@@ -460,6 +489,7 @@ tarwin_x64_context_switch_process:
  */
 .balign 16
 .globl tarwin_x64_context_switch
+.type tarwin_x64_context_switch, @function
 tarwin_x64_context_switch:
     endbr64
     test $63, %rdi
@@ -526,6 +556,7 @@ tarwin_x64_context_switch:
  */
 .balign 16
 .globl tarwin_x64_context_switch_process_xsave
+.type tarwin_x64_context_switch_process_xsave, @function
 tarwin_x64_context_switch_process_xsave:
     endbr64
     test $63, %rdi
@@ -559,6 +590,7 @@ tarwin_x64_context_switch_process_xsave:
  */
 .balign 16
 .globl tarwin_x64_context_switch_xsave
+.type tarwin_x64_context_switch_xsave, @function
 tarwin_x64_context_switch_xsave:
     endbr64
     test $63, %rdi
@@ -635,6 +667,7 @@ tarwin_x64_context_switch_xsave:
  */
 .balign 16
 .globl tarwin_x64_fp_save
+.type tarwin_x64_fp_save, @function
 tarwin_x64_fp_save:
     endbr64
     test $63, %rdi
@@ -647,6 +680,7 @@ tarwin_x64_fp_save:
 
 .balign 16
 .globl tarwin_x64_fp_restore
+.type tarwin_x64_fp_restore, @function
 tarwin_x64_fp_restore:
     endbr64
     test $63, %rdi
@@ -665,6 +699,7 @@ tarwin_x64_fp_restore:
  */
 .balign 16
 .globl tarwin_x64_xsave_mask
+.type tarwin_x64_xsave_mask, @function
 tarwin_x64_xsave_mask:
     endbr64
     test $63, %rdi
@@ -678,6 +713,7 @@ tarwin_x64_xsave_mask:
 
 .balign 16
 .globl tarwin_x64_xrstor_mask
+.type tarwin_x64_xrstor_mask, @function
 tarwin_x64_xrstor_mask:
     endbr64
     test $63, %rdi
@@ -695,6 +731,7 @@ tarwin_x64_xrstor_mask:
  */
 .balign 16
 .globl tarwin_x64_user_load8
+.type tarwin_x64_user_load8, @function
 tarwin_x64_user_load8:
     endbr64
     stac
@@ -706,6 +743,7 @@ tarwin_x64_user_load8_access:
     mov $1, %eax
     ret
 .globl tarwin_x64_user_load8_fixup
+.type tarwin_x64_user_load8_fixup, @function
 tarwin_x64_user_load8_fixup:
     clac
     xor %eax, %eax
@@ -713,6 +751,7 @@ tarwin_x64_user_load8_fixup:
 
 .balign 16
 .globl tarwin_x64_user_store8
+.type tarwin_x64_user_store8, @function
 tarwin_x64_user_store8:
     endbr64
     stac
@@ -723,6 +762,7 @@ tarwin_x64_user_store8_access:
     mov $1, %eax
     ret
 .globl tarwin_x64_user_store8_fixup
+.type tarwin_x64_user_store8_fixup, @function
 tarwin_x64_user_store8_fixup:
     clac
     xor %eax, %eax
@@ -746,6 +786,7 @@ tarwin_x64_user_store8_fixup:
  */
 .balign 16
 .globl tarwin_x64_copyin
+.type tarwin_x64_copyin, @function
 tarwin_x64_copyin:
     endbr64
     test %rdx, %rdx
@@ -803,6 +844,7 @@ tarwin_x64_copyin_tail_access:
 9:  xor %eax, %eax
     ret
 .globl tarwin_x64_copyin_fixup
+.type tarwin_x64_copyin_fixup, @function
 tarwin_x64_copyin_fixup:
     clac
     xor %eax, %eax
@@ -810,6 +852,7 @@ tarwin_x64_copyin_fixup:
 
 .balign 16
 .globl tarwin_x64_copyout
+.type tarwin_x64_copyout, @function
 tarwin_x64_copyout:
     endbr64
     test %rdx, %rdx
@@ -867,6 +910,7 @@ tarwin_x64_copyout_tail_access:
 9:  xor %eax, %eax
     ret
 .globl tarwin_x64_copyout_fixup
+.type tarwin_x64_copyout_fixup, @function
 tarwin_x64_copyout_fixup:
     clac
     xor %eax, %eax
@@ -879,6 +923,7 @@ tarwin_x64_copyout_fixup:
  */
 .balign 16
 .globl tarwin_x64_populate_user_copy_faults
+.type tarwin_x64_populate_user_copy_faults, @function
 tarwin_x64_populate_user_copy_faults:
     endbr64
     lea tarwin_x64_user_load8_access(%rip), %rax
@@ -914,6 +959,7 @@ tarwin_x64_populate_user_copy_faults:
  */
 .balign 16
 .globl tarwin_x64_vector_stub_base
+.type tarwin_x64_vector_stub_base, @function
 tarwin_x64_vector_stub_base:
 .macro TARWIN_X64_VECTOR_TRAMPOLINE n
     jmp tarwin_x64_isr\n
@@ -959,6 +1005,7 @@ tarwin_x64_isr\n:
  */
 .balign 16
 .globl tarwin_x64_syscall_entry
+.type tarwin_x64_syscall_entry, @function
 tarwin_x64_syscall_entry:
     endbr64
     swapgs
@@ -983,6 +1030,7 @@ tarwin_x64_syscall_entry:
  * X64TrapLayout contract.
  */
 .balign 16
+.type tarwin_x64_exception_common, @function
 tarwin_x64_exception_common:
     /* The kernel ABI requires DF clear.  SYSCALL already masks DF, but an
      * exception or interrupt can arrive while user code has it set.
@@ -1127,6 +1175,7 @@ tarwin_x64_exception_common:
     lea TARWIN_X64_FRAME_IRET(%rsp), %rsp
     iretq
 
+.type tarwin_x64_bad_percpu, @function
 tarwin_x64_bad_percpu:
     cli
 0:  hlt
@@ -1142,6 +1191,7 @@ tarwin_x64_bad_percpu:
  */
 .balign 16
 .globl tarwin_x64_iret_frame
+.type tarwin_x64_iret_frame, @function
 tarwin_x64_iret_frame:
     endbr64
     cli
@@ -1214,14 +1264,17 @@ tarwin_x64_iret_frame:
  * two); serialization and TSS validity are Swift composition work.
  */
 .globl tarwin_x64_lgdt
+.type tarwin_x64_lgdt, @function
 tarwin_x64_lgdt:
     lgdt (%rdi)
     ret
 .globl tarwin_x64_lidt
+.type tarwin_x64_lidt, @function
 tarwin_x64_lidt:
     lidt (%rdi)
     ret
 .globl tarwin_x64_ltr
+.type tarwin_x64_ltr, @function
 tarwin_x64_ltr:
     ltr %di
     ret
@@ -1230,6 +1283,7 @@ tarwin_x64_ltr:
  * selector. Composition passes the fixed Tarwin selectors and executes this
  * once during boot before interrupts or user transitions. */
 .globl tarwin_x64_reload_kernel_segments
+.type tarwin_x64_reload_kernel_segments, @function
 tarwin_x64_reload_kernel_segments:
     mov %esi, %ds
     mov %esi, %es
@@ -1245,6 +1299,7 @@ tarwin_x64_reload_kernel_segments:
  */
 .balign 16
 .globl tarwin_x64_cpuid
+.type tarwin_x64_cpuid, @function
 tarwin_x64_cpuid:
     push %rbx
     mov %rdx, %r8
@@ -1268,6 +1323,7 @@ tarwin_x64_cpuid:
  */
 .balign 16
 .globl tarwin_x64_rdseed_checked
+.type tarwin_x64_rdseed_checked, @function
 tarwin_x64_rdseed_checked:
     endbr64
     rdseed %rdx
@@ -1280,6 +1336,7 @@ tarwin_x64_rdseed_checked:
 
 .balign 16
 .globl tarwin_x64_rdrand_checked
+.type tarwin_x64_rdrand_checked, @function
 tarwin_x64_rdrand_checked:
     endbr64
     rdrand %rdx
@@ -1292,6 +1349,7 @@ tarwin_x64_rdrand_checked:
 
 .balign 16
 .globl tarwin_x64_read_msr
+.type tarwin_x64_read_msr, @function
 tarwin_x64_read_msr:
     mov %edi, %ecx
     rdmsr
@@ -1301,6 +1359,7 @@ tarwin_x64_read_msr:
 
 .balign 16
 .globl tarwin_x64_write_msr
+.type tarwin_x64_write_msr, @function
 tarwin_x64_write_msr:
     mov %edi, %ecx
     mov %rsi, %rax
@@ -1311,6 +1370,7 @@ tarwin_x64_write_msr:
 
 .balign 16
 .globl tarwin_x64_read_gs_base
+.type tarwin_x64_read_gs_base, @function
 tarwin_x64_read_gs_base:
     mov $0xc0000101, %ecx
     rdmsr
@@ -1320,6 +1380,7 @@ tarwin_x64_read_gs_base:
 
 .balign 16
 .globl tarwin_x64_write_gs_base
+.type tarwin_x64_write_gs_base, @function
 tarwin_x64_write_gs_base:
     mov %rdi, %rax
     mov %rdi, %rdx
@@ -1330,26 +1391,32 @@ tarwin_x64_write_gs_base:
 
 .balign 16
 .globl tarwin_x64_read_cr0
+.type tarwin_x64_read_cr0, @function
 tarwin_x64_read_cr0:
     mov %cr0, %rax
     ret
 .globl tarwin_x64_read_cr2
+.type tarwin_x64_read_cr2, @function
 tarwin_x64_read_cr2:
     mov %cr2, %rax
     ret
 .globl tarwin_x64_read_cr3
+.type tarwin_x64_read_cr3, @function
 tarwin_x64_read_cr3:
     mov %cr3, %rax
     ret
 .globl tarwin_x64_read_cr4
+.type tarwin_x64_read_cr4, @function
 tarwin_x64_read_cr4:
     mov %cr4, %rax
     ret
 .globl tarwin_x64_write_cr3
+.type tarwin_x64_write_cr3, @function
 tarwin_x64_write_cr3:
     mov %rdi, %cr3
     ret
 .globl tarwin_x64_write_cr4
+.type tarwin_x64_write_cr4, @function
 tarwin_x64_write_cr4:
     mov %rdi, %cr4
     ret
@@ -1361,6 +1428,7 @@ tarwin_x64_write_cr4:
  */
 .balign 16
 .globl tarwin_x64_xgetbv0
+.type tarwin_x64_xgetbv0, @function
 tarwin_x64_xgetbv0:
     xor %ecx, %ecx
     xgetbv
@@ -1369,6 +1437,7 @@ tarwin_x64_xgetbv0:
     ret
 .balign 16
 .globl tarwin_x64_xsetbv0
+.type tarwin_x64_xsetbv0, @function
 tarwin_x64_xsetbv0:
     mov %rdi, %rax
     mov %rdi, %rdx
@@ -1384,6 +1453,7 @@ tarwin_x64_xsetbv0:
  */
 .balign 16
 .globl tarwin_local_irq_masked
+.type tarwin_local_irq_masked, @function
 tarwin_local_irq_masked:
     pushfq
     pop %rax
@@ -1393,6 +1463,7 @@ tarwin_local_irq_masked:
     ret
 .balign 16
 .globl tarwin_local_apic_base
+.type tarwin_local_apic_base, @function
 tarwin_local_apic_base:
     mov $0x1b, %ecx               /* IA32_APIC_BASE */
     rdmsr
@@ -1401,6 +1472,7 @@ tarwin_local_apic_base:
     ret
 .balign 16
 .globl tarwin_local_svr
+.type tarwin_local_svr, @function
 tarwin_local_svr:
     mov $0x80f, %ecx              /* x2APIC spurious-vector register */
     rdmsr
@@ -1409,6 +1481,7 @@ tarwin_local_svr:
     ret
 .balign 16
 .globl tarwin_local_lvt
+.type tarwin_local_lvt, @function
 tarwin_local_lvt:
     mov $0x832, %ecx              /* x2APIC LVT timer register */
     rdmsr
@@ -1417,6 +1490,7 @@ tarwin_local_lvt:
     ret
 .balign 16
 .globl tarwin_local_tsc_compare
+.type tarwin_local_tsc_compare, @function
 tarwin_local_tsc_compare:
     mov %rdi, %rax
     mov %rdi, %rdx
@@ -1432,16 +1506,19 @@ tarwin_local_tsc_compare:
  */
 .balign 16
 .globl tarwin_x64_invlpg
+.type tarwin_x64_invlpg, @function
 tarwin_x64_invlpg:
     invlpg (%rdi)
     ret
 .balign 16
 .globl tarwin_x64_invpcid
+.type tarwin_x64_invpcid, @function
 tarwin_x64_invpcid:
     invpcid (%rsi), %rdi
     ret
 .balign 16
 .globl tarwin_x64_invlpgb
+.type tarwin_x64_invlpgb, @function
 tarwin_x64_invlpgb:
     mov %rdi, %rax
     mov %rsi, %rcx
@@ -1450,6 +1527,7 @@ tarwin_x64_invlpgb:
     ret
 .balign 16
 .globl tarwin_x64_tlbsync
+.type tarwin_x64_tlbsync, @function
 tarwin_x64_tlbsync:
     tlbsync
     ret
@@ -1460,37 +1538,44 @@ tarwin_x64_tlbsync:
  */
 .balign 16
 .globl tarwin_x64_rdssp
+.type tarwin_x64_rdssp, @function
 tarwin_x64_rdssp:
     mov $1, %eax
     rdsspq %rax
     ret
 .balign 16
 .globl tarwin_x64_wrss
+.type tarwin_x64_wrss, @function
 tarwin_x64_wrss:
     wrssq %rsi, (%rdi)
     ret
 .balign 16
 .globl tarwin_x64_setssbsy
+.type tarwin_x64_setssbsy, @function
 tarwin_x64_setssbsy:
     setssbsy
     ret
 .balign 16
 .globl tarwin_x64_clrssbsy
+.type tarwin_x64_clrssbsy, @function
 tarwin_x64_clrssbsy:
     clrssbsy (%rdi)
     ret
 .balign 16
 .globl tarwin_x64_rstorssp
+.type tarwin_x64_rstorssp, @function
 tarwin_x64_rstorssp:
     rstorssp (%rdi)
     ret
 .balign 16
 .globl tarwin_x64_saveprevssp
+.type tarwin_x64_saveprevssp, @function
 tarwin_x64_saveprevssp:
     saveprevssp
     ret
 .balign 16
 .globl tarwin_x64_incssp
+.type tarwin_x64_incssp, @function
 tarwin_x64_incssp:
     incsspq %rdi
     ret
@@ -1501,73 +1586,88 @@ tarwin_x64_incssp:
  */
 .balign 16
 .globl tarwin_x64_mmio_load8
+.type tarwin_x64_mmio_load8, @function
 tarwin_x64_mmio_load8:
     movzbl (%rdi), %eax
     lfence
     ret
 .globl tarwin_x64_mmio_load16
+.type tarwin_x64_mmio_load16, @function
 tarwin_x64_mmio_load16:
     movzwl (%rdi), %eax
     lfence
     ret
 .globl tarwin_x64_mmio_load32
+.type tarwin_x64_mmio_load32, @function
 tarwin_x64_mmio_load32:
     movl (%rdi), %eax
     lfence
     ret
 .globl tarwin_x64_mmio_load64
+.type tarwin_x64_mmio_load64, @function
 tarwin_x64_mmio_load64:
     movq (%rdi), %rax
     lfence
     ret
 .globl tarwin_x64_mmio_store8
+.type tarwin_x64_mmio_store8, @function
 tarwin_x64_mmio_store8:
     mov %sil, (%rdi)
     mfence
     ret
 .globl tarwin_x64_mmio_store16
+.type tarwin_x64_mmio_store16, @function
 tarwin_x64_mmio_store16:
     mov %si, (%rdi)
     mfence
     ret
 .globl tarwin_x64_mmio_store32
+.type tarwin_x64_mmio_store32, @function
 tarwin_x64_mmio_store32:
     mov %esi, (%rdi)
     mfence
     ret
 .globl tarwin_x64_mmio_store64
+.type tarwin_x64_mmio_store64, @function
 tarwin_x64_mmio_store64:
     mov %rsi, (%rdi)
     mfence
     ret
 .globl tarwin_x64_mmio_order
+.type tarwin_x64_mmio_order, @function
 tarwin_x64_mmio_order:
     mfence
     ret
 
 .balign 16
 .globl tarwin_x64_hlt
+.type tarwin_x64_hlt, @function
 tarwin_x64_hlt:
     hlt
     ret
 .globl tarwin_x64_pause
+.type tarwin_x64_pause, @function
 tarwin_x64_pause:
     pause
     ret
 .globl tarwin_x64_cli
+.type tarwin_x64_cli, @function
 tarwin_x64_cli:
     cli
     ret
 .globl tarwin_x64_sti
+.type tarwin_x64_sti, @function
 tarwin_x64_sti:
     sti
     ret
 .globl tarwin_x64_read_rflags
+.type tarwin_x64_read_rflags, @function
 tarwin_x64_read_rflags:
     pushfq
     pop %rax
     ret
 .globl tarwin_x64_write_rflags_if
+.type tarwin_x64_write_rflags_if, @function
 tarwin_x64_write_rflags_if:
     push %rdi
     popfq
