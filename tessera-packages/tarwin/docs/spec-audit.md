@@ -309,6 +309,9 @@ The goals are measured by section 34.2; see §34.
 - §16.4: 128 bytes and 4 handles in registers `DirectServiceCall.swift:19`.
   A request queued from a CPU other than the parked server's wakes it through
   `tarwin-ipc/Sources/TarwinIPCChannels/ServiceParking.swift` (IP-049).
+  A queued blocking call raises the server that received it to the caller's
+  class (§12.2 rule 3) through
+  `tarwin-ipc/Sources/TarwinIPCChannels/QueuedServiceWaits.swift` (IP-050).
 - §16.5: `tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift:32`.
 
 ### §17 Time and timers — Mechanism
