@@ -314,8 +314,15 @@ The goals are measured by section 34.2; see §34.
   aarch64 the exception exit path moves a frame to the interrupted thread's
   kernel stack and runs thread work there (decision AA-046,
   `tarwin-arch-aarch64/tests/PreemptionProbe/run.sh` preempts kernel and
-  user threads and sleeps in a system call on QEMU). Gap: `tarwin-sched` is
-  not composed with it, and x64 and rv64 have no such path. §12.10:
+  user threads and sleeps in a system call on QEMU).
+  `tarwin-sched/tests/Aarch64SchedulingProbe/run.sh` runs kernel threads
+  under `SchedulerHeart` on that path on QEMU, preempted only by the EL2
+  timer programmed from the scheduler's next event and the timer queue's
+  next wake (TS-108): no timer interrupt for a lone or idle CPU, equal and
+  weighted shares, a higher class running at once on wake, the Default
+  starvation bound, deadline releases ahead of UserInteractive, budget
+  exhaustion and the 90% refusal. Gap: x64 and rv64 have no such path, and
+  the probe is one CPU with kernel threads only. §12.10:
   `LazyExtendedVector.swift:3`.
 - §25.8 core scheduling: sibling run queues share
   `tarwin-sched/Sources/TarwinSched/CoreIsolation.swift:22` and apply
@@ -329,7 +336,13 @@ The goals are measured by section 34.2; see §34.
   (TS-107); `tarwin-sched/tests/bootstrap-stack.sh` holds every function
   of the module to a 4 KiB static frame on the three ISAs. It measures
   frames, not the depth of a call chain.
-- Gaps: §12.11 targets are unmeasured (no target run). The boot path does
+- Gaps: §12.11 targets are unmeasured (no target run). The aarch64 probe
+  prints wake-up latency, release jitter and switch cost in
+  instruction-counted emulator time at 16 ns an instruction (about 71 µs
+  from wake-up to running, 87 µs release jitter and 54 µs for a yield and
+  its timer reprogramming, in `-Osize` code); these are not the reference
+  device figures, and they say the wake and switch paths run thousands of
+  instructions, which the targets leave no room for. The boot path does
   not call `SchedulerCoreTopology.build` yet: it has to pass the required
   `coreScheduling` mitigation
   (`tarwin-security/Sources/TarwinSecurity/Hardening.swift:132`) and each
