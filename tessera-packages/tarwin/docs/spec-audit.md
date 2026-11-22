@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2468** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2470** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -1657,9 +1657,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`check-storage-guest.sh` reads a read-only virtual disk only), Network,
   Hypervisor (`check-guest-entry.sh` runs the stage-two entry diagnostics
   of `tarwin-hv/tests/StageTwoHarness` under emulation; no guest boot),
-  Boot and update, and Probes suites (the suite names are
+  and Boot and update suites (the suite names are
   those of §34.1's table, re-read at 2468; the scripts present are the
-  `check-*-guest.sh` files of `conformance/`).
+  `check-*-guest.sh` files of `conformance/`). At 2469 the guest gained
+  three Probes cases (`probes.verifier-positive`,
+  `probes.verifier-negative`, `probes.hooks`,
+  `conformance/guest/Sources/GuestCases/Probes.swift:543`, run by
+  `check-probes-guest.sh`): the same kind of emulator evidence, and
+  §34.1's "overhead" for Probes has no case.
   §34.2: no gate has been measured against Linux.
 
 ### §35 Diagnostics — Partial
