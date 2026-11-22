@@ -13,7 +13,7 @@ final class ExtendedQueueStorage {
   deinit { buffer.deallocate() }
 
   func queue(now: UInt64 = 0, identity: UInt64 = 1) -> BootstrapCPU {
-    BootstrapCPU(now: now, identity: identity, extending: buffer)!
+    BootstrapCPU(now: now, identity: identity, extending: buffer)
   }
 }
 
@@ -402,10 +402,8 @@ final class RunQueueScaleBenchmarks: XCTestCase {
 
   func testIdleLatencyToleranceBenchmarkAtThreadLimit() {
     let storage = ExtendedQueueStorage(residents)
-    guard
-      var heart = SchedulerHeart(
-        now: 0, identity: 1, machine: ScaleMachine(), extending: storage.buffer)
-    else { return XCTFail() }
+    var heart = SchedulerHeart(
+      now: 0, identity: 1, machine: ScaleMachine(), extending: storage.buffer)
     for id in 1...UInt64(residents) {
       XCTAssertTrue(heart.create(id: id, qos: id % 2 == 0 ? SchedClass.utility : SchedClass.normal))
     }
@@ -425,11 +423,9 @@ final class RunQueueScaleBenchmarks: XCTestCase {
   func testWorkIntervalFrequencyDemandBenchmarkAtThreadLimit() {
     let storage = ExtendedQueueStorage(residents)
     let heart = UnsafeMutablePointer<SchedulerHeart<ScaleMachine>>.allocate(capacity: 1)
-    guard
-      let built = SchedulerHeart(
-        now: 0, identity: 1, machine: ScaleMachine(), extending: storage.buffer)
-    else { return XCTFail() }
-    heart.initialize(to: built)
+    heart.initialize(
+      to: SchedulerHeart(
+        now: 0, identity: 1, machine: ScaleMachine(), extending: storage.buffer))
     defer {
       heart.deinitialize(count: 1)
       heart.deallocate()

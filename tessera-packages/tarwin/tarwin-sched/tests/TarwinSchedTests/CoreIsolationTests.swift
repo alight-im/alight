@@ -24,7 +24,7 @@ private final class IsolatedCoreFixture {
         storage.append(slots)
         hearts.advanced(by: i).initialize(
           to: unsafe SchedulerHeart(
-            now: 0, identity: UInt64(i + 1), machine: SMPMachine(), extending: slots)!)
+            now: 0, identity: UInt64(i + 1), machine: SMPMachine(), extending: slots))
       }
       lanes.initializeElement(at: i, to: hearts.advanced(by: i))
       precondition(unsafe hearts[i].attachIsolatedCore(core, lane: i))

@@ -108,19 +108,18 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
 
   /// A heart whose run queue extends into caller-pinned storage, one more
   /// resident thread per element. The storage stays exclusively owned by
-  /// this heart for its whole lifetime.
+  /// this heart for its whole lifetime. The caller checks
+  /// `BootstrapCPU.canExtend(by:)` first; the initializer cannot fail, so
+  /// the heart is built in place (TS-107).
   // Invariant: Passes the storage to `BootstrapCPU`. The caller of this
   // `@unsafe` initializer vouches that it is pinned and exclusively this
   // queue's for its lifetime.
   @_semantics("tarwin.context.any")
-  @unsafe public init?(
+  @unsafe public init(
     now: UInt64, identity: UInt64, machine: consuming Machine,
     extending storage: UnsafeMutableBufferPointer<SchedulerQueueSlot>
   ) {
-    guard let queue = unsafe BootstrapCPU(now: now, identity: identity, extending: storage) else {
-      return nil
-    }
-    cpu = queue
+    cpu = unsafe BootstrapCPU(now: now, identity: identity, extending: storage)
     self.machine = machine
   }
 

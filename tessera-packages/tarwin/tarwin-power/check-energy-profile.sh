@@ -11,7 +11,8 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     "$here/../tarwin-time/Sources/TarwinTime"/*.swift \
     -emit-module-path "$out/$target/TarwinTime.swiftmodule"
   "${SWIFTC:-swiftc}" -I "$out/$target" -target "$target" -O -wmo \
-    -enable-experimental-feature Embedded -no-allocations -parse-as-library -emit-module \
+    -enable-experimental-feature Embedded -enable-experimental-feature RawLayout \
+    -no-allocations -parse-as-library -emit-module \
     -module-name TarwinSched "$here/../tarwin-sched/Sources/TarwinSched"/*.swift \
     -emit-module-path "$out/$target/TarwinSched.swiftmodule"
   "${SWIFTC:-swiftc}" -I "$out/$target" -target "$target" -O -wmo \

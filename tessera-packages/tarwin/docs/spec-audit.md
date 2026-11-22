@@ -318,6 +318,10 @@ The goals are measured by section 34.2; see §34.
   sibling queues of every multithreaded core of a leaking model from the
   firmware topology and the hardening decision, and settles one core per
   scheduler operation (TS-102).
+- §8.3 kernel stack: the run queue is initialized and borrowed in place
+  (TS-107); `tarwin-sched/tests/bootstrap-stack.sh` holds every function
+  of the module to a 4 KiB static frame on the three ISAs. It measures
+  frames, not the depth of a call chain.
 - Gaps: §12.11 targets are unmeasured (no target run). The boot path does
   not call `SchedulerCoreTopology.build` yet: it has to pass the required
   `coreScheduling` mitigation

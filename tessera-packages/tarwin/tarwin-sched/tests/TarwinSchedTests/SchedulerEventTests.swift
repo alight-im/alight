@@ -194,7 +194,7 @@ final class SchedulerEventTests: XCTestCase {
       let storage = UnsafeMutableBufferPointer<SchedulerQueueSlot>.allocate(capacity: residents)
       defer { storage.deallocate() }
       var heart = unsafe SchedulerHeart(
-        now: 0, identity: 1, machine: machine, extending: storage)!
+        now: 0, identity: 1, machine: machine, extending: storage)
       for id in 1...UInt64(residents) {
         XCTAssertTrue(heart.create(id: id, qos: SchedClass.normal))
       }
