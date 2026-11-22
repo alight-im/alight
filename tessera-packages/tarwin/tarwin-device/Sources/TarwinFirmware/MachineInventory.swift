@@ -1,0 +1,743 @@
+/// The machine's device inventory (Tarwin.md section 19.1): the
+/// firmware-described devices and every PCI hierarchy composed into one
+/// parent-first snapshot the hardware registry stages, each device with its
+/// identity, resources, power capabilities, IOMMU group and parent.
+///
+/// Enumeration runs at boot and again on a hot-plug notification, under the
+/// registry lock; it is a function of the evidence it is given, so running it
+/// again over an unchanged machine yields the same snapshot.
+
+import KCore
+import TarwinDevice
+
+/// A wired interrupt as firmware describes it: the controller's interrupt
+/// number and how the line signals.
+public struct MachineWiredInterrupt: Equatable, Sendable {
+  public let number: UInt32
+  public let levelTriggered: Bool
+  public let activeLow: Bool
+  public let shared: Bool
+  public let wakeCapable: Bool
+  public init(
+    number: UInt32, levelTriggered: Bool, activeLow: Bool, shared: Bool, wakeCapable: Bool
+  ) {
+    self.number = number
+    self.levelTriggered = levelTriggered
+    self.activeLow = activeLow
+    self.shared = shared
+    self.wakeCapable = wakeCapable
+  }
+}
+
+/// One firmware-described device, whichever firmware described it.
+public struct MachineFirmwareDevice: Equatable, Sendable {
+  /// The device's `DeviceLocation.firmware` value, unique in the inventory.
+  public var id: UInt64
+  /// The enclosing firmware device; nil, or a device the inventory does not
+  /// hold, makes this one a root.
+  public var parent: UInt64?
+  /// Position evidence: the ACPI namespace path or the device-tree path.
+  public var path: [UInt8]
+  /// See `firmwareIdentity`.
+  public var identity: UInt64
+  public var memory: [DeviceRange]
+  public var interrupts: [MachineWiredInterrupt]
+  public var powerStates: UInt8
+  public var wakeCapable: Bool
+  /// ACPI `_ADR`: under a PCI bus, the device and function this object
+  /// accompanies.
+  public var address: UInt64?
+  /// The device is a PCI host bridge for this segment and root bus.
+  public var pciRoot: AcpiPciRoot?
+  /// The kernel drives this device itself (an interrupt controller, a host
+  /// bridge, an IOMMU): it is in the registry as a parent and never has a
+  /// slot, and nothing else may be granted its registers.
+  public var kernelOwned: Bool
+  /// Firmware's description failed or could not be decoded: the device is
+  /// listed and cannot be handed to a driver.
+  public var unusable: Bool
+  /// Set by the IOMMU owner on devices it cannot tell apart (they issue DMA
+  /// under one stream): devices with the same value form one group. Nil is a
+  /// device with a group of its own.
+  public var dmaGroup: UInt64?
+
+  public init(
+    id: UInt64, parent: UInt64?, path: [UInt8], identity: UInt64, memory: [DeviceRange] = [],
+    interrupts: [MachineWiredInterrupt] = [], powerStates: UInt8 = DevicePowerState.d0.bit,
+    wakeCapable: Bool = false, address: UInt64? = nil, pciRoot: AcpiPciRoot? = nil,
+    kernelOwned: Bool = false, unusable: Bool = false, dmaGroup: UInt64? = nil
+  ) {
+    self.id = id
+    self.parent = parent
+    self.path = path
+    self.identity = identity
+    self.memory = memory
+    self.interrupts = interrupts
+    self.powerStates = powerStates
+    self.wakeCapable = wakeCapable
+    self.address = address
+    self.pciRoot = pciRoot
+    self.kernelOwned = kernelOwned
+    self.unusable = unusable
+    self.dmaGroup = dmaGroup
+  }
+}
+
+/// The registry's 64-bit identity of a firmware device, from its most
+/// specific identifier (`_HID`, or the first `compatible` string). An
+/// identifier of at most eight bytes is those bytes, first byte lowest, so
+/// every ACPI hardware ID is carried exactly; a longer one is the 64-bit
+/// FNV-1a digest of its bytes. An absent identifier is zero.
+public func firmwareIdentity(_ identifier: [UInt8]) -> UInt64 {
+  if identifier.count <= 8 {
+    var value: UInt64 = 0
+    for (i, byte) in identifier.enumerated() { value |= UInt64(byte) << (8 * UInt64(i)) }
+    return value
+  }
+  var digest: UInt64 = 0xcbf2_9ce4_8422_2325
+  for byte in identifier { digest = (digest ^ UInt64(byte)) &* 0x100_0000_01b3 }
+  return digest
+}
+
+extension AcpiNodeID {
+  /// The `DeviceLocation.firmware` value of an ACPI namespace node.
+  public var firmwareLocation: UInt64 {
+    UInt64(generation) << 32 | UInt64(UInt32(bitPattern: index))
+  }
+}
+
+extension MachineFirmwareDevice {
+  /// An ACPI device. A host bridge is the kernel's; a motherboard-resource
+  /// object (`PNP0C01`, `PNP0C02`) reserves ranges for firmware and decodes
+  /// none of them itself, so it claims no memory.
+  public init(acpi device: AcpiDevice) {
+    let reservation =
+      device.hardwareID == Array("PNP0C02".utf8) || device.hardwareID == Array("PNP0C01".utf8)
+    var memory: [DeviceRange] = []
+    var malformed = false
+    if !reservation, device.pciRoot == nil {
+      for range in device.memory {
+        let aperture = DeviceRange(base: range.base, length: range.length)
+        if aperture.valid() { memory.append(aperture) } else { malformed = true }
+      }
+    }
+    self.init(
+      id: device.node.firmwareLocation, parent: device.parent?.firmwareLocation,
+      path: device.path, identity: firmwareIdentity(device.hardwareID ?? []), memory: memory,
+      interrupts: device.interrupts.map {
+        MachineWiredInterrupt(
+          number: $0.number, levelTriggered: $0.levelTriggered, activeLow: $0.activeLow,
+          shared: $0.shared, wakeCapable: $0.wakeCapable)
+      },
+      powerStates: (device.powerStates & 31) | DevicePowerState.d0.bit,
+      wakeCapable: device.wakeCapable, address: device.address, pciRoot: device.pciRoot,
+      kernelOwned: device.pciRoot != nil, unusable: device.faulted || malformed)
+  }
+
+  /// A device-tree node. Its interrupts are decoded through the tree's
+  /// controllers; a specifier that cannot be decoded makes the device
+  /// unusable rather than granting it fewer interrupts than it can raise.
+  /// A node with `power-domains` can be powered off entirely.
+  public init<S: ByteSource>(
+    deviceTree node: FirmwarePlatformNode, source: S, controllers: FirmwareInterruptControllerSet
+  ) {
+    var identifier: [UInt8] = []
+    var at: UInt64 = 0
+    while at < node.compatible.length {
+      let byte = source.byteAt(node.compatible.at + at)
+      if byte == 0 { break }
+      identifier.append(byte)
+      at += 1
+    }
+    var interrupts: [MachineWiredInterrupt] = []
+    var undecoded = false
+    switch decodeFirmwareInterrupts(source, node: node, controllers: controllers) {
+    case .none: break
+    case .malformed, .unsupportedBinding: undecoded = true
+    case .decoded(let decoded):
+      for interrupt in decoded {
+        var number: UInt32
+        var trigger = FirmwareInterruptTrigger.activeHighLevel
+        switch interrupt {
+        case .armGic(let gic):
+          number = gic.intid
+          trigger = gic.trigger
+        case .riscvPlic(let source): number = source
+        case .riscvPlicWithTrigger(let source, let how):
+          number = source
+          trigger = how
+        case .riscvAplic(let source, let how):
+          number = source
+          trigger = how
+        }
+        interrupts.append(
+          MachineWiredInterrupt(
+            number: number,
+            levelTriggered: trigger == .activeHighLevel || trigger == .activeLowLevel,
+            activeLow: trigger == .activeLowLevel || trigger == .highToLowEdge, shared: false,
+            wakeCapable: node.power.wakeupSource))
+      }
+    }
+    var powerStates = DevicePowerState.d0.bit
+    if node.power.powerDomains != nil { powerStates |= DevicePowerState.d3cold.bit }
+    self.init(
+      id: node.node, parent: node.parent, path: node.path,
+      identity: firmwareIdentity(identifier), memory: node.registers, interrupts: interrupts,
+      powerStates: powerStates, wakeCapable: node.power.wakeupSource,
+      kernelOwned: node.interruptController, unusable: undecoded)
+  }
+}
+
+/// Where the interrupt pins of the devices on one PCI bus are wired: ACPI
+/// `_PRT`, or a device tree's `interrupt-map`.
+public struct MachinePciRouting: Equatable, Sendable {
+  private var wired: [MachineWiredInterrupt?]
+  private var described: [Bool]
+
+  public init() {
+    wired = Array(repeating: nil, count: 32 * 4)
+    described = Array(repeating: false, count: 32 * 4)
+  }
+
+  public init(acpi routing: AcpiPciRouting) {
+    self.init()
+    for route in routing.routes {
+      set(
+        device: route.device, pin: route.pin,
+        route.interrupt.map {
+          MachineWiredInterrupt(
+            number: $0.number, levelTriggered: $0.levelTriggered, activeLow: $0.activeLow,
+            shared: $0.shared, wakeCapable: $0.wakeCapable)
+        })
+    }
+  }
+
+  /// `pin` is 0 for INTA to 3 for INTD; a nil interrupt is a pin firmware
+  /// lists and left without one.
+  public mutating func set(device: UInt8, pin: UInt8, _ interrupt: MachineWiredInterrupt?) {
+    guard device < 32, pin < 4 else { return }
+    wired[Int(device) * 4 + Int(pin)] = interrupt
+    described[Int(device) * 4 + Int(pin)] = true
+  }
+
+  public func interrupt(device: UInt8, pin: UInt8) -> MachineWiredInterrupt? {
+    guard device < 32, pin < 4 else { return nil }
+    return wired[Int(device) * 4 + Int(pin)]
+  }
+}
+
+/// One PCI host bridge: an ECAM segment window and what firmware says of it.
+public struct MachinePciHost: Equatable, Sendable {
+  public var segment: UInt16
+  public var firstBus: UInt8
+  public var lastBus: UInt8
+  /// The host bridge's firmware device, parent of the root bus's functions.
+  public var firmware: UInt64?
+  /// The memory windows the bridge forwards. A BAR outside all of them is
+  /// not an address the function can decode and is withheld; an empty list
+  /// states no windows: nothing is withheld on that account and bus
+  /// addresses are processor addresses.
+  public var windows: [MachinePciWindow]
+  /// Requester pairs the IOMMU owner cannot tell apart.
+  public var aliases: [PciRequesterAlias]
+
+  public init(
+    segment: UInt16, firstBus: UInt8, lastBus: UInt8, firmware: UInt64? = nil,
+    windows: [MachinePciWindow] = [], aliases: [PciRequesterAlias] = []
+  ) {
+    self.segment = segment
+    self.firstBus = firstBus
+    self.lastBus = lastBus
+    self.firmware = firmware
+    self.windows = windows
+    self.aliases = aliases
+  }
+}
+
+/// A range of PCI bus addresses a host bridge forwards, and what to add to
+/// one to get the processor's address for it (ACPI `_TRA`, a device tree's
+/// `ranges`).
+public struct MachinePciWindow: Equatable, Sendable {
+  public let bus: DeviceRange
+  public let translation: UInt64
+  public init(bus: DeviceRange, translation: UInt64 = 0) {
+    self.bus = bus
+    self.translation = translation
+  }
+}
+
+extension MachinePciHost {
+  /// An ACPI host bridge. Its segment and root bus are firmware's (`_SEG`,
+  /// `_BBN`), its windows the memory ranges its `_CRS` produces; `lastBus`
+  /// is the end of its ECAM allocation in the MCFG table.
+  public init?(acpi device: AcpiDevice, lastBus: UInt8, aliases: [PciRequesterAlias] = []) {
+    guard let root = device.pciRoot, root.bus <= lastBus else { return nil }
+    var windows: [MachinePciWindow] = []
+    for resource in device.resources ?? [] {
+      if case .address(.memory, let base, let length, let translation, true) = resource {
+        let range = DeviceRange(base: base, length: length)
+        if range.valid() { windows.append(MachinePciWindow(bus: range, translation: translation)) }
+      }
+    }
+    self.init(
+      segment: root.segment, firstBus: root.bus, lastBus: lastBus,
+      firmware: device.node.firmwareLocation, windows: windows, aliases: aliases)
+  }
+}
+
+public struct PciRequesterAlias: Equatable, Sendable {
+  public let first: UInt16, second: UInt16
+  public init(_ first: UInt16, _ second: UInt16) {
+    self.first = first
+    self.second = second
+  }
+}
+
+public enum MachineWithheldReason: Equatable, Sendable {
+  /// Two devices, or a device and a kernel-owned range, claim the same bytes.
+  case overlap
+  /// A BAR outside the host bridge's forwarded windows.
+  case outsideBridgeWindow
+  /// The device describes more apertures than a registry node holds; all of
+  /// them are withheld and the device has no slot.
+  case tooManyApertures
+}
+
+/// A resource firmware or the device described that no driver is given.
+public struct MachineWithheld: Equatable {
+  public let location: DeviceLocation
+  public let range: DeviceRange
+  public let reason: MachineWithheldReason
+}
+
+public enum MachineEnumerationError: Error, Equatable, Sendable {
+  /// Two firmware devices with one identifier or one path.
+  case duplicateFirmwareDevice(UInt64)
+  /// The firmware parent links do not form a forest.
+  case firmwareParentCycle
+  /// A host's bus range is malformed, two hosts claim one bus, or the walk
+  /// of its configuration space did not finish.
+  case pciHost(segment: UInt16)
+  /// More devices than the registry holds.
+  case tooManyDevices
+  /// The identity owner gave a device no stable identifier, or gave two
+  /// devices the same one.
+  case stableIdentity
+  /// Two distinct groups came out with one group number.
+  case groupCollision
+}
+
+public struct MachineInventory: Equatable {
+  /// Parents before children: what `HardwareRegistry.stage` takes.
+  public let devices: [HardwareDevice]
+  /// For `devices[i]`, its `wiredInterrupts` interrupts in slot order.
+  public let interrupts: [[MachineWiredInterrupt]]
+  /// The ACPI or device-tree object accompanying a PCI function, by the
+  /// function's location: where its firmware methods and power resources are.
+  public let companions: [DeviceLocation: UInt64]
+  public let withheld: [MachineWithheld]
+}
+
+/// The canonical bus path of a PCI function: `PCI`, a zero byte, the
+/// segment (little-endian), the root bus, then one byte (device in the high
+/// five bits, function in the low three) for each bridge from the root bus
+/// down, ending with the function itself. Bus numbers below the root are
+/// firmware's choice at each boot and are not part of a position.
+public func pciBusPath(segment: UInt16, rootBus: UInt8, hops: [UInt8]) -> [UInt8] {
+  [0x50, 0x43, 0x49, 0, UInt8(segment & 0xff), UInt8(segment >> 8), rootBus] + hops
+}
+
+private let groupPci: UInt64 = 1 << 56
+private let groupFirmware: UInt64 = 2 << 56
+private let groupShared: UInt64 = 3 << 56
+private let groupMask: UInt64 = (1 << 56) - 1
+
+private struct Draft {
+  var location: DeviceLocation
+  var parent: DeviceLocation?
+  var stable: StableDeviceID
+  var identity: UInt64
+  var deviceClass: UInt32
+  var group: UInt64?
+  var apertures: [MmioAperture]
+  var interrupts: [MachineWiredInterrupt]
+  var powerStates: UInt8
+  var wakeCapable: Bool
+}
+
+/// Compose the machine's inventory. `reserved` lists the register ranges the
+/// kernel keeps for itself (ECAM windows, interrupt controllers, IOMMU
+/// units, timers); `routing` gives, by the firmware device that owns a bus (a
+/// host bridge, or the object accompanying a PCI-to-PCI bridge), where that
+/// bus's interrupt pins are wired.
+///
+/// `stableIdentity` turns a device's canonical bus path into its stable
+/// identifier (DeviceKit.md section 5.1); the derivation and the device salt
+/// belong to the identity owner, the position evidence is made here. A
+/// firmware device's bus path is its firmware path, byte for byte (an ACPI
+/// path starts with `\`, a device-tree path with `/`). A PCI function's is
+/// `pciBusPath`.
+///
+/// The cost is linear in the devices, plus one sort of their apertures.
+public func enumerateMachine<A: PciEnumerationAccess>(
+  firmware: [MachineFirmwareDevice], hosts: [MachinePciHost],
+  routing: [UInt64: MachinePciRouting] = [:], reserved: [DeviceRange] = [],
+  limit: Int = HardwareRegistry.maximumLimit, access: inout A,
+  stableIdentity: ([UInt8]) -> StableDeviceID?
+) throws(MachineEnumerationError) -> MachineInventory {
+  guard firmware.count <= limit else { throw .tooManyDevices }
+
+  // Firmware devices, parents first.
+  var firmwareIndex: [UInt64: Int] = [:]
+  var paths: Set<[UInt8]> = []
+  for (index, device) in firmware.enumerated() {
+    guard firmwareIndex.updateValue(index, forKey: device.id) == nil,
+      paths.insert(device.path).inserted
+    else { throw .duplicateFirmwareDevice(device.id) }
+  }
+  var firmwareChildren = [[Int]](repeating: [], count: firmware.count)
+  var firmwareRoots: [Int] = []
+  for (index, device) in firmware.enumerated() {
+    if let parent = device.parent, let above = firmwareIndex[parent], above != index {
+      firmwareChildren[above].append(index)
+    } else if device.parent == device.id {
+      throw .firmwareParentCycle
+    } else {
+      firmwareRoots.append(index)
+    }
+  }
+  var firmwareOrder: [Int] = []
+  var stack = Array(firmwareRoots.reversed())
+  while let index = stack.popLast() {
+    firmwareOrder.append(index)
+    for child in firmwareChildren[index].reversed() { stack.append(child) }
+  }
+  guard firmwareOrder.count == firmware.count else { throw .firmwareParentCycle }
+
+  // PCI functions, one walk per host.
+  var functions: [PciFunctionEvidence] = []
+  var functionHost: [Int] = []
+  var functionParent: [Int] = []
+  var functionGroup: [Int] = []
+  var functionAt: [UInt64: Int] = [:]
+  func functionKey(_ segment: UInt16, _ bus: UInt32, _ device: UInt32, _ function: UInt32)
+    -> UInt64
+  {
+    UInt64(segment) << 16 | UInt64(bus << 8 | device << 3 | function)
+  }
+  var claimedBuses: Set<UInt32> = []
+  for (hostIndex, host) in hosts.enumerated() {
+    guard host.firstBus <= host.lastBus else { throw .pciHost(segment: host.segment) }
+    for bus in UInt32(host.firstBus)...UInt32(host.lastBus) {
+      guard claimedBuses.insert(UInt32(host.segment) << 8 | bus).inserted else {
+        throw .pciHost(segment: host.segment)
+      }
+    }
+    var found: [PciFunction] = []
+    var scratch = PciWalkScratch()
+    let room = limit - firmware.count - functions.count
+    let first = UInt32(host.firstBus)
+    let finished = visitEcam(
+      first, UInt32(host.lastBus), scratch: &scratch,
+      read32: { offset in
+        access.read32(
+          segment: host.segment, requester: UInt16((offset >> 12) + (first << 8)),
+          offset: offset & 0xfff)
+      },
+      visit: { function in
+        guard found.count < room else { return false }
+        found.append(function)
+        return true
+      })
+    guard finished else {
+      if found.count >= room { throw .tooManyDevices }
+      throw .pciHost(segment: host.segment)
+    }
+    let base = functions.count
+    var evidence: [PciFunctionEvidence] = []
+    for function in found {
+      evidence.append(probePciFunction(function, segment: host.segment, access: &access))
+    }
+    let groups = pciIsolationGroups(evidence, aliases: host.aliases.map { ($0.first, $0.second) })
+    for (index, item) in evidence.enumerated() {
+      functionAt[
+        functionKey(
+          host.segment, item.function.bus, item.function.device, item.function.functionNumber)] =
+        base + index
+      functions.append(item)
+      functionHost.append(hostIndex)
+      functionParent.append(item.function.parent >= 0 ? base + item.function.parent : -1)
+      functionGroup.append(base + groups[index])
+    }
+  }
+
+  // Firmware objects that accompany a PCI function. Only an object directly
+  // under a host bridge, or under the object of a PCI-to-PCI bridge, has a
+  // PCI address; under any other device `_ADR` is that bus's own numbering.
+  var companionOf: [Int: Int] = [:]  // firmware index -> function index
+  var companionFirmware: [Int: Int] = [:]  // function index -> firmware index
+  var absent = [Bool](repeating: false, count: firmware.count)
+  var hostOfFirmware: [UInt64: Int] = [:]
+  for (index, host) in hosts.enumerated() {
+    if let id = host.firmware, firmwareIndex[id] != nil { hostOfFirmware[id] = index }
+  }
+  for index in firmwareOrder {
+    let device = firmware[index]
+    guard let parent = device.parent, let above = firmwareIndex[parent] else { continue }
+    if absent[above] {
+      absent[index] = true
+      continue
+    }
+    guard let address = device.address, device.pciRoot == nil else { continue }
+    var bus: (segment: UInt16, number: UInt32)?
+    if let host = hostOfFirmware[parent] {
+      bus = (hosts[host].segment, UInt32(hosts[host].firstBus))
+    } else if let bridge = companionOf[above], functions[bridge].isBridge,
+      let secondary = functions[bridge].secondaryBus
+    {
+      bus = (functions[bridge].segment, UInt32(secondary))
+    }
+    guard let bus else { continue }
+    let number = UInt32(truncatingIfNeeded: address >> 16)
+    var function = UInt32(truncatingIfNeeded: address & 0xffff)
+    if function == 0xffff { function = 0 }
+    if address >> 32 == 0, number < 32, function < 8,
+      let match = functionAt[functionKey(bus.segment, bus.number, number, function)],
+      companionFirmware[match] == nil
+    {
+      companionOf[index] = match
+      companionFirmware[match] = index
+    } else {
+      // Firmware describes a slot nothing answers in: neither the object
+      // nor what it encloses is a device of this machine.
+      absent[index] = true
+    }
+  }
+
+  func pciLocation(_ index: Int) -> DeviceLocation {
+    .pci(segment: functions[index].segment, requester: functions[index].requester)
+  }
+  func firmwareParentLocation(_ device: MachineFirmwareDevice) -> DeviceLocation? {
+    guard let parent = device.parent, let above = firmwareIndex[parent] else { return nil }
+    if let function = companionOf[above] { return pciLocation(function) }
+    return .firmware(parent)
+  }
+
+  var drafts: [Draft] = []
+  // In device order within each reason, so the same machine reports the same list.
+  var withheld: [MachineWithheld] = []
+  var kernelRanges = reserved
+  var firmwareGroups: Set<UInt64> = []
+  var stables: Set<StableDeviceID> = []
+  for index in firmwareOrder where !absent[index] && companionOf[index] == nil {
+    let device = firmware[index]
+    guard let stable = stableIdentity(device.path), stable.high != 0 || stable.low != 0,
+      stables.insert(stable).inserted
+    else { throw .stableIdentity }
+    let usable = !device.kernelOwned && !device.unusable
+    if device.kernelOwned { kernelRanges.append(contentsOf: device.memory) }
+    var group: UInt64?
+    if usable {
+      if let shared = device.dmaGroup {
+        guard shared <= groupMask else { throw .groupCollision }
+        group = groupShared | shared
+      } else {
+        let number = groupFirmware | (stable.low & groupMask)
+        guard firmwareGroups.insert(number).inserted else { throw .groupCollision }
+        group = number
+      }
+    }
+    drafts.append(
+      Draft(
+        location: .firmware(device.id), parent: firmwareParentLocation(device), stable: stable,
+        identity: device.identity, deviceClass: 0, group: group,
+        apertures: usable
+          ? device.memory.map { MmioAperture(range: $0, frameBuffer: false) } : [],
+        interrupts: usable ? device.interrupts : [],
+        powerStates: device.powerStates, wakeCapable: device.wakeCapable))
+  }
+
+  var companions: [DeviceLocation: UInt64] = [:]
+  for (index, evidence) in functions.enumerated() {
+    let host = hosts[functionHost[index]]
+    // Position: the root bus, then the device and function at each bridge
+    // on the way down. Bus numbers below the root are firmware's choice and
+    // are not part of it.
+    var hops: [UInt8] = []
+    var cursor = index
+    var rootBus = evidence.function.bus
+    while cursor >= 0 {
+      let step = functions[cursor].function
+      hops.append(UInt8(step.device << 3 | step.functionNumber))
+      rootBus = step.bus
+      cursor = functionParent[cursor]
+    }
+    guard
+      let stable = stableIdentity(
+        pciBusPath(segment: host.segment, rootBus: UInt8(rootBus & 0xff), hops: hops.reversed())),
+      stable.high != 0 || stable.low != 0, stables.insert(stable).inserted
+    else { throw .stableIdentity }
+
+    var apertures: [MmioAperture] = []
+    let location = pciLocation(index)
+    for bar in evidence.bars {
+      var range = bar.range
+      if !host.windows.isEmpty {
+        var translated: DeviceRange?
+        for window in host.windows where window.bus.contains(bar.range) {
+          let (base, overflow) = bar.range.base.addingReportingOverflow(window.translation)
+          let candidate = DeviceRange(base: base, length: bar.range.length)
+          if !overflow, candidate.valid() { translated = candidate }
+          break
+        }
+        guard let translated else {
+          withheld.append(
+            MachineWithheld(location: location, range: bar.range, reason: .outsideBridgeWindow))
+          continue
+        }
+        range = translated
+      }
+      // A prefetchable aperture of a display controller is the one kind a
+      // driver may map write-combining (section 19.3).
+      let display = evidence.function.classRevision >> 24 == 0x03
+      apertures.append(MmioAperture(range: range, frameBuffer: display && bar.prefetchable))
+    }
+
+    // The wired interrupt: the pin, rotated at each bridge that has no
+    // routing of its own, looked up where firmware first describes it.
+    var interrupts: [MachineWiredInterrupt] = []
+    if evidence.interruptPin != 0 {
+      var pin = evidence.interruptPin - 1
+      var device = UInt8(evidence.function.device)
+      var bridge = functionParent[index]
+      while true {
+        let owner = bridge >= 0 ? companionFirmware[bridge].map { firmware[$0].id } : host.firmware
+        if let owner, let table = routing[owner] {
+          if let interrupt = table.interrupt(device: device, pin: pin) {
+            interrupts.append(interrupt)
+          }
+          break
+        }
+        guard bridge >= 0 else { break }
+        pin = pciBridgePin(device: device, pin: pin)
+        device = UInt8(functions[bridge].function.device)
+        bridge = functionParent[bridge]
+      }
+    }
+
+    var powerStates = evidence.powerStates
+    var wake = evidence.wakeCapable
+    if let companion = companionFirmware[index] {
+      powerStates |= firmware[companion].powerStates & 31
+      wake = wake || firmware[companion].wakeCapable
+      companions[location] = firmware[companion].id
+    }
+    let leader = functions[functionGroup[index]]
+    var parent: DeviceLocation?
+    if functionParent[index] >= 0 {
+      parent = pciLocation(functionParent[index])
+    } else if let id = host.firmware, let above = firmwareIndex[id], !absent[above] {
+      parent = .firmware(id)
+    }
+    drafts.append(
+      Draft(
+        location: location, parent: parent, stable: stable,
+        identity: UInt64(evidence.subsystem) << 32 | UInt64(evidence.function.identity),
+        deviceClass: evidence.function.classRevision >> 8,
+        group: groupPci | UInt64(leader.segment) << 16 | UInt64(leader.requester),
+        apertures: apertures, interrupts: interrupts, powerStates: powerStates,
+        wakeCapable: wake))
+  }
+  guard drafts.count <= limit else { throw .tooManyDevices }
+
+  // An aperture more than one owner claims goes to none of them.
+  var claims: [(base: UInt64, last: UInt64, draft: Int, aperture: Int)] = []
+  for range in kernelRanges where range.valid() {
+    claims.append((range.base, range.base + (range.length - 1), -1, 0))
+  }
+  for (index, draft) in drafts.enumerated() {
+    if draft.apertures.count > MmioApertureList.capacity {
+      for aperture in draft.apertures {
+        withheld.append(
+          MachineWithheld(
+            location: draft.location, range: aperture.range, reason: .tooManyApertures))
+      }
+      drafts[index].apertures = []
+      drafts[index].interrupts = []
+      drafts[index].group = nil
+      continue
+    }
+    for (slot, aperture) in draft.apertures.enumerated() {
+      guard aperture.range.valid() else { continue }
+      let range = aperture.range
+      claims.append((range.base, range.base + (range.length - 1), index, slot))
+    }
+  }
+  claims.sort { $0.base != $1.base ? $0.base < $1.base : $0.last < $1.last }
+  var contested = [Bool](repeating: false, count: claims.count)
+  var holder = 0
+  if claims.count > 1 {
+    for index in 1..<claims.count {
+      if claims[index].base <= claims[holder].last {
+        contested[index] = true
+        contested[holder] = true
+      }
+      if claims[index].last > claims[holder].last { holder = index }
+    }
+  }
+  var dropped: [Int: Set<Int>] = [:]
+  for (index, claim) in claims.enumerated() where contested[index] && claim.draft >= 0 {
+    dropped[claim.draft, default: []].insert(claim.aperture)
+  }
+  for index in drafts.indices {
+    guard let slots = dropped[index] else { continue }
+    var kept: [MmioAperture] = []
+    for (slot, aperture) in drafts[index].apertures.enumerated() {
+      if slots.contains(slot) {
+        withheld.append(
+          MachineWithheld(location: drafts[index].location, range: aperture.range, reason: .overlap)
+        )
+      } else {
+        kept.append(aperture)
+      }
+    }
+    drafts[index].apertures = kept
+  }
+  for index in drafts.indices {
+    let valid = drafts[index].apertures.filter { $0.range.valid() }
+    drafts[index].apertures = valid
+  }
+
+  // Parents first across both kinds of device.
+  var children: [DeviceLocation: [Int]] = [:]
+  var roots: [Int] = []
+  for (index, draft) in drafts.enumerated() {
+    if let parent = draft.parent { children[parent, default: []].append(index) } else {
+      roots.append(index)
+    }
+  }
+  var order: [Int] = []
+  stack = Array(roots.reversed())
+  while let index = stack.popLast() {
+    order.append(index)
+    for child in (children[drafts[index].location] ?? []).reversed() { stack.append(child) }
+  }
+  guard order.count == drafts.count else { throw .firmwareParentCycle }
+
+  var devices: [HardwareDevice] = []
+  var interrupts: [[MachineWiredInterrupt]] = []
+  for index in order {
+    let draft = drafts[index]
+    var list = MmioApertureList()
+    for aperture in draft.apertures { list.append(aperture) }
+    devices.append(
+      HardwareDevice(
+        location: draft.location, parent: draft.parent, stable: draft.stable,
+        identity: draft.identity, deviceClass: draft.deviceClass, group: draft.group, mmio: list,
+        wiredInterrupts: UInt16(min(draft.interrupts.count, Int(UInt16.max))),
+        powerStates: draft.powerStates, wakeCapable: draft.wakeCapable))
+    interrupts.append(draft.interrupts)
+  }
+  return MachineInventory(
+    devices: devices, interrupts: interrupts, companions: companions, withheld: withheld)
+}

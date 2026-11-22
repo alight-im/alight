@@ -913,10 +913,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-device/Sources/TarwinFirmware/AcpiDevices.swift` (`devices`),
   `AcpiNamespace.swift` (`load`) (DV-085, DV-086); PCI wired-interrupt
   routing from `_PRT` `AcpiRouting.swift` (DV-090); device tree
-  `FirmwareMmio.swift`. **Gap:** no composition yet feeds the ACPI inventory
-  and routing into the registry on a booted machine; interrupt link devices
-  are read, not programmed; `TarwinFirmware` uses allocating containers and
-  is not held to the allocation-disabled compile (DV-092).
+  `FirmwareMmio.swift`. The inventory itself is composed by
+  `enumerateMachine` `tarwin-device/Sources/TarwinFirmware/MachineInventory.swift`
+  from the firmware devices, the ECAM walk of every host bridge, per-function
+  BAR, power and ACS evidence `PciEvidence.swift` (`probePciFunction`,
+  `pciIsolationGroups`) and `_PRT` routing, into the snapshot
+  `HardwareRegistry.stage` takes (DV-093); tests
+  `tests/TarwinDeviceTests/MachineInventory.swift`. **Gap:** no booted kernel
+  image calls it yet (it needs the kernel's ECAM mapping and the security
+  owner's device salt); ACS and BAR behaviour is checked against a simulated
+  configuration space, not hardware; interrupt link devices are read, not
+  programmed; `TarwinFirmware` uses allocating containers and is not held to
+  the allocation-disabled compile (DV-092).
 - §19.1 registry record, read at 2449: `HardwareDevice`
   (`HardwareRegistry.swift:57`) carries identity, class, parent, IOMMU
   group, register apertures, wired interrupt count, power states and wake

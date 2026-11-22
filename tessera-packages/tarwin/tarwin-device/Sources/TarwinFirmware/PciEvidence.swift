@@ -1,0 +1,337 @@
+/// What enumeration learns about one PCI function from its configuration
+/// space (Tarwin.md section 19.1): its memory apertures, interrupt pin, power
+/// capabilities, and the isolation evidence IOMMU groups are formed from.
+
+import TarwinDevice
+
+/// Configuration access during enumeration, before any slot exists. A read
+/// of an absent function, or one the platform reports as faulted, returns all
+/// ones. The caller holds the hot-plug and configuration lock across the
+/// whole enumeration.
+public protocol PciEnumerationAccess {
+  mutating func read32(segment: UInt16, requester: UInt16, offset: UInt32) -> UInt32
+  mutating func write32(segment: UInt16, requester: UInt16, offset: UInt32, value: UInt32)
+}
+
+/// The PCI Express device/port type of a function; `conventional` when it
+/// has no PCI Express capability.
+public enum PciPortType: Equatable, Sendable {
+  case conventional
+  case endpoint
+  case legacyEndpoint
+  case rootComplexEndpoint
+  case rootPort
+  case upstreamPort
+  case downstreamPort
+  case pcieToPciBridge
+  case pciToPcieBridge
+  case other
+}
+
+/// One assigned memory BAR.
+public struct PciMemoryBar: Equatable, Sendable {
+  public let index: UInt8
+  public let range: DeviceRange
+  public let prefetchable: Bool
+  public init(index: UInt8, range: DeviceRange, prefetchable: Bool) {
+    self.index = index
+    self.range = range
+    self.prefetchable = prefetchable
+  }
+}
+
+/// The Access Control Services bits isolation depends on (PCI Express Base
+/// 6.0 §7.7.11): source validation, translation blocking, P2P request and
+/// completion redirect, and upstream forwarding.
+public enum PciAcs {
+  public static let sourceValidation: UInt16 = 1 << 0
+  public static let translationBlocking: UInt16 = 1 << 1
+  public static let requestRedirect: UInt16 = 1 << 2
+  public static let completionRedirect: UInt16 = 1 << 3
+  public static let upstreamForwarding: UInt16 = 1 << 4
+  /// Every control the kernel turns on where the function implements it.
+  public static let enabled: UInt16 = 0x1f
+  /// What a root or switch downstream port needs so that functions below it
+  /// cannot reach each other, or it, without passing the IOMMU.
+  public static let port: UInt16 =
+    sourceValidation | requestRedirect | completionRedirect | upstreamForwarding
+  /// What one function of a multi-function device needs to be separate from
+  /// its siblings.
+  public static let function: UInt16 = requestRedirect | completionRedirect | upstreamForwarding
+}
+
+public struct PciFunctionEvidence: Equatable {
+  public let function: PciFunction
+  public let segment: UInt16
+  public let subsystem: UInt32
+  /// Header type 1: a PCI-to-PCI bridge.
+  public let isBridge: Bool
+  /// The bus below a bridge, as its configuration says.
+  public let secondaryBus: UInt8?
+  public let portType: PciPortType
+  /// Assigned memory BARs, in BAR order. A BAR firmware left unassigned, an
+  /// I/O BAR and a malformed BAR are not apertures.
+  public let bars: [PciMemoryBar]
+  /// 0 when the function has no interrupt pin, else 1 for INTA to 4 for INTD.
+  public let interruptPin: UInt8
+  /// `DevicePowerState` bits the function itself supports.
+  public let powerStates: UInt8
+  /// The function can signal PME from some state.
+  public let wakeCapable: Bool
+  /// The ACS capability register, nil when the function has none.
+  public let acsCapability: UInt16?
+  /// The ACS control register read back after enumeration enabled it.
+  public let acsControl: UInt16
+
+  public init(
+    function: PciFunction, segment: UInt16, subsystem: UInt32 = 0, isBridge: Bool = false,
+    secondaryBus: UInt8? = nil, portType: PciPortType, bars: [PciMemoryBar] = [],
+    interruptPin: UInt8 = 0, powerStates: UInt8 = DevicePowerState.d0.bit,
+    wakeCapable: Bool = false, acsCapability: UInt16? = nil, acsControl: UInt16 = 0
+  ) {
+    self.function = function
+    self.segment = segment
+    self.subsystem = subsystem
+    self.isBridge = isBridge
+    self.secondaryBus = secondaryBus
+    self.portType = portType
+    self.bars = bars
+    self.interruptPin = interruptPin
+    self.powerStates = powerStates
+    self.wakeCapable = wakeCapable
+    self.acsCapability = acsCapability
+    self.acsControl = acsControl
+  }
+
+  public var requester: UInt16 {
+    UInt16(function.bus << 8 | function.device << 3 | function.functionNumber)
+  }
+
+  /// The controls in `required` that this function implements are all on.
+  /// A control the capability does not list is one the function has no need
+  /// of (it cannot forward the traffic the control would redirect), so only
+  /// implemented controls are demanded; a function without the capability
+  /// gives no assurance at all.
+  public func acsEnforces(_ required: UInt16) -> Bool {
+    guard let capability = acsCapability else { return false }
+    let needed = required & capability
+    return acsControl & needed == needed
+  }
+}
+
+/// Read one function's evidence. BARs are sized with memory and I/O decode
+/// off and the command register restored afterwards; ACS is switched on
+/// (every isolation control the function implements, nothing else) and read
+/// back, so the evidence is what the hardware accepted, not what was asked.
+public func probePciFunction<A: PciEnumerationAccess>(
+  _ function: PciFunction, segment: UInt16, access: inout A
+) -> PciFunctionEvidence {
+  let requester = UInt16(function.bus << 8 | function.device << 3 | function.functionNumber)
+  func read(_ access: inout A, _ offset: UInt32) -> UInt32 {
+    access.read32(segment: segment, requester: requester, offset: offset)
+  }
+  func write(_ access: inout A, _ offset: UInt32, _ value: UInt32) {
+    access.write32(segment: segment, requester: requester, offset: offset, value: value)
+  }
+
+  let header = (read(&access, 0x0c) >> 16) & 0x7f
+  let commandStatus = read(&access, 0x04)
+  let command = commandStatus & 0xffff
+  let status = commandStatus >> 16
+  let barCount: UInt32 = header == 0 ? 6 : header == 1 ? 2 : 0
+  let subsystem = header == 0 ? read(&access, 0x2c) : 0
+  var secondary: UInt8?
+  if header == 1 { secondary = UInt8((read(&access, 0x18) >> 8) & 0xff) }
+  var pin: UInt8 = 0
+  if header <= 1 {
+    let value = (read(&access, 0x3c) >> 8) & 0xff
+    if (1...4).contains(value) { pin = UInt8(value) }
+  }
+
+  var bars: [PciMemoryBar] = []
+  if barCount > 0 {
+    // The status half is write-one-to-clear: writing zeros there leaves it.
+    write(&access, 0x04, command & ~UInt32(3))
+    var index: UInt32 = 0
+    while index < barCount {
+      let at = 0x10 + index * 4
+      let original = read(&access, at)
+      let kind = (original >> 1) & 3
+      if original & 1 != 0 || kind == 1 || kind == 3 {
+        index += 1
+        continue
+      }
+      let wide = kind == 2
+      if wide && index + 1 >= barCount { break }
+      write(&access, at, 0xffff_ffff)
+      let sizeLow = read(&access, at)
+      write(&access, at, original)
+      var implemented = sizeLow & ~UInt32(0xf) != 0
+      var mask = UInt64(sizeLow & ~UInt32(0xf)) | 0xffff_ffff_0000_0000
+      var base = UInt64(original & ~UInt32(0xf))
+      if wide {
+        let originalHigh = read(&access, at + 4)
+        write(&access, at + 4, 0xffff_ffff)
+        let sizeHigh = read(&access, at + 4)
+        write(&access, at + 4, originalHigh)
+        mask = UInt64(sizeHigh) << 32 | UInt64(sizeLow & ~UInt32(0xf))
+        implemented = mask != 0
+        base |= UInt64(originalHigh) << 32
+      }
+      let size = ~mask &+ 1
+      let range = DeviceRange(base: base, length: size)
+      if implemented, size >= 16, size & (size - 1) == 0,
+        base != 0, base & (size - 1) == 0, range.valid()
+      {
+        bars.append(
+          PciMemoryBar(index: UInt8(index), range: range, prefetchable: original & 8 != 0))
+      }
+      index += wide ? 2 : 1
+    }
+    write(&access, 0x04, command)
+  }
+
+  var powerStates = DevicePowerState.d0.bit
+  var wake = false
+  var portType = PciPortType.conventional
+  if status & 0x10 != 0, status != 0xffff {
+    var pointer = read(&access, 0x34) & 0xfc
+    var steps = 0
+    while pointer >= 0x40, steps < 48 {
+      let word = read(&access, pointer)
+      if word == 0xffff_ffff { break }
+      let id = word & 0xff
+      if id == 0x01 {
+        let capabilities = word >> 16
+        powerStates |= DevicePowerState.d3hot.bit
+        if capabilities & (1 << 9) != 0 { powerStates |= DevicePowerState.d1.bit }
+        if capabilities & (1 << 10) != 0 { powerStates |= DevicePowerState.d2.bit }
+        wake = capabilities >> 11 != 0
+      } else if id == 0x10 {
+        switch (word >> 20) & 0xf {
+        case 0: portType = .endpoint
+        case 1: portType = .legacyEndpoint
+        case 4: portType = .rootPort
+        case 5: portType = .upstreamPort
+        case 6: portType = .downstreamPort
+        case 7: portType = .pcieToPciBridge
+        case 8: portType = .pciToPcieBridge
+        case 9: portType = .rootComplexEndpoint
+        default: portType = .other
+        }
+      }
+      pointer = (word >> 8) & 0xfc
+      steps += 1
+    }
+  }
+
+  var acsCapability: UInt16?
+  var acsControl: UInt16 = 0
+  if portType != .conventional {
+    var offset: UInt32 = 0x100
+    var steps = 0
+    while offset >= 0x100, steps < 480 {
+      let word = read(&access, offset)
+      if word == 0 || word == 0xffff_ffff { break }
+      if word & 0xffff == 0x000d, acsCapability == nil {
+        let capability = UInt16(read(&access, offset + 4) & 0xffff)
+        let wanted = capability & PciAcs.enabled
+        write(&access, offset + 4, UInt32(capability) | UInt32(wanted) << 16)
+        acsCapability = capability
+        acsControl = UInt16(read(&access, offset + 4) >> 16)
+      }
+      offset = (word >> 20) & 0xffc
+      steps += 1
+    }
+  }
+
+  return PciFunctionEvidence(
+    function: function, segment: segment, subsystem: subsystem, isBridge: header == 1,
+    secondaryBus: secondary, portType: portType, bars: bars, interruptPin: pin,
+    powerStates: powerStates, wakeCapable: wake, acsCapability: acsCapability,
+    acsControl: acsControl)
+}
+
+/// The IOMMU groups of one host bridge's functions (section 19.2: a slot is
+/// one device, or one group when the hardware cannot isolate its members).
+/// The answer is, for each function, the index of the first function of its
+/// group; `functions` is one `visitEcam` walk, so a parent index is smaller
+/// than its children's.
+///
+/// Two functions share a group when the hardware gives no assurance that a
+/// transaction from one cannot reach the other without passing the IOMMU:
+///
+/// 1. A function joins the bridge above it unless every bridge from there
+///    to the root isolates: a root or downstream port enforcing
+///    `PciAcs.port`, or an upstream port (which only forwards) that is
+///    single-function or enforces `PciAcs.function`. A conventional bridge
+///    and a PCI Express to PCI bridge never isolate, and behind the latter
+///    transactions carry the bridge's requester.
+/// 2. Functions of one multi-function device share a group except those
+///    that enforce the controls of their kind.
+/// 3. Functions the IOMMU owner says arrive under one requester (`aliases`,
+///    pairs of requesters) share a group.
+public func pciIsolationGroups(
+  _ functions: [PciFunctionEvidence], aliases: [(UInt16, UInt16)] = []
+) -> [Int] {
+  var parent = Array(0..<functions.count)
+  func find(_ start: Int) -> Int {
+    var root = start
+    while parent[root] != root { root = parent[root] }
+    var node = start
+    while parent[node] != root {
+      let next = parent[node]
+      parent[node] = root
+      node = next
+    }
+    return root
+  }
+  func union(_ a: Int, _ b: Int) {
+    let x = find(a), y = find(b)
+    if x != y { parent[max(x, y)] = min(x, y) }
+  }
+
+  var slotSize: [UInt32: Int] = [:]
+  var slotFirstOpen: [UInt32: Int] = [:]
+  var byRequester: [UInt16: Int] = [:]
+  for (index, evidence) in functions.enumerated() {
+    slotSize[UInt32(evidence.requester) >> 3, default: 0] += 1
+    byRequester[evidence.requester] = index
+  }
+  func separate(_ evidence: PciFunctionEvidence) -> Bool {
+    switch evidence.portType {
+    case .rootPort, .downstreamPort: return evidence.acsEnforces(PciAcs.port)
+    case .conventional, .pcieToPciBridge, .pciToPcieBridge: return false
+    default: return evidence.acsEnforces(PciAcs.function)
+    }
+  }
+  func multifunction(_ evidence: PciFunctionEvidence) -> Bool {
+    (slotSize[UInt32(evidence.requester) >> 3] ?? 1) > 1
+  }
+  func isolates(_ bridge: PciFunctionEvidence) -> Bool {
+    switch bridge.portType {
+    case .rootPort, .downstreamPort: return bridge.acsEnforces(PciAcs.port)
+    case .upstreamPort: return !multifunction(bridge) || bridge.acsEnforces(PciAcs.function)
+    default: return false
+    }
+  }
+
+  var pathIsolates = [Bool](repeating: false, count: functions.count)
+  for (index, evidence) in functions.enumerated() {
+    let above = evidence.function.parent
+    if above >= 0, above < index {
+      if !pathIsolates[above] { union(index, above) }
+      pathIsolates[index] = isolates(evidence) && pathIsolates[above]
+    } else {
+      pathIsolates[index] = isolates(evidence)
+    }
+    if multifunction(evidence), !separate(evidence) {
+      let slot = UInt32(evidence.requester) >> 3
+      if let first = slotFirstOpen[slot] { union(index, first) } else { slotFirstOpen[slot] = index }
+    }
+  }
+  for (a, b) in aliases {
+    if let x = byRequester[a], let y = byRequester[b] { union(x, y) }
+  }
+  return (0..<functions.count).map { find($0) }
+}

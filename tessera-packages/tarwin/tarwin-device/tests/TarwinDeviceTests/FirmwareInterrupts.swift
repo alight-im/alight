@@ -3,17 +3,17 @@ import TarwinDevice
 import TarwinFirmware
 import XCTest
 
-private struct InterruptBlob: ByteSource {
+struct InterruptBlob: ByteSource {
   let bytes: [UInt8]
   func byteCount() -> UInt64 { UInt64(bytes.count) }
   func byteAt(_ p: UInt64) -> UInt8 { bytes[Int(p)] }
 }
 
-private func interruptCellsBE(_ values: UInt32...) -> [UInt8] {
+func interruptCellsBE(_ values: UInt32...) -> [UInt8] {
   values.flatMap { value in [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: value >> $0) } }
 }
 
-private struct InterruptTree {
+struct InterruptTree {
   var body: [UInt8] = []
   var names: [UInt8] = []
 
@@ -625,6 +625,6 @@ final class FirmwareInterruptDecodingTests: XCTestCase {
 
 }
 
-private func interruptCellsBE(contentsOf values: [UInt32]) -> [UInt8] {
+func interruptCellsBE(contentsOf values: [UInt32]) -> [UInt8] {
   values.flatMap { value in [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: value >> $0) } }
 }
