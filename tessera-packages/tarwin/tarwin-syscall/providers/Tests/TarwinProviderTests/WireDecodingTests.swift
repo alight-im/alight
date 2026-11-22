@@ -27,15 +27,19 @@ final class WireDecodingTests: XCTestCase {
       XCTAssertTrue(validParentStartupEntries(raw))
       XCTAssertFalse(validParentStartupEntries(UnsafeRawBufferPointer(rebasing: raw[..<17])))
     }
-    for tag in [UInt32(0), 1, 2, 15, 4095] {
+    // Decision EX-127: every fixed tag but the three standard streams is the
+    // Launcher's to mint, the executable's included.
+    for tag in [UInt32(0), 1, 2, 8, 12, 14, 15, 4095] {
       putTag(tag, &bytes, 255)
       bytes.withUnsafeBufferPointer {
         XCTAssertFalse(validParentStartupEntries(UnsafeRawBufferPointer($0)))
       }
     }
-    putTag(14, &bytes, 255)
-    bytes.withUnsafeBufferPointer {
-      XCTAssertTrue(validParentStartupEntries(UnsafeRawBufferPointer($0)))
+    for tag in [UInt32(9), 10, 11] {
+      putTag(tag, &bytes, 255)
+      bytes.withUnsafeBufferPointer {
+        XCTAssertTrue(validParentStartupEntries(UnsafeRawBufferPointer($0)))
+      }
     }
   }
 }

@@ -50,10 +50,12 @@ public struct ChannelCallCalls<C: ChannelCallContext>: CallProvider {
     CallResult(status: syscallStatus(code, 1))
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard number == TarwinCall.channelCall else { return Self.error(10) }
     guard words.count == 12 else { return Self.error(1) }
-    if let failure = context.preflight(channel: words[0], port: words[10]) {
+    if let failure = unsafe context.preflight(channel: words[0], port: words[10]) {
       switch failure {
       case .invalidHandle: return Self.error(2)
       case .wrongType: return Self.error(3)
@@ -61,18 +63,18 @@ public struct ChannelCallCalls<C: ChannelCallContext>: CallProvider {
       default: return Self.error(1)
       }
     }
-    let requestCount = words[2]
-    let requestHandleCount = words[4]
-    let responseCount = words[6]
-    let responseHandleCapacity = words[8]
+    let requestCount = unsafe words[2]
+    let requestHandleCount = unsafe words[4]
+    let responseCount = unsafe words[6]
+    let responseHandleCapacity = unsafe words[8]
     guard requestCount >= 24, requestHandleCount <= UInt64(UInt32.max),
       responseHandleCapacity <= UInt64(UInt32.max),
-      userBufferInRange(words[1], requestCount, context.userRange.lowerBound, context.userRange.upperBound),
-      userBufferInRange(words[3], requestHandleCount &* 8, context.userRange.lowerBound, context.userRange.upperBound),
-      userBufferInRange(words[5], responseCount, context.userRange.lowerBound, context.userRange.upperBound),
-      userBufferInRange(words[7], responseHandleCapacity &* 8, context.userRange.lowerBound, context.userRange.upperBound)
+      unsafe userBufferInRange(words[1], requestCount, context.userRange.lowerBound, context.userRange.upperBound),
+      unsafe userBufferInRange(words[3], requestHandleCount &* 8, context.userRange.lowerBound, context.userRange.upperBound),
+      unsafe userBufferInRange(words[5], responseCount, context.userRange.lowerBound, context.userRange.upperBound),
+      unsafe userBufferInRange(words[7], responseHandleCapacity &* 8, context.userRange.lowerBound, context.userRange.upperBound)
     else { return Self.error(1) }
-    switch context.call(
+    switch unsafe context.call(
       channel: words[0], request: words[1], requestCount: requestCount,
       requestHandles: words[3], requestHandleCount: UInt32(requestHandleCount),
       response: words[5], responseCount: responseCount,

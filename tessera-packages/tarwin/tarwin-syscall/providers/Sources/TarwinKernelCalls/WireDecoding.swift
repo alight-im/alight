@@ -1,14 +1,18 @@
 /// LibTessera wire structs are little-endian byte layouts, never Swift tuple
 /// or struct layouts. These helpers are internal to the kernel-call providers.
+// Invariant: The caller passes an offset with eight bytes of `bytes` at or
+// after it.
 func wireUInt64(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt64 {
   var value: UInt64 = 0
-  for i in 0..<8 { value |= UInt64(bytes[offset + i]) << UInt64(i * 8) }
+  for i in 0..<8 { unsafe value |= UInt64(bytes[offset + i]) << UInt64(i * 8) }
   return value
 }
 
+// Invariant: The caller passes an offset with four bytes of `bytes` at or after
+// it.
 func wireUInt32(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt32 {
   var value: UInt32 = 0
-  for i in 0..<4 { value |= UInt32(bytes[offset + i]) << UInt32(i * 8) }
+  for i in 0..<4 { unsafe value |= UInt32(bytes[offset + i]) << UInt32(i * 8) }
   return value
 }
 
@@ -17,11 +21,13 @@ func wireUInt32(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt32 {
 /// and zero is not a StartupTag. Validation intentionally does not resolve
 /// the handles: authority is checked when the launch boundary moves the exact
 /// copied handle values out of the caller's table.
+// Invariant: `bytes.count` is a multiple of 16 (the guard below) and `at`
+// advances by 16 below it, so the four bytes read at `at` are inside `bytes`.
 func validParentStartupEntries(_ bytes: UnsafeRawBufferPointer) -> Bool {
   guard bytes.count % 16 == 0 else { return false }
   var at = 0
   while at < bytes.count {
-    let tag = wireUInt32(bytes, at: at)
+    let tag = unsafe wireUInt32(bytes, at: at)
     // Fixed startup authorities are minted by the Launcher, not inherited
     // from parent-controlled handles: System/Presence, the container and
     // bundle nodes, the entitlement and launch-info Memory objects, the

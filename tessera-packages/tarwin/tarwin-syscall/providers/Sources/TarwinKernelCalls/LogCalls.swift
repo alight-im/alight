@@ -29,9 +29,13 @@ public struct LogCalls<C: LogCallContext>: CallProvider {
     CallResult(status: syscallStatus(code, 1))
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it. Buffers are kernel scratch,
+  // sliced only inside the size they were made with; a user address is never
+  // turned into a pointer and goes to the context's fault-recoverable copy.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard number == TarwinCall.logWrite else { return Self.error(10) }
-    guard words.count == 7, let level = UInt32(exactly: words[0]), level <= 6 else {
+    guard words.count == 7, let level = unsafe UInt32(exactly: words[0]), level <= 6 else {
       return Self.error(1)
     }
     // Fixed kernel scratch: 64 bytes for the subsystem, 64 for the category
@@ -39,9 +43,9 @@ public struct LogCalls<C: LogCallContext>: CallProvider {
     // hot path, so it must not allocate or depend on the host runtime heap.
     var scratch = InlineArray<4224, UInt8>(repeating: 0)
     return withUnsafeMutableBytes(of: &scratch) { raw -> CallResult in
-      let subsystemStorage = UnsafeMutableRawBufferPointer(rebasing: raw[0..<64])
-      let categoryStorage = UnsafeMutableRawBufferPointer(rebasing: raw[64..<128])
-      let messageStorage = UnsafeMutableRawBufferPointer(rebasing: raw[128..<4224])
+      let subsystemStorage = unsafe UnsafeMutableRawBufferPointer(rebasing: raw[0..<64])
+      let categoryStorage = unsafe UnsafeMutableRawBufferPointer(rebasing: raw[64..<128])
+      let messageStorage = unsafe UnsafeMutableRawBufferPointer(rebasing: raw[128..<4224])
 
       func copyPart(
         _ address: UInt64, _ count: UInt64,
@@ -51,16 +55,16 @@ public struct LogCalls<C: LogCallContext>: CallProvider {
           userBufferInRange(address, count, context.userRange.lowerBound, context.userRange.upperBound)
         else { return false }
         if count == 0 { return true }
-        return context.readBytes(
+        return unsafe context.readBytes(
           from: address,
           into: UnsafeMutableRawBufferPointer(rebasing: storage[..<Int(count)]))
       }
 
-      guard copyPart(words[1], words[2], into: subsystemStorage),
-        copyPart(words[3], words[4], into: categoryStorage),
-        copyPart(words[5], words[6], into: messageStorage)
+      guard unsafe copyPart(words[1], words[2], into: subsystemStorage),
+        unsafe copyPart(words[3], words[4], into: categoryStorage),
+        unsafe copyPart(words[5], words[6], into: messageStorage)
       else { return Self.error(1) }
-      context.appendRecord(
+      unsafe context.appendRecord(
         level: level,
         subsystem: UnsafeRawBufferPointer(rebasing: raw[0..<Int(words[2])]),
         category: UnsafeRawBufferPointer(rebasing: raw[64..<64 + Int(words[4])]),

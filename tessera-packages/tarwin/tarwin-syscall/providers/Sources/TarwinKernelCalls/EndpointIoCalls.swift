@@ -93,6 +93,8 @@ public struct EndpointIoCalls<C: EndpointIoContext>: CallProvider {
     return Self.map(failure)
   }
 
+  // Invariant: The dispatcher's `words` buffer is handed on unchanged; nothing
+  // is read through it here.
   private mutating func scatterChecked(
     _ endpoint: UInt64, _ need: UInt64, _ buffers: UInt64, _ count: UInt64, _ flags: UInt64,
     _ port: UInt64, number: UInt64, words: UnsafeBufferPointer<UInt64>
@@ -102,9 +104,11 @@ public struct EndpointIoCalls<C: EndpointIoContext>: CallProvider {
       context.spanInRange(buffers, count &* 16),
       flags & ~3 == 0
     else { return Self.error(1) }
-    return Self.map(context.async(number: number, words: words))
+    return unsafe Self.map(context.async(number: number, words: words))
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard let count = argumentCount(for: number), words.count == Int(count) else {
       return Self.error(argumentCount(for: number) == nil ? 10 : 1)
@@ -113,80 +117,80 @@ public struct EndpointIoCalls<C: EndpointIoContext>: CallProvider {
     case TarwinCall.endpointCreate:
       // family 0-1, protocol 0-3, options bits 0-1; DualStack is only
       // meaningful on an Ipv6 endpoint.
-      guard words[0] <= 1, words[1] <= 3, words[2] & ~3 == 0,
-        words[2] & 2 == 0 || words[0] == 1
+      guard unsafe words[0] <= 1, unsafe words[1] <= 3, unsafe words[2] & ~3 == 0,
+        unsafe words[2] & 2 == 0 || words[0] == 1
       else { return Self.error(1) }
-      let (outcome, handle) = context.create(
+      let (outcome, handle) = unsafe context.create(
         family: UInt32(words[0]), proto: UInt32(words[1]), options: words[2])
       if outcome == .created { return CallResult(first: handle) }
       return Self.map(outcome)
     case TarwinCall.endpointBind:
-      if let failure = preflightResult(words[0], 8, 0) { return failure }
-      guard context.spanInRange(words[1], 32) else { return Self.error(1) }
-      return Self.map(context.state(number: number, words: words))
+      if let failure = unsafe preflightResult(words[0], 8, 0) { return failure }
+      guard unsafe context.spanInRange(words[1], 32) else { return Self.error(1) }
+      return unsafe Self.map(context.state(number: number, words: words))
     case TarwinCall.endpointListen:
-      if let failure = preflightResult(words[0], 8, 0) { return failure }
-      guard words[1] <= UInt64(UInt32.max) else { return Self.error(1) }
-      return Self.map(context.state(number: number, words: words))
+      if let failure = unsafe preflightResult(words[0], 8, 0) { return failure }
+      guard unsafe words[1] <= UInt64(UInt32.max) else { return Self.error(1) }
+      return unsafe Self.map(context.state(number: number, words: words))
     case TarwinCall.endpointShutdown:
-      if let failure = preflightResult(words[0], 8, 0) { return failure }
-      guard words[1] <= 2 else { return Self.error(1) }
-      return Self.map(context.state(number: number, words: words))
+      if let failure = unsafe preflightResult(words[0], 8, 0) { return failure }
+      guard unsafe words[1] <= 2 else { return Self.error(1) }
+      return unsafe Self.map(context.state(number: number, words: words))
     case TarwinCall.endpointAccept:
-      if let failure = preflightResult(words[0], 4, words[2]) { return failure }
-      guard context.spanInRange(words[1], 32) else { return Self.error(1) }
-      return Self.map(context.async(number: number, words: words))
+      if let failure = unsafe preflightResult(words[0], 4, words[2]) { return failure }
+      guard unsafe context.spanInRange(words[1], 32) else { return Self.error(1) }
+      return unsafe Self.map(context.async(number: number, words: words))
     case TarwinCall.endpointConnect:
-      if let failure = preflightResult(words[0], 8, words[2]) { return failure }
-      guard context.spanInRange(words[1], 32) else { return Self.error(1) }
-      return Self.map(context.async(number: number, words: words))
+      if let failure = unsafe preflightResult(words[0], 8, words[2]) { return failure }
+      guard unsafe context.spanInRange(words[1], 32) else { return Self.error(1) }
+      return unsafe Self.map(context.async(number: number, words: words))
     case TarwinCall.endpointSend, TarwinCall.endpointSendMany:
       let send = number == TarwinCall.endpointSend
       let spanEntry: UInt64 = send ? 16 : 56
-      if let failure = preflightResult(words[0], 8, words[4]) { return failure }
-      guard words[2] <= Self.maximumScatterEntries,
-        context.spanInRange(words[1], words[2] &* spanEntry),
-        words[3] & ~3 == 0
+      if let failure = unsafe preflightResult(words[0], 8, words[4]) { return failure }
+      guard unsafe words[2] <= Self.maximumScatterEntries,
+        unsafe context.spanInRange(words[1], words[2] &* spanEntry),
+        unsafe words[3] & ~3 == 0
       else { return Self.error(1) }
-      return Self.map(context.async(number: number, words: words))
+      return unsafe Self.map(context.async(number: number, words: words))
     case TarwinCall.endpointReceive, TarwinCall.endpointReceiveMany:
       let receive = number == TarwinCall.endpointReceive
       let spanEntry: UInt64 = receive ? 16 : 56
-      if let failure = preflightResult(words[0], 4, words[4]) { return failure }
-      guard words[2] <= Self.maximumScatterEntries,
-        context.spanInRange(words[1], words[2] &* spanEntry),
-        words[3] & ~3 == 0
+      if let failure = unsafe preflightResult(words[0], 4, words[4]) { return failure }
+      guard unsafe words[2] <= Self.maximumScatterEntries,
+        unsafe context.spanInRange(words[1], words[2] &* spanEntry),
+        unsafe words[3] & ~3 == 0
       else { return Self.error(1) }
-      return Self.map(context.async(number: number, words: words))
+      return unsafe Self.map(context.async(number: number, words: words))
     case TarwinCall.endpointSendTo:
-      if let failure = preflightResult(words[0], 8, words[5]) { return failure }
-      guard words[2] <= Self.maximumScatterEntries,
-        context.spanInRange(words[1], words[2] &* 16),
-        context.spanInRange(words[3], 32),
-        words[4] & ~3 == 0
+      if let failure = unsafe preflightResult(words[0], 8, words[5]) { return failure }
+      guard unsafe words[2] <= Self.maximumScatterEntries,
+        unsafe context.spanInRange(words[1], words[2] &* 16),
+        unsafe context.spanInRange(words[3], 32),
+        unsafe words[4] & ~3 == 0
       else { return Self.error(1) }
-      return Self.map(context.async(number: number, words: words))
+      return unsafe Self.map(context.async(number: number, words: words))
     case TarwinCall.endpointReceiveFrom:
-      if let failure = preflightResult(words[0], 4, words[5]) { return failure }
-      guard words[2] <= Self.maximumScatterEntries,
-        context.spanInRange(words[1], words[2] &* 16),
-        context.spanInRange(words[3], 32),
-        words[4] & ~3 == 0
+      if let failure = unsafe preflightResult(words[0], 4, words[5]) { return failure }
+      guard unsafe words[2] <= Self.maximumScatterEntries,
+        unsafe context.spanInRange(words[1], words[2] &* 16),
+        unsafe context.spanInRange(words[3], 32),
+        unsafe words[4] & ~3 == 0
       else { return Self.error(1) }
-      return Self.map(context.async(number: number, words: words))
+      return unsafe Self.map(context.async(number: number, words: words))
     case TarwinCall.endpointSetOption:
-      if let failure = preflightResult(words[0], 512, 0) { return failure }
-      guard words[1] <= 21, words[3] <= UInt64(UInt32.max),
-        words[3] == 0 || context.spanInRange(words[2], words[3])
+      if let failure = unsafe preflightResult(words[0], 512, 0) { return failure }
+      guard unsafe words[1] <= 21, unsafe words[3] <= UInt64(UInt32.max),
+        unsafe words[3] == 0 || context.spanInRange(words[2], words[3])
       else { return Self.error(1) }
-      return Self.map(context.state(number: number, words: words))
+      return unsafe Self.map(context.state(number: number, words: words))
     default:
       // endpointGetOption: synchronous; Inspect reads endpoint state.
-      if let failure = preflightResult(words[0], 256, 0) { return failure }
-      guard words[1] <= 21, words[3] <= UInt64(UInt32.max),
-        words[3] == 0 || context.spanInRange(words[2], words[3])
+      if let failure = unsafe preflightResult(words[0], 256, 0) { return failure }
+      guard unsafe words[1] <= 21, unsafe words[3] <= UInt64(UInt32.max),
+        unsafe words[3] == 0 || context.spanInRange(words[2], words[3])
       else { return Self.error(1) }
-      return Self.map(context.state(number: number, words: words))
+      return unsafe Self.map(context.state(number: number, words: words))
     }
   }
 }

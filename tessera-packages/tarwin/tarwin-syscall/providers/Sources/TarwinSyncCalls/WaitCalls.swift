@@ -5,6 +5,7 @@ import TarwinSyscall
 public protocol PinnedWaitWord {
   var physical: WaitAddress { get }
   /// Non-faulting atomic acquire load of the previously validated width.
+  @_semantics("tarwin.context.any")
   func load() -> UInt64?
 }
 
@@ -24,9 +25,11 @@ public protocol WaitQueueContext {
   /// thread; ordinary or dead owners return 0. This deliberately receives the
   /// word value rather than the user-memory accessor: implementations must
   /// never take a second, racier user-word sample while a wait is being armed.
+  @_semantics("tarwin.context.any")
   func liveOwner32(encodedWord: UInt32) -> UInt64
   /// Commit scheduler state, retain/transfer/release frame pins, update PI,
   /// and arm/disarm this ticket's timer. Queues call this with their locks held.
+  @_semantics("tarwin.context.any")
   func change(_ event: AddressChange, deadline: UInt64)
 }
 
@@ -36,6 +39,7 @@ extension WaitQueueContext {
   /// requeue has no expected target word, only the owner encoding carried by
   /// the target at the locked queue decision point. That requeue sample is the
   /// one and only user-word sample used for the owner decision.
+  @_semantics("tarwin.context.any")
   func currentOwner32(of word: Word) -> UInt64 {
     guard let value = word.load(), value <= UInt64(UInt32.max) else { return 0 }
     return liveOwner32(encodedWord: UInt32(value))
@@ -67,8 +71,10 @@ public struct WaitCalls<C: WaitCallContext>: CallProvider {
   private func aligned(_ address: UInt64, _ width: UInt32) -> Bool {
     address != 0 && address % UInt64(width) == 0 && address <= UInt64.max - UInt64(width - 1)
   }
+  // Invariant: The dispatcher's `words` buffer is handed on unchanged; nothing
+  // is read through it here.
   public func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
-    switch SplitWaitCalls(context: context).begin(number: number, words: words) {
+    switch unsafe SplitWaitCalls(context: context).begin(number: number, words: words) {
     case .completed(let result): return result
     case .blocked(let ticket): return waitCallCompletion(context.park(ticket))
     }
@@ -108,21 +114,25 @@ public struct SplitWaitCalls<C: WaitQueueContext> {
   private func aligned(_ address: UInt64, _ width: UInt32) -> Bool {
     address != 0 && address % UInt64(width) == 0 && address <= UInt64.max - UInt64(width - 1)
   }
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it. Buffers are kernel scratch,
+  // sliced only inside the size they were made with; a user address is never
+  // turned into a pointer and goes to the context's fault-recoverable copy.
   public func begin(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> SplitWaitResult {
     guard let arity = argumentCount(for: number) else { return error(10) }
     guard words.count == Int(arity) else { return error(1) }
-    let address = words[0]
+    let address = unsafe words[0]
     let width: UInt32 = number == TarwinCall.syncWait64 ? 8 : 4
     guard aligned(address, width) else { return error(1) }
-    let q = context.waits
+    let q = unsafe context.waits
     switch number {
     case TarwinCall.syncWait32, TarwinCall.syncWait64:
-      let expected = words[1]
-      let deadline = words[2]
+      let expected = unsafe words[1]
+      let deadline = unsafe words[2]
       guard width != 4 || expected <= UInt32.max else { return error(1) }
       let arm = context.withReadable(address, width: width) { word in
         context.critical {
-          q.pointee.arm(
+          unsafe q.pointee.arm(
             slot: context.threadSlot, key: word.physical, width: width, expected: expected,
             deadline: deadline,
             owner: width == 4 ? context.liveOwner32(encodedWord: UInt32(expected)) : 0,
@@ -138,26 +148,26 @@ public struct SplitWaitCalls<C: WaitQueueContext> {
         return .blocked(t)
       }
     case TarwinCall.syncWake:
-      guard let count = UInt32(exactly: words[1]) else { return error(1) }
+      guard let count = unsafe UInt32(exactly: words[1]) else { return error(1) }
       return context.withReadable(address, width: 4) { word in
         guard
           let n = context.critical({
-            q.pointee.wake(
+            unsafe q.pointee.wake(
               word.physical, count: count, change: { context.change($0, deadline: .max) })
           })
         else { return error(1) }
         return .completed(CallResult(first: UInt64(n)))
       } ?? error(1)
     default:
-      let target = words[2]
-      guard aligned(target, 4), let wake = UInt32(exactly: words[1]),
-        let move = UInt32(exactly: words[3])
+      let target = unsafe words[2]
+      guard aligned(target, 4), let wake = unsafe UInt32(exactly: words[1]),
+        let move = unsafe UInt32(exactly: words[3])
       else { return error(1) }
       return context.withReadable(address, width: 4) { source in
         context.withReadable(target, width: 4) { dest in
           guard
             let n = context.critical({
-              q.pointee.requeue(
+              unsafe q.pointee.requeue(
                 from: source.physical, wake: wake, to: dest.physical, move: move,
                 newOwner: { context.currentOwner32(of: dest) },
                 change: { context.change($0, deadline: .max) })

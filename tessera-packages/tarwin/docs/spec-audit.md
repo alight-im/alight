@@ -173,7 +173,9 @@ The goals are measured by section 34.2; see §34.
   and `kcore/tests/check-kernel-profile.sh` holds all of them to the rule.
   `tarwin-arch-aarch64`, `tarwin-arch-x64`, `tarwin-arch-rv64` and
   `tarwin-time` are each held to the same rule by
-  their own `tests/check-kernel-profile.sh`. To do: the other kernel packages are not
+  their own `tests/check-kernel-profile.sh`, as are `tarwin-sync`,
+  `tarwin-object` and `tarwin-syscall` (decisions SY-019, SY-020, OC-003,
+  EX-131). To do: the other kernel packages are not
   yet compiled with strict memory safety, so their unsafe constructs are not
   yet written `unsafe`.
 - §8.1 rule 2: save and restore brackets exist per architecture
@@ -215,6 +217,10 @@ The goals are measured by section 34.2; see §34.
   to 5 the same way, compiled with strict memory safety (decision SY-019).
   `tarwin-object/tests/check-kernel-profile.sh` does the same for
   `TarwinObject` (decision OC-003).
+  `TarwinSyncObjects` is held by the `tarwin-sync` script (decision SY-020),
+  and `tarwin-syscall/tests/check-kernel-profile.sh` holds `TarwinABI`,
+  `TarwinSyscall` and the three provider modules (decision EX-131); its
+  `channel-calls` and `first-entry` packages are not yet run through it.
   To do: the other kernel packages declare no contexts yet and are not yet
   run through the check.
 - §8.1 rule 5 and §8.3 ("The build computes the maximum stack depth of every

@@ -61,12 +61,14 @@ public struct ThreadCreationCalls<C: ThreadCreationContext>: CallProvider {
     CallResult(status: syscallStatus(code, 1))
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard let count = argumentCount(for: number), words.count == Int(count) else {
       return Self.error(argumentCount(for: number) == nil ? 10 : 1)
     }
     if number == TarwinCall.threadStart {
-      switch context.startThread(named: words[0]) {
+      switch unsafe context.startThread(named: words[0]) {
       case .started: return CallResult()
       case .invalidHandle: return Self.error(2)
       case .wrongType: return Self.error(3)
@@ -74,7 +76,7 @@ public struct ThreadCreationCalls<C: ThreadCreationContext>: CallProvider {
       case .badState: return Self.error(23)
       }
     }
-    guard let launch = ThreadLaunch(
+    guard let launch = unsafe ThreadLaunch(
       entry: words[0], argument: words[1], stackBase: words[2], stackSize: words[3],
       threadControlBlock: words[4])
     else { return Self.error(1) }
