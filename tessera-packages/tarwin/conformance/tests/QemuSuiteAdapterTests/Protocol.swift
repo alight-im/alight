@@ -167,3 +167,38 @@ private func hash(_ text: String) -> String {
       == "max,h=true,zicbom=on")
   #expect(qemuSuiteRV64CPU(versionOutput: "", override: "rv64 h=true") == nil)
 }
+
+@Test func firmwarePreambleIsSkippedOnlyWhereFirmwareOwnsTheSerialPortFirst() throws {
+  let id = UUID()
+  let planText = "ipc.channel\ttarwin\t1\n"
+  let definitionsText = "tarwin-conformance-definitions\tv5\t26.11.1\t" + id.uuidString + "\n"
+  let body = transcript(
+    collection: id, arch: "rv64", planHash: hash(planText), definitionsHash: hash(definitionsText),
+    frames: [("ipc.channel", "pass", Data("one".utf8))])
+  var booted = Data("\r\nfirmware banner\r\nboot hart 0\r\n".utf8)
+  booted.append(body)
+
+  // Only an architecture whose firmware prints first may have a preamble,
+  // and what follows it is the same transcript as without one.
+  #expect(qemuSuiteFirmwareOwnsSerialFirst(arch: "rv64"))
+  #expect(!qemuSuiteFirmwareOwnsSerialFirst(arch: "aarch64"))
+  #expect(!qemuSuiteFirmwareOwnsSerialFirst(arch: "x64"))
+  #expect(parseQemuSuiteTranscript(booted) == nil)
+  let parsed = try #require(parseQemuSuiteTranscript(booted, firmwarePreamble: true))
+  #expect(parsed == parseQemuSuiteTranscript(body))
+  #expect(
+    validatedQemuSuiteTranscript(
+      parsed, arch: "rv64", build: "train", collection: id, planKeys: ["ipc.channel"],
+      planSHA256: hash(planText), definitionsSHA256: hash(definitionsText)))
+
+  // The preamble is bounded, must be whole lines, and never excuses output
+  // after the header.
+  var flooded = Data(repeating: 0x2e, count: qemuSuiteMaximumFirmwarePreambleBytes + 1)
+  flooded.append(0x0a)
+  flooded.append(body)
+  #expect(parseQemuSuiteTranscript(flooded, firmwarePreamble: true) == nil)
+  var joined = Data("banner without a line end ".utf8)
+  joined.append(body)
+  #expect(parseQemuSuiteTranscript(joined, firmwarePreamble: true) == nil)
+  #expect(parseQemuSuiteTranscript(body + Data("trailing\n".utf8), firmwarePreamble: true) == nil)
+}
