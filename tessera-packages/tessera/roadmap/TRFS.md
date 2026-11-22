@@ -2,8 +2,9 @@
 
 This is a new native format, not an interpretation of btrfs, FAT or an earlier
 TRFS format. It fixes the storage contract for Tarwin §§6.4–6.5, 13.3, 20.3–5,
-24.3, 25.7 and 29. The first implementation favors a small, auditable recovery
-algorithm over metadata throughput. Numeric fields are unsigned little-endian;
+24.3, 25.7 and 29. Recovery stays a small, auditable algorithm: the record
+chain is the history, and an index beside it answers lookups without walking
+that history. Numeric fields are unsigned little-endian;
 unassigned fields are zero. No native structs are serialized.
 
 ## Storage, keys and trust
@@ -13,7 +14,8 @@ below are bytes within a sector. Hash means SHA-256 of the exact plaintext
 bytes; byte strings, including hashes, retain byte order. A reference is an
 8-byte partition-relative sector index followed by the 32-byte hash. The empty
 reference is forty zeros. Every nonempty record or data reference points strictly
-backward (sector ≥2); no circular chains. Reject unexpected versions, out of
+backward (sector ≥2); no circular chains. A reference between index nodes is
+bounded by the node levels instead (see Index). Reject unexpected versions, out of
 bounds or forward references and malformed records. A failed authenticated
 read cannot supply even a prefix of a user page.
 
@@ -84,7 +86,8 @@ A metadata record is one sector:
 |32, 72|40 bytes each|previous metadata, data blob|
 |112, 113, 114|u8 each|tag, subtype, name length|
 |115…127|zero|reserved|
-|128…4095|bytes|name followed by zeros|
+|128…4055|bytes|name followed by zeros|
+|4056|40 bytes|index reference: empty, or the root node of the index of this record's state|
 
 The newest matching record in the selected head chain wins. Walking the chain
 uses a fixed scratch page and no recursion. Object 0 is invalid. File and
@@ -129,6 +132,74 @@ immutable snapshot throughout lookup; start each expansion in the containing
 directory, never walk above the original Node, bound the expanded path to
 4096 bytes and follow at most 40 links. Corruption is not a missing target.
 
+## Index
+
+Walking the chain costs the whole history, so a writer keeps an index: a
+search tree of the live state at one record. The index reference of a record
+names the root node of the tree that describes the chain ending at that
+record, and it points strictly backward. A head whose record carries an index
+is answered from the index; a head whose record carries none is answered by
+walking its chain, and a writer continuing such a head writes records without
+an index, so a chain volume stays one. An empty head has an empty index: the
+first transaction on a blank volume starts one. A transaction's last record
+carries the index; its earlier records carry the empty reference. The root
+digest covers the record and therefore its index.
+
+The index holds exactly what the chain answers, and a writer MUST keep the
+two equal: for every key, the entry is the newest matching record that no
+whiteout or truncate barrier suppresses. A checker verifies an index by
+replaying the chain.
+
+An index node is one sector:
+
+| Offset | Type | Meaning |
+|---:|---|---|
+|0|8 bytes|`54 52 46 58 00 00 01 00`|
+|8|u8|level: 0 = leaf, at most 15|
+|9|zero|reserved|
+|10|u16|entry count|
+|12|u16|leaf: bytes of entries; internal node: zero|
+|14…31|zero|reserved|
+|32…|entries|in strictly increasing order, followed by zeros|
+
+Entries order by object, then tag, then key, each unsigned. An internal node
+has 1…63 entries of 64 bytes: object (u64 at 0), key (u64 at 8), tag (u8 at
+16), zeros at 17…23 and a child reference at 24. A child is exactly one level
+lower. The first entry's object, key and tag are zero; every other entry's
+are the smallest that its child may hold, and each child holds only entries
+from its own up to the next entry's. A node that breaks its parents' bounds
+is malformed.
+
+A leaf entry is object (u64 at 0), key (u64 at 8), tag (u8 at 16), subtype
+(u8 at 17), name length (u8 at 18), zeros at 19…23, value (u64 at 24) and a
+payload at 32. A leaf holds at most 4064 bytes of entries.
+
+| Tag | Leaf entry |
+|---:|---|
+|1|Name in directory `object`. Value = child inode ID, subtype = the child's inode subtype, payload = the name padded with zeros to a multiple of 8 bytes. The key is the first 8 bytes of the name's SHA-256 as a little-endian u64; when another name of the directory holds that key, the name takes the next key (wrapping) that is free. A removed name leaves no entry, except that it stays as a gap marker (value, subtype and name length zero, no payload) while the following key is in use; a new name may take a marker's key. Lookup walks from the name's key until it finds the name or a missing key.|
+|2|Inode of `object`; key zero; subtype as in the record. File: value = byte length, 40 zero payload bytes. Link: value = target length, payload = the target reference. Directory: value zero, payload = parent directory ID (u64), key of its name there (u64) and 24 zeros; both are zero once the directory has no name. Directory 1 has no entry.|
+|3|Page `key` of file `object`; subtype, name length and value zero; payload = the data reference.|
+
+Removing a name removes its entry; a truncate barrier removes the file's page
+entries at or above its key; a clone removes the destination's page entries
+and adds one per live source page. Inode and page entries of an object stay
+after its last name is removed, as its records do. Enumeration reads a
+directory's tag 1 entries, which are adjacent and carry the child's kind; its
+order is the key order and carries no meaning. A directory's parent comes
+from its inode entry, so the cycle check of a directory move and a recursive
+removal walk the tree and not the chain.
+
+Nodes are copy-on-write. A node that a committed anchor can reach is never
+written again. A node written by the transaction in progress is in no
+snapshot, and the transaction may rewrite it in place before its flush;
+sectors a failed transaction wrote stay unreachable and the next transaction
+writes over them. Because a rewritten node keeps its sector, a reference
+between index nodes may point forward; the levels bound every descent, and a
+hash-checked tree cannot form a cycle. Readers verify each node's hash,
+shape, order and bounds before using it, and treat a failure as damage,
+never as absence. Readers that do not understand the index reference must
+reject a record that carries one.
+
 ## Snapshots, clone and pager
 
 A snapshot is an immutable head reference scoped to the volume. Holding it
@@ -137,8 +208,10 @@ snapshot publishes its head in a **new** anchor, keeping the current high-water
 mark. Old readers continue to see their original contents. Slot-specific boot
 sets retain their root digests; disk images and updates can branch by reference.
 V1 does not recycle committed sectors; at capacity return an error, not a
-destructive overwrite. Reclamation, indexed lookups and compaction are future
-compatible optimizations only if all retained roots remain readable.
+destructive overwrite. Reclamation and compaction are future compatible
+optimizations only if all retained roots remain readable. Every retained
+root keeps its own index: index nodes are shared between roots and never
+changed.
 
 VM mapping uses the kernel's existing shared file pager, keyed by snapshot
 file object and byte offset. A 4 or 16 KiB mapping is filled from one or four
@@ -153,7 +226,11 @@ Other filesystems use the A.5 server ring, not this disk format.
 
 Tests must include malformed geometry and refs, a pinned system hash, page
 corruption, sparse EOF, isolation of old roots after a branch and power loss
-on either side of both flushes. Recovery is a storage-protocol result, not a
+on either side of both flushes. For the index they must include equality of
+index and chain answers under random operations, colliding name keys, splits
+and range removals across levels, a damaged node, power loss during a
+transaction that rewrites its own nodes, chain volumes without an index, and
+a benchmark showing that reads do not grow with history. Recovery is a storage-protocol result, not a
 claim about real media, a booted kernel, controller keyslots,
 concurrent multiwriter operation or §34 performance. The q35 storage test
 extends the verified head into a software TPM's SHA-256 PCR 11, checks the

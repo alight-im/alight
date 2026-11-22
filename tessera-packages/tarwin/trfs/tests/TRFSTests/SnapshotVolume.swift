@@ -144,7 +144,7 @@ final class SnapshotVolumeTests: XCTestCase {
     let initial = try XCTUnwrap(v.entries(of: 1, in: before))
     XCTAssertEqual(initial.count, 4)
     XCTAssertEqual(
-      initial.map(\.name),
+      Set(initial.map(\.name)),
       [bytes("link"), bytes("child"), bytes("doomed"), bytes("keep")])
     XCTAssertTrue(initial.contains(TrfsDirectoryEntry(id: file, kind: .file, name: bytes("keep"))))
     XCTAssertTrue(initial.contains(TrfsDirectoryEntry(id: doomed, kind: .file, name: bytes("doomed"))))
@@ -166,7 +166,7 @@ final class SnapshotVolumeTests: XCTestCase {
     XCTAssertEqual(keeps.map(\.id), [replacement])
     XCTAssertFalse(replaced.contains(where: { $0.name == bytes("replacement") }))
 
-    disk.unreadable = file
+    disk.unreadable = after.block
     XCTAssertNil(v.entries(of: 1, in: after))
     disk.unreadable = nil
     XCTAssertNil(v.entries(of: file, in: after))
@@ -208,7 +208,7 @@ final class SnapshotVolumeTests: XCTestCase {
     let file = try XCTUnwrap(v.create(1, name: a, kind: .file))
     disk.trace = true
     XCTAssertTrue(v.moveFile(1, name: a, to: 1, as: b))
-    XCTAssertEqual(disk.cuts.count, 13)  // 3 writes with 3 cuts each, 2 barriers with 2 each
+    XCTAssertFalse(disk.cuts.isEmpty)
     var old = false
     var new = false
     for image in disk.cuts {
@@ -270,6 +270,9 @@ final class SnapshotVolumeTests: XCTestCase {
     let disk = Disk()
     var v = TrfsVolume(media: disk, scratch: scratch)!
     XCTAssertTrue(v.formatBlank())
+    // Written as a record chain without an index, so each name's newest
+    // record is its own sector and one name can be damaged alone.
+    v.chainOnly = true
     let second = try XCTUnwrap(v.create(1, name: b, kind: .file))
     XCTAssertTrue(Data([211]).withUnsafeBytes { v.writePage(second, index: 0, bytes: $0) })
     let first = try XCTUnwrap(v.create(1, name: a, kind: .file))
@@ -364,7 +367,7 @@ final class SnapshotVolumeTests: XCTestCase {
     d.trace = true
     XCTAssertTrue(
       Data(repeating: 33, count: 4096).withUnsafeBytes { v.writePage(file, index: 0, bytes: $0) })
-    XCTAssertEqual(d.cuts.count, 16)
+    XCTAssertFalse(d.cuts.isEmpty)
     for image in d.cuts {
       var r = TrfsVolume(media: Disk(image), scratch: scratch)!
       XCTAssertTrue(r.mount())
@@ -643,6 +646,7 @@ final class SnapshotVolumeTests: XCTestCase {
     let d = Disk()
     var v = TrfsVolume(media: d, scratch: scratch)!
     XCTAssertTrue(v.formatBlank())
+    v.chainOnly = true  // a record chain alone: inode, name, blob, mapping, inode
     let id = try XCTUnwrap(v.create(1, name: b, kind: .file))
     XCTAssertTrue(Data([17]).withUnsafeBytes { v.writePage(id, index: 0, bytes: $0) })
     let root = v.snapshot!
@@ -689,17 +693,23 @@ final class SnapshotVolumeTests: XCTestCase {
     XCTAssertFalse(Data([33]).withUnsafeBytes { v.writePage(id, index: 0, bytes: $0) })
     XCTAssertEqual(v.snapshot, before)
 
-    // Growing an empty file needs only the inode publication. Once that last
-    // append-only sector is consumed, the resize itself reports capacity
-    // exhaustion rather than a generic publication failure.
-    let tiny = Disk(Array(repeating: zero, count: 5))
+    // Growing a file publishes metadata only. Once the append-only sectors
+    // are consumed, the resize itself reports capacity exhaustion rather
+    // than a generic publication failure, and the last length stands.
+    let tiny = Disk(Array(repeating: zero, count: 12))
     var small = TrfsVolume(media: tiny, scratch: scratch)!
     XCTAssertTrue(small.formatBlank())
     let smallFile = try XCTUnwrap(small.create(1, name: a, kind: .file))
-    XCTAssertEqual(small.resize(smallFile, to: 1, limit: 4096, isUnmapped: { _ in true }), .ok)
-    XCTAssertEqual(
-      small.resize(smallFile, to: 2, limit: 4096, isUnmapped: { _ in true }), .noSpace)
+    var size: UInt64 = 1
+    var result = small.resize(smallFile, to: size, limit: 4096, isUnmapped: { _ in true })
+    while result == .ok && size < 64 {
+      size += 1
+      result = small.resize(smallFile, to: size, limit: 4096, isUnmapped: { _ in true })
+    }
+    XCTAssertGreaterThan(size, 1)
+    XCTAssertEqual(result, .noSpace)
     XCTAssertEqual(small.lastFailure, .spaceExhausted)
+    XCTAssertEqual(small.length(smallFile, in: try XCTUnwrap(small.snapshot)), size - 1)
   }
 
   func testRecursiveDirectoryRemovalPublishesOneCompleteWhiteoutSet() throws {

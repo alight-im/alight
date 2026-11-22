@@ -44,9 +44,9 @@ terms listed in the entry.
 
 - §1.4 rule 1 (Swift only, Embedded Swift, strict concurrency): the kernel
   packages are Swift; the freestanding gate is
-  `conformance/check-embedded.sh`. Gap: coverage.md records that
-  `TarwinDevice`, `TarwinNet` and `TRFS` fail the no-allocation embedded gate
-  on all three targets.
+  `conformance/check-embedded.sh`. Gap: `Tarboot`, `TarwinDevice` and
+  `TarwinNet` fail the no-allocation embedded gate; `TRFS` and `TRFSBlock`
+  pass it.
 - §1.4 rule 3 ("A section is implemented when its conformance tests (section
   34) pass on aarch64, x64 and rv64"): not met by any section.
 - §1.4 rule 5 (choices recorded in Appendix B format): met,
@@ -508,6 +508,9 @@ The goals are measured by section 34.2; see §34.
   write, `trfs/Sources/TRFSBlock/BlockChannel.swift`,
   `trfs/tests/TRFSBlockTests/BlockVolume.swift`. §20.4: `trfs/Sources/TRFS/ScopedLookup.swift:17`,
   `NodeCapabilities.swift:427`.
+- TRFS.md index: `trfs/Sources/TRFS/SnapshotIndex.swift`, held equal to the
+  record chain in `trfs/tests/TRFSTests/SnapshotIndex.swift`; sector reads
+  per operation in `trfs/tests/TRFSTests/IndexScaleBenchmarks.swift`.
 - §20.5: wire operations, including extended attributes,
   `trfs/Sources/TarwinFsWire/Record.swift:6`, `:22`.
 - Gap: TRFS's write path (`trfs/Sources/TRFS/MountedWrite.swift`) is small
