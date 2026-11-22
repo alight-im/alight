@@ -10,6 +10,7 @@ import TarwinTime
 /// time; programming now+remaining would fire after the deadline. Delivery
 /// must still retest the consumed CPU clock, and the owner must recompute
 /// this conversion after every scheduling transition.
+@_semantics("tarwin.context.any")
 public func monotonicCheckpointForCPUAccounting(
   now: UInt64, consumedCPU: UInt64, checkpoint: UInt64, concurrentConsumers: UInt64 = 1
 ) -> UInt64? {
@@ -32,6 +33,7 @@ public func monotonicCheckpointForCPUAccounting(
 /// on another thread transition that may never come. Missing consumption
 /// evidence or an unrepresentable conversion is unavailable rather than
 /// dropped.
+@_semantics("tarwin.context.any")
 public func combinedWakeProgramming(
   schedulerSliceEnd: UInt64?, timerWake: TimerWakePlan, at time: SystemTime,
   cpuTimeConsumed: UInt64?, cpuAccountingCheckpoint: UInt64?, concurrentCPUTimeConsumers: UInt64 = 1
@@ -54,6 +56,7 @@ public func combinedWakeProgramming(
 /// ProcessCpu form of the composition above. The accounting snapshot must
 /// come from one serialized scan so the consumed clock and consumer count
 /// cannot describe different scheduling instants.
+@_semantics("tarwin.context.any")
 public func combinedWakeProgramming(
   schedulerSliceEnd: UInt64?, timerWake: TimerWakePlan, at time: SystemTime,
   processCPUAccounting: ProcessCPUAccountingSample?, cpuAccountingCheckpoint: UInt64?

@@ -3,6 +3,7 @@
 /// chained indexes independent of that allocation pattern without exposing a
 /// caller-controllable hash key or adding allocation.
 @inline(__always)
+@_semantics("tarwin.context.any")
 func mixedKernelThreadID(_ id: UInt64) -> UInt64 {
   var x = id
   x ^= x >> 33
@@ -18,12 +19,14 @@ func mixedKernelThreadID(_ id: UInt64) -> UInt64 {
 /// `high < divisor`, so the quotient fits in UInt64. Freestanding Tarwin
 /// images have no libcompiler-rt `__udivti3`; base-2^32 long division keeps
 /// every machine operation inside a single UInt64.
+@_semantics("tarwin.context.any")
 func divideFullWidthBySmall(
   high: UInt64, low: UInt64, divisor: UInt64
 ) -> (quotient: UInt64, remainder: UInt64) {
   precondition(divisor != 0 && divisor <= 0xffff_ffff && high < divisor)
   var remainder: UInt64 = 0
   var quotient: UInt64 = 0
+  @_semantics("tarwin.context.any")
   func step(_ limb: UInt64) {
     let dividend = (remainder << 32) | limb
     let digit = dividend / divisor
@@ -44,6 +47,7 @@ func divideFullWidthBySmall(
 /// retain decimal long division: repeated addition avoids overflowing
 /// `remainder * 10` at the full UInt64 time domain and never calls a widening
 /// division runtime.
+@_semantics("tarwin.context.any")
 func fractionPpb(
   numerator: UInt64, denominator: UInt64, roundingUp: Bool
 ) -> UInt64 {
@@ -76,6 +80,7 @@ func fractionPpb(
 
 /// Add one UInt64 limb to a 128-bit accumulator. Failure changes nothing.
 @inline(__always)
+@_semantics("tarwin.context.any")
 func addUInt64ToFullWidth(
   high: inout UInt64, low: inout UInt64, value: UInt64
 ) -> Bool {
@@ -87,6 +92,7 @@ func addUInt64ToFullWidth(
 }
 
 @inline(__always)
+@_semantics("tarwin.context.any")
 func compareFullWidth(
   _ leftHigh: UInt64, _ leftLow: UInt64,
   _ rightHigh: UInt64, _ rightLow: UInt64
@@ -100,6 +106,7 @@ func compareFullWidth(
 /// beyond 128 bits. The factor is bounded by the ppb scale (below 2^30), so
 /// splitting the wide input at its 64-bit limb boundary is exact.
 @inline(__always)
+@_semantics("tarwin.context.any")
 func multiplyFullWidth128BySmall(
   high: UInt64, low: UInt64, factor: UInt64
 ) -> (high: UInt64, low: UInt64, overflow: Bool) {
@@ -118,6 +125,7 @@ func multiplyFullWidth128BySmall(
 /// The quotient needs only 30 bits, so binary search with exact 128-bit
 /// products is bounded, allocation-free and requires no compiler-runtime
 /// 128-bit division in a freestanding image.
+@_semantics("tarwin.context.any")
 func utilizationPpbFullWidth(
   numeratorHigh: UInt64, numeratorLow: UInt64,
   denominatorHigh: UInt64, denominatorLow: UInt64

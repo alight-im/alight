@@ -8,8 +8,10 @@
 public protocol SchedulerMachine {
   /// Save the complete machine context of a thread that was dispatched on
   /// this CPU. The thread is never destroyed by this call.
+  @_semantics("tarwin.context.any")
   mutating func save(thread: UInt64)
   /// Restore the complete machine context of a thread selected for this CPU.
+  @_semantics("tarwin.context.any")
   mutating func restore(thread: UInt64)
   /// Save the live FP/vector state into one zero-based per-CPU nesting frame
   /// for a @KernelFloatingPoint bracket. Implementations own at least
@@ -18,19 +20,23 @@ public protocol SchedulerMachine {
   /// a frame before saving and releases it only after restoring, so an
   /// interrupting bracket can never overwrite a partially copied frame.
   /// Thread zero is the idle context.
+  @_semantics("tarwin.context.any")
   mutating func saveUserFPForKernel(thread: UInt64, depth: Int)
   /// Restore the exact state previously saved in the same zero-based lane
   /// frame. The scheduler passes frames in strict LIFO order; at depth zero
   /// this is the user state that must be live before any user execution or
   /// machine-frame switch.
+  @_semantics("tarwin.context.any")
   mutating func restoreUserFPForKernel(thread: UInt64, depth: Int)
   /// Enter the architecture's idle context. No user frame is loaded for the
   /// idle context and no user frame is saved into it.
+  @_semantics("tarwin.context.any")
   mutating func enterIdle()
   /// Enter idle in the platform state selected by the scheduler's idle
   /// governor. `nil` means no governor-selected state is available; the
   /// architecture uses its shallowest compatible wait. Implementations that
   /// predate idle-state selection use the default forwarding implementation.
+  @_semantics("tarwin.context.any")
   mutating func enterIdle(state: Int?)
   /// Close the outgoing thread's CPU-time accounting run immediately before
   /// its machine frame is saved. `executing` is the architectural thread whose
@@ -39,22 +45,27 @@ public protocol SchedulerMachine {
   /// while executing a donated server context. This hook is part of the
   /// machine switch, not a later observer notification: implementations must
   /// forward it to the CPU-time owner at this exact boundary.
+  @_semantics("tarwin.context.any")
   mutating func endCPUAccounting(executing: UInt64, charging: UInt64)
   /// Open the incoming thread's CPU-time accounting run immediately after its
   /// machine frame is restored, using the same executing/charging distinction
   /// as the matching end hook. Idle enters no accounting run.
+  @_semantics("tarwin.context.any")
   mutating func beginCPUAccounting(executing: UInt64, charging: UInt64)
   /// Observe one committed scheduler event (sections 27.3 and 28.2). Called
   /// on the owning CPU under the run-queue serialization, after the queue
   /// state changed; implementations forward to the CPU's trace ring and to
   /// attached scheduler probes and must not re-enter the scheduler. The
   /// default observes nothing.
+  @_semantics("tarwin.context.any")
   mutating func schedulerEvent(_ event: SchedulerEvent)
 }
 
 extension SchedulerMachine {
+  @_semantics("tarwin.context.any")
   public mutating func schedulerEvent(_ event: SchedulerEvent) {}
 
+  @_semantics("tarwin.context.any")
   public mutating func enterIdle(state: Int?) {
     enterIdle()
   }
@@ -89,6 +100,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   private var kernelFPThread = UInt64(0)
   private var kernelFPDeferredDispatch = false
 
+  @_semantics("tarwin.context.any")
   public init(now: UInt64, identity: UInt64, machine: Machine) {
     cpu = BootstrapCPU(now: now, identity: identity)
     self.machine = machine
@@ -97,11 +109,15 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// A heart whose run queue extends into caller-pinned storage, one more
   /// resident thread per element. The storage stays exclusively owned by
   /// this heart for its whole lifetime.
+  // Invariant: Passes the storage to `BootstrapCPU`. The caller of this
+  // `@unsafe` initializer vouches that it is pinned and exclusively this
+  // queue's for its lifetime.
+  @_semantics("tarwin.context.any")
   @unsafe public init?(
     now: UInt64, identity: UInt64, machine: consuming Machine,
     extending storage: UnsafeMutableBufferPointer<SchedulerQueueSlot>
   ) {
-    guard let queue = BootstrapCPU(now: now, identity: identity, extending: storage) else {
+    guard let queue = unsafe BootstrapCPU(now: now, identity: identity, extending: storage) else {
       return nil
     }
     cpu = queue
@@ -109,8 +125,10 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   }
 
   /// Resident-thread capacity of this heart's run queue.
+  @_semantics("tarwin.context.any")
   public var capacity: Int { cpu.capacity }
 
+  @_semantics("tarwin.context.any")
   public var running: UInt64 {
     mutating get { cpu.running }
   }
@@ -118,18 +136,21 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// Effective class of the scheduling context currently executing on this
   /// CPU. Frequency composition uses only running contexts; resident sleepers
   /// must not raise the cluster's QoS boost before they win a wake dispatch.
+  @_semantics("tarwin.context.any")
   public mutating func runningEffectiveClass(now: UInt64) -> UInt8? {
     cpu.runningEffectiveClass(now: now)
   }
 
   /// Instantaneous runnable count for SMP load ordering. This is a balancing
   /// tiebreak, not a utilization estimate.
+  @_semantics("tarwin.context.any")
   public var runnableLoad: UInt32 {
     mutating get { cpu.runnableLoad }
   }
 
   /// Observational thread residence used by the SMP composition to find the
   /// queue that currently owns a sleeping or suspended thread.
+  @_semantics("tarwin.context.any")
   public mutating func residence(of id: UInt64) -> SchedulerThreadResidence {
     cpu.residence(of: id)
   }
@@ -137,16 +158,19 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// Visit every occupied thread slot once for SMP observations that must
   /// scan one CPU without probing every possible member individually. The
   /// closure does not outlive the queue lock and is not a mutable snapshot.
+  @_semantics("tarwin.context.any")
   public func forEachOccupiedSlot(_ body: (UInt64) -> Void) {
     cpu.forEachOccupiedSlot(body)
   }
 
   /// Observational resident-class mix used by the idle governor. The closure
   /// does not outlive the queue lock and is not a mutable snapshot.
+  @_semantics("tarwin.context.any")
   public mutating func forEachResidentClass(_ body: (UInt8) -> Void) {
     cpu.forEachResidentClass(body)
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func forEachResidentEffectiveClass(_ body: (UInt8) -> Void) {
     cpu.forEachResidentEffectiveClass(body)
   }
@@ -154,6 +178,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// Arm the governor-selected platform idle state for the next machine
   /// switch. The value is consumed even when that switch does not enter idle,
   /// so callers arm it only immediately before the transition they govern.
+  @_semantics("tarwin.context.any")
   public mutating func armIdleState(_ state: Int?) {
     pendingIdleState = state
   }
@@ -162,11 +187,13 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// cover ordinary nested kernel uses plus the bounded interrupt levels that
   /// can interrupt them while keeping every per-CPU architecture frame small
   /// and fixed. Depth is per heart, and therefore per hardware CPU lane.
+  @_semantics("tarwin.context.any")
   public static var maximumKernelFloatingPointDepth: Int { 8 }
 
   /// Active kernel-FP bracket depth on this CPU lane. Diagnostics and the
   /// user-return path can use a nonzero value as proof that user FP state is
   /// not live and user execution must not resume yet.
+  @_semantics("tarwin.context.any")
   public var kernelFloatingPointDepth: Int { kernelFPDepth }
 
   /// Enter a strictly paired kernel-FP bracket. The depth is claimed before
@@ -180,6 +207,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// that themselves block, retire or donate a thread fail closed rather than
   /// moving queue accounting away from the machine thread still executing here.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func enterKernelFloatingPoint() -> Bool {
     guard kernelFPDepth < Self.maximumKernelFloatingPointDepth else { return false }
     let thread = running
@@ -202,6 +230,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// safe preemption point. Nil means an unpaired or cross-thread exit; the
   /// bracket state is unchanged and the caller must treat it as a kernel bug.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func leaveKernelFloatingPoint(now: UInt64) -> SchedulerKernelFloatingPointExit? {
     guard kernelFPDepth != 0, kernelFPThread == running else { return nil }
     let frame = kernelFPDepth - 1
@@ -214,25 +243,33 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     return .completed(dispatch(now: now))
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func steady() -> SchedulerSwitch {
     let current = cpu.running
     return current == 0 ? .remainedIdle : .unchanged(thread: current)
   }
 
   /// Whether this CPU is a hardware thread of an isolated core (§25.8).
+  @_semantics("tarwin.context.any")
   public var enforcesCoreIsolation: Bool { cpu.enforcesCoreIsolation }
 
   /// Whether `attachIsolatedCore` would accept this queue on a free lane:
   /// it is idle, belongs to no core and is outside any kernel
   /// floating-point bracket.
+  @_semantics("tarwin.context.any")
   public var canAttachIsolatedCore: Bool {
     kernelFPDepth == 0 && cpu.canAttachIsolatedCore
   }
 
   /// Undo `attachIsolatedCore` on a queue that has stayed idle since.
+  @_semantics("tarwin.context.any")
   mutating func detachIsolatedCore() { cpu.detachIsolatedCore() }
 
   /// Join an isolated core as hardware thread `lane` while idle.
+  // Invariant: Passes the core to the queue. The caller of this `@unsafe`
+  // function vouches that the core outlives the heart and is serialized with
+  // it.
+  @_semantics("tarwin.context.any")
   @unsafe public mutating func attachIsolatedCore(
     _ core: UnsafeMutablePointer<SchedulerIsolatedCore>, lane: Int
   ) -> Bool {
@@ -242,16 +279,20 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
 
   /// Record the job of a resident thread that is not runnable.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func assignJob(_ id: UInt64, job: UInt64) -> Bool {
     cpu.assignJob(id, job: job)
   }
 
   /// Job recorded for a resident thread.
+  @_semantics("tarwin.context.any")
   public mutating func job(of id: UInt64) -> UInt64? { cpu.job(of: id) }
 
   /// Stable identity of the CPU this heart schedules.
+  @_semantics("tarwin.context.any")
   public var cpuIdentity: UInt64 { cpu.identity }
 
+  @_semantics("tarwin.context.any")
   private mutating func performSwitch(
     from old: UInt64, charging oldCharging: UInt64, to next: UInt64, at now: UInt64
   ) -> SchedulerSwitch {
@@ -280,6 +321,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// Run the selection discipline and carry out the resulting machine switch.
   /// Yield and slice-expiry semantics are exactly those of BootstrapCPU.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func dispatch(now: UInt64, yield: Bool = false) -> SchedulerSwitch {
     // Defer before EEVDF selection changes the active accounting subject. The
     // machine still executes the bracket owner, so charging must continue to
@@ -298,6 +340,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// thread whose effective class exhausted or lost its cap is switched out
   /// under the same accounting-save-restore ordering as every other switch.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func applyThermalThrottlePolicy(
     _ policy: ThermalThrottlePolicy?, now: UInt64
   ) -> SchedulerSwitch? {
@@ -314,6 +357,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// committed the stop; the heart then performs the machine switch instead
   /// of letting the thread execute one more user instruction.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func stopAtUserReturn(_ id: UInt64, now: UInt64) -> SchedulerSwitch? {
     guard cpu.setStoppedAtUserReturn(id, stopped: true, now: now) else { return nil }
     return dispatch(now: now)
@@ -323,6 +367,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// thawed, then redispatch. Releasing never clears a genuine wait state;
   /// it only removes the independent scheduler veto.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func releaseFromUserReturnStop(_ id: UInt64, now: UInt64) -> SchedulerSwitch? {
     guard cpu.setStoppedAtUserReturn(id, stopped: false, now: now) else { return nil }
     return dispatch(now: now)
@@ -330,12 +375,14 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
 
   /// Observational stop state used by the job-freeze composition when it
   /// migrates or tears down a thread.
+  @_semantics("tarwin.context.any")
   public mutating func isStoppedAtUserReturn(_ id: UInt64) -> Bool? {
     cpu.isStoppedAtUserReturn(id)
   }
 
   /// Observational realtime reservation used by SMP admission composition
   /// before replacement or teardown. Zero means no deadline reservation.
+  @_semantics("tarwin.context.any")
   public mutating func realtimeReservationPpb(of id: UInt64) -> UInt64? {
     cpu.realtimeReservationPpb(of: id)
   }
@@ -343,11 +390,13 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// Create a suspended thread in the run queue. It cannot dispatch until
   /// wake; creation itself therefore never causes a machine switch.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func create(id: UInt64, qos: UInt8, priority: Int = 0, slice: UInt64 = 3_000_000) -> Bool {
     cpu.create(id: id, qos: qos, priority: priority, slice: slice)
   }
 
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func createDeadline(
     id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64,
     priority: Int = 0, slice: UInt64 = 3_000_000,
@@ -363,6 +412,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// Wake a thread and redispatch. If the woken thread does not win the
   /// selection, the machine state remains with the incumbent.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func wake(_ id: UInt64, now: UInt64) -> SchedulerSwitch? {
     guard cpu.wake(id, now: now) else { return nil }
     machine.schedulerEvent(.wakeUp(cpu: cpu.identity, thread: id, at: now))
@@ -372,6 +422,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// Block the running thread and redispatch. The outgoing frame is saved
   /// once, after the queue has accounted its execution.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func blockRunning(now: UInt64) -> SchedulerSwitch? {
     guard kernelFPDepth == 0 else { return nil }
     let old = cpu.running
@@ -384,6 +435,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// Block a specific runnable thread. If it was not the incumbent, the queue
   /// state changes without a machine switch; blocking the incumbent dispatches.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func block(_ id: UInt64, now: UInt64) -> SchedulerSwitch? {
     guard kernelFPDepth == 0 else { return nil }
     let old = cpu.running
@@ -398,6 +450,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// queue slot before the machine switch; the architecture still receives a
   /// final save so the owning object can drop the frame at its own safe point.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func remove(_ id: UInt64, now: UInt64) -> SchedulerSwitch? {
     guard kernelFPDepth == 0 else { return nil }
     let old = cpu.running
@@ -411,6 +464,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
 
   /// First donor-side ready thread in dispatcher order, or nil when no
   /// quiesced runnable work can migrate.
+  @_semantics("tarwin.context.any")
   public mutating func readyMigrationCandidate(now: UInt64) -> UInt64? {
     cpu.readyMigrationCandidate(now: now)
   }
@@ -419,6 +473,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// keeps returning true. False stops the visit; false as the returned value
   /// means a candidate's migration snapshot invariant failed.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func forEachReadyMigrationCandidate(
     now: UInt64, _ body: (UInt64, BootstrapCPU.Migration) -> Bool
   ) -> Bool {
@@ -428,10 +483,12 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// Capture a quiesced thread for migration to another CPU. The migration
   /// itself carries no machine frame; the architecture remains the owner of
   /// frame lifetime and must move or recreate it under its own locks.
+  @_semantics("tarwin.context.any")
   public mutating func migrationSnapshot(_ id: UInt64, now: UInt64) -> BootstrapCPU.Migration? {
     cpu.migrationSnapshot(id, now: now)
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func canImportMigration(
     _ migration: BootstrapCPU.Migration, now: UInt64,
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
@@ -445,6 +502,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// Remove exactly the preflighted source queue state. A ready migration is
   /// not running on this CPU, so removal itself never switches the machine.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func exportMigration(_ migration: BootstrapCPU.Migration, now: UInt64) -> Bool {
     cpu.exportMigration(migration, now: now)
   }
@@ -455,6 +513,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// preflighted before source export. If a later import unexpectedly fails,
   /// the same snapshot is reimported into the donor before reporting failure.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func pullReadyMigration(
     from source: inout SchedulerHeart, now: UInt64,
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
@@ -485,6 +544,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// cannot hold the reservation nothing migrates and neither the source
   /// queue nor the ledger changes.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func pullReadyMigration(
     from source: inout SchedulerHeart, now: UInt64,
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
@@ -522,6 +582,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// destination machine switch follows the same accounting-then-save-then-
   /// restore order as every other scheduler transition.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func importMigration(
     _ migration: BootstrapCPU.Migration, now: UInt64,
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
@@ -542,6 +603,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   }
 
   /// Park the running receiver and switch to the next runnable thread.
+  @_semantics("tarwin.context.any")
   public mutating func waitForService(
     _ service: UInt64, now: UInt64
   ) -> (receiver: BootstrapCPU.Receiver, transition: SchedulerSwitch)? {
@@ -555,6 +617,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
 
   /// Withdraw a pending receive and schedule the newly runnable thread.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func withdraw(
     _ receiver: BootstrapCPU.Receiver, now: UInt64
   ) -> SchedulerSwitch? {
@@ -564,6 +627,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
 
   /// Publish a synchronous call and directly switch to its waiting receiver.
   /// The caller's scheduling context remains responsible for service time.
+  @_semantics("tarwin.context.any")
   public mutating func call(
     _ service: UInt64, waiting receiver: BootstrapCPU.Receiver, now: UInt64,
     deliver: () -> Bool
@@ -583,6 +647,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
 
   /// Deliver a reply and return directly to the caller's saved context.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func reply(
     _ loan: BootstrapCPU.Donation, now: UInt64, deliver: () -> Bool
   ) -> Bool {
@@ -599,6 +664,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
 
   /// Revoke a loan; a blocked receiver returns the now-runnable caller.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func revoke(_ loan: BootstrapCPU.Donation, now: UInt64) -> Bool {
     guard kernelFPDepth == 0 else { return false }
     let old = cpu.running
@@ -610,6 +676,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   }
 
   /// Apply an inherited class and immediately reconsider the running thread.
+  @_semantics("tarwin.context.any")
   public mutating func propagateQoS(_ id: UInt64, to inherited: UInt8?, now: UInt64) -> Bool {
     guard cpu.propagateQoS(id, to: inherited, now: now) else { return false }
     _ = dispatch(now: now)
@@ -617,6 +684,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   }
 
   /// Zero-execution origin for the first cluster frequency window.
+  @_semantics("tarwin.context.any")
   public func initialUtilizationSample() -> SchedulerCPUUtilizationSample {
     cpu.initialUtilizationSample()
   }
@@ -625,11 +693,13 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// cluster frequency composer. This forwarding point keeps the accounting
   /// barrier inside the same queue lock as dispatch while preserving the
   /// machine switch's ownership of architectural overhead.
+  @_semantics("tarwin.context.any")
   public mutating func utilizationSample(now: UInt64) -> SchedulerCPUUtilizationSample? {
     cpu.utilizationSample(now: now)
   }
 
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func serviceTime(_ id: UInt64, now: UInt64) -> UInt64? {
     cpu.serviceTime(id, now: now)
   }
@@ -639,6 +709,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// the scheduler records the permanent per-thread switch-mask bit so exact
   /// migration can carry it. No redispatch is needed: the mask does not
   /// change scheduling precedence.
+  @_semantics("tarwin.context.any")
   public mutating func noteExtendedVectorFirstUse(
     _ unit: ExtendedVectorUnit, thread: UInt64, now: UInt64
   ) -> Bool? {
@@ -646,15 +717,18 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   }
 
   /// Current lazy SVE/SME/AMX switch mask of a resident thread.
+  @_semantics("tarwin.context.any")
   public mutating func extendedVectorSaveMask(of id: UInt64) -> UInt8? {
     cpu.extendedVectorSaveMask(of: id)
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func canReclassify(_ id: UInt64, qos: UInt8, now: UInt64) -> Bool {
     cpu.canReclassify(id, qos: qos, now: now)
   }
 
   /// Preflight and commit must share the scheduler lock and timestamp.
+  @_semantics("tarwin.context.any")
   public mutating func canReclassifyDeadline(
     _ id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
@@ -670,6 +744,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// immediately reconsider the incumbent. A boost that waits for the next
   /// timer or wake cannot meet the interval it was meant to rescue.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func propagateWorkIntervalBoost(_ id: UInt64, enabled: Bool, now: UInt64) -> Bool {
     guard cpu.propagateWorkIntervalBoost(id, enabled: enabled, now: now) else { return false }
     _ = dispatch(now: now)
@@ -679,6 +754,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// Mutate the queue without switching. After committing related policy
   /// metadata, the caller must dispatch before releasing the scheduler lock.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func reclassify(_ id: UInt64, qos: UInt8, now: UInt64) -> Bool {
     cpu.reclassify(id, qos: qos, now: now)
   }
@@ -686,6 +762,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// Mutate the reservation without switching; dispatch after committing
   /// related policy metadata and before releasing the scheduler lock.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func reclassifyDeadline(
     _ id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
@@ -697,6 +774,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
       clusterCapacityPpb: clusterCapacityPpb)
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func nextSliceEnd(now: UInt64) -> UInt64? {
     cpu.nextSliceEnd(now: now)
   }
