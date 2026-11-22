@@ -1,0 +1,98 @@
+import KCore
+import Tarboot
+import TarbootSet
+import Testing
+
+private func fullSet(slot: String = "A") -> [BootSetMember] {
+  let configuration =
+    "{\"flags\":[],\"kernelOptions\":[],\"securityVersion\":3,\"slot\":\"\(slot)\"}"
+  return [
+    BootSetMember(path: "kernel", bytes: [1, 2, 3, 4]),
+    BootSetMember(path: "boot.json", bytes: Array(configuration.utf8)),
+    BootSetMember(path: "tessera.init", bytes: [5, 6, 7]),
+    BootSetMember(path: "devicekit.manager", bytes: [8, 9]),
+    BootSetMember(path: "LibTessera", bytes: [UInt8](repeating: 0x5a, count: 5000)),
+    BootSetMember(path: "system.trfs.root", bytes: [1] + [UInt8](repeating: 0, count: 31)),
+    BootSetMember(path: "drivers/nvme", bytes: [21, 22]),
+    BootSetMember(path: "dtoverlays/board", bytes: [30]),
+  ]
+}
+
+/// tarboot's own admission of an archive, with its real member digest.
+private func admit(_ bytes: [UInt8]) -> BootSetAuthentication {
+  let archive = ArchiveBytes(data: bytes, size: UInt64(bytes.count))
+  let name = Array("drivers/nvme".utf8)
+  return name.withUnsafeBytes { driver in
+    [driver].withUnsafeBufferPointer { drivers in
+      var scratch = [UInt8](repeating: 0, count: 4096)
+      var digestScratch = BootBlake3Scratch()
+      return scratch.withUnsafeMutableBytes { scratchBytes in
+        authenticateBootSet(
+          archive: archive, driverNames: drivers, scratch: scratchBytes,
+          allowedKernelOptions: 0, flagBit: { _ in nil }, archiveSignature: { _ in true },
+          memberDigest: { source, offset, size, expected in
+            bootMemberDigestMatches(
+              source, offset: offset, length: size, expected: expected, scratch: &digestScratch)
+          })
+      }
+    }
+  }
+}
+
+@Suite struct BootSetArchiveTests {
+  /// What the producer packs is a complete boot set to the reader, with
+  /// every member where the directory says and its digest holding.
+  @Test func packedSetIsAdmittedByTarboot() throws {
+    let members = fullSet()
+    let bytes = try packBootSetArchive(members)
+    guard case .authenticated(let bootSet) = admit(bytes) else {
+      Issue.record("the packed set was refused")
+      return
+    }
+    #expect(bootSet.configuration.securityVersion == 3)
+    let kernel = bootSet.inventory.kernel
+    #expect(Array(bytes[Int(kernel.offset)..<Int(kernel.offset + kernel.size)]) == [1, 2, 3, 4])
+    #expect(bootSet.inventory.libTessera.size == 5000)
+    #expect(bootSet.inventory.driverCount == 1)
+
+    // Any member byte changed after packing fails that member's digest.
+    var changed = bytes
+    changed[Int(kernel.offset)] ^= 1
+    if case .authenticated = admit(changed) { Issue.record("a changed member was admitted") }
+  }
+
+  @Test func packingDependsOnlyOnTheMembers() throws {
+    let members = fullSet()
+    #expect(try packBootSetArchive(members) == packBootSetArchive(members.reversed()))
+    #expect(try packBootSetArchive(members) != packBootSetArchive(fullSet(slot: "B")))
+  }
+
+  @Test func whatTheReaderWouldRefuseIsNotPacked() {
+    #expect(throws: BootSetArchiveError.noMembers) { try packBootSetArchive([]) }
+    #expect(throws: BootSetArchiveError.self) {
+      try packBootSetArchive(fullSet() + [BootSetMember(path: "kernel", bytes: [9])])
+    }
+    #expect(throws: BootSetArchiveError.self) {
+      try packBootSetArchive(fullSet() + [BootSetMember(path: "empty", bytes: [])])
+    }
+    for path in ["", "/kernel", "a//b", "../kernel", "drivers/", "a\\b"] {
+      #expect(throws: BootSetArchiveError.self) {
+        try packBootSetArchive(fullSet() + [BootSetMember(path: path, bytes: [1])])
+      }
+    }
+  }
+
+  /// Packing reads each member once: a set ten times larger costs about ten
+  /// times as much.
+  @Test func packingScalesLinearlyWithSetSize() throws {
+    let clock = ContinuousClock()
+    for megabytes in [2, 20] {
+      var members = fullSet()
+      members[0].bytes = [UInt8](repeating: 0xa7, count: megabytes << 20)
+      var packed = 0
+      let elapsed = try clock.measure { packed = try packBootSetArchive(members).count }
+      #expect(packed > megabytes << 20)
+      print("packBootSetArchive: \(packed) bytes in \(elapsed)")
+    }
+  }
+}

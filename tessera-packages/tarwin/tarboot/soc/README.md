@@ -13,6 +13,11 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
 - `qemu/run.sh`: boots the image on QEMU `virt` at EL2 against swtpm, with
   `qemu/soc_chain.py` playing the SoC chain and the factory (decisions
   BO-051, BO-053, BO-054).
+- `qemu/boot.sh <work directory>`: packs and signs a complete section 6.3
+  boot set and boots it through the image to `qemu/kernel`, a test kernel
+  that reports the state it was entered in (decision BO-061). Passes when two
+  boots reach `BOOT-TEST PASS` at different placements. Needs an OpenSSL with
+  ML-DSA (`OPENSSL`).
 
 What the chain must provide is listed in decisions BO-051 (boot sets and
 devices in the tree), BO-053 (platform declarations) and BO-054 (TPM NV

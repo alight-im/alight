@@ -35,3 +35,15 @@ public func targetSVecIsAdmitted(
 ) -> Bool {
   targetSVecAdmission(target, machine: machine, processVScale: processVScale) == .admitted
 }
+
+/// The fixed vector scale tarboot admits boot-set images at on `machine`
+/// (decision BO-059): that of the architecture's baseline target, the one
+/// scale every admitted CPU of the architecture supports. nil where the
+/// baseline is vector-length agnostic or the machine is not a Tarwin one.
+public func bootVectorScale(machine: UInt16) -> UInt8? {
+  switch machine {
+  case ElfMachine.aarch64: return 1
+  case ElfMachine.x64: return 2
+  default: return nil
+  }
+}

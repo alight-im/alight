@@ -92,11 +92,16 @@ The goals are measured by section 34.2; see §34.
   `soc/build.sh`; decisions BO-051 to BO-055). On QEMU `virt` at EL2 with
   swtpm (`soc/qemu/run.sh`) it admits the platform and both CPUs, selects the
   slot from the TPM, verifies the hybrid boot-set signature against the
-  enrolled root, prints TARWIN-B0001 for a tampered set, and stops at the
-  boot-set inventory because no producer in the tree yet assembles a set with
-  every section 6.3 member (`devicekit.manager`, a boot storage driver); the
-  measurement, placement and section 6.6 transfer steps have therefore run
-  only in host tests. The PE32+ application for aarch64 is `tarboot/uefi`
+  enrolled root and prints TARWIN-B0001 for a tampered set. `soc/qemu/boot.sh`
+  packs a complete section 6.3 set (`tarboot-set`, decision BO-061), each
+  image linked by `tarwin-image-link` and signed (`tarwin-image-sign`), and
+  boots it: the payload admits the early images, measures, places and
+  relocates the kernel and transfers under section 6.6 to a test kernel
+  (`soc/qemu/kernel`) that checks EL2, MMU off, masked interrupts, the block
+  through `readHandoff`, its physical and relocated virtual base and the
+  held CPU, twice at different placements. The early images in that set are
+  stand-ins and the kernel is the test kernel, not Tarwin. The PE32+
+  application for aarch64 is `tarboot/uefi`
   (`aarch64/Main.swift`, built by `uefi/build.sh`; decisions BO-057, BO-058).
   Under EDK II on QEMU `virt` at EL2 with Secure Boot enforcing and swtpm
   (`uefi/qemu/run.sh`) firmware loads it only when signed, it reads the

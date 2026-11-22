@@ -330,7 +330,7 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> 
       currentTrain: train,
       architectureBaselineSupported: true,
       trustedFeatures: UnsafeRawBufferPointer(rebasing: features[..<featureBytes]),
-      processVScale: nil,
+      processVScale: bootVectorScale(machine: ElfMachine.aarch64),
       kernelAdmission: { kernel, notes in
         // Decision BO-052: the kernel's own signature, by the boot set's signer.
         guard let signer,
