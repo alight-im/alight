@@ -21,7 +21,8 @@ public func flowFinish(_ last: UInt64, _ virtualTime: UInt64, _ bytes: UInt32) -
   return start + UInt64(bytes)
 }
 
-public func nextFlow(_ heads: [FlowHead], _ now: UInt64, _ congested: Bool) -> Int {
+/// The index of the head to transmit next, or -1 when none may depart yet.
+public func nextFlow(_ heads: UnsafeBufferPointer<FlowHead>, _ now: UInt64, _ congested: Bool) -> Int {
   var best: Int = -1
   for i in 0..<heads.count {
     let head = heads[i]
@@ -81,20 +82,45 @@ public func pacingRate(windowBytes: UInt64, srttNanos: UInt64) -> UInt64 {
 /// family, addresses, ports and protocol. Collisions share a queue slot —
 /// they degrade fairness between two flows, never correctness.
 public func flowKey(
-  family: IpFamily, source: [UInt8], destination: [UInt8], sourcePort: UInt16,
-  destinationPort: UInt16, transportProtocol: UInt8
+  source: NetAddress, destination: NetAddress, sourcePort: UInt16, destinationPort: UInt16,
+  transportProtocol: UInt8
 ) -> UInt64 {
-  func mix(_ z: UInt64) -> UInt64 {
+  var key = FlowKeyMixer(family: source.family)
+  var at = 0
+  while at < source.count {
+    key.absorb(source[at])
+    at += 1
+  }
+  at = 0
+  while at < destination.count {
+    key.absorb(destination[at])
+    at += 1
+  }
+  return key.finish(
+    sourcePort: sourcePort, destinationPort: destinationPort, transportProtocol: transportProtocol)
+}
+
+/// The mixer behind `flowKey`: address bytes in order, then ports and
+/// protocol.
+struct FlowKeyMixer {
+  private var acc: UInt64
+
+  init(family: IpFamily) { acc = family == .v4 ? 4 : 6 }
+
+  private static func mix(_ z: UInt64) -> UInt64 {
     var x = z &+ 0x9e37_79b9_7f4a_7c15
     x = (x ^ (x >> 30)) &* 0xbf58_476d_1ce4_e5b9
     x = (x ^ (x >> 27)) &* 0x94d0_49bb_1331_11eb
     return x ^ (x >> 31)
   }
-  var acc: UInt64 = family == .v4 ? 4 : 6
-  for b in source + destination {
-    acc = mix(acc &+ UInt64(b))
+
+  mutating func absorb(_ byte: UInt8) { acc = Self.mix(acc &+ UInt64(byte)) }
+
+  mutating func finish(sourcePort: UInt16, destinationPort: UInt16, transportProtocol: UInt8)
+    -> UInt64
+  {
+    acc = Self.mix(acc &+ UInt64(sourcePort) &<< 16 &+ UInt64(destinationPort))
+    acc = Self.mix(acc &+ UInt64(transportProtocol))
+    return acc == 0 ? 1 : acc
   }
-  acc = mix(acc &+ UInt64(sourcePort) &<< 16 &+ UInt64(destinationPort))
-  acc = mix(acc &+ UInt64(transportProtocol))
-  return acc == 0 ? 1 : acc
 }

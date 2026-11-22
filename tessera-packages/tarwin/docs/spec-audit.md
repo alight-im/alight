@@ -1009,7 +1009,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   caller memory `tarwin-net/Sources/TarwinNet/StreamZeroCopy.swift` (NET-029).
 - Gaps: the hosted composition does not yet supply
   `EndpointCallContext.callerApplication()`, so its endpoints are all
-  application 0; §21.6 targets are unmeasured.
+  application 0; §21.6 targets are unmeasured. `TarwinNet` is not in the
+  kernel image: only the files named by `tarwin-net/check-kernel-profile.sh`
+  compile with `-no-allocations` (NET-036); the rest still allocate.
 - Re-read at 2443. §21.1: BBRv3 `BbrControl.swift`, CUBIC
   `CubicControl.swift`, accurate ECN `AccEcn.swift`, Multipath TCP with
   coupled control `LiaControl.swift`, `MpScheduler.swift`, ARP and neighbor
