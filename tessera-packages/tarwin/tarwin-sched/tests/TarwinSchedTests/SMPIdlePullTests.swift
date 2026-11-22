@@ -157,6 +157,45 @@ final class SMPIdlePullTests: XCTestCase {
     }
   }
 
+  /// A class whose first threads cannot move does not hide a lower class
+  /// that can: the pull looks at a bounded number of each class.
+  func testPullReachesAMovableClassBehindManyImmovableThreads() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, features: ~(1 << 40), energy: 1),
+      SMPTopology(cluster: 0, energy: 1),
+    ])
+    let donor = fixture.heart(1)
+    for id in UInt64(1)...30 {
+      XCTAssertTrue(donor.pointee.create(id: id, qos: SchedClass.interactive))
+      XCTAssertNotNil(donor.pointee.wake(id, now: 0))
+    }
+    XCTAssertTrue(donor.pointee.create(id: 99, qos: SchedClass.utility))
+    XCTAssertNotNil(donor.pointee.wake(99, now: 0))
+    _ = donor.pointee.dispatch(now: 1)
+    let environments = fixture.environments()
+    var asked = 0
+    let outcome = withLedger(clusters: 1) { ledger in
+      fixture.withCoordinator { coordinator in
+        environments.withUnsafeBufferPointer {
+          coordinator.pullIntoIdleCPU(
+            0, now: 10, environments: $0, ledger: &ledger,
+            placement: { _, migration in
+              asked += 1
+              // UserInteractive threads here need a feature CPU 0 lacks.
+              return SchedulerThreadPlacement(
+                job: 7,
+                requiredFeatures: migration.effectiveSchedulingClass == SchedClass.interactive
+                  ? 1 << 40 : 0,
+                demand: 100, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
+            },
+            migrateMachineFrame: { _, _, _ in true })
+        }
+      }
+    }
+    guard case .migrated(99, 1, 0, _) = outcome else { return XCTFail("\(outcome)") }
+    XCTAssertLessThan(asked, 30)
+  }
+
   func testPullFindsTheOnlyWaitingThreadOfALargeMachine() {
     let cpus = 3_000
     let fixture = SMPFixture((0..<cpus).map { SMPTopology(cluster: UInt32($0 / 100), energy: 1) })

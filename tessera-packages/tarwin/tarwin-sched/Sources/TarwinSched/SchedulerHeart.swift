@@ -480,15 +480,16 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     cpu.readyMigrationCandidate(now: now)
   }
 
-  /// Visit every donor-side ready thread in dispatcher order while `body`
-  /// keeps returning true. False stops the visit; false as the returned value
-  /// means a candidate's migration snapshot invariant failed.
+  /// Visit donor-side ready threads in dispatcher order while `body` keeps
+  /// returning true, at most `perClassLimit` of each scheduling class. False
+  /// stops the visit; false as the returned value means a candidate's
+  /// migration snapshot invariant failed.
   @discardableResult
   @_semantics("tarwin.context.any")
   public mutating func forEachReadyMigrationCandidate(
-    now: UInt64, _ body: (UInt64, BootstrapCPU.Migration) -> Bool
+    now: UInt64, perClassLimit: Int = .max, _ body: (UInt64, BootstrapCPU.Migration) -> Bool
   ) -> Bool {
-    cpu.forEachReadyMigrationCandidate(now: now, body)
+    cpu.forEachReadyMigrationCandidate(now: now, perClassLimit: perClassLimit, body)
   }
 
   /// Capture a quiesced thread for migration to another CPU. The migration
