@@ -458,10 +458,15 @@ The goals are measured by section 34.2; see §34.
   composes the §6.6 entry state (descriptor table, exact identity map,
   register set 3); `DirectBootInstall.swift` installs it and
   `NativeHypervisor.swift` programs it before the entry address.
+- §24.1 "over the hypervisor API": `tvmm/Sources/TVMM/HypervisorCalls.swift`
+  binds every §23.3 call to the system-call gate;
+  `tarwin-hv/tests/TarwinHVPortTests` drives it, the native vCPU and the x64
+  entry state through `VirtualMachineCalls` and `IntegerRegisterCalls`.
 - Gaps: the `tvmm` executable still runs on Apple's Virtualization framework
-  (`tvmm/Sources/tvmm-cli/VZRunner.swift:4`); the native backend's
-  `TvmmHypervisorPort` has no LibTessera binding and no guest has run through
-  it on Tarwin (§24.1); x64 application processors are not yet started
+  (`tvmm/Sources/tvmm-cli/VZRunner.swift:4`); no guest has run through the native
+  backend on a booted Tarwin (§24.1): the system-call binding exists and is
+  checked against the kernel's call providers, but the executable does not
+  yet compose it with a LibTessera gate; x64 application processors are not yet started
   through the in-kernel local APIC's INIT/SIPI path; §24.2's UEFI firmware with Secure Boot for other guests
   has no source match in `tvmm`; Venus (§24.3) is absent;
   §24.5 Android has hosted tests only.

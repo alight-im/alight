@@ -10,8 +10,7 @@ import Testing
 
 /// The kernel's side of the x64 register contract, as far as an entry
 /// depends on it: the system state is admitted only in a form the processor
-/// would enter, and a program counter is admitted only if the mode the vCPU
-/// is in can execute there.
+/// would enter.
 private final class X64ModelHypervisor: TvmmHypervisorPort {
   var integers = [UInt64](repeating: 0, count: 16)
   var program: [UInt64] = [0xfff0, 2]
@@ -66,7 +65,7 @@ private final class X64ModelHypervisor: TvmmHypervisorPort {
       guard words.count == 16 else { return false }
       integers = Array(words)
     case 1:
-      guard words.count == 2, longMode || words[0] <= 0xffff else { return false }
+      guard words.count == 2 else { return false }
       program = Array(words)
     case 3:
       guard words.count == 24, enterable(Array(words)) else { return false }
@@ -102,7 +101,7 @@ private var x64Kernel: GuestAperture { GuestAperture(base: 0x100_0000, length: 0
   hv.integers[3] = 0xdead
   #expect(
     cpu.prepareInitialBoot(entry: entry, state: .x64(rdi: 0x30_0000), system: environment.system))
-  // The kernel admitted the state and, in that mode, the 64-bit entry.
+  // The kernel admitted the state, and the entry address with it.
   #expect(hv.longMode && hv.program[0] == entry)
   // Interrupts disabled; the handoff in RDI; nothing stale elsewhere.
   #expect(hv.program[1] >> 9 & 1 == 0 && hv.integers[7] == 0x30_0000 && hv.integers[3] == 0)

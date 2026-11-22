@@ -257,9 +257,10 @@ public final class TvmmNativeCpu: TvmmCpuBackend, TvmmInitialBootCpuBackend {
     switch (architecture, state, system) {
     case (.aarch64, .aarch64(let x0), nil): return enter(entry: entry, arguments: [(0, x0)])
     case (.x64, .x64(let rdi), let system?):
-      // Mode first: the kernel checks the entry address against the mode
-      // the vCPU is in, and a 64-bit entry is not valid in the reset state.
-      // A failure past this point leaves a CPU that is not started.
+      // Mode first: it is the one part of the entry the kernel can refuse
+      // on its content, and a refusal then leaves the registers and the
+      // entry address untouched. A failure past it leaves a CPU that is
+      // not started.
       guard !started, setSystemState(system) else { return false }
       return enter(entry: entry, arguments: [(7, rdi)])
     case (.rv64, .rv64(let a0, let a1), nil):
