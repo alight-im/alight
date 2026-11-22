@@ -452,8 +452,14 @@ The goals are measured by section 34.2; see §34.
   and steal-time readers, kick/yield hints, spin policy), with the
   kernel-handled hypercall and MSR decode for all three architectures
   `Paravirtual.swift:1`.
-- **Gaps:** the `vmrun` entry sequence itself belongs to `tarwin-arch-x64`
-  and exists only in the QEMU probe; GICv4.1 direct injection
+  The x64 guest entry and exit, for SVM and for VMX, with the §25.8
+  guest-to-host mitigations: `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S`
+  (`tarwin_x64_svm_run`, `tarwin_x64_vmx_run`; AX-045), executed by
+  `tarwin-arch-x64/tests/GuestEntryProbe/run.sh` (SVM on QEMU, VMX through
+  KVM on an Intel host).
+- **Gaps:** nothing in `tarwin-hv` calls the x64 guest-entry routines yet (its
+  stage-two probe still carries its own `vmrun` stub); aarch64 and rv64 have
+  no guest-entry routine in their architecture packages; GICv4.1 direct injection
   (`GICv4.swift:1`: capability gate, vPE identifiers, VMAPP/VMAPTI/VMOVI/VMOVP
   encodings, vPE residency and doorbell) is not yet driven by a physical ITS
   command queue (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/GICv3ITS.swift:29`

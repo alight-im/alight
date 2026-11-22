@@ -274,3 +274,28 @@ private let srsoUserKernelNo: UInt32 = 1 << 30
   print("x64 speculation admission: 1000000 resolutions in \(elapsed)")
   #expect(elapsed < .seconds(20))
 }
+
+@Test func guestSpeculationControlKeepsEveryRequestApart() {
+  #expect(X64GuestSpeculationControl() == .none)
+  let entryOnly = X64GuestSpeculationControl(clearBuffersBeforeEntry: true)
+  #expect(entryOnly.clearsBuffersBeforeEntry)
+  #expect(entryOnly.branchHistory == .none && !entryOnly.fillsReturnStack)
+  #expect(entryOnly.barrier == nil && entryOnly.kernelControl == nil)
+
+  let full = X64GuestSpeculationControl(
+    clearBuffersBeforeEntry: true, branchHistory: .long, fillReturnStack: true,
+    barrier: .indirect, kernelControl: 0x441)
+  #expect(full.clearsBuffersBeforeEntry && full.fillsReturnStack)
+  #expect(full.branchHistory == .long)
+  #expect(full.barrier == .indirect)
+  #expect(full.kernelControl == 0x441)
+
+  // The after-exit part is read by the same assembly as the user-to-kernel
+  // word, so the two must agree wherever they say the same thing.
+  let exitOnly = X64GuestSpeculationControl(
+    branchHistory: .short, fillReturnStack: true, barrier: .indirect)
+  let entry = X64EntrySpeculationControl(
+    branchHistory: .short, fillReturnStack: true, barrier: .indirect)
+  #expect(exitOnly.rawValue == entry?.rawValue)
+  #expect(!exitOnly.clearsBuffersBeforeEntry)
+}
