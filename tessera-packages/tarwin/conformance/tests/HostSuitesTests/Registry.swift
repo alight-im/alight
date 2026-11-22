@@ -112,6 +112,7 @@ private func tarwinRoot() -> URL {
   let root = tarwinRoot()
   let harnessSelfTests: Set<String> = [
     "AcceptanceTests", "HostSuitesTests", "ProcessControlTests", "QemuMatrixTests",
+    "QemuSuiteAdapterTests",
   ]
   // Coverage is package,target pair exact. Two packages may use the same
   // conventional test-target name; wiring one must never make the other
