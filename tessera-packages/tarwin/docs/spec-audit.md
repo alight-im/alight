@@ -387,6 +387,10 @@ The goals are measured by section 34.2; see §34.
   A queued blocking call raises the server that received it to the caller's
   class (§12.2 rule 3) through
   `tarwin-ipc/Sources/TarwinIPCChannels/QueuedServiceWaits.swift` (IP-050).
+  §16.4.4 round trip: `tarwin-ipc/tests/TarwinIPCTests/DirectSwitchBenchmarkTests.swift`
+  times it on the host through the production scheduler boundary and, apart
+  from that, the IPC state machine alone (IP-052). Gap: no measurement on a
+  reference device.
 - §16.5: `tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift:32`.
 
 ### §17 Time and timers — Mechanism
