@@ -6,6 +6,7 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 "$root/kcore/tests/check-kernel-profile.sh"
 "$root/tarwin-arch-aarch64/tests/check-kernel-profile.sh"
+"$root/tarwin-time/tests/check-kernel-profile.sh"
 "$root/tarwin-arch-aarch64/tests/check-entry-assembly.sh"
 "$root/tarwin-arch-aarch64/tests/check-stack-depth.sh"
 "$root/tarwin-arch-aarch64/tests/MemoryRoutinesProbe/run.sh"

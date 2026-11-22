@@ -4,6 +4,7 @@
 public enum TimerWakePlan: Equatable {
   case none, atBoot(UInt64), unavailable
 
+  @_semantics("tarwin.context.any")
   public func including(_ other: Self) -> Self {
     switch (self, other) {
     case (.unavailable, _), (_, .unavailable): .unavailable
@@ -18,6 +19,7 @@ extension SystemClocks {
   /// Invert the actual UTC interpolation, not a 1:1 offset estimate. The
   /// map is nondecreasing even during a negative slew. A nil reading above
   /// the anchor is an overflow, not a time earlier than the target.
+  @_semantics("tarwin.context.any")
   func bootForUTC(_ target: UInt64, at now: SystemTime) -> UInt64? {
     guard let utc = now.utc else { return nil }
     if target <= utc { return now.boot }
@@ -35,6 +37,7 @@ extension SystemClocks {
     return low
   }
 
+  @_semantics("tarwin.context.any")
   public func compareValue(forBoot deadline: UInt64, counter: UInt64) -> UInt64? {
     guard let now = read(counter: counter) else { return nil }
     if deadline <= now.boot { return counter }
@@ -49,6 +52,7 @@ extension OneShotTimers {
   /// advance while the system sleeps, so sleep cannot carry them across a
   /// deadline. Boot and UTC are the clocks whose deadlines can require a
   /// wake alarm.
+  @_semantics("tarwin.context.any")
   public func nextWake(
     clock: SystemClocks, counter: UInt64, preparingSleep: Bool
   ) -> TimerWakePlan {
