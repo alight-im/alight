@@ -85,6 +85,7 @@ final class HostedCPU: @unchecked Sendable {
   var deadline = UInt64.max
   var space: HostedAddressSpace?
   var tlb = HostedTLB()
+  let frames = HostedCPUFrameState()
 
   init(index: Int, vectors: Int) {
     self.index = index
@@ -137,6 +138,7 @@ public final class HostedMachine: @unchecked Sendable {
   private let stopOwner = KernelAtomicUInt64(0)
   private let spurious = KernelAtomicUInt64(0)
   private let spaceIdentities = KernelAtomicUInt64(0)
+  let frameTable = HostedFrameTable()
   func nextSpaceIdentity() -> UInt64 { spaceIdentities.wrappingAddAcquire(1).newValue }
 
   /// Nil when the geometry is outside what the machine can represent.
@@ -265,6 +267,7 @@ public final class HostedMachine: @unchecked Sendable {
     cpu.perCPUBase = 0
     cpu.space = nil
     cpu.tlb.flushAll()
+    cpu.frames.reset()
     record.cpu = cpu
     record.machine = self
     return true
@@ -276,6 +279,7 @@ public final class HostedMachine: @unchecked Sendable {
   public func leave() {
     let record = hostedThreadRecord()
     guard record.machine === self, let cpu = record.cpu else { return }
+    unloadFrames(of: cpu)
     cpu.monitor.lock()
     cpu.online = false
     let calls = cpu.calls
