@@ -299,6 +299,10 @@ final class CoreIsolationTests: XCTestCase {
     let references = UnsafeMutableBufferPointer<SchedulerCPUReference<SMPMachine>>.allocate(
       capacity: 2)
     defer { references.deallocate() }
+    let placement = PlacementBoardStorage(cpus: 2)
+    defer {
+      for i in 0..<2 { fixture.hearts[i].detachPlacementBoard() }
+    }
     for i in 0..<2 {
       references.initializeElement(
         at: i,
@@ -311,20 +315,18 @@ final class CoreIsolationTests: XCTestCase {
       SchedulerCPUEnvironment(online: true, thermalHeadroom: true, runningSiblingJob: 7),
       SchedulerCPUEnvironment(online: true, thermalHeadroom: true, runningSiblingJob: 7),
     ]
-    var scratch = [CpuOffer](repeating: emptyOffer(), count: 2)
     var slots = [DeadlineClusterSlot](repeating: DeadlineClusterSlot(), count: 1)
     let outcome = slots.withUnsafeMutableBufferPointer { storage in
       var ledger = DeadlineClusterLedger(storage: storage)
       XCTAssertTrue(ledger.addCluster(0, capacityPpb: 2_000_000_000))
-      let coordinator = SchedulerSMPCoordinator(cpus: UnsafeBufferPointer(references))!
+      let coordinator = SchedulerSMPCoordinator(
+        cpus: UnsafeBufferPointer(references), board: placement.board)!
       return environments.withUnsafeBufferPointer { environmentBuffer in
-        scratch.withUnsafeMutableBufferPointer { scratchBuffer in
-          coordinator.wake(
-            thread: 2, now: 10, job: 9, requiredFeatures: 0, demand: 100,
-            jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
-            environments: environmentBuffer, scratch: scratchBuffer, ledger: &ledger,
-            migrateMachineFrame: { _, _, _ in true })
-        }
+        coordinator.wake(
+          thread: 2, resident: 1, now: 10, job: 9, requiredFeatures: 0, demand: 100,
+          jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
+          environments: environmentBuffer, ledger: &ledger,
+          migrateMachineFrame: { _, _, _ in true })
       }
     }
     if case .rejected(let reason) = outcome { XCTFail("wake refused: \(reason)") }

@@ -252,6 +252,16 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   @_semantics("tarwin.context.any")
   public var enforcesCoreIsolation: Bool { cpu.enforcesCoreIsolation }
 
+  /// Publish this CPU's load on a placement board slot (section 12.8).
+  @_semantics("tarwin.context.any")
+  public mutating func attachPlacementBoard(_ board: SchedulerPlacementBoard, slot: Int) {
+    cpu.attachPlacementBoard(board, slot: slot)
+  }
+
+  /// Stop publishing on the placement board.
+  @_semantics("tarwin.context.any")
+  public mutating func detachPlacementBoard() { cpu.detachPlacementBoard() }
+
   /// Whether `attachIsolatedCore` would accept this queue on a free lane:
   /// it is idle, belongs to no core and is outside any kernel
   /// floating-point bracket.

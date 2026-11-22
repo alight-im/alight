@@ -52,7 +52,7 @@ final class SMPCoordinatorTests: XCTestCase {
       features: .max, capacity: 1_000, energy: 10, efficiency: false,
       isolatedSiblings: false)
     let immutable = UnsafeBufferPointer(rebasing: fixture.references[..<fixture.count])
-    if let coordinator = SchedulerSMPCoordinator(cpus: immutable) {
+    if let coordinator = SchedulerSMPCoordinator(cpus: immutable, board: fixture.placement.board) {
       XCTFail("noncompact cluster identifier was accepted for \(coordinator.count) CPUs")
     }
   }
@@ -410,33 +410,28 @@ final class SMPCoordinatorTests: XCTestCase {
         XCTAssertNil(base.withWorkIntervalDemand(thread: 2, interval: interval, now: 110))
       }
 
-      var scratch = [CpuOffer](repeating: emptyOffer(), count: fixture.count)
       let environments = fixture.environments()
       threeClusterLedger { ledger in
         let outcome = fixture.withCoordinator { coordinator in
           environments.withUnsafeBufferPointer { environmentBuffer in
-            scratch.withUnsafeMutableBufferPointer { scratchBuffer in
-              coordinator.wake(
-                thread: 1, now: 110, job: 7, requiredFeatures: 0,
-                baseDemand: 10, workInterval: interval,
-                jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
-                environments: environmentBuffer, scratch: scratchBuffer,
-                ledger: &ledger, migrateMachineFrame: { _, _, _ in true })
-            }
+            coordinator.wake(
+              thread: 1, resident: fixture.resident(of: 1), now: 110, job: 7, requiredFeatures: 0,
+              baseDemand: 10, workInterval: interval,
+              jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
+              environments: environmentBuffer,
+              ledger: &ledger, migrateMachineFrame: { _, _, _ in true })
           }
         }
         XCTAssertEqual(outcome, .migrated(from: 0, to: 1, transition: .leftIdle(to: 1)))
 
         let nonmember = fixture.withCoordinator { coordinator in
           environments.withUnsafeBufferPointer { environmentBuffer in
-            scratch.withUnsafeMutableBufferPointer { scratchBuffer in
-              coordinator.wake(
-                thread: 2, now: 110, job: 7, requiredFeatures: 0,
-                baseDemand: 10, workInterval: interval,
-                jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
-                environments: environmentBuffer, scratch: scratchBuffer,
-                ledger: &ledger, migrateMachineFrame: { _, _, _ in true })
-            }
+            coordinator.wake(
+              thread: 2, resident: fixture.resident(of: 2), now: 110, job: 7, requiredFeatures: 0,
+              baseDemand: 10, workInterval: interval,
+              jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
+              environments: environmentBuffer,
+              ledger: &ledger, migrateMachineFrame: { _, _, _ in true })
           }
         }
         XCTAssertEqual(nonmember, .rejected(.invalidRequest))
@@ -454,16 +449,13 @@ final class SMPCoordinatorTests: XCTestCase {
     migrateMachineFrame: (UInt64, Int, Int) -> Bool = { _, _, _ in true }
   ) -> SchedulerWakeOutcome {
     let environments = environments
-    var scratch = [CpuOffer](repeating: emptyOffer(), count: fixture.count)
     return fixture.withCoordinator { coordinator in
       environments.withUnsafeBufferPointer { environmentBuffer in
-        scratch.withUnsafeMutableBufferPointer { scratchBuffer in
-          coordinator.wake(
-            thread: thread, now: 100, job: 7, requiredFeatures: 0,
-            demand: 100, jobUsedPpb: jobUsedPpb, jobLimitPpb: .max, entitled: true,
-            environments: environmentBuffer, scratch: scratchBuffer, ledger: &ledger,
-            migrateMachineFrame: migrateMachineFrame)
-        }
+        coordinator.wake(
+          thread: thread, resident: fixture.resident(of: thread), now: 100, job: 7, requiredFeatures: 0,
+          demand: 100, jobUsedPpb: jobUsedPpb, jobLimitPpb: .max, entitled: true,
+          environments: environmentBuffer, ledger: &ledger,
+          migrateMachineFrame: migrateMachineFrame)
       }
     }
   }
@@ -873,20 +865,17 @@ final class SMPCoordinatorTests: XCTestCase {
     XCTAssertTrue(fixture.heart(0).pointee.create(id: 9, qos: SchedClass.normal))
 
     let environments = fixture.environments()
-    var scratch = [CpuOffer](repeating: emptyOffer(), count: fixture.count)
     let outcome = fixture.withCoordinator { coordinator in
       environments.withUnsafeBufferPointer { environmentBuffer in
-        scratch.withUnsafeMutableBufferPointer { scratchBuffer in
-          var slots = [DeadlineClusterSlot](repeating: DeadlineClusterSlot(), count: 1)
-          return slots.withUnsafeMutableBufferPointer { storage in
-            var ledger = DeadlineClusterLedger(storage: storage)
-            XCTAssertTrue(ledger.addCluster(0, capacityPpb: 3_000_000_000))
-            return coordinator.wake(
-              thread: 9, now: 100, job: 7, requiredFeatures: 3,
-              demand: 100, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
-              environments: environmentBuffer, scratch: scratchBuffer, ledger: &ledger,
-              migrateMachineFrame: { _, _, _ in true })
-          }
+        var slots = [DeadlineClusterSlot](repeating: DeadlineClusterSlot(), count: 1)
+        return slots.withUnsafeMutableBufferPointer { storage in
+          var ledger = DeadlineClusterLedger(storage: storage)
+          XCTAssertTrue(ledger.addCluster(0, capacityPpb: 3_000_000_000))
+          return coordinator.wake(
+            thread: 9, resident: fixture.resident(of: 9), now: 100, job: 7, requiredFeatures: 3,
+            demand: 100, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
+            environments: environmentBuffer, ledger: &ledger,
+            migrateMachineFrame: { _, _, _ in true })
         }
       }
     }
@@ -911,11 +900,32 @@ final class SMPCoordinatorTests: XCTestCase {
         .rejected(.unknownThread))
     }
 
-    XCTAssertTrue(fixture.heart(1).pointee.create(id: 9, qos: SchedClass.normal))
+    // A wake names the queue the thread is resident on. Thread 10 sleeps on
+    // CPU 1: named on CPU 0 it is unknown and CPU 1's queue is untouched.
+    let environments = fixture.environments()
+    let untouched = fixture.heart(1).pointee.residence(of: 10)
     threeClusterLedger { ledger in
-      XCTAssertEqual(
-        wakeOutcome(fixture: fixture, thread: 9, environments: fixture.environments(), ledger: &ledger),
-        .rejected(.ambiguousThread))
+      let misnamed = fixture.withCoordinator { coordinator in
+        environments.withUnsafeBufferPointer { environmentBuffer in
+          coordinator.wake(
+            thread: 10, resident: 0, now: 100, job: 7, requiredFeatures: 0,
+            demand: 100, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
+            environments: environmentBuffer, ledger: &ledger,
+            migrateMachineFrame: { _, _, _ in true })
+        }
+      }
+      XCTAssertEqual(misnamed, .rejected(.unknownThread))
+      XCTAssertEqual(fixture.heart(1).pointee.residence(of: 10), untouched)
+      let outOfRange = fixture.withCoordinator { coordinator in
+        environments.withUnsafeBufferPointer { environmentBuffer in
+          coordinator.wake(
+            thread: 10, resident: 2, now: 100, job: 7, requiredFeatures: 0,
+            demand: 100, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
+            environments: environmentBuffer, ledger: &ledger,
+            migrateMachineFrame: { _, _, _ in true })
+        }
+      }
+      XCTAssertEqual(outOfRange, .rejected(.unknownThread))
     }
   }
   func testPeriodicBalanceMovesOneReadyThreadWithinCluster() throws {

@@ -473,7 +473,12 @@ The goals are measured by section 34.2; see §34.
   section's length, so no continuous-integration run can check the bound.
 - §12.5: donation in `tarwin-sched` and `tarwin-ipc`. §12.6:
   `FirmwareModel.swift:2`. §12.7: `SchedulerHeart.swift:200`. §12.8:
-  `PowerAndBalance.swift:511`. §12.9: `PreemptionBudget.swift:17`; on
+  `PowerAndBalance.swift:511`; wake-up placement reads the placement board
+  (`PlacementBoard.swift:33`, `SMPCoordinator.swift:909`, TS-109) and costs
+  the same on 16 and 4,096 CPUs
+  (`SMPWakePlacementTests.testWakeCostIsIndependentOfCPUCount`). Gap: idle
+  pull and the coordinator's reclassify, remove and deadline operations
+  still visit every CPU. §12.9: `PreemptionBudget.swift:17`; on
   aarch64 the exception exit path moves a frame to the interrupted thread's
   kernel stack and runs thread work there (decision AA-046,
   `tarwin-arch-aarch64/tests/PreemptionProbe/run.sh` preempts kernel and
