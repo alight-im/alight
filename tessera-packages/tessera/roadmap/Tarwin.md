@@ -887,7 +887,7 @@ The kernel implements IPv6 and IPv4, neighbor discovery and ARP, ICMPv6 and ICMP
 
 ### 21.3 Policy
 
-1. Creating an endpoint requires the matching entitlement: `tessera.network.client` for outgoing connections, `tessera.network.server` for listening, `tessera.network.local` for link-local and multicast discovery.
+1. Creating an endpoint requires the matching entitlement: `tessera.network.client` for outgoing connections, `tessera.network.server` for listening, `tessera.network.local` for link-local and multicast discovery, `tessera.network.raw` for raw and ICMP endpoints (system images only; LibTessera.md section 15).
 2. The network service, holding the `Network` resource, installs per-application policy: which interfaces an application may use (for example, no cellular data), and filtering rules. Filters run as packet-filter probes (section 27).
 3. VPN applications with `tessera.network.vpn` receive tunnel endpoints: the kernel routes the traffic the VPN configuration selects into the application's tunnel ring and accepts its decapsulated packets.
 
@@ -1080,7 +1080,7 @@ Protected data lives in pages the kernel maps read-only. One small component, th
 | Entitlement | Governs |
 | --- | --- |
 | `tessera.tir.dynamic` | Executing dynamic CPU TIR through the compile service (TIR.md section 28.7) |
-| `tessera.network.client`, `.server`, `.local`, `.vpn` | Endpoint creation (section 21.3) |
+| `tessera.network.client`, `.server`, `.local`, `.vpn`, `.raw` | Endpoint creation (section 21.3); `.raw` (raw and ICMP endpoints) is granted only to system images |
 | `tessera.hypervisor` | Virtual machines (section 23.1) |
 | `tessera.scheduling.realtime` | The `Deadline` class (section 12.3). LibTessera's `Thread.setRealtime` names this entitlement `tessera.thread.realtime`; the two names are one entitlement, and a signed entitlement note carrying either grants it |
 | `tessera.memory.extended-limit` | A higher footprint limit for the application (section 13.10) |
@@ -1523,4 +1523,5 @@ User-space file-system servers (section 20.5) receive requests and return comple
 | TW-026 | Write and Execute together fail with `NotEntitled` for every process; `tessera.jit` is granted to no image | Section 7.4 and section 13.4 already exclude writable executable memory; LibTessera's interface names an entitlement for it, so the call's error is the one LibTessera documents for a missing entitlement |
 | TW-027 | A process terminated for an uncorrectable memory error reports `Crashed`, with `MemoryError` as the cause in its crash report | LibTessera's `ProcessInfo.terminationReason` has no `MemoryError` value; the crash report is where a cause beyond that enumeration is carried |
 | TW-028 | A stack-protector failure in the kernel panics with `TARWIN-P0003` | Section 25.2 requires the stack protector and section 30.1 a code for every kernel trap; a corrupted frame is memory corruption |
+| TW-029 | `tessera.network.raw` is a kernel-enforced entitlement: raw and ICMP `Endpoint.create` requires it, and only system images carry it | LibTessera's endpoint section names `tessera.network.raw` (raw and ICMP, system only) but section 21.3 and the "complete list" of section 25.4 omitted it, so the kernel enforced an entitlement its own specification did not have |
 
