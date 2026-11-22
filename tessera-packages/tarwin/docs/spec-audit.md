@@ -132,6 +132,15 @@ The goals are measured by section 34.2; see §34.
 - §7.2 step 1: train, expiry and signature admission
   `tarwin-loader/Sources/TarwinLoader/TrainAdmission.swift:68`; revocation and
   the 182-day developer limit `RevocationAdmission.swift:35`.
+- §7.2, §34.1 "Loader and code signing" on target:
+  `tarwin-loader/tests/LoaderExecutionProbe/run.sh` links the freestanding
+  loader and security modules into a bare-metal guest for each ISA and runs
+  admission of a signed image, its refusals (altered content, altered
+  signatures, unpinned root, expired, revoked, wrong train, wrong target),
+  page-in verification with tampering after load, and both relocation kinds
+  (on aarch64 through `pacia`). The image is the aarch64 interop fixture on
+  every guest; the kernel paths that would call these entry points at
+  process creation are not part of it.
 - §7.2 step 3: RIDL link check `RIDLBinding.swift:123`; initializer order
   `ImageInitializers.swift:3`; sharing `ImageSharingCache.swift:9`.
 - §7.3: dispatch selection and GPU entries

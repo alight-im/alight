@@ -1,0 +1,45 @@
+# Loader execution probe
+
+Runs the kernel loader itself, compiled freestanding with Embedded Swift,
+inside a bare-metal QEMU guest on aarch64, x64 and rv64. It covers the
+"Loader and code signing" suite of Tarwin.md section 34.1.
+
+    ./run.sh                 # all three ISAs
+    ./run.sh aarch64         # one ISA
+    CAPTURE_DIR=out ./run.sh # also keep loader-<isa>.capture
+
+It needs `swiftc`, `clang`, `ld.lld` and `qemu-system-<isa>` on `PATH`.
+
+## What runs
+
+The guest links the real `TarwinSecurity` and `TarwinLoader` sources and the
+architecture package's memory routines; nothing is replaced by a host model.
+The image is `tessera.init` from the interop fixture archive, a signed
+aarch64 image. `Extract.swift` takes it and its root certificate out of the
+archive on the host; the guest pins that root as its only trust anchor.
+
+| Suite | Cases |
+| --- | --- |
+| `loader-image` | signed image admitted; altered code, altered entry, either altered signature, edited train note, unpinned root, signer class not accepted |
+| `loader-expiry` | expired delivery unit, expired certificate, revoked build identifier |
+| `loader-target` | later train, missing CPU feature, other architectures, altered and expired together |
+| `loader-page` | page verified at page-in; outside the segment; altered after load (code and padding); image stays invalid afterwards |
+| relocations | relative (RELR) and authenticated relative applied to staged memory; overflow and untagged records refused without writing |
+
+A passing case prints `suite<TAB>case<TAB>outcome`; a failing one prints
+`FAIL suite case` and the run fails. `loader-cost` rows give the instruction
+count of admission, a refusal, one page-in and each relocation pass
+(`-icount`, so they are repeatable). The run ends with the
+`tarwin-loader-relocation-coverage` capture described in
+`conformance/README.md`, emitted only when both kinds were observed.
+
+## Limits
+
+- The fixture targets aarch64. On x64 and rv64 the same loader code judges
+  that aarch64 image; only the relocation cases use the guest's own machine.
+- On aarch64 authenticated relocations are signed with `pacia` under a key
+  the boot code installs, and checked with `autia`. No kernel package
+  provides a `StoragePointerSigner` yet; the probe's is the only one that
+  executes the instruction.
+- The probe calls the loader entry points directly. Process creation calling
+  them in the booted kernel is not covered here.
