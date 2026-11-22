@@ -374,7 +374,7 @@ tarwin_x64_ap64_common:
      * without a valid SSP because this sequence is straight-line assembly.
      */
     mov $0x6a2, %ecx              /* IA32_S_CET */
-    mov $2, %eax                  /* WRSS_EN */
+    mov $3, %eax                  /* SH_STK_EN | WR_SHSTK_EN: WRSS needs both */
     xor %edx, %edx
     wrmsr
     lea 8(%rsi), %rax
@@ -413,11 +413,69 @@ tarwin_x64_kernel_entry:
     endbr64
     cli
     cld
-    mov %rdi, %rbx              /* physical TBIB address */
+    mov %rdi, %r12              /* physical TBIB address; CPUID owns rbx */
+
+    /* Section 6.7: this CPU's security features are on before any other
+     * kernel code runs.  Each control is set exactly where CPUID enumerates
+     * it, so no reserved bit is written; a CPU that lacks a mandatory one is
+     * refused by the bootstrap's feature admission, which can say so.  CR0.WP
+     * is the architectural precondition of CR4.CET and of read-only kernel
+     * memory.  The supervisor shadow stack needs a shadow-stack page, which
+     * the boot loader's identity map does not hold: the bootstrap activates
+     * it through tarwin_x64_activate_shadow_stack on the kernel's own tables.
+     */
+    mov %cr0, %rax
+    or $0x10000, %rax           /* WP */
+    mov %rax, %cr0
+    xor %esi, %esi              /* CR4 bits to set */
+    xor %edi, %edi              /* IA32_S_CET value */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb 1f
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %ebx, %eax
+    and $0x80, %eax             /* CPUID.(7,0).EBX bit 7: SMEP */
+    shl $13, %eax               /* CR4 bit 20 */
+    or %eax, %esi
+    mov %ebx, %eax
+    and $0x100000, %eax         /* EBX bit 20: SMAP */
+    shl $1, %eax                /* CR4 bit 21 */
+    or %eax, %esi
+    mov %ecx, %eax
+    and $0x4, %eax              /* ECX bit 2: UMIP */
+    shl $9, %eax                /* CR4 bit 11 */
+    or %eax, %esi
+    mov %ecx, %eax
+    and $0x80, %eax             /* ECX bit 7: CET shadow stacks */
+    shl $16, %eax               /* CR4 bit 23: CET */
+    or %eax, %esi
+    mov %edx, %eax
+    and $0x100000, %eax         /* EDX bit 20: CET indirect branch tracking */
+    shl $3, %eax                /* CR4 bit 23: CET */
+    or %eax, %esi
+    shr $18, %edx
+    and $4, %edx                /* IA32_S_CET bit 2: ENDBR_EN */
+    mov %edx, %edi
+1:  mov %cr4, %rax
+    or %rsi, %rax
+    mov %rax, %cr4
+    test $0x200000, %esi
+    je 2f
+    clac                        /* SMAP is live with user access closed */
+2:  test $0x800000, %esi
+    je 3f
+    mov %edi, %eax              /* tracking on where enumerated, else all off */
+    xor %edx, %edx
+    mov $0x6a2, %ecx            /* IA32_S_CET */
+    wrmsr
+3:
     lea tarwin_x64_boot_stack_top(%rip), %rsp
     and $-16, %rsp
     xor %ebp, %ebp
-    mov %rbx, %rdi
+    mov %r12, %rdi
     call tarwin_kernel_bootstrap
     /* The bootstrap contract is noreturn.  A return is a fatal composition
      * error; keep the CPU offline rather than executing stale input state.
@@ -1314,6 +1372,47 @@ tarwin_x64_fill_return_stack:
     mov $TARWIN_X64_RETURN_STACK_ENTRIES, %eax
     incsspq %rax
 6:  lfence
+    ret
+
+/* tarwin_x64_activate_shadow_stack(token, supervisorCET)
+ * Activate the supervisor shadow stack of the running CPU and return on it.
+ * rdi is the 8-byte-aligned address of the top word of a mapped supervisor
+ * shadow-stack page that nothing else uses; rsi is the complete IA32_S_CET
+ * value the kernel runs with (shadow stack enabled).  The boot CPU calls
+ * this once, on the kernel's own tables, with interrupts masked and CR4.CET
+ * set by tarwin_x64_kernel_entry; secondary CPUs activate theirs in the
+ * trampoline instead.
+ *
+ * Between enabling and the final RET no return executes: the restore token
+ * is written and consumed, the previous-SSP token RSTORSSP leaves is
+ * discarded, a local CALL pushes one word on both stacks, and that
+ * shadow word is rewritten to this function's own return address so the
+ * RET finds it.  The caller's frames above are not on the shadow stack: the
+ * bootstrap never returns past the frame that called this.
+ */
+.balign 16
+.globl tarwin_x64_activate_shadow_stack
+.type tarwin_x64_activate_shadow_stack, @function
+tarwin_x64_activate_shadow_stack:
+    endbr64
+    mov $0x6a2, %ecx              /* IA32_S_CET */
+    rdmsr
+    or $3, %eax                   /* SH_STK_EN | WR_SHSTK_EN, tracking kept */
+    wrmsr
+    lea 8(%rdi), %rax
+    or $1, %rax                   /* 64-bit restore token: token+8|1 */
+    wrssq %rax, (%rdi)
+    rstorssp (%rdi)
+    mov $1, %eax
+    incsspq %rax                  /* discard the previous-SSP token */
+    call 1f                       /* shadow word at the token address */
+1:  add $8, %rsp
+    mov (%rsp), %rax
+    wrssq %rax, (%rdi)            /* ... becomes our return address */
+    mov %rsi, %rax
+    mov %rsi, %rdx
+    shr $32, %rdx
+    wrmsr                         /* ecx is still IA32_S_CET */
     ret
 
 .type tarwin_x64_bad_percpu, @function

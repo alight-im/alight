@@ -16,12 +16,12 @@ clang --target=x86_64-unknown-elf -ffreestanding -c \
 ld.lld -T "$here/probe.ld" "$out/Boot.o" "$out/Entry.o" -o "$out/kernel-entry-probe.elf"
 
 set +e
-accel=tcg
+accel=${TARWIN_X64_PROBE_ACCEL:-tcg}
 cpu=Cascadelake-Server
-if [ -w /dev/kvm ]; then
+if [ -z "${TARWIN_X64_PROBE_ACCEL:-}" ] && [ -w /dev/kvm ]; then
   accel=kvm
-  cpu=host
 fi
+[ "$accel" = kvm ] && cpu=host
 
 timeout 10s qemu-system-x86_64 \
   -accel "$accel" -cpu "$cpu" -smp 1 -m 128 -display none -nodefaults -monitor none -no-reboot \
@@ -46,4 +46,4 @@ if grep -Fq 'X64-KERNEL-ENTRY-FAIL' "$out/uart"; then
   exit 1
 fi
 
-echo "x64 kernel entry: TBIB handoff, flags and boot-stack transition passed"
+echo "x64 kernel entry: TBIB handoff, flags, boot-stack transition and enumerated security controls passed ($accel)"
