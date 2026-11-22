@@ -88,6 +88,17 @@ struct Console {
   }
 }
 
+/// Restart the machine through the runtime services (EfiResetCold), so the
+/// next boot selects a slot again (decision BO-062). Returns only when
+/// firmware has no ResetSystem or it came back.
+func coldReset(system: UnsafeRawPointer) {
+  typealias ResetSystem = @convention(c) (UInt32, UInt, UInt, UnsafeRawPointer?) -> Void
+  guard let runtime = system.load(fromByteOffset: 88, as: UnsafeRawPointer?.self),
+    let reset = runtime.load(fromByteOffset: 104, as: ResetSystem?.self)
+  else { return }
+  reset(0, 0, 0, nil)
+}
+
 @_silgen_name("tarboot_trust_blob")
 func trustBlob(_ which: UInt64, _ count: UnsafeMutablePointer<UInt64>) -> UnsafeRawPointer
 

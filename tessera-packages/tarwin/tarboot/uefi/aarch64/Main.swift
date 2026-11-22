@@ -345,6 +345,11 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> 
         else { return false }
         return sameSignerClass(kernelSigner, signer)
       },
+      refusedBootSet: { charge in
+        guard charge == .restart else { return }
+        console.reason("the boot set was refused; restarting to select again")
+        coldReset(system: system)
+      },
       processorHold: {
         // Boot services are gone: leave firmware's translation first, so
         // the hold and the entry state are sampled as the kernel finds them.

@@ -268,3 +268,71 @@ struct TestSlotStore: ProtectedSlotStore {
   #expect(armProtectedSlotUpdate(&store, update: update) == .persistenceUncertain)
   #expect(store.operations == ["read", "write", "read"] && store.state == desired)
 }
+
+/// Boot after boot of a slot whose set is always refused: selection, charge,
+/// restart. Returns the selections made until tarboot must stop.
+private func refusedBoots(from initial: ProtectedSlotConfiguration) -> [ProtectedBootSelection] {
+  var state: ProtectedSlotConfiguration? = initial
+  var selections: [ProtectedBootSelection] = []
+  for _ in 0..<32 {
+    var store = TestSlotStore(state: state)
+    let selection = selectProtectedBootSlot(&store, recoveryRequested: false)
+    selections.append(selection)
+    store.operations = []
+    let charge = chargeRefusedBootSet(&store, selection: selection)
+    state = store.state
+    if charge == .stop { return selections }
+  }
+  Issue.record("refused boot sets never reached a stop")
+  return selections
+}
+
+@Test func refusedBootSetsRunBothSlotsDownAndEndInRecovery() {
+  let fresh = SlotState(tries: 3, confirmed: false)
+  let good = SlotState(tries: 3, confirmed: true)
+  // Two new slots: three attempts each, then recovery, then nothing.
+  #expect(
+    refusedBoots(from: .init(active: 0, a: fresh, b: fresh))
+      == [.slot(.a), .slot(.a), .slot(.a), .slot(.b), .slot(.b), .slot(.b), .recovery])
+  // A confirmed slot gets as many attempts as a new one, not unlimited ones.
+  #expect(
+    refusedBoots(from: .init(active: 1, a: fresh, b: good))
+      == [.slot(.b), .slot(.b), .slot(.b), .slot(.a), .slot(.a), .slot(.a), .recovery])
+  #expect(
+    refusedBoots(from: .init(active: 0, a: good, b: good)).last == .recovery)
+}
+
+@Test func refusedBootSetChargeTouchesOnlyTheSelectedConfirmedSlot() {
+  let fresh = SlotState(tries: 3, confirmed: false)
+  let good = SlotState(tries: 1, confirmed: true)
+  let initial = ProtectedSlotConfiguration(active: 0, a: good, b: fresh)
+  var store = TestSlotStore(state: initial)
+  #expect(chargeRefusedBootSet(&store, selection: .slot(.a)) == .restart)
+  #expect(store.state?.a.confirmed == false && store.state?.b == fresh && store.state?.active == 0)
+  // The slot can still boot, and a later success confirms it again.
+  var next = TestSlotStore(state: store.state)
+  #expect(selectProtectedBootSlot(&next, recoveryRequested: false) == .slot(.a))
+  #expect(confirmProtectedBootSuccess(&next, slot: .a) == .confirmed)
+
+  // An unconfirmed slot already paid at selection: nothing more is written.
+  store = TestSlotStore(state: .init(active: 1, a: good, b: fresh))
+  #expect(chargeRefusedBootSet(&store, selection: .slot(.b)) == .restart)
+  #expect(!store.operations.contains("write") && store.state?.b == fresh)
+
+  // Recovery, an uncertain selection, a slot that is not the active one and
+  // malformed or unwritable state all stop instead of restarting.
+  for selection in [ProtectedBootSelection.recovery, .persistenceUncertain, .slot(.b)] {
+    store = TestSlotStore(state: initial)
+    #expect(chargeRefusedBootSet(&store, selection: selection) == .stop)
+    #expect(store.state == initial)
+  }
+  store = TestSlotStore(state: nil)
+  #expect(chargeRefusedBootSet(&store, selection: .slot(.a)) == .stop)
+  store = TestSlotStore(state: initial, commitWrite: false)
+  #expect(chargeRefusedBootSet(&store, selection: .slot(.a)) == .stop)
+  store = TestSlotStore(state: initial, loseReadback: true)
+  #expect(chargeRefusedBootSet(&store, selection: .slot(.a)) == .stop)
+  // A lost acknowledgement with the exact state committed is complete.
+  store = TestSlotStore(state: initial, writesSucceed: false)
+  #expect(chargeRefusedBootSet(&store, selection: .slot(.a)) == .restart)
+}

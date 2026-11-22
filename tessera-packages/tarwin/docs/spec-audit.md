@@ -145,7 +145,13 @@ The goals are measured by section 34.2; see §34.
   DICE `tarwin-boot/Sources/TarwinBoot/Dice.swift:25`.
 - §6.5: tries and success flag `tarwin-boot/Sources/TarwinBoot/Slots.swift:4`,
   `BootSuccess.swift:16`; rollback counters
-  `tarboot/Sources/Tarboot/SoCKernelBootPreparation.swift:77`. Gap: §6.5
+  `tarboot/Sources/Tarboot/SoCKernelBootPreparation.swift:77`; a refused set
+  is charged to its slot and the machine restarts into the next selection
+  (`chargeRefusedBootSet`, `tarwin-boot/Sources/TarwinBoot/ProtectedSlotSelection.swift`,
+  decision BO-062). `tarboot/soc/qemu/slots.sh` runs fallback from a set
+  with an invalid signature (B0001, B0003), refusal below the counter
+  (B0002), the counter rising after a confirmed boot, and recovery selection
+  on QEMU aarch64 with a recovery-slot copy of the test set. Gap: §6.5
   rule 4 ("A recovery boot set lives in its own partition, signed with the
   same chain, and can reinstall both slots"; also §30.3) has only the slot
   selector, no recovery image.
