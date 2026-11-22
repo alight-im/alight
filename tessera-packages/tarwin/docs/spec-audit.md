@@ -86,9 +86,18 @@ The goals are measured by section 34.2; see §34.
 ### §6 Boot — Partial
 
 - §6.2: UEFI path `tarboot/Sources/Tarboot/UEFIKernelBoot.swift`; SoC path
-  `tarboot/Sources/Tarboot/SoCKernelBootPreparation.swift`. Gap: no PE32+
-  `tarboot` application is built from these sources (only the firmware probe
-  under `tarboot/tests/FirmwareProbe` runs under EDK2).
+  `tarboot/Sources/Tarboot/SoCKernelBootPreparation.swift`. The raw aarch64
+  payload for SoC chains is `tarboot/soc` (`aarch64/Main.swift`, built by
+  `soc/build.sh`; decisions BO-051 to BO-055). On QEMU `virt` at EL2 with
+  swtpm (`soc/qemu/run.sh`) it admits the platform and both CPUs, selects the
+  slot from the TPM, verifies the hybrid boot-set signature against the
+  enrolled root, prints TARWIN-B0001 for a tampered set, and stops at the
+  boot-set inventory because no producer in the tree yet assembles a set with
+  every section 6.3 member (`devicekit.manager`, a boot storage driver); the
+  measurement, placement and section 6.6 transfer steps have therefore run
+  only in host tests. Gap: no PE32+ `tarboot` application is built from these
+  sources (only the firmware probe under `tarboot/tests/FirmwareProbe` runs
+  under EDK2); no raw payload for rv64.
 - §6.3: configuration parser `tarboot/Sources/Tarboot/BootConfiguration.swift`;
   member inventory (`tessera.init`, `devicekit.manager`, system image root
   hash) `tarboot/Sources/Tarboot/BootSetInventory.swift:165`.
