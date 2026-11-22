@@ -165,4 +165,30 @@ final class ThermalFirmwareTests: XCTestCase {
       governor.refresh(zones: [], skin: nil, handheld: false, fresh: true) { _ in false })
     XCTAssertEqual(governor.throttlePercent, 100)
   }
+
+  /// The share is the full-width quotient, whatever the operands' size.
+  func testScaledShareAgreesWithFullWidthDivision() {
+    var state: UInt64 = 0x9e37_79b9_7f4a_7c15
+    func next() -> UInt64 {
+      state ^= state << 13
+      state ^= state >> 7
+      state ^= state << 17
+      return state
+    }
+    var cases: [(UInt64, UInt64, UInt64)] = [
+      (0, 1, 100), (1, 1, 100), (.max, .max, .max), (.max - 1, .max, 1_000_000_000),
+      (1, .max, .max), (1 << 63, .max, 3), (5, 7, 0),
+    ]
+    for _ in 0..<20_000 {
+      let whole = next() >> (next() % 64)
+      guard whole != 0 else { continue }
+      cases.append((next() % (whole == .max ? whole : whole + 1), whole, next() >> (next() % 64)))
+    }
+    for (part, whole, scale) in cases {
+      let expected = whole.dividingFullWidth(part.multipliedFullWidth(by: scale)).quotient
+      XCTAssertEqual(scaledShare(part, of: whole, scale: scale), expected, "\(part) \(whole) \(scale)")
+    }
+    XCTAssertEqual(scaledShare(8, of: 7, scale: 100), 0)
+    XCTAssertEqual(scaledShare(1, of: 0, scale: 100), 0)
+  }
 }

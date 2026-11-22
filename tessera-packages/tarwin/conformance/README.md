@@ -145,9 +145,14 @@ the kernel packages on the machine directly; no kernel image with a
 system-call boundary boots yet, so none of this is acceptance evidence for
 the calls themselves. `sh conformance/check-gpu-guest.sh` does the same for the
 §22 GPU cases and Ember on the paravirtual GPU, and `sh
-conformance/check-power-guest.sh` for `power.10000-cycles`: 10,000
-suspend-to-idle cycles through `TarwinPower`'s suspend path on each machine's
-own processors, wake timer and interrupt controller.
+conformance/check-power-guest.sh` for the Power suite: `power.10000-cycles`,
+10,000 suspend-to-idle cycles through `TarwinPower`'s suspend path on each
+machine's own processors, wake timer and interrupt controller; `power.wake`,
+wakes by a flagged timer and by a device interrupt through the machine's
+interrupt controller, WakeLocks and network patterns; and `power.thermal`,
+the thermal policy on zones, the frequency ceiling and scheduler classes.
+The machines have no network device, temperature sensor or frequency
+actuator.
 
 ### Conformance-owned QEMU-suite executor
 

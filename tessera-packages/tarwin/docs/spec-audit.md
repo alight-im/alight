@@ -1312,7 +1312,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   hardware in `conformance/guest/Sources/GuestPlatform/Idle.swift`) and
   `conformance/check-power-guest.sh` runs the 10,000 cycles of §34.1 there:
   secondaries parked in WFI/HLT and resumed by IPI, the boot processor idle
-  until its wake timer interrupt.
+  until its wake timer interrupt. `power.wake` (`GuestCases/PowerWake.swift`)
+  wakes the same machines by a timer flagged as a wake source and by a
+  wake-capable device's interrupt (PL031 via GICv3, Goldfish RTC via PLIC,
+  HPET via I/O APIC), with the line enabled only while its registration is
+  armed; `power.thermal` (`GuestCases/PowerThermal.swift`) runs the §26.4
+  policy from zone samples to the programmed frequency ceiling and the
+  service a `SchedulerHeart` gives each class.
 - §26.3 ("On system suspend, the kernel asks DeviceKit to suspend devices
   in dependency order and resumes them in reverse order"), read at 2456:
   the order is planned by `planSuspend`
@@ -1328,9 +1334,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   DeviceKit.md section 16.3's 300 ms bound is unmeasured.
 - Gap: no suspend or wake on a reference device. No board implements
   `SuspendPlatform`, so memory self-refresh, device power states, drain and
-  wake by device interrupt or network pattern have not run on hardware; the
-  emulated machines have a wake timer only. `power.wake` and `power.thermal`
-  have no on-target case.
+  wake by network pattern have not run on hardware; the emulated machines
+  have a wake timer and one alarm device and no network device, so a pattern
+  is matched and its arming refused there, never used to wake.
+- Gap: no thermal policy on a reference device. The emulated machines have
+  no temperature sensor and no frequency actuator: `power.thermal` supplies
+  the temperatures and records the frequency it was told, so firmware zones,
+  sensors, actuators and skin temperature have not run on hardware.
 
 ### §27 Probes — Partial
 
