@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2501** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2517** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -24,7 +24,8 @@ section 30, the package layering of section 36.1 was rechecked at 2471, the chan
 2460 was folded into section 18; at 2501 the x64 kernel image was rebuilt
 and the live panic probe rerun, the changes of 2499 and 2500 were folded
 into sections 30 and 21, and sections 14, 15 and 17 were re-read clause by
-clause). Line numbers
+clause; the changes of 2506, 2511, 2512 and 2516 were folded into
+sections 34, 31, 21 and 26 at 2517). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -1241,6 +1242,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `TcpFastOpen`. The script also refuses array, dictionary, set and class
   types in a converted file. The connection, the worker, the interfaces
   and the endpoints are among the 56 not converted.
+  At 2512 (third tranche) the set is 22 of 73 files, adding `IpHeader`,
+  `UdpOutput`, `RawOutput`, `Icmp`, `IcmpGeneration` and
+  `TcpSegmentation`.
 - Re-read at 2443. §21.1: BBRv3 `BbrControl.swift`, CUBIC
   `CubicControl.swift`, accurate ECN `AccEcn.swift`, Multipath TCP with
   coupled control `LiaControl.swift`, `MpScheduler.swift`, ARP and neighbor
@@ -1607,6 +1611,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and `resumeController` are its own tests, and nothing applies the
   runtime-idle decision to its `suspend(slot:remoteWakeup:)`.
   DeviceKit.md section 16.3's 300 ms bound is unmeasured.
+- At 2516 the hosted machine suspends
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/Suspend.swift`,
+  AH-022): secondary CPUs parked by a maskable interrupt within a bound,
+  memory self-refresh, wake-capable lines, a wake alarm, and
+  `HostedSuspendHardware` (`:381`) with the hardware members of
+  `SuspendPlatform`. **Gap:** it does not conform to `SuspendPlatform`
+  and no source outside `tarwin-arch-hosted` names it, so no hosted kernel
+  runs `tarwin-power`'s suspend path over it; the conformers remain the
+  conformance guest's two (`conformance/guest/Sources/GuestCases/Power.swift:18`,
+  `PowerWake.swift:20`).
 - Gap: no suspend or wake on a reference device. No board implements
   `SuspendPlatform`, so memory self-refresh, device power states, drain and
   wake by network pattern have not run on hardware; the emulated machines
@@ -1939,6 +1953,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`serviceReceive`, `serviceReply`, `Channels.swift`, LT-016) checks a
   reply locally before entering the kernel. Host evidence only
   (`Tests/LibTesseraNativeTests/ThreadAndServiceTests.swift`).
+- At 2511: `Tests/LibTesseraNativeTests/ObjectKernelTests.swift` runs
+  LibTessera's handle, event, `Object.info`, `Object.wait` and
+  wait-on-address methods over the kernel's own handle table, event pool
+  and wait tables (`TarwinCallKernel`, EX-134), with host threads in place
+  of the scheduler, and `PresenceKernelTests.swift` drives the grant calls
+  through `PresenceCalls`. Host evidence: it replaces a test double with
+  kernel package code for those rows and adds nothing on a target; the
+  target evidence for §31 is still the probe of LT-018, which composes the
+  handle, log, time and system-information providers only.
 
 ### §32 Limits — Partial
 
@@ -2035,7 +2058,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-fuzz`) has targets for `syscall-entry` and
   `ring-peer`, and since 2475 `hardening` and `panic`
   (`conformance/fuzz/Sources/HardeningFuzz/HardeningFuzz.swift:22`,
-  `Sources/PanicFuzz/PanicFuzz.swift:18`). **Gap:** it is a host program
+  `Sources/PanicFuzz/PanicFuzz.swift:18`), and since 2506 `probe`
+  (`Sources/ProbeFuzz/`: signed manifests, native probe images, attachment
+  requests, map helpers, rings and hook hits, §27). Nine targets in all
+  (its README's table); its one open finding is still the chipset
+  watchdog's (§30). **Gap:** it is a host program
   over the packages' public products; its coverage signal is the behavior
   classes a target reports, not compiler edges (decision FZ-002); nothing
   here shows it running continuously or on the three kernel targets.
