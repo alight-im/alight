@@ -308,7 +308,7 @@ public func verifyBootSetArchiveSignature<S: ByteSource>(
   workspace: BootSignatureAuthenticationWorkspace,
   trustStore: (UnsafeRawBufferPointer) -> BootSignerClass?
 ) -> BootSignerClass? {
-  let domain = "Tarwin boot set v1"
+  let domain: StaticString = "Tarwin boot set v1"
   guard transcriptScratch.count >= bootSetSigningTranscriptBytes,
     transcriptScratch.baseAddress != nil
   else { return nil }
@@ -318,8 +318,8 @@ public func verifyBootSetArchiveSignature<S: ByteSource>(
     let digest = bootBlake3(archive, offset: 0, length: archive.byteCount(), scratch: &digestScratch)
   else { return nil }
   var position = 0
-  for byte in domain.utf8 {
-    transcript[position] = byte
+  while position < domain.utf8CodeUnitCount {
+    transcript[position] = domain.utf8Start[position]
     position += 1
   }
   transcript[position] = 0
