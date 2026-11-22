@@ -473,7 +473,9 @@ The goals are measured by section 34.2; see §34.
   `tarwin-loader/Sources/TarwinLoader/NativeCodeFaultState.swift:23`;
   revocation `tarwin-security/Sources/TarwinSecurity/Revocation.swift:1`.
 - §25.6: `tarwin-security/Sources/TarwinSecurityService/TpmAttestationQuote.swift:203`.
-  §25.7: `tarwin-security/Sources/TarwinSecurity/Keys.swift:14`.
+  §25.7: key objects `tarwin-security/Sources/TarwinSecurity/Keys.swift:14`;
+  in-kernel keyring and its operations
+  `tarwin-security/Sources/TarwinSecurity/Keyring.swift:60`.
 - §25.8: prediction barrier on process switch
   `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:431`.
 - Gaps: §25.8 "Core scheduling: SMT siblings run threads of the same job or
