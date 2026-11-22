@@ -121,10 +121,14 @@ The goals are measured by section 34.2; see §34.
 - §7.5, §7.6: placement in 2^18 slots `tarboot/Sources/Tarboot/Placement.swift:40`;
   relative relocations `tarboot/Sources/Tarboot/BootLoader/RelativeRelocations.swift:69`;
   independent region slides `tarwin-mm/Sources/TarwinMM/AddressSpace.swift:1471`.
-- Gaps: §7.4 ("memory objects sealed by the compile service"): sealed code
-  exists only in the hosted loader
-  (`tarwin-loader/hosted/TarwinLoaderHosted/Sources/TarwinLoaderHosted/Loader.swift:34`);
-  no kernel check of the compile-service role was found. §7.6 ("The direct
+- §7.4: compile-service role and sealed Code objects
+  `tarwin-security/Sources/TarwinSecurity/CompileService.swift` (policy and
+  object state, hosted tests; not yet called by the memory-object or process
+  packages).
+- Gaps: §7.4: no kernel path creates a `SealedCodeObject` or assigns the
+  role yet; the hosted loader still carries its own sealed-code model
+  (`tarwin-loader/hosted/TarwinLoaderHosted/Sources/TarwinLoaderHosted/Loader.swift:34`).
+  §7.6 ("The direct
   map, the allocator's regions and the per-CPU areas are randomized
   separately at startup"; also §13.14): the slide helper exists but
   `tarwin-mm/Sources/TarwinMM/KernelAddressSpace.swift` does not draw one per
@@ -378,9 +382,15 @@ The goals are measured by section 34.2; see §34.
 - §25.8: prediction barrier on process switch
   `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:431`.
 - Gaps: §25.8 "Core scheduling: SMT siblings run threads of the same job or
-  idle" (see §12); the stack protector of §25.2 is a
-  declared fact (`SecurityEnforcement.swift:36`), not a checked build
-  property; the compile-service role of §25.3 rule 1 (see §7).
+  idle" (see §12); the stack protector of §25.2 has a
+  runtime and a build gate
+  (`tarwin-security/stack-protector/StackProtectorRuntime.swift`,
+  `tarwin-security/check-stack-protector-embedded.sh`), but every kernel
+  build script still passes `-Xfrontend -disable-stack-protector` (for
+  example `conformance/e2e/build-guest.sh`), nothing calls
+  `installKernelStackGuard`, and the panic package does not define
+  `tarwin_stack_check_failed`; the compile-service role of §25.3 rule 1 is
+  not wired into process start (see §7).
 
 ### §26 Power and thermal management — Mechanism
 
