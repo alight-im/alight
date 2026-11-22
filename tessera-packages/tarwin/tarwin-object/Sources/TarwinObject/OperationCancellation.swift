@@ -5,6 +5,7 @@
 /// user-supplied authority. As with signal observers, the port pointer is
 /// ownership evidence held by the composition; it is never dereferenced or
 /// resolved by this object-layer set.
+@safe
 public struct ObjectOperation {
   fileprivate var operation: UInt64 = 0
   fileprivate var handleOwner: UInt64 = 0
@@ -18,6 +19,7 @@ public struct ObjectOperation {
   fileprivate var previous = -1
   fileprivate var nextInHandle = -1
   fileprivate var previousInHandle = -1
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -28,6 +30,7 @@ public struct ObjectOperation {
 public struct ObjectOperationHandleBucket {
   fileprivate var first = -1
   fileprivate var last = -1
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -35,6 +38,7 @@ public struct ObjectOperationState {
   fileprivate var head = -1
   fileprivate var tail = -1
   fileprivate var freeHead = -1
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -53,6 +57,7 @@ public enum ObjectOperationArm: Equatable {
 /// the only distinction the object layer may make: normal completion means the
 /// operation reached its object-specific terminal state before destruction or
 /// explicit cancellation won the registry transition.
+@safe
 public struct ObjectOperationCompletion {
   public let operation: UInt64
   public let handleOwner: UInt64
@@ -76,16 +81,23 @@ public struct ObjectOperationCompletion {
 /// non-failing enqueue and must not sleep, allocate, release the object or
 /// reenter this registry.
 public struct ObjectOperationCancellationSet: ~Copyable {
-  private let operations: UnsafeMutableBufferPointer<ObjectOperation>
-  private let state: UnsafeMutablePointer<ObjectOperationState>
-  private let handleBuckets: UnsafeMutableBufferPointer<ObjectOperationHandleBucket>
+  private let operations: PinnedSlab<ObjectOperation>
+  private let state: PinnedCell<ObjectOperationState>
+  private let handleBuckets: PinnedSlab<ObjectOperationHandleBucket>
 
+  // Invariant: The caller's promise, taken once (see the type's comment): the
+  // storage is pinned, reached only through this value and stays alive for as
+  // long as it exists.
+  @_semantics("tarwin.context.any")
   public init?(
     operations: UnsafeMutableBufferPointer<ObjectOperation>,
     state: UnsafeMutablePointer<ObjectOperationState>,
     handleBuckets: UnsafeMutableBufferPointer<ObjectOperationHandleBucket>
   ) {
     guard !operations.isEmpty, !handleBuckets.isEmpty else { return nil }
+    let operations = unsafe PinnedSlab(operations)
+    let handleBuckets = unsafe PinnedSlab(handleBuckets)
+    let state = unsafe PinnedCell(state)
     state.pointee = ObjectOperationState()
     state.pointee.freeHead = 0
     for i in operations.indices {
@@ -98,12 +110,14 @@ public struct ObjectOperationCancellationSet: ~Copyable {
     self.handleBuckets = handleBuckets
   }
 
+  @_semantics("tarwin.context.any")
   private func valid(_ ticket: ObjectOperationTicket) -> Bool {
     operations.indices.contains(ticket.slot)
       && operations[ticket.slot].armed
       && operations[ticket.slot].serial == ticket.serial
   }
 
+  @_semantics("tarwin.context.any")
   private func append(_ slot: Int) {
     let tail = state.pointee.tail
     operations[slot].previous = tail
@@ -116,6 +130,7 @@ public struct ObjectOperationCancellationSet: ~Copyable {
     state.pointee.tail = slot
   }
 
+  @_semantics("tarwin.context.any")
   private func handleBucketIndex(_ owner: UInt64, _ handle: UInt64) -> Int {
     var mixed = (handle ^ (owner &* 0x9E37_79B9_7F4A_7C15)) &* 0x9E37_79B9_7F4A_7C15
     mixed = (mixed ^ (mixed >> 30)) &* 0xBF58_476D_1CE4_E5B9
@@ -123,6 +138,7 @@ public struct ObjectOperationCancellationSet: ~Copyable {
     return Int((mixed ^ (mixed >> 31)) % UInt64(handleBuckets.count))
   }
 
+  @_semantics("tarwin.context.any")
   private func appendHandle(_ slot: Int, owner: UInt64, handle: UInt64) {
     let bucket = handleBucketIndex(owner, handle)
     let previous = handleBuckets[bucket].last
@@ -132,6 +148,7 @@ public struct ObjectOperationCancellationSet: ~Copyable {
     handleBuckets[bucket].last = slot
   }
 
+  @_semantics("tarwin.context.any")
   private func unlinkHandle(_ slot: Int, owner: UInt64, handle: UInt64) {
     let bucket = handleBucketIndex(owner, handle)
     let previous = operations[slot].previousInHandle
@@ -140,6 +157,7 @@ public struct ObjectOperationCancellationSet: ~Copyable {
     if next == -1 { handleBuckets[bucket].last = previous } else { operations[next].previousInHandle = previous }
   }
 
+  @_semantics("tarwin.context.any")
   private func unlink(_ slot: Int) {
     unlinkHandle(slot, owner: operations[slot].handleOwner, handle: operations[slot].handle)
     let previous = operations[slot].previous
@@ -159,11 +177,14 @@ public struct ObjectOperationCancellationSet: ~Copyable {
 
   /// Register an operation in FIFO order. Registration itself is constant-time
   /// and independent of both capacity and the live operation population.
+  // Invariant: A port address is an opaque token here: stored, compared with
+  // nil and handed back to the caller's callback, never followed.
+  @_semantics("tarwin.context.any")
   public func begin(
     operation: UInt64, handleOwner: UInt64, handle: UInt64, key: UInt64, argument: UInt64,
     port: UnsafeRawPointer?
   ) -> ObjectOperationArm {
-    guard handleOwner != 0, handle != 0, port != nil else { return .invalid }
+    guard handleOwner != 0, handle != 0, unsafe port != nil else { return .invalid }
     let slot = state.pointee.freeHead
     guard slot != -1, operations[slot].serial != .max else { return .capacity }
     operations[slot].serial += 1
@@ -173,7 +194,7 @@ public struct ObjectOperationCancellationSet: ~Copyable {
     operations[slot].handle = handle
     operations[slot].key = key
     operations[slot].argument = argument
-    operations[slot].port = port
+    unsafe operations[slot].port = port
     operations[slot].armed = true
     append(slot)
     appendHandle(slot, owner: handleOwner, handle: handle)
@@ -183,13 +204,16 @@ public struct ObjectOperationCancellationSet: ~Copyable {
   /// Publish exactly one terminal outcome while still under the object lock,
   /// then retire the ticket. A stale ticket can never complete a later use of
   /// the same fixed slot.
+  // Invariant: A port address is an opaque token here: stored, compared with
+  // nil and handed back to the caller's callback, never followed.
+  @_semantics("tarwin.context.any")
   @discardableResult
   private func finish(
     _ ticket: ObjectOperationTicket, cancelled: Bool,
     post: (ObjectOperationCompletion) -> Void
   ) -> Bool {
-    guard valid(ticket), let port = operations[ticket.slot].port else { return false }
-    let completion = ObjectOperationCompletion(
+    guard valid(ticket), let port = unsafe operations[ticket.slot].port else { return false }
+    let completion = unsafe ObjectOperationCompletion(
       operation: operations[ticket.slot].operation,
       handleOwner: operations[ticket.slot].handleOwner,
       handle: operations[ticket.slot].handle,
@@ -205,6 +229,7 @@ public struct ObjectOperationCancellationSet: ~Copyable {
   /// The operation finished before destruction or cancellation. The object
   /// specific payload belongs in `argument` or in completion state reached
   /// through the pinned port/key pair; this registry must not interpret it.
+  @_semantics("tarwin.context.any")
   @discardableResult
   public func complete(
     _ ticket: ObjectOperationTicket, post: (ObjectOperationCompletion) -> Void
@@ -214,6 +239,7 @@ public struct ObjectOperationCancellationSet: ~Copyable {
 
   /// Explicit cancellation before destruction uses the same single terminal
   /// transition as destruction. The completion is normatively Cancelled.
+  @_semantics("tarwin.context.any")
   @discardableResult
   public func cancel(
     _ ticket: ObjectOperationTicket, post: (ObjectOperationCompletion) -> Void
@@ -228,6 +254,9 @@ public struct ObjectOperationCancellationSet: ~Copyable {
   /// a duplicate handle or through the same numeric handle in another process.
   /// Transfer invalidation is not close and must not use this lane. Cancellation
   /// follows registration order among the matching operations.
+  // Invariant: A port address is an opaque token here: stored, compared with
+  // nil and handed back to the caller's callback, never followed.
+  @_semantics("tarwin.context.any")
   public func cancelHandle(
     owner: UInt64, handle: UInt64, post: (ObjectOperationCompletion) -> Void
   ) {
@@ -237,9 +266,9 @@ public struct ObjectOperationCancellationSet: ~Copyable {
     while slot != -1 {
       let next = operations[slot].nextInHandle
       if operations[slot].handleOwner == owner, operations[slot].handle == handle,
-        let port = operations[slot].port
+        let port = unsafe operations[slot].port
       {
-        post(ObjectOperationCompletion(
+        unsafe post(ObjectOperationCompletion(
           operation: operations[slot].operation,
           handleOwner: operations[slot].handleOwner,
           handle: operations[slot].handle,
@@ -257,12 +286,15 @@ public struct ObjectOperationCancellationSet: ~Copyable {
   /// registration order, matching the observer ordering discipline of §9.6 and
   /// making shutdown evidence deterministic. The object must already be
   /// unreachable for new registrations.
+  // Invariant: A port address is an opaque token here: stored, compared with
+  // nil and handed back to the caller's callback, never followed.
+  @_semantics("tarwin.context.any")
   public func drain(post: (ObjectOperationCompletion) -> Void) {
     var slot = state.pointee.head
     while slot != -1 {
       let next = operations[slot].next
-      if let port = operations[slot].port {
-        post(ObjectOperationCompletion(
+      if let port = unsafe operations[slot].port {
+        unsafe post(ObjectOperationCompletion(
           operation: operations[slot].operation,
           handleOwner: operations[slot].handleOwner,
           handle: operations[slot].handle,
@@ -277,6 +309,7 @@ public struct ObjectOperationCancellationSet: ~Copyable {
   }
 
   /// Diagnostic/test visibility only; not a kernel fast path.
+  @_semantics("tarwin.context.any")
   public func armedCount() -> Int {
     var count = 0
     var slot = state.pointee.head

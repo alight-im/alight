@@ -22,21 +22,24 @@ public enum ExceptionCause: Equatable, Sendable {
   /// merely because the same hardware mechanism can also implement a listed
   /// TIR check.
   public var tirRuntimeCode: UInt16? {
-    switch self {
-    case .tirTrap(let code): code
-    case .forwardEdgeIntegrity: 12
-    case .returnAddressIntegrity: 13
-    case .stackProtector: 14
-    case .stackOverflowGuard: 21
-    case .tagCheck: 32
-    // A shadow-stack violation is the architectural backward-edge
-    // return-address integrity failure named by TVISA; pointer authentication
-    // and generic control-flow faults remain untagged because they are not by
-    // themselves proof of that TIR check.
-    case .shadowStack: 13
-    case .pageNotMapped, .permission, .alignment, .undefinedInstruction, .breakpoint,
-      .pointerAuthentication, .controlFlow:
-      nil
+    @_semantics("tarwin.context.any")
+    get {
+      switch self {
+      case .tirTrap(let code): code
+      case .forwardEdgeIntegrity: 12
+      case .returnAddressIntegrity: 13
+      case .stackProtector: 14
+      case .stackOverflowGuard: 21
+      case .tagCheck: 32
+      // A shadow-stack violation is the architectural backward-edge
+      // return-address integrity failure named by TVISA; pointer authentication
+      // and generic control-flow faults remain untagged because they are not by
+      // themselves proof of that TIR check.
+      case .shadowStack: 13
+      case .pageNotMapped, .permission, .alignment, .undefinedInstruction, .breakpoint,
+        .pointerAuthentication, .controlFlow:
+        nil
+      }
     }
   }
 }
@@ -45,6 +48,7 @@ public enum ExceptionCause: Equatable, Sendable {
 /// frame-pointer PCs are borrowed from the faulting thread's pinned exception
 /// frame/backtrace storage; they are never copied or reallocated by the router,
 /// and no user-provided integer may become these storage addresses.
+@safe
 public struct ExceptionMessage {
   public let cause: ExceptionCause
   public let threadKoid: UInt64
@@ -53,6 +57,9 @@ public struct ExceptionMessage {
   public let registers: UnsafeBufferPointer<UInt64>
   public let backtrace: UnsafeBufferPointer<UInt64>
 
+  // Invariant: The two buffers are stored, not read; the caller keeps them
+  // alive for as long as the message exists.
+  @_semantics("tarwin.context.any")
   public init?(
     cause: ExceptionCause, threadKoid: UInt64, processKoid: UInt64, faultingAddress: UInt64,
     registers: UnsafeBufferPointer<UInt64>, backtrace: UnsafeBufferPointer<UInt64>
@@ -66,11 +73,13 @@ public struct ExceptionMessage {
     self.threadKoid = threadKoid
     self.processKoid = processKoid
     self.faultingAddress = faultingAddress
-    self.registers = registers
-    self.backtrace = backtrace
+    unsafe self.registers = registers
+    unsafe self.backtrace = backtrace
   }
 
-  public var tirRuntimeCode: UInt16? { cause.tirRuntimeCode }
+  public var tirRuntimeCode: UInt16? {
+    @_semantics("tarwin.context.any") get { cause.tirRuntimeCode }
+  }
 }
 
 public enum ExceptionDestination: Equatable, Sendable {
@@ -109,6 +118,7 @@ public struct ExceptionRouteCursor {
   private var job: JobKey?
   private var state: UInt8 = 0
 
+  @_semantics("tarwin.context.any")
   public init(process: ProcessKey, threadKoid: UInt64, processKoid: UInt64) {
     self.process = process
     self.threadKoid = threadKoid
@@ -118,6 +128,7 @@ public struct ExceptionRouteCursor {
   /// Return the next lane in exact §11.4 order. Call under the job-tree lock,
   /// then leave that lock while offering to the returned lane. A nil result is
   /// the end of escalation; `systemCrashHandler` is always the last non-nil lane.
+  @_semantics("tarwin.context.any")
   public mutating func next(tree: borrowing JobTree) -> ExceptionDestination? {
     while true {
       switch state {
@@ -157,6 +168,7 @@ public struct ExceptionRouteCursor {
 /// Real channel delivery should normally use `ExceptionRouteCursor` directly
 /// so the job-tree lock is not held while waiting for a handler. The order and
 /// outcome algebra are identical either way.
+@_semantics("tarwin.context.any")
 public func deliverException(
   _ message: borrowing ExceptionMessage,
   process: ProcessKey,

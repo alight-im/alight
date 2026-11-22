@@ -20,6 +20,7 @@ public enum TarwinEntitlement {
 
   /// Ember entitlements are queried by GPU drivers rather than interpreted by
   /// the kernel. The upper 32 bits keep them distinct from kernel gates.
+  @_semantics("tarwin.context.any")
   public static func ember(_ index: UInt32) -> UInt64? {
     guard index < 32 else { return nil }
     return UInt64(1) << (32 + index)
@@ -29,6 +30,7 @@ public enum TarwinEntitlement {
   /// DENY_NETWORK is bit 1 and DENY_JIT is bit 2. The kernel represents JIT
   /// authority as tessera.tir.dynamic; the network denial covers every
   /// kernel-network endpoint entitlement, including raw and VPN access.
+  @_semantics("tarwin.context.any")
   public static func jobCeiling(_ entitlements: UInt64, denials: UInt32) -> UInt64 {
     var result = entitlements
     if denials & 2 != 0 { result &= ~networkMask }
@@ -37,12 +39,14 @@ public enum TarwinEntitlement {
   }
 
   /// A process's effective set is the intersection required by Tarwin §9.5.
+  @_semantics("tarwin.context.any")
   public static func effective(executable: UInt64, jobCeiling: UInt64) -> UInt64 {
     executable & jobCeiling & validMask
   }
 
   /// Every required bit must survive the executable/job intersection. A zero
   /// requirement is rejected so a caller cannot accidentally omit a check.
+  @_semantics("tarwin.context.any")
   public static func permits(required: UInt64, executable: UInt64, jobCeiling: UInt64) -> Bool {
     required != 0 && (effective(executable: executable, jobCeiling: jobCeiling) & required) == required
   }

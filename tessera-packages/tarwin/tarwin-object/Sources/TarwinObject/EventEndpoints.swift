@@ -5,6 +5,7 @@ public enum EventStatus {
 public struct EventNames {
   public let status: EventStatus
   public let first, second: UInt64
+  @_semantics("tarwin.context.any")
   fileprivate init(_ status: EventStatus, _ first: UInt64 = 0, _ second: UInt64 = 0) {
     self.status = status
     self.first = first
@@ -16,73 +17,98 @@ public struct EventNames {
 /// signalling and endpoint destruction under its lock. Keep both headers mapped
 /// until the pair is retired and read epochs drain, without a cross-reference
 /// between the two objects that would keep either end alive.
+@safe
 public struct EventEndpoints: ~Copyable {
-  public static var writableSignals: UInt32 { TarwinSignal.userMask | TarwinSignal.signaled }
-  public static var initialRights: UInt64 { TarwinRights.defaultCreated }
+  public static var writableSignals: UInt32 {
+    @_semantics("tarwin.context.any") get { TarwinSignal.userMask | TarwinSignal.signaled }
+  }
+  public static var initialRights: UInt64 {
+    @_semantics("tarwin.context.any") get { TarwinRights.defaultCreated }
+  }
   private let first: UnsafePointer<ObjectHeader>, second: UnsafePointer<ObjectHeader>?
   // KOID copies let the registry act on the exact last-handle transition even
   // when the closing table has already dropped the final object reference.
   private let firstKoid: UInt64, secondKoid: UInt64?
   private var published = false, firstClosed = false, secondClosed = false
-  public var paired: Bool { second != nil }
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic. The two addresses themselves are compared and handed on, never
+  // offset.
+  public var paired: Bool {
+    @_semantics("tarwin.context.any") get { unsafe second != nil }
+  }
 
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic. The two addresses themselves are compared and handed on, never
+  // offset.
+  @_semantics("tarwin.context.any")
   public init?(first: UnsafePointer<ObjectHeader>, second: UnsafePointer<ObjectHeader>? = nil) {
-    let type = second == nil ? TarwinKind.event : TarwinKind.eventPair
-    guard first.pointee.kind == type, first.pointee.maximumRights == Self.initialRights else {
+    let type = unsafe second == nil ? TarwinKind.event : TarwinKind.eventPair
+    guard unsafe first.pointee.kind == type, unsafe first.pointee.maximumRights == Self.initialRights else {
       return nil
     }
-    if let second {
-      guard second != first, second.pointee.kind == type,
-        second.pointee.ownerJob == first.pointee.ownerJob,
-        second.pointee.maximumRights == Self.initialRights
+    if let second = unsafe second {
+      guard unsafe second != first, unsafe second.pointee.kind == type,
+        unsafe second.pointee.ownerJob == first.pointee.ownerJob,
+        unsafe second.pointee.maximumRights == Self.initialRights
       else { return nil }
     }
-    self.first = first
-    self.second = second
-    self.firstKoid = first.pointee.koid
-    self.secondKoid = second?.pointee.koid
+    unsafe self.first = first
+    unsafe self.second = second
+    self.firstKoid = unsafe first.pointee.koid
+    self.secondKoid = unsafe second?.pointee.koid
   }
 
   /// Both creator references are still owned by the allocating registry.
   /// On success it releases them after publishing the record; on failure
   /// it recycles the unpublished storage. Hold the caller's table lock.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic. The two addresses themselves are compared and handed on, never
+  // offset.
+  @_semantics("tarwin.context.any")
   public mutating func publish(initial: UInt32, in table: inout HandleTable) -> EventNames {
     guard !published else { return EventNames(.badState) }
-    guard initial & ~Self.writableSignals == 0, second == nil || initial == 0 else {
+    guard initial & ~Self.writableSignals == 0, unsafe second == nil || initial == 0 else {
       return EventNames(.invalidMask)
     }
     guard table.freeCount >= (paired ? 2 : 1) else { return EventNames(.limit) }
-    guard first.pointee.retainIfLive() else { return EventNames(.badState) }
-    if let second, !second.pointee.retainIfLive() {
-      _ = first.pointee.release()
+    guard unsafe first.pointee.retainIfLive() else { return EventNames(.badState) }
+    if let second = unsafe second, unsafe !second.pointee.retainIfLive() {
+      _ = unsafe first.pointee.release()
       return EventNames(.badState)
     }
     // Reserve the closeable capability counts before publishing any signal or
     // name. Like the table-capacity preflight above, this makes publication
     // atomic instead of forcing a partially installed pair to be rolled back.
-    guard first.pointee.retainHandle() else {
-      _ = first.pointee.release()
-      if let second { _ = second.pointee.release() }
+    guard unsafe first.pointee.retainHandle() else {
+      _ = unsafe first.pointee.release()
+      if let second = unsafe second { _ = unsafe second.pointee.release() }
       return EventNames(.limit)
     }
-    if let second, !second.pointee.retainHandle() {
-      _ = first.pointee.releaseHandle()
-      _ = first.pointee.release()
-      _ = second.pointee.release()
+    if let second = unsafe second, unsafe !second.pointee.retainHandle() {
+      _ = unsafe first.pointee.releaseHandle()
+      _ = unsafe first.pointee.release()
+      _ = unsafe second.pointee.release()
       return EventNames(.limit)
     }
-    _ = first.pointee.updateSignals(clear: .max, set: initial)
+    _ = unsafe first.pointee.updateSignals(clear: .max, set: initial)
+    @_semantics("tarwin.context.any")
     func install(_ h: UnsafePointer<ObjectHeader>, in table: inout HandleTable) -> UInt64 {
-      switch table.installMoved(ObjectGrant.movedHandle(header: h, rights: Self.initialRights)) {
+      switch unsafe table.installMoved(ObjectGrant.movedHandle(header: h, rights: Self.initialRights)) {
       case .installed(let name): return name
       case .limit: preconditionFailure("event publication lost reserved table capacity")
       }
     }
-    let a = install(first, in: &table)
+    let a = unsafe install(first, in: &table)
     let b: UInt64
-    if let second {
-      _ = second.pointee.updateSignals(clear: .max, set: 0)
-      b = install(second, in: &table)
+    if let second = unsafe second {
+      _ = unsafe second.pointee.updateSignals(clear: .max, set: 0)
+      b = unsafe install(second, in: &table)
     } else {
       b = 0
     }
@@ -92,6 +118,12 @@ public struct EventEndpoints: ~Copyable {
 
   /// Resolve the actual header even when a candidate registry entry was
   /// cached. The locked caller table owns the reference through notify.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic. The two addresses themselves are compared and handed on, never
+  // offset.
+  @_semantics("tarwin.context.any")
   public func signal(
     name: UInt64, set: UInt32, clear: UInt32, in table: borrowing HandleTable,
     notify: (UnsafePointer<ObjectHeader>) -> Void
@@ -101,42 +133,48 @@ public struct EventEndpoints: ~Copyable {
     case .invalidHandle: return .invalidHandle
     case .wrongType: return .wrongType
     case .found(let grant):
-      let h = grant.header
+      let h = unsafe grant.header
       let rights = grant.rights
-      grant.drop { _ in preconditionFailure("lost locked event reference") }
-      guard h.pointee.kind == TarwinKind.event || h.pointee.kind == TarwinKind.eventPair else {
+      unsafe grant.drop { _ in preconditionFailure("lost locked event reference") }
+      guard unsafe h.pointee.kind == TarwinKind.event || h.pointee.kind == TarwinKind.eventPair else {
         return .wrongType
       }
-      guard published, h == first || h == second else { return .invalidHandle }
+      guard published, unsafe h == first || h == second else { return .invalidHandle }
       guard rights & TarwinRights.signal != 0 else { return .denied }
       guard (set | clear) & ~Self.writableSignals == 0 else { return .invalidMask }
-      guard h == first ? !firstClosed : !secondClosed else { return .invalidHandle }
-      let target = h == first ? second ?? first : first
-      guard !(target == first ? firstClosed : secondClosed), !target.pointee.released else {
+      guard unsafe h == first ? !firstClosed : !secondClosed else { return .invalidHandle }
+      let target = unsafe h == first ? second ?? first : first
+      guard unsafe !(target == first ? firstClosed : secondClosed), unsafe !target.pointee.released else {
         return .peerClosed
       }
-      let old = target.pointee.signals
-      if target.pointee.updateSignals(clear: clear, set: set) != old { notify(target) }
+      let old = unsafe target.pointee.signals
+      if unsafe target.pointee.updateSignals(clear: clear, set: set) != old { unsafe notify(target) }
       return .ok
     }
   }
 
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic. The two addresses themselves are compared and handed on, never
+  // offset.
+  @_semantics("tarwin.context.any")
   private mutating func closeEnd(
     _ firstEnd: Bool, notify: (UnsafePointer<ObjectHeader>) -> Void
   ) {
     let survivor: UnsafePointer<ObjectHeader>?
     if firstEnd && !firstClosed {
       firstClosed = true
-      survivor = secondClosed ? nil : second
+      unsafe survivor = secondClosed ? nil : second
     } else if !firstEnd && !secondClosed {
       secondClosed = true
-      survivor = firstClosed ? nil : first
+      unsafe survivor = firstClosed ? nil : first
     } else {
       return
     }
-    if let survivor, !survivor.pointee.released {
-      _ = survivor.pointee.updateSignals(clear: 0, set: TarwinSignal.peerClosed)
-      notify(survivor)
+    if let survivor = unsafe survivor, unsafe !survivor.pointee.released {
+      _ = unsafe survivor.pointee.updateSignals(clear: 0, set: TarwinSignal.peerClosed)
+      unsafe notify(survivor)
     }
   }
 
@@ -145,17 +183,23 @@ public struct EventEndpoints: ~Copyable {
   /// This is deliberately earlier than object destruction; kernel references,
   /// in-flight operations and read epochs may keep the closed object's storage
   /// live without keeping the endpoint open. True means this record owns koid.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic. The two addresses themselves are compared and handed on, never
+  // offset.
+  @_semantics("tarwin.context.any")
   @discardableResult
   public mutating func lastHandleClosed(
     koid: UInt64, notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> Bool {
     guard published else { return false }
     if koid == firstKoid {
-      closeEnd(true, notify: notify)
+      unsafe closeEnd(true, notify: notify)
       return true
     }
     if koid == secondKoid {
-      closeEnd(false, notify: notify)
+      unsafe closeEnd(false, notify: notify)
       return true
     }
     return false
@@ -164,10 +208,16 @@ public struct EventEndpoints: ~Copyable {
   /// Final endpoint destruction. Destruction after an already reported last
   /// handle close changes no peer state; destruction without that report is a
   /// conservative fallback so a registry integration cannot lose the close.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic. The two addresses themselves are compared and handed on, never
+  // offset.
+  @_semantics("tarwin.context.any")
   public mutating func destroy(
     _ h: UnsafePointer<ObjectHeader>, notify: (UnsafePointer<ObjectHeader>) -> Void
   ) {
-    guard published, h == first || h == second, h.pointee.released else { return }
-    closeEnd(h == first, notify: notify)
+    guard published, unsafe h == first || h == second, unsafe h.pointee.released else { return }
+    unsafe closeEnd(h == first, notify: notify)
   }
 }

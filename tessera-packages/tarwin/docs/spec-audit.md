@@ -203,6 +203,8 @@ The goals are measured by section 34.2; see §34.
   1 to 5 as compiled for each of the three ISAs (decision TS-103).
   `tarwin-sync/tests/check-kernel-profile.sh` holds `TarwinSync` to rules 1
   to 5 the same way, compiled with strict memory safety (decision SY-019).
+  `tarwin-object/tests/check-kernel-profile.sh` does the same for
+  `TarwinObject` (decision OC-003).
   To do: the other kernel packages declare no contexts yet and are not yet
   run through the check.
 - §8.1 rule 5 and §8.3 ("The build computes the maximum stack depth of every

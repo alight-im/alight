@@ -13,6 +13,7 @@ public struct JobLimits: Equatable, Sendable {
   public var denials: UInt32
   public var killOnClose: Bool
 
+  @_semantics("tarwin.context.any")
   public init(
     processes: UInt32, threadsPerProcess: UInt32, handlesPerProcess: UInt32,
     footprint: UInt64, cpuShare: UInt32, maxQos: UInt8, jetsamBand: UInt8,
@@ -31,14 +32,18 @@ public struct JobLimits: Equatable, Sendable {
     self.killOnClose = killOnClose
   }
   fileprivate var valid: Bool {
-    // Tarwin §32's architectural ceilings are not merely implementation
-    // capacity: wider policy values cannot be represented by the kernel's
-    // 20-bit handle index or per-process thread table contract. Reject them
-    // rather than letting a job believe it granted impossible width.
-    processes <= 1_048_576 && threadsPerProcess <= ThreadLayout.maximumPerProcess
-      && handlesPerProcess <= HandleLayout.maximumSlots && maxQos <= 5 && jetsamBand <= 6
-      && denials & ~7 == 0
+    @_semantics("tarwin.context.any")
+    get {
+      // Tarwin §32's architectural ceilings are not merely implementation
+      // capacity: wider policy values cannot be represented by the kernel's
+      // 20-bit handle index or per-process thread table contract. Reject them
+      // rather than letting a job believe it granted impossible width.
+      processes <= 1_048_576 && threadsPerProcess <= ThreadLayout.maximumPerProcess
+        && handlesPerProcess <= HandleLayout.maximumSlots && maxQos <= 5 && jetsamBand <= 6
+        && denials & ~7 == 0
+    }
   }
+  @_semantics("tarwin.context.any")
   fileprivate func bounded(by other: Self) -> Self {
     Self(
       processes: min(processes, other.processes),
@@ -65,10 +70,12 @@ extension JobLimits {
   /// gets the default, or the ceiling where an ancestor is already narrower.
   /// A stated width is returned as it is; whether it loosens the ceiling is
   /// the caller's tightening check.
+  @_semantics("tarwin.context.any")
   public static func threadsPerProcess(requested: UInt32, ceiling: UInt32) -> UInt32 {
     requested == 0 ? min(ThreadLayout.defaultPerProcess, ceiling) : requested
   }
   /// Handles per process, by the same rule (§9.3.3).
+  @_semantics("tarwin.context.any")
   public static func handlesPerProcess(requested: UInt32, ceiling: UInt32) -> UInt32 {
     requested == 0 ? min(HandleLayout.defaultSlots, ceiling) : requested
   }
@@ -130,6 +137,7 @@ public struct JobNode {
   fileprivate var treeFreeMemberHead = -1
   fileprivate var treeJobIndexRoot = -1
   fileprivate var treeMemberIndexRoot = -1
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 public struct JobMember {
@@ -139,6 +147,7 @@ public struct JobMember {
   fileprivate var nextFree = -1
   fileprivate var indexLeft = -1, indexRight = -1, indexParent = -1
   fileprivate var indexPriority: UInt64 = 0
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -146,16 +155,22 @@ public struct JobMember {
 /// and keeps each registered kernel object alive until removal. No callbacks or
 /// allocation occur during a charge. Process teardown must detach exactly once.
 public struct JobTree: ~Copyable {
-  private let jobs: UnsafeMutableBufferPointer<JobNode>
-  private let members: UnsafeMutableBufferPointer<JobMember>
+  private let jobs: PinnedSlab<JobNode>
+  private let members: PinnedSlab<JobMember>
   public let root: JobKey
 
+  // Invariant: The caller's promise, taken once (see the type's comment): the
+  // storage is pinned, reached only through this value and stays alive for as
+  // long as it exists.
+  @_semantics("tarwin.context.any")
   public init?(
     jobs: UnsafeMutableBufferPointer<JobNode>, members: UnsafeMutableBufferPointer<JobMember>,
     root: borrowing ObjectHeader, limits: JobLimits
   ) {
     guard root.kind == TarwinKind.job, root.ownerJob == 0, limits.valid, !jobs.isEmpty
     else { return nil }
+    let jobs = unsafe PinnedSlab(jobs)
+    let members = unsafe PinnedSlab(members)
     for i in jobs.indices where jobs[i].id != 0 { return nil }
     for i in members.indices where members[i].id != 0 { return nil }
     self.jobs = jobs
@@ -181,6 +196,7 @@ public struct JobTree: ~Copyable {
     jobs[0].treeJobIndexRoot = 0
   }
 
+  @_semantics("tarwin.context.any")
   private static func indexPriority(_ id: UInt64) -> UInt64 {
     var h = id &* 0x9E37_79B9_7F4A_7C15
     h = (h ^ (h >> 30)) &* 0xBF58_476D_1CE4_E5B9
@@ -188,6 +204,7 @@ public struct JobTree: ~Copyable {
     return h ^ (h >> 31)
   }
 
+  @_semantics("tarwin.context.any")
   private func takeFreeJob() -> Int? {
     let slot = jobs[0].treeFreeJobHead
     guard slot != -1 else { return nil }
@@ -196,6 +213,7 @@ public struct JobTree: ~Copyable {
     return slot
   }
 
+  @_semantics("tarwin.context.any")
   private func retireJob(_ slot: Int) {
     guard jobs[slot].generation != .max else {
       jobs[slot].nextFree = -1
@@ -205,6 +223,7 @@ public struct JobTree: ~Copyable {
     jobs[0].treeFreeJobHead = slot
   }
 
+  @_semantics("tarwin.context.any")
   private func takeFreeMember() -> Int? {
     let slot = jobs[0].treeFreeMemberHead
     guard slot != -1 else { return nil }
@@ -213,6 +232,7 @@ public struct JobTree: ~Copyable {
     return slot
   }
 
+  @_semantics("tarwin.context.any")
   private func retireMember(_ slot: Int) {
     guard members[slot].generation != .max else {
       members[slot].nextFree = -1
@@ -222,6 +242,7 @@ public struct JobTree: ~Copyable {
     jobs[0].treeFreeMemberHead = slot
   }
 
+  @_semantics("tarwin.context.any")
   private func jobIndexFind(_ id: UInt64) -> Int? {
     var slot = jobs[0].treeJobIndexRoot
     while slot != -1 {
@@ -231,6 +252,7 @@ public struct JobTree: ~Copyable {
     return nil
   }
 
+  @_semantics("tarwin.context.any")
   private func jobRotateUp(_ slot: Int) {
     let parent = jobs[slot].indexParent
     guard parent != -1 else {
@@ -260,6 +282,7 @@ public struct JobTree: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   private func jobIndexInsert(_ slot: Int, id: UInt64) {
     jobs[slot].indexLeft = -1
     jobs[slot].indexRight = -1
@@ -285,6 +308,7 @@ public struct JobTree: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   private func jobIndexRemove(_ slot: Int) {
     while true {
       let left = jobs[slot].indexLeft
@@ -316,6 +340,7 @@ public struct JobTree: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   private func memberIndexFind(_ id: UInt64) -> Int? {
     var slot = jobs[0].treeMemberIndexRoot
     while slot != -1 {
@@ -325,6 +350,7 @@ public struct JobTree: ~Copyable {
     return nil
   }
 
+  @_semantics("tarwin.context.any")
   private func memberRotateUp(_ slot: Int) {
     let parent = members[slot].indexParent
     guard parent != -1 else {
@@ -354,6 +380,7 @@ public struct JobTree: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   private func memberIndexInsert(_ slot: Int, id: UInt64) {
     members[slot].indexLeft = -1
     members[slot].indexRight = -1
@@ -379,6 +406,7 @@ public struct JobTree: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   private func memberIndexRemove(_ slot: Int) {
     while true {
       let left = members[slot].indexLeft
@@ -410,14 +438,17 @@ public struct JobTree: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   private func valid(_ k: JobKey) -> Bool {
     jobs.indices.contains(k.slot) && jobs[k.slot].id == k.id
       && jobs[k.slot].generation == k.generation
   }
+  @_semantics("tarwin.context.any")
   private func valid(_ p: ProcessKey) -> Bool {
     members.indices.contains(p.slot) && members[p.slot].id == p.id
       && members[p.slot].generation == p.generation
   }
+  @_semantics("tarwin.context.any")
   private func walk(_ slot: Int, _ visit: (Int) -> Bool) -> Bool {
     var i: Int? = slot
     while let j = i {
@@ -432,6 +463,7 @@ public struct JobTree: ~Copyable {
   /// return gate terminates. Keep that effective state explicit for info and
   /// termination publication instead of requiring destructive mutation of
   /// every child object at the moment the ancestor is killed.
+  @_semantics("tarwin.context.any")
   private func effectivelyKilled(_ slot: Int) -> Bool {
     var current: Int? = slot
     while let i = current {
@@ -446,6 +478,7 @@ public struct JobTree: ~Copyable {
   /// not permission to reenter the tree or perform observer notification in
   /// this locking domain. Compositions deliver the object signal after their
   /// lock ordering permits it.
+  @_semantics("tarwin.context.any")
   private func publishTerminationIfDead(_ slot: Int, terminationReady: (UInt64) -> Void) {
     guard !jobs[slot].terminationPublished, effectivelyKilled(slot),
       jobs[slot].usage.processes == 0
@@ -456,6 +489,7 @@ public struct JobTree: ~Copyable {
 
   /// Visit `slot` and every descendant job in deterministic preorder using
   /// the intrusive child/sibling chains. Cost is the affected subtree only.
+  @_semantics("tarwin.context.any")
   private func visitSubtreeJobs(_ slot: Int, _ visit: (Int) -> Void) {
     var node = slot
     while true {
@@ -479,10 +513,12 @@ public struct JobTree: ~Copyable {
   /// Resolve the live key of a registered job object by koid through the
   /// intrusive treap. Lookup cost follows the live job index, never a scan of
   /// capacity or unrelated objects. Nil for objects never registered or removed.
+  @_semantics("tarwin.context.any")
   public func key(ofKoid id: UInt64) -> JobKey? {
     guard let slot = jobIndexFind(id) else { return nil }
     return JobKey(slot: slot, generation: jobs[slot].generation, id: id)
   }
+  @_semantics("tarwin.context.any")
   public func policy(_ job: JobKey) -> JobLimits? {
     guard valid(job) else { return nil }
     var limits = jobs[job.slot].limits!
@@ -492,12 +528,14 @@ public struct JobTree: ~Copyable {
     }
     return limits
   }
+  @_semantics("tarwin.context.any")
   public func usage(_ job: JobKey) -> JobUsage? { valid(job) ? jobs[job.slot].usage : nil }
 
   /// Produce the live registry facts behind JobInfo. The public process count
   /// is direct membership, while `usage.processes` is the subtree population
   /// used for the Killing/Dead transition. Empty child-job objects still being
   /// retired therefore do not keep a killed job Killing.
+  @_semantics("tarwin.context.any")
   public func infoValues(_ job: JobKey, cpuTime: UInt64) -> JobInfoValues? {
     guard valid(job) else { return nil }
     let node = jobs[job.slot]
@@ -511,12 +549,15 @@ public struct JobTree: ~Copyable {
   }
 
   /// Serialize this job's Object.info record directly from live tree state.
+  // Invariant: `output` is the caller's writable buffer, passed on unchanged;
+  // the writer checks its size before storing.
+  @_semantics("tarwin.context.any")
   public func writeInfo(
     _ job: JobKey, version: UInt32, into output: UnsafeMutableRawBufferPointer,
     cpuTime: UInt64
   ) -> Bool {
     guard let values = infoValues(job, cpuTime: cpuTime) else { return false }
-    return ObjectInfoWire.writeJobV1(
+    return unsafe ObjectInfoWire.writeJobV1(
       into: output, version: version, jobId: values.jobId, parentJobId: values.parentJobId,
       processCount: values.processCount, childJobCount: values.childJobCount,
       state: values.state, residentBytes: values.residentBytes, cpuTime: values.cpuTime)
@@ -524,6 +565,7 @@ public struct JobTree: ~Copyable {
 
   /// The live job directly containing a live process. Exception escalation and
   /// diagnostics use this instead of caching a job key that teardown may invalidate.
+  @_semantics("tarwin.context.any")
   public func enclosingJob(of process: ProcessKey) -> JobKey? {
     guard valid(process) else { return nil }
     let slot = members[process.slot].job
@@ -533,11 +575,13 @@ public struct JobTree: ~Copyable {
   /// The live parent of a live job, nearest first. Root has no parent. A child
   /// job cannot be removed while this key is valid because removal requires an
   /// empty child list, so following these keys cannot skip a live ancestor.
+  @_semantics("tarwin.context.any")
   public func parent(of job: JobKey) -> JobKey? {
     guard valid(job), let slot = jobs[job.slot].parent else { return nil }
     return JobKey(slot: slot, generation: jobs[slot].generation, id: jobs[slot].id)
   }
 
+  @_semantics("tarwin.context.any")
   public func create(
     _ header: borrowing ObjectHeader, under parent: JobKey, policy limits: JobLimits
   ) -> JobKey? {
@@ -559,6 +603,7 @@ public struct JobTree: ~Copyable {
     jobIndexInsert(i, id: id)
     return JobKey(slot: i, generation: jobs[i].generation, id: id)
   }
+  @_semantics("tarwin.context.any")
   public func tighten(_ job: JobKey, to limits: JobLimits) -> Bool {
     guard let current = policy(job), limits.valid, limits == limits.bounded(by: current) else {
       return false
@@ -566,6 +611,7 @@ public struct JobTree: ~Copyable {
     jobs[job.slot].limits = limits
     return true
   }
+  @_semantics("tarwin.context.any")
   public func attach(_ header: borrowing ObjectHeader, to job: JobKey) -> ProcessKey? {
     let id = header.koid
     guard valid(job), header.kind == TarwinKind.process, header.ownerJob == job.id,
@@ -594,6 +640,7 @@ public struct JobTree: ~Copyable {
     }
     return ProcessKey(slot: i, generation: members[i].generation, id: id)
   }
+  @_semantics("tarwin.context.any")
   public func resizeFootprint(_ process: ProcessKey, to amount: UInt64) -> Bool {
     guard valid(process) else { return false }
     let old = members[process.slot].footprint
@@ -622,6 +669,7 @@ public struct JobTree: ~Copyable {
     members[process.slot].footprint = amount
     return true
   }
+  @_semantics("tarwin.context.any")
   public func detach(_ process: ProcessKey) -> Bool {
     detach(process, terminationReady: { _ in })
   }
@@ -631,6 +679,7 @@ public struct JobTree: ~Copyable {
   /// for each registered job object and runs under the tree lock; record the
   /// koid there and publish object signals in the composition's observer
   /// locking domain.
+  @_semantics("tarwin.context.any")
   public func detach(_ process: ProcessKey, terminationReady: (UInt64) -> Void) -> Bool {
     guard valid(process) else { return false }
     let m = members[process.slot]
@@ -660,6 +709,7 @@ public struct JobTree: ~Copyable {
     }
     return true
   }
+  @_semantics("tarwin.context.any")
   public func remove(_ job: JobKey) -> Bool {
     guard valid(job), job != root, jobs[job.slot].usage.processes == 0,
       jobs[job.slot].firstChild == -1
@@ -678,11 +728,13 @@ public struct JobTree: ~Copyable {
     retireJob(job.slot)
     return true
   }
+  @_semantics("tarwin.context.any")
   public func setFrozen(_ frozen: Bool, job: JobKey) -> Bool {
     guard valid(job), walk(job.slot, { !jobs[$0].killed }) else { return false }
     jobs[job.slot].frozen = frozen
     return true
   }
+  @_semantics("tarwin.context.any")
   public func kill(_ job: JobKey) -> Bool {
     kill(job, terminationReady: { _ in })
   }
@@ -692,6 +744,7 @@ public struct JobTree: ~Copyable {
   /// their exactly-once transition when the final member detaches. Calling
   /// kill again is idempotent but still completes any not-yet-published Dead
   /// transitions in the same tree state.
+  @_semantics("tarwin.context.any")
   public func kill(_ job: JobKey, terminationReady: (UInt64) -> Void) -> Bool {
     guard valid(job) else { return false }
     jobs[job.slot].killed = true
@@ -706,6 +759,7 @@ public struct JobTree: ~Copyable {
   /// running thread cannot continue merely because it has no voluntary
   /// blocking point. The callback runs under the tree lock and must not
   /// re-enter it; it queues the scheduler interrupt/wake work.
+  @_semantics("tarwin.context.any")
   public func lastHandleClosed(
     _ job: JobKey, kick: (ProcessKey) -> Void,
     terminationReady: (UInt64) -> Void = { _ in }
@@ -716,6 +770,7 @@ public struct JobTree: ~Copyable {
     visitMembers(of: job, kick)
   }
   /// Scheduler rechecks at the safe point before returning to user mode.
+  @_semantics("tarwin.context.any")
   public func returnGate(_ process: ProcessKey) -> ReturnGate {
     guard valid(process) else { return .terminate }
     var frozen = false
@@ -729,6 +784,7 @@ public struct JobTree: ~Copyable {
   /// change. The walk follows the intrusive child/member lists, so its cost is
   /// the affected subtree rather than every process in the system. The visitor
   /// must not sleep, reenter the tree or release objects.
+  @_semantics("tarwin.context.any")
   public func visitMembers(of job: JobKey, _ visit: (ProcessKey) -> Void) {
     guard valid(job) else { return }
     var node = job.slot
