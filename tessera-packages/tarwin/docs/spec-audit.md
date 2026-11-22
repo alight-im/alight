@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2452** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2453** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -203,9 +203,17 @@ The goals are measured by section 34.2; see §34.
   rule 4 ("A recovery boot set lives in its own partition, signed with the
   same chain, and can reinstall both slots"; also §30.3) has only the slot
   selector, no recovery image.
+- §6.2 rule 3, read at 2453: recovery by key combination, failed-boot
+  counter or request `tarboot/Sources/Tarboot/FirmwareInput.swift` and
+  `UEFIKernelBoot.swift:291` (Ctrl-R, `isTarbootRecoveryKey`,
+  `FirmwareInput.swift:15`); leaving boot services
+  `tarboot/Sources/Tarboot/FirmwareExit.swift`. No shell exists in
+  `tarboot`.
 - §6.6: entropy fields `tarwin-boot/Sources/TarwinBoot/BootInfo.swift:16`.
 - §6.7: PSCI `tarwin-arch-aarch64/Sources/TarwinArchAarch64/PSCIStart.swift:24`;
-  x64 start-up `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:82`; rv64
+  x64 start-up `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:82` and
+  the ACPI multiprocessor wakeup mailbox
+  `tarwin-arch-x64/Sources/TarwinArchX64/CPUStart.swift:42`; rv64
   `tarwin-arch-rv64/Sources/TarwinArchRv64/SecondaryStart.swift:2`.
 - Evidence on a target: one fixed, single-CPU Arm debug run entered the
   kernel at EL2 and extended PCR 10 (coverage.md). No signed `tessera.init`
@@ -1245,8 +1253,10 @@ The goals are measured by section 34.2; see §34.
     (`Rings.swift:1`) and the one-compare filter is `KernelLogFilter`
     (`KernelLog.swift:73`), but no source outside
     `tarwin-trace` and tests imports `TarwinTrace`, so no kernel package
-    writes a log entry under any category, and `LogCallContext` has no
-    conformer.
+    writes a log entry under any category, and `LogCallContext` has
+    conformers only in host tests
+    (`tarwin-syscall/providers/Tests/TarwinProviderTests/ProviderTests.swift:1038`,
+    `libtessera/Tests/LibTesseraNativeTests/Support.swift:90`).
   - §28.3: the `PerformanceSession` object and its owner and `Debug`
     scope rule are in `Native.swift:7` and `ObjectAuthority.swift:6`; the
     sample record and its sources (frame pointers, shadow stack, SPE, PEBS,
@@ -1266,7 +1276,8 @@ The goals are measured by section 34.2; see §34.
     composition calls the stub and the link drops unreached sections
     (`--gc-sections`, line 186), so today's image carries none, but no
     release or debug switch enforces the rule, and no transport (network
-    or serial) is bound to `Transport.swift`.
+    or serial) is bound to `DebugTransport`
+    (`tarwin-trace/debug-image/Sources/TarwinDebugImage/Transport.swift:5`).
   - `KernelObserverPlatform`, `CrashSnapshot` and `TraceCallContext` have
     conformers only in host tests; `PanicSnapshots` only there and in
     `tarwin-panic/tests/LivePanicProbe`.
