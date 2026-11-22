@@ -344,12 +344,16 @@ The goals are measured by section 34.2; see §34.
   and scaling in both hardware encodings `SVMHost.swift` (`X64TscScaling`).
   The x64 QEMU stage-two probe classifies its real VMMCALL and nested-fault
   exits through `svmExit`.
+  §23.4 paravirtual clock and §23.7 guest side (hypervisor detection, clock
+  and steal-time readers, kick/yield hints, spin policy), with the
+  kernel-handled hypercall and MSR decode for all three architectures
+  `Paravirtual.swift:1`.
 - **Gaps:** the `vmrun` entry sequence itself belongs to `tarwin-arch-x64`
-  and exists only in the QEMU probe; §23.4's "the paravirtual clock" has no
-  source match; §23.4's "GICv4.1 direct injection where
+  and exists only in the QEMU probe; §23.4's "GICv4.1 direct injection where
   present" is not used (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/GICv3ITS.swift:29`);
-  §23.7 ("steal-time accounting and paravirtual spin and yield hints") has no
-  code; §23.8 targets are unmeasured.
+  the paravirtual records are computed and decoded but no scheduler calls
+  `StealTimeAccount` yet (that wiring is `tarwin-sched`'s vCPU thread hook);
+  §23.8 targets are unmeasured.
 
 ### §24 The reference virtual machine monitor — Partial
 
