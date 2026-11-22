@@ -15,6 +15,23 @@ once; `serviceInterrupt()` acknowledges the device and reports whether the
 alarm was the cause. `CivilTime` is the constant-time calendar arithmetic the
 CMOS clock needs.
 
+`RealTimeClockDeviceDriver` is the DeviceKit driver (`Driver`, DeviceKit.md
+section 8.2) around them. `probe` accepts a node firmware names as one of the
+three clocks; `start` turns the node's slot into registers or a port block and
+an interrupt through `ClockSlot` (the driver runtime's side of the slot
+grant), builds the clock, binds the interrupt and registers a
+`RealTimeClockEndpoint` as the `RealTimeClock` family on the node.
+`interruptDelivered()` is called by the process's port loop for each
+interrupt notification: it acknowledges the device, runs the alarm handler,
+then completes the interrupt. `manifestEntry` is the driver's entry for its
+package manifest.
+
+The alarm is the system's wake source, so it stays armed across `suspend` and
+across a stop for update, shutdown or restart; unbinding and
+`prepareForRemoval` cancel it, and a removed device is never touched again. A
+clock without an interrupt keeps time but refuses alarms and reports
+`power.wakeCapable` false.
+
 The CMOS driver follows the encoding firmware left in register B (BCD or
 binary, 12- or 24-hour), never returns a snapshot torn by an update, treats a
 clock that lost power as a hardware error rather than a time, and refuses
@@ -24,5 +41,6 @@ Tests: `swift test --filter RealTimeClockDriverTests`. `ClockDeviceTests` run
 each driver against QEMU's device models under the qtest accelerator
 (`qemu-system-aarch64`, `-riscv64`, `-x86_64` on `PATH`, or
 `TARWIN_QEMU_AARCH64`, `TARWIN_QEMU_RV64`, `TARWIN_QEMU_X64`); they skip when
-the emulator is missing or built without qtest. `FaultTests` script the
-failures an emulator cannot produce.
+the emulator is missing or built without qtest. `DriverTests` run the driver
+through a `DriverContext` on the same models; `testServiceCostStaysFlat` is
+the benchmark. `FaultTests` script the failures an emulator cannot produce.

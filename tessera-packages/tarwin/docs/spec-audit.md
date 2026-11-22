@@ -1070,6 +1070,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   ports armed and brings it back, from reset when it lost its state
   (`tests/UsbHostTests/PowerTests.swift`, on QEMU's xHCI model). Gap:
   nothing outside the package calls either (see §26.3).
+- DeviceKit `Driver` conformers (DeviceKit.md section 8.2), at 2467: no
+  driver in the tree conformed to `Driver` or took a `DriverContext`. The
+  clocks now do: `drivers/rtc/Sources/RealTimeClockDriver/Driver.swift`
+  (`RealTimeClockDeviceDriver`, decisions PD-026 and PD-027) probes,
+  starts from its slot, registers the `RealTimeClock` family, services its
+  interrupt, and answers stop, suspend, resume and removal
+  (`tests/RealTimeClockDriverTests/DriverTests.swift`, on QEMU's PL031 and
+  CMOS models). Gap: `ClockSlot`, which resolves the slot handle, has no
+  conformer outside the tests, because the driver runtime that would
+  supply it does not exist; the PS/2, USB and platform packages are still
+  libraries without a `Driver`.
 
 ### §20 Storage — Partial
 
