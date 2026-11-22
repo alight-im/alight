@@ -22,6 +22,10 @@ struct RegisterFixture: RegisterCallContext {
     var events: [RegisterEvent] = []
   #endif
   var retired = 0
+  /// Program-state slots (pc, flags); nil models a backing without them.
+  var program: UnsafeMutablePointer<UInt64>?
+  var programArchitecture = GuestProgramRegisters.Architecture.arm64
+  var completion = ExitCompletion()
   private mutating func event(_ id: RegisterEvent) {
     #if !hasFeature(Embedded)
       events.append(id)
@@ -50,6 +54,20 @@ struct RegisterFixture: RegisterCallContext {
       return lockStatus
     }
     let result = body(state, bank)
+    event(.unlock)
+    return result
+  }
+  mutating func withProgramStateLocked(
+    _ object: UnsafePointer<ObjectHeader>,
+    _ body: (VirtualCpuState, GuestProgramRegisters, inout ExitCompletion) -> HvError
+  ) -> HvError {
+    precondition(object == cpu)
+    guard let program else { return .featureUnavailable }
+    event(.lock)
+    let result = body(
+      state,
+      GuestProgramRegisters(architecture: programArchitecture, pc: program, flags: program + 1),
+      &completion)
     event(.unlock)
     return result
   }

@@ -17,6 +17,13 @@ public protocol RegisterCallContext {
   mutating func withStateLocked(
     _ cpu: UnsafePointer<ObjectHeader>, _ body: (VirtualCpuState, GuestIntegerRegisters) -> HvError
   ) -> HvError
+  /// The same lock, for register sets 1 (program state) and 2 (exit
+  /// completion). The default refuses both, for a vCPU backing that has not
+  /// wired its program-state slots.
+  mutating func withProgramStateLocked(
+    _ cpu: UnsafePointer<ObjectHeader>,
+    _ body: (VirtualCpuState, GuestProgramRegisters, inout ExitCompletion) -> HvError
+  ) -> HvError
   /// Fault in, check permissions and pin the entire range in the caller's address space, or return nil.
   /// Failure must release any partial reservation. A successful pin makes both copies nonfaulting.
   mutating func pinWords(at address: UInt64, count: Int, access: RegisterBufferAccess) -> Pin?
@@ -26,7 +33,16 @@ public protocol RegisterCallContext {
   mutating func unpin(_ pin: Pin)
 }
 
-/// Private train ABI: (vCPU handle, set selector, user address, word count). Set 0 is integer-only.
+extension RegisterCallContext {
+  public mutating func withProgramStateLocked(
+    _ cpu: UnsafePointer<ObjectHeader>,
+    _ body: (VirtualCpuState, GuestProgramRegisters, inout ExitCompletion) -> HvError
+  ) -> HvError { .featureUnavailable }
+}
+
+/// Private train ABI: (vCPU handle, set selector, user address, word count).
+/// Set 0 is the integer bank, set 1 the program state (pc, flags), set 2 the
+/// stopped exit's completion value (`GuestRegisterSet`).
 public struct IntegerRegisterCalls<C: RegisterCallContext>: CallProvider {
   public var context: C
   public init(_ context: C) { self.context = context }
@@ -66,8 +82,18 @@ public struct IntegerRegisterCalls<C: RegisterCallContext>: CallProvider {
     _ cpu: UnsafePointer<ObjectHeader>, _ number: UInt64, _ get: Bool,
     _ args: UnsafeBufferPointer<UInt64>
   ) -> CallResult {
-    guard args[1] == 0 else { return error(10) }
-    guard let n = context.integerCount(of: cpu), n == 16 || n == 32 else { return error(23) }
+    let set = args[1]
+    let n: Int
+    switch set {
+    case GuestRegisterSet.integer:
+      guard let count = context.integerCount(of: cpu), count == 16 || count == 32 else {
+        return error(23)
+      }
+      n = count
+    case GuestRegisterSet.program: n = GuestRegisterSet.programWordCount
+    case GuestRegisterSet.completion: n = GuestRegisterSet.completionWordCount
+    default: return error(10)
+    }
     let address = args[2]
     let range = context.userRange
     guard args[3] == UInt64(n), address != 0,
@@ -82,8 +108,17 @@ public struct IntegerRegisterCalls<C: RegisterCallContext>: CallProvider {
         context.read(pin, into: bank)
         for i in bank.indices { bank[i] = UInt64(littleEndian: bank[i]) }
       }
-      let status = context.withStateLocked(cpu) { state, registers in
-        registers.transfer(number, cpu: state, words: bank)
+      let status: HvError
+      if set == GuestRegisterSet.integer {
+        status = context.withStateLocked(cpu) { state, registers in
+          registers.transfer(number, cpu: state, words: bank)
+        }
+      } else {
+        status = context.withProgramStateLocked(cpu) { state, program, completion in
+          set == GuestRegisterSet.program
+            ? program.transfer(number, cpu: state, completion: &completion, words: bank)
+            : transferCompletion(number, cpu: state, completion: &completion, words: bank)
+        }
       }
       switch status {
       case .ok:
@@ -95,6 +130,7 @@ public struct IntegerRegisterCalls<C: RegisterCallContext>: CallProvider {
       case .busy: return error(22)
       case .outOfMemory: return error(30)
       case .invalid: return error(1)
+      case .featureUnavailable: return error(10)
       default: return error(23)
       }
     }

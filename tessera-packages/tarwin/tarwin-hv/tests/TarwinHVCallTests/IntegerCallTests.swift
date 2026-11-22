@@ -127,7 +127,7 @@ private func call(
     let before = Array(b)
     let user = Array(p.context.memory)
     for number in [get, set] {
-      call(number, handle, &p, selector: 1, error: 10)
+      call(number, handle, &p, selector: 3, error: 10)
       #expect(p.context.events == [.lookup])
       for count in [UInt64(0), 16, 31, 33, 256, .max] {
         call(number, handle, &p, count: count, error: 1)
@@ -195,5 +195,150 @@ private func call(
     call(set, name, &p)
     #expect(b[34] == before[0] && b[35] == before[4])
     #expect(Array(p.context.memory) == before)
+  }
+}
+
+// MARK: - Register sets 1 (program state) and 2 (exit completion)
+
+private func mmioLoad() -> ExitRecord {
+  ExitRecord(
+    reason: .mmio, address: 0x900_0000, width: 4, write: false, data: 0, registerIndex: 3)
+}
+
+@Test func programStateRoundTripsAndRefusesHypervisorPrivilege() {
+  withFixture(.aarch64) { p, name, _ in
+    var slots: [UInt64] = [0x4008_0000, 0x3c5]
+    slots.withUnsafeMutableBufferPointer { state in
+      p.context.program = state.baseAddress
+      call(get, name, &p, selector: 1, count: 2)
+      #expect(p.context.memory[0] == 0x4008_0000 && p.context.memory[1] == 0x3c5)
+
+      p.context.memory[0] = 0x4100_0000
+      p.context.memory[1] = 0x3c5
+      call(set, name, &p, selector: 1, count: 2)
+      #expect(state[0] == 0x4100_0000 && state[1] == 0x3c5)
+
+      // EL2h, AArch32, a reserved bit and a misaligned PC never reach the
+      // save area.
+      for (pc, flags): (UInt64, UInt64) in [
+        (0x4200_0000, 0x3c9), (0x4200_0000, 0x3d3), (0x4200_0000, 0x3c5 | 1 << 40),
+        (0x4200_0002, 0x3c5),
+      ] {
+        p.context.memory[0] = pc
+        p.context.memory[1] = flags
+        call(set, name, &p, selector: 1, count: 2, error: 1)
+        #expect(state[0] == 0x4100_0000 && state[1] == 0x3c5)
+      }
+      // The word count is the set's, not the integer bank's.
+      call(get, name, &p, selector: 1, error: 1)
+    }
+  }
+}
+
+@Test func flagsValidationIsPerArchitecture() {
+  typealias R = GuestProgramRegisters
+  #expect(R.validFlags(0x2, architecture: .x64))
+  #expect(R.validFlags(0x246, architecture: .x64))
+  #expect(!R.validFlags(0x0, architecture: .x64))  // bit 1 always reads one
+  #expect(!R.validFlags(0x2 | 1 << 17, architecture: .x64))  // virtual 8086
+  #expect(!R.validFlags(0x2 | 1 << 3, architecture: .x64))
+  #expect(R.validFlags(1 << 8, architecture: .rv64) && R.validFlags(0, architecture: .rv64))
+  #expect(!R.validFlags(1 << 7, architecture: .rv64))
+  #expect(R.validProgramCounter(0x8000_0002, architecture: .rv64))
+  #expect(!R.validProgramCounter(0x8000_0001, architecture: .rv64))
+  #expect(R.validProgramCounter(0xfff1, architecture: .x64))
+}
+
+@Test func runningCpuAndUnwiredBackingRefuseProgramState() {
+  withFixture(.aarch64) { p, name, _ in
+    // No program-state slots wired: the set is unavailable, not invented.
+    call(get, name, &p, selector: 1, count: 2, error: 10)
+    call(set, name, &p, selector: 2, count: 1, error: 10)
+    call(get, name, &p, selector: 3, count: 1, error: 10)
+    var slots: [UInt64] = [0x4008_0000, 0x3c5]
+    slots.withUnsafeMutableBufferPointer { state in
+      p.context.program = state.baseAddress
+      p.context.runAtPin = true
+      p.context.memory[0] = 0x4100_0000
+      p.context.memory[1] = 0x3c5
+      call(set, name, &p, selector: 1, count: 2, error: 22)
+      #expect(state[0] == 0x4008_0000)
+    }
+  }
+}
+
+@Test func completionValueIsAcceptedOnlyForAPendingLoadAndConsumedOnce() {
+  withFixture(.aarch64) { p, name, _ in
+    var slots: [UInt64] = [0x4008_0000, 0x3c5]
+    slots.withUnsafeMutableBufferPointer { state in
+      p.context.program = state.baseAddress
+      p.context.memory[0] = 0xdead_beef
+      // Nothing pending: there is no access to complete.
+      call(set, name, &p, selector: 2, count: 1, error: 1)
+      call(get, name, &p, selector: 2, count: 1, error: 1)
+
+      p.context.completion.exited(mmioLoad(), instructionLength: 4)
+      #expect(p.context.completion.resume() == .incomplete)  // no value yet
+      call(set, name, &p, selector: 2, count: 1)
+      p.context.memory[0] = 0
+      call(get, name, &p, selector: 2, count: 1)
+      #expect(p.context.memory[0] == 0xdead_beef)
+      #expect(p.context.completion.resume() == .load(value: 0xdead_beef, length: 4))
+      #expect(p.context.completion.resume() == .enter)  // consumed
+      call(set, name, &p, selector: 2, count: 1, error: 1)
+    }
+  }
+}
+
+@Test func exitKindsDecideWhatTheNextRunOwesTheGuest() {
+  func after(_ record: ExitRecord, length: UInt8 = 4) -> ExitCompletion {
+    var c = ExitCompletion()
+    c.exited(record, instructionLength: length)
+    return c
+  }
+  func plain(_ reason: GuestExit, write: Bool = false) -> ExitRecord {
+    ExitRecord(reason: reason, address: 0, width: 4, write: write, data: 0, registerIndex: 0)
+  }
+  var store = after(plain(.mmio, write: true), length: 3)
+  #expect(store.resume() == .advance(length: 3))
+  var hypercall = after(
+    ExitRecord(
+      reason: .hypercall, address: 0, width: 0, write: false, data: 0, registerIndex: 0,
+      hypercall: HypercallInfo(kind: .hvc, immediate: 0)), length: 0)
+  #expect(hypercall.resume() == .advance(length: 0))
+  var wait = after(plain(.wait))
+  #expect(wait.resume() == .advance(length: 4))
+  var read = after(plain(.systemRegister))
+  #expect(read.resume() == .incomplete)
+  for reason in [GuestExit.exception, .debug, .shutdown, .reset, .canceled] {
+    var none = after(plain(reason))
+    #expect(none.resume() == .enter)
+  }
+
+  let scalarIn = X64PortIOInfo(
+    port: 0x3f8, width: 1, input: true, string: false, repeated: false, immediatePort: false,
+    count: 1, memoryAddress: 0, data: 0)
+  var input = after(
+    ExitRecord(
+      reason: .portIo, address: 0x3f8, width: 1, write: false, data: 0, registerIndex: 0,
+      portIO: scalarIn), length: 1)
+  #expect(input.resume() == .incomplete)
+  let supplied = input.supply(0x41)
+  #expect(supplied && input.resume() == .load(value: 0x41, length: 1))
+}
+
+@Test func rewritingProgramStateAbandonsTheStoppedInstruction() {
+  withFixture(.aarch64) { p, name, _ in
+    var slots: [UInt64] = [0x4008_0000, 0x3c5]
+    slots.withUnsafeMutableBufferPointer { state in
+      p.context.program = state.baseAddress
+      p.context.completion.exited(mmioLoad(), instructionLength: 4)
+      // CPU reset or CPU_ON from the VMM: the new entry point must not be
+      // advanced by, or wait on, the abandoned access.
+      p.context.memory[0] = 0x4400_0000
+      p.context.memory[1] = 0x3c5
+      call(set, name, &p, selector: 1, count: 2)
+      #expect(p.context.completion.resume() == .enter && state[0] == 0x4400_0000)
+    }
   }
 }
