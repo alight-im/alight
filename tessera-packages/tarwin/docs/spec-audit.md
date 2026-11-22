@@ -832,9 +832,24 @@ The goals are measured by section 34.2; see §34.
   `worstCase` checks: loop bounds and value ranges `Ranges.swift`, control
   flow `Flow.swift`, PR-035 to PR-038. Tests run on compiler output for all
   three architectures (`compiler/tests/ProbeFrontendTests`).
-  **Gap:** nothing links a verified module's helper calls into the static
-  probe image, the kernel exports no helper entry points, and no
-  architecture port turns a trap inside a probe image into a failed hit.
+- §27.4 rule 1 linking and §27.2 rule 4 helpers: `linkProbeObject`
+  (`tarwin-probe/compiler/Sources/ProbeLink/Link.swift`, PR-040) links the
+  compiler's object for all three architectures into the relocation-free
+  text of the canonical image: entry veneer with the landing pad, helper
+  stubs through the helper vector (`ProbeHelperVector`, PR-039), only what
+  the entry reaches. The kernel side is
+  `tarwin-probe/Sources/TarwinProbe/Helpers.swift` (`ProbeHelperFrame`, the
+  seven helpers over the pinned maps, `ProbeMapLock`, `probeKeyedHash`,
+  `ProbeHelperFrames.run`, PR-041) and the entry symbols
+  `Sources/TarwinProbeEntries/Entries.swift`. `compiler/tests/ProbeLinkTests`
+  compiles the fixture probes, links them and, on an x64 host, maps the text
+  below a filled vector and runs it against real maps.
+  **Gap:** no architecture port maps the vector, defines
+  `tarwin_probe_current_frame` or consults `ProbeImageExtents` (PR-042) in
+  its trap handler yet, so a trap inside a probe image is not turned into a
+  failed hit on a booted kernel. The installed compiler emits no
+  return-address signing or shadow-stack instructions for the freestanding
+  targets, so inside a probe only the entry's landing pad is hardened.
 - Scheduler events: `tarwin-sched` raises every committed switch, wake-up
   and migration through `SchedulerMachine.schedulerEvent`
   (`tarwin-sched/Sources/TarwinSched/SchedulerEvents.swift:11`, TS-100); the
