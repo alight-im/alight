@@ -78,9 +78,10 @@ public enum KernelEntitlement: UInt64, Sendable {
   case realtimeScheduling = 6
   case extendedMemoryLimit = 7
   case driver = 8
+  case networkRaw = 9
 }
 
-public struct KernelEntitlements: Equatable {
+public struct KernelEntitlements: Equatable, Sendable {
   public let mask: UInt64
   public init(mask: UInt64) { self.mask = mask }
   public func contains(_ entitlement: KernelEntitlement) -> Bool {

@@ -1448,40 +1448,37 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - §25.3: page-in verification
   `tarwin-loader/Sources/TarwinLoader/NativeCodeFaultState.swift:23`;
   revocation `tarwin-security/Sources/TarwinSecurity/Revocation.swift:1`.
-- **Gap, §25.4** as corrected at 2443 (TW-025: `tessera.thread.realtime`
-  and `tessera.scheduling.realtime` are one entitlement): the kernel mask is
-  built from `tessera.scheduling.realtime` only
-  (`tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift:352`),
-  so an image signed with the name LibTessera documents is still refused
-  the `Deadline` class.
-- §25.4 by entitlement, read at 2461: the signed note becomes a mask in
-  `kernelEntitlementMask`
-  (`tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift:332`);
-  the decisions are `deadlineSchedulingPermitted`,
-  `virtualMachineCreationPermitted` and
-  `extendedMemoryFootprintLimitPermitted`
-  (`EntitlementOperations.swift:11`, `:21`, `:32`) and the Ember query
-  `emberEntitlementGranted` (`CanonicalEntitlements.swift:368`). The
-  intersection with the job ceiling (§9.5) is
+- §25.4 by entitlement, read at 2494: the signed note becomes a mask in
+  `kernelEntitlementTranslation`
+  (`tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift`,
+  SE-054), one table for every kernel-enforced name: either realtime
+  spelling sets the `Deadline` bit (TW-025), `tessera.driver` sets bit 8,
+  and `tessera.network.raw` sets bit 9 in a system-profile image and
+  refuses any other image that names it (TW-029). The loader returns that
+  mask from execution admission
+  (`tarwin-loader/Sources/TarwinLoader/ExecutionAdmission.swift`
+  `LoaderExecutionAdmission.admitted`, LD-121). The decisions are
+  `deadlineSchedulingPermitted`, `virtualMachineCreationPermitted`,
+  `extendedMemoryFootprintLimitPermitted` and
+  `driverMemoryOperationPermitted` (`EntitlementOperations.swift`),
+  `networkEndpointCreationPermitted` (`SandboxAuthority.swift`) and the
+  Ember query `emberEntitlementGranted` (`CanonicalEntitlements.swift`).
+  The intersection with the job ceiling (§9.5) is
   `tarwin-object/Sources/TarwinObject/Entitlements.swift:43`.
-  **Gaps.** (1) None of those five functions is called outside tests: the
+  **Gaps.** (1) No kernel composition passes the admitted mask on: the
   packages that enforce an entitlement read a word from their call
   context (`callerEntitlements()` in
   `tarwin-mm/Sources/TarwinMM/MemoryCalls.swift:32` and
   `tarwin-net/Sources/TarwinNet/EndpointCalls.swift:14`, a flag in
   `tarwin-hv/Sources/TarwinHV/Guest.swift:80` and
-  `tarwin-sched/Sources/TarwinSched/BootstrapCPU.swift:625`), and no
-  kernel composition derives that word from a verified note. The hosted
-  kernel answers from the launch request's string set
+  `tarwin-sched/Sources/TarwinSched/BootstrapCPU.swift:625`), and process
+  creation does not fill that word from `LoaderExecutionAdmission`. The
+  hosted kernel answers from the launch request's string set
   (`tessera/build/tarwin-hosted/Sources/TarwindKernel/EndpointRegistration.swift:16`,
   `MemoryObjects.swift:152`), not from the image. (2) The bit assignment
   is written twice, in `TarwinObject/Entitlements.swift:4` and in
-  `TarwinSecurity/CodeImage.swift:72`. (3) `kernelEntitlementMask` maps
-  no name to bit 8 (`tessera.driver`, MM-068) or bit 9
-  (`tessera.network.raw`, EX-114; in §25.4 since TW-029), so no signed
-  image can pass the checks at `MemoryCalls.swift:1074`, `:1776` and
-  `EndpointCalls.swift:195`, and nothing limits `tessera.network.raw` to
-  system images.
+  `TarwinSecurity/CodeImage.swift:72`; the two agree on bits 0 to 9, and
+  no test holds them together.
 - §25.5: installation kind, developer mode and debug image in the
   attestation statement
   `tarwin-security/Sources/TarwinSecurityService/Attestation.swift:36`,

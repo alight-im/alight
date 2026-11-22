@@ -35,3 +35,10 @@ public func extendedMemoryFootprintLimitPermitted(
   entitlementGranted(.extendedMemoryLimit, signedMask: signedMask, jobCeiling: jobCeiling)
 }
 
+
+/// Admission for the driver-only memory operations (contiguous memory objects
+/// and cache-policy changes, MM-068): the effective mask must carry
+/// `tessera.driver`. No other entitlement stands in for it.
+public func driverMemoryOperationPermitted(signedMask: UInt64, jobCeiling: UInt64) -> Bool {
+  entitlementGranted(.driver, signedMask: signedMask, jobCeiling: jobCeiling)
+}
