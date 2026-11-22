@@ -47,6 +47,15 @@ public protocol TrfsBlockLink: ~Copyable {
   /// unknown completion, or a corrupted cursor). The owner must quarantine
   /// it; a later `wait` then reports `restarted` or `removed`.
   mutating func fault(queue: UInt32)
+  /// A section 27.3 block event of this device: a request that reached the
+  /// driver or a completion accepted from it. The device owner forwards it
+  /// to the device's hook point and trace ring; the default observes
+  /// nothing.
+  mutating func observe(_ event: BlockEvent)
+}
+
+extension TrfsBlockLink where Self: ~Copyable {
+  public mutating func observe(_ event: BlockEvent) {}
 }
 
 /// The kernel file system's exclusive, serialized client of one block
@@ -117,10 +126,12 @@ public struct TrfsBlockChannel<Link: TrfsBlockLink & ~Copyable>: ~Copyable {
     var status: BlockStatus?
     var record = RingRecord()
     while status == nil {
-      switch scheduler.publish(
+      var raised: BlockEvent?
+      let published = scheduler.publish(
         queue: command.queue, payload: { issued, _ in issued == id ? payload : nil },
-        ring: &rings.requests)
-      {
+        ring: &rings.requests, events: { raised = $0 })
+      if let raised { link.observe(raised) }
+      switch published {
       case .ring(.transferred(let idle)):
         if idle { link.notify(queue: command.queue) }
       case .idle, .ring(.wait):
@@ -134,9 +145,13 @@ public struct TrfsBlockChannel<Link: TrfsBlockLink & ~Copyable>: ~Copyable {
           switch rings.completions.pop(into: &record) {
           case .transferred:
             var seen: BlockStatus?
-            let known = scheduler.finish(queue: command.queue, record: record) { done, result in
+            var finished: BlockEvent?
+            let known = scheduler.finish(
+              queue: command.queue, record: record, events: { finished = $0 }
+            ) { done, result in
               if done == id { seen = result }
             }
+            if let finished { link.observe(finished) }
             if !known {
               link.fault(queue: command.queue)
               break drain

@@ -21,6 +21,17 @@ public struct FsReceipt {
     count = n
   }
 }
+/// The file events of section 27.3, "Requests and completions", at the
+/// boundary between the kernel and a volume's file-system server. A request
+/// is reported when its record has reached the server's ring; a completion
+/// when the server's reply has been accepted and the request's grants have
+/// been revoked. The consumer (an attached probe, the trace rings) is
+/// composed behind the `events` argument, so an unobserved event costs one
+/// statically dispatched empty call.
+public enum FsEvent: Equatable {
+  case request(volume: UInt64, epoch: UInt64, FsRecord)
+  case completion(volume: UInt64, epoch: UInt64, FsRecord, status: FsStatus, produced: UInt32)
+}
 /// Exclusive owner of one fresh A.4 pair and all request-exclusive grants
 /// for this volume's server. Serialize access under the volume lock.
 public struct FsRingSession: ~Copyable {
@@ -45,17 +56,21 @@ public struct FsRingSession: ~Copyable {
   public mutating func submit(
     _ op: FsOp, node: VolumeNode, other: VolumeNode, offset: UInt64, input: UInt64,
     inputBytes: UInt32, output: UInt64, outputBytes: UInt32,
-    resolveShare: (UInt64) -> FsShare?
+    resolveShare: (UInt64) -> FsShare?, events: (FsEvent) -> Void = { _ in }
   ) -> FsPublish {
     guard !failed else { return .rejected }
     var outcome: FsPublish = .rejected
+    let volume = channel.volume
+    let epoch = channel.epoch
     _ = channel.begin(
       op, node, other, offset, input, inputBytes, output, outputBytes, resolveShare
     ) { r in
       let step = requests.push(r.record())
       outcome = .ring(step)
       switch step {
-      case .transferred: return true
+      case .transferred:
+        events(.request(volume: volume, epoch: epoch, r))
+        return true
       case .wait: return false
       default:
         failed = true
@@ -67,7 +82,8 @@ public struct FsRingSession: ~Copyable {
   /// A consumed completion stays private and immutable across failed
   /// synchronous revocation. The caller may expose output only in deliver.
   public mutating func poll(
-    signalSpace: () -> Void, revoke: (FsRecord) -> Bool, deliver: (FsRecord, FsReply) -> Void
+    signalSpace: () -> Void, revoke: (FsRecord) -> Bool, events: (FsEvent) -> Void = { _ in },
+    deliver: (FsRecord, FsReply) -> Void
   )
     -> FsPoll
   {
@@ -102,6 +118,10 @@ public struct FsRingSession: ~Copyable {
         })
     else { return .retiring }
     terminal = nil
+    events(
+      .completion(
+        volume: channel.volume, epoch: channel.epoch, retired!, status: done.status,
+        produced: done.produced))
     deliver(retired!, done)
     return .completed
   }

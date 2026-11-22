@@ -352,7 +352,7 @@ public struct BlockQueue: ~Copyable {
   /// A full ring or failed mapping never converts a pending request to issued.
   public mutating func publish(
     queue: UInt32, payload: (UInt64, UInt64) -> BlockPayload?,
-    ring: inout RingEndpoint
+    ring: inout RingEndpoint, events: (BlockEvent) -> Void = { _ in }
   ) -> BlockPublish {
     guard let i = next(queue) else { return .idle }
     let ticket = ticket(at: i)
@@ -367,17 +367,21 @@ public struct BlockQueue: ~Copyable {
       lba: c.lba, blocks: c.blocks, queue: queue, op: c.op, qos: c.qos, payload: p)
     else { return .invalid }
     let step = ring.push(request.record())
-    if case .transferred = step { issue(at: i) }
+    if case .transferred = step {
+      issue(at: i)
+      events(.request(ticket, queue: queue, epoch: epoch))
+    }
     return .ring(step)
   }
 
   public mutating func finish(
-    queue: UInt32, record: borrowing RingRecord,
+    queue: UInt32, record: borrowing RingRecord, events: (BlockEvent) -> Void = { _ in },
     reply: (UInt64, BlockStatus) -> Void
   ) -> Bool {
     guard let done = BlockCompletion(record: record), done.queue == queue,
-      complete(queue, done.epoch, done.id)
+      let ticket = lookup(done.id), complete(queue, done.epoch, done.id)
     else { return false }
+    events(.completion(ticket, queue: queue, epoch: done.epoch, status: done.status))
     reply(done.id, done.status)
     return true
   }
@@ -445,6 +449,21 @@ public struct BlockQueue: ~Copyable {
       clearSchedulerIdentity(at: index)
     }
   }
+}
+
+/// The block events of section 27.3, "Requests and completions". A request
+/// is reported when its record has reached the driver's ring, a replay
+/// included; a completion when the driver's reply has been accepted for an
+/// issued request of the current epoch. Refused publications and rejected
+/// replies report nothing.
+///
+/// This is the hook site, not the consumer: attached probes and the trace
+/// rings are composed behind the `events` argument of the calls that raise
+/// these, so the block layer carries no dependency on either and an
+/// unobserved event costs one statically dispatched empty call.
+public enum BlockEvent: Equatable {
+  case request(BlockTicket, queue: UInt32, epoch: UInt64)
+  case completion(BlockTicket, queue: UInt32, epoch: UInt64, status: BlockStatus)
 }
 
 public enum BlockPublish: Equatable {

@@ -122,9 +122,26 @@ final class BlockVolumeTests: XCTestCase {
     XCTAssertTrue(volume.formatBlank())
     let id = try XCTUnwrap(volume.create(1, name: fileName, kind: .file))
 
+    // Every request that reached the driver so far was reported, followed
+    // by its completion.
+    XCTAssertEqual(drive.events.count, 2 * drive.received)
+    for pair in stride(from: 0, to: drive.events.count, by: 2) {
+      guard case .request(let asked, _, _) = drive.events[pair],
+        case .completion(let done, _, _, .ok) = drive.events[pair + 1]
+      else { return XCTFail("event \(pair)") }
+      XCTAssertEqual(asked.id, done.id)
+    }
+
     // The driver dies holding the next request; its successor gets it again.
     drive.crashAtRequest = drive.received + 1
+    let before = drive.events.count
     XCTAssertTrue(first.withUnsafeBytes { volume.writePage(id, index: 0, bytes: $0) })
+    guard case .request(let lost, _, epoch: 1) = drive.events[before],
+      case .request(let again, _, epoch: 2) = drive.events[before + 1]
+    else { return XCTFail("the lost request and its replay are both reported") }
+    XCTAssertEqual(lost.id, again.id)
+    XCTAssertFalse(lost.replay)
+    XCTAssertTrue(again.replay)
     XCTAssertEqual(drive.epoch, 2)
     XCTAssertEqual(kernel.channel.pointee.scheduler.epoch, 2)
     XCTAssertEqual(drive.faults, 0)
