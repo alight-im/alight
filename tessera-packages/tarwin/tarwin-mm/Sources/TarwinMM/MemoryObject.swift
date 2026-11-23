@@ -1391,46 +1391,77 @@ public struct MemoryObjectSpace: ~Copyable {
     return root
   }
 
-  /// Insert one free-run head ordered by length and then address. A 64-bit
-  /// `Int`-indexed AVL cannot exceed height 90, so insertion, removal and
-  /// allocation-split recursion have the static 96-frame call-chain bound
-  /// §8.3 requires, even for a maximally fragmented contiguous reserve.
-  private func insertContiguousNode(_ root: Int, node: Int) -> Int {
-    guard root >= 0 else { return node }
-    if contiguousBefore(node, root) {
-      pages[root].contiguousLeft = insertContiguousNode(pages[root].contiguousLeft, node: node)
-    } else {
-      pages[root].contiguousRight = insertContiguousNode(pages[root].contiguousRight, node: node)
+  /// Insert one free-run head ordered by length and then address. Insertion,
+  /// removal and the allocation split keep their way down in a `TreePath`
+  /// and do not recurse, even for a maximally fragmented contiguous reserve.
+  private func insertContiguousNode(_ root: Int, node inserted: Int) -> Int {
+    var path = TreePath()
+    var node = root
+    while node >= 0 {
+      path.push(node)
+      node = contiguousBefore(inserted, node) ? pages[node].contiguousLeft : pages[node].contiguousRight
     }
-    return rebalancedContiguous(root)
+    var subtree = inserted
+    while let parent = path.pop() {
+      if contiguousBefore(inserted, parent) {
+        pages[parent].contiguousLeft = subtree
+      } else {
+        pages[parent].contiguousRight = subtree
+      }
+      subtree = rebalancedContiguous(parent)
+    }
+    return subtree
   }
 
-  private func removeMinimumContiguous(_ root: Int) -> (minimum: Int, root: Int) {
-    let left = pages[root].contiguousLeft
-    guard left >= 0 else { return (root, pages[root].contiguousRight) }
-    let removed = removeMinimumContiguous(left)
-    pages[root].contiguousLeft = removed.root
-    return (removed.minimum, rebalancedContiguous(root))
+  private func removeMinimumContiguous(
+    _ root: Int, path: inout TreePath
+  ) -> (minimum: Int, root: Int) {
+    let floor = path.count
+    var minimum = root
+    while pages[minimum].contiguousLeft >= 0 {
+      path.push(minimum)
+      minimum = pages[minimum].contiguousLeft
+    }
+    var subtree = pages[minimum].contiguousRight
+    while path.count > floor, let parent = path.pop() {
+      pages[parent].contiguousLeft = subtree
+      subtree = rebalancedContiguous(parent)
+    }
+    return (minimum, subtree)
   }
 
   private func removeContiguousNode(_ root: Int, start: Int) -> Int {
-    guard root >= 0 else { return -1 }
-    if start != root {
-      if contiguousBefore(start, root) {
-        pages[root].contiguousLeft = removeContiguousNode(pages[root].contiguousLeft, start: start)
-      } else {
-        pages[root].contiguousRight = removeContiguousNode(pages[root].contiguousRight, start: start)
-      }
-      return rebalancedContiguous(root)
+    var path = TreePath()
+    var node = root
+    while node >= 0 {
+      let ordering = start == node ? 0 : (contiguousBefore(start, node) ? -1 : 1)
+      if ordering == 0 { break }
+      path.push(node)
+      node = ordering < 0 ? pages[node].contiguousLeft : pages[node].contiguousRight
     }
-    let left = pages[root].contiguousLeft
-    let right = pages[root].contiguousRight
-    if left < 0 { return right }
-    if right < 0 { return left }
-    let successor = removeMinimumContiguous(right)
-    pages[successor.minimum].contiguousLeft = left
-    pages[successor.minimum].contiguousRight = successor.root
-    return rebalancedContiguous(successor.minimum)
+    guard node >= 0 else { return root }
+    let left = pages[node].contiguousLeft
+    let right = pages[node].contiguousRight
+    var subtree: Int
+    if left < 0 {
+      subtree = right
+    } else if right < 0 {
+      subtree = left
+    } else {
+      let successor = removeMinimumContiguous(right, path: &path)
+      pages[successor.minimum].contiguousLeft = left
+      pages[successor.minimum].contiguousRight = successor.root
+      subtree = rebalancedContiguous(successor.minimum)
+    }
+    while let parent = path.pop() {
+      if (start == parent ? 0 : (contiguousBefore(start, parent) ? -1 : 1)) < 0 {
+        pages[parent].contiguousLeft = subtree
+      } else {
+        pages[parent].contiguousRight = subtree
+      }
+      subtree = rebalancedContiguous(parent)
+    }
+    return subtree
   }
 
   /// Publish one maximal free run. Its length lives at both edges; only the

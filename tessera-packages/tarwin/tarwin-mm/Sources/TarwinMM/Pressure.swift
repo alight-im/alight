@@ -402,10 +402,9 @@ public struct PressureVictimSlot {
 /// history. The job owner supplies and locks this storage as part of the same
 /// serialized job-table state that publishes band and footprint changes.
 ///
-/// Every recursive AVL helper has the static bound §8.3 requires: a 64-bit
-/// `Int`-indexed AVL cannot exceed height 90 (and the §32 process maximum
-/// bounds one band to height 28), so 96 frames bound every mutation or
-/// pressure-order traversal call chain for the kernel stack checker.
+/// No AVL helper recurses (§8.1 rule 5): each keeps its way down the tree in a
+/// `TreePath` in its own frame, so the stack an operation takes is fixed
+/// whatever the tree holds (§8.3).
 public struct PressureVictimIndex: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<PressureVictimSlot>
   private var freeHead = -1
@@ -524,49 +523,77 @@ public struct PressureVictimIndex: ~Copyable {
   }
 
   private func insertNode(_ root: Int, slot: Int, probes: inout Int) -> Int {
-    guard root >= 0 else { return slot }
+    var path = TreePath()
+    var node = root
+    while node >= 0 {
+      probes += 1
+      path.push(node)
+      node = keyLess(slot, node) ? slots[node].treeLeft : slots[node].treeRight
+    }
+    var subtree = slot
+    while let parent = path.pop() {
+      if keyLess(slot, parent) {
+        slots[parent].treeLeft = subtree
+      } else {
+        slots[parent].treeRight = subtree
+      }
+      subtree = rebalanced(parent)
+    }
+    return subtree
+  }
+
+  private func removeMinimum(
+    _ root: Int, path: inout TreePath, probes: inout Int
+  ) -> (minimum: Int, root: Int) {
+    let floor = path.count
+    var minimum = root
     probes += 1
-    if keyLess(slot, root) {
-      slots[root].treeLeft = insertNode(slots[root].treeLeft, slot: slot, probes: &probes)
+    while slots[minimum].treeLeft >= 0 {
+      path.push(minimum)
+      minimum = slots[minimum].treeLeft
+      probes += 1
+    }
+    var subtree = slots[minimum].treeRight
+    while path.count > floor, let parent = path.pop() {
+      slots[parent].treeLeft = subtree
+      subtree = rebalanced(parent)
+    }
+    return (minimum, subtree)
+  }
+
+  private func removeNode(_ root: Int, bytes: UInt64, koid: UInt64, probes: inout Int) -> Int {
+    var path = TreePath()
+    var node = root
+    while node >= 0 {
+      probes += 1
+      let ordering = compareKey(bytes: bytes, koid: koid, node: node)
+      if ordering == 0 { break }
+      path.push(node)
+      node = ordering < 0 ? slots[node].treeLeft : slots[node].treeRight
+    }
+    guard node >= 0 else { return root }
+    let left = slots[node].treeLeft
+    let right = slots[node].treeRight
+    var subtree: Int
+    if left < 0 {
+      subtree = right
+    } else if right < 0 {
+      subtree = left
     } else {
-      slots[root].treeRight = insertNode(slots[root].treeRight, slot: slot, probes: &probes)
+      let successor = removeMinimum(right, path: &path, probes: &probes)
+      slots[successor.minimum].treeLeft = left
+      slots[successor.minimum].treeRight = successor.root
+      subtree = rebalanced(successor.minimum)
     }
-    return rebalanced(root)
-  }
-
-  private func removeMinimum(_ root: Int, probes: inout Int) -> (minimum: Int, root: Int) {
-    probes += 1
-    let left = slots[root].treeLeft
-    guard left >= 0 else { return (root, slots[root].treeRight) }
-    let removed = removeMinimum(left, probes: &probes)
-    slots[root].treeLeft = removed.root
-    return (removed.minimum, rebalanced(root))
-  }
-
-  private func removeNode(
-    _ root: Int, bytes: UInt64, koid: UInt64, probes: inout Int
-  ) -> Int {
-    guard root >= 0 else { return -1 }
-    probes += 1
-    let ordering = compareKey(bytes: bytes, koid: koid, node: root)
-    if ordering < 0 {
-      slots[root].treeLeft = removeNode(
-        slots[root].treeLeft, bytes: bytes, koid: koid, probes: &probes)
-      return rebalanced(root)
+    while let parent = path.pop() {
+      if compareKey(bytes: bytes, koid: koid, node: parent) < 0 {
+        slots[parent].treeLeft = subtree
+      } else {
+        slots[parent].treeRight = subtree
+      }
+      subtree = rebalanced(parent)
     }
-    if ordering > 0 {
-      slots[root].treeRight = removeNode(
-        slots[root].treeRight, bytes: bytes, koid: koid, probes: &probes)
-      return rebalanced(root)
-    }
-    let left = slots[root].treeLeft
-    let right = slots[root].treeRight
-    if left < 0 { return right }
-    if right < 0 { return left }
-    let successor = removeMinimum(right, probes: &probes)
-    slots[successor.minimum].treeLeft = left
-    slots[successor.minimum].treeRight = successor.root
-    return rebalanced(successor.minimum)
+    return subtree
   }
 
   private func duplicateActiveKoid(_ koid: UInt64, probes: inout Int) -> Bool {
@@ -782,16 +809,22 @@ public struct PressureVictimIndex: ~Copyable {
   }
 
   private func visitReverseTree(
-    _ node: Int, presented: inout Int, visit: (PressureCandidate) -> Bool
+    _ root: Int, presented: inout Int, visit: (PressureCandidate) -> Bool
   ) -> Bool {
-    guard node >= 0 else { return true }
-    guard visitReverseTree(slots[node].treeRight, presented: &presented, visit: visit)
-    else { return false }
-    presented += 1
-    guard visit(PressureCandidate(
-      koid: slots[node].koid, band: slots[node].band, bytes: slots[node].bytes))
-    else { return false }
-    return visitReverseTree(slots[node].treeLeft, presented: &presented, visit: visit)
+    var path = TreePath()
+    var node = root
+    while true {
+      while node >= 0 {
+        path.push(node)
+        node = slots[node].treeRight
+      }
+      guard let current = path.pop() else { return true }
+      presented += 1
+      guard visit(PressureCandidate(
+        koid: slots[current].koid, band: slots[current].band, bytes: slots[current].bytes))
+      else { return false }
+      node = slots[current].treeLeft
+    }
   }
 
   /// Present pressure candidates in the kernel's signal order: cached through
