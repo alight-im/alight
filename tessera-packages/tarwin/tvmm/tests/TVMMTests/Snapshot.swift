@@ -119,10 +119,19 @@ private final class ModelMachine {
   var devices: [Int: [UInt8]] = [:]
   var dirty: [UInt64]
   var memoryReads = 0
+  /// What each of the machine's disks holds, and where its snapshots go.
+  var disks: [Int: [UInt8]] = [:]
+  var volume: ModelVolume?
+  /// A disk that refuses to be read for a snapshot.
+  var unreadableDisk: Int?
 
-  init(pages: Int, cpus: Int, devices mask: UInt64, seed: UInt8 = 1) {
+  init(pages: Int, cpus: Int, devices mask: UInt64, disks diskMask: UInt64 = 0, seed: UInt8 = 1) {
     shape = TvmmSnapshotShape(
-      memoryBytes: UInt64(pages) << 12, pageShift: 12, cpuCount: cpus, requiredDevices: mask)!
+      memoryBytes: UInt64(pages) << 12, pageShift: 12, cpuCount: cpus, requiredDevices: mask,
+      disks: diskMask)!
+    for index in 0..<64 where diskMask >> UInt64(index) & 1 == 1 {
+      disks[index] = [UInt8](repeating: seed &+ UInt8(index), count: 3 * 4096)
+    }
     memory = [UInt8](repeating: 0, count: pages << 12)
     self.cpus = (0..<cpus).map { [UInt8](repeating: seed &+ UInt8(truncatingIfNeeded: $0), count: 64 + $0) }
     var bits = mask
@@ -149,7 +158,11 @@ private final class ModelMachine {
         memoryReads += count
         return Array(memory[(Int(first) << 12)..<((Int(first) + count) << 12)])
       },
-      cpuState: { [self] in cpus[$0] }, deviceState: { [self] in devices[$0] })
+      cpuState: { [self] in cpus[$0] }, deviceState: { [self] in devices[$0] },
+      captureDisk: { [self] index, name in
+        guard index != unreadableDisk, let volume, let bytes = disks[index] else { return false }
+        return volume.create(name) && volume.write(name, offset: 0, bytes)
+      })
   }
 
   var target: TvmmSnapshotTarget {
@@ -159,7 +172,14 @@ private final class ModelMachine {
         return true
       },
       applyCpu: { [self] index, state in cpus[index] = state; return true },
-      applyDevice: { [self] index, state in devices[index] = state; return true })
+      applyDevice: { [self] index, state in devices[index] = state; return true },
+      applyDisk: { [self] index, name in
+        guard let volume, let size = volume.size(name),
+          let bytes = volume.read(name, offset: 0, count: Int(size))
+        else { return false }
+        disks[index] = bytes
+        return true
+      })
   }
 
   func stoppedCheckpoint(_ identifier: UInt64) -> Checkpoint {
@@ -189,11 +209,16 @@ private final class ModelMachine {
   }
 
   func blank() -> ModelMachine {
-    ModelMachine(pages: memory.count >> 12, cpus: cpus.count, devices: shape.requiredDevices, seed: 200)
+    let other = ModelMachine(
+      pages: memory.count >> 12, cpus: cpus.count, devices: shape.requiredDevices,
+      disks: shape.disks, seed: 200)
+    other.volume = volume
+    return other
   }
 
   func same(_ other: ModelMachine) -> Bool {
     memory == other.memory && cpus == other.cpus && devices == other.devices
+      && disks == other.disks
   }
 }
 
@@ -220,6 +245,73 @@ private func failure<T>(_ result: Result<T, TvmmSnapshotError>) -> TvmmSnapshotE
   #expect(restored.same(machine))
   // Untouched guest pages cost the volume nothing.
   #expect(volume.files[TvmmSnapshotStore.memoryName(7)]!.blocks.count == 6)
+}
+
+/// A machine's disks are part of its snapshot (VM-047): each snapshot holds
+/// what they held when it was taken, whatever they came to hold after, and
+/// a deleted snapshot leaves nothing of them behind.
+@Test func snapshotHoldsTheMachinesDisksAsTheyWereWhenItWasTaken() {
+  let volume = ModelVolume()
+  let store = TvmmSnapshotStore(volume: volume)
+  let machine = ModelMachine(pages: 64, cpus: 2, devices: 0b110, disks: 0b1001)
+  machine.volume = volume
+  machine.touch(page: 3, 9)
+  #expect(succeeded(machine.capture(store, 1)))
+  let first = machine.disks
+
+  machine.disks[0]![5000] = 0xee
+  machine.disks[3] = [UInt8](repeating: 0x42, count: 2 * 4096)
+  machine.touch(page: 40, 7)
+  #expect(succeeded(machine.capture(store, 2, parent: 1)))
+
+  let earlier = machine.blank()
+  #expect(succeeded(store.restore(identifier: 1, shape: earlier.shape, target: earlier.target)))
+  #expect(earlier.disks == first)
+  let later = machine.blank()
+  #expect(succeeded(store.restore(identifier: 2, shape: later.shape, target: later.target)))
+  #expect(later.same(machine))
+
+  // A machine with other disks is not the machine the snapshot is of.
+  let other = ModelMachine(pages: 64, cpus: 2, devices: 0b110, disks: 0b1)
+  other.volume = volume
+  let before = other.disks
+  #expect(
+    failure(store.restore(identifier: 1, shape: other.shape, target: other.target)) == .mismatch)
+  #expect(other.disks == before)
+
+  #expect(succeeded(store.remove(1)))
+  let again = machine.blank()
+  #expect(succeeded(store.restore(identifier: 2, shape: again.shape, target: again.target)))
+  #expect(again.same(machine))
+  #expect(succeeded(store.remove(2)))
+  #expect(volume.files.isEmpty)
+}
+
+/// There is no snapshot of part of a machine: a disk that cannot be read
+/// leaves no snapshot and no files, and a snapshot that lost a disk's file
+/// restores into nothing.
+@Test func snapshotWithoutEveryDiskIsNoSnapshot() {
+  let volume = ModelVolume()
+  let store = TvmmSnapshotStore(volume: volume)
+  let machine = ModelMachine(pages: 16, cpus: 1, devices: 0b10, disks: 0b110)
+  machine.volume = volume
+  machine.unreadableDisk = 2
+  #expect(failure(machine.capture(store, 4)) == .machine)
+  #expect(volume.files.isEmpty)
+  #expect(failure(store.manifest(4)) == .missing)
+
+  machine.unreadableDisk = nil
+  #expect(succeeded(machine.capture(store, 4)))
+  let lost = volume.files.keys.filter { name in
+    name != TvmmSnapshotStore.memoryName(4) && name != TvmmSnapshotStore.stateName(4)
+      && name != TvmmSnapshotStore.manifestName(4)
+  }
+  #expect(lost.count == 2)
+  volume.files[lost[0]] = nil
+  let target = machine.blank()
+  let untouched = machine.blank()
+  #expect(failure(store.restore(identifier: 4, shape: target.shape, target: target.target)) == .corrupt)
+  #expect(target.same(untouched))
 }
 
 @Test func incrementalSnapshotSharesItsParentAndEitherCanBeDeleted() {

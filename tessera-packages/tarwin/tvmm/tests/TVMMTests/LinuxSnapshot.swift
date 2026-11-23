@@ -162,7 +162,8 @@ private final class CopyingVolume: TvmmSnapshotVolume, @unchecked Sendable {
 /// was written since, and the machine ends there. A machine started from
 /// the second knows what the guest heard between the two (so the pages
 /// written since the first were all found, the guest's and the device
-/// models'); one started from the first has never heard it.
+/// models'); one started from the first has never heard it, and finds
+/// its disk as it was then, not as the later machines left it.
 @Test(
   .enabled(if: kvmAvailable && linuxKernel != nil && linuxInitrd != nil), arguments: [1, 4])
 func linuxGuestAtWorkIsSnapshottedIncrementallyAndEachSnapshotRestores(cpus: Int) throws {
@@ -222,7 +223,7 @@ func linuxGuestAtWorkIsSnapshottedIncrementallyAndEachSnapshotRestores(cpus: Int
   let laterEnd = LinuxGuest.run(configuration)
   later.finish()
   #expect(laterEnd == .success(.shutdown))
-  #expect(later.text.contains("tvmm-guest-second:alpha:beta:"))
+  #expect(later.text.contains("tvmm-guest-second:alpha:beta:alpha:"))
   #expect(!later.text.contains("tvmm-guest-busy"))
 
   // From the first: it has not.
@@ -238,7 +239,119 @@ func linuxGuestAtWorkIsSnapshottedIncrementallyAndEachSnapshotRestores(cpus: Int
   let earlierEnd = LinuxGuest.run(configuration)
   earlier.finish()
   #expect(earlierEnd == .success(.shutdown))
-  #expect(earlier.text.contains("tvmm-guest-second:gamma:delta:"))
+  // Nor has its disk: what the later machines wrote there is gone, and
+  // what this one writes is what it reads back.
+  #expect(earlier.text.contains("tvmm-guest-first:gamma::"))
+  #expect(earlier.text.contains("tvmm-guest-second:gamma:delta:gamma:"))
   #expect(!earlier.text.contains("alpha"))
+}
+
+/// A disk image of `bytes` bytes that is all hole but for `data` written
+/// at each of `offsets`, behind the host's disk backend.
+private func sparseDisk(
+  at url: URL, bytes: Int, data: [UInt8], offsets: [Int]
+) throws -> (disk: DiskImage, memory: UnsafeMutableRawPointer) {
+  #expect(FileManager.default.createFile(atPath: url.path, contents: nil))
+  let handle = try FileHandle(forWritingTo: url)
+  try handle.truncate(atOffset: UInt64(bytes))
+  for offset in offsets {
+    try handle.seek(toOffset: UInt64(offset))
+    try handle.write(contentsOf: data)
+  }
+  try handle.close()
+  let memory = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+  let ram = GuestRam(aperture: GuestAperture(base: 0, length: 4096), base: memory)
+  let disk = try #require(
+    DiskImage(path: url.path, memory: ram, lane: Lane(), deliver: { _, _ in false }))
+  return (disk, memory)
+}
+
+private func allocatedBytes(_ url: URL) -> Int {
+  var status = stat()
+  guard stat(url.path, &status) == 0 else { return -1 }
+  return Int(status.st_blocks) * 512
+}
+
+/// A disk's part of a snapshot (VM-047) through the host's disk backend:
+/// the capture holds every byte of the image while its holes stay holes,
+/// and reverting puts the image back as it was captured whatever was done
+/// to it since. A capture of another image is refused, the image untouched.
+@Test func diskImageIsCapturedWithItsHolesAndRevertedToWhatWasCaptured() throws {
+  let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
+    "tvmm-disk-\(UUID().uuidString)")
+  try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let volume = try #require(LinuxSnapshotDirectory(path: scratch.path))
+  let image = scratch.appendingPathComponent("disk.img")
+  let size = 64 << 20
+  let data = (0..<10_000).map { UInt8(truncatingIfNeeded: $0 &* 7 | 1) }
+  let (disk, memory) = try sparseDisk(
+    at: image, bytes: size, data: data, offsets: [0, 5 << 20, 33 << 20 | 512, size - data.count])
+  defer { memory.deallocate() }
+  let original = try Data(contentsOf: image)
+
+  #expect(disk.capture(into: volume, as: "kept"))
+  let kept = scratch.appendingPathComponent("kept")
+  #expect(try Data(contentsOf: kept) == original)
+  #expect(allocatedBytes(kept) < size / 2)
+  // The name is new: a capture never replaces a file.
+  #expect(!disk.capture(into: volume, as: "kept"))
+
+  // The image moves on: data where there was a hole, and none where
+  // there was data.
+  #expect(disk.writeBlocks(offset: 20 << 20, bytes: data) == .completed)
+  #expect(disk.writeBlocks(offset: 0, bytes: [UInt8](repeating: 0xff, count: 8192)) == .completed)
+  #expect(
+    disk.writeBlocks(offset: 5 << 20, bytes: [UInt8](repeating: 0, count: 12_288)) == .completed)
+  #expect(try Data(contentsOf: image) != original)
+
+  // Not a capture of this image.
+  #expect(volume.create("other") && volume.resize("other", bytes: UInt64(size / 2)))
+  let moved = try Data(contentsOf: image)
+  #expect(!disk.revert(from: volume, name: "other"))
+  #expect(!disk.revert(from: volume, name: "absent"))
+  #expect(try Data(contentsOf: image) == moved)
+
+  #expect(disk.revert(from: volume, name: "kept"))
+  #expect(try Data(contentsOf: image) == original)
+  #expect(allocatedBytes(image) < size / 2)
+  #expect(try Data(contentsOf: kept) == original)
+}
+
+/// What capturing a disk costs follows the data it holds, not its size.
+@Test func diskImageCaptureBenchmark() throws {
+  let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
+    "tvmm-disk-\(UUID().uuidString)")
+  try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let volume = try #require(LinuxSnapshotDirectory(path: scratch.path))
+  let data = [UInt8](repeating: 0x5a, count: 1 << 20)
+  var report = "disk capture and revert, 4 MiB of data (microseconds):"
+  for megabytes in [16, 1024, 65536] {
+    let image = scratch.appendingPathComponent("disk-\(megabytes).img")
+    let size = megabytes << 20
+    let (disk, memory) = try sparseDisk(
+      at: image, bytes: size, data: data,
+      offsets: [0, size / 4, size / 2, size - data.count])
+    defer { memory.deallocate() }
+    let name = "kept-\(megabytes)"
+    let start = ContinuousClock.now
+    guard disk.capture(into: volume, as: name) else {
+      Issue.record("a disk was not captured")
+      return
+    }
+    let captured = ContinuousClock.now
+    guard disk.revert(from: volume, name: name) else {
+      Issue.record("a disk was not reverted")
+      return
+    }
+    let reverted = ContinuousClock.now
+    func microseconds(_ duration: Duration) -> Int64 {
+      duration.components.seconds * 1_000_000 + duration.components.attoseconds / 1_000_000_000_000
+    }
+    report +=
+      " \(megabytes) MiB image: \(microseconds(captured - start)) + \(microseconds(reverted - captured));"
+  }
+  print(report)
 }
 #endif

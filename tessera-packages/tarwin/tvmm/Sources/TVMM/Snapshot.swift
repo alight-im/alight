@@ -2,7 +2,9 @@
 // VM-044). A snapshot is three files in the machine's snapshot directory:
 // the guest memory image (file offset = offset into guest RAM), the stopped
 // CPU and device state as a canonical state-frame stream, and a manifest
-// written last, whose atomic rename is the commit. An incremental snapshot
+// written last, whose atomic rename is the commit. A machine with disks the
+// guest can write has one more file for each: the disk's content at the
+// same stopped instant (VM-047). An incremental snapshot
 // starts as a TRFS clone of its parent's memory image and rewrites only the
 // pages dirtied since; the clone shares every other extent, so no snapshot
 // depends on another one continuing to exist.
@@ -54,8 +56,13 @@ public struct TvmmSnapshotShape: Equatable, Sendable {
   public let pageShift: UInt8
   public let cpuCount: Int
   public let requiredDevices: UInt64
+  /// The disks captured with the machine, one bit per disk index.
+  public let disks: UInt64
 
-  public init?(memoryBytes: UInt64, pageShift: UInt8, cpuCount: Int, requiredDevices: UInt64) {
+  public init?(
+    memoryBytes: UInt64, pageShift: UInt8, cpuCount: Int, requiredDevices: UInt64,
+    disks: UInt64 = 0
+  ) {
     guard pageShift >= 12, pageShift <= 16, memoryBytes != 0,
       memoryBytes & (UInt64(1) << pageShift - 1) == 0, cpuCount > 0, cpuCount <= 512
     else { return nil }
@@ -63,6 +70,7 @@ public struct TvmmSnapshotShape: Equatable, Sendable {
     self.pageShift = pageShift
     self.cpuCount = cpuCount
     self.requiredDevices = requiredDevices
+    self.disks = disks
   }
 
   var pageBytes: Int { 1 << Int(pageShift) }
@@ -78,10 +86,10 @@ public struct TvmmSnapshotManifest: Equatable, Sendable {
   public let stateBytes: UInt64
   public let stateDigest: [UInt8]
 
-  static let byteCount = 112
+  static let byteCount = 120
 
   func encoded() -> [UInt8] {
-    var bytes: [UInt8] = [0x54, 0x56, 0x53, 0x4e, 1, shape.pageShift]
+    var bytes: [UInt8] = [0x54, 0x56, 0x53, 0x4e, 2, shape.pageShift]
     func put(_ value: UInt64, _ width: Int) {
       for index in 0..<width { bytes.append(UInt8(truncatingIfNeeded: value >> UInt64(8 * index))) }
     }
@@ -91,14 +99,15 @@ public struct TvmmSnapshotManifest: Equatable, Sendable {
     put(shape.memoryBytes, 8)
     put(shape.requiredDevices, 8)
     put(stateBytes, 8)
+    put(shape.disks, 8)
     bytes += stateDigest
     bytes += TPM2SHA256.hash(bytes)
     return bytes
   }
 
   static func decode(_ bytes: [UInt8]) -> TvmmSnapshotManifest? {
-    guard bytes.count == byteCount, Array(bytes[0..<5]) == [0x54, 0x56, 0x53, 0x4e, 1],
-      TPM2SHA256.hash(Array(bytes[0..<80])) == Array(bytes[80..<112])
+    guard bytes.count == byteCount, Array(bytes[0..<5]) == [0x54, 0x56, 0x53, 0x4e, 2],
+      TPM2SHA256.hash(Array(bytes[0..<88])) == Array(bytes[88..<120])
     else { return nil }
     func word(_ offset: Int, _ width: Int) -> UInt64 {
       var value: UInt64 = 0
@@ -108,12 +117,12 @@ public struct TvmmSnapshotManifest: Equatable, Sendable {
     guard
       let shape = TvmmSnapshotShape(
         memoryBytes: word(24, 8), pageShift: bytes[5], cpuCount: Int(word(6, 2)),
-        requiredDevices: word(32, 8)),
+        requiredDevices: word(32, 8), disks: word(48, 8)),
       word(8, 8) != 0, word(16, 8) != word(8, 8)
     else { return nil }
     return TvmmSnapshotManifest(
       identifier: word(8, 8), parent: word(16, 8), shape: shape, stateBytes: word(40, 8),
-      stateDigest: Array(bytes[48..<80]))
+      stateDigest: Array(bytes[56..<88]))
   }
 }
 
@@ -124,14 +133,18 @@ public struct TvmmSnapshotSource {
   public var readMemory: (_ firstPage: UInt64, _ pageCount: Int) -> [UInt8]?
   public var cpuState: (Int) -> [UInt8]?
   public var deviceState: (Int) -> [UInt8]?
+  /// Put what disk `index` holds into the volume as the new file `name`.
+  public var captureDisk: (_ index: Int, _ name: String) -> Bool
 
   public init(
     readMemory: @escaping (UInt64, Int) -> [UInt8]?, cpuState: @escaping (Int) -> [UInt8]?,
-    deviceState: @escaping (Int) -> [UInt8]?
+    deviceState: @escaping (Int) -> [UInt8]?,
+    captureDisk: @escaping (Int, String) -> Bool = { _, _ in false }
   ) {
     self.readMemory = readMemory
     self.cpuState = cpuState
     self.deviceState = deviceState
+    self.captureDisk = captureDisk
   }
 }
 
@@ -141,14 +154,18 @@ public struct TvmmSnapshotTarget {
   public var writeMemory: (_ firstPage: UInt64, _ bytes: [UInt8]) -> Bool
   public var applyCpu: (_ index: Int, _ state: [UInt8]) -> Bool
   public var applyDevice: (_ index: Int, _ state: [UInt8]) -> Bool
+  /// Make disk `index` hold what the volume's file `name` holds.
+  public var applyDisk: (_ index: Int, _ name: String) -> Bool
 
   public init(
     writeMemory: @escaping (UInt64, [UInt8]) -> Bool,
-    applyCpu: @escaping (Int, [UInt8]) -> Bool, applyDevice: @escaping (Int, [UInt8]) -> Bool
+    applyCpu: @escaping (Int, [UInt8]) -> Bool, applyDevice: @escaping (Int, [UInt8]) -> Bool,
+    applyDisk: @escaping (Int, String) -> Bool = { _, _ in false }
   ) {
     self.writeMemory = writeMemory
     self.applyCpu = applyCpu
     self.applyDevice = applyDevice
+    self.applyDisk = applyDisk
   }
 }
 
@@ -167,6 +184,18 @@ public struct TvmmSnapshotStore {
   static func stateName(_ identifier: UInt64) -> String { stem(identifier) + ".state" }
   static func manifestName(_ identifier: UInt64) -> String { stem(identifier) + ".manifest" }
   private static func pendingName(_ identifier: UInt64) -> String { stem(identifier) + ".pending" }
+  static func diskName(_ identifier: UInt64, _ index: Int) -> String {
+    stem(identifier) + ".disk" + String(index)
+  }
+  /// The set bits of a disk mask, lowest first.
+  private static func each(_ disks: UInt64, _ body: (Int) -> Bool) -> Bool {
+    var bits = disks
+    while bits != 0 {
+      guard body(bits.trailingZeroBitCount) else { return false }
+      bits &= bits - 1
+    }
+    return true
+  }
 
   /// Whether one page of a chunk is all zero, a word at a time: page sizes
   /// are multiples of eight bytes.
@@ -196,8 +225,9 @@ public struct TvmmSnapshotStore {
     return .success(manifest)
   }
 
-  private func abandon(_ identifier: UInt64) {
+  private func abandon(_ identifier: UInt64, disks: UInt64) {
     _ = volume.remove(Self.pendingName(identifier))
+    _ = Self.each(disks) { volume.remove(Self.diskName(identifier, $0)) }
     _ = volume.remove(Self.stateName(identifier))
     _ = volume.remove(Self.memoryName(identifier))
   }
@@ -238,15 +268,16 @@ public struct TvmmSnapshotStore {
       runs = iterator
     }
 
-    // Whatever an earlier attempt at this identifier left is not a snapshot.
-    abandon(identifier)
+    // Whatever an earlier attempt at this identifier left is not a snapshot,
+    // whichever disks that attempt was of.
+    abandon(identifier, disks: .max)
     var staged = checkpoint
     let result = write(
       identifier: identifier, shape: shape, parent: parent, runs: &runs, checkpoint: &staged,
       source: source)
     switch result {
     case .success: checkpoint = staged
-    case .failure: abandon(identifier)
+    case .failure: abandon(identifier, disks: shape.disks)
     }
     return result
   }
@@ -325,6 +356,22 @@ public struct TvmmSnapshotStore {
     guard emitted else { return .failure(volumeFailed ? .volume : .machine) }
     guard volume.synchronize(state) else { return .failure(.volume) }
 
+    // The disks, as they are at the instant the memory and state are of.
+    var diskFailure: TvmmSnapshotError?
+    let disksTaken = Self.each(shape.disks) { index in
+      let name = Self.diskName(identifier, index)
+      guard source.captureDisk(index, name) else {
+        diskFailure = .machine
+        return false
+      }
+      guard volume.size(name) != nil, volume.synchronize(name) else {
+        diskFailure = .volume
+        return false
+      }
+      return true
+    }
+    guard disksTaken else { return .failure(diskFailure ?? .volume) }
+
     let manifest = TvmmSnapshotManifest(
       identifier: identifier, parent: parent, shape: shape, stateBytes: offset,
       stateDigest: digest.finish())
@@ -393,6 +440,8 @@ public struct TvmmSnapshotStore {
     guard found.shape == shape else { return .failure(.mismatch) }
     let memory = Self.memoryName(identifier)
     guard volume.size(memory) == shape.memoryBytes else { return .failure(.corrupt) }
+    guard Self.each(found.shape.disks, { volume.size(Self.diskName(identifier, $0)) != nil })
+    else { return .failure(.corrupt) }
     if let error = state(found, apply: nil) { return .failure(error) }
 
     let chunk = UInt64(max(shape.pageBytes, Int(MigrationWireLimit.bytes)))
@@ -415,6 +464,8 @@ public struct TvmmSnapshotStore {
       }
     }
     if let error { return .failure(error) }
+    guard Self.each(found.shape.disks, { target.applyDisk($0, Self.diskName(identifier, $0)) })
+    else { return .failure(.machine) }
     return .success(found)
   }
 
@@ -425,8 +476,12 @@ public struct TvmmSnapshotStore {
     guard identifier != 0, volume.size(Self.manifestName(identifier)) != nil else {
       return .failure(.missing)
     }
+    // What the manifest names is what is removed; under one that cannot be
+    // read, every disk file there could be.
+    var disks = UInt64.max
+    if case .success(let found) = manifest(identifier) { disks = found.shape.disks }
     guard volume.remove(Self.manifestName(identifier)) else { return .failure(.volume) }
-    abandon(identifier)
+    abandon(identifier, disks: disks)
     return .success(())
   }
 }
