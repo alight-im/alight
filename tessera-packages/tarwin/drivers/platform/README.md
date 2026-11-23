@@ -33,6 +33,18 @@ followed. Device-tree nodes the kernel drives itself (CPUs, interrupt
 controllers, timers) are listed like any other; the registry decides what a
 driver may bind.
 
+## Registry binding
+
+The kernel enumerates firmware devices itself and its registry is where their
+slots come from, but a registry record carries no `compatible` list, `_CID`
+or `_UID`. `PlatformInventory.bind(_:stableIdentity:)` says which registry
+node each description belongs to, so the manager can set the node's `dt.*` or
+`acpi.*` properties from it. The two are joined by stable identifier, derived
+from the firmware path as the kernel writes it (`PlatformNode.busPath`). A
+description is withheld and reported when the registry's record gives the
+device registers or interrupts firmware does not describe for it, or when the
+identifier does not single out one device (decision PD-030).
+
 ## Tests
 
 `swift test --filter PlatformDevicesTests` (run suites individually).
@@ -41,3 +53,6 @@ drive the real-time clock found through them; they need
 `qemu-system-aarch64`, `qemu-system-riscv64` and `qemu-system-x86_64` on
 `PATH` (or `TARWIN_QEMU_AARCH64`, `TARWIN_QEMU_RV64`, `TARWIN_QEMU_X64`)
 built with the qtest accelerator, and skip without them.
+`RegistryTests` bind this package's inventory to the kernel's own enumeration
+(`TarwinFirmware`) of the same firmware and require the two to name the same
+devices; `testBindingCostPerDeviceStaysFlat` is the binding's benchmark.

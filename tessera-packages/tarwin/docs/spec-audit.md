@@ -1340,8 +1340,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tests/UsbHostTests/DriverTests.swift`, on QEMU's xHCI).
   Gap: `ClockSlot`, `PS2DriverEnvironment` and `UsbHostEnvironment`, which
   resolve the slot handle, have no conformer outside the tests, because
-  the driver runtime that would supply them does not exist; the platform
-  package is still a library without a `Driver`. DeviceKit's match forms
+  the driver runtime that would supply them does not exist. The platform
+  package is deliberately not a `Driver` (decision PD-030): the kernel
+  registry owns firmware devices and their slots, and
+  `PlatformInventory.bind` attaches the `dt.*` and `acpi.*` description to
+  each registry node by stable identifier, withholding any description the
+  record's resources contradict (`tests/PlatformDevicesTests/RegistryTests.swift`,
+  in parity with `TarwinFirmware` on QEMU's PC and Q35 namespaces and on a
+  built tree). Gap: nothing calls `bind`, because no DeviceKit manager
+  package exists; `TarwinFirmware`'s device-tree inventory refuses the
+  trees QEMU generates for the Arm and RISC-V `virt` boards, so those two
+  parity tests skip until it accepts them (not this area's). DeviceKit's match forms
   compare a whole property, so a manifest entry cannot match one string of
   a multi-string `dt.compatible`; the drivers' `probe` accepts such nodes
   but the manager would never offer them (`tarwin-device`'s
