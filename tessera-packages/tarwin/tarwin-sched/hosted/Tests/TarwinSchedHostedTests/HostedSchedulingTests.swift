@@ -4,11 +4,11 @@ import TarwinSched
 import TarwinSchedHosted
 import XCTest
 
-private let start: UInt64 = 1_000_000
+let start: UInt64 = 1_000_000
 
 /// Run queues over the hosted machine: one heart per hosted CPU, each
 /// driven on its own CPU, and the coordinator over all of them.
-private final class HostedRunQueues {
+final class HostedRunQueues {
   let machine: HostedMachine
   let count: Int
   let hearts: UnsafeMutablePointer<SchedulerHeart<HostedSchedulerMachine>>

@@ -1443,6 +1443,31 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   only these two coordinator operations; wake placement, idle pull and
   periodic balance are generic and their specializations are not yet
   measured there.
+- At 2681, §8.3: closed. `tests/StackFrames.swift` now also instantiates
+  wake placement (`wake`), idle pull (`pullIntoIdleCPU`), periodic
+  balance (`balanceCluster`) and the thread operations (`createDeadline`,
+  `reclassifyDeadline`, `reclassify`, `removeThread`) over caller-owned
+  environments and ledger, and `tests/bootstrap-stack.sh` fails when any of
+  the six entries is missing from the measurement. Largest static frame of
+  the module and these specializations: 2,256 bytes on aarch64 and rv64,
+  2,016 on x64. It still measures frames, not the depth of a call chain.
+- At 2681 (TS-123), §12.7 rule 1 and §26.4 rule 1: a thermal zone caps a
+  cluster's frequency on the hosted machine. `ClusterThermalFrequency`
+  (`tarwin-sched/hosted/Sources/TarwinSchedHosted/ThermalFrequency.swift`)
+  gives the zone registry's evaluation
+  (`tarwin-power/Sources/TarwinPower/ThermalZones.swift` `evaluate`) to the
+  power governor and runs the frequency pass under its `maximumHz`; the
+  step carries the class caps for the run queues, those of the next step
+  of the order when the cap was not kept.
+  `Tests/TarwinSchedHostedTests/ThermalFrequencyTests.swift` runs it on
+  hosted CPUs: a firmware zone's temperature takes a loaded cluster from
+  its fastest point down band by band and back, a refusing hardware
+  brings the next restriction at once, the power service's ceiling lowers
+  a cool cluster, and a zone that stops reporting is Critical; the pass
+  costs the same on 8 and 256 CPUs. **Gaps:** the hosted kernel
+  (`tessera/build/tarwin-hosted`) runs neither pass, nothing applies the
+  returned caps to a cluster's run queues outside the test, and the three
+  target ports have no frequency hardware.
 
 ### §13 Virtual memory — Mechanism
 
