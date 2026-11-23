@@ -518,4 +518,35 @@ final class HostedMachineBenchmarks: XCTestCase {
     print("benchmark idle stay beyond its deadline: small \(Int(small.1)) ns/op, large \(Int(large.1)) ns/op")
     assertFlat("idle residency read", small: small.2, large: large.2)
   }
+
+  /// A frequency request and the reads beside it touch one cluster and find
+  /// the point by search: neither the number of clusters nor the size of
+  /// the machine may show, and the number of points only as its logarithm.
+  func testFrequencyRequestDoesNotGrowWithClustersOrMachineSize() throws {
+    func measure(cpus: Int, points count: Int) throws -> (Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      let points = try (1...count).map {
+        try XCTUnwrap(HostedOperatingPoint(hz: UInt64($0) * 1_000, capacity: UInt32($0), powerMicrowatts: 1))
+      }
+      // One cluster per CPU.
+      XCTAssertTrue(machine.installClusters(
+        (0..<cpus).map { HostedClusterDescription(cpus: $0..<($0 + 1), points: points) }))
+      let cluster = cpus - 1
+      var round: UInt64 = 0
+      let request = nanosPerOperation(200_000) {
+        round &+= 1
+        _ = machine.requestFrequency(cluster: cluster, hz: (round % UInt64(count) + 1) * 1_000)
+      }
+      let read = nanosPerOperation(200_000) { _ = machine.frequency(ofCPU: cluster) }
+      let residency = nanosPerOperation(200_000) {
+        _ = machine.operatingPointResidency(cluster: cluster, point: count - 1)
+      }
+      return (request, read, residency)
+    }
+    let small = try measure(cpus: 1, points: 2)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount, points: HostedMachine.maximumOperatingPointCount)
+    assertFlat("frequency request", small: small.0, large: large.0)
+    assertFlat("frequency read", small: small.1, large: large.1)
+    assertFlat("operating-point residency read", small: small.2, large: large.2)
+  }
 }
