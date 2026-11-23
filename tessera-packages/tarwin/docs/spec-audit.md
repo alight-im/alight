@@ -1845,6 +1845,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `Input`, and maps `suspend` and `resume` onto `suspendController` and
   `resumeController`
   (`tests/UsbHostTests/DriverTests.swift`, on QEMU's xHCI).
+  HID over I2C (DeviceKit.md 6.4, 13.2) is
+  `drivers/i2c-hid/Sources/I2CHID/Driver.swift` (`I2CHIDDriver`, decisions
+  PD-036 to PD-038): it connects to its provider's `I2C` family, registers
+  `Input` on its own node, and sleeps and wakes the device
+  (`tests/I2CHIDTests`, against the `I2CHIDSimulation` model). Gap: no I2C
+  controller driver exists to provide the family, and `I2CHIDEnvironment`
+  has no conformer outside the tests; the platform package does not yet
+  decode the ACPI `I2cSerialBus` resource or the `_DSM` that names the HID
+  descriptor's register.
   Gap: `ClockSlot`, `PS2DriverEnvironment` and `UsbHostEnvironment`, which
   resolve the slot handle, have no conformer outside the tests, because
   the driver runtime that would supply them does not exist. The platform
