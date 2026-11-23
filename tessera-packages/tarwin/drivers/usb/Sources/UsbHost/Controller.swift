@@ -71,6 +71,9 @@ final class Slot {
   var remoteWake = false
   /// The first interface of each function, for USB 3 function suspend.
   var functions: [UInt8] = []
+  /// Link power management: what the device can do, what was worked out
+  /// for it and what is switched on (LinkPower.swift).
+  var link = LinkState()
 
   init(
     id: UInt8, rootPort: UInt8, route: UInt32, path: [UInt8], speed: UsbSpeed,
@@ -102,6 +105,13 @@ public final class XHCIController {
   /// USB major revision of each root port (index 0 is port 1); 0 when no
   /// supported-protocol capability names the port.
   private(set) var portRevision: [UInt8]
+  /// Whether each USB 2 root port does hardware link power management, and
+  /// whether it speaks the BESL encoding (xHCI 1.2 section 7.2.2.1.3.2).
+  let portHardwareLPM: [Bool]
+  let portBESL: [Bool]
+  /// What the root ports themselves need to leave U1 and U2, in
+  /// microseconds (HCSPARAMS3).
+  let rootExitLatency: (u1: UInt32, u2: UInt32)
 
   var command: ProducerRing
   let eventBase: UInt64
@@ -214,6 +224,8 @@ public final class XHCIController {
     let length = UInt64(capability & 0xff)
     let structural1 = try load(0x04)
     let structural2 = try load(0x08)
+    let structural3 = try load(0x0c)
+    rootExitLatency = (structural3 & 0xff, structural3 >> 16)
     let parameters = try load(0x10)
     let doorbellOffset = UInt64(try load(0x14) & ~3)
     let runtimeOffset = UInt64(try load(0x18) & ~0x1f)
@@ -234,6 +246,8 @@ public final class XHCIController {
 
     // Extended capabilities: firmware handoff and the protocol of each port.
     var revisions = [UInt8](repeating: 0, count: portCount)
+    var hardwareLPM = [Bool](repeating: false, count: portCount)
+    var besl = [Bool](repeating: false, count: portCount)
     var pointer = UInt64(parameters >> 16) << 2
     var visited = 0
     while pointer != 0, visited < 64 {
@@ -259,7 +273,11 @@ public final class XHCIController {
         let first = Int(ports & 0xff)
         let count = Int(ports >> 8 & 0xff)
         if first >= 1, first + count - 1 <= portCount {
-          for port in first..<first + count { revisions[port - 1] = UInt8(header >> 24) }
+          for port in first..<first + count {
+            revisions[port - 1] = UInt8(header >> 24)
+            hardwareLPM[port - 1] = header >> 24 == 2 && ports & 1 << 19 != 0
+            besl[port - 1] = header >> 24 == 2 && ports & 1 << 20 != 0
+          }
         }
       default: break
       }
@@ -269,6 +287,8 @@ public final class XHCIController {
       visited += 1
     }
     portRevision = revisions
+    portHardwareLPM = hardwareLPM
+    portBESL = besl
 
     // Memory the controller keeps for as long as the driver runs. It is
     // allocated once; `start` clears and reuses it when the controller has

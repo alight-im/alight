@@ -44,6 +44,7 @@ extension XHCIController {
         return .failure(.hardware(0, "device refused the interface setting"))
       }
       state.alternates[interface] = alternate
+      replanLinkPower(state)
       return .success(())
     } catch { return .failure(error) }
   }
