@@ -1886,11 +1886,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`Recovery.swift`), counter access, capture and debugging rules
   (`Observability.swift`, GP-042), shared virtual addressing admission
   and retirement order (`SharedVirtual.swift`, GP-043).
-- Gap: the donation and deadline paths run against a host scheduler
-  observer, not blocked kernel threads on a target. Read at 2449:
-  `FenceScheduler` (`FenceObject.swift`) is implemented only by the
-  conformance guest (`conformance/guest/Sources/GuestCases/Gpu.swift`), and
-  `GpuRecoveryEvidence` (`Recovery.swift`) only by host tests.
+- §22.2 system calls: `tarwin-gpu/Sources/TarwinGPU/FenceCalls.swift`
+  (GP-047). `FenceCalls` decodes `Fence.wait` and `Fence.signal` in register
+  form; `KernelFences` holds the fences in pinned storage and
+  `KernelFenceContext` blocks the calling thread until its value is
+  signalled, its wait cancelled or the driver's slot revoked. Host tests
+  (`tests/TarwinGPUTests/FenceCalls.swift`) run it with sleeping threads
+  and the real handle table; `FenceCallsScaleBenchmark.swift` holds the
+  call, lifetime and revocation costs flat beside 4,096 fences.
+- Gap: `FenceMachine` (the scheduler, interrupt mask and read epoch the
+  fence calls need) is conformed to by the conformance guest and host
+  tests only; no kernel image composes `FenceCalls` into its dispatcher
+  over `SchedulerHeart` yet, and nothing calls `KernelFences.create` for a
+  driver, because the private call bank has no fence creation call.
+  `GpuRecoveryEvidence` (`Recovery.swift`) is implemented only by host
+  tests.
 - Evidence on a target: `conformance/check-gpu-guest.sh` boots the
   conformance guest on the aarch64, x64 and rv64 QEMU machines and runs
   memory charging, the device-local aperture, fences (waiters on other
@@ -1898,8 +1908,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   user-mode queue pair across two processors with a corrupted producer
   position, presentation deadlines, and Ember presenting through the
   paravirtual GPU with the device model and compositor path on a second
-  processor. Emulator evidence only. The waiters there are processors
-  parked on the fence, not threads of a kernel scheduler.
+  processor. Emulator evidence only. `gpu.fences` also makes the two
+  system calls through `FenceCalls` with the callers blocked on other
+  processors: success at the value and not before, Cancelled, DeviceLost
+  on slot revocation, donation, and destruction with the last handle. The
+  waiters there are processors parked in the call, not threads of a
+  kernel scheduler.
   `gpu.doorbell-revocation` runs on the aarch64 machine
   (`conformance/guest/Sources/GuestCases/GpuDoorbell.swift`, GP-046): the
   image hosts a kernel at EL1 and a client at EL0 under a stage 2 that
