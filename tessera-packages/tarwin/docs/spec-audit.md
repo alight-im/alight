@@ -1100,6 +1100,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   matched to these protocols.) So for the native kernel the calls of these
   providers end at a protocol with nothing behind it; section 1.4 rule 3
   does not count that as an implementation of the call.
+  (Checked at 3010 by building it: the hosted kernel no longer compiles, so
+  those eighteen conformers are source that does not build. `swift build
+  --target TarwindKernel` in `tessera/build/tarwin-hosted` stops at
+  `Sources/TarwindSigning/Admission.swift:95`, where `verifyHybridSignature`
+  is ambiguous between `TarwinLoader` and `TarwinW0Verify`; with that call
+  qualified it stops at six conformances that have fallen behind their
+  protocols: `Retirement` lacks `HandleRetirement.lastHandleClosed(koid:kind:)`
+  (`Calls.swift:18`), `CallContext` lacks `WaitQueueContext.liveOwner32`
+  (`Calls.swift:25`, which still has the earlier `owner(of:ifEqualTo:)`),
+  its `launch` takes `initialHandles` where `ProcessLaunchContext` passes
+  the copied `initialEntries` (`LaunchExecution.swift:113`), it lacks
+  `EndpointCallContext.copyOutSlice` (`EndpointRegistration.swift:9`),
+  `HostedMemoryCallContext` has the array forms of `MemoryCallContext`'s
+  `copyIn(address:into:)` and `copyOut(address:from:)`
+  (`MemoryObjects.swift:132`), and `HostedSchedulerMachine` lacks the
+  floating-point and CPU-accounting hooks of `SchedulerMachine`
+  (`Scheduling.swift:154`). No test of `TarwindKernelTests` can run until
+  it builds.)
 - Narrowed by EX-134: `KernelCallContext`
   (`tarwin-syscall/providers/Sources/TarwinCallKernel/CallContext.swift`)
   is a package source that conforms to `HandleCallContext`,
