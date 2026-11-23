@@ -360,7 +360,7 @@ for megabytes in [8, 256] {
   let any = SHA256.hash(UnsafeRawBufferPointer(rebasing: whole[0..<64]))
   let detached = [UInt8](repeating: 0x5a, count: 3373)
   let manifest = TrainManifest(
-    window: window, kernelChanged: true, firmwareChanged: false, tarbootChanged: false,
+    window: window, slot: .b, kernelChanged: true, firmwareChanged: false, tarbootChanged: false,
     securityVersion: 1, bootSetSize: UInt64(half),
     bootSetDigest: SHA256.hash(UnsafeRawBufferPointer(rebasing: whole[0..<half])),
     bootSetSignatureSize: UInt64(detached.count),

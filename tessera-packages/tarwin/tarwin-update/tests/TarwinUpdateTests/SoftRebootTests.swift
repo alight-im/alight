@@ -291,6 +291,20 @@ struct RebootWorld {
         }
       ),
       (.bootSetMismatch, { $0.fixture.remanifest { $0.securityVersion = 6 } }),
+      (
+        // A properly signed boot set of this train, but the one for the
+        // other slot: `tarboot` would refuse it here, so it is not entered.
+        .bootSetMismatch,
+        {
+          $0.platform.stored[40] = BootSlot.a.rawValue
+          $0.platform.storedSignature = ModelAuthority.signBootSet($0.platform.stored)
+          let (b, s) = ($0.platform.stored, $0.platform.storedSignature)
+          $0.fixture.remanifest {
+            $0.bootSetDigest = digest(b)
+            $0.bootSetSignatureDigest = digest(s)
+          }
+        }
+      ),
     ]
     for (index, (expected, change)) in cases.enumerated() {
       var world = RebootWorld()

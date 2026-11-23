@@ -146,6 +146,16 @@ final class Staging {
         == .refused(.trainNotNewer))
     #expect(transport.delivered(.bootSet) == 0)
 
+    var other = fixture
+    other.retarget(fixture.running.slot)
+    var wrong = TrainDownload(staging: staging.memory)!
+    var otherTransport = ModelTransport(other)
+    #expect(
+      wrong.advance(
+        transport: &otherTransport, authority: ModelAuthority(), running: fixture.running,
+        chunk: 4096) == .refused(.wrongSlot))
+    #expect(otherTransport.delivered(.bootSet) == 0)
+
     let small = Staging(stagingSize(fixture) - 1)
     var cramped = TrainDownload(staging: small.memory)!
     #expect(
