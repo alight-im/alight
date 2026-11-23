@@ -836,7 +836,7 @@ Clocks, resets, regulators and pin control that are not firmware-managed are pro
 
 ### 19.5 Rings
 
-Kernel subsystems exchange requests with drivers through rings (Appendix A.4): fixed-size descriptor rings in shared Memory with producer and consumer indices, one ring pair per hardware queue. Notifications in each direction use an `Event` signal only when the other side has declared itself idle; a busy driver or a busy kernel subsystem polls the indices. The block layer (section 20.2) and the network stack (section 21.4) use rings.
+Kernel subsystems exchange requests with drivers through rings (Appendix A.4): fixed-size descriptor rings in shared Memory with producer and consumer indices, one ring pair per hardware queue. Notifications in each direction use an `Event` signal only when the other side has declared itself idle; a busy driver or a busy kernel subsystem polls the indices. The block layer (section 20.1) and the network stack (section 21.4) use rings.
 
 ### 19.6 Driver restart
 
@@ -855,7 +855,7 @@ When a driver process terminates or DeviceKit's watchdog declares it hung:
 
 ### 20.1 Block devices
 
-Storage drivers (NVMe, UFS, virtio-blk, USB mass storage) register block devices with the kernel through block rings, one per hardware queue. The block layer issues reads, writes, flushes, forced-unit-access writes, discards, write-zeroes, zone operations on zoned devices, and atomic writes where the device supports them.
+Storage drivers (NVMe, UFS, virtio-blk, USB mass storage) register block devices with the kernel through block rings (section 19.5), one ring pair per hardware queue. The block layer issues reads, writes, flushes, forced-unit-access writes, discards, write-zeroes, zone operations on zoned devices, and atomic writes where the device supports them.
 
 ### 20.2 Scheduling
 
@@ -1541,4 +1541,5 @@ User-space file-system servers (section 20.5) receive requests and return comple
 | TW-038 | `tessera.power.wake` and `tessera.power.wakelock` are kernel-enforced entitlements: a timer armed as a wake source and `Power.scheduleWake` require the first, a `Cpu` or `Network` `WakeLock` the second | LibTessera's timer and power sections name both and the kernel's timer and power calls check them, but the "complete list" of section 25.4 had neither, so the note-to-mask translation the kernel enforces from had no place for them |
 | TW-039 | Section 15.2 covers `Sync.requeue` with the other wait-on-address calls: a moved waiter leaves the donation it made through the word it left, and a 32-bit waiter donates to the owner the target word names, read once at the move | LibTessera defines four wait-on-address calls and section 31 has Tarwin implement every one, but section 15.2 named three and did not say what priority inheritance does when a waiter changes words; without the rule a requeued waiter either keeps boosting a thread it no longer waits for or never boosts the holder of the lock it now waits for |
 | TW-040 | `Watch` objects are kernel objects of sections 20.4 and 20.5 with `Node` and `File`: a watch is made from a `Node` handle under its rights and reports nothing outside that node or, where the handle allows traversal, its subtree | Section 31 sends the Namespace domain's `Node`, `File` and `Watch` objects to section 20.4, LibTessera defines `Node.watch` and `Watch.read`, and Appendix A.5 gives file-system servers a `watch` operation, but sections 20.4 and 20.5 named only `Node` and `File`, so the capability rule that confines name resolution to a `Node` did not reach the notifications made from it |
+| TW-041 | A block device has one ring pair (section 19.5, Appendix A.4) per hardware queue, requests one way and completions the other; section 19.5 refers to section 20.1 for the block layer's rings | Section 20.1 said "block rings, one per hardware queue" while section 19.5 gives every kernel subsystem "one ring pair per hardware queue" and Appendix A.4 defines a pair as a request ring and a completion ring in one Memory object; read alone, section 20.1 gave a queue one ring and no path for completions. Section 19.5 sent the reader to section 20.2, which is the scheduling rule and names no ring |
 

@@ -237,6 +237,22 @@ the changes of 4286, 4299, 4349, 4354 and 4399 were folded into sections
 19, 17, 34 with 21, 23 with 18, and 28 (PD-062 and PD-063, IP-073,
 FZ-021, AH-047, OB-063 to OB-066; `TimerSpaceTests` run here, 13
 passed; the others read, tests not run).
+At 4484 section 20, last re-read at 2557, was re-read clause by clause,
+caller by caller (no driver states a zoned device or an atomic-write
+unit, and each registers one queue; the kernel's only issuer of block
+commands issues reads, writes and flushes; the Background share is
+measured over the device's whole history, so Background work that ran
+alone is then held for seven times its blocks of foreground work,
+measured here; the kernel side of the file-system ring issues reads and
+writes of an open file only and caches nothing; the linked kernel
+imports neither `TarwinBlock` nor `TRFS`), the specification gained
+TW-041, the changes of 4433, 4444, 4477 and 4482 were folded into
+sections 29, 30, 19, and 32 with 34 (UP-040; PN-051 and PN-052; PD-064
+and PD-065; AC-037 to AC-039; read, tests not run), and the entries the
+changes of 4449, 4451 and 4480 wrote in sections 11, 21 and 7 were
+checked for the sources they cite, which exist; they were not read
+clause by clause in this round. The push that landed as 4449 cut this
+file: see "Editing this file".
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -259,7 +275,11 @@ older text back into sections 12 and 19 and removed three rows of
 `decisions.md`. The push that landed as 2643 put the section 28.3 text
 of before 2637 back, removing the OB-053 entry; it was restored at 2645. The push that landed as 2654 did the same to the
 PN-039 entries of sections 28 and 30 (`tarwin-panic/record`), restored at
-2679.
+2679. The push that landed as 4449 cut the file at line 5,906, inside
+the section 27 entry, removing 2,182 lines (sections 27 to 38 and the
+three sections after the ledger); the change of 4478 restored them, and
+its result was compared here with the file at 4448: it differs only by
+the entries the changes of 4449 and 4451 wrote.
 The file
 ends with the line "End of the audit."; a copy that does not is cut.
 
@@ -4290,6 +4310,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   family. DeviceKit.md 11.2 lists what the family carries without a
   method surface; the surface is PD-062's choice, held "until a shared
   package holds it".
+- Folded at 4484 (PD-064 and PD-065, the change of 4477; read, tests
+  not run), §19.2 ("Clocks, resets, regulators and pin control that are
+  not firmware-managed are provided by platform drivers in user space,
+  themselves DeviceKit drivers, through DeviceKit's platform
+  services"): the `PinControl` family now has a declaration
+  (`drivers/scmi/Sources/PlatformServices/PinControl.swift`) and a
+  driver, `PinctrlSingleDriver`
+  (`drivers/pinctrl/Sources/PinctrlSingle/Driver.swift`), for the
+  device-tree `pinctrl-single` and `pinconf-single` controller, with the
+  binding read from a flattened device tree (`Description.swift`). The
+  statement above that `PinControl` has no declaration under `drivers/`
+  is closed by it; `Interconnect` still has none. **Gaps that stand:**
+  the driver runs against `PinctrlSingleSimulation`, a model written
+  from the binding ("nothing holds it to real hardware",
+  `drivers/pinctrl/README.md`); no manager code selects a device's
+  `pinctrl-0` state through the family, so it has no consumer; the
+  binding's GPIO ranges and interrupt-controller part are not
+  implemented.
 
 ### §20 Storage — Partial
 
@@ -4472,6 +4510,155 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (no kernel composition mounts a volume or hands a process a `Node`),
   and the volumes of the tests are in memory, not behind a block
   device's rings.
+- Re-read clause by clause, caller by caller, at 4484 (last at 2557).
+  Nothing in section 20 has become reachable from a kernel: the linked
+  kernel's module list
+  (`tessera/build/tarwin-kernel/build-kernel.sh:133`, `:134`, `:139`,
+  `:140`) compiles `TarwinBlockWire`, `TarwinBlock`, `TarwinFsWire` and
+  `TRFS`, and no source of `tessera/build/tarwin-kernel/Sources/TarwinKernel`
+  imports any of them; `TRFSBlock`, `TRFSKeys`, `TRFSCpuAes` and
+  `TRFSKernel` are not in the list. What is new in this reading:
+  - §20.1 ("Storage drivers (NVMe, UFS, virtio-blk, USB mass storage)
+    register block devices with the kernel through block rings"): the
+    four drivers exist and each decodes `BlockRequest` records
+    (`drivers/nvme/Sources/NVMeDriver/Controller.swift:166`,
+    `drivers/ufs/Sources/UFSDriver/Controller.swift:185`,
+    `drivers/usb-storage/Sources/USBMassStorage/BlockService.swift:39`,
+    `drivers/virtio/Sources/VirtioBlockService/Service.swift:71`).
+    **Gap:** registration is the argument list of `BlockQueue.init`
+    (`tarwin-block/Sources/TarwinBlock/Queue.swift:173`: limits, queue
+    count, depth); no call, device operation or DeviceKit message
+    carries a driver's `BlockLimits` and queue count to the kernel, and
+    outside tests a `BlockQueue` is made only inside `PortBlockQueue`
+    (`PortBlockQueue.swift:65`), itself made only by the host harness
+    `drivers/virtio/Tools/BlockQTest`.
+  - **Gap, §20.1 ("one ring pair per hardware queue", as corrected by
+    TW-041):** every driver registers one queue. NVMe requests "a
+    single pair" of I/O queues and polls it (`Controller.swift:4`,
+    `:138`), UFS is "One polled, serially owned block queue"
+    (`Controller.swift:86`), USB mass storage completes on queue 0, and
+    the virtio service takes the queue as a parameter while
+    `VirtioGuest` negotiates no multi-queue feature (no match for it in
+    `drivers/virtio/Sources/VirtioGuest/Block*.swift`). The scheduler's
+    per-queue state (`queueCount`, one ready tree per queue) is
+    exercised with more than one queue only by its tests.
+  - **Gap, §20.1 ("zone operations on zoned devices, and atomic writes
+    where the device supports them"):** the operations exist in the
+    wire and the scheduler (`BlockOp.zone`, `.atomic`,
+    `tarwin-block/Sources/TarwinBlockWire/Records.swift:7`; the limits
+    `atomicUnit` and `zoneBlocks`, `:184`), and no driver states either
+    limit, so each reports them unsupported: the four `BlockLimits`
+    constructions (`NVMeDriver/Controller.swift:130`,
+    `UFSDriver/Controller.swift:7`, `USBMassStorage/BlockService.swift:21`,
+    `VirtioBlockService/Service.swift:95`) leave both at zero, and no
+    driver has a case for either operation. Per driver, of the eight
+    operations: NVMe does read, write, flush, forced-unit-access,
+    write-zeroes and discard; UFS read, write, flush and
+    forced-unit-access where the unit reports it (discard and
+    write-zeroes are stated unsupported, `Controller.swift:9`); USB
+    mass storage read, write, flush, forced-unit-access and discard;
+    virtio-blk read, write, flush, discard and write-zeroes, with
+    forced-unit-access stated unsupported (`Service.swift:97`).
+  - **Gap, §20.1 ("The block layer issues reads, writes, flushes,
+    forced-unit-access writes, discards, write-zeroes"):** the one
+    issuer of block commands in a kernel package is `TrfsBlockIO`
+    (`trfs/Sources/TRFSBlock/BlockVolume.swift:65`, `:74`), which
+    issues reads, writes and flushes. Nothing issues a
+    forced-unit-access write, a discard or a write-zeroes outside tests
+    and the host harness (`BlockQTest/main.swift:338`), so a volume
+    never tells its device that sectors are free.
+  - **Defect, §20.2 ("`Background` I/O is throttled to a share of
+    device bandwidth that rises when the device is idle and falls when
+    foreground I/O is pending"):** the share is measured over the
+    device's history, not over recent work. The two counters
+    (`bandwidthForeground`, `bandwidthBackground`,
+    `tarwin-block/Sources/TarwinBlock/Queue.swift:166`, `:167`) are
+    halved only when one reaches 2^32 blocks (`:425`), which is 16 TiB
+    of 4 KiB blocks, and there is no decay by time; the comment at
+    `:257` to `:262` says "the decaying counters keep the measurement
+    recent rather than lifetime-average". Since `backgroundThrottled`
+    (`:263`) holds Background while it has one eighth or more of the
+    counted blocks, Background work that ran alone is afterwards held
+    until foreground work has completed seven times as many blocks.
+    Measured here with a program over the package's public interface
+    (one queue, depth 32; Background writes of 256 blocks complete
+    alone, then a stream of one-block `UserInteractive` reads keeps one
+    pending while one Background write waits; not in the tree): after
+    256 Background blocks the waiting write was issued after 1,793
+    foreground blocks, after 25,600 after 179,201, and after 262,144
+    (1 GiB) after 1,835,009 (7 GiB). In that time the share is zero and
+    the floor the code states as "a guarantee, not only a cap" (`:272`)
+    does not apply, because `backgroundBelowFloor` (`:275`) uses the
+    same lifetime counters. The reverse holds too by the same
+    arithmetic (read, not measured): after a long foreground history
+    Background is below its floor, and so given a lane beside pending
+    foreground work, until it has caught up to one eighth of that
+    history. The existing tests seed the counters directly
+    (`tests/TarwinBlockTests/Queue.swift:119`, `:135`) and none runs
+    Background alone first. "Foreground" here is `UserInitiated` and
+    above (`QueueIndex.swift:160`): pending `Default` work does not
+    throttle Background, which the specification's sentence leaves
+    open.
+  - §20.2 target ("a `UserInteractive` 4 KiB read waits at most one
+    in-flight request per queue behind lower classes"): held by
+    `testAtMostOneIssuedLowerClassPrecedesInteractiveRead`
+    (`tests/TarwinBlockTests/Queue.swift`) and the rule of
+    `SchedulerModel.swift`, on the scheduler alone; no device, so no
+    measured wait.
+  - §20.3 rules 1 to 3: unchanged. `programWrappedKey`
+    (`trfs/Sources/TRFS/EncryptedVolume.swift:105`) is still a closure
+    no source outside tests supplies, and no driver under `drivers/`
+    has a keyslot (no match for a wrapped key or inline encryption in
+    any driver source), so rule 2 is the only path that exists and rule
+    3 holds because no driver interface takes a key. Outside tests,
+    `TrfsEncryptedMedia` is constructed only by the host harness
+    (`BlockQTest/NVMeVolume.swift:125`), and `TrfsFilePager`,
+    `TrfsVolumeKey`, `TrfsBlockChannel`, `KernelFileSpace`,
+    `KernelFileContext` and `KernelMount` by nothing.
+  - §20.4 ("A `Watch` is made from a `Node` handle under that handle's
+    rights and reports changes to that node, or to its subtree where
+    the handle allows traversal"): present in the package. A recursive
+    mask is refused for a node handle without `Traverse`
+    (`trfs/Sources/TRFS/NodeCapabilities.swift:485`) and the watch call
+    of the kernel context goes through it
+    (`trfs/kernel/Sources/TRFSKernel/KernelNamespaceCalls.swift:399`).
+    "no `..` above it, symbolic links resolved inside it": an ascent
+    above the starting node and an absolute link target both end the
+    walk as an escape (`trfs/Sources/TRFS/ScopedLookup.swift:109`,
+    `:134`).
+  - §20.5, the kernel side, not described in this entry before:
+    `FsRingSession` (`trfs/Sources/TRFS/FsRingSession.swift:37`) owns a
+    volume's A.4 pair and the request-exclusive shares, and
+    `MountedRead` and `MountedWrite` (`MountedRead.swift:25`,
+    `MountedWrite.swift:15`) carry one positional read or write of an
+    open `File` to the server through a private staging share and
+    complete it on the caller's port. **Gaps:**
+    - Of the twenty operations of the wire
+      (`trfs/Sources/TarwinFsWire/Record.swift:5`) the kernel side
+      issues `read` and `write` (`MountedRead.swift:100`,
+      `MountedWrite.swift:90`). No kernel source issues `lookup`,
+      `readDirectory`, `getAttributes`, `create`, `watch` or any other,
+      so nothing presents a server's contents as `Node` or `Watch`
+      objects; `MountedFile` (`MountedRead.swift:9`) is an identity the
+      caller already holds, and `KernelFileSpace` keys its records to a
+      TRFS volume (the gap recorded at 3717).
+    - "and caches their data in memory objects": each read goes to the
+      server; no source keeps a server's file data in a memory object
+      or gives it a pager (`FilePager`'s only conformer is
+      `TrfsFilePager`).
+    - No source outside tests constructs an `FsRingSession`
+      (`FsChannel` is made at `FsRingSession.swift:50` only).
+    - The servers (`TarwinReadOnlyFS/Server.swift:68` to `:117`) answer
+      `lookup`, `read`, `readDirectory`, `getAttributes`,
+      `statFileSystem`, `readLink`, `flush` and `sync`, refuse every
+      change as read-only and answer `watch` and the extended-attribute
+      reads as unsupported: exFAT, FAT and archive volumes are
+      read-only, so removable media cannot be written. The host-folder
+      server of `trfs/hosted` was not read. There is still no network
+      file-system server.
+  - The specification was corrected here: §20.1 said "block rings, one
+    per hardware queue" where §19.5 and Appendix A.4 have a ring pair
+    (TW-041, see Corrections).
 
 ### §21 Networking — Partial
 
@@ -6620,6 +6807,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - This `repairSlot` and the one section 30 records at 3525
     (`TarwinPanicRecovery.repairSlot`) are two different repairs under
     one name: see that entry.
+- Folded at 4484 (UP-040, the change of 4433; read, tests not run),
+  §29.1 ("The update service downloads a train's boot set and system
+  image delta"): the gap above, "It is
+  still the only transport: nothing fetches a train over the network
+  stack", is closed in the package. `HttpTrainSource`
+  (`tarwin-update/Sources/TarwinUpdate/HttpTrainSource.swift:68`) is a
+  `TrainTransport` that reads each range of a train's five objects with
+  one HTTP/1.1 `GET` and a `Range` field (`read`, `:120`), delivers a
+  `206` body only when its `Content-Range` starts at the offset asked
+  for, allocates nothing, and reports anything else as an interruption
+  the resumable download continues from; tests
+  `tarwin-update/tests/TarwinUpdateTests/HttpTrainSourceTests.swift`.
+  **Gaps that stand:** `TrainConnection`, the byte stream it reads
+  through, has no conformer outside the tests and the benchmark
+  (`Sources/tarwin-update-bench/main.swift:417`): nothing connects it
+  to an `Endpoint` of the network stack, and UP-040 states that "no
+  secure channel is implemented here" and that redirects are not
+  followed. The specification names no protocol for the download and no
+  rule on its confidentiality; the decision supplies HTTP range
+  requests and leaves the channel to the update service, which does not
+  exist as a program.
 
 ### §30 Panics, watchdogs and recovery — Partial
 
@@ -6931,6 +7139,31 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   one slot's failure does not stop the other's. **Gap that stands:** it
   has no caller outside its package's tests; the recovery program that
   would run it is still absent.
+- Folded at 4484 (PN-051 and PN-052, the change of 4444; read, the
+  probe and the tests not run).
+  - §30.3 ("export diagnostics"): `BootDiagnosticSource`
+    (`tarwin-panic/recovery/Sources/TarwinPanicRecovery/BootDiagnostics.swift:47`)
+    is a `DiagnosticSource` over the boot information block of Appendix
+    A.1: the panic record from the block's panic-record address, taken
+    only inside a memory-map entry of that type and exported only when
+    a committed record validates there, and the measurement log from
+    the block's event-log extent; the recovery log and the kernel dump
+    are byte sources the composition supplies. Tests
+    `recovery/Tests/TarwinPanicRecoveryTests/BootDiagnosticsTests.swift`.
+    **Gap that stands:** `DiagnosticMemory`, the read of physical
+    memory it works over, has no conformer outside the tests and the
+    benchmark (`Sources/tarwin-recovery-bench/main.swift:512`), and no
+    recovery program constructs the source.
+  - §30.2 (the watchdog): the live probe now asks each machine's
+    watchdog driver for the previous boot's reset indication on every
+    boot and holds the answer to what the machine keeps
+    (`tarwin-panic/tests/LivePanicProbe/Probe.swift:583`): yes on q35
+    and on rv64 `virt`, no on aarch64 sbsa-ref
+    (`watchdogKeepsResetIndication`, `x64/Machine.swift:73`,
+    `rv64/Machine.swift:163`, `aarch64/Machine.swift:67`). So on the
+    aarch64 machine a boot that followed a watchdog reset cannot be
+    told from a cold boot by the driver; PN-051 states it as a property
+    of that machine's reset domain.
 
 ### §31 LibTessera on Tarwin — Partial
 
@@ -7158,6 +7391,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - **Gaps:** "NUMA nodes | 64": no NUMA code in any kernel package (only the
   conformance catalogue key, the host-suite registry entry and the guest's
   limit table, `conformance/guest/Sources/GuestCases/Limits.swift`).
+- Folded at 4484 (AC-037, the change of 4482; read, not run):
+  `limits.mappings` has a guest case
+  (`conformance/guest/Sources/GuestCases/Limits.swift`,
+  `conformance/check-limits-guest.sh`) that finds the most mapping
+  records `TarwinMM` accepts for an address space, maps single pages
+  until the kernel refuses, alone and from every processor, and shows
+  in a second, eight-record address space that the refused mapping is
+  admitted once a record is released. It drives the package on the
+  machine directly; no kernel image with a process is involved. NUMA
+  nodes remain the one row without a case.
 
 ### §33 Versioning — Mechanism
 
@@ -7455,6 +7698,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   listed as open (`conformance/fuzz/README.md:66` to `:72`). Like the
   targets of 3633 it is not "of the system-call interface and of
   rings"; it is evidence for §25.2's untrusted device on a host.
+- Folded at 4484 (AC-038 and AC-039, the change of 4482; read, not
+  run). `boot.ab-fallback` of the Boot and update suite has a guest
+  case (`conformance/guest/Sources/GuestCases/BootAndUpdate.swift`,
+  `conformance/check-boot-guest.sh`): `TarwinBoot`'s slot selection,
+  confirmation, arming and refused-boot-set charge (§6.5) on the three
+  machines over a 16-byte variable in guest memory that loses power at
+  every write. By AC-038's own statement no boot set is loaded and no
+  reset occurs, and `boot.rollback`, `boot.recovery`,
+  `boot.soft-reboot` and `boot.live-update` have no guest case. The
+  host-suite runner now reports a script that exits zero with the words
+  NOT RUN in its output as `not-verified` and not as a pass
+  (`conformance/Sources/HostSuites/Runner.swift`, AC-039), in
+  keeping with §1.4 rule 3 ("No placeholder, stub or hardcoded success
+  counts as an implementation").
 
 ### §35 Diagnostics — Partial
 
@@ -7747,6 +8004,7 @@ is the later reading.
 | 2839 | §17.2 rule 2, §25.4, Appendix B | `tessera.power.wake` (a timer armed as a wake source, `Power.scheduleWake`) and `tessera.power.wakelock` (a `Cpu` or `Network` `WakeLock`) added to the list of kernel-enforced entitlements (TW-038); 16-libtessera.md sections 8 and 18 name both and `tarwin-ipc` and `tarwin-power` check them (PW-033, PW-035), but the "complete list" had neither |
 | 2904 | §15.2, Appendix B | `Sync.requeue` named with the other wait-on-address calls, and the inheritance rule for a waiter it moves: it stops donating to the owner of the word it left, and a 32-bit waiter donates to the owner the target word names, read once at the move (TW-039). 16-libtessera.md section 7.4 defines the call and `tarwin-sync` implements exactly this (`AddressQueue.swift`, `requeue`), but §15.2 named three calls and no rule |
 | 3717 | §20.4, §20.5, Appendix B | `Watch` named with `Node` and `File` as a kernel object over TRFS and over file-system servers, with its rule: made from a `Node` handle under that handle's rights, reporting changes to that node or, where the handle allows traversal, its subtree, and nothing outside it (TW-040). §31 sent the Namespace row's `Watch` objects to §20.4, 16-libtessera.md section 13 defines `Node.watch` and `Watch.read` and Appendix A.5 has a `watch` operation, but neither section named the object; `TRFSKernel` implements it this way (ST-059) |
+| 4484 | §19.5, §20.1, Appendix B | A block device has one ring pair per hardware queue, and §19.5 refers to §20.1 for the block layer's rings (TW-041). §20.1 said "block rings, one per hardware queue" while §19.5 has "one ring pair per hardware queue", §21.4 says the same of network rings and Appendix A.4 defines a pair as a request ring and a completion ring; §19.5 cited §20.2, which names no ring. The implementation agrees with the corrected text: a block channel holds a request and a completion endpoint (`trfs/Sources/TRFSBlock/BlockChannel.swift:10`, `:11`) |
 
 ## Open questions about the specification
 
