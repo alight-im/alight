@@ -22,6 +22,15 @@ public enum PlatformResource: Equatable, Sendable {
   /// A device-tree interrupt specifier, kept as the raw cells its interrupt
   /// controller's binding defines; `parent` is the controller's phandle.
   case interruptCells(parent: UInt32, cells: [UInt32])
+  /// The device's place on an I2C bus: the firmware path of the controller
+  /// (an ACPI namespace path or a device-tree path), the address the device
+  /// answers at, and the fastest clock it accepts.
+  case i2c(controller: String, address: UInt16, tenBit: Bool, hertz: UInt32)
+  /// An interrupt that arrives as a pin of a GPIO controller (ACPI `GpioInt`);
+  /// `controller` is the controller's namespace path.
+  case gpioInterrupt(
+    controller: String, pin: UInt16, trigger: PlatformInterruptTrigger, activeLow: Bool,
+    shared: Bool)
 }
 
 /// Which firmware description a node came from.
@@ -42,6 +51,11 @@ public struct PlatformNode: Equatable, Sendable {
   /// The identities this device answers to, most specific first: every
   /// `compatible` string, or `_HID` followed by each `_CID`.
   public let identities: [String]
+  /// For a HID over I2C device (`PNP0C50`, `hid-over-i2c`): the register its
+  /// HID descriptor is read from, which only firmware knows (function 1 of
+  /// the device's `_DSM`, or `hid-descr-addr`). Nil for any other device,
+  /// and for one whose firmware does not say.
+  public var hidDescriptorRegister: UInt16? = nil
 
   /// The property sets a match dictionary is tried against, most specific
   /// first. A node's `dt.compatible` (or `acpi.cid`) is a list, and a match
@@ -79,6 +93,17 @@ public enum PlatformLimits {
   public static let depth = 64
   public static let pathBytes = 512
   public static let stringBytes = 256
+}
+
+/// The identities of a HID over I2C device, in ACPI and in a device tree.
+public enum PlatformHIDOverI2C {
+  public static let acpiIdentities = ["PNP0C50", "ACPI0C50"]
+  public static let deviceTreeCompatible = "hid-over-i2c"
+  /// The `_DSM` interface (3CDFF6F7-4267-4555-AD05-B30A3D8938DE) whose
+  /// function 1 answers the HID descriptor's register.
+  static let methodInterface: [UInt8] = [
+    0xf7, 0xf6, 0xdf, 0x3c, 0x67, 0x42, 0x55, 0x45, 0xad, 0x05, 0xb3, 0x0a, 0x3d, 0x89, 0x38, 0xde,
+  ]
 }
 
 /// Text from firmware, kept only when it is printable ASCII of sane length.

@@ -10,13 +10,21 @@ with `dt.*` or `acpi.*` properties and the resources each device was given.
 | `deviceTreePlatformNodes` | Reads a flattened device tree: every enabled node with a `compatible`, its register blocks translated through each ancestor's `ranges` to CPU addresses, its interrupt specifiers split by the controller's `#interrupt-cells` |
 | `AMLNamespace` | Loads DSDT and SSDT definition blocks and evaluates objects: an AML interpreter with operation-region, index and buffer fields |
 | `acpiPlatformNodes` | Walks the namespace as ACPI initialization does (`_INI`, `_STA`) and describes each present device from `_HID`, `_CID`, `_UID`, `_ADR`, `_CRS` and `_PRW` |
-| `acpiResources` | Decodes a resource template into memory blocks, port blocks and interrupts |
+| `acpiResources` | Decodes a resource template into memory blocks, port blocks, interrupts, I2C connections (`I2cSerialBus`) and interrupts that are a GPIO controller's pin (`GpioInt`) |
 | `platformInventory` | Composes either source into a `PlatformInventory`, indexed by path, parent and identity |
 
 A node's identities are ordered most specific first (each `compatible`
 string; `_HID`, then each `_CID`). `PlatformNode.matchRank` and
 `PlatformInventory.candidates(for:)` try a DeviceKit match dictionary against
 each identity in turn and report which one matched.
+
+A device on an I2C bus carries `.i2c`: its controller's firmware path, its
+address and the bus speed (ACPI `I2cSerialBus`; in a device tree, `reg`
+under a node named `i2c`, with the controller's `clock-frequency`). For a
+HID over I2C device (`PNP0C50`, `hid-over-i2c`),
+`PlatformNode.hidDescriptorRegister` is the register its HID descriptor is
+read from: function 1 of the device's `_DSM`, or `hid-descr-addr`
+(decision PD-039). This is what `drivers/i2c-hid` needs from firmware.
 
 Firmware is not trusted. A malformed tree is refused whole. AML runs under a
 step budget, a nesting bound and size bounds, and reaches hardware only

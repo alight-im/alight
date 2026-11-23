@@ -1873,9 +1873,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `Input` on its own node, and sleeps and wakes the device
   (`tests/I2CHIDTests`, against the `I2CHIDSimulation` model). Gap: no I2C
   controller driver exists to provide the family, and `I2CHIDEnvironment`
-  has no conformer outside the tests; the platform package does not yet
-  decode the ACPI `I2cSerialBus` resource or the `_DSM` that names the HID
-  descriptor's register.
+  has no conformer outside the tests. What that environment needs from
+  firmware the platform package describes (decision PD-039): the device's
+  controller, address and speed, its GPIO interrupt, and the HID
+  descriptor's register (`tests/PlatformDevicesTests/I2CDescriptionTests.swift`).
   Gap: `ClockSlot`, `PS2DriverEnvironment` and `UsbHostEnvironment`, which
   resolve the slot handle, have no conformer outside the tests, because
   the driver runtime that would supply them does not exist. The platform
@@ -2688,15 +2689,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     scale benchmarks `ScaleBenchmarks.swift`, and on a QEMU aarch64 CPU
     `counters/tests/Aarch64CounterProbe/run.sh` (cycles and instructions
     per session, the privilege filter, one sample a period). Still open:
-    - nothing constructs it: the session calls are bound to the counters
-      in `counters/Sources/TarwinCounterCalls/Calls.swift`
-      (`performanceSessionCall`, `performanceSessionDestroyed`; OB-053,
-      tests `counters/tests/TarwinCounterCallsTests`), but no composition
-      gives `CounterSessions` its memory or a CPU its `CpuCounters`, no
-      scheduler calls `switched` or `reap`, no system-call provider calls
-      `performanceSessionCall`, and the kernel image build
-      (`tessera/build/tarwin-kernel/build-kernel.sh`) does not list the
-      package; `TarwinCounterCalls` has been compiled for the host only;
+    - nothing constructs it: no composition gives `CounterSessions` its
+      memory or a CPU its `CpuCounters`, no scheduler calls `switched` or
+      `reap`, and the `PerformanceSession` calls' `program`, `read` and
+      `disableReadAndRelease` closures are not bound to `start`, `read` and
+      `stop`; the kernel image build (`tessera/build/tarwin-kernel/build-kernel.sh`)
+      does not list the package;
     - no architecture package routes a unit's overflow interrupt (the PMU
       PPI, the local APIC performance vector, the rv64 counter-overflow
       interrupt) to `CpuCounters.overflow`; the aarch64 probe polls the

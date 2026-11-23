@@ -124,7 +124,11 @@ final class EnumerationTests: XCTestCase {
     // An address the bus does not map, and an address on a bus that is not
     // memory at all, are not register blocks.
     XCTAssertEqual(inventory.node(at: "/soc/outside@20000000")?.resources, [])
-    XCTAssertEqual(inventory.node(at: "/soc/i2c@10002000/sensor@48")?.resources, [])
+    XCTAssertEqual(
+      inventory.node(at: "/soc/i2c@10002000/sensor@48")?.resources.contains {
+        if case .memory = $0 { return true }
+        return false
+      }, false)
     XCTAssertNil(inventory.node(at: "/soc/dead@10003000/child"))
 
     // A driver naming a fallback identity matches, less specifically than

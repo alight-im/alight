@@ -39,8 +39,9 @@ func acpiIdentity(_ value: AMLValue) -> String? {
 
 /// The memory, port and interrupt resources of a resource template (the
 /// buffer `_CRS` returns). Returns nil when the template's structure is
-/// broken; descriptors of other kinds (DMA, GPIO, serial bus, bus numbers)
-/// are skipped.
+/// broken; descriptors of other kinds (DMA, GPIO I/O connections, SPI and
+/// UART connections, bus numbers) are skipped, and so is a connection whose
+/// controller name is not a namespace path.
 public func acpiResources(_ template: [UInt8]) -> (resources: [PlatformResource], wake: Bool)? {
   var out: [PlatformResource] = []
   var wake = false
@@ -60,6 +61,12 @@ public func acpiResources(_ template: [UInt8]) -> (resources: [PlatformResource]
     if length > 0, base + length <= 0x1_0000 {
       add(.ports(base: UInt16(base), length: UInt16(truncatingIfNeeded: length == 0x1_0000 ? 0xffff : length)))
     }
+  }
+  // The controller a connection names, as an absolute namespace path. The
+  // string runs from `start` to its terminator, which must come before `end`.
+  func source(_ start: Int, _ end: Int) -> String? {
+    guard start < end, let stop = template[start..<end].firstIndex(of: 0) else { return nil }
+    return acpiAbsolutePath(template[start..<stop])
   }
   while at < template.count {
     let tag = template[at]
@@ -125,6 +132,42 @@ public func acpiResources(_ template: [UInt8]) -> (resources: [PlatformResource]
               trigger: flags & 0x02 != 0 ? .edge : .level, activeLow: flags & 0x04 != 0,
               shared: flags & 0x08 != 0))
         }
+      case 0x8c:
+        // A GPIO connection; its offsets count from the descriptor's tag.
+        guard length >= 20 else { return nil }
+        let end = body + length
+        let flags = little(at + 7, 2)
+        let pins = at + Int(little(at + 14, 2)), name = at + Int(little(at + 17, 2))
+        let vendor = at + Int(little(at + 19, 2))
+        guard pins >= at + 23, pins <= name, name <= end, (name - pins) % 2 == 0 else { return nil }
+        if template[at + 4] == 0, let controller = source(name, vendor > name && vendor <= end ? vendor : end) {
+          if flags & 0x10 != 0 { wake = true }
+          for pin in stride(from: pins, to: name, by: 2) {
+            add(
+              .gpioInterrupt(
+                controller: controller, pin: UInt16(little(pin, 2)),
+                trigger: flags & 1 != 0 ? .edge : .level, activeLow: flags >> 1 & 3 == 1,
+                shared: flags & 0x08 != 0))
+          }
+        }
+      case 0x8e:
+        // A serial bus connection; only I2C (type 1) is described.
+        guard length >= 9 else { return nil }
+        let specific = Int(little(body + 7, 2))
+        guard 9 + specific <= length else { return nil }
+        if template[body + 2] == 1 {
+          guard specific >= 6 else { return nil }
+          let tenBit = template[body + 4] & 1 != 0
+          let address = little(body + 13, 2)
+          if address <= (tenBit ? 0x3ff : 0x7f),
+            let controller = source(body + 9 + specific, body + length)
+          {
+            add(
+              .i2c(
+                controller: controller, address: UInt16(address), tenBit: tenBit,
+                hertz: UInt32(little(body + 9, 4))))
+          }
+        }
       default: break
       }
       at = body + length
@@ -132,6 +175,25 @@ public func acpiResources(_ template: [UInt8]) -> (resources: [PlatformResource]
   }
   // A template without an end tag is tolerated only when it is empty.
   return template.isEmpty ? (out, wake) : nil
+}
+
+/// A name string from a resource descriptor (`\_SB.PCI0.I2C1`) as the
+/// absolute namespace path this package uses (`\_SB_.PCI0.I2C1`); a name
+/// without the root prefix is taken from the root. Nil when it is not a
+/// name string, or climbs with `^`.
+func acpiAbsolutePath(_ bytes: some Sequence<UInt8>) -> String? {
+  guard var text = firmwareText(bytes)?[...] else { return nil }
+  if text.first == "\\" { text = text.dropFirst() }
+  var path = "\\"
+  for segment in text.split(separator: ".", omittingEmptySubsequences: false) {
+    guard (1...4).contains(segment.utf8.count),
+      segment.utf8.allSatisfy({ $0 == 0x5f || (0x41...0x5a).contains($0) || (0x30...0x39).contains($0) }),
+      !(0x30...0x39).contains(segment.utf8.first!)
+    else { return nil }
+    if path.utf8.count > 1 { path += "." }
+    path += segment + String(repeating: "_", count: 4 - segment.utf8.count)
+  }
+  return path.utf8.count > 1 && path.utf8.count <= PlatformLimits.pathBytes ? path : nil
 }
 
 /// Walks the loaded namespace the way ACPI initialization does: `_INI` of
@@ -275,11 +337,26 @@ func acpiScan(_ namespace: AMLNamespace, scope: String, parent: String?, only: S
     properties["power.wakeCapable"] = .bool(wake)
     var name = String(path.suffix(4))
     while name.count > 1, name.hasSuffix("_") { name.removeLast() }
-    return PlatformNode(
+    var node = PlatformNode(
       source: .acpi,
       description: NodeDescriptionInput(
         name: name, busLocalAddress: Array(path.utf8), properties: properties),
       parentPath: parent, path: path, resources: resources, identities: identities)
+    if identities.contains(where: PlatformHIDOverI2C.acpiIdentities.contains), exists(path, "_DSM") {
+      // Function 1 of the HID over I2C interface, revision 1.
+      switch namespace.evaluate(
+        amlJoin(path, "_DSM"),
+        arguments: [
+          .buffer(PlatformHIDOverI2C.methodInterface), .integer(1), .integer(1), .package([]),
+        ])
+      {
+      case .success(.integer(let register)) where register <= 0xffff:
+        node.hidDescriptorRegister = UInt16(register)
+      case .success: unevaluated.append((path, "_DSM", .type))
+      case .failure(let error): unevaluated.append((path, "_DSM", error))
+      }
+    }
+    return node
   }
 
   return ACPIEnumeration(nodes: nodes, unevaluated: unevaluated, addressed: addressed)

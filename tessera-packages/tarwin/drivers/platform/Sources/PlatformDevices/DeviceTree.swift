@@ -31,6 +31,15 @@ private struct RawNode {
   var interruptCells: UInt32?
   var phandle: UInt32?
   var wake = false
+  var clockFrequency: UInt32?
+  var hidDescriptor: UInt32?
+
+  /// Whether this node is an I2C controller by the binding's naming rule:
+  /// the node is called `i2c`, with an optional unit address or `-suffix`.
+  var isI2CBus: Bool {
+    let base = name.split(separator: "@", omittingEmptySubsequences: false).first ?? ""
+    return (base == "i2c" || base.hasPrefix("i2c-")) && addressCells == 1 && sizeCells == 0
+  }
 }
 
 private struct Blob {
@@ -180,6 +189,8 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
       case "#interrupt-cells": nodes[current].interruptCells = cell()
       case "phandle", "linux,phandle": nodes[current].phandle = cell()
       case "wakeup-source": nodes[current].wake = true
+      case "clock-frequency": nodes[current].clockFrequency = cell()
+      case "hid-descr-addr": nodes[current].hidDescriptor = cell()
       default: break
       }
     case 4: break
@@ -258,6 +269,20 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
         }
       }
     }
+    if let parent = node.parent, nodes[parent].isI2CBus, let register = cells(node.register),
+      register.count == 1, resources.count < PlatformLimits.resources
+    {
+      // Bit 31 of the cell marks a ten-bit address; bit 30 an address the
+      // board itself answers at, which is not a device to drive.
+      let tenBit = register[0] & 0x8000_0000 != 0
+      let address = register[0] & 0x3fff_ffff
+      if register[0] & 0x4000_0000 == 0, address <= (tenBit ? 0x3ff : 0x7f) {
+        resources.append(
+          .i2c(
+            controller: nodes[parent].path, address: UInt16(address), tenBit: tenBit,
+            hertz: nodes[parent].clockFrequency ?? 100_000))
+      }
+    }
     if let extended = cells(node.interruptsExtended), !extended.isEmpty {
       var entry = 0
       while entry < extended.count, resources.count < PlatformLimits.resources {
@@ -297,13 +322,18 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
     var ancestor = node.parent
     while let up = ancestor, !published[up] { ancestor = nodes[up].parent }
     published[index] = true
-    out.append(
-      PlatformNode(
-        source: .deviceTree,
-        description: NodeDescriptionInput(
-          name: node.name, busLocalAddress: Array(node.path.utf8), properties: properties),
-        parentPath: ancestor.map { nodes[$0].path }, path: node.path, resources: resources,
-        identities: node.compatible))
+    var described = PlatformNode(
+      source: .deviceTree,
+      description: NodeDescriptionInput(
+        name: node.name, busLocalAddress: Array(node.path.utf8), properties: properties),
+      parentPath: ancestor.map { nodes[$0].path }, path: node.path, resources: resources,
+      identities: node.compatible)
+    if node.compatible.contains(PlatformHIDOverI2C.deviceTreeCompatible),
+      let register = node.hidDescriptor, register <= 0xffff
+    {
+      described.hidDescriptorRegister = UInt16(register)
+    }
+    out.append(described)
   }
   return .success(out)
 }
