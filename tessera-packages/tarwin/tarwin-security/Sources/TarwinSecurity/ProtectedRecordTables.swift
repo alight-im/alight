@@ -3,6 +3,8 @@
 // pages the kernel maps read-only; a loaded image instance or a process is
 // given one slot, and every change of a slot is a store through the gated
 // writer (section 25.2.1), judged from the words the slot holds.
+// The directory of resource rights, the third kind of protected record, is at
+// the end of the file: one page, one slot per resource kind.
 //
 // Which slots are free is bookkeeping, not authority, and lives in ordinary
 // kernel memory: a chain of slot numbers. Corrupting it cannot grant
@@ -365,5 +367,127 @@ public struct ProtectedEntitlementTable: ~Copyable {
       liveCount -= 1
     }
     return outcome
+  }
+}
+
+// MARK: Rights of resources
+
+/// The directory of `Resource` authorities (section 9.4): one record per
+/// resource kind, in the slot numbered by the kind, holding the kernel object
+/// identifier of that kind's resource object and the most rights any handle
+/// to it may carry. The kernel fills it while it boots and seals it before
+/// user code runs; from then on no resource can be made, and a record only
+/// loses rights or is cleared.
+///
+/// A handle table lives in ordinary kernel memory, so the rights word of a
+/// resource handle is not trusted on its own: every privileged operation
+/// asks `permits`, which reads the protected record. A kernel write that
+/// forges a resource handle, widens one, or points one at another object
+/// therefore gains nothing the directory does not already grant to that
+/// object.
+///
+/// The whole directory lies in one protected page, so one alias covers any
+/// store and the gate's duplicate search reads only that page.
+public struct ProtectedResourceDirectory: Sendable {
+  public let layout: ResourceRightsDirectoryLayout
+
+  /// Nil unless the directory has a slot for every kind and fits in a page
+  /// of `pageWordCount` 64-bit words.
+  public init?(layout: ResourceRightsDirectoryLayout, pageWordCount: Int) {
+    guard layout.wordCount <= pageWordCount, UInt64(layout.kindCount) <= UInt64(layout.slotCount)
+    else { return nil }
+    self.layout = layout
+  }
+
+  public var wordCount: Int { layout.wordCount }
+
+  private func store<Pages: ProtectedRecordPages>(
+    _ record: ResourceRightsRecord, kind: UInt32, writer: inout GatedWriter, pages: Pages
+  ) -> GatedWriteOutcome {
+    writer.writeResourceRightsRecord(
+      record, slot: Int(kind), layout: layout,
+      load: { pages.load($0) }, maskInterrupts: { pages.maskInterrupts() },
+      openAlias: { pages.openAlias(forWord: 0) }, store: { pages.store($0, $1) },
+      closeAlias: { pages.closeAlias() }, unmaskInterrupts: { pages.unmaskInterrupts($0) })
+  }
+
+  private func record<Pages: ProtectedRecordPages>(
+    kind: UInt32, object: UInt64, pages: Pages
+  ) -> ResourceRightsRecord? {
+    guard object != 0, kind < layout.kindCount,
+      let first = layout.firstWord(ofSlot: Int(kind)),
+      let record = ResourceRightsRecord(first: first, load: { pages.load($0) }),
+      record.object == object, record.kind == kind
+    else { return nil }
+    return record
+  }
+
+  /// Whether the kernel finished making resources.
+  public func isSealed<Pages: ProtectedRecordPages>(pages: Pages) -> Bool {
+    pages.load(0) != 0
+  }
+
+  /// Record the resource object of `kind`, made at boot. Refused once the
+  /// directory is sealed, for a second resource of a kind, and for rights
+  /// beyond the layout's maximum.
+  public func create<Pages: ProtectedRecordPages>(
+    kind: UInt32, object: UInt64, rights: UInt64, writer: inout GatedWriter, pages: Pages
+  ) -> GatedWriteOutcome {
+    guard kind < layout.kindCount,
+      let record = ResourceRightsRecord(object: object, kind: kind, rights: rights)
+    else { return .invalid }
+    return store(record, kind: kind, writer: &writer, pages: pages)
+  }
+
+  /// End of kernel boot: no resource is made after this.
+  public func seal<Pages: ProtectedRecordPages>(
+    writer: inout GatedWriter, pages: Pages
+  ) -> GatedWriteOutcome {
+    writer.sealResourceDirectory(
+      load: { pages.load($0) }, maskInterrupts: { pages.maskInterrupts() },
+      openAlias: { pages.openAlias(forWord: 0) }, store: { pages.store($0, $1) },
+      closeAlias: { pages.closeAlias() }, unmaskInterrupts: { pages.unmaskInterrupts($0) })
+  }
+
+  /// The rights handles to `object`, the resource of `kind`, may carry. Zero
+  /// when the directory does not hold that object under that kind.
+  public func rights<Pages: ProtectedRecordPages>(
+    kind: UInt32, object: UInt64, pages: Pages
+  ) -> UInt64 {
+    record(kind: kind, object: object, pages: pages)?.rights ?? 0
+  }
+
+  /// Whether a handle carrying `handleRights` to `object` authorizes an
+  /// operation that needs `required` rights of the resource of `kind`: the
+  /// handle must carry them, and the directory must grant everything the
+  /// handle carries to exactly that object.
+  public func permits<Pages: ProtectedRecordPages>(
+    kind: UInt32, object: UInt64, handleRights: UInt64, required: UInt64, pages: Pages
+  ) -> Bool {
+    guard let record = record(kind: kind, object: object, pages: pages) else { return false }
+    return handleRights & ~record.rights == 0 && required & ~handleRights == 0
+  }
+
+  /// Take rights away from every handle to the resource: only those in
+  /// `rights` stay. `.written` also when nothing was left to remove.
+  public func narrow<Pages: ProtectedRecordPages>(
+    kind: UInt32, object: UInt64, to rights: UInt64, writer: inout GatedWriter, pages: Pages
+  ) -> GatedWriteOutcome {
+    guard let old = record(kind: kind, object: object, pages: pages) else { return .invalid }
+    let kept = old.rights & rights
+    if kept == old.rights { return .written }
+    guard let new = ResourceRightsRecord(object: object, kind: kind, rights: kept) else {
+      return .invalid
+    }
+    return store(new, kind: kind, writer: &writer, pages: pages)
+  }
+
+  /// The resource object was destroyed: no handle to it authorizes anything
+  /// again, and (the directory being sealed) nothing replaces it.
+  public func destroy<Pages: ProtectedRecordPages>(
+    kind: UInt32, object: UInt64, writer: inout GatedWriter, pages: Pages
+  ) -> GatedWriteOutcome {
+    guard record(kind: kind, object: object, pages: pages) != nil else { return .invalid }
+    return store(.unused, kind: kind, writer: &writer, pages: pages)
   }
 }

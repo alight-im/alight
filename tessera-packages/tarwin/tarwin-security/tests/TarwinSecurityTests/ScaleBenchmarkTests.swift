@@ -524,4 +524,59 @@ final class ScaleBenchmarkTests: XCTestCase {
     }
     XCTAssertLessThan(processCost, 1_000_000_000, "100k process turnovers among 1M processes")
   }
+
+  func testResourceAuthorityChecksAtScale() throws {
+    // Every privileged operation asks the protected directory. The check
+    // reads one record; hundreds of thousands of them, spread over every kind of the
+    // largest directory a 4 KiB page holds, stay far inside a second.
+    struct Page: ProtectedRecordPages {
+      let words: UnsafeMutablePointer<UInt64>
+      func load(_ index: Int) -> UInt64 { words[index] }
+      func maskInterrupts() {}
+      func openAlias(forWord index: Int) -> Bool { true }
+      func store(_ index: Int, _ value: UInt64) -> Bool {
+        words[index] = value
+        return true
+      }
+      func closeAlias() -> Bool { true }
+      func unmaskInterrupts(_ state: Void) {}
+    }
+    let kinds: UInt32 = 127
+    let layout = try XCTUnwrap(
+      ResourceRightsDirectoryLayout(slotCount: Int(kinds), kindCount: kinds, maximumRights: 0xff))
+    let directory = try XCTUnwrap(ProtectedResourceDirectory(layout: layout, pageWordCount: 512))
+    let words = UnsafeMutablePointer<UInt64>.allocate(capacity: directory.wordCount)
+    words.initialize(repeating: 0, count: directory.wordCount)
+    defer { words.deallocate() }
+    let page = Page(words: words)
+    var writer = GatedWriter()
+    for kind in 0..<kinds {
+      XCTAssertEqual(
+        directory.create(
+          kind: kind, object: UInt64(kind) + 1000, rights: 0x0f, writer: &writer, pages: page),
+        .written)
+    }
+    XCTAssertEqual(directory.seal(writer: &writer, pages: page), .written)
+    var best = UInt64.max
+    for _ in 0..<3 {
+      var granted = 0
+      let start = DispatchTime.now().uptimeNanoseconds
+      for step in 0..<200_000 {
+        let kind = UInt32(truncatingIfNeeded: step &* 7919) % kinds
+        if directory.permits(
+          kind: kind, object: UInt64(kind) + 1000, handleRights: 0x03, required: 0x01, pages: page)
+        {
+          granted += 1
+        }
+        if directory.permits(
+          kind: kind, object: UInt64(kind) + 1000, handleRights: 0x1f, required: 0x10, pages: page)
+        {
+          granted -= 1_000_000
+        }
+      }
+      best = min(best, DispatchTime.now().uptimeNanoseconds - start)
+      XCTAssertEqual(granted, 200_000)
+    }
+    XCTAssertLessThan(best, 1_000_000_000, "400k resource authority checks")
+  }
 }
