@@ -1,5 +1,5 @@
 #!/bin/sh
-# Boot a complete section 6.3 boot set through tarboot's raw aarch64 payload
+# Boot a complete section 6.3 boot set through tarboot's raw payload (TARBOOT_ARCH: aarch64, rv64)
 # on QEMU `virt`, to the kernel's first instruction and beyond:
 #
 #   boot.sh <work directory> [<seconds>]

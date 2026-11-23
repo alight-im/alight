@@ -8,7 +8,18 @@
 # $set/<name>.SIG, where <slot> is A, B or recovery; the kernel member is
 # the test kernel unless another signed image is named. `image <role>
 # <static link> <output>` links and signs one image.
+#
+# TARBOOT_ARCH names the architecture, aarch64 (the default) or rv64.
 tarwin=$(cd "$here/../../.." && pwd)
+arch=${TARBOOT_ARCH:-aarch64}
+case $arch in
+  aarch64) triple=aarch64-none-none-elf asmtriple=aarch64-none-none-elf
+    machine_flags="-Xcc -mstrict-align" assemble= ;;
+  rv64) triple=riscv64-none-none-eabi asmtriple=riscv64-unknown-elf
+    machine_flags="-Xcc -mstrict-align -Xcc -march=rv64gc -Xcc -mabi=lp64d -Xcc -mcmodel=medany -Xcc -mno-relax"
+    assemble="-march=rv64gc -mabi=lp64d -mno-relax" ;;
+  *) echo "common.sh: no raw payload for $arch" >&2; exit 2 ;;
+esac
 openssl=${OPENSSL:-openssl}
 swiftc=${EMBEDDED_SWIFTC:-$(command -v swiftc)}
 mkdir -p "$work"
@@ -31,18 +42,18 @@ pack=$(tool "$tarwin/tarboot" tarboot-set)
 fixture=$(tool "$tarwin/tarwin-loader" sign-fixture)
 
 # The payload, and with it the Embedded Swift modules the kernel imports.
-"$here/../build.sh" aarch64 "$build"
-triple=aarch64-none-none-elf
+"$here/../build.sh" "$arch" "$build"
 # Like the payload, the kernel is entered with the MMU off: no unaligned access.
-nice -n 10 "$swiftc" -Xcc -mstrict-align -target $triple -enable-experimental-feature Embedded \
+# shellcheck disable=SC2086
+nice -n 10 "$swiftc" $machine_flags -target $triple -enable-experimental-feature Embedded \
   -enable-experimental-feature RawLayout -enable-builtin-module -wmo -O \
   -Xfrontend -disable-stack-protector -parse-as-library -I "$build" -no-allocations \
   -module-name BootTestKernel -c -o "$set/kernel.o" \
   "$here/../Runtime.swift" "$here/../Console.swift" "$here/kernel/Main.swift"
-clang -target $triple -c "$here/kernel/Entry.S" -o "$set/kernel-entry.o"
+clang -target $asmtriple $assemble -c "$here/kernel/Entry.S" -o "$set/kernel-entry.o"
 ld.lld -pie -z norelro -z max-page-size=16384 --no-dynamic-linker -T "$here/kernel/kernel.ld" \
   -o "$set/kernel.pie" "$set/kernel-entry.o" "$set/kernel.o"
-clang -target $triple -c "$here/kernel/early.S" -o "$set/early.o"
+clang -target $asmtriple $assemble -c "$here/kernel/early.S" -o "$set/early.o"
 ld.lld -pie -z norelro -z max-page-size=16384 --no-dynamic-linker -T "$here/kernel/early.ld" \
   -o "$set/early.pie" "$set/early.o"
 
@@ -58,13 +69,13 @@ printf '{"ed25519":["%s","%s"],"mldsa65":["%s","%s"]}' \
 
 train=26.11.1
 image() { # role, static link, member file
-  "$link" aarch64 "$2" "$3.unsigned" --train $train --role "$1" > "$3.layout"
-  "$sign" message aarch64 "$1" "$3.unsigned" "$set/chain" "$3.message"
+  "$link" "$arch" "$2" "$3.unsigned" --train $train --role "$1" > "$3.layout"
+  "$sign" message "$arch" "$1" "$3.unsigned" "$set/chain" "$3.message"
   for key in ed25519 mldsa65; do
     "$openssl" pkeyutl -sign -rawin -inkey "$identity/$key.key" -in "$3.message" \
       -out "$3.$key"
   done
-  "$sign" attach aarch64 "$1" "$3.unsigned" "$set/chain" "$3.ed25519" "$3.mldsa65" "$3"
+  "$sign" attach "$arch" "$1" "$3.unsigned" "$set/chain" "$3.ed25519" "$3.mldsa65" "$3"
 }
 image kernel "$set/kernel.pie" "$set/kernel"
 image system-executable "$set/early.pie" "$set/tessera.init"

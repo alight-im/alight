@@ -430,13 +430,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     observes each fact (`uefi/aarch64/Main.swift:188` to `:198`; IOMMU
     coverage from DMAR, IVRS or IORT,
     `tarboot/Sources/Tarboot/FirmwareTables.swift:263`, BO-056).
-  - **Gap, §5.1 (x64 and rv64):** `admitX64ProcessorEvidence`
-    (`tarboot/Sources/Tarboot/X64ProcessorAdmission.swift:65`) and
-    `admitRV64ProcessorEvidence` (`RV64ProcessorAdmission.swift:149`)
-    decode their columns, but nothing outside tests calls them: there is
-    no x64 or rv64 `tarboot` application (`tarboot/uefi/README.md:44`).
-    With the kernel gap above, no code path refuses an x64 or rv64
-    machine on the mandatory column.
+  - §5.1 rv64: the raw payload admits every hart through
+    `admitRV64ProcessorEvidence` (`tarboot/soc/rv64/Main.swift`,
+    `admitMachineProcessors`), on evidence read from the hart's device
+    tree node (`tarwin-boot/Sources/TarwinBoot/RV64TreeEvidence.swift`),
+    SBI and the hart's own `vlenb` (BO-068). Run on QEMU 10.1 `virt`,
+    where the harness names `ss1p13` for the harts.
+  - **Gap, §5.1 (x64):** `admitX64ProcessorEvidence`
+    (`tarboot/Sources/Tarboot/X64ProcessorAdmission.swift:65`) decodes its
+    column, but nothing outside tests calls it: there is no x64 `tarboot`
+    application (`tarboot/uefi/README.md`). With the kernel gap above, no
+    code path refuses an x64 machine on the mandatory column.
   - **Gap, §5.1 rv64 ("AIA (Ssaia, IMSIC, APLIC)"):** the rv64 admission
     takes the `Ssaia` extension bit only (`RV64ProcessorAdmission.swift`,
     `aia`); the snapshot it decodes has no word for an IMSIC or APLIC, so
@@ -506,8 +510,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   volume by fallback and by request, and tarboot handing back to firmware
   when nothing is bootable. Not run on that path: the composed Tarwin
   kernel, and firmware that meets section 5.2 by itself.
+  The rv64 raw payload (`tarboot/soc/rv64`, BO-068) passes `boot.sh` and
+  `slots.sh` of `tarboot/soc/qemu` with `TARBOOT_ARCH=rv64` on QEMU 10.1
+  `virt` after OpenSBI; the composed Tarwin kernel has not been booted
+  through it.
   Gaps: no PE32+ application for x64 or
-  rv64; UFS boot storage is not read on UEFI; no raw payload for rv64.
+  rv64; UFS boot storage is not read on UEFI.
 - §6.3: configuration parser `tarboot/Sources/Tarboot/BootConfiguration.swift`;
   member inventory (`tessera.init`, `devicekit.manager`, system image root
   hash) `tarboot/Sources/Tarboot/BootSetInventory.swift:165`.
