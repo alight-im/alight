@@ -2657,12 +2657,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     scale benchmarks `ScaleBenchmarks.swift`, and on a QEMU aarch64 CPU
     `counters/tests/Aarch64CounterProbe/run.sh` (cycles and instructions
     per session, the privilege filter, one sample a period). Still open:
-    - nothing constructs it: no composition gives `CounterSessions` its
-      memory or a CPU its `CpuCounters`, no scheduler calls `switched` or
-      `reap`, and the `PerformanceSession` calls' `program`, `read` and
-      `disableReadAndRelease` closures are not bound to `start`, `read` and
-      `stop`; the kernel image build (`tessera/build/tarwin-kernel/build-kernel.sh`)
-      does not list the package;
+    - nothing constructs it: the session calls are bound to the counters
+      in `counters/Sources/TarwinCounterCalls/Calls.swift`
+      (`performanceSessionCall`, `performanceSessionDestroyed`; OB-053,
+      tests `counters/tests/TarwinCounterCallsTests`), but no composition
+      gives `CounterSessions` its memory or a CPU its `CpuCounters`, no
+      scheduler calls `switched` or `reap`, no system-call provider calls
+      `performanceSessionCall`, and the kernel image build
+      (`tessera/build/tarwin-kernel/build-kernel.sh`) does not list the
+      package; `TarwinCounterCalls` has been compiled for the host only;
     - no architecture package routes a unit's overflow interrupt (the PMU
       PPI, the local APIC performance vector, the rv64 counter-overflow
       interrupt) to `CpuCounters.overflow`; the aarch64 probe polls the
