@@ -1843,6 +1843,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`KernelLogRingLayout`, service side `KernelLogRingView`, any-CPU writer
   `KernelLog` with the one-compare disabled site, counted losses and the
   panic log tail; OB-044, OB-045).
+- §28.4 rule 2 tails: `tarwin-trace/Sources/TarwinTrace/PanicTails.swift`
+  (`KernelTraceRings.tail`, `KernelLog.tailBytes`, and the readers
+  `panicTraceTailItem` and `panicLogTailEntry`; OB-047). **Gap:** the panic
+  entry's snapshot conformer
+  (`tarwin-panic/tests/LivePanicProbe/Probe.swift`, `Snapshots`) supplies its
+  own log bytes and no trace bytes; it does not read these yet.
 - **Gap:** no booted kernel image constructs the observer and maps the ring
   regions into a trace service; the interrupt, page-fault,
   network and fence paths do not call their emit functions yet.
