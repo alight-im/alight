@@ -83,7 +83,8 @@ folded into sections 34 and 28, and the entries the changes of 2722 and
 the one call a kernel loads an image through, and the entries the
 changes of 2753 (section 28, OB-060 and OB-061) and 2756 (section 19,
 the GPIO family) wrote were read at 2778 against their sources and
-stand as written.
+stand as written; the aarch64 kernel image was rebuilt and booted, and
+the stack-analysis failure of Overall 1 is closed (MM-198).
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -212,6 +213,25 @@ ends with the line "End of the audit."; a copy that does not is cut.
      does not hold for aarch64 as the script stands; the 2,960-byte
      depth figure of §8 is of the image before this stage. x64 and rv64
      are not stack-checked (§8), which is why they build.
+   - **Closed at 2746 (MM-198), rebuilt in round 17.** `tarwin-mm` no
+     longer recurses: `insertNode` walks an explicit `TreePath`
+     (`tarwin-mm/Sources/TarwinMM/KernelAddressSpace.swift:133`). Rebuilt
+     with `TARWIN_KERNEL_PARTIAL=1 sh build-kernel.sh aarch64` (45
+     modules; the workspace went from 2750 to 2781 while they compiled,
+     `TarwinMM` at 2750): the stack-depth step passes, "stack depth 3248
+     of 32768 bytes, deepest from tarwin_aarch64_thread_entry; 289
+     functions, 349 call edges", and the script writes the image itself
+     (132,176 file bytes, 25 relative relocations). `boot-check.sh
+     aarch64` on that image under QEMU 10.1 reports stage word `…0004`,
+     the memory stage, exceptions 0. `TarwinHV` and `TarwinHVCalls` now
+     compile in the kernel profile; one module is still excluded:
+     **Gap (§8.1 rule 2):** `TarwinNet` fails the no-allocation compile
+     (916 diagnostics; the first three the compiler names are
+     `tarwin-net/Sources/TarwinNet/ApplicationPolicy.swift:66`,
+     `DatagramEgress.swift:44`, `LegacyArrayForms.swift:333`), so
+     `build-kernel.sh aarch64` without `TARWIN_KERNEL_PARTIAL` still
+     exits 1, and the image that passes is one without the network
+     stack. The two sub-items around this one describe 2604 to 2745.
    - The image itself runs. Converted by hand from the linked ELF with
      the step the script would have run next (`tarwin-image-link …
      --landing-pads required`: 25 relative relocations, landing-pad
@@ -835,7 +855,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   with no `activations` bound, so `build-kernel.sh aarch64` stops on
   `TARWIN-K0002` and no depth figure exists for it (Overall 1). The
   check does what §8.3 asks of it; the composition has not been made to
-  pass. Code the link discards is not measured. `build-kernel.sh` does not run
+  pass. (It passes since 2746, MM-198: rebuilt in round 17 at 2750 to
+  2781, 3,248 of 32,768 bytes, deepest from `tarwin_aarch64_thread_entry`,
+  289 functions, `TarwinNet` alone excluded; Overall 1.) Code the link
+  discards is not measured. `build-kernel.sh` does not run
   `tarwin-kernel-check`, so rules 1 and 3 hold in the image only for the
   packages their own scripts hold to them.
 - §8.2: `kcore` has the listed pieces (`kcore/Sources/KCore/`: intrusive
@@ -4630,7 +4653,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   kernel that publishes stage 4 or passes on one that halted after
   stage 3 (Overall 1; not rerun here). And `build-kernel.sh aarch64`
   fails `TARWIN-K0002` on the recursion the memory stage brought in
-  (Overall 1). Missing for the exit: the kernel heap and the
+  (Overall 1). (Closed at 2746: the partial aarch64 build passes
+  the stack check and boots to the memory stage, Overall 1; the full
+  build still fails on `TarwinNet`.) Missing for the exit: the kernel heap and the
   scheduler started in it, and a self-test; the boot ends in `archIdle`
   (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Bootstrap.swift:275`).
 
