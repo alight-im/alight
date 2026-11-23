@@ -92,6 +92,7 @@ address_of probe_boot_stack_top, probe_boot_stack_end
 address_of probe_words_address, probe_words
 address_of probe_text_address, probe_text
 address_of probe_timer_storage_address, probe_timer_storage
+address_of probe_meter_storage_address, probe_meter_storage
 address_of probe_thread_entry_address, probe_thread_entry
 
 /* uint64_t probe_thread_stack_top(index): top of thread `index`'s 32 KiB
@@ -153,4 +154,5 @@ probe_shadow_stacks: .skip (THREADS + 1) * 256
 probe_percpu: .skip 64
 probe_words: .skip THREADS * 16 * 8
 probe_timer_storage: .skip 4096
+probe_meter_storage: .skip 16384
 probe_text: .skip 128

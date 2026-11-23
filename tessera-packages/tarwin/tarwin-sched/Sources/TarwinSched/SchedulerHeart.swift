@@ -59,11 +59,21 @@ public protocol SchedulerMachine {
   /// default observes nothing.
   @_semantics("tarwin.context.any")
   mutating func schedulerEvent(_ event: SchedulerEvent)
+  /// Take one measure of the section 12.11 targets. Called on the owning
+  /// CPU under the run-queue serialization, after the incoming thread's
+  /// frame is restored and its accounting run is open, so a machine that
+  /// reads its clock here reads the instant the thread is running. It must
+  /// not re-enter the scheduler. The default measures nothing.
+  @_semantics("tarwin.context.any")
+  mutating func schedulerMeasure(_ measure: SchedulerMeasure)
 }
 
 extension SchedulerMachine {
   @_semantics("tarwin.context.any")
   public mutating func schedulerEvent(_ event: SchedulerEvent) {}
+
+  @_semantics("tarwin.context.any")
+  public mutating func schedulerMeasure(_ measure: SchedulerMeasure) {}
 
   @_semantics("tarwin.context.any")
   public mutating func enterIdle(state: Int?) {
@@ -326,6 +336,11 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     }
     machine.restore(thread: next)
     machine.beginCPUAccounting(executing: next, charging: cpu.charging)
+    if let wake = cpu.takePendingWake() {
+      machine.schedulerMeasure(
+        .wakeToRunning(
+          cpu: cpu.identity, thread: next, qos: wake.qos, wokenAt: wake.wokenAt, selectedAt: now))
+    }
     return old == 0 ? .leftIdle(to: next) : .switched(from: old, to: next)
   }
 
@@ -443,10 +458,15 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
 
   /// Wake a thread and redispatch. If the woken thread does not win the
   /// selection, the machine state remains with the incumbent.
+  /// `owedAt` is the instant the wake-up was owed when that is before `now`,
+  /// a timer's deadline for a thread it releases; the section 12.11 measures
+  /// count from the earlier of the two.
   @discardableResult
   @_semantics("tarwin.context.any")
-  public mutating func wake(_ id: UInt64, now: UInt64) -> SchedulerSwitch? {
-    guard cpu.wake(id, now: now) else { return nil }
+  public mutating func wake(
+    _ id: UInt64, now: UInt64, owedAt: UInt64 = .max
+  ) -> SchedulerSwitch? {
+    guard cpu.wake(id, now: now, owedAt: owedAt) else { return nil }
     machine.schedulerEvent(.wakeUp(cpu: cpu.identity, thread: id, at: now))
     return dispatch(now: now)
   }

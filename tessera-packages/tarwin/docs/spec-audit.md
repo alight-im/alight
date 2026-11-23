@@ -1502,7 +1502,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (TS-107); `tarwin-sched/tests/bootstrap-stack.sh` holds every function
   of the module to a 4 KiB static frame on the three ISAs. It measures
   frames, not the depth of a call chain.
-- Gaps: §12.11 targets are unmeasured (no target run). The aarch64 probe
+- §12.11: the scheduler measures its own side (TS-125). A run queue stamps
+  a wake-up (`BootstrapCPU.wake(_:now:owedAt:)`, `takePendingWake`), the
+  heart reports it when the thread first runs
+  (`SchedulerMachine.schedulerMeasure`, `SchedulerHeart.performSwitch`),
+  and `tarwin-sched/Sources/TarwinSched/TargetMeter.swift` turns the
+  reports into the table's figures: `SchedulerTargetMachine` wraps a
+  machine, `SchedulerTargetMeter.report()` answers the 99th and 99.9th
+  percentiles and the switch means, `misses(of: .specified)` the verdict.
+  Tests: `TargetMeterTests`. The uniprocessor probes run under it and
+  print `meter.*` figures over every wake-up of the run.
+- Gaps: §12.11 targets are unmet as far as anyone knows: no run on the
+  reference device, and no kernel composition wraps its machine in the
+  meter, supplies the clock and process identity, or passes a timer's
+  deadline as `owedAt`. The aarch64 probe
   prints wake-up latency, release jitter and switch cost in
   instruction-counted emulator time, 16 ns an instruction, so they are
   instruction counts of `-Osize` code and not reference-device times:

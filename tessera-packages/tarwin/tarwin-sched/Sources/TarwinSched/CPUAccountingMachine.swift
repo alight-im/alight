@@ -92,6 +92,11 @@ public struct CPUAccountingMachine<
   }
 
   @_semantics("tarwin.context.any")
+  public mutating func schedulerMeasure(_ measure: SchedulerMeasure) {
+    machine.schedulerMeasure(measure)
+  }
+
+  @_semantics("tarwin.context.any")
   public mutating func enterIdle(state: Int?) {
     machine.enterIdle(state: state)
   }
