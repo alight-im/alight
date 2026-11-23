@@ -9,15 +9,35 @@ import KCore
 
 /// The page tables of one address space, edited by the kernel. No edit
 /// touches any CPU's translation cache.
+///
+/// Beside single pages a table holds large pages (section 13.2): one
+/// entry that maps `1 << order` pages, for the orders the unit has. A
+/// large page is one translation to the hardware, cached as one, so the
+/// kernel splits it before it changes part of it and merges pages into
+/// one when they have become a whole, contiguous, uniform block.
 public final class HostedTranslationTable: @unchecked Sendable {
   public let pageBytes: Int
+  /// The large-page sizes the tables can hold, in pages as a power of
+  /// two, ascending.
+  public let largePageOrders: [Int]
   fileprivate let pageShift: UInt64
+  /// Level 0 is single pages, level `n` is `largePageOrders[n - 1]`.
+  let shifts: [UInt64]
   private let lock = HostMonitor()
-  private var pages: [UInt64: HostedTranslation] = [:]
+  /// Per level, the entries by `page >> shifts[level]`.
+  private var levels: [[UInt64: HostedTranslation]]
+  /// Per level, how many entries of lower levels lie inside each block
+  /// of that level, so that mapping a large page never searches under it.
+  private var occupancy: [[UInt64: UInt32]]
+  private var mapped = 0
 
-  fileprivate init(pageBytes: Int) {
+  fileprivate init(pageBytes: Int, largePageOrders: [Int]) {
     self.pageBytes = pageBytes
+    self.largePageOrders = largePageOrders
     pageShift = UInt64(pageBytes.trailingZeroBitCount)
+    shifts = [0] + largePageOrders.map { UInt64($0) }
+    levels = [[UInt64: HostedTranslation]](repeating: [:], count: shifts.count)
+    occupancy = [[UInt64: UInt32]](repeating: [:], count: shifts.count)
   }
 
   private func range(_ address: UInt64, _ pageCount: Int) -> (first: UInt64, count: UInt64)? {
@@ -27,6 +47,62 @@ public final class HostedTranslationTable: @unchecked Sendable {
       UInt64(pageCount) <= (limit - address) >> pageShift
     else { return nil }
     return (address >> pageShift, UInt64(pageCount))
+  }
+
+  /// The level and block index of a large page at `address`; nil for an
+  /// order the tables do not have or an address that is not a block's.
+  private func block(_ address: UInt64, _ order: Int) -> (level: Int, index: UInt64)? {
+    guard let position = largePageOrders.firstIndex(of: order) else { return nil }
+    let bytes = UInt64(pageBytes) << UInt64(order)
+    let limit = UInt64(HostedAddressSpace.userLimit)
+    guard address & (bytes - 1) == 0, address < limit, bytes <= limit - address else { return nil }
+    return (position + 1, (address >> pageShift) >> UInt64(order))
+  }
+
+  // The helpers below run under the lock.
+
+  private func insert(_ level: Int, _ index: UInt64, _ translation: HostedTranslation) {
+    levels[level][index] = translation
+    mapped += 1 << Int(shifts[level])
+    for above in (level + 1)..<shifts.count {
+      occupancy[above][(index << shifts[level]) >> shifts[above], default: 0] += 1
+    }
+  }
+
+  private func remove(_ level: Int, _ index: UInt64) -> HostedTranslation? {
+    guard let translation = levels[level].removeValue(forKey: index) else { return nil }
+    mapped -= 1 << Int(shifts[level])
+    for above in (level + 1)..<shifts.count {
+      let key = (index << shifts[level]) >> shifts[above]
+      if let count = occupancy[above][key] {
+        occupancy[above][key] = count > 1 ? count - 1 : nil
+      }
+    }
+    return translation
+  }
+
+  /// Whether a large page above `level` covers `page`.
+  private func isCovered(_ page: UInt64, above level: Int) -> Bool {
+    for above in (level + 1)..<shifts.count where levels[above][page >> shifts[above]] != nil {
+      return true
+    }
+    return false
+  }
+
+  private func find(_ page: UInt64) -> (level: Int, index: UInt64, translation: HostedTranslation)? {
+    for level in 0..<shifts.count {
+      if let translation = levels[level][page >> shifts[level]] {
+        return (level, page >> shifts[level], translation)
+      }
+    }
+    return nil
+  }
+
+  /// Whether any page of a range lies in a large page.
+  private func reachesLargePage(_ range: (first: UInt64, count: UInt64)) -> Bool {
+    guard mapped > levels[0].count else { return false }
+    for offset in 0..<range.count where isCovered(range.first + offset, above: 0) { return true }
+    return false
   }
 
   /// Maps whole host pages at a user address. Refused, with nothing
@@ -43,49 +119,200 @@ public final class HostedTranslationTable: @unchecked Sendable {
       UInt(pageCount) <= (UInt.max - hostBase) / UInt(pageBytes)
     else { return false }
     return lock.withLock {
-      for offset in 0..<range.count where pages[range.first + offset] != nil { return false }
+      for offset in 0..<range.count where levels[0][range.first + offset] != nil { return false }
+      if reachesLargePage(range) { return false }
       for offset in 0..<range.count {
-        pages[range.first + offset] = HostedTranslation(
-          host: hostBase + UInt(offset) * UInt(pageBytes), access: access)
+        insert(
+          0, range.first + offset,
+          HostedTranslation(host: hostBase + UInt(offset) * UInt(pageBytes), access: access))
       }
       return true
     }
   }
 
-  /// Unmaps a range, skipping pages that are not mapped; returns how many
-  /// were, nil for a bad range.
+  /// Unmaps a range of single pages, skipping pages that are not mapped;
+  /// returns how many were. Nil, with nothing unmapped, for a bad range
+  /// and for one that reaches into a large page, which is unmapped whole
+  /// or split first.
   @discardableResult
   public func unmap(_ address: UInt64, pageCount: Int) -> Int? {
     guard let range = range(address, pageCount) else { return nil }
-    return lock.withLock {
+    return lock.withLock { () -> Int? in
+      if reachesLargePage(range) { return nil }
       var removed = 0
-      for offset in 0..<range.count where pages.removeValue(forKey: range.first + offset) != nil {
-        removed += 1
-      }
+      for offset in 0..<range.count where remove(0, range.first + offset) != nil { removed += 1 }
       return removed
     }
   }
 
   /// Changes the access of every mapped page in a range; false, changing
-  /// nothing, when a page of it is not mapped.
+  /// nothing, when a page of it is not mapped as a single page.
   @discardableResult
   public func protect(_ address: UInt64, pageCount: Int, access: HostedUserAccess) -> Bool {
     guard let range = range(address, pageCount), access.isValid, !access.isEmpty else {
       return false
     }
     return lock.withLock {
-      for offset in 0..<range.count where pages[range.first + offset] == nil { return false }
-      for offset in 0..<range.count { pages[range.first + offset]?.access = access }
+      for offset in 0..<range.count where levels[0][range.first + offset] == nil { return false }
+      for offset in 0..<range.count { levels[0][range.first + offset]?.access = access }
+      return true
+    }
+  }
+
+  // MARK: Large pages
+
+  /// Maps one large page of `1 << order` pages. The user address and the
+  /// host memory are both aligned to its size, as a block's are on
+  /// hardware. Refused, with nothing mapped, when anything is mapped
+  /// inside it or over it, and for shadow-stack or tagged access, which
+  /// are mapped by the page.
+  @discardableResult
+  public func mapLarge(
+    _ address: UInt64, host: UnsafeMutableRawPointer, order: Int, access: HostedUserAccess
+  ) -> Bool {
+    let hostBase = UInt(bitPattern: host)
+    let bytes = UInt(pageBytes) << UInt(order)
+    guard
+      let block = block(address, order), !access.isEmpty,
+      access.isSubset(of: [.read, .write]), hostBase & (bytes - 1) == 0,
+      bytes <= UInt.max - hostBase
+    else { return false }
+    return lock.withLock {
+      guard
+        levels[block.level][block.index] == nil, occupancy[block.level][block.index] == nil,
+        !isCovered(block.index << shifts[block.level], above: block.level)
+      else { return false }
+      insert(block.level, block.index, HostedTranslation(host: hostBase, access: access))
+      return true
+    }
+  }
+
+  /// Unmaps the large page of that order at `address`; false when there
+  /// is none.
+  @discardableResult
+  public func unmapLarge(_ address: UInt64, order: Int) -> Bool {
+    guard let block = block(address, order) else { return false }
+    return lock.withLock { remove(block.level, block.index) != nil }
+  }
+
+  /// Changes the access of the large page of that order at `address`;
+  /// false when there is none.
+  @discardableResult
+  public func protectLarge(_ address: UInt64, order: Int, access: HostedUserAccess) -> Bool {
+    guard let block = block(address, order), !access.isEmpty, access.isSubset(of: [.read, .write])
+    else { return false }
+    return lock.withLock {
+      guard levels[block.level][block.index] != nil else { return false }
+      levels[block.level][block.index]?.access = access
+      return true
+    }
+  }
+
+  /// Replaces the large page of that order at `address` by entries that
+  /// map the same memory with the same access: single pages, or large
+  /// pages of the smaller order `into`. A CPU that cached the large page
+  /// still has it, whole, until the kernel invalidates it. False when
+  /// there is no such large page or `into` is not a smaller size the
+  /// tables have.
+  @discardableResult
+  public func split(_ address: UInt64, order: Int, into: Int = 0) -> Bool {
+    guard let block = block(address, order), into < order else { return false }
+    let level: Int
+    if into == 0 {
+      level = 0
+    } else if let position = largePageOrders.firstIndex(of: into) {
+      level = position + 1
+    } else {
+      return false
+    }
+    return lock.withLock {
+      guard let whole = remove(block.level, block.index) else { return false }
+      let first = (block.index << shifts[block.level]) >> shifts[level]
+      let step = UInt(pageBytes) << UInt(shifts[level])
+      for offset in 0..<(UInt64(1) << (shifts[block.level] - shifts[level])) {
+        insert(
+          level, first + offset,
+          HostedTranslation(host: whole.host + UInt(offset) * step, access: whole.access))
+      }
+      return true
+    }
+  }
+
+  /// Replaces what is mapped in the block of that order at `address` by
+  /// one large page. False, changing nothing, unless the whole block is
+  /// mapped, by smaller entries only, with one access a large page can
+  /// have, onto host memory that is contiguous and aligned to the block.
+  /// CPUs that cached the smaller entries still have them: one that then
+  /// caches the large page too holds two translations of one address,
+  /// which is a conflict (`translationConflictCount`).
+  @discardableResult
+  public func merge(_ address: UInt64, order: Int) -> Bool {
+    guard let block = block(address, order) else { return false }
+    let base = block.index << shifts[block.level]
+    let size = UInt64(1) << shifts[block.level]
+    return lock.withLock {
+      guard
+        levels[block.level][block.index] == nil, !isCovered(base, above: block.level),
+        let first = find(base), first.translation.tags == nil,
+        first.translation.access.isSubset(of: [.read, .write]),
+        first.translation.host & ((UInt(pageBytes) << UInt(order)) - 1) == 0
+      else { return false }
+      var found: [(level: Int, index: UInt64)] = []
+      var cursor = base
+      while cursor < base + size {
+        guard
+          let entry = find(cursor), entry.level < block.level,
+          entry.translation.access == first.translation.access,
+          entry.translation.host == first.translation.host + UInt(cursor - base) * UInt(pageBytes)
+        else { return false }
+        found.append((entry.level, entry.index))
+        cursor += 1 << shifts[entry.level]
+      }
+      for entry in found { _ = remove(entry.level, entry.index) }
+      insert(block.level, block.index, first.translation)
       return true
     }
   }
 
   /// Unmaps everything, as when the address space is destroyed.
-  public func removeAll() { lock.withLock { pages = [:] } }
+  public func removeAll() {
+    lock.withLock {
+      for level in levels.indices {
+        levels[level] = [:]
+        occupancy[level] = [:]
+      }
+      mapped = 0
+    }
+  }
 
-  public var mappedPageCount: Int { lock.withLock { pages.count } }
+  /// How many pages are mapped, a large page counting for all of its.
+  public var mappedPageCount: Int { lock.withLock { mapped } }
 
-  func walk(_ page: UInt64) -> HostedTranslation? { lock.withLock { pages[page] } }
+  /// How many large pages of that order are mapped.
+  public func largePageCount(order: Int) -> Int {
+    guard let position = largePageOrders.firstIndex(of: order) else { return 0 }
+    return lock.withLock { levels[position + 1].count }
+  }
+
+  /// The translation of one page, whatever size of entry maps it.
+  func walk(_ page: UInt64) -> HostedTranslation? {
+    lock.withLock {
+      guard let found = find(page) else { return nil }
+      var translation = found.translation
+      translation.host += UInt(page - (found.index << shifts[found.level])) * UInt(pageBytes)
+      return translation
+    }
+  }
+
+  /// The entry that maps a page as the hardware reads it: its level, its
+  /// index at that level and the translation of its first page.
+  func walkEntry(_ page: UInt64) -> (level: Int, index: UInt64, translation: HostedTranslation)? {
+    lock.withLock { find(page) }
+  }
+
+  func entry(level: Int, index: UInt64) -> HostedTranslation? {
+    lock.withLock { level < levels.count ? levels[level][index] : nil }
+  }
 }
 
 /// The translation hardware of a machine's CPUs.
@@ -95,6 +322,13 @@ public final class HostedTranslationTable: @unchecked Sendable {
 /// table it came from, and stays until an invalidation names it: locally,
 /// by broadcast where the unit has it, or by the kernel running the local
 /// one on each CPU with an inter-processor interrupt.
+///
+/// A unit made with `largePageOrders` has large pages (section 13.2). A
+/// CPU caches a large page as one translation, which an invalidation of
+/// any page inside it drops. Two cached translations of one address, of
+/// different sizes, are a conflict: the access is refused and counted
+/// until the kernel has invalidated, as on hardware that requires a
+/// translation to be removed and invalidated before its size changes.
 public final class HostedTranslationUnit: @unchecked Sendable {
   public let machine: HostedMachine
   public let pageBytes: Int
@@ -102,11 +336,31 @@ public final class HostedTranslationUnit: @unchecked Sendable {
   public let identifierCount: Int
   /// Whether the unit has broadcast invalidation.
   public let hasBroadcast: Bool
+  /// The large-page sizes of the unit, in pages as a power of two,
+  /// ascending; empty on a unit without large pages.
+  public let largePageOrders: [Int]
   private let pageShift: UInt64
+  /// Level 0 is single pages, level `n` is `largePageOrders[n - 1]`.
+  private let shifts: [UInt64]
+
+  /// The sizes section 13.2 uses on an architecture with pages of
+  /// `pageBytes`: 2 MiB and 1 GiB for 4 KiB pages, 2 MiB and 32 MiB for
+  /// 16 KiB pages, 2 MiB where it is a larger power of two otherwise.
+  public static func largePageOrders(forPageBytes pageBytes: Int) -> [Int] {
+    guard pageBytes > 0, pageBytes & (pageBytes - 1) == 0, pageBytes < 2 << 20 else { return [] }
+    let twoMegabytes = 21 - pageBytes.trailingZeroBitCount
+    switch pageBytes {
+    case 4 << 10: return [twoMegabytes, 30 - 12]
+    case 16 << 10: return [twoMegabytes, 25 - 14]
+    default: return [twoMegabytes]
+    }
+  }
 
   private struct Entry {
     var valid = false
     var identifier: UInt16 = 0
+    var level: UInt8 = 0
+    /// The page shifted down by the level's order.
     var page: UInt64 = 0
     var translation = HostedTranslation(host: 0, access: [])
     var table: HostedTranslationTable?
@@ -119,10 +373,17 @@ public final class HostedTranslationUnit: @unchecked Sendable {
     var entries: [Entry]
     var hits: UInt64 = 0
     var misses: UInt64 = 0
-    init(entryCount: Int) { entries = [Entry](repeating: Entry(), count: entryCount) }
+    var conflicts: UInt64 = 0
+    let shifts: [UInt64]
+    init(entryCount: Int, shifts: [UInt64]) {
+      entries = [Entry](repeating: Entry(), count: entryCount)
+      self.shifts = shifts
+    }
 
-    func slot(_ identifier: UInt16, _ page: UInt64) -> Int {
-      Int(truncatingIfNeeded: (page ^ (UInt64(identifier) &* 0x9E37_79B9)) & UInt64(entries.count - 1))
+    func slot(_ identifier: UInt16, _ page: UInt64, level: Int = 0) -> Int {
+      Int(
+        truncatingIfNeeded: (page ^ (UInt64(identifier) &* 0x9E37_79B9)
+          ^ (UInt64(level) &* 0x85EB_CA6B)) & UInt64(entries.count - 1))
     }
 
     func flushAll() {
@@ -135,22 +396,28 @@ public final class HostedTranslationUnit: @unchecked Sendable {
       }
     }
 
-    /// Costs the smaller of the range and the cache.
+    /// Costs the smaller of the range and the cache. A large page is
+    /// dropped when any page of it is in the range.
     func flush(identifier: UInt16, firstPage: UInt64, pageCount: UInt64) {
       if pageCount >= UInt64(entries.count) {
         for index in entries.indices
-        where entries[index].valid && entries[index].identifier == identifier
-          && entries[index].page &- firstPage < pageCount
-        {
-          entries[index] = Entry()
+        where entries[index].valid && entries[index].identifier == identifier {
+          let shift = shifts[Int(entries[index].level)]
+          let last = (firstPage + pageCount - 1) >> shift
+          if entries[index].page >= firstPage >> shift, entries[index].page <= last {
+            entries[index] = Entry()
+          }
         }
       } else {
-        for offset in 0..<pageCount {
-          let index = slot(identifier, firstPage + offset)
-          if entries[index].valid, entries[index].identifier == identifier,
-            entries[index].page == firstPage + offset
-          {
-            entries[index] = Entry()
+        for level in shifts.indices {
+          let shift = shifts[level]
+          for page in (firstPage >> shift)...((firstPage + pageCount - 1) >> shift) {
+            let index = slot(identifier, page, level: level)
+            if entries[index].valid, entries[index].identifier == identifier,
+              Int(entries[index].level) == level, entries[index].page == page
+            {
+              entries[index] = Entry()
+            }
           }
         }
       }
@@ -158,26 +425,47 @@ public final class HostedTranslationUnit: @unchecked Sendable {
   }
   private let processors: [Processor]
 
+  /// The most large-page sizes a unit can have.
+  public static let maximumLargePageSizes = 3
+
   /// `cacheEntries` is the size of each CPU's translation cache, a power
-  /// of two. Nil for a size the unit cannot have.
+  /// of two. `largePageOrders` are the unit's large-page sizes, in pages
+  /// as a power of two, strictly ascending, each inside the user address
+  /// range (`largePageOrders(forPageBytes:)` gives an architecture's).
+  /// Nil for a size the unit cannot have.
   public init?(
     machine: HostedMachine, identifierBits: Int = 16, cacheEntries: Int = 256,
-    broadcast: Bool = true
+    broadcast: Bool = true, largePageOrders: [Int] = []
   ) {
+    let pageBytes = hostPageBytes()
+    let pageShift = pageBytes.trailingZeroBitCount
     guard
       identifierBits >= 1, identifierBits <= 16, cacheEntries > 0, cacheEntries <= 1 << 16,
-      cacheEntries & (cacheEntries - 1) == 0
+      cacheEntries & (cacheEntries - 1) == 0,
+      largePageOrders.count <= Self.maximumLargePageSizes
     else { return nil }
+    var previous = 0
+    for order in largePageOrders {
+      guard order > previous, order + pageShift < 47 else { return nil }
+      previous = order
+    }
     self.machine = machine
-    pageBytes = hostPageBytes()
-    pageShift = UInt64(pageBytes.trailingZeroBitCount)
+    self.pageBytes = pageBytes
+    self.pageShift = UInt64(pageShift)
+    self.largePageOrders = largePageOrders
+    let shifts = [0] + largePageOrders.map { UInt64($0) }
+    self.shifts = shifts
     identifierCount = 1 << identifierBits
     hasBroadcast = broadcast
-    processors = (0..<machine.cpuCount).map { _ in Processor(entryCount: cacheEntries) }
+    processors = (0..<machine.cpuCount).map { _ in
+      Processor(entryCount: cacheEntries, shifts: shifts)
+    }
   }
 
-  /// A new, empty set of page tables.
-  public func makeTable() -> HostedTranslationTable { HostedTranslationTable(pageBytes: pageBytes) }
+  /// A new, empty set of page tables, with the unit's large-page sizes.
+  public func makeTable() -> HostedTranslationTable {
+    HostedTranslationTable(pageBytes: pageBytes, largePageOrders: largePageOrders)
+  }
 
   private func current() -> Processor? {
     guard let cpu = machine.currentCPU else { return nil }
@@ -272,26 +560,41 @@ public final class HostedTranslationUnit: @unchecked Sendable {
   // MARK: Access
 
   /// Under the processor's lock. A cached translation without the access
-  /// asked for is walked again.
+  /// asked for is walked again. The cache is probed once for each size
+  /// the unit has; translations of two sizes for the page are a conflict,
+  /// which refuses the access.
   private func translate(
     _ processor: Processor, page: UInt64, need: HostedUserAccess
   ) -> UInt? {
-    let slot = processor.slot(processor.identifier, page)
-    let entry = processor.entries[slot]
-    if entry.valid, entry.identifier == processor.identifier, entry.page == page,
-      entry.translation.access.contains(need)
-    {
+    var cached: Entry?
+    for level in shifts.indices {
+      let key = page >> shifts[level]
+      let entry = processor.entries[processor.slot(processor.identifier, key, level: level)]
+      if entry.valid, entry.identifier == processor.identifier, Int(entry.level) == level,
+        entry.page == key
+      {
+        if cached != nil {
+          processor.conflicts &+= 1
+          return nil
+        }
+        cached = entry
+      }
+    }
+    if let cached, cached.translation.access.contains(need) {
       processor.hits &+= 1
-      return entry.translation.host
+      let shift = shifts[Int(cached.level)]
+      return cached.translation.host + UInt(page - (cached.page << shift)) * UInt(pageBytes)
     }
     processor.misses &+= 1
-    guard let table = processor.table, let walked = table.walk(page),
-      walked.access.contains(need)
+    guard let table = processor.table, let walked = table.walkEntry(page),
+      walked.translation.access.contains(need)
     else { return nil }
-    processor.entries[slot] = Entry(
-      valid: true, identifier: processor.identifier, page: page, translation: walked,
-      table: table)
-    return walked.host
+    processor.entries[processor.slot(processor.identifier, walked.index, level: walked.level)] =
+      Entry(
+        valid: true, identifier: processor.identifier, level: UInt8(walked.level),
+        page: walked.index, translation: walked.translation, table: table)
+    let shift = shifts[walked.level]
+    return walked.translation.host + UInt(page - (walked.index << shift)) * UInt(pageBytes)
   }
 
   private func transfer(
@@ -351,8 +654,16 @@ public final class HostedTranslationUnit: @unchecked Sendable {
     return processor.lock.withLock { (processor.hits, processor.misses) }
   }
 
+  /// How many accesses a CPU has refused because it had cached two
+  /// translations of the address, of different sizes.
+  public func translationConflictCount(cpu: Int) -> UInt64? {
+    guard cpu >= 0, cpu < processors.count else { return nil }
+    return processors[cpu].lock.withLock { processors[cpu].conflicts }
+  }
+
   /// How many translations a CPU has cached that the table they were read
-  /// from no longer holds. While any CPU has one, the page it names can
+  /// from no longer holds, as an entry of that size: a large page that
+  /// has been split counts, whatever the pages it became map. While any CPU has one, the page it names can
   /// still be reached and must not be reused. This reads the whole cache:
   /// it is for a test to assert on, not something a kernel calls.
   public func staleTranslationCount(cpu: Int) -> Int? {
@@ -361,7 +672,7 @@ public final class HostedTranslationUnit: @unchecked Sendable {
     return processor.lock.withLock {
       var count = 0
       for entry in processor.entries where entry.valid {
-        let now = entry.table?.walk(entry.page)
+        let now = entry.table?.entry(level: Int(entry.level), index: entry.page)
         if now?.host != entry.translation.host || now?.access != entry.translation.access {
           count += 1
         }
