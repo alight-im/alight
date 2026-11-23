@@ -3524,6 +3524,39 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - The class slack of rule 1 (open question 19) is unchanged: the
     context passes the caller's slack word.
 
+- §17.1 at 4470 (TS-126 to TS-129; `TarwinTimeHostedTests` run here, 16
+  tests passed, and `CounterExchangeTests`, 7 passed; the kernel profile
+  of `tarwin-time` holds on the three targets). The hosted machine's
+  time hardware of AH-044 now has a user, the nested package
+  `tarwin-time/hosted` (`TarwinTimeHosted`):
+  - "calibrated at boot against the firmware-reported frequency and,
+    where available, a second reference":
+    `HostedMachine.bootCounterFrequency`
+    (`tarwin-time/hosted/Sources/TarwinTimeHosted/BootCalibration.swift:56`)
+    runs `BootCounterRate` against the machine's wrapping reference
+    through `ReferenceCounter`
+    (`tarwin-time/Sources/TarwinTime/ReferenceCounter.swift`), accepts
+    the reported frequency alone where there is no reference, and
+    refuses a machine whose report is absent or contradicted.
+  - One `Monotonic` on every CPU: `CounterExchange`
+    (`tarwin-time/Sources/TarwinTime/CounterExchange.swift`), run
+    between two hosted CPUs by `HostedTimekeeper.checkPeerCounter`
+    (`hosted/Sources/TarwinTimeHosted/Timekeeper.swift`), finds a CPU
+    whose counter is skewed.
+  - `Monotonic` "not advancing during system sleep", `Boot` "including
+    sleep": `HostedTimekeeper.sleep` publishes the suspend and the
+    resume around a park and is tested over the machine's wake alarm.
+  - UTC "set only by the time service through the `Clock` resource":
+    the timekeeper starts with no UTC and reads no real-time clock
+    (TS-127); a test plays the time service with the reset domain's
+    real-time clock.
+  **Gaps that remain:** `HostedTimekeeper` is constructed by the tests
+  only. The hosted kernel (`tessera/build/tarwin-hosted`) still starts
+  its own `SystemClocks` uncalibrated, the suspend platform of
+  `tarwin-power` (`HostedSuspendPlatform.parkBootCPU`) does not call
+  `sleep`, and no system call carries the time service's `Clock`
+  operations (open question 20). The native kernel calibrates nothing.
+
 ### §18 Interrupts, exceptions and traps — Partial
 
 - §18.1: pseudo-NMI plan
