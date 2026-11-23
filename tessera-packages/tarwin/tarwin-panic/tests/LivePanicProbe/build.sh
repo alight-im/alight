@@ -28,13 +28,16 @@ object KCore -emit-module -emit-module-path "$out/KCore.swiftmodule" \
   "$kcore"/Sources/KCore/*.swift
 object TarwinPanic -I "$out" -emit-module -emit-module-path "$out/TarwinPanic.swiftmodule" \
   "$root"/Sources/TarwinPanic/*.swift
-# The section 28.4 record writer, its validator and boot-time collection.
-# These files of the trace package import nothing; the rest of it (rings
-# shared with user space, system calls) is not part of a panic.
+# The section 28.4 record writer, its validator and boot-time collection,
+# and what a record's tails are read from: the kernel log, the per-CPU trace
+# rings and their events. These files of the trace package import no other
+# package; the rest of it (object authority, system calls) is not part of a
+# panic.
 object TarwinTrace -emit-module -emit-module-path "$out/TarwinTrace.swiftmodule" \
   "$trace/Panic.swift" "$trace/PanicCapture.swift" "$trace/Recovery.swift" \
-  "$trace/Diagnostics.swift" "$trace/KernelLog.swift" "$trace/Rings.swift" \
-  "$trace/CrashReport.swift"
+  "$trace/Diagnostics.swift" "$trace/DiagnosticReport.swift" "$trace/KernelLog.swift" \
+  "$trace/LogMemory.swift" "$trace/Rings.swift" "$trace/RingMemory.swift" \
+  "$trace/KernelEvents.swift" "$trace/PanicTails.swift" "$trace/CrashReport.swift"
 object TarwinPanicEntry -I "$out" -emit-module \
   -emit-module-path "$out/TarwinPanicEntry.swiftmodule" "$root"/Sources/TarwinPanicEntry/*.swift
 # The kernel's stack guard and `__stack_chk_fail` (tarwin-security), which

@@ -42,13 +42,16 @@ runtime and checks its call to `tarwin_stack_check_failed` resolves.
 
 ## On a running machine
 
-`tests/LivePanicProbe/run.sh` boots this package, `kcore`, the section
-28.4 record writer of `tarwin-trace` and the stack protector's runtime of
-`tarwin-security` as Embedded Swift on QEMU's four-CPU `sbsa-ref` machine
+`tests/LivePanicProbe/run.sh` boots this package, `kcore`, the kernel
+log, per-CPU trace rings and section 28.4 record writer of `tarwin-trace`
+and the stack protector's runtime of `tarwin-security` as Embedded Swift on QEMU's four-CPU `sbsa-ref` machine
 (GICv3, generic timer, Arm generic watchdog), with the section 30.2
 intervals and the train's watchdog policy. Every panic goes through the
 `TarwinPanicEntry` entries, with the probe defining the
-`tarwin_panic_platform_*` symbols. Five boots:
+`tarwin_panic_platform_*` symbols. Each CPU's scheduling passes and timer
+interrupts are trace events on its ring, CPU 0's loop is the service that
+drains the log and the rings, and a panic's record takes its log and trace
+tails from them (decision PN-038). Five boots:
 
 1. 60 s of scheduling: the watchdog is serviced and nothing fires. Then one
    CPU stops taking interrupts; its neighbour's timer interrupt finds the
@@ -56,10 +59,14 @@ intervals and the train's watchdog policy. Every panic goes through the
    stalled CPU only on the pseudo-NMI. The record is written and the
    machine is reset.
 2. The record is validated in the RAM that survived the reset: the cause,
-   how each CPU was stopped, its registers and its backtrace. It is
-   collected. Then one CPU stops scheduling but takes interrupts: its own
+   how each CPU was stopped, its registers and its backtrace; the log tail
+   (the boot's entry, the panic's diagnostic report, then the cause); and
+   the trace tail, in which every CPU's events run backwards in time from
+   the panic and the stalled CPU's end a hard-lockup interval before the
+   others'. It is collected. Then one CPU stops scheduling but takes interrupts: its own
    timer interrupt finds the soft lockup at 10 s.
-3. That record is checked. Then one CPU writes eight bytes past a buffer
+3. That record is checked; in its trace tail the CPU that stopped
+   scheduling shows interrupts alone. Then one CPU writes eight bytes past a buffer
    in a frame compiled with the stack protector: `__stack_chk_fail` calls
    `tarwin_stack_check_failed`, which panics with `TARWIN-P0003` from
    running code rather than from an interrupt.

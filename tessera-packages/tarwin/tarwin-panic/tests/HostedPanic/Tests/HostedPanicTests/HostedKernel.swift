@@ -53,7 +53,9 @@ final class HostedKernel: @unchecked Sendable {
   private var masked: [Bool]
   private var quit = false
   private var dispatches: UInt64 = 0
-  private var logTail = [UInt8](repeating: 0, count: PanicCauseEncoding.byteCount)
+  /// The record's log tail: the cause as one kernel log record. This
+  /// machine keeps no log ring, so the record is the whole tail.
+  private var logTail = [UInt8](repeating: 0, count: Int(KernelLogWireLayout.recordBytes))
   private var services: [UInt64] = []
   private var results: [(cpu: UInt32, outcome: PanicOutcome)] = []
   private var backtraces: [UInt32: [UInt64]] = [:]
@@ -313,8 +315,15 @@ final class HostedKernel: @unchecked Sendable {
     }
 
     mutating func publish(_ cause: PanicCause, time: UInt64) {
+      var encoded = [UInt8](repeating: 0, count: PanicCauseEncoding.byteCount)
+      PanicCauseEncoding.encode(cause, time: time) { encoded[$0] = $1 }
+      guard var writer = KernelLogProducer(capacity: 64) else { return }
       kernel.lock.withLock {
-        PanicCauseEncoding.encode(cause, time: time) { kernel.logTail[$0] = $1 }
+        _ = writer.recordBytes(
+          .panic, .fault, filter: KernelLogFilter(defaultLevel: .trace),
+          monotonic: { time }, length: UInt64(encoded.count), readByte: { encoded[Int($0)] },
+          tail: { 0 }, writeByte: { _, index, value in kernel.logTail[Int(index)] = value },
+          publish: { _ in })
       }
     }
 
@@ -352,7 +361,7 @@ final class HostedKernel: @unchecked Sendable {
     func frame(cpu: UInt32, index: UInt16) -> UInt64 {
       kernel.area.pointee.frame(cpu: cpu, index: UInt32(index))
     }
-    var logBytes: UInt64 { UInt64(PanicCauseEncoding.byteCount) }
+    var logBytes: UInt64 { KernelLogWireLayout.recordBytes }
     var traceBytes: UInt64 { 0 }
     func logByte(_ offset: UInt64) -> UInt8 { kernel.lock.withLock { kernel.logTail[Int(offset)] } }
     func traceByte(_ offset: UInt64) -> UInt8 { 0 }
@@ -394,10 +403,14 @@ struct LeftRecord {
     return nil
   }
 
-  /// The cause the record's log tail starts with.
+  /// The cause the record's log tail ends with: its newest log entry.
   var cause: PanicCause? {
-    guard let log = section(3, 0), log.count >= PanicCauseEncoding.byteCount else { return nil }
-    return PanicCauseEncoding.decode(byteCount: PanicCauseEncoding.byteCount) { log[$0] }?.cause
+    guard let log = section(3, 0),
+      let last = panicLogTailEntry(
+        length: UInt64(log.count), fromNewest: 0, byte: { log[Int($0)] }),
+      last.category == .panic
+    else { return nil }
+    return PanicCauseEncoding.decode(byteCount: Int(last.length)) { last.bytes[$0] }?.cause
   }
 
   /// How a CPU was stopped, and the register words it saved.
