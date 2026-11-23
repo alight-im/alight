@@ -34,6 +34,11 @@ tarwin-syscall/providers/Sources/TarwinObjectCalls
 tarwin-syscall/providers/Sources/TarwinSyncCalls
 tarwin-syscall/providers/Sources/TarwinKernelCalls
 tarwin-syscall/providers/Sources/TarwinCallKernel
+tarwin-sched/Sources/TarwinSched
+tarwin-ipc/Sources/TarwinIPCChannels
+tarwin-syscall/channel-calls/Sources/TarwinChannelCalls
+tarwin-ipc/Sources/TarwinIPCObservers
+tarwin-ipc/kernel/Sources/TarwinIPCKernel
 "
 
 "${HOST_SWIFTC:-$swiftc}" -parse-as-library "$native/variants/GateVariants.swift" \
