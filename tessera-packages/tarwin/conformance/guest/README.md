@@ -87,8 +87,8 @@ switch, the kernel's vector page and the client's routines. Set
 `TARWIN_GUEST_ARCHS` to run a plan on some machines only
 (`check-gpu-guest.sh` runs this key with `TARWIN_GUEST_ARCHS=aarch64`).
 
-NUMA nodes, default threads per process and mappings per process have no case
-yet: no kernel package holds a mechanism that enforces them.
+NUMA nodes and mappings per process have no case yet: no kernel package holds
+a mechanism that enforces them.
 
 The Objects and IPC cases run the kernel's object and IPC packages on the
 machine:
