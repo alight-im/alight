@@ -24,6 +24,38 @@ final class Board: @unchecked Sendable {
   /// A step named here ("dma-7") does not finish.
   var stuck: Set<String> = []
 
+  /// One register mapping in a process: what `mapRegisters` made.
+  struct Mapping: Equatable {
+    var group: UInt64, epoch: UInt64, process: UInt64
+    var base: UInt64, bytes: UInt64, frameBuffer: Bool, address: UInt64
+  }
+  /// The register mappings that exist. Revoking a group's maps removes
+  /// them, as an address space does.
+  var mappings: [Mapping] = []
+  var mapCalls = 0
+  /// The next `mapRegisters` answers this instead of mapping.
+  var mapRefusal: MmioMapOutcome? = nil
+  private var nextAddress: UInt64 = 0x7000_0000
+
+  func map(lease: GroupLease, process: UInt64, base: UInt64, bytes: UInt64, cache: DeviceCache)
+    -> MmioMapOutcome
+  {
+    note {
+      $0.mapCalls += 1
+      if let refusal = $0.mapRefusal {
+        $0.mapRefusal = nil
+        return refusal
+      }
+      let address = $0.nextAddress
+      $0.nextAddress += bytes + 4096
+      $0.mappings.append(
+        Mapping(
+          group: lease.group, epoch: lease.epoch, process: process, base: base, bytes: bytes,
+          frameBuffer: cache == .frameBuffer, address: address))
+      return .mapped(address)
+    }
+  }
+
   func note<R>(_ body: (Board) -> R) -> R {
     lock.lock()
     defer { lock.unlock() }
@@ -107,16 +139,22 @@ struct BoardControl: DevicePowerHardware, DeviceResetHardware {
 struct BoardTeardown: GroupTeardown {
   let board: Board
   mutating func maskInterrupts(group: UInt64) -> Bool { board.step("mask-\(group)") }
-  mutating func revokeMaps(group: UInt64) -> Bool { board.step("maps-\(group)") }
+  mutating func revokeMaps(group: UInt64) -> Bool {
+    guard board.step("maps-\(group)") else { return false }
+    board.note { $0.mappings.removeAll { $0.group == group } }
+    return true
+  }
   mutating func retireDma(group: UInt64) -> Bool { board.step("dma-\(group)") }
   mutating func reset(group: UInt64) -> Bool { board.step("reset-\(group)") }
 }
 
 /// One PCI function with its own IOMMU group (`group` nil: none), reporting
 /// D0 and D3hot.
-func function(_ id: UInt16, group: UInt64?, powerStates: UInt8 = 0b1001) -> HardwareDevice {
+func function(
+  _ id: UInt16, group: UInt64?, powerStates: UInt8 = 0b1001, mmio: [MmioAperture] = []
+) -> HardwareDevice {
   HardwareDevice(
     location: .pci(segment: 0, requester: id), parent: nil,
     stable: StableDeviceID(high: 1, low: UInt64(id)), identity: UInt64(id), deviceClass: 0,
-    group: group, mmio: [], wiredInterrupts: 1, powerStates: powerStates, wakeCapable: false)
+    group: group, mmio: mmio, wiredInterrupts: 1, powerStates: powerStates, wakeCapable: false)
 }

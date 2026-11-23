@@ -2694,11 +2694,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and `reset` run from a handle name to the composition's hardware, and
   closing the handle or the driver's death revokes the group in the
   mandatory order (`kernel/Tests/TarwinDeviceKernelTests/DeviceSpaceTests.swift`).
-  Still open: `MmioCallContext`, `InterruptsCallContext`,
+  Narrowed by DV-097: the slot object carries its `MmioRange` objects and
+  `KernelDeviceContext` conforms to `MmioCallContext`, so `mmioRanges` and
+  `MmioRange.map` run from a handle name to the composition's
+  `DeviceCallMachine.mapRegisters`
+  (`kernel/Tests/TarwinDeviceKernelTests/MmioRangeTests.swift`).
+  Still open: `InterruptsCallContext`,
   `SlotDomainCallContext`, `FirmwareCallContext`, `DmaCreateContext` and
   `DoorbellCallContext` have no kernel conformer; the hardware behind
-  `DeviceCallMachine` (`configSpace`, `controlHardware`, `teardown`,
-  `isolate`) is supplied only by the package's tests; no linked kernel
+  `DeviceCallMachine` (`configSpace`, `controlHardware`, `mapRegisters`,
+  `teardown`, `isolate`) is supplied only by the package's tests; no linked kernel
   constructs the space; and no system call creates a slot (open
   question 14).
 - §19.3: cache policies `kcore/Sources/KCore/CachePolicy.swift:7`.

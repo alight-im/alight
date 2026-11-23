@@ -201,29 +201,40 @@ unassignable. The object's storage returns to the pool after the object
 space's read epoch.
 
 `KernelDeviceContext` is the context of one thread's device calls.
-`DeviceConfigCalls`, `DevicePowerCall` and `DeviceResetCall` compose over it
-directly. `createSlot(root:node:driver:)` is the `DeviceRoot` operation that
+`DeviceConfigCalls`, `DevicePowerCall`, `DeviceResetCall` and `MmioCalls`
+compose over it directly. `createSlot(root:node:driver:)` is the `DeviceRoot` operation that
 assigns a node's group to a driver process and installs the slot handle in the
 manager's table; the slot answers only that driver process, and its handle
 cannot be duplicated. A composition supplies the hardware through
-`DeviceCallMachine` (configuration space, power and reset controls, group
-isolation and teardown), routes `CallMachine.destroy` and
-`CallMachine.lastHandleClosed` for `DeviceSlot` to the space, and calls
-`settle` and `reclaim` from its timer tick while `pendingCount` or
-`retiredCount` is nonzero. The MMIO, interrupt, DMA, domain, doorbell and
-firmware providers have no kernel context yet, no linked kernel composes the
-space, and no system call number reaches `createSlot`.
+`DeviceCallMachine` (configuration space, power and reset controls, register
+mapping, group isolation and teardown), routes `CallMachine.destroy` for
+`DeviceSlot` and `MmioRange` and `CallMachine.lastHandleClosed` for
+`DeviceSlot` to the space, and calls `settle` and `reclaim` from its timer
+tick while `pendingCount` or `retiredCount` is nonzero.
+
+A slot carries the `MmioRange` objects of its device's register regions
+(DV-097), one per enumerated aperture. `DeviceSlot.mmioRanges` installs
+handles to them in the driver's table, all or none. `MmioRange.map` maps a
+page-aligned part of one region into the calling driver through
+`DeviceCallMachine.mapRegisters`, under the device lock, so the mapping is
+either removed by the group's revocation or refused. Once the lease is
+revoked a range handle answers `DeviceLost`, and the slot's storage is not
+reused until the last such handle is closed.
+
+The interrupt, DMA, domain, doorbell and firmware providers have no kernel
+context yet, no linked kernel composes the space, and no system call number
+reaches `createSlot`.
 
 ```sh
 cd kernel
-nice -n 10 swift test -j 2 --filter 'TarwinDeviceKernelTests\.DeviceSpaceTests'
+nice -n 10 swift test -j 2 --filter 'TarwinDeviceKernelTests\.(DeviceSpaceTests|MmioRangeTests)'
 sh check-embedded.sh
 ```
 
-`DeviceSpaceBenchmarkTests` measures a configuration read through a slot and a
-slot's whole life (create, write, close with the full teardown) with 16 and
-with 4,000 other devices assigned, and requires the cost not to grow with the
-population.
+`DeviceSpaceBenchmarkTests` measures a configuration read through a slot, a
+slot's whole life (create, write, close with the full teardown), a register
+mapping and a listing of a slot's ranges, with 16 and with 4,000 other devices
+assigned, and requires the cost not to grow with the population.
 
 ## Transparent driver restart sequencing
 
