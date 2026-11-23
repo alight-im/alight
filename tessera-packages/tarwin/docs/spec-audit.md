@@ -2039,7 +2039,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   an abort's ESR, FAR and return address into address, access, origin and
   cause with `PageFault`'s raw values, and refuses the aborts that are not
   page faults; `tests/TarwinArchAarch64Tests/MemoryFaultTests.swift`.
-  Gap: no trap handler calls it, or the x64 and rv64 equivalents, and then
+  x64 and rv64 have the same since this request (AX-054, AR-063):
+  `x64MemoryFault`
+  (`tarwin-arch-x64/Sources/TarwinArchX64/MemoryFault.swift`) from the
+  #PF error code and CR2, and `rvMemoryFault`
+  (`tarwin-arch-rv64/Sources/TarwinArchRv64/MemoryFault.swift`) from
+  scause, stval and the leaf the caller's walk found, which is where rv64
+  learns whether the translation was missing or refused the access and
+  whether a store access fault is a Zicfiss rule violation; hosted tests
+  `MemoryFaultTests.swift` in each package. Neither has run on a machine.
+  Gap: no trap handler calls any of the three, and then
   `handlePageFault` or the stack diagnosis in a running kernel: the linked
   kernel has no user address space and its exception dispatch halts.
 - Re-read at 2443, clause by clause. Present in `tarwin-mm/Sources/TarwinMM`:
