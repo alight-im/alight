@@ -3128,6 +3128,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   to VM-042), with secondary x64 vCPUs started by the guest's INIT and
   startup messages (VM-042). That is the device models and the call
   contract on another kernel's hypervisor, not evidence for Tarwin's own.
+- §24.2 "Tessera guests boot through the Tarwin boot protocol", on the same
+  host backend: `tvmm/Sources/TVMMLinux/TarwinGuest.swift` enters the
+  Tarwin x64 kernel placed by tarboot's loader
+  (`tvmm/Sources/TVMMTarwin/TarwinKernel.swift`) with the handoff block,
+  memory map and ACPI root pointer of `DirectBootInstall.swift` (VM-045).
+  Run with the composed kernel of `tessera/build/tarwin-kernel`
+  (`tvmm/tests/TVMMTests/TarwinGuest.swift`): the kernel admits the handoff
+  and crosses to its virtual base (the `virtual` stage), then halts itself
+  at the first check of `bootstrapAtVirtualBase`, at the same return
+  address as under QEMU with KVM on the same host with
+  `tarwin-image-stage`. The cause is not found; the `memory` stage is
+  unobserved on tvmm. tvmm verifies neither the image signature nor the
+  boot set on this path.
 - Read at 2456, §24.2 and §24.3 by element: ballooning and free-page
   reporting `tvmm/Sources/TVMM/Balloon.swift:23`, `:71`; topology
   `CpuTopology.swift`; PCIe bridge and MSI-X `PCIBridge.swift`, `MSIX.swift`;

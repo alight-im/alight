@@ -62,10 +62,13 @@ public struct TvmmX64BootEnvironment {
 
   /// Compose the environment inside `tables`, identity-mapping `identity`
   /// and the table extent itself. Nil when an extent is malformed or the
-  /// tables do not fit; nothing is produced in that case.
-  public static func compose(tables: GuestAperture, identity: [GuestAperture])
-    -> TvmmX64BootEnvironment?
-  {
+  /// tables do not fit; nothing is produced in that case. With
+  /// `vectorState` the processor is entered as UEFI firmware leaves it for
+  /// an image it starts: SSE usable (CR4.OSFXSR and OSXMMEXCPT), which the
+  /// Tarwin kernel's first instructions rely on as they do after tarboot.
+  public static func compose(
+    tables: GuestAperture, identity: [GuestAperture], vectorState: Bool = false
+  ) -> TvmmX64BootEnvironment? {
     // The descriptor-table page and the root table are always needed.
     guard machineApertureValid(tables), tables.length >= 2 * page,
       let ranges = merged(identity + [tables])
@@ -133,7 +136,7 @@ public struct TvmmX64BootEnvironment {
     var words = [UInt64](repeating: 0, count: TvmmX64SystemState.wordCount)
     words[0] = 1 << 31 | 1 << 16 | 1 << 5 | 1 << 4 | 1 << 1 | 1  // PG WP NE ET MP PE
     words[1] = tables.base + page
-    words[2] = 1 << 5  // PAE
+    words[2] = 1 << 5 | (vectorState ? 1 << 9 | 1 << 10 : 0)  // PAE; OSFXSR, OSXMMEXCPT
     words[3] = 1 << 8 | 1 << 10  // LME, LMA
     words[4] = tables.base
     words[5] = 3 * 8 - 1
