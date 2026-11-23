@@ -431,7 +431,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   packages).
 - Gaps: §7.4: no kernel path creates a `SealedCodeObject` or assigns the
   role yet; the hosted loader still carries its own sealed-code model
-  (`tarwin-loader/hosted/TarwinLoaderHosted/Sources/TarwinLoaderHosted/Loader.swift:34`).
+  (`HostedImageCache.entry` in
+  `tarwin-loader/hosted/TarwinLoaderHosted/Sources/TarwinLoaderHosted/Loader.swift`),
+  though with `HostedImageLoader(space:cache:codeSigning:)` the bytes it
+  seals are the ones protected page-in prepared (LD-124).
   §7.6 ("The direct
   map, the allocator's regions and the per-CPU areas are randomized
   separately at startup"; also §13.14): the linked kernel draws four
@@ -2251,10 +2254,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   once, and check that the host refuses a write to the pages outside the
   gate. Page-in of signed code runs against those records in
   `tarwin-loader/hosted/TarwinLoaderProtected` (`HostedProtectedData.pageIn`,
-  LD-123), tested from four CPUs with one handed a modified page. Not yet
-  composed: the hosted kernel (`tessera/build/tarwin-hosted`) does not
-  construct it, and `HostedImageLoader` maps whole verified segments
-  without it.
+  LD-123), tested from four CPUs with one handed a modified page.
+  `HostedImageLoader(space:cache:codeSigning:)` (LD-124) names every image
+  it loads in those records, maps only executable bytes that page-in
+  prepared, and unloads the instance when the last loader holding it is
+  closed (`ProtectedLoadTests`, `ProtectedLoadBenchmarks`). It pages an
+  image's code in once, when the instance is made, since the hosted loader
+  maps eagerly and keeps the pages resident. Not yet composed: the hosted
+  kernel (`tessera/build/tarwin-hosted`) does not construct the protected
+  data and still uses `HostedImageLoader(space:cache:)`, which maps
+  verified segments without it.
 - §25.3: page-in verification
   `tarwin-loader/Sources/TarwinLoader/NativeCodeFaultState.swift:23`;
   revocation `tarwin-security/Sources/TarwinSecurity/Revocation.swift:1`.

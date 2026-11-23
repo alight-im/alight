@@ -26,6 +26,11 @@ public struct HostedRelocation {
 
 public struct HostedVerifiedImage {
   let identity: SHA256.Digest
+  /// The copied ELF snapshot code pages are paged in from, and what was
+  /// kept of it when it was authorized to verify them; nil when its build
+  /// identifier is not the digest of its bytes.
+  var file: Data
+  let codePages: HostedCodePages?
   let segments: [HostedSegment]
   let span: UInt64
   let alignment: UInt64
@@ -49,12 +54,12 @@ public struct HostedVerifiedImage {
         requiresEntry: requiresEntry), let train = layout.notes.train
       else { throw HostedImageError.invalidImage }
       try authorize(bytes, layout)
-      return try Self(file: bytes, layout: layout, trainRange: train)
+      return try Self(snapshot: snapshot, file: bytes, layout: layout, trainRange: train)
     }
   }
 
   private init(
-    file: UnsafeRawBufferPointer, layout: InspectedImage, trainRange: Range<Int>
+    snapshot: Data, file: UnsafeRawBufferPointer, layout: InspectedImage, trainRange: Range<Int>
   ) throws {
     func word<T: FixedWidthInteger>(_ at: Int, _: T.Type) -> T {
       T(littleEndian: file.loadUnaligned(fromByteOffset: at, as: T.self))
@@ -122,7 +127,9 @@ public struct HostedVerifiedImage {
     self.records = layout.loaderRecords.map { Data(file[$0]) }
     self.trapRVAs = try hostedTrapRVAs(file: file, layout: layout, segments: segments)
     self.train = Data(file[trainRange])
-    self.identity = SHA256.hash(data: Data(file))
+    self.identity = SHA256.hash(data: snapshot)
+    self.file = snapshot
+    self.codePages = HostedCodePages(file: file, layout: layout)
     self.threadLocalImage = tls
     self.threadLocalSize = tlsSize
     self.threadLocalAlignment = tlsAlignment
