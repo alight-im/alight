@@ -1,0 +1,81 @@
+#!/bin/bash
+# Build the composed Tarwin kernel image for one architecture with the tree's
+# own composition (`tessera/build/tarwin-kernel/build-kernel.sh`):
+#
+#   compose-kernel.sh <aarch64|x64|rv64> <output directory> <tool build directory>
+#
+# Leaves `tarwin-kernel-<arch>.img` (unsigned kernel image) and `.elf` in the
+# output directory and prints one word:
+#
+#   complete            every kernel package is linked in
+#   partial-kernel      the image links only without the packages listed in
+#                       `tarwin-kernel-<arch>.excluded`, which do not compile
+#                       in the kernel profile
+#   kernel-unbuildable  no image; the reason is in `compose-<arch>.log`
+#
+# Objects are kept in the output directory and reused while their sources are
+# unchanged. Needs the toolchain of `toolchain.sh`.
+set -euo pipefail
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+packages=$(CDPATH= cd -- "$here/../../.." && pwd)
+usage="usage: compose-kernel.sh <aarch64|x64|rv64> <output directory> <tool build directory>"
+arch=${1:?$usage}
+output=${2:?$usage}
+tools=${3:?$usage}
+. "$here/toolchain.sh"
+mkdir -p "$output" "$tools"
+
+run swift build -j 2 -c release --package-path "$packages/tarwin/tarwin-image" \
+    --scratch-path "$tools/tarwin-image" --product tarwin-image-link >&2
+linker=$(run swift build -j 2 -c release --package-path "$packages/tarwin/tarwin-image" \
+    --scratch-path "$tools/tarwin-image" --show-bin-path)/tarwin-image-link
+
+# One composition, allowed to leave out what does not compile: the list of
+# what it left out says whether the image is complete. (A package that fails
+# is recompiled, with every package after it, by each composition, so asking
+# first for a complete image would cost that twice.)
+compose() {
+    rm -f "$output/tarwin-kernel-$arch.img" "$output/tarwin-kernel-$arch.excluded"
+    PATH=$bin:$PATH SWIFTC=$swiftc TARWIN_IMAGE_LINK=$linker TARWIN_KERNEL_PARTIAL=1 \
+        sh "$packages/tessera/build/tarwin-kernel/build-kernel.sh" "$arch" "$output" \
+        >"$output/compose-$arch.log" 2>&1 && [[ -s $output/tarwin-kernel-$arch.img ]]
+}
+
+# The modules the composition left out whose compile ended without a
+# diagnostic or in a compiler crash: the compiler failing (a signal, a source
+# file that could not be read), not a package that does not compile in the
+# kernel profile. The composition remembers a failed module until its sources
+# change, so each one's remembered failure is forgotten here.
+unreliable() {
+    local module log
+    [[ -s $output/tarwin-kernel-$arch.excluded ]] || return 0
+    while read -r module; do
+        log=$output/obj-$arch/$module.log
+        if ! grep -aq 'error:' "$log" 2>/dev/null \
+            || grep -aq 'Program crashed\|Stack dump:\|error reading input file' "$log"; then
+            rm -f "$output/obj-$arch/$module.failed"
+            echo "$module"
+        fi
+    done <"$output/tarwin-kernel-$arch.excluded"
+}
+
+built=0
+compose && built=1
+crashed=$(unreliable)
+if [[ -n $crashed ]]; then
+    echo "compose-kernel.sh: the compiler failed on" $crashed "without refusing the source; composing again" >&2
+    built=0
+    compose && built=1
+    crashed=$(unreliable)
+    if [[ -n $crashed ]]; then
+        echo "compose-kernel.sh: the compiler fails on" $crashed "(see $output/obj-$arch); no verdict on the composition" >&2
+        exit 2
+    fi
+fi
+if [[ $built == 1 ]]; then
+    if [[ -s $output/tarwin-kernel-$arch.excluded ]]; then echo partial-kernel; else echo complete; fi
+else
+    rm -f "$output/tarwin-kernel-$arch.img"
+    echo kernel-unbuildable
+fi
