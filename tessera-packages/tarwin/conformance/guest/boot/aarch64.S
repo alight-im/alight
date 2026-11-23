@@ -395,3 +395,49 @@ guest_world_client:
     b       .
     nop
     .balign 0x4000
+
+    // Storage-form pointer signing for the loader's authenticated
+    // relocations: PACIA and AUTIA under an instruction key A installed here.
+    // The key is enabled only around the one instruction, so the rest of the
+    // image runs as it was compiled. x0 is the pointer, x1 the modifier.
+    .arch_extension pauth
+    .section .text.pointer_keys, "ax"
+    .macro  guest_instruction_key_on
+    ldr     x9, =0x0f1e2d3c4b5a6978
+    msr     apiakeylo_el1, x9
+    ldr     x9, =0x8796a5b4c3d2e1f0
+    msr     apiakeyhi_el1, x9
+    mrs     x10, sctlr_el2
+    orr     x9, x10, #(1 << 31)     // EnIA
+    msr     sctlr_el2, x9
+    isb
+    .endm
+    .macro  guest_instruction_key_off
+    msr     sctlr_el2, x10
+    isb
+    .endm
+    .global guest_pointer_sign
+guest_pointer_sign:
+    guest_instruction_key_on
+    pacia   x0, x1
+    guest_instruction_key_off
+    ret
+    .global guest_pointer_authenticate
+guest_pointer_authenticate:
+    guest_instruction_key_on
+    autia   x0, x1
+    guest_instruction_key_off
+    ret
+    // Whether the processor implements address authentication at all
+    // (ID_AA64ISAR1_EL1 APA or API, or ID_AA64ISAR2_EL1 APA3).
+    .global guest_pointer_keys_present
+guest_pointer_keys_present:
+    mrs     x9, id_aa64isar1_el1
+    ubfx    x0, x9, #4, #8
+    mrs     x9, S3_0_C0_C6_2        // ID_AA64ISAR2_EL1
+    ubfx    x9, x9, #12, #4
+    orr     x0, x0, x9
+    cmp     x0, #0
+    cset    x0, ne
+    ret
+    .ltorg

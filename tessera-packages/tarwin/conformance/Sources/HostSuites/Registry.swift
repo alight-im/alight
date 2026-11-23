@@ -370,6 +370,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "drivers.virtio", suite: "devices", package: "drivers/virtio",
     filter: "VirtioGuestTests", relatedCases: deviceCases + networkCases + storageCases),
   HostSuiteEntry(
+    "drivers.ps2", suite: "devices", package: "drivers/ps2", filter: "PS2InputTests",
+    relatedCases: ["device.interrupts"]),
+  HostSuiteEntry(
     "drivers.nvme", suite: "storage", package: "drivers/nvme",
     filter: "NVMeDriverTests", relatedCases: storageCases),
   HostSuiteEntry(
@@ -441,6 +444,13 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     "probes.compiler", suite: "probes", package: "tarwin-probe/compiler",
     filter: "ProbeAnalysisTests", relatedCases: probeCases),
+  HostSuiteEntry(
+    "probes.frontend", suite: "probes", package: "tarwin-probe/compiler",
+    filter: "ProbeFrontendTests",
+    relatedCases: ["probes.verifier-positive", "probes.verifier-negative"]),
+  HostSuiteEntry(
+    "probes.link", suite: "probes", package: "tarwin-probe/compiler",
+    filter: "ProbeLinkTests", relatedCases: ["probes.signed-native", "probes.helper-isolation"]),
   HostSuiteEntry(
     "trace.core", suite: "probes", package: "tarwin-trace", filter: "TarwinTraceTests",
     relatedCases: traceCases),
@@ -519,6 +529,58 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "fuzz.hypervisor", suite: "hypervisor", package: "conformance/fuzz",
     filter: "HypervisorFuzzTests", relatedCases: hypervisorCases),
   HostSuiteEntry(
+    "fuzz.hardening", suite: "security", package: "conformance/fuzz",
+    filter: "HardeningFuzzTests",
+    relatedCases: ["security.gated-writer", "security.code-pointer-integrity"]),
+  HostSuiteEntry(
+    "fuzz.panic", suite: "probes", package: "conformance/fuzz", filter: "PanicFuzzTests",
+    relatedCases: ["trace.panic-warm-reset", "trace.crash-report"]),
+  HostSuiteEntry(
+    "fuzz.probe", suite: "probes", package: "conformance/fuzz", filter: "ProbeFuzzTests",
+    relatedCases: ["probes.signed-native", "probes.helper-isolation", "probes.maps-and-rings"]),
+  HostSuiteEntry(
+    "fuzz.probe-verifier", suite: "probes", package: "conformance/fuzz",
+    filter: "ProbeVerifierFuzzTests",
+    relatedCases: ["probes.verifier-positive", "probes.verifier-negative"]),
+  HostSuiteEntry(
+    "fuzz.boot", suite: "boot-update", package: "conformance/fuzz", filter: "BootFuzzTests",
+    relatedCases: ["boot.ab-fallback", "boot.rollback"]),
+  HostSuiteEntry(
+    "fuzz.update", suite: "boot-update", package: "conformance/fuzz", filter: "UpdateFuzzTests",
+    relatedCases: bootCases + ["loader.train-target"], additionalSuites: ["loader-signing"]),
+  HostSuiteEntry(
+    "ipc.kernel", suite: "objects-ipc", package: "tarwin-ipc/kernel",
+    filter: "TarwinIPCKernelTests", relatedCases: ipcCases),
+  HostSuiteEntry(
+    "loader.protected", suite: "loader-signing",
+    package: "tarwin-loader/hosted/TarwinLoaderProtected", filter: "TarwinLoaderProtectedTests",
+    relatedCases: ["loader.page-integrity", "loader.image-integrity"]),
+  HostSuiteEntry(
+    "trace.panic-entry", suite: "probes", package: "tarwin-panic",
+    filter: "TarwinPanicEntryTests",
+    relatedCases: ["trace.panic-warm-reset", "trace.crash-report", "trace.stop-all"]),
+  HostSuiteEntry(
+    "trace.panic-hosted", suite: "probes", package: "tarwin-panic/tests/HostedPanic",
+    filter: "HostedPanicTests", relatedCases: ["trace.panic-warm-reset", "trace.crash-report"]),
+  HostSuiteEntry(
+    "power.devices", suite: "power", package: "tarwin-power",
+    filter: "TarwinPowerDevicesTests", relatedCases: ["power.10000-cycles", "power.wake"]),
+  HostSuiteEntry(
+    "power.policy", suite: "power", package: "tarwin-power",
+    filter: "TarwinPowerPolicyTests", relatedCases: powerCases),
+  HostSuiteEntry(
+    "security.entitlement-parity", suite: "security", package: "tarwin-security",
+    filter: "EntitlementParityTests", relatedCases: ["security.capability-only"]),
+  HostSuiteEntry(
+    "security.hosted", suite: "security", package: "tarwin-security/hosted",
+    filter: "TarwinSecurityHostedTests", relatedCases: ["security.key-isolation"]),
+  HostSuiteEntry(
+    "syscall.call-kernel", suite: "system-calls", package: "tarwin-syscall/providers",
+    filter: "TarwinCallKernelTests", relatedCases: syscallCases + objectCases),
+  HostSuiteEntry(
+    "trace.observe-net", suite: "probes", package: "tarwin-trace/observe",
+    filter: "TarwinObserveNetTests", relatedCases: ["probes.hooks", "trace.per-cpu-events"]),
+  HostSuiteEntry(
     "fuzz.ring-peer", suite: "objects-ipc", package: "conformance/fuzz",
     filter: "RingPeerFuzzTests", relatedCases: ["ipc.ring", "ring.continuous-fuzz"]),
   HostSuiteEntry(
@@ -581,6 +643,27 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     relatedCases: [
       "allocator.type-isolation", "allocator.zero-tag-quarantine", "allocator.failure",
     ],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "integration.qemu-probes-guest", suite: "probes",
+    path: "conformance/check-probes-guest.sh",
+    relatedCases: ["probes.verifier-positive", "probes.verifier-negative", "probes.hooks"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "integration.qemu-loader-guest", suite: "loader-signing",
+    path: "conformance/check-loader-guest.sh", relatedCases: loaderCases,
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "integration.qemu-trace-guest", suite: "probes",
+    path: "conformance/check-trace-guest.sh",
+    relatedCases: [
+      "trace.log-filter-ring", "trace.counters-ownership", "trace.per-cpu-events",
+      "trace.user-ring", "trace.monotonic", "trace.counter-callchains",
+    ],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "integration.qemu-devices-guest", suite: "devices",
+    path: "conformance/check-devices-guest.sh", relatedCases: ["device.dma-isolation"],
     requirements: [.qemu]),
   HostSuiteEntry(
     script: "integration.qemu-memory-guest", suite: "memory",
