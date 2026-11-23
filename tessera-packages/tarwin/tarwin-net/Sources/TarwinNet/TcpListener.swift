@@ -72,6 +72,12 @@ private struct HalfOpen {
   /// reset, promotion and close release exactly the reservation created at
   /// admission, never a fallback or never-negotiated responder.
   var mpTokenReserved = false
+  /// The reserved token, kept so release never recomputes its hash.
+  var mpToken: UInt32 = 0
+  /// Position in the listener's expiry order and in the retry order of its
+  /// level: 0 while the SYN/ACK has never left, then one level per
+  /// retransmission timeout (1, 2, 4, 8, 16 s).
+  var olderExpiry = -1, newerExpiry = -1, earlierRetry = -1, laterRetry = -1, level = 0
   func response(_ capacity: Int, now: UInt64) -> [UInt8] {
     let ts = offset.map { $0 &+ UInt32(truncatingIfNeeded: now / 1_000_000) }
     return peer.reply(
@@ -81,7 +87,24 @@ private struct HalfOpen {
   }
 }
 private struct PendingJoinReset {
-  let path: TcpPath, frame: [UInt8], expires: UInt64
+  let path: TcpPath, frame: [UInt8], expires: UInt64, serial: UInt64
+}
+/// A peer's address and port, the identity of a half-open handshake on one
+/// listener; with the local address, the identity of an unsent join reset.
+private struct TcpPeerKey: Hashable {
+  let high: UInt64, low: UInt64, localHigh: UInt64, localLow: UInt64, port: UInt16
+  init(_ address: [UInt8], _ port: UInt16, local: [UInt8] = []) {
+    func words(_ bytes: [UInt8]) -> (UInt64, UInt64) {
+      var high: UInt64 = 0, low: UInt64 = 0
+      for (i, byte) in bytes.enumerated() {
+        if i < 8 { high = high << 8 | UInt64(byte) } else { low = low << 8 | UInt64(byte) }
+      }
+      return (high, low)
+    }
+    (high, low) = words(address)
+    (localHigh, localLow) = words(local)
+    self.port = port
+  }
 }
 public enum TcpListenInput: ~Copyable {
   case ignored, pending, full
@@ -108,32 +131,51 @@ public struct TcpListener: ~Copyable {
   /// True when `local` is the family unspecified address: the listener
   /// accepts a SYN for any assigned local destination of that family.
   private let wildcard: Bool
-  private var entries: [HalfOpen] = [], clock: UInt64 = 0, closed = false
-  private var joinResets: [PendingJoinReset] = []
+  private var clock: UInt64 = 0, closed = false
+  /// Half-open handshakes. Every segment finds its own through `bySender`
+  /// and nothing reads the others: they are chained by expiry (all live
+  /// equally long, so admission order is expiry order) and, per retry
+  /// level, by retry time (a level's timeout is fixed, so the order in
+  /// which entries enter it is the order in which they come due).
+  private var slots: [HalfOpen?] = [], freeSlots: [Int] = [], live = 0
+  private var bySender: [TcpPeerKey: Int] = [:]
+  private var oldest = -1, newest = -1
+  private static let retryLevels = 6
+  private var retryFirst = [Int](repeating: -1, count: TcpListener.retryLevels)
+  private var retryLast = [Int](repeating: -1, count: TcpListener.retryLevels)
+  /// Reserved MP_CAPABLE receiver tokens of the half-open handshakes.
+  private var reservedTokens: [UInt32: Int] = [:]
+  /// Join resets the transmit path refused, by tuple, and their admission
+  /// order (which is their expiry order). An order entry whose reset has
+  /// gone, or was replaced (another serial), is skipped and compacted away.
+  private var joinResets: [TcpPeerKey: PendingJoinReset] = [:]
+  private var joinResetOrder: [(key: TcpPeerKey, serial: UInt64)] = []
+  private var joinResetSerial: UInt64 = 0
   /// Token-reservation changes since the pump last drained them. Listener
   /// input mutates one value-type listener at a time; carrying the delta
   /// out lets the pump maintain its global index without scanning every
   /// listener or re-entering this one while it is being mutated.
   private var multipathTokenEvents: [(token: UInt32, delta: Int)] = []
-  public var pending: Int { entries.count + joinResets.count }
+  public var pending: Int { live + joinResets.count }
   /// The only destination port whose segments this listener takes.
   public var localPort: UInt16 { port }
   /// Tokens reserved by half-open MP_CAPABLE negotiations.
   func multipathTokens() -> Set<UInt32> {
-    Set(entries.compactMap { entry in
-      guard let responder = entry.mpResponder, responder.outcome != .fallback else { return nil }
-      return mptcpToken(responder.localKey, sha256: sha256)
-    })
+    Set(reservedTokens.keys)
   }
   /// Whether a half-open MP_CAPABLE negotiation already uses this token.
   func hasMultipathToken(_ token: UInt32) -> Bool {
-    multipathTokens().contains(token)
+    reservedTokens[token] != nil
   }
   /// The earliest instant pump() would do work: a half-open's retry or its
   /// expiry. Nil when idle or closed — mirror of TcpConnection.nextDeadline.
   public var nextDeadline: UInt64? {
     guard !closed else { return nil }
-    let deadline = entries.map { min($0.retryAt, $0.expires) }.min()
+    var deadline: UInt64? = oldest >= 0 ? slots[oldest]?.expires : nil
+    for first in retryFirst where first >= 0 {
+      guard let retryAt = slots[first]?.retryAt else { continue }
+      deadline = deadline.map { min($0, retryAt) } ?? retryAt
+    }
     guard !joinResets.isEmpty else { return deadline }
     return min(deadline ?? clock, clock)
   }
@@ -180,28 +222,113 @@ public struct TcpListener: ~Copyable {
     self.multipathKeys = multipathKeys
     self.multipathJoin = multipathJoin
     self.multipathJoinParameters = multipathJoinParameters
-    entries.reserveCapacity(backlog)
   }
   public mutating func close() {
     closed = true
-    for entry in entries { releaseMultipathToken(entry) }
-    entries.removeAll()
+    var i = oldest
+    while i >= 0, let entry = slots[i] {
+      releaseMultipathToken(entry)
+      i = entry.newerExpiry
+    }
+    slots.removeAll()
+    freeSlots.removeAll()
+    bySender.removeAll()
+    reservedTokens.removeAll()
+    live = 0
+    oldest = -1
+    newest = -1
+    for level in 0..<TcpListener.retryLevels {
+      retryFirst[level] = -1
+      retryLast[level] = -1
+    }
     joinResets.removeAll()
+    joinResetOrder.removeAll()
+  }
+
+  // MARK: Half-open storage
+
+  private mutating func linkRetry(_ i: Int, level: Int) {
+    slots[i]?.level = level
+    slots[i]?.earlierRetry = retryLast[level]
+    slots[i]?.laterRetry = -1
+    if retryLast[level] >= 0 { slots[retryLast[level]]?.laterRetry = i } else { retryFirst[level] = i }
+    retryLast[level] = i
+  }
+  private mutating func unlinkRetry(_ i: Int) {
+    guard let e = slots[i] else { return }
+    if e.earlierRetry >= 0 { slots[e.earlierRetry]?.laterRetry = e.laterRetry } else {
+      retryFirst[e.level] = e.laterRetry
+    }
+    if e.laterRetry >= 0 { slots[e.laterRetry]?.earlierRetry = e.earlierRetry } else {
+      retryLast[e.level] = e.earlierRetry
+    }
+  }
+  /// Admit a half-open handshake; the caller has checked the backlog.
+  private mutating func insert(_ entry: consuming HalfOpen) -> Int {
+    let key = TcpPeerKey(entry.path.remote, entry.path.remotePort)
+    let i: Int
+    if let free = freeSlots.popLast() {
+      i = free
+      slots[i] = entry
+    } else {
+      i = slots.count
+      slots.append(entry)
+    }
+    live += 1
+    bySender[key] = i
+    slots[i]?.olderExpiry = newest
+    slots[i]?.newerExpiry = -1
+    if newest >= 0 { slots[newest]?.newerExpiry = i } else { oldest = i }
+    newest = i
+    linkRetry(i, level: 0)
+    return i
+  }
+  /// Retire a half-open handshake and the token reservation it holds.
+  private mutating func remove(_ i: Int) {
+    guard let e = slots[i] else { return }
+    releaseMultipathToken(e)
+    unlinkRetry(i)
+    if e.olderExpiry >= 0 { slots[e.olderExpiry]?.newerExpiry = e.newerExpiry } else {
+      oldest = e.newerExpiry
+    }
+    if e.newerExpiry >= 0 { slots[e.newerExpiry]?.olderExpiry = e.olderExpiry } else {
+      newest = e.olderExpiry
+    }
+    bySender[TcpPeerKey(e.path.remote, e.path.remotePort)] = nil
+    slots[i] = nil
+    freeSlots.append(i)
+    live -= 1
+  }
+  private func joinReset(_ path: TcpPath) -> PendingJoinReset? {
+    guard !joinResets.isEmpty,
+      let reset = joinResets[TcpPeerKey(path.remote, path.remotePort, local: path.local)],
+      reset.path == path
+    else { return nil }
+    return reset
+  }
+  private mutating func dropJoinReset(_ path: TcpPath) {
+    joinResets[TcpPeerKey(path.remote, path.remotePort, local: path.local)] = nil
+    if joinResets.isEmpty { joinResetOrder.removeAll(keepingCapacity: true) }
   }
 
   /// Half-open MP_CAPABLE tokens are reservations while the negotiation is
   /// live. Fallback responders never reserve: their key was not accepted as
   /// multipath state. Events are deltas because the listener cannot touch
   /// the pump's index while the pump is mutating this listener.
-  private mutating func reserveMultipathToken(_ responder: MpResponder?) -> Bool {
-    guard let responder, responder.outcome != .fallback else { return false }
-    multipathTokenEvents.append((token: mptcpToken(responder.localKey, sha256: sha256), delta: 1))
-    return true
+  private mutating func reserveMultipathToken(_ responder: MpResponder?) -> UInt32? {
+    guard let responder, responder.outcome != .fallback else { return nil }
+    let token = mptcpToken(responder.localKey, sha256: sha256)
+    multipathTokenEvents.append((token: token, delta: 1))
+    reservedTokens[token, default: 0] += 1
+    return token
   }
 
   private mutating func releaseMultipathToken(_ entry: HalfOpen) {
-    guard entry.mpTokenReserved, let responder = entry.mpResponder else { return }
-    multipathTokenEvents.append((token: mptcpToken(responder.localKey, sha256: sha256), delta: -1))
+    guard entry.mpTokenReserved else { return }
+    multipathTokenEvents.append((token: entry.mpToken, delta: -1))
+    if let count = reservedTokens[entry.mpToken] {
+      reservedTokens[entry.mpToken] = count > 1 ? count - 1 : nil
+    }
   }
 
   /// Deltas in admission order. The pump applies them to its token index;
@@ -214,10 +341,17 @@ public struct TcpListener: ~Copyable {
   private mutating func advance(_ now: UInt64) -> Bool {
     guard !closed, now >= clock else { return false }
     clock = now
-    let expired = entries.filter { $0.expires <= now }
-    for entry in expired { releaseMultipathToken(entry) }
-    entries.removeAll { $0.expires <= now }
-    joinResets.removeAll { $0.expires <= now }
+    while oldest >= 0, let entry = slots[oldest], entry.expires <= now { remove(oldest) }
+    var passed = 0
+    while passed < joinResetOrder.count {
+      let item = joinResetOrder[passed]
+      if let reset = joinResets[item.key], reset.serial == item.serial {
+        guard reset.expires <= now else { break }
+        joinResets[item.key] = nil
+      }
+      passed += 1
+    }
+    if passed > 0 { joinResetOrder.removeFirst(passed) }
     return true
   }
   private mutating func rejectJoin(
@@ -229,16 +363,29 @@ public struct TcpListener: ~Copyable {
     let options: [UInt8] = [30, UInt8(2 + body.count)] + body
     let frame = path.encode(sequence, acknowledgment, flags, 0, options, [])
     if !emit(path, frame), pending < limit {
-      joinResets.append(PendingJoinReset(path: path, frame: frame, expires: tcpLater(now, 60_000_000_000)))
+      let key = TcpPeerKey(path.remote, path.remotePort, local: path.local)
+      joinResetSerial &+= 1
+      joinResets[key] = PendingJoinReset(
+        path: path, frame: frame, expires: tcpLater(now, 60_000_000_000), serial: joinResetSerial)
+      // Resets that left since leave their order entries behind; drop them
+      // before the order outgrows what the backlog can hold twice over.
+      if joinResetOrder.count >= 2 * limit {
+        joinResetOrder.removeAll { joinResets[$0.key]?.serial != $0.serial }
+      }
+      joinResetOrder.append((key: key, serial: joinResetSerial))
     }
     return .pending
   }
   private mutating func reply(_ i: Int, now: UInt64, emit: (TcpPath, [UInt8]) -> Bool) {
-    let e = entries[i]
+    guard let e = slots[i] else { return }
     if emit(e.path, e.response(capacity, now: now)) {
-      if e.sent { entries[i].rto = min(16_000_000_000, e.rto * 2) }
-      entries[i].sent = true
-      entries[i].retryAt = tcpLater(now, entries[i].rto)
+      let rto = e.sent ? min(16_000_000_000, e.rto * 2) : e.rto
+      slots[i]?.rto = rto
+      slots[i]?.sent = true
+      slots[i]?.retryAt = tcpLater(now, rto)
+      // Its next retry is the latest of the level it enters.
+      unlinkRetry(i)
+      linkRetry(i, level: e.sent ? min(TcpListener.retryLevels - 1, e.level + 1) : 1)
     }
   }
   /// Draw a unique token for this host. The listener checks its own
@@ -273,24 +420,16 @@ public struct TcpListener: ~Copyable {
       path.localPort == port,
       path.matches(p), permit(p), advance(now)
     else { return .ignored }
-    if let i = joinResets.firstIndex(where: { $0.path == path }) {
-      if p.flags & 4 != 0 {
-        joinResets.remove(at: i)
-        return .pending
-      }
-      if emit(path, joinResets[i].frame) { joinResets.remove(at: i) }
+    if let reset = joinReset(path) {
+      if p.flags & 4 != 0 || emit(path, reset.frame) { dropJoinReset(path) }
       return .pending
     }
-    if let i = entries.firstIndex(where: {
-      $0.path.remote == path.remote && $0.path.remotePort == path.remotePort
-    }) {
-      let e = entries[i]
+    if live > 0, let i = bySender[TcpPeerKey(path.remote, path.remotePort)], let e = slots[i] {
       guard path == e.path else { return .ignored }
       if p.flags & 4 != 0 {
         if e.sent, p.sequence == e.peer.sequence &+ 1, p.flags & 16 == 0 || p.ack == e.sequence &+ 1
         {
-          releaseMultipathToken(entries[i])
-          entries.remove(at: i)
+          remove(i)
         }
         return .ignored
       }
@@ -317,8 +456,7 @@ public struct TcpListener: ~Copyable {
         let body = p.options.multipath.first(where: { $0.subtype == 1 })?.body
         joinResponder?.receiveAck(body)
         if joinResponder?.outcome == .failed || !p.payload.isEmpty || p.flags & 1 != 0 {
-          releaseMultipathToken(entries[i])
-          entries.remove(at: i)
+          remove(i)
           return rejectJoin(
             path: path, sequence: p.ack, acknowledgment: 0, flags: 4, now: now, emit: emit)
         }
@@ -332,8 +470,7 @@ public struct TcpListener: ~Copyable {
       else { return .ignored }
       c.delayedAcknowledgementDelay = delayedAcknowledgementDelay
       guard c.input(p, at: now, admit: { _ in true }) else { return .ignored }
-      releaseMultipathToken(entries[i])
-      entries.remove(at: i)
+      remove(i)
       return .established(c)
     }
     guard p.flags & 0x3f == 2 else { return .ignored }
@@ -424,16 +561,34 @@ public struct TcpListener: ~Copyable {
       offset: p.options.timestamp == nil ? nil : ts, expires: tcpLater(now, 60_000_000_000),
       retryAt: now, accurate: control == .prague, fastOpenCookie: issuedCookie,
       mpResponder: responder, mpJoinResponder: joinResponder)
-    halfOpen.mpTokenReserved = reserveMultipathToken(responder)
-    entries.append(halfOpen)
-    reply(entries.count - 1, now: now, emit: emit)
+    if let token = reserveMultipathToken(responder) {
+      halfOpen.mpTokenReserved = true
+      halfOpen.mpToken = token
+    }
+    reply(insert(halfOpen), now: now, emit: emit)
     return .pending
   }
   /// Call on timer and writable notifications. Half-opens expire even when
   /// TX cannot publish. The caller closes this listener on interface removal.
   public mutating func pump(at now: UInt64, emit: (TcpPath, [UInt8]) -> Bool) {
     guard advance(now) else { return }
-    joinResets = joinResets.filter { !emit($0.path, $0.frame) }
-    for i in entries.indices where entries[i].retryAt <= now { reply(i, now: now, emit: emit) }
+    if !joinResets.isEmpty {
+      for item in joinResetOrder {
+        guard let reset = joinResets[item.key], reset.serial == item.serial else { continue }
+        if emit(reset.path, reset.frame) { joinResets[item.key] = nil }
+      }
+      joinResetOrder.removeAll { joinResets[$0.key]?.serial != $0.serial }
+    }
+    // Within a level the entries come due in order, so each walk ends at
+    // the first one still waiting. A reply that left moves its entry to a
+    // later level, where it is not due.
+    for level in 0..<TcpListener.retryLevels {
+      var i = retryFirst[level]
+      while i >= 0, let entry = slots[i], entry.retryAt <= now {
+        let later = entry.laterRetry
+        reply(i, now: now, emit: emit)
+        i = later
+      }
+    }
   }
 }
