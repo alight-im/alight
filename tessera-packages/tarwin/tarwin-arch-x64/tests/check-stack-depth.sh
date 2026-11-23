@@ -107,4 +107,13 @@ grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
 llvm-nm "$out/live-translation-probe.elf" | grep -E ' T probe_boot$' >/dev/null
 llvm-nm "$out/live-translation-probe.elf" | grep -F 'TarwinArchX64' >/dev/null
 
+# The MONITOR/MWAIT probe links the idle wait and the kernel's exception
+# path under it; the wait routine is in what was measured.
+sh "$here/MonitorWaitProbe/build.sh" "$out"
+cat "$root/Sources/TarwinArchX64Asm/stack-depth.annotations" >"$out/wait.annotations"
+cat "$here/MonitorWaitProbe/stack-depth.annotations" >>"$out/wait.annotations"
+"$tool" "$out/monitor-wait-probe.elf" --annotations "$out/wait.annotations" | tee "$out/log"
+grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
+llvm-nm "$out/monitor-wait-probe.elf" | grep -E ' T tarwin_x64_monitor_wait$' >/dev/null
+
 echo "x64 stack depth: exact fixture depth, 80% boundary and every refusal passed"
