@@ -167,7 +167,12 @@ final class UsbHostCore: @unchecked Sendable {
         registered = context.register(
           node: node,
           implementation: UsbDeviceLink(
-            core: self, device: info, scope: .interfaces([number]),
+            core: self, device: info,
+            // The driver of a function's first interface reaches the rest
+            // of the function through the same session.
+            scope: .interfaces(
+              usbFunctionInterfaces(
+                configurationBytes: info.configurationBytes, interface: number)),
             generation: attached.generation),
           as: UsbDeviceFamily.self)
       }
