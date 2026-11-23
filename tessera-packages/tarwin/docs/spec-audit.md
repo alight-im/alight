@@ -1181,6 +1181,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   for CPPC desired performance, HWP, `PERF_CTL`, SCMI performance levels
   and "frequency"), so §12.7 rule 1 cannot yet change a frequency on a
   target.
+- At 2636 (TS-121), §12.6 rule 1, §12.7 rule 1 and §26.4 rule 1: the
+  governor's choice reaches the hosted clusters. `SchedulerFrequencyHardware`
+  (`tarwin-sched/Sources/TarwinSched/FrequencyControl.swift:12`) is the
+  boundary a port conforms; `ClusterFrequencyControl.apply` (`:96`) asks the
+  hardware once per changed point, asks again after a refusal and keeps the
+  thermal ceiling when the governor selects nothing;
+  `runClusterFrequencyPass` (`:169`) is the whole pass. Tests
+  `tarwin-sched/tests/TarwinSchedTests/FrequencyControlTests.swift`, with the
+  pass measured at 16 and at 4,096 CPUs. `tarwin-sched/hosted`
+  (`Sources/TarwinSchedHosted/HostedScheduling.swift`) conforms
+  `HostedSchedulerMachine` to `SchedulerMachine` (`:7`), so the hosted
+  machine is a fourth conformer, and drives `HostedMachine.requestFrequency`
+  (`:13`); `Tests/TarwinSchedHostedTests/HostedSchedulingTests.swift` runs
+  real run queues on hosted CPUs: load raises a cluster's delivered
+  frequency one transition latency later, a ceiling lowers it, idleness
+  brings it down, the machine's residency per point agrees with the
+  requests, and the idle governor's state is the state the CPU sleeps in
+  and wakes from within the resident class's tolerance. **Gaps:** the
+  hosted kernel (`tessera/build/tarwin-hosted`) does not yet run the pass,
+  and the three target ports still have no frequency hardware to conform,
+  as the entry above says; nothing derives the ceiling from a thermal zone.
 
 ### §13 Virtual memory — Mechanism
 
