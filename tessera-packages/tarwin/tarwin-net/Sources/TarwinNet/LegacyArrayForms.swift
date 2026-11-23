@@ -1322,3 +1322,9 @@ public struct RssIngress {
       offloads: staged.offloads, segmentSize: staged.segmentSize, tunnel: staged.tunnel)
   }
 }
+
+func packetFilterFacts(
+  _ packet: [UInt8], includeFlow: Bool = true
+) -> (transportProtocol: UInt8, flow: UInt64) {
+  packet.withPacketBytes { packetFilterFacts($0, includeFlow: includeFlow) }
+}

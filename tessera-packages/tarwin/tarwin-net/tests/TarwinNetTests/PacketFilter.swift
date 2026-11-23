@@ -30,16 +30,18 @@ final class PacketFilterTests: XCTestCase {
     let facts = packetFilterFacts(packet)
     XCTAssertEqual(facts.transportProtocol, 17)
     XCTAssertNotEqual(facts.flow, 0)
-    let context = PacketFilterContext(
-      interface: 7, direction: .ingress, bytes: packet,
-      transportProtocol: facts.transportProtocol, flow: facts.flow)
-    XCTAssertEqual(context.byteCount, UInt64(packet.count))
-    XCTAssertEqual(context.read(at: 0, width: 1), 0x45)
-    XCTAssertEqual(context.read(at: 2, width: 2), UInt64(packet.count))
-    XCTAssertEqual(context.read(at: 12, width: 4), 0xc000_0201)
-    XCTAssertNil(context.read(at: 0, width: 3))
-    XCTAssertNil(context.read(at: UInt64(packet.count - 1), width: 2))
-    XCTAssertNil(context.read(at: UInt64(packet.count) + 1, width: 1))
+    packet.withPacketBytes { view in
+      let context = PacketFilterContext(
+        interface: 7, direction: .ingress, bytes: view,
+        transportProtocol: facts.transportProtocol, flow: facts.flow)
+      XCTAssertEqual(context.byteCount, UInt64(packet.count))
+      XCTAssertEqual(context.read(at: 0, width: 1), 0x45)
+      XCTAssertEqual(context.read(at: 2, width: 2), UInt64(packet.count))
+      XCTAssertEqual(context.read(at: 12, width: 4), 0xc000_0201)
+      XCTAssertNil(context.read(at: 0, width: 3))
+      XCTAssertNil(context.read(at: UInt64(packet.count - 1), width: 2))
+      XCTAssertNil(context.read(at: UInt64(packet.count) + 1, width: 1))
+    }
 
     let tcp = wire(1, [], flags: 2)
     XCTAssertEqual(packetFilterFacts(tcp).transportProtocol, 6)
