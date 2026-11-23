@@ -62,6 +62,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         tarwin-sync/Sources/TarwinSync tarwin-sync/Sources/TarwinSyncObjects \
         tarwin-syscall/providers/Sources/TarwinSyncCalls \
         tarwin-syscall/providers/Sources/TarwinKernelCalls tarwin-mm/Sources/TarwinMM \
+        tarwin-mm/calls/Sources/TarwinMMCalls \
         tarwin-boot/Sources/TarwinBoot ../tessera/build/tarwin/Sources/TarwinBootstrap \
         tarwin-security/Sources/TarwinSecurity tarwin-loader/Sources/TarwinLoader \
         tarwin-security/random/Sources/TarwinRandomCore \

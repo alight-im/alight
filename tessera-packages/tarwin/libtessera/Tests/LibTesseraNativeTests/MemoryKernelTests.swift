@@ -2,6 +2,7 @@ import LibTesseraNative
 import LibTesseraTarwin
 import TarwinABI
 import TarwinMM
+import TarwinMMCalls
 import TarwinObject
 import TarwinSyscall
 import Testing

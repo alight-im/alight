@@ -5,6 +5,7 @@ import TarwinIPCChannels
 import TarwinIPCObservers
 import TarwinKernelCalls
 import TarwinMM
+import TarwinMMCalls
 import TarwinNet
 import TarwinObject
 import TarwinObjectCalls
