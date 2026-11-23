@@ -2533,10 +2533,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   prepared, and unloads the instance when the last loader holding it is
   closed (`ProtectedLoadTests`, `ProtectedLoadBenchmarks`). It pages an
   image's code in once, when the instance is made, since the hosted loader
-  maps eagerly and keeps the pages resident. Not yet composed: the hosted
-  kernel (`tessera/build/tarwin-hosted`) does not construct the protected
-  data and still uses `HostedImageLoader(space:cache:)`, which maps
-  verified segments without it.
+  maps eagerly and keeps the pages resident. The composition itself is
+  machine-generic and can enter a kernel image: `KernelProtectedData<Port>`
+  (`tarwin-security/security-kernel/Sources/TarwinSecurityKernel/ProtectedData.swift`,
+  SE-059) over a `ProtectedMemoryPort`, allocation-free Embedded Swift for
+  the three targets (`security-kernel/check-embedded.sh`);
+  `HostedProtectedData` is that type over the hosted port. Page-in and
+  image naming over it are in
+  `tarwin-loader/loader-kernel/Sources/TarwinLoaderKernel/ProtectedPageIn.swift`
+  (LD-125), and `recordProcess`
+  (`loader-kernel/Sources/TarwinLoaderKernel/ProcessEntitlements.swift`,
+  LD-126) stores the entitlements the loader admitted as the process's
+  protected record and returns the word process creation takes. Not yet
+  composed: no architecture package implements `ProtectedMemoryPort` for
+  real hardware (the x64 PKS and Arm alias primitives exist, the port over
+  them does not), the linked kernel constructs no `KernelProtectedData`,
+  no process-creation path calls `recordProcess`, and the hosted kernel
+  (`tessera/build/tarwin-hosted`) does not construct the protected data
+  and still uses `HostedImageLoader(space:cache:)`, which maps verified
+  segments without it.
 - §25.3: page-in verification
   `tarwin-loader/Sources/TarwinLoader/NativeCodeFaultState.swift:23`;
   revocation `tarwin-security/Sources/TarwinSecurity/Revocation.swift:1`.

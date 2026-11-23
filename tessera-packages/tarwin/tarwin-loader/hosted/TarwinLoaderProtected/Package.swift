@@ -9,6 +9,8 @@ let package = Package(
   products: [.library(name: "TarwinLoaderProtected", targets: ["TarwinLoaderProtected"])],
   dependencies: [
     .package(path: "../.."),
+    .package(name: "TarwinLoaderKernel", path: "../../loader-kernel"),
+    .package(name: "TarwinSecurityKernel", path: "../../../tarwin-security/security-kernel"),
     .package(path: "../../../tarwin-security"),
     .package(name: "TarwinSecurityHosted", path: "../../../tarwin-security/hosted"),
     .package(path: "../../../tarwin-arch-hosted"),
@@ -18,6 +20,7 @@ let package = Package(
       name: "TarwinLoaderProtected",
       dependencies: [
         .product(name: "TarwinLoader", package: "tarwin-loader"),
+        .product(name: "TarwinLoaderKernel", package: "TarwinLoaderKernel"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
         .product(name: "TarwinSecurityHosted", package: "TarwinSecurityHosted"),
       ]),
@@ -25,6 +28,8 @@ let package = Package(
       name: "TarwinLoaderProtectedTests",
       dependencies: [
         "TarwinLoaderProtected",
+        .product(name: "TarwinLoaderKernel", package: "TarwinLoaderKernel"),
+        .product(name: "TarwinSecurityKernel", package: "TarwinSecurityKernel"),
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
       ]),
   ],

@@ -10,6 +10,7 @@ import XCTest
 /// changes a byte of the code, so two variants are two images.
 struct CodeImageFixture: @unchecked Sendable {
   let segment: NativeExecutableSegment
+  let inspected: InspectedImage
   let pristine: [UInt8]
   let witnesses: [UInt8]
 
@@ -89,7 +90,7 @@ struct CodeImageFixture: @unchecked Sendable {
     let zeroCv = BlakeCv(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0)
     var nodes = [BlakeCv](
       repeating: zeroCv, count: try XCTUnwrap(NativePageIndex.capacity(fileBytes: file.count)))
-    let made = try file.withUnsafeBytes { fileBytes in
+    let pair = try file.withUnsafeBytes { fileBytes in
       let image = try XCTUnwrap(
         inspectELF(
           fileBytes, target: ElfMachine.aarch64, addressLimit: 1 << 32,
@@ -97,10 +98,15 @@ struct CodeImageFixture: @unchecked Sendable {
       let index = try nodes.withUnsafeMutableBufferPointer {
         try XCTUnwrap(NativePageIndex(file: fileBytes, image: image, storage: $0))
       }
-      return try XCTUnwrap(
-        NativeExecutableSegment(file: fileBytes, image: image, programHeader: 64, index: index))
+      return (
+        try XCTUnwrap(
+          NativeExecutableSegment(file: fileBytes, image: image, programHeader: 64, index: index)),
+        image
+      )
     }
+    let made = pair.0
     segment = made
+    inspected = pair.1
     let offset = Int(try XCTUnwrap(made.fileOffset(pageRVA: made.rva)))
     pristine = Array(file[offset..<offset + Int(made.pageSize)])
     var proof = [UInt8](repeating: 0, count: 4096)

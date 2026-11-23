@@ -122,7 +122,7 @@ final class ProtectedDataTests: XCTestCase {
       XCTAssertEqual(data.createResource(kind: 1, object: 40, rights: 0x0f), .written)
 
       for pages in [data.codeSigningPages, data.entitlementPages, data.resourcePages] {
-        XCTAssertFalse(probe.writable(pages.memory.base + pages.firstByte))
+        XCTAssertFalse(probe.writable(data.memory.base + pages.firstWord * MemoryLayout<UInt64>.size))
         // No alias is open, so the pages' own store path is shut as well.
         XCTAssertFalse(pages.store(0, ~0))
       }
@@ -204,44 +204,6 @@ final class ProtectedDataTests: XCTestCase {
       XCTAssertEqual(data.destroyResource(kind: 2, object: 50), .written)
       XCTAssertFalse(data.resourcePermits(kind: 2, object: 50, handleRights: 0x1, required: 0x1))
     }
-  }
-
-  /// A page-in holds the image's record and this CPU's writer: it can mark
-  /// the image invalid, and can do nothing the gate refuses the table.
-  func testAPageInCanOnlyInvalidateItsOwnImage() throws {
-    let data = try data()
-    try data.machine.run(cpu: 0) {
-      data.machine.restoreInterrupts(0)
-      let image = try named(name(data, 3))
-      let other = try named(name(data, 4))
-      XCTAssertEqual(data.markExecutable(image), .written)
-      XCTAssertEqual(data.markExecutable(other), .written)
-      let record = try XCTUnwrap(data.record(of: image))
-
-      func write(_ new: CodeSigningRecord) -> GatedWriteOutcome? {
-        data.withImageRecord(image) { writer, pages in
-          writer.writeCodeSigningRecord(
-            new, load: { pages.load($0) }, maskInterrupts: { pages.maskInterrupts() },
-            openAlias: { pages.openAlias(forWord: 0) }, store: { pages.store($0, $1) },
-            closeAlias: { pages.closeAlias() }, unmaskInterrupts: { pages.unmaskInterrupts($0) })
-        }
-      }
-      // The view ends with the record: the next image's words are out of
-      // reach.
-      XCTAssertEqual(
-        data.withImageRecord(image) { _, pages in pages.load(CodeSigningRecord.wordCount) }, 0)
-      XCTAssertEqual(write(record.inState(.invalid)), .written)
-      XCTAssertFalse(data.permitsExecution(image, identity: identity(3)))
-      XCTAssertTrue(data.permitsExecution(other, identity: identity(4)))
-      XCTAssertEqual(write(record), .invalid)
-      XCTAssertFalse(data.permitsExecution(image, identity: identity(3)))
-      XCTAssertFalse(data.machine.protectedAliasOpen)
-      XCTAssertFalse(data.machine.interruptsMasked)
-
-      XCTAssertEqual(data.unload(image), .written)
-      XCTAssertNil(data.withImageRecord(image) { _, _ in 0 })
-    }
-    XCTAssertNil(data.withImageRecord(CodeSigningReference(slot: 1, generation: 1)) { _, _ in 0 })
   }
 
   /// Several CPUs load and unload images and start and end processes at

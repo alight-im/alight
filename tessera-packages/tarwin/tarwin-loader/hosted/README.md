@@ -83,6 +83,9 @@ protected code-signing records (`HostedProtectedData` of
 read-only, `pageIn` for every code page a fault brings in, and `unload`
 when the last mapping is gone. `pageIn` must run on a thread that executes
 for a CPU of the hosted machine.
+The rules are those of `../loader-kernel` (`TarwinLoaderKernel`), which
+implements them for any machine; this package forwards to it (decision
+LD-125).
 
 `HostedImageLoader(space:cache:codeSigning:)` does this for the images it
 loads (decision LD-124). Give it the kernel's `HostedProtectedData` and the
