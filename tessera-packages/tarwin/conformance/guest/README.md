@@ -277,6 +277,28 @@ backends have no case: `device.interrupts`, `device.restart-under-load`,
 `device.virtio`, `device.network-ring` and `device.block-ring` are not run on
 target.
 
+`device.interrupts` (aarch64 only, `check-devices-guest.sh`) runs §18.2 rule 1
+on the same machine's GICv3. Each `edu` device's interrupt pin is routed by the
+bridge's device-tree `interrupt-map` to a level-sensitive shared peripheral
+interrupt. Two slots with one wired interrupt each are assigned to one driver
+process; the driver gets its Interrupt handles from `DeviceSlot.interrupts`
+arriving through the system-call dispatcher, the kernel binds each to one
+completion port (`BoundDriverInterrupt`), and `Interrupt.complete` arrives
+through the dispatcher too. The image polls the processor's interrupt
+interface instead of taking an exception: whatever it acknowledges is handed
+to the kernel's handler, which masks the line at the distributor and posts,
+before the interrupt is ended. The case shows that an unbound line delivers
+nothing; that a bound, asserted line is taken once, masked and posted under
+the driver's key; that a device left asserting is not taken again until
+`Interrupt.complete`, and is taken again after it; that a completion with
+nothing delivered, a second completion, a slot handle and an empty handle are
+refused; that the two lines reach their own bindings, also when asserted
+together; that a thousand rounds mask, post and unmask exactly once each;
+and that revoking one slot masks its line, ends its wait with the device
+lost and leaves the other slot working. It does not measure §18.2 rule 2:
+nothing here wakes a thread, and the times it notes are of a polled loop
+under emulation.
+
 ## Adding a case
 
 Add a `GuestCase("<catalog key>") { context in ... }` to the list

@@ -2,6 +2,8 @@ import GuestPlatform
 import GuestSuite
 import TarwinABI
 import TarwinDevice
+import TarwinIPC
+import TarwinIoCompletion
 import TarwinObject
 import TarwinSyscall
 
@@ -159,7 +161,7 @@ import TarwinSyscall
   /// every record of an attempt in the event queue.
   private let probe: UInt64 = 64
 
-  private struct Edu {
+  fileprivate struct Edu {
     let configuration: UInt64
     let requester: UInt32
     var registers: UInt64 = 0
@@ -489,6 +491,36 @@ import TarwinSyscall
     }
   }
 
+  /// The test devices behind the machine's host bridge, found with the
+  /// kernel's configuration-space walk.
+  private struct Discovered {
+    var devices: [Edu]
+    let functions: Int, mastering: Int
+  }
+  private func discover(_ context: inout CaseContext, machine: GuestDeviceMachine) -> Discovered? {
+    var scratch = PciWalkScratch()
+    var found: [Edu] = []
+    var others = 0
+    var mastering = 0
+    let walked = visitEcam(
+      machine.firstBus, machine.lastBus, scratch: &scratch,
+      read32: { guestRegisterRead32(machine.configuration &+ UInt64($0)) }
+    ) { function in
+      let offset =
+        UInt64(function.bus &- machine.firstBus) << 20 | UInt64(function.device) << 15
+        | UInt64(function.functionNumber) << 12
+      let requester = function.bus << 8 | function.device << 3 | function.functionNumber
+      let edu = Edu(configuration: machine.configuration &+ offset, requester: requester)
+      if edu.busMaster { mastering &+= 1 }
+      if function.identity == eduIdentity { found.append(edu) } else { others &+= 1 }
+      return true
+    }
+    guard context.expect(walked, "the host bridge enumerated"),
+      context.expect(found.count == 2, "two bus-mastering test devices are present")
+    else { return nil }
+    return Discovered(devices: found, functions: found.count &+ others, mastering: mastering)
+  }
+
   // MARK: - device.dma-isolation
 
   /// Consumes every pending event record. Returns how many there were and
@@ -523,29 +555,12 @@ import TarwinSyscall
     guard let machine = guestDeviceMachine(unit: "arm,smmu-v3") else {
       return context.fail("the machine has no SMMUv3 in front of its PCI host bridge")
     }
-    // Enumerate the bridge with the kernel's walk; find the two requesters.
-    var scratch = PciWalkScratch()
-    var found: [Edu] = []
-    var others = 0
-    var mastering = 0
-    let walked = visitEcam(
-      machine.firstBus, machine.lastBus, scratch: &scratch,
-      read32: { guestRegisterRead32(machine.configuration &+ UInt64($0)) }
-    ) { function in
-      let offset =
-        UInt64(function.bus &- machine.firstBus) << 20 | UInt64(function.device) << 15
-        | UInt64(function.functionNumber) << 12
-      let requester = function.bus << 8 | function.device << 3 | function.functionNumber
-      let edu = Edu(configuration: machine.configuration &+ offset, requester: requester)
-      if edu.busMaster { mastering &+= 1 }
-      if function.identity == eduIdentity { found.append(edu) } else { others &+= 1 }
-      return true
-    }
-    guard context.expect(walked, "the host bridge enumerated"),
-      context.expect(found.count == 2, "two bus-mastering test devices are present"),
-      context.expect(mastering == 0, "no function has bus mastering on before isolation")
+    guard let bus = discover(&context, machine: machine) else { return }
+    var found = bus.devices
+    let mastering = bus.mastering
+    guard context.expect(mastering == 0, "no function has bus mastering on before isolation")
     else { return }
-    context.capture.row("functions", UInt64(found.count &+ others))
+    context.capture.row("functions", UInt64(bus.functions))
 
     // §19.4: the unit aborts untranslated traffic before anything is started.
     guard let translation = Translation(machine: machine, allRequestersBlocked: mastering == 0)
@@ -887,8 +902,521 @@ import TarwinSyscall
     context.capture.note("dma-buffer-close-nanoseconds", unmapNanoseconds)
   }
 
+  // MARK: - device.interrupts
+
+  // `device.interrupts` runs §18.2 rule 1 on the machine's interrupt
+  // controller: each test device's interrupt pin is a level-sensitive line
+  // of the GICv3, the Interrupt objects reach the driver through
+  // `DeviceSlot.interrupts`, the kernel's handler is what acknowledges a
+  // taken interrupt, masks its line at the controller and posts to the port,
+  // and `Interrupt.complete` arriving through the dispatcher is the only
+  // thing that unmasks it. The image polls the processor's interrupt
+  // interface instead of taking an exception, so what is shown is the
+  // mask, post and unmask discipline on real controller state, not latency.
+
+  extension Edu {
+    var device: UInt32 { requester >> 3 & 31 }
+    var interruptPin: UInt32 { guestRegisterRead32(configuration &+ 0x3c) >> 8 & 0xff }
+    func raise() { guestRegisterWrite32(registers &+ 0x60, 1) }
+    func lower() { guestRegisterWrite32(registers &+ 0x64, 1) }
+    var raised: Bool { guestRegisterRead32(registers &+ 0x24) & 1 != 0 }
+  }
+
+  /// One completion port, found by its kernel object identifier.
+  private struct OnePort: IoPorts, ~Copyable {
+    let koid: UInt64
+    var port: CompletionPort
+    var references = 0, wakes = 0
+    mutating func retainPort(_ name: UInt64) -> Bool {
+      guard name == koid else { return false }
+      references &+= 1
+      return true
+    }
+    mutating func withLockedPort(_ name: UInt64, _ visit: (inout CompletionPort) -> Void) {
+      if name == koid { visit(&port) }
+    }
+    mutating func wakePort(_ name: UInt64, count: Int) { wakes &+= count }
+    mutating func releasePort(_ name: UInt64) { references &-= 1 }
+  }
+
+  /// One device's line: the controller input, the Interrupt object and the
+  /// kernel's binding of it to the driver's port.
+  private struct WiredLine: ~Copyable {
+    let input: GuestDeviceLine
+    let object: UnsafePointer<ObjectHeader>
+    let lease: GroupLease
+    var bound: BoundDriverInterrupt
+    var masks = 0, unmasks = 0
+  }
+
+  /// The driver process and what the kernel keeps for its two slots: the
+  /// caller of `DeviceSlot.interrupts` and `Interrupt.complete`, the
+  /// interrupt entry, and the registry's teardown.
+  private final class InterruptPlane: InterruptsCallContext, InterruptCallContext, GroupTeardown {
+    var process: ProcessExecution
+    let tree: JobTree
+    var registry: HardwareRegistry
+    let reader: HandleReadView
+    var ports: OnePort
+    var first: WiredLine, second: WiredLine
+    let inventories: [SlotInterruptInventory]
+    let names: UnsafeMutableBufferPointer<UInt64>
+    var strays = 0, retired = 0
+
+    init(
+      process: consuming ProcessExecution, tree: consuming JobTree,
+      registry: consuming HardwareRegistry, reader: HandleReadView, ports: consuming OnePort,
+      first: consuming WiredLine, second: consuming WiredLine,
+      inventories: [SlotInterruptInventory]
+    ) {
+      self.process = process
+      self.tree = tree
+      self.registry = registry
+      self.reader = reader
+      self.ports = ports
+      self.first = first
+      self.second = second
+      self.inventories = inventories
+      names = .allocate(capacity: maximumDeviceInterrupts)
+      names.initialize(repeating: 0)
+    }
+
+    func withLockedInterrupts(_ query: SlotInterruptsQuery) -> CallResult {
+      query.issue(
+        to: &process, tree: tree, registry: registry,
+        lookup: { header in
+          for inventory in self.inventories where inventory.slot == header { return inventory }
+          return nil
+        }, names: names,
+        copyOut: { address, bytes in
+          // The image runs with physical addresses: the caller's buffer is
+          // where it says it is.
+          guard let target = UnsafeMutableRawPointer(bitPattern: UInt(address)) else {
+            return false
+          }
+          target.copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
+          return true
+        })
+    }
+    func withLockedVectorAllocation(_ query: SlotAllocateVectorsQuery) -> CallResult {
+      // These devices are driven through their wired pins.
+      CallResult(status: syscallStatus(10, 5))
+    }
+
+    func pinCaller(_ visit: (UInt64, HandleReadView) -> PinResult) -> PinResult {
+      visit(process.member.id, reader)
+    }
+    func retire(_ header: UnsafePointer<ObjectHeader>) { retired &+= 1 }
+    func withLockedLine(_ object: UnsafePointer<ObjectHeader>, rearm: borrowing InterruptRearm)
+      -> UInt32
+    {
+      func complete(_ line: inout WiredLine) -> UInt32 {
+        // A slot that is no longer the lease's answers with its last state:
+        // the binding itself reports the device as lost.
+        guard
+          let slot = registry.activeSlot(line.lease, process: line.lease.process, node: line.lease.node)
+        else { return 70 }
+        let input = line.input
+        var unmasked = 0
+        let code = rearm.apply(to: &line.bound, slot: slot, ports: &ports) {
+          input.enable()
+          unmasked &+= 1
+        }
+        line.unmasks &+= unmasked
+        return code
+      }
+      if object == first.object { return complete(&first) }
+      if object == second.object { return complete(&second) }
+      return 70
+    }
+
+    /// Binds the line to the port and unmasks it at the controller.
+    func activate(_ line: inout WiredLine) -> Bool {
+      guard
+        let slot = registry.activeSlot(line.lease, process: line.lease.process, node: line.lease.node)
+      else { return false }
+      let input = line.input
+      var unmasked = 0
+      let armed = line.bound.activate(slot: slot, ports: &ports) {
+        input.enable()
+        unmasked &+= 1
+      }
+      line.unmasks &+= unmasked
+      return armed
+    }
+
+    /// The kernel's interrupt entry: whatever the processor's interface
+    /// holds is acknowledged; a bound line is masked at the controller
+    /// before the interrupt is ended, and its completion is posted. Returns
+    /// how many interrupts were taken before `until` passed with none left.
+    func service(for nanoseconds: UInt64) -> Int {
+      let until = guestBootNanoseconds() &+ nanoseconds
+      var taken = 0
+      while true {
+        guard let interrupt = guestDeviceInterruptTake() else {
+          if guestBootNanoseconds() > until { return taken }
+          guestRelax()
+          continue
+        }
+        taken &+= 1
+        let now = guestBootNanoseconds()
+        func enter(_ line: inout WiredLine) {
+          let input = line.input
+          var masked = 0
+          _ = line.bound.interrupt(at: now, ports: &ports) {
+            input.disable()
+            masked &+= 1
+          }
+          line.masks &+= masked
+          // The entry never ends an interrupt whose line is still enabled:
+          // a level-sensitive line would be taken again at once.
+          if input.enabled { input.disable() }
+        }
+        if interrupt == first.input.interrupt {
+          enter(&first)
+        } else if interrupt == second.input.interrupt {
+          enter(&second)
+        } else {
+          strays &+= 1
+        }
+        guestDeviceInterruptEnd(interrupt)
+        if taken > 4096 { return taken }
+      }
+    }
+
+    /// Takes interrupts until one is taken or the wait is over.
+    func serviceOne(within nanoseconds: UInt64) -> Bool {
+      let until = guestBootNanoseconds() &+ nanoseconds
+      while guestBootNanoseconds() <= until {
+        if service(for: 0) != 0 { return true }
+      }
+      return false
+    }
+
+    func packet() -> PortPacket? { ports.port.take() }
+
+    // The registry's teardown: masking is this plane's, the rest has
+    // nothing to do for a device with no mappings.
+    func maskInterrupts(group: UInt64) -> Bool {
+      func mask(_ line: inout WiredLine) -> Bool {
+        let input = line.input
+        return line.bound.revoke(at: guestBootNanoseconds(), ports: &ports) {
+          input.disable()
+          return !input.enabled
+        }
+      }
+      if group == first.lease.group { return mask(&first) }
+      if group == second.lease.group { return mask(&second) }
+      return false
+    }
+    func revokeMaps(group: UInt64) -> Bool { true }
+    func retireDma(group: UInt64) -> Bool { true }
+    func reset(group: UInt64) -> Bool { true }
+  }
+
+  private func slotCall<P: CallProvider>(
+    _ provider: inout P, _ number: UInt64, _ registers: CallRegisters
+  ) -> CallResult {
+    let scratch = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 8)
+    scratch.initialize(repeating: 0)
+    defer { scratch.deallocate() }
+    let isa = CallISA.aarch64
+    switch dispatchCall(
+      isa: isa, savedPC: 0x1000 &+ isa.instructionWidth, libraryCode: 0x1000..<0x2000,
+      userRange: 0..<0, number: number, registers: registers, scratch: scratch,
+      provider: &provider)
+    {
+    case .returned(let result): return result
+    default: return CallResult(status: .max)
+    }
+  }
+
+  private func deviceInterrupts(_ context: inout CaseContext) {
+    let quiet: UInt64 = 2_000_000  // long enough for a pending interrupt to be seen
+    let wait: UInt64 = 2_000_000_000
+    guard guestLowPowerPrepare() else {
+      return context.fail("the machine has no boot clock or interrupt interface")
+    }
+    guard let machine = guestDeviceMachine(unit: "arm,smmu-v3") else {
+      return context.fail("the machine has no PCI host bridge the case can read")
+    }
+    guard let bus = discover(&context, machine: machine) else { return }
+    var found = bus.devices
+    var cursor = machine.windowBase &+ 0x10_0000
+    let limit = machine.windowBase &+ machine.windowLength
+    for index in 0..<2 {
+      guard let next = found[index].place(at: cursor, limit: limit), found[index].alive() else {
+        return context.fail("a test device did not answer at its assigned registers")
+      }
+      cursor = next
+      found[index].lower()
+    }
+    let a = found[0], b = found[1]
+    guard let inputA = guestDeviceLine(device: a.device, pin: a.interruptPin),
+      let inputB = guestDeviceLine(device: b.device, pin: b.interruptPin),
+      context.expect(
+        inputA.interrupt != inputB.interrupt, "the two devices have their own interrupt lines")
+    else { return context.fail("the bridge does not route the devices' interrupt pins") }
+    inputA.prepare()
+    inputB.prepare()
+
+    // The kernel objects: a driver process, two slots with one wired
+    // interrupt each, and the port the driver binds them to.
+    let ids = KoidSource()
+    let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 1)
+    let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: 1)
+    let threads = UnsafeMutableBufferPointer<ThreadSlot>.allocate(capacity: 1)
+    let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 16)
+    let packets = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 4)
+    jobs.initialize(repeating: JobNode())
+    members.initialize(repeating: JobMember())
+    threads.initialize(repeating: ThreadSlot())
+    packets.initialize(repeating: PortSlot())
+    let limits = JobLimits(
+      processes: 1, threadsPerProcess: 1, handlesPerProcess: 16, footprint: 1 << 20, cpuShare: 1,
+      maxQos: 5, jetsamBand: 1, ioRank: 1, entitlements: 0, denials: 0, killOnClose: false)
+    guard
+      let root = ObjectHeader(source: ids, ownerJob: 0, kind: TarwinKind.job, maximumRights: 0x7ff),
+      let tree = JobTree(jobs: jobs, members: members, root: root, limits: limits),
+      let processHeader = header(ids, job: tree.root.id, kind: TarwinKind.process, rights: 0x7ff),
+      var process = ProcessExecution(
+        header: UnsafePointer(processHeader), job: tree.root, tree: tree, slots: threads,
+        cells: cells, salt: 18),
+      let slotA = header(ids, job: tree.root.id, kind: TarwinKind.deviceSlot, rights: 0x7ff),
+      let slotB = header(ids, job: tree.root.id, kind: TarwinKind.deviceSlot, rights: 0x7ff),
+      let objectA = header(ids, job: tree.root.id, kind: TarwinKind.interrupt, rights: 0x7ff),
+      let objectB = header(ids, job: tree.root.id, kind: TarwinKind.interrupt, rights: 0x7ff),
+      let portHeader = header(ids, job: tree.root.id, kind: TarwinKind.port, rights: 0x7ff),
+      let port = CompletionPort(storage: packets),
+      let registryBytes = HardwareRegistry.storageBytes(limit: 2)
+    else { return context.fail("the kernel objects could not be built") }
+    let registryStorage = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: registryBytes, alignment: 16)
+    guard var registry = HardwareRegistry(limit: 2, storage: registryStorage) else {
+      return context.fail("the hardware registry could not be built")
+    }
+    let devices = UnsafeMutableBufferPointer<HardwareDevice>.allocate(capacity: 2)
+    for (index, edu) in [a, b].enumerated() {
+      var apertures = MmioApertureList()
+      apertures.append(
+        MmioAperture(range: DeviceRange(base: edu.registers, length: 0x10_0000), frameBuffer: false))
+      (devices.baseAddress! + index).initialize(
+        to: HardwareDevice(
+          location: .pci(segment: 0, requester: UInt16(edu.requester)), parent: nil,
+          stable: StableDeviceID(high: 0x7465_7373, low: UInt64(edu.requester)),
+          identity: UInt64(eduIdentity), deviceClass: 0x00ff00, group: UInt64(index &+ 1),
+          mmio: apertures, wiredInterrupts: 1, powerStates: 1, wakeCapable: false))
+    }
+    var noTeardown = Teardown()
+    guard
+      registry.stage(
+        UnsafeBufferPointer(devices), replaced: UnsafeBufferPointer(start: nil, count: 0),
+        reason: .orderly), registry.commit(&noTeardown),
+      let nodeA = registry.snapshotNode(at: 0), let nodeB = registry.snapshotNode(at: 1)
+    else { return context.fail("the registry did not take the devices") }
+    let owner = process.member.id
+    let firstIsA = nodeA.device.location == .pci(segment: 0, requester: UInt16(a.requester))
+    guard
+      let leaseA = registry.assign(
+        deviceRoot: true, node: (firstIsA ? nodeA : nodeB).id, process: owner,
+        isolate: { _, _ in true }),
+      let leaseB = registry.assign(
+        deviceRoot: true, node: (firstIsA ? nodeB : nodeA).id, process: owner,
+        isolate: { _, _ in true }),
+      let stateA = registry.activeSlot(leaseA, process: owner, node: leaseA.node),
+      let stateB = registry.activeSlot(leaseB, process: owner, node: leaseB.node)
+    else { return context.fail("a slot could not be assigned") }
+
+    let listA = UnsafeMutableBufferPointer<UnsafePointer<ObjectHeader>>.allocate(capacity: 1)
+    let listB = UnsafeMutableBufferPointer<UnsafePointer<ObjectHeader>>.allocate(capacity: 1)
+    listA.initialize(repeating: UnsafePointer(objectA))
+    listB.initialize(repeating: UnsafePointer(objectB))
+    let sortScratch = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 4)
+    sortScratch.initialize(repeating: 0)
+    let portKoid = portHeader.pointee.koid
+    let keyA: UInt64 = 0xa11c_e001, keyB: UInt64 = 0xb0b0_0002
+    guard
+      let inventoryA = SlotInterruptInventory(
+        slot: UnsafePointer(slotA), lease: leaseA, interrupts: UnsafeBufferPointer(listA),
+        scratch: sortScratch),
+      let inventoryB = SlotInterruptInventory(
+        slot: UnsafePointer(slotB), lease: leaseB, interrupts: UnsafeBufferPointer(listB),
+        scratch: sortScratch),
+      let boundA = BoundDriverInterrupt(
+        object: objectA.pointee.koid, slot: stateA, vector: inputA.interrupt, port: portKoid,
+        key: keyA),
+      let boundB = BoundDriverInterrupt(
+        object: objectB.pointee.koid, slot: stateB, vector: inputB.interrupt, port: portKoid,
+        key: keyB)
+    else { return context.fail("the interrupt objects could not be bound") }
+    func install(_ object: UnsafeMutablePointer<ObjectHeader>, _ rights: UInt64) -> UInt64 {
+      let result = process.withHandles(tree: tree) { $0.install(UnsafePointer(object), rights: rights) }
+      if case .installed(let name)? = result { return name }
+      return 0
+    }
+    let handleA = install(slotA, 512), handleB = install(slotB, 512)
+    guard handleA != 0, handleB != 0, let reader = process.withHandles(tree: tree, { $0.reader })
+    else { return context.fail("the slot handles could not be installed") }
+    let plane = InterruptPlane(
+      process: process, tree: tree, registry: registry, reader: reader,
+      ports: OnePort(koid: portKoid, port: port),
+      first: WiredLine(input: inputA, object: UnsafePointer(objectA), lease: leaseA, bound: boundA),
+      second: WiredLine(input: inputB, object: UnsafePointer(objectB), lease: leaseB, bound: boundB),
+      inventories: [inventoryA, inventoryB])
+    var slots = InterruptsCalls(plane)
+    var completion = InterruptCompleteCall(plane)
+    func interrupts(_ slot: UInt64, _ output: UInt64, _ capacity: UInt64) -> CallResult {
+      slotCall(&slots, TarwinCall.deviceSlotInterrupts, CallRegisters(slot, output, capacity))
+    }
+    func complete(_ interrupt: UInt64) -> UInt32 {
+      slotCall(&completion, TarwinCall.interruptComplete, CallRegisters(interrupt)).code
+    }
+
+    // 1. The driver learns its interrupts from its slot, and only those.
+    let out = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 4)
+    out.initialize(repeating: 0)
+    let outAddress = UInt64(UInt(bitPattern: out.baseAddress!))
+    let counted = interrupts(handleA, 0, 0)
+    context.expect(
+      counted.code == 0 && counted.first == 1 && counted.second == 0,
+      "the slot reports one wired interrupt")
+    let listedA = interrupts(handleA, outAddress, 4)
+    let irqA = out[0]
+    out[0] = 0
+    let listedB = interrupts(handleB, outAddress, 4)
+    let irqB = out[0]
+    guard
+      context.expect(
+        listedA.code == 0 && listedA.second == 1 && listedB.code == 0 && listedB.second == 1
+          && irqA != 0 && irqB != 0 && irqA != irqB && out[1] == 0,
+        "each slot hands its driver one Interrupt handle")
+    else { return }
+    context.expect(interrupts(irqA, outAddress, 4).code == 3, "an Interrupt handle is not a slot")
+
+    // 2. Before the driver binds its interrupt the line is masked: a device
+    // that asserts it reaches nobody.
+    a.raise()
+    context.expect(a.raised, "the device asserts its interrupt")
+    context.expect(plane.service(for: quiet) == 0, "an unbound line delivers nothing")
+    context.expect(plane.packet() == nil, "nothing is posted for an unbound line")
+    context.expect(complete(irqA) == 23, "an interrupt that was not delivered cannot be completed")
+
+    // 3. Binding unmasks; the pending interrupt is taken, its line masked
+    // and one completion posted to the driver's port under its key.
+    context.expect(plane.activate(&plane.first), "the interrupt binds to the driver's port")
+    context.expect(plane.activate(&plane.second), "the second interrupt binds to the same port")
+    let began = guestBootNanoseconds()
+    context.expect(plane.serviceOne(within: wait), "the asserted line is delivered once bound")
+    let firstNanoseconds = guestBootNanoseconds() &- began
+    context.expect(!inputA.enabled, "the handler masked the line at the controller")
+    let delivered = plane.packet()
+    context.expect(
+      delivered?.key == keyA && delivered?.kind == 11 && delivered?.error == 0
+        && delivered?.result0 == UInt64(inputA.interrupt),
+      "the completion names the driver's key and the interrupt")
+    context.expect(plane.packet() == nil, "one interrupt posts one completion")
+
+    // 4. Until Interrupt.complete the device may keep asserting: nothing
+    // more is taken and nothing more is posted.
+    context.expect(a.raised, "the device still asserts its interrupt")
+    context.expect(plane.service(for: quiet) == 0, "a delivered line stays masked")
+    context.expect(plane.packet() == nil, "a masked line posts nothing")
+    // Completing without quieting the device: the unmask lets the line
+    // interrupt again, once.
+    context.expect(complete(irqA) == 0, "Interrupt.complete is accepted from the slot's driver")
+    context.expect(complete(irqA) == 23, "a second completion of one delivery is refused")
+    context.expect(plane.serviceOne(within: wait), "a device left asserting interrupts again")
+    context.expect(plane.packet()?.key == keyA, "the repeat is posted to the same binding")
+    a.lower()
+    context.expect(complete(irqA) == 0, "the driver completes after quieting the device")
+    context.expect(inputA.enabled, "Interrupt.complete unmasked the line")
+    context.expect(plane.service(for: quiet) == 0, "a quiet device interrupts nobody")
+    context.expect(complete(0) == 2, "a handle that names nothing is refused")
+    context.expect(complete(handleA) == 3, "a slot handle is not an Interrupt")
+
+    // 5. Lines are separate: each device's interrupt reaches its own
+    // binding, also when both are asserted together.
+    b.raise()
+    context.expect(plane.serviceOne(within: wait), "the second device interrupts")
+    context.expect(plane.packet()?.key == keyB, "it is posted under the second binding's key")
+    context.expect(inputA.enabled && !inputB.enabled, "only the delivered line is masked")
+    context.expect(complete(irqA) == 23, "the other slot's interrupt has nothing to complete")
+    b.lower()
+    context.expect(complete(irqB) == 0, "the second driver completes its interrupt")
+    a.raise()
+    b.raise()
+    // One pass of the entry may take both, or one each over two passes.
+    var both = 0
+    let bothUntil = guestBootNanoseconds() &+ wait
+    while both < 2, guestBootNanoseconds() <= bothUntil { both &+= plane.service(for: 0) }
+    let one = plane.packet(), two = plane.packet()
+    context.expect(
+      both == 2 && one != nil && two != nil && one?.key != two?.key
+        && (one?.key == keyA || one?.key == keyB) && (two?.key == keyA || two?.key == keyB),
+      "two lines asserted together post one completion each")
+    a.lower()
+    b.lower()
+    context.expect(complete(irqA) == 0 && complete(irqB) == 0, "both are completed")
+
+    // 6. Many rounds: every assertion is one mask, one completion and one
+    // unmask, never more and never fewer.
+    let rounds = 1000
+    var exact = 0
+    let masksBefore = plane.first.masks, unmasksBefore = plane.first.unmasks
+    let loopBegan = guestBootNanoseconds()
+    for _ in 0..<rounds {
+      a.raise()
+      guard plane.serviceOne(within: wait), let packet = plane.packet(), packet.key == keyA,
+        plane.packet() == nil
+      else { break }
+      a.lower()
+      guard complete(irqA) == 0 else { break }
+      exact &+= 1
+    }
+    let loopNanoseconds = guestBootNanoseconds() &- loopBegan
+    context.expect(exact == rounds, "every round delivers exactly one completion")
+    context.expect(
+      plane.first.masks &- masksBefore == rounds && plane.first.unmasks &- unmasksBefore == rounds,
+      "every round masks once and unmasks once")
+    context.expect(plane.service(for: quiet) == 0, "no interrupt is left over")
+
+    // 7. Revocation: the slot's teardown masks the line and ends the
+    // binding's outstanding wait; the device can no longer interrupt, and
+    // the other slot is untouched.
+    var teardown = plane
+    context.expect(
+      plane.registry.revoke(leaseA, deviceRoot: true, provider: &teardown), "the slot is revoked")
+    let ended = plane.packet()
+    context.expect(
+      ended?.key == keyA && ended?.error == 70, "the binding's wait ends with the device lost")
+    context.expect(!inputA.enabled, "revocation masked the line")
+    a.raise()
+    context.expect(plane.service(for: quiet) == 0, "a revoked line delivers nothing")
+    context.expect(plane.packet() == nil, "a revoked line posts nothing")
+    context.expect(complete(irqA) == 70, "completing a revoked interrupt reports the device lost")
+    context.expect(!inputA.enabled, "a refused completion unmasks nothing")
+    a.lower()
+    b.raise()
+    context.expect(plane.serviceOne(within: wait), "the other slot's device still interrupts")
+    context.expect(plane.packet()?.key == keyB, "and reaches its own binding")
+    b.lower()
+    context.expect(complete(irqB) == 0, "the other slot's driver still completes")
+    inputB.disable()
+
+    context.expect(plane.strays == 0, "no interrupt arrived from a line nobody bound")
+    context.expect(plane.retired == 0, "no Interrupt object was dropped by a call")
+    context.capture.row("controller", "gic-v3")
+    context.capture.row("lines", 2)
+    context.capture.row("rounds", UInt64(exact))
+    context.capture.note("first-delivery-nanoseconds", firstNanoseconds)
+    context.capture.note("round-nanoseconds", loopNanoseconds / UInt64(rounds))
+  }
+
   func deviceCases() -> [GuestCase] {
-    [GuestCase("device.dma-isolation") { context in dmaIsolation(&context) }]
+    [
+      GuestCase("device.dma-isolation") { context in dmaIsolation(&context) },
+      GuestCase("device.interrupts") { context in deviceInterrupts(&context) },
+    ]
   }
 
 #else

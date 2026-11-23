@@ -1635,8 +1635,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   **Gap:** no source outside `tarwin-arch-hosted` calls any of the four;
   the hosted kernel (`tessera/build/tarwin-hosted`) installs no exception
   handler and resolves no memory error, so the gap above stands there too.
-- Gap: interrupt delivery to a driver process has not run on a target
-  (coverage.md: "IRQ delivery … remain open").
+- §18.2 rule 1 has run against one emulated interrupt controller:
+  `device.interrupts` (`conformance/check-devices-guest.sh`, aarch64) binds
+  two `edu` devices' wired lines of QEMU's GICv3 through
+  `DeviceSlot.interrupts`, `BoundDriverInterrupt` and `Interrupt.complete`,
+  and shows mask-before-post, no redelivery until completion, refire after
+  it, and revocation. **Gap:** the guest polls the interrupt interface; no
+  kernel image takes the exception and wakes a driver thread, so rule 2 is
+  unmeasured, and no message-signalled interrupt has been delivered to a
+  driver on a target.
 - At 2594 (AH-030, landed at 2585), §18.3: the hosted port has translation
   hardware that a kernel must invalidate itself. A `HostedTranslationUnit`
   (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/KernelTranslation.swift:98`)
