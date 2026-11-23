@@ -463,8 +463,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   read from the EFI system partition, exits boot services, leaves firmware's
   translation and transfers under section 6.6 to the test kernel, which
   passes the same checks as on the raw payload, twice at different
-  placements. Not run on that path: the composed Tarwin kernel, slot
-  fallback, and firmware that meets section 5.2 by itself.
+  placements. `uefi/qemu/slots.sh` runs section 6.5 on the same path
+  (decision BO-067): tries and fallback to the other slot across the cold
+  restarts tarboot asks firmware for, a confirmed boot raising the TPM
+  counter, a set below the counter refused, recovery from the recovery
+  volume by fallback and by request, and tarboot handing back to firmware
+  when nothing is bootable. Not run on that path: the composed Tarwin
+  kernel, and firmware that meets section 5.2 by itself.
   Gaps: no PE32+ application for x64 or
   rv64; UFS boot storage is not read on UEFI; no raw payload for rv64.
 - §6.3: configuration parser `tarboot/Sources/Tarboot/BootConfiguration.swift`;

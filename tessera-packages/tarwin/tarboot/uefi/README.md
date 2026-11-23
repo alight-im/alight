@@ -33,6 +33,15 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   different placements. Needs `EDK2_CODE`, an `EDK2_VARS` that enforces
   Secure Boot, `SECURE_BOOT_KEY` and `SECURE_BOOT_CERT` for a key in its
   `db`, and an OpenSSL with ML-DSA (`OPENSSL`).
+- `qemu/slots.sh <work directory>`: section 6.5 on the same path, with the
+  scenarios of `../soc/qemu/slots.sh`: slot tries and fallback across the
+  cold restarts tarboot asks firmware for, the anti-rollback counter, the
+  recovery set (on a second disk, the recovery volume) and the stop when
+  nothing is bootable. Needs what `boot.sh` needs.
+
+The TPM's anti-rollback counter on a UEFI machine is written by its own
+index and write-locked by tarboot on every boot, because firmware closes the
+platform hierarchy before it starts tarboot (decision BO-067).
 
 Decisions BO-057 (the application, its trust material, CPU probing) and
 BO-058 (boot storage facts and the time signatures are checked at).
