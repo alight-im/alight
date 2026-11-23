@@ -84,6 +84,7 @@ private func tarwinRoot() -> URL {
     "platform.embedded-compile", "platform.entry-assembly", "integration.qemu-stage-two", "integration.qemu-storage",
     "integration.qemu-metal-guest", "integration.qemu-limits-guest", "integration.qemu-power-guest",
     "integration.qemu-objects-ipc-guest", "integration.qemu-scheduling-guest",
+    "integration.qemu-preemption-guest",
     "integration.qemu-allocator-guest", "integration.qemu-memory-guest",
     "integration.qemu-gpu-guest",
     "integration.qemu-probes-guest", "integration.qemu-loader-guest",
