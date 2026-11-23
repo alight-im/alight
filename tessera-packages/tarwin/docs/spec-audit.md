@@ -4950,6 +4950,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   are written in the ports since 3012 and this request (AR-061, AX-053;
   first entry of this section); nothing passes a decoded state to them.
 
+- §26.5 at 2973 (PW-072 to PW-079): the energy model is read from
+  firmware, closing "nothing fills a `CPUEnergyPoint` table" in the gap
+  above. From the devicetree `deviceTreeOperatingPoints`
+  (`tarwin-power/Sources/TarwinPowerFirmware/DeviceTreeOperatingPoints.swift:114`)
+  reads the `operating-points-v2` tables; on ACPI `acpiPerformanceStates`
+  (`tarwin-power/Sources/TarwinPowerACPI/AcpiPerformanceStates.swift:194`)
+  reads each processor's `_PSS` into the tables `CPUEnergyModelSet`
+  takes, with its `_PCT` registers, `_PSD` domain and `_CPC` (revisions
+  1 to 3), and `acpiPerformanceLimit` (`:334`) evaluates `_PPC`. A state
+  without stated power is left out of the model, and a malformed object
+  refuses the read whole (PW-079). Tests `AcpiPerformanceStateTests`
+  over `tests/AcpiFixtures/perf.asl` and `perf-defects.asl`, run for
+  this entry, as was `check-acpi-profile.sh`. **Gaps:** both decoders
+  are called only by tests and the profiles; no kernel composition
+  builds the model from the boot tables or calls `switchCPU`, and no
+  port programs the `_PCT` or CPPC registers or re-reads `_PPC` on its
+  notification. A processor with `_CPC` alone has no energy model, as
+  CPPC states no power. The `_PSS` fixtures are written for the tests,
+  not taken from a machine.
+
 - §26.4, §26.5 at 2901 (AH-031, AH-043, folded at 2904, not read
   clause by clause): the hosted machine models cluster operating
   points, a per-cluster energy meter and thermal zones heated by what
