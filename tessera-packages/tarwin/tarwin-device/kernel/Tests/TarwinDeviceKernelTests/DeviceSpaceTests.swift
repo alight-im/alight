@@ -1,0 +1,365 @@
+import Foundation
+import TarwinABI
+import TarwinCallKernel
+import TarwinDevice
+import TarwinDeviceKernel
+import TarwinKernelCalls
+import TarwinObject
+import TarwinObjectCalls
+import TarwinSyscall
+import XCTest
+
+typealias Context = KernelCallContext<Host.Machine>
+typealias Devices = KernelDeviceContext<Host.Machine>
+
+private func status(_ code: UInt32) -> UInt64 { syscallStatus(code, 5) }
+
+/// One process's view of the kernel: the device slot providers registered
+/// over the kernel device context, and the handle calls beside them.
+struct DeviceKernel {
+  let host: Host
+  let process: UnsafeMutablePointer<ProcessCallState>
+  var devices: Devices
+  var config: DeviceConfigCalls<Devices>
+  var power: DevicePowerCall<Devices>
+  var reset: DeviceResetCall<Devices>
+  var handles: HandleCalls<Context>
+  /// The process's names for the DeviceRoot resource, for another resource
+  /// and for itself.
+  var root: UInt64 = 0
+  var other: UInt64 = 0
+  var me: UInt64 = 0
+
+  init(_ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>, thread: Int = 0) {
+    self.host = host
+    self.process = process
+    let context = host.context(process, thread: thread)
+    devices = Devices(calls: context, devices: UnsafePointer(host.devices))
+    config = DeviceConfigCalls(devices)
+    power = DevicePowerCall(devices)
+    reset = DeviceResetCall(devices)
+    handles = HandleCalls(context: context)
+    root = install(UnsafePointer(host.deviceRoot), rights: ResourceDirectory.maximumRights)
+    other = install(UnsafePointer(host.otherResource), rights: ResourceDirectory.maximumRights)
+    me = install(process.pointee.header, rights: TarwinRights.manage | TarwinRights.inspect)
+  }
+
+  /// What the launcher does when it hands a process its first handles.
+  mutating func install(_ header: UnsafePointer<ObjectHeader>, rights: UInt64) -> UInt64 {
+    devices.calls.withWriter { table, _ in
+      guard case .installed(let name) = table.install(header, rights: rights) else { return 0 }
+      return name
+    }
+  }
+
+  mutating func call(_ number: UInt64, _ arguments: [UInt64]) -> CallResult {
+    switch number {
+    case TarwinCall.deviceSlotConfigRead, TarwinCall.deviceSlotConfigWrite:
+      return config.call(number, arguments)
+    case TarwinCall.deviceSlotSetPowerState: return power.call(number, arguments)
+    case TarwinCall.deviceSlotReset: return reset.call(number, arguments)
+    default: return handles.call(number, arguments)
+    }
+  }
+
+  /// A slot of `node` for this process itself.
+  mutating func slot(_ node: UInt64, file: StaticString = #filePath, line: UInt = #line) -> UInt64 {
+    let made = devices.createSlot(root: root, node: node, driver: me)
+    XCTAssertEqual(made.status, 0, file: file, line: line)
+    return made.first
+  }
+
+  mutating func close(_ name: UInt64, file: StaticString = #filePath, line: UInt = #line) {
+    XCTAssertEqual(call(TarwinCall.handleClose, [name]).status, 0, file: file, line: line)
+  }
+
+  mutating func read(_ slot: UInt64, _ offset: UInt64) -> CallResult {
+    call(TarwinCall.deviceSlotConfigRead, [slot, offset, 4])
+  }
+  mutating func write(_ slot: UInt64, _ offset: UInt64, _ value: UInt64) -> CallResult {
+    call(TarwinCall.deviceSlotConfigWrite, [slot, offset, 4, value])
+  }
+}
+
+extension Host {
+  /// Commit an inventory: the kernel's enumeration, not a call.
+  func plug(_ inventory: [HardwareDevice], reason: Unplug = .orderly) -> Bool {
+    devices.pointee.reconcile { registry in
+      var teardown = BoardTeardown(board: board)
+      return inventory.withUnsafeBufferPointer { devices in
+        registry.stage(devices, replaced: UnsafeBufferPointer(start: nil, count: 0), reason: reason)
+      } && registry.commit(&teardown)
+    }
+  }
+
+  /// The node identifier the registry gave the function with requester `id`.
+  func node(_ id: UInt16, file: StaticString = #filePath, line: UInt = #line) -> UInt64 {
+    let found = devices.pointee.reconcile { registry -> UInt64? in
+      guard case .snapshot(_, let count) = registry.change(deviceRoot: true, after: nil) else {
+        return nil
+      }
+      for index in 0..<count {
+        if let node = registry.snapshotNode(at: index),
+          node.device.location == .pci(segment: 0, requester: id)
+        {
+          return node.id
+        }
+      }
+      return nil
+    }
+    XCTAssertNotNil(found, file: file, line: line)
+    return found ?? 0
+  }
+
+  func settleAll() {
+    var teardown = BoardTeardown(board: board)
+    devices.pointee.settle(limit: 1 << 20, cpu: 0, teardown: &teardown)
+  }
+}
+
+final class DeviceSpaceTests: XCTestCase {
+  func testASlotReachesItsDeviceAndOnlyItsDevice() {
+    let host = Host(slots: 4)
+    XCTAssertTrue(host.plug([function(1, group: 7), function(2, group: 8)]))
+    var driver = DeviceKernel(host, host.process(handles: 16))
+    let (a, b) = (host.node(1), host.node(2))
+    host.board.registers[a] = [0: 0x1af4_1000, 0x40: 5]
+    host.board.registers[b] = [0: 0x8086_0001]
+    let slot = driver.slot(a)
+    XCTAssertEqual(host.devices.pointee.slotCount, 1)
+
+    XCTAssertEqual(driver.read(slot, 0).first, 0x1af4_1000)
+    XCTAssertEqual(driver.write(slot, 0x40, 9).status, 0)
+    XCTAssertEqual(host.board.registers[a]?[0x40], 9)
+    XCTAssertEqual(driver.read(slot, 0x40).first, 9)
+    XCTAssertNil(host.board.registers[b]?[0x40])
+    // The standard header is not the driver's to write.
+    XCTAssertEqual(driver.write(slot, 4, 6).status, status(4))
+    XCTAssertEqual(host.board.configWrites, 1)
+    // Every access that reached the device was offered to the recorder,
+    // under the slot's own lease.
+    XCTAssertEqual(host.board.recorded.count, 3)
+    XCTAssertTrue(host.board.recorded.allSatisfy { $0.node == a && $0.group == 7 })
+    XCTAssertEqual(host.board.isolated.map(\.group), [7])
+  }
+
+  func testOnlyDeviceRootCreatesSlotsAndOnlyOnAssignableNodes() {
+    let host = Host(slots: 4)
+    XCTAssertTrue(host.plug([function(1, group: 7), function(2, group: nil)]))
+    var manager = DeviceKernel(host, host.process(handles: 16))
+    let node = host.node(1)
+    // Another resource, a handle of another kind and a dead name carry no
+    // device authority.
+    XCTAssertEqual(
+      manager.devices.createSlot(root: manager.other, node: node, driver: manager.me).status,
+      status(4))
+    XCTAssertEqual(
+      manager.devices.createSlot(root: manager.me, node: node, driver: manager.me).status,
+      status(3))
+    XCTAssertEqual(
+      manager.devices.createSlot(root: 0x7777, node: node, driver: manager.me).status, status(2))
+    XCTAssertEqual(
+      manager.devices.createSlot(root: manager.root, node: node, driver: manager.root).status,
+      status(3))
+    XCTAssertTrue(host.board.isolated.isEmpty)
+    // A device outside every IOMMU group and an unknown node are refused.
+    XCTAssertEqual(
+      manager.devices.createSlot(root: manager.root, node: host.node(2), driver: manager.me).status,
+      status(10))
+    XCTAssertEqual(
+      manager.devices.createSlot(root: manager.root, node: 9_999, driver: manager.me).status,
+      status(20))
+    // Isolation that fails assigns nothing.
+    host.board.refuseIsolation = true
+    XCTAssertEqual(
+      manager.devices.createSlot(root: manager.root, node: node, driver: manager.me).status,
+      status(22))
+    host.board.refuseIsolation = false
+    XCTAssertEqual(host.devices.pointee.slotCount, 0)
+    let slot = manager.slot(node)
+    // One group has one driver.
+    XCTAssertEqual(
+      manager.devices.createSlot(root: manager.root, node: node, driver: manager.me).status,
+      status(22))
+    XCTAssertEqual(manager.read(slot, 0).status, 0)
+    XCTAssertEqual(host.devices.pointee.slotCount, 1)
+  }
+
+  func testASlotAnswersOnlyTheProcessItWasCreatedFor() {
+    let host = Host(slots: 4)
+    XCTAssertTrue(host.plug([function(1, group: 7)]))
+    var manager = DeviceKernel(host, host.process(handles: 16))
+    let driverProcess = host.process(handles: 16)
+    var driver = DeviceKernel(host, driverProcess)
+    let node = host.node(1)
+    let theirs = manager.install(
+      driverProcess.pointee.header, rights: TarwinRights.manage | TarwinRights.inspect)
+    let made = manager.devices.createSlot(root: manager.root, node: node, driver: theirs)
+    XCTAssertEqual(made.status, 0)
+    // The manager holds the handle but is not the driver.
+    XCTAssertEqual(manager.read(made.first, 0).status, status(4))
+    XCTAssertEqual(manager.call(TarwinCall.deviceSlotReset, [made.first, 1]).status, status(4))
+    XCTAssertEqual(host.board.configReads, 0)
+    XCTAssertEqual(host.board.resetsStarted[node], nil)
+    // The slot handle cannot be duplicated: the lease has one holder.
+    XCTAssertNotEqual(
+      manager.call(TarwinCall.handleDuplicate, [made.first, TarwinRights.same]).status, 0)
+    // The name means nothing in the driver's own table.
+    XCTAssertEqual(driver.read(made.first, 0).status, status(2))
+  }
+
+  func testClosingTheSlotRevokesTheGroupInOrderAndFreesIt() {
+    let host = Host(slots: 4)
+    XCTAssertTrue(host.plug([function(1, group: 7)]))
+    var driver = DeviceKernel(host, host.process(handles: 16))
+    let node = host.node(1)
+    let slot = driver.slot(node)
+    host.board.stuck = ["dma-7"]
+    driver.close(slot)
+    host.settleAll()
+    // In-flight DMA keeps the group quarantined: nobody else gets it.
+    XCTAssertEqual(host.board.teardown.prefix(3), ["mask-7", "maps-7", "dma-7"])
+    XCTAssertFalse(host.board.teardown.contains("reset-7"))
+    XCTAssertEqual(
+      driver.devices.createSlot(root: driver.root, node: node, driver: driver.me).status,
+      status(22))
+    XCTAssertEqual(host.devices.pointee.pendingCount, 1)
+    host.board.stuck = []
+    // The next device call finishes the teardown, then grants the group
+    // afresh, in a new epoch.
+    let again = driver.slot(node)
+    XCTAssertEqual(host.board.teardown.last, "reset-7")
+    XCTAssertEqual(host.board.teardown.filter { $0 == "mask-7" }.count, 1)
+    XCTAssertEqual(host.board.teardown.filter { $0 == "reset-7" }.count, 1)
+    XCTAssertEqual(host.devices.pointee.pendingCount, 0)
+    XCTAssertEqual(host.board.isolated.count, 2)
+    XCTAssertGreaterThan(host.board.isolated[1].epoch, host.board.isolated[0].epoch)
+    XCTAssertEqual(driver.read(again, 0).status, 0)
+    // The closed name is dead.
+    XCTAssertEqual(driver.read(slot, 0).status, status(2))
+    XCTAssertEqual(host.devices.pointee.slotCount, 1)
+  }
+
+  func testADriverThatDiesLosesItsDevice() {
+    let host = Host(slots: 4)
+    XCTAssertTrue(host.plug([function(1, group: 7)]))
+    var manager = DeviceKernel(host, host.process(handles: 16))
+    let driverProcess = host.process(handles: 16)
+    var driver = DeviceKernel(host, driverProcess)
+    let node = host.node(1)
+    _ = driver.slot(node)
+    XCTAssertTrue(
+      host.tasks.pointee.terminate(
+        driverProcess, cause: TaskExit(.crashed, code: 1), machine: driver.devices.calls.machine))
+    host.settleAll()
+    XCTAssertEqual(host.board.teardown, ["mask-7", "maps-7", "dma-7", "reset-7"])
+    XCTAssertEqual(host.devices.pointee.slotCount, 0)
+    // The restarted driver's manager can assign the group again.
+    XCTAssertEqual(manager.slot(node) != 0, true)
+  }
+
+  func testPowerAndResetAreSerializedPerSlot() {
+    let host = Host(slots: 4)
+    XCTAssertTrue(host.plug([function(1, group: 7)]))
+    var driver = DeviceKernel(host, host.process(handles: 16))
+    let node = host.node(1)
+    let slot = driver.slot(node)
+    XCTAssertEqual(driver.call(TarwinCall.deviceSlotSetPowerState, [slot, 3]).status, 0)
+    XCTAssertEqual(host.board.power[node], .d3hot)
+    // A state the device does not report is refused before the bus.
+    let writes = host.board.powerWrites
+    XCTAssertNotEqual(driver.call(TarwinCall.deviceSlotSetPowerState, [slot, 1]).status, 0)
+    XCTAssertEqual(host.board.powerWrites, writes)
+    XCTAssertEqual(driver.call(TarwinCall.deviceSlotSetPowerState, [slot, 0]).status, 0)
+    XCTAssertEqual(host.board.power[node], .d0)
+    // A reset that has not finished stays the slot's one reset across
+    // calls: retrying polls it, another kind waits.
+    host.board.resetPolls[node] = 2
+    XCTAssertEqual(driver.call(TarwinCall.deviceSlotReset, [slot, 1]).status, status(24))
+    XCTAssertEqual(driver.call(TarwinCall.deviceSlotReset, [slot, 2]).status, status(22))
+    XCTAssertEqual(driver.call(TarwinCall.deviceSlotReset, [slot, 1]).status, status(24))
+    XCTAssertEqual(driver.call(TarwinCall.deviceSlotReset, [slot, 1]).status, 0)
+    XCTAssertEqual(host.board.resetsStarted[node], 1)
+  }
+
+  func testADeviceThatLeftTheMachineFaultsWithoutTouchingHardware() {
+    let host = Host(slots: 4)
+    XCTAssertTrue(host.plug([function(1, group: 7), function(2, group: 8)]))
+    var driver = DeviceKernel(host, host.process(handles: 16))
+    let gone = driver.slot(host.node(1))
+    let kept = driver.slot(host.node(2))
+    XCTAssertTrue(host.plug([function(2, group: 8)], reason: .surprise))
+    // Hot-unplug fenced the group itself: interrupts, mappings, then DMA.
+    let fenced = host.board.teardown
+    XCTAssertEqual(fenced.prefix(3), ["mask-7", "maps-7", "dma-7"])
+    XCTAssertFalse(fenced.contains("mask-8"))
+    let reads = host.board.configReads
+    XCTAssertEqual(driver.read(gone, 0).status, status(70))
+    XCTAssertEqual(driver.call(TarwinCall.deviceSlotReset, [gone, 1]).status, status(70))
+    XCTAssertEqual(driver.call(TarwinCall.deviceSlotSetPowerState, [gone, 3]).status, status(70))
+    XCTAssertEqual(host.board.configReads, reads)
+    XCTAssertEqual(driver.read(kept, 0).status, 0)
+    // Closing the dead slot has nothing left to tear down.
+    driver.close(gone)
+    host.settleAll()
+    XCTAssertEqual(host.board.teardown, fenced)
+    XCTAssertEqual(host.devices.pointee.slotCount, 1)
+    XCTAssertEqual(host.devices.pointee.pendingCount, 0)
+  }
+
+  func testThePoolIsReusedOnlyAfterReadersLeave() {
+    let host = Host(slots: 2)
+    XCTAssertTrue(host.plug((1...4).map { function(UInt16($0), group: UInt64($0)) }))
+    var driver = DeviceKernel(host, host.process(handles: 16))
+    let first = driver.slot(host.node(1))
+    let second = driver.slot(host.node(2))
+    XCTAssertEqual(
+      driver.devices.createSlot(root: driver.root, node: host.node(3), driver: driver.me).status,
+      status(30))
+    driver.close(first)
+    // The creation settles the close and waits out the read epoch itself.
+    let third = driver.slot(host.node(3))
+    XCTAssertEqual(driver.read(third, 0).status, 0)
+    XCTAssertEqual(driver.read(second, 0).status, 0)
+    XCTAssertEqual(host.devices.pointee.slotCount, 2)
+    XCTAssertEqual(host.devices.pointee.retiredCount, 0)
+  }
+
+  func testDriversOnManyThreadsKeepTheirOwnDevices() {
+    let threads = 6
+    let rounds = 300
+    let host = Host(slots: threads * 2, threads: threads, cpus: threads)
+    XCTAssertTrue(host.plug((1...threads).map { function(UInt16($0), group: UInt64($0)) }))
+    let nodes = (1...threads).map { host.node(UInt16($0)) }
+    let processes = (0..<threads).map { _ in host.process(handles: 16) }
+    let running = (0..<threads).map { thread in
+      Running { () -> Int in
+        var driver = DeviceKernel(host, processes[thread], thread: thread)
+        var wrong = 0
+        for round in 0..<rounds {
+          var made = driver.devices.createSlot(
+            root: driver.root, node: nodes[thread], driver: driver.me)
+          // The previous round's teardown or the pool's grace period may be
+          // another thread's to finish.
+          while made.status != 0 {
+            host.devices.pointee.reclaim()
+            made = driver.devices.createSlot(
+              root: driver.root, node: nodes[thread], driver: driver.me)
+          }
+          let value = UInt64(thread << 16 | round)
+          if driver.write(made.first, 0x40, value).status != 0 { wrong += 1 }
+          if driver.read(made.first, 0x40).first != value { wrong += 1 }
+          if driver.call(TarwinCall.handleClose, [made.first]).status != 0 { wrong += 1 }
+        }
+        return wrong
+      }
+    }
+    for thread in running { XCTAssertEqual(thread.result(), 0) }
+    host.settleAll()
+    XCTAssertEqual(host.devices.pointee.slotCount, 0)
+    XCTAssertEqual(host.board.isolated.count, threads * rounds)
+    for group in 1...threads {
+      XCTAssertEqual(host.board.teardown.filter { $0 == "reset-\(group)" }.count, rounds)
+    }
+  }
+}

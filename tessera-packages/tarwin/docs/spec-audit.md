@@ -1972,6 +1972,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `RiscvIommuRegisters`, `RiscvIommuMemory`): §19.4 rule 1 has not run
   against an IOMMU, emulated or real, outside the cold-machine SMMUv3
   fence of the W1 bootstrap (`VirtBootFence.swift`).
+  Narrowed by DV-096: `tarwin-device/kernel` (`TarwinDeviceKernel`) holds
+  the native kernel's `DeviceSlot` objects
+  (`Sources/TarwinDeviceKernel/KernelDeviceSpace.swift`) and
+  `KernelDeviceContext` (`KernelDeviceContext.swift`) conforms to
+  `SlotConfigContext`, `SlotPowerContext` and `SlotResetContext` over the
+  real `KernelCallContext`, so `configRead`, `configWrite`, `setPowerState`
+  and `reset` run from a handle name to the composition's hardware, and
+  closing the handle or the driver's death revokes the group in the
+  mandatory order (`kernel/Tests/TarwinDeviceKernelTests/DeviceSpaceTests.swift`).
+  Still open: `MmioCallContext`, `InterruptsCallContext`,
+  `SlotDomainCallContext`, `FirmwareCallContext`, `DmaCreateContext` and
+  `DoorbellCallContext` have no kernel conformer; the hardware behind
+  `DeviceCallMachine` (`configSpace`, `controlHardware`, `teardown`,
+  `isolate`) is supplied only by the package's tests; no linked kernel
+  constructs the space; and no system call creates a slot (open
+  question 14).
 - §19.3: cache policies `kcore/Sources/KCore/CachePolicy.swift:7`.
 - §19.4: random IOVA and invalidation before reuse
   `tarwin-device/Sources/TarwinDevice/Dma.swift:9`; peer DMA `PeerDma.swift:15`;
@@ -3802,5 +3818,19 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    `tarwin-arch-*` packages. Not changed in the specification: the rule
    as written is the stricter one, and widening it is a choice about the
    kernel's audit surface.
+
+14. Calls for the `DeviceRoot` resource. §9.4 says the resource lets the
+   DeviceKit manager "enumerate hardware, create `DeviceSlot`s and grant
+   them to drivers", and §19.1 has the manager read the registry and its
+   changes, but the system call table of §10 has no call that takes a
+   `DeviceRoot` handle: the extensions bank holds only `DeviceSlot.*`,
+   `MmioRange.*`, `DmaBuffer.create`, `Interrupt.complete` and
+   `Fence.*`. The kernel side exists as context operations
+   (`KernelDeviceContext.createSlot`, DV-096;
+   `HardwareRegistry.change(deviceRoot:after:)`), with no number to
+   dispatch them from. Open: the calls' names, bank and register shapes.
+   Not changed in the specification here: call numbers are generated
+   from the table and shared with LibTessera and the conformance
+   definitions, so adding them is one change across those packages.
 
 End of the audit.
