@@ -7,6 +7,9 @@
 frame tarwin_rv64_kernel_entry 0
 frame tarwin_rv64_secondary_entry 0
 frame tarwin_rv64_context_switch 0
+# The process-boundary switch stores nothing and ends in a jump into the
+# switch above, so it has the same stack fact.
+frame tarwin_rv64_context_switch_process 0
 frame tarwin_rv64_sret_frame 0
 # Trap entry allocates one trap frame, TARWIN_RV64_FRAME_ALLOC (560 bytes),
 # and then aligns sp down to 16 bytes. A first-level entry does so on the
