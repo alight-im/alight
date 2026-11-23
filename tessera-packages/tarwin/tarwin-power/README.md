@@ -85,6 +85,22 @@ has: a devicetree `idle-states` node (with `psciSuspendLosesContext` or
 `_CST` entry; a devicetree CPU's table starts with
 `CPUIdleState.architectural`. CPUs of one cluster may share a slice.
 
+On a devicetree machine `deviceTreeIdleStates` (product
+`TarwinPowerFirmware`) reads those tables from the tree: the nodes of
+`/cpus/idle-states` and each CPU's `cpu-idle-states`, for PSCI or SBI, in the
+kernel's CPU order (the hardware identifiers tarwin-boot's `treeProcessors`
+reports), into pinned `states` and `ranges` that `CPUIdleStateSet` takes as
+they are. It allocates nothing and reads the tree twice; a malformed table is
+refused with a `DeviceTreeIdleFailure`, never read in part (PW-060, PW-061).
+`deviceTreeThermalZones` hands each zone of `/thermal-zones` to the board
+with its trips, for `registerFirmwareZone` and `thermalFreshnessWindow`
+(PW-062). Run `swift test --filter TarwinPowerFirmwareTests` (the tests
+encode trees and check the decoded tables against `CPUIdleStateSet`, the
+scheduler's governor and `ThermalZones`, and measure the read on 16 and 4,096
+CPUs) and `SWIFTC=swiftc sh check-firmware-profile.sh` for the non-allocating
+three-ISA object check. ACPI `_LPI`, `_CST` and thermal objects are not
+decoded here yet: the board evaluates them and uses the initializers above.
+
 `suspendState(cpu:capabilities:)` is the state a CPU is parked in for
 suspend-to-idle and connected standby: its deepest state that the machine can
 bring it back from, given whether a timer outside the CPU can wake it and

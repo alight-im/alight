@@ -1,0 +1,31 @@
+#!/bin/sh
+# Builds the devicetree idle-state and thermal-zone decoders
+# (Sources/TarwinPowerFirmware) as non-allocating Embedded Swift for the three
+# ISAs, with profile/FirmwareProfile.swift instantiating them over a pinned
+# blob so the specialized code is checked too.
+set -eu
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH='' cd -- "$here/.." && pwd)
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi; do
+  mkdir "$out/$target"
+  module() {
+    name=$1
+    shift
+    nice -n 10 "${SWIFTC:-swiftc}" -I "$out/$target" -target "$target" -O -wmo \
+      -enable-experimental-feature Embedded -enable-experimental-feature Extern \
+      -enable-experimental-feature RawLayout -enable-experimental-feature Volatile \
+      -enable-builtin-module -no-allocations -parse-as-library \
+      -module-name "$name" -emit-module -emit-module-path "$out/$target/$name.swiftmodule" \
+      -c "$@" -o "$out/$target/$name.o"
+  }
+  module KCore "$root"/kcore/Sources/KCore/*.swift
+  module TarwinTime "$root"/tarwin-time/Sources/TarwinTime/*.swift
+  module TarwinSched "$root"/tarwin-sched/Sources/TarwinSched/*.swift
+  module TarwinBoot "$root"/tarwin-boot/Sources/TarwinBoot/*.swift
+  module TarwinPower "$root"/tarwin-power/Sources/TarwinPower/*.swift
+  module TarwinPowerFirmware "$root"/tarwin-power/Sources/TarwinPowerFirmware/*.swift
+  module TarwinPowerFirmwareProfile "$here/profile/FirmwareProfile.swift"
+  printf '%s\n' "$target: non-allocating embedded devicetree power decoders built"
+done

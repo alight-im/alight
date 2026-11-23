@@ -2413,9 +2413,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   from devicetree `idle-states`, ACPI `_LPI` or `_CST`; `suspendState`;
   `IdleResidencyBook`) and `schedulerStates` in
   `SchedulerPowerPolicy.swift`, which hands the same table to
-  `selectIdleState`. Gap: nothing decodes the firmware nodes into
-  `CPUIdleState` values, and no architecture port enters a state other
-  than the architectural wait (PSCI `CPU_SUSPEND`, SBI `hart_suspend` and
+  `selectIdleState`. Devicetree `idle-states` and `thermal-zones` are
+  decoded by `deviceTreeIdleStates` and `deviceTreeThermalZones`
+  (`tarwin-power/Sources/TarwinPowerFirmware`, PW-060 to PW-062), tested
+  on encoded trees. Gap: nothing decodes ACPI `_LPI`, `_CST` or thermal
+  objects into those values, no kernel composition calls the devicetree
+  decoders with the boot tree, and no architecture port enters a state
+  other than the architectural wait (PSCI `CPU_SUSPEND`, SBI `hart_suspend` and
   MWAIT entry with context save and restore are not written).
   The hosted machine does enter states: `installIdleStates`,
   `enterIdleState` and `enterSelectedIdleState` in
