@@ -386,6 +386,13 @@ routine_frame:
     bti c
     b probe_protected_frame
 
+/* The kernel upcalls of the architecture package's entry assembly, which
+ * the probe never takes. */
+.balign 16
+.globl probe_unreached
+probe_unreached:
+    udf #0
+
 /* The stack protector's failure entry (the panic package's in the kernel):
  * record that a frame found its guard changed and abandon the frame, whose
  * return address is not to be trusted. */
@@ -469,7 +476,8 @@ symbols:
     .quad probe_text_start, probe_text_end, probe_rodata_end, probe_data_end
     .quad probe_tables_start, probe_tables_end, probe_alias_table
     .quad probe_user_data, probe_user_code, probe_spare, probe_image_end
-    .quad gadget, routine_landing, probe_scratch
+    .quad gadget, routine_landing, probe_scratch, probe_image_end
+    .quad probe_protected, probe_keyed, probe_port_state
 
 .section .bss,"aw",%nobits
 .balign 16

@@ -6,7 +6,18 @@
 // without allocation.  Each line written is evidence of one outcome that
 // was observed; a case whose outcome differs writes `FAIL` and fails the
 // run, and a case the machine cannot run writes `not-run` with the reason.
+import KCore
 import TarwinSecurity
+import TarwinSecurityKernel
+import TarwinSecurityPorts
+
+#if arch(arm64)
+import TarwinArchAarch64
+#elseif arch(x86_64)
+import TarwinArchX64
+#elseif arch(riscv64)
+import TarwinArchRv64
+#endif
 
 @_extern(c, "probe_write")
 func write(_ text: UnsafePointer<UInt8>)
@@ -101,6 +112,12 @@ enum Place {
   static var gadget: UInt64 { symbol(11) }
   static var landing: UInt64 { symbol(12) }
   static var scratch: UInt64 { symbol(13) }
+  /// Protected data: read-only to the kernel, stored through an alias.
+  static var protected: UInt64 { symbol(15) }
+  /// Protected data under a protection key, where the machine has keys.
+  static var keyed: UInt64 { symbol(16) }
+  /// The ports' own state: ordinary kernel data.
+  static var portState: UInt64 { symbol(17) }
   #if arch(riscv64)
   static var shadowStack: UInt64 { symbol(14) }
   #endif
@@ -117,6 +134,8 @@ enum Machine {
   static var aliasBase: UInt64 { 0x4400_0000 }
   static var returnInstruction: UInt32 { 0xd65f_03c0 }
   static var walkerBits: UInt64 { 0 }
+  /// The interrupt masks within the state `maskInterrupts` returns.
+  static var interruptBits: UInt64 { 0x3c0 }
 
   static func present(_ word: UInt64) -> Bool { word & 1 != 0 }
   static func tableWord(_ table: UInt64) -> UInt64 { table | 3 }
@@ -178,6 +197,8 @@ enum Machine {
   static var returnInstruction: UInt32 { 0xc3 }
   /// Accessed and dirty: the CPU sets them in an entry it has walked.
   static var walkerBits: UInt64 { 0x60 }
+  /// The interrupt flag within the state `maskInterrupts` returns.
+  static var interruptBits: UInt64 { 0x200 }
 
   static func present(_ word: UInt64) -> Bool { word & 1 != 0 }
   static func tableWord(_ table: UInt64) -> UInt64 { table | 7 }
@@ -206,6 +227,14 @@ enum Machine {
   static func executeRefused(at address: UInt64) -> Bool {
     vector == 14 && errorCode & 0x11 == 0x11 && trapAddress() == address
   }
+
+  static var hasProtectionKeys: Bool { feature(4) != 0 }
+  static var protectionKey: UInt8 { 1 }
+
+  /// A store the page's protection key refused, not its leaf.
+  static func keyRefused(at address: UInt64) -> Bool {
+    vector == 14 && errorCode & 0x23 == 0x23 && trapAddress() == address
+  }
 }
 #elseif arch(riscv64)
 enum Machine {
@@ -216,6 +245,8 @@ enum Machine {
   static var aliasBase: UInt64 { 0xc000_0000 }
   static var returnInstruction: UInt32 { 0x0000_8067 }
   static var walkerBits: UInt64 { 0 }
+  /// The interrupt enable within the state `maskInterrupts` returns.
+  static var interruptBits: UInt64 { 2 }
 
   static func present(_ word: UInt64) -> Bool { word & 1 != 0 }
   static func tableWord(_ table: UInt64) -> UInt64 { (table >> 12) << 10 | 1 }
@@ -725,6 +756,211 @@ func gatedWriter(
       && Machine.notMapped(at: Machine.userSpare))
 }
 
+// MARK: - Protected data through the architecture's ports
+
+/// The probe's one CPU.
+struct ProbeCPUs: ProtectedPortCPUs {
+  var cpuCount: Int { 1 }
+  func currentCPU() -> Int? { 0 }
+}
+
+#if arch(arm64)
+/// All of DAIF: the probe has no interrupt controller for the kernel's
+/// priority mask to act on.
+struct ProbeInterruptMask: KernelInterruptMask {
+  func maskInterrupts() -> UInt64 { SecurityExecutionProbe.maskInterrupts() }
+  func restoreInterrupts(_ token: UInt64) { SecurityExecutionProbe.restoreInterrupts(token) }
+}
+#endif
+
+/// Pinned kernel memory handed out from the port-state page.
+struct Pinned {
+  var next: UInt
+  let end: UInt
+
+  mutating func take<T: ~Copyable>(_ type: T.Type, _ count: Int)
+    -> UnsafeMutableBufferPointer<T>?
+  {
+    let alignment = UInt(MemoryLayout<T>.alignment)
+    let start = (next + alignment - 1) & ~(alignment - 1)
+    let bytes = UInt(MemoryLayout<T>.stride * count)
+    guard start <= end, bytes <= end - start,
+      let base = UnsafeMutablePointer<T>(bitPattern: start)
+    else { return nil }
+    next = start + bytes
+    return UnsafeMutableBufferPointer(start: base, count: count)
+  }
+}
+
+/// The kernel's protected data over `port`, whose run is the three pages at
+/// `run`: an image and a process recorded, read back and removed, each
+/// store in a different page of the run, with a store the kernel makes
+/// itself refused before and after.  `refused` says whether the trap just
+/// taken is this mechanism's refusal of a store to the address.
+func protectedLifetime<Port: ProtectedMemoryPort>(
+  _ report: inout Report, _ suite: StaticString, port: Port, run: UInt64,
+  pinned: inout Pinned, refused: (UInt64) -> Bool,
+  direct: StaticString, recorded: StaticString, executable: StaticString,
+  entitled: StaticString, after: StaticString, removed: StaticString
+) {
+  let pages = Int(Machine.pageBytes) / 8
+  resetObservations()
+  report.check(
+    suite, direct, "refused",
+    attempt(Routine.store, run, 1) == 1 && refused(run) && load(run) == 0)
+  guard let state = pinned.take(ProtectedDataState.self, 1)?.baseAddress,
+    let imageLinks = pinned.take(UInt32.self, 4), let processLinks = pinned.take(UInt32.self, 4),
+    let writers = pinned.take(GatedWriter.self, 1),
+    let resources = ResourceRightsDirectoryLayout(slotCount: 8, kindCount: 4, maximumRights: 0xff),
+    let data = KernelProtectedData(
+      port: port, resources: resources, state: state, imageLinks: imageLinks,
+      processLinks: processLinks, writers: writers)
+  else {
+    report.check(suite, recorded, "recorded", false)
+    return
+  }
+  let identity = CodeSigningIdentity(0x7a11, 2, 3, 4)
+  let interrupts = maskInterrupts()
+  restoreInterrupts(interrupts)
+  let before = interrupts & Machine.interruptBits
+  var image: CodeSigningReference?
+  if case .named(let named) = data.nameImage(
+    source: .verifiedImage, identity: identity, canonicalByteCount: 0x4000, train: 26)
+  {
+    image = named
+  }
+  guard let image else {
+    report.check(suite, recorded, "recorded", false)
+    return
+  }
+  // The record is in the run itself, read through the read-only mapping.
+  report.check(suite, recorded, "recorded", data.record(of: image) != nil && load(run) != 0)
+  report.check(
+    suite, executable, "permitted",
+    !data.permitsExecution(image, identity: identity) && data.markExecutable(image) == .written
+      && data.permitsExecution(image, identity: identity))
+  // A process's entitlements are in the run's second page and a resource's
+  // rights in its third: the alias follows the word being stored.
+  var slot: UInt32?
+  if case .installed(let installed) = data.installEntitlements(
+    owner: 9, signed: KernelEntitlements(mask: 0xff), jobCeiling: 0x0f)
+  {
+    slot = installed
+  }
+  let second = run + Machine.pageBytes
+  let third = run + 2 * Machine.pageBytes
+  var filled = false
+  for word in 0..<UInt64(pages) where load(second + 8 * word) != 0 { filled = true }
+  report.check(
+    suite, entitled, "granted",
+    slot.map { data.entitlements(slot: $0, owner: 9).mask == 0x0f } == true && filled
+      && data.createResource(kind: 1, object: 77, rights: 0x3) == .written
+      && data.resourceRights(kind: 1, object: 77) == 0x3)
+  // Nothing the stores opened is left: the kernel's own store is refused
+  // in each page, the records are unchanged and interrupts are as before.
+  resetObservations()
+  let first = attempt(Routine.store, run, 0) == 1 && refused(run)
+  resetObservations()
+  let middle = attempt(Routine.store, second, 0) == 1 && refused(second)
+  resetObservations()
+  let last = attempt(Routine.store, third, 0) == 1 && refused(third)
+  let now = maskInterrupts()
+  restoreInterrupts(now)
+  report.check(
+    suite, after, "refused",
+    first && middle && last && data.permitsExecution(image, identity: identity)
+      && data.resourceRights(kind: 1, object: 77) == 0x3 && !data.aliasLeftOpen
+      && now & Machine.interruptBits == before)
+  report.check(
+    suite, removed, "removed",
+    slot.map { data.removeEntitlements(slot: $0, owner: 9) == .written } == true
+      && data.unload(image) == .written && data.record(of: image) == nil
+      && !data.permitsExecution(image, identity: identity)
+      && data.destroyResource(kind: 1, object: 77) == .written
+      && data.resourceRights(kind: 1, object: 77) == 0)
+}
+
+func protectedData(_ report: inout Report) {
+  let suite: StaticString = "security-protected-data"
+  var pinned = Pinned(
+    next: UInt(Place.portState), end: UInt(Place.portState + Machine.pageBytes))
+  let pageWords = Int(Machine.pageBytes) / 8
+  #if arch(arm64)
+  let hardware = Aarch64ProtectedAlias(cpus: ProbeCPUs(), mask: ProbeInterruptMask(), asidBits: 16)
+  #elseif arch(x86_64)
+  let hardware = X64ProtectedAlias(cpus: ProbeCPUs(), la57: false, physicalAddressBits: 36)
+  #elseif arch(riscv64)
+  let hardware = Rv64ProtectedAlias(cpus: ProbeCPUs(), sv57: false)
+  #endif
+  guard let frames = pinned.take(UInt64.self, 3), let slots = pinned.take(ProtectedAliasSlot.self, 1),
+    let entry = UnsafeMutablePointer<UInt64>(bitPattern: UInt(Place.aliasTable)),
+    let words = UnsafePointer<UInt64>(bitPattern: UInt(Place.protected))
+  else {
+    report.check(suite, "alias-port", "built", false)
+    return
+  }
+  for page in 0..<3 { frames[page] = Place.protected + UInt64(page) * Machine.pageBytes }
+  slots.initializeElement(
+    at: 0, to: ProtectedAliasSlot(entry: entry, address: UInt(Machine.aliasBase)))
+  guard
+    let port = AliasProtectedMemoryPort(
+      hardware: hardware, words: words, pageWordCount: pageWords,
+      frames: UnsafeBufferPointer(frames), slots: slots)
+  else {
+    report.check(suite, "alias-port", "built", false)
+    return
+  }
+  protectedLifetime(
+    &report, suite, port: port, run: Place.protected, pinned: &pinned,
+    refused: { Machine.accessRefused(write: true, at: $0) },
+    direct: "direct-store", recorded: "alias-image-record", executable: "alias-execution-mark",
+    entitled: "alias-other-pages", after: "direct-store-after-alias",
+    removed: "alias-removal")
+  // The alias is gone with the last store.
+  resetObservations()
+  report.check(
+    suite, "alias-after-stores", "closed",
+    attempt(Routine.load, Machine.aliasBase, 0) == 1 && Machine.notMapped(at: Machine.aliasBase)
+      && load(Place.aliasTable) == 0)
+  // A port is not built over memory it cannot guard: an alias entry that
+  // already maps something.
+  store(Place.aliasTable, 1)
+  let unguarded =
+    AliasProtectedMemoryPort(
+      hardware: hardware, words: words, pageWordCount: pageWords,
+      frames: UnsafeBufferPointer(frames), slots: slots) == nil
+  store(Place.aliasTable, 0)
+  report.check(suite, "alias-entry-in-use", "refused", unguarded)
+
+  #if arch(x86_64)
+  guard Machine.hasProtectionKeys else {
+    report.notRun(suite, "protection-key", "the CPU has no supervisor protection keys")
+    return
+  }
+  guard let keys = X64ProtectionKey(cpus: ProbeCPUs(), key: Machine.protectionKey),
+    let open = pinned.take(Int.self, 1),
+    let keyed = UnsafeMutablePointer<UInt64>(bitPattern: UInt(Place.keyed)),
+    x64WriteSupervisorProtectionKeys(keys.closedKeys(x64ReadSupervisorProtectionKeys())),
+    let keyedPort = KeyedProtectedMemoryPort(
+      hardware: keys, words: keyed, pageWordCount: pageWords, pageCount: 3, open: open)
+  else {
+    report.check(suite, "key-port", "built", false)
+    return
+  }
+  let closed = x64ReadSupervisorProtectionKeys()
+  protectedLifetime(
+    &report, suite, port: keyedPort, run: Place.keyed, pinned: &pinned,
+    refused: { Machine.keyRefused(at: $0) },
+    direct: "keyed-direct-store", recorded: "key-image-record",
+    executable: "key-execution-mark", entitled: "key-other-pages",
+    after: "direct-store-after-key", removed: "key-removal")
+  // The key is closed again on this CPU, and no translation was edited.
+  report.check(
+    suite, "key-after-stores", "closed",
+    x64ReadSupervisorProtectionKeys() == closed && closed != 0)
+  #endif
+}
+
 /// Map the image with the permissions section 25.2 gives each part, and the
 /// user pages at their own addresses.  Runs before translation is on.
 func buildTables() -> Tables? {
@@ -745,6 +981,22 @@ func buildTables() -> Tables? {
       // The alias slot's own table is the gate primitive's private state.
       word = Machine.leaf(page, user: false, writable: true, executable: false)
     }
+    guard tables.map(page, word) else { return nil }
+    page += Machine.pageBytes
+  }
+  page = Place.protected
+  while page <= Place.portState {
+    var word = Machine.leaf(
+      page, user: false, writable: page == Place.portState, executable: false)
+    #if arch(x86_64)
+    // Under a key the run is writable in its leaves and the key refuses
+    // the store; without keys it is left read-only and unused.
+    if page >= Place.keyed, page < Place.portState, Machine.hasProtectionKeys {
+      word = x64KernelPageCached(
+        page, paBits: 36, write: true, execute: false, cachePolicy: .writeBack,
+        protectionKey: Machine.protectionKey)
+    }
+    #endif
     guard tables.map(page, word) else { return nil }
     page += Machine.pageBytes
   }
@@ -798,5 +1050,6 @@ public func probeMain() -> UInt64 {
   codePointers(&report)
   stackProtector(&report)
   gatedWriter(&report, gate, tables, marker: ~marker)
+  protectedData(&report)
   return report.failures == 0 ? 0 : 1
 }

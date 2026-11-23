@@ -3235,9 +3235,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`loader-kernel/Sources/TarwinLoaderKernel/ProcessEntitlements.swift`,
   LD-126) stores the entitlements the loader admitted as the process's
   protected record and returns the word process creation takes. Not yet
-  composed: no architecture package implements `ProtectedMemoryPort` for
-  real hardware (the x64 PKS and Arm alias primitives exist, the port over
-  them does not), the linked kernel constructs no `KernelProtectedData`,
+  composed: the linked kernel constructs no `KernelProtectedData`. The
+  ports for real hardware exist (SE-060): the per-CPU alias and the
+  protection key in
+  `tarwin-security/security-kernel/Sources/TarwinSecurityKernel/HardwarePorts.swift`,
+  their instructions in `tarwin-security/ports` (alias on the three ISAs,
+  PKS on x64), run on QEMU by the `security-protected-data` suite of
+  `tarwin-security/tests/SecurityExecutionProbe` (alias on aarch64, x64
+  and rv64; key on x64). Arm permission overlays are not used: the
+  aarch64 package keeps POE off. No kernel image builds a port. Also,
   no process-creation path calls `recordProcess`, and the hosted kernel
   (`tessera/build/tarwin-hosted`) does not construct the protected data
   and still uses `HostedImageLoader(space:cache:)`, which maps verified
