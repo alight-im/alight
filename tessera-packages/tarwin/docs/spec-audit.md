@@ -66,7 +66,12 @@ in the Overall item on recursion and in sections 14, 19, 21 (two) and
 the specification gained TW-036 and TW-037, DeviceKit.md section 18.2
 was corrected, and open question 17 was added (no tarwin package changed
 between 2696 and 2707); the changes of 2712 and 2713 were folded into
-sections 29 and 21 at 2714. Line numbers
+sections 29 and 21 at 2714; at 2719 section 26 was re-read clause by
+clause, caller by caller, open question 18 was added and question 9
+extended, and the entries the changes of 2718 and 2719 brought to
+section 12 were checked against their sources and given the sequences
+they landed at; the changes of 2721 and 2732 were folded into sections
+21 and 26 at 2732. Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -1443,7 +1448,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   only these two coordinator operations; wake placement, idle pull and
   periodic balance are generic and their specializations are not yet
   measured there.
-- At 2681, §8.3: closed. `tests/StackFrames.swift` now also instantiates
+- At 2718, §8.3: closed. `tests/StackFrames.swift` now also instantiates
   wake placement (`wake`), idle pull (`pullIntoIdleCPU`), periodic
   balance (`balanceCluster`) and the thread operations (`createDeadline`,
   `reclassifyDeadline`, `reclassify`, `removeThread`) over caller-owned
@@ -1451,7 +1456,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   the six entries is missing from the measurement. Largest static frame of
   the module and these specializations: 2,256 bytes on aarch64 and rv64,
   2,016 on x64. It still measures frames, not the depth of a call chain.
-- At 2681 (TS-123), §12.7 rule 1 and §26.4 rule 1: a thermal zone caps a
+- At 2719 (TS-123), §12.7 rule 1 and §26.4 rule 1: a thermal zone caps a
   cluster's frequency on the hosted machine. `ClusterThermalFrequency`
   (`tarwin-sched/hosted/Sources/TarwinSchedHosted/ThermalFrequency.swift`)
   gives the zone registry's evaluation
@@ -2664,6 +2669,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     2695.
   - §21.6: still unmeasured; the three targets need a kernel that runs
     the stack on the reference devices.
+- At 2721, §21.1 (the stack in the kernel) against §34.2: a segment for
+  no connection was offered to every registered listener. The listeners
+  are now chained per local port (`NetPump.swift:234` to `:242`) and the
+  segment walks its destination port's chain only;
+  `tests/TarwinNetTests/NetPumpBenchmarks.swift:61` measures one listener
+  alone and among 20,000 on other ports. The chains are Swift
+  dictionaries, like the listener table before them, so this changes
+  nothing in what keeps `TarwinNet` out of the kernel image. Not run for
+  this audit.
 
 ### §22 GPU and accelerator support — Partial
 
@@ -3146,7 +3160,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   decoded by `deviceTreeIdleStates` and `deviceTreeThermalZones`
   (`tarwin-power/Sources/TarwinPowerFirmware`, PW-060 to PW-062), tested
   on encoded trees. Gap: nothing decodes ACPI `_LPI`, `_CST` or thermal
-  objects into those values, no kernel composition calls the devicetree
+  objects into those values (closed at 2732, last entry of this
+  section), no kernel composition calls the devicetree
   decoders with the boot tree, and the x64 and rv64 ports enter no state
   other than the architectural wait (SBI `hart_suspend` and MWAIT entry
   with context save and restore are not written). aarch64 has the entry:
@@ -3240,6 +3255,126 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `SuspendPlatform`; no device is suspended by a driver and no reference
   device is involved, so the §34.1 suite is not met by it. Not run for
   this audit.
+- Re-read clause by clause at 2719, each operation searched for its
+  callers outside `tarwin-power` and outside tests. What follows adds to
+  the entries above; nothing above was found wrong.
+  - §26.1, "Tarwin does not hibernate": present by absence.
+    `SystemPowerState` has the four states of the table
+    (`tarwin-power/Sources/TarwinPower/PowerState.swift:3`), `SleepMode`
+    the two sleeping ones (`SystemSleep.swift:3`), and no source of any
+    package writes memory to storage as a resumable image ("hibernat"
+    occurs once, in that file's comment). "Connected standby ... on
+    mobile devices": a capability given when `SystemSleep` is built,
+    false unless stated (`SystemSleep.swift:43`, refused at `:85`,
+    PW-004). **Gap:** nothing derives it from the machine; outside tests
+    no source names `connectedStandbySupported`. "Off": `SystemShutdown`
+    (`Shutdown.swift:23`) over the same plane, reached for the `Power`
+    resource holder by `TarwinPowerPolicy/PowerResourcePolicy.swift:244`.
+    **Gap:** nothing calls either (open question 9), and no port's
+    power-off primitive is given to it. "Devices are required to sustain
+    suspend-to-idle with low drain" is a requirement on hardware with no
+    figure; no drain has been measured (the package's README says so).
+  - §26.2, "network packets matching registered wake patterns": the
+    registration and the match exist (`WakeSources.swift:1`, `:12`,
+    `activate(id:rawPacket:)` `:474`). **Gap:** no network driver and no
+    source of `tarwin-net` registers a pattern, arms one in a device or
+    hands a received packet to `activate`; its only callers are the
+    conformance guest's (`conformance/guest/Sources/GuestCases/PowerWake.swift:538`),
+    which supply the packet themselves. "`WakeLock` objects ... keep the
+    system or a subsystem awake": `WakeScope` (`Wake.swift:1`), system
+    admission by `preventsSystemSleep` (`:451`), one slot's by
+    `preventsSleep` (`:455`). "each is attributed to its process, and the
+    power service sees who holds what": `WakeHolder` (`:73`) and
+    `forEachHolder` (`:425`). **Gap:** the only caller of `forEachHolder`
+    is the conformance guest (`PowerWake.swift:485`); no call gives the
+    list to the power service (open question 9).
+  - §26.4 rule 1, "Thermal zones come from firmware tables and from
+    sensor drivers": both origins are registrations of one registry
+    (`ThermalZones.swift:1`, `register` `:214`, `record` `:245`).
+    **Gap:** outside tests the registry is built only in the conformance
+    guest (`GuestCases/PowerThermal.swift:224`), which calls its own
+    zones sensor-driver zones and supplies their temperatures. DeviceKit.md
+    section 14.2 has the policy consume the `Thermal` family "through the
+    power service"; `Thermal` is a name in the driver API catalogue
+    (`tarwin-device/Sources/TarwinDeviceKit/DriverAPICatalog.swift:36`)
+    with no driver of that family under `drivers/`, and no call carries a
+    zone or a sample from the power service to the registry (open
+    question 9). The order of the rule is PW-001 (Fair: frequency only;
+    Serious: `Background` and `Utility`; Critical: `UserInitiated`), in
+    `ClusterGovernor.reserve` (`Thermal.swift:165`) and in
+    `thermalThrottlePolicy` (`SchedulerPowerPolicy.swift:25`). `Default`
+    work is never restricted (`.standard`, `Thermal.swift:181`): the rule
+    names four of the six thread classes, see open question 18. On the
+    hosted machine the zones reach the frequency pass since 2719
+    (TS-123, section 12 above).
+  - §26.4 rule 2, "Processes see the thermal state ... through
+    LibTessera": the state is the thermal word of the power page
+    (`PowerPage.swift:47`), which LibTessera reads without a call
+    (`libtessera/Sources/LibTesseraNative/Power.swift:9`, `:58`).
+    **Gap:** nothing publishes the kernel policy's band there. The page
+    is written in two places outside tests: the conformance guest, and
+    `drivers/mac-power` (`Sources/MacPowerDriver/Driver.swift:7`, `:74`),
+    whose band is the Mac host's own thermal state
+    (`Sources/MacPowerHost/Host.swift:24`), not a `ClusterGovernor`'s.
+    16-libtessera.md has the power service publish the page (`:1842`,
+    `:2403`), so the service needs the band from the kernel, and no call
+    gives it (open question 9).
+  - §26.4 rule 3, "Skin-temperature targets apply to handheld devices,
+    including when they are docked": skin zones count when the machine
+    is handheld, a handheld with no skin zone is Critical, and being
+    docked is not an input, so it changes nothing
+    (`ThermalZones.swift:293`, `:321`). **Gap:** `handheld` is the
+    caller's argument and the only non-test caller is the conformance
+    guest, which passes both values; nothing takes it from the machine's
+    description.
+  - §26.5: "CPU energy from the energy model and its run time per
+    frequency" is `EnergyLedger.switchCPU` (`EnergyLedger.swift:206`),
+    called at dispatch, at an observed frequency change and at idle, over
+    `CPUEnergyModelSet` (`CPUEnergyModel.swift:82`, lookup `:120`: exact
+    operating points, a frequency not in the model counted as unmodelled
+    time, PW-024, PW-026). "GPU, display and radio energy reported by
+    drivers" is `EnergySource` (`EnergyLedger.swift:6`) with
+    `bindCounter` (`:227`) and `report` (`:246`). "The power service
+    exposes it for battery usage reporting" is `sampleActiveAccounts`
+    (`:299`, PW-023). **Gaps:** none of it has a caller outside the
+    package's tests. No scheduler composition calls `switchCPU` (the
+    dependency runs from `tarwin-power` to `tarwin-sched`, so it is the
+    kernel composition's to do, and neither `tessera/build/tarwin-kernel`
+    nor `tessera/build/tarwin-hosted` does); nothing fills a
+    `CPUEnergyPoint` table from the device tree's energy-model properties
+    or ACPI, which §12.6 rule 1 names as the model's source; no driver
+    under `drivers/` reports a counter (searched for `bindCounter`,
+    `EnergySource` and "microjoule"); and no call gives the accounts to
+    the power service (open question 9). The conformance guest has no
+    energy case, and §34.1's Power row does not ask for one.
+  - DeviceKit.md section 23's milestone D5 has "1,000 suspend–resume
+    cycles" as its exit test, §34.1 "10,000 suspend-resume cycles per
+    reference device". They are a milestone's exit and the release's
+    suite, not the same measurement, so neither was changed; the
+    runner's count is the lab's (`SuspendCyclePlan`).
+- At 2732 (PW-064 to PW-068), §26.1 and §26.4 rule 1 ("Thermal zones
+  come from firmware tables"): ACPI is decoded. The product
+  `TarwinPowerACPI` reads, from the namespace `tarwin-device`'s
+  interpreter holds, each CPU's `_LPI` (flattened with its processor
+  containers' as platform-coordinated entry) or `_CST` into the tables
+  the devicetree decoder fills (`acpiIdleStates`,
+  `tarwin-power/Sources/TarwinPowerACPI/AcpiIdleStates.swift:107`), every
+  `ThermalZone` with its `_CRT`, `_HOT`, `_PSV` and `_ACx` trips and its
+  `_TZP` period (`acpiThermalZones`, `AcpiThermalZones.swift:38`), and a
+  zone's `_TMP` (`acpiThermalTemperature`, `:98`). A read is refused
+  whole rather than taken in part (PW-067). Tests
+  `tests/TarwinPowerACPITests` over definition blocks compiled by `iasl`
+  (`tests/AcpiFixtures`); `check-acpi-profile.sh` builds it as Embedded
+  Swift for the three instruction sets. Not run for this audit.
+  **Gaps:** the three functions are called only by the tests and by
+  `profile/AcpiProfile.swift`; no kernel composition reads the machine's
+  namespace with them, registers the zones or samples `_TMP` on the
+  zone's period, as none calls the devicetree decoders. Cooling-device
+  lists (`_PSL`, `_ALx`), `_TC1`, `_TC2`, `_TSP` and `_SCP` are not read
+  (PW-068), so a fan is not driven from an ACPI zone; §26.4 names no
+  cooling device, DeviceKit.md section 14.2 gives fans to `Thermal`
+  drivers. The x64 MWAIT and rv64 SBI entries the decoded states name
+  are still not written in the ports (first entry of this section).
 
 ### §27 Probes — Partial
 
@@ -4381,6 +4516,14 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    Open: whether these are new calls on the resource handle (numbers and
    LibTessera names to assign) or operations of an existing call. Not
    changed in the specification: the numbering is LibTessera's contract.
+   Extended at 2719 (§26 above): the same is true of what §26 has the
+   power service receive or give. No call lets it read who holds which
+   wake lock (§26.2), register or arm a wake source or a network wake
+   pattern (§26.2, DeviceKit.md section 16.4), give the kernel a thermal
+   zone and its samples from a `Thermal` driver (§26.4 rule 1,
+   DeviceKit.md section 14.2), read the band the kernel's policy is in
+   so that it can publish it (§26.4 rule 2), or read the energy accounts
+   (§26.5). Each has its kernel side in `tarwin-power` and no number.
 10. Job policy that no call can set. §11.1 lists eight policies of a job.
    The `JobPolicy` of 16-libtessera.md (64 bytes: `maxProcesses`,
    `maxThreads`, `maxHandlesPerProcess`, `memoryLimit`, `cpuShare`,
@@ -4501,5 +4644,20 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    Not changed here for the reason of question 14: call numbers are
    generated from one table shared with LibTessera and the conformance
    definitions.
+
+18. `Default` work under thermal pressure. §26.4 rule 1 orders the
+   policy over four classes: it "caps cluster frequencies, then restricts
+   `Background` and `Utility` work, then caps `UserInitiated`, protecting
+   `UserInteractive` and `Deadline` work". §12.1 has a sixth thread
+   class, `Default`, between `UserInitiated` and `Utility`, which the
+   rule neither restricts nor protects. `tarwin-power` reads the silence
+   as "never restricted" (PW-001), so in the last step work the user is
+   waiting for is capped while unclassified work on the same cluster is
+   not, and a process escapes the cap on `UserInitiated` by not
+   classifying its threads. Reading `Default` with `UserInitiated` (the
+   last step caps every class below `UserInteractive`) or with `Utility`
+   would both keep the order of §12.2. Not changed in the specification:
+   which step takes `Default` is a choice of policy, and the text is not
+   contradicted by another section.
 
 End of the audit.
