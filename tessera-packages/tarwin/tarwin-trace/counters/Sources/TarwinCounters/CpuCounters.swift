@@ -1,0 +1,254 @@
+// §28.3. One CPU's counters and the sessions scheduled on them. Every
+// method runs on that CPU with interrupts masked: the context switch, the
+// timer tick, the unit's overflow interrupt, and the session calls of the
+// thread running there.
+//
+// A thread or process session holds a counter only while its target runs
+// on the CPU; a system session holds one on every CPU from the first
+// switch or tick after it starts. Counts are folded into the session's
+// total when its counter is taken away, when it overflows, at each tick
+// for system sessions, and when the session is read on this CPU.
+
+struct CounterSlot {
+  /// Record index plus one; zero when the slot is free.
+  var record: UInt64 = 0
+  var key: UInt64 = 0
+  var token: UInt64 = 0
+  /// The value the counter last started from.
+  var base: UInt64 = 0
+  var period: UInt64 = 0
+  var mask: UInt64 = 0
+}
+
+public struct CpuCounters<Hardware: CounterHardware & ~Copyable>: ~Copyable {
+  public var hardware: Hardware
+  public let sessions: CounterSessions
+  var slots: InlineArray<64, CounterSlot>
+  /// Slots holding a session, and those of them holding a system session.
+  var busy: UInt64 = 0
+  var pinned: UInt64 = 0
+  var seen: UInt64 = 0
+  var thread: UInt64 = 0
+  var process: UInt64 = 0
+
+  public init(hardware: consuming Hardware, sessions: CounterSessions) {
+    self.hardware = hardware
+    self.sessions = sessions
+    slots = InlineArray(repeating: CounterSlot())
+  }
+
+  /// Counters holding a session now.
+  public var scheduledCount: UInt64 { UInt64(busy.nonzeroBitCount) }
+
+  // The value a counter starts from. A sampling counter starts what is
+  // left of its period below its wrap: the period minus what the session
+  // has counted past its last whole period, so a period runs on across
+  // context switches and a thread with short time slices is sampled as
+  // often per event as any other. A counting one narrower than 64 bits
+  // starts 2^31 below its wrap and is folded at each overflow, so the
+  // difference from its start is right modulo its width; a 64-bit one
+  // starts at zero and never wraps. Every start value is therefore zero or
+  // at most 2^31 below the wrap, which a unit that sign-extends 32-bit
+  // writes can load.
+  func startValue(width: UInt8, period: UInt64, record: UInt64) -> UInt64 {
+    let below =
+      period != 0 ? period - sessions.counted(record) % period : CounterSelection.maximumPeriod
+    if width >= 64 { return period != 0 ? 0 &- below : 0 }
+    return (1 << UInt64(width)) - below
+  }
+
+  mutating func scheduleIn(_ held: CounterSessions.Held, key: UInt64, pin: Bool) {
+    let selection = held.selection
+    guard let slot = hardware.claim(selection, busy: busy), slot < 64, slot < hardware.slots,
+      busy & (1 << UInt64(slot)) == 0
+    else {
+      sessions.missed(held.index)
+      sessions.unhold(held.index)
+      return
+    }
+    let width = hardware.width(slot)
+    // Without an overflow interrupt nothing samples, and a narrow counter
+    // would wrap unseen.
+    if width < 32 || width > 64 || (!hardware.overflowInterrupt && (selection.period != 0 || width < 64))
+    {
+      hardware.release(slot)
+      sessions.missed(held.index)
+      sessions.unhold(held.index)
+      return
+    }
+    let value = startValue(width: width, period: selection.period, record: held.index)
+    slots[Int(slot)] = CounterSlot(
+      record: held.index + 1, key: key, token: held.token, base: value,
+      period: selection.period,
+      mask: width >= 64 ? ~UInt64(0) : (1 << UInt64(width)) - 1)
+    busy |= 1 << UInt64(slot)
+    if pin { pinned |= 1 << UInt64(slot) }
+    hardware.start(slot, value: value, interrupt: hardware.overflowInterrupt)
+  }
+
+  /// Fold what `slot` counted since it last started; the counter keeps
+  /// running from where it is.
+  mutating func fold(_ slot: Int) {
+    let now = hardware.read(UInt8(slot))
+    let state = slots[slot]
+    sessions.fold(state.record - 1, (now &- state.base) & state.mask)
+    slots[slot].base = now
+  }
+
+  mutating func scheduleOut(_ slot: Int) {
+    hardware.stop(UInt8(slot))
+    fold(slot)
+    hardware.release(UInt8(slot))
+    sessions.unhold(slots[slot].record - 1)
+    slots[slot] = CounterSlot()
+    busy &= ~(1 << UInt64(slot))
+    pinned &= ~(1 << UInt64(slot))
+  }
+
+  func holds(_ index: UInt64) -> Bool {
+    var remaining = busy
+    while remaining != 0 {
+      let slot = remaining.trailingZeroBitCount
+      remaining &= remaining - 1
+      if slots[slot].record == index + 1 { return true }
+    }
+    return false
+  }
+
+  mutating func adopt(_ key: UInt64, pin: Bool) {
+    // The visitor cannot mutate `self` while `sessions` is borrowed from
+    // it, so the table handle is copied out first.
+    let table = sessions
+    var found: InlineArray<8, CounterSessions.Held?> = InlineArray(repeating: nil)
+    var count = 0
+    table.each(key) { held in
+      found[count] = held
+      count += 1
+    }
+    var index = 0
+    while index < count {
+      if let held = found[index] {
+        if holds(held.index) { table.unhold(held.index) } else { scheduleIn(held, key: key, pin: pin) }
+      }
+      index += 1
+    }
+  }
+
+  /// Let go of every counter whose session stopped or whose target is not
+  /// the thread or process now on this CPU.
+  mutating func dropStale() {
+    var remaining = busy
+    while remaining != 0 {
+      let slot = remaining.trailingZeroBitCount
+      remaining &= remaining - 1
+      let state = slots[slot]
+      let scope = state.key >> 62
+      let target = state.key & ((1 << 62) - 1)
+      let wanted =
+        scope == UInt64(CounterTargetScope.system.rawValue)
+        || (scope == UInt64(CounterTargetScope.thread.rawValue) && target == thread)
+        || (scope == UInt64(CounterTargetScope.process.rawValue) && target == process)
+      if !wanted || !sessions.matches(state.record - 1, state.key) { scheduleOut(slot) }
+    }
+  }
+
+  mutating func adoptCurrent() {
+    if sessions.targeted != 0 {
+      if thread != 0, let key = CounterSessions.key(.thread, thread) { adopt(key, pin: false) }
+      if process != 0, let key = CounterSessions.key(.process, process) {
+        adopt(key, pin: false)
+      }
+    }
+    if let key = CounterSessions.key(.system, 0) { adopt(key, pin: true) }
+  }
+
+  /// The context switch: `thread` of `process` runs on this CPU from now
+  /// on (zero and zero for the idle thread). With no session started and
+  /// none scheduled here this is three compares.
+  public mutating func switched(thread: UInt64, process: UInt64) {
+    self.thread = thread
+    self.process = process
+    let change = sessions.change
+    if busy == pinned && change == seen && sessions.targeted == 0 { return }
+    seen = change
+    dropStale()
+    adoptCurrent()
+  }
+
+  /// The timer tick, and the remote call a stop sends to the CPUs still
+  /// counting for a session: take up sessions started since the last look,
+  /// let go of stopped ones, and fold the system sessions' counts so their
+  /// totals are at most one tick behind.
+  public mutating func reap() {
+    let change = sessions.change
+    if change != seen {
+      seen = change
+      dropStale()
+      adoptCurrent()
+    }
+    var remaining = pinned
+    while remaining != 0 {
+      let slot = remaining.trailingZeroBitCount
+      remaining &= remaining - 1
+      fold(slot)
+    }
+  }
+
+  /// The unit's overflow interrupt. Each overflowed counter is folded and
+  /// started again; for a session with a period `sample` is called with its
+  /// token while the interrupted context is still the one to record.
+  public mutating func overflow(_ sample: (UInt64) -> Void) {
+    var remaining = hardware.overflowed() & busy
+    while remaining != 0 {
+      let slot = remaining.trailingZeroBitCount
+      remaining &= remaining - 1
+      hardware.stop(UInt8(slot))
+      fold(slot)
+      let state = slots[slot]
+      let value = startValue(
+        width: hardware.width(UInt8(slot)), period: state.period, record: state.record - 1)
+      slots[slot].base = value
+      if state.period != 0 {
+        sessions.sampled(state.record - 1)
+        sample(state.token)
+      }
+      hardware.start(UInt8(slot), value: value, interrupt: true)
+    }
+  }
+
+  /// Start a session and, when its target is what this CPU runs, count for
+  /// it from now. Zero when the session cannot be started.
+  public mutating func start(
+    _ scope: CounterTargetScope, target: UInt64, _ selection: CounterSelection
+  ) -> UInt64 {
+    let token = sessions.open(scope, target: target, selection)
+    if token == 0 { return 0 }
+    reap()
+    return token
+  }
+
+  /// The session's count so far: its folded total, brought up to date for
+  /// the part counted on this CPU.
+  public mutating func read(_ token: UInt64) -> UInt64? {
+    var remaining = busy
+    while remaining != 0 {
+      let slot = remaining.trailingZeroBitCount
+      remaining &= remaining - 1
+      if slots[slot].token == token { fold(slot) }
+    }
+    return sessions.total(token)
+  }
+
+  /// Stop a session. `elsewhere` is called when other CPUs still count for
+  /// it and must make each of them run `reap` before it returns (a remote
+  /// call to every online CPU). Nil when the token names no session, or
+  /// when a CPU kept counting after `elsewhere`: the session then stays
+  /// stopped and a later `stop` finishes it.
+  public mutating func stop(_ token: UInt64, elsewhere: () -> Void) -> UInt64? {
+    guard sessions.close(token) || sessions.isStopping(token) else { return nil }
+    reap()
+    if sessions.isScheduled(token) { elsewhere() }
+    if case .finished(let total) = sessions.finish(token) { return total }
+    return nil
+  }
+}
