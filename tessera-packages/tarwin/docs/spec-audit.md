@@ -869,13 +869,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/MemoryTagging.swift:9`.
 - §13.4 rule 1 as corrected at 2443 (TW-026): a Write and Execute request
   returns `NotEntitled` for every caller, `MemoryCalls.swift:1390`.
-- **Gap, §13.10 rule 2** ("The kernel signals pressure levels `Warning` and
+- §13.10 rule 2 ("The kernel signals pressure levels `Warning` and
   `Critical` to processes through LibTessera, starting with the lowest
-  bands"): the order is computed (`Pressure.swift:86` `pressureSignalRank`,
-  `:204` `PressureSignalReport`) and LibTessera decodes a `memoryPressure`
-  event on the System channel
-  (`libtessera/Sources/LibTesseraNative/SystemChannel.swift:17`, `:113`), but
-  no kernel package's source sends that event.
+  bands"): `MemoryPressureService.step`
+  (`tarwin-mm/Sources/TarwinMM/PressureThread.swift`, decision MM-190)
+  signals each change of level lowest band first through
+  `MemoryPressureMachine.deliver`; LibTessera decodes the event
+  (`libtessera/Sources/LibTesseraNative/SystemChannel.swift:17`, `:113`).
+  **Gap:** nothing conforms to `MemoryPressureMachine` outside the tests,
+  so no kernel source writes the event to a process's System channel.
 - **Gap, §13.7** ("written to an encrypted swap file on TRFS"): `Swap.swift`
   encrypts and tracks slots and leaves placement to "the TRFS pager"
   (`Swap.swift:164`); `trfs/Sources/TRFS` has file and snapshot pagers
@@ -907,11 +909,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `weakLoad`, `weakRelease`). §14.4 contiguous reserve `BuddySet.swift:5`,
   `:297`. §14.5 charging: every live allocation carries a job charge
   (`AllocatorEntries.swift:85`).
-- **Gap, §14.5** ("jetsam (section 13.10) runs in its own kernel thread"):
-  jetsam is the pure functions of `Pressure.swift` (`jetsamAction`,
-  `enforceFootprintLimit`) and a caller-owned event ledger; no package
-  creates a thread that runs them, and nothing calls them outside tests and
-  the conformance guest.
+- §14.5 ("jetsam (section 13.10) runs in its own kernel thread"): the
+  thread's body is `MemoryPressureService.run`
+  (`tarwin-mm/Sources/TarwinMM/PressureThread.swift`, MM-190), which
+  reclaims first and terminates only at or below the critical threshold;
+  tested in `tests/TarwinMMTests/PressureThreadTests.swift`. **Gap:** no
+  kernel composition creates the thread or conforms to
+  `MemoryPressureMachine`, so it runs in host tests only.
 - **Gap, §14.1** ("The Swift kernel profile's allocation operations lower to
   these entry points"): the linked image is compiled with `-no-allocations`
   (Overall 1), so no Swift allocation in it reaches these entries yet.
@@ -924,19 +928,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   mapping (`AllocatorEntries.swift:302`). The whole surface conforms to
   kcore's `KernelAllocator` (`KernelAllocator.swift:108`,
   `kcore/Sources/KCore/Allocator.swift:37`).
-- **Gap, §14.5** ("`Sleepable` allocations wait for reclamation"): the
-  allocation context is carried through every entry but no source reads it
-  (no comparison or `switch` on `AllocatorContext` in
-  `tarwin-mm/Sources/TarwinMM` beyond the conversion at
-  `AllocatorEntries.swift:12` and `KernelAllocator.swift:252`), so a
-  `Sleepable` allocation fails on the first attempt exactly as an
-  `AnyContext` one does (`KernelAllocator.swift:234`: "A sleepable caller
-  may reclaim or wait outside allocator ownership"). Decision MM-045 puts
-  the wait in the caller; no caller exists: outside tests, no kernel
-  source constructs a sleepable allocation context, and nothing joins a
-  failed attempt to the pressure path of §13.10 or to a wait queue. The
-  test `AllocatorEntryTests.swift:273` performs the reclamation by hand
-  between two attempts.
+- §14.5 ("`Sleepable` allocations wait for reclamation"): the wait is
+  `allocate(in:machine:attempt:)` and `allocateWaitingForReclamation`
+  (`tarwin-mm/Sources/TarwinMM/PressureThread.swift`, MM-190, MM-045): an
+  `anyContext` allocation is one attempt, a `sleepable` one waits on the
+  pressure thread through `ReclamationTickets` and is retried when memory
+  was freed. **Gap:** no kernel source calls it; outside tests nothing
+  conforms to `ReclamationWaitMachine` or constructs a sleepable
+  allocation context.
 
 ### §15 Synchronization — Mechanism
 
