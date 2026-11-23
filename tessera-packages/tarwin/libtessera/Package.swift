@@ -21,6 +21,10 @@ let package = Package(
     // Tests only: the hypervisor domain is run against the kernel's own
     // providers for the section 23.3 calls.
     .package(path: "../tarwin-hv"),
+    // Tests only: the device bank is run against the kernel's providers for
+    // the section 19 and section 22 calls.
+    .package(name: "TarwinDevice", path: "../tarwin-device"),
+    .package(name: "TarwinGPU", path: "../tarwin-gpu"),
     .package(name: "TarwinProviders", path: "../tarwin-syscall/providers"),
     .package(name: "TarwinChannelCalls", path: "../tarwin-syscall/channel-calls"),
     .package(name: "TarwinRandom", path: "../tarwin-security/random"),
@@ -64,6 +68,8 @@ let package = Package(
         .product(name: "TarwinNet", package: "tarwin-net"),
         .product(name: "TarwinHV", package: "tarwin-hv"),
         .product(name: "TarwinHVCalls", package: "tarwin-hv"),
+        .product(name: "TarwinDevice", package: "TarwinDevice"),
+        .product(name: "TarwinGPU", package: "TarwinGPU"),
         .product(name: "TarwinChannelCalls", package: "TarwinChannelCalls"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinObjectCalls", package: "TarwinProviders"),
