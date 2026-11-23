@@ -1,5 +1,6 @@
 import XCTest
 
+@testable import TarwinIPC
 @testable import TarwinIPCChannels
 
 #if canImport(Glibc)
@@ -69,5 +70,107 @@ final class ServiceParkingBenchmarkTests: XCTestCase {
     XCTAssertEqual(seen.count, 8)
     XCTAssertEqual(parking.parkedCPU(service: 6, preferring: 3), 3)
     XCTAssertEqual(parking.count, 8)
+  }
+
+  /// Nanoseconds per park + holder lookup + unpark of a service that shares
+  /// its bucket with one service held by `holders` CPUs.
+  private func measureBesideAService(heldBy holders: Int) -> Double {
+    let capacity = 8_192
+    let storage = UnsafeMutableBufferPointer<ServiceParkSlot>.allocate(capacity: capacity)
+    storage.initialize(repeating: ServiceParkSlot())
+    defer { storage.deallocate() }
+    var parking = ServiceParking(slots: storage)!
+    let heavy: UInt64 = 77
+    var light: UInt64 = 1_000
+    while fixedBucket(light, slots: capacity) != fixedBucket(heavy, slots: capacity) { light += 1 }
+    for cpu in 0..<holders { XCTAssertTrue(parking.park(service: heavy, cpu: UInt32(cpu))) }
+    // The figure is the fastest batch: a preemption on the shared host only
+    // adds time.
+    let batches = 20
+    let rounds = 5_000
+    var found: UInt64 = 0
+    var best = UInt64.max
+    for _ in 0..<batches {
+      let start = Self.nanoseconds()
+      for _ in 0..<rounds {
+        guard parking.park(service: light, cpu: 9), parking.park(service: light, cpu: 4_000)
+        else { return .infinity }
+        found &+= UInt64(parking.holder(service: light, except: 9) ?? 0)
+        found &+= UInt64(parking.parkedCPU(service: light, preferring: 2) == nil ? 1 : 0)
+        parking.unpark(service: light, cpu: 9)
+        parking.unpark(service: light, cpu: 4_000)
+      }
+      best = min(best, Self.nanoseconds() - start)
+    }
+    XCTAssertEqual(found, UInt64(batches * rounds) * 4_000)
+    XCTAssertEqual(parking.count, holders)
+    return Double(best) / Double(rounds)
+  }
+
+  /// A service with receivers on every CPU of the largest machine (section
+  /// 32: 4,096) is one entry of its bucket for the services beside it.
+  func testCostDoesNotGrowWithTheCPUsOfAServiceInTheSameBucket() {
+    // Alternating runs, the fastest of each: a busy host slows whole runs.
+    var small = Double.infinity
+    var large = Double.infinity
+    for _ in 0..<3 {
+      small = min(small, measureBesideAService(heldBy: 1))
+      large = min(large, measureBesideAService(heldBy: 4_096))
+    }
+    print("ServiceParking beside a service on 1 CPU: \(small) ns, on 4096 CPUs: \(large) ns")
+    XCTAssertLessThan(large, max(small * 3, 2_000))
+  }
+
+  /// Every sequence of parks and unparks leaves the directory answering as
+  /// a plain map from (service, CPU) to a count does, in a table small
+  /// enough that services share buckets and CPUs go beyond 64.
+  func testTheDirectoryAgreesWithAMapUnderRandomParksAndUnparks() {
+    let capacity = 48
+    let storage = UnsafeMutableBufferPointer<ServiceParkSlot>.allocate(capacity: capacity)
+    storage.initialize(repeating: ServiceParkSlot())
+    defer { storage.deallocate() }
+    var parking = ServiceParking(slots: storage)!
+    struct Key: Hashable {
+      var service: UInt64
+      var cpu: UInt32
+    }
+    var model: [Key: UInt32] = [:]
+    var seed: UInt64 = 0x1234_5678_9abc_def1
+    func next(_ bound: UInt64) -> UInt64 {
+      seed ^= seed << 13
+      seed ^= seed >> 7
+      seed ^= seed << 17
+      return seed % bound
+    }
+    let cpus: [UInt32] = [0, 1, 63, 64, 65, 1_000, 4_095]
+    for _ in 0..<60_000 {
+      let key = Key(service: 1 + next(9), cpu: cpus[Int(next(UInt64(cpus.count)))])
+      if next(2) == 0 {
+        let room = model[key] != nil || model.count < capacity
+        XCTAssertEqual(parking.canPark(service: key.service, cpu: key.cpu), room)
+        XCTAssertEqual(parking.park(service: key.service, cpu: key.cpu), room)
+        if room { model[key, default: 0] += 1 }
+      } else if let held = model[key] {
+        let removed = 1 + UInt32(next(UInt64(held)))
+        parking.unpark(service: key.service, cpu: key.cpu, count: removed)
+        model[key] = held == removed ? nil : held - removed
+      }
+      XCTAssertEqual(parking.count, model.count)
+      let service = 1 + next(9)
+      let probe = cpus[Int(next(UInt64(cpus.count)))]
+      let holders = Set(model.keys.filter { $0.service == service }.map(\.cpu))
+      XCTAssertEqual(
+        parking.parked(service: service, cpu: probe), model[Key(service: service, cpu: probe)] ?? 0)
+      let other = parking.holder(service: service, except: probe)
+      XCTAssertEqual(other == nil, holders.subtracting([probe]).isEmpty)
+      if let other { XCTAssertTrue(other != probe && holders.contains(other)) }
+      let any = parking.parkedCPU(service: service, preferring: probe)
+      XCTAssertEqual(any == nil, holders.isEmpty)
+      if let any { XCTAssertTrue(holders.contains(probe) ? any == probe : holders.contains(any)) }
+    }
+    for (key, held) in model { parking.unpark(service: key.service, cpu: key.cpu, count: held) }
+    XCTAssertEqual(parking.count, 0)
+    for index in 0..<capacity { XCTAssertTrue(parking.park(service: 500, cpu: UInt32(index))) }
+    XCTAssertFalse(parking.park(service: 501, cpu: 0))
   }
 }

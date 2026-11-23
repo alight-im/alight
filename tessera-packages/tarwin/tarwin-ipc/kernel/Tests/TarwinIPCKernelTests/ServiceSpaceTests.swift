@@ -438,6 +438,34 @@ final class ServiceSpaceTests: XCTestCase {
     XCTAssertEqual(machine.host.channels.pointee.pendingCount, 0)
   }
 
+  /// Section 32 allows 4,096 CPUs: a receiver parked on the last of them is
+  /// woken for a queued request and withdrawn when its end closes.
+  func testAReceiverOnTheLastCPUOfTheLargestMachineIsWokenAndTornDown() {
+    let machine = M(cpus: 4_096)
+    machine.threads(server: 4_095, client: 0)
+    let channel = machine.channel()
+    parkServer(machine, channel, server: 4_095, client: 0)
+    XCTAssertEqual(machine.parked(channel, on: 4_095), 1)
+
+    guard case .started(.blocked(transaction: 5, wake: .remote(cpu: 4_095)), _, notify: 4_095) =
+      machine.call(channel, serviceWire(5, response: false), on: 0)
+    else { return XCTFail("the call did not name the receiver's CPU") }
+    XCTAssertEqual(machine.runWork(on: 4_095), 1)
+    XCTAssertEqual(machine.pick(4_095), M.server)
+    XCTAssertEqual(
+      machine.receive(channel, on: 4_095), .received(transaction: 5, bytes: 64, handles: 0))
+
+    // Parked again, then its end is closed from a CPU that holds nothing.
+    XCTAssertEqual(machine.receive(channel, on: 4_095), .parked)
+    machine.notified = []
+    machine.close(channel.b, on: 0)
+    XCTAssertEqual(machine.notified, [4_095])
+    XCTAssertEqual(machine.space.bindingCount, 1)
+    XCTAssertEqual(machine.runWork(on: 4_095), 1)
+    XCTAssertEqual(machine.space.bindingCount, 0)
+    XCTAssertEqual(machine.parked(channel, on: 4_095), 0)
+  }
+
   func testClosingTheCallersEndCancelsItsDonatedCallAndKeepsTheServiceBound() {
     let machine = M()
     machine.threads(server: 0, client: 0)
