@@ -2598,10 +2598,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   panic log tail; OB-044, OB-045).
 - §28.4 rule 2 tails: `tarwin-trace/Sources/TarwinTrace/PanicTails.swift`
   (`KernelTraceRings.tail`, `KernelLog.tailBytes`, and the readers
-  `panicTraceTailItem` and `panicLogTailEntry`; OB-047). **Gap:** the panic
-  entry's snapshot conformer
-  (`tarwin-panic/tests/LivePanicProbe/Probe.swift`, `Snapshots`) supplies its
-  own log bytes and no trace bytes; it does not read these yet.
+  `panicTraceTailItem` and `panicLogTailEntry`; OB-047). The panic side
+  reads them through `tarwin-panic/record` (`StoppedMachineSnapshots`,
+  `writePanicRecord`; PN-038, PN-039), on real rings in the live probe and
+  the hosted kernel. **Gap:** the linked kernel does not call it yet.
 - **Gap:** no booted kernel image constructs the observer and maps the ring
   regions into a trace service; the interrupt, page-fault,
   network and fence paths do not call their emit functions yet.
@@ -2857,6 +2857,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   not fit 64 bits of nanoseconds is refused
   (`Sources/TarwinPanic/ChipsetWatchdog.swift`, `unrepresentableRange`).
   Not run for this audit.
+
+- After 2607 (decision PN-039): what a composition's `publish` and
+  `writeRecord` do with the capture area, the kernel log and the trace
+  rings is one module, `tarwin-panic/record` (`TarwinPanicRecord`:
+  `reportPanicCause`, `writePanicRecord`), instead of code inside each
+  composition. The live probe and the hosted test kernel call it; its own
+  tests (`record/Tests/TarwinPanicRecordTests`) cover the record's
+  contents, full rings and small regions, and `record/check-embedded.sh`
+  compiles it in no-allocation Embedded Swift for the three targets.
+  **Gap:** it is not run through `tarwin-kernel-check` (the `tarwin-trace`
+  functions it calls declare no context), and the linked kernel still
+  defines no `tarwin_panic_platform_*`.
 
 ### §31 LibTessera on Tarwin — Partial
 
