@@ -828,8 +828,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   exhaustion and the 90% refusal.
   `tarwin-sched/tests/Rv64SchedulingProbe/run.sh` runs the same scenario
   (`tarwin-sched/tests/SchedulingProbe/Scenario.swift`, TS-114) on the
-  rv64 path, on the supervisor timer. Gap: the x64 path is not yet under
-  `SchedulerHeart`, and the probes are one CPU with kernel threads only. §12.10:
+  rv64 path, on the supervisor timer, and
+  `tarwin-sched/tests/X64SchedulingProbe/run.sh` on the x64 path, on the
+  local APIC's TSC-deadline timer under KVM with stolen time left out of
+  its clock (TS-115). Gap: the probes are one CPU with kernel threads
+  only. §12.10:
   `LazyExtendedVector.swift:3`.
 - §25.8 core scheduling: sibling run queues share
   `tarwin-sched/Sources/TarwinSched/CoreIsolation.swift:22` and apply
