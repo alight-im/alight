@@ -1243,13 +1243,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `testPlacementWrapsToTheStartOfTheRegionWhenTheRestIsTaken`.
   **Gap:** the protocol's default returns no draw and the call then fails
   with `OutOfMemory` (30), so each kernel composition has to supply the
-  generator. Neither does yet: `HostedMemoryCallContext`
+  generator. The test kernel LibTessera runs against does
+  (`libtessera/Tests/LibTesseraNativeTests/MemoryKernelTests.swift`,
+  `aMappingAndAReservationWithoutAnAddressArePlacedByTheKernel`: LibTessera's
+  default `hint` reaches the kernel's handlers and is placed).
+  `HostedMemoryCallContext`
   (`tessera/build/tarwin-hosted/Sources/TarwindKernel/MemoryObjects.swift:131`)
-  and the test kernel LibTessera runs against
-  (`libtessera/Tests/LibTesseraNativeTests/MemoryKernelTests.swift:20`)
-  do not implement `drawPlacementEntropy`, and the bare-metal kernel has
-  no `MemoryCallContext` conformer. Until they do, LibTessera's default
-  `hint` 0 and `Thread.spawn` still fail against them.
+  does not implement `drawPlacementEntropy`, and the bare-metal kernel has
+  no `MemoryCallContext` conformer; against the hosted kernel LibTessera's
+  default `hint` 0 and `Thread.spawn` still fail.
   Images have their own draw (`ImagePlacementSpace`, Appendix A); the GPU
   row (24 bits) has no draw in `tarwin-gpu/Sources`.
 - §13.2 ("the direct map uses 32 MiB blocks, and 64 GiB blocks where
