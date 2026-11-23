@@ -159,7 +159,9 @@ public struct FuzzEngine<Target: FuzzTarget> {
   public private(set) var counterexamples = 0
   private var random: FuzzRandom
 
-  /// Counterexamples retained verbatim for replay; further ones are counted.
+  /// Counterexamples retained verbatim for replay: this many, and past that
+  /// only the first input to show a failure no earlier one showed, so every
+  /// failure a run reports can be replayed. Further ones are counted.
   public static var retainedCounterexamples: Int { 16 }
 
   public init(seed: UInt64) {
@@ -189,8 +191,9 @@ public struct FuzzEngine<Target: FuzzTarget> {
     if !unknown.isEmpty { evaluation.fail("undeclared-failure") }
     if !evaluation.failures.isEmpty {
       counterexamples += 1
+      let first = !evaluation.failures.isSubset(of: failures)
       failures.formUnion(evaluation.failures)
-      if counterexampleInputs.count < Self.retainedCounterexamples {
+      if first || counterexampleInputs.count < Self.retainedCounterexamples {
         counterexampleInputs.append(input)
       }
     }
