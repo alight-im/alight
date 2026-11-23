@@ -3180,4 +3180,396 @@ tarwin_aarch64_pause:
     ret
 
 
+/* Firmware idle states (Tarwin sections 12.7 and 26.1; decision AA-056).
+ *
+ * uint64_t tarwin_aarch64_cpu_suspend(power_state, block)
+ *
+ * Calls PSCI CPU_SUSPEND with `power_state`.  `block` is the upper-half
+ * address of this CPU's suspend block (ArmSuspendContextLayout), whose
+ * caller-owned words name its own physical address, the physical address of
+ * tarwin_aarch64_suspend_resume_entry, a transition root that maps
+ * tarwin_aarch64_enable_translation at its physical address, the kernel
+ * pointer-authentication key block and the optional register banks in use.
+ *
+ * A power-down state loses every register of the CPU.  Before the call the
+ * routine stores in the block what the kernel needs back: the callee-saved
+ * registers, the stack pointer, the translation, exception, per-CPU, timer
+ * and interrupt-interface registers and the optional banks.  Firmware then
+ * either returns from the call (the state kept context, the request was
+ * refused, or a wake event came before power was removed) or starts the CPU
+ * again at tarwin_aarch64_suspend_resume_entry with the MMU off; that path
+ * puts every stored register back and returns to this routine's caller as if
+ * the call had returned.
+ *
+ * Returns TARWIN_SUSPEND_REFUSED with nothing changed when a precondition
+ * fails, TARWIN_SUSPEND_RETURNED when firmware returned (its result word is
+ * in the block) and TARWIN_SUSPEND_RESTORED after a wake through the resume
+ * entry.  Preconditions, all checked before the first store: every DAIF
+ * exception masked, translation on in the VHE host regime (E2H and TGE), the
+ * routine, its return address, the stack, the vectors and the block in the
+ * upper half, SVE and SME access trapped (no live scalable state in the
+ * registers), no interrupt active on the CPU interface, and a block that is
+ * idle and names aligned, in-range addresses.
+ *
+ * The return address is signed before it is stored and authenticated after
+ * it is loaded, with the stack pointer as modifier, so a rewritten block
+ * cannot choose where the wake returns.
+ */
+.macro TARWIN_SUSPEND_SAVE reg, offset
+    mrs x9, \reg
+    str x9, [x1, #\offset]
+.endm
+.macro TARWIN_SUSPEND_LOAD reg, offset
+    ldr x9, [x19, #\offset]
+    msr \reg, x9
+.endm
+
+.balign 16
+.globl tarwin_aarch64_cpu_suspend
+.type tarwin_aarch64_cpu_suspend, %function
+tarwin_aarch64_cpu_suspend:
+    bti c
+    mrs x9, daif
+    cmp x9, #0x3c0
+    b.ne 90f
+    mrs x9, sctlr_el2
+    tbz x9, #0, 90f
+    mrs x9, hcr_el2
+    tbz x9, #34, 90f              /* E2H */
+    tbz x9, #27, 90f              /* TGE: no guest context is loaded */
+    mov x10, #0xffff800000000000
+    cmp x1, x10
+    b.lo 90f
+    tst x1, #63
+    b.ne 90f
+    adr x9, .
+    cmp x9, x10
+    b.lo 90f
+    cmp x30, x10
+    b.lo 90f
+    mov x9, sp
+    cmp x9, x10
+    b.lo 90f
+    mrs x9, vbar_el2
+    cmp x9, x10
+    b.lo 90f
+    mrs x9, cptr_el2              /* CPACR layout under E2H */
+    tst x9, #(3 << 16)            /* ZEN */
+    b.ne 90f
+    tst x9, #(3 << 24)            /* SMEN */
+    b.ne 90f
+    ldr x9, [x1, #TARWIN_SUSPEND_STATE]
+    cbnz x9, 90f
+    ldp x11, x12, [x1, #TARWIN_SUSPEND_ENTRY]      /* entry, block physical */
+    cbz x11, 90f
+    tst x11, #3
+    b.ne 90f
+    cbz x12, 90f
+    tst x12, #63
+    b.ne 90f
+    ldp x13, x14, [x1, #TARWIN_SUSPEND_TRANSITION] /* transition root, keys */
+    cbz x13, 90f
+    tst x13, #0x3fff
+    b.ne 90f
+    cbz x14, 90f
+    tst x14, #7
+    b.ne 90f
+    orr x9, x11, x12
+    orr x9, x9, x13
+    orr x9, x9, x14
+    lsr x9, x9, #48
+    cbnz x9, 90f
+    mrs x9, s3_4_c2_c0_1          /* TTBR1_EL2 */
+    cmp x9, x13
+    b.eq 90f
+    ldr x15, [x1, #TARWIN_SUSPEND_FEATURES]
+    lsr x9, x15, #6
+    cbnz x9, 90f
+    mrs x9, icc_sre_el2
+    tbz x9, #0, 1f
+    mrs x9, icc_rpr_el1           /* 0xff: no interrupt is active */
+    cmp x9, #0xff
+    b.ne 90f
+1:
+    paciasp
+    str x1, [x1, #TARWIN_SUSPEND_VIRTUAL]
+    adr x9, tarwin_aarch64_suspend_resumed
+    str x9, [x1, #TARWIN_SUSPEND_CONTINUATION]
+    mov x9, sp
+    str x9, [x1, #TARWIN_SUSPEND_SP]
+    stp x19, x20, [x1, #TARWIN_SUSPEND_X19]
+    stp x21, x22, [x1, #TARWIN_SUSPEND_X21]
+    stp x23, x24, [x1, #TARWIN_SUSPEND_X23]
+    stp x25, x26, [x1, #TARWIN_SUSPEND_X25]
+    stp x27, x28, [x1, #TARWIN_SUSPEND_X27]
+    stp x29, x30, [x1, #TARWIN_SUSPEND_X29]
+
+    /* PSTATE.PAN, SSBS and DIT (and TCO with tagging) sit at their own bit
+     * positions, so one word holds them. */
+    mrs x9, pan
+    mrs x10, ssbs
+    orr x9, x9, x10
+    mrs x10, dit
+    orr x9, x9, x10
+    tbz x15, #TARWIN_SUSPEND_HAS_MTE, 1f
+    mrs x10, tco
+    orr x9, x9, x10
+1:  str x9, [x1, #TARWIN_SUSPEND_PSTATE]
+
+    TARWIN_SUSPEND_SAVE sctlr_el2, TARWIN_SUSPEND_SCTLR
+    TARWIN_SUSPEND_SAVE tcr_el2, TARWIN_SUSPEND_TCR
+    TARWIN_SUSPEND_SAVE mair_el2, TARWIN_SUSPEND_MAIR
+    TARWIN_SUSPEND_SAVE ttbr0_el2, TARWIN_SUSPEND_TTBR0
+    TARWIN_SUSPEND_SAVE s3_4_c2_c0_1, TARWIN_SUSPEND_TTBR1
+    TARWIN_SUSPEND_SAVE vbar_el2, TARWIN_SUSPEND_VBAR
+    TARWIN_SUSPEND_SAVE hcr_el2, TARWIN_SUSPEND_HCR
+    TARWIN_SUSPEND_SAVE cptr_el2, TARWIN_SUSPEND_CPTR
+    TARWIN_SUSPEND_SAVE mdcr_el2, TARWIN_SUSPEND_MDCR
+    TARWIN_SUSPEND_SAVE cnthctl_el2, TARWIN_SUSPEND_CNTHCTL
+    TARWIN_SUSPEND_SAVE tpidr_el1, TARWIN_SUSPEND_TPIDR_EL1
+    TARWIN_SUSPEND_SAVE tpidr_el2, TARWIN_SUSPEND_TPIDR_EL2
+    TARWIN_SUSPEND_SAVE tpidr_el0, TARWIN_SUSPEND_TPIDR_EL0
+    TARWIN_SUSPEND_SAVE tpidrro_el0, TARWIN_SUSPEND_TPIDRRO_EL0
+    TARWIN_SUSPEND_SAVE sp_el0, TARWIN_SUSPEND_SP_EL0
+    TARWIN_SUSPEND_SAVE cnthp_ctl_el2, TARWIN_SUSPEND_CNTHP_CTL
+    TARWIN_SUSPEND_SAVE cnthp_cval_el2, TARWIN_SUSPEND_CNTHP_CVAL
+    mrs x9, icc_sre_el2
+    str x9, [x1, #TARWIN_SUSPEND_ICC_SRE]
+    tbz x9, #0, 1f                /* no system-register interface in use */
+    TARWIN_SUSPEND_SAVE icc_ctlr_el1, TARWIN_SUSPEND_ICC_CTLR
+    TARWIN_SUSPEND_SAVE icc_pmr_el1, TARWIN_SUSPEND_ICC_PMR
+    TARWIN_SUSPEND_SAVE icc_bpr1_el1, TARWIN_SUSPEND_ICC_BPR1
+    TARWIN_SUSPEND_SAVE icc_igrpen1_el1, TARWIN_SUSPEND_ICC_IGRPEN1
+1:  tbz x15, #TARWIN_SUSPEND_HAS_TCR2, 1f
+    TARWIN_SUSPEND_SAVE s3_4_c2_c0_3, TARWIN_SUSPEND_TCR2       /* TCR2_EL2 */
+1:  tbz x15, #TARWIN_SUSPEND_HAS_PIE, 1f
+    TARWIN_SUSPEND_SAVE s3_4_c10_c2_3, TARWIN_SUSPEND_PIR       /* PIR_EL2 */
+    TARWIN_SUSPEND_SAVE s3_4_c10_c2_2, TARWIN_SUSPEND_PIRE0     /* PIRE0_EL2 */
+1:  tbz x15, #TARWIN_SUSPEND_HAS_GCS, 1f
+    TARWIN_SUSPEND_SAVE s3_4_c2_c5_0, TARWIN_SUSPEND_GCSCR      /* GCSCR_EL2 */
+    TARWIN_SUSPEND_SAVE s3_4_c2_c5_1, TARWIN_SUSPEND_GCSPR      /* GCSPR_EL2 */
+    TARWIN_SUSPEND_SAVE s3_0_c2_c5_2, TARWIN_SUSPEND_GCSCRE0    /* GCSCRE0_EL1 */
+    TARWIN_SUSPEND_SAVE s3_3_c2_c5_1, TARWIN_SUSPEND_GCSPR_EL0  /* GCSPR_EL0 */
+1:  tbz x15, #TARWIN_SUSPEND_HAS_MTE, 1f
+    TARWIN_SUSPEND_SAVE rgsr_el1, TARWIN_SUSPEND_RGSR
+    TARWIN_SUSPEND_SAVE gcr_el1, TARWIN_SUSPEND_GCR
+    TARWIN_SUSPEND_SAVE tfsr_el2, TARWIN_SUSPEND_TFSR
+    TARWIN_SUSPEND_SAVE tfsre0_el1, TARWIN_SUSPEND_TFSRE0
+1:
+    /* The vector-length registers are reachable only with their access
+     * enabled, which the checks above found off: open it for the reads. */
+    tst x15, #((1 << TARWIN_SUSPEND_HAS_SVE) | (1 << TARWIN_SUSPEND_HAS_SME))
+    b.eq 3f
+    mrs x10, cptr_el2
+    mov x11, x10
+    tbz x15, #TARWIN_SUSPEND_HAS_SVE, 1f
+    orr x11, x11, #(3 << 16)
+1:  tbz x15, #TARWIN_SUSPEND_HAS_SME, 1f
+    orr x11, x11, #(3 << 24)
+1:  msr cptr_el2, x11
+    isb
+    tbz x15, #TARWIN_SUSPEND_HAS_SVE, 1f
+    TARWIN_SUSPEND_SAVE s3_4_c1_c2_0, TARWIN_SUSPEND_ZCR        /* ZCR_EL2 */
+1:  tbz x15, #TARWIN_SUSPEND_HAS_SME, 1f
+    TARWIN_SUSPEND_SAVE s3_4_c1_c2_6, TARWIN_SUSPEND_SMCR       /* SMCR_EL2 */
+1:  msr cptr_el2, x10
+    isb
+3:
+    ldr x9, =TARWIN_SUSPEND_ARMED
+    str x9, [x1, #TARWIN_SUSPEND_STATE]
+
+    /* The resume entry reads the block with the MMU and so the data cache
+     * off: clean it to the point of coherency. */
+    mrs x9, ctr_el0
+    ubfx x9, x9, #16, #4          /* DminLine: log2 words per line */
+    mov x10, #4
+    lsl x10, x10, x9              /* line bytes */
+    sub x11, x10, #1
+    bic x11, x1, x11
+    add x12, x1, #TARWIN_SUSPEND_SIZE
+1:  dc cvac, x11
+    add x11, x11, x10
+    cmp x11, x12
+    b.lo 1b
+    dsb sy
+
+    mov x19, x1                   /* stored above; firmware preserves it */
+    mov w1, w0
+    ldp x2, x3, [x19, #TARWIN_SUSPEND_ENTRY]
+    ldr x0, =0xc4000001           /* CPU_SUSPEND, SMC64 */
+    smc #0
+    isb
+    str x0, [x19, #TARWIN_SUSPEND_RESULT]
+    str xzr, [x19, #TARWIN_SUSPEND_STATE]
+    ldr x19, [x19, #TARWIN_SUSPEND_X19]
+    mov x0, #TARWIN_SUSPEND_RETURNED
+    autiasp
+    ret
+90: mov x0, #TARWIN_SUSPEND_REFUSED
+    ret
+    .ltorg
+
+/* Where firmware starts a CPU that a power-down idle state stopped: EL2,
+ * MMU off, x0 = the physical address of the suspend block, exactly as the
+ * call named them.  A CPU that arrives in any other state, or with a block
+ * that tarwin_aarch64_cpu_suspend did not arm, is kept offline: nothing it
+ * holds can be trusted to describe a kernel context.
+ */
+.balign 16
+.globl tarwin_aarch64_suspend_resume_entry
+.type tarwin_aarch64_suspend_resume_entry, %function
+tarwin_aarch64_suspend_resume_entry:
+    bti c
+    msr daifset, #0xf
+    mrs x9, CurrentEL
+    cmp x9, #0x8
+    b.ne tarwin_aarch64_bad_entry
+    mrs x10, sctlr_el2
+    tst x10, #1
+    b.ne tarwin_aarch64_bad_entry
+    tst x10, #0x2000000
+    b.ne tarwin_aarch64_bad_entry
+    msr pan, #1
+    msr ssbs, #1
+    cbz x0, tarwin_aarch64_bad_entry
+    tst x0, #63
+    b.ne tarwin_aarch64_bad_entry
+    mov x19, x0
+    ldr x9, [x19, #TARWIN_SUSPEND_STATE]
+    ldr x10, =TARWIN_SUSPEND_ARMED
+    cmp x9, x10
+    b.ne tarwin_aarch64_bad_entry
+    ldr x9, [x19, #TARWIN_SUSPEND_PHYSICAL]
+    cmp x9, x19
+    b.ne tarwin_aarch64_bad_entry
+
+    /* E2H first: it decides which registers the names below reach. */
+    TARWIN_SUSPEND_LOAD hcr_el2, TARWIN_SUSPEND_HCR
+    isb
+    /* Section 6.7: the keys are in place before any kernel code runs. */
+    ldr x16, [x19, #TARWIN_SUSPEND_KEYS]
+    bl tarwin_aarch64_install_cfi
+    ldr x15, [x19, #TARWIN_SUSPEND_FEATURES]
+    tbz x15, #TARWIN_SUSPEND_HAS_TCR2, 1f
+    TARWIN_SUSPEND_LOAD s3_4_c2_c0_3, TARWIN_SUSPEND_TCR2
+1:  tbz x15, #TARWIN_SUSPEND_HAS_PIE, 1f
+    TARWIN_SUSPEND_LOAD s3_4_c10_c2_3, TARWIN_SUSPEND_PIR
+    TARWIN_SUSPEND_LOAD s3_4_c10_c2_2, TARWIN_SUSPEND_PIRE0
+1:  isb
+    ldr x0, [x19, #TARWIN_SUSPEND_TRANSITION]
+    ldr x1, [x19, #TARWIN_SUSPEND_TTBR1]
+    ldr x2, [x19, #TARWIN_SUSPEND_TCR]
+    ldr x3, [x19, #TARWIN_SUSPEND_MAIR]
+    ldr x4, [x19, #TARWIN_SUSPEND_SCTLR]
+    ldr x5, [x19, #TARWIN_SUSPEND_CONTINUATION]
+    ldr x6, [x19, #TARWIN_SUSPEND_SP]
+    ldr x7, [x19, #TARWIN_SUSPEND_VIRTUAL]
+    /* The enable routine returns only to refuse; that parks the CPU. */
+    adr x30, tarwin_aarch64_bad_entry
+    b tarwin_aarch64_enable_translation
+    .ltorg
+
+/* The upper-half half of the resume: tarwin_aarch64_enable_translation
+ * continues here on the stack the suspended caller had, x0 = the block.
+ */
+.balign 16
+.type tarwin_aarch64_suspend_resumed, %function
+tarwin_aarch64_suspend_resumed:
+    bti c
+    mov x19, x0
+    /* Off the transition root, and nothing of it left cached. */
+    TARWIN_SUSPEND_LOAD ttbr0_el2, TARWIN_SUSPEND_TTBR0
+    isb
+    tlbi vmalle1
+    dsb nsh
+    isb
+    TARWIN_SUSPEND_LOAD vbar_el2, TARWIN_SUSPEND_VBAR
+    TARWIN_SUSPEND_LOAD mdcr_el2, TARWIN_SUSPEND_MDCR
+    TARWIN_SUSPEND_LOAD cnthctl_el2, TARWIN_SUSPEND_CNTHCTL
+    TARWIN_SUSPEND_LOAD tpidr_el1, TARWIN_SUSPEND_TPIDR_EL1
+    TARWIN_SUSPEND_LOAD tpidr_el2, TARWIN_SUSPEND_TPIDR_EL2
+    TARWIN_SUSPEND_LOAD tpidr_el0, TARWIN_SUSPEND_TPIDR_EL0
+    TARWIN_SUSPEND_LOAD tpidrro_el0, TARWIN_SUSPEND_TPIDRRO_EL0
+    TARWIN_SUSPEND_LOAD sp_el0, TARWIN_SUSPEND_SP_EL0
+    isb
+
+    /* The CPU interface comes back the way it was first brought up, active
+     * priorities cleared, and then takes the stored control values. */
+    ldr x9, [x19, #TARWIN_SUSPEND_ICC_SRE]
+    tbz x9, #0, 1f
+    ldr x0, [x19, #TARWIN_SUSPEND_ICC_PMR]
+    bl tarwin_aarch64_gic_cpu_init
+    cbz x0, tarwin_aarch64_bad_entry
+    TARWIN_SUSPEND_LOAD icc_ctlr_el1, TARWIN_SUSPEND_ICC_CTLR
+    TARWIN_SUSPEND_LOAD icc_bpr1_el1, TARWIN_SUSPEND_ICC_BPR1
+    TARWIN_SUSPEND_LOAD icc_igrpen1_el1, TARWIN_SUSPEND_ICC_IGRPEN1
+    isb
+1:
+    ldr x15, [x19, #TARWIN_SUSPEND_FEATURES]
+    tbz x15, #TARWIN_SUSPEND_HAS_MTE, 1f
+    TARWIN_SUSPEND_LOAD rgsr_el1, TARWIN_SUSPEND_RGSR
+    TARWIN_SUSPEND_LOAD gcr_el1, TARWIN_SUSPEND_GCR
+    TARWIN_SUSPEND_LOAD tfsr_el2, TARWIN_SUSPEND_TFSR
+    TARWIN_SUSPEND_LOAD tfsre0_el1, TARWIN_SUSPEND_TFSRE0
+1:
+    ldr x10, [x19, #TARWIN_SUSPEND_CPTR]
+    mov x11, x10
+    tbz x15, #TARWIN_SUSPEND_HAS_SVE, 1f
+    orr x11, x11, #(3 << 16)
+1:  tbz x15, #TARWIN_SUSPEND_HAS_SME, 1f
+    orr x11, x11, #(3 << 24)
+1:  msr cptr_el2, x11
+    isb
+    tbz x15, #TARWIN_SUSPEND_HAS_SVE, 1f
+    TARWIN_SUSPEND_LOAD s3_4_c1_c2_0, TARWIN_SUSPEND_ZCR
+1:  tbz x15, #TARWIN_SUSPEND_HAS_SME, 1f
+    TARWIN_SUSPEND_LOAD s3_4_c1_c2_6, TARWIN_SUSPEND_SMCR
+1:  msr cptr_el2, x10
+    isb
+
+    /* The comparator before its control, so it cannot fire on a stale one. */
+    TARWIN_SUSPEND_LOAD cnthp_cval_el2, TARWIN_SUSPEND_CNTHP_CVAL
+    TARWIN_SUSPEND_LOAD cnthp_ctl_el2, TARWIN_SUSPEND_CNTHP_CTL
+
+    ldr x9, [x19, #TARWIN_SUSPEND_PSTATE]
+    and x10, x9, #(1 << 22)
+    msr pan, x10
+    and x10, x9, #(1 << 12)
+    msr ssbs, x10
+    and x10, x9, #(1 << 24)
+    msr dit, x10
+    tbz x15, #TARWIN_SUSPEND_HAS_MTE, 1f
+    and x10, x9, #(1 << 25)
+    msr tco, x10
+1:
+    /* The guarded control stack last: no call is made between here and the
+     * return, which pops the entry the suspended caller's call pushed. */
+    tbz x15, #TARWIN_SUSPEND_HAS_GCS, 1f
+    TARWIN_SUSPEND_LOAD s3_0_c2_c5_2, TARWIN_SUSPEND_GCSCRE0
+    TARWIN_SUSPEND_LOAD s3_3_c2_c5_1, TARWIN_SUSPEND_GCSPR_EL0
+    TARWIN_SUSPEND_LOAD s3_4_c2_c5_1, TARWIN_SUSPEND_GCSPR
+    TARWIN_SUSPEND_LOAD s3_4_c2_c5_0, TARWIN_SUSPEND_GCSCR
+1:  isb
+    str xzr, [x19, #TARWIN_SUSPEND_RESULT]
+    str xzr, [x19, #TARWIN_SUSPEND_STATE]
+    ldp x21, x22, [x19, #TARWIN_SUSPEND_X21]
+    ldp x23, x24, [x19, #TARWIN_SUSPEND_X23]
+    ldp x25, x26, [x19, #TARWIN_SUSPEND_X25]
+    ldp x27, x28, [x19, #TARWIN_SUSPEND_X27]
+    ldp x29, x30, [x19, #TARWIN_SUSPEND_X29]
+    ldp x19, x20, [x19, #TARWIN_SUSPEND_X19]
+    mov x0, #TARWIN_SUSPEND_RESTORED
+    autiasp
+    ret
+
+/* The address tarwin_aarch64_suspend_resume_entry is executing at: called
+ * with the MMU off it is the physical address firmware must be given. */
+.balign 16
+.globl tarwin_aarch64_suspend_resume_entry_address
+tarwin_aarch64_suspend_resume_entry_address:
+    bti c
+    adr x0, tarwin_aarch64_suspend_resume_entry
+    ret
+
+
 #endif /* __aarch64__ */

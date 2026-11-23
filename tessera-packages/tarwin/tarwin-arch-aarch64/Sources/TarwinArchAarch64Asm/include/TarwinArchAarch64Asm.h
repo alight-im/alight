@@ -239,4 +239,10 @@ void tarwin_aarch64_wfi(void);
 void tarwin_aarch64_sev(void);
 void tarwin_aarch64_pause(void);
 
+/* Firmware idle states: PSCI CPU_SUSPEND with the processor context kept in
+ * a caller-owned block across a power-down state (ArmSuspendContextLayout). */
+uint64_t tarwin_aarch64_cpu_suspend(uint64_t powerState, uint64_t block);
+void tarwin_aarch64_suspend_resume_entry(uint64_t blockPhysical);
+uint64_t tarwin_aarch64_suspend_resume_entry_address(void);
+
 #endif
