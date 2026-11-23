@@ -21,6 +21,9 @@ public enum HostedInterruptSource: Equatable, Sendable {
   case park
   /// The machine's low-power wake alarm fired (section 26.2).
   case wakeAlarm
+  /// A sampling performance counter passed its period (section 28.3).
+  /// Always non-maskable; `takePerformanceOverflow` says which.
+  case performance
 }
 
 /// One interrupt delivered to the machine's handler on the receiving CPU.
@@ -119,6 +122,7 @@ final class HostedCPU: @unchecked Sendable {
   let frames = HostedCPUFrameState()
   var exceptions = HostedCPUExceptionState()
   var speculation = HostedCPUSpeculationState()
+  var performance = HostedCPUPerformanceState()
   /// The writable alias onto protected data this CPU has open (section 25.2.1).
   var protectedAlias: HostedOpenAlias?
 
@@ -186,6 +190,8 @@ public final class HostedMachine: @unchecked Sendable {
   static let correctedErrorVector = 17
   /// The low-power wake alarm.
   static let wakeAlarmVector = 18
+  /// The profiling interrupt, posted non-maskably.
+  static let performanceVector = 19
   /// Device lines follow the private vectors.
   static let firstLineVector = 32
   public static let maximumLineCount = HostedVectorSet.capacity - firstLineVector
@@ -396,6 +402,7 @@ public final class HostedMachine: @unchecked Sendable {
     unloadFrames(of: cpu)
     // An offline CPU keeps no writable alias onto protected data.
     closeProtectedAlias(on: cpu)
+    clearPerformanceCounters(of: cpu)
     // The thread stops being a kernel context: its shadow stack is free.
     record.shadow?.release()
     record.shadow = nil
@@ -613,6 +620,10 @@ public final class HostedMachine: @unchecked Sendable {
       handle(HostedInterrupt(source: .correctedError, cpu: cpu.index, sequence: 0, nonMaskable: nonMaskable))
     case Self.wakeAlarmVector:
       handle(HostedInterrupt(source: .wakeAlarm, cpu: cpu.index, sequence: 0, nonMaskable: nonMaskable))
+    case Self.performanceVector:
+      // Withdrawn overflows leave nothing to report.
+      guard cpu.performance.pending != 0 else { return }
+      handle(HostedInterrupt(source: .performance, cpu: cpu.index, sequence: 0, nonMaskable: nonMaskable))
     case Self.parkVector:
       handle(HostedInterrupt(source: .park, cpu: cpu.index, sequence: 0, nonMaskable: nonMaskable))
       suspendPark(cpu)
