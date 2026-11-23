@@ -85,6 +85,15 @@ changes of 2753 (section 28, OB-060 and OB-061) and 2756 (section 19,
 the GPIO family) wrote were read at 2778 against their sources and
 stand as written; the aarch64 kernel image was rebuilt and booted, and
 the stack-analysis failure of Overall 1 is closed (MM-198).
+At 2839 section 17 was re-read clause by clause, caller by caller (two
+timer tables, of which the one behind the system calls keeps neither the
+clock nor the wake mark; no caller for the calibration, the leap smear or
+the sleep transitions of the clocks), the specification gained TW-038,
+open questions 19 to 21 were added, the changes of 2806 and 2829 were
+folded into sections 19 and 21, and the entries the changes of 2800,
+2814, 2816, 2819, 2826, 2832 and 2839 wrote in sections 12, 22, 24, 5
+with 6, 29, 25 and 20 were read against their sources and stand as
+written.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -2064,7 +2073,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     "§16.2" for ports; §16.2 is "Events" and ports are §16.3. The
     citation is in files this audit does not own.
 
-### §17 Time and timers — Mechanism
+### §17 Time and timers — Partial
 
 - §17.1: clocks `tarwin-time/Sources/TarwinTime/OneShotTimers.swift:2`; slew
   limit `SystemClocks.swift:94`; `LeapSmear.swift`.
@@ -2083,6 +2092,101 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `libtessera/Sources/LibTesseraNative/Time.swift`; coalescing within slack
   `Counters.swift:70`, `OneShotTimers.swift:623`; no tick for a lone thread
   `tarwin-sched/Sources/TarwinSched/BootstrapCPU.swift:2330`.
+- Re-read clause by clause, caller by caller, at 2839. The citations
+  above moved: the five clocks are `TimerDomain`
+  (`tarwin-time/Sources/TarwinTime/OneShotTimers.swift:1`), the slack
+  bands `TimerTolerance` (`:34`) and `backgroundSlack`
+  (`Counters.swift:63`), the 500 ppm budget `SystemClocks.swift:58`, the
+  step and the slew `:91` and `:103`. The mechanism of `tarwin-time` is
+  as recorded. What the re-read adds is who uses it.
+  - **Gap, §17.2 rule 1 ("Timer objects fire at a deadline on a clock"):**
+    there are two timer tables and the system calls reach the one that
+    has no clock. `Timer.create`, `Timer.set`, `Timer.setPeriodic` and
+    `Timer.cancel` are `TimerCalls`
+    (`tarwin-ipc/Sources/TarwinIPCObservers/TimerCalls.swift`) over
+    `TimerTable` (`TimerObjects.swift`). `Timer.create` takes Monotonic
+    or Boottime (`TimerCalls.swift:68`, as 16-libtessera.md section 8
+    has it) and hands the clock to the context; the table's `register`
+    does not take it, a slot has no field for it, and the context
+    protocol gives every timer one instant, "the kernel monotonic time"
+    (`TimerCaller.withTimers`, `TimerCalls.swift:19`). A Boottime timer
+    is therefore a Monotonic one: after a sleep it fires late by the
+    time slept. The only conformer is the hosted kernel
+    (`tessera/build/tarwin-hosted/Sources/TarwindKernel/TimerIntegration.swift:30`),
+    which records the clock by object and never reads it, because that
+    kernel does not sleep. `OneShotTimers` of `tarwin-time`, which has
+    the five clocks, a queue per clock and the conversion of a UTC
+    deadline (`WakePlan.swift:23`), is constructed outside tests only
+    for thread sleeps in the hosted kernel (`Kernel.swift:38`) and in
+    the conformance guest (`conformance/guest/Sources/GuestCases/PowerWake.swift:306`).
+  - **Gap, §17.2 rule 1 ("a slack the caller states or the thread's QoS
+    implies"):** no timer gets a slack from its thread's class.
+    `TimerCalls` passes the caller's `slack` word as it is
+    (`TimerCalls.swift:104` to `:117`); the bands exist
+    (`TimerTolerance`) and so does the mapping from a scheduling class
+    (`timerTolerance(forSchedulingClass:)`,
+    `tarwin-sched/Sources/TarwinSched/TimerPolicy.swift:9`), which no
+    source calls. See open question 19: LibTessera gives slack 0 the
+    meaning "precise", so the call has no way to leave the slack to the
+    class.
+  - §17.2 rule 1 ("coalesces timers within their slack"): `TimerTable`
+    orders its programming by the end of each window
+    (`TimerObjects.swift:257`, `nextDeadline`) and fires everything due
+    at a turn (`:459`). **Gap:** `nextDeadline` has no caller outside
+    tests; the hosted kernel calls `fireDue` on its own turns
+    (`Kernel.swift:225`) and programs nothing from the table.
+  - **Gap, §17.2 rule 2 ("Timers marked as wake sources wake the system
+    from sleep"):** `TimerTable.arm` checks the entitlement for the
+    `Wake` option and then drops the option
+    (`TimerObjects.swift:396` to `:401`; `TimerSlot`, `:8`, has no field
+    for it). Nothing carries a timer object's deadline to the wake plan
+    of §26.2: `nextWake(preparingSleep:)` (`WakePlan.swift:56`) reads
+    `OneShotTimers`, which holds no timer object. The entitlement
+    itself is `tessera.power.wake`, now in §25.4 (TW-038, see §25).
+  - §17.2 rule 2 ("others are deferred while the system sleeps"):
+    follows from evaluating against Monotonic time, in both tables;
+    `OneShotTimers` also refuses a sleep that a Monotonic wake source
+    could not end (`TimerSleepAdmission`, `OneShotTimers.swift:29`).
+  - **Gap, §17.1 (`Monotonic` "not advancing during system sleep",
+    `Boot` "including sleep"):** `SystemClocks.suspend` and `resume`
+    (`SystemClocks.swift:113`, `:123`) make the difference, through
+    `PublishedClocks.update(.suspend)` and `.resume(sleptNS:)` under the
+    `Power` resource (`PublishedClocks.swift:50`). No source calls
+    either: the suspend path of `tarwin-power` takes a `TimerWakePlan`
+    and tells no clock that the system slept or for how long
+    (`tarwin-power/Sources/TarwinPower/SystemSleep.swift`,
+    `TarwinPowerHosted/HostedSuspendPlatform.swift:154`).
+  - **Gap, §17.1 ("set only by the time service through the `Clock`
+    resource", "slews UTC at most 500 ppm and steps it only at boot or
+    by explicit administrative action", "leap seconds are smeared over
+    24 hours"):** the kernel operations are `stepUTC`, `slewUTC` and
+    `scheduleLeap` (`LeapSmear.swift:43`, window `:6`), reached through
+    `PublishedClocks.update`, which compares a resource word the caller
+    supplies. No system call reaches them (open question 20), and no
+    source outside tests calls `update`, except
+    `tessera/build/tarwin/Sources/TarwinW1Bootstrap/ClockPage.swift:49`,
+    which calls an initializer `PublishedClocks` no longer has (it now
+    takes the two resources). UTC is therefore absent on every kernel:
+    the hosted kernel starts its clocks without one (`Kernel.swift:100`).
+  - **Gap, §17.1 ("calibrated at boot against the firmware-reported
+    frequency and, where available, a second reference"):**
+    `BootCounterRate` (`CounterCalibration.swift:22`) has no caller
+    outside the tests and the deadline probes; the linked kernel
+    (`tessera/build/tarwin-kernel`) constructs no `SystemClocks`, and
+    the hosted kernel's counter is the host's clock in nanoseconds.
+  - **Gap, §17.1 ("Every process maps the kernel time page"):** the
+    hosted kernel writes the page (`Kernel.swift:102`) and maps it into
+    no process; its only reader is a test. The linked kernel has no time
+    page. LibTessera's reader (`libtessera/Sources/LibTesseraNative/Time.swift:43`)
+    has nothing to be given. See §10.4.
+  - `ThreadCpu`, `ProcessCpu`: `Time.read` takes the five selectors
+    (`tarwin-syscall/providers/Sources/TarwinKernelCalls/TimeCalls.swift:10`)
+    and CPU-time queues are bound to one thread or process
+    (`TimerClockBinding`). `TimeCallClock` is implemented by the hosted
+    kernel only; `TimeDetailsSource` (`Time.resolution`,
+    `Time.realtimeDetails`) by no source.
+  - Status changed from Mechanism to Partial: rule 1's class slack and
+    rule 2's wake timers are not behind the timer calls in any form.
 
 ### §18 Interrupts, exceptions and traps — Partial
 
@@ -2631,6 +2735,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   path against; neither closes a gap of sections 6.7, 25.2 or 28.3, which
   are about the three instruction sets.
 
+- At 2839, the change of 2806 (decisions PD-045 to PD-047), §19 with
+  DeviceKit.md 10.4 and 14.1: `drivers/acpi-ec` is the driver of the ACPI
+  embedded controller (`PNP0C09`,
+  `drivers/acpi-ec/Sources/EmbeddedController/Driver.swift:246`). It
+  offers a family of its own, `EmbeddedController` (`Family.swift`:
+  read and write of the controller's address space, and the events
+  raised since the last take), and `EmbeddedControllerFirmware` joins it
+  to the AML interpreter of `drivers/platform` (`EmbeddedControl`
+  regions, `_REG`, `_Qxx`). Evidence is the register model
+  `EmbeddedControllerSimulation` with firmware compiled by `iasl`, a
+  device-response campaign (DeviceKit.md 20.4) and four cost tests
+  (`tests/EmbeddedControllerTests`); not run for this audit. **Gaps:**
+  nothing has run against a controller or an emulator's model of one
+  (QEMU has none, PD-047); `ECDriverEnvironment` has no conformer
+  outside the tests, for the reason of the other drivers (no driver
+  runtime); no `Battery`, `Thermal` or lid driver (DeviceKit.md 14.1,
+  14.2, 13.3) consumes what `serveEmbeddedController` returns; the SMBus
+  host behind a controller and a controller without an interrupt are not
+  served (its README). The family is not one DeviceKit.md names: open
+  question 21.
+
 ### §20 Storage — Partial
 
 - §20.1: operations `tarwin-block/Sources/TarwinBlockWire/Records.swift:7`.
@@ -2905,6 +3030,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   dictionaries, like the listener table before them, so this changes
   nothing in what keeps `TarwinNet` out of the kernel image. Not run for
   this audit.
+
+- At 2839, the change of 2829 (NET-046), §21.1 (MPTCP) against §8.1
+  rule 2: the MPTCP option codecs, the token and IDSN derivations and
+  the HMACs (`tarwin-net/Sources/TarwinNet/Mptcp.swift`) read and write
+  packet views and inline values; the array forms the session code
+  still calls are in `LegacyArrayForms.swift`.
+  `tarwin-net/check-kernel-profile.sh:13` names 34 of the module's 75
+  files; run here at 2839, it compiles them with `-no-allocations` for
+  the three targets. The module as a whole still does not (Overall 1):
+  the MPTCP session, the connection, the pump and the worker are not
+  converted (`tarwin-net/AUDIT.md`, "Kernel profile").
 
 ### §22 GPU and accelerator support — Partial
 
@@ -3274,6 +3410,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - §25.3: page-in verification
   `tarwin-loader/Sources/TarwinLoader/NativeCodeFaultState.swift:23`;
   revocation `tarwin-security/Sources/TarwinSecurity/Revocation.swift:1`.
+- Corrected at 2839 (TW-038): §25.4 now lists `tessera.power.wake` and
+  `tessera.power.wakelock`. The kernel checked both without the list
+  having them: the `Wake` option of `Timer.set`
+  (`tarwin-ipc/Sources/TarwinIPCObservers/TimerObjects.swift:401`),
+  `Power.scheduleWake` and a `Cpu` or `Network` `WakeLock.acquire`
+  (`tarwin-power/Sources/TarwinPower/PowerCalls.swift:202`, `:152`;
+  PW-033, PW-035). **Gap:** `kernelEntitlementTranslation`
+  (`tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift:342`
+  to `:353`) has no bit for either name, so a signed note that carries
+  one grants nothing the kernel can read; `PowerCallHost.holds` and
+  `TimerCaller.wakeEntitled` are answered only by test hosts and by a
+  flag of the hosted kernel that nothing but a test sets
+  (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Storage.swift:60`).
 - §25.4 by entitlement, read at 2494: the signed note becomes a mask in
   `kernelEntitlementTranslation`
   (`tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift`,
@@ -4791,6 +4940,7 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
 | 2707 | §19.3, Appendix B | MMIO mappings are shared with another process as doorbell grants and as CPU-visible device-local memory (TW-036); §19.3 named doorbells as the only exception while §22.1 rule 1 has the driver map its memory aperture into clients |
 | 2707 | §22.1 rule 2, Appendix B; DeviceKit.md §18.2 | The client's `Process` handle a GPU or accelerator driver receives carries neither `Manage` nor `Inspect`, and the kernel requires neither (TW-037); DeviceKit.md §18.2 listed the handles a driver receives without the `Process` handle that §22.1 and §22.3 take |
 | 2733 | TRFS.md, "Reserved extents" (record and index tag 5) | Added with the swap file by its implementer (ST-055), not by this audit. Read at 2735 against §13.7 and §20: a regular file may reserve one run of sectors that is in no snapshot's contents and is rewritten in place, which TRFS.md's rule of never overwriting objects "in a committed snapshot" still allows, and whoever writes an extent must encrypt and authenticate it under a key that does not outlive the boot, which is §13.7's per-boot key. No contradiction found; nothing changed |
+| 2839 | §17.2 rule 2, §25.4, Appendix B | `tessera.power.wake` (a timer armed as a wake source, `Power.scheduleWake`) and `tessera.power.wakelock` (a `Cpu` or `Network` `WakeLock`) added to the list of kernel-enforced entitlements (TW-038); 16-libtessera.md sections 8 and 18 name both and `tarwin-ipc` and `tarwin-power` check them (PW-033, PW-035), but the "complete list" had neither |
 
 ## Open questions about the specification
 
@@ -4988,5 +5138,47 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    would both keep the order of §12.2. Not changed in the specification:
    which step takes `Default` is a choice of policy, and the text is not
    contradicted by another section.
+
+19. A timer's slack when the caller states none. §17.2 rule 1 gives a
+   timer "a slack the caller states or the thread's QoS implies: up to
+   1 ms for `UserInteractive`, 5 ms for `Default`, 10% of the interval
+   (at most 1 s) for `Background`". 16-libtessera.md section 8 gives
+   `Timer.set` a `slack` argument of which "0 means precise", so every
+   arming states a slack and none can leave it to the class; the kernel
+   follows LibTessera and the class bands are unused (§17 above). The
+   rule also names three of the six classes of §12.1; `tarwin-sched`
+   reads `Deadline` as no slack, `UserInitiated` and `Utility` as
+   `Default` (`TimerPolicy.swift`). Open: whether the class slack is a
+   floor under a stated slack (then 0 is not precise for a `Background`
+   thread), applies only to waits that take no slack argument (thread
+   sleeps, wait deadlines), or needs a value of `slack` meaning "the
+   class decides". Not changed in the specification: each reading
+   changes what LibTessera's argument means.
+
+20. Calls for the `Clock` resource. §9.4 has the resource "Set UTC time"
+   for the time service and §17.1 has the service slew, step and (by
+   the smear) announce leap seconds, but §10 and 16-libtessera.md number
+   only `Time.read`, `Time.resolution` and `Time.realtimeDetails`
+   (`tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift:123` to
+   `:125`). The kernel side exists without a number
+   (`PublishedClocks.update` with `.stepUTC`, `.slewUTC`, `.leap`). The
+   same shape as questions 9 and 14, and not changed for their reason:
+   the numbering is LibTessera's contract.
+
+21. Families beyond those DeviceKit.md names. DeviceKit.md covers "every
+   device a Tessera system can have, through families for every device
+   class (sections 10 to 15)" and fixes families as protocols "with
+   named system-service clients" (DK-D05). An ACPI laptop's battery,
+   lid, thermal and hot-key methods read `EmbeddedControl` regions and
+   are run from `_Qxx`, which needs a driver that owns the embedded
+   controller and something that hands its bytes and events to whoever
+   interprets AML. DeviceKit.md names neither that family nor which
+   process interprets AML for the `Battery`, `Thermal` and `Sensors`
+   drivers of sections 14.1, 14.2 and 13.3. `drivers/acpi-ec` defines
+   an `EmbeddedController` family for it (PD-045). Open: whether
+   DeviceKit.md gains the family (in 10.4, with the platform glue as
+   its client) or the controller is to be reached another way. Not
+   changed in DeviceKit.md: the choice fixes a protocol and its client,
+   which the document reserves to itself.
 
 End of the audit.
