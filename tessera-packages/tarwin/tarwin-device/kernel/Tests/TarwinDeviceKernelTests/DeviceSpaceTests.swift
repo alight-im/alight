@@ -26,6 +26,8 @@ struct DeviceKernel {
   var mmio: MmioCalls<Devices>
   var domain: SlotDomainCall<Devices>
   var dma: DmaCreateCall<Devices>
+  var interrupts: InterruptsCalls<Devices>
+  var complete: InterruptCompleteCall<Devices>
   var handles: HandleCalls<Context>
   /// The process's names for the DeviceRoot resource, for another resource
   /// and for itself.
@@ -44,6 +46,8 @@ struct DeviceKernel {
     mmio = MmioCalls(devices)
     domain = SlotDomainCall(devices)
     dma = DmaCreateCall(devices)
+    interrupts = InterruptsCalls(devices)
+    complete = InterruptCompleteCall(devices)
     handles = HandleCalls(context: context)
     root = install(UnsafePointer(host.deviceRoot), rights: ResourceDirectory.maximumRights)
     other = install(UnsafePointer(host.otherResource), rights: ResourceDirectory.maximumRights)
@@ -68,6 +72,9 @@ struct DeviceKernel {
       return mmio.call(number, arguments)
     case TarwinCall.deviceSlotIommuDomain: return domain.call(number, arguments)
     case TarwinCall.dmaBufferCreate: return dma.call(number, arguments)
+    case TarwinCall.deviceSlotInterrupts, TarwinCall.deviceSlotAllocateVectors:
+      return interrupts.call(number, arguments)
+    case TarwinCall.interruptComplete: return complete.call(number, arguments)
     default: return handles.call(number, arguments)
     }
   }

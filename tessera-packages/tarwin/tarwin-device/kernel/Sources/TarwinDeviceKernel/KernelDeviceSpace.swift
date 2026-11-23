@@ -25,6 +25,10 @@ public struct DeviceSlotRecord: ~Copyable {
   fileprivate var revoked = true
   // How many register ranges the device has: the slot's `MmioRange` objects.
   fileprivate var rangeCount = 0
+  // The slot's `Interrupt` objects: the device's wired interrupts first,
+  // then the vectors allocated under the lease so far.
+  fileprivate var wiredCount = 0
+  fileprivate var interruptCount = 0
   fileprivate var power: DevicePowerController? = nil
   fileprivate var reset = DeviceResetController()
   // Under the gate: the free or retired chain, the koid index chain and the
@@ -34,7 +38,7 @@ public struct DeviceSlotRecord: ~Copyable {
   fileprivate var koid: UInt64 = 0
   fileprivate var work: UInt8 = 0
   fileprivate var workNext = -1
-  // Range, domain and DMA buffer objects of this slot not yet destroyed
+  // Range, interrupt, domain and DMA buffer objects of this slot not yet destroyed
   // and retired, and whether the destroyed slot waits for them before its
   // storage is retired.
   fileprivate var rangesAlive = 0
@@ -137,6 +141,14 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
   /// The DMA mappings one slot's domain can hold at once; zero in a space
   /// built without DMA storage.
   public let mappingsPerSlot: Int
+  // Interrupt storage, both or neither: a fixed run of `Interrupt` objects
+  // per slot object and the delivery state of each.
+  private let interrupts: DeviceSlab<ObjectHeader>?
+  private let interruptStates: DeviceSlab<DeviceInterruptRecord>?
+  /// The `Interrupt` objects one slot can carry, its device's wired
+  /// interrupts and every vector allocated during one lease together; zero
+  /// in a space built without interrupt storage.
+  public let interruptsPerSlot: Int
 
   // The registry, hot-plug and configuration lock.
   private let plane = KernelSpinLock()
@@ -189,7 +201,7 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     unsafe self.init(
       objects: objects, koids: koids, resources: resources, registry: registry,
       slotRecords: slotRecords, slotHeaders: slotHeaders, slotIndex: slotIndex,
-      rangeHeaders: nil, dma: nil)
+      rangeHeaders: nil, dma: nil, interrupts: nil)
   }
 
   /// A space whose slots carry the `MmioRange` objects of their devices'
@@ -210,7 +222,7 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     unsafe self.init(
       objects: objects, koids: koids, resources: resources, registry: registry,
       slotRecords: slotRecords, slotHeaders: slotHeaders, slotIndex: slotIndex,
-      rangeHeaders: rangeHeaders, dma: nil)
+      rangeHeaders: rangeHeaders, dma: nil, interrupts: nil)
   }
 
   /// A space whose slots carry an `IommuDomain` and whose drivers can make
@@ -240,7 +252,40 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
       objects: objects, koids: koids, resources: resources, registry: registry,
       slotRecords: slotRecords, slotHeaders: slotHeaders, slotIndex: slotIndex,
       rangeHeaders: rangeHeaders,
-      dma: (domainHeaders, domainStates, domainEntries, bufferHeaders, bufferRecords))
+      dma: (domainHeaders, domainStates, domainEntries, bufferHeaders, bufferRecords),
+      interrupts: nil)
+  }
+
+  /// A space whose slots also carry the `Interrupt` objects of their
+  /// devices (Tarwin §18.2, §19.2). Besides the storage above:
+  /// `interruptHeaders` and `interruptRecords` hold an equal nonzero number
+  /// of elements per slot object, the most interrupt objects one lease can
+  /// have: a device with more wired interrupts than that gets no slot, and
+  /// `DeviceSlot.allocateVectors` is refused once a lease has used them up.
+  // Invariant: As for the initializer above.
+  @_semantics("tarwin.context.any")
+  public init?(
+    objects: UnsafePointer<KernelObjectSpace>, koids: UnsafePointer<KoidSource>,
+    resources: UnsafePointer<ResourceDirectory>,
+    registry: UnsafeMutablePointer<HardwareRegistry>,
+    slotRecords: UnsafeMutableBufferPointer<DeviceSlotRecord>,
+    slotHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
+    slotIndex: UnsafeMutableBufferPointer<Int>,
+    rangeHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
+    domainHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
+    domainStates: UnsafeMutableBufferPointer<SlotDomain>,
+    domainEntries: UnsafeMutableBufferPointer<DomainEntry>,
+    bufferHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
+    bufferRecords: UnsafeMutableBufferPointer<DmaBufferRecord>,
+    interruptHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
+    interruptRecords: UnsafeMutableBufferPointer<DeviceInterruptRecord>
+  ) {
+    unsafe self.init(
+      objects: objects, koids: koids, resources: resources, registry: registry,
+      slotRecords: slotRecords, slotHeaders: slotHeaders, slotIndex: slotIndex,
+      rangeHeaders: rangeHeaders,
+      dma: (domainHeaders, domainStates, domainEntries, bufferHeaders, bufferRecords),
+      interrupts: (interruptHeaders, interruptRecords))
   }
 
   // Invariant: As for the public initializers, whose promises this takes.
@@ -257,6 +302,9 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
       UnsafeMutableBufferPointer<ObjectHeader>, UnsafeMutableBufferPointer<SlotDomain>,
       UnsafeMutableBufferPointer<DomainEntry>,
       UnsafeMutableBufferPointer<ObjectHeader>, UnsafeMutableBufferPointer<DmaBufferRecord>
+    )?,
+    interrupts: (
+      UnsafeMutableBufferPointer<ObjectHeader>, UnsafeMutableBufferPointer<DeviceInterruptRecord>
     )?
   ) {
     guard let records = unsafe DeviceSlab(slotRecords),
@@ -289,7 +337,23 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
       bufferSlab = buffers
       bufferRecordSlab = bufferRecords
     }
+    var lineSlab: DeviceSlab<ObjectHeader>? = nil
+    var lineStateSlab: DeviceSlab<DeviceInterruptRecord>? = nil
+    if let interrupts = unsafe interrupts {
+      guard let lines = unsafe DeviceSlab(interrupts.0),
+        let states = unsafe DeviceSlab(interrupts.1),
+        states.count == lines.count, lines.count % records.count == 0
+      else { return nil }
+      lineSlab = lines
+      lineStateSlab = states
+    }
     // Every refusal is above: nothing below fails.
+    self.interrupts = lineSlab
+    interruptStates = lineStateSlab
+    interruptsPerSlot = lineSlab.map { $0.count / records.count } ?? 0
+    if let states = lineStateSlab {
+      for line in 0..<states.count { states.initialize(line, to: DeviceInterruptRecord()) }
+    }
     ranges = rangeSlab
     domains = domainSlab
     spaces = spaceSlab
@@ -494,6 +558,26 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
       }
       ranges?.initialize(slot * Self.rangesPerSlot + range, to: object)
     }
+    // The same for the device's wired interrupts. A device with more than
+    // one lease's run holds cannot be given a slot by this space.
+    let wired = interrupts == nil ? 0 : Int(found.device.wiredInterrupts)
+    guard wired <= interruptsPerSlot else {
+      plane.unlock()
+      free(slot)
+      return .exhausted
+    }
+    for line in 0..<wired {
+      guard
+        let object = unsafe ObjectHeader(
+          source: koids.pointee, ownerJob: ownerJob, kind: TarwinKind.interrupt,
+          maximumRights: interruptDriverRights)
+      else {
+        plane.unlock()
+        free(slot)
+        return .exhausted
+      }
+      interrupts?.initialize(slot * interruptsPerSlot + line, to: object)
+    }
     var space: DmaDomainGeometry? = nil
     if let domains {
       guard
@@ -528,7 +612,15 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     records[slot].revoked = false
     records[slot].power = DevicePowerController(supported: found.device.powerStates)
     records[slot].reset = DeviceResetController()
-    var children = rangeCount
+    records[slot].wiredCount = wired
+    records[slot].interruptCount = wired
+    if let interruptStates {
+      for line in 0..<wired {
+        interruptStates[slot * interruptsPerSlot + line].state.store(
+          DeviceInterruptRecord.idle, ordering: .releasing)
+      }
+    }
+    var children = rangeCount + wired
     if let domains, let spaces, let entries {
       if let space, space.aperture.valid(),
         space.pageBytes != 0, space.pageBytes & (space.pageBytes - 1) == 0,
@@ -705,6 +797,270 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     plane.lock()
     defer { plane.unlock() }
     return unsafe body(registry.pointee) { unsafe binding($0) }
+  }
+
+  // MARK: Interrupts
+
+  // Caller holds the device lock and keeps the slot header alive.
+  // Invariant: The address is only located in the slab, never followed; the
+  // slot's wired interrupt objects were initialised when the slot was made.
+  @_semantics("tarwin.context.any")
+  private func interruptInventory(_ header: UnsafePointer<ObjectHeader>)
+    -> SlotInterruptInventory?
+  {
+    guard let interrupts, let slot = unsafe headers.slot(of: UnsafeRawPointer(header)),
+      !records[slot].revoked
+    else { return nil }
+    return unsafe SlotInterruptInventory(
+      slot: header, lease: lease(slot),
+      first: UnsafePointer(interrupts.address(slot * interruptsPerSlot)),
+      count: records[slot].wiredCount)
+  }
+
+  // Caller holds the device lock and keeps the slot header alive.
+  // Invariant: The address is only located in the slab, never followed.
+  @_semantics("tarwin.context.any")
+  private func leaseBinding(_ header: UnsafePointer<ObjectHeader>) -> SlotObjectLeaseBinding? {
+    guard interrupts != nil, let slot = unsafe headers.slot(of: UnsafeRawPointer(header)),
+      !records[slot].revoked
+    else { return nil }
+    return unsafe SlotObjectLeaseBinding(slot: header, lease: lease(slot))
+  }
+
+  /// True when the space was built with interrupt storage.
+  public var deliversInterrupts: Bool {
+    @_semantics("tarwin.context.any") get { interrupts != nil }
+  }
+
+  /// Run `body` under the device lock with the registry and the lookups of
+  /// a slot object's wired interrupt objects (`DeviceSlot.interrupts`) and
+  /// of its lease (`DeviceSlot.allocateVectors`, Tarwin §19.2). Both answer
+  /// nil for a header that is not one of the space's, for a revoked slot
+  /// and in a space built without interrupt storage. The caller keeps the
+  /// slot header alive. Inside, `body` may call `allocateVectors`,
+  /// `releaseVectors`, `armWired` and `arm`, and must not otherwise reenter
+  /// the space.
+  // Invariant: `registry` is the pinned registry, reached only under the
+  // device lock.
+  @_semantics("tarwin.context.any")
+  public func withInterrupts<R>(
+    _ body: (
+      borrowing HardwareRegistry, (UnsafePointer<ObjectHeader>) -> SlotInterruptInventory?,
+      (UnsafePointer<ObjectHeader>) -> SlotObjectLeaseBinding?
+    ) -> R
+  ) -> R {
+    plane.lock()
+    defer { plane.unlock() }
+    return unsafe body(
+      registry.pointee, { unsafe interruptInventory($0) }, { unsafe leaseBinding($0) })
+  }
+
+  // Caller holds the device lock. `at` is an interrupt object of a slot
+  // whose lease is live.
+  @_semantics("tarwin.context.any")
+  private func line(_ at: Int) -> DeviceInterruptLine {
+    let slot = at / interruptsPerSlot
+    let position = at % interruptsPerSlot
+    let wired = position < records[slot].wiredCount
+    return DeviceInterruptLine(
+      lease: lease(slot), wired: wired,
+      index: UInt32(wired ? position : position - records[slot].wiredCount), route: at)
+  }
+
+  /// `count` new vector objects for the lease of the slot object `slot`,
+  /// charged to `job`, allocated and remapped by `hardware` and still
+  /// masked; nil when the lease has no room for them, koids ran out or the
+  /// hardware refused, and then nothing was allocated. The space holds one
+  /// reference to each until the lease is revoked or `releaseVectors` gives
+  /// them back. Call it only inside a `withInterrupts` body. The work is
+  /// proportional to `count` alone.
+  // Invariant: The run of a live slot beyond its interrupt count is
+  // reached by nothing else until the count is raised below, under the
+  // device lock the caller holds. `koids` is the pinned source.
+  @_semantics("tarwin.context.any")
+  public func allocateVectors<H: DeviceInterruptHardware>(
+    slot header: UnsafePointer<ObjectHeader>, count: Int, job: UInt64, hardware: inout H
+  ) -> SlotVectorAllocation? {
+    guard let interrupts, let interruptStates,
+      let slot = unsafe headers.slot(of: UnsafeRawPointer(header)), !records[slot].revoked
+    else { return nil }
+    let position = records[slot].interruptCount
+    guard count > 0, count <= interruptsPerSlot - position else { return nil }
+    let base = slot * interruptsPerSlot + position
+    for vector in 0..<count {
+      guard
+        let object = unsafe ObjectHeader(
+          source: koids.pointee, ownerJob: job, kind: TarwinKind.interrupt,
+          maximumRights: interruptDriverRights)
+      else { return nil }
+      interrupts.initialize(base + vector, to: object)
+    }
+    let lease = lease(slot)
+    guard
+      hardware.allocateVectors(
+        lease: lease, first: UInt32(position - records[slot].wiredCount), count: UInt32(count),
+        route: base)
+    else { return nil }
+    for vector in 0..<count {
+      interruptStates[base + vector].state.store(DeviceInterruptRecord.idle, ordering: .releasing)
+    }
+    records[slot].interruptCount = position + count
+    gate.lock()
+    records[slot].rangesAlive += count
+    gate.unlock()
+    return unsafe SlotVectorAllocation(
+      lease: lease, first: UnsafePointer(interrupts.address(base)), count: count)
+  }
+
+  /// Give back the `count` vector objects starting at `first`, which
+  /// `allocateVectors` made and whose handles could not be published:
+  /// their vectors return to the hardware and the space's references go.
+  /// Their places in the lease's run are not used again before the lease
+  /// ends. Call it only inside a `withInterrupts` body, after the handles
+  /// were closed. `koid` is the first object's: a caller that left the
+  /// device lock since the allocation may name storage whose lease ended
+  /// meanwhile, and then nothing is done, the revocation having let the
+  /// objects go.
+  // Invariant: The address is only located in the slab, never followed.
+  // The vectors were never unmasked, so no handler reads their state.
+  @_semantics("tarwin.context.any")
+  public func releaseVectors<H: DeviceInterruptHardware>(
+    first: UnsafePointer<ObjectHeader>, koid: UInt64, count: Int, hardware: inout H
+  ) {
+    guard let interrupts, let interruptStates,
+      let base = unsafe interrupts.slot(of: UnsafeRawPointer(first)), count > 0,
+      base % interruptsPerSlot + count <= interruptsPerSlot,
+      interruptStates[base].state.load(ordering: .acquiring) == DeviceInterruptRecord.idle,
+      interrupts[base].koid == koid
+    else { return }
+    let slot = base / interruptsPerSlot
+    if !records[slot].revoked {
+      hardware.releaseVectors(
+        lease: lease(slot),
+        first: UInt32(base % interruptsPerSlot - records[slot].wiredCount), count: UInt32(count))
+    }
+    var died = 0
+    for vector in base..<(base + count) {
+      let was = interruptStates[vector].state.exchange(
+        DeviceInterruptRecord.revoked, ordering: .acquiringAndReleasing)
+      guard was == DeviceInterruptRecord.idle else { continue }
+      if interrupts[vector].release() == .destroy { died += 1 }
+    }
+    gate.lock()
+    for _ in 0..<died { childGone(slot) }
+    gate.unlock()
+  }
+
+  /// Unmask the wired interrupts of the slot object `slot` that were never
+  /// unmasked: their handles are being issued. The caller keeps the slot
+  /// header alive. Call it only inside a
+  /// `withInterrupts` body.
+  // Invariant: The address is only located in the slab, never followed.
+  @_semantics("tarwin.context.any")
+  public func armWired<H: DeviceInterruptHardware>(
+    slot header: UnsafePointer<ObjectHeader>, hardware: inout H
+  ) {
+    guard let slot = unsafe headers.slot(of: UnsafeRawPointer(header)), !records[slot].revoked
+    else { return }
+    arm(from: slot * interruptsPerSlot, count: records[slot].wiredCount, hardware: &hardware)
+  }
+
+  /// Unmask the `count` vectors starting at `first`, which
+  /// `allocateVectors` made and whose handles the driver now holds. Call it
+  /// only inside a `withInterrupts` body. `koid` is the first object's, as
+  /// for `releaseVectors`.
+  // Invariant: The address is only located in the slab, never followed.
+  @_semantics("tarwin.context.any")
+  public func arm<H: DeviceInterruptHardware>(
+    first: UnsafePointer<ObjectHeader>, koid: UInt64, count: Int, hardware: inout H
+  ) {
+    guard let interrupts, let interruptStates,
+      let base = unsafe interrupts.slot(of: UnsafeRawPointer(first)), count > 0,
+      base % interruptsPerSlot + count <= interruptsPerSlot,
+      !records[base / interruptsPerSlot].revoked,
+      interruptStates[base].state.load(ordering: .acquiring) == DeviceInterruptRecord.idle,
+      interrupts[base].koid == koid
+    else { return }
+    arm(from: base, count: count, hardware: &hardware)
+  }
+
+  // Caller holds the device lock; the run belongs to a live lease.
+  @_semantics("tarwin.context.any")
+  private func arm<H: DeviceInterruptHardware>(from base: Int, count: Int, hardware: inout H) {
+    guard let interruptStates else { return }
+    for at in base..<(base + count) {
+      let armed = interruptStates[at].state.compareExchange(
+        expected: DeviceInterruptRecord.idle, desired: DeviceInterruptRecord.armed,
+        ordering: .acquiringAndReleasing
+      ).exchanged
+      if armed { hardware.unmask(line(at)) }
+    }
+  }
+
+  /// `Interrupt.complete` (Tarwin §18.2 rule 1) on the interrupt object
+  /// `header`, to which the caller holds a reference: clear the delivery
+  /// and unmask the source. Answers what `rearm` decides: 4 the caller is
+  /// not the lease's driver, 70 the lease is over or the device gone, 23
+  /// nothing was delivered; 3 when the header is not one of the space's
+  /// interrupt objects.
+  // Invariant: The address is only located in the slab, never followed. A
+  // live interrupt object keeps its slot's storage from being reused, so
+  // the record read is the one the object was made under. `registry` is
+  // the pinned registry, reached only under the device lock.
+  @_semantics("tarwin.context.any")
+  public func complete<H: DeviceInterruptHardware>(
+    _ header: UnsafePointer<ObjectHeader>, rearm: borrowing InterruptRearm, hardware: inout H
+  ) -> UInt32 {
+    guard let interrupts, let interruptStates,
+      let at = unsafe interrupts.slot(of: UnsafeRawPointer(header))
+    else { return 3 }
+    let slot = at / interruptsPerSlot
+    plane.lock()
+    defer { plane.unlock() }
+    let lease = lease(slot)
+    let state = interruptStates[at].state.load(ordering: .acquiring)
+    let lost =
+      unsafe records[slot].revoked || state == DeviceInterruptRecord.revoked
+      || state == DeviceInterruptRecord.vacant
+      || registry.pointee.activeSlot(lease, process: lease.process, node: lease.node) == nil
+    return rearm.apply(
+      owner: lease.process, lost: lost, delivered: state == DeviceInterruptRecord.delivered
+    ) {
+      // Masked since its delivery, so no handler runs for it: the signal
+      // goes before the source can fire again.
+      _ = interrupts[at].updateSignals(clear: TarwinSignal.signaled, set: 0)
+      interruptStates[at].state.store(DeviceInterruptRecord.armed, ordering: .releasing)
+      hardware.unmask(line(at))
+    }
+  }
+
+  /// The kernel's handler for the device interrupt routed to `route`
+  /// (Tarwin §18.2 rule 1): acknowledge and mask it, and, when a driver
+  /// holds it armed, raise `signaled` on its object and hand the object to
+  /// `notify`, which wakes its waiters and posts to the port a driver bound
+  /// with `Object.waitAsync`. True when it was delivered. It stays masked
+  /// until `Interrupt.complete`. Takes no lock and does constant work, so
+  /// it runs in interrupt context on any CPU; the hardware's teardown waits
+  /// for it before a lease's objects are let go.
+  // Invariant: `route` is checked against the slab. An armed object's
+  // header is initialised and referenced by the space until its lease is
+  // revoked, which waits for this handler.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func deliver(
+    route: Int, acknowledgeAndMask: () -> Void,
+    notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> Bool {
+    acknowledgeAndMask()
+    guard let interrupts, let interruptStates, route >= 0, route < interrupts.count,
+      interruptStates[route].state.compareExchange(
+        expected: DeviceInterruptRecord.armed, desired: DeviceInterruptRecord.delivered,
+        ordering: .acquiringAndReleasing
+      ).exchanged
+    else { return false }
+    _ = interrupts[route].updateSignals(clear: 0, set: TarwinSignal.signaled)
+    unsafe notify(UnsafePointer(interrupts.address(route)))
+    return true
   }
 
   // MARK: DMA
@@ -971,6 +1327,14 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
       gate.unlock()
       return true
     }
+    if let line = unsafe interrupts?.slot(of: UnsafeRawPointer(header)) {
+      // An interrupt object's last reference went with a driver's handle,
+      // after the space dropped its own.
+      gate.lock()
+      childGone(line / interruptsPerSlot)
+      gate.unlock()
+      return true
+    }
     if let slot = unsafe domains?.slot(of: UnsafeRawPointer(header)) {
       // A domain object's last reference went with a driver's handle,
       // after the space dropped its own at revocation.
@@ -1042,6 +1406,23 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
   public func settle<P: GroupTeardown & ~Copyable, D: DeviceDmaHardware>(
     limit: Int, cpu: Int, teardown: inout P, dma: inout D
   ) -> Int {
+    settle(limit: limit, cpu: cpu, teardown: &teardown, dma: &dma, signal: { _ in })
+  }
+
+  /// The same, for a machine that delivers interrupts to drivers. When a
+  /// group is revoked, after `teardown.maskInterrupts` has masked and
+  /// drained its sources, each of the lease's `Interrupt` objects gets
+  /// `error` raised and is handed to `signal`, which wakes its waiters and
+  /// its `Object.waitAsync` observers: the driver learns the device is
+  /// lost instead of waiting for an interrupt that cannot come.
+  // Invariant: As above. An interrupt object is handed to `signal` while
+  // the space still holds its reference.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func settle<P: GroupTeardown & ~Copyable, D: DeviceDmaHardware>(
+    limit: Int, cpu: Int, teardown: inout P, dma: inout D,
+    signal: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> Int {
     var done = 0
     var attempts = 0
     // An object whose teardown cannot finish yet goes back on the chain, so
@@ -1078,6 +1459,7 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
         guard slot != -1 else { return -1 }
         plane.lock()
         var dropped = 0
+        var lines = 0
         var domain = false
         if !records[slot].revoked {
           let lease = lease(slot)
@@ -1096,6 +1478,7 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
           if over {
             records[slot].revoked = true
             dropped = records[slot].rangeCount
+            lines = records[slot].interruptCount
             if let spaces { domain = spaces[slot].koid != 0 }
           }
         }
@@ -1109,6 +1492,19 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
           for range in 0..<dropped
           where ranges[slot * Self.rangesPerSlot + range].release() == .destroy {
             died += 1
+          }
+        }
+        // The same for its interrupt objects, each told the device is lost
+        // first. One whose allocation was given back is already gone.
+        if let interrupts, let interruptStates {
+          for line in (slot * interruptsPerSlot)..<(slot * interruptsPerSlot + lines) {
+            let was = interruptStates[line].state.exchange(
+              DeviceInterruptRecord.revoked, ordering: .acquiringAndReleasing)
+            guard was != DeviceInterruptRecord.revoked, was != DeviceInterruptRecord.vacant
+            else { continue }
+            _ = interrupts[line].updateSignals(clear: 0, set: TarwinSignal.error)
+            unsafe signal(UnsafePointer(interrupts.address(line)))
+            if interrupts[line].release() == .destroy { died += 1 }
           }
         }
         // The same for its domain object, whose mappings are all retired.

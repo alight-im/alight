@@ -3193,10 +3193,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   the group retires the mappings before unpinning and before reset
   (`kernel/Tests/TarwinDeviceKernelTests/DmaTests.swift`). The model
   behind those tests is the test board's, not an IOMMU.
-  Still open: `InterruptsCallContext`, `FirmwareCallContext` and
+  Narrowed by DV-099: the slot carries its `Interrupt` objects;
+  `KernelDeviceContext` conforms to `InterruptsCallContext` and
+  `InterruptCallContext`, so `DeviceSlot.interrupts`,
+  `DeviceSlot.allocateVectors` and `Interrupt.complete` run from a handle
+  name to the composition's `DeviceInterruptHardware`, and
+  `KernelDeviceSpace.deliver` is the lock-free entry the interrupt handler
+  calls (`kernel/Tests/TarwinDeviceKernelTests/InterruptTests.swift`). No
+  kernel implements `Object.waitAsync` yet, so the port packet of §18.2
+  rule 1 is not exercised; the tests read the object's signals.
+  Still open: `FirmwareCallContext` and
   `DoorbellCallContext` have no kernel conformer; the hardware behind
   `DeviceCallMachine` (`configSpace`, `controlHardware`, `mapRegisters`,
-  `teardown`, `isolate`) is supplied only by the package's tests; no linked kernel
+  `teardown`, `isolate`, `dma`, `interrupts`) is supplied only by the package's tests; no linked kernel
   constructs the space; and no system call creates a slot (open
   question 14).
 - §19.3: cache policies `kcore/Sources/KCore/CachePolicy.swift:7`.
