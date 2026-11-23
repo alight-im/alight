@@ -14,7 +14,10 @@ public enum TarwinEntitlement {
   public static let schedulingRealtime: UInt64 = 1 << 6
   public static let memoryExtendedLimit: UInt64 = 1 << 7
   public static let driver: UInt64 = 1 << 8
-  public static let specifiedMask: UInt64 = 0x3ff
+  /// `tessera.power.wake` and `tessera.power.wakelock` (TW-038).
+  public static let powerWake: UInt64 = 1 << 10
+  public static let powerWakeLock: UInt64 = 1 << 11
+  public static let specifiedMask: UInt64 = 0xfff
   public static let emberMask: UInt64 = 0xffff_ffff_0000_0000
   public static let validMask: UInt64 = specifiedMask | emberMask
 

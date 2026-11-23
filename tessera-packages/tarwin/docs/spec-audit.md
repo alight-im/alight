@@ -3615,13 +3615,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-ipc/Sources/TarwinIPCObservers/TimerObjects.swift:401`),
   `Power.scheduleWake` and a `Cpu` or `Network` `WakeLock.acquire`
   (`tarwin-power/Sources/TarwinPower/PowerCalls.swift:202`, `:152`;
-  PW-033, PW-035). **Gap:** `kernelEntitlementTranslation`
-  (`tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift:342`
-  to `:353`) has no bit for either name, so a signed note that carries
-  one grants nothing the kernel can read; `PowerCallHost.holds` and
-  `TimerCaller.wakeEntitled` are answered only by test hosts and by a
-  flag of the hosted kernel that nothing but a test sets
-  (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Storage.swift:60`).
+  PW-033, PW-035). Since SE-061 `kernelEntitlementTranslation`
+  (`tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift`)
+  gives the two names bits 10 and 11, the object layer's mask carries
+  them (`tarwin-object/Sources/TarwinObject/Entitlements.swift`
+  `powerWake`, `powerWakeLock`), and the decisions are
+  `wakeSourcePermitted` and `systemWakeLockPermitted`
+  (`tarwin-security/Sources/TarwinSecurity/EntitlementOperations.swift`).
+  **Gap:** nothing calls the two decisions: `PowerCallHost.holds` and
+  `TimerCaller.wakeEntitled` are still answered only by test hosts and by
+  a flag of the hosted kernel that nothing but a test sets
+  (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Storage.swift:60`);
+  this is gap (1) of the next entry.
 - §25.4 by entitlement, read at 2494: the signed note becomes a mask in
   `kernelEntitlementTranslation`
   (`tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift`,
@@ -3651,7 +3656,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tessera/build/tarwin-hosted/Sources/TarwindKernel/EndpointRegistration.swift:16`,
   `MemoryObjects.swift:152`), not from the image. (2) The bit assignment
   is written twice, in `TarwinObject/Entitlements.swift:4` and in
-  `TarwinSecurity/CodeImage.swift:72`. They agree on bits 0 to 9, and
+  `TarwinSecurity/CodeImage.swift:72`. They agree on bits 0 to 11, and
   `tarwin-security/tests/EntitlementParityTests` holds them together:
   each governed name, translated from a signed note, passes the object
   layer's check for its own authority and no other. (3) TW-032 (2524),

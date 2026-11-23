@@ -42,3 +42,21 @@ public func extendedMemoryFootprintLimitPermitted(
 public func driverMemoryOperationPermitted(signedMask: UInt64, jobCeiling: UInt64) -> Bool {
   entitlementGranted(.driver, signedMask: signedMask, jobCeiling: jobCeiling)
 }
+
+/// Admission for making the system wake: arming a timer as a wake source
+/// (section 17.2 rule 2) and `Power.scheduleWake` (section 26.2). The
+/// effective mask must carry `tessera.power.wake` (TW-038); no resource
+/// handle stands in for it.
+public func wakeSourcePermitted(signedMask: UInt64, jobCeiling: UInt64) -> Bool {
+  entitlementGranted(.powerWake, signedMask: signedMask, jobCeiling: jobCeiling)
+}
+
+/// Admission for acquiring a `Cpu` or `Network` `WakeLock` (section 26.2):
+/// such a lock keeps the machine from sleeping on the caller's word alone,
+/// so the effective mask must carry `tessera.power.wakelock` (TW-038). The
+/// other kinds are admitted by what the process is doing (front-most,
+/// playing audio), which the power calls decide; this answer is neither
+/// asked nor sufficient for them.
+public func systemWakeLockPermitted(signedMask: UInt64, jobCeiling: UInt64) -> Bool {
+  entitlementGranted(.powerWakeLock, signedMask: signedMask, jobCeiling: jobCeiling)
+}

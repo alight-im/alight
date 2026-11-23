@@ -347,10 +347,13 @@ private func governedEntitlement(_ position: Int) -> (StaticString, KernelEntitl
   case 5: return ("tessera.network.raw", .networkRaw)
   case 6: return ("tessera.network.server", .networkServer)
   case 7: return ("tessera.network.vpn", .networkVPN)
+  // TW-038: the timer and power calls' two entitlements.
+  case 8: return ("tessera.power.wake", .powerWake)
+  case 9: return ("tessera.power.wakelock", .powerWakeLock)
   // TW-025: section 25.4's name and LibTessera's name are one entitlement.
-  case 8: return ("tessera.scheduling.realtime", .realtimeScheduling)
-  case 9: return ("tessera.thread.realtime", .realtimeScheduling)
-  case 10: return ("tessera.tir.dynamic", .dynamicTIR)
+  case 10: return ("tessera.scheduling.realtime", .realtimeScheduling)
+  case 11: return ("tessera.thread.realtime", .realtimeScheduling)
+  case 12: return ("tessera.tir.dynamic", .dynamicTIR)
   default: return nil
   }
 }
