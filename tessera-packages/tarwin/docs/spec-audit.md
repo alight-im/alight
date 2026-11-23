@@ -71,7 +71,9 @@ clause, caller by caller, open question 18 was added and question 9
 extended, and the entries the changes of 2718 and 2719 brought to
 section 12 were checked against their sources and given the sequences
 they landed at; the changes of 2721 and 2732 were folded into sections
-21 and 26 at 2732. Line numbers
+21 and 26 at 2732; the change of 2733, which wrote its own entries in
+sections 13 and 20 and added "Reserved extents" to TRFS.md, was read at
+2735 against sections 13.7 and 20 (see Corrections). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -4462,6 +4464,7 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
 | 2173 | §8.1, §8.2, §8.4, §14.1, §14.2 | Replaced terms of the superseded TIR kernel profile (`no_fp_regs`, `nounwind`, `percpu` attribute, `std`, `heap.alloc.*`, `typeid`) with their Embedded Swift meaning (TW-023) |
 | 2707 | §19.3, Appendix B | MMIO mappings are shared with another process as doorbell grants and as CPU-visible device-local memory (TW-036); §19.3 named doorbells as the only exception while §22.1 rule 1 has the driver map its memory aperture into clients |
 | 2707 | §22.1 rule 2, Appendix B; DeviceKit.md §18.2 | The client's `Process` handle a GPU or accelerator driver receives carries neither `Manage` nor `Inspect`, and the kernel requires neither (TW-037); DeviceKit.md §18.2 listed the handles a driver receives without the `Process` handle that §22.1 and §22.3 take |
+| 2733 | TRFS.md, "Reserved extents" (record and index tag 5) | Added with the swap file by its implementer (ST-055), not by this audit. Read at 2735 against §13.7 and §20: a regular file may reserve one run of sectors that is in no snapshot's contents and is rewritten in place, which TRFS.md's rule of never overwriting objects "in a committed snapshot" still allows, and whoever writes an extent must encrypt and authenticate it under a key that does not outlive the boot, which is §13.7's per-boot key. No contradiction found; nothing changed |
 
 ## Open questions about the specification
 
