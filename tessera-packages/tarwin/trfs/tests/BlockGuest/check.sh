@@ -1,0 +1,136 @@
+#!/bin/sh
+# A writable encrypted TRFS volume on a block device, in a guest: the kernel
+# volume, sector encryption, block channel, scheduler and A.4 rings, and
+# behind the rings a virtio-blk driver that is handed ring records and DMA
+# grants and nothing else. Compiled for every kernel target without a heap;
+# booted on aarch64 and rv64 in QEMU over a disk file. Three boots share one
+# disk (format and fill, mount and write more, mount and check), and the disk
+# is searched for plaintext after each. A fourth boot, on a volume stored in
+# the clear, is the control: there the search has to find it. x64 is compiled
+# only. A missing QEMU fails the check. QEMU_SYSTEM_AARCH64 and
+# QEMU_SYSTEM_RISCV64 name other emulator commands.
+set -eu
+d=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+t=$(CDPATH='' cd -- "$d/../.." && pwd)
+root=$(CDPATH='' cd -- "$t/.." && pwd)
+c=${SWIFTC:-swiftc}
+bin=$(dirname "$(command -v "$c")")
+cc=${CC:-$bin/clang}
+ld=${LLD:-$bin/ld.lld}
+nm=${LLVM_NM:-$bin/llvm-nm}
+# TRFS, its block path and the kernel packages they are built on, in
+# dependency order.
+modules="tarwin-syscall/Sources/TarwinABI tarwin-syscall/Sources/TarwinSyscall
+  kcore/Sources/KCore tarwin-object/Sources/TarwinObject tarwin-mm/Sources/TarwinMM
+  tarwin-ipc/Sources/TarwinIPC tarwin-device/Sources/TarwinIoCompletion
+  tarwin-block/Sources/TarwinBlockWire tarwin-block/Sources/TarwinBlock
+  trfs/Sources/TarwinFsWire trfs/Sources/TRFS trfs/Sources/TRFSBlock"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+build() {
+  target=$1 triple=$2
+  shift 2
+  o="$out/$target"
+  mkdir -p "$o"
+  flags="-enable-experimental-feature Embedded -enable-experimental-feature Extern \
+    -enable-experimental-feature RawLayout -enable-experimental-feature Volatile \
+    -enable-builtin-module -Xfrontend -function-sections -O -wmo -target $target \
+    -parse-as-library -no-allocations -I $o"
+  for path in $modules; do
+    name=${path##*/}
+    # shellcheck disable=SC2086
+    "$c" $flags -emit-module -emit-module-path "$o/$name.swiftmodule" -module-name "$name" \
+      -c -o "$o/$name.o" "$root/$path"/*.swift
+  done
+  # shellcheck disable=SC2086
+  "$c" $flags -module-name BlockGuest -emit-object -o "$o/guest.o" \
+    "$t/Sources/TRFSCpuAes/CpuAesXtsCipher.swift" "$d/Driver.swift" "$d/Guest.swift"
+  for s in X64 Aarch64 Rv64; do
+    "$cc" --target="$triple" "$@" -c "$t/Sources/TRFSAesAsm/$s.S" -o "$o/$s.o"
+  done
+  if "$nm" -u "$o/guest.o" "$o/TRFS.o" "$o/TRFSBlock.o" |
+    grep -Eq 'swift_(retain|release|allocObject)'; then
+    echo "$target: unexpected runtime dependency" >&2
+    exit 1
+  fi
+  echo "$target: volume, block path and driver compiled without allocations"
+}
+image() {
+  target=$1 triple=$2 boot=$3 base=$4
+  shift 4
+  o="$out/$target"
+  "$cc" --target="$triple" "$@" -c "$d/$boot" -o "$o/boot.o"
+  cat >"$o/image.ld" <<LD
+ENTRY(_start)
+SECTIONS {
+  . = $base;
+  .text : { *(.text.boot) *(.text*) }
+  .rodata : { *(.rodata*) *(.srodata*) }
+  .data : { *(.data*) *(.sdata*) }
+  .bss : { *(.bss*) *(.sbss*) *(COMMON) }
+}
+LD
+  objects=
+  for path in $modules; do objects="$objects $o/${path##*/}.o"; done
+  # Only what the guest reaches is linked: the kernel packages TRFS is built
+  # on name symbols of a whole kernel.
+  # shellcheck disable=SC2086
+  "$ld" --gc-sections -T "$o/image.ld" -o "$o/guest.elf" "$o/boot.o" "$o/guest.o" \
+    $objects "$o/X64.o" "$o/Aarch64.o" "$o/Rv64.o"
+}
+# The number of disk sectors that hold the plaintext of a file or of a swap
+# frame. Both are a 16-byte text repeated, so one repetition is enough.
+plaintext() {
+  LC_ALL=C grep -a -c -e 'TARWIN-PLAINTXT!' -e 'SWAPPED-PLAINTXT' -e 'plain-' "$1" || true
+}
+boot() {
+  target=$1 disk=$2 stage=$3
+  shift 3
+  # The stage is the first byte of the disk, before the partition.
+  # shellcheck disable=SC2059
+  printf "\\00$stage" | dd of="$disk" bs=1 count=1 conv=notrunc 2>/dev/null
+  timeout "${BLOCK_GUEST_TIMEOUT:-300}" "$@" -display none -monitor none -serial stdio \
+    -global virtio-mmio.force-legacy=false -drive "file=$disk,if=none,format=raw,id=disk" \
+    -device virtio-blk-device,drive=disk -kernel "$out/$target/guest.elf" \
+    >"$out/$target/console" 2>&1 || true
+  if ! grep -q "BLOCKGUEST PASS $stage 00" "$out/$target/console"; then
+    echo "$target: stage $stage failed" >&2
+    cat "$out/$target/console" >&2
+    exit 1
+  fi
+}
+run() {
+  target=$1
+  shift
+  command -v "$1" >/dev/null || { echo "$target: $1 is not installed" >&2; exit 1; }
+  sealed="$out/$target/sealed.img" clear="$out/$target/clear.img"
+  dd if=/dev/zero of="$sealed" bs=1048576 count=8 2>/dev/null
+  dd if=/dev/zero of="$clear" bs=1048576 count=8 2>/dev/null
+  for stage in 1 2 3; do
+    boot "$target" "$sealed" "$stage" "$@"
+    found=$(plaintext "$sealed")
+    if [ "$found" != 0 ]; then
+      echo "$target: plaintext reached the disk in stage $stage" >&2
+      exit 1
+    fi
+  done
+  # More than the two anchors was written, so the search above read a volume.
+  used=$(LC_ALL=C tr -d '\000' <"$sealed" | wc -c)
+  if [ "$used" -lt 65536 ]; then
+    echo "$target: the encrypted disk is nearly empty" >&2
+    exit 1
+  fi
+  boot "$target" "$clear" 4 "$@"
+  if [ "$(plaintext "$clear")" = 0 ]; then
+    echo "$target: the control volume left no plaintext, so the search proves nothing" >&2
+    exit 1
+  fi
+  echo "$target: three boots mounted, wrote and swapped on an encrypted volume through the block driver; the disk holds no plaintext"
+}
+build x86_64-unknown-none-elf x86_64-unknown-none-elf
+build aarch64-none-none-elf aarch64-none-elf
+build riscv64-none-none-eabi riscv64-unknown-none-elf -march=rv64gc -mabi=lp64
+image aarch64-none-none-elf aarch64-none-elf Aarch64Boot.S 0x40080000
+image riscv64-none-none-eabi riscv64-unknown-none-elf Rv64Boot.S 0x80000000 -march=rv64gc -mabi=lp64
+run aarch64-none-none-elf "${QEMU_SYSTEM_AARCH64:-qemu-system-aarch64}" -M virt -cpu max -m 128
+run riscv64-none-none-eabi "${QEMU_SYSTEM_RISCV64:-qemu-system-riscv64}" -M virt -bios none -m 128

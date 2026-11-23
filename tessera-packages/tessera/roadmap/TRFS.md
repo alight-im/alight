@@ -100,6 +100,7 @@ capabilities. Directory 1 is the root; clients cannot supply arbitrary IDs.
 |2|Inode keyed by object; subtype 1 = regular file, 2 = directory, 3 = symbolic link. Value = byte length (0 for directories); key and name zero. Only links have a required blob reference: one authenticated target sector.|
 |3|File page keyed by (file object, logical page index); required blob reference to exactly 4096 bytes; subtype, value and name zero.|
 |4|Truncate barrier: object = file, key = first removed whole page (ceiling of new length / 4096); value, blob, subtype and name zero. While walking backwards for this file, an older mapping at or above this key is a hole, not data.|
+|5|Reserved extent: object = regular file, key = first sector, value = sector count (at least 1); the extent lies at sector 2 or above and wholly before this record; blob, subtype and name zero. A file has at most one.|
 
 Growing publishes only the new length. Shrinking needs Write authority and
 excludes VM mappings of the removed byte range until commit. If the last
@@ -179,6 +180,7 @@ payload at 32. A leaf holds at most 4064 bytes of entries.
 |1|Name in directory `object`. Value = child inode ID, subtype = the child's inode subtype, payload = the name padded with zeros to a multiple of 8 bytes. The key is the first 8 bytes of the name's SHA-256 as a little-endian u64; when another name of the directory holds that key, the name takes the next key (wrapping) that is free. A removed name leaves no entry, except that it stays as a gap marker (value, subtype and name length zero, no payload) while the following key is in use; a new name may take a marker's key. Lookup walks from the name's key until it finds the name or a missing key.|
 |2|Inode of `object`; key zero; subtype as in the record. File: value = byte length, 40 zero payload bytes. Link: value = target length, payload = the target reference. Directory: value zero, payload = parent directory ID (u64), key of its name there (u64) and 24 zeros; both are zero once the directory has no name. Directory 1 has no entry.|
 |3|Page `key` of file `object`; subtype, name length and value zero; payload = the data reference.|
+|5|Reserved extent of file `object`; key, subtype and name length zero; value = sector count; payload = first sector (u64) and 32 zeros.|
 
 Removing a name removes its entry; a truncate barrier removes the file's page
 entries at or above its key; a clone removes the destination's page entries
@@ -199,6 +201,41 @@ hash-checked tree cannot form a cycle. Readers verify each node's hash,
 shape, order and bounds before using it, and treat a failure as damage,
 never as absence. Readers that do not understand the index reference must
 reject a record that carries one.
+
+## Reserved extents
+
+Swap (Tarwin section 13.7) rewrites the same sectors for as long as the
+system runs, and its contents mean nothing after the boot that wrote them. A
+transaction per frame would spend the volume, and a snapshot must not
+describe bytes that change under it. A regular file may therefore reserve
+one extent: a run of sectors that belongs to the file and is in no snapshot's
+contents.
+
+Reserving takes the sectors from the unused end of the volume in the
+transaction that publishes the tag 5 record, and writes none of them, so its
+cost does not follow the extent's length. A snapshot holds the extent's place
+and length and nothing about its bytes: they are not hashed, not flushed, and
+unspecified after a crash or a remount. They are read and written in place,
+outside transactions. Reading the file, its length, a clone and the pager do
+not see the extent; a clone does not copy the reservation.
+
+Only the writable mount that looked an extent up may read or write it, and
+only inside its bounds; the binding ends with the mount incarnation. A
+read-only or measured mount describes the extent and refuses access to it. A
+writer fenced by a failed publication keeps access, because no anchor it left
+behind lets anything allocate those sectors. Later transactions allocate
+after the extent, also after a fork from a snapshot older than the
+reservation, since a fork keeps the high-water mark. Version 1 does not
+recycle an extent whose file is gone.
+
+Whoever writes an extent MUST encrypt and authenticate what it stores under a
+key that does not outlive the boot: the extent has no integrity of its own
+and, on an unencrypted volume, no confidentiality either. On an encrypted
+volume extent sectors pass through the volume's media like any other sector.
+The swap file is one such file: fixed-length slots in sector order, a slot's
+position computed from its number. A boot opens the extent the last boot
+reserved when it is long enough, so swap does not spend sectors per boot.
+Readers that do not understand tag 5 must reject it rather than skip it.
 
 ## Snapshots, clone and pager
 
@@ -230,7 +267,12 @@ on either side of both flushes. For the index they must include equality of
 index and chain answers under random operations, colliding name keys, splits
 and range removals across levels, a damaged node, power loss during a
 transaction that rewrites its own nodes, chain volumes without an index, and
-a benchmark showing that reads do not grow with history. Recovery is a storage-protocol result, not a
+a benchmark showing that reads do not grow with history. For reserved extents
+they must include equality of index and chain answers, an extent that reaches
+its own record, allocation after an extent across a fork, refusal on a
+read-only mount and after a remount, power loss while reserving, swap frames
+that round-trip with no plaintext on the media, and a benchmark showing that
+reserving and slot I/O do not grow with the extent or with history. Recovery is a storage-protocol result, not a
 claim about real media, a booted kernel, controller keyslots,
 concurrent multiwriter operation or §34 performance. The q35 storage test
 extends the verified head into a software TPM's SHA-256 PCR 11, checks the

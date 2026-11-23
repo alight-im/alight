@@ -1548,10 +1548,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`libtessera/Sources/LibTesseraNative/SystemChannel.swift:17`, `:113`).
   **Gap:** nothing conforms to `MemoryPressureMachine` outside the tests,
   so no kernel source writes the event to a process's System channel.
-- **Gap, §13.7** ("written to an encrypted swap file on TRFS"): `Swap.swift`
-  encrypts and tracks slots and leaves placement to "the TRFS pager"
-  (`Swap.swift:164`); `trfs/Sources/TRFS` has file and snapshot pagers
-  (`FilePager.swift`, `SnapshotPager.swift`) and nothing that backs swap.
+- §13.7 ("written to an encrypted swap file on TRFS"): `Swap.swift` encrypts
+  and tracks slots; `trfs/Sources/TRFS/SwapFile.swift` places a slot in the
+  reserved extent of a TRFS file and moves its bytes (`TrfsSwapStore`,
+  `trfsSwapOut`, `trfsSwapIn`; decision ST-055), tested on the host in
+  `trfs/tests/TRFSTests/SwapFile.swift` and on a virtio-blk disk in a guest
+  (`trfs/tests/BlockGuest`, ST-056). **Gap:** no kernel composition opens
+  the swap file at boot or calls these from the reclaim path.
 - Re-read at 2541, clause by clause, looking for the caller of each rule
   outside the tests and the conformance guest. Read from the sources; not
   run. Present and unchanged: §13.2 the nine sizes and the promotion
@@ -2424,9 +2427,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   mutations take borrowed names (ST-054). A writable encrypted volume runs
   without a heap on aarch64 and rv64 under QEMU, on a memory disk, in
   `trfs/tests/CpuAesGuest/Volume.swift`.
-- Gap: no guest mounts a writable or encrypted TRFS volume through a block
-  driver; the storage guest check mounts a read-only plaintext fixture
-  (coverage.md).
+- A writable encrypted volume on a block device, in a guest (ST-056):
+  `sh trfs/tests/BlockGuest/check.sh` boots the volume, `TrfsEncryptedMedia`,
+  `TrfsBlockChannel`, `BlockQueue` and the A.4 rings over a virtio-blk disk on
+  aarch64 and rv64 in QEMU, three boots on one disk file (format and fill,
+  mount and write, mount and check) with the swap extent found again and a
+  frame swapped out and in. The driver (`trfs/tests/BlockGuest/Driver.swift`)
+  is given ring records and DMA grants only and refuses an address outside
+  them; the script searches the disk for the plaintext after every boot, and
+  a control boot on `TrfsPlainBlockMedia` proves the search finds it.
+  **Gap:** the driver runs in the guest's one address space and is polled; no
+  guest runs it as a separate user-space process behind an IOMMU domain, and
+  x64 is compiled but not booted.
 - Re-read at 2443. §20.1: the operation set is complete in
   `tarwin-block/Sources/TarwinBlockWire/Records.swift:6` (read, write, flush,
   fua, discard, zero, zone, atomic). §20.2: the background share
@@ -2441,6 +2453,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   is one transaction published by one anchor (`TrfsVolume.writeRange`,
   `trfs/Sources/TRFS/FileData.swift`, `trfs/tests/TRFSTests/RangeWrite.swift`),
   replacing the page-at-a-time commit of ST-001.
+- Swap file (ST-055, §13.7): reserved extents `TrfsVolume.reserveExtent`,
+  `openExtent`, `readExtent`, `writeExtent` in
+  `trfs/Sources/TRFS/SnapshotVolume.swift` (record and index tag 5,
+  `SnapshotIndex.swift`), slots and the join with the swap ledger in
+  `trfs/Sources/TRFS/SwapFile.swift`, tests and transfer counts in
+  `trfs/tests/TRFSTests/SwapFile.swift`.
 - Re-read caller by caller at 2557. The rules are present in `tarwin-block`
   and `trfs`; what joins them to threads and to memory is not:
   - **Gap, §20.2 ("queued by the issuing thread's QoS"):** the queue orders
