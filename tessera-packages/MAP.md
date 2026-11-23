@@ -70,7 +70,7 @@ services, drivers, tools and apps.
 | `tarwin/drivers/tvgpu/` | The paravirtual GPU guest driver and hosted/portable MosaicDisplay presentation providers |
 | `tarwin/drivers/input/` | The bus-independent HID input driver: report descriptor parsing, report checking, and the Input family's ring records |
 | `tarwin/drivers/rtc/` | Real-time clock drivers for the time service: PL031, Goldfish RTC and the PC CMOS clock |
-| `tarwin/drivers/usb/` | The xHCI host controller driver with the USB core (enumeration, configuration, hubs, alternate settings, control, bulk, interrupt and isochronous transfers), the `UsbDevice` ring transport for class drivers in other processes, and the USB HID binding to the input driver |
+| `tarwin/drivers/usb/` | The xHCI host controller driver with the USB core (enumeration, configuration, hubs, alternate settings, control, bulk, interrupt and isochronous transfers), the `UsbDevice` ring transport for class drivers in other processes, the USB HID binding to the input driver, and `UsbSimulation`, a register-level Swift model of an xHCI controller and USB devices for simulation tests and fuzzing |
 | `tarwin/drivers/platform/` | Platform device enumeration: device-tree and ACPI namespace (AML interpreter) composition into DeviceKit platform nodes with their resources |
 | `tarwin/drivers/ps2/` | The PC keyboard controller (8042) driver: PS/2 keyboards and mice translated to HID for the input driver, with hot-plug, lights and wake from sleep |
 
