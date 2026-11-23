@@ -2493,10 +2493,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   AH-022): secondary CPUs parked by a maskable interrupt within a bound,
   memory self-refresh, wake-capable lines, a wake alarm, and
   `HostedSuspendHardware` (`:381`) with the hardware members of
-  `SuspendPlatform`. **Gap:** it does not conform to `SuspendPlatform`
-  and no source outside `tarwin-arch-hosted` names it, so no hosted kernel
-  runs `tarwin-power`'s suspend path over it; the conformers remain the
-  conformance guest's two (`conformance/guest/Sources/GuestCases/Power.swift:18`,
+  `SuspendPlatform`. `HostedSuspendPlatform` in
+  `tarwin-power/Sources/TarwinPowerHosted` (PW-063) is the conformer over
+  it, with the wake alarm and wake-capable lines signalling the wake gate,
+  and `tests/TarwinPowerHostedTests` runs admission, the plane, the gate
+  and the cycle runner over a multi-CPU machine. **Gap:** no hosted kernel
+  composition builds it into a running kernel (its device plane is the
+  test's, and nothing calls it from a `Power.setPolicy` request); the
+  other conformers remain the conformance guest's two (`conformance/guest/Sources/GuestCases/Power.swift:18`,
   `PowerWake.swift:20`).
 - Gap: no suspend or wake on a reference device. No board implements
   `SuspendPlatform`, so memory self-refresh, device power states, drain and
