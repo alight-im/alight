@@ -973,12 +973,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`makeExecutable`, `codePageFault`, `unloadInstance`, `prepareProcess`,
   `discardProcess`) over the memory-manager boundary `ImageInstanceMemory`;
   tests `tarwin-loader/hosted/TarwinLoaderProtected/Tests/TarwinLoaderProtectedTests/ImageInstanceTests.swift`.
-  No kernel composition conforms its address space to
-  `ImageInstanceMemory` or calls these yet.
+  Since LD-134 that boundary has its conformer over the memory manager:
+  `tarwin-loader/loader-memory/Sources/TarwinLoaderMemory/ImageInstanceMapping.swift`
+  (`ImageInstanceMapping`, `populateImageCode`; one sealed `Code` object
+  per instance, every page proved on its way in, shared by the processes
+  that load it), tested over `TarwinMM`'s own object space and address
+  spaces in
+  `tarwin-loader/hosted/TarwinLoaderProtected/Tests/TarwinLoaderProtectedTests/ImageInstanceMappingTests.swift`.
+  No kernel composition supplies its `ImageMemoryMachine` (storage read,
+  translation revocation, object destruction) or calls these yet: the
+  linked kernel stops before process creation.
   (Read against the source at 3564 and stands: the five functions are at
-  `ImageInstance.swift:82`, `:113`, `:154`, `:189` and `:206`, and the
-  only sources naming `ImageInstanceMemory` are that file and its test;
-  tests not run.)
+  `ImageInstance.swift:82`, `:113`, `:154`, `:189` and `:206`; the
+  sources naming `ImageInstanceMemory` were then that file and its test,
+  and since LD-134 also `TarwinLoaderMemory`; tests not run.)
 - Gaps: §7.4: no kernel path creates a `SealedCodeObject` or assigns the
   role yet; the hosted loader still carries its own sealed-code model
   (`HostedImageCache.entry` in
