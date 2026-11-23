@@ -40,7 +40,7 @@ change of 2550 was folded into sections 13 and 25, which added open
 question 12, and the specification gained TW-033; sections 16 and 20
 were re-read clause by clause, caller by caller, at 2557, and the
 change of 2553, the QoS clause of section 21.5 and the boot-critical
-drivers of section 4.2 were read then). Line numbers
+drivers of section 4.2 were read then; section 29 was re-read at 2573). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -1579,15 +1579,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   reaches a device in a kernel. The same holds for the register and table
   memory of the four IOMMU backends (`VtdRegisters`, `VtdTableMemory`,
   `Smmuv3Registers`, `Smmuv3Memory`, `AmdViRegisters`, `AmdViMemory`,
-  `RiscvIommuRegisters`, `RiscvIommuMemory`). §19.4 rule 1 has run against
-  one emulated IOMMU: `conformance/check-devices-guest.sh` boots the
-  conformance guest on the aarch64 QEMU machine with an SMMUv3 and two
-  bus-mastering `edu` devices, and `device.dma-isolation` drives the SMMUv3
-  backend, `HardwareRegistry.assign` and `dma_buffer_create` through the
-  dispatcher against them (unbound, unmapped, wrong-direction, cross-domain,
-  unmapped-after-close and revoked transfers reach nothing and are
-  reported). VT-d, AMD-Vi and the RISC-V IOMMU have not run against a unit
-  outside their host models, and no backend has run on physical hardware.
+  `RiscvIommuRegisters`, `RiscvIommuMemory`): §19.4 rule 1 has not run
+  against an IOMMU, emulated or real, outside the cold-machine SMMUv3
+  fence of the W1 bootstrap (`VirtBootFence.swift`).
 - §19.3: cache policies `kcore/Sources/KCore/CachePolicy.swift:7`.
 - §19.4: random IOVA and invalidation before reuse
   `tarwin-device/Sources/TarwinDevice/Dma.swift:9`; peer DMA `PeerDma.swift:15`;
@@ -2451,6 +2445,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `SoftRebootPlatform`, `TrainAuthority`, `RequiredDriverInventory`) still
   have conformers only in host tests, and `TarwinUpdate` is not in the
   linked kernel's module list (Overall 4).
+- Re-read at 2573. The path choice is as written
+  (`tarwin-update/Sources/TarwinUpdate/UpdatePath.swift:45`): a firmware or
+  `tarboot` change reboots through firmware (last sentence of §29.3); live
+  activation only when the train records no kernel change and the running
+  kernel and system-call table are the train's, digest for digest (§29.2);
+  otherwise soft reboot inside the handoff window (§33.4). **Gap, §29.2
+  ("Each train records whether its kernel and LibTessera's system-call
+  table differ"):** the comparison takes the running side as
+  `RunningSystem` (`UpdatePath.swift:6`: train, slot, kernel digest, table
+  digest), which only the benchmark, the soft-reboot probe and the tests
+  construct. Nothing computes a digest of the generated call table
+  (`tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift`) for it: the
+  `call-index` tool writes the table and no digest, so a kernel has no
+  value to report.
 
 ### §30 Panics, watchdogs and recovery — Partial
 
@@ -3032,7 +3040,13 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    cannot do what §6.7 says on the required baseline, and a hart started
    through SBI HSM gets whatever the firmware chose. IM-016 has the
    handoff enable them, which only the QEMU staging prologue does (§13
-   above). Open: whether §5.1 requires SBI 3.0 with the firmware-features
+   above). Since 2572 the tree holds the other answer too: the security
+   execution probe asks for both through the SBI firmware-features
+   extension
+   (`tarwin-security/tests/SecurityExecutionProbe/Boot-rv64.S:31`, `:76`)
+   and brings machine-mode firmware of its own to answer
+   (`Firmware-rv64.S`), because the firmware QEMU carries "may predate
+   that extension". Open: whether §5.1 requires SBI 3.0 with the firmware-features
    extension (the kernel asks, per hart, and refuses to boot when
    refused), or §6.6 adds "supervisor landing pads and shadow stacks
    enabled" to the rv64 entry state and to every hart `tarboot` or the
