@@ -720,4 +720,66 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("page request+response", small: small.2, large: large.2)
     assertFlat("bind+unbind PASID", small: small.3, large: large.3)
   }
+
+  func testPeerTransfersDoNotGrowWithSwitchesDevicesOrApertures() throws {
+    func measure(switches: Int, apertures: Int) throws -> (Double, Double, Double, Double, Double) {
+      let unit = try XCTUnwrap(HostedIOMMU())
+      let pageBytes = unit.pageBytes
+      let page = UInt64(pageBytes)
+      let memory = UnsafeMutableRawPointer.allocate(byteCount: pageBytes, alignment: pageBytes)
+      defer { memory.deallocate() }
+      // Every switch has two devices; the measured pair is the last, and
+      // its second device has every aperture, all over one host page.
+      for index in 0..<switches {
+        XCTAssertTrue(unit.connect(devices: [UInt64(2 * index), UInt64(2 * index + 1)], redirects: false))
+      }
+      let source = UInt64(2 * switches - 2)
+      let target = source + 1
+      var last: HostedAperture?
+      for index in 0..<apertures {
+        last = try XCTUnwrap(
+          unit.addAperture(device: target, busAddress: UInt64(1024 + 2 * index) * page, host: memory, pageCount: 1))
+      }
+      let domain = try XCTUnwrap(unit.createDomain())
+      XCTAssertTrue(unit.attach(device: source, to: domain))
+      XCTAssertTrue(
+        unit.mapAperture(domain, address: 0, aperture: try XCTUnwrap(last), pageCount: 1, access: .deviceWrite))
+      var word: UInt64 = 7
+      let top = UInt64(1024 + 2 * (apertures - 1)) * page
+      let direct = nanosPerOperation(200_000) {
+        _ = withUnsafeBytes(of: &word) { unit.deviceWrite(device: source, address: top, from: $0) }
+      }
+      // Through the unit: a bus address that is no aperture's is looked
+      // for at the switch first.
+      let mapped = nanosPerOperation(200_000) {
+        _ = withUnsafeBytes(of: &word) { unit.deviceWrite(device: source, address: 0, from: $0) }
+      }
+      let spare = UInt64(1024 + 2 * apertures) * page
+      let churn = nanosPerOperation(20_000) {
+        if let aperture = unit.addAperture(device: target, busAddress: spare, host: memory, pageCount: 1) {
+          _ = unit.removeAperture(aperture)
+        }
+      }
+      // A device below no switch has as many apertures as it likes.
+      let loose = UInt64(2 * switches)
+      for index in 0..<apertures * 64 {
+        XCTAssertNotNil(unit.addAperture(device: loose, busAddress: UInt64(index) * page, host: memory, pageCount: 1))
+      }
+      let looseChurn = nanosPerOperation(20_000) {
+        if let aperture = unit.addAperture(device: loose, busAddress: 0, host: memory, pageCount: 1) {
+          _ = unit.removeAperture(aperture)
+        }
+      }
+      let fact = nanosPerOperation(100_000) { _ = unit.reachesDirectly(source, target) }
+      XCTAssertNil(unit.takeFault())
+      return (direct, mapped, churn, fact, looseChurn)
+    }
+    let small = try measure(switches: 1, apertures: 1)
+    let large = try measure(switches: 4_096, apertures: HostedIOMMU.maximumSwitchApertures - 1)
+    assertFlat("peer write across a switch", small: small.0, large: large.0)
+    assertFlat("peer write through a domain", small: small.1, large: large.1)
+    assertFlat("add+remove aperture", small: small.2, large: large.2)
+    assertFlat("reachesDirectly", small: small.3, large: large.3)
+    assertFlat("add+remove aperture, no switch", small: small.4, large: large.4)
+  }
 }

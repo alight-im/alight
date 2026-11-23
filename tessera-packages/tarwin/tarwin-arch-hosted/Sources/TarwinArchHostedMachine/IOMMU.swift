@@ -34,6 +34,8 @@ public enum HostedDMAFaultReason: Sendable {
   case permission
   /// The access named a PASID the device has no page tables bound to.
   case noPASID
+  /// The page is mapped onto a device's memory aperture that is gone.
+  case peerAbsent
 }
 
 /// A blocked device access, as the unit's fault record reports it.
@@ -51,10 +53,13 @@ public struct HostedDMAFault: Equatable, Sendable {
 private struct DMATranslation {
   var host: UInt
   var access: HostedDMAAccess
+  /// The device memory the page is part of, when it is not host memory
+  /// (section 19.4 item 4).
+  var aperture: HostedAperture? = nil
 }
 
 private enum DMAWalk {
-  case host(UInt)
+  case host(DMATranslation)
   case refused(HostedDMAFaultReason)
 }
 
@@ -182,11 +187,17 @@ public final class HostedIOMMU: @unchecked Sendable {
   private var slots: [DomainSlot] = []
   private var freeSlot = -1
 
-  private final class Shard {
+  final class Shard {
     let lock = HostMonitor()
-    var devices: [UInt64: DMADevice] = [:]
+    fileprivate var devices: [UInt64: DMADevice] = [:]
+    /// Where a device sits on the bus, once anything was said about it.
+    var endpoints: [UInt64: DMAEndpoint] = [:]
   }
   private let shards: [Shard]
+  /// Guards the bus topology as a whole: `switches` and the membership
+  /// and aperture lists of every endpoint and switch.
+  let topologyLock = HostMonitor()
+  var switches: [DMASwitch] = []
 
   private let faultLock = HostMonitor()
   private var faults: [HostedDMAFault?]
@@ -290,7 +301,7 @@ public final class HostedIOMMU: @unchecked Sendable {
 
   // MARK: Devices
 
-  private func shard(_ device: UInt64) -> Shard {
+  func shard(_ device: UInt64) -> Shard {
     shards[Int(truncatingIfNeeded: (device &* 0x9E37_79B9_7F4A_7C15) >> 58)]
   }
 
@@ -360,7 +371,13 @@ public final class HostedIOMMU: @unchecked Sendable {
     _ domain: HostedDMADomain, address: UInt64, host: UnsafeMutableRawPointer, pageCount: Int,
     access: HostedDMAAccess
   ) -> Bool {
-    let hostBase = UInt(bitPattern: host)
+    mapPages(domain, address: address, hostBase: UInt(bitPattern: host), pageCount: pageCount, access: access, aperture: nil)
+  }
+
+  func mapPages(
+    _ domain: HostedDMADomain, address: UInt64, hostBase: UInt, pageCount: Int,
+    access: HostedDMAAccess, aperture: HostedAperture?
+  ) -> Bool {
     guard
       let range = pages(address, pageCount), !access.isEmpty,
       access.subtracting([.deviceRead, .deviceWrite]).isEmpty,
@@ -373,7 +390,7 @@ public final class HostedIOMMU: @unchecked Sendable {
       for offset in 0..<range.count where state.table[range.first + offset] != nil { return false }
       for offset in 0..<range.count {
         state.table[range.first + offset] = DMATranslation(
-          host: hostBase + UInt(offset) * UInt(pageBytes), access: access)
+          host: hostBase + UInt(offset) * UInt(pageBytes), access: access, aperture: aperture)
       }
       return true
     }
@@ -464,17 +481,17 @@ public final class HostedIOMMU: @unchecked Sendable {
   ) -> DMAWalk {
     let state = entry.domain
     if let cached = entry.cache?.lookup(page), cached.access.contains(need) {
-      return DMAWalk.host(cached.host)
+      return DMAWalk.host(cached)
     }
     if let cached = state.cache.lookup(page), cached.access.contains(need) {
       entry.cache?.fill(page, cached)
-      return DMAWalk.host(cached.host)
+      return DMAWalk.host(cached)
     }
     guard let walked = state.table[page] else { return DMAWalk.refused(.notMapped) }
     guard walked.access.contains(need) else { return DMAWalk.refused(.permission) }
     state.cache.fill(page, walked)
     entry.cache?.fill(page, walked)
-    return DMAWalk.host(walked.host)
+    return DMAWalk.host(walked)
   }
 
   func record(_ fault: HostedDMAFault) {
@@ -495,17 +512,12 @@ public final class HostedIOMMU: @unchecked Sendable {
   ) -> Int {
     guard byteCount > 0 else { return 0 }
     let write = need == .deviceWrite
-    guard let entry = attached(device) else {
-      record(HostedDMAFault(device: device, address: address, write: write, reason: .noDomain))
-      return 0
-    }
+    let entry = attached(device)
+    let direct = unredirectedSwitch(of: device)
     let limit = UInt64(1) << UInt64(addressBits)
     var done = 0
     var fault: HostedDMAFault?
-    entry.domain.lock.lock()
-    if !entry.attached {
-      fault = HostedDMAFault(device: device, address: address, write: write, reason: .noDomain)
-    }
+    entry?.domain.lock.lock()
     while fault == nil, done < byteCount {
       let (current, overflow) = address.addingReportingOverflow(UInt64(done))
       if overflow || current >= limit {
@@ -516,15 +528,38 @@ public final class HostedIOMMU: @unchecked Sendable {
       }
       let within = Int(current & UInt64(pageBytes - 1))
       let count = min(byteCount - done, pageBytes - within)
+      // A switch that does not redirect delivers a peer's bus address to
+      // the peer: the request never reaches the unit.
+      if let direct {
+        let moved = direct.deliver(from: device, busAddress: current, byteCount: count) {
+          host, count in copy(host, done, count)
+        }
+        if moved > 0 {
+          done += moved
+          continue
+        }
+      }
+      guard let entry, entry.attached else {
+        fault = HostedDMAFault(device: device, address: current, write: write, reason: .noDomain)
+        break
+      }
       switch translate(entry, page: current >> pageShift, need: need) {
-      case .host(let host):
-        copy(UnsafeMutableRawPointer(bitPattern: host + UInt(within))!, done, count)
+      case .host(let translation):
+        let host = UnsafeMutableRawPointer(bitPattern: translation.host + UInt(within))!
+        if let aperture = translation.aperture {
+          guard aperture.whileDecoding({ copy(host, done, count) }) else {
+            fault = HostedDMAFault(device: device, address: current, write: write, reason: .peerAbsent)
+            break
+          }
+        } else {
+          copy(host, done, count)
+        }
         done += count
       case .refused(let reason):
         fault = HostedDMAFault(device: device, address: current, write: write, reason: reason)
       }
     }
-    entry.domain.lock.unlock()
+    entry?.domain.lock.unlock()
     if let fault { record(fault) }
     return done
   }
