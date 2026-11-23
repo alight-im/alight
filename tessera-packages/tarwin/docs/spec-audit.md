@@ -1631,6 +1631,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   back, and the hart, started through `tarwin_rv64_secondary_entry`, is
   then stopped in firmware. To verify: the scheduler and the
   shootdown path posting to these queues in a linked kernel.
+  `tarwin-arch-aarch64/tests/ShootdownProbe/run.sh` proves the broadcast
+  on two QEMU CPUs that entered one address space under one ASID from the
+  generation allocator (decision AA-055): CPU 0 edits a leaf, and CPU 1,
+  asked through a mailbox, reads the address. After a local `tlbi vale1`
+  CPU 1 still reads the old frame, which is the control; after the
+  `ArmLiveEditSequence` or an `ArmTlbiInvalidationPlan` alone (single page,
+  and the range form where ID_AA64ISAR0_EL1 reports it) CPU 1 reads the new
+  frame, takes a permission fault on a page made read-only that it had just
+  written, and a translation fault on a page unmapped.
 - §18.5: page retirement `tarwin-mm/Sources/TarwinMM/PageHealth.swift:4`.
   Error classification per architecture
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/RAS.swift:250`,
