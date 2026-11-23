@@ -4590,7 +4590,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `LegacyArrayForms.swift:174`; RACK-TLP is `TcpConnection.swift:327`,
     `:332` (RFC 8985); L4S is `PragueControl.swift` with the ECT(1) mark
     of `AccEcn.swift:12`; multicast membership is `GroupMembership.swift`
-    (IGMP and MLD). The option forms and the connection are in files
+    (IGMP and MLD, `GroupMembershipTable`, in the kernel-profile list). The option forms and the connection are in files
     outside the kernel-profile list.
   - §21.3 rule 1: the bits are `NetWorker.networkClient`, `networkServer`
     (`NetWorker.swift:1321`, `:1322`), `networkRaw` (checked at
