@@ -14,7 +14,9 @@ import UsbHost
 //   3     data offset in the transfer region
 //   4     data length in bytes
 //   5-6   control: the eight setup bytes
-//   7     isochronous: packet count; set-interface: alternate setting
+//   7     isochronous: packet count; set-interface: alternate setting;
+//         transfer: the bulk stream, zero on an endpoint without streams;
+//         enable-streams: how many streams are wanted
 //   8     isochronous: offset of the packet table in the transfer region
 //
 // The packet table has one word per packet. The client writes each
@@ -48,6 +50,12 @@ public enum UsbRingOperation: UInt8, Sendable {
   /// Never a request: the completion the host publishes, with tag zero,
   /// when the suspended device woke itself.
   case wokeUp = 9
+  /// Switches a bulk endpoint to streams; word 7 says how many are wanted
+  /// and the completion's byte count how many there are (streams 1 to that
+  /// number). What was queued on the endpoint is cancelled.
+  case enableStreams = 10
+  /// Switches the endpoint back to one transfer at a time.
+  case disableStreams = 11
 }
 
 public enum UsbRingStatus: UInt8, Sendable {

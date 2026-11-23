@@ -137,12 +137,10 @@ extension XHCIController {
       // nothing to stop.
       guard case .hardware(19, _) = error else { throw error }
     }
-    guard !(slot.pending[dci] ?? []).isEmpty else { return }
-    try discard(slot, dci: dci, status: .cancelled)
-    try run(
-      TRB(
-        parameter: ring.enqueueAddress | UInt64(ring.cycle), type: TRBType.setDequeue,
-        flags: UInt32(slot.id) << 24 | UInt32(dci) << 16))
+    guard !(slot.pending[dci] ?? []).isEmpty || slot.streams[dci]?.dirty.isEmpty == false else {
+      return
+    }
+    try rewind(slot, dci: dci, ring)
   }
 
   /// Tells the device whether it may signal remote wakeup.
@@ -415,6 +413,7 @@ extension XHCIController {
       slots[slot.id] = nil
       for dci in slot.pending.keys.sorted() { try discard(slot, dci: dci, status: .deviceRemoved) }
       for ring in slot.rings.values { memory.release(ring.base, bytes: ProducerRing.bytes) }
+      releaseStreams(slot)
       memory.release(slot.context, bytes: 4096)
       memory.release(slot.input, bytes: 4096)
       if slot.published { events.append(.detached(slot: slot.id)) }

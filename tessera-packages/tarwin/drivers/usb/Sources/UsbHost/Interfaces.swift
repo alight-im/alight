@@ -111,6 +111,7 @@ extension XHCIController {
       if let ring = slot.rings.removeValue(forKey: dci) {
         memory.release(ring.base, bytes: ProducerRing.bytes)
       }
+      if let set = slot.streams.removeValue(forKey: dci) { release(set) }
       slot.endpoints[endpoint.address] = nil
       slot.pending[dci] = nil
       slot.halted.remove(dci)
