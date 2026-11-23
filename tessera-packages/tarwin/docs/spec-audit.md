@@ -48,7 +48,11 @@ TW-034, which resolved open question 11; section 1 was re-read at
 2580, 2585, 2586, 2588 and 2592 were folded into sections 21, 19, 18, 29,
 12 with 26, and 34, the Devices case of the conformance guest was read
 into sections 19 and 34, and the specification gained TW-035; the change of 2598 was folded into
-section 29 at 2600). Line numbers
+section 29 at 2600; at 2604 sections 5 and 30 were re-read clause by
+clause, the aarch64 image was rebuilt and booted, the changes of 2597
+and 2604 were folded into sections 16 and Overall 1 with 4, 7, 8, 14 and
+36, and at 2620 those of 2605, 2606, 2607, 2617 and 2618 into sections
+23, 26, 30, 21 and 29). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -145,6 +149,47 @@ ends with the line "End of the audit."; a copy that does not is cut.
    So the rv64 image has run only where the harness turned its landing
    pads on (open question 12), never behind the SBI 2.0 firmware §5.1
    requires.
+   Since 2604 (IM-017 to IM-019) the bootstrap has a fifth stage,
+   "memory", after "established": the TBIB memory map is validated and
+   carved into the page allocator, `tarwin-mm`'s region record is given
+   the drawn ranges, and the boot processor moves to a thread stack, an
+   exception stack and a control block placed in the randomized
+   kernel-stacks and per-CPU ranges
+   (`tessera/build/tarwin-kernel/Sources/TarwinKernel/MemoryStage.swift:107`,
+   `:308`; `Bootstrap.swift:246` to `:275`). The boot processor then
+   idles (`Bootstrap.swift:275`): no kernel heap, scheduler, secondary
+   processor or `tessera.init`, and the structures are sized for one
+   processor (`MemoryStage.swift:45`). The aarch64 image was rebuilt at
+   2604 (`TARWIN_KERNEL_PARTIAL=1 sh build-kernel.sh aarch64`, 44
+   modules, the same three excluded on the same lines as before):
+   - **Gap (§8.3, `TARWIN-K0002`): the build fails.** The link succeeds
+     and the stack-depth step then stops with "`TARWIN-K0002`:
+     `KernelAddressLayout.insertNode` calls itself without an
+     `activations` bound". The function is the recursive tree insertion
+     of `tarwin-mm/Sources/TarwinMM/KernelAddressSpace.swift:133`, which
+     the memory stage made reachable from the image; the change of 2604
+     did not touch `stack-depth-aarch64.annotations`, and the source is
+     the same at 2620. §8.3: "Recursion is rejected unless annotated
+     with a bound". So `build-kernel.sh aarch64` writes no image at
+     2604 to 2620, and the README's "All three architectures build"
+     does not hold for aarch64 as the script stands; the 2,960-byte
+     depth figure of §8 is of the image before this stage. x64 and rv64
+     are not stack-checked (§8), which is why they build.
+   - The image itself runs. Converted by hand from the linked ELF with
+     the step the script would have run next (`tarwin-image-link …
+     --landing-pads required`: 25 relative relocations, landing-pad
+     proof passed), `boot-check.sh aarch64` under QEMU 10.1 reports the
+     stage word `…0004`, the memory stage, with no exception. Under
+     QEMU 6.2 the same image stays at the physical stage with no
+     exception: that `max` processor lacks a mandatory feature and the
+     kernel refuses it (§5.1), as intended.
+   - `tarboot/soc/qemu/tarwin.sh`, the W0 path through `tarboot`, still
+     passes only on `stage 3` (`tarwin.sh:43`); 2604 did not change it,
+     and a kernel that reaches the memory stage publishes 4, which the
+     script reports as "did not reach the established stage". Read, not
+     rerun: the script signs its boot set with ML-DSA-65 through
+     OpenSSL, and this machine's OpenSSL 3.0.2 has no such algorithm.
+     See §36.2.
 2. So no section is implemented in the sense of section 1.4 rule 3, and no
    milestone exit of section 36.2 has been met, including W0.
 3. The largest gaps by subject, each detailed below: every subsystem after
@@ -240,18 +285,28 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   in `tarwin-object/Sources/TarwinObject/Resource.swift:4`.
 - Composition: `tessera/build/tarwin-kernel` links the kernel packages into
   one image per architecture and runs the bootstrap only (see Overall 1).
-- Gap: after the bootstrap nothing is started, so the kernel of §4.1 does
-  not yet schedule, allocate or serve a system call; the user-space
+- Gap: after the bootstrap only the page allocator is started (since
+  2604, §14), so the kernel of §4.1 does not yet schedule, serve a heap
+  allocation or serve a system call; the user-space
   services of §4.1 (`tessera.init`, Launcher, Namespace, Presence, the compile
   service) do not exist as Tarwin processes.
 - §4.2 ("Every device driver" in user space): fifteen driver packages under
   `drivers/` (NVMe, UFS, USB host and storage, virtio, input, RTC, platform,
   the paravirtual and Adreno GPUs, and the hosted Mac drivers of
   TarwinHosted.md). They depend on the wire and DeviceKit modules
-  (`TarwinDeviceKit`, `TarwinIPC`, `TarwinBlockWire`, `TarwinNetWire`). To
-  verify: `drivers/adreno-gpu/Sources/AdrenoGPU/{Discovery,Platform,Provider}.swift`
-  import the kernel module `TarwinDevice` itself, which a driver process
-  cannot link on a target.
+  (`TarwinDeviceKit`, `TarwinIPC`, `TarwinBlockWire`, `TarwinNetWire`).
+  **Gap** (verified at 2604; "to verify" until then):
+  `drivers/adreno-gpu/Sources/AdrenoGPU/{Discovery,Platform,Provider}.swift`
+  import the kernel module `TarwinDevice` itself
+  (`drivers/adreno-gpu/Package.swift:10`) and take the kernel registry's
+  `HardwareDevice` record as their input (`Discovery.swift:17`, `:71`). A
+  driver is a user-space process (§4.2) that reaches its device "through
+  handles" (§4.3 rule 1); it cannot link a kernel module or be passed a
+  kernel record. The driver's README says no platform profile admits a
+  device yet, so the code does not run on hardware; the interface it is
+  written against is the wrong side of the boundary. The other fifteen
+  driver packages' sources do not import it (the virtio package's
+  `BlockQTest` tool does, as a host test harness).
 - Re-read at 2557, the boot-critical drivers of §4.2 one by one. Present
   as sources: GICv3 with ITS
   (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/GICv3.swift`,
@@ -303,16 +358,77 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift`
   returns nil for a processor that does not meet the column, and the
   physical stage halts before translation is on.
-  **Gap:** no other source outside tests reads `supportsTarwin` of any of
-  the three, so `tarboot` and the linked x64 and rv64 kernels do not refuse
-  a machine on it; the linked x64 kernel applies its speculation admission
+  **Gap:** no other kernel source outside tests reads `supportsTarwin` of
+  any of the three, so the linked x64 and rv64 kernels do not refuse a
+  machine on it; the linked x64 kernel applies its speculation admission
   only (Overall 1). The aarch64 composition starts one processor, so the
   set it checks has one member.
-- §5.2 (memory and storage minimums): the aarch64 UEFI loader refuses less
-  than 16 GiB of memory or a boot device under 256 GB
-  (`tarboot/uefi/aarch64/Main.swift:118`). To verify: the 8 GiB phone and
-  tablet minimum on the SoC path, and the IOMMU and root-of-trust rows as
-  refusals rather than as facts a later stage assumes.
+- Re-read clause by clause at 2604. This entry said until then that
+  `tarboot` does not refuse a machine and left three §5.2 rows "to
+  verify"; both were wrong for aarch64. `tarboot` has its own admission,
+  apart from the kernel's `supportsTarwin`, and both aarch64 payloads run
+  it before anything is loaded:
+  - §5.1, every CPU from its own registers:
+    `admitAArch64ProcessorEvidence`
+    (`tarboot/Sources/Tarboot/AArch64ProcessorAdmission.swift:36`) decodes
+    the `aarch64.base` fields, EL2 with VHE, PAN2, the 16 KiB granule, the
+    GICv3 system-register interface and the timer frequency; the UEFI
+    payload admits the boot CPU and probes each other CPU of the firmware
+    inventory (`tarboot/uefi/aarch64/Main.swift:218`, `:225`), the SoC
+    payload does the same (`tarboot/soc/aarch64/Main.swift:245`), and
+    `addProcessor` (`tarboot/Sources/Tarboot/Platform.swift:91`) refuses
+    the machine on the first CPU that misses the column and intersects the
+    optional features ("features count as present only if every core has
+    them"). PSCI 1.1: `validTarwinPSCIVersion`
+    (`tarwin-boot/Sources/TarwinBoot/PSCIProcessorState.swift:13`) inside
+    `admitAArch64SecondaryCPUHold`. A refusal prints `TARWIN-B0004` with
+    the reason (`uefi/aarch64/Main.swift:128`).
+  - §5.2, every row: `admitsPlatform` (`Platform.swift:52`) refuses
+    without verified boot, an IOMMU covering every DMA-capable device, a
+    protected root with a monotonic counter and sealed storage, or an
+    entropy source (`:53`); below UEFI 2.9 or ACPI 6.4 on UEFI systems
+    (`:59`) and below device tree 0.4 otherwise (`:65`); below 8 GiB on a
+    phone or tablet and 16 GiB elsewhere, or 256 GB of storage (`:69`);
+    below NVMe 1.4 or UFS 4.0 (`:74`, `:76`). `admitTarwinPlatform`
+    (`:129`) returns the token boot preparation requires. The UEFI payload
+    observes each fact (`uefi/aarch64/Main.swift:188` to `:198`; IOMMU
+    coverage from DMAR, IVRS or IORT,
+    `tarboot/Sources/Tarboot/FirmwareTables.swift:263`, BO-056).
+  - **Gap, §5.1 (x64 and rv64):** `admitX64ProcessorEvidence`
+    (`tarboot/Sources/Tarboot/X64ProcessorAdmission.swift:65`) and
+    `admitRV64ProcessorEvidence` (`RV64ProcessorAdmission.swift:149`)
+    decode their columns, but nothing outside tests calls them: there is
+    no x64 or rv64 `tarboot` application (`tarboot/uefi/README.md:44`).
+    With the kernel gap above, no code path refuses an x64 or rv64
+    machine on the mandatory column.
+  - **Gap, §5.1 rv64 ("AIA (Ssaia, IMSIC, APLIC)"):** the rv64 admission
+    takes the `Ssaia` extension bit only (`RV64ProcessorAdmission.swift`,
+    `aia`); the snapshot it decodes has no word for an IMSIC or APLIC, so
+    a hart with the extension on a platform without the two controllers
+    would pass. The kernel side is the same (`RvProcessorSetFeatures`).
+  - **Gap, §5.2 SoC path:** on the SoC payload the IOMMU, verified-boot
+    and storage rows are what the boot chain declares in the device tree
+    (`tarwin,iommu-covers-all`, `tarwin,verified-boot`,
+    `tarwin,boot-storage`,
+    `tarboot/Sources/Tarboot/SoCChainEvidence.swift:48`), not what
+    `tarboot` observes, and the root of trust is a TPM 2.0 only
+    (`soc/aarch64/Main.swift:225`, "no TPM 2.0 root of trust"): "a SoC
+    secure element implementing DICE" is not accepted as one there,
+    although `tarwin-boot/Sources/TarwinBoot/Dice.swift` exists.
+- §5.2 ("A device not behind an IOMMU is never given to a driver"), read
+  at 2604: a registry record's IOMMU group is optional
+  (`tarwin-device/Sources/TarwinDevice/HardwareRegistry.swift:59`), and
+  `assign` returns no lease for a node without one (`:603`). **Gap:**
+  `TARWIN-D0001`, the diagnostic §35 gives this case, is never
+  constructed (`DeviceDiagnosticCode.deviceWithoutIommuCoverage`,
+  `DriverRestart.swift:45`, has no user outside the trace catalogue; see
+  §35).
+- **Gap, §5.3 ("Tarwin exposes the hardware facts that policy reads
+  (`System.info`)"), read at 2604:** the call provider exists
+  (`tarwin-syscall/providers/Sources/TarwinKernelCalls/SystemInfoCalls.swift`)
+  and ends at `SystemInfoContext.copyInfo`, whose only conformers are in
+  tests and LibTessera's target probe. No kernel source fills the six
+  topics from the admitted hardware, so nothing exposes the facts.
 - Gap: no run on a reference device (§5.2, §5.3).
 
 ### §6 Boot — Partial
@@ -444,10 +560,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `KernelStartupLayout`, called from
   `tessera/build/tarwin-kernel/Sources/TarwinKernel/Bootstrap.swift`
   `bootstrapAtVirtualBase`, IM-014) and maps the direct map at its drawn
-  base. Gap: only the direct map is mapped; the allocator, per-CPU and
-  kernel-stack ranges are reservations no allocator or CPU bring-up uses
-  yet, and `tarwin-mm/Sources/TarwinMM/KernelAddressSpace.swift` is not
-  given the drawn layout.
+  base. Until 2604 only the direct map was mapped. Since the memory stage
+  of 2604 (IM-017, IM-018) the drawn kernel-stacks and per-CPU ranges are
+  used: the first thread's stack and the boot processor's exception stack
+  are installed at the drawn base of the kernel-stacks range and its
+  control block at the drawn base of the per-CPU range
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/MemoryStage.swift:308`),
+  and `tarwin-mm`'s `KernelAddressLayout` is given the four drawn ranges
+  and the image (`MemoryStage.swift:228`). Gap: the allocator range is
+  still a reservation, since no kernel heap is started in it (§14).
 
 ### §8 The Swift kernel profile — Partial
 
@@ -556,8 +677,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   functions. Gap: the x64 and rv64 kernel builds are not checked and say
   so; `tarwin-stack-depth-x64` on the linked x64 kernel refuses indirect
   jumps in compiled Swift (compiler jump tables it does not prove). The
-  figure is of an image that idles after its established stage: code the
-  link discards is not measured. `build-kernel.sh` does not run
+  figure is of an image that idled after its established stage; the image
+  of 2604 idles after its memory stage and **fails this check** when
+  rebuilt: `KernelAddressLayout.insertNode`
+  (`tarwin-mm/Sources/TarwinMM/KernelAddressSpace.swift:133`) recurses
+  with no `activations` bound, so `build-kernel.sh aarch64` stops on
+  `TARWIN-K0002` and no depth figure exists for it (Overall 1). The
+  check does what §8.3 asks of it; the composition has not been made to
+  pass. Code the link discards is not measured. `build-kernel.sh` does not run
   `tarwin-kernel-check`, so rules 1 and 3 hold in the image only for the
   packages their own scripts hold to them.
 - §8.2: `kcore` has the listed pieces (`kcore/Sources/KCore/`: intrusive
@@ -1463,6 +1590,28 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   conforms to `ReclamationWaitMachine` or constructs a sleepable
   allocation context.
 
+- At 2604 (IM-017, landed at 2604), §14.4 ("The page allocator is a buddy
+  allocator with per-CPU page lists. Contiguous allocations (for DMA and
+  large pages) come from reserved regions sized at boot"): the linked
+  kernel now constructs the page allocator. Its memory stage validates
+  the TBIB memory map, refuses a usable entry that overlaps the image,
+  the TBIB, the map or the boot set, carves the usable extents into
+  arenas and assigns each to a `PerCPUBuddySet`
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/MemoryStage.swift:107`,
+  `:213`, `:222`); the frames of the placed stacks and of the page tables
+  beyond the image's pool come from it (IM-018, IM-019). **Gaps:**
+  (1) every arena is assigned `use: .ordinary` (`:222`), so no region is
+  reserved for contiguous allocations at boot; IM-017 defers it "until a
+  composed device needs one", which the sentence does not allow for a
+  kernel that is to serve DMA and large pages. (2) The set is built for
+  one processor (`composedProcessorCount`, `:45`), so "per-CPU page
+  lists" has one list. (3) Only the page allocator is started: the typed
+  heap of §14.1 to §14.3 is not, and the image is still compiled with
+  `-no-allocations`, so the §14.1 gap above stands.
+  The file's header and IM-017's rationale cite "§13.2" for the page
+  allocator; §13.2 is "Large pages", and the allocator is §14.4. The
+  citation is in files this audit does not own.
+
 ### §15 Synchronization — Mechanism
 
 - §15.1: `kcore/Sources/KCore/{Locks,RwLock,SeqLock,SleepLocks,InterruptLocks}.swift`;
@@ -1585,6 +1734,35 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`kernel/Tests/TarwinIPCKernelTests/ChannelSpaceTests.swift:16`).
   Appendix A.4: indices wrap as TW-033 defines (IP-059, which withdraws
   IP-044; see §37).
+- At 2642 (IP-058, landed at 2597; lines of 2642), §16.3: `tarwin-ipc/kernel` now also
+  holds the native kernel's completion ports, a fixed pool in storage its
+  creator supplies (`Sources/TarwinIPCKernel/KernelPortSpace.swift:69`),
+  joined to the port call providers by `KernelPortContext`
+  (`KernelPortContext.swift:135`).
+  - "Any thread may wait on a port; waiting threads form a work pool,
+    woken one per completion": a sleeper in `Port.wait` is queued under
+    the port's koid (`KernelPortWaiter`, `KernelPortContext.swift:399`),
+    each completion wakes exactly one (`wakeOne`, `:109`), and a
+    woken thread that takes nothing passes its wake on (`passWake`,
+    `:447`, called from
+    `tarwin-ipc/Sources/TarwinIPCObservers/PortWaitCalls.swift`).
+    Tests: `testEachCompletionWakesOneSleeper`,
+    `testASleepingWaitReturnsThePostedCompletion`,
+    `testThreadsShareAPortConcurrently`
+    (`kernel/Tests/TarwinIPCKernelTests/PortSpaceTests.swift:178`, `:160`,
+    `:282`); the cost per port does not grow with the number open
+    (`PortSpaceBenchmarkTests.swift:63`).
+  - "optionally with rings (section 10.5)": at 2604 the context had no
+    `createRingPort` and a ring-backed port answered `Unsupported`
+    (IP-058). Closed at 2631 (IP-060): `KernelPortContext.createRingPort`
+    (`KernelPortContext.swift:255`); see §10.5 for what remains.
+  - **Gap (composition):** the port space, context and waiter are
+    constructed only in the package's tests
+    (`kernel/Tests/TarwinIPCKernelTests/Host.swift`); nothing under
+    `tessera/build/tarwin-kernel` names them, so no kernel has a port.
+  - `KernelPortContext.swift:392`'s comment and IP-058's rationale cite
+    "§16.2" for ports; §16.2 is "Events" and ports are §16.3. The
+    citation is in files this audit does not own.
 
 ### §17 Time and timers — Mechanism
 
@@ -2093,6 +2271,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `IpReassembler` (`LegacyArrayForms.swift:964`, held by
   `NetPump.swift:156`), so the receive path is among the 45 files not
   converted and `TarwinNet` stays out of the kernel image.
+- At 2620 (NET-041, landed at 2617), §21.1 ("neighbor discovery and
+  ARP"):
+  the neighbor cache is `NeighborCache`
+  (`tarwin-net/Sources/TarwinNet/Neighbors.swift:293`), in storage its
+  owner supplies, found through a keyed table and serviced from a
+  deadline heap (`startService`, `serviceNext`, `:546`, `:560`), with no
+  scan per packet; `Neighbors` is in the list of files
+  `check-kernel-profile.sh` compiles without allocation. The module as
+  a whole still does not: the kernel build at 2604 excludes `TarwinNet`
+  on `ApplicationPolicy.swift:66`, `DatagramEgress.swift:44` and
+  `LegacyArrayForms.swift:333` (Overall 1), so the linked kernel has no
+  network stack.
 
 ### §22 GPU and accelerator support — Partial
 
@@ -2235,6 +2425,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   events now carry the three transitions `StealTimeAccount` takes (decision
   TS-105), but no kernel composition forwards them to it yet;
   §23.8 targets are unmeasured.
+- At 2620 (HV-026, VM-043, landed at 2605), §23.2 and §23.3 on x64:
+  `VMXGuestCpu` has now run on a VMX processor. `tarwin-hv/tests/VMXMachine`
+  is a bare-metal Embedded Swift image that is the whole kernel of one
+  QEMU/KVM machine with nested VMX and runs the package's stage-two
+  tables, run admission, run path and local APICs unchanged; tvmm boots
+  Linux on it with one and four processors
+  (`tvmm/tests/TVMMTests/VmxMonitorGate.swift:22`). This settles the "to verify" above
+  (`VMXGuestCpu` on a VMX processor with a real guest). It is a test composition, as its
+  README says: one host processor, no object layer (handles are small
+  integers, a memory object is a range of RAM), the §23.3 calls carried
+  through a mailbox rather than the system-call path, and nested
+  virtualization only. Not run for this audit (it needs a host whose
+  KVM offers nested VMX). At 2604 `TarwinHV` did not compile in the kernel
+  profile (`X64ApicBus.swift:52`, `:136`; Overall 1); HV-027, landed at
+  2630, states that the APIC bus now allocates nothing and the module
+  compiles there. Not rebuilt here since; the composition's README
+  still lists it as not compiling
+  (`tessera/build/tarwin-kernel/README.md:59`), and no linked kernel
+  calls the hypervisor. SVM, aarch64 and rv64 have no such run.
 
 ### §24 The reference virtual machine monitor — Partial
 
@@ -2556,6 +2765,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   no temperature sensor and no frequency actuator: `power.thermal` supplies
   the temperatures and records the frequency it was told, so firmware zones,
   sensors, actuators and skin temperature have not run on hardware.
+- At 2620 (landed at 2606), §26.1 (suspend-to-idle: "CPUs in their
+  deepest idle state") with the Power suite of §34.1 ("10,000
+  suspend-resume cycles per reference device"): the conformance guest's `power.10000-cycles` case now idles
+  every processor in the state the machine's firmware gives as deepest
+  (PSCI `CPU_SUSPEND` standby on aarch64, SBI `hart_suspend` on rv64
+  from SBI 0.3, the processor's own wait on x64) and records each stay
+  in an `IdleResidencyBook`
+  (`conformance/guest/Sources/GuestCases/Power.swift:257`, `:348`,
+  `:419`). It is suspend-to-idle on an emulator through the guest's own
+  `SuspendPlatform`; no device is suspended by a driver and no reference
+  device is involved, so the §34.1 suite is not met by it. Not run for
+  this audit.
 
 ### §27 Probes — Partial
 
@@ -2794,6 +3015,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift`) for it: the
   `call-index` tool writes the table and no digest, so a kernel has no
   value to report.
+  Closed as a mechanism at 2618 (UP-030, UP-031; read at 2620): the
+  table has a digest (`SystemCallTableHasher`,
+  `tarwin-update/Sources/TarwinUpdate/CallTable.swift:15`), generated
+  from `CallNumbers.swift` into `runningSystemCallTable`
+  (`RunningCallTable.swift:6`) and held to it by a test
+  (`tests/TarwinUpdateTests/RunningSystemTests.swift:97`); the kernel
+  digest is the one the boot set's archive records for its kernel member
+  (`TarwinUpdateAuthority/RunningKernel.swift:33`), and the installer and
+  soft reboot refuse a train whose manifest names another kernel than
+  its boot set carries (`TrainInstall.swift:194`, `SoftReboot.swift:230`).
+  `runningSystem` (`RunningKernel.swift:48`) builds the running side from
+  the boot set the boot information block names. **Gap that remains:**
+  no kernel calls `runningSystem`; outside the package its only users
+  are tests and the benchmark, `TarwinUpdate` is not in the linked
+  kernel, and the generated digest is of the source table, with nothing
+  yet holding a linked image's dispatch table to it.
 - At 2594 (UP-028, landed at 2586), §29.1 with §6.3 and §6.5: a train's
   manifest (revision 3) names the slot its boot set is for. A system takes
   only the manifest for the slot it is not running from: the download
@@ -2940,6 +3177,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   not fit 64 bits of nanoseconds is refused
   (`Sources/TarwinPanic/ChipsetWatchdog.swift`, `unrepresentableRange`).
   Not run for this audit.
+- Re-read clause by clause at 2604; nothing has moved since 2538. No
+  source outside `tarwin-panic` defines a `tarwin_panic_platform_*`
+  symbol, `build-kernel.sh` names no panic module, and the linked
+  kernel's stack-check failure is still its own halt
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Bootstrap.swift:297`),
+  now also on the placed stacks of the memory stage. The only importers
+  of `TarwinPanic` outside its package are the fuzz target and the
+  diagnostic sites of `tarwin-trace/observe`. Every gap above stands:
+  §30.1 (no panic in a kernel), §30.2 rules 1 to 3 (no watchdog serviced,
+  no lockup detector driven, no `tessera.init`), §30.3 (no recovery boot
+  set).
+- At 2620 (landed at 2607), §30.1 with §28.4: the live probe's panic
+  record now takes its log tail and trace tail from the kernel log ring
+  and the per-CPU trace rings, and the second boot checks them (the
+  boot's entry, the panic's diagnostic report and the cause in the log;
+  each CPU's events backwards from the panic in the trace;
+  `tarwin-panic/README.md:56` to `:70`). The README's "Not established
+  here" (`:116`) still says the log tail is only the encoded cause and
+  that there is no trace tail; that paragraph is out of date with the
+  steps above it. The probe remains an aarch64 test composition; the
+  gaps of the 2604 re-read stand.
 
 - After 2607 (decision PN-039): what a composition's `publish` and
   `writeRecord` do with the capture area, the kernel log and the trace
@@ -3233,8 +3491,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   placed and entered by `tarboot` and reaches its established stage at its
   drawn virtual base on QEMU 10.1 (`tarboot/soc/qemu/tarwin.sh`, decisions
   BO-063 to BO-065; run with a partial composition of the image, without
-  the hypervisor and network modules). Missing for the exit: memory,
-  allocator and scheduler started in it with a self-test.
+  the hypervisor and network modules). Since 2604 the image goes one
+  stage further when staged directly: its memory stage starts the page
+  allocator and moves the boot processor to placed stacks (IM-017,
+  IM-018; §14, §7.6). **Gap:** that stage has not been shown through
+  `tarboot`: `tarwin.sh` accepts stage 3 only (`tarwin.sh:43`) and was
+  not changed with the kernel, so at 2620 the W0 path either fails on a
+  kernel that publishes stage 4 or passes on one that halted after
+  stage 3 (Overall 1; not rerun here). And `build-kernel.sh aarch64`
+  fails `TARWIN-K0002` on the recursion the memory stage brought in
+  (Overall 1). Missing for the exit: the kernel heap and the
+  scheduler started in it, and a self-test; the boot ends in `archIdle`
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Bootstrap.swift:275`).
 
 ### §37 Appendix A: layouts — Mechanism
 
