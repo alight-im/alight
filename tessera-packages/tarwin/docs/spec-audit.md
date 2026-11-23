@@ -1166,9 +1166,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/AddressSpaceID.swift`
   (`armAssignASID`, the scheduler form of `switchArmUserRoot`; AA-050), and
   `tarwin-arch-aarch64/tests/LiveTranslationProbe/run.sh` switches two roots
-  under distinct ASIDs and across a generation change on QEMU. Gap: x64
-  PCIDs and rv64 ASIDs do not use the allocator yet, and no scheduler calls
-  the aarch64 switch.
+  under distinct ASIDs and across a generation change on QEMU. x64 binds
+  it in `tarwin-arch-x64/Sources/TarwinArchX64/AddressSpaceID.swift`
+  (`switchX64UserRoot`, `X64TranslationEpoch`, `X64ProcessorPCIDs`; AX-051)
+  and rv64 in `tarwin-arch-rv64/Sources/TarwinArchRv64/AddressSpaceID.swift`
+  (`switchRv64UserRoot`, `switchRv64UserRootUntagged`, `rv64ProbeASIDBits`;
+  AR-055). Neither can invalidate on another CPU without an IPI, so a
+  per-address-space epoch makes a CPU that was not sent an edit drop the
+  identifier when it next installs it. Each port's
+  `tests/LiveTranslationProbe/run.sh` runs the switches on QEMU; the x64
+  one also on the host CPU under KVM where that exists, since QEMU 6.2's
+  emulated CPU has no PCIDs. Gap: no scheduler calls any of the three
+  switches, and nothing yet advances an epoch or acknowledges one from the
+  tarwin-mm revocation path.
   Remote function calls queue in kcore
   `kcore/Sources/KCore/RemoteCall.swift` (KC-024). On aarch64
   `tarwin-arch-aarch64/tests/IPIProbe/run.sh` sends reschedule, remote-call

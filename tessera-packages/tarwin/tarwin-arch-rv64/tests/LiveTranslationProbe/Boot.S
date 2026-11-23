@@ -83,6 +83,14 @@ probe_fail:
     li a0, 255
     j probe_fail_code
 
+/* void probe_note_asids(void): say on the console that the ASID switches
+   run. */
+.globl probe_note_asids
+.type probe_note_asids,@function
+probe_note_asids:
+    lla a0, asid_message
+    j probe_write
+
 /* void probe_write(const char *text): a NUL-terminated line to the SBI
    console. */
 .type probe_write,@function
@@ -207,6 +215,7 @@ probe_trap:
 
 .section .rodata,"a",@progbits
 pass_message: .asciz "RV64-LIVE-TRANSLATION\n"
+asid_message: .asciz "RV64-ASID-SWITCHES\n"
 fail_message: .asciz "FAIL "
 
 .section .bss,"aw",@nobits

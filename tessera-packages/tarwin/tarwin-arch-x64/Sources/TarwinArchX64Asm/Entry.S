@@ -1970,6 +1970,18 @@ tarwin_x64_invlpg:
 tarwin_x64_invpcid:
     invpcid (%rsi), %rdi
     ret
+/* INVPCID type 3: every translation of every PCID except global ones, on
+ * this CPU. The descriptor is two zero words on the stack. */
+.balign 16
+.globl tarwin_x64_invpcid_all
+.type tarwin_x64_invpcid_all, @function
+tarwin_x64_invpcid_all:
+    push $0
+    push $0
+    mov $3, %eax
+    invpcid (%rsp), %rax
+    add $16, %rsp
+    ret
 .balign 16
 .globl tarwin_x64_invlpgb
 .type tarwin_x64_invlpgb, @function
