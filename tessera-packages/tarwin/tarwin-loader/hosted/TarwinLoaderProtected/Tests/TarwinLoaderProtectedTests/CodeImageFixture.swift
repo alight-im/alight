@@ -13,6 +13,8 @@ struct CodeImageFixture: @unchecked Sendable {
   let inspected: InspectedImage
   let pristine: [UInt8]
   let witnesses: [UInt8]
+  /// The chaining values the loader keeps for the image (section 25.3).
+  let nodes: [BlakeCv]
 
   init(variant: UInt8 = 0) throws {
     var file = [UInt8](repeating: 0, count: 0x9000)
@@ -116,6 +118,7 @@ struct CodeImageFixture: @unchecked Sendable {
       }
     }
     witnesses = Array(proof[..<count])
+    self.nodes = nodes
   }
 
   /// The code page with one bit changed after signing.
