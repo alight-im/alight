@@ -145,4 +145,29 @@ final class FileLockTests: XCTestCase {
     XCTAssertEqual(table.lock(file: 21, offset: 20, length: 10, mode: .exclusive), .acquired)
     XCTAssertTrue(table.locked(file: 22, offset: 19, length: 1, mode: .shared))
   }
+
+  func testATableIsEmptyOnlyWhenNothingIsHeldOrAwaited() {
+    let (locks, waits) = slabs(4, 2)
+    defer { release(locks, waits) }
+    var table = TrfsFileLockTable(segments: locks, waiters: waits)!
+    XCTAssertTrue(table.isEmpty)
+    XCTAssertEqual(table.lock(file: 1, offset: 0, length: 8, mode: .exclusive), .acquired)
+    XCTAssertFalse(table.isEmpty)
+    guard case .waiting(let ticket) = table.lock(file: 2, offset: 0, length: 8, mode: .shared)
+    else { return XCTFail("the conflicting lock did not wait") }
+    table.close(file: 1)
+    // File 2 was promoted and now holds the range.
+    XCTAssertFalse(table.isEmpty)
+    table.cancel(ticket)
+    XCTAssertFalse(table.isEmpty, "cancelling an acquired ticket released a lock")
+    table.close(file: 2)
+    XCTAssertTrue(table.isEmpty)
+    // A waiter alone keeps the table in use.
+    XCTAssertEqual(table.lock(file: 1, offset: 0, length: 8, mode: .exclusive), .acquired)
+    guard case .waiting(let second) = table.lock(file: 2, offset: 0, length: 8, mode: .shared)
+    else { return XCTFail("the conflicting lock did not wait") }
+    table.cancel(second)
+    table.close(file: 1)
+    XCTAssertTrue(table.isEmpty)
+  }
 }

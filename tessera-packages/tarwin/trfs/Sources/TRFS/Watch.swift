@@ -76,6 +76,9 @@ public struct TrfsWatchQueue: ~Copyable {
     return true
   }
 
+  /// Arm the one-shot overrun for events lost before they reached the queue.
+  public mutating func overflow() { overrunPending = true }
+
   /// Drain as many complete packed events as fit in `out`. Remaining bytes are
   /// compacted in place; cost is bounded by the fixed queue storage, never by
   /// event history. An overrun is reported once and takes precedence over any
@@ -152,4 +155,9 @@ public struct TrfsWatch: ~Copyable {
   public mutating func read(into out: UnsafeMutableRawBufferPointer) -> TrfsWatchRead {
     events.read(into: out)
   }
+
+  /// Events for this watch were lost outside the queue (a delivery that
+  /// could not be routed, or a drained batch that never reached the reader):
+  /// the next read reports the overrun and the consumer rescans.
+  public mutating func overflow() { events.overflow() }
 }

@@ -340,6 +340,14 @@ public struct TrfsFileLockTable {
     return .acquired
   }
 
+  /// No owner holds or awaits a range: the table's storage may serve
+  /// another file.
+  public var isEmpty: Bool {
+    guard segmentCount == 0 else { return false }
+    for waiter in waiters where waiter.ticket != 0 { return false }
+    return true
+  }
+
   public func locked(file: UInt64, offset: UInt64, length: UInt64, mode: TrfsFileLockMode) -> Bool {
     guard file != 0, let (start, end) = range(offset, length) else { return false }
     return conflicts(file: file, start: start, end: end, mode: mode.stored)

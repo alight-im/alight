@@ -176,4 +176,31 @@ final class WatchTests: XCTestCase {
       XCTFail("watch failed: \(error)")
     }
   }
+
+  func testEventsLostOutsideTheQueueAreReportedOnceBeforeQueuedEvents() {
+    let backing = storage(256)
+    defer { backing.deallocate() }
+    var watch = TrfsWatch(
+      volume: 1, mount: 1, object: 9, mask: TrfsWatchMask.created,
+      storage: backing.bindMemory(to: UInt8.self))!
+    XCTAssertFalse(watch.readable)
+    let name: [UInt8] = [97]
+    XCTAssertTrue(name.withUnsafeBufferPointer {
+      watch.post(event: TrfsWatchMask.created, node: 4, cookie: 0, name: $0)
+    })
+    watch.overflow()
+    XCTAssertTrue(watch.readable)
+    XCTAssertTrue(watch.overrun)
+    let out = storage(64)
+    defer { out.deallocate() }
+    XCTAssertEqual(watch.read(into: out), .overrun)
+    XCTAssertFalse(watch.overrun)
+    // The report stands for everything before it; later events flow again.
+    XCTAssertEqual(watch.read(into: out), .empty)
+    XCTAssertFalse(watch.readable)
+    XCTAssertTrue(name.withUnsafeBufferPointer {
+      watch.post(event: TrfsWatchMask.created, node: 5, cookie: 0, name: $0)
+    })
+    guard case .bytes = watch.read(into: out) else { return XCTFail("later event lost") }
+  }
 }
