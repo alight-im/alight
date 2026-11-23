@@ -1453,7 +1453,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   row (24 bits) is drawn by `GpuAddressReservations.reserve`
   (`tarwin-gpu/Sources/TarwinGPU/AddressReservation.swift`, GP-048) inside
   the Appendix A.2 reservation; tests
-  `tarwin-gpu/tests/TarwinGPUTests/AddressReservation.swift`. **Gap:** no
+  `tarwin-gpu/tests/TarwinGPUTests/AddressReservation.swift`, and on the
+  three QEMU machines in the guest case `gpu.address-spaces`. **Gap:** no
   kernel composition or driver route calls it yet, so no address space on a
   target sits at a drawn position.
 - §13.2 ("the direct map uses 32 MiB blocks, and 64 GiB blocks where
@@ -2323,7 +2324,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   draws where a process GPU address space sits, one of 2^24 positions in
   `2^46` to `2^47 − 2^36`, and keeps one process's reservations apart;
   `AddressReservationScaleBenchmark.swift` holds reserve and release flat
-  beside 16,384 reservations. Host tests only.
+  beside 16,384 reservations. Host tests, and `gpu.address-spaces` on the
+  three QEMU machines with fixed words in place of a generator.
 - §22.2 system calls: `tarwin-gpu/Sources/TarwinGPU/FenceCalls.swift`
   (GP-047). `FenceCalls` decodes `Fence.wait` and `Fence.signal` in register
   form; `KernelFences` holds the fences in pinned storage and
@@ -2919,10 +2921,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   panic log tail; OB-044, OB-045).
 - §28.4 rule 2 tails: `tarwin-trace/Sources/TarwinTrace/PanicTails.swift`
   (`KernelTraceRings.tail`, `KernelLog.tailBytes`, and the readers
-  `panicTraceTailItem` and `panicLogTailEntry`; OB-047). The panic side
-  reads them through `tarwin-panic/record` (`StoppedMachineSnapshots`,
-  `writePanicRecord`; PN-038, PN-039), on real rings in the live probe and
-  the hosted kernel. **Gap:** the linked kernel does not call it yet.
+  `panicTraceTailItem` and `panicLogTailEntry`; OB-047). **Gap:** the panic
+  entry's snapshot conformer
+  (`tarwin-panic/tests/LivePanicProbe/Probe.swift`, `Snapshots`) supplies its
+  own log bytes and no trace bytes; it does not read these yet.
 - **Gap:** no booted kernel image constructs the observer and maps the ring
   regions into a trace service; the interrupt, page-fault,
   network and fence paths do not call their emit functions yet.
@@ -3239,18 +3241,6 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   that there is no trace tail; that paragraph is out of date with the
   steps above it. The probe remains an aarch64 test composition; the
   gaps of the 2604 re-read stand.
-
-- After 2607 (decision PN-039): what a composition's `publish` and
-  `writeRecord` do with the capture area, the kernel log and the trace
-  rings is one module, `tarwin-panic/record` (`TarwinPanicRecord`:
-  `reportPanicCause`, `writePanicRecord`), instead of code inside each
-  composition. The live probe and the hosted test kernel call it; its own
-  tests (`record/Tests/TarwinPanicRecordTests`) cover the record's
-  contents, full rings and small regions, and `record/check-embedded.sh`
-  compiles it in no-allocation Embedded Swift for the three targets.
-  **Gap:** it is not run through `tarwin-kernel-check` (the `tarwin-trace`
-  functions it calls declare no context), and the linked kernel still
-  defines no `tarwin_panic_platform_*`.
 
 ### §31 LibTessera on Tarwin — Partial
 
