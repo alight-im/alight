@@ -99,9 +99,15 @@ chosen index.
 Boot-clock time: `enter` before the CPU idles, `leave` when it is back,
 `residency` from any CPU for the power service. The tests run the scheduler's
 own governor over the set and measure the idle path on 16 and 4,096 CPUs
-(`swift test --filter IdleStateTests`). No architecture port enters these
-states yet: the conformance guest parks its processors in the architectural
-wait state only.
+(`swift test --filter IdleStateTests`). The conformance guest's
+`power.10000-cycles` enters the suspend state on the QEMU machines (PW-059).
+On this lab's QEMU 6.2 that is PSCI `CPU_SUSPEND` standby on aarch64 and the
+architectural wait on x64 and rv64: the rv64 firmware QEMU 6.2 bundles
+implements SBI 0.2, which has no `hart_suspend`. The SBI entry was run once
+by hand with the same image under OpenSBI 1.4 (`-bios`), where the case
+passed in the retention state; `check-power-guest.sh` does not do that. No
+kernel architecture port enters these states yet, and no state that loses
+context or stops the local timer has been entered anywhere.
 
 ## The Power resource's policy
 

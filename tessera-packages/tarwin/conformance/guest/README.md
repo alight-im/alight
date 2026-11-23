@@ -146,9 +146,16 @@ machines enforces memory tags, so a tagged pointer is never dereferenced and
 the hardware tag fault itself has no case.
 
 `power.10000-cycles` runs `TarwinPower`'s own cycle runner, admission and
-suspend path over a `SuspendPlatform` made of the machine: the other
-processors park in their wait-for-interrupt state and are resumed by an
-inter-processor interrupt, the boot processor idles there, and a cycle counts
+suspend path over a `SuspendPlatform` made of the machine. Every processor
+waits in the state `CPUIdleStateSet.suspendState` names in the machine's idle
+table. The table is what the firmware answers: its retention state where it
+has one (PSCI `CPU_SUSPEND` standby on aarch64; SBI `hart_suspend` on rv64
+when the firmware implements SBI 0.3 or later), the processor's own wait
+otherwise (x64, and rv64 under older firmware such as the OpenSBI of QEMU
+6.2, which implements SBI 0.2). The capture's `idle-states` and
+`suspend-idle-state` lines say which it was. The other processors park there
+and are resumed by an inter-processor interrupt, the boot processor idles
+there with each stay recorded in an `IdleResidencyBook`, and a cycle counts
 only when the machine's wake timer interrupt (the EL2 physical timer through
 the GICv3, the SBI timer, the local APIC timer) ended the idle no earlier than
 the alarm. The capture starts with the runner's `tarwin-power-cycles` record
