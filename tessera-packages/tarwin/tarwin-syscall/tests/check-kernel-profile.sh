@@ -1,7 +1,8 @@
 #!/bin/sh
 # Tarwin section 8.1: hold the system-call layer's kernel modules (TarwinABI,
 # TarwinSyscall, the three provider modules and the kernel-side call context
-# TarwinCallKernel), compiled as the kernel
+# TarwinCallKernel, and TarwinUserCopy, the join to each architecture's
+# unprivileged copy routines), compiled as the kernel
 # compiles them (Embedded Swift for each of the three ISAs), to the kernel
 # profile: TARWIN-K0001 context discipline, TARWIN-K0003 unsafe invariants,
 # the floating-point rule and the recursion bound (decision EX-131).
@@ -96,5 +97,14 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
   held "$target" TarwinSyncCalls "$root/providers/Sources/TarwinSyncCalls"
   held "$target" TarwinKernelCalls "$root/providers/Sources/TarwinKernelCalls"
   held "$target" TarwinCallKernel "$root/providers/Sources/TarwinCallKernel"
+  # The join to the architecture's unprivileged copy routines (section 10.3):
+  # each target compiles the one conformer written for it.
+  case $target in
+    aarch64-*) arch=aarch64 archmodule=TarwinArchAarch64 ;;
+    x86_64-*) arch=x64 archmodule=TarwinArchX64 ;;
+    *) arch=rv64 archmodule=TarwinArchRv64 ;;
+  esac
+  imported "$target" "$archmodule" "$tarwin/tarwin-arch-$arch/Sources/$archmodule"
+  held "$target" TarwinUserCopy "$root/arch-copy/Sources/TarwinUserCopy"
 done
 echo "tarwin-syscall kernel profile holds"

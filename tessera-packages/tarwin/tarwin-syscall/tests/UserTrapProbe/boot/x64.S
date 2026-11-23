@@ -1,7 +1,7 @@
 /* Kernel half of the x64 user-trap probe: long mode with SMEP and SMAP on,
- * one process image mapped for ring 3, the SYSCALL entry, and the user copy
- * accessors with their fault fixup. QEMU's PVH entry starts it in protected
- * mode.
+ * one process image mapped for ring 3, the SYSCALL entry, and the fault path
+ * of the architecture package's user copy routines. QEMU's PVH entry starts
+ * it in protected mode.
  *
  * Address map (identity, 2 MiB pages; everything else is unmapped):
  *   0x000000..0x600000  kernel, supervisor only
@@ -66,7 +66,7 @@ long_entry:
     mov $0x28, %ax
     ltr %ax
 
-    /* Exceptions 0..31: all fatal except a page fault inside an accessor. */
+    /* Exceptions 0..31: all fatal except a page fault inside a copy routine. */
     lea idt(%rip), %rdi
     lea kernel_fault(%rip), %rax
     mov $32, %ecx
@@ -146,47 +146,18 @@ probe_finish:
 5:  hlt
     jmp 5b
 
-/* User copy accessors (Tarwin §10.3): the caller has checked the address
- * against the user range; EFLAGS.AC is set only around the one access.
- * Each returns 0, or 1 through user_access_fixup when the access faulted.
- */
-.balign 16
-user_access_begin:
-.globl probe_user_load8
-probe_user_load8:
-    stac
-    movzbl (%rdi), %eax
-    clac
-    mov %al, (%rsi)
-    xor %eax, %eax
-    ret
-.globl probe_user_store8
-probe_user_store8:
-    stac
-    mov %sil, (%rdi)
-    clac
-    xor %eax, %eax
-    ret
-.globl probe_user_load64
-probe_user_load64:
-    stac
-    mov (%rdi), %rax
-    clac
-    mov %rax, (%rsi)
-    xor %eax, %eax
-    ret
-.globl probe_user_store64
-probe_user_store64:
-    stac
-    mov %rsi, (%rdi)
-    clac
-    xor %eax, %eax
-    ret
-user_access_end:
-user_access_fixup:
-    clac
-    mov $1, %eax
-    ret
+/* The architecture package's entry assembly is linked for its user-copy
+ * routines (Tarwin §10.3). What else it refers to belongs to a whole kernel
+ * and is never reached here. */
+.globl tarwin_kernel_bootstrap
+.globl tarwin_kernel_thread_exit
+.globl tarwin_x64_thread_work
+.globl tarwin_x64_exception_dispatch
+tarwin_kernel_bootstrap:
+tarwin_kernel_thread_exit:
+tarwin_x64_thread_work:
+tarwin_x64_exception_dispatch:
+    jmp kernel_fault
 
 .globl probe_image_base
 .globl probe_range_begin
@@ -234,17 +205,18 @@ kernel_fault:
     mov $1, %esi
     jmp probe_finish
 
-/* Error code at 0(%rsp), the faulting RIP at 8(%rsp). rax is scratch in the
- * leaf accessors, the only code allowed to fault here. */
+/* Error code at 0(%rsp), the faulting RIP at 8(%rsp). A fault in privileged
+ * code is the kernel's own unless that RIP is one of the copy routines' user
+ * accesses; the architecture package's table says which, and where the
+ * routine resumes to report failure. The routines are leaves: the call may
+ * use every register a call may, and the stack is aligned by the CPU's
+ * frame plus the error code. */
 page_fault:
-    mov 8(%rsp), %rax
-    lea user_access_begin(%rip), %rdx
-    cmp %rdx, %rax
-    jb kernel_fault
-    lea user_access_end(%rip), %rdx
-    cmp %rdx, %rax
-    jae kernel_fault
-    lea user_access_fixup(%rip), %rax
+    mov 8(%rsp), %rdi
+    cld
+    call probe_copy_fixup
+    test %rax, %rax
+    jz kernel_fault
     mov %rax, 8(%rsp)
     add $8, %rsp
     iretq

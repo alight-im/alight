@@ -971,7 +971,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-syscall/Sources/TarwinSyscall/{Arm64Trap,X64Trap,Rv64Trap}.swift`;
   status word `Entry.swift:28`; sorted call index
   `tarwin-syscall/Sources/CallIndex/Catalogue.swift:67`.
-- §10.3: `tarwin-syscall/Sources/TarwinSyscall/UserCopy.swift`.
+- §10.3: `tarwin-syscall/Sources/TarwinSyscall/UserCopy.swift`; over the
+  architecture's unprivileged routines,
+  `tarwin-syscall/arch-copy/Sources/TarwinUserCopy/`.
 - §10.4: time page `tarwin-time/Sources/TarwinTime/TimePage.swift:21`.
 - §10.5: ring bounds `tarwin-ipc/Sources/TarwinIPC/Ring.swift:21`; polling
   turn `tarwin-ipc/Sources/TarwinIPCObservers/PortCalls.swift:110`, the
@@ -1133,26 +1135,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and the hosted kernel
   (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Calls.swift:672`).
 - **Gap, §10.3 ("only through copy routines that use unprivileged loads and
-  stores"):** the routines exist twice and are not joined. Each
-  architecture package has fault-recoverable copies (`armCopyFromUser`
-  `tarwin-arch-aarch64/Sources/TarwinArchAarch64/UserCopy.swift:194` over
-  `ldtr`/`sttr`, `x64CopyFromUser`
-  `tarwin-arch-x64/Sources/TarwinArchX64/UserCopy.swift:230` over
-  `stac`/`clac`, `rvCopyFromUser`
-  `tarwin-arch-rv64/Sources/TarwinArchRv64/UserCopy.swift:254` over
-  `sstatus.SUM`); their only callers are their host tests and
-  `tarboot/tests/VHEProbe/Probe.swift`. The system-call layer copies through
-  `UserCopyPrimitive` (`tarwin-syscall/Sources/TarwinSyscall/UserCopy.swift:9`),
-  to which only tests and probes conform: the user-trap probe's
-  `Unprivileged` (`tests/UserTrapProbe/Kernel.swift:37`) wraps accessors of
-  the probe's own assembly, not the architecture packages'. So the
-  architecture routines have never served a system call, and
-  `copyBytesFromUser` is called from one package source
-  (`providers/Sources/TarwinCallKernel/CallContext.swift`). The other call
-  layers reach user memory through boundary protocols of their own
-  (`PortWaitUserOutput`, `ChannelUserInput`, `ChannelUserOutput`,
-  `PowerCallUserMemory`) with no conformer over either routine. The tag
-  check of the same sentence is the §13.11 gap.
+  stores"):** the routines are joined to the system-call layer but no kernel
+  composition uses the join. `ArchUserCopy`
+  (`tarwin-syscall/arch-copy/Sources/TarwinUserCopy/Aarch64.swift`,
+  `X64.swift`, `Rv64.swift`; decision EX-148) conforms to
+  `UserCopyPrimitive` over each architecture package's fault-recoverable
+  copies (`armCopyFromUser` over `ldtr`/`sttr`, `x64CopyFromUser` over
+  `stac`/`clac`, `rvCopyFromUser` over `sstatus.SUM`), and
+  `ArchUserCopyFaults` answers where a fault inside one resumes. The
+  user-trap probe (`tarwin-syscall/tests/UserTrapProbe`) serves its system
+  calls through them on QEMU for the three architectures, faulting copies
+  included. `tessera/build/tarwin-kernel/build-kernel.sh` does not compile
+  `TarwinUserCopy` or `TarwinCallKernel`, and no `CallMachine` conformer
+  exists outside tests and probes. The other call layers reach user memory
+  through boundary protocols of their own (`PortWaitUserOutput`,
+  `ChannelUserInput`, `ChannelUserOutput`, `PowerCallUserMemory`) with no
+  conformer over the routines. The tag check of the same sentence is the
+  §13.11 gap.
 - **Gap, §10.2 rule 4 ("generated ... by the build"):** see above; a stale
   table fails a host suite, not a build.
 - **Gap, §10.4 ("mapped into every process"):** `PublishedClocks`
