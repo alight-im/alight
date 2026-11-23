@@ -4,7 +4,12 @@ import PackageDescription
 let package = Package(
   name: "TarwinSched", platforms: [.macOS(.v26)],
   products: [.library(name: "TarwinSched", targets: ["TarwinSched"])],
-  dependencies: [.package(path: "../tarwin-time")],
+  dependencies: [
+    .package(path: "../tarwin-time"),
+    // Tests only: the accounted interrupt mask is tried under kcore's spin
+    // locks. The scheduler itself does not import kcore.
+    .package(path: "../kcore"),
+  ],
   targets: [
     .target(
       name: "TarwinSched", dependencies: [.product(name: "TarwinTime", package: "tarwin-time")],
@@ -15,5 +20,7 @@ let package = Package(
       // (TS-107).
       swiftSettings: [.strictMemorySafety(), .enableExperimentalFeature("RawLayout")]),
     .testTarget(
-      name: "TarwinSchedTests", dependencies: ["TarwinSched"], path: "tests/TarwinSchedTests"),
+      name: "TarwinSchedTests",
+      dependencies: ["TarwinSched", .product(name: "KCore", package: "kcore")],
+      path: "tests/TarwinSchedTests"),
   ])

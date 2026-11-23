@@ -920,29 +920,36 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   budget runs as `UserInteractive` `Dispatch.swift:33`. §12.6 rule 2:
   `Placement.swift:43`.
 - **Gap, §12.3 rule 3** ("a job's policy can cap the total budget its
-  processes may reserve"): admission takes the cap and the job's use as
-  arguments (`Reservation.swift:177`, `jobUsedPpb`, `jobLimitPpb`), but the
-  kernel's job policy `JobLimits` (`tarwin-object/Sources/TarwinObject/JobTree.swift:3`)
-  has no such field and the job tree keeps no reserved total; the field
-  exists only in `TarwinTaskCore`'s `JobPolicy.realtimeLimitPpb`, which no
-  kernel package imports. No source under `tessera-packages/tarwin/`
-  outside tests and the conformance guest passes a job's values or a
-  process's entitlement to the admission. (The hosted kernel passes the
-  constants `jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true`,
-  `tessera/build/tarwin-hosted/Sources/TarwindKernel/Scheduling.swift:71`,
-  so there neither the cap nor the entitlement is enforced.) The entitlement's
-  two names are one entitlement since TW-025 (§25.4).
+  processes may reserve"): the scheduler's side exists. `JobReservationLedger`
+  (`tarwin-sched/Sources/TarwinSched/JobReservation.swift`, TS-117) keeps
+  each job's cap and its subtree's reserved total at the job tree's index
+  and gives the admission its `jobUsedPpb`/`jobLimitPpb`; its tests drive a
+  real run queue's `reclassifyDeadline` with it. What remains is
+  composition outside the scheduler: the kernel's job policy `JobLimits`
+  (`tarwin-object/Sources/TarwinObject/JobTree.swift:3`) has no cap field
+  (the field exists only in `TarwinTaskCore`'s `JobPolicy.realtimeLimitPpb`),
+  and no source outside tests constructs the ledger or passes a job's
+  values or a process's entitlement to the admission. (The hosted kernel
+  passes the constants `jobUsedPpb: 0, jobLimitPpb: 1_000_000_000,
+  entitled: true`,
+  `tessera/build/tarwin-hosted/Sources/TarwindKernel/Scheduling.swift:71`.)
+  The entitlement's two names are one entitlement since TW-025 (§25.4).
 - **Gap, §12.9** ("Preemption is disabled only while a spinlock is held and
   in per-CPU critical sections, which MUST NOT exceed 20 µs on reference
-  devices; the continuous-integration tracing checks this"): the bound and
-  a monitor exist (`PreemptionBudget.swift:17`, `:46`), but nothing calls
-  them: no lock in `kcore` or `tarwin-sync`, no per-CPU section and no
-  architecture package names `PreemptionCriticalSection` or
-  `PreemptionBudgetMonitor`; the only users are
-  `tarwin-sched/tests/TarwinSchedTests/DomainTests.swift:296` and
-  `conformance/tests/SchedulerConformanceTests/PreemptionBudget.swift`,
-  which feed it invented times. No trace event carries a critical
-  section's length, so no continuous-integration run can check the bound.
+  devices; the continuous-integration tracing checks this"): the
+  scheduler's side exists. `PreemptionAccountedMask`
+  (`tarwin-sched/Sources/TarwinSched/PreemptionBudget.swift`, TS-118) is an
+  interrupt mask that reports every hold of a kcore interrupt-masking spin
+  lock built over it, and every per-CPU section, to the processor's
+  `PreemptionBudgetMonitor`, and hands each closed window to the
+  composition as a `PreemptionWindow`; the package tests run it under
+  kcore's real `InterruptMaskingSpinLock` and
+  `InterruptMaskingTicketSpinLock`. What remains is composition outside
+  the scheduler: no kernel composition instantiates its locks over the
+  accounted mask, and no trace event in `tarwin-trace` carries a
+  `PreemptionWindow`, so no continuous-integration run checks the bound
+  yet. The multiprocessor scheduling probe measures its one scheduler
+  lock with the monitor directly.
 - §12.5: donation in `tarwin-sched` and `tarwin-ipc`. §12.6:
   `FirmwareModel.swift:2`. §12.7: `SchedulerHeart.swift:200`. §12.8:
   `PowerAndBalance.swift:511`; wake-up placement reads the placement board
@@ -1055,8 +1062,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   idle state or a thermal policy through it; `buildCPUCapacityModels`
   (`FirmwareModel.swift:304`) is called by no source outside
   `tarwin-sched` and tests, so no firmware table reaches the model. The two gaps
-  above (§12.3 rule 3, §12.9) stand unchanged: `PreemptionBudgetMonitor`
-  is still named by no source outside `PreemptionBudget.swift`.
+  above (§12.3 rule 3, §12.9) are now composition gaps only (TS-117,
+  TS-118).
 
 ### §13 Virtual memory — Mechanism
 
