@@ -785,6 +785,44 @@ private func reclaim(
 
 // MARK: memory.purge-jetsam
 
+/// The kernel as the memory-pressure thread sees it, kept by the guest.
+private struct PressureGuestMachine: MemoryPressureMachine {
+  var free: UInt64 = 0
+  var freeAfterTermination: UInt64 = 0
+  var reclaimable = 0
+  var deliveries = 0
+  var first: UInt64 = 0
+  var last: UInt64 = 0
+  var lastState = MemoryPressureState.normal
+  var terminated: UInt64 = 0
+  var tickets = ReclamationTickets()
+
+  mutating func freeMemory() -> UInt64 { free }
+  mutating func reclaim() -> ReclaimMechanism? {
+    guard reclaimable > 0 else { return .exhausted }
+    reclaimable &-= 1
+    return .compress
+  }
+  mutating func deliver(_ state: MemoryPressureState, to koid: UInt64) -> Bool {
+    if state != lastState || deliveries == 0 { first = koid }
+    lastState = state
+    last = koid
+    deliveries &+= 1
+    return true
+  }
+  mutating func terminate(_ victim: PressureCandidate) -> Bool {
+    terminated = victim.koid
+    free = freeAfterTermination
+    return true
+  }
+  mutating func reclamationRequests() -> UInt64 { tickets.requested }
+  mutating func answerReclamation(through: UInt64, freed: Bool) {
+    _ = tickets.answer(through: through, freed: freed)
+  }
+  mutating func park() {}
+  mutating func panicMisconfigured() -> Never { fatalError() }
+}
+
 private func purgeAndJetsam(_ checks: inout Observations) {
   let world = MemoryWorld(frames: 8, objectCount: 4, pageCapacity: 2)
   let ran = world.run { memory, _, backing in
@@ -923,6 +961,60 @@ private func purgeAndJetsam(_ checks: inout Observations) {
       && events.event(limitSerial)?.reason == .footprintLimit,
     "a process over its footprint limit is terminated with reason footprint limit")
 
+  // The memory-pressure thread (§13.10 rule 2, §14.5): one step at a time
+  // against this guest's own account of free memory.
+  var machine = PressureGuestMachine()
+  var service = MemoryPressureService(
+    thresholds: MemoryPressureThresholds(warning: 1000, critical: 200, relief: 100)!)
+  machine.free = 5000
+  let calm = service.step(machine: &machine, victims: &victims, events: &events)
+  checks.expect(
+    calm.state == .normal && calm.work == .none && machine.deliveries == 0 && calm.rests,
+    "with memory free the pressure thread signals nothing, reclaims nothing and rests")
+
+  machine.free = 900
+  machine.reclaimable = 1
+  let warned = service.step(machine: &machine, victims: &victims, events: &events)
+  checks.expect(
+    warned.state == .warning && machine.deliveries == 3 && machine.first == 12
+      && machine.last == 11 && machine.lastState == .warning,
+    "a warning level is signalled to every process, lowest band first")
+  checks.expect(
+    warned.work == .reclaimed(.compress) && victims.liveCount() == 3,
+    "under pressure the thread reclaims before it terminates anything")
+
+  // An allocation that failed waits; the step that frees memory wakes it.
+  let ticket = machine.tickets.request(since: machine.tickets.mark())
+  machine.reclaimable = 1
+  let served = service.step(machine: &machine, victims: &victims, events: &events)
+  checks.expect(
+    served.freed && machine.tickets.outcome(ticket) == .freed && machine.deliveries == 3,
+    "a waiting allocation is answered once the thread freed memory, with no new signal")
+
+  machine.free = 150
+  machine.reclaimable = 0
+  machine.freeAfterTermination = 5000
+  let before = events.count()
+  let killed = service.step(machine: &machine, victims: &victims, events: &events)
+  var threadSerial: UInt64 = 0
+  if case .terminated(let koid, let recorded) = killed.work, koid == 12 { threadSerial = recorded }
+  checks.expect(
+    killed.state == .critical && machine.lastState == .critical && machine.deliveries == 6,
+    "the critical level is signalled in turn")
+  checks.expect(
+    threadSerial != 0 && machine.terminated == 12 && events.count() == before &+ 1
+      && events.event(threadSerial)?.reason == .memoryPressure,
+    "with reclamation exhausted at the critical level the thread terminates one process")
+  let relieved = service.step(machine: &machine, victims: &victims, events: &events)
+  checks.expect(
+    relieved.state == .normal && machine.lastState == .normal && relieved.work == .none
+      && victims.liveCount() == 2,
+    "once memory is free again the thread signals normal and terminates no one else")
+  let released = events.acknowledge(through: threadSerial)
+  checks.expect(
+    released == before &+ 1 && events.count() == 0 && events.event(threadSerial) == nil,
+    "acknowledged jetsam events give their slots back")
+
   // With only system-critical memory left, critical pressure is a panic.
   var removed = 0
   while victims.removeVictim() != nil { removed &+= 1 }
@@ -930,7 +1022,7 @@ private func purgeAndJetsam(_ checks: inout Observations) {
     freeMemory: 50, criticalThreshold: 100, victims: &victims, events: &events
   ) { _ in true }
   checks.expect(
-    removed == 3 && empty == .panicMisconfigured,
+    removed == 2 && empty == .panicMisconfigured,
     "critical pressure with no terminable process is the misconfiguration panic")
 }
 
