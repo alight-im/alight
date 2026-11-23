@@ -2075,14 +2075,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `TarwinSecurity/CodeImage.swift:72`. They agree on bits 0 to 9, and
   `tarwin-security/tests/EntitlementParityTests` holds them together:
   each governed name, translated from a signed note, passes the object
-  layer's check for its own authority and no other. (3) **Gap against
-  TW-032** (2524): `tessera.driver` is "granted only to images of profile
-  `system` or `driver`", but `kernelEntitlementPermitted`
+  layer's check for its own authority and no other. (3) TW-032 (2524),
+  `tessera.driver` "granted only to images of profile `system` or
+  `driver`", is implemented since SE-055: `kernelEntitlementPermitted`
   (`tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift:382`)
-  restricts `.networkRaw` alone, so an `app`-profile image whose signed
-  note names `tessera.driver` is admitted with bit 8 set (SE-054 leaves it
-  to the signer's policy, written before the specification named the
-  entitlement).
+  refuses whole a signed note that names it in an image of another
+  profile, and `LoaderExecutionAdmission` refuses the image (tests
+  `testDriverEntitlementIsReadOnlyFromSystemAndDriverImages`,
+  `testDriverClaimAdmitsOnlySystemAndDriverImages`).
 - §25.5: installation kind, developer mode and debug image in the
   attestation statement
   `tarwin-security/Sources/TarwinSecurityService/Attestation.swift:36`,
@@ -2985,8 +2985,7 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    entitlement bit 8) gates `Memory.create(Contiguous)` and
    `Memory.setCachePolicy`; 16-libtessera.md requires it for both and lists
    it as "system only", and §25.4 had no row for it. The row is added, for
-   images of profile `system` or `driver`; the remaining implementation
-   gap is in §25.
+   images of profile `system` or `driver`, and SE-055 implements it (§25).
 8. x64 I/O ports. §19.2 lists what a `DeviceSlot` gives (MMIO ranges,
    interrupts, IOMMU domain, configuration access, power, reset, firmware
    calls) and DeviceKit.md's driver interface has the same resources; none
