@@ -353,7 +353,8 @@ reassembly in the owner's ring and run words, NET-039), `IpReassembly`
 record per datagram with unit bitmaps, NET-040), `Neighbors`
 (`LinkAddress`, `NeighborLink` writing ARP and neighbor-discovery frames,
 and `NeighborCache`: keyed index, deadline heap and stale list in the
-owner's words, NET-041).
+owner's words, NET-041), `RssIngress` (`RssLanes`: per-lane frame records
+taken round-robin through a bitmap of the lanes holding frames, NET-042).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
