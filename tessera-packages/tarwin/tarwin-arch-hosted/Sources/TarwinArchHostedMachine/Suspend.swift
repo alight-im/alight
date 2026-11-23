@@ -136,13 +136,15 @@ extension HostedMachine {
       resetState.loadSeqCst() == 0
     {
       let alarm = cpu.wakeAlarm.loadAcquire()
+      if alarm != .max, counter() >= alarm { break }
+      rest(cpu)
       if alarm != .max {
-        if counter() >= alarm { break }
         if manual { cpu.monitor.wait() } else { cpu.monitor.wait(untilHostNanos: alarm) }
       } else {
         cpu.monitor.wait()
       }
     }
+    endRest(cpu)
     cpu.wakeKicked = false
     cpu.monitor.unlock()
     deliver(on: cpu)
@@ -305,6 +307,7 @@ extension HostedMachine {
       return
     }
     cpu.parked = true
+    powerStateChanged(of: cpu)
     _ = suspend.parkedCount.wrappingAddAcquire(1)
     let calls = cpu.calls
     cpu.calls.removeAll(keepingCapacity: true)
@@ -327,6 +330,7 @@ extension HostedMachine {
     // Left for a stop: the CPU is no longer parked, it halts.
     cpu.parkWanted = false
     cpu.parked = false
+    powerStateChanged(of: cpu)
     _ = suspend.parkedCount.wrappingSubAcqRel(1)
     // Invalidations sent while parked skipped this CPU.
     cpu.tlb.flushAll()

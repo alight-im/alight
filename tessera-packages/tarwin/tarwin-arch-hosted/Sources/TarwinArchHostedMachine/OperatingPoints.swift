@@ -97,6 +97,15 @@ final class HostedClusterState: @unchecked Sendable {
   var stamp: UInt64
   var ticks: [UInt64]
   var changes: UInt64 = 0
+  /// Which of the cluster's CPUs draw power, one bit per CPU from
+  /// `cpus.lowerBound`, and how many (see `Thermal.swift`).
+  var drawingBits: [UInt64]
+  var drawing = 0
+  /// The energy the cluster has used up to `stamp`, in femtojoules
+  /// (microwatts times counter ticks).
+  var femtojoules: UInt128 = 0
+  /// The cluster's power as each thermal zone sensing it feels it.
+  var lags: [HostedPowerLag] = []
 
   init(_ description: HostedClusterDescription, now: UInt64) {
     cpus = description.cpus
@@ -107,6 +116,7 @@ final class HostedClusterState: @unchecked Sendable {
     ceiling = description.points.count - 1
     stamp = now
     ticks = [UInt64](repeating: 0, count: description.points.count)
+    drawingBits = [UInt64](repeating: 0, count: (description.cpus.count + 63) / 64)
   }
 
   var delivered: Int { min(current, ceiling) }
@@ -117,18 +127,24 @@ final class HostedClusterState: @unchecked Sendable {
   func settle(_ now: UInt64) {
     if effectiveAt <= now {
       let before = delivered
-      if effectiveAt > stamp {
-        ticks[before] &+= effectiveAt - stamp
-        stamp = effectiveAt
-      }
+      if effectiveAt > stamp { charge(upTo: effectiveAt) }
       current = target
       effectiveAt = .max
-      if delivered != before { changes &+= 1 }
+      if delivered != before {
+        changes &+= 1
+        powerChanged()
+      }
     }
-    if now > stamp {
-      ticks[delivered] &+= now - stamp
-      stamp = now
-    }
+    if now > stamp { charge(upTo: now) }
+  }
+
+  /// Charges the time from `stamp` to `time`, which is later, to the point
+  /// the cluster runs at and to its energy.
+  private func charge(upTo time: UInt64) {
+    let elapsed = time - stamp
+    ticks[delivered] &+= elapsed
+    femtojoules &+= UInt128(elapsed) * UInt128(powerMicrowatts)
+    stamp = time
   }
 
   /// The index of the point at exactly `hz`, by binary search.
@@ -212,6 +228,7 @@ extension HostedMachine {
     state.clusterOfCPU = owner
     state.limitLine = limitLine ?? -1
     state.installed.storeSeqCst(1)
+    countDrawingCPUs()
     return true
   }
 
@@ -304,7 +321,10 @@ extension HostedMachine {
     state.limitHz = hz
     state.ceiling = hz.map { state.highestPoint(notAbove: $0) } ?? state.points.count - 1
     let changed = state.delivered != before
-    if changed { state.changes &+= 1 }
+    if changed {
+      state.changes &+= 1
+      state.powerChanged()
+    }
     state.monitor.unlock()
     if changed, frequency.limitLine >= 0 { raiseLine(frequency.limitLine) }
     return true

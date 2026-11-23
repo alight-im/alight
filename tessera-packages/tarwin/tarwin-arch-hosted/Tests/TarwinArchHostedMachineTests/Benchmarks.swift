@@ -698,6 +698,52 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("operating-point residency read", small: small.2, large: large.2)
   }
 
+  /// Sections 26.4 and 26.5. A sensor read works out its own zone from
+  /// its own clusters, the meter is a stored sum, and a CPU that starts or
+  /// stops drawing power touches its own cluster: neither the number of
+  /// CPUs and clusters nor the other zones may show. A frequency change
+  /// tells the zones that sense the cluster, measured here with as many
+  /// as a machine can have.
+  func testHeatAndEnergyDoNotGrowWithMachineSizeOrZones() throws {
+    func measure(cpus: Int, zones: Int) throws -> (Double, Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      let points = try (1...2).map {
+        try XCTUnwrap(HostedOperatingPoint(hz: UInt64($0) * 1_000, capacity: UInt32($0), powerMicrowatts: UInt32($0) * 1_000_000))
+      }
+      XCTAssertTrue(machine.installClusters(
+        (0..<cpus).map { HostedClusterDescription(cpus: $0..<($0 + 1), points: points) }))
+      let cluster = cpus - 1
+      XCTAssertTrue(machine.installThermalZones((0..<zones).map { _ in
+        HostedThermalZoneDescription(
+          ambientMillidegrees: 30_000,
+          sources: [HostedHeatSource(cluster: cluster, millidegreesPerWatt: 10_000)],
+          timeConstant: 1_000_000, shutdownMillidegrees: 1_000_000)
+      }))
+      var round: UInt64 = 0
+      let power = nanosPerOperation(50_000) { _ = machine.run(cpu: cluster) {} }
+      return try XCTUnwrap(machine.run(cpu: cluster) {
+        let sensor = nanosPerOperation(100_000) {
+          _ = machine.temperature(zone: zones - 1)
+        }
+        let meter = nanosPerOperation(100_000) {
+          _ = machine.clusterEnergyMicrojoules(cluster)
+          _ = machine.clusterPower(cluster)
+        }
+        let request = nanosPerOperation(100_000) {
+          round &+= 1
+          _ = machine.requestFrequency(cluster: cluster, hz: (round % 2 + 1) * 1_000)
+        }
+        return (sensor, meter, request, power)
+      })
+    }
+    let small = try measure(cpus: 1, zones: 1)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount, zones: HostedMachine.maximumThermalZoneCount)
+    assertFlat("thermal sensor read", small: small.0, large: large.0)
+    assertFlat("energy meter read", small: small.1, large: large.1)
+    assertFlat("frequency change felt by every zone", small: small.2, large: large.2)
+    assertFlat("CPU starts and stops drawing power", small: small.3, large: large.3)
+  }
+
   /// Sections 13.11 and 14.3. A tag check reads the tags of the granules
   /// the access touches: neither how much memory is tagged, how many
   /// tagged regions the machine has, nor how many pages are mapped may show.
