@@ -215,6 +215,7 @@ public final class HostedMachine: @unchecked Sendable {
   let speculationConfig = HostedSpeculationConfig()
   let suspend = HostedSuspendState()
   let protected = HostedProtectedState()
+  let deviceMemory = HostedDeviceMemoryState()
   /// What outlives this machine's reset: the reserved memory and the reset
   /// indication the next boot reads.
   public let resetDomain: HostedResetDomain
