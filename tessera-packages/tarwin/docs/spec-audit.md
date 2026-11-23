@@ -4998,6 +4998,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   Gap: outside the conformance guest's aarch64 case no architecture port or
   VM hook consults the decision yet, and tvmm does not yet expose the
   paravirtual doorbell page to a guest.
+- §22.3 over the native call context (GP-052):
+  `tarwin-gpu/gpu-kernel/Sources/TarwinGPUKernel/KernelDoorbellContext.swift`
+  (`KernelGpuDoorbellContext`, the context of `DoorbellGrantCall` for
+  `MmioRange.grantDoorbell`) and `KernelDoorbellSpace.swift` (the grant
+  records). "Only pages the driver designates": the page must be one
+  `DoorbellCallMachine.doorbellBacking` reports, else AccessDenied. "The
+  range is one page": a whole register page inside the range's aperture,
+  else InvalidArgument. "Records the grant so it is revoked with the
+  driver's slot": `revoke(group:)`, called from `GroupTeardown.revokeMaps`,
+  unmaps every grant of the group and holds the teardown until each is
+  unmapped. Verified by
+  `gpu-kernel/Tests/TarwinGPUKernelTests/DoorbellSpaceTests.swift` over the
+  real task, handle and device tables (slot close, surprise removal, an
+  unmapping that is not finished, a second lease, a handle in another
+  process, client withdrawal) and `DoorbellSpaceBenchmarkTests.swift` (flat
+  beside 4,000 grants on 4,000 slots); `check-embedded.sh` compiles it
+  without allocation for the three targets. Gap: no kernel image registers
+  the provider or implements `DoorbellCallMachine`; the mapping and
+  unmapping of the page and the designation exist only in the host tests'
+  machine.
 
 - Re-read clause by clause at 2707. Who calls what: outside its own
   tests, `TarwinGPU` is imported by the conformance guest

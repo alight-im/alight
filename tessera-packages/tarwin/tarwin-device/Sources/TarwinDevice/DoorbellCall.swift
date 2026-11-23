@@ -5,8 +5,10 @@ func doorbellError(_ code: UInt32) -> CallResult {
   CallResult(status: syscallStatus(code, 5))
 }
 
+/// The three arguments of a grant: the caller's names of the register range
+/// and of the client process, and the page's byte offset in the range.
 public struct DoorbellGrantQuery {
-  let range: UInt64, target: UInt64, offset: UInt64
+  public let range: UInt64, target: UInt64, offset: UInt64
 }
 
 public protocol DoorbellCallContext {

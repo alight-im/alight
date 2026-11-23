@@ -2,6 +2,8 @@
 // cannot import: the fence space is tested over the real device space.
 import Foundation
 import TarwinDevice
+import TarwinGPU
+import TarwinGPUKernel
 
 /// The hardware behind the registry of a test: configuration registers,
 /// power and reset controls, the isolation of a group and its teardown.
@@ -25,6 +27,19 @@ final class Board: @unchecked Sendable {
   var teardown: [String] = []
   /// A step named here ("dma-7") does not finish.
   var stuck: Set<String> = []
+  /// The pages the enumeration designated as doorbells, and what stands
+  /// behind each.
+  var doorbellPages: [DoorbellPageKey: DoorbellBacking] = [:]
+  /// What the client translation of this machine enforces.
+  var doorbellTranslation = DoorbellTranslationFacts.nativeStageOne
+  /// The doorbell mappings that exist in address spaces, and how each is
+  /// kept write-only.
+  var doorbellMaps: [KernelDoorbellMapping] = []
+  var doorbellEnforcements: [DoorbellEnforcement] = []
+  /// What the address space answers the next mappings instead of mapping.
+  var doorbellMapRefusal: DoorbellMapOutcome? = nil
+  /// While set, an unmapping has not reached every CPU yet.
+  var doorbellUnmapsPending = false
 
   func note<R>(_ body: (Board) -> R) -> R {
     lock.lock()
@@ -114,11 +129,20 @@ struct BoardTeardown: GroupTeardown {
   mutating func reset(group: UInt64) -> Bool { board.step("reset-\(group)") }
 }
 
+/// A page of a device's register aperture.
+struct DoorbellPageKey: Hashable {
+  let identity: UInt64
+  let aperture: Int
+  let offset: UInt64
+}
+
 /// One PCI function with its own IOMMU group (`group` nil: none), reporting
 /// D0 and D3hot.
-func function(_ id: UInt16, group: UInt64?, powerStates: UInt8 = 0b1001) -> HardwareDevice {
+func function(
+  _ id: UInt16, group: UInt64?, powerStates: UInt8 = 0b1001, mmio: [MmioAperture] = []
+) -> HardwareDevice {
   HardwareDevice(
     location: .pci(segment: 0, requester: id), parent: nil,
     stable: StableDeviceID(high: 1, low: UInt64(id)), identity: UInt64(id), deviceClass: 0,
-    group: group, mmio: [], wiredInterrupts: 1, powerStates: powerStates, wakeCapable: false)
+    group: group, mmio: mmio, wiredInterrupts: 1, powerStates: powerStates, wakeCapable: false)
 }

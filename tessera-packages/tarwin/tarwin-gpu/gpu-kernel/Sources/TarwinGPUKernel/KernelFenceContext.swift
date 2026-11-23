@@ -131,32 +131,6 @@ public struct KernelGpuFenceContext<M: FenceCallMachine> {
     unsafe KernelFenceMachine(space: space, machine: calls.machine, calls: calls)
   }
 
-  /// Resolve `name` in the caller's table, its type before its rights
-  /// (Tarwin §9.3.2), and run `body` on the object with a reference held.
-  // Invariant: The header handed to `body` is the pinned one of the lookup.
-  private mutating func resolve(
-    _ name: UInt64, kind: UInt32, need: UInt64, _ body: (UnsafePointer<ObjectHeader>) -> CallResult
-  ) -> CallResult {
-    let typed = unsafe calls.withObject(named: name, need: 0) { unsafe $0.pointee.kind == kind }
-    switch typed {
-    case .invalidHandle: return failure(2)
-    case .wrongType, .value(false): return failure(3)
-    case .accessDenied: return failure(4)
-    case .value(true): break
-    }
-    let made = unsafe calls.withObject(named: name, need: need) { object -> CallResult in
-      // The name may have been closed and reused between the two lookups.
-      guard unsafe object.pointee.kind == kind else { return failure(3) }
-      return unsafe body(object)
-    }
-    switch made {
-    case .invalidHandle: return failure(2)
-    case .wrongType: return failure(3)
-    case .accessDenied: return failure(4)
-    case .value(let result): return result
-    }
-  }
-
   /// Make a fence for the driver that holds a device slot (Tarwin §22.2;
   /// DeviceKit's `Fence.create(initial)`) and install its handle in the
   /// caller's table. `slot` names the caller's `DeviceSlot` with `MANAGE`;
@@ -183,7 +157,7 @@ public struct KernelGpuFenceContext<M: FenceCallMachine> {
     unsafe space.pointee.reclaim(machine: machine)
 
     var owner = -1
-    let admitted = unsafe resolve(slot, kind: TarwinKind.deviceSlot, need: TarwinRights.manage) {
+    let admitted = unsafe calls.resolve(slot, kind: TarwinKind.deviceSlot, need: TarwinRights.manage) {
       header in
       guard let index = unsafe space.pointee.owner(of: header),
         let lease = unsafe space.pointee.devices.pointee.withSlot(
@@ -199,7 +173,7 @@ public struct KernelGpuFenceContext<M: FenceCallMachine> {
     guard admitted.status == 0 else { return admitted }
 
     var header: UnsafePointer<ObjectHeader>? = nil
-    let made = unsafe resolve(
+    let made = unsafe calls.resolve(
       memory, kind: TarwinKind.memory, need: TarwinRights.read | TarwinRights.write
     ) { object in
       let word: UnsafeMutablePointer<Atomic<UInt64>>
