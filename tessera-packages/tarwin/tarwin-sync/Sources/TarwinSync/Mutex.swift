@@ -69,7 +69,7 @@ public struct KernelMutex: ~Copyable {
   private let ownerBasePrecedence = Atomic<UInt32>(0)
   private let inheritedContext = Atomic<UInt64>(0)
   private let inheritedPrecedence = Atomic<UInt32>(0)
-  private let gate = KernelSpinLock()
+  private let gate = KernelSpinLock(class: .mutexState)
   private let waiters: PinnedSlab<MutexWaiter>
   private let queue: PinnedCell<MutexQueueState>
 

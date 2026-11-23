@@ -9,7 +9,7 @@ public struct EventSlot: ~Copyable {
   // Handed to the epoch reclaimer when the last end is destroyed.
   fileprivate var node = EpochRetired()
   // Serializes publication, signalling and endpoint closure of the record.
-  fileprivate let lock = KernelSpinLock()
+  fileprivate let lock = KernelSpinLock(class: .callEventSlot)
   // Headers of this slot that have not been destroyed yet.
   fileprivate let liveEnds = Atomic<UInt32>(0)
   // Under the space's gate: the free chain, then the koid index chains.
@@ -73,13 +73,13 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
   private let headers: PinnedSlab<ObjectHeader>
   private let records: PinnedSlab<EventEndpoints>
   private let index: PinnedSlab<Int>
-  private let gate = KernelSpinLock()
+  private let gate = KernelSpinLock(class: .callObjectGate)
   private let freeHead = Atomic<Int>(-1)
   private let liveEvents = Atomic<Int>(0)
 
   private let pins: PinnedSlab<WaitPin>
   private let pinIndex: PinnedSlab<Int>
-  private let pinGate = KernelSpinLock()
+  private let pinGate = KernelSpinLock(class: .callWaitPins)
 
   /// All storage is the caller's, pinned for the life of the space and
   /// reached only through it. `eventSlots`, `eventHeaders` (two per slot),

@@ -7,7 +7,17 @@ public struct AddressBucket: ~Copyable {
   public init() {}
 
   @_semantics("tarwin.context.any")
-  fileprivate borrowing func acquire() {
+  fileprivate borrowing func acquire(second: Bool = false) {
+    #if TARWIN_LOCK_ORDER
+      // Two buckets nest only in `requeue`, lower index first, which orders
+      // them inside the class; the class is validated against the others
+      // when the first is taken.
+      if second {
+        LockOrderDebug.hold(LockClass.waitBucket.raw)
+      } else {
+        LockOrderDebug.acquire(LockClass.waitBucket.raw)
+      }
+    #endif
     while true {
       if !locked.load(ordering: .relaxed),
         locked.compareExchange(expected: false, desired: true, ordering: .acquiring).exchanged
@@ -17,7 +27,12 @@ public struct AddressBucket: ~Copyable {
     }
   }
   @_semantics("tarwin.context.any")
-  fileprivate borrowing func release() { locked.store(false, ordering: .releasing) }
+  fileprivate borrowing func release() {
+    locked.store(false, ordering: .releasing)
+    #if TARWIN_LOCK_ORDER
+      LockOrderDebug.release(LockClass.waitBucket.raw)
+    #endif
+  }
 }
 
 /// One slot owned by the scheduler for each thread. Its number stays valid
@@ -386,7 +401,7 @@ public struct AddressQueue: ~Copyable {
     let lo = min(a, b)
     let hi = max(a, b)
     buckets[lo].acquire()
-    if hi != lo { buckets[hi].acquire() }
+    if hi != lo { buckets[hi].acquire(second: true) }
     defer {
       if hi != lo { buckets[hi].release() }
       buckets[lo].release()

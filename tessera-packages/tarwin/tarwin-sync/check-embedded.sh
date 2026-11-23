@@ -33,4 +33,18 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     compile_one TarwinSync "$root/Sources/TarwinSync" "$target" "$stage"
     compile_one TarwinSyncObjects "$root/Sources/TarwinSyncObjects" "$target" "$stage"
     echo "$target: TarwinSync objects compile in no-allocation Embedded Swift"
+    # The debug image's locks (section 15.1): the same sources with
+    # lock-order validation compiled in.
+    mkdir "$stage/order"
+    nice -n 10 "$compiler" -target "$target" \
+        -enable-experimental-feature Embedded \
+        -enable-experimental-feature Extern \
+        -enable-experimental-feature Volatile \
+        -enable-experimental-feature RawLayout \
+        -enable-builtin-module \
+        -no-allocations -wmo -Osize -parse-as-library -D TARWIN_LOCK_ORDER \
+        -module-name TarwinSync -I "$stage" \
+        -emit-module -emit-module-path "$stage/order/TarwinSync.swiftmodule" \
+        -emit-object -o "$stage/order/TarwinSync.o" "$root"/Sources/TarwinSync/*.swift
+    echo "$target: TarwinSync compiles with lock-order validation"
 done
