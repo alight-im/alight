@@ -24,7 +24,7 @@ private enum MessageCaptureState: UInt8 {
 /// `nextRetiring` hands it out again and `finishRetiring` frees it; nothing
 /// is dropped unowned.
 public struct MessageCaptureTable: ~Copyable {
-  private let records: UnsafeMutableBufferPointer<MessageCaptureRecord>
+  private let records: RecordTable<MessageCaptureRecord>
   private var freeHead = -1
   private var retiringHead = -1
   /// Captures that hold an object: published, or released and not yet
@@ -32,12 +32,16 @@ public struct MessageCaptureTable: ~Copyable {
   public private(set) var held = 0
 
   /// `storage` is pinned for the table's life and is rewritten here.
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init?(storage: UnsafeMutableBufferPointer<MessageCaptureRecord>) {
     guard !storage.isEmpty, storage.count < Int(UInt32.max) else { return nil }
-    records = storage
+    records = unsafe RecordTable(storage)
     for slot in storage.indices.reversed() {
-      storage[slot] = MessageCaptureRecord()
-      storage[slot].next = freeHead
+      unsafe storage[slot] = MessageCaptureRecord()
+      unsafe storage[slot].next = freeHead
       freeHead = slot
     }
   }

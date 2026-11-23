@@ -70,25 +70,29 @@ public struct SharedVirtualAddressingIndex {
 /// on the same device. Device requests carry the hardware tuple, not this
 /// handle; the handle is only the owner's unbind capability.
 public struct SharedVirtualAddressingTable: ~Copyable {
-  private let bindings: UnsafeMutableBufferPointer<SharedVirtualBinding>
-  private let index: UnsafeMutablePointer<SharedVirtualAddressingIndex>
+  private let bindings: RecordTable<SharedVirtualBinding>
+  private let index: RecordCell<SharedVirtualAddressingIndex>
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init(
     bindings: UnsafeMutableBufferPointer<SharedVirtualBinding>,
     index: UnsafeMutablePointer<SharedVirtualAddressingIndex>
   ) {
     for i in bindings.indices {
-      let generation = bindings[i].generation
-      bindings[i] = SharedVirtualBinding()
-      bindings[i].generation = generation
-      bindings[i].tupleBucketHead = -1
-      bindings[i].processBucketHead = -1
-      bindings[i].freeNext = i + 1 == bindings.count ? -1 : i + 1
+      let generation = unsafe bindings[i].generation
+      unsafe bindings[i] = SharedVirtualBinding()
+      unsafe bindings[i].generation = generation
+      unsafe bindings[i].tupleBucketHead = -1
+      unsafe bindings[i].processBucketHead = -1
+      unsafe bindings[i].freeNext = i + 1 == bindings.count ? -1 : i + 1
     }
-    index.pointee.freeHead = bindings.isEmpty ? -1 : 0
-    index.pointee.activeCount = 0
-    self.bindings = bindings
-    self.index = index
+    unsafe index.pointee.freeHead = bindings.isEmpty ? -1 : 0
+    unsafe index.pointee.activeCount = 0
+    self.bindings = unsafe RecordTable(bindings)
+    self.index = unsafe RecordCell(index)
   }
 
   /// SplitMix-style finalizer. Kernel-controlled device, process and PASID
@@ -173,12 +177,19 @@ public struct SharedVirtualAddressingTable: ~Copyable {
   }
 
   private func index(
-    device: UInt64, pasid: UInt32, probes: UnsafeMutablePointer<Int>? = nil
+    device: UInt64, pasid: UInt32
+  ) -> Int? {
+    var probes = 0
+    return index(device: device, pasid: pasid, probes: &probes)
+  }
+
+  private func index(
+    device: UInt64, pasid: UInt32, probes: inout Int
   ) -> Int? {
     guard !bindings.isEmpty else { return nil }
     var slot = bindings[tupleBucket(device: device, pasid: pasid)].tupleBucketHead
     while slot >= 0 {
-      probes?.pointee += 1
+      probes += 1
       if bindings[slot].active && bindings[slot].device == device && bindings[slot].pasid == pasid {
         return slot
       }
@@ -188,12 +199,19 @@ public struct SharedVirtualAddressingTable: ~Copyable {
   }
 
   private func processIndex(
-    device: UInt64, process: UInt64, probes: UnsafeMutablePointer<Int>? = nil
+    device: UInt64, process: UInt64
+  ) -> Int? {
+    var probes = 0
+    return processIndex(device: device, process: process, probes: &probes)
+  }
+
+  private func processIndex(
+    device: UInt64, process: UInt64, probes: inout Int
   ) -> Int? {
     guard !bindings.isEmpty else { return nil }
     var slot = bindings[processBucket(device: device, process: process)].processBucketHead
     while slot >= 0 {
-      probes?.pointee += 1
+      probes += 1
       if bindings[slot].active && bindings[slot].device == device && bindings[slot].process == process {
         return slot
       }
@@ -217,8 +235,7 @@ public struct SharedVirtualAddressingTable: ~Copyable {
   }
 
   public borrowing func bind(device: UInt64, pasid: UInt32, process: UInt64)
-    -> SharedVirtualBindingHandle?
-  {
+    -> SharedVirtualBindingHandle? {
     // PASID zero is the no-PASID traffic name on supported interconnects and
     // is never a process binding. Lookup and duplicate checks use exact-match
     // chains rather than scanning the fixed binding table.
@@ -276,6 +293,11 @@ public struct SharedVirtualAddressingTable: ~Copyable {
   /// are to the CPU. The result is exactly the translation permission the
   /// device context may publish; an unbind-able or unresolvable request is an
   /// exception and never publishes a translation to unbacked memory.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public borrowing func serviceFault(
     _ request: DevicePageRequest,
     userSpace: borrowing UserAddressSpace,
@@ -294,7 +316,7 @@ public struct SharedVirtualAddressingTable: ~Copyable {
     guard let slot = index(device: request.device, pasid: request.pasid),
       bindings[slot].process == request.process
     else { return .exception }
-    return userSpace.resolveFault(
+    return unsafe userSpace.resolveFault(
       space: space, address: request.address, write: request.write, execute: request.execute,
       frameScratch: frameScratch, compressedPool: &pool,
       ledger: &ledger, key: key, swapInput: swapInput,
