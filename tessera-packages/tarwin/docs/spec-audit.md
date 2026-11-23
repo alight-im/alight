@@ -685,6 +685,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `PortRingAsyncCallBackend` or `PortRingBackend` outside
   `tarwin-ipc/tests/TarwinIPCTests/RingExecutionTests.swift`, so no I/O
   call of another package is submitted through a ring yet.
+  The writing half exists: `libtessera/Sources/LibTesseraNative/Submissions.swift`
+  (`SubmissionRing`, LT-019, LT-020) writes waits, timers, channel
+  operations and asynchronous calls, and
+  `libtessera/Tests/LibTesseraNativeTests/SubmissionRingTests.swift` has
+  `PortSubmissions` and `CorePortRingWork` take them from the same memory.
 - On a target: `tarwin-syscall/tests/UserTrapProbe/run.sh` enters an
   unprivileged process under QEMU on aarch64, x64 and rv64; its system
   calls reach the trap decoders, `dispatchCall`, `UserCopy` and five
@@ -1463,8 +1468,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-ipc/Sources/TarwinIPCChannels/BlockingChannelCall.swift`, which
   composes `ActiveServiceCalls.submitTracked`, `QueuedServiceWaits` and the
   reply's two ways back (IP-056). Gap: no kernel composition implements
-  `BlockingChannelCallCaller` yet, and LibTessera has no wrapper for the
-  blocking form; host tests and the conformance guest are the only callers.
+  `BlockingChannelCallCaller` yet; host tests and the conformance guest are
+  the only callers. LibTessera's wrapper is the `channelCall` overload
+  without a port and `channelRequest` on top of it
+  (`libtessera/Sources/LibTesseraNative/Channels.swift`, LT-021), run
+  against `BlockingChannelCalls` in
+  `libtessera/Tests/LibTesseraNativeTests/BlockingCallTests.swift`.
 - §16.5: `tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift:32`; the
   guest's `ipc.cancel` and `ipc.peer-death` cases run it on QEMU machines.
   Since 2525 `tarwin-ipc/tests/TarwinIPCTests/ChannelCallTableModelTests.swift`
