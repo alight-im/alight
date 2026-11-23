@@ -128,9 +128,23 @@ The same notification wakes a receiver parked on another CPU for a queued
 request. A kernel calls `expire` from its timer while `nextDeadline(on:)`
 is due.
 
+`KernelServiceContext` runs the three system calls over that space:
+blocking `Channel.call`, `Service.receive` and `Service.reply`. A kernel
+with synchronous calls gives this one context to the channel and handle
+providers too, so that an end closed by any call tears down what is bound
+to it. Each thread slot has a message area of 128 bytes and 4 handle names
+in `KernelServiceAreas`; a direct delivery lands there and the thread
+copies it out when it runs. A system call holds only its own process's
+handle table, so a message without handles switches directly and one with
+handles goes through the channel. The kernel supplies `ServiceCallMachine`:
+the thread's identity, `onCPU` (run a step on the caller's CPU, switch,
+come back when the thread runs again), the scheduler's propagation lock
+and the service notification.
+
 ```sh
 cd kernel
 nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.ServiceSpaceTests'
+nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.ServiceContext'
 ```
 
 `ServiceSpaceBenchmarkTests` measures a round trip (receive, call, reply)

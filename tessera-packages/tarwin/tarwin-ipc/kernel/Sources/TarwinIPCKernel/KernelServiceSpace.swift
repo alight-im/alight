@@ -302,8 +302,10 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
   /// `server`: take the next queued request, or park the thread as a
   /// receiver of the end's service, minted on the first receive. `bytes`,
   /// `names` and `size` stay pinned while the thread is parked; a direct
-  /// call delivers into their first 128 bytes and 4 names. `table` is the
-  /// receiving process's.
+  /// call delivers into their first 128 bytes and 4 names, or into the
+  /// thread's message area `areaBytes` and `areaNames` when given (pinned as
+  /// long), never more than `bytes` and `names` have room for. `table` is
+  /// the receiving process's.
   // Invariant: `tables` is the pinned storage the initializer was promised;
   // `endpoint` is referenced by the caller and `pair` is its pair.
   @_semantics("tarwin.context.any")
@@ -311,6 +313,8 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
     endpoint: UnsafePointer<ObjectHeader>, pair: inout ChannelPair, server: UInt64,
     bytes: UnsafeMutableRawBufferPointer, names: UnsafeMutableBufferPointer<UInt64>,
     size: UnsafeMutablePointer<ChannelSize>, table: inout HandleTable,
+    areaBytes: UnsafeMutableRawBufferPointer? = nil,
+    areaNames: UnsafeMutableBufferPointer<UInt64>? = nil,
     cpu: inout CPU, on index: UInt32, now: UInt64,
     graph: inout WaitPropagation, baseClass: (UInt64) -> UInt8?,
     apply: (UInt64, UInt8) -> Bool, notify: (UnsafePointer<ObjectHeader>) -> Void
@@ -339,7 +343,8 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
       }
     }
     let area = unsafe ServiceArea(
-      bytes: .init(rebasing: bytes.prefix(128)), names: .init(rebasing: names.prefix(4)),
+      bytes: .init(rebasing: (areaBytes ?? bytes).prefix(min(128, bytes.count))),
+      names: .init(rebasing: (areaNames ?? names).prefix(min(4, names.count))),
       size: size, table: table)
     if unsafe locals[Int(index)].waiters.receive(
       service: service, pair: pair, into: area, cpu: &cpu, now: now,
@@ -370,15 +375,38 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
   /// lending it the caller's scheduling context, or queue the request and
   /// record the blocked caller. `sender` is the caller's table; `receiver`
   /// the table of the process whose threads receive on the other end. Pass
-  /// `direct` false when that table could not be locked: the request then
-  /// takes the channel path. `output` stays pinned until the call ends.
+  /// `direct` false to make the request take the channel path. `output`
+  /// stays pinned until the call ends.
+  // Invariant: `receiver` is exclusively the caller's for the call.
+  @_semantics("tarwin.context.any")
+  public func startCall(
+    pair: inout ChannelPair, from end: ChannelEnd, caller: UInt64, deadline: UInt64,
+    message: ServiceMessage, output: BlockingCallOutput,
+    sender: inout HandleTable, receiver: inout HandleTable, direct: Bool = true,
+    cpu: inout CPU, on index: UInt32, now: UInt64,
+    invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
+    notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> KernelServiceStart {
+    withUnsafeMutablePointer(to: &receiver) {
+      unsafe startCall(
+        pair: &pair, from: end, caller: caller, deadline: deadline, message: message,
+        output: output, sender: &sender, peer: $0, direct: direct, cpu: &cpu, on: index,
+        now: now, invalidate: invalidate, retire: retire, notify: notify)
+    }
+  }
+
+  /// `startCall` with the receiving process's table as `peer`, write-locked
+  /// and distinct from `sender`, or nil when its lock is not held (IP-065).
+  /// Without it a request that carries no handle still switches to a
+  /// receiver of another process parked on this CPU; a request with handles,
+  /// or to a receiver of the caller's own process, takes the channel path.
   // Invariant: `tables` is the pinned storage the initializer was promised;
   // the pair keeps both of its headers mapped while its lock is held.
   @_semantics("tarwin.context.any")
   public func startCall(
     pair: inout ChannelPair, from end: ChannelEnd, caller: UInt64, deadline: UInt64,
     message: ServiceMessage, output: BlockingCallOutput,
-    sender: inout HandleTable, receiver: inout HandleTable, direct: Bool = true,
+    sender: inout HandleTable, peer: UnsafeMutablePointer<HandleTable>?, direct: Bool = true,
     cpu: inout CPU, on index: UInt32, now: UInt64,
     invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
     notify: (UnsafePointer<ObjectHeader>) -> Void
@@ -400,7 +428,7 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
       cpu: &cpu, on: index, waiters: &locals[Int(index)].waiters,
       active: &locals[Int(index)].active, parking: &tables.pointee.parking,
       queued: &tables.pointee.queued, message: message, output: output,
-      sender: &sender, receiver: &receiver, invalidate: invalidate, retire: retire,
+      sender: &sender, peer: peer, invalidate: invalidate, retire: retire,
       notify: notify, direct: switchable)
     switch start {
     case .switched:
@@ -476,9 +504,11 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
   /// Service.reply to `transaction` from the service end `endpoint`. A call
   /// served on this CPU's donated context is answered into the caller's
   /// buffers and the CPU switches back to the caller; `receiver` is the
-  /// caller's table (`directCaller`), nil when it could not be locked or is
-  /// the sender's own, and the reply then fails `.wouldBlock` for such a
-  /// call. Any other call is answered through the channel.
+  /// caller's table (`directCaller`), nil when its lock is not held: a reply
+  /// with handles to such a call then goes through the caller's end of the
+  /// channel, where the caller installs them itself (IP-065), and fails
+  /// `.wouldBlock` when that end is full. Any other call is answered through
+  /// the channel.
   // Invariant: As for `receive`. `receiver`, when given, is a locked table
   // distinct from `sender`.
   @_semantics("tarwin.context.any")
@@ -498,10 +528,9 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
         endpoint: endpoint.pointee.koid, pair: pair, end: end)
     else { return .notFound }
     if locals[Int(index)].active.contains(service: service, transaction: transaction) {
-      guard let receiver = unsafe receiver else { return .wouldBlock }
       let result = unsafe locals[Int(index)].active.reply(
         service: service, transaction: transaction, channel: &pair, now: now, cpu: &cpu,
-        message: message, sender: &sender, receiver: &receiver.pointee,
+        message: message, sender: &sender, peer: receiver,
         invalidate: invalidate, retire: retire, notify: notify)
       switch result {
       case .replied:

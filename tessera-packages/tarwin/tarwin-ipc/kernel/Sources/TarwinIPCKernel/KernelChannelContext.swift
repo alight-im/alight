@@ -27,6 +27,10 @@ private func failure(_ code: UInt32) -> CallResult { CallResult(status: syscallS
 /// on another path (a process's exit, another object's destruction) calls
 /// `settle` when that path has dropped its locks.
 ///
+/// A kernel with synchronous calls composes these providers over
+/// `KernelServiceContext` instead, whose settling also tears down the
+/// services bound to a closed channel (Tarwin §16.4, §16.5).
+///
 /// The kernel's `CallMachine` routes a channel to the space: `destroy` to
 /// `KernelChannelSpace.destroy` and `lastHandleClosed` to
 /// `KernelChannelSpace.lastHandleClosed`.
@@ -40,6 +44,9 @@ public struct KernelChannelContext<M: CallMachine, Transfers: ChannelPageTransfe
   /// The most pending closes one call carries out before it returns; what is
   /// left is the next call's or the timer tick's.
   public let settleLimit: Int
+  /// False inside a `KernelServiceContext`, which settles for it: a close
+  /// there also tears down the services bound to the channel.
+  let settles: Bool
 
   /// `channels` is pinned kernel storage that outlives the call, built over
   /// the object space `calls` uses.
@@ -53,6 +60,21 @@ public struct KernelChannelContext<M: CallMachine, Transfers: ChannelPageTransfe
     unsafe self.channels = channels
     self.transfers = transfers
     self.settleLimit = settleLimit
+    settles = true
+  }
+
+  /// The channel context a service context forwards to; it never settles.
+  // Invariant: As for the public initializer.
+  @_semantics("tarwin.context.any")
+  init(
+    unsettled calls: KernelCallContext<M>, channels: UnsafePointer<KernelChannelSpace>,
+    transfers: Transfers
+  ) {
+    self.calls = calls
+    unsafe self.channels = channels
+    self.transfers = transfers
+    settleLimit = 0
+    settles = false
   }
 
   /// Where the references a channel operation releases go, for the providers
@@ -68,7 +90,7 @@ public struct KernelChannelContext<M: CallMachine, Transfers: ChannelPageTransfe
   @discardableResult
   public mutating func settle() -> Int {
     // Invariant: `channels` is the pinned space the initializer was promised.
-    guard unsafe channels.pointee.pendingCount != 0 else { return 0 }
+    guard settles, unsafe channels.pointee.pendingCount != 0 else { return 0 }
     var lifecycle = retirement()
     return settle(&lifecycle)
   }
@@ -78,7 +100,7 @@ public struct KernelChannelContext<M: CallMachine, Transfers: ChannelPageTransfe
   // whose lock is held.
   @_semantics("tarwin.context.any")
   private mutating func settle(_ lifecycle: inout KernelRetirement<M>) -> Int {
-    guard unsafe channels.pointee.pendingCount != 0 else { return 0 }
+    guard settles, unsafe channels.pointee.pendingCount != 0 else { return 0 }
     let objects = unsafe calls.space
     let machine = calls.machine
     return unsafe channels.pointee.settle(
