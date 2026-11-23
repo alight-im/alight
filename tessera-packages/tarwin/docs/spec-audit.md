@@ -1283,8 +1283,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   does not implement `drawPlacementEntropy`, and the bare-metal kernel has
   no `MemoryCallContext` conformer; against the hosted kernel LibTessera's
   default `hint` 0 and `Thread.spawn` still fail.
-  Images have their own draw (`ImagePlacementSpace`, Appendix A); the GPU
-  row (24 bits) has no draw in `tarwin-gpu/Sources`.
+  Images have their own draw (`ImagePlacementSpace`, Appendix A). The GPU
+  row (24 bits) is drawn by `GpuAddressReservations.reserve`
+  (`tarwin-gpu/Sources/TarwinGPU/AddressReservation.swift`, GP-048) inside
+  the Appendix A.2 reservation; tests
+  `tarwin-gpu/tests/TarwinGPUTests/AddressReservation.swift`. **Gap:** no
+  kernel composition or driver route calls it yet, so no address space on a
+  target sits at a drawn position.
 - §13.2 ("the direct map uses 32 MiB blocks, and 64 GiB blocks where
   FEAT_LPA2 is in use"): `kernelDirectMapBlockLength(.aarch64)` is 32 MiB
   and 64 GiB only with `aarch64LPA2`, and `validKernelDirectMapBlocks`
@@ -2058,6 +2063,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`Recovery.swift`), counter access, capture and debugging rules
   (`Observability.swift`, GP-042), shared virtual addressing admission
   and retirement order (`SharedVirtual.swift`, GP-043).
+- §22.1 with §13.9 and Appendix A.2: `AddressReservation.swift` (GP-048)
+  draws where a process GPU address space sits, one of 2^24 positions in
+  `2^46` to `2^47 − 2^36`, and keeps one process's reservations apart;
+  `AddressReservationScaleBenchmark.swift` holds reserve and release flat
+  beside 16,384 reservations. Host tests only.
 - §22.2 system calls: `tarwin-gpu/Sources/TarwinGPU/FenceCalls.swift`
   (GP-047). `FenceCalls` decodes `Fence.wait` and `Fence.signal` in register
   form; `KernelFences` holds the fences in pinned storage and
