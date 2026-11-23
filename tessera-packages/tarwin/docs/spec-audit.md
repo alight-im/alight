@@ -1069,8 +1069,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   admission against the cluster ledger. It reports the longest
   interrupts-masked window under the scheduler lock through
   `PreemptionBudgetMonitor` in instruction-counted time, which is not a
-  §12.9 measurement. Gap: the probes run kernel threads only, and the
-  multiprocessor one runs on aarch64 only. §12.10:
+  §12.9 measurement.
+  `tarwin-sched/tests/Rv64SMPSchedulingProbe/run.sh` runs the same
+  scenario on four rv64 harts (TS-119), started by the architecture's
+  hart-start client and each on its own supervisor timer; the reschedule
+  interrupt there is the supervisor software interrupt, not the
+  interrupt-file message the kernel sends, which the installed emulator
+  cannot deliver. Gap: the probes run kernel threads only, the
+  multiprocessor one has no x64 run, and its rv64 run does not exercise
+  the kernel's own interprocessor interrupt. §12.10:
   `LazyExtendedVector.swift:3`.
 - §25.8 core scheduling: sibling run queues share
   `tarwin-sched/Sources/TarwinSched/CoreIsolation.swift:22` and apply
