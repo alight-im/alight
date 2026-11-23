@@ -244,7 +244,9 @@ public struct SubmissionRing: ~Copyable {
     _ endpoint: Handle, buffers: UnsafeBufferPointer<Buffer>,
     flags: SendFlags = SendFlags(rawValue: 0), key: UInt64
   ) throws(TesseraError) -> Bool {
-    guard !buffers.isEmpty else { throw TesseraError(.invalidArgument) }
+    guard !buffers.isEmpty, flags.admits(first: buffers[0]) else {
+      throw TesseraError(.invalidArgument)
+    }
     return try submit(
       call: TarwinCall.endpointSend, key: key, endpoint.raw, address(buffers.baseAddress),
       UInt64(buffers.count), UInt64(flags.rawValue))
@@ -276,7 +278,9 @@ public struct SubmissionRing: ~Copyable {
     _ endpoint: Handle, messages: UnsafeMutableBufferPointer<Datagram>,
     flags: SendFlags = SendFlags(rawValue: 0), key: UInt64
   ) throws(TesseraError) -> Bool {
-    guard !messages.isEmpty else { throw TesseraError(.invalidArgument) }
+    guard !messages.isEmpty, flags.admits(each: UnsafeBufferPointer(messages)) else {
+      throw TesseraError(.invalidArgument)
+    }
     return try submit(
       call: TarwinCall.endpointSendMany, key: key, endpoint.raw, address(messages.baseAddress),
       UInt64(messages.count), UInt64(flags.rawValue))

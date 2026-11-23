@@ -3296,9 +3296,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     bit 2 gives its transmit time in the first buffer of the message
     (`EndpointCalls.swift` `takeTransmitTime`; `DatagramSend.swift`
     `DatagramSource`), and `NetPump.sendDatagram` and `scheduleDatagram`
-    schedule the flow's pacer from it. **Gap:** LibTessera's `SendFlags`
-    does not name the bit, so no library caller can set it yet: see open
-    question 16.
+    schedule the flow's pacer from it. LibTessera names the bit and the
+    value (`SendFlags.transmitTime`, `TransmitTime`,
+    `libtessera/Sources/LibTesseraNative/Network.swift`, LT-024); the
+    interface document still does not: see open question 16. **Gap:** the
+    entry check in front of the network stack still refuses the bit:
+    `TarwinKernelCalls.EndpointIoCalls` admits only send flags 0 to 3
+    (`tarwin-syscall/providers/Sources/TarwinKernelCalls/EndpointIoCalls.swift:105`,
+    `flags & ~3 == 0`), so in a kernel composed with that provider a timed
+    send is an invalid argument before `tarwin-net` sees it. LibTessera's
+    tests show the words of a timed send behind an entry that admits the
+    flag (`libtessera/Tests/LibTesseraNativeTests/Support.swift`
+    `SendGate`).
   - §21.5 ("fair queuing per flow") against the workspace rule that no
     operation scans: each dispatch walks every flow slot of the queue to
     pick the packet with the least finish time
@@ -5655,7 +5664,8 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    buffers, an address and flags (`:1612`), and no endpoint option names
    a transmit time. `tarwin-net` takes it without changing any record
    (decision NET-047): send flag bit 2, with the time as the first,
-   eight-byte buffer of the message. Not changed in the specification:
+   eight-byte buffer of the message; `libtessera` names both (LT-024).
+   Not changed in the specification:
    naming that bit in `SendFlags`, or choosing another carrier (a wider
    `Datagram` record or a control buffer), belongs to the LibTessera
    interface, which section 31 only refers to.
