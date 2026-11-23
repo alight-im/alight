@@ -331,6 +331,26 @@ final class Host: @unchecked Sendable {
     func terminated(process: UnsafeMutablePointer<ProcessCallState>) {
       XCTFail("a channel call terminated a process")
     }
+    func prepareThread(
+      _ thread: UnsafePointer<ObjectHeader>, launch: ThreadLaunch,
+      of process: UnsafeMutablePointer<ProcessCallState>
+    ) -> ThreadPreparation {
+      XCTFail("a channel call created a thread")
+      return .outOfMemory
+    }
+    func discardThread(_ thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
+      XCTFail("a channel call discarded a thread")
+    }
+    func started(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
+      XCTFail("a channel call started a thread")
+    }
+    func apply(
+      _ policy: ThreadPolicy, toThread thread: UInt64,
+      of process: UnsafeMutablePointer<ProcessCallState>
+    ) -> ThreadApplyResult {
+      XCTFail("a channel call changed a thread's scheduling")
+      return .unsupported
+    }
   }
 }
 

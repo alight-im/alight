@@ -909,7 +909,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-object/Sources/TarwinObject/ProcessExecution.swift:33`
   (`ThreadLaunch.minimumGuardBytes`), checked by
   `tarwin-syscall/providers/Sources/TarwinObjectCalls/ThreadCreationCalls.swift:79`
-  (whose `ThreadCreationContext` has no conformer outside tests). Rule 2's
+  (whose `ThreadCreationContext` is met by `KernelTaskContext` since EX-139,
+  `tarwin-syscall/providers/Sources/TarwinCallKernel/ThreadSpace.swift`; the
+  proof of the mapping and guard is `CallMachine.prepareThread`, which no
+  linked kernel implements yet). Rule 2's
   shadow stack of one eighth, at least 16 KiB:
   `tarwin-arch-x64/Sources/TarwinArchX64/Security.swift:115`,
   `tarwin-arch-rv64/Sources/TarwinArchRv64/Security.swift:57`,
@@ -940,11 +943,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `CurrentProcessContext`, `CurrentThreadContext` and `ThreadExitContext`
   (`providers/Tests/TarwinCallKernelTests/TaskTests.swift`,
   `TaskBenchmarks.swift`). The address space is handed to
-  `CallMachine.terminated(process:)` on the same path. Still a **Gap:**
-  `ThreadCreationContext`,
-  `ThreadManagementContext` and `ObjectWaitAsyncContext` have no native
-  conformer, and no linked kernel conforms to `CallMachine`'s `kick`,
-  `stop`, `exitCurrentThread` and `terminated`. The hosted kernel
+  `CallMachine.terminated(process:)` on the same path. Since EX-139
+  `KernelTaskContext` also meets `ThreadCreationContext` and
+  `ThreadManagementContext` over `KernelThreadSpace`
+  (`TarwinCallKernel/ThreadSpace.swift`, tests in
+  `providers/Tests/TarwinCallKernelTests/ThreadTests.swift`). Still a
+  **Gap:** `ObjectWaitAsyncContext` has no native conformer, and no linked
+  kernel conforms to `CallMachine`'s `kick`, `stop`, `exitCurrentThread`,
+  `terminated`, `prepareThread`, `discardThread`, `started` and `apply`. The hosted kernel
   implements `ExitingProcessContext` too
   (`tessera/build/tarwin-hosted/Sources/TarwindKernel/ProcessLifecycle.swift:280`).
   Two probes implement it for one process: `tarwin-syscall/tests/ExecutionProbe/Probe.swift:89`

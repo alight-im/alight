@@ -78,7 +78,8 @@ public protocol CallMachine {
   /// `thread` of `process` must not run user code again: take it off its CPU
   /// and, once nothing uses its stacks, call `KernelTaskSpace.threadStopped`
   /// (Tarwin §11.5). Runs under the process's lock and the job-tree lock; it
-  /// only queues that work.
+  /// only queues that work. A thread killed and then caught by its process's
+  /// exit is named twice: the second request changes nothing.
   @_semantics("tarwin.context.any")
   func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>)
   /// The calling thread asked to exit with `code`: it does not return to user
@@ -91,4 +92,37 @@ public protocol CallMachine {
   /// package queues the teardown, this must not sleep.
   @_semantics("tarwin.context.any")
   func terminated(process: UnsafeMutablePointer<ProcessCallState>)
+
+  /// `Thread.create` (Tarwin §11.3): prove that the stack of `launch` is a
+  /// writable mapping of `process` with an inaccessible guard of at least
+  /// `ThreadLaunch.minimumGuardBytes` below it and that its thread control
+  /// block is mapped data, then give the thread its user shadow stack
+  /// (`launch.shadowBytes`, with guard pages), its kernel stack and its
+  /// first machine context, with the thread pointer set to the block. The
+  /// thread is known to nothing else yet and is not runnable. No lock of the
+  /// call layer is held; this may sleep. Whatever it made for a thread it
+  /// refuses is released before it returns.
+  func prepareThread(
+    _ thread: UnsafePointer<ObjectHeader>, launch: ThreadLaunch,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> ThreadPreparation
+  /// A prepared thread was not admitted to its process: release what
+  /// `prepareThread` made for it. No lock of the call layer is held.
+  func discardThread(_ thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>)
+  /// `Thread.start` made `thread` runnable: the scheduler enqueues it, and
+  /// it takes `KernelTaskSpace.gate` before its first instruction. Runs
+  /// under the process's lock and the job-tree lock; it only queues.
+  @_semantics("tarwin.context.any")
+  func started(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>)
+  /// Run `thread` under `policy` from now on (Tarwin §12.1, §12.3). The call
+  /// layer has checked the job's QoS ceiling and the realtime entitlement;
+  /// the scheduler admits a deadline reservation or refuses it, and refuses
+  /// the realtime class for a thread that holds no reservation, with
+  /// `unsupported`. Runs under the process's lock and the job-tree lock: it
+  /// takes only the scheduler's own locks and does not sleep.
+  @_semantics("tarwin.context.any")
+  func apply(
+    _ policy: ThreadPolicy, toThread thread: UInt64,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> ThreadApplyResult
 }

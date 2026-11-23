@@ -32,6 +32,17 @@ final class Host: @unchecked Sendable {
   private(set) var stops: [(thread: UInt64, process: UInt64)] = []
   private(set) var exits: [Int64] = []
   private(set) var releasedMaps: [UInt64] = []
+  /// The writable user mappings a thread's stack and control block may lie
+  /// in; everything else is inaccessible.
+  var writable: [Range<UInt64>] = [0x6000_0000..<0x6001_0000, 0x7400_0000..<0x7800_0000]
+  /// The kernel has no memory left for a thread's stacks.
+  var stacksExhausted = false
+  private(set) var prepared: [(thread: UInt64, shadow: UInt64)] = []
+  private(set) var discarded: [UInt64] = []
+  private(set) var started: [UInt64] = []
+  private(set) var policies: [(thread: UInt64, policy: ThreadPolicy)] = []
+  private var reservations: Set<UInt64> = []
+  let threadSpace: UnsafeMutablePointer<KernelThreadSpace>
   private var storage: [UnsafeMutableRawPointer] = []
 
   private func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
@@ -47,8 +58,9 @@ final class Host: @unchecked Sendable {
 
   init(
     events: Int, threads: Int = 8, cpus: Int = 8, userWords: Int = 512, jobs: Int = 16,
-    processes: Int = 16, rootLimits: JobLimits = Host.wide
+    processes: Int = 16, rootLimits: JobLimits = Host.wide, threadObjects: Int = 16
   ) {
+    threadSpace = .allocate(capacity: 1)
     threadCount = threads
     ends = Array(repeating: nil, count: threads)
     blockedTickets = Array(repeating: nil, count: threads)
@@ -92,6 +104,12 @@ final class Host: @unchecked Sendable {
         processStates: slab(ProcessCallState.self, processes * 2),
         processOfMember: slab(Int.self, processes))!)
     space.pointee.bind(tasks: tasks)
+    threadSpace.initialize(
+      to: KernelThreadSpace(
+        space: UnsafePointer(space), threadSlots: slab(ThreadPoolSlot.self, threadObjects),
+        threadHeaders: slab(ObjectHeader.self, threadObjects),
+        threadRecords: slab(ThreadExecution.self, threadObjects))!)
+    tasks.pointee.bind(threads: threadSpace)
   }
 
   deinit {
@@ -101,13 +119,14 @@ final class Host: @unchecked Sendable {
 
   /// A process in `job` (the root when nil), as a kernel's launch path makes it.
   func process(
-    handles: Int, in job: UnsafePointer<ObjectHeader>? = nil, threads: Int = 4
+    handles: Int, in job: UnsafePointer<ObjectHeader>? = nil, threads: Int = 4,
+    entitlements: UInt64 = 0
   ) -> UnsafeMutablePointer<ProcessCallState> {
     let slots = slab(ThreadSlot.self, threads)
     slots.initialize(repeating: ThreadSlot())
     return tasks.pointee.createProcess(
       in: job ?? tasks.pointee.rootJob, threads: slots, cells: slab(HandleCell.self, handles),
-      salt: 5, machine: machine(0))!
+      salt: 5, executableEntitlements: entitlements, machine: machine(0))!
   }
 
   /// A thread admitted to `process` and started; returns its koid.
@@ -168,6 +187,45 @@ final class Host: @unchecked Sendable {
     condition.lock()
     defer { condition.unlock() }
     return releasedMaps
+  }
+
+  func threadEvents() -> (
+    prepared: [(thread: UInt64, shadow: UInt64)], discarded: [UInt64], started: [UInt64],
+    policies: [(thread: UInt64, policy: ThreadPolicy)]
+  ) {
+    condition.lock()
+    defer { condition.unlock() }
+    return (prepared, discarded, started, policies)
+  }
+
+  fileprivate func prepare(_ thread: UInt64, _ launch: ThreadLaunch) -> ThreadPreparation {
+    condition.lock()
+    defer { condition.unlock() }
+    let stack = launch.stackBase..<launch.stackBase + launch.stackSize
+    let guardStart = launch.stackBase - min(launch.stackBase, ThreadLaunch.minimumGuardBytes)
+    guard writable.contains(where: { $0.contains(stack.lowerBound) && $0.upperBound >= stack.upperBound }),
+      launch.stackBase >= ThreadLaunch.minimumGuardBytes,
+      !writable.contains(where: { $0.overlaps(guardStart..<launch.stackBase) }),
+      writable.contains(where: { $0.contains(launch.threadControlBlock) })
+    else { return .invalidArgument }
+    guard !stacksExhausted else { return .outOfMemory }
+    prepared.append((thread, launch.shadowBytes))
+    return .ready
+  }
+
+  fileprivate func apply(_ policy: ThreadPolicy, _ thread: UInt64) -> ThreadApplyResult {
+    condition.lock()
+    defer { condition.unlock() }
+    switch policy {
+    case .qos(5): guard reservations.contains(thread) else { return .unsupported }
+    case .qos: break
+    case .realtime(let period, let computation, let constraint):
+      // The scheduler's admission: a reservation that cannot be met.
+      guard computation <= constraint, constraint <= period else { return .denied }
+      reservations.insert(thread)
+    }
+    policies.append((thread, policy))
+    return .ok
   }
 
   func taskEvents() -> (kicked: [UInt64], stops: [(thread: UInt64, process: UInt64)], exits: [Int64]) {
@@ -325,6 +383,20 @@ final class Host: @unchecked Sendable {
       let map = process.pointee.initialMap ?? 0
       host.record { $0.releasedMaps.append(map) }
     }
+    func prepareThread(
+      _ thread: UnsafePointer<ObjectHeader>, launch: ThreadLaunch,
+      of process: UnsafeMutablePointer<ProcessCallState>
+    ) -> ThreadPreparation { host.prepare(thread.pointee.koid, launch) }
+    func discardThread(_ thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
+      host.record { $0.discarded.append(thread) }
+    }
+    func started(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
+      host.record { $0.started.append(thread) }
+    }
+    func apply(
+      _ policy: ThreadPolicy, toThread thread: UInt64,
+      of process: UnsafeMutablePointer<ProcessCallState>
+    ) -> ThreadApplyResult { host.apply(policy, thread) }
   }
 }
 
