@@ -1678,7 +1678,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   built tree). Gap: nothing calls `bind`, because no DeviceKit manager
   package exists; `TarwinFirmware`'s device-tree inventory refuses the
   trees QEMU generates for the Arm and RISC-V `virt` boards, so those two
-  parity tests skip until it accepts them (not this area's). DeviceKit's match forms
+  parity tests skip until it accepts them (not this area's). Hot-plug on
+  ACPI machines is followed from firmware's own `Notify`
+  (`drivers/platform/Sources/PlatformDevices/ACPIChanges.swift`,
+  `ACPIPlatform`, decision PD-034): a device or bus check re-enumerates the
+  notified subtree and reports arrivals, removals and changed descriptions;
+  eject requests and `_EJ0` are carried through
+  (`tests/PlatformDevicesTests/HotPlugTests.swift`). The interpreter loads
+  tables at run time, reads data table regions and bank fields, and agrees
+  with ACPICA's `acpiexec` on the tested methods
+  (`tests/PlatformDevicesTests/FirmwareTableTests.swift`). Gap: nothing
+  delivers general-purpose events or applies the reported changes to the
+  kernel registry, because the registry's ACPI event path is
+  `tarwin-device`'s and no manager exists. DeviceKit's match forms
   compare a whole property, so a manifest entry cannot match one string of
   a multi-string `dt.compatible`; the drivers' `probe` accepts such nodes
   but the manager would never offer them (`tarwin-device`'s

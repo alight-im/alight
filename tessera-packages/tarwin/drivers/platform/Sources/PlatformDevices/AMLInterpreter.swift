@@ -46,6 +46,13 @@ public final class AMLNamespace {
   /// native recursion and are bounded so hostile nesting cannot exhaust the
   /// stack.
   var nesting = 0
+  /// Tables `DataTableRegion` opened.
+  var dataTables: [[UInt8]] = []
+  var notifications: [AMLNotification] = []
+  var notificationsLost = false
+  /// Devices whose `_INI` has run and has not been followed by an absence.
+  var initialized: Set<String> = []
+  var systemBusInitialized = false
 
   public init(host: any AMLHost = AMLIsolatedHost()) {
     self.host = host
@@ -62,26 +69,58 @@ public final class AMLNamespace {
   /// Loads a DSDT or SSDT (the whole table, header included). Objects defined
   /// before a failure stay in the namespace.
   public func load(table: [UInt8]) -> Result<Void, AMLError> {
-    guard table.count >= 36, tables.count < AMLLimits.tables else {
-      return .failure(.notADefinitionBlock)
-    }
-    let length = Int(amlInteger(table[4..<8]))
-    let signature = Array(table[0..<4])
-    guard length >= 36, length <= table.count,
-      signature == Array("DSDT".utf8) || signature == Array("SSDT".utf8),
-      table[0..<length].reduce(UInt8(0), &+) == 0
-    else { return .failure(.notADefinitionBlock) }
-    tables.append(Array(table[0..<length]))
-    tableIntegerBytes.append(table[8] >= 2 ? 8 : 4)
     steps = 0
-    let frame = newFrame(table: tables.count - 1, isMethod: false, scope: "\\", depth: 0)
-    var code = AMLCode(table: tables.count - 1, at: 36, end: length)
     do throws(AMLError) {
-      try run(&code, frame)
+      try loadBlock(table, scope: "\\", depth: 0, anySignature: false)
       return .success(())
     } catch {
       return .failure(error)
     }
+  }
+
+  /// Checks a definition block and executes it with `scope` as its root.
+  private func loadBlock(_ table: [UInt8], scope: String, depth: Int, anySignature: Bool)
+    throws(AMLError)
+  {
+    guard table.count >= 36, tables.count < AMLLimits.tables else { throw .notADefinitionBlock }
+    let length = Int(amlInteger(table[4..<8]))
+    let signature = Array(table[0..<4])
+    guard length >= 36, length <= table.count,
+      anySignature || signature == Array("DSDT".utf8) || signature == Array("SSDT".utf8),
+      table[0..<length].reduce(UInt8(0), &+) == 0
+    else { throw .notADefinitionBlock }
+    tables.append(Array(table[0..<length]))
+    tableIntegerBytes.append(table[8] >= 2 ? 8 : 4)
+    let frame = newFrame(table: tables.count - 1, isMethod: false, scope: scope, depth: depth)
+    var code = AMLCode(table: tables.count - 1, at: 36, end: length)
+    try run(&code, frame)
+  }
+
+  /// A definition block loaded by firmware itself (`Load`, `LoadTable`),
+  /// charged to the evaluation that asked for it. Whether it loaded.
+  private func loadNested(_ table: [UInt8], scope: String, _ frame: AMLFrame) throws(AMLError)
+    -> Bool
+  {
+    guard frame.depth < AMLLimits.callDepth else { throw .limit }
+    do throws(AMLError) {
+      try loadBlock(table, scope: scope, depth: frame.depth + 1, anySignature: true)
+      return true
+    } catch {
+      // Running out of budget ends the evaluation; a table that is broken
+      // or fails part way is reported to the firmware that loaded it.
+      if error == .limit { throw error }
+      return false
+    }
+  }
+
+  /// The notifications firmware issued since they were last taken, oldest
+  /// first, and whether more arrived than could be held.
+  public func takeNotifications() -> (notifications: [AMLNotification], lost: Bool) {
+    defer {
+      notifications = []
+      notificationsLost = false
+    }
+    return (notifications, notificationsLost)
   }
 
   /// Evaluates the object at an absolute path (`\_SB_.PCI0._STA`): a method
@@ -117,7 +156,7 @@ public final class AMLNamespace {
     case .thermalZone: return .thermalZone
     case .mutex: return .mutex
     case .event: return .event
-    case .region: return .region
+    case .region, .dataRegion: return .region
     case .field: return .field
     case .bufferField: return .bufferField
     case .alias: return nil
@@ -266,6 +305,31 @@ public final class AMLNamespace {
     default: name.segments = [try segment(&code)]
     }
     return name
+  }
+
+  /// A name written as text (`\\_SB_.PCI0`, `^ABCD`), as `DerefOf` and
+  /// `LoadTable` take one.
+  private func parseName(_ characters: [UInt8]) -> AMLName? {
+    var parsed = AMLName()
+    var rest = characters[...]
+    if rest.first == 0x5c {
+      parsed.rooted = true
+      rest = rest.dropFirst()
+    }
+    while rest.first == 0x5e {
+      parsed.ups += 1
+      rest = rest.dropFirst()
+    }
+    guard !rest.isEmpty else { return parsed }
+    for part in rest.split(separator: 0x2e, omittingEmptySubsequences: false) {
+      guard (1...4).contains(part.count), Self.leads(part[part.startIndex]),
+        part.allSatisfy({ Self.leads($0) || ($0 >= 0x30 && $0 <= 0x39) })
+      else { return nil }
+      // A short segment is written without its trailing underscores.
+      let padded = Array(part) + [UInt8](repeating: 0x5f, count: 4 - part.count)
+      parsed.segments.append(String(decoding: padded, as: UTF8.self))
+    }
+    return parsed
   }
 
   private func text(_ name: AMLName) -> String {
@@ -465,20 +529,46 @@ public final class AMLNamespace {
 
   // MARK: Fields
 
+  private func regionUnit(_ path: String, _ index: UInt64, _ access: Int) throws(AMLError)
+    -> UInt64
+  {
+    switch lookup(path)?.object {
+    case .region(let space, let base, let length)?:
+      guard index < length / UInt64(access),
+        let value = host.read(
+          space: space, region: path, address: base &+ index * UInt64(access), bytes: access)
+      else { throw .regionRefused(path) }
+      return value
+    case .dataRegion(let table)?:
+      let bytes = dataTables[table]
+      guard index < UInt64(bytes.count / access) else { throw .regionRefused(path) }
+      let at = Int(index) * access
+      return amlInteger(bytes[at..<at + access])
+    default: throw .regionRefused(path)
+    }
+  }
+
+  private func setRegionUnit(_ path: String, _ index: UInt64, _ access: Int, _ value: UInt64)
+    throws(AMLError)
+  {
+    // A firmware table is read-only.
+    guard case .region(let space, let base, let length)? = lookup(path)?.object,
+      index < length / UInt64(access),
+      host.write(
+        space: space, region: path, address: base &+ index * UInt64(access), bytes: access,
+        value: value)
+    else { throw .regionRefused(path) }
+  }
+
   private func unit(_ field: AMLField, _ index: UInt64, _ frame: AMLFrame) throws(AMLError)
     -> UInt64
   {
     switch field.backing {
     case .region(let path):
-      guard case .region(let space, let base, let length)? = lookup(path)?.object,
-        (index + 1) * UInt64(field.access) <= length
-      else { throw .regionRefused(path) }
-      guard
-        let value = host.read(
-          space: space, region: path, address: base &+ index * UInt64(field.access),
-          bytes: field.access)
-      else { throw .regionRefused(path) }
-      return value
+      return try regionUnit(path, index, field.access)
+    case .bank(let path, let selector, let value):
+      try write(.integer(value), .name(selector), frame, convert: true)
+      return try regionUnit(path, index, field.access)
     case .index(let selector, let data):
       try write(
         .integer(index * UInt64(field.access)), .name(selector), frame, convert: true)
@@ -491,16 +581,39 @@ public final class AMLNamespace {
   {
     switch field.backing {
     case .region(let path):
-      guard case .region(let space, let base, let length)? = lookup(path)?.object,
-        (index + 1) * UInt64(field.access) <= length,
-        host.write(
-          space: space, region: path, address: base &+ index * UInt64(field.access),
-          bytes: field.access, value: value)
-      else { throw .regionRefused(path) }
+      try setRegionUnit(path, index, field.access, value)
+    case .bank(let path, let selector, let bank):
+      try write(.integer(bank), .name(selector), frame, convert: true)
+      try setRegionUnit(path, index, field.access, value)
     case .index(let selector, let data):
       try write(
         .integer(index * UInt64(field.access)), .name(selector), frame, convert: true)
       try write(.integer(value), .name(data), frame, convert: true)
+    }
+  }
+
+  /// The definition block a `Load` operand names: a buffer, a field, or a
+  /// region holding a table at its start.
+  private func blockBytes(_ path: String, _ frame: AMLFrame) throws(AMLError) -> [UInt8] {
+    guard let found = lookup(path) else { throw .undefined(path) }
+    switch found.object {
+    case .dataRegion(let table): return dataTables[table]
+    case .region(_, _, let length):
+      guard length >= 36 else { throw .type }
+      var bytes = [UInt8]()
+      for index in 0..<UInt64(8) { bytes.append(UInt8(try regionUnit(found.path, index, 1))) }
+      let total = amlInteger(bytes[4..<8])
+      guard total >= 36, total <= length, total <= UInt64(AMLLimits.objectBytes) else {
+        throw .type
+      }
+      for index in 8..<total {
+        try tick()
+        bytes.append(UInt8(try regionUnit(found.path, index, 1)))
+      }
+      return bytes
+    default:
+      guard case .buffer(let bytes) = try readObject(found.path, frame) else { throw .type }
+      return bytes
     }
   }
 
@@ -752,7 +865,7 @@ public final class AMLNamespace {
       case .event: return 7
       case .method, .interfaceQuery: return 8
       case .mutex: return 9
-      case .region: return 10
+      case .region, .dataRegion: return 10
       case .powerResource: return 11
       case .processor: return 12
       case .thermalZone: return 13
@@ -965,24 +1078,26 @@ public final class AMLNamespace {
       switch value {
       case .reference(let target): return try read(target, frame)
       case .string(let characters):
-        var parsed = AMLName()
-        var rest = String(decoding: characters, as: UTF8.self)[...]
-        if rest.hasPrefix("\\") {
-          parsed.rooted = true
-          rest = rest.dropFirst()
+        guard let parsed = parseName(characters) else {
+          throw .undefined(String(decoding: characters, as: UTF8.self))
         }
-        while rest.hasPrefix("^") {
-          parsed.ups += 1
-          rest = rest.dropFirst()
-        }
-        parsed.segments = rest.split(separator: ".").map(String.init)
         guard let path = resolve(parsed, frame.scope) else { throw .undefined(text(parsed)) }
         return try readObject(path, frame)
       default: return value
       }
     case 0x86:
-      _ = try place(&code, frame)
-      _ = try integer(&code, frame)
+      let place = try place(&code, frame)
+      let value = try integer(&code, frame)
+      guard case .name(let path) = place else { throw .type }
+      switch lookup(path)?.object {
+      case .device?, .processor?, .thermalZone?:
+        if notifications.count < AMLLimits.notifications {
+          notifications.append(AMLNotification(path: path, value: value))
+        } else {
+          notificationsLost = true
+        }
+      default: throw .type
+      }
     case 0x87:
       var value = try read(try place(&code, frame), frame)
       if case .reference(let inner) = value { value = try read(inner, frame) }
@@ -1018,25 +1133,38 @@ public final class AMLNamespace {
     case 0x89:
       guard case .package(let elements) = try term(&code, frame) else { throw .type }
       let firstOperator = try byte(&code)
-      let first = try integer(&code, frame)
+      let first = try term(&code, frame)
       let secondOperator = try byte(&code)
-      let second = try integer(&code, frame)
+      let second = try term(&code, frame)
       let from = Int(clamping: try integer(&code, frame))
-      func holds(_ relation: UInt8, _ element: UInt64, _ operand: UInt64) -> Bool {
+      guard firstOperator <= 5, secondOperator <= 5 else { throw .malformed(at: start) }
+      // The element is converted to the type of the value it is matched
+      // against; one that cannot be converted does not match.
+      func holds(_ relation: UInt8, _ element: AMLValue, _ operand: AMLValue) -> Bool {
+        guard relation != 0 else { return true }
+        var element = element
+        if case .reference(let target) = element {
+          guard let value = try? read(target, frame) else { return false }
+          element = value
+        }
+        switch element {
+        case .integer, .string, .buffer: break
+        default: return false
+        }
+        guard let order = try? compare(operand, element, frame) else { return false }
         switch relation {
-        case 1: return element == operand
-        case 2: return element <= operand
-        case 3: return element < operand
-        case 4: return element >= operand
-        case 5: return element > operand
-        default: return true
+        case 1: return order == 0
+        case 2: return order >= 0
+        case 3: return order > 0
+        case 4: return order <= 0
+        default: return order < 0
         }
       }
-      guard firstOperator <= 5, secondOperator <= 5 else { throw .malformed(at: start) }
       var index = from
       while index < elements.count {
-        if let element = try? integer(elements[index], frame),
-          holds(firstOperator, element, first), holds(secondOperator, element, second)
+        try tick()
+        if holds(firstOperator, elements[index], first),
+          holds(secondOperator, elements[index], second)
         {
           return .integer(UInt64(index))
         }
@@ -1192,6 +1320,46 @@ public final class AMLNamespace {
       try write(.reference(source), destination, frame, convert: false)
       return frame.ones
     case 0x13: try createBufferField(&code, frame, bits: nil, bitIndexed: true, opcode: 0x5b13)
+    case 0x1f:
+      // LoadTable: a table the host holds, found by its header.
+      var operands: [AMLValue] = []
+      for _ in 0..<6 { operands.append(try term(&code, frame)) }
+      func characters(_ value: AMLValue) throws(AMLError) -> [UInt8] {
+        guard case .string(let text) = value else { throw .type }
+        return text
+      }
+      let signature = try characters(operands[0])
+      let rootText = try characters(operands[3])
+      let parameterText = try characters(operands[4])
+      guard
+        let table = host.table(
+          signature: signature, oemID: try characters(operands[1]),
+          oemTableID: try characters(operands[2])),
+        table.count <= AMLLimits.objectBytes
+      else { return .integer(0) }
+      var root = "\\"
+      if !rootText.isEmpty {
+        guard let named = parseName(rootText), let path = resolve(named, frame.scope) else {
+          throw .undefined(String(decoding: rootText, as: UTF8.self))
+        }
+        root = path
+      }
+      guard try loadNested(table, scope: root, frame) else { return .integer(0) }
+      if !parameterText.isEmpty {
+        guard let named = parseName(parameterText), let path = resolve(named, root) else {
+          throw .undefined(String(decoding: parameterText, as: UTF8.self))
+        }
+        try write(operands[5], .name(path), frame, convert: true)
+      }
+      return frame.ones
+    case 0x20:
+      let source = try name(&code)
+      guard let path = resolve(source, frame.scope) else { throw .undefined(text(source)) }
+      let block = try blockBytes(path, frame)
+      let loaded = try loadNested(block, scope: "\\", frame)
+      let result = loaded ? frame.ones : AMLValue.integer(0)
+      try write(result, try place(&code, frame), frame, convert: true)
+      return result
     case 0x21, 0x22:
       // Stall and Sleep: nothing here waits on firmware's behalf.
       _ = try integer(&code, frame)
@@ -1253,6 +1421,36 @@ public final class AMLNamespace {
       let flags = try byte(&code)
       try fieldList(
         &code, end: end, flags: flags, backing: .index(index: selectorPath, data: dataPath), frame)
+    case 0x87:
+      let end = try package(&code)
+      let regionName = try name(&code)
+      let selector = try name(&code)
+      guard let region = resolve(regionName, frame.scope) else {
+        throw .undefined(text(regionName))
+      }
+      guard let selectorPath = resolve(selector, frame.scope) else {
+        throw .undefined(text(selector))
+      }
+      let value = try integer(&code, frame)
+      let flags = try byte(&code)
+      try fieldList(
+        &code, end: end, flags: flags,
+        backing: .bank(region: region, selector: selectorPath, value: value), frame)
+    case 0x88:
+      let path = declared(try name(&code), frame.scope)
+      var operands: [[UInt8]] = []
+      for _ in 0..<3 {
+        guard case .string(let text) = try term(&code, frame) else { throw .type }
+        operands.append(text)
+      }
+      // Without the table the region exists and every access is refused.
+      let table =
+        host.table(signature: operands[0], oemID: operands[1], oemTableID: operands[2]) ?? []
+      guard table.count <= AMLLimits.objectBytes, dataTables.count < AMLLimits.tables else {
+        throw .limit
+      }
+      dataTables.append(table)
+      try create(path, .dataRegion(dataTables.count - 1), frame)
     case 0x82, 0x85:
       let end = try package(&code)
       let path = declared(try name(&code), frame.scope)
