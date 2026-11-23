@@ -11,7 +11,7 @@ private let set = TarwinCall.virtualCpuSetRegisters
 
 private func withFixture(
   _ isa: CallISA = .rv64, kind: UInt32 = TarwinKind.virtualCpu,
-  rights: UInt64 = 516, _ body: (inout Provider, UInt64, UnsafeMutableBufferPointer<UInt64>) -> Void
+  rights: UInt64 = 516, userWords: Int = 33, _ body: (inout Provider, UInt64, UnsafeMutableBufferPointer<UInt64>) -> Void
 ) {
   let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 1)
   var table = HandleTable(storage: cells, salt: 9)!
@@ -31,7 +31,7 @@ private func withFixture(
     cells.deallocate()
   }
   var backing = Array(repeating: UInt64.max, count: 40)
-  var user = Array(repeating: UInt64.max - 1, count: 33)
+  var user = Array(repeating: UInt64.max - 1, count: userWords)
   backing.withUnsafeMutableBufferPointer { b in
     let bank: GuestIntegerRegisters
     switch isa {
@@ -484,5 +484,229 @@ private func longMode() -> [UInt64] {
     #expect(accepted == 1_000_000)
     let early = times[..<5].sorted()[2], late = times[5...].sorted()[2]
     #expect(late <= max(early * 2, 5_000_000))
+  }
+}
+
+// MARK: - x64 complete context (sets 4, 5 and 6)
+
+/// The three sets of one vCPU, as a snapshot reads them.
+private func readContext(_ p: inout Provider, _ name: UInt64) -> [[UInt64]] {
+  [(4, 24), (5, 36), (6, 512)].map { set, count in
+    call(get, name, &p, selector: UInt64(set), count: UInt64(count))
+    return Array(p.context.memory[..<count])
+  }
+}
+
+private func writeContext(
+  _ p: inout Provider, _ name: UInt64, selector: UInt64, _ words: [UInt64], error: UInt32 = 0
+) {
+  for i in words.indices { p.context.memory[i] = words[i] }
+  call(set, name, &p, selector: selector, count: UInt64(words.count), error: error)
+}
+
+@Test func contextSetsMoveAStoppedCpuToAnotherAndAreX64Only() throws {
+  var first = [UInt64](repeating: 0, count: 1048), second = first
+  try first.withUnsafeMutableBufferPointer { source in
+    try second.withUnsafeMutableBufferPointer { target in
+      X64ExtendedRegisters.reset(into: .init(rebasing: source[..<24]))
+      X64ExtendedRegisters.reset(into: .init(rebasing: target[..<24]))
+      // A vCPU that has run: system-call registers, an AVX-enabled XCR0, a
+      // debug register, a pending page fault, a paravirtual clock, an APIC
+      // in x2APIC mode with interrupts requested and in service and its
+      // timer part-way through a period, and vector registers in use.
+      typealias R = X64ExtendedRegisters
+      source[R.lstar] = 0xffff_ffff_8100_0000
+      source[R.star] = 0x0023_0010_0000_0000
+      source[R.kernelGsBase] = 0xffff_8880_0000_0000
+      source[R.xcr0] = 7
+      source[R.cr2] = 0x7fff_1234_5678
+      source[R.dr0] = 0x40_0000
+      source[R.tsc] = 987_654_321_000
+      source[R.event] = 1 << 31 | 3 << 8 | 1 << 11 | 14 | 6 << 32
+      source[R.clock] = 0x5000 | 1
+      source[R.clockOrigin] = 55
+      source[24] = 0x037f
+      source[24 + 3] = 0x1f80
+      source[24 + 64] = 3
+      source[24 + 20] = 0x1122_3344_5566_7788
+      var apic = try #require(X64LocalApicRegisters(identifier: 0, bootProcessor: true))
+      let step1 = apic.writeBase(apic.base | 1 << 10)
+      #expect(step1)
+      let step2 = apic.writeMsr(0x80f, value: 0x1ff)
+      #expect(step2 == .done)
+      let step3 = apic.writeMsr(0x832, value: 1 << 17 | 0xec)
+      #expect(step3 == .done)
+      let step4 = apic.writeMsr(0x83e, value: 3)
+      #expect(step4 == .done)
+      let step5 = apic.writeMsr(0x838, value: 1000)
+      #expect(step5 == .done)
+      let step6 = apic.accept(vector: 0x41, levelTriggered: false)
+      #expect(step6)
+      let step7 = apic.acknowledge()
+      #expect(step7 == 0x41)
+      let step8 = apic.accept(vector: 0x31, levelTriggered: true)
+      #expect(step8)
+      apic.advanceTimer(elapsedBusCycles: 16 * 300, tsc: 0)
+
+      withFixture(.x64, userWords: 512) { p, name, _ in
+        // Without the storage (another architecture) the sets do not exist.
+        for (set, count) in [(4, 24), (5, 36), (6, 512)] {
+          call(get, name, &p, selector: UInt64(set), count: UInt64(count), error: 10)
+        }
+        p.context.context = source.baseAddress
+        p.context.apic = apic
+        let saved = readContext(&p, name)
+
+        // A fresh vCPU of another machine takes the three sets...
+        p.context.context = target.baseAddress
+        p.context.apic = X64LocalApicRegisters(identifier: 0, bootProcessor: true)
+        for (index, words) in saved.enumerated() {
+          writeContext(&p, name, selector: UInt64(4 + index), words)
+        }
+        // ...and is then the same vCPU: it reads back identically, and its
+        // APIC goes on as the first would have.
+        let identical = readContext(&p, name) == saved
+        #expect(identical)
+        var restored = p.context.apic!
+        // The period ends for both at the same tick, and the timer's
+        // vector (0xec) outranks what is in service.
+        restored.advanceTimer(elapsedBusCycles: 16 * 699, tsc: 0)
+        #expect(restored.deliverable == nil)
+        restored.advanceTimer(elapsedBusCycles: 16, tsc: 0)
+        apic.advanceTimer(elapsedBusCycles: 16 * 700, tsc: 0)
+        #expect(restored.deliverable == 0xec && apic.deliverable == 0xec)
+        #expect(restored.timer.currentCount == apic.timer.currentCount)
+        let step9 = restored.acknowledge()
+        #expect(step9 == 0xec)
+        let step10 = restored.writeMsr(0x80b, value: 0)
+        #expect(step10 == .endOfInterrupt(vector: 0xec, levelTriggered: false))
+        // Vector 0x31 waits behind 0x41 in service until its end of interrupt.
+        #expect(restored.deliverable == nil)
+        let step11 = restored.writeMsr(0x80b, value: 0)
+        let original = apic.writeMsr(0x80b, value: 0)
+        #expect(step11 == original)
+        let step12 = restored.acknowledge()
+        #expect(step12 == 0x31)
+
+        // A wrong count, a running vCPU and one that still owes its exit a
+        // completion change nothing.
+        p.context.apic = restored
+        let before = readContext(&p, name)
+        writeContext(&p, name, selector: 4, Array(saved[0][..<16]), error: 1)
+        p.context.runAtPin = true
+        writeContext(&p, name, selector: 4, saved[0], error: 22)
+        p.context.runAtPin = false
+        p.context.state = VirtualCpuState(creator: 7)
+        p.context.completion.exited(
+          ExitRecord(reason: .mmio, address: 0x1000, width: 4, write: false, data: 0, registerIndex: 0),
+          instructionLength: 3)
+        for (set, count) in [(4, 24), (5, 36), (6, 512)] {
+          call(get, name, &p, selector: UInt64(set), count: UInt64(count), error: 22)
+        }
+        let step13 = p.context.completion.supply(1)
+        #expect(step13)
+        writeContext(&p, name, selector: 5, saved[1], error: 22)
+        _ = p.context.completion.resume()
+        let unchanged = readContext(&p, name) == before
+        #expect(unchanged)
+      }
+    }
+  }
+}
+
+@Test func contextStateTheProcessorWouldRefuseIsNeverInstalled() throws {
+  var storage = [UInt64](repeating: 0, count: 1048)
+  storage.withUnsafeMutableBufferPointer { area in
+    X64ExtendedRegisters.reset(into: .init(rebasing: area[..<24]))
+    withFixture(.x64, userWords: 512) { p, name, _ in
+      p.context.context = area.baseAddress
+      p.context.apic = X64LocalApicRegisters(identifier: 3, bootProcessor: false)
+      let good = readContext(&p, name)
+      typealias R = X64ExtendedRegisters
+      func refused(_ set: Int, _ change: (inout [UInt64]) -> Void) {
+        var words = good[set - 4]
+        change(&words)
+        writeContext(&p, name, selector: UInt64(set), words, error: 1)
+      }
+      // Set 4: a non-canonical system-call target, an undefined PAT type,
+      // XCR0 with AVX but no SSE or a component not offered, debug-register
+      // reserved bits, a pending event VM entry rejects, a halted CPU with
+      // an event in delivery, a clock record past the address width.
+      refused(4) { $0[R.lstar] = 0x8000_0000_0000_0000 }
+      refused(4) { $0[R.pat] = 0x0007_0406_0007_0403 }
+      refused(4) { $0[R.xcr0] = 5 }
+      refused(4) { $0[R.xcr0] = 0x207 }
+      refused(4) { $0[R.dr0 + 2] = 1 << 50 }
+      refused(4) { $0[R.dr7] = 1 << 32 | 0x400 }
+      refused(4) { $0[R.dr6] = 0 }
+      refused(4) { $0[R.event] = 1 << 31 | 3 << 8 | 14 }
+      refused(4) { $0[R.event] = 1 << 31 | 7 << 8 | 32 }
+      refused(4) { $0[R.event] = 0x30 }
+      refused(4) {
+        $0[R.activity] = R.halted
+        $0[R.event] = 1 << 31 | 0x30
+      }
+      refused(4) { $0[R.activity] = R.halted | R.awaitingStartup }
+      refused(4) { $0[R.clock] = 1 << 45 | 1 }
+      refused(4) { $0[R.stealTime] = 0x5008 | 1 }
+      // Set 5: another CPU's base, x2APIC without the enable, a vector
+      // below 16 in service, a timer mode that does not exist, a current
+      // count above its reload value, state in a disabled APIC.
+      refused(5) { $0[0] |= 1 << 8 }
+      refused(5) { $0[0] = $0[0] & ~(1 << 11) | 1 << 10 }
+      refused(5) { $0[24] = 1 << 3 }
+      refused(5) { $0[8] = 3 << 17 | 0x40 }
+      refused(5) {
+        $0[16] = 10
+        $0[17] = 11
+      }
+      refused(5) { $0[1] = 1 << 40 }
+      refused(5) {
+        $0[0] &= ~(1 << 11)
+        $0[20] = 1 << 40
+      }
+      // Set 6: a compacted image, a component the guest is not offered, a
+      // reserved header word, a reserved MXCSR bit, bytes past the area.
+      refused(6) { $0[65] = 1 << 63 }
+      refused(6) { $0[64] = 1 << 9 }
+      refused(6) { $0[67] = 1 }
+      refused(6) { $0[3] = 1 << 16 }
+      refused(6) { $0[200] = 1 }
+      let intact = readContext(&p, name) == good
+      #expect(intact)
+    }
+  }
+}
+
+/// Reading and writing the whole context is a fixed amount of work per
+/// call, however many times it has been done.
+@Test func contextTransferCostDoesNotGrowAtScale() throws {
+  var storage = [UInt64](repeating: 0, count: 1048)
+  storage.withUnsafeMutableBufferPointer { area in
+    X64ExtendedRegisters.reset(into: .init(rebasing: area[..<24]))
+    withFixture(.x64, userWords: 512) { p, name, _ in
+      p.context.context = area.baseAddress
+      p.context.apic = X64LocalApicRegisters(identifier: 0, bootProcessor: true)
+      var times: [UInt64] = []
+      let clock = ContinuousClock()
+      for _ in 0..<10 {
+        let start = clock.now
+        for round in 0..<2_000 {
+          let saved = readContext(&p, name)
+          var extended = saved[0]
+          extended[X64ExtendedRegisters.tsc] = UInt64(round)
+          writeContext(&p, name, selector: 4, extended)
+          writeContext(&p, name, selector: 5, saved[1])
+          writeContext(&p, name, selector: 6, saved[2])
+        }
+        let d = clock.now - start
+        times.append(
+          UInt64(d.components.seconds) * 1_000_000_000
+            + UInt64(d.components.attoseconds / 1_000_000_000))
+      }
+      print("x64 context get+set batch times (ns per 2000 vCPU contexts): \(times)")
+      let early = times[..<5].sorted()[2], late = times[5...].sorted()[2]
+      #expect(late <= max(early * 2, 50_000_000))
+    }
   }
 }

@@ -139,6 +139,14 @@ public struct X64ApicBus: @unchecked Sendable {
 
   /// Run `body` on one CPU's APIC: a register access, an acknowledge, a
   /// timer advance. A `.send` it returns is routed with `send`.
+  /// Register set 4's startup bit for `cpu` (HV-028): a restored CPU that
+  /// had taken INIT waits for its startup message again; one that had
+  /// started does not.
+  public mutating func restore(cpu: Int, waitingForStartup: Bool) {
+    precondition(cpu >= 0 && cpu < count)
+    slots[cpu].waitingForStartup = waitingForStartup
+  }
+
   public mutating func access<Result>(
     cpu: Int, _ body: (inout X64LocalApicRegisters) -> Result
   ) -> Result {
