@@ -941,3 +941,100 @@ public struct TcpReceiveWindow: ~Copyable {
     return done
   }
 }
+
+/// `IpFragmentVerdict` with the completed datagram as an array.
+public enum IpReassemblyResult: Equatable {
+  /// Input is a well-formed datagram that was never fragmented.
+  case notFragment
+  /// Input was a valid fragment; no complete datagram is available yet.
+  case fragment
+  /// Input completed or atomically contained a reassembled datagram.
+  case complete([UInt8])
+  /// Input violates the IP encoding or overlaps differently.
+  case invalid
+  /// Input uses a version or pre-fragment extension outside this profile.
+  case unsupported
+  /// The bounded reassembly cache cannot retain this fragment.
+  case full
+}
+
+/// Fragment reassembly while the pump still allocates: it owns the words
+/// `IpReassembly` works in and the area a completed datagram is written
+/// to. Every operation is `IpReassembly`'s. Copies share the storage.
+public struct IpReassembler {
+  private final class Storage {
+    let words: UnsafeMutableBufferPointer<UInt64>
+    let datagram: UnsafeMutableRawBufferPointer
+    init(words count: Int) {
+      // Not cleared: formatting writes what it reads, and records are set
+      // as datagrams take them, so untouched records cost no memory.
+      words = .allocate(capacity: count)
+      datagram = .allocate(byteCount: IpReassembly.largestDatagram, alignment: 8)
+    }
+    deinit {
+      words.deallocate()
+      datagram.deallocate()
+    }
+  }
+  private let storage: Storage
+  private let core: IpReassembly
+  public var maxDatagrams: Int { core.maxDatagrams }
+  public var maxBytes: Int { core.maxBytes }
+  public var timeout: UInt64 { core.timeout }
+  public var datagrams: Int { core.datagrams }
+  public var bytesStored: Int { core.bytesStored }
+
+  public init?(
+    maxDatagrams: Int = 64, maxBytes: Int = 1_048_576, timeout: UInt64 = 30_000_000_000,
+    key: (UInt64, UInt64) = (0, 0)
+  ) {
+    guard let count = IpReassembly.storageWords(maxDatagrams: maxDatagrams) else { return nil }
+    let storage = Storage(words: count)
+    guard
+      let core = IpReassembly(
+        formatting: storage.words, maxDatagrams: maxDatagrams, maxBytes: maxBytes,
+        timeout: timeout, key: key)
+    else { return nil }
+    self.storage = storage
+    self.core = core
+  }
+
+  public mutating func expire(at now: UInt64) -> Int { core.expire(at: now) }
+
+  /// Returns the transport-ready packet only when the fragment sequence is
+  /// complete. Nonfragments are not copied or retained.
+  public mutating func input(_ packet: [UInt8], at now: UInt64) -> IpReassemblyResult {
+    var writer = PacketWriter(storage.datagram)
+    switch packet.withPacketBytes({ core.input($0, at: now, into: &writer) }) {
+    case .notFragment: return .notFragment
+    case .fragment: return .fragment
+    case .complete: return .complete(Array(writer.written.base))
+    case .invalid: return .invalid
+    case .unsupported: return .unsupported
+    case .full: return .full
+    }
+  }
+}
+
+/// The interface input path owns exactly one reassembler. The delivery closure
+/// is called only with a complete datagram, never with a fragment or retained
+/// driver storage.
+public struct UdpInput {
+  private var reassembler: IpReassembler
+  public init(reassembler: IpReassembler) { self.reassembler = reassembler }
+  public var datagrams: Int { reassembler.datagrams }
+  public var bytesStored: Int { reassembler.bytesStored }
+  @discardableResult public mutating func expire(at now: UInt64) -> Int {
+    reassembler.expire(at: now)
+  }
+  public mutating func input(
+    _ packet: [UInt8], at now: UInt64, deliver: ([UInt8]) -> DatagramAdmission
+  ) -> DatagramAdmission {
+    switch reassembler.input(packet, at: now) {
+    case .notFragment: return deliver(packet)
+    case .complete(let whole): return deliver(whole)
+    case .fragment: return .reassembling
+    case .invalid, .unsupported, .full: return .ignored
+    }
+  }
+}

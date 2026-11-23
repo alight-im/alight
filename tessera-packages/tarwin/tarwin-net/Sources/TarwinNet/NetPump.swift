@@ -153,7 +153,7 @@ public final class NetPump {
   public var udpSegmentationOffload = false
   /// Fragment reassembly in front of protocol demux. Bounded; expiry rides
   /// the input path and the pump's timer cycle.
-  private var reassembler = IpReassembler()!
+  private var reassembler: IpReassembler
   /// IGMP/MLD host state per interface, keyed by interface number. Created
   /// lazily on first join; reports and leaves emit paced like all egress.
   private struct MembershipKey: Hashable {
@@ -350,6 +350,7 @@ public final class NetPump {
   /// one probe run.
   public init(capacity: Int, demuxKey: (UInt64, UInt64) = (0, 0)) {
     table = ConnectionTable(capacity: capacity, key: demuxKey)
+    reassembler = IpReassembler(key: demuxKey)!
   }
 
   /// Insert a connection and arm its first timer. `background` is the QoS

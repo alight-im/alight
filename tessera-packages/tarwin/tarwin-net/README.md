@@ -25,7 +25,10 @@ UDP on loopback. Run BlockQTest with `--udp6-padding` to exercise both
 headers across isolated NICs through Endpoint.receiveFrom; the link fixture
 adds the headers, not the Tarwin UDP sender.
 
-`IpReassembler` is the bounded pre-demux IPv4/IPv6 fragment cache. It accepts
+`IpReassembly` is the bounded pre-demux IPv4/IPv6 fragment cache,
+allocation-free in words its owner supplies (NET-040): a fragment costs its
+own length however many fragments or datagrams are held. `IpReassembler` is
+the same thing owning its storage, for the pump while it still allocates. It accepts
 out-of-order and atomic fragments, strips the IPv6 fragment header, rebuilds
 the IPv4 header checksum, rejects differing overlaps and expires by the first
 fragment deadline. Exact duplicate fragments are idempotent. IPv4 fragments

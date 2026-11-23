@@ -348,7 +348,9 @@ owner's `LiaPath` storage), `UdpOffload` (one segment per call; the receive
 train accumulates in the caller's writer), `FlowTable` (the connection
 table's slots, generations and keyed 4-tuple index; `ConnectionTable` keeps
 only the connections beside it), `TcpReceive` (`TcpReassembly`: stream
-reassembly in the owner's ring and run words, NET-039).
+reassembly in the owner's ring and run words, NET-039), `IpReassembly`
+(fragment reassembly in the owner's words: keyed datagram index, one
+record per datagram with unit bitmaps, NET-040).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
