@@ -20,7 +20,7 @@ context and every `unsafe` states its invariant. Choices the spec leaves open ar
 | Panic record (§28.4, §30.1) | `record/Sources/TarwinPanicRecord/PanicRecord.swift` (package `record/`) | Joins the capture area to `tarwin-trace`'s record writer, kernel log and trace rings: `reportPanicCause` is a composition's `publish`, `writePanicRecord` its `writeRecord` |
 | Kernel faults (§18.3, §30.1) | `faults/Sources/TarwinPanicFaults/` (package `faults/`) | A kernel fault as each architecture port's trap frame holds it: `cause` is the panic's cause (unexpected fault, tag-check corruption, trap site), `captureKernelFault` the faulting CPU's registers and backtrace |
 | Recovery rules (§30.3) | `Recovery.swift` | What a kernel booted from the recovery boot set may do and in what order: repair, reinstall, erase after credential confirmation, diagnostics export |
-| Recovery operations (§30.3) | `recovery/Sources/TarwinPanicRecovery/` (package `recovery/`) | Those rules joined to what they govern: `repairSlot` verifies a slot's boot set and reads its whole system image before making it bootable, `reinstallSlot` runs `tarwin-update`'s reinstallation under the session, `restoreSlot` fetches a slot's train and writes back what the slot has lost, `eraseDevice` performs the erase, `exportDiagnostics` streams the permitted artifacts |
+| Recovery operations (§30.3) | `recovery/Sources/TarwinPanicRecovery/` (package `recovery/`) | Those rules joined to what they govern: `repairSlot` verifies a slot's boot set and reads its whole system image before making it bootable, `reinstallSlot` runs `tarwin-update`'s reinstallation under the session, `restoreSlot` fetches a slot's train and writes back what the slot has lost, `recoverSlots` recovers both slots in one operation (repair in place, restore from the slot's train when repair refuses), `eraseDevice` performs the erase, `exportDiagnostics` streams the permitted artifacts |
 
 ## Boundaries
 
@@ -193,6 +193,20 @@ for the other slot is refused before anything is read or written. Like a
 reinstallation it is refused in the middle of an erase, rebuilds unreadable
 slot state first and is reported to the session (PN-049).
 
+**Both slots** (`recoverSlots`) is the recovery of the device. The slot
+protected slot state names active is recovered last, so it ends as the slot
+to boot and the other as its fallback; slot A is when that state cannot be
+read. Each slot is repaired in place when it holds what its boot set signs,
+and otherwise restored from the train a `SlotTrainSource` has for it,
+through one staging memory used for one train at a time. A slot that cannot
+be recovered (no train, a train that is refused) is left as it was and does
+not cost the other its recovery: the result names each slot's outcome and
+the slot that boots next, or none when the device still boots recovery. A
+source that stops returns the slot, artifact and offset; the same call with
+the same `DeviceRecovery` continues the fetch and does not scrub or write a
+slot that already has its outcome. After an erase the first slot is
+restored and the second, if intact, repaired (PN-050).
+
 **Erase** (`eraseDevice`, `continueErase`) asks the secure element for its
 verdict on the credential, then destroys the keys, removes the enrollment
 and discards the user data, in that order, through `EraseDevice`. A step
@@ -214,7 +228,15 @@ slot's sector reads and writes. On 2026-12-03, for images of 3,164 and
 28,947 sectors: a kept slot took 3,167 and 28,950 reads and no writes
 (1.0 read per sector), a damaged one 1,593 and 14,484 reads and 3,167 and
 28,950 writes (0.5 reads and 1.0 write per sector). It fails if either cost
-per sector grows by more than half from the smaller image to the larger.
+per sector grows by more than half from the smaller image to the larger. Last it
+recovers both slots of a device (`recoverSlots`), once with both intact and
+once with a damaged file in slot B. On 2026-12-03, for devices of 6,328 and
+57,894 sectors: two intact slots took 5,706 and 64,280 reads, no write and
+no byte of a train (0.9 and 1.1 reads per sector); with slot B damaged,
+7,879 and 65,716 reads and 3,167 and 28,950 writes, all to slot B, and that
+slot's train alone. It fails if an intact slot is written to, if an intact
+device's trains are read, or if either cost per sector grows by more than
+half.
 
 ## Not established here
 

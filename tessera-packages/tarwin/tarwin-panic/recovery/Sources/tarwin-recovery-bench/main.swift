@@ -178,6 +178,37 @@ struct BenchBootSets: BootSetStore {
   }
 }
 
+/// Each slot's boot set.
+struct BenchSlotBootSets: BootSetStore {
+  var a: BenchBootSets
+  var b: BenchBootSets
+
+  mutating func write(_ bootSet: BootSetObjects, slot: TarwinBoot.BootSlot) -> Bool {
+    slot == .a ? a.write(bootSet, slot: slot) : b.write(bootSet, slot: slot)
+  }
+
+  mutating func read(slot: TarwinBoot.BootSlot, _ body: (BootSetObjects) -> Bool) -> Bool {
+    slot == .a ? a.read(slot: slot, body) : b.read(slot: slot, body)
+  }
+}
+
+/// The trains recovery carries, one per slot.
+struct BenchSlotTrains: SlotTrainSource {
+  var a: BenchSource
+  var b: BenchSource
+  var bytesRead: UInt64 = 0
+
+  mutating func read(
+    _ artifact: TrainArtifact, for slot: TarwinBoot.BootSlot, at offset: UInt64,
+    into buffer: UnsafeMutableRawBufferPointer
+  ) -> Int? {
+    let count = slot == .a ? a.read(artifact, at: offset, into: buffer)
+      : b.read(artifact, at: offset, into: buffer)
+    bytesRead += UInt64(count ?? 0)
+    return count
+  }
+}
+
 struct BenchSlots: ProtectedSlotStore {
   var configuration: ProtectedSlotConfiguration?
   mutating func read() -> ProtectedSlotConfiguration? { configuration }
@@ -211,6 +242,118 @@ func milliseconds(_ took: Duration) -> Double {
   return (ms * 10).rounded() / 10
 }
 
+/// A release's train for one slot and the image it installs.
+struct BenchTrain {
+  let directories: Int
+  let blocks: Int
+  /// The slot's volume as the train leaves it.
+  let whole: CountingDisk
+  let archive: [UInt8]
+  let detached: [UInt8]
+  let source: BenchSource
+  /// Sectors the image holds.
+  let sectors: Int
+  /// Staging memory that holds the train.
+  let stagingBytes: Int
+
+  /// A volume holding the image, with one bit of a file flipped if `damaged`.
+  func volume(damaged: Bool) -> CountingDisk {
+    let slot = CountingDisk(blocks: blocks)
+    let used = (Int(whole.top) + 1) * 4096
+    slot.bytes.withUnsafeMutableBytes { to in
+      whole.bytes.withUnsafeBytes {
+        to.copyMemory(from: UnsafeRawBufferPointer(rebasing: $0[0..<used]))
+      }
+    }
+    if damaged { slot.bytes[used / 2 + 9] ^= 0x04 }
+    return slot
+  }
+
+  /// A volume holding the image with one bit flipped in the last page of
+  /// its last file: damage a scrub of the snapshot has to reach.
+  func volumeWithADamagedFile() -> CountingDisk {
+    let slot = volume(damaged: false)
+    let value = (directories - 1) &* 31 &+ 15 &* 7 &+ 3
+    let start = (0..<8).map { UInt8(truncatingIfNeeded: value >> $0) }
+    var block = Int(whole.top)
+    while block > 0 {
+      let at = block * 4096
+      if Array(slot.bytes[at..<(at + 8)]) == start,
+        slot.bytes[(at + 8)..<(at + 4096)].allSatisfy({ $0 == 0 })
+      {
+        slot.bytes[at + 9] ^= 0x04
+        return slot
+      }
+      block -= 1
+    }
+    fail("the image's last page was not found")
+  }
+}
+
+/// The train of an image of `directories` directories, published for `slot`.
+func makeTrain(
+  directories: Int, slot: TarwinBoot.BootSlot, scratch: UnsafeMutableRawBufferPointer
+) -> BenchTrain {
+  let sector = UnsafeMutableRawBufferPointer(rebasing: scratch[0..<4096])
+  let files = 16
+  let pages = 4
+  let blocks = 8192 + directories * files * pages * 12
+  // The release's whole image: a delta from a formatted volume.
+  let blank = CountingDisk(blocks: blocks)
+  var formatter = TrfsSlotVolumes(a: blank, b: CountingDisk(blocks: 4), scratch: sector)!
+  guard formatter.format(slot: .a) else { fail("format") }
+  let whole = CountingDisk(blocks: blocks)
+  whole.bytes.withUnsafeMutableBytes { to in
+    blank.bytes.withUnsafeBytes {
+      to.copyMemory(from: UnsafeRawBufferPointer(rebasing: $0[0..<8192]))
+    }
+  }
+  let root = populate(whole, directories: directories, files: files, pages: pages, scratch: sector)
+  guard let extent = systemDeltaExtent(base: blank, target: whole, scratch: sector),
+    let size = extent.byteCount
+  else { fail("the image is not a whole image") }
+  var image = [UInt8](repeating: 0, count: size)
+  guard image.withUnsafeMutableBytes({
+    packSystemDelta(base: blank, target: whole, scratch: scratch, output: $0)
+  }) else { fail("pack") }
+
+  var archive = [UInt8](repeating: 0, count: 41 + 4096)
+  archive[0] = 7
+  archive.replaceSubrange(8..<40, with: bytes(of: root))
+  archive[40] = slot.rawValue
+  let detached = bytes(of: archive.withUnsafeBytes { SHA256.hash($0) })
+  let trains = [
+    TarwinTrainVersion(year: 26, month: 11, week: 1)!,
+    TarwinTrainVersion(year: 26, month: 11, week: 2)!,
+  ]
+  let unchanged = SHA256.hash(UnsafeRawBufferPointer(rebasing: scratch[0..<0]))
+  guard
+    let manifest = TrainManifest(
+      window: trains.withUnsafeBufferPointer { TrainWindow(history: $0)! }, slot: slot,
+      kernelChanged: true, firmwareChanged: false, tarbootChanged: false, securityVersion: 7,
+      bootSetSize: UInt64(archive.count),
+      bootSetDigest: archive.withUnsafeBytes { SHA256.hash($0) },
+      bootSetSignatureSize: UInt64(detached.count),
+      bootSetSignatureDigest: detached.withUnsafeBytes { SHA256.hash($0) },
+      kernelDigest: unchanged, systemCallTable: unchanged, baseRoot: .zero, targetRoot: root,
+      deltaSize: UInt64(image.count), deltaDigest: image.withUnsafeBytes { SHA256.hash($0) })
+  else { fail("manifest") }
+  var encoded = [UInt8](repeating: 0, count: trainManifestBytes)
+  guard encoded.withUnsafeMutableBytes({ manifest.encode(into: $0) }) else { fail("encode") }
+  let source = BenchSource(objects: [
+    TrainArtifact.manifest.rawValue: encoded,
+    TrainArtifact.signature.rawValue: bytes(of: encoded.withUnsafeBytes { SHA256.hash($0) }),
+    TrainArtifact.bootSet.rawValue: archive,
+    TrainArtifact.bootSetSignature.rawValue: detached,
+    TrainArtifact.delta.rawValue: image,
+  ])
+  return BenchTrain(
+    directories: directories, blocks: blocks, whole: whole, archive: archive, detached: detached, source: source,
+    sectors: Int(whole.top) - 1,
+    stagingBytes: trainManifestBytes + trainSignatureCapacity + archive.count + detached.count
+      + image.count + 1)
+}
+
 func runRestore() {
   let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 8192, alignment: 8)
   let sector = UnsafeMutableRawBufferPointer(rebasing: scratch[0..<4096])
@@ -220,74 +363,16 @@ func runRestore() {
   var keptReads: [Double] = []
   var rewrittenWrites: [Double] = []
   for directories in [8, 64] {
-    let files = 16
-    let pages = 4
-    let blocks = 8192 + directories * files * pages * 12
-    // The release's whole image for slot B: a delta from a formatted volume.
-    let blank = CountingDisk(blocks: blocks)
-    var formatter = TrfsSlotVolumes(a: blank, b: CountingDisk(blocks: 4), scratch: sector)!
-    guard formatter.format(slot: .a) else { fail("format") }
-    let whole = CountingDisk(blocks: blocks)
-    whole.bytes.withUnsafeMutableBytes { to in
-      blank.bytes.withUnsafeBytes {
-        to.copyMemory(from: UnsafeRawBufferPointer(rebasing: $0[0..<8192]))
-      }
-    }
-    let root = populate(whole, directories: directories, files: files, pages: pages, scratch: sector)
-    guard let extent = systemDeltaExtent(base: blank, target: whole, scratch: sector),
-      let size = extent.byteCount
-    else { fail("the image is not a whole image") }
-    var image = [UInt8](repeating: 0, count: size)
-    guard image.withUnsafeMutableBytes({
-      packSystemDelta(base: blank, target: whole, scratch: scratch, output: $0)
-    }) else { fail("pack") }
-    let sectors = Int(whole.top) - 1
-
-    var archive = [UInt8](repeating: 0, count: 41 + 4096)
-    archive[0] = 7
-    archive.replaceSubrange(8..<40, with: bytes(of: root))
-    archive[40] = TarwinBoot.BootSlot.b.rawValue
-    let detached = bytes(of: archive.withUnsafeBytes { SHA256.hash($0) })
-    let trains = [
-      TarwinTrainVersion(year: 26, month: 11, week: 1)!,
-      TarwinTrainVersion(year: 26, month: 11, week: 2)!,
-    ]
-    let unchanged = SHA256.hash(UnsafeRawBufferPointer(rebasing: scratch[0..<0]))
-    guard
-      let manifest = TrainManifest(
-        window: trains.withUnsafeBufferPointer { TrainWindow(history: $0)! }, slot: .b,
-        kernelChanged: true, firmwareChanged: false, tarbootChanged: false, securityVersion: 7,
-        bootSetSize: UInt64(archive.count),
-        bootSetDigest: archive.withUnsafeBytes { SHA256.hash($0) },
-        bootSetSignatureSize: UInt64(detached.count),
-        bootSetSignatureDigest: detached.withUnsafeBytes { SHA256.hash($0) },
-        kernelDigest: unchanged, systemCallTable: unchanged, baseRoot: .zero, targetRoot: root,
-        deltaSize: UInt64(image.count), deltaDigest: image.withUnsafeBytes { SHA256.hash($0) })
-    else { fail("manifest") }
-    var encoded = [UInt8](repeating: 0, count: trainManifestBytes)
-    guard encoded.withUnsafeMutableBytes({ manifest.encode(into: $0) }) else { fail("encode") }
-    let source = BenchSource(objects: [
-      TrainArtifact.manifest.rawValue: encoded,
-      TrainArtifact.signature.rawValue: bytes(of: encoded.withUnsafeBytes { SHA256.hash($0) }),
-      TrainArtifact.bootSet.rawValue: archive,
-      TrainArtifact.bootSetSignature.rawValue: detached,
-      TrainArtifact.delta.rawValue: image,
-    ])
+    let train = makeTrain(directories: directories, slot: .b, scratch: scratch)
+    let (archive, detached, source, sectors) =
+      (train.archive, train.detached, train.source, train.sectors)
     let staging = UnsafeMutableRawBufferPointer.allocate(
-      byteCount: trainManifestBytes + trainSignatureCapacity + archive.count + detached.count
-        + image.count + 1, alignment: 8)
+      byteCount: train.stagingBytes, alignment: 8)
     defer { staging.deallocate() }
 
     for damaged in [false, true] {
       // The device: slot B holds the image, its boot set, and no tries.
-      let slot = CountingDisk(blocks: blocks)
-      let used = (Int(whole.top) + 1) * 4096
-      slot.bytes.withUnsafeMutableBytes { to in
-        whole.bytes.withUnsafeBytes {
-          to.copyMemory(from: UnsafeRawBufferPointer(rebasing: $0[0..<used]))
-        }
-      }
-      if damaged { slot.bytes[used / 2 + 9] ^= 0x04 }
+      let slot = train.volume(damaged: damaged)
       var volumes = TrfsSlotVolumes(a: CountingDisk(blocks: 4), b: slot, scratch: sector)!
       var bootSets = BenchBootSets(archive: archive, signature: detached)
       var slots = BenchSlots(
@@ -325,5 +410,77 @@ func runRestore() {
   }
 }
 
+// Recovers both slots of devices of growing size (`recoverSlots`). An intact
+// slot costs its scrub and no write and takes nothing from the train source;
+// a damaged one costs its scrub, its restoration and its train, and nothing
+// for the slot beside it. Per sector, none of it grows with the image.
+func runRecoverBoth() {
+  let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 8192, alignment: 8)
+  let sector = UnsafeMutableRawBufferPointer(rebasing: scratch[0..<4096])
+  let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+  let clock = ContinuousClock()
+  print("")
+  print("image sectors   slots (A, B)        reads    writes   train bytes   reads/sector   ms")
+  var intactReads: [Double] = []
+  var damagedReads: [Double] = []
+  for directories in [8, 64] {
+    let forA = makeTrain(directories: directories, slot: .a, scratch: scratch)
+    let forB = makeTrain(directories: directories, slot: .b, scratch: scratch)
+    let staging = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: max(forA.stagingBytes, forB.stagingBytes), alignment: 8)
+    defer { staging.deallocate() }
+    let work = UnsafeMutableBufferPointer<UInt64>.allocate(
+      capacity: systemScrubWorkWords(entries: directories * 17 + 1))
+    defer { work.deallocate() }
+
+    for damagedB in [false, true] {
+      let diskA = forA.volume(damaged: false)
+      let diskB = damagedB ? forB.volumeWithADamagedFile() : forB.volume(damaged: false)
+      guard
+        var images = TrfsSlotImages(a: diskA, b: diskB, scratch: sector, page: page, work: work),
+        var volumes = TrfsSlotVolumes(a: diskA, b: diskB, scratch: sector),
+        var session = RecoverySession(bootSlot: .recovery, image: .release),
+        var download = TrainDownload(staging: staging)
+      else { fail("device") }
+      var bootSets = BenchSlotBootSets(
+        a: BenchBootSets(archive: forA.archive, signature: forA.detached),
+        b: BenchBootSets(archive: forB.archive, signature: forB.detached))
+      var slots = BenchSlots(
+        configuration: ProtectedSlotConfiguration(
+          active: 0, a: SlotState(tries: 0, confirmed: false),
+          b: SlotState(tries: 0, confirmed: false), recoveryRequested: false))
+      var trains = BenchSlotTrains(a: forA.source, b: forB.source)
+      var progress = DeviceRecovery()
+      var result = DeviceRecoveryResult.refused(.busy)
+      let took = clock.measure {
+        result = recoverSlots(
+          &progress, session: &session, trains: &trains, download: &download, chunk: 1 << 16,
+          authority: BenchAuthority(), drivers: NoDrivers(), images: &images,
+          snapshots: &volumes, bootSets: &bootSets, slots: &slots)
+      }
+      var rewrote = SlotRepairWork()
+      rewrote.systemImage = true
+      let expected = DeviceRecoveryResult.finished(
+        a: .repaired, b: damagedB ? .restored(rewrote: rewrote) : .repaired, bootsNext: .a,
+        slotStateRebuilt: false)
+      guard result == expected else { fail("a device of \(forA.sectors) sectors a slot: \(result)") }
+      guard diskA.writes == 0 else { fail("the intact slot was written to") }
+      if !damagedB {
+        guard diskB.writes == 0, trains.bytesRead == 0 else {
+          fail("an intact device was written to or its trains read")
+        }
+      }
+      let reads = Double(diskA.reads + diskB.reads) / Double(forA.sectors + forB.sectors)
+      if damagedB { damagedReads.append(reads) } else { intactReads.append(reads) }
+      print(
+        "\(forA.sectors + forB.sectors)\t\tintact, \(damagedB ? "damaged" : "intact ")   \(diskA.reads + diskB.reads)\t   \(diskA.writes + diskB.writes)\t    \(trains.bytesRead)\t   \((reads * 100).rounded() / 100)\t\t  \(milliseconds(took))")
+    }
+  }
+  guard intactReads[1] <= intactReads[0] * 1.5, damagedReads[1] <= damagedReads[0] * 1.5 else {
+    fail("the cost per sector grew with the device: \(intactReads) \(damagedReads)")
+  }
+}
+
 run()
 runRestore()
+runRecoverBoth()
