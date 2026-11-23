@@ -110,6 +110,7 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
   // The address of the kernel's thread space once `bind` has stored it, else 0.
   private let threadSpace = Atomic<UInt>(0)
   private let resourceDirectory = Atomic<UInt>(0)
+  private let exceptionSpace = Atomic<UInt>(0)
 
   /// All storage is the caller's, pinned for the life of the space and
   /// reached only through it. `jobNodes` and `jobMembers` are the job tree's
@@ -192,6 +193,23 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
     // pinned for the life of the space.
     @_semantics("tarwin.context.any")
     get { unsafe UnsafeMutablePointer(bitPattern: threadSpace.load(ordering: .acquiring)) }
+  }
+
+  /// Give the space the kernel's exception lanes (Tarwin §11.4), once, before
+  /// any thread runs. Without it no lane has a handler, and every exception
+  /// ends its process.
+  // Invariant: The caller's promise: `exceptions` is pinned and outlives the
+  // space. Its address is stored, not followed.
+  @_semantics("tarwin.context.any")
+  public func bind(exceptions: UnsafePointer<KernelExceptionSpace>) {
+    exceptionSpace.store(UInt(bitPattern: exceptions), ordering: .releasing)
+  }
+
+  public var exceptions: UnsafePointer<KernelExceptionSpace>? {
+    // Invariant: The word is zero or the address `bind` was promised stays
+    // pinned for the life of the space.
+    @_semantics("tarwin.context.any")
+    get { unsafe UnsafePointer(bitPattern: exceptionSpace.load(ordering: .acquiring)) }
   }
 
   /// Give the space the kernel's resource registry (Tarwin §9.4), once, after
@@ -402,8 +420,11 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
   // handed to the reclaimer exactly once, here, when its object's reference
   // count reached zero, and is not touched again until `reclaimed`.
   @_semantics("tarwin.context.any")
-  func retire(_ header: UnsafePointer<ObjectHeader>) -> Bool {
+  func retire<M: CallMachine>(_ header: UnsafePointer<ObjectHeader>, machine: M) -> Bool {
+    let exceptions = unsafe self.exceptions
     if let slot = unsafe processHeaders.slot(of: UnsafeRawPointer(header)) {
+      unsafe exceptions?.pointee.forget(
+        .process(processKoid: processHeaders[slot].koid), machine: machine)
       // The node is the slot's first stored property, at offset zero.
       unsafe space.pointee.reclaimer.retire(
         UnsafeMutableRawPointer(processSlots.address(slot)).assumingMemoryBound(
@@ -411,10 +432,13 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
       return true
     }
     guard var slot = unsafe jobHeaders.slot(of: UnsafeRawPointer(header)) else {
-      guard let threads = unsafe threads else { return false }
+      guard let threads = unsafe threads, unsafe threads.pointee.owns(header) else { return false }
+      unsafe exceptions?.pointee.forget(.thread(threadKoid: header.pointee.koid), machine: machine)
       return unsafe threads.pointee.retire(header)
     }
     while slot != 0 {
+      // The lane of a job that is gone has nothing to deliver (Tarwin §11.4).
+      unsafe exceptions?.pointee.forget(.job(jobKoid: jobHeaders[slot].koid), machine: machine)
       var parent = -1
       treeLock.lock()
       if let key = jobSlots[slot].key {
@@ -634,7 +658,10 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
       retire: { unsafe destroyObject(space, machine, $0) })
     treeLock.unlock()
     unsafe process.pointee.lock.unlock()
-    if stopped { unsafe settle(process, machine: machine) }
+    if stopped {
+      unsafe exceptions?.pointee.forget(.thread(threadKoid: thread), machine: machine)
+      unsafe settle(process, machine: machine)
+    }
     return stopped
   }
 
@@ -694,6 +721,8 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
     else { return }
     // Its memory goes with it (Tarwin §11.5); the object and its storage
     // stay until the last handle does.
+    unsafe exceptions?.pointee.forget(
+      .process(processKoid: processHeaders[slot].koid), machine: machine)
     unsafe machine.terminated(process: process)
     let job = processSlots[slot].job
     if jobHeaders[job].release() == .destroy {

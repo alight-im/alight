@@ -61,6 +61,17 @@ final class Host: @unchecked Sendable {
   private var nextMap: UInt64 = 0x100
   private var nextSalt: UInt8 = 1
   let threadSpace: UnsafeMutablePointer<KernelThreadSpace>
+  /// The exception lanes, when the host was made with some.
+  let exceptions: UnsafeMutablePointer<KernelExceptionSpace>?
+  /// Every exception message a handler was offered, in order.
+  private(set) var offers:
+    [(lane: ExceptionDestination, exchange: UInt64, handler: UInt64, address: UInt64)] = []
+  /// Every crash the crash handler recorded.
+  private var threadObjects: [UInt64: UnsafePointer<ObjectHeader>] = [:]
+  private(set) var crashes: [(thread: UInt64, address: UInt64, code: UInt16?)] = []
+  /// The handler's side of an offer: false refuses the message. Runs on the
+  /// faulting thread, with no host lock held, so it may answer at once.
+  var onOffer: ((_ lane: ExceptionDestination, _ exchange: UInt64, _ handler: UInt64) -> Bool)?
   private var storage: [UnsafeMutableRawPointer] = []
 
   private func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
@@ -76,8 +87,10 @@ final class Host: @unchecked Sendable {
 
   init(
     events: Int, threads: Int = 8, cpus: Int = 8, userWords: Int = 512, jobs: Int = 16,
-    processes: Int = 16, rootLimits: JobLimits = Host.wide, threadObjects: Int = 16
+    processes: Int = 16, rootLimits: JobLimits = Host.wide, threadObjects: Int = 16,
+    lanes: Int = 16
   ) {
+    exceptions = lanes > 0 ? .allocate(capacity: 1) : nil
     threadSpace = .allocate(capacity: 1)
     threadCount = threads
     ends = Array(repeating: nil, count: threads)
@@ -130,6 +143,17 @@ final class Host: @unchecked Sendable {
         threadHeaders: slab(ObjectHeader.self, threadObjects),
         threadRecords: slab(ThreadExecution.self, threadObjects))!)
     tasks.pointee.bind(threads: threadSpace)
+    if let exceptions {
+      var buckets = 1
+      while buckets < lanes * 2 { buckets *= 2 }
+      exceptions.initialize(
+        to: KernelExceptionSpace(
+          space: UnsafePointer(space), lanes: slab(ExceptionLaneSlot.self, lanes),
+          laneIndex: slab(Int.self, buckets),
+          exchanges: slab(ExceptionExchangeSlot.self, threads),
+          threadIndex: slab(Int.self, 16), handlerIndex: slab(Int.self, 16))!)
+      tasks.pointee.bind(exceptions: UnsafePointer(exceptions))
+    }
   }
 
   deinit {
@@ -170,7 +194,34 @@ final class Host: @unchecked Sendable {
     // The creator's reference ends; the process keeps the thread object.
     _ = header.pointee.release()
     precondition(tasks.pointee.start(thread: header.pointee.koid, of: process))
+    condition.lock()
+    threadObjects[header.pointee.koid] = UnsafePointer(header)
+    condition.unlock()
     return header.pointee.koid
+  }
+
+  /// The object of a thread `thread(in:)` made.
+  func threadObject(_ koid: UInt64) -> UnsafePointer<ObjectHeader> {
+    condition.lock()
+    defer { condition.unlock() }
+    return threadObjects[koid]!
+  }
+
+  func resetExceptionEvents() {
+    condition.lock()
+    offers.removeAll()
+    crashes.removeAll()
+    condition.unlock()
+  }
+
+  /// The exception messages offered and the crashes recorded so far.
+  func exceptionEvents() -> (
+    offers: [(lane: ExceptionDestination, exchange: UInt64, handler: UInt64, address: UInt64)],
+    crashes: [(thread: UInt64, address: UInt64, code: UInt16?)]
+  ) {
+    condition.lock()
+    defer { condition.unlock() }
+    return (offers, crashes)
   }
 
   func machine(_ thread: Int) -> Machine {
@@ -496,6 +547,22 @@ final class Host: @unchecked Sendable {
       _ policy: ThreadPolicy, toThread thread: UInt64,
       of process: UnsafeMutablePointer<ProcessCallState>
     ) -> ThreadApplyResult { host.apply(policy, thread) }
+  }
+}
+
+extension Host.Machine: ExceptionMachine {
+  func offerException(
+    _ message: borrowing ExceptionMessage, exchange: UInt64, lane: ExceptionDestination,
+    to handler: UnsafePointer<ObjectHeader>
+  ) -> Bool {
+    let koid = handler.pointee.koid
+    let address = message.faultingAddress
+    host.record { $0.offers.append((lane, exchange, koid, address)) }
+    return host.onOffer?(lane, exchange, koid) ?? true
+  }
+  func recordCrash(_ message: borrowing ExceptionMessage) {
+    let entry = (message.threadKoid, message.faultingAddress, message.tirRuntimeCode)
+    host.record { $0.crashes.append(entry) }
   }
 }
 

@@ -119,7 +119,12 @@ func destroyObject<M: CallMachine>(
   {
     return
   }
-  if let tasks = unsafe space.pointee.tasks, unsafe tasks.pointee.retire(object) { return }
+  if let tasks = unsafe space.pointee.tasks {
+    // No thread may go on waiting for an answer from an object that is gone
+    // (Tarwin §11.4).
+    unsafe tasks.pointee.exceptions?.pointee.handlerClosed(koid: object.pointee.koid, machine: machine)
+    if unsafe tasks.pointee.retire(object, machine: machine) { return }
+  }
   unsafe machine.destroy(object)
 }
 
