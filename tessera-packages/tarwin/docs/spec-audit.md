@@ -3889,6 +3889,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `threadStopped`), accepts every stack as mapped, and creates processes
   through `createProcess` directly, since `Process.launch` has no kernel
   conformer (`ProcessLaunchContext`). Host evidence only.
+- At 2713: `Tests/LibTesseraNativeTests/PortKernelTests.swift` runs
+  LibTessera's port methods (`Port.create` plain and with a ring
+  descriptor, `Port.post`, `Port.wait`, `Port.cancel`, `Port.enter`, the
+  ring-reading `portWait`, `portFlush` and `SubmissionRing`) over the
+  kernel's port pool and its providers (`KernelPortSpace`,
+  `KernelPortContext`, `PortCalls`, `PortWaitCalls`, `PortEnterCalls` in
+  `tarwin-ipc/kernel`): order and kind of posted completions, a full queue,
+  READABLE through `Object.wait`, sleepers woken one a completion, a sleeper
+  cancelled by closing its name, rights on a port name, submissions taken at
+  one entry and their completions read from the ring with none, refused
+  ring creations leaving nothing behind, and the ring's pin lasting as long
+  as the port. The test owns the Memory object's pages and pins, and the
+  owner of the one asynchronous call submitted; the signal, timer, channel,
+  file and endpoint ring operations have no kernel-composed backend to run
+  against. Host evidence only.
 - **Disagreement between two kernel readers of a buffer list.**
   `Endpoint.send`/`receive` and `File.read`/`write` take `[Buffer]`.
   `TarwinKernelCalls` validates the list as 16 bytes an entry

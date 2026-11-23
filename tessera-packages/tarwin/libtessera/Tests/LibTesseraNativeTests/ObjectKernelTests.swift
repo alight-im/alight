@@ -4,6 +4,9 @@ import LibTesseraTarwin
 import Synchronization
 import TarwinABI
 import TarwinCallKernel
+import TarwinIPC
+import TarwinIPCKernel
+import TarwinIPCObservers
 import TarwinKernelCalls
 import TarwinObject
 import TarwinObjectCalls
@@ -25,6 +28,8 @@ final class ObjectKernel: @unchecked Sendable {
   let space: UnsafeMutablePointer<KernelObjectSpace>
   let koids: UnsafeMutablePointer<KoidSource>
   let tasks: UnsafeMutablePointer<KernelTaskSpace>
+  /// The kernel's port pool (`TarwinIPCKernel`), over the same object space.
+  let ports: UnsafeMutablePointer<KernelPortSpace>
   // Made last in `init`, by the kernel's own machine.
   private(set) var process: UnsafeMutablePointer<ProcessCallState>! = nil
   private let condition = NSCondition()
@@ -34,6 +39,11 @@ final class ObjectKernel: @unchecked Sendable {
   private var owners: [UInt64]
   private var live: Set<UInt32> = []
   private var storage: [UnsafeMutableRawPointer] = []
+  // The Memory object owner, as far as ports need one: each object's bytes
+  // by koid, and the ranges pinned for port rings by pin.
+  private var memories: [UInt64: UnsafeMutableRawBufferPointer] = [:]
+  private var ringPins: [UInt64: (memory: UInt64, range: Range<UInt64>)] = [:]
+  private var nextRingPin: UInt64 = 1
 
   private func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
     let buffer = UnsafeMutableBufferPointer<T>.allocate(capacity: count)
@@ -41,7 +51,10 @@ final class ObjectKernel: @unchecked Sendable {
     return buffer
   }
 
-  init(events: Int = 8, threads: Int = 8, handles: Int = 32) {
+  init(
+    events: Int = 8, threads: Int = 8, handles: Int = 32, ports portPool: Int = 4,
+    portCapacity: Int = 16
+  ) {
     ends = Array(repeating: nil, count: threads)
     blocked = Array(repeating: false, count: threads)
     deadlines = Array(repeating: .max, count: threads)
@@ -50,6 +63,7 @@ final class ObjectKernel: @unchecked Sendable {
     koids.initialize(to: KoidSource())
     space = .allocate(capacity: 1)
     tasks = .allocate(capacity: 1)
+    ports = .allocate(capacity: 1)
     func queue() -> UnsafePointer<AddressQueue> {
       let buckets = slab(AddressBucket.self, 64)
       for index in buckets.indices { buckets.initializeElement(at: index, to: AddressBucket()) }
@@ -87,6 +101,14 @@ final class ObjectKernel: @unchecked Sendable {
         processHeaders: slab(ObjectHeader.self, 1),
         processStates: slab(ProcessCallState.self, 1), processOfMember: slab(Int.self, 1))!)
     space.pointee.bind(tasks: tasks)
+    var portBuckets = 1
+    while portBuckets < portPool * 2 { portBuckets *= 2 }
+    ports.initialize(
+      to: KernelPortSpace(
+        objects: UnsafePointer(space), koids: UnsafePointer(koids),
+        portRecords: slab(PortRecord.self, portPool), portHeaders: slab(ObjectHeader.self, portPool),
+        portObjects: slab(PortObject.self, portPool), portIndex: slab(Int.self, portBuckets),
+        capacity: portCapacity, portPackets: slab(PortSlot.self, portPool * portCapacity))!)
     let slots = slab(ThreadSlot.self, threads)
     slots.initialize(repeating: ThreadSlot())
     process = tasks.pointee.createProcess(
@@ -98,12 +120,76 @@ final class ObjectKernel: @unchecked Sendable {
     for pointer in storage { pointer.deallocate() }
     space.deallocate()
     tasks.deallocate()
+    ports.deallocate()
     koids.deallocate()
   }
 
   /// LibTessera for the kernel thread in `thread`'s slot.
   func tessera(thread: Int, isa: CallISA = .aarch64) -> LibTessera<ObjectGate> {
     LibTessera(gate: ObjectGate(kernel: self, thread: thread, isa: isa))
+  }
+
+  /// A Memory object of `bytes` zeroed bytes named in the process with
+  /// `rights`, and those bytes as the process has them mapped. The test is
+  /// the object's owner: it keeps the pages and pins ranges of them.
+  func memory(bytes: Int, rights: Rights = [.read, .write, .map])
+    -> (handle: Handle, pages: UnsafeMutableRawBufferPointer)
+  {
+    let header = slab(ObjectHeader.self, 1)
+    header.initializeElement(
+      at: 0,
+      to: ObjectHeader(
+        source: koids.pointee, ownerJob: process.pointee.job, kind: TarwinKind.memory,
+        maximumRights: TarwinRights.defaultCreated | TarwinRights.map)!)
+    let pages = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 4096)
+    pages.initializeMemory(as: UInt8.self, repeating: 0)
+    storage.append(pages.baseAddress!)
+    condition.lock()
+    memories[header[0].koid] = pages
+    condition.unlock()
+    var calls = KernelCallContext(
+      space: UnsafePointer(space), process: process,
+      machine: Machine(kernel: self, threadSlot: 0, objectWait: false))
+    let name = calls.withWriter { table, lifecycle -> UInt64 in
+      guard
+        case .installed(let name) = table.install(
+          UnsafePointer(header.baseAddress!), rights: UInt64(rights.rawValue))
+      else { return 0 }
+      if header[0].release() == .destroy { lifecycle.retire(UnsafePointer(header.baseAddress!)) }
+      return name
+    }
+    return (Handle(raw: name), pages)
+  }
+
+  /// Ranges pinned for port rings and not yet returned.
+  var ringPinCount: Int {
+    condition.lock()
+    defer { condition.unlock() }
+    return ringPins.count
+  }
+
+  func pinRing(memory koid: UInt64, offset: UInt64, length: UInt64) -> PortRingPin {
+    condition.lock()
+    defer { condition.unlock() }
+    guard let pages = memories[koid] else { return .refused(ErrorCode.invalidHandle.rawValue) }
+    guard offset <= UInt64(pages.count), length <= UInt64(pages.count) - offset else {
+      return .refused(ErrorCode.outOfRange.rawValue)
+    }
+    let range = offset..<offset + length
+    for (_, held) in ringPins where held.memory == koid && held.range.overlaps(range) {
+      return .refused(ErrorCode.busy.rawValue)
+    }
+    let pin = nextRingPin
+    nextRingPin += 1
+    ringPins[pin] = (koid, range)
+    return .pinned(
+      UnsafeMutableRawBufferPointer(rebasing: pages[Int(offset)..<Int(offset + length)]), pin: pin)
+  }
+
+  func unpinRing(_ pin: UInt64) {
+    condition.lock()
+    if ringPins.removeValue(forKey: pin) == nil { Issue.record("a ring pin was returned twice") }
+    condition.unlock()
   }
 
   /// Thread identifiers the scheduler would find alive behind an owner word.
@@ -262,8 +348,13 @@ final class ObjectKernel: @unchecked Sendable {
       }
       return .written(UInt64(record.count))
     }
-    func destroy(_ header: UnsafePointer<ObjectHeader>) {}
-    func lastHandleClosed(koid: UInt64, kind: UInt32) {}
+    // A port's end goes to the port pool, as in the kernel's own machine.
+    func destroy(_ header: UnsafePointer<ObjectHeader>) {
+      _ = kernel.ports.pointee.destroy(header)
+    }
+    func lastHandleClosed(koid: UInt64, kind: UInt32) {
+      if kind == TarwinKind.port { kernel.ports.pointee.lastHandleClosed(koid: koid) }
+    }
     func invalidated(process: UInt64, name: UInt64) {}
     func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {}
     // These tests end no process and no thread, and change no job.
