@@ -3103,8 +3103,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `MmioRange.map` run from a handle name to the composition's
   `DeviceCallMachine.mapRegisters`
   (`kernel/Tests/TarwinDeviceKernelTests/MmioRangeTests.swift`).
-  Still open: `InterruptsCallContext`,
-  `SlotDomainCallContext`, `FirmwareCallContext`, `DmaCreateContext` and
+  Narrowed by DV-098: the slot object carries its `IommuDomain` and the
+  space pools `DmaBuffer` objects; `KernelDeviceContext` conforms to
+  `SlotDomainCallContext` and `DmaCreateContext`, so
+  `DeviceSlot.iommuDomain` and `DmaBuffer.create` run from a handle name to
+  the composition's `DeviceDmaHardware`, and closing a buffer or revoking
+  the group retires the mappings before unpinning and before reset
+  (`kernel/Tests/TarwinDeviceKernelTests/DmaTests.swift`). The model
+  behind those tests is the test board's, not an IOMMU.
+  Still open: `InterruptsCallContext`, `FirmwareCallContext` and
   `DoorbellCallContext` have no kernel conformer; the hardware behind
   `DeviceCallMachine` (`configSpace`, `controlHardware`, `mapRegisters`,
   `teardown`, `isolate`) is supplied only by the package's tests; no linked kernel

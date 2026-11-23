@@ -6,7 +6,7 @@ import TarwinSyscall
 /// references to both headers until the last locked lookup has finished.
 public struct SlotDomainBinding {
   let slot: UnsafePointer<ObjectHeader>, domain: UnsafePointer<ObjectHeader>
-  let lease: GroupLease
+  public let lease: GroupLease
   public init?(
     slot: UnsafePointer<ObjectHeader>, domain: UnsafePointer<ObjectHeader>,
     lease: GroupLease, backing: borrowing SlotDomain
@@ -35,7 +35,10 @@ public struct SlotDomainQuery {
       issue(process: owner, table: &$0, registry: registry, lookup: lookup)
     } ?? CallResult(status: syscallStatus(23, 5))
   }
-  private func issue(
+  /// The same call for a composition that holds the caller's table itself:
+  /// `process` is the identity the slot's lease names its driver process by,
+  /// and `table` is that process's table under its writer lock.
+  public func issue(
     process: UInt64, table: inout HandleTable, registry: borrowing HardwareRegistry,
     lookup: (UnsafePointer<ObjectHeader>) -> SlotDomainBinding?
   ) -> CallResult {

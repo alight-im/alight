@@ -201,14 +201,15 @@ unassignable. The object's storage returns to the pool after the object
 space's read epoch.
 
 `KernelDeviceContext` is the context of one thread's device calls.
-`DeviceConfigCalls`, `DevicePowerCall`, `DeviceResetCall` and `MmioCalls`
-compose over it directly. `createSlot(root:node:driver:)` is the `DeviceRoot` operation that
+`DeviceConfigCalls`, `DevicePowerCall`, `DeviceResetCall`, `MmioCalls`,
+`SlotDomainCall` and `DmaCreateCall` compose over it directly. `createSlot(root:node:driver:)` is the `DeviceRoot` operation that
 assigns a node's group to a driver process and installs the slot handle in the
 manager's table; the slot answers only that driver process, and its handle
 cannot be duplicated. A composition supplies the hardware through
 `DeviceCallMachine` (configuration space, power and reset controls, register
 mapping, group isolation and teardown), routes `CallMachine.destroy` for
-`DeviceSlot` and `MmioRange` and `CallMachine.lastHandleClosed` for
+`DeviceSlot`, `MmioRange`, `IommuDomain` and `DmaBuffer` and
+`CallMachine.lastHandleClosed` for
 `DeviceSlot` to the space, and calls `settle` and `reclaim` from its timer
 tick while `pendingCount` or `retiredCount` is nonzero.
 
@@ -221,20 +222,38 @@ either removed by the group's revocation or refused. Once the lease is
 revoked a range handle answers `DeviceLost`, and the slot's storage is not
 reused until the last such handle is closed.
 
-The interrupt, DMA, domain, doorbell and firmware providers have no kernel
-context yet, no linked kernel composes the space, and no system call number
-reaches `createSlot`.
+A slot also carries its `IommuDomain` (DV-098) when the composition's
+`DeviceDmaHardware` (`DeviceCallMachine.dma()`) gives the group an aperture,
+and the space pools `DmaBuffer` objects. `DeviceSlot.iommuDomain` gives the
+slot's driver a domain handle. `DmaBuffer.create` pins a span of a Memory
+object and maps it at a random free address of the domain, under the device
+lock. Closing the buffer queues it, and `settle` detaches the mapping,
+invalidates the translation unit's and the devices' caches, drains writes and
+only then unpins; a step that cannot finish keeps the pin and the address and
+is retried. Revoking the group retires every mapping the same way after the
+composition has stopped the group's requesters and before the reset. A space
+built with the initializer that takes no DMA storage has no domains.
+
+The cost of a mapping does not depend on how many devices are assigned. It
+does scan the mappings of its own domain, which `mappingsPerSlot` bounds, and
+pinning and mapping run under the one device lock.
+
+The interrupt, doorbell and firmware providers have no kernel context yet, no
+linked kernel composes the space or supplies a `DeviceDmaHardware`, and no
+system call number reaches `createSlot`.
 
 ```sh
 cd kernel
-nice -n 10 swift test -j 2 --filter 'TarwinDeviceKernelTests\.(DeviceSpaceTests|MmioRangeTests)'
+nice -n 10 swift test -j 2 --filter 'TarwinDeviceKernelTests\.(DeviceSpaceTests|MmioRangeTests|DmaTests)'
 sh check-embedded.sh
 ```
 
 `DeviceSpaceBenchmarkTests` measures a configuration read through a slot, a
 slot's whole life (create, write, close with the full teardown), a register
 mapping and a listing of a slot's ranges, with 16 and with 4,000 other devices
-assigned, and requires the cost not to grow with the population.
+assigned, and a DMA mapping's whole life (create, close, retire) with 16 and
+with 2,000 other devices each holding mappings, and requires the cost not to
+grow with the population.
 
 ## Transparent driver restart sequencing
 

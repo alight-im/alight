@@ -1,5 +1,7 @@
 import Foundation
 import TarwinDevice
+import TarwinDeviceKernel
+import TarwinObject
 
 /// The hardware behind the registry of a test: configuration registers,
 /// power and reset controls, the isolation of a group and its teardown.
@@ -36,6 +38,57 @@ final class Board: @unchecked Sendable {
   /// The next `mapRegisters` answers this instead of mapping.
   var mapRefusal: MmioMapOutcome? = nil
   private var nextAddress: UInt64 = 0x7000_0000
+
+  /// One span of I/O addresses a group's translation unit resolves, and the
+  /// pin behind it.
+  struct Translation: Equatable {
+    var group: UInt64, epoch: UInt64, address: UInt64, bytes: UInt64, pin: UInt64
+    var deviceReads: Bool, deviceWrites: Bool
+  }
+  /// What each group's translation tables hold. A device reaches memory
+  /// only through one of these.
+  var tables: [UInt64: [Translation]] = [:]
+  /// Translations the unit or a device of a group may still have cached
+  /// after their removal from the tables, until the invalidations complete.
+  var caches: [UInt64: [Translation]] = [:]
+  var translations: [Translation] { note { $0.tables.values.flatMap { $0 } } }
+  var cached: [Translation] { note { $0.caches.values.flatMap { $0 } } }
+  /// Pinned Memory spans by token.
+  var pins: [UInt64: (memory: UInt64, offset: UInt64, bytes: UInt64)] = [:]
+  var memoryBytes: [UInt64: UInt64] = [:]
+  /// Groups whose isolation offers no DMA domain.
+  var withoutDma: Set<UInt64> = []
+  var aperture = DeviceRange(base: 0x10_0000, length: 1 << 30)
+  var dmaRecords: [String] = []
+  var refusePin = false
+  private var nextPin: UInt64 = 1
+  private var random: UInt64 = 0x9e37_79b9_7f4a_7c15
+
+  /// Whether a device of `group` issuing a request at `address` reaches
+  /// memory, through the tables or through a translation still cached.
+  func reaches(group: UInt64, _ address: UInt64, write: Bool = false) -> Bool {
+    note {
+      (($0.tables[group] ?? []) + ($0.caches[group] ?? [])).contains {
+        address >= $0.address && address - $0.address < $0.bytes
+          && (write ? $0.deviceWrites : $0.deviceReads)
+      }
+    }
+  }
+  fileprivate func nextRandom() -> UInt64 {
+    note {
+      $0.random = $0.random &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+      return $0.random ^ ($0.random >> 29)
+    }
+  }
+  fileprivate func pin(memory: UInt64, span: DmaSpan) -> UInt64 {
+    note {
+      guard !$0.refusePin else { return 0 }
+      let token = $0.nextPin
+      $0.nextPin += 1
+      $0.pins[token] = (memory, span.offset, span.bytes)
+      return token
+    }
+  }
 
   func map(lease: GroupLease, process: UInt64, base: UInt64, bytes: UInt64, cache: DeviceCache)
     -> MmioMapOutcome
@@ -133,6 +186,86 @@ struct BoardControl: DevicePowerHardware, DeviceResetHardware {
       $0.resetPolls[node] = left - 1
       return .uncertain
     }
+  }
+}
+
+/// The translation unit and the pinning of the board. Removing a mapping is
+/// what hardware makes it: gone from the tables at `detach`, gone from the
+/// unit's cache at the first invalidation and from the devices' at the
+/// second.
+struct BoardDma: DeviceDmaHardware {
+  let board: Board
+  func geometry(group: UInt64, epoch: UInt64) -> DmaDomainGeometry? {
+    board.note {
+      $0.withoutDma.contains(group)
+        ? nil : DmaDomainGeometry(aperture: $0.aperture, pageBytes: 4096)
+    }
+  }
+  mutating func memoryBytes(of memory: UnsafePointer<ObjectHeader>) -> UInt64? {
+    let koid = memory.pointee.koid
+    return board.note { $0.memoryBytes[koid] }
+  }
+  mutating func randomWord() -> UInt64? { board.nextRandom() }
+  mutating func pin(_ memory: UnsafePointer<ObjectHeader>, span: DmaSpan) -> UInt64 {
+    board.pin(memory: memory.pointee.koid, span: span)
+  }
+  mutating func map(
+    lease: GroupLease, address: UInt64, pin: UInt64, span: DmaSpan, memoryReadable: Bool
+  ) -> Bool {
+    board.note {
+      $0.tables[lease.group, default: []].append(
+        Board.Translation(
+          group: lease.group, epoch: lease.epoch, address: address, bytes: span.bytes, pin: pin,
+          deviceReads: span.access != .deviceWrite, deviceWrites: span.access != .deviceRead))
+      return true
+    }
+  }
+  private func covers(_ entry: Board.Translation, _ base: UInt64, _ bytes: UInt64) -> Bool {
+    entry.address >= base && entry.address - base < bytes
+  }
+  mutating func detach(group: UInt64, epoch: UInt64, base: UInt64, bytes: UInt64) -> Bool {
+    guard board.step("detach-\(group)") else { return false }
+    board.note {
+      let gone = ($0.tables[group] ?? []).filter { covers($0, base, bytes) }
+      $0.tables[group]?.removeAll { covers($0, base, bytes) }
+      $0.caches[group, default: []] += gone + gone
+    }
+    return true
+  }
+  private func uncache(_ group: UInt64, _ base: UInt64, _ bytes: UInt64) {
+    board.note {
+      if let at = $0.caches[group]?.firstIndex(where: { covers($0, base, bytes) }) {
+        $0.caches[group]?.remove(at: at)
+      }
+    }
+  }
+  mutating func invalidateTranslations(group: UInt64, epoch: UInt64, base: UInt64, bytes: UInt64)
+    -> Bool
+  {
+    guard board.step("iotlb-\(group)") else { return false }
+    uncache(group, base, bytes)
+    return true
+  }
+  mutating func invalidateDeviceCaches(group: UInt64, epoch: UInt64, base: UInt64, bytes: UInt64)
+    -> Bool
+  {
+    guard board.step("atc-\(group)") else { return false }
+    uncache(group, base, bytes)
+    return true
+  }
+  mutating func drainWrites(group: UInt64, epoch: UInt64, base: UInt64, bytes: UInt64) -> Bool {
+    board.step("drain-\(group)")
+  }
+  mutating func release(_ reservation: DmaReservation) -> Bool {
+    guard case .memoryPin(let token) = reservation, board.step("unpin") else { return false }
+    board.note { $0.pins[token] = nil }
+    return true
+  }
+  mutating func recordDmaMap(lease: GroupLease, memory: UInt64, span: DmaSpan, iova: UInt64) {
+    board.note { $0.dmaRecords.append("map-\(lease.group)") }
+  }
+  mutating func recordDmaUnmap(lease: GroupLease, iova: UInt64, bytes: UInt64) {
+    board.note { $0.dmaRecords.append("unmap-\(lease.group)") }
   }
 }
 
