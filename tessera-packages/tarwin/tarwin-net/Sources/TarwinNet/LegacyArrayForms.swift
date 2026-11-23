@@ -845,3 +845,99 @@ public struct LiaControl {
     paths.withUnsafeMutableBufferPointer { coupling.timeout(id, in: $0) }
   }
 }
+
+extension TcpReceiveAck {
+  public var sacks: [SackBlock] { (0..<sackCount).map { sack($0) } }
+
+  /// SACK option only; caller reserves room for other options and pads the final header.
+  public func sackOption(available: Int) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 34)
+    let n = out.withUnsafeMutableBytes { raw -> Int in
+      var writer = PacketWriter(raw)
+      return writeSackOption(to: &writer, available: available)
+    }
+    out.removeLast(out.count - n)
+    return out
+  }
+}
+
+/// Receive half of a stream while its connection still allocates: it owns
+/// the ring and the run words. Every operation is `TcpReassembly`'s; the
+/// pieces a reader is shown are slices of the ring itself.
+public struct TcpReceiveWindow: ~Copyable {
+  private var core: TcpReassembly
+  private var bytes: [UInt8]
+  private var runs: [UInt64]
+
+  public init?(
+    next: UInt32, capacity: Int, maxGaps: Int = 16, sackNegotiated: Bool,
+    swsMss: Int? = nil
+  ) {
+    guard
+      let core = TcpReassembly(
+        next: next, capacity: capacity, maxGaps: maxGaps, sackNegotiated: sackNegotiated,
+        swsMss: swsMss)
+    else { return nil }
+    self.core = core
+    bytes = [UInt8](repeating: 0, count: capacity)
+    runs = [UInt64](repeating: 0, count: maxGaps)
+  }
+
+  public var acknowledgement: TcpReceiveAck {
+    runs.withUnsafeBufferPointer { core.acknowledgement(runs: $0) }
+  }
+  public var readable: Int { core.readable }
+  var firstSequence: UInt32 { core.firstSequence }
+  var capacity: Int { core.capacity }
+  var finished: Bool { core.finished }
+  public var atEnd: Bool { core.atEnd }
+
+  func peek(upTo: Int, copy: (ArraySlice<UInt8>) -> Void) -> Int {
+    bytes.withUnsafeBytes { ring in
+      core.peek(upTo: upTo, ring: ring) { piece in
+        let at = ring.baseAddress!.distance(to: piece.base.baseAddress!)
+        copy(bytes[at..<at + piece.count])
+      }
+    }
+  }
+
+  mutating func acceptInitialContiguous(_ initial: [UInt8]) {
+    initial.withPacketBytes { initial in
+      bytes.withUnsafeMutableBytes { core.acceptInitialContiguous(initial, ring: $0) }
+    }
+  }
+
+  /// False means control/policy processing owns this packet. An admitted
+  /// duplicate or out-of-window packet changes no bytes; send the current ACK.
+  @discardableResult public mutating func receive(_ packet: TcpSegment, admit: (TcpSegment) -> Bool)
+    -> Bool
+  {
+    guard TcpReassembly.takes(flags: packet.flags), admit(packet) else { return false }
+    return packet.payload.withUnsafeBytes { payload in
+      bytes.withUnsafeMutableBytes { ring in
+        runs.withUnsafeMutableBufferPointer {
+          core.receive(
+            sequence: packet.sequence, flags: packet.flags, payload: PacketBytes(payload),
+            ring: ring, runs: $0)
+        }
+      }
+    }
+  }
+
+  /// Advances the advertised right edge only by bytes actually accepted.
+  /// Provide a pinned destination; if the second span fails, the first
+  /// accepted span remains consumed and must not be copied a second time.
+  public mutating func read(upTo: Int, copy: (ArraySlice<UInt8>) -> Bool) -> Int {
+    var core = self.core
+    let done = bytes.withUnsafeBytes { ring in
+      runs.withUnsafeMutableBufferPointer { runs in
+        core.read(upTo: upTo, ring: ring, runs: runs) { piece in
+          let at = ring.baseAddress!.distance(to: piece.base.baseAddress!)
+          return copy(bytes[at..<at + piece.count])
+        }
+      }
+    }
+    self.core = core
+    return done
+  }
+}
