@@ -37,6 +37,22 @@ private func kernelDigest(_ archive: [UInt8]) -> Digest256? {
     #expect(tableDigest([(1, "channelRead"), (2, "channelCreate"), (65536, "probe")]) != digest)
   }
 
+  // §29.3 step 3: the next kernel is placed from the boot set's kernel member.
+
+  @Test func theKernelImageOfABootSetIsTheBytesOfItsKernelMember() {
+    let kernel = (0..<5000).map { UInt8(truncatingIfNeeded: $0 &* 13 &+ 1) }
+    let set = archive(kernel: kernel, others: [("boot.json", [1, 2]), ("zz.last", [9, 9, 9])])
+    let image = set.withUnsafeBytes { kernelImage(ofBootSet: $0) }
+    #expect(image.map { Array(set[$0.offset..<$0.offset + $0.size]) } == kernel)
+    #expect(archive(kernel: nil).withUnsafeBytes { kernelImage(ofBootSet: $0) } == nil)
+    // A cut archive names no image, wherever it is cut.
+    for count in stride(from: 0, to: set.count, by: 97) {
+      let cut = Array(set[..<count])
+      let found = cut.withUnsafeBytes { kernelImage(ofBootSet: $0) }
+      #expect(found == nil)
+    }
+  }
+
   @Test func namesDoNotRunTogether() {
     #expect(tableDigest([(1, "ab"), (2, "c")]) != tableDigest([(1, "a"), (2, "bc")]))
   }

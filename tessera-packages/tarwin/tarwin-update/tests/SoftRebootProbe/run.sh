@@ -42,7 +42,9 @@ for isa in "$@"; do
   fi
   # Firmware consoles end lines with a carriage return as well.
   tr -d '\r' <"$out/console" >"$out/lines"
-  for line in 'SOFT-REBOOT-PROBE damaged boot set refused' 'SOFT-REBOOT-PROBE PASS'; do
+  for line in 'SOFT-REBOOT-PROBE damaged boot set refused' \
+    'SOFT-REBOOT-PROBE unenrolled signer and rolled-back boot set refused' \
+    'SOFT-REBOOT-PROBE PASS'; do
     grep -Fx "$line" "$out/lines" >/dev/null || {
       echo "soft-reboot probe ($isa): missing \"$line\"" >&2
       exit 1
