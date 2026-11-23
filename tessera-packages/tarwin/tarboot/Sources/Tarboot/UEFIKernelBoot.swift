@@ -229,7 +229,7 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     platform: PlatformAdmission,
     protectedStore: inout Store,
     initialBootInfo: BootInfo,
-    virtualRegion: Range<UInt64>,
+    positions: KernelPositions,
     eventLogPages: UInt,
     map: UnsafeMutableRawBufferPointer,
     regions: inout UnsafeMutableBufferPointer<FirmwareRegion>,
@@ -368,7 +368,7 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
           let reservation = reserveUEFIKernel(
             geometry: geometry,
             firmware: firmware,
-            virtualRegion: virtualRegion,
+            positions: positions,
             map: map,
             into: &regions)
         else { return nil }

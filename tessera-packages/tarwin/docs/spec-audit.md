@@ -307,7 +307,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - §7.3: dispatch selection and GPU entries
   `PlainImageBindingInstallation.swift:199`, `:330`; system-call range
   `SystemCallRange.swift`.
-- §7.5, §7.6: placement in 2^18 slots `tarboot/Sources/Tarboot/Placement.swift:40`;
+- §7.5, §7.6: placement in 2^18 slots `tarboot/Sources/Tarboot/Placement.swift`
+  (`chooseKernelVirtualBase`), drawn from the kernel's own position set
+  (`KernelPositions`, decision BO-064; agreement with `TarwinImage` is tested
+  by `tarwin-image/tests/TarwinImageLinkTests/KernelPositionAgreementTests.swift`);
   relative relocations `tarboot/Sources/Tarboot/BootLoader/RelativeRelocations.swift:69`;
   independent region slides `tarwin-mm/Sources/TarwinMM/AddressSpace.swift:1471`.
 - §7.4: compile-service role and sealed Code objects
@@ -2254,10 +2257,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   aarch64; memory, allocator, scheduler on one CPU; early console"; exit
   "Boots to a kernel shell-free self-test on QEMU"): `tarboot` boots a
   signed §6.3 set to kernel entry on QEMU aarch64 with a test kernel (§6),
-  and the linked Tarwin image separately reaches its established stage
-  (Overall 1). Missing for the exit: the Tarwin image as the kernel of that
-  boot set, and memory, allocator and scheduler started in it with a
-  self-test.
+  and the linked Tarwin image, as the kernel of such a set, is measured,
+  placed and entered by `tarboot` and reaches its established stage at its
+  drawn virtual base on QEMU 10.1 (`tarboot/soc/qemu/tarwin.sh`, decisions
+  BO-063 to BO-065; run with a partial composition of the image, without
+  the hypervisor and network modules). Missing for the exit: memory,
+  allocator and scheduler started in it with a self-test.
 
 ### §37 Appendix A: layouts — Mechanism
 

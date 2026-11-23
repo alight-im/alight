@@ -44,7 +44,10 @@ blob "${TARBOOT_RELEASE_ROOT:-}" release-root.der
 blob "${TARBOOT_PLATFORM_ROOT:-}" platform-root.der
 blob "$TARBOOT_REVOCATIONS" revocations.bin
 
-flags="-target $triple -enable-experimental-feature Embedded -enable-experimental-feature RawLayout
+# After ExitBootServices the application leaves firmware's translation and
+# runs with the MMU off, where memory is device memory and an unaligned
+# access faults: nothing may be compiled to rely on one.
+flags="-Xcc -mstrict-align -target $triple -enable-experimental-feature Embedded -enable-experimental-feature RawLayout
   -enable-experimental-feature Extern -enable-builtin-module -wmo -O
   -Xfrontend -disable-stack-protector -parse-as-library -I $out $defines"
 module() { # name, extra flags, sources...
@@ -69,9 +72,9 @@ nice -n 10 "$swiftc" $flags -no-allocations -module-name TarbootApplication -emi
 # shellcheck disable=SC2086
 nice -n 10 "$swiftc" $flags -no-allocations -module-name TarbootRuntime -emit-ir \
   -o "$out/runtime.ll" "$here/../soc/Runtime.swift"
-nice -n 10 clang -target "$pe" -mno-stack-arg-probe -flto -O2 -Wno-override-module \
+nice -n 10 clang -target "$pe" -mstrict-align -mno-stack-arg-probe -flto -O2 -Wno-override-module \
   -c "$out/application.ll" -o "$out/application.obj"
-clang -target "$pe" -mno-stack-arg-probe -O0 -Wno-override-module \
+clang -target "$pe" -mstrict-align -mno-stack-arg-probe -O0 -Wno-override-module \
   -c "$out/runtime.ll" -o "$out/runtime.obj"
 clang -target "$pe" -Wa,-I"$out/trust" -c "$here/$arch/Entry.S" -o "$out/entry.obj"
 lld-link /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref \

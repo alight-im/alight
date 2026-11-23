@@ -39,9 +39,9 @@ func secondaryProbeEntry() -> UInt64
 /// The train this tarboot build belongs to (Tarwin 26.11.1).
 let applicationTrain = (year: UInt8(26), month: UInt8(11), week: UInt8(1))
 
-/// Kernel half of the aarch64 address space; section 7.6 draws the kernel's
-/// virtual base inside it.
-let kernelVirtualRegion: Range<UInt64> = 0xffff_8000_0000_0000..<0xffff_c000_0000_0000
+/// The positions section 7.6 draws the kernel's virtual base from: those of
+/// a Tarwin kernel for this architecture.
+let kernelPositions = KernelPositions(machine: ElfMachine.aarch64).unsafelyUnwrapped
 
 /// Probe one powered-off CPU: start it at the register probe, wait for its
 /// identification registers, and wait until PSCI reports it off again. The CPU writes with
@@ -299,7 +299,7 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> 
       platform: platform,
       protectedStore: &store,
       initialBootInfo: info,
-      virtualRegion: kernelVirtualRegion,
+      positions: kernelPositions,
       eventLogPages: 64,
       map: map,
       regions: &regions,

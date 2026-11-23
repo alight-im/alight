@@ -20,7 +20,9 @@ for tool in clang ld.lld llvm-objcopy; do
   command -v "$tool" >/dev/null || { echo "build.sh: $tool not on PATH" >&2; exit 2; }
 done
 mkdir -p "$out"
-flags="-target $triple -enable-experimental-feature Embedded -enable-experimental-feature RawLayout
+# The payload runs with the MMU off, where memory is device memory and an
+# unaligned access faults: nothing may be compiled to rely on one.
+flags="-Xcc -mstrict-align -target $triple -enable-experimental-feature Embedded -enable-experimental-feature RawLayout
   -enable-builtin-module -wmo -O -Xfrontend -disable-stack-protector -parse-as-library -I $out"
 module() { # name, extra flags, sources...
   name=$1 extra=$2

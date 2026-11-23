@@ -15,7 +15,9 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   the built-in trust material.
 - `build.sh <aarch64> <output directory>`: builds `tarboot.efi`. It needs the
   release root and/or platform root and the train's revocation list
-  (decision BO-057).
+  (decision BO-057). Everything is compiled for strict alignment: after
+  ExitBootServices the application runs with the MMU off, where an unaligned
+  access faults (decision BO-063).
 - `qemu/run.sh`: starts the image under EDK II on QEMU `virt` at EL2 from an
   NVMe disk, with swtpm holding Tarwin's NV indices (decision BO-054).
 

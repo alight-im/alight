@@ -90,7 +90,8 @@ private func withSoCKernelBootResult(
               bootSet: bootSet,
               bootInformation: bootInformation,
               pageSize: 0x1000,
-              virtualRegion: 0xffff_8000_0000_0000..<0xffff_8000_4100_0000)
+              positions: KernelPositions(
+                region: 0xffff_8000_0000_0000..<0xffff_8000_4100_0000, spacing: 4096)!)
             fixture.kernel.withUnsafeBytes { kernelBytes in
               kernelX64FeatureSet.withUnsafeBytes { trusted in
                 fixture.nvme.withUnsafeBytes { first in
