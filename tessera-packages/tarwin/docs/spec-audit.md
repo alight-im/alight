@@ -1786,6 +1786,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   The provider's `PowerCallContext` over that backend (one pinned
   `PowerCallState`, a `PowerCallBridge` per trapping process):
   `tarwin-power/Sources/TarwinPowerCalls/PowerCallBridge.swift`.
+  CPU idle states ("CPUs in their deepest idle state", and the states
+  §12.7's governor chooses from), read at 2529:
+  `tarwin-power/Sources/TarwinPower/IdleStates.swift` (`CPUIdleStateSet`
+  from devicetree `idle-states`, ACPI `_LPI` or `_CST`; `suspendState`;
+  `IdleResidencyBook`) and `schedulerStates` in
+  `SchedulerPowerPolicy.swift`, which hands the same table to
+  `selectIdleState`. Gap: nothing decodes the firmware nodes into
+  `CPUIdleState` values, and no architecture port enters a state other
+  than the architectural wait (PSCI `CPU_SUSPEND`, SBI `hart_suspend` and
+  MWAIT entry with context save and restore are not written).
 - Gap: no kernel composition implements `PowerCallHost` and
   `PowerCallUserMemory` or routes the power call numbers to `PowerCalls`
   over a `PowerCallBridge`, so the power system calls do not run in a
