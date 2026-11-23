@@ -1200,4 +1200,61 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("read a CPU's counter", small: small.1, large: large.1)
     assertFlat("read the real-time clock", small: small.2, large: large.2)
   }
+
+  /// Section 5.2: a command to the root of trust (a counter advanced and
+  /// read, a measurement extended) costs the same however many indexes its
+  /// non-volatile memory holds and however many commands came before.
+  func testRootOfTrustCommandsDoNotGrowWithDefinedIndexes() throws {
+    func big(_ value: UInt64, _ width: Int) -> [UInt8] {
+      (0..<width).map { UInt8(truncatingIfNeeded: value >> UInt64(8 * (width - 1 - $0))) }
+    }
+    func command(_ code: UInt64, _ handles: [UInt64], _ parameters: [UInt8]) -> [UInt8] {
+      let body = handles.flatMap { big($0, 4) } + big(9, 4) + big(0x4000_0009, 4) + [0, 0, 0, 0, 0]
+        + parameters
+      return big(0x8002, 2) + big(UInt64(10 + body.count), 4) + big(code, 4) + body
+    }
+    func measure(indexes: Int) throws -> (Double, Double, Double) {
+      let tpm = try XCTUnwrap(HostedResetDomain(reservedBytes: 0)).rootOfTrust
+      func submit(_ bytes: [UInt8]) -> UInt64 {
+        tpm.store(offset: 0x18, width: 1, value: 0x40)
+        for byte in bytes { tpm.store(offset: 0x24, width: 1, value: UInt64(byte)) }
+        tpm.store(offset: 0x18, width: 1, value: 0x20)
+        var reply: UInt64 = 0
+        var at = 0
+        while tpm.load(offset: 0x18, width: 1) & 0x10 != 0 {
+          let byte = tpm.load(offset: 0x24, width: 1)
+          if (6..<10).contains(at) { reply = reply << 8 | byte }
+          at += 1
+        }
+        // The response code above the response's length.
+        return reply << 16 | UInt64(at)
+      }
+      tpm.store(offset: 0, width: 1, value: 0x02)
+      let first: UInt64 = 0x0150_0000
+      for index in 0..<indexes {
+        let area = big(first + UInt64(index), 4) + big(0x000b, 2) + big(0x4204_0011, 4) + big(0, 2)
+          + big(8, 2)
+        let defined = submit(
+          command(0x12a, [0x4000_000c], big(0, 2) + big(UInt64(area.count), 2) + area))
+        XCTAssertEqual(defined >> 16, 0)
+      }
+      let last = first + UInt64(indexes - 1)
+      let advance = command(0x134, [0x4000_000c, last], [])
+      let read = command(0x14e, [last, last], big(8, 2) + big(0, 2))
+      let extend = command(0x182, [10], big(1, 4) + big(0x000b, 2) + [UInt8](repeating: 7, count: 32))
+      var failures: UInt64 = 0
+      let advanced = nanosPerOperation(20_000) { failures += submit(advance) >> 16 }
+      var sum: UInt64 = 0
+      let reads = nanosPerOperation(20_000) { sum &+= submit(read) & 0xffff }
+      let extended = nanosPerOperation(20_000) { failures += submit(extend) >> 16 }
+      XCTAssertEqual(failures, 0)
+      XCTAssertNotEqual(sum, 0)
+      return (advanced, reads, extended)
+    }
+    let small = try measure(indexes: 1)
+    let large = try measure(indexes: 600)
+    assertFlat("advance a TPM counter", small: small.0, large: large.0)
+    assertFlat("read a TPM counter", small: small.1, large: large.1)
+    assertFlat("extend a PCR", small: small.2, large: large.2)
+  }
 }
