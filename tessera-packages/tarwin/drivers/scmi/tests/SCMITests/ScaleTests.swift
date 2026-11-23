@@ -1,0 +1,117 @@
+import PlatformServices
+import SCMI
+import SCMISimulation
+import TarwinDeviceKit
+import XCTest
+
+/// What each operation costs the platform, and that it does not cost more
+/// as the platform has more resources. Counts are asserted; times are
+/// printed.
+final class ScaleTests: XCTestCase {
+  private func measure(_ name: String, _ count: Int, _ body: () throws -> Void) rethrows {
+    let clock = ContinuousClock()
+    let start = clock.now
+    try body()
+    let elapsed = clock.now - start
+    let nanoseconds =
+      Double(elapsed.components.seconds) * 1e9 + Double(elapsed.components.attoseconds) / 1e9
+    print("benchmark \(name): \(Int(nanoseconds / Double(count))) ns each over \(count)")
+  }
+
+  private func platform(_ count: Int) -> SimulatedSCMIConfiguration {
+    var configuration = SimulatedSCMIConfiguration()
+    configuration.clocks = (0..<count).map {
+      SimulatedSCMIClock(
+        name: "clock\($0)", rates: .range(lowest: 1000, highest: 1_000_000_000, step: 1000),
+        hertz: 1000)
+    }
+    configuration.regulators = (0..<count).map {
+      SimulatedSCMIRegulator(
+        name: "supply\($0)", levels: .range(lowest: 0, highest: 2_000_000, step: 1000),
+        microvolts: 0)
+    }
+    configuration.resets = (0..<count).map { SimulatedSCMIReset(name: "reset\($0)") }
+    configuration.domains = (0..<count).map { SimulatedSCMIPowerDomain(name: "domain\($0)") }
+    return configuration
+  }
+
+  func testStartingCostsTheSameHoweverManyResourcesThePlatformHas() async throws {
+    var costs: [Int] = []
+    for count in [2, 60_000] {
+      let bench = Bench(platform(count))
+      var result: Result<Void, DriverError> = .success(())
+      let clock = ContinuousClock()
+      let start = clock.now
+      result = await bench.start()
+      let elapsed = clock.now - start
+      try result.get()
+      print("benchmark start with \(count) of each: \(elapsed)")
+      XCTAssertEqual(try bench.clocks.clockCount, count)
+      costs.append(bench.model.commandCount)
+    }
+    XCTAssertEqual(costs[0], costs[1])
+  }
+
+  func testAnOperationCostsTheSameOnTheLastOfManyResources() async throws {
+    var costs: [[Int]] = []
+    for count in [2, 60_000] {
+      let bench = try await Bench.started(platform(count))
+      let clocks = try bench.clocks
+      let regulators = try bench.regulators
+      let resets = try bench.resets
+      let domains = try bench.domains
+      let last = count - 1
+      let rounds = 2000
+      var cost: [Int] = []
+      func run(_ name: String, _ body: (Int) throws -> Void) throws {
+        let before = bench.model.commandCount
+        try measure("\(name) among \(count)", rounds) {
+          for round in 0..<rounds { try body(round) }
+        }
+        cost.append(bench.model.commandCount - before)
+      }
+      try run("clock enable") { try clocks.setEnabled(clock: last, $0 % 2 == 0).get() }
+      try run("clock enabled?") { _ in _ = try clocks.isEnabled(clock: last).get() }
+      try run("clock rate set") {
+        _ = try clocks.setRate(clock: last, hertz: UInt64(1000 + $0 * 1000), rounding: .down).get()
+      }
+      try run("clock rate") { _ in _ = try clocks.rate(clock: last).get() }
+      try run("regulator enable") { try regulators.setEnabled(regulator: last, $0 % 2 == 0).get() }
+      try run("regulator level set") {
+        try regulators.setVoltage(regulator: last, microvolts: Int64($0) * 1000).get()
+      }
+      try run("regulator level") { _ in _ = try regulators.voltage(regulator: last).get() }
+      try run("reset assert") { try resets.setAsserted(reset: last, $0 % 2 == 0).get() }
+      try run("reset pulse") { _ in try resets.pulse(reset: last).get() }
+      try run("power domain set") { try domains.setOn(domain: last, $0 % 2 == 0).get() }
+      try run("power domain state") { _ in _ = try domains.state(domain: last).get() }
+      // What a resource is, is asked once.
+      try run("clock description") { _ in _ = try clocks.describe(clock: last).get() }
+      try run("regulator description") { _ in
+        _ = try regulators.describe(regulator: last).get()
+      }
+      try run("reset description") { _ in _ = try resets.describe(reset: last).get() }
+      try run("power domain description") { _ in _ = try domains.describe(domain: last).get() }
+      XCTAssertEqual(bench.model.findings, [])
+      costs.append(cost)
+    }
+    XCTAssertEqual(costs[0], costs[1])
+    // Describing again and again costs the platform less than a command a
+    // time.
+    for described in costs[1].suffix(4) { XCTAssertLessThan(described, 10) }
+  }
+
+  func testACommandReadsAndWritesOnlyItsOwnValuesOfTheArea() async throws {
+    var accesses: [Int] = []
+    for bytes in [128, 65_536] as [UInt64] {
+      var configuration = platform(4)
+      configuration.areaBytes = bytes
+      let bench = try await Bench.started(configuration)
+      let before = bench.model.accesses
+      try bench.clocks.setEnabled(clock: 3, true).get()
+      _ = try bench.clocks.rate(clock: 3).get()
+      accesses.append(bench.model.accesses - before)
+    }
+    XCTAssertEqual(accesses[0], accesses[1])
+  }
+}

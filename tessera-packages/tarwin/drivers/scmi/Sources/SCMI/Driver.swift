@@ -1,0 +1,401 @@
+// SCMI as DeviceKit runs it (DeviceKit.md sections 8.2 and 14.3): the
+// `Driver` of the firmware interface's node, and the `Clock`, `Regulator`,
+// `Reset` and `PowerDomain` families it registers there, one for each
+// protocol the platform implements.
+
+import PlatformServices
+import Synchronization
+import TarwinDeviceKit
+
+/// What the driver's process gives the driver. The driver runtime
+/// implements it.
+public protocol SCMIEnvironment: Sendable {
+  /// The channel's shared memory area (the node's `shmem`), mapped.
+  func sharedMemory(_ slot: DeviceSlotHandle) -> Result<any MmioRegisterBackend, DriverError>
+  /// What tells the platform a command is waiting: the node's mailbox, or
+  /// its call into firmware.
+  func doorbell(_ slot: DeviceSlotHandle) -> Result<any SCMIDoorbell, DriverError>
+  /// The platform's completion interrupt, unbound; nil when it has none.
+  func interrupt(_ slot: DeviceSlotHandle) -> Result<InterruptSource?, DriverError>
+  /// The longest firmware says the platform takes to answer, when it says.
+  func responseMicroseconds(_ slot: DeviceSlotHandle) -> UInt32?
+  /// Waits on the driver's port for the interrupt's key, or until
+  /// `microseconds` pass.
+  func awaitInterrupt(microseconds: UInt32) -> Bool
+  func pause(microseconds: UInt32)
+  func monotonicNanoseconds() -> UInt64
+}
+
+/// The platform, shared by the families. Commands are serialized; one that
+/// arrives while the driver is suspended is refused, and after the driver
+/// stopped the platform is gone.
+final class SCMIAgent: Sendable {
+  enum Phase: Sendable { case running, suspended, leaving, stopped, removed }
+
+  struct State: Sendable {
+    var platform: SCMIPlatform
+    var phase = Phase.running
+  }
+  private let state: Mutex<State>
+  let identity: SCMIIdentity
+
+  init(platform: SCMIPlatform) {
+    identity = platform.identity
+    state = Mutex(State(platform: platform))
+  }
+
+  func running<Value: Sendable>(
+    _ body: (inout SCMIPlatform) throws(DriverError) -> Value
+  ) -> Result<Value, DriverError> {
+    state.withLock { state in
+      switch state.phase {
+      case .running: break
+      case .suspended: return .failure(.invalidRequest("the platform interface is suspended"))
+      case .leaving, .stopped, .removed: return .failure(.deviceRemoved)
+      }
+      do throws(DriverError) {
+        return .success(try body(&state.platform))
+      } catch {
+        if error == .deviceRemoved { state.phase = .removed }
+        return .failure(error)
+      }
+    }
+  }
+
+  var phase: Phase { state.withLock { $0.phase } }
+  var counters: SCMICounters { state.withLock { $0.platform.channel.counters } }
+
+  func move(to phase: Phase, from allowed: [Phase]) -> Result<Void, DriverError> {
+    state.withLock { state in
+      guard state.phase != .removed else { return .failure(.deviceRemoved) }
+      guard allowed.contains(state.phase) else {
+        return .failure(.invalidRequest("the platform interface is not in a state to do that"))
+      }
+      state.phase = phase
+      return .success(())
+    }
+  }
+
+  func summary() -> String {
+    state.withLock { state in
+      let platform = state.platform
+      let counters = platform.channel.counters
+      func count(_ family: SCMIPlatform.Family?) -> String { family.map { "\($0.count)" } ?? "no" }
+      return "\(state.phase), vendor \(identity.vendor)"
+        + (identity.subVendor.isEmpty ? "" : "/\(identity.subVendor)")
+        + ", implementation \(identity.implementationVersion)"
+        + ", base \(platform.baseVersion >> 16).\(platform.baseVersion & 0xffff)"
+        + ", \(count(platform.clocks)) clocks, \(count(platform.regulators)) regulators"
+        + ", \(count(platform.resets)) resets, \(count(platform.domains)) power domains"
+        + (platform.unusable.isEmpty ? "" : ", unusable protocols \(platform.unusable)")
+        + ", commands \(counters.commands), refusals \(counters.refusals)"
+        + ", busy retries \(counters.busyRetries), timeouts \(counters.timeouts)"
+        + ", malformed answers \(counters.malformedAnswers)"
+    }
+  }
+}
+
+/// The `Clock` family's implementation.
+public struct SCMIClocks: ClockController {
+  let agent: SCMIAgent
+  public let clockCount: Int
+  public func describe(clock: Int) -> Result<ClockDescription, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.describe(clock: clock) }
+  }
+  public func isEnabled(clock: Int) -> Result<Bool, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.isEnabled(clock: clock) }
+  }
+  public func setEnabled(clock: Int, _ enabled: Bool) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setEnabled(clock: clock, enabled)
+    }
+  }
+  public func rate(clock: Int) -> Result<UInt64, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.rate(clock: clock) }
+  }
+  public func setRate(
+    clock: Int, hertz: UInt64, rounding: ClockRounding
+  ) -> Result<UInt64, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setRate(clock: clock, hertz: hertz, rounding: rounding)
+    }
+  }
+}
+
+/// The `Regulator` family's implementation.
+public struct SCMIRegulators: RegulatorController {
+  let agent: SCMIAgent
+  public let regulatorCount: Int
+  public func describe(regulator: Int) -> Result<RegulatorDescription, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.describe(regulator: regulator) }
+  }
+  public func isEnabled(regulator: Int) -> Result<Bool, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.isEnabled(regulator: regulator) }
+  }
+  public func setEnabled(regulator: Int, _ enabled: Bool) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setEnabled(regulator: regulator, enabled)
+    }
+  }
+  public func voltage(regulator: Int) -> Result<Int64, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.voltage(regulator: regulator) }
+  }
+  public func setVoltage(regulator: Int, microvolts: Int64) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setVoltage(regulator: regulator, microvolts: microvolts)
+    }
+  }
+}
+
+/// The `Reset` family's implementation.
+public struct SCMIResets: ResetController {
+  let agent: SCMIAgent
+  public let resetCount: Int
+  public func describe(reset: Int) -> Result<ResetDescription, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.describe(reset: reset) }
+  }
+  public func setAsserted(reset: Int, _ asserted: Bool) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setAsserted(reset: reset, asserted)
+    }
+  }
+  public func pulse(reset: Int) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.pulse(reset: reset) }
+  }
+}
+
+/// The `PowerDomain` family's implementation.
+public struct SCMIPowerDomains: PowerDomainController {
+  let agent: SCMIAgent
+  public let domainCount: Int
+  public func describe(domain: Int) -> Result<PowerDomainDescription, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.describe(domain: domain) }
+  }
+  public func state(domain: Int) -> Result<PowerDomainState, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.state(domain: domain) }
+  }
+  public func setOn(domain: Int, _ on: Bool) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.setOn(domain: domain, on) }
+  }
+}
+
+/// The driver of the firmware interface's node. The process's port loop
+/// calls `interruptDelivered()` for a delivery no command was waiting for.
+public final class SCMIDriver: Driver {
+  private struct Running: Sendable {
+    let agent: SCMIAgent
+    let interrupt: InterruptSource?
+    let log: any DriverLog
+  }
+  private let environment: any SCMIEnvironment
+  private let port: UInt64
+  private let key: UInt64
+  private let running = Mutex<Running?>(nil)
+
+  /// `port` is the driver process's completion port and `key` the key its
+  /// loop will see for the platform's completion interrupt.
+  public init(environment: any SCMIEnvironment, port: UInt64, key: UInt64) {
+    self.environment = environment
+    self.port = port
+    self.key = key
+  }
+
+  /// The device-tree bindings whose transport is a shared memory area: with
+  /// a mailbox, and with a call into firmware.
+  public static let deviceTreeCompatibles = ["arm,scmi", "arm,scmi-smc"]
+
+  public static let manifestEntry = DriverManifestEntry(
+    name: "SCMI", executable: "SCMI.Main",
+    matchDictionaries: [
+      MatchDictionary(
+        forms: [("dt.compatible", .anyOf(deviceTreeCompatibles.map { .string($0) }))], score: 500)!
+    ],
+    familiesOffered: [
+      ClockFamily.familyName, RegulatorFamily.familyName, ResetFamily.familyName,
+      PowerDomainFamily.familyName,
+    ], familiesUsed: [],
+    power: DriverPowerCapabilities(runtimeIdleMilliseconds: 0, wakeEvents: []))
+
+  static func matches(_ properties: [String: PropertyValue]) -> Bool {
+    switch properties["dt.compatible"] {
+    case .string(let name)?: return deviceTreeCompatibles.contains(name)
+    case .array(let values)?:
+      for case .string(let name) in values where deviceTreeCompatibles.contains(name) {
+        return true
+      }
+      return false
+    default: return false
+    }
+  }
+
+  public func probe(node: NodeInfo) async -> ProbeResult {
+    Self.matches(node.properties) ? .accept(0) : .decline("node is not an SCMI interface")
+  }
+
+  /// A command's waits, with each delivery it consumes accounted for.
+  private struct Waiter: SCMIWaiter {
+    let environment: any SCMIEnvironment
+    let interrupt: InterruptSource?
+    func awaitInterrupt(microseconds: UInt32) -> Bool {
+      guard let interrupt else {
+        environment.pause(microseconds: microseconds)
+        return false
+      }
+      guard environment.awaitInterrupt(microseconds: microseconds) else { return false }
+      return interrupt.noteDelivery() == .pending
+    }
+    func interruptHandled() { _ = interrupt?.complete() }
+    func pause(microseconds: UInt32) { environment.pause(microseconds: microseconds) }
+    func nanoseconds() -> UInt64 { environment.monotonicNanoseconds() }
+  }
+
+  public func start(
+    context: DriverContext, restart: RestartInfo?
+  ) async -> Result<Void, DriverError> {
+    guard running.withLock({ $0 == nil }) else {
+      return .failure(.invalidRequest("driver is already started"))
+    }
+    let node = context.node()
+    guard Self.matches(node.properties) else {
+      return .failure(.unsupported("node is not an SCMI interface"))
+    }
+    guard let slot = context.slot(), let own = NodeHandle(rawValue: node.id) else {
+      return .failure(.invalidRequest("interface node has no device slot"))
+    }
+    let memory: any MmioRegisterBackend
+    switch environment.sharedMemory(slot) {
+    case .failure(let error): return .failure(error)
+    case .success(let mapped): memory = mapped
+    }
+    let doorbell: any SCMIDoorbell
+    switch environment.doorbell(slot) {
+    case .failure(let error): return .failure(error)
+    case .success(let found): doorbell = found
+    }
+    let interrupt: InterruptSource?
+    switch environment.interrupt(slot) {
+    case .failure(let error): return .failure(error)
+    case .success(let source): interrupt = source
+    }
+    // The platform only raises the interrupt for a command that asks for
+    // it, so binding before the first command delivers nothing stale.
+    if let interrupt, case .failure(let error) = interrupt.bind(port: port, key: key) {
+      return .failure(error)
+    }
+    var configuration = SCMIChannelConfiguration(interruptDriven: interrupt != nil)
+    if let microseconds = environment.responseMicroseconds(slot), microseconds > 0 {
+      configuration.responseMicroseconds = microseconds
+    }
+    let platform: SCMIPlatform
+    do throws(DriverError) {
+      platform = try SCMIPlatform(
+        channel: try SCMIChannel(
+          memory: memory, doorbell: doorbell,
+          waiter: Waiter(environment: environment, interrupt: interrupt),
+          configuration: configuration))
+    } catch { return .failure(error) }
+
+    let agent = SCMIAgent(platform: platform)
+    let log = context.log()
+    running.withLock { $0 = Running(agent: agent, interrupt: interrupt, log: log) }
+    func fail(_ error: DriverError) -> Result<Void, DriverError> {
+      running.withLock { $0 = nil }
+      _ = agent.move(to: .stopped, from: [.running])
+      return .failure(error)
+    }
+    context.setProperty(key: "scmi.vendor", value: .string(platform.identity.vendor))
+    context.setProperty(
+      key: "scmi.protocols", value: .array(platform.identity.protocols.map { .u64(UInt64($0)) }))
+    if let clocks = platform.clocks {
+      context.setProperty(key: "clock.count", value: .u64(UInt64(clocks.count)))
+      if case .failure(let error) = context.register(
+        node: own, implementation: SCMIClocks(agent: agent, clockCount: clocks.count),
+        as: ClockFamily.self)
+      {
+        return fail(error)
+      }
+    }
+    if let regulators = platform.regulators {
+      context.setProperty(key: "regulator.count", value: .u64(UInt64(regulators.count)))
+      if case .failure(let error) = context.register(
+        node: own,
+        implementation: SCMIRegulators(agent: agent, regulatorCount: regulators.count),
+        as: RegulatorFamily.self)
+      {
+        return fail(error)
+      }
+    }
+    if let resets = platform.resets {
+      context.setProperty(key: "reset.count", value: .u64(UInt64(resets.count)))
+      if case .failure(let error) = context.register(
+        node: own, implementation: SCMIResets(agent: agent, resetCount: resets.count),
+        as: ResetFamily.self)
+      {
+        return fail(error)
+      }
+    }
+    if let domains = platform.domains {
+      context.setProperty(key: "power-domain.count", value: .u64(UInt64(domains.count)))
+      if case .failure(let error) = context.register(
+        node: own, implementation: SCMIPowerDomains(agent: agent, domainCount: domains.count),
+        as: PowerDomainFamily.self)
+      {
+        return fail(error)
+      }
+    }
+    log.write(
+      level: .info, category: "lifecycle",
+      message: "started: " + agent.summary() + (restart.map { ", restart \($0.count)" } ?? ""))
+    return .success(())
+  }
+
+  /// A delivery outside any command: the answer of one the driver gave up
+  /// on. There is nothing to read; the kernel unmasks.
+  public func interruptDelivered() {
+    guard let current = running.withLock({ $0 }), let interrupt = current.interrupt,
+      interrupt.noteDelivery() == .pending
+    else { return }
+    if case .failure(let error) = interrupt.complete() {
+      current.log.write(
+        level: .error, category: "interrupt", message: "interrupt not completed: \(error)")
+    }
+  }
+
+  public func stop(reason: StopReason) async -> Result<Void, DriverError> {
+    guard let current = running.withLock({ $0 }) else { return .success(()) }
+    running.withLock { $0 = nil }
+    let all: [SCMIAgent.Phase] = [.running, .suspended, .leaving, .stopped]
+    let result = current.agent.move(to: reason == .removed ? .removed : .stopped, from: all)
+    if case .failure(.deviceRemoved) = result { return .success(()) }
+    return result
+  }
+
+  /// The platform keeps what it was asked across every suspended state:
+  /// suspending only stops commands.
+  public func suspend(target: NodePowerState) async -> Result<Void, DriverError> {
+    guard let current = running.withLock({ $0 }) else {
+      return .failure(.invalidRequest("driver is not started"))
+    }
+    guard target != .on else { return .failure(.invalidRequest("on is not a suspended state")) }
+    return current.agent.move(to: .suspended, from: [.running])
+  }
+
+  public func resume() async -> Result<Void, DriverError> {
+    guard let current = running.withLock({ $0 }) else {
+      return .failure(.invalidRequest("driver is not started"))
+    }
+    return current.agent.move(to: .running, from: [.suspended])
+  }
+
+  public func prepareForRemoval() async -> Result<Void, DriverError> {
+    guard let current = running.withLock({ $0 }) else {
+      return .failure(.invalidRequest("driver is not started"))
+    }
+    return current.agent.move(to: .leaving, from: [.running, .suspended])
+  }
+
+  public func diagnostics(topic: String) -> String {
+    guard topic == "state", let current = running.withLock({ $0 }) else { return "" }
+    return current.agent.summary()
+  }
+}
