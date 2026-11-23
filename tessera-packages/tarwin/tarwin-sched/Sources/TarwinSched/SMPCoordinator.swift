@@ -183,7 +183,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   private let cpus: UnsafeBufferPointer<SchedulerCPUReference<Machine>>
   private var clusterHeads = InlineArray<4096, UInt16>(repeating: .max)
   private var nextInCluster = InlineArray<4096, UInt16>(repeating: .max)
-  public let hasEfficiencyCores: Bool
+  public private(set) var hasEfficiencyCores: Bool
   /// The published load of every CPU, indexed by board slot.
   public let board: SchedulerPlacementBoard
   // Board slots are CPUs ordered by placement class, then by CPU index, so
@@ -225,6 +225,50 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   @_semantics("tarwin.context.any")
   static var migrationVisitLimit: Int { 8 }
 
+  // Invariant: Stores the caller's buffer without reading it; `layOut` reads
+  // it, under the contract stated there.
+  @_semantics("tarwin.context.any")
+  private init(
+    unlaidOut cpus: UnsafeBufferPointer<SchedulerCPUReference<Machine>>,
+    board: SchedulerPlacementBoard
+  ) {
+    unsafe self.cpus = unsafe cpus
+    hasEfficiencyCores = false
+    self.board = board
+  }
+
+  /// Compose a coordinator on the caller's stack. The value is some 57 KiB,
+  /// more than a kernel stack (section 8.3), so this is for hosted callers
+  /// and boot code on a stack sized for it; a kernel composes in place with
+  /// `compose(at:cpus:board:)`. The contract on `cpus` and `board` is the
+  /// same.
+  // Invariant: Passes the caller's buffer to `layOut`, which states its use.
+  @_semantics("tarwin.context.any")
+  public init?(
+    cpus: UnsafeBufferPointer<SchedulerCPUReference<Machine>>, board: SchedulerPlacementBoard
+  ) {
+    unsafe self.init(unlaidOut: cpus, board: board)
+    guard layOut() else { return nil }
+  }
+
+  /// Compose a coordinator in `storage`, which is uninitialized memory for
+  /// one coordinator, without the value ever being on the stack. Returns
+  /// false, leaving `storage` uninitialized, exactly when `init?` would
+  /// return nil.
+  // Invariant: The caller passes uninitialized storage for one coordinator
+  // and the buffer contract of `layOut`. The storage is initialized before
+  // `layOut` runs on it and deinitialized again when it refuses.
+  @_semantics("tarwin.context.any")
+  public static func compose(
+    at storage: UnsafeMutablePointer<Self>,
+    cpus: UnsafeBufferPointer<SchedulerCPUReference<Machine>>, board: SchedulerPlacementBoard
+  ) -> Bool {
+    unsafe storage.initialize(to: Self(unlaidOut: cpus, board: board))
+    if unsafe storage.pointee.layOut() { return true }
+    unsafe storage.deinitialize(count: 1)
+    return false
+  }
+
   // Invariant: The caller passes a buffer valid for its count and keeps it,
   // and every heart it names, alive and serialized for the coordinator's
   // lifetime. Elements are read through the buffer's own indices, and `j` is
@@ -234,27 +278,24 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   // coordinator ends, so the caller keeps the board's cells pinned until each
   // heart is detached or gone.
   @_semantics("tarwin.context.any")
-  public init?(
-    cpus: UnsafeBufferPointer<SchedulerCPUReference<Machine>>, board: SchedulerPlacementBoard
-  ) {
+  private mutating func layOut() -> Bool {
+    let cpus = unsafe self.cpus
     guard !cpus.isEmpty, cpus.count <= Self.maximumCPUs, board.cpuCount == cpus.count
-    else { return nil }
+    else { return false }
     var efficiency = false
     var distinctClusters = 0
     for i in cpus.indices {
       guard unsafe cpus[i].capacity != 0, unsafe cpus[i].cluster < UInt32(cpus.count)
-      else { return nil }
+      else { return false }
       efficiency = unsafe efficiency || cpus[i].efficiency
-      for j in (i + 1)..<cpus.count where unsafe cpus[i].heart == cpus[j].heart { return nil }
+      for j in (i + 1)..<cpus.count where unsafe cpus[i].heart == cpus[j].heart { return false }
       let cluster = unsafe Int(cpus[i].cluster)
       if clusterHeads[cluster] == .max { distinctClusters += 1 }
       nextInCluster[i] = clusterHeads[cluster]
       clusterHeads[cluster] = UInt16(i)
     }
-    for i in cpus.indices where unsafe cpus[i].cluster >= UInt32(distinctClusters) { return nil }
-    unsafe self.cpus = unsafe cpus
+    for i in cpus.indices where unsafe cpus[i].cluster >= UInt32(distinctClusters) { return false }
     hasEfficiencyCores = efficiency
-    self.board = board
 
     // Placement classes. `cpuSlot` first holds each CPU's class, numbered in
     // order of first appearance; `slotCPU` holds one representative CPU per
@@ -328,6 +369,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     for i in cpus.indices {
       unsafe cpus[i].heart.pointee.attachPlacementBoard(board, slot: Int(cpuSlot[i]))
     }
+    return true
   }
 
   /// Whether two CPUs are interchangeable for section 12.6 placement: every

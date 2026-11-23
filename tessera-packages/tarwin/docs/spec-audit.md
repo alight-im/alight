@@ -1334,6 +1334,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   hosted kernel (`tessera/build/tarwin-hosted`) does not yet run the pass,
   and the three target ports still have no frequency hardware to conform,
   as the entry above says; nothing derives the ceiling from a thermal zone.
+- At 2674 (TS-122), §8.3 against §12.6: the coordinator is some 57 KiB
+  and its only initializer built it on the stack (a 65,760-byte frame on
+  aarch64, found when `tests/StackFrames.swift` first instantiated it).
+  `SchedulerSMPCoordinator.compose(at:cpus:board:)`
+  (`tarwin-sched/Sources/TarwinSched/SMPCoordinator.swift`) composes it in
+  the caller's storage; `tests/bootstrap-stack.sh` holds it and the
+  frequency pass to 4 KiB frames on three instruction sets, the
+  multiprocessor probes compose in place (aarch64 and rv64 runs pass; the
+  x64 run was not rated at this sequence, the host having taken its CPUs),
+  and `SMPCoordinatorTests.testComposingInPlaceGivesTheSameCoordinatorAndRefusesTheSameTopologies`
+  checks it against the initializer. **Gap:** the stack gate instantiates
+  only these two coordinator operations; wake placement, idle pull and
+  periodic balance are generic and their specializations are not yet
+  measured there.
 
 ### §13 Virtual memory — Mechanism
 

@@ -1098,11 +1098,12 @@ func runProbe() -> UInt64 {
   timersAddress = UInt(bitPattern: timerStorage)
   environmentsAddress = UInt(bitPattern: environmentStorage)
   let coordinatorStorage = reserve(Coordinator.self, 1)
+  // In place: the coordinator is larger than a kernel stack.
   guard
-    let composed = unsafe Coordinator(
-      cpus: UnsafeBufferPointer(start: references, count: cpuCount), board: board)
+    unsafe Coordinator.compose(
+      at: coordinatorStorage, cpus: UnsafeBufferPointer(start: references, count: cpuCount),
+      board: board)
   else { return 0x0b }
-  unsafe coordinatorStorage.initialize(to: composed)
   coordinatorAddress = UInt(bitPattern: coordinatorStorage)
   let ledgerSlots = reserve(DeadlineClusterSlot.self, 1)
   let ledgerStorage = reserve(DeadlineClusterLedger.self, 1)
