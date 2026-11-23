@@ -109,6 +109,17 @@ the code it would run on hardware in its host tests:
   finds the CPU unsupported; `takeException` from user mode then clears
   the history before the handler runs, and `crossProcessBoundary` takes
   the prediction barrier unless both threads belong to one job.
+  A guest trains the same predictor and leaves what it handled in the
+  CPU's buffers (`leaveDataInBuffers`, the guest instructions
+  `sampleBuffers` and `samplePredictor`); once the CPU is admitted, every
+  `HostedVirtualizationUnit.enter` applies the model's
+  `HostedGuestSpeculationControl` on the way in and on the way out, and a
+  model whose buffers hold stale data it cannot clear is unsupported.
+  `installCores` gives the hardware threads their cores;
+  `core(ofCPU:)` and `vulnerableToSiblingLeak(cpu:)` are what a scheduler's
+  core description takes, `setCoreOccupant(job:)` says what a CPU runs and
+  `coreSharingViolationCount` counts two jobs found on one leaking core
+  (`siblingDataSampled` is what such a sibling reads).
 - Shadow stacks (sections 8.3 and 11.3): a `HostedShadowStack` beside a
   kernel stack, with a guard page below and above, held by one context at
   a time (`HostedMachineContext(stack:shadowStack:)`,

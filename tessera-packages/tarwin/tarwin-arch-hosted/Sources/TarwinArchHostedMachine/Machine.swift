@@ -134,6 +134,12 @@ final class HostedCPU: @unchecked Sendable {
   let frames = HostedCPUFrameState()
   var exceptions = HostedCPUExceptionState()
   var speculation = HostedCPUSpeculationState()
+  /// The data the CPU's buffers hold (section 25.8); zero when empty. An
+  /// atomic because the other hardware threads of the core can sample it.
+  let bufferData = KernelAtomicUInt64(0)
+  /// Whether the CPU's model leaks between the hardware threads of a core:
+  /// 0 until the CPU has been online, 1 no, 2 yes.
+  let siblingLeak = KernelAtomicUInt32(0)
   var performance = HostedCPUPerformanceState()
   /// The writable alias onto protected data this CPU has open (section 25.2.1).
   var protectedAlias: HostedOpenAlias?
@@ -245,6 +251,7 @@ public final class HostedMachine: @unchecked Sendable {
   let memoryErrors = HostedMemoryErrorState()
   let exceptionTable = HostedExceptionTable()
   let speculationConfig = HostedSpeculationConfig()
+  let coreTopology = HostedCoreTopologyState()
   let suspend = HostedSuspendState()
   let protected = HostedProtectedState()
   let deviceMemory = HostedDeviceMemoryState()
@@ -417,6 +424,7 @@ public final class HostedMachine: @unchecked Sendable {
     cpu.exceptions = HostedCPUExceptionState()
     cpu.tagging = HostedCPUTagState()
     cpu.speculation.model = speculationConfig.monitor.withLock { speculationConfig.model }
+    cpu.siblingLeak.storeSeqCst(cpu.speculation.model.leaksAcrossThreads ? 2 : 1)
     record.cpu = cpu
     record.machine = self
     return true
@@ -433,6 +441,8 @@ public final class HostedMachine: @unchecked Sendable {
     // An offline CPU keeps no writable alias onto protected data.
     closeProtectedAlias(on: cpu)
     clearPerformanceCounters(of: cpu)
+    // An offline hardware thread runs nothing a sibling could sample.
+    vacateCoreThread(of: cpu)
     // The thread stops being a kernel context: its shadow stack is free.
     record.shadow?.release()
     record.shadow = nil

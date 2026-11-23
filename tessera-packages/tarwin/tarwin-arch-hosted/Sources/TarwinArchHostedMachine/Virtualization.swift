@@ -184,6 +184,12 @@ public enum HostedGuestInstruction: Equatable, Sendable {
   case breakpoint
   case shutdown
   case reset
+  /// What a guest gets out of the CPU's buffers by sampling them
+  /// (section 25.8): the data something else left there, or zero.
+  case sampleBuffers(register: Int)
+  /// Where the predictor would send a guest branch that something else
+  /// trained, or zero.
+  case samplePredictor(register: Int)
 
   /// Bytes an encoded instruction takes in guest memory.
   public static let byteCount = 16
@@ -216,6 +222,8 @@ public enum HostedGuestInstruction: Equatable, Sendable {
     case .breakpoint: return (word(18), 0)
     case .shutdown: return (word(19), 0)
     case .reset: return (word(20), 0)
+    case .sampleBuffers(let register): return (word(21, register), 0)
+    case .samplePredictor(let register): return (word(22, register), 0)
     }
   }
 
@@ -259,6 +267,8 @@ public enum HostedGuestInstruction: Equatable, Sendable {
     case 18: self = .breakpoint
     case 19: self = .shutdown
     case 20: self = .reset
+    case 21: self = .sampleBuffers(register: a)
+    case 22: self = .samplePredictor(register: a)
     default: return nil
     }
   }
@@ -734,6 +744,9 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
       guest.begin()
     else { return nil }
     defer { guest.end() }
+    let identity = UInt(bitPattern: Unmanaged.passUnretained(guest).toOpaque())
+    machine.applyGuestEntrySpeculationControl(cpu)
+    defer { machine.applyGuestExitSpeculationControl(cpu) }
     let processor = processors[cpu.index]
     var remaining = instructionBudget
     while true {
@@ -746,7 +759,7 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
         guest.pc = guest.vector
       }
       processor.lock.lock()
-      let exit = step(guest, processor, space, identifier)
+      let exit = step(guest, processor, space, identifier, cpu, identity)
       processor.lock.unlock()
       if let exit { return exit }
       guest.executed &+= 1
@@ -757,7 +770,7 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
   /// One instruction; nil when it completed. Under the processor's lock.
   private func step(
     _ guest: HostedGuestCPU, _ processor: Processor, _ space: HostedGuestSpace,
-    _ identifier: UInt16
+    _ identifier: UInt16, _ cpu: HostedCPU, _ identity: UInt
   ) -> HostedGuestExit? {
     let pc = guest.pc
     let size = HostedGuestInstruction.byteCount
@@ -796,6 +809,7 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
           transfer(pages, address, width, $0.baseAddress!, toGuest: false)
         }
         guest.registers[register] = UInt64(littleEndian: value)
+        machine.leaveGuestData(guest.registers[register], on: cpu, guest: identity)
       }
     case .store(let register, let base, let offset, let width):
       let address = guest.registers[base] &+ offset
@@ -811,9 +825,16 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
         withUnsafeMutableBytes(of: &value) {
           transfer(pages, address, width, $0.baseAddress!, toGuest: true)
         }
+        machine.leaveGuestData(stored, on: cpu, guest: identity)
       }
-    case .branch(let to): next = to
-    case .branchIfNotZero(let register, let to): if guest.registers[register] != 0 { next = to }
+    case .branch(let to):
+      next = to
+      machine.trainPredictor(on: cpu, guest: identity, target: to)
+    case .branchIfNotZero(let register, let to):
+      if guest.registers[register] != 0 {
+        next = to
+        machine.trainPredictor(on: cpu, guest: identity, target: to)
+      }
     case .hypercall(let immediate):
       guest.pc = next
       guest.executed &+= 1
@@ -857,6 +878,10 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
     case .breakpoint: return .breakpoint
     case .shutdown: return .shutdown
     case .reset: return .reset
+    case .sampleBuffers(let register):
+      guest.registers[register] = machine.bufferDataSampled(on: cpu, byGuest: identity)
+    case .samplePredictor(let register):
+      guest.registers[register] = machine.predictorTargetSampled(on: cpu, byGuest: identity)
     }
     guest.pc = next
     return nil
