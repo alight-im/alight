@@ -1080,9 +1080,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   hart-start client and each on its own supervisor timer; the reschedule
   interrupt there is the supervisor software interrupt, not the
   interrupt-file message the kernel sends, which the installed emulator
-  cannot deliver. Gap: the probes run kernel threads only, the
-  multiprocessor one has no x64 run, and its rv64 run does not exercise
-  the kernel's own interprocessor interrupt. §12.10:
+  cannot deliver.
+  `tarwin-sched/tests/X64SMPSchedulingProbe/run.sh` runs it on four x64
+  CPUs under KVM (TS-120), started with INIT and startup interrupts, each
+  on its own TSC-deadline timer and told of changes by the kernel's
+  reschedule interrupt; its clock is the raw time-stamp counter, and a
+  run the host disturbed is repeated or reported as not executed. Gap:
+  the probes run kernel threads only, the multiprocessor rv64 run does
+  not exercise the kernel's own interprocessor interrupt, and the x64
+  one passes only when the host leaves its CPUs on the processors long
+  enough. §12.10:
   `LazyExtendedVector.swift:3`.
 - §25.8 core scheduling: sibling run queues share
   `tarwin-sched/Sources/TarwinSched/CoreIsolation.swift:22` and apply
