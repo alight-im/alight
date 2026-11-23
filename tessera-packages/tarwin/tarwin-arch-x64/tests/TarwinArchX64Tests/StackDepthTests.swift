@@ -338,3 +338,54 @@ private let ret: [UInt8] = [0xc3]
   print("x64 stack depth check: \(count) functions decoded and checked in \(elapsed)")
   #expect(elapsed < .seconds(20))
 }
+
+@Test func stackVerdictAcceptsAnyNameOfAFunction() {
+  // `image_start` and `entry` name one address; facts stated for either apply.
+  var entry = StackFunction(name: "image_start", address: 0x3000, code: [0x48, 0x89, 0xc4] + ret)
+  entry.aliases = ["entry"]
+  #expect(
+    stackVerdict(
+      functions: [entry], annotations: .init(text: "frame entry 48\n")!, stackBytes: 1000)
+      == .within(.init(maximumDepth: 48, deepest: "image_start", functionCount: 1, edgeCount: 0)))
+  // A stated call edge may name its callee by an alias too. The caller's
+  // frame is its 32 bytes and the return address its call pushes.
+  let caller = StackFunction(
+    name: "caller", address: 0x4000, code: sub32 + [0xff, 0xd3] + add32 + ret)
+  let alone = stackVerdict(
+    functions: [caller], annotations: .init(text: "external caller 0\n")!, stackBytes: 1000)
+  let joined = stackVerdict(
+    functions: [entry, caller],
+    annotations: .init(text: "frame entry 48\ncalls caller entry\n")!, stackBytes: 1000)
+  if case .within(let base) = alone, case .within(let both) = joined {
+    #expect(both.maximumDepth == base.maximumDepth + 48)
+    #expect(both.deepest == "caller")
+    #expect(both.edgeCount == 1)
+  } else {
+    Issue.record("an alias was not accepted: \(alone) \(joined)")
+  }
+}
+
+@Test func stackVerdictBoundsACycleOnlyByAStatedActivationLimit() {
+  let cycle = [
+    StackFunction(
+      name: "p", address: 0x1000, code: sub32 + call(from: 0x1004, to: 0x2000) + add32 + ret),
+    StackFunction(
+      name: "q", address: 0x2000, code: sub32 + call(from: 0x2004, to: 0x1000) + add32 + ret),
+  ]
+  func depth(_ text: String) -> Int? {
+    if case .within(let report) = stackVerdict(
+      functions: cycle, annotations: .init(text: text)!, stackBytes: 1_000_000)
+    {
+      return Int(report.maximumDepth)
+    }
+    return nil
+  }
+  #expect(depth("") == nil)
+  // One function's limit does not bound the other's activations.
+  #expect(depth("activations p 2\n") == nil)
+  let twice = depth("activations p 2\nactivations q 2\n")
+  let thrice = depth("activations p 3\nactivations q 3\n")
+  #expect(twice != nil && thrice != nil)
+  // One more activation of each: two 32-byte frames and two return addresses.
+  if let twice, let thrice { #expect(thrice == twice + 80) }
+}

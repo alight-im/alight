@@ -8,15 +8,20 @@ public struct StackFunction: Equatable, Sendable {
   public var effects: [StackEffect]
   /// The symbol is declared a function (`STT_FUNC`), not a bare label.
   public var declared: Bool
+  /// Other symbols at the function's address. An annotation may name the
+  /// function by any of them.
+  public var aliases: [String]
 
   public init(
-    name: String, address: UInt64, end: UInt64, effects: [StackEffect], declared: Bool = false
+    name: String, address: UInt64, end: UInt64, effects: [StackEffect], declared: Bool = false,
+    aliases: [String] = []
   ) {
     self.name = name
     self.address = address
     self.end = end
     self.effects = effects
     self.declared = declared
+    self.aliases = aliases
   }
 
   /// Decode `code`, the function's bytes starting at `address`.
@@ -38,7 +43,10 @@ public enum StackImageError: Error, Equatable {
 /// runs from its symbol to the next symbol in the section because assembly
 /// labels carry no size. `$d` mapping symbols start data and `$x` resumes
 /// code; an `STT_OBJECT` symbol is data up to the next code symbol, for
-/// assemblers that emit no mapping symbols.
+/// assemblers that emit no mapping symbols. Symbols at one address name one
+/// function; it takes the name of a function-typed symbol when there is one
+/// and keeps the others as aliases. An indirect jump that is a compiler jump
+/// table staying inside its function is reported as `.localJump`.
 public func stackFunctions(elf bytes: [UInt8]) throws -> [StackFunction] {
   func u16(_ o: Int) throws -> Int {
     guard o >= 0, o + 2 <= bytes.count else { throw StackImageError.truncated }
@@ -113,13 +121,19 @@ public func stackFunctions(elf bytes: [UInt8]) throws -> [StackFunction] {
     else { continue }
     marks.append(Mark(address: address, name: text, section: section, kind: kind))
   }
-  // At one address a mapping symbol sorts first so it applies to the function.
+  // At one address a mapping symbol sorts first so it applies to the function,
+  // and a function-typed symbol before a plain label so it names it.
+  func rank(_ mark: Mark) -> Int {
+    mark.name.hasPrefix("$") ? 0 : (mark.kind == 2 ? 1 : 2)
+  }
   marks.sort {
-    ($0.section, $0.address, $0.name.hasPrefix("$") ? 0 : 1, $0.name)
-      < ($1.section, $1.address, $1.name.hasPrefix("$") ? 0 : 1, $1.name)
+    ($0.section, $0.address, rank($0), $0.name) < ($1.section, $1.address, rank($1), $1.name)
   }
 
   var functions: [StackFunction] = []
+  // The instructions behind each function's effects, index for index.
+  var code: [[StackInstruction]] = []
+  var currentCode: [StackInstruction] = []
   var current: StackFunction?
   var mappedData = false
   var objectData = false
@@ -130,7 +144,9 @@ public func stackFunctions(elf bytes: [UInt8]) throws -> [StackFunction] {
     if !mappedData, !objectData, limit > start {
       let from = try offset(section.offset + (start - section.address))
       let to = try offset(section.offset + (limit - section.address))
-      function.effects += stackEffects(code: bytes[from..<to], address: start)
+      let decoded = stackInstructions(code: bytes[from..<to], address: start)
+      function.effects += decoded.map(\.effect)
+      currentCode += decoded
     }
     function.end = limit
     current = function
@@ -148,7 +164,11 @@ public func stackFunctions(elf bytes: [UInt8]) throws -> [StackFunction] {
     } else if mark.kind == 1 {
       objectData = true
     } else if current?.address != mark.address || current == nil {
-      if let done = current { functions.append(done) }
+      if let done = current {
+        functions.append(done)
+        code.append(currentCode)
+      }
+      currentCode = []
       current = StackFunction(
         name: mark.name, address: mark.address, end: mark.address, effects: [],
         declared: mark.kind == 2)
@@ -156,17 +176,70 @@ public func stackFunctions(elf bytes: [UInt8]) throws -> [StackFunction] {
     } else {
       // A second name for the same address; declared if either is.
       if mark.kind == 2 { current?.declared = true }
+      if mark.name != current?.name { current?.aliases.append(mark.name) }
       objectData = false
     }
     let last = index + 1 == marks.count || marks[index + 1].section != mark.section
     if last {
       try take(upTo: section.address + section.size, section: section)
-      if let done = current { functions.append(done) }
+      if let done = current {
+        functions.append(done)
+        code.append(currentCode)
+      }
+      currentCode = []
       current = nil
       mappedData = false
       objectData = false
     }
     index += 1
+  }
+
+  // Jump tables. A table is read only from a section that is loaded and
+  // never writable, so what the check reads is what the kernel jumps through.
+  func readOnly(_ address: UInt64, _ count: Int) -> [UInt8]? {
+    for section in sections
+    where section.type == 1 && section.flags & 2 != 0 && section.flags & 1 == 0 {
+      guard address >= section.address, count >= 0,
+        address - section.address <= section.size,
+        UInt64(count) <= section.size - (address - section.address)
+      else { continue }
+      let start = section.offset + (address - section.address)
+      guard start <= UInt64(bytes.count), UInt64(count) <= UInt64(bytes.count) - start else {
+        return nil
+      }
+      return Array(bytes[Int(start)..<Int(start) + count])
+    }
+    return nil
+  }
+  var landings: Set<UInt64> = []
+  for function in functions {
+    for effect in function.effects {
+      switch effect {
+      case .call(let target), .jump(let target), .branch(let target): landings.insert(target)
+      default: break
+      }
+    }
+  }
+  var tables: [(function: Int, position: Int, proof: JumpTableProof)] = []
+  for number in functions.indices {
+    var starts: Set<UInt64>?
+    for position in code[number].indices where code[number][position].effect == .indirectJump {
+      guard
+        let proof = jumpTableProof(
+          instructions: code[number], position: position, landings: landings, read: readOnly)
+      else { continue }
+      if starts == nil {
+        starts = Set(code[number].lazy.filter { $0.size != 0 }.map(\.address))
+      }
+      guard let starts, proof.targets.allSatisfy(starts.contains) else { continue }
+      tables.append((number, position, proof))
+    }
+  }
+  // A table entry that lands inside another table's guarded run would reach
+  // its jump with an unchecked index; such a table proves nothing.
+  let tableLandings = Set(tables.flatMap(\.proof.targets))
+  for table in tables where !table.proof.guarded.contains(where: tableLandings.contains) {
+    functions[table.function].effects[table.position] = .localJump
   }
   return functions
 }

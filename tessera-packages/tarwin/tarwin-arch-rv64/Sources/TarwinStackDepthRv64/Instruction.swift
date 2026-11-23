@@ -16,6 +16,9 @@ public enum StackEffect: Equatable, Sendable {
   case indirectCall
   /// `jalr`/`c.jr` through a register without a link register.
   case indirectJump
+  /// An indirect jump the image proves stays inside its function: a jump
+  /// table whose entries were read and checked (`JumpTable.swift`).
+  case localJump
   /// `ret`, `sret` and `mret`.
   case leave
   /// SP is copied to the frame pointer.
@@ -155,12 +158,30 @@ public func stackEffect(compressed half: UInt16, address: UInt64) -> StackEffect
   }
 }
 
+/// One instruction of the image: where it is, its bits (a compressed
+/// instruction in the low half) and what it does to the stack and the call
+/// graph.
+public struct StackInstruction: Equatable, Sendable {
+  public var address: UInt64
+  public var word: UInt32
+  /// 2 or 4 bytes; 0 for bytes that are not an instruction.
+  public var size: Int
+  public var effect: StackEffect
+
+  public init(address: UInt64, word: UInt32, size: Int, effect: StackEffect) {
+    self.address = address
+    self.word = word
+    self.size = size
+    self.effect = effect
+  }
+}
+
 /// Decode a run of instructions starting at `address`. An `auipc` is paired
 /// with a directly following `jalr` through its destination register, the
 /// shape of the `call` and `tail` pseudo-instructions before relaxation.
-public func stackEffects(code: ArraySlice<UInt8>, address: UInt64) -> [StackEffect] {
-  var effects: [StackEffect] = []
-  effects.reserveCapacity(code.count / 4)
+public func stackInstructions(code: ArraySlice<UInt8>, address: UInt64) -> [StackInstruction] {
+  var instructions: [StackInstruction] = []
+  instructions.reserveCapacity(code.count / 4)
   var upper: (register: UInt32, value: UInt64)?
   var index = code.startIndex
   var pc = address
@@ -168,11 +189,14 @@ public func stackEffects(code: ArraySlice<UInt8>, address: UInt64) -> [StackEffe
     let low = code[index]
     if low & 3 != 3 {
       guard index + 2 <= code.endIndex else {
-        effects.append(.undecodable)
+        instructions.append(StackInstruction(address: pc, word: 0, size: 0, effect: .undecodable))
         break
       }
       let half = UInt16(low) | UInt16(code[index + 1]) << 8
-      effects.append(stackEffect(compressed: half, address: pc))
+      instructions.append(
+        StackInstruction(
+          address: pc, word: UInt32(half), size: 2,
+          effect: stackEffect(compressed: half, address: pc)))
       upper = nil
       index += 2
       pc &+= 2
@@ -180,12 +204,15 @@ public func stackEffects(code: ArraySlice<UInt8>, address: UInt64) -> [StackEffe
     }
     // Longer than 32 bits (low five bits all ones) is reserved here.
     guard low & 0x1f != 0x1f, index + 4 <= code.endIndex else {
-      effects.append(.undecodable)
+      instructions.append(StackInstruction(address: pc, word: 0, size: 0, effect: .undecodable))
       break
     }
     let word = UInt32(low) | UInt32(code[index + 1]) << 8 | UInt32(code[index + 2]) << 16
       | UInt32(code[index + 3]) << 24
-    effects.append(stackEffect(word: word, address: pc, upper: upper))
+    instructions.append(
+      StackInstruction(
+        address: pc, word: word, size: 4,
+        effect: stackEffect(word: word, address: pc, upper: upper)))
     if word & 0x7f == 0x17 {
       let value = UInt64(bitPattern: Int64(bitPattern: pc) &+ signExtend(word & 0xffff_f000, bits: 32))
       upper = (word >> 7 & 31, value)
@@ -195,5 +222,10 @@ public func stackEffects(code: ArraySlice<UInt8>, address: UInt64) -> [StackEffe
     index += 4
     pc &+= 4
   }
-  return effects
+  return instructions
+}
+
+/// The effects of a run of instructions starting at `address`.
+public func stackEffects(code: ArraySlice<UInt8>, address: UInt64) -> [StackEffect] {
+  stackInstructions(code: code, address: address).map(\.effect)
 }

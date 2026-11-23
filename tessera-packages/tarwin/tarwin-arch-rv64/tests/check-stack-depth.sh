@@ -64,6 +64,30 @@ printf 'calls deep leaf\nframe renamed 0\n' >"$out/stale.annotations"
 refused "$out/indirect.elf" 'annotation names renamed' --annotations "$out/stale.annotations"
 refused "$out/exact.o.missing" 'cannot read'
 
+# A compiler jump table is proven from the image: the unsigned guard bounds
+# the index, the table is read from read-only memory and every entry leads to
+# an instruction of the function. No annotation is needed, and the jump adds
+# no call edge: the depth is _start 16 + dispatch 48.
+table() { # name, clang defines...
+  name=$1; shift
+  clang --target=riscv64-unknown-elf -march=rv64imafdc -menable-experimental-extensions "$@" -c "$here/StackDepthFixture/JumpTable.S" -o "$out/$name.o"
+  ld.lld -e _start -Ttext=0x80200000 "$out/$name.o" -o "$out/$name.elf"
+}
+table table
+"$tool" "$out/table.elf" | grep -F 'stack depth 64 of 24576 bytes, deepest from _start' >/dev/null
+# Each break in the proof leaves an indirect jump the check refuses: a table
+# the kernel could overwrite, an entry that leaves the function, a branch
+# that reaches the jump around the guard, a signed guard (a negative index
+# passes it) and a guard that admits an index past the entries checked.
+for broken in WRITABLE ESCAPES BYPASS SIGNED SHORT; do
+  table "table-$broken" "-D$broken"
+  refused "$out/table-$broken.elf" 'dispatch makes an indirect jump'
+done
+# What the image cannot prove can still be stated.
+printf 'jumps dispatch\n' >"$out/table.annotations"
+"$tool" "$out/table-WRITABLE.elf" --annotations "$out/table.annotations" \
+  | grep -F 'stack depth 64 of' >/dev/null
+
 # The package's entry assembly, linked the way the exception-vector probe links
 # it. Entry.S's own facts come from its annotation file; the probe supplies
 # its composition's: where its boot code loads sp and what its entry points reach.
