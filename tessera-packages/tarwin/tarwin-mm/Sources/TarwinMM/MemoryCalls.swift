@@ -91,6 +91,11 @@ public protocol MemoryCallContext: AnyObject {
   /// unchanged. The default below is correct only for compositions such as
   /// the hosted harness where no guest translations are ever published.
   func revokeCallerTranslations(base: UInt64, size: UInt64) -> Bool
+  /// Draw 64 bits from the kernel's random generator for the placement of
+  /// one mapping or reservation the caller gave no address for (§13.9).
+  /// nil when the composition has no generator; such a call then fails
+  /// instead of being placed predictably.
+  func drawPlacementEntropy() -> UInt64?
   /// The serialized memory composition state. Class-bound contexts mutate
   /// the composition in place through this property; the value itself is
   /// noncopyable fixed-composition state, never a copied snapshot.
@@ -98,6 +103,8 @@ public protocol MemoryCallContext: AnyObject {
 }
 
 extension MemoryCallContext {
+  public func drawPlacementEntropy() -> UInt64? { nil }
+
   public func revokeCallerTranslations(base: UInt64, size: UInt64) -> Bool {
     validExtent(base, length: size) && alignedTo(base, alignment: UInt64(memory.objects.pageSize))
       && alignedTo(size, alignment: UInt64(memory.objects.pageSize))
@@ -1336,8 +1343,33 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     fixed: UInt64?, hint: UInt64, length: UInt64, guardBelow: UInt64, guardAbove: UInt64
   ) -> UInt64? {
     if fixed != nil { return 0 }
-    return context.withCallerSpace {
-      $0.firstFit(size: length, floor: hint, guardBefore: guardBelow, guardAfter: guardAbove)
+    return placeDynamically(hint: hint) { space, floor, ceiling in
+      space.firstFit(
+        size: length, floor: floor, guardBefore: guardBelow, guardAfter: guardAbove,
+        ceiling: ceiling)
+    }
+  }
+
+  /// Where a mapping or reservation without a fixed address goes (§13.9,
+  /// MM-191). A caller that names an address gets the first gap at or above
+  /// it. A caller that names none (`hint` 0) gets the first gap at or above
+  /// a point the kernel draws in the ordinary mapping region with the
+  /// entropy of stacks and heap spans, and, when nothing is free from there
+  /// to the end of the region, the first gap of the region. A drawn
+  /// placement never leaves that region; `fit` takes the lowest address and
+  /// the end it may reach.
+  private func placeDynamically(
+    hint: UInt64, fit: (borrowing UserAddressSpace, UInt64, UInt64) -> UInt64?
+  ) -> UInt64? {
+    if hint != 0 { return context.withCallerSpace { fit($0, hint, .max) } }
+    guard let draw = context.drawPlacementEntropy(),
+      let slide = randomSlide(
+        requiredRandomEntropy(.heapSpan), pageSize: UInt64(context.memory.objects.pageSize),
+        random: draw)
+    else { return nil }
+    return context.withCallerSpace { space in
+      fit(space, ordinaryMappingRegionBase + slide, ordinaryMappingRegionEnd)
+        ?? fit(space, ordinaryMappingRegionBase, ordinaryMappingRegionEnd)
     }
   }
 
@@ -1693,12 +1725,11 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     guard length != 0, length % pageSize == 0, alignment != 0,
       alignment % pageSize == 0, alignment & (alignment - 1) == 0
     else { return memoryCallError(1) }
-    let remainder = hint % alignment
-    let increment = remainder == 0 ? 0 : alignment - remainder
-    let (floor, overflow) = hint.addingReportingOverflow(increment)
-    guard !overflow else { return memoryCallError(1) }
-    guard let fit = context.withCallerSpace({
-      $0.firstFit(size: length, floor: floor, alignment: alignment)
+    guard hint <= UInt64.max - (alignment - 1) else { return memoryCallError(1) }
+    guard let fit = placeDynamically(hint: hint, fit: { space, start, ceiling in
+      let remainder = start % alignment
+      let floor = remainder == 0 ? start : start + (alignment - remainder)
+      return space.firstFit(size: length, floor: floor, alignment: alignment, ceiling: ceiling)
     })
     else { return memoryCallError(30) }
     let reserved = context.withCallerSpace { $0.reserve(base: fit, size: length) }

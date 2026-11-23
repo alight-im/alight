@@ -261,9 +261,52 @@ import Testing
       }
     }
   }
-  #expect(kernelDirectMapBlockLength(.aarch64) == UInt64(1) << 36)
-  #expect(kernelDirectMapBlockLength(.x64) == gib)
-  #expect(kernelDirectMapBlockLength(.rv64) == gib)
+}
+
+/// §13.2: the aarch64 direct map is built from 32 MiB blocks, and from
+/// 64 GiB blocks only where FEAT_LPA2 is in use.
+@Test func aarch64DirectMapUsesItsLargestBlockOnlyWithLPA2() {
+  let small = largePageSize(.aarch64, kind: .aarch64Block32MiB)
+  let large = largePageSize(.aarch64, kind: .aarch64Direct64GiB)
+  let entries = [
+    PhysicalMemoryMapEntry(base: 16384, length: small, kind: .usable),
+    PhysicalMemoryMapEntry(base: large, length: 16384, kind: .usable),
+  ]
+  let fine = [
+    KernelDirectMapBlock(physicalBase: 0, length: small),
+    KernelDirectMapBlock(physicalBase: small, length: small),
+    KernelDirectMapBlock(physicalBase: large, length: small),
+  ]
+  let coarse = [
+    KernelDirectMapBlock(physicalBase: 0, length: large),
+    KernelDirectMapBlock(physicalBase: large, length: large),
+  ]
+  let mixed = [
+    KernelDirectMapBlock(physicalBase: 0, length: large),
+    KernelDirectMapBlock(physicalBase: large, length: small),
+  ]
+  entries.withUnsafeBufferPointer { map in
+    fine.withUnsafeBufferPointer { blocks in
+      #expect(validKernelDirectMapBlocks(entries: map, blocks: blocks, architecture: .aarch64))
+      #expect(
+        validKernelDirectMapBlocks(
+          entries: map, blocks: blocks, architecture: .aarch64, aarch64LPA2: true))
+      // The feature belongs to aarch64; claiming it elsewhere validates nothing.
+      #expect(
+        !validKernelDirectMapBlocks(
+          entries: map, blocks: blocks, architecture: .x64, aarch64LPA2: true))
+    }
+    for blocks in [coarse, mixed] {
+      blocks.withUnsafeBufferPointer { blocks in
+        #expect(!validKernelDirectMapBlocks(entries: map, blocks: blocks, architecture: .aarch64))
+        #expect(
+          validKernelDirectMapBlocks(
+            entries: map, blocks: blocks, architecture: .aarch64, aarch64LPA2: true))
+      }
+    }
+  }
+  #expect(kernelDirectMapBlockLength(.aarch64) == small)
+  #expect(kernelDirectMapBlockLength(.aarch64, aarch64LPA2: true) == large)
 }
 
 @Test func directMapValidationScalesLinearlyWithInputDescriptors() {

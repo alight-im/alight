@@ -40,7 +40,10 @@ change of 2550 was folded into sections 13 and 25, which added open
 question 12, and the specification gained TW-033; sections 16 and 20
 were re-read clause by clause, caller by caller, at 2557, and the
 change of 2553, the QoS clause of section 21.5 and the boot-critical
-drivers of section 4.2 were read then; section 29 was re-read at 2573). Line numbers
+drivers of section 4.2 were read then; section 29 was re-read at 2573;
+at 2587 the placement, direct-map and region findings of section 13 and
+Appendix A were closed in `tarwin-mm` and the specification gained
+TW-034, which resolved open question 11). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -1084,7 +1087,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `KernelAddressSpace.swift:4`.
   §13.9: entropy by region `AddressSpace.swift:1583`, slide `:1511`.
   The image region these 28 bits must fit was corrected by TW-030; see
-  Appendix A for the gap between the loader's window and `userRegion`.
+  Appendix A; `userRegion` follows it (MM-192).
 - §13.5: the fault entry is `UserAddressSpace.handlePageFault`
   (`tarwin-mm/Sources/TarwinMM/PageFaultEntry.swift`, decision MM-186); it
   classifies guard, permission, tag and kernel-origin faults and returns the
@@ -1150,53 +1153,44 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   that swap `Swap.swift:13`; §13.8 "reports whether they survived"
   `MemoryCalls.swift:1758`; §13.14 code page tables read-only after boot
   `KernelAddressSpace.swift:264` (`finishBoot`).
-- **Gap, §13.9 and §13.4 ("Stacks 30", "Heap regions (allocator spans)
-  30"; LibTessera's `Memory.map` and `Memory.reserve` take a `hint`):**
-  nothing draws these slides, and a call without a hint fails.
-  `requiredRandomEntropy`, `validRandomDraw` and `randomSlide`
-  (`AddressSpace.swift:1590`, `:1602`, `:1530`) have no caller in any
-  package source; only tests call them (`tarwin-mm`'s and
-  `conformance/tests/MemoryConformanceTests/Suites.swift`). `Memory.map` and
-  `Memory.reserve` place by `firstFit` from the caller's `hint` as the
-  floor (`MemoryCalls.swift:1335`, `:1690`; MM-002 and MM-057: "the
-  randomization floor caller-supplied"), and `firstFit` refuses a floor
-  outside every user region (`AddressSpace.swift:1481`, `Mapping.swift:5`:
-  the lowest region starts at `2^32`). LibTessera passes `hint` 0 by
-  default and for every thread stack
-  (`libtessera/Sources/LibTesseraNative/Memory.swift:120`, `:155`,
-  `ThreadCreation.swift:225`), so against this kernel code a map or a
-  reservation without a hint returns `OutOfMemory` (30,
-  `MemoryCalls.swift:1437`, `:1703`) and `Thread.spawn` cannot reserve its
-  stack. At 2541 `Memory.reserve` failed earlier still, with
-  `InvalidArgument`, because LibTessera sent alignment 0 for "page" and the
-  kernel refuses alignment 0 (`MemoryCalls.swift:1693`); the change of 2543
-  (LT-019) made the alignment a required argument and `threadSpawn` passes
-  the page size. LT-019 leaves the hint as it is, on the ground that
-  "placement belongs to the kernel (section 13.9 randomizes stacks and heap
-  regions)", which is the opposite of what MM-002 and MM-057 decided. No
-  test meets a zero hint: every `tarwin-mm` call test passes a floor inside
-  a region (`tests/TarwinMMTests/MemoryCallTests.swift:686`, `:743`), and
-  so does the test that runs LibTessera against the kernel's handlers
-  (`libtessera/Tests/LibTesseraNativeTests/MemoryKernelTests.swift:18`,
-  `mappingFloor`).
-  Images are the one row with a draw (`ImagePlacementSpace`, Appendix A);
-  the GPU row (24 bits) has no draw in `tarwin-gpu/Sources`. See open
-  question 11.
-- **Gap, §13.2 ("the direct map uses 32 MiB blocks, and 64 GiB blocks
-  where FEAT_LPA2 is in use"):** three sources disagree.
-  `kernelDirectMapBlockLength(.aarch64)` is 64 GiB without regard to
-  FEAT_LPA2 and `validKernelDirectMapBlocks` accepts only blocks of that
-  length (`KernelAddressSpace.swift:287`, `:329`); it predates AA-043. The
-  architecture package maps 32 MiB level-two blocks and does not program
-  FEAT_LPA2 at all
+- §13.9 and §13.4 ("Stacks 30", "Heap regions (allocator spans) 30";
+  LibTessera's `Memory.map` and `Memory.reserve` take a `hint`): the
+  kernel draws (TW-034, MM-191, which supersedes MM-002 and MM-057 on
+  this point and agrees with LT-019). With `hint` 0 and no `Fixed`,
+  `placeDynamically` (`MemoryCalls.swift:1361`) takes 64 bits from
+  `MemoryCallContext.drawPlacementEntropy` (`:98`), reduces them with
+  `randomSlide` to the 30 bits of the row and places at the first gap at
+  or above that point of the region `2^43` to `2^46`, wrapping once to the
+  start of the region and never leaving it; a nonzero `hint` is the floor
+  as before. Tests: `tests/TarwinMMTests/MemoryCallTests.swift`,
+  `testPlacementWithoutAnAddressFollowsTheKernelDraw`,
+  `testPlacementWrapsToTheStartOfTheRegionWhenTheRestIsTaken`.
+  **Gap:** the protocol's default returns no draw and the call then fails
+  with `OutOfMemory` (30), so each kernel composition has to supply the
+  generator. Neither does yet: `HostedMemoryCallContext`
+  (`tessera/build/tarwin-hosted/Sources/TarwindKernel/MemoryObjects.swift:131`)
+  and the test kernel LibTessera runs against
+  (`libtessera/Tests/LibTesseraNativeTests/MemoryKernelTests.swift:20`)
+  do not implement `drawPlacementEntropy`, and the bare-metal kernel has
+  no `MemoryCallContext` conformer. Until they do, LibTessera's default
+  `hint` 0 and `Thread.spawn` still fail against them.
+  Images have their own draw (`ImagePlacementSpace`, Appendix A); the GPU
+  row (24 bits) has no draw in `tarwin-gpu/Sources`.
+- §13.2 ("the direct map uses 32 MiB blocks, and 64 GiB blocks where
+  FEAT_LPA2 is in use"): `kernelDirectMapBlockLength(.aarch64)` is 32 MiB
+  and 64 GiB only with `aarch64LPA2`, and `validKernelDirectMapBlocks`
+  accepts the two side by side only with it
+  (`KernelAddressSpace.swift:290`, `:346`, MM-193), which agrees with the
+  32 MiB level-two blocks the architecture package maps
   (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/UserTranslation.swift:640`,
-  AA-020, AA-043). The linked kernel maps "the largest leaves its
+  AA-020, AA-043). **Gap:** the linked kernel maps "the largest leaves its
   alignment allows", 16 KiB pages and 32 MiB blocks mixed
   (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Bootstrap.swift:184`,
   `ArchAarch64.swift:9`), and does not call the validator, which has no
-  caller. So the 64 GiB half of the row, and the kernel range "2^52 with
-  FEAT_LPA2" of §13.1 (`AddressSpace.swift:39`, `kernelAddressWidth`), are
-  numbers in `tarwin-mm` that no translation code can install.
+  caller; and nothing programs FEAT_LPA2, so the 64 GiB half of the row,
+  and the kernel range "2^52 with FEAT_LPA2" of §13.1
+  (`AddressSpace.swift:39`, `kernelAddressWidth`), are values no
+  translation code installs.
 - §13.1 aarch64: the translation control fixes both halves at 48 bits
   (T0SZ and T1SZ 16, `EL2Control.swift:83`, AA-020), which is what "4
   levels with the 16 KiB granule" is; the 2^47 of the table is enforced as
@@ -2866,13 +2860,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   The specification was corrected at 2462 (TW-030): A.2 gave images
   `2^32` to `2^40`, which cannot hold the 2^28 page-aligned positions
   §13.9 requires (2^42 bytes at 16 KiB, 2^40 at 4 KiB); the boundary is
-  now `2^43`. **Gap:** the two packages disagree. The loader's window is
-  `2^32` to `2^43` (`ImagePlacement.swift:2`), while `userRegion` still
-  ends the image region at `2^40` (`Mapping.swift:13`, `:14`) and
-  `ImageReservations` accepts only that region
-  (`tarwin-mm/Sources/TarwinMM/ImageReservations.swift:34`), so a
-  reservation the loader draws at or above `2^40` is refused by the
-  memory manager. To verify: the two composed in one kernel; only
+  now `2^43`. `userRegion` follows it since MM-192
+  (`imageRegionBase`, `ordinaryMappingRegionBase`,
+  `ordinaryMappingRegionEnd`, `tarwin-mm/Sources/TarwinMM/Mapping.swift:5`),
+  so `ImageReservations` accepts every position of the loader's draw
+  (`tests/TarwinMMTests/ImageReservationTests.swift`,
+  `imageRegionHoldsEveryPositionOfTheImageDraw`). To verify: the two
+  composed in one kernel; only
   `tarwin-loader/w0/Sources/TarwinW0Verify/UserPlacement.swift:61`
   constructs `ImagePlacementSpace`.
 
@@ -2955,6 +2949,7 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
 | 2465 | §31, Appendix B | The row "GPU and fences" no longer names a `GpuDevice` object; it states that LibTessera has no GPU or fence type and that Tarwin's part is section 22 (TW-031) |
 | 2524 | §13.3, §25.4, Appendix B | `tessera.driver` added to the list of kernel-enforced entitlements: `Contiguous` memory objects and cache policy, images of profile `system` or `driver` only (TW-032); LibTessera required it for both operations and `tarwin-mm` enforced it (MM-068), but the "complete list" did not have it |
 | 2550 | Appendix A.4, Appendix B | Ring indices are free-running 32-bit counters that wrap modulo 2^32; a ring has no limit on the entries it carries (TW-033). "Indices increase without wrapping" did not say what a `u32` index does after 2^32 entries, and `tarwin-ipc` had read it as the end of the ring (IP-044) |
+| 2561 | §13.9, Appendix B | The kernel draws the position of a mapping or reservation made with `hint` 0 and without `Fixed`, in the region of Appendix A.2 with the entropy of stacks and heap regions; a nonzero `hint` is the lowest address the caller accepts (TW-034). Neither §13.9 nor Appendix A.2 said who draws; `tarwin-mm` had left it to the caller (MM-002, MM-057) and LibTessera to the kernel (LT-019), so the call failed |
 | 2173 | §8.1, §8.2, §8.4, §14.1, §14.2 | Replaced terms of the superseded TIR kernel profile (`no_fp_regs`, `nounwind`, `percpu` attribute, `std`, `heap.alloc.*`, `typeid`) with their Embedded Swift meaning (TW-023) |
 
 ## Open questions about the specification
@@ -3027,18 +3022,11 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    words of `JobPolicy` or are set by the Launcher at `Process.launch`, and
    whether the CPU policy is a cap or a weight. Not changed in the
    specification: both answers change LibTessera's wire contract.
-11. Who draws the 30 bits of §13.9 for stacks and heap spans. §13.9 gives
-   the entropy and Appendix A.2 the region, but neither says whether the
-   kernel draws when `Memory.map` or `Memory.reserve` is called without
-   `Fixed`, or LibTessera draws and passes the result as `hint`.
-   16-libtessera.md gives `hint` no meaning beyond `Fixed`, and says nothing
-   of `hint` 0. `tarwin-mm` decided that the caller draws (MM-002, MM-057)
-   and LibTessera that the kernel does (LT-019, landed at 2543), so today
-   neither does and the call fails (§13 above). Not changed in the
-   specification: the kernel drawing is the reading that keeps §13.9 a
-   kernel rule and needs no entropy in a process before its first stack
-   exists, but the two decisions have to be reconciled by their owners
-   first.
+11. Resolved (TW-034): the kernel draws the 30 bits of §13.9 for a
+   `Memory.map` without `Fixed` or a `Memory.reserve` whose `hint` is 0;
+   a nonzero `hint` is the lowest address the caller accepts. `tarwin-mm`
+   follows it (MM-191); what is left is each composition supplying the
+   generator (§13 above).
 12. Who turns on rv64 supervisor landing pads and shadow stacks. §5.1
    requires "Zicfiss and Zicfilp in supervisor mode" and SBI 2.0; §6.7 says
    each CPU enables them "before it runs any other kernel code"; §6.6
