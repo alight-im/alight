@@ -46,8 +46,13 @@ rm -rf "$identity"
 trap 'rm -rf "$identity"' EXIT
 
 product() {  # <package directory> <scratch name> <product> -> path of the built executable
-    run swift build -j 2 -c release --package-path "$1" --scratch-path "$tools/$2" --product "$3" >&2
-    echo "$(run swift build -j 2 -c release --package-path "$1" --scratch-path "$tools/$2" --show-bin-path)/$3"
+    local directory
+    run swift build -j 2 -c release --package-path "$1" --scratch-path "$tools/$2" --product "$3" >&2 || exit 1
+    # A product that built and cannot be found says nothing about the tree.
+    directory=$(run swift build -j 2 -c release --package-path "$1" --scratch-path "$tools/$2" --show-bin-path) \
+        && [[ -x $directory/$3 ]] \
+        || { echo "assemble-kernel-boot-set.sh: $3 built and cannot be located" >&2; exit 2; }
+    echo "$directory/$3"
 }
 link=$(product "$tarwin/tarwin-image" tarwin-image tarwin-image-link)
 sign=$(product "$tarwin/tarwin-image" tarwin-image tarwin-image-sign)

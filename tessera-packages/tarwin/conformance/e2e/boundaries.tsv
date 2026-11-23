@@ -16,3 +16,6 @@ x64	tarboot-uefi	-	firmware-start	no-kernel-entry-path
 rv64	staged-kernel	kernel-bootstrap	kernel-core	chain-ends,kernel-composition-partial
 rv64	soc-chain	-	firmware-start	no-kernel-entry-path
 rv64	tarboot-uefi	-	firmware-start	no-kernel-entry-path
+aarch64	secure-uefi	kernel-bootstrap	kernel-core	chain-ends,kernel-composition-partial
+x64	secure-uefi	-	firmware-start	no-kernel-entry-path
+rv64	secure-uefi	-	firmware-start	no-kernel-entry-path

@@ -14,3 +14,16 @@ fi
 bin=$(dirname -- "$swiftc")
 nicecmd=$(command -v nice || true)
 run() { if [[ -n $nicecmd ]]; then "$nicecmd" -n 10 "$@"; else "$@"; fi; }
+# Run the compiler. One that a signal ended (a crash, or the source's file
+# system going away under it) has said nothing about the source: it is run
+# once more, and its second ending stands.
+compile() {
+    local code=0
+    run "$swiftc" "$@" || code=$?
+    if ((code >= 128)); then
+        echo "the compiler was ended by signal $((code - 128)); compiling again" >&2
+        code=0
+        run "$swiftc" "$@" || code=$?
+    fi
+    return $code
+}

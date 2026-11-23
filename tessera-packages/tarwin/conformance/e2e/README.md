@@ -9,7 +9,9 @@ records the exact stage each boot stops at.
     ./run.sh --record        # rewrite boundaries.tsv from what the boots did
     ./run.sh --keep x64      # keep the work directory (console captures, logs)
 
-`TARWIN_E2E_SECONDS` bounds one boot (default 120) and
+`TARWIN_E2E_SECONDS` bounds one boot (default 120),
+`TARWIN_E2E_UEFI_SECONDS` a boot of tarboot's UEFI application (default 600)
+and
 `TARWIN_E2E_KERNEL_SECONDS` how long the composed kernel is given to publish
 its last stage (default 20).
 
@@ -46,24 +48,33 @@ For each architecture `run.sh`:
    one Tarwin kernel image. Packages that do not compile in the kernel profile
    are left out (`TARWIN_KERNEL_PARTIAL=1`), and the boots of that image carry
    `kernel-composition-partial`. A module whose compile ended in a compiler
-   crash or without a diagnostic is not counted as left out: the composition
-   is run again, and `run.sh` stops without a verdict if the compiler still
-   fails.
+   crash or without a diagnostic is not counted as left out, and a
+   composition that ended with neither an image nor a diagnostic (stopped
+   from outside) is not counted as unbuildable: the composition is run again,
+   and `run.sh` stops without a verdict if it ends the same way.
 6. **Enters the composed kernel directly** (configuration `staged-kernel`, all
    three architectures) with the composition's own check, `boot-check.sh`:
    the image is staged as tarboot hands it over and entered under QEMU; the
    check reads the stage word the kernel publishes in its boot record
-   (physical, virtual, established) and the exceptions it took.
+   (physical, virtual, established, memory) and the exceptions it took.
 7. **Boots the composed kernel through tarboot** (aarch64; tarboot has no x64
    or rv64 image yet). `assemble-kernel-boot-set.sh` signs the composed kernel
    and the other members of a complete boot set (init, DeviceKit manager,
    LibTessera, the NVMe driver, `boot.json`, the system image root) under a
-   fresh disposable identity and packs them with `tarboot-set`. Two chains run
-   it, each with tarboot's own runner:
+   fresh disposable identity and packs them with `tarboot-set`. Three chains
+   run it, each with tarboot's own runner:
    - `soc-chain`: tarboot's raw payload (`tarboot/soc`), the SoC chain of
      section 6.2 after a ROM and a first stage that its runner plays.
-   - `tarboot-uefi`: tarboot's UEFI application (`tarboot/uefi`) under EDK II,
-     with an NVMe system disk and a TPM.
+   - `tarboot-uefi`: tarboot's UEFI application (`tarboot/uefi`) under QEMU's
+     stock EDK II, with an NVMe system disk and a TPM.
+   - `secure-uefi`: the same application, unchanged, under an EDK II that
+     enforces Secure Boot, the UEFI chain of section 6.1. `run.sh` makes a
+     fresh disposable Secure Boot identity, enrolls it in a copy of QEMU's
+     variable store as platform key, key exchange key and only accepted
+     signer, and has tarboot's runner sign the images with it. Firmware
+     starts tarboot's platform stand-in (`tarboot/uefi/qemu/platform`), which
+     reports the UEFI and ACPI versions section 5.2 asks for and has firmware
+     itself verify, load and start the application.
    tarboot announces each step on the console and refuses with a section 35
    code (`TARWIN-Bnnnn`). After it installs the kernel it prints nothing more,
    so `observed-qemu.sh` stands in for the runner's QEMU and gives the
@@ -95,7 +106,7 @@ misses.
 | `kernel-placement` | 6.2 step 5 |
 | `firmware-exit` | 6.2 step 7 |
 | `kernel-entry` | 6.6 |
-| `kernel-bootstrap` | 7.6, 13.14: running at the randomized virtual base on the kernel's own tables, trap vectors installed (stage word `established`) |
+| `kernel-bootstrap` | 7.6, 13.14: running at the randomized virtual base on the kernel's own tables, trap vectors installed (stage words `established` and `memory`) |
 | `kernel-core` | 6.1: boot-critical drivers, memory, scheduler |
 | `early-processes` | 6.1: init, DeviceKit manager, boot-device drivers |
 | `system-image` | 6.1: the TRFS system image is mounted |
@@ -131,12 +142,29 @@ unreadable`, and returns to the firmware: reached `boot-services`, stopped
 before `firmware-admission` (`mandatory-hardware-missing`). x64 and rv64 have
 no application (`no-kernel-entry-path`).
 
+**tarboot's UEFI application under Secure Boot (`secure-uefi`):** on aarch64
+this is the UEFI chain of section 6.2 end to end. Firmware, enforcing Secure
+Boot, verifies and starts the platform stand-in, which reports UEFI 2.10 and
+ACPI 6.5 and has firmware verify and start the application; tarboot admits
+the platform (`tarboot: platform admitted`), selects the slot, loads,
+authenticates and measures the complete boot set, places the composed
+kernel, exits boot services and enters it. The application has no console
+after it exits boot services, so it announces no installation: once the boot
+processor is seen above the machine's memory (the kernel's virtual base) the
+harness reads the stage the kernel published, and a published stage after
+an admission and no refusal is the evidence for the steps between. The
+kernel publishes `memory`: reached `kernel-bootstrap`, stopped before
+`kernel-core` (`chain-ends`, `kernel-composition-partial`), the same
+boundary as the raw payload. What stands in is the firmware's reported
+versions (the stand-in) and the early members of the set. x64 and rv64 have
+no application (`no-kernel-entry-path`).
+
 **tarboot's raw payload (`soc-chain`):** on aarch64 this is the furthest
 boot through the whole chain. The payload is entered at EL2 after the played
 ROM and first stage, admits the platform, selects slot A, loads and
 authenticates the complete boot set, measures it, places the composed kernel
 and enters it (`tarboot: kernel measured and installed`); the kernel then
-publishes the `established` stage, read out of the running machine: reached
+publishes the `memory` stage, read out of the running machine: reached
 `kernel-bootstrap`, stopped before `kernel-core` (`chain-ends`, and
 `kernel-composition-partial`). The early members of the set (init, the
 DeviceKit manager, LibTessera, the NVMe driver) are tarboot's stand-in image
@@ -148,23 +176,32 @@ payload (`no-kernel-entry-path`).
 links only without the packages that do not compile in the kernel profile
 (`kernel-composition-partial`; `run.sh` prints which). The boundary each
 architecture reaches is in `boundaries.tsv`: a kernel that publishes the
-`established` stage reached `kernel-bootstrap` and stops before `kernel-core`
-(`chain-ends`: after its bootstrap the boot processor idles; the composition
-starts no allocator, scheduler or first process yet). One that stops earlier
-names the stage it stopped at (`kernel-stopped-at-physical-stage`,
-`kernel-stopped-at-virtual-stage`).
+`memory` stage (physical memory in the page allocator, the boot processor on
+its placed stack and control block) reached `kernel-bootstrap` and stops
+before `kernel-core` (`chain-ends`: after its memory stage the boot processor
+idles; the composition starts no heap, scheduler, secondary processor or
+first process yet). One that stops earlier names the stage it stopped at
+(`kernel-stopped-at-physical-stage`, `kernel-stopped-at-virtual-stage`,
+`kernel-stopped-at-established-stage`).
 
 **Signed W0 kernel entry (`signed-w0`):** `kernel-image-unbuildable` on all
 three architectures. `tessera/build/tarwin-stage0/kernel-object.sh` compiles
 a fixed list of `TarwinMM` sources, and `Zstd.swift` now needs
-`ZstdEntropy.swift`, which the list does not name; rv64 has no kernel object
-at all. With no W0 boot set the `stock` boots report `boot-set-unavailable`.
+`ZstdEntropy.swift`, which the list does not name; its host tools also stop
+on `posix_spawn_file_actions_addchdir_np` in `klf-swift`'s `KLFRuntime` on
+Linux; rv64 has no kernel object at all. With no W0 boot set the `stock` boots report `boot-set-unavailable`.
 When the object builds again, aarch64 goes on to tarboot's kernel-entering
 diagnostic image and x64 stops at `no-kernel-entry-path`.
 
 A Cairn workspace does not carry the executable bit, so `run.sh` starts
 every script through its interpreter. tarboot's UEFI runner starts its build
 script by path; `run.sh` runs it from a copy of tarboot with the bit set.
+
+A boundary is the tree's, never the machine's. A compile that a signal ended
+is run once more; a composition that ended without an image or a diagnostic
+is run once more; a producer that built and cannot be found, or a tarboot
+runner that ended without starting its machine, ends the run. In each case
+`run.sh` exits 2 and records nothing if the step fails the same way again.
 
 ## Requirements
 
@@ -179,6 +216,10 @@ script by path; `run.sh` runs it from a copy of tarboot with the bit set.
 - QEMU 10.1 or later for the composed kernel (`boot-check.sh` uses
   `-cpu max` features), `llvm-nm` (the toolchain's), `python3`, and for
   `tarboot-uefi` what tarboot's UEFI runner needs (`mtools`, `swtpm`).
+- For `secure-uefi`, an EDK II code image for aarch64 `virt` built with
+  Secure Boot, named by `SECURE_FIRMWARE_AARCH64` (QEMU's bundled build has
+  none; distributions ship one as AAVMF), and `virt-fw-vars` (the
+  `virt-firmware` Python package) and `sbsign` on PATH.
 - For rv64, built EDK II BaseTools in `EDK_BASETOOLS` (`GenFw` turns the
   linked ELF into PE32+; LLVM has no RISC-V PE/COFF target).
 

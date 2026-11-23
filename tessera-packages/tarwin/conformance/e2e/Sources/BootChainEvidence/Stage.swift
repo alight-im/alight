@@ -113,6 +113,9 @@ public enum BoundaryReason: String, CaseIterable, Sendable, Comparable {
   /// The kernel runs at its virtual base and did not finish its bootstrap
   /// (startup ranges, direct map, trap vectors, processor admission).
   case kernelStoppedAtVirtualStage = "kernel-stopped-at-virtual-stage"
+  /// The kernel finished its bootstrap and did not finish its memory stage
+  /// (page allocator, kernel regions, placed stacks and control block).
+  case kernelStoppedAtEstablishedStage = "kernel-stopped-at-established-stage"
   /// The kernel took an exception while bootstrapping.
   case kernelException = "kernel-exception"
   /// The kernel published a stage this harness does not know.
