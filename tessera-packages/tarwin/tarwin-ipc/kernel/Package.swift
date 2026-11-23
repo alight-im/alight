@@ -20,12 +20,15 @@ let package = Package(
     .target(
       name: "TarwinIPCKernel",
       dependencies: [
+        .product(name: "TarwinIPC", package: "TarwinIPC"),
         .product(name: "TarwinIPCChannels", package: "TarwinIPC"),
+        .product(name: "TarwinIPCObservers", package: "TarwinIPC"),
         .product(name: "TarwinABI", package: "TarwinSyscall"),
         .product(name: "TarwinSyscall", package: "TarwinSyscall"),
         .product(name: "TarwinCallKernel", package: "TarwinProviders"),
         .product(name: "TarwinKernelCalls", package: "TarwinProviders"),
         .product(name: "TarwinObjectCalls", package: "TarwinProviders"),
+        .product(name: "TarwinSyncCalls", package: "TarwinProviders"),
         .product(name: "TarwinChannelCalls", package: "TarwinChannelCalls"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinSync", package: "tarwin-sync"),

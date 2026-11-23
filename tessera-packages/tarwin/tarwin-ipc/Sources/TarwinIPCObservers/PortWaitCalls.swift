@@ -18,6 +18,26 @@ public protocol PortWaitScheduler {
     on port: UnsafePointer<ObjectHeader>, deadline: UInt64, now: UInt64
   ) -> Ticket?
   mutating func parkWaiter(_ ticket: Ticket) -> PortWaitEnd
+  /// Enrollment that also knows the handle name the caller waits through,
+  /// for an implementation that cancels the wait when that name is closed
+  /// (Tarwin §9.1). `Port.wait` enrolls through this form.
+  mutating func enrollWaiter(
+    named name: UInt64, on port: UnsafePointer<ObjectHeader>, deadline: UInt64, now: UInt64
+  ) -> Ticket?
+  /// A waiter that was woken for a completion left `Port.wait` without
+  /// taking one (its name was closed between the wake and its return). An
+  /// implementation that wakes one waiter per completion wakes the next
+  /// here, so the completion is not left to a sleeping port.
+  mutating func passWake(_ ticket: Ticket)
+}
+
+extension PortWaitScheduler {
+  public mutating func enrollWaiter(
+    named name: UInt64, on port: UnsafePointer<ObjectHeader>, deadline: UInt64, now: UInt64
+  ) -> Ticket? {
+    enrollWaiter(on: port, deadline: deadline, now: now)
+  }
+  public mutating func passWake(_ ticket: Ticket) {}
 }
 
 /// Pin the writable completion array before taking port or table locks. The
@@ -128,7 +148,7 @@ public enum SplitPortWaitCalls {
           return portWaitFailure(25)
         }
         guard let enrolled = scheduler.enrollWaiter(
-          on: entry.header, deadline: deadline, now: now)
+          named: name, on: entry.header, deadline: deadline, now: now)
         else { return portWaitFailure(30) }
         ticket = enrolled
         return CallResult()
@@ -158,14 +178,22 @@ public struct PortWaitCalls<Space: PortNamespace, Memory: PortWaitUserOutput,
   }
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard number == TarwinCall.portWait else { return portWaitFailure(10) }
+    // The ticket of the wake this call has still to make use of.
+    var woken: Scheduler.Ticket? = nil
     while true {
       switch SplitPortWaitCalls.begin(
         space: &space, memory: &memory, scheduler: &scheduler, words: words)
       {
-      case .completed(let result): return result
+      case .completed(let result):
+        if let ticket = woken, result.status != 0 { scheduler.passWake(ticket) }
+        return result
       case .blocked(let ticket):
+        // Blocking again means the completion of an earlier wake was taken.
+        woken = nil
         switch scheduler.parkWaiter(ticket) {
-        case .woken: continue
+        case .woken:
+          woken = ticket
+          continue
         case .timeout: return portWaitFailure(25)
         case .cancelled: return portWaitFailure(26)
         }
