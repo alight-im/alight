@@ -6,11 +6,15 @@ import PackageDescription
 // above tarwin-syscall; tarwin-mm itself stays at layer 1.
 let package = Package(
   name: "TarwinMMCalls",
-  platforms: [.macOS(.v13)],
-  products: [.library(name: "TarwinMMCalls", targets: ["TarwinMMCalls"])],
+  platforms: [.macOS(.v26)],
+  products: [
+    .library(name: "TarwinMMCalls", targets: ["TarwinMMCalls"]),
+    .library(name: "TarwinMMChannelTransfers", targets: ["TarwinMMChannelTransfers"]),
+  ],
   dependencies: [
     .package(name: "TarwinMM", path: ".."), .package(path: "../../kcore"),
     .package(path: "../../tarwin-syscall"), .package(path: "../../tarwin-object"),
+    .package(path: "../../tarwin-ipc"),
   ],
   targets: [
     .target(name: "TarwinMMCalls", dependencies: [
@@ -20,8 +24,15 @@ let package = Package(
       .product(name: "TarwinABI", package: "tarwin-syscall"),
       .product(name: "TarwinObject", package: "tarwin-object"),
     ]),
-    .testTarget(name: "TarwinMMCallsTests", dependencies: [
+    // The channel page-transfer boundary of tarwin-ipc over the captures.
+    .target(name: "TarwinMMChannelTransfers", dependencies: [
       "TarwinMMCalls", .product(name: "TarwinMM", package: "TarwinMM"),
+      .product(name: "TarwinIPCChannels", package: "tarwin-ipc"),
+    ]),
+    .testTarget(name: "TarwinMMCallsTests", dependencies: [
+      "TarwinMMCalls", "TarwinMMChannelTransfers",
+      .product(name: "TarwinMM", package: "TarwinMM"),
+      .product(name: "TarwinIPCChannels", package: "tarwin-ipc"),
     ]),
   ]
 )

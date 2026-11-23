@@ -1,5 +1,6 @@
 #!/bin/sh
-# Compile TarwinMM and TarwinMMCalls, with the modules they import, as
+# Compile TarwinMM, TarwinMMCalls and TarwinMMChannelTransfers, with the
+# modules they import, as
 # freestanding Embedded Swift with heap allocation disabled, for every Tarwin
 # target. TarwinMM is compiled with kcore alone before it (Tarwin section
 # 36.1, layer 1): a source in it that reaches for the object or call layer
@@ -34,5 +35,10 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     compile_module TarwinSyscall tarwin-syscall/Sources/TarwinSyscall
     compile_module TarwinObject tarwin-object/Sources/TarwinObject
     compile_module TarwinMMCalls tarwin-mm/calls/Sources/TarwinMMCalls
-    echo "Compiled TarwinMM and TarwinMMCalls: $target"
+    compile_module TarwinTime tarwin-time/Sources/TarwinTime
+    compile_module TarwinSched tarwin-sched/Sources/TarwinSched
+    compile_module TarwinIPC tarwin-ipc/Sources/TarwinIPC
+    compile_module TarwinIPCChannels tarwin-ipc/Sources/TarwinIPCChannels
+    compile_module TarwinMMChannelTransfers tarwin-mm/calls/Sources/TarwinMMChannelTransfers
+    echo "Compiled TarwinMM, TarwinMMCalls and TarwinMMChannelTransfers: $target"
 done
