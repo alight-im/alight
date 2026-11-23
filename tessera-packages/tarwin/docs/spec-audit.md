@@ -5166,6 +5166,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   absent as before, and call 65544 still has no provider. §27.4 rule
   3's 50 ns is still unmeasured on a target; the native probe checks
   results, not time.
+- PR-046 (the dispatcher): what a composition needs between a hook
+  point's `enter` and a pinned image is now one type,
+  `ProbeDispatcher` (`tarwin-probe/Sources/TarwinProbeEntries/Dispatcher.swift`).
+  The image word is the address of a `ProbeLoadedImage` (entry, text
+  extent, hook family, pinned maps); `enter(image:cpu:context:packet:)`
+  builds the helper frame from it and enters through the trampoline,
+  `currentFrame(cpu:)` is what `tarwin_probe_current_frame` returns, and
+  `trapResume(programCounter:cpu:)` answers the trap handler from the
+  image the CPU's current hit entered, with no table of attached images.
+  Evidence, on an x64 Linux host with the process as the kernel
+  (`compiler/tests/ProbeLinkTests/Dispatcher.swift`): the compiled
+  tracing probe and packet filter entered for a tracepoint record and a
+  packet context, a context of another hook family refused before the
+  image runs, traps inside the running image, in a hit that interrupted
+  another and in other text, and the cost of a hit at 4 and 200,000
+  attached images. **Gaps that stand:** no architecture port and no
+  kernel composition constructs it (it has run on no target; the three
+  callers above are that test file's), `tests/NativeHitProbe` still
+  enters images by hand over `ProbeImageExtents`, and nothing builds a
+  `ProbeLoadedImage` from an attach call, since call 65544 has no
+  provider.
 
 - Re-read clause by clause, caller by caller, at 3633. No gap closed
   and none was found. The searches of the
