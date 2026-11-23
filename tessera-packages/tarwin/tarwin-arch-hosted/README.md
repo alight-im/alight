@@ -332,6 +332,19 @@ the code it would run on hardware in its host tests:
   an unmapped page stays reachable, and a store after a dirty-log clear
   unseen, until `invalidateLocal` or `invalidateBroadcast`;
   `staleTranslationCount` says whether any is left.
+- Direct injection (sections 5.1, 18.2 and 23.4, `DirectInjection.swift`):
+  a unit made with it gives each guest CPU a `HostedGuestInterruptFile`
+  (`makeInterruptFile`, `HostedGuestCPU.setInterruptFile`), which the
+  hardware reads itself. `post` from any thread, or a device's message
+  vector remapped with `routeMessageVector(slot:_:toGuest:interrupt:)`,
+  reaches the guest without an exit and without a host interrupt; the
+  guest acknowledges it after its list registers, lowest number first.
+  While the guest CPU is not in the guest the file raises its doorbell
+  line (`setDoorbell`) for what arrives, and `hasDeliverable` is what the
+  kernel reads before it blocks the guest CPU. `setMasked`, `withdraw`
+  and `nextPending` are the kernel's for its emulated controller and for
+  saving a guest. A unit without direct injection has list registers
+  only.
 - Heterogeneous cores (section 5.1, `ProcessorUnits.swift`):
   `installProcessorUnits` says which lazy vector units offline CPUs have
   and how long their vectors are. A CPU reads only its own

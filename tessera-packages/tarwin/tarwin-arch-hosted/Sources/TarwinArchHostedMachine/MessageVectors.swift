@@ -66,6 +66,7 @@ extension HostedMachine {
         state.asserted = false
         state.inService = false
         state.wake = false
+        state.guestFile = nil
         // A pending bit an earlier holder left on a CPU is not this
         // holder's delivery.
         state.posted = false
@@ -95,6 +96,7 @@ extension HostedMachine {
         state.latched = false
         state.inService = false
         state.posted = false
+        state.guestFile = nil
         return true
       }
       if released == true { messages.free.append(line) }
@@ -120,10 +122,12 @@ extension HostedMachine {
   /// another device's interrupt.
   @discardableResult
   public func signalMessage(from slot: UInt64, vector line: Int) -> Bool {
+    var guest: (file: HostedGuestInterruptFile, interrupt: UInt32)?
     let delivered = withMessageVector(slot: slot, line) { state in
       state.latched = true
-      pendIfDeliverable(line, &state)
+      guest = deliverMessage(line, &state)
     }
+    if let guest { guest.file.post(guest.interrupt) }
     if !delivered { _ = messages.blocked.wrappingAddRelease(1) }
     return delivered
   }
@@ -134,6 +138,13 @@ extension HostedMachine {
   public func routeMessageVector(slot: UInt64, _ line: Int, to target: Int) -> Bool {
     guard target >= 0, target < cpuCount else { return false }
     return withMessageVector(slot: slot, line) { state in
+      if state.guestFile != nil {
+        // Back from a guest: what was latched masked is delivered here.
+        state.guestFile = nil
+        state.target = target
+        pendIfDeliverable(line, &state)
+        return
+      }
       guard state.target != target else { return }
       state.target = target
       if state.posted {
@@ -146,10 +157,13 @@ extension HostedMachine {
   /// delivered when it is unmasked.
   @discardableResult
   public func setMessageVectorMasked(slot: UInt64, _ line: Int, masked: Bool) -> Bool {
-    withMessageVector(slot: slot, line) { state in
+    var guest: (file: HostedGuestInterruptFile, interrupt: UInt32)?
+    let changed = withMessageVector(slot: slot, line) { state in
       state.enabled = !masked
-      pendIfDeliverable(line, &state)
+      guest = deliverMessage(line, &state)
     }
+    if let guest { guest.file.post(guest.interrupt) }
+    return changed
   }
 
   /// The slot a message vector is allocated to; nil when it is free or
@@ -161,9 +175,10 @@ extension HostedMachine {
     return owner
   }
 
-  /// The CPU an allocated message vector is routed to.
+  /// The CPU an allocated message vector is routed to; nil while it is
+  /// remapped to a guest (`messageVectorGuestTarget`).
   public func messageVectorTarget(_ line: Int) -> Int? {
     guard isMessageVector(line) else { return nil }
-    return withLine(line) { $0.owner != 0 ? $0.target : nil } ?? nil
+    return withLine(line) { $0.owner != 0 && $0.guestFile == nil ? $0.target : nil } ?? nil
   }
 }

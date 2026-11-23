@@ -75,6 +75,10 @@ struct HostedLineState {
   var owner: UInt64 = 0
   /// A wake source (section 26.2): pending, it ends a CPU's suspended idle.
   var wake = false
+  /// For a message vector remapped to a guest (`DirectInjection.swift`),
+  /// the interrupt file its messages are posted to, and as what.
+  var guestFile: HostedGuestInterruptFile?
+  var guestInterrupt: UInt32 = 0
 }
 
 final class HostedRemoteCall: @unchecked Sendable {
@@ -721,8 +725,10 @@ public final class HostedMachine: @unchecked Sendable {
       let wasPosted = lines[line].posted
       lines[line].posted = false
       guard wasPosted, lines[line].enabled, !lines[line].inService else {
+        // A delivery that moved to a guest left its pending bit here.
+        let moved = !wasPosted && lines[line].guestFile != nil
         stripe.unlock()
-        _ = spurious.wrappingAddRelease(1)
+        if !moved { _ = spurious.wrappingAddRelease(1) }
         return
       }
       guard lines[line].target == cpu.index else {
