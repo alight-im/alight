@@ -57,6 +57,44 @@ final class InterfaceTxTests: XCTestCase {
     }
   }
 
+  /// §21.5: the queue learns congestion from the wire refusing a due packet,
+  /// and Background packets then wait for every other due packet.
+  func testBackgroundYieldsOnceTheWireRefusesADuePacket() {
+    withUnsafeTemporaryAllocation(of: TxSlot.self, capacity: 8) { slots in
+      withUnsafeTemporaryAllocation(of: TxFlow.self, capacity: 4) { flows in
+        slots.initialize(repeating: TxSlot())
+        flows.initialize(repeating: TxFlow())
+        defer {
+          slots.deinitialize()
+          flows.deinitialize()
+        }
+        var q = InterfaceTxQueue(packets: slots, flows: flows)
+        let pin: (UInt64, UInt64, UInt64, UInt32) -> UInt64 = { _, m, _, _ in m }
+        func packet(_ flow: UInt64, _ memory: UInt64, _ background: Bool) -> TxPacket {
+          TxPacket(
+            process: 1, flow: flow, memory: memory, offset: 0, bytes: 100, notBefore: 0,
+            background: background)
+        }
+        // The Background flow queued first, so fair queueing alone serves it first.
+        let quietOne = q.enqueue(packet(1, 11, true), allowed: { _, _ in true }, pin: pin)
+        let quietTwo = q.enqueue(packet(1, 12, true), allowed: { _, _ in true }, pin: pin)
+        var sent = [UInt64]()
+        XCTAssertTrue(q.dispatch(now: 0, congested: false) { _, key, _, _ in sent.append(key); return true })
+        XCTAssertEqual(sent, [quietOne])
+        XCTAssertFalse(q.backlogged)
+        let other = q.enqueue(packet(2, 13, false), allowed: { _, _ in true }, pin: pin)
+        let later = q.enqueue(packet(3, 14, false), allowed: { _, _ in true }, pin: pin)
+        // The ring is full: nothing leaves, and the link is now congested.
+        XCTAssertFalse(q.dispatch(now: 0, congested: false) { _, _, _, _ in false })
+        XCTAssertTrue(q.backlogged)
+        while q.dispatch(now: 0, congested: false, publish: { _, key, _, _ in sent.append(key); return true }) {}
+        XCTAssertEqual(sent, [quietOne, other, later, quietTwo])
+        // Everything due has left: the congestion is over.
+        XCTAssertFalse(q.backlogged)
+      }
+    }
+  }
+
   func testNextDepartureTracksFifoHeadsWithoutAnExtraScan() {
     withUnsafeTemporaryAllocation(of: TxSlot.self, capacity: 4) { slots in
       withUnsafeTemporaryAllocation(of: TxFlow.self, capacity: 3) { flows in
