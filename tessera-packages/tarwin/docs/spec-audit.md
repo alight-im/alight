@@ -928,8 +928,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   rv64 path, on the supervisor timer, and
   `tarwin-sched/tests/X64SchedulingProbe/run.sh` on the x64 path, on the
   local APIC's TSC-deadline timer under KVM with stolen time left out of
-  its clock (TS-115). Gap: the probes are one CPU with kernel threads
-  only. §12.10:
+  its clock (TS-115).
+  `tarwin-sched/tests/Aarch64SMPSchedulingProbe/run.sh` runs
+  `SchedulerSMPCoordinator` over four processors' run queues on QEMU
+  (`tarwin-sched/tests/SMPSchedulingProbe/Scenario.swift`, TS-116), each
+  processor on its own EL2 timer and told of changes to its run queue by
+  the reschedule interrupt: wake placement on distinct idle processors
+  with no timer interrupt on a processor that runs one thread, an idle
+  processor pulling a waiting thread, a UserInteractive thread running at
+  once on every wake-up with a Default thread on every processor, threads
+  kept off processors out of placement and spread again by periodic
+  balancing, deadline releases and budgets across processors, and
+  admission against the cluster ledger. It reports the longest
+  interrupts-masked window under the scheduler lock through
+  `PreemptionBudgetMonitor` in instruction-counted time, which is not a
+  §12.9 measurement. Gap: the probes run kernel threads only, and the
+  multiprocessor one runs on aarch64 only. §12.10:
   `LazyExtendedVector.swift:3`.
 - §25.8 core scheduling: sibling run queues share
   `tarwin-sched/Sources/TarwinSched/CoreIsolation.swift:22` and apply
