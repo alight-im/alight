@@ -2903,11 +2903,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tests/TarwinGPUTests/FenceCalls.swift`) run it with sleeping threads
   and the real handle table; `FenceCallsScaleBenchmark.swift` holds the
   call, lifetime and revocation costs flat beside 4,096 fences.
-- Gap: `FenceMachine` (the scheduler, interrupt mask and read epoch the
-  fence calls need) is conformed to by the conformance guest and host
-  tests only; no kernel image composes `FenceCalls` into its dispatcher
-  over `SchedulerHeart` yet, and nothing calls `KernelFences.create` for a
-  driver, because the private call bank has no fence creation call.
+- Narrowed by GP-049: `tarwin-gpu/gpu-kernel` (`TarwinGPUKernel`) joins
+  the fence pool to the native call context and the device slots.
+  `KernelFenceSpace` (`Sources/TarwinGPUKernel/KernelFenceSpace.swift`)
+  conforms `FenceMachine` to the kernel's `CallMachine` (waits sleep in
+  the object space's address wait table, lookups run in its read epoch),
+  ties a slot's fences to its lease and revokes them by group;
+  `KernelGpuFenceContext.createFence`
+  (`Sources/TarwinGPUKernel/KernelFenceContext.swift`) makes a fence for
+  the holder of a `DeviceSlot` over a pinned word of a Memory object.
+  Verified by `gpu-kernel/Tests/TarwinGPUKernelTests/FenceSpaceTests.swift`
+  (sleeping threads over the real task, handle, device and wait tables;
+  `Cancelled` on a stop, `DeviceLost` on slot close and surprise removal,
+  donation, reclamation) and `FenceSpaceBenchmarkTests.swift` (flat beside
+  4,000 fences on 4,000 slots); `gpu-kernel/check-embedded.sh` compiles it
+  without allocation for the three targets.
+- Gap: no kernel image registers `FenceCalls` over `KernelGpuFenceContext`
+  in its dispatcher yet, and none implements `FenceCallMachine`: the QoS
+  and `donate` half over `SchedulerHeart` and `pinFenceWord` over the
+  Memory objects of `tarwin-mm` exist only in the host tests' machine.
+  `createFence` has no call number (the private call bank has no fence
+  creation call), so nothing in user mode reaches it.
   `GpuRecoveryEvidence` (`Recovery.swift`) is implemented only by host
   tests.
 - Evidence on a target: `conformance/check-gpu-guest.sh` boots the
