@@ -1,5 +1,5 @@
-; ModuleID = 'tests/ProbeFrontendTests/Fixtures/recursion.aarch64.ll'
-source_filename = "tests/ProbeFrontendTests/Fixtures/recursion.aarch64.ll"
+; ModuleID = '/tmp/tarwin-probe-6A2DB9D3-0773-4544-ABDC-AB0B42DC3544'
+source_filename = "/tmp/tarwin-probe-6A2DB9D3-0773-4544-ABDC-AB0B42DC3544"
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32"
 target triple = "aarch64-none-none-elf"
 
@@ -707,21 +707,24 @@ entry:
 define weak_odr protected void @swift_getErrorValue(ptr %0, ptr %1, ptr %2) local_unnamed_addr #1 {
 entry:
   %3 = getelementptr inbounds nuw i8, ptr %0, i64 16
-  %.elt2 = getelementptr inbounds nuw i8, ptr %2, i64 8
-  %4 = load <2 x ptr>, ptr %3, align 8
-  %5 = extractelement <2 x ptr> %4, i64 0
-  %arrayidx.i.i = getelementptr inbounds i8, ptr %5, i64 -8
-  %6 = load ptr, ptr %arrayidx.i.i, align 8, !tbaa !12
-  %flags1.i.i = getelementptr inbounds nuw i8, ptr %6, i64 80
-  %7 = load i32, ptr %flags1.i.i, align 8, !tbaa !20
-  %and.i.i = and i32 %7, 255
+  %4 = load ptr, ptr %3, align 8
+  %5 = getelementptr inbounds nuw i8, ptr %0, i64 24
+  %6 = load ptr, ptr %5, align 8
+  %arrayidx.i.i = getelementptr inbounds i8, ptr %4, i64 -8
+  %7 = load ptr, ptr %arrayidx.i.i, align 8, !tbaa !12
+  %flags1.i.i = getelementptr inbounds nuw i8, ptr %7, i64 80
+  %8 = load i32, ptr %flags1.i.i, align 8, !tbaa !20
+  %and.i.i = and i32 %8, 255
   %conv.i.i = zext nneg i32 %and.i.i to i64
-  %8 = add nuw nsw i64 %conv.i.i, 32
-  %9 = xor i64 %conv.i.i, -1
-  %10 = and i64 %8, %9
-  %11 = getelementptr inbounds nuw i8, ptr %0, i64 %10
-  store ptr %11, ptr %2, align 8
-  store <2 x ptr> %4, ptr %.elt2, align 8
+  %9 = add nuw nsw i64 %conv.i.i, 32
+  %10 = xor i64 %conv.i.i, -1
+  %11 = and i64 %9, %10
+  %12 = getelementptr inbounds nuw i8, ptr %0, i64 %11
+  store ptr %12, ptr %2, align 8
+  %.elt2 = getelementptr inbounds nuw i8, ptr %2, i64 8
+  store ptr %4, ptr %.elt2, align 8
+  %.elt3 = getelementptr inbounds nuw i8, ptr %2, i64 16
+  store ptr %6, ptr %.elt3, align 8
   ret void
 }
 
@@ -822,10 +825,10 @@ define weak_odr protected ptr @swift_errorRetain(ptr %0) local_unnamed_addr #1 {
   ret ptr %2
 }
 
-attributes #0 = { mustprogress nofree norecurse nosync nounwind willreturn memory(argmem: read) "frame-pointer"="non-leaf" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="generic" "target-features"="+fp-armv8,+neon,+v8a" }
-attributes #1 = { nounwind "frame-pointer"="non-leaf" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="generic" "target-features"="+fp-armv8,+neon,+v8a" }
-attributes #2 = { mustprogress nofree norecurse nosync nounwind willreturn memory(none) "frame-pointer"="non-leaf" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="generic" "target-features"="+fp-armv8,+neon,+v8a" }
-attributes #3 = { noinline nounwind "frame-pointer"="non-leaf" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="generic" "target-features"="+fp-armv8,+neon,+v8a" }
+attributes #0 = { mustprogress nofree norecurse nosync nounwind willreturn memory(argmem: read) "frame-pointer"="non-leaf" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="generic" "target-features"="+v8a,-fp-armv8,-neon" }
+attributes #1 = { nounwind "frame-pointer"="non-leaf" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="generic" "target-features"="+v8a,-fp-armv8,-neon" }
+attributes #2 = { mustprogress nofree norecurse nosync nounwind willreturn memory(none) "frame-pointer"="non-leaf" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="generic" "target-features"="+v8a,-fp-armv8,-neon" }
+attributes #3 = { noinline nounwind "frame-pointer"="non-leaf" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="generic" "target-features"="+v8a,-fp-armv8,-neon" }
 attributes #4 = { cold noreturn nounwind memory(inaccessiblemem: write) }
 attributes #5 = { nocallback nofree nounwind willreturn memory(argmem: write) }
 attributes #6 = { noinline }

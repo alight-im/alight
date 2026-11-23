@@ -232,3 +232,19 @@ whether the barrier bit or merely the register write ended the attack; the
 second prints `not-attributed` where a hypervisor's exit does it alone.
                                                                                                                                                                                                                              
 **A process's standing in its job:** `JobTree.standing(_:)` and `KernelTaskSpace.standing(of:)` return a `ProcessStanding`: `gate` (`ReturnGate`: run, frozen, terminate), `jetsamBand`, `ioRank`, `cpuShare`, `maxQos` and `footprint`, each the job's policy as narrowed by every ancestor (§11.1; decision EX-149). The cost is the depth of the process's job. `Job.setPolicy` now calls `CallMachine.kick(process:)` for every process beneath the job when the policy changed, as kill, freeze and thaw do, so a conformer's `kick` is called for one more reason; the work it queues reads the standing and passes it to the memory package (`UserAddressSpace.setFrozen`, the jetsam band), the scheduler (share, QoS ceiling) and the request queues (I/O rank). `ReturnGate` is now `Sendable`. No conformer has to change.
+
+**Probe entry and trap recovery (PR-044, PR-045):** probes are now compiled
+under a code model (no red zone, no floating-point or vector registers) that
+the verifier front end checks, so images built before this must be rebuilt.
+An architecture port that runs probes links
+`tarwin-probe/Sources/TarwinProbeEntryAsm/Enter.S`, enters images with
+`ProbeHelperFrames.run(_:entry:context:shadowStack:)` (`TarwinProbeEntries`)
+and, in its kernel-mode trap handler, calls
+`probeTrapResume(programCounter:cpu:extents:frames:)`: given an answer it
+returns from the trap to the answer's program counter with the answer's
+argument in the first argument register, the stack pointer unchanged and any
+pending landing-pad expectation cleared. `shadowStack` is true where the
+kernel runs with GCS or Zicfiss. `tarwin-probe-build` (in
+`tarwin-probe/compiler`) compiles, verifies and links one probe source;
+`tarwin-probe/tests/NativeHitProbe/run.sh` runs compiled probes on QEMU for
+aarch64, x64 and rv64.

@@ -85,3 +85,54 @@ public func probeHelperEntryAddress(_ helper: ProbeHelper) -> UInt64 {
     return UInt64(UInt(bitPattern: unsafeBitCast(entry, to: UnsafeRawPointer.self)))
   }
 }
+
+// The entry trampoline (PR-045), defined for each architecture in
+// `TarwinProbeEntryAsm`.
+
+@_extern(c, "tarwin_probe_enter")
+func tarwinProbeEnter(
+  _ entry: UInt64, _ context: UnsafeRawPointer?, _ state: UnsafeMutableRawPointer
+) -> UInt64
+
+@_extern(c, "tarwin_probe_trapped")
+func tarwinProbeTrapped(_ state: UnsafeMutableRawPointer)
+
+extension ProbeHelperFrames {
+  /// One hit of the image whose entry is at `entry`, through this
+  /// architecture's trampoline. `shadowStack` is whether the kernel runs with
+  /// a shadow stack; x64 finds that out itself.
+  @inlinable
+  public func run(
+    _ frame: inout ProbeHelperFrame, entry: UInt64, context: UnsafeRawPointer?,
+    shadowStack: Bool = false
+  ) -> UInt64 {
+    run(&frame, entry: entry, context: context, shadowStack: shadowStack, through: probeEnter)
+  }
+}
+
+@usableFromInline let probeEnter: ProbeEntryTrampoline = tarwinProbeEnter
+
+/// Where a trapped context resumes, and with what in its first argument
+/// register, to end a probe's hit as failed.
+public struct ProbeTrapResume: Equatable, Sendable {
+  public let programCounter: UInt64
+  public let argument: UInt64
+}
+
+/// For the architecture's trap handler, before it treats a kernel-mode trap
+/// as fatal: nil when the trap at `programCounter` on `cpu` is not a probe's.
+/// Otherwise the handler sets the trapped context's program counter and first
+/// argument register to the answer, leaves its stack pointer and interrupt
+/// state alone, clears any pending landing-pad expectation (BTYPE, the
+/// indirect-branch tracker, ELP) and returns from the trap.
+public func probeTrapResume(
+  programCounter: UInt64, cpu: UInt64, extents: borrowing ProbeImageExtents,
+  frames: borrowing ProbeHelperFrames
+) -> ProbeTrapResume? {
+  guard let state = frames.trapped(programCounter: programCounter, cpu: cpu, extents: extents)
+  else { return nil }
+  let landing: @convention(c) (UnsafeMutableRawPointer) -> Void = tarwinProbeTrapped
+  return ProbeTrapResume(
+    programCounter: UInt64(UInt(bitPattern: unsafeBitCast(landing, to: UnsafeRawPointer.self))),
+    argument: UInt64(UInt(bitPattern: state)))
+}
