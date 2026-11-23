@@ -137,17 +137,19 @@
 
   /// Two machine contexts in the reserved storage: the one the physical
   /// stage is saved into and never resumed from, and the first thread's.
-  func archPrepareFirstThread(_ storage: BootStorage, entry: UInt64) -> (save: UInt64, restore: UInt64)? {
+  func archPrepareThread(
+    _ storage: BootStorage, entry: UInt64, stackTop: UInt64
+  ) -> (save: UInt64, restore: UInt64)? {
     let alignment = UInt64(ArmMachineContextLayout.alignment)
     let each = (UInt64(ArmMachineContextLayout.size) + alignment - 1) & ~(alignment - 1)
     let save = (storage.contexts + alignment - 1) & ~(alignment - 1)
     let restore = save + each
     guard restore + each <= storage.contextsEnd, entry != 0,
       initializeArmMachineContext(
-        storage: save, stackTop: storage.threadStackTop, entry: entry, argument: 0,
+        storage: save, stackTop: stackTop, entry: entry, argument: 0,
         shadowStackPointer: storage.shadowStackTop),
       initializeArmMachineContext(
-        storage: restore, stackTop: storage.threadStackTop, entry: entry, argument: 0,
+        storage: restore, stackTop: stackTop, entry: entry, argument: 0,
         shadowStackPointer: storage.shadowStackTop)
     else { return nil }
     return (save, restore)
@@ -160,21 +162,23 @@
   /// The boot processor's exception-control words (TPIDR_EL1) and vectors.
   /// The entry mitigation word comes from the architecture package's §25.8
   /// admission; without a firmware answer an unknown core is refused.
-  func archInstallTraps(_ storage: BootStorage) -> Bool {
-    let block = storage.cpu
+  func archInstallTraps(
+    block: UInt64, exceptionStackTop: UInt64, threadStackTop: UInt64, shadowStack: UInt64,
+    shadowStackTop: UInt64
+  ) -> Bool {
     guard let (_, id) = processorFeatures(),
       case .mitigated(let speculation) = armSpeculationAdmission(
         midr: id[10], pfr0: id[1], mmfr1: id[7], isar2: id[5], firmware: .notSupported),
-      storage.exceptionStackTop & 15 == 0,
+      exceptionStackTop & 15 == 0,
       let words = UnsafeMutablePointer<UInt64>(bitPattern: UInt(block))
     else { return false }
-    words[ArmPerCPUExceptionLayout.exceptionStackTop / 8] = storage.exceptionStackTop
+    words[ArmPerCPUExceptionLayout.exceptionStackTop / 8] = exceptionStackTop
     words[ArmPerCPUExceptionLayout.exceptionNesting / 8] = 0
     words[ArmPerCPUExceptionLayout.userGCS / 8] = 0
     words[ArmPerCPUExceptionLayout.memoryTagging / 8] = 0
     words[ArmPerCPUExceptionLayout.speculation / 8] = speculation.rawValue
     words[ArmPerCPUExceptionLayout.threadWork / 8] = 0
-    words[ArmPerCPUExceptionLayout.threadStackTop / 8] = storage.threadStackTop
+    words[ArmPerCPUExceptionLayout.threadStackTop / 8] = threadStackTop
     return armInstallPerCPUBase(block) && installArmExceptionVectors(table: trapVectorAddress())
   }
 

@@ -282,4 +282,141 @@ private let architectures: [KernelImageArchitecture] = [.aarch64, .x64, .rv64]
       }
     }
   }
+
+  // Frames beyond the pool (the memory stage's supply of table pages).
+
+  @Test func mappingsContinueInSuppliedFramesOnceThePoolIsUsedUp() {
+    for architecture in architectures {
+      withFrames(architecture, frames: 64) { supply in
+        withTables(architecture, pages: 2) { tables in
+          let page = architecture.pageBytes
+          let root = tables.allocateTable()!
+          do { let named = tables.reachFrames(directMapBase: supply.directBase, physicalBytes: supply.physicalEnd); #expect(named) }
+          // Pages far apart, so each needs table pages of its own.
+          let stride = tables.encoding.format.span(tables.encoding.format.levels - 2)
+          let base = kernelStartupWindow(.kernelStacks).lowerBound
+          var taken = 0
+          for index in 0..<8 {
+            let mapped = tables.map(
+              root: root, virtual: base + UInt64(index) * stride, physical: (1 << 32) + UInt64(index) * page,
+              bytes: page, protection: .data,
+              tableFrame: {
+                taken += 1
+                return supply.take()
+              })
+            #expect(mapped)
+          }
+          #expect(taken > 0)
+          for index in 0..<8 {
+            let virtual = base + UInt64(index) * stride
+            let found = tables.walk(root: root, virtual: virtual)
+            #expect(found != nil)
+            if let found {
+              #expect(found.level == 0)
+              do { let at = tables.encoding.physical(found.entry, level: 0, virtual: virtual); #expect(at == (1 << 32) + UInt64(index) * page) }
+              do { let kind = tables.encoding.protection(found.entry); #expect(kind == .data) }
+            }
+            // The supplied frames were dirty: nothing beside the mapping translates.
+            do { let beside = tables.walk(root: root, virtual: virtual + page); #expect(beside == nil) }
+            do { let beside = tables.walk(root: root, virtual: virtual - page); #expect(beside == nil) }
+          }
+        }
+      }
+    }
+  }
+
+  @Test func suppliedFramesAreRefusedUnlessReachableAlignedAndOutsideThePool() {
+    for architecture in architectures {
+      withFrames(architecture, frames: 16) { supply in
+        let page = architecture.pageBytes
+        let base = kernelStartupWindow(.perCPU).lowerBound
+        // No direct map named: a frame cannot be written, so it is not used.
+        withTables(architecture, pages: 1) { tables in
+          let root = tables.allocateTable()!
+          let mapped = tables.map(
+            root: root, virtual: base, physical: 1 << 32, bytes: page, protection: .data,
+            tableFrame: { supply.take() })
+          #expect(!mapped)
+        }
+        withTables(architecture, pages: 1) { tables in
+          let root = tables.allocateTable()!
+          do { let named = tables.reachFrames(directMapBase: supply.directBase, physicalBytes: supply.physicalEnd); #expect(named) }
+          // The direct map is named once.
+          do { let again = tables.reachFrames(directMapBase: supply.directBase, physicalBytes: supply.physicalEnd); #expect(!again) }
+          for refused in [nil, 0, supply.physicalStart + 8, root, supply.physicalEnd] as [UInt64?] {
+            let mapped = tables.map(
+              root: root, virtual: base, physical: 1 << 32, bytes: page, protection: .data,
+              tableFrame: { refused })
+            #expect(!mapped)
+            do { let found = tables.walk(root: root, virtual: base); #expect(found == nil) }
+          }
+        }
+      }
+    }
+  }
+
+  @Test func benchmarkMappingScatteredPagesThroughSuppliedFrames() {
+    let clock = ContinuousClock()
+    for architecture in architectures {
+      let count = 4096
+      withFrames(architecture, frames: 3 * count + 8) { supply in
+        withTables(architecture, pages: 1) { tables in
+          let page = architecture.pageBytes
+          let root = tables.allocateTable()!
+          do { let named = tables.reachFrames(directMapBase: supply.directBase, physicalBytes: supply.physicalEnd); #expect(named) }
+          let stride = tables.encoding.format.span(1)
+          let base = kernelStartupWindow(.kernelStacks).lowerBound
+          var failures = 0
+          let elapsed = clock.measure {
+            for index in 0..<count {
+              if !tables.map(
+                root: root, virtual: base + UInt64(index) * stride, physical: (1 << 32) + UInt64(index) * page,
+                bytes: page, protection: .data, tableFrame: { supply.take() })
+              { failures += 1 }
+            }
+          }
+          #expect(failures == 0)
+          print("KernelBootTables \(architecture): \(count) scattered pages through supplied frames in \(elapsed), \(supply.taken) frames")
+        }
+      }
+    }
+  }
+}
+
+/// Host memory standing in for physical frames reached through a direct map.
+private final class FrameSupply {
+  let directBase: UInt64
+  let physicalStart: UInt64
+  let physicalEnd: UInt64
+  let page: UInt64
+  private(set) var taken = 0
+  init(directBase: UInt64, physicalStart: UInt64, physicalEnd: UInt64, page: UInt64) {
+    self.directBase = directBase
+    self.physicalStart = physicalStart
+    self.physicalEnd = physicalEnd
+    self.page = page
+  }
+  func take() -> UInt64? {
+    let address = physicalStart + UInt64(taken) * page
+    guard address + page <= physicalEnd else { return nil }
+    taken += 1
+    return address
+  }
+}
+
+private func withFrames<R>(
+  _ architecture: KernelImageArchitecture, frames: Int, _ body: (FrameSupply) -> R
+) -> R {
+  let page = architecture.pageBytes
+  let memory = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: frames * Int(page), alignment: Int(page))
+  defer { memory.deallocate() }
+  // Dirty frames: the builder owns zeroing.
+  memory.initializeMemory(as: UInt8.self, repeating: 0x5a)
+  let physicalStart: UInt64 = 16 * page
+  let host = UInt64(UInt(bitPattern: memory.baseAddress!))
+  return body(
+    FrameSupply(
+      directBase: host - physicalStart, physicalStart: physicalStart,
+      physicalEnd: physicalStart + UInt64(frames) * page, page: page))
 }

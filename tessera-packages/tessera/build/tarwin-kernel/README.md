@@ -9,10 +9,11 @@ image per architecture (Tarwin §7.5), and the kernel's bootstrap from the
 | `build-kernel.sh` | Compiles every kernel package as Embedded Swift (`-no-allocations`) for `aarch64`, `x64` or `rv64`, assembles the architecture package's entry, links position independent with `kernel.ld`, checks the aarch64 link's stack depth and converts the link with `tarwin-image-link` into the unsigned kernel image. Refuses an image whose physical-stage code reaches data through the global offset table. |
 | `stack-depth-aarch64.annotations` | The composition's stack facts for the §8.3 check `build-kernel.sh` runs on the linked aarch64 image with `tarwin-stack-depth-aarch64` (`TARWIN-K0002`): what the first thread's entry routine calls. The build fails when a call path needs more than 80% of a 32 KiB kernel stack, or cannot be bounded. x64 and rv64 images are not checked yet; the build says so. |
 | `kernel.ld` | The kernel link: the Tessera section inventory in page-separated protection classes, the image boundary symbols, and the storage the bootstrap uses before any allocator exists (table pool, boot record, boot processor block, first contexts and stacks). |
-| `Sources/TarwinKernel/Bootstrap.swift` | The two bootstrap stages. Physical: decode the TBIB, check the train, admit the placement, seed the stack guard, build the image's tables and the transition window, enable translation, switch to the first thread. Virtual: draw the four startup ranges, map the direct map, drop the transition window, install traps. |
+| `Sources/TarwinKernel/Bootstrap.swift` | The bootstrap stages. Physical: decode the TBIB, check the train, admit the placement, seed the stack guard, build the image's tables and the transition window, enable translation, switch to the first thread. Virtual: draw the four startup ranges, map the direct map, drop the transition window, install traps, then run the memory stage and continue on the placed stack. |
+| `Sources/TarwinKernel/MemoryStage.swift` | The memory stage: the TBIB memory map validated and carved into the page allocator (`PerCPUBuddySet`), the kernel half's regions recorded (`KernelAddressLayout`), and the first thread's stack, the boot processor's exception stack (`KernelStackTable`, guard pages unmapped) and its control block placed in the randomized kernel-stacks and per-CPU ranges on frames from the allocator. |
 | `Sources/TarwinKernel/Arch{Aarch64,X64,Rv64}.swift` | Table encodings, translation enabling, first context, trap installation and exception dispatch, each through its architecture package. |
 | `Sources/TarwinKernel/ImageBoundaries.swift`, `BootRecord.swift`, `Memory.swift` | Linker boundaries and offset-table rebasing; the record handed between stages; the freestanding memory primitives the compiler calls. |
-| `boot-check.sh` | Stages an image with `tarwin-image-stage` and boots it under QEMU; passes when the kernel publishes the established stage without taking an exception. |
+| `boot-check.sh` | Stages an image with `tarwin-image-stage` and boots it under QEMU; passes when the kernel publishes the memory stage without taking an exception. |
 
 ```
 ./build-kernel.sh <aarch64|x64|rv64> <output-directory> [train Y.M.W]
@@ -38,10 +39,12 @@ shim's SCTLR_EL2.BT; on rv64 the handoff enables supervisor landing pads
 ## State
 
 All three architectures build. Under QEMU 10.1 `-cpu max`, rv64 and aarch64
-reach the established stage: running at the drawn virtual base on the
+reach the memory stage: running at the drawn virtual base on the
 kernel's own tables with the image's four protections, direct map mapped
 non-executable at its drawn base, transition window dropped, trap vectors
-installed.
+installed, physical memory handed to the page allocator, and the first
+thread running on a guarded stack in the randomized kernel-stacks range
+with the boot processor's control block in the randomized per-CPU range.
 
 x64 runs the same path up to trap installation, where the architecture
 package's speculation admission decides whether the processor is supported
@@ -57,11 +60,14 @@ What is not composed yet:
   profile (`-no-allocations`); the build fails on them unless
   `TARWIN_KERNEL_PARTIAL=1`, which links without them and lists them in
   `tarwin-kernel-<arch>.excluded`.
-- After the established stage the boot processor idles: the scheduler,
-  allocator, secondary processors and `tessera.init` launch are not wired.
+- After the memory stage the boot processor idles: the kernel heap, the
+  scheduler, secondary processors and `tessera.init` launch are not wired,
+  and the memory structures are sized for the one processor that runs.
+- Kernel stacks have no shadow-stack storage mapped: supervisor shadow
+  stacks (GCS, CET, Zicfiss) are not enabled over the placed stacks.
   Any exception taken is classified by the architecture package and halts.
 - x64 supervisor shadow stacks are not activated: the architecture
   package's `tarwin_x64_activate_shadow_stack` is not called on the
   kernel's tables yet.
 
-Decisions: IM-011 to IM-016 in `../../../tarwin/docs/decisions.md`.
+Decisions: IM-011 to IM-019 in `../../../tarwin/docs/decisions.md`.
