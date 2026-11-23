@@ -6471,6 +6471,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `threadStopped`), accepts every stack as mapped, and creates processes
   through `createProcess` directly, since `Process.launch` has no kernel
   conformer (`ProcessLaunchContext`). Host evidence only.
+- At 3814: `Sources/LibTesseraNative/Launcher.swift` adds the Launcher's
+  train-private `Process.create` and `Process.start` (section 11.2, EX-146,
+  EX-147, LT-029), and `TaskKernelTests.swift` runs them over the kernel's
+  `ProcessCreationCalls` and `KernelTaskContext` on the three ISAs: the
+  process is made in the job with the identity the options state, the
+  bootstrap channel leaves the Launcher's table and is the child's only
+  handle, the main thread is held until the one `Process.start` (a second
+  is `BadState`), the process holds only the entitlements both asked for
+  and declared by the executable, and each refusal (`AccessDenied`,
+  `WrongType`, `InvalidHandle`, `InvalidArgument`, `NotFound`,
+  `QuotaExceeded`) leaves the bootstrap handle with the caller and no
+  process behind. The test supplies `prepareProcess` (the address space and
+  loaded image), which has no kernel conformer on main. `Process.launch`
+  (the application's request, served by the Launcher) still has no kernel
+  conformer. Host evidence only.
 - At 2713 (landed at 2722): `Tests/LibTesseraNativeTests/PortKernelTests.swift` runs
   LibTessera's port methods (`Port.create` plain and with a ring
   descriptor, `Port.post`, `Port.wait`, `Port.cancel`, `Port.enter`, the

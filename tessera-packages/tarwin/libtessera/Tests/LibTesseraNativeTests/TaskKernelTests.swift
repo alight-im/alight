@@ -18,7 +18,9 @@ import Testing
 // `KernelTaskContext`), reached through the entry dispatcher and the job,
 // process and thread providers. The test supplies what a machine supplies: a
 // scheduler that takes a stopped thread off its CPU and reports it, and the
-// launch path that creates a process in a job.
+// memory manager's and loader's half of process creation (`prepareProcess`):
+// the Launcher's `Process.create` and `Process.start` run in the kernel's
+// `KernelTaskContext`.
 
 /// The scheduler and launch path of a machine with no CPUs of its own.
 final class TaskKernel: @unchecked Sendable {
@@ -38,6 +40,12 @@ final class TaskKernel: @unchecked Sendable {
   private var regate: [Process] = []
   private var applied: [(thread: UInt64, policy: ThreadPolicy)] = []
   private var reservations: Set<UInt64> = []
+  /// What the machine was asked to build a process from, and how many
+  /// images it took back.
+  private var images: [(executable: UInt64, identity: ProcessIdentity, stackSize: UInt64)] = []
+  private var discardedImages = 0
+  private var missingExecutables: Set<UInt64> = []
+  private var declaredEntitlements: UInt64 = .max
   private var departure: DispatchSemaphore?
 
   private func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
@@ -342,6 +350,8 @@ struct TaskGate: NativeGate {
     let tasks = Tasks(tasks: kernel.tasks, process: process, thread: thread, machine: machine)
     let objects = Objects(space: UnsafePointer(kernel.space), process: process, machine: machine)
     var provider = CallProviderRouter(
+      first: ProcessCreationCalls(context: tasks),
+      second: CallProviderRouter(
       first: JobControlCalls(context: tasks),
       second: CallProviderRouter(
         first: ProcessControlCalls(context: tasks),
@@ -361,7 +371,7 @@ struct TaskGate: NativeGate {
                       first: ThreadCalls(context: objects),
                       second: CallProviderRouter(
                         first: HandleCalls(context: objects),
-                        second: ObjectWaitCalls(context: objects)))))))))))
+                        second: ObjectWaitCalls(context: objects))))))))))))
     var scratch = [UInt64](repeating: 0, count: 16)
     let outcome = scratch.withUnsafeMutableBufferPointer { scratch in
       dispatchCall(
@@ -752,5 +762,305 @@ extension TaskKernel {
       return name
     }
     return Handle(raw: name)
+  }
+}
+
+// The Launcher's process creation (Tarwin section 11.2, the private bank of
+// EX-146): `processCreate` and `processStart` through the kernel's
+// `ProcessCreationCalls` and `KernelTaskContext`. The machine's half, an
+// address space with the image loaded, is this test's.
+
+extension TaskKernel.Machine: ProcessLaunchMachine {
+  func prepareProcess(
+    executable: UnsafePointer<ObjectHeader>, identity: ProcessIdentity, stackSize: UInt64
+  ) -> ProcessPreparation {
+    kernel.prepare(executable: executable.pointee.koid, identity: identity, stackSize: stackSize)
+  }
+  func discardProcess(_ image: ProcessImage) { kernel.discarded() }
+}
+
+extension TaskKernel {
+  fileprivate func prepare(executable: UInt64, identity: ProcessIdentity, stackSize: UInt64)
+    -> ProcessPreparation
+  {
+    let (found, declared): (Bool, UInt64) = lock.withLock {
+      images.append((executable, identity, stackSize))
+      return (!missingExecutables.contains(executable), declaredEntitlements)
+    }
+    guard found else { return .notFound }
+    guard stackSize <= 1 << 30,
+      let launch = ThreadLaunch(
+        entry: 0x40_0000, argument: 0, stackBase: 0x7000_0000,
+        stackSize: stackSize == 0 ? 1 << 20 : stackSize, threadControlBlock: 0x6000_0000)
+    else { return .invalidArgument }
+    let slots = slab(ThreadSlot.self, 8)
+    slots.initialize(repeating: ThreadSlot())
+    return .ready(
+      ProcessImage(
+        map: 1, launch: launch, executableEntitlements: declared, salt: 11,
+        storage: ProcessStorage(threads: slots, cells: slab(HandleCell.self, 32))))
+  }
+  fileprivate func discarded() { lock.withLock { discardedImages += 1 } }
+
+  var preparedImages: [(executable: UInt64, identity: ProcessIdentity, stackSize: UInt64)] {
+    lock.withLock { images }
+  }
+  var discardedImageCount: Int { lock.withLock { discardedImages } }
+  /// The loader finds no image behind `node`.
+  func loseExecutable(_ node: UnsafePointer<ObjectHeader>) {
+    lock.withLock { _ = missingExecutables.insert(node.pointee.koid) }
+  }
+  /// The entitlements every executable's signed note declares from now on.
+  func declare(entitlements: UInt64) { lock.withLock { declaredEntitlements = entitlements } }
+
+  /// An object of another part of the kernel.
+  func object(_ kind: UInt32, rights: UInt64) -> UnsafePointer<ObjectHeader> {
+    let header = slab(ObjectHeader.self, 1)
+    header.initializeElement(
+      at: 0, to: ObjectHeader(source: koids.pointee, ownerJob: 1, kind: kind, maximumRights: rights)!)
+    return UnsafePointer(header.baseAddress!)
+  }
+
+  func install(_ object: UnsafePointer<ObjectHeader>, rights: UInt64, in holder: Process) -> Handle {
+    let name = holder.pointee.withTable(space: UnsafePointer(space), machine: machine(holder)) {
+      table, _ -> UInt64 in
+      guard case .installed(let name) = table.install(object, rights: rights) else { return 0 }
+      return name
+    }
+    return Handle(raw: name)
+  }
+
+  /// The object `handle` names in `holder`'s table.
+  func object(named handle: Handle, in holder: Process) -> UnsafePointer<ObjectHeader>? {
+    var context = KernelCallContext(
+      space: UnsafePointer(space), process: holder, machine: machine(holder))
+    guard case .value(let found) = context.withObject(named: handle.raw, need: 0, { $0 }) else {
+      return nil
+    }
+    return found
+  }
+
+  /// The process `handle` names in `holder`'s table.
+  func child(_ handle: Handle, in holder: Process) -> Process? {
+    guard let header = object(named: handle, in: holder) else { return nil }
+    return tasks.pointee.process(of: header)
+  }
+
+  func handleCount(of holder: Process) -> Int {
+    holder.pointee.withTable(space: UnsafePointer(space), machine: machine(holder)) { table, _ in
+      table.count
+    }
+  }
+
+  /// Seal the kernel's resource registry with one `Launch` resource, and
+  /// one resource that is not registered.
+  func resources() -> (launch: UnsafePointer<ObjectHeader>, other: UnsafePointer<ObjectHeader>) {
+    let slots = slab(ResourceSlot.self, TarwinResourceKind.kindCount)
+    slots.initialize(repeating: ResourceSlot())
+    let directory = slab(ResourceDirectory.self, 1)
+    directory.initializeElement(at: 0, to: ResourceDirectory(slots: slots)!)
+    let launch = object(TarwinKind.resource, rights: ResourceDirectory.maximumRights)
+    precondition(directory[0].register(launch.pointee, kind: .launch) == .created)
+    directory[0].seal()
+    tasks.pointee.bind(resources: UnsafePointer(directory.baseAddress!))
+    return (launch, object(TarwinKind.resource, rights: ResourceDirectory.maximumRights))
+  }
+}
+
+/// A Launcher: a process holding the `Launch` resource, the root job, an
+/// executable's node and the child's end of a bootstrap channel.
+private struct Launcher {
+  let kernel: TaskKernel
+  let process: TaskKernel.Process
+  let launch, unregistered, root, node: Handle
+  let nodeObject: UnsafePointer<ObjectHeader>
+
+  init(_ kernel: TaskKernel) throws {
+    self.kernel = kernel
+    process = try #require(kernel.launch())
+    let resources = kernel.resources()
+    launch = kernel.install(resources.launch, rights: ResourceDirectory.maximumRights, in: process)
+    unregistered = kernel.install(
+      resources.other, rights: ResourceDirectory.maximumRights, in: process)
+    root = kernel.rootHandle(in: process)
+    nodeObject = kernel.object(TarwinKind.node, rights: TarwinRights.genericMask)
+    node = kernel.install(
+      nodeObject, rights: TarwinRights.read | TarwinRights.execute, in: process)
+  }
+
+  /// The child's end of a fresh bootstrap channel, in the Launcher's table.
+  func bootstrap(rights: UInt64 = TarwinRights.read | TarwinRights.write | TarwinRights.transfer)
+    -> (handle: Handle, object: UnsafePointer<ObjectHeader>)
+  {
+    let object = kernel.object(TarwinKind.channel, rights: TarwinRights.genericMask)
+    return (kernel.install(object, rights: rights, in: process), object)
+  }
+}
+
+@Test func theLauncherCreatesAProcessAroundItsBootstrapChannelAndStartsItOnce() throws {
+  for isa in taskISAs {
+    let kernel = TaskKernel(rootLimits: TaskKernel.wide)
+    let launcher = try Launcher(kernel)
+    var tessera = kernel.tessera(launcher.process, isa: isa)
+    let bootstrap = launcher.bootstrap()
+    kernel.declare(entitlements: 0b0110)
+
+    var options = ProcessCreateOptions(executable: launcher.node, bootstrap: bootstrap.handle)
+    options.appId = 0xA11
+    options.team = 0x7EA
+    options.entitlements = 0b0011
+    options.stackSize = 1 << 21
+    options.signingSource = 3
+    options.flags = .mainProcess
+    let made = try tessera.processCreate(launch: launcher.launch, job: launcher.root, options: options)
+
+    // The kernel recorded what the options said, and the machine was asked
+    // for exactly that image.
+    let child = try #require(kernel.child(made.process, in: launcher.process))
+    #expect(tessera.kind(made.process) == ObjectType.process)
+    #expect(made.processId == child.pointee.koid)
+    #expect(tessera.koid(made.process) == made.processId)
+    #expect(
+      child.pointee.identity
+        == ProcessIdentity(
+          appId: 0xA11, team: 0x7EA, signingSource: 3, developerMode: false, isMain: true))
+    let image = try #require(kernel.preparedImages.last)
+    #expect(image.executable == launcher.nodeObject.pointee.koid)
+    #expect(image.stackSize == 1 << 21)
+
+    // The bootstrap channel moved: the Launcher's name is dead, and it is
+    // the child's one handle.
+    #expect(kernel.object(named: bootstrap.handle, in: launcher.process) == nil)
+    #expect(code { try tessera.handleClose(bootstrap.handle) } == .invalidHandle)
+    #expect(kernel.handleCount(of: child) == 1)
+
+    // The returned handle may be handed on and watched, and the process has
+    // not ended.
+    let rights = try tessera.handleInfo(made.process).rights
+    #expect(rights.isSuperset(of: [.wait, .inspect, .manage, .duplicate, .transfer]))
+    #expect(!tessera.hasTerminated(made.process))
+
+    // The main thread exists and is held until the one start.
+    let main = child.pointee.mainThread
+    #expect(main != 0)
+    #expect(kernel.gate(main, of: child) == .hold)
+    #expect(kernel.started.isEmpty)
+    try tessera.processStart(made.process)
+    #expect(kernel.started == [main])
+    #expect(kernel.gate(main, of: child) == .dispatch)
+    #expect(code { try tessera.processStart(made.process) } == .badState)
+    #expect(kernel.started == [main])
+
+    // It ends like any process.
+    try tessera.processKill(made.process)
+    #expect(tessera.hasTerminated(made.process))
+    #expect(kernel.discardedImageCount == 0)
+  }
+}
+
+@Test func processCreateIsRefusedWithoutTheLaunchResourceOrAUsableJobImageOrChannel() throws {
+  for isa in taskISAs {
+    let kernel = TaskKernel(rootLimits: TaskKernel.wide)
+    let launcher = try Launcher(kernel)
+    var tessera = kernel.tessera(launcher.process, isa: isa)
+    let bootstrap = launcher.bootstrap()
+    let options = ProcessCreateOptions(executable: launcher.node, bootstrap: bootstrap.handle)
+    let before = kernel.tasks.pointee.processCount
+    let handles = kernel.handleCount(of: launcher.process)
+    func refused(
+      launch: Handle? = nil, job: Handle? = nil, _ options: ProcessCreateOptions
+    ) -> ErrorCode? {
+      code {
+        _ = try tessera.processCreate(
+          launch: launch ?? launcher.launch, job: job ?? launcher.root, options: options)
+      }
+    }
+
+    // Only the registered Launch resource is the authority: another
+    // resource, another object and no object are each told apart.
+    #expect(refused(launch: launcher.unregistered, options) == .accessDenied)
+    #expect(refused(launch: launcher.root, options) == .wrongType)
+    #expect(refused(launch: .invalid, options) == .invalidHandle)
+    // The job must be a job held with Manage.
+    let weak = kernel.install(
+      kernel.tasks.pointee.rootJob, rights: TarwinRights.inspect, in: launcher.process)
+    #expect(refused(job: weak, options) == .accessDenied)
+    #expect(refused(job: launcher.node, options) == .wrongType)
+    try tessera.handleClose(weak)
+    // The executable must be readable and executable; the channel must be a
+    // channel that may be transferred.
+    var other = options
+    other.executable = kernel.install(
+      launcher.nodeObject, rights: TarwinRights.read, in: launcher.process)
+    #expect(refused(other) == .accessDenied)
+    try tessera.handleClose(other.executable)
+    other = options
+    other.bootstrap = launcher.bootstrap(rights: TarwinRights.read | TarwinRights.write).handle
+    #expect(refused(other) == .accessDenied)
+    try tessera.handleClose(other.bootstrap)
+    other = options
+    other.bootstrap = launcher.node
+    #expect(refused(other) == .wrongType)
+
+    // Flags outside the two defined never enter the kernel.
+    let entries = tessera.gate.entries
+    other = options
+    other.flags = ProcessCreateOptions.Flags(rawValue: 4)
+    #expect(refused(other) == .invalidArgument)
+    #expect(tessera.gate.entries == entries)
+
+    // A stack the machine cannot map, and a node with no image behind it.
+    other = options
+    other.stackSize = 1 << 40
+    #expect(refused(other) == .invalidArgument)
+    kernel.loseExecutable(launcher.nodeObject)
+    #expect(refused(options) == .notFound)
+
+    // A job that admits no further process: the image is given back.
+    let full = try tessera.jobCreate(parent: launcher.root, policy: policy(processes: 0))
+    #expect(kernel.discardedImageCount == 0)
+    let lost = kernel.object(TarwinKind.node, rights: TarwinRights.genericMask)
+    var admitted = options
+    admitted.executable = kernel.install(
+      lost, rights: TarwinRights.read | TarwinRights.execute, in: launcher.process)
+    #expect(refused(job: full, admitted) == .quotaExceeded)
+    #expect(kernel.discardedImageCount == 1)
+
+    // After every refusal the Launcher still holds its bootstrap channel,
+    // and no process was left behind.
+    #expect(kernel.object(named: bootstrap.handle, in: launcher.process) == bootstrap.object)
+    kernel.settle()
+    #expect(kernel.tasks.pointee.processCount == before)
+    #expect(kernel.handleCount(of: launcher.process) == handles + 2)
+    #expect(code { try tessera.processStart(launcher.root) } == .wrongType)
+    #expect(code { try tessera.processStart(.invalid) } == .invalidHandle)
+  }
+}
+
+@Test func aCreatedProcessHoldsOnlyTheEntitlementsItsExecutableDeclares() throws {
+  let kernel = TaskKernel(rootLimits: TaskKernel.wide)
+  let launcher = try Launcher(kernel)
+  var tessera = kernel.tessera(launcher.process)
+  let reservation = RealtimePolicy(period: 10_000_000, computation: 1_000_000, constraint: 5_000_000)
+  // What the Launcher asks for, and what the executable's signed note
+  // declares: only a process with both may reserve a deadline.
+  let cases: [(asked: UInt64, declared: UInt64, held: Bool)] = [
+    (TarwinEntitlement.schedulingRealtime, TarwinEntitlement.schedulingRealtime, true),
+    (TarwinEntitlement.schedulingRealtime, 0, false),
+    (0, TarwinEntitlement.schedulingRealtime, false),
+  ]
+  for (asked, declared, held) in cases {
+    kernel.declare(entitlements: declared)
+    var options = ProcessCreateOptions(
+      executable: launcher.node, bootstrap: launcher.bootstrap().handle)
+    options.entitlements = asked
+    let made = try tessera.processCreate(
+      launch: launcher.launch, job: launcher.root, options: options)
+    try tessera.processStart(made.process)
+    let child = try #require(kernel.child(made.process, in: launcher.process))
+    var inChild = kernel.tessera(child, thread: child.pointee.mainThread)
+    let thread = try inChild.runningThread()
+    let refusal = code { try inChild.threadSetRealtime(thread.handle, policy: reservation) }
+    #expect(refusal == (held ? nil : .notEntitled))
   }
 }

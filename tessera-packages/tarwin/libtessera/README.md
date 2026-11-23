@@ -30,6 +30,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `Time.swift` | Clocks, the time page, timers |
 | `WireFormat.swift`, `Channels.swift` | Channel wire format v1, channel calls in both forms (completion on a port, or blocking with the direct switch of section 16.4), the request-reply transport, serving synchronous calls |
 | `Processes.swift`, `Startup.swift` | Processes, jobs, the startup message, entitlements |
+| `Launcher.swift` | The Launcher's train-private `Process.create` and `Process.start` (section 11.2, LT-029) |
 | `SystemChannel.swift` | The `tessera.system` protocol: requests and events |
 | `Namespace.swift`, `Files.swift` | Nodes, watches, files |
 | `Grants.swift` | Grants, picker, authorization, settings |
@@ -81,7 +82,12 @@ operation owners yet.
 suspends, resumes and kills processes, and creates, starts, reclasses,
 kills and exits threads over the kernel's job tree, process and thread
 pools (`TarwinCallKernel`'s task space), observing TERMINATED through
-`Object.wait`; the test stands in for the scheduler and the launch path.
+`Object.wait`. As the Launcher it creates a process around an executable's
+node and a bootstrap channel with `processCreate`, starts it once with
+`processStart`, and is refused without the `Launch` resource, a job held
+with `Manage`, an executable node or a transferable channel, through the
+kernel's `ProcessCreationCalls`; the test stands in for the scheduler and
+for the memory manager's and loader's half of process creation.
 
 `SubmissionRingTests` writes operations with `SubmissionRing` and has the
 kernel's reader (`TarwinIPC.PortSubmissions`) and interpreter
@@ -156,5 +162,5 @@ check, entitlement lookup, uncontended lock, shared-page reads, serving a
 call, TLS layout, a whole thread spawn with its reclaim, a virtual CPU's
 exit decode and a dirty log per page from 16 MiB to 64 GiB of guest memory).
 
-Choices made where the specification is silent are LT-001 to LT-028 in
+Choices made where the specification is silent are LT-001 to LT-029 in
 `../docs/decisions.md`.
