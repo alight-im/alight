@@ -94,6 +94,25 @@ public func frequencyPass(
   return step.outcome != .noPoint
 }
 
+/// A cluster's thermal class caps as the thermal pass states them, and the
+/// reschedule each named CPU then takes on its own heart.
+@_cdecl("stack_frames_cluster_throttle")
+public func clusterThrottle(
+  _ rawCoordinator: UnsafeRawPointer, _ rawHeart: UnsafeMutableRawPointer, _ now: UInt64
+) -> Int {
+  let coordinator = unsafe rawCoordinator.assumingMemoryBound(
+    to: SchedulerSMPCoordinator<FrameMachine>.self)
+  let heart = unsafe rawHeart.assumingMemoryBound(to: SchedulerHeart<FrameMachine>.self)
+  var named = 0
+  let policy = ThermalThrottlePolicy(windowNS: 1_000_000, backgroundCapPpb: 0)
+  guard
+    let step = unsafe coordinator.pointee.applyThermalThrottle(
+      cluster: 0, policy: policy, now: now, reschedule: { _ in named += 1 })
+  else { return -1 }
+  _ = unsafe heart.pointee.applyThermalThrottlePolicy(policy, now: now)
+  return step.complete ? named : -1
+}
+
 /// What a thread's owner tells the balancer of a ready thread it may move.
 @inline(never)
 func framePlacement(_ thread: UInt64, _ migration: BootstrapCPU.Migration) -> SchedulerThreadPlacement {

@@ -88,4 +88,62 @@ final class ThermalThrottleTests: XCTestCase {
     XCTAssertEqual(heart.applyThermalThrottlePolicy(policy, now: 0), .unchanged(thread: 4))
     XCTAssertEqual(heart.nextSliceEnd(now: 0), nil)
   }
+
+  /// A composer that states the caps on every pass, more often than the
+  /// window, must not renew a capped class's allowance with each pass.
+  func testStatingTheSameCapsAgainKeepsTheWindowAndItsService() {
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: ThermalMachine())
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.background))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    let policy = ThermalThrottlePolicy(windowNS: 1_000, backgroundCapPpb: 500_000_000)
+    XCTAssertEqual(heart.applyThermalThrottlePolicy(policy, now: 0), .unchanged(thread: 1))
+
+    // Passes every 100 ns: the thread runs its half window and no more.
+    var now: UInt64 = 100
+    while now < 500 {
+      XCTAssertEqual(heart.applyThermalThrottlePolicy(policy, now: now), .unchanged(thread: 1))
+      now += 100
+    }
+    XCTAssertEqual(heart.applyThermalThrottlePolicy(policy, now: 500), .enteredIdle(from: 1))
+    while now < 1_000 {
+      XCTAssertEqual(heart.applyThermalThrottlePolicy(policy, now: now), .remainedIdle)
+      now += 100
+    }
+    XCTAssertEqual(heart.serviceTime(1, now: 999), 500)
+    XCTAssertEqual(heart.applyThermalThrottlePolicy(policy, now: 1_000), .leftIdle(to: 1))
+    XCTAssertEqual(heart.thermalThrottlePolicy, policy)
+
+    // Tighter caps over the same window are held against what the class
+    // has already had of it: 400 ns of a 100 ns allowance stops it at once,
+    // until the window that began at 1,000 ends.
+    let tighter = ThermalThrottlePolicy(windowNS: 1_000, backgroundCapPpb: 100_000_000)
+    XCTAssertEqual(heart.applyThermalThrottlePolicy(tighter, now: 1_400), .enteredIdle(from: 1))
+    XCTAssertEqual(heart.dispatch(now: 1_999), .remainedIdle)
+    XCTAssertEqual(heart.dispatch(now: 2_000), .leftIdle(to: 1))
+    XCTAssertEqual(heart.dispatch(now: 2_100), .enteredIdle(from: 1))
+
+    // Caps over another window start that window when they are stated.
+    let longer = ThermalThrottlePolicy(windowNS: 4_000, backgroundCapPpb: 100_000_000)
+    XCTAssertEqual(heart.applyThermalThrottlePolicy(longer, now: 2_200), .leftIdle(to: 1))
+    XCTAssertEqual(heart.dispatch(now: 2_599), .unchanged(thread: 1))
+    XCTAssertEqual(heart.dispatch(now: 2_600), .enteredIdle(from: 1))
+    XCTAssertEqual(heart.applyThermalThrottlePolicy(nil, now: 2_700), .leftIdle(to: 1))
+    XCTAssertNil(heart.thermalThrottlePolicy)
+  }
+
+  /// Caps stated while the CPU is inside a kernel floating-point bracket
+  /// are enforced from the bracket's end, not lost.
+  func testCapsStatedInsideAKernelFloatingPointBracketApplyWhenItEnds() {
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: ThermalMachine())
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.background))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertTrue(heart.enterKernelFloatingPoint())
+    let policy = ThermalThrottlePolicy(windowNS: 1_000, backgroundCapPpb: 0)
+    XCTAssertEqual(heart.applyThermalThrottlePolicy(policy, now: 10), .unchanged(thread: 1))
+    XCTAssertEqual(heart.running, 1)
+    XCTAssertEqual(heart.thermalThrottlePolicy, policy)
+    XCTAssertEqual(
+      heart.leaveKernelFloatingPoint(now: 20), .completed(.enteredIdle(from: 1)))
+    XCTAssertEqual(heart.dispatch(now: 5_000), .remainedIdle)
+  }
 }
