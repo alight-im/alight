@@ -108,6 +108,35 @@ ports open, and fails when the second costs more.
 rings (submit, `Port.enter`, read the completion) and for creating and
 closing a ring-backed port.
 
+## The kernel's synchronous calls
+
+`KernelServiceSpace`, in the same package, owns the state of section 16.4
+for every CPU: the Service bound to a channel end (on the first
+`Service.receive` or the first blocking `Channel.call`), the receivers
+parked on each CPU and the calls running on a donated scheduling context.
+Its operations are the steps a kernel context composes: `receive`,
+`startCall`, `reply`, `endCall`, `expire`, `threadExited` and
+`endpointClosed`. Each runs with preemption off on the CPU whose scheduler
+state it is given, under the channel's lock.
+
+What one CPU holds only that CPU can undo. When an end closes (the `closed`
+callback of `KernelChannelSpace.settle`), `endpointClosed` does the closing
+CPU's share and names the next CPU that holds a receiver or a donation of
+that service; the kernel sends it the service notification and its handler
+calls `runWork`, which passes the teardown on until the last CPU unbinds.
+The same notification wakes a receiver parked on another CPU for a queued
+request. A kernel calls `expire` from its timer while `nextDeadline(on:)`
+is due.
+
+```sh
+cd kernel
+nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.ServiceSpaceTests'
+```
+
+`ServiceSpaceBenchmarkTests` measures a round trip (receive, call, reply)
+and a close that crosses CPUs with 16 and with 16,384 other services bound
+with callers blocked on them, and fails when the second costs more.
+
 ## Checking a change
 
 Run the tests of what you changed, with capped parallelism:

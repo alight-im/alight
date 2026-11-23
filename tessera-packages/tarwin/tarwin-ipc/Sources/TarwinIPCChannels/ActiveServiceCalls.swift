@@ -90,6 +90,10 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   /// Occupied slots, including a reservation for the direct switch currently
   /// being attempted. The reservation is invisible to replies and cancellation.
   public private(set) var count = 0
+  /// The Service object of the call released most recently. An owner that
+  /// keeps a directory of calls by service reads it right after an operation
+  /// reported that a call ended (a reply, an expiry, a cancellation).
+  public private(set) var lastEndedService: UInt64 = 0
 
   public init?(slots: UnsafeMutableBufferPointer<ActiveServiceCallSlot<CPU>>) {
     guard slots.count != 0, slots.baseAddress != nil else { return nil }
@@ -268,6 +272,7 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
       removeDeadline(index)
       unlinkRuntime(index, endpoint: endpoint, server: server)
     }
+    lastEndedService = slots[index].service
     slots[index].service = 0
     slots[index].endpoint = 0
     slots[index].transaction = 0
@@ -498,6 +503,15 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
       index = slots[index].serverNext
     }
     return .none
+  }
+
+  /// The thread whose scheduling context a live call runs on: the caller a
+  /// direct reply switches back to.
+  public func caller(service: ServiceEnd, transaction: UInt64) -> UInt64? {
+    guard let index = indexOf(service: service.service, transaction: transaction) else {
+      return nil
+    }
+    return slots[index].call?.caller
   }
 
   public func contains(service: ServiceEnd, transaction: UInt64) -> Bool {

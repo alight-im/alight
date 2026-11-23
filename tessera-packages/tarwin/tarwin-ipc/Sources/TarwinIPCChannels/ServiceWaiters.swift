@@ -192,7 +192,8 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     transaction: UInt64, deadline: UInt64, now: UInt64, cpu: inout CPU,
     message: ServiceMessage, replyTo area: ServiceArea, sender: inout HandleTable,
     receiver: inout HandleTable, invalidate: (UInt64) -> Void,
-    retire: (UnsafePointer<ObjectHeader>) -> Void, notify: (UnsafePointer<ObjectHeader>) -> Void
+    retire: (UnsafePointer<ObjectHeader>) -> Void, notify: (UnsafePointer<ObjectHeader>) -> Void,
+    direct: Bool = true
   ) -> ServiceSubmission<CPU> {
     guard deadline == .max || now < deadline else { return .expired }
     // A service request is meaningful only when it is written toward the end
@@ -215,7 +216,10 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     guard serviceRequestTransactionValid(message.bytes, transaction: transaction) else {
       return .failed(.invalidArgument)
     }
-    if let call = directCall(
+    // `direct` is false when the owner could not lock the table of the
+    // process whose receivers are parked: the request then takes the ordered
+    // channel path, which is always a valid way to deliver it.
+    if direct, let call = directCall(
       service: service, pair: pair, from: end, transaction: transaction,
       deadline: deadline, now: now, cpu: &cpu, message: message, replyTo: area,
       sender: &sender, receiver: &receiver, invalidate: invalidate)

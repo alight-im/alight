@@ -1701,9 +1701,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (a zero port word selects it; `ChannelCalls` registers both forms), over
   `tarwin-ipc/Sources/TarwinIPCChannels/BlockingChannelCall.swift`, which
   composes `ActiveServiceCalls.submitTracked`, `QueuedServiceWaits` and the
-  reply's two ways back (IP-056). Gap: no kernel composition implements
-  `BlockingChannelCallCaller` yet; host tests and the conformance guest are
-  the only callers. LibTessera's wrapper is the `channelCall` overload
+  reply's two ways back (IP-056). The native kernel's state for this path is
+  `KernelServiceSpace` (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelServiceSpace.swift`,
+  IP-061 to IP-064): bindings made on the first receive or call, receive,
+  call start, reply, deadlines, thread exit, and the teardown of a closed
+  end across CPUs, over the production `BootstrapCPU`
+  (`kernel/Tests/TarwinIPCKernelTests/ServiceSpaceTests.swift`). Gap: no
+  kernel context conforms to `BlockingChannelCallCaller`,
+  `ServiceReceiveContext` and `ServiceReplyContext` over that space yet
+  (locking the peer process's handle table, user memory, parking and
+  switching the thread, sending the service notification), so the calls do
+  not run in a booted kernel; host tests and the conformance guest are the
+  only callers. LibTessera's wrapper is the `channelCall` overload
   without a port and `channelRequest` on top of it
   (`libtessera/Sources/LibTesseraNative/Channels.swift`, LT-021), run
   against `BlockingChannelCalls` in
