@@ -2289,7 +2289,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   nothing has run against hardware or an emulator's model of the
   controller, nothing builds the `I2CScopedDevice` a device driver's
   `connect` should get, and `I2CHIDEnvironment` and
-  `DesignWareI2CEnvironment` have no conformer outside the tests. What that environment needs from
+  `DesignWareI2CEnvironment` have no conformer outside the tests.
+  The `GPIO` family (DeviceKit.md 10.3), through which such a device's
+  interrupt line arrives, is `drivers/gpio/Sources/GPIOBus/GPIO.swift`
+  (decision PD-043), provided by
+  `drivers/gpio/Sources/PL061GPIO/Driver.swift` (`PL061Driver`, decision
+  PD-044): a line's interrupt is an `InterruptSourceBackend` with the
+  kernel's bind, mask and complete contract
+  (`tests/PL061GPIOTests`, on the `PL061Simulation` model and on QEMU's
+  PL061, with the model held to the emulator). Gap: no other GPIO
+  controller has a driver (the DesignWare and Intel pad controllers that
+  laptops' I2C devices use among them), `I2CHIDDriver` does not yet take
+  its interrupt from the family, nothing builds the `GPIOScopedLine` a
+  device driver's `connect` should get, and `PL061Environment` has no
+  conformer outside the tests. What that environment needs from
   firmware the platform package describes (decision PD-039): the device's
   controller, address and speed, its GPIO interrupt, and the HID
   descriptor's register (`tests/PlatformDevicesTests/I2CDescriptionTests.swift`).
