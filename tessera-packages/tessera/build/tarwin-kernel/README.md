@@ -20,6 +20,20 @@ image per architecture (Tarwin §7.5), and the kernel's bootstrap from the
 
 `boot-check.sh` needs QEMU 10.1 or later on `PATH`.
 
+## Forward-edge protection
+
+Every module is compiled with the architecture's landing pads (Tarwin
+§13.14): `endbr64` on x64 (`-fcf-protection=branch`, with switch jump tables
+off because the entry turns indirect-branch tracking on without NOTRACK),
+`bti` on aarch64 (`-mbranch-protection=bti`) and Zicfilp `lpad` on rv64.
+`tarwin-image-link --landing-pads required` proves that every code pointer
+the image stores names a landing pad, except the two it never branches to
+(the trap entry the processor reaches by exception and the code boundary); the build refuses an x64 image holding a NOTRACK
+branch. Enforcement: the x64 entry sets IA32_S_CET.ENDBR_EN where CPUID
+enumerates IBT; aarch64 maps kernel code as guarded pages under the entry
+shim's SCTLR_EL2.BT; on rv64 the handoff enables supervisor landing pads
+(menvcfg.LPE; `tarwin-image-stage --machine-entry` does so for QEMU).
+
 ## State
 
 All three architectures build. Under QEMU 10.1 `-cpu max`, rv64 and aarch64
@@ -38,16 +52,15 @@ the established stage under the same emulator.
 
 What is not composed yet:
 
-- `TarwinDevice` and `TarwinNet` do not compile in the kernel profile
-  (`-no-allocations`); the build fails on them unless
+- `TarwinHV`, `TarwinProbe` and `TarwinNet` do not compile in the kernel
+  profile (`-no-allocations`); the build fails on them unless
   `TARWIN_KERNEL_PARTIAL=1`, which links without them and lists them in
   `tarwin-kernel-<arch>.excluded`.
 - After the established stage the boot processor idles: the scheduler,
   allocator, secondary processors and `tessera.init` launch are not wired.
   Any exception taken is classified by the architecture package and halts.
-- Forward-edge protection of the kernel's own Swift code is not enabled:
-  x64 CET (shadow stacks, IBT) is left off, aarch64 leaves are not guarded
-  pages (BTI) and rv64 supervisor landing pads are not requested. The Swift
-  objects carry no landing pads.
+- x64 supervisor shadow stacks are not activated: the architecture
+  package's `tarwin_x64_activate_shadow_stack` is not called on the
+  kernel's tables yet.
 
-Decisions: IM-011 to IM-015 in `../../../tarwin/docs/decisions.md`.
+Decisions: IM-011 to IM-016 in `../../../tarwin/docs/decisions.md`.

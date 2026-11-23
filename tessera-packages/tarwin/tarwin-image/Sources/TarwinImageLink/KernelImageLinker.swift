@@ -108,6 +108,25 @@ private func relativeRelocationType(_ architecture: KernelImageArchitecture) -> 
   }
 }
 
+/// Whether the instruction at `address` accepts an indirect branch under
+/// the architecture's forward-edge enforcement: `endbr64` on x64; `bti c`,
+/// `bti j`, `bti jc` or a `paciasp`/`pacibsp` prologue on aarch64; a
+/// four-byte-aligned `lpad` on rv64.
+func isLandingPad(
+  _ architecture: KernelImageArchitecture, at address: UInt64, instruction: UInt32
+) -> Bool {
+  switch architecture {
+  case .x64:
+    return instruction == 0xfa1e_0ff3
+  case .aarch64:
+    return address % 4 == 0
+      && [0xd503_245f, 0xd503_249f, 0xd503_24df, 0xd503_233f, 0xd503_237f].contains(instruction)
+  case .rv64:
+    // AUIPC with destination x0; any label.
+    return address % 4 == 0 && instruction & 0xfff == 0x017
+  }
+}
+
 private func note(_ type: UInt32, _ descriptor: [UInt8]) -> [UInt8] {
   var out = le32(8) + le32(UInt32(descriptor.count)) + le32(type)
   out += Array("Tessera".utf8) + [0]
@@ -118,8 +137,17 @@ private func note(_ type: UInt32, _ descriptor: [UInt8]) -> [UInt8] {
 
 /// Convert a static position-independent kernel link into the unsigned
 /// Tessera-profile kernel image for `architecture`.
+///
+/// With `requireLandingPads` the link also proves the image's forward-edge
+/// shape (Tarwin §13.14): every relocated pointer into the code names a
+/// landing pad, so no code address stored in data can be reached by an
+/// indirect branch the processor would refuse. `nonBranchTargets` are the image
+/// offsets in the code that the kernel stores but never branches to (the
+/// vector table or trap entry the processor enters by exception, the code's
+/// boundary); they are the only code pointers allowed to name anything else.
 public func linkKernelImage(
-  _ input: [UInt8], architecture: KernelImageArchitecture, metadata: KernelImageMetadata
+  _ input: [UInt8], architecture: KernelImageArchitecture, metadata: KernelImageMetadata,
+  requireLandingPads: Bool = false, nonBranchTargets: [UInt64] = []
 ) throws(KernelLinkError) -> LinkedKernelImage {
   let r = Reader(bytes: input)
   let page = architecture.pageBytes
@@ -292,6 +320,19 @@ public func linkKernelImage(
       with: input[Int(section.offset)..<Int(section.offset + section.size)])
   }
 
+  // Code bytes are read from the input at the file offset of their section.
+  func codeFileOffset(_ address: UInt64) -> UInt64 {
+    for section in sections
+    where section.segment == .code && address >= section.address
+      && address < section.address + section.size
+    {
+      return section.offset + (address - section.address)
+    }
+    // Padding between code sections holds no instruction; offset zero is the
+    // ELF magic, which is no landing pad on any architecture.
+    return 0
+  }
+
   // §7.5: nothing but relative relocations. Each slot is a whole aligned
   // word of relocatable data; its link-time value is the target RVA.
   let relative = relativeRelocationType(architecture)
@@ -326,6 +367,13 @@ public func linkKernelImage(
       }
       guard addend <= imageEnd else {
         throw .relocation("relative relocation target is outside the image")
+      }
+      if requireLandingPads, addend >= code.start, addend < code.fileEnd,
+        !nonBranchTargets.contains(addend)
+      {
+        guard code.fileEnd - addend >= 4,
+          isLandingPad(architecture, at: addend, instruction: r.u32(codeFileOffset(addend)))
+        else { throw .missingLandingPad(target: addend, slot: offset) }
       }
       for byte in 0..<8 {
         out[Int(offset) + byte] = UInt8(truncatingIfNeeded: addend >> (UInt64(byte) * 8))

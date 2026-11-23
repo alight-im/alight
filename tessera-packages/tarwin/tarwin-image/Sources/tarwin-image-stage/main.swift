@@ -197,14 +197,13 @@ case .rv64:
   if options["machine-entry"] != nil {
     // Entered in M-mode with no supervisor firmware (a0 = hart): open
     // physical memory protection, delegate traps, enable the supervisor's
-    // shadow stacks and cache-block operations (menvcfg; supervisor
-    // landing pads stay as firmware leaves them until the kernel asks),
+    // landing pads, shadow stacks and cache-block operations (menvcfg),
     // then drop to S-mode with floating point and vectors on.
     words += [addi(t0, 0, -1), csr(0x3b0, 1)]  // pmpaddr0
     words += [addi(t0, 0, 0x1f), csr(0x3a0, 1)]  // pmpcfg0
     words += [0x4b << 12 | t0 << 7 | 0x37, addi(t0, t0, 0x1ff), csr(0x302, 1)]  // medeleg
     words += [addi(t0, 0, 0x222), csr(0x303, 1)]  // mideleg
-    words += [addi(t0, 0, 0xf8), csr(0x30a, 2)]  // menvcfg: SSE, CBIE, CBCFE, CBZE
+    words += [addi(t0, 0, 0xfc), csr(0x30a, 2)]  // menvcfg: LPE, SSE, CBIE, CBCFE, CBZE
     words += [0x2 << 12 | t0 << 7 | 0x37, addi(t0, t0, -0x800), csr(0x300, 3)]  // mstatus.MPP = 0
     words += [0x7 << 12 | t0 << 7 | 0x37, addi(t0, t0, -0x200), csr(0x300, 2)]  // MPP = S, FS, VS
     words += [addi(t0, 0, -1), csr(0x306, 1)]  // mcounteren

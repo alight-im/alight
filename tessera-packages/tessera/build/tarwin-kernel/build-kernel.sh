@@ -36,17 +36,29 @@ nice=$(tool nice)
 case $arch in
     aarch64)
         triple=aarch64-none-none-elf; asmtriple=aarch64-none-elf; asmflags=
+        # BTI landing pads at every indirect-branch target: kernel code is
+        # mapped as guarded pages.
+        forward="-Xcc -mbranch-protection=bti"
+        vector=tarwin_aarch64_vectors
         emulation=aarch64elf; page=16384
         archdir=tarwin-arch-aarch64; archmodule=TarwinArchAarch64
         entry=tarwin_aarch64_kernel_entry ;;
     x64)
         triple=x86_64-unknown-none-elf; asmtriple=x86_64-none-elf; asmflags=
+        # ENDBR64 at every indirect-branch target. The kernel entry turns
+        # indirect-branch tracking on without NOTRACK, so a switch may not
+        # become a jump table (its dispatch would be a NOTRACK jump).
+        forward="-Xcc -fcf-protection=branch -Xllvm -min-jump-table-entries=2147483647"
+        vector=tarwin_x64_vector_stub_base
         emulation=elf_x86_64; page=4096
         archdir=tarwin-arch-x64; archmodule=TarwinArchX64
         entry=tarwin_x64_kernel_entry ;;
     rv64)
         triple=riscv64-none-none-eabi; asmtriple=riscv64-unknown-elf
         asmflags="-march=rv64imafdc -mabi=lp64 -menable-experimental-extensions"
+        # Zicfilp landing pads at every indirect-branch target.
+        forward="-Xcc -fcf-protection=branch -Xcc -march=rv64imac_zicfilp1p0 -Xcc -mabi=lp64 -Xcc -menable-experimental-extensions"
+        vector=tarwin_rv64_trap_entry
         emulation=elf64lriscv; page=4096
         archdir=tarwin-arch-rv64; archmodule=TarwinArchRv64
         entry=tarwin_rv64_kernel_entry ;;
@@ -58,11 +70,13 @@ mkdir -p "$obj"
 
 # The kernel profile's language: the same feature gates the packages build
 # and are gated with, one function per section so the link keeps only what
-# the kernel reaches.
+# the kernel reaches. Every module carries the architecture's forward-edge
+# landing pads (Tarwin §13.14).
+# shellcheck disable=SC2086
 set -- -target "$triple" -wmo -O -no-allocations -parse-as-library \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -enable-experimental-feature RawLayout -enable-experimental-feature Volatile \
-    -enable-builtin-module -Xfrontend -function-sections -I "$obj"
+    -enable-builtin-module -Xfrontend -function-sections $forward -I "$obj"
 
 # Dependency order: a module follows every module it imports. The last
 # entry is the composition itself.
@@ -126,6 +140,14 @@ for path in $modules; do
         objects="$objects $object"
         continue
     fi
+    # A module that failed the profile and has not changed since fails the
+    # same way: it is not compiled again and makes nothing after it stale.
+    if [ -z "$stale" ] && [ -f "$obj/$module.failed" ] \
+        && [ -z "$(find "$source" "$here/build-kernel.sh" -newer "$obj/$module.failed" -print | head -n 1)" ]; then
+        grep -m 5 'error:' "$obj/$module.log" >&2 || true
+        failed="$failed $module"
+        continue
+    fi
     stale=1
     echo "COMPILE $arch:$module"
     # The composition defines memcpy, memmove and memset as loops; the
@@ -141,9 +163,11 @@ for path in $modules; do
     if "$nice" -n 10 "$swiftc" "$@" $idiom -module-name "$module" -emit-module \
         -emit-module-path "$obj/$module.swiftmodule" -c "$source"/*.swift -o "$object" \
         > "$obj/$module.log" 2>&1; then
+        rm -f "$obj/$module.failed"
         objects="$objects $object"
     else
         rm -f "$object"
+        : > "$obj/$module.failed"
         grep -m 5 'error:' "$obj/$module.log" >&2 || true
         echo "build-kernel: full diagnostics in $obj/$module.log" >&2
         failed="$failed $module"
@@ -188,6 +212,13 @@ echo "LINK $arch"
     --defsym PAGE="$page" -e "$entry" -T "$here/kernel.ld" \
     "$obj/Entry.o" $objects -o "$out/tarwin-kernel-$arch.elf"
 
+# Indirect-branch tracking runs without NOTRACK: an untracked indirect jump
+# anywhere in the image would be a control-protection fault when taken.
+if [ "$arch" = x64 ] && "$objdump" -d --no-show-raw-insn "$out/tarwin-kernel-$arch.elf" | grep -q notrack; then
+    echo "build-kernel: the image holds a NOTRACK indirect branch" >&2
+    exit 1
+fi
+
 echo "IMAGE $arch"
 linker=${TARWIN_IMAGE_LINK:-}
 if [ -z "$linker" ]; then
@@ -195,4 +226,17 @@ if [ -z "$linker" ]; then
         --product tarwin-image-link >&2
     linker="$(swift build -c release --package-path "$tarwin/tarwin-image" --show-bin-path)/tarwin-image-link"
 fi
-"$linker" "$arch" "$out/tarwin-kernel-$arch.elf" "$out/tarwin-kernel-$arch.img" --train "$train"
+# Every code pointer the image stores names a landing pad, except the two it
+# never branches to: the address the processor enters by exception and the
+# boundary of the code.
+unbranched=
+for symbol in "$vector" __tarwin_image_code_start; do
+    at=$("$objdump" -t "$out/tarwin-kernel-$arch.elf" | awk -v name="$symbol" '$NF == name { print $1; exit }')
+    if [ -z "$at" ]; then
+        echo "build-kernel: the image has no $symbol" >&2
+        exit 1
+    fi
+    unbranched="${unbranched:+$unbranched,}$at"
+done
+"$linker" "$arch" "$out/tarwin-kernel-$arch.elf" "$out/tarwin-kernel-$arch.img" --train "$train" \
+    --landing-pads required --not-branched "$unbranched"

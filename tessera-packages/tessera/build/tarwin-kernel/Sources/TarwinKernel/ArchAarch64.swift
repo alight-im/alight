@@ -48,7 +48,14 @@
       entry |= 1 << 10  // access flag: no hardware or software access tracking
       // Not global (nG): the transition window is dropped per address space.
       entry |= 1 << 54  // UXN: never executable from EL0
-      if !protection.executable { entry |= 1 << 53 }  // PXN
+      if protection.executable {
+        // GP: a guarded page. With SCTLR_EL2.BT set by the entry shim, an
+        // indirect branch into kernel code must land on a BTI instruction
+        // (Tarwin §13.14); the build compiles every module with them.
+        entry |= 1 << 50
+      } else {
+        entry |= 1 << 53  // PXN
+      }
       return entry
     }
 
