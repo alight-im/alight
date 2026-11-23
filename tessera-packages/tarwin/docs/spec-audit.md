@@ -3450,10 +3450,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   entry and exit to a `CallObserver`; `KernelCallObserver`
   (`TarwinObserveSites/Sites.swift`, OB-042) forwards them to the calling
   CPU's trace ring and the system-call hook points.
-  **Gap:** no booted kernel image constructs it yet; the scheduler,
-  system-call, block and file sites and the network filters are adapted,
-  the page-fault, interrupt, network-trace, fence and audit paths do not
-  call their report functions.
+  Page faults (from `PageFault`), interrupts (a bracket around the handler),
+  fence signals (from a signal's `FenceReply`) and the three audit events
+  (from `HandleMutation`/`MoveInstallResult`, `KernelEntitlements` and a
+  created process's KOID) have adapters in
+  `TarwinObserveSites/KernelPathSites.swift` (OB-060); the network trace is
+  a tap behind the worker's packet filters, `NetWorker.attachNetworkTrace`
+  (`TarwinObserveNet/NetworkFilters.swift`, OB-061). Tests:
+  `tarwin-trace/observe/tests/TarwinObserveSitesTests/KernelPathSites.swift`,
+  `tests/TarwinObserveNetTests/NetworkTrace.swift`.
+  **Gap:** no booted kernel image constructs it yet, so no trap handler,
+  fence call, handle-table caller, entitlement check or process creation
+  calls these adapters.
 - Network filters: `tarwin-net/Sources/TarwinNet/PacketFilter.swift`
   (packet filter, NET-026) and `EndpointFilter.swift` (endpoint filter,
   NET-034) take a handler per hook token; `NetWorker.attachPacketProbe` and
@@ -3465,8 +3473,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   Tests: `tarwin-trace/observe/tests/TarwinObserveNetTests/NetworkFilters.swift`.
   **Gap:** no booted kernel image registers the points and calls the attach
   functions when a probe is armed.
-- **Gap:** `tarwin-object` and `tarwin-security` raise no audit event, so
-  §27.3's security audit hook does not fire in a kernel path.
+- **Gap:** the callers of `tarwin-object`'s handle table and of
+  `tarwin-security`'s entitlement masks do not hold an observer, so §27.3's
+  security audit hook does not fire in a kernel path; the adapters they
+  call are `auditHandleCreation`, `auditEntitlementCheck` and
+  `auditProcessCreation` (OB-060).
 - Re-read clause by clause at 2645. The entries above stand (the
   searches were repeated: `tarwin_probe_current_frame` is declared only
   at `tarwin-probe/Sources/TarwinProbeEntries/Entries.swift:10`, and
@@ -3542,8 +3553,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `writePanicRecord`; PN-038, PN-039), on real rings in the live probe and
   the hosted kernel. **Gap:** the linked kernel does not call it yet.
 - **Gap:** no booted kernel image constructs the observer and maps the ring
-  regions into a trace service; the interrupt, page-fault,
-  network and fence paths do not call their emit functions yet.
+  regions into a trace service; the interrupt, page-fault, network and
+  fence adapters (OB-060, OB-061) are therefore called by no kernel path
+  yet.
 - **Gaps, read at 2449:**
   - §28.1: the seventeen categories are `KernelCategory`
     (`Rings.swift:1`) and the one-compare filter is `KernelLogFilter`

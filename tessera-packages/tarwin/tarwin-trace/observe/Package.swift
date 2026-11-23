@@ -9,7 +9,9 @@ import PackageDescription
 // `TarwinObserveNet` puts armed packet and endpoint filter probes behind the
 // network worker's filter sites. `TarwinObserveSites` also turns the
 // diagnostics the device, system-call, panic, security, memory and hypervisor
-// packages raise into section 35 reports on the kernel log.
+// packages raise into section 35 reports on the kernel log, and reports page
+// faults, fence signals and the security audit events from the memory, GPU,
+// object and security packages' values.
 let package = Package(
   name: "TarwinObserve",
   platforms: [.macOS("26.0")],
@@ -32,6 +34,8 @@ let package = Package(
     .package(path: "../../tarwin-mm"),
     .package(path: "../../tarwin-hv"),
     .package(path: "../../trfs"),
+    .package(path: "../../tarwin-gpu"),
+    .package(path: "../../tarwin-object"),
   ],
   targets: [
     .target(
@@ -60,11 +64,14 @@ let package = Package(
         .product(name: "TarwinHVCalls", package: "tarwin-hv"),
         .product(name: "TRFS", package: "trfs"),
         .product(name: "TarwinFsWire", package: "trfs"),
+        .product(name: "TarwinGPU", package: "tarwin-gpu"),
+        .product(name: "TarwinObject", package: "tarwin-object"),
       ]),
     .target(
       name: "TarwinObserveNet",
       dependencies: [
         "TarwinObserve",
+        .product(name: "TarwinTrace", package: "tarwin-trace"),
         .product(name: "TarwinProbe", package: "tarwin-probe"),
         .product(name: "TarwinNet", package: "tarwin-net"),
       ]),
@@ -105,6 +112,8 @@ let package = Package(
         .product(name: "TarwinHVCalls", package: "tarwin-hv"),
         .product(name: "TRFS", package: "trfs"),
         .product(name: "TarwinFsWire", package: "trfs"),
+        .product(name: "TarwinGPU", package: "tarwin-gpu"),
+        .product(name: "TarwinObject", package: "tarwin-object"),
       ],
       path: "tests/TarwinObserveSitesTests"),
   ]
