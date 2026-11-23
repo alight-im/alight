@@ -106,7 +106,7 @@ import Testing
       randomTag: {
         defer { index += 1 }
         return draws[min(index, draws.count - 1)]
-      }),
+      }, storeTag: { _, _, _ in }),
       heap.provision(typeID: 77, sizeClass: 32, slots: 1)
     else {
       Issue.record("tagged heap setup")
@@ -203,7 +203,7 @@ import Testing
           randomTag: {
             defer { index += 1 }
             return draws[min(index, draws.count - 1)]
-          }),
+          }, storeTag: { _, _, _ in }),
           var cache = PerCPUCaches(
             lines: lines, objects: objects, cpuCount: 1, linesPerCPU: 1, capacityPerLine: 2),
           arena.provision(typeID: 77, sizeClass: 32, slots: 1),
