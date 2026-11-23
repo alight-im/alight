@@ -2596,7 +2596,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   by `tarwin-update/Sources/TarwinUpdate/ChangeLog.swift` (`checkChangeLog`,
   UP-015).
 - Gaps: the 52-train window exists twice (`tarwin-boot` and
-  `tarwin-update`); nothing proves the two agree. `admitLibTessera` is not
+  `tarwin-update`); `VersioningTests`
+  (`bootBlockAdmissionAgreesWithTheBootDecoderOnRealBlocks`) checks that
+  the two admit the same producers. `admitLibTessera` is not
   called by the loader or the system-call entry. `checkChangeLog` runs on `TARWIN-CHANGES.md` through
   `tarwin-update/Sources/tarwin-changes-check` (UP-025), but no train build
   invokes that tool yet. Rechecked at 2464: outside
