@@ -177,8 +177,9 @@ public struct HIDReportDescriptor: Equatable, Sendable {
   }
 
   /// The usages of the top-level application collections, in descriptor
-  /// order: what the device is (keyboard, mouse, touch screen, …). The first
-  /// is published as `hid.usagePage` and `hid.usage`.
+  /// order: what the device is (keyboard, mouse, touch screen, …).
+  /// `primaryApplication` is the one published as `hid.usagePage` and
+  /// `hid.usage`.
   public var applications: [HIDUsage] {
     collections.filter { $0.parent == nil }.map(\.usage)
   }
