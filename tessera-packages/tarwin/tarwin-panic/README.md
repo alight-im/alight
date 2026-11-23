@@ -46,7 +46,7 @@ runtime and checks its call to `tarwin_stack_check_failed` resolves.
 `tests/LivePanicProbe/run.sh` boots this package, `kcore`, the kernel
 log, per-CPU trace rings and section 28.4 record writer of `tarwin-trace`
 and the stack protector's runtime of `tarwin-security` as Embedded Swift on
-two four-CPU machines, with the section 30.2 intervals and the train's
+three four-CPU machines, with the section 30.2 intervals and the train's
 watchdog policy:
 
 - aarch64, QEMU's `sbsa-ref`: GICv3, whose priorities give the pseudo-NMI,
@@ -56,8 +56,14 @@ watchdog policy:
   `ChipsetWatchdog` from a Watchdog Action Table. The probe is that
   machine's firmware (decision PN-040): it starts at the reset vector,
   starts the other CPUs and writes the table.
+- rv64, QEMU's `virt`: the probe runs in supervisor mode over a machine-mode
+  firmware shim that is part of its image (decision PN-041). The shim owns
+  the timer and the inter-hart interrupt, and forces a stop into a hart
+  whatever the supervisor has masked, which is the pseudo-NMI. The watchdog
+  is a 6300ESB on the PCI bus, driven by `ChipsetWatchdog` from a Watchdog
+  Action Table the probe writes.
 
-The run is `Probe.swift`, the same on both; a machine is the `Machine.swift`
+The run is `Probe.swift`, the same on all three; a machine is the `Machine.swift`
 and `Boot.S` of its directory. Every panic goes through the
 `TarwinPanicEntry` entries, with the probe defining the
 `tarwin_panic_platform_*` symbols. Each CPU's scheduling passes and timer
@@ -87,8 +93,9 @@ tails from them (decision PN-038). Five boots:
    interrupts masked, and the watchdog resets the machine.
 5. No record exists, and the reset came one timeout after the last service.
 
-`run.sh` takes the machines to run (`aarch64`, `x64`; both when none is
-named). It needs `qemu-system-aarch64` or `qemu-system-x86_64`, `clang`,
+`run.sh` takes the machines to run (`aarch64`, `x64`, `rv64`; all three when
+none is named). It needs the machine's `qemu-system-aarch64`,
+`qemu-system-x86_64` or `qemu-system-riscv64`, `clang`,
 `ld.lld` and `llvm-objcopy` on `PATH`. Each machine's clock is driven by
 its instruction counter, so the intervals are the machine's own time and do
 not depend on the host's load.
@@ -130,9 +137,12 @@ the specified ones. Across resets of one reset domain it shows:
 
 ## Not established here
 
-The probe runs on emulators, aarch64 and x64; there is no RISC-V run. On
-x64 the Watchdog Action Table is the probe's own, written as a firmware for
-the chipset would, not one a firmware shipped. In it each CPU's loop stands in for
+The probe runs on emulators only. On x64 and rv64 the Watchdog Action Table
+is the probe's own, written as a firmware for the device would, not one a
+firmware shipped. On rv64 the forced stop is the probe's own firmware shim,
+not an SBI implementation's or the resumable-NMI extension, and the
+watchdog is a PCI device rather than a RISC-V SoC's (`SoCWatchdog` runs on
+no machine here). In it each CPU's loop stands in for
 the scheduler and the stack guard is drawn from the counter because the
 machine has no entropy source. The record module's functions declare no
 context and are not run through the kernel-profile checker, because the
