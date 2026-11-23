@@ -50,7 +50,10 @@ for arch in "$@"; do
     dir="$work/$arch"
     mkdir -p "$dir"
     build_library_modules
-    for path in $kernel_modules; do
+    # Then the architecture package, for its unprivileged copy routines, and
+    # the join that makes them the call layer's accessors (Tarwin §10.3).
+    for path in $kernel_modules "tarwin-arch-$arch/Sources/$archmodule" \
+        tarwin-syscall/arch-copy/Sources/TarwinUserCopy; do
         compile -module-name "${path##*/}" -emit-module \
             -emit-module-path "$dir/${path##*/}.swiftmodule" "$tarwin/$path"/*.swift
     done
@@ -75,8 +78,11 @@ for arch in "$@"; do
     # shellcheck disable=SC2086
     nice -n 10 "$clang" -target "$target" $asmflags "-DUSER_IMAGE=\"$dir/user.bin\"" \
         -c "$boot/$arch.S" -o "$dir/boot.o"
+    # shellcheck disable=SC2086
+    nice -n 10 "$clang" -target "$target" $asmflags $entryflags \
+        -c "$tarwin/tarwin-arch-$arch/Sources/${archmodule}Asm/Entry.S" -o "$dir/entry.o"
     "$lld" -T "$boot/$arch.ld" --gc-sections -z max-page-size=4096 \
-        -o "$dir/probe.elf" "$dir/boot.o" "$dir/Kernel.o"
+        -o "$dir/probe.elf" "$dir/boot.o" "$dir/Kernel.o" "$dir/entry.o"
 
     case $arch in
         aarch64)

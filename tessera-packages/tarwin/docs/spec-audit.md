@@ -4944,9 +4944,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   kernel half requires the channel and event pools empty afterwards. The
   probe has no memory manager: messages cross through a kernel copy moved
   with the unprivileged accessors, not pinned pages.
+- At 3018 the target probe also runs `Port.create`, `Port.post`,
+  `Port.wait` and `Port.cancel` on a plain port from the unprivileged
+  process on the three targets against the kernel's port space
+  (`TarwinIPCKernel`, `PortCalls`, `PortWaitCalls`, `PortEnterCalls`): the
+  queue fills and says so, completions come back in order as user
+  completions with the kernel's timestamp, an empty port is told apart by
+  poll and by a passed deadline, a completion whose destination the process
+  cannot write stays queued, and Write and Wait are each required. The
+  kernel half requires the port pool empty afterwards. Ring-backed ports
+  are not run there: the probe has no Memory objects. From the same
+  sequence the probe's kernel half reaches process memory through the
+  architecture packages' copy routines (`TarwinUserCopy`), following
+  `tarwin-syscall/tests/UserTrapProbe`, whose boot code no longer carries
+  accessors of its own.
 - Gaps: on a target only the calls of the target probe have been made
   through this surface (handles, events, object waits and properties,
-  wait-on-address, channels, log, time, system information), and none of
+  wait-on-address, channels, plain ports, log, time, system information),
+  and none of
   its waits
   blocks; every other row has been exercised on the host only. Rows whose
   kernel

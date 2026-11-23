@@ -111,23 +111,31 @@ channel, writes a wire format message that carries an event's handle, peeks
 it, reads it into too small a buffer and then a large enough one, decodes
 it and finds the same event under a new name, sees a payload it cannot read
 refused with its handle consumed, and closes one end to see the other read
-`PEER_CLOSED` with an unread message still queued. No wait of the probe
+`PEER_CLOSED` with an unread message still queued. It creates a plain
+port, posts packets until the queue is full, takes them back in order as
+user completions stamped by the kernel, finds an empty port by poll and by
+a deadline that has passed, sees a completion kept when its destination
+cannot be written, and posts and waits through duplicates that hold only
+the right for one of the two. No wait of the probe
 sleeps: each is satisfied or past its deadline, and the kernel half fails
 the run if one would park.
 
 The kernel half answers with the kernel's trap decoder, `dispatchCall` and
 the providers over the kernel's own object space (`TarwinCallKernel`: handle
 table, event pool, object and address wait tables), the channel providers
-over the kernel's channel space (`TarwinIPCKernel`) plus the log, time and
-system-information providers. The probe has no memory manager, so a message
+over the kernel's channel space and the port providers over its port space
+(both `TarwinIPCKernel`) plus the log, time and system-information
+providers. The probe has no memory manager, so a message
 crosses between the process and the kernel through a kernel copy moved with
 the unprivileged accessors. At the end it compares its own record with
 the process's verdict: the log digest, the clock reads, the handle table
-empty, every event and channel reclaimed, and the number of kernel entries equal to the
+empty, every event, channel and port reclaimed, and the number of kernel entries equal to the
 number the process's gate counted. The run passes on
 `LIBTESSERA-PROBE-PASSED`.
 The machine bring-up (boot code, page tables, trap entry) is the one of
-`tarwin-syscall/tests/UserTrapProbe`.
+`tarwin-syscall/tests/UserTrapProbe`, and the kernel half reaches the
+process's memory only through the architecture packages' unprivileged copy
+routines (`TarwinUserCopy`, section 10.3).
 
 Both need `swiftc`, `clang`, `ld.lld` and `llvm-objcopy` on `PATH` (or
 `SWIFTC`, `CLANG`, `LLD`, `OBJCOPY`); the probe also needs the three
