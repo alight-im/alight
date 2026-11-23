@@ -43,7 +43,8 @@ change of 2553, the QoS clause of section 21.5 and the boot-critical
 drivers of section 4.2 were read then; section 29 was re-read at 2573;
 at 2587 the placement, direct-map and region findings of section 13 and
 Appendix A were closed in `tarwin-mm` and the specification gained
-TW-034, which resolved open question 11). Line numbers
+TW-034, which resolved open question 11; section 1 was re-read at
+2583 and the rv64 image rebuilt and booted). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -130,6 +131,16 @@ ends with the line "End of the audit."; a copy that does not is cut.
    and `TarwinNet` do not compile") is out of date for it. The README's
    other statement stands: x64 supervisor shadow stacks are not activated
    (`:62`).
+   rv64 was rebuilt and booted the same way for the first time here (the
+   workspace at 2573 to 2583): the same three modules are excluded on the
+   same lines, the image has 24 relative relocations, passes the
+   landing-pad proof and reaches "established" with no exception. That
+   boot has no SBI firmware: `boot-check.sh:51` starts QEMU with
+   `-bios none`, and the machine-mode prologue `tarwin-image-stage
+   --machine-entry` writes (`:50`) sets `menvcfg` and enters the kernel.
+   So the rv64 image has run only where the harness turned its landing
+   pads on (open question 12), never behind the SBI 2.0 firmware §5.1
+   requires.
 2. So no section is implemented in the sense of section 1.4 rule 3, and no
    milestone exit of section 36.2 has been met, including W0.
 3. The largest gaps by subject, each detailed below: every subsystem after
@@ -163,7 +174,7 @@ ends with the line "End of the audit."; a copy that does not is cut.
 
 ### §1 Status, scope and rules for implementers — Partial
 
-- §1.4 rule 1 (Swift only, Embedded Swift, strict concurrency): the kernel
+- §1.4 rule 2 (Swift only, Embedded Swift, strict concurrency): the kernel
   packages are Swift; the freestanding gate is
   `conformance/check-embedded.sh`. Gap: `Tarboot` and `TarwinNet` fail the
   no-allocation embedded gate; `TarwinDevice` (DV-091), `TRFS` and
@@ -171,13 +182,37 @@ ends with the line "End of the audit."; a copy that does not is cut.
   device-tree interpretation, DV-092) allocates and is outside the gate.
 - §1.4 rule 3 ("A section is implemented when its conformance tests (section
   34) pass on aarch64, x64 and rv64"): not met by any section.
-- §1.4 rule 5 (choices recorded in Appendix B format): met,
+- §1.4 rule 1 (choices recorded in Appendix B format): met,
   [decisions.md](decisions.md).
-- §1.4 rule 1, in the linked image: `tessera/build/tarwin-kernel/build-kernel.sh`
+- §1.4 rule 2, in the linked image: `tessera/build/tarwin-kernel/build-kernel.sh`
   compiles every listed module with `-enable-experimental-feature Embedded
   -no-allocations` and fails on `TarwinNet` unless
   `TARWIN_KERNEL_PARTIAL=1` (its README, "What is not composed yet").
 - Packages not named in §36.1's table: see §36.
+- Re-read at 2583, with the rules numbered as the section numbers them
+  (the three entries above carried the wrong rule numbers until then).
+  **Gap §1.4 rule 2** ("Assembly appears only in architecture-specific
+  entry, exception and context-switch code, isolated in the `tarwin-arch-*`
+  packages. No other language is used"): a search of `tarwin/` for
+  assembly and C sources outside the `tarwin-arch-*` packages and outside
+  tests finds four places. The linked image assembles only
+  `tarwin-arch-*/Sources/*Asm/Entry.S` (`build-kernel.sh:189`), so none of
+  the four is in it today.
+  - `trfs/Sources/TRFSAesAsm/{Aarch64,Rv64,X64}.S` (ST-051): the AES
+    instructions of §20.3. It is not entry, exception or context-switch
+    code and not in a `tarwin-arch-*` package.
+  - `tarwin-update/trampoline/{aarch64,rv64,x64}.S` (UP-021): the
+    soft-reboot trampoline of §29.3 step 3. It is entry code, outside the
+    `tarwin-arch-*` packages.
+  - `tarboot/soc/aarch64/Entry.S`, `tarboot/soc/qemu/kernel/Entry.S` and
+    `early.S`, `tarboot/uefi/aarch64/Entry.S`: Tarboot's own entry code.
+    §5 specifies Tarboot in this document, and §36.1 gives it a package
+    of its own, so the rule's "isolated in the `tarwin-arch-*` packages"
+    cannot hold for it as written (open question 13).
+  - `tarwin-task/Sources/CTarwinTaskGate/Policy.c` and `Entry.S`: C over
+    Mach and pthread interfaces, a target of the hosted task gate only
+    (`tarwin-task/Package.swift:22`). It is not kernel code, but it is
+    another language in a kernel package.
 
 ### §2 Terminology — Informative
 
@@ -3050,5 +3085,17 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    firmware starts. Not changed in the specification: the first changes
    the hardware baseline (TW-011), the second the boot contract of every
    rv64 platform.
+13. Where assembly may live. §1.4 rule 2 confines assembly to "entry,
+   exception and context-switch code, isolated in the `tarwin-arch-*`
+   packages". Tarboot is specified by this document (§5) and has its own
+   package (§36.1), so its entry code cannot be in a `tarwin-arch-*`
+   package; the soft-reboot trampoline (§29.3) and the AES instruction
+   sequences (§20.3) are in `tarwin-update` and `trfs` (see §1). Open:
+   whether rule 2 names Tarboot's entry code and lets instruction
+   sequences Swift cannot express stand beside their one caller, or
+   whether the trampoline and the cipher rounds move into the
+   `tarwin-arch-*` packages. Not changed in the specification: the rule
+   as written is the stricter one, and widening it is a choice about the
+   kernel's audit surface.
 
 End of the audit.
