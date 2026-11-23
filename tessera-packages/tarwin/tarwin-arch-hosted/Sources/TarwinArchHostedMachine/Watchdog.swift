@@ -42,7 +42,7 @@ extension HostedMachine {
   /// Latches a watchdog expiry and resets the machine for it: a warm reset
   /// that halts every CPU, the observing one included, at its next delivery
   /// point. The caller holds the watchdog's monitor.
-  private func settleWatchdog(at now: UInt64) {
+  func settleWatchdog(at now: UInt64) {
     guard watchdog.expire(at: now) else { return }
     // Counted only when this expiry is what reset the machine, not when a
     // software reset got there first.
@@ -92,7 +92,7 @@ extension HostedMachine {
     let now = counter()
     settleWatchdog(at: now)
     // A machine that has reset arms nothing; its next boot does.
-    guard !isReset, !watchdog.hardware.firmwareOwned, timeout > 0,
+    guard resetState.loadSeqCst() == 0, !watchdog.hardware.firmwareOwned, timeout > 0,
       timeout <= watchdog.hardware.maximumTimeoutNanoseconds
     else { return false }
     watchdog.armed = true

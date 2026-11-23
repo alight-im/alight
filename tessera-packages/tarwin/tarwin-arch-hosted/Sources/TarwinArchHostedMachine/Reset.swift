@@ -47,6 +47,12 @@ public final class HostedResetDomain: @unchecked Sendable {
   private var resets: UInt64 = 0
   private var last: HostedResetRecord?
   private var indication: HostedResetRecord?
+  var entries: UInt64 = 0
+  var entry: HostedKernelEntry?
+  var carriedWatchdog: HostedCarriedWatchdog?
+  func withState<R>(_ body: (HostedResetDomain) -> R) -> R { monitor.withLock { body(self) } }
+  /// The machine is gone without a reset. Called inside `withState`.
+  func detachForKernelEntry() { attached = false }
 
   /// A domain with a zeroed reserved region of at least `reservedBytes`
   /// (rounded up to host pages; zero for none). Nil when the size is
@@ -123,6 +129,10 @@ public final class HostedResetDomain: @unchecked Sendable {
       kind: kind, cause: cause, counter: counter, cpu: cpu, sequence: resets)
     last = record
     indication = record
+    // Firmware ran: nothing of a soft reboot's hand-over is left, and the
+    // watchdog comes back unarmed.
+    entry = nil
+    carriedWatchdog = nil
     if kind == .cold, let region { region.initializeMemory(as: UInt8.self, repeating: 0, count: reservedBytes) }
     attached = false
     monitor.unlock()
@@ -131,8 +141,13 @@ public final class HostedResetDomain: @unchecked Sendable {
 
 extension HostedMachine {
   /// True once the machine has reset. No CPU can be brought online on it
-  /// any more; the next boot is a new machine on `resetDomain`.
-  public var isReset: Bool { resetState.loadSeqCst() != 0 }
+  /// any more; the next boot is a new machine on `resetDomain`. A machine
+  /// that entered its next kernel without a reset (`enterKernel`) has not
+  /// reset.
+  public var isReset: Bool {
+    let state = resetState.loadSeqCst()
+    return state != 0 && state & Self.enteredNextKernel == 0
+  }
 
   /// Resets the machine (section 30.1: a panic "reboots"). Every other
   /// online CPU is sent the non-maskable stop and halts at its next
@@ -167,15 +182,18 @@ extension HostedMachine {
     return true
   }
 
-  /// Gives a reset machine's host threads back: every halted CPU returns
-  /// from the delivery point it halted at, and a stop not yet taken is
-  /// withdrawn. This is the host test's teardown, not a kernel operation;
-  /// on hardware those CPUs never ran again. False before a reset.
+  /// Gives the host threads of a machine that has reset or entered its
+  /// next kernel back: every halted CPU returns from the delivery point it
+  /// halted at, and a stop not yet taken is withdrawn. This is the host
+  /// test's teardown, not a kernel operation; on hardware those CPUs never
+  /// ran this kernel again. False while the machine still runs.
   @discardableResult
   public func powerOff() -> Bool {
-    guard isReset else { return false }
+    let state = resetState.loadSeqCst()
+    guard state != 0 else { return false }
     // Before the release, so a CPU about to halt for the reset sees it.
-    resetState.storeSeqCst(Self.poweredOff)
+    // A machine that is over changes state only here.
+    resetState.storeSeqCst(state & Self.enteredNextKernel | Self.poweredOff)
     releaseEveryStoppedCPU()
     return true
   }
