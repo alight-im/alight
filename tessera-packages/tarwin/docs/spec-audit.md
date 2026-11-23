@@ -214,6 +214,16 @@ sections 11.1 to 11.3 are unchanged), open question 27 was added, and
 the entry the change of 4197 wrote in section 31 (LT-029) was read
 against its sources and stands, its sequence corrected, and the change
 of 4227 was folded into section 20 (ST-062, the file cache's indexes).
+At 4254 section 10, last re-read at 2550, was re-read clause by clause,
+caller by caller (the linked kernel's exception dispatch panics on a
+system call; no source outside tests and probes conforms to `CallMachine`
+or to any of its seven refinements; of the thirty-eight context protocols
+of the `tarwin-syscall` providers, twenty-one now have a conformer in a
+package source, four only in the hosted kernel and thirteen none; five
+groups of calls have two providers, and the two for `Random.fill` take
+different argument words; the range, termination, copy, time-page and
+ring gaps of 2550 are unchanged), and the change of 4236 was folded into
+section 5 (AH-046, sealed storage in the hosted TPM).
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -644,6 +654,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   TPM; `HostedTPM` has no user outside its package, so no boot path
   measures into it and it is not evidence for a root of trust on a
   target. The gaps above stand.
+- Folded at 4254 (AH-046, the change of 4236; read, tests not run),
+  §5.2 ("sealed storage") on the hosted machine: the same TPM now runs
+  HMAC, policy and trial sessions and the policy commands, so an NV
+  index whose read needs a policy over the PCRs releases its contents
+  only to a session whose digest matches (`RootOfTrust.swift`, three
+  session slots; `RootOfTrustTests.swift`, with a parity scenario
+  against `swtpm`). `HostedTPM` is still constructed only by
+  `HostedResetDomain` (`Reset.swift:55`) and driven only by its tests:
+  nothing seals a key of section 32 into it, and the gaps above stand.
 
 ### §6 Boot — Partial
 
@@ -1640,6 +1659,152 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   submissions and completions; its indices wrap (IP-059, TW-033;
   `tarwin-ipc/tests/TarwinIPCTests/RingIndexWrapTests.swift` runs the
   endpoint, the submission reader and the completion port across 2^32).
+- Re-read clause by clause, caller by caller, at 4254. Where an entry
+  above says otherwise, this one is the later reading.
+  - **The linked kernel.** `build-kernel.sh` compiles `TarwinSyscall`,
+    `TarwinObjectCalls`, `TarwinSyncCalls`, `TarwinKernelCalls`,
+    `TarwinChannelCalls` and `TarwinRandomCalls`, and still not
+    `TarwinCallKernel`, `TarwinUserCopy`, `TarwinIPCKernel`, `TRFSKernel`
+    or `TarwinMMCalls`. Its exception dispatch no longer halts on a
+    system call: the `.systemCall` disposition is a kernel-fault panic on
+    the three architectures
+    (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:244`,
+    `ArchX64.swift:247`, `ArchRv64.swift:160`), which is right for a
+    kernel with no user thread and means no call is dispatched there.
+    The trap decoders (`dispatchArm64EL0`, `dispatchX64Syscall`,
+    `dispatchRv64EL0`) are called by tests, fuzzers, the two target
+    probes, the W1 bootstrap and the hosted kernel, and by nothing else.
+  - **The machine boundary.** `CallMachine`
+    (`tarwin-syscall/providers/Sources/TarwinCallKernel/CallMachine.swift`)
+    now has seven refinements: `ThreadControlMachine`,
+    `ProcessLaunchMachine`, `PortCallMachine`, `ServiceCallMachine`,
+    `DeviceCallMachine`, `FenceCallMachine` and `FileCallMachine`. Every
+    conformer of the eight is a test host or a probe
+    (`tarwin-syscall/tests/UserTrapProbe/Kernel.swift:130`,
+    `libtessera/Tests/TargetProbe/Kernel.swift:148` and `:277`, and the
+    `Host.Machine` of each `*KernelTests` target). **Gap:** the same as
+    at 2550, wider: every kernel-profile context of sections 9, 11, 16,
+    19, 20 and 22 stands on a machine nothing provides.
+  - **The provider contexts, recounted** by matching each protocol name
+    in the inheritance clause of every type and extension declaration
+    outside tests, probes, fuzzers and the conformance suite. The
+    providers under `tarwin-syscall/providers/Sources/` now declare
+    thirty-eight context protocols besides `PowerCallContext` and
+    `HandleRetirement` (the thirty-seven of 2531 and
+    `ProcessCreationContext`). Twenty-one are met by a package source:
+    eight by `KernelCallContext` as at 2531; ten by `KernelTaskContext`
+    (`CurrentProcessContext`, `CurrentThreadContext`,
+    `ExitingProcessContext`, `JobControlContext`,
+    `ProcessControlContext`, `ThreadExitContext`, and now
+    `ProcessCreationContext`, `ThreadControlContext`,
+    `ThreadCreationContext` and `ThreadManagementContext`:
+    `TarwinCallKernel/ProcessCreation.swift:69`, `ThreadControl.swift:4`,
+    `ThreadSpace.swift`); `ChannelCreateContext` by
+    `KernelChannelContext` and `KernelServiceContext`
+    (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/`); `FileIoContext` and
+    `NamespaceContext` by `KernelFileContext`
+    (`trfs/kernel/Sources/TRFSKernel/KernelFileIoCalls.swift:20`,
+    `KernelNamespaceCalls.swift:29`). Four are met only by the hosted
+    kernel, which did not build at 3010: `PinnedWaitWord`,
+    `ProcessLaunchContext`, `ThreadSpawnContext`, `TimeCallClock`.
+    Thirteen are met by nothing: `ChannelCallContext`,
+    `CrashReporterContext`, `DebugCallContext`, `EndpointIoContext`,
+    `LogCallContext`, `MemoryObjectContext`, `ObjectWaitAsyncContext`,
+    `PresenceContext`, `RandomCallContext`, `StreamContext`,
+    `SystemInfoContext`, `TimeDetailsSource`, `TraceCallContext`.
+  - **Two providers for one call number.** The call layers of the
+    subsystem packages, not matched to these protocols at 2430, were
+    matched here by the `TarwinCall` names each `CallProvider` decodes.
+    Five of the thirteen protocols above belong to a provider whose
+    calls a subsystem package decodes a second time, with a context of
+    its own: `Random.fill`
+    (`tarwin-syscall/providers/Sources/TarwinKernelCalls/RandomCalls.swift`
+    and `tarwin-security/random/Sources/TarwinRandomCalls/RandomCalls.swift`),
+    `Memory.create`, `resize`, `slice`, `read` and `write`
+    (`TarwinKernelCalls/MemoryObjectCalls.swift` and
+    `tarwin-mm/calls/Sources/TarwinMMCalls/MemoryCalls.swift`, which
+    decodes all fifteen Memory calls), the fourteen `Endpoint` calls
+    (`TarwinKernelCalls/EndpointIoCalls.swift` and
+    `tarwin-net/Sources/TarwinNet/EndpointCalls.swift`), `Channel.call`
+    (`TarwinKernelCalls/ChannelCallCalls.swift` and
+    `tarwin-ipc/Sources/TarwinIPCObservers/BlockingChannelCalls.swift`,
+    `AsyncChannelCalls.swift`) and `Object.waitAsync`
+    (`tarwin-syscall/providers/Sources/TarwinObjectCalls/ObjectWaitAsyncCalls.swift`
+    and `tarwin-ipc/Sources/TarwinIPCObservers/WaitAsyncCalls.swift`).
+    The argument counts of each pair agree except for one.
+    **Gap (§10.2 rule 4, one table "generated into both LibTessera and
+    the kernel"; §31):** the two providers of `Random.fill` take
+    different words under the one number. `TarwinRandomCalls` takes one,
+    the address of a 32-byte seed (`RandomCalls.swift:19`), which is what
+    LibTessera issues (`libtessera/Sources/LibTesseraNative/Random.swift`,
+    `libtessera/Tests/LibTesseraNativeTests/FastPathTests.swift:168`);
+    `TarwinKernelCalls` takes two, a buffer and a length
+    (`RandomCalls.swift:16`), and would refuse LibTessera's call or read
+    a length from an unset register. Both modules are compiled into the
+    linked kernel; no source composes either, so nothing yet decides
+    which answers. `Probe.attach` has a number (`probeAttach`, private
+    bank) and decoding functions (`tarwin-probe/Sources/TarwinProbe/Native.swift:14`)
+    but no `CallProvider`, as section 27 records.
+  - §10.1, unchanged: `ImageLoadRegistration.systemCallRange`
+    (`tarwin-loader/Sources/TarwinLoader/ImageLoadRegistration.swift:13`)
+    is read by the loader's tests only; no source outside tests makes a
+    `SyscallRange` or a `ProcessLaunchContract`
+    (`tarwin-task/Sources/TarwinTaskCore/LaunchContract.swift:42`), from
+    which `ProcessAccessControlState` would carry the range to a context
+    restore (`MachineContextRestore.swift:17`). New since 2550: process
+    creation exists in the kernel call context (EX-146), and puts the
+    range behind `ProcessLaunchMachine.prepareProcess`
+    (`TarwinCallKernel/ProcessCreation.swift:53`, "its ... system-call
+    range (§11.2 steps 1 and 3)"), which only test hosts implement; the
+    `ProcessImage` it returns has no field for the range, so the
+    composition that will conform has to keep it for the trap entry
+    itself. `terminateBadOrigin` is still acted on by the probes, the
+    W1 bootstrap and the hosted kernel only, and
+    `KernelLog.report(_:process:pc:cpu:at:)`
+    (`tarwin-trace/observe/Sources/TarwinObserveSites/Diagnostics.swift:111`)
+    is still called by its tests only.
+  - §10.2, unchanged. The two `CallNumbers.swift` are byte for byte the
+    same at 4254 (176 numbers; 174 at 2550); the tool is still run by
+    hand or by the host suite, not by a build. Rule 3: the user-trap
+    probe fills every general register, `v0` to `v31`, `f0` to `f31` and
+    the low halves of `xmm0` to `xmm15` before each call and compares
+    them after (`tarwin-syscall/tests/UserTrapProbe/boot/*-user.S`). On
+    aarch64 and rv64 the probe's kernel half never touches those
+    registers and its entry does not save them; on x64 the probe's own
+    entry saves them with `fxsave64`. So what is shown is that the
+    decoders and the dispatcher keep them, not that the kernel's entry
+    or a scheduler restores them. Wider x64 state (`ymm`, `zmm`, mask registers) is not
+    compared.
+  - §10.3, unchanged: `ArchUserCopy` conforms to `UserCopyPrimitive` on
+    the three architectures and is compiled by the two probes only.
+    `PortWaitUserOutput`, `ChannelUserInput`, `ChannelUserOutput` and
+    `PowerCallUserMemory` have no conformer outside tests, probes, the
+    W1 bootstrap and the hosted kernel; `KernelServiceContext` takes the
+    two channel protocols as a generic parameter
+    (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelServiceContext.swift:187`),
+    so its composition must supply the copy.
+  - §10.4, unchanged: `PublishedClocks` is constructed by the W1
+    bootstrap alone outside tests
+    (`tessera/build/tarwin/Sources/TarwinW1Bootstrap/ClockPage.swift:49`);
+    the hosted kernel holds a `TimePageWriter` of its own. LibTessera's
+    reader exists (`libtessera/Sources/LibTesseraNative/Time.swift:45`,
+    `timeRead` at `:86` answers from the page and calls only when it
+    cannot).
+  - §10.5, unchanged: `PortRingBackend` and `PortRingAsyncCallBackend`
+    are conformed to by tests and the LibTessera probe
+    (`libtessera/Tests/TargetProbe/Kernel.swift:242`, a backend that
+    refuses every operation); `RingPollMachine` by tests only, and
+    `ringPollPass`, `grantRingPolling`, `suspendRingPolling` and
+    `resumeRingPolling` are called by tests only (the policy is
+    `DedicatedPollingPolicy`,
+    `tarwin-power/Sources/TarwinPowerPolicy/RingPolling.swift:6`; see
+    section 26).
+  - Not rerun in this round: the two target probes
+    (`tarwin-syscall/tests/UserTrapProbe/run.sh`,
+    `libtessera/Tests/TargetProbe/run.sh`): a run of the first was
+    started and was still waiting for the machine's compiler queue when
+    this entry was written, so the on-target results above are those of
+    the sequences at which they were recorded.
 
 ### §11 Processes, jobs and threads — Mechanism
 
