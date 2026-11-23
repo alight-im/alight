@@ -462,7 +462,7 @@ final class BenchEsp: EspMedia {
 
   /// A FAT32 volume of `megabytes` with `\EFI\TARWIN` and `others` files in
   /// the root, each one cluster long.
-  init(megabytes: Int, others: Int) {
+  init(megabytes: Int, others: Int, carriedImageMegabytes: Int = 0) {
     let total = megabytes << 11
     blocks = UInt64(total)
     bytes = .allocate(byteCount: total * 512, alignment: 4096)
@@ -522,6 +522,21 @@ final class BenchEsp: EspMedia {
       link(tarwin + 1 + i, 0x0fff_ffff)
       entry(start(2) + 32 * (i + 1), name, 0x20, tarwin + 1 + i, 1)
     }
+    // A carried train's system image: `\EFI\TARWIN\TRAIN\IMAGE-B.TDL`.
+    if carriedImageMegabytes > 0 {
+      let train = tarwin + 1 + others
+      let first = train + 1
+      let clusters = carriedImageMegabytes << 11
+      link(train, 0x0fff_ffff)
+      entry(start(tarwin) + 64, "TRAIN", 0x10, train, 0)
+      entry(start(train), ".", 0x10, train, 0)
+      entry(start(train) + 32, "..", 0x10, tarwin, 0)
+      entry(start(train) + 64, "IMAGE-B TDL", 0x20, first, carriedImageMegabytes << 20)
+      for i in 0..<clusters { link(first + i, i + 1 < clusters ? first + i + 1 : 0x0fff_ffff) }
+      for i in stride(from: start(first), to: start(first) + clusters * 512, by: 8) {
+        bytes.storeBytes(of: UInt64(i) &* 0x9e37_79b9_7f4a_7c15, toByteOffset: i, as: UInt64.self)
+      }
+    }
   }
   deinit { bytes.deallocate() }
   func read(_ block: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool {
@@ -563,6 +578,53 @@ for (megabytes, volume, others) in [(4, 64, 0), (64, 1024, 0), (64, 1024, 20_000
   }
   scratch.deallocate()
   image.deallocate()
+}
+
+// A train carried on a FAT volume (UP-036): reading it costs per byte read,
+// not per size of the file read so far or of the volume.
+for (megabytes, volume) in [(4, 64), (64, 1024)] {
+  let disk = BenchEsp(megabytes: volume, others: 0, carriedImageMegabytes: megabytes)
+  let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 8192, alignment: 4096)
+  let chunk = UnsafeMutableRawBufferPointer.allocate(byteCount: 1 << 16, alignment: 4096)
+  measure("carried train read \(megabytes) MiB, \(volume) MiB volume", units: megabytes, unit: "MiB") {
+    var source = EspTrainSource(volume: EspBootSets(media: disk, scratch: scratch)!, slot: .b)
+    var offset: UInt64 = 0
+    var sum: UInt64 = 0
+    while let count = source.read(.delta, at: offset, into: chunk), count > 0 {
+      sum &+= UInt64(chunk[count - 1])
+      offset += UInt64(count)
+    }
+    precondition(offset == UInt64(megabytes) << 20)
+    return sum
+  }
+  chunk.deallocate()
+  scratch.deallocate()
+}
+
+// A repair's comparison of a slot's volume with the image (UP-036): per
+// sector compared, at 1 MiB and 64 MiB of system image.
+for sectors in [256, 16_384] {
+  let disk = BenchDisk(blocks: sectors + 2)
+  let other = BenchDisk(blocks: 4)
+  let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+  var volumes = TrfsSlotVolumes(a: other, b: disk, scratch: scratch)!
+  let image = disk.bytes
+  measure("repair compare \(sectors) sectors", units: sectors, unit: "sector") {
+    image.withUnsafeBytes { raw in
+      var same: UInt64 = 0
+      for sector in 2..<(sectors + 2) {
+        if volumes.holds(
+          slot: .b, sector: UInt64(sector),
+          UnsafeRawBufferPointer(rebasing: raw[(sector * 4096)..<(sector * 4096 + 4096)]))
+        {
+          same += 1
+        }
+      }
+      precondition(same == UInt64(sectors))
+      return same
+    }
+  }
+  scratch.deallocate()
 }
 
 // The platform authority (UP-029): the manifest check is a fixed cost, and

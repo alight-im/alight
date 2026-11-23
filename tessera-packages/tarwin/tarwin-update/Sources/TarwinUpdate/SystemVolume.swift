@@ -205,6 +205,25 @@ extension TrfsSlotVolumes: SystemVolumeFormatter {
   }
 }
 
+extension TrfsSlotVolumes: SystemVolumeInspector {
+  public mutating func holds(slot: BootSlot, sector: UInt64, _ bytes: UnsafeRawBufferPointer)
+    -> Bool
+  {
+    let media = slot == .a ? a : b
+    guard bytes.count == systemSectorBytes, sector < media.blocks, media.read(sector, into: scratch)
+    else { return false }
+    var difference: UInt64 = 0
+    var at = 0
+    while at < systemSectorBytes {
+      difference |=
+        scratch.loadUnaligned(fromByteOffset: at, as: UInt64.self)
+        ^ bytes.loadUnaligned(fromByteOffset: at, as: UInt64.self)
+      at += 8
+    }
+    return difference == 0
+  }
+}
+
 /// The delta that takes a volume holding `base`'s snapshot to `target`'s.
 /// Nil unless both volumes are mountable and `target` extends `base`.
 public func systemDeltaExtent<B: SectorMedia, T: SectorMedia>(
