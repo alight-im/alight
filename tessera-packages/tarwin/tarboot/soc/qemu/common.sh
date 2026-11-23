@@ -89,6 +89,9 @@ grep -q 'relative relocations 1$' "$set/kernel.layout" || {
 # There is no system image in this test; the member is the root hash a real
 # set would carry for one, here the hash of the kernel image.
 "$openssl" dgst -sha256 -binary "$set/kernel" > "$set/system.trfs.root"
+# The platform's device-tree overlay (section 6.3): the test kernel requires
+# what it adds in the tree a raw payload hands it.
+python3 "$here/overlay.py" "$set/overlay.dtbo"
 }
 
 pack_set() { # name, slot (A, B or recovery), security version, [kernel image]
@@ -97,7 +100,7 @@ pack_set() { # name, slot (A, B or recovery), security version, [kernel image]
   "$pack" "$set/$1.TIR" kernel="${4:-$set/kernel}" boot.json="$set/boot.json" \
     tessera.init="$set/tessera.init" devicekit.manager="$set/devicekit.manager" \
     LibTessera="$set/LibTessera" system.trfs.root="$set/system.trfs.root" \
-    drivers/nvme="$set/nvme"
+    drivers/nvme="$set/nvme" dtoverlays/boot-test="$set/overlay.dtbo"
   rm -f "$set/$1.SIG"
   OPENSSL=$openssl "$fixture" sign-set "$identity" "$set/$1.TIR" "$set/$1.SIG" >&2
 }

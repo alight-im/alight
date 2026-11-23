@@ -9,7 +9,9 @@ import TarwinBoot
 /// whose base contains exactly the immutable archive bytes passed to the
 /// composition; `bootInformation` is the whole-page pinned extent that will
 /// hold one TBIB page followed by its serialized memory map. `deviceTree` is
-/// the exact supplied tree extent. The pinned inventory must cover those three
+/// the extent the kernel receives as the tree: a tree `openDeviceTree` wrote
+/// at its base, and behind it the room the boot set's overlays may grow it
+/// into (the block names the base; the tree's header gives its length). The pinned inventory must cover those three
 /// objects (the tree may be covered by its outward-rounded page extent) and
 /// every other firmware or tarboot allocation before placement begins.
 public struct SoCBootMemoryLayout {
@@ -98,6 +100,10 @@ public enum SoCKernelBootPreparation {
   /// target, profile, kind or entry-shape contract before measurement.
   case nativeImageRefused(BootSetMemberRole)
   case measurementFailed
+  /// A device-tree overlay of the measured boot set could not be merged into
+  /// the platform's tree (section 6.3). No image byte was written; the tree
+  /// in `layout.deviceTree` may be partly changed and is not handed over.
+  case deviceTreeOverlayRefused
   case kernelGeometryRefused
   /// Entropy, suitable physical memory, or the platform's exact writable view
   /// of the selected physical extent was unavailable after measurement.
@@ -242,7 +248,8 @@ private func validSoCBootLayout(
   trustedFeatures: UnsafeRawBufferPointer,
   processVScale: UInt8?,
   kernelAdmission: (UnsafeRawBufferPointer, ImageNotes) -> Bool,
-  afterAdmission: (ProtectedBootSetAdmission) -> Bool
+  afterAdmission: (ProtectedBootSetAdmission) -> Bool,
+  overlayScratch: UnsafeMutableRawBufferPointer
 ) -> SoCKernelBootPreparation {
   guard processorHoldMatches(machine: machine, hold: processorHold)
   else { return .processorHoldUnavailable }
@@ -252,6 +259,7 @@ private func validSoCBootLayout(
 
   var publishedInfo: BootInfo?
   var publishedMapCount: Int?
+  var overlayRefused = false
   let result = prepareMeasuredKernelBoot(
     platform: platform,
     selection: selection,
@@ -282,6 +290,25 @@ private func validSoCBootLayout(
         handoff.count == Int(layout.bootInformation.length),
         let handoffBase = handoff.baseAddress
       else { return false }
+
+      // Section 6.3: the boot set's device-tree overlays, in member order,
+      // merged into the tree the kernel receives. They are part of the
+      // archive just measured.
+      let overlays = measured.bootSet.inventory.deviceTreeOverlayCount
+      if overlays > 0 {
+        overlayRefused = true
+        guard layout.deviceTree.length <= UInt64(Int.max),
+          let tree = memoryForPhysical(layout.deviceTree.base, layout.deviceTree.length),
+          tree.count == Int(layout.deviceTree.length)
+        else { return false }
+        for index in 0..<overlays {
+          guard let member = measured.bootSet.inventory.deviceTreeOverlay(index),
+            let overlay = authenticatedBootMemberBytes(member, in: archive),
+            applyDeviceTreeOverlay(overlay, to: tree, scratch: overlayScratch) == nil
+          else { return false }
+        }
+        overlayRefused = false
+      }
 
       let kernel = SoCMemorySpan(base: reservation.physicalBase, length: geometry.bytes)
       let map = UnsafeMutableRawBufferPointer(
@@ -350,6 +377,7 @@ private func validSoCBootLayout(
       return nil
     })
 
+  if overlayRefused { return .deviceTreeOverlayRefused }
   switch result {
   case .prepared(let installed):
     guard let info = publishedInfo, let mapCount = publishedMapCount,
