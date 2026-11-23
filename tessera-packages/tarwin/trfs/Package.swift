@@ -12,11 +12,13 @@ let package = Package(
     .library(name: "TRFS", targets: ["TRFS"]),
     .library(name: "TRFSBlock", targets: ["TRFSBlock"]),
     .library(name: "TRFSCpuAes", targets: ["TRFSCpuAes"]),
+    .library(name: "TRFSKeys", targets: ["TRFSKeys"]),
   ],
   dependencies: [
     .package(path: "../tarwin-ipc"), .package(path: "../tarwin-mm"),
     .package(path: "../tarwin-device"), .package(path: "../tarwin-object"),
     .package(path: "../tarwin-syscall"), .package(path: "../tarwin-block"),
+    .package(path: "../tarwin-security"),
   ],
   targets: [
     .target(
@@ -50,6 +52,17 @@ let package = Package(
     .target(
       name: "TRFSCpuAes", dependencies: ["TRFS", "TRFSAesAsm"],
       swiftSettings: [.enableExperimentalFeature("Extern")]),
+    .target(
+      name: "TRFSKeys",
+      dependencies: [
+        "TRFS", "TRFSCpuAes", .product(name: "TarwinSecurity", package: "tarwin-security"),
+      ]),
+    .testTarget(
+      name: "TRFSKeysTests",
+      dependencies: [
+        "TRFSKeys", "TRFS", "TRFSCpuAes",
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
+      ], path: "tests/TRFSKeysTests"),
     .target(
       name: "TRFSBlock",
       dependencies: [

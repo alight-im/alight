@@ -2708,17 +2708,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     only in tests (`trfs/tests/TRFSTests/FilePager.swift:51`,
     `tarwin-mm/hosted/Integration/Tests/HostedPagerIntegrationTests/FilePagerTests.swift:81`).
     No source makes a file memory object over a mounted volume.
-  - **Gap, §20.3 ("kernel objects derived through the security service
-    (section 25.7)"):** `trfs` does not depend on `tarwin-security`
-    (`trfs/Package.swift:17`); a volume's key is a key object number
-    and the key bytes handed in by whoever mounts it
-    (`trfs/Sources/TRFS/Aes256Xts.swift:33`). The security package has
-    the other half: storage-pair key objects and
-    `KernelKeyring.withStoragePair`, which lends the two halves to "the
-    kernel's storage transform"
-    (`tarwin-security/Sources/TarwinSecurity/Keyring.swift:417`,
-    derivation `VolumeKeys.swift`). Its only caller is a test, so no
-    mounted volume takes its key from a key object. See §25.7.
+  - §20.3 ("kernel objects derived through the security service
+    (section 25.7)"), closed in the package (ST-057): `TrfsVolumeKey`
+    (`trfs/Sources/TRFSKeys/VolumeKey.swift`) builds the media binding
+    from a `FilesystemVolumeKey` and expands the cipher schedules inside
+    `KernelKeyring.withStoragePair`
+    (`tarwin-security/Sources/TarwinSecurity/Keyring.swift:417`), for the
+    identity the mount states and no other. Tests
+    `trfs/tests/TRFSKeysTests` (a volume keyed in one boot is mounted in
+    the next from the same root; another epoch, partition or root does
+    not mount it; no plaintext on the disk), `-no-allocations` on three
+    targets `trfs/tests/KeysProfile/check.sh`. **Gap:** no image composes
+    it; the callers are tests and the profile. See §25.7.
   - §20.4: the `Node` and `File` calls end at context protocols without a
     kernel conformer (§10, boundary protocols below).
 
