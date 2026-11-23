@@ -88,9 +88,31 @@ final class GuestRam: @unchecked Sendable {
   /// notification check needs.
   private let fence = Atomic<UInt64>(0)
 
+  /// One bit per 4 KiB page the VMM itself has written since the bits
+  /// were last taken; nil until an incremental snapshot needs them. The
+  /// hypervisor's dirty log has only the guest's own writes (§23.3). Kept
+  /// on the machine lane, where every device model writes.
+  private var written: [UInt64]?
+
   init(aperture: GuestAperture, base: UnsafeMutableRawPointer) {
     self.aperture = aperture
     self.base = base
+  }
+
+  /// Record that the VMM wrote `count` bytes at `guest`, which are RAM.
+  private func wrote(_ guest: UInt64, _ count: UInt64) {
+    guard written != nil, count != 0 else { return }
+    let first = (guest - aperture.base) >> 12
+    let last = (guest - aperture.base + count - 1) >> 12
+    for page in first...last { written![Int(page >> 6)] |= 1 << (page & 63) }
+  }
+
+  /// The pages the VMM wrote since the last call, which then start anew;
+  /// nil on the first call, which starts the tracking.
+  func takeWritten() -> [UInt64]? {
+    let words = Int((aperture.length >> 12) + 63) / 64
+    defer { written = [UInt64](repeating: 0, count: words) }
+    return written
   }
 
   /// The host address of `count` guest bytes, nil unless all are RAM.
@@ -106,10 +128,14 @@ final class GuestRam: @unchecked Sendable {
     pointer(guest, 2)?.loadUnaligned(as: UInt16.self) ?? 0
   }
   func store16(_ guest: UInt64, _ value: UInt16) {
-    pointer(guest, 2)?.storeBytes(of: value, as: UInt16.self)
+    guard let target = pointer(guest, 2) else { return }
+    target.storeBytes(of: value, as: UInt16.self)
+    wrote(guest, 2)
   }
   func store32(_ guest: UInt64, _ value: UInt32) {
-    pointer(guest, 4)?.storeBytes(of: value, as: UInt32.self)
+    guard let target = pointer(guest, 4) else { return }
+    target.storeBytes(of: value, as: UInt32.self)
+    wrote(guest, 4)
   }
   func read(_ guest: UInt64, count: Int) -> [UInt8] {
     guard count > 0, let source = pointer(guest, UInt64(count)) else { return [] }
@@ -120,7 +146,13 @@ final class GuestRam: @unchecked Sendable {
     bytes.withUnsafeBytes { source in
       if let from = source.baseAddress { target.copyMemory(from: from, byteCount: source.count) }
     }
+    wrote(guest, UInt64(bytes.count))
     return true
+  }
+  func store8(_ guest: UInt64, _ value: UInt8) {
+    guard let target = pointer(guest, 1) else { return }
+    target.storeBytes(of: value, as: UInt8.self)
+    wrote(guest, 1)
   }
   func fullFence() { fence.add(1, ordering: .sequentiallyConsistent) }
 }
@@ -156,7 +188,7 @@ class DeviceHost: PinnedQueueMemory {
     memory.pointer(address, 1)?.load(as: UInt8.self) ?? 0
   }
   func writeByte(_ address: UInt64, _ value: UInt8) {
-    memory.pointer(address, 1)?.storeBytes(of: value, as: UInt8.self)
+    memory.store8(address, value)
   }
   func inject(message: UInt64, data: UInt32) -> Bool { deliver(message, data) }
   /// The machine has no interrupt lines (§23.4: the local APIC only).

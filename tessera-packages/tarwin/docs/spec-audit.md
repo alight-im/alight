@@ -4197,6 +4197,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   restore command; the volume is a host directory, not TRFS (no volume
   over `trfs` or over LibTessera's `File.clone` exists), and there is
   none for the macOS host.
+  Narrowed again (VM-046): `TVMMLinux/HostMachine.swift` constructs the
+  store for the KVM-hosted machine, both ways
+  (`HostMachineControl.snapshot`, `HostMachineRestore`), over
+  `TvmmNativeMachine.withStoppedCpus` (`TVMM/NativeMachine.swift`), the
+  vCPU record of `TvmmNativeCpu.stoppedState` (`NativeHypervisor.swift`,
+  x64, HV-028's sets) and the function records of
+  `TVMM/StoppedState.swift`; `tvmm run --snapshots <dir> [--restore <id>]`
+  (`TVMMLinux/Run.swift`) reaches it. Linux guests under load are
+  restored from full and incremental snapshots
+  (`tests/TVMMTests/LinuxSnapshot.swift`). **Gaps that stand:** only the
+  console and block models give a record, so a machine with any other
+  device cannot be snapshotted; aarch64 and rv64 vCPUs give none (no
+  register set carries their system state, see the section 23 gaps);
+  a machine's disks are not captured with it (the host backend's plain
+  files have no clone taken at the same instant); the volume is a host
+  directory, not TRFS; nothing uses the records for live migration yet,
+  though the stream they travel in is the migration stream.
   §24.4 "per-VM resource limits through its job": no source in `tvmm`
   creates a job or sets a limit. §24.3 virtio-input "multi-touch": the
   device model passes events through (`Input.swift:1`); multi-touch

@@ -340,4 +340,24 @@ private final class BlockBackend: VirtioPCIBackend {
   // No runtime-writable virtio-blk configuration field exists in this profile:
   // CONFIG_WCE is not offered, and every other published field is immutable.
   func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool { false }
+
+  func stoppedState() -> [UInt8]? {
+    encodeQueues((0..<queueCount).map { pumps[$0] }, master: master)
+  }
+  func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
+    guard let state = decodeQueues(bytes, count: queueCount, layouts: queues) else { return false }
+    // Which queues exist depends on what the driver negotiated.
+    transportStateDidChange()
+    for (queue, position) in state.queues.enumerated() {
+      guard let position else { continue }
+      guard pin(queue: queue, layout: queues[queue]) else {
+        _ = reset()
+        return false
+      }
+      pumps[queue]?.nextAvail = position.nextAvail
+      pumps[queue]?.nextUsed = position.nextUsed
+      pumps[queue]?.broken = position.broken
+    }
+    return setBusMaster(state.master)
+  }
 }
