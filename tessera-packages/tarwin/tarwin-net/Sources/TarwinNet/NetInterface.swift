@@ -1,9 +1,13 @@
-/// Interface object model (COMPOSITION.md step 1): one `NetInterface` per
-/// driver registration, plus driverless loopback. Serialized by the owner
-/// exactly like the ring queues it composes. Epoch discipline matches the
-/// existing mechanism convention: dependents (neighbor tables, reassemblers,
-/// listener bindings) key off `epoch` and are discarded by the owner on a
-/// restart, never by this object.
+/// Interface object model (COMPOSITION.md step 1): one
+/// `InterfaceRegistration` per driver registration, plus driverless
+/// loopback, and the addresses assigned to it in an `InterfaceAddressList`.
+/// Serialized by the owner exactly like the ring queues it composes. Epoch
+/// discipline matches the existing mechanism convention: dependents
+/// (neighbor tables, reassemblers, listener bindings) key off `epoch` and
+/// are discarded by the owner on a restart, never by this object.
+///
+/// Allocation-free (decisions NET-036, NET-049): a registration is an
+/// inline value, and the address list lives in words its owner supplies.
 
 /// Hardware offload declarations (DeviceKit.md §11.2): what the driver says
 /// the NIC does. Absent bits mean software fallback, never failure.
@@ -38,26 +42,36 @@ public enum LinkState: Equatable, Sendable { case down, up }
 /// nil means infinite. SLAAC lifetimes arrive from RouterDiscovery, static
 /// and DHCP assignments from the network service.
 public struct InterfaceAddress: Equatable, Sendable {
-  public let family: IpFamily
-  public let bytes: [UInt8]
+  public let address: NetAddress
   public let prefixLength: UInt8
   public let validUntil: UInt64?
   public let preferredUntil: UInt64?
+
+  /// Nil when the prefix is longer than the address or the address would
+  /// be preferred after it stops being valid.
   public init?(
-    family: IpFamily, bytes: [UInt8], prefixLength: UInt8,
-    validUntil: UInt64? = nil, preferredUntil: UInt64? = nil
+    address: NetAddress, prefixLength: UInt8, validUntil: UInt64? = nil,
+    preferredUntil: UInt64? = nil
   ) {
-    let width = family == .v4 ? 4 : 16
-    guard bytes.count == width, prefixLength <= width * 8 else { return nil }
+    guard Int(prefixLength) <= address.count * 8 else { return nil }
     if let v = validUntil, let p = preferredUntil, p > v { return nil }
-    self.family = family
-    self.bytes = bytes
+    self.address = address
     self.prefixLength = prefixLength
     self.validUntil = validUntil
     self.preferredUntil = preferredUntil
   }
-  public func valid(at now: UInt64) -> Bool { validUntil.map { now < $0 } ?? true }
-  public func preferred(at now: UInt64) -> Bool { preferredUntil.map { now < $0 } ?? true }
+
+  public var family: IpFamily { address.family }
+
+  public func valid(at now: UInt64) -> Bool {
+    guard let validUntil else { return true }
+    return now < validUntil
+  }
+
+  public func preferred(at now: UInt64) -> Bool {
+    guard let preferredUntil else { return true }
+    return now < preferredUntil
+  }
 }
 
 public struct InterfaceStats: Equatable, Sendable {
@@ -72,7 +86,7 @@ public struct InterfaceStats: Equatable, Sendable {
 }
 
 private func utf8Continuation(
-  _ bytes: [UInt8], _ index: Int, lower: UInt8 = 0x80, upper: UInt8 = 0xbf
+  _ bytes: PacketBytes, _ index: Int, lower: UInt8 = 0x80, upper: UInt8 = 0xbf
 ) -> Bool {
   guard index < bytes.count else { return false }
   let byte = bytes[index]
@@ -82,7 +96,7 @@ private func utf8Continuation(
 /// Strict UTF-8 validation for the string-shaped endpoint options. The
 /// syscall boundary cannot treat invalid bytes as a string, and lossy
 /// replacement would silently change interface identity.
-func validUtf8(_ bytes: [UInt8]) -> Bool {
+func validUtf8(_ bytes: PacketBytes) -> Bool {
   var i = 0
   while i < bytes.count {
     let first = bytes[i]
@@ -128,16 +142,86 @@ func validUtf8(_ bytes: [UInt8]) -> Bool {
   return true
 }
 
+/// The composition-assigned UTF-8 identity of an interface, which
+/// LibTessera's string-shaped BindToInterface option names. Held inline, so
+/// it has a fixed longest length; empty means unnamed.
+public struct InterfaceName: Equatable, Sendable {
+  /// Bytes 8k..<8k+8 of the name in word k, first byte most significant;
+  /// bytes past `count` are zero, so equal names are equal values.
+  private let word0: UInt64, word1: UInt64, word2: UInt64, word3: UInt64
+  public let count: Int
 
-public struct NetInterface: Equatable, Sendable {
+  /// The longest name, in bytes.
+  public static var limit: Int { 32 }
+
+  /// The unnamed interface.
+  public init() {
+    word0 = 0
+    word1 = 0
+    word2 = 0
+    word3 = 0
+    count = 0
+  }
+
+  /// Nil when `bytes` is longer than `limit` or is not UTF-8: lossy bytes
+  /// would silently change the identity.
+  public init?(_ bytes: PacketBytes) {
+    guard bytes.count <= Self.limit, validUtf8(bytes) else { return nil }
+    var words: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
+    var index = 0
+    while index < bytes.count {
+      let value = UInt64(bytes[index]) << (56 - 8 * UInt64(index & 7))
+      switch index >> 3 {
+      case 0: words.0 |= value
+      case 1: words.1 |= value
+      case 2: words.2 |= value
+      default: words.3 |= value
+      }
+      index += 1
+    }
+    word0 = words.0
+    word1 = words.1
+    word2 = words.2
+    word3 = words.3
+    count = bytes.count
+  }
+
+  public var isEmpty: Bool { count == 0 }
+
+  /// Byte `index` of the name.
+  public subscript(index: Int) -> UInt8 {
+    precondition(index >= 0 && index < count, "interface name index out of range")
+    let word: UInt64
+    switch index >> 3 {
+    case 0: word = word0
+    case 1: word = word1
+    case 2: word = word2
+    default: word = word3
+    }
+    return UInt8(truncatingIfNeeded: word >> (56 - 8 * UInt64(index & 7)))
+  }
+
+  /// True when `bytes` spells exactly this name.
+  public func equals(_ bytes: PacketBytes) -> Bool {
+    guard bytes.count == count else { return false }
+    var index = 0
+    while index < count {
+      if bytes[index] != self[index] { return false }
+      index += 1
+    }
+    return true
+  }
+}
+
+/// The facts of one interface: what its driver registered (or that it is
+/// the driverless loopback) and the state the owner keeps beside that.
+public struct InterfaceRegistration: Equatable, Sendable {
   public let index: UInt32
-  /// Composition-assigned UTF-8 interface identity used by LibTessera's
-  /// string-shaped BindToInterface option. Empty means unnamed; invalid
-  /// UTF-8 is rejected because lossy bytes would silently change identity.
-  public let name: [UInt8]
+  /// Empty means unnamed.
+  public let name: InterfaceName
   public let kind: InterfaceKind
-  /// Ethernet-format hardware address; empty on loopback.
-  public let hardwareAddress: [UInt8]
+  /// Ethernet-format hardware address; nil on loopback.
+  public let hardwareAddress: LinkAddress?
   /// Smallest and largest MTU the driver accepts. The path MTU the stack
   /// uses is the owner's policy inside this range.
   public let mtuRange: ClosedRange<UInt32>
@@ -150,37 +234,40 @@ public struct NetInterface: Equatable, Sendable {
   /// Bits per second; 0 means unknown or loopback (no meaningful speed).
   public private(set) var speed: UInt64
   public private(set) var stats = InterfaceStats()
-  public private(set) var addresses: [InterfaceAddress] = []
-  /// Owner-chosen bound on simultaneous addresses, enforced at assignment.
+  /// Owner-chosen bound on simultaneous addresses: the limit its
+  /// `InterfaceAddressList` is formatted with.
   public let addressLimit: Int
   /// The driver-programmed receive-side scaling key (Tarwin §21.4). A
   /// multi-queue interface reproduces hardware flow steering in software
   /// through exactly this key — input reclassification can never guess it.
   public let rssKey: RssKey?
-  /// The driver-programmed indirection table the hash's low bits index.
-  /// Required for non-power-of-two queue counts, optional otherwise —
-  /// nil means the masked hash is the queue number directly.
-  public let rssIndirection: [Int]?
+  /// Entries in the driver-programmed indirection table the hash's low
+  /// bits index, which the owner holds. Required for non-power-of-two
+  /// queue counts, optional otherwise — zero means the masked hash is the
+  /// queue number directly.
+  public let indirectionCount: Int
 
   public init?(
-    index: UInt32, name: [UInt8] = [], kind: InterfaceKind, hardwareAddress: [UInt8] = [],
-    mtuRange: ClosedRange<UInt32>, queueCount: UInt32,
-    offloads: InterfaceOffloads = [], link: LinkState = .down, speed: UInt64 = 0,
-    addressLimit: Int = 8, rssKey: RssKey? = nil, rssIndirection: [Int]? = nil
+    index: UInt32, name: InterfaceName = InterfaceName(), kind: InterfaceKind,
+    hardwareAddress: LinkAddress? = nil, mtuRange: ClosedRange<UInt32>, queueCount: UInt32,
+    offloads: InterfaceOffloads = InterfaceOffloads(rawValue: 0), link: LinkState = .down,
+    speed: UInt64 = 0, addressLimit: Int = 8, rssKey: RssKey? = nil, indirectionCount: Int = 0
   ) {
     switch kind {
     case .hardware:
-      guard hardwareAddress.count == 6, queueCount > 0 else { return nil }
+      guard hardwareAddress != nil, queueCount > 0 else { return nil }
     case .loopback:
       // Loopback has no hardware queues or device offload engine: steering
       // state would describe rings that do not exist, and an offload claim
       // would make software-validated loopback bytes depend on a device
       // contract that is not there.
-      guard hardwareAddress.isEmpty, queueCount == 0, rssKey == nil,
-        rssIndirection == nil, offloads.isEmpty
+      guard hardwareAddress == nil, queueCount == 0, rssKey == nil, indirectionCount == 0,
+        offloads.rawValue == 0
       else { return nil }
     }
-    guard mtuRange.lowerBound >= 68, addressLimit > 0, validUtf8(name) else { return nil }
+    guard mtuRange.lowerBound >= 68, addressLimit > 0,
+      addressLimit <= InterfaceAddressList.limitBound, indirectionCount >= 0
+    else { return nil }
     self.index = index
     self.name = name
     self.kind = kind
@@ -192,17 +279,23 @@ public struct NetInterface: Equatable, Sendable {
     self.speed = speed
     self.addressLimit = addressLimit
     self.rssKey = rssKey
-    self.rssIndirection = rssIndirection
+    self.indirectionCount = indirectionCount
   }
 
-  /// Input steering for this interface's registered shape, ready to hand
-  /// to the worker. nil when the shape cannot reproduce hardware steering —
-  /// a multi-queue registration without its key — and on loopback, whose
-  /// queueless path needs no staging at all.
-  public func rssIngress() -> RssIngress? {
-    guard kind == .hardware else { return nil }
-    return RssIngress(
-      key: rssKey, queueCount: Int(queueCount), indirection: rssIndirection)
+  /// Format `storage` as input staging for this interface's registered
+  /// shape, over the indirection table the driver programmed (nil when it
+  /// programmed none). Nil when `indirection` is not the table this
+  /// registration counts, when the shape cannot reproduce hardware
+  /// steering — a multi-queue registration without its key — and on
+  /// loopback, whose queueless path needs no staging at all.
+  public func rssLanes(
+    formatting storage: UnsafeMutableBufferPointer<UInt64>,
+    indirection: UnsafeBufferPointer<Int>? = nil, capacity: Int
+  ) -> RssLanes? {
+    guard kind == .hardware, (indirection?.count ?? 0) == indirectionCount else { return nil }
+    return RssLanes(
+      formatting: storage, key: rssKey, queueCount: Int(queueCount), indirection: indirection,
+      capacity: capacity)
   }
 
   /// Driver restart: the epoch invalidates every dependent object. Stats
@@ -221,31 +314,171 @@ public struct NetInterface: Equatable, Sendable {
     link = state
     self.speed = speed
   }
+}
 
-  /// Assign or refresh an address. Same bytes+family refreshes lifetimes;
-  /// expired entries are reclaimed lazily on mutation.
-  @discardableResult public mutating func assign(_ address: InterfaceAddress, at now: UInt64)
-    -> Bool
-  {
-    addresses.removeAll { !$0.valid(at: now) }
-    if let i = addresses.firstIndex(where: {
-      $0.family == address.family && $0.bytes == address.bytes
-    }) {
-      addresses[i] = address
+/// The addresses assigned to one interface, in assignment order, in words
+/// the owner supplies (`storageWords(limit:)`); copies of this value name
+/// the same storage. The list is dense: live addresses occupy the first
+/// `count` records and every word after them is zero, so two lists hold
+/// the same addresses exactly when their words are equal.
+///
+/// An interface holds a handful of addresses, never a number that grows
+/// with traffic, endpoints or other interfaces: `limitBound` caps the
+/// list, and each operation passes over at most that many records.
+///
+/// Storage layout, in 64-bit words: 0 addresses held, 1 limit, then five
+/// words per record: the address's high and low halves; family (bit 0, set
+/// for IPv6), whether a valid-until and a preferred-until deadline are
+/// given (bits 1 and 2) and the prefix length (bits 8...15); the two
+/// deadlines.
+public struct InterfaceAddressList {
+  private let words: UnsafeMutableBufferPointer<UInt64>
+
+  private static let header = 2
+  private static let recordWords = 5
+
+  /// The most addresses one interface can be given.
+  public static var limitBound: Int { 64 }
+
+  /// Words of storage for a list of at most `limit` addresses; nil when
+  /// `limit` is outside 1...limitBound.
+  public static func storageWords(limit: Int) -> Int? {
+    guard limit >= 1, limit <= limitBound else { return nil }
+    return header + limit * recordWords
+  }
+
+  /// Format `storage` as an empty list of at most `limit` addresses. Nil
+  /// when the limit is out of range or the storage is shorter than
+  /// `storageWords`.
+  public init?(formatting storage: UnsafeMutableBufferPointer<UInt64>, limit: Int) {
+    guard let needed = Self.storageWords(limit: limit), storage.count >= needed else {
+      return nil
+    }
+    words = storage
+    // Invariant: `needed <= storage.count`.
+    for i in 0..<needed { words[i] = 0 }
+    words[1] = UInt64(limit)
+  }
+
+  /// Use `storage` a list was formatted in. Nil when its header does not
+  /// describe a list that fits.
+  public init?(attaching storage: UnsafeMutableBufferPointer<UInt64>) {
+    guard storage.count >= Self.header, storage[1] >= 1,
+      storage[1] <= UInt64(Self.limitBound),
+      let needed = Self.storageWords(limit: Int(storage[1])), storage.count >= needed,
+      storage[0] <= storage[1]
+    else { return nil }
+    words = storage
+  }
+
+  public var count: Int { Int(words[0]) }
+  public var limit: Int { Int(words[1]) }
+  public var isEmpty: Bool { words[0] == 0 }
+
+  private func base(_ position: Int) -> Int { Self.header + position * Self.recordWords }
+
+  /// The address at `position` in assignment order.
+  public subscript(position: Int) -> InterfaceAddress {
+    precondition(position >= 0 && position < count, "interface address position out of range")
+    // Invariant: `position < count <= limit`, and the storage holds
+    // `limit` records.
+    let at = base(position)
+    let meta = words[at + 2]
+    let address =
+      meta & 1 == 1
+      ? NetAddress(v6High: words[at], low: words[at + 1])
+      : NetAddress(v4: UInt32(truncatingIfNeeded: words[at] >> 32))
+    // A record is written only from a checked `InterfaceAddress`, so the
+    // checks pass again; storage that says otherwise is not a list.
+    guard
+      let value = InterfaceAddress(
+        address: address, prefixLength: UInt8(truncatingIfNeeded: meta >> 8),
+        validUntil: meta & 2 == 2 ? words[at + 3] : nil,
+        preferredUntil: meta & 4 == 4 ? words[at + 4] : nil)
+    else { preconditionFailure("interface address record is not one this list wrote") }
+    return value
+  }
+
+  private func write(_ address: InterfaceAddress, at position: Int) {
+    let at = base(position)
+    words[at] = address.address.high
+    words[at + 1] = address.address.low
+    var meta: UInt64 = UInt64(address.prefixLength) << 8
+    if address.address.isV6 { meta |= 1 }
+    if address.validUntil != nil { meta |= 2 }
+    if address.preferredUntil != nil { meta |= 4 }
+    words[at + 2] = meta
+    words[at + 3] = address.validUntil ?? 0
+    words[at + 4] = address.preferredUntil ?? 0
+  }
+
+  /// Keep the records `keep` accepts, in order, and zero what they leave.
+  private func retain(_ keep: (InterfaceAddress) -> Bool) {
+    let held = count
+    var kept = 0
+    var position = 0
+    while position < held {
+      let address = self[position]
+      if keep(address) {
+        if kept != position { write(address, at: kept) }
+        kept += 1
+      }
+      position += 1
+    }
+    var at = base(kept)
+    let end = base(held)
+    while at < end {
+      words[at] = 0
+      at += 1
+    }
+    words[0] = UInt64(kept)
+  }
+
+  /// The position of `address`, whatever its prefix and lifetimes.
+  public func position(of address: NetAddress) -> Int? {
+    var position = 0
+    while position < count {
+      if self[position].address == address { return position }
+      position += 1
+    }
+    return nil
+  }
+
+  /// Assign or refresh an address. The same address refreshes its prefix
+  /// and lifetimes in place; expired entries are reclaimed first. False
+  /// when the list is full.
+  @discardableResult public func assign(_ address: InterfaceAddress, at now: UInt64) -> Bool {
+    retain { $0.valid(at: now) }
+    if let position = position(of: address.address) {
+      write(address, at: position)
       return true
     }
-    guard addresses.count < addressLimit else { return false }
-    addresses.append(address)
+    guard count < limit else { return false }
+    write(address, at: count)
+    words[0] += 1
     return true
   }
 
-  public mutating func unassign(family: IpFamily, bytes: [UInt8]) {
-    addresses.removeAll { $0.family == family && $0.bytes == bytes }
+  public func unassign(_ address: NetAddress) {
+    retain { $0.address != address }
+  }
+
+  /// Empty the list.
+  public func removeAll() {
+    retain { _ in false }
   }
 
   /// The first valid, preferred address of a family — source selection's
-    /// simplest correct answer before policy exists.
-  public func sourceAddress(family: IpFamily, at now: UInt64) -> [UInt8]? {
-    addresses.first { $0.family == family && $0.valid(at: now) && $0.preferred(at: now) }?.bytes
+  /// simplest correct answer before policy exists.
+  public func sourceAddress(family: IpFamily, at now: UInt64) -> NetAddress? {
+    var position = 0
+    while position < count {
+      let address = self[position]
+      if address.family == family, address.valid(at: now), address.preferred(at: now) {
+        return address.address
+      }
+      position += 1
+    }
+    return nil
   }
 }

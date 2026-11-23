@@ -1552,3 +1552,141 @@ extension MpJoinResponder {
     mpOption(body) { verifiesAck(option: $0) }
   }
 }
+
+// MARK: - Interfaces (array forms of NetInterface.swift)
+
+func validUtf8(_ bytes: [UInt8]) -> Bool { bytes.withPacketBytes { validUtf8($0) } }
+
+extension InterfaceName {
+  /// Nil when `bytes` is longer than `limit` or is not UTF-8.
+  public init?(_ bytes: [UInt8]) {
+    guard let name = bytes.withPacketBytes({ InterfaceName($0) }) else { return nil }
+    self = name
+  }
+
+  public var bytes: [UInt8] { (0..<count).map { self[$0] } }
+}
+
+extension InterfaceAddress {
+  public init?(
+    family: IpFamily, bytes: [UInt8], prefixLength: UInt8,
+    validUntil: UInt64? = nil, preferredUntil: UInt64? = nil
+  ) {
+    guard let address = NetAddress(bytes), address.family == family else { return nil }
+    self.init(
+      address: address, prefixLength: prefixLength, validUntil: validUntil,
+      preferredUntil: preferredUntil)
+  }
+
+  public var bytes: [UInt8] { address.bytes }
+}
+
+/// An `InterfaceRegistration` owning its address list and indirection
+/// table, over array names and addresses.
+public struct NetInterface: Equatable, Sendable {
+  public private(set) var registration: InterfaceRegistration
+  /// The `InterfaceAddressList`. It is dense, so equal words are equal
+  /// lists.
+  private var addressWords: [UInt64]
+  /// The driver-programmed indirection table the hash's low bits index.
+  /// Required for non-power-of-two queue counts, optional otherwise —
+  /// nil means the masked hash is the queue number directly.
+  public let rssIndirection: [Int]?
+
+  public var index: UInt32 { registration.index }
+  public var name: [UInt8] { registration.name.bytes }
+  public var kind: InterfaceKind { registration.kind }
+  /// Ethernet-format hardware address; empty on loopback.
+  public var hardwareAddress: [UInt8] { registration.hardwareAddress?.bytes ?? [] }
+  public var mtuRange: ClosedRange<UInt32> { registration.mtuRange }
+  public var queueCount: UInt32 { registration.queueCount }
+  public var offloads: InterfaceOffloads { registration.offloads }
+  public var epoch: UInt64 { registration.epoch }
+  public var link: LinkState { registration.link }
+  public var speed: UInt64 { registration.speed }
+  public var stats: InterfaceStats { registration.stats }
+  public var addressLimit: Int { registration.addressLimit }
+  public var rssKey: RssKey? { registration.rssKey }
+
+  public init?(
+    index: UInt32, name: [UInt8] = [], kind: InterfaceKind, hardwareAddress: [UInt8] = [],
+    mtuRange: ClosedRange<UInt32>, queueCount: UInt32,
+    offloads: InterfaceOffloads = [], link: LinkState = .down, speed: UInt64 = 0,
+    addressLimit: Int = 8, rssKey: RssKey? = nil, rssIndirection: [Int]? = nil
+  ) {
+    var station: LinkAddress?
+    if !hardwareAddress.isEmpty {
+      guard hardwareAddress.count == 6, let address = LinkAddress(hardwareAddress) else {
+        return nil
+      }
+      station = address
+    }
+    // A table on loopback describes rings that do not exist, even an
+    // empty one.
+    if kind == .loopback, rssIndirection != nil { return nil }
+    guard let name = InterfaceName(name),
+      let registration = InterfaceRegistration(
+        index: index, name: name, kind: kind, hardwareAddress: station, mtuRange: mtuRange,
+        queueCount: queueCount, offloads: offloads, link: link, speed: speed,
+        addressLimit: addressLimit, rssKey: rssKey,
+        indirectionCount: rssIndirection?.count ?? 0),
+      let needed = InterfaceAddressList.storageWords(limit: addressLimit)
+    else { return nil }
+    self.registration = registration
+    self.rssIndirection = rssIndirection
+    addressWords = [UInt64](repeating: 0, count: needed)
+    addressWords.withUnsafeMutableBufferPointer {
+      _ = InterfaceAddressList(formatting: $0, limit: addressLimit)!
+    }
+  }
+
+  private func withAddresses<R>(_ body: (InterfaceAddressList) -> R) -> R {
+    var words = addressWords
+    return words.withUnsafeMutableBufferPointer { body(InterfaceAddressList(attaching: $0)!) }
+  }
+
+  private mutating func changeAddresses<R>(_ body: (InterfaceAddressList) -> R) -> R {
+    addressWords.withUnsafeMutableBufferPointer { body(InterfaceAddressList(attaching: $0)!) }
+  }
+
+  public var addresses: [InterfaceAddress] {
+    withAddresses { list in (0..<list.count).map { list[$0] } }
+  }
+
+  /// Input steering for this interface's registered shape, ready to hand
+  /// to the worker. nil when the shape cannot reproduce hardware steering —
+  /// a multi-queue registration without its key — and on loopback, whose
+  /// queueless path needs no staging at all.
+  public func rssIngress() -> RssIngress? {
+    guard kind == .hardware else { return nil }
+    return RssIngress(
+      key: rssKey, queueCount: Int(queueCount), indirection: rssIndirection)
+  }
+
+  public mutating func restart() { registration.restart() }
+  public mutating func transmitted(bytes: UInt64) { registration.transmitted(bytes: bytes) }
+  public mutating func received(bytes: UInt64) { registration.received(bytes: bytes) }
+  public mutating func txError() { registration.txError() }
+  public mutating func rxError() { registration.rxError() }
+  public mutating func setLink(_ state: LinkState, speed: UInt64) {
+    registration.setLink(state, speed: speed)
+  }
+
+  /// Assign or refresh an address. Same bytes+family refreshes lifetimes;
+  /// expired entries are reclaimed lazily on mutation.
+  @discardableResult public mutating func assign(_ address: InterfaceAddress, at now: UInt64)
+    -> Bool
+  {
+    changeAddresses { $0.assign(address, at: now) }
+  }
+
+  public mutating func unassign(family: IpFamily, bytes: [UInt8]) {
+    guard let address = NetAddress(bytes), address.family == family else { return }
+    changeAddresses { $0.unassign(address) }
+  }
+
+  /// The first valid, preferred address of a family.
+  public func sourceAddress(family: IpFamily, at now: UInt64) -> [UInt8]? {
+    withAddresses { $0.sourceAddress(family: family, at: now) }?.bytes
+  }
+}
