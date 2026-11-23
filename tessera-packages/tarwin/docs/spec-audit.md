@@ -3825,14 +3825,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   on encoded trees. Gap: nothing decodes ACPI `_LPI`, `_CST` or thermal
   objects into those values (closed at 2732, last entry of this
   section), no kernel composition calls the devicetree
-  decoders with the boot tree, and the x64 and rv64 ports enter no state
-  other than the architectural wait (SBI `hart_suspend` and MWAIT entry
-  with context save and restore are not written). aarch64 has the entry:
+  decoders with the boot tree, and the x64 port enters no state
+  other than the architectural wait (MWAIT entry is not written).
+  aarch64 has the entry:
   PSCI `CPU_SUSPEND` with context save and restore,
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/PSCISuspend.swift`
   (`ArmPSCIClient.enterIdle`; AA-056;
-  `tests/FirmwareIdleProbe/run.sh`). Gap: no idle loop calls it; the
-  linked kernel still idles in `wfi`.
+  `tests/FirmwareIdleProbe/run.sh`). rv64 has it too: SBI HSM
+  `hart_suspend` with context save and restore,
+  `tarwin-arch-rv64/Sources/TarwinArchRv64/HartSuspend.swift`
+  (`enterRvFirmwareIdle`; AR-061; `tests/FirmwareIdleProbe/run.sh`,
+  which needs QEMU 9.2 or later). Gap: no idle loop calls either; the
+  linked kernels still idle in `wfi`.
   The hosted machine does enter states: `installIdleStates`,
   `enterIdleState` and `enterSelectedIdleState` in
   `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/IdleStates.swift`

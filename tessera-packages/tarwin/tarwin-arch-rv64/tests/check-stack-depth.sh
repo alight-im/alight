@@ -131,4 +131,14 @@ grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
 llvm-nm "$out/live-translation-probe.elf" | grep -E ' T probe_boot$' >/dev/null
 llvm-nm "$out/live-translation-probe.elf" | grep -F 'TarwinArchRv64' >/dev/null
 
+# The firmware-idle probe links the suspend path: the call that may lose the
+# hart, the resume entry and its continuation on the caller's stack.
+sh "$here/FirmwareIdleProbe/build.sh" "$out"
+cat "$root/Sources/TarwinArchRv64Asm/stack-depth.annotations" >"$out/idle.annotations"
+cat "$here/FirmwareIdleProbe/stack-depth.annotations" >>"$out/idle.annotations"
+"$tool" "$out/firmware-idle-probe.elf" --annotations "$out/idle.annotations" | tee "$out/log"
+grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
+llvm-nm "$out/firmware-idle-probe.elf" | grep -E ' T tarwin_rv64_hart_suspend$' >/dev/null
+llvm-nm "$out/firmware-idle-probe.elf" | grep -E ' T tarwin_rv64_suspend_resume_entry$' >/dev/null
+
 echo "rv64 stack depth: exact fixture depth, 80% boundary and every refusal passed"

@@ -67,6 +67,9 @@ for symbol in \
   tarwin_sbi_hsm_status \
   tarwin_sbi_hsm_start \
   tarwin_sbi_hsm_stop \
+  tarwin_rv64_hart_suspend \
+  tarwin_rv64_suspend_resume_entry \
+  tarwin_rv64_suspend_resume_entry_address \
   tarwin_imsic_read \
   tarwin_imsic_write \
   tarwin_imsic_claim \
@@ -209,12 +212,20 @@ test "$(grep -c 'vmv[.]v[.]i v24, 0' "$root/Sources/TarwinArchRv64Asm/Entry.S")"
 # Kernel entry and both trap-return paths explicitly enable supervisor FS/VS
 # before eager state access; user enablement remains the frame's sstatus.
 test "$(grep -c 'li t5, 0x6600' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
-# Boot-hart and secondary-hart entries both turn control-flow integrity on
-# (the firmware request for supervisor mode, senvcfg LPE|SSE for user mode)
-# before any kernel code runs on the hart, per Tarwin §6.7: the one sequence
-# is expanded in each. tests/ControlFlowProbe executes it.
-test "$(grep -cx '    TARWIN_RV64_ENABLE_SUPERVISOR_CFI' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 2
-test "$(grep -Ec 'csrs[[:space:]]+senvcfg' "$out/disassembly")" -ge 3
+# The boot-hart entry, the secondary-hart entry and the entry of a hart that
+# firmware restarts after a non-retentive idle state all turn control-flow
+# integrity on (the firmware request for supervisor mode, senvcfg LPE|SSE
+# for user mode) before any kernel code runs on the hart, per Tarwin §6.7:
+# the one sequence is expanded in each. tests/ControlFlowProbe executes it,
+# and tests/FirmwareIdleProbe the resume entry's.
+test "$(grep -cx '    TARWIN_RV64_ENABLE_SUPERVISOR_CFI' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 3
+test "$(grep -Ec 'csrs[[:space:]]+senvcfg' "$out/disassembly")" -ge 4
+# The suspend path pushes the return address it keeps and checks it on both
+# ways back: when firmware returns and when the hart is restarted.
+suspend=$(sed -n '/<tarwin_rv64_hart_suspend>:/,/<tarwin_imsic_read>:/p' "$out/disassembly")
+# (`sspush ra` is ce104073 and `sspopchk ra` cdc0c073, by encoding or name.)
+test "$(printf '%s\n' "$suspend" | grep -Ec 'ce104073|sspush')" -eq 1
+test "$(printf '%s\n' "$suspend" | grep -Ec 'cdc0c073|sspopchk')" -eq 2
 # The secondary-hart veneer validates its boot block before the translation
 # switch, fences exactly once after the satp write, and transfers control with
 # one register jump whose target is the kernel-virtual bootstrap entry.

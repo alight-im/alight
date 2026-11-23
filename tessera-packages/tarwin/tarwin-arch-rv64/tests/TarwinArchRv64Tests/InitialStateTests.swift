@@ -40,6 +40,10 @@ private func rvInitialTestTranslation() -> RvUserTranslation? {
   #expect(leaf & 4 != 0)  // W=1: shadow-stack memory
   #expect(leaf & 8 == 0)  // X=0
   #expect(leaf & 16 == 0) // supervisor only
+  // Published complete like every kernel leaf: a push never depends on the
+  // hart updating accessed and dirty.
+  #expect(leaf & 64 != 0)
+  #expect(leaf & 128 != 0)
   #expect((leaf >> 61) & 3 == 0)  // PBMT=PMA
   #expect(rvSupervisorShadowStackPage(0x300001) == 0)
   #expect(rvSupervisorShadowStackPage(0) == 0)
