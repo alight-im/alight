@@ -2071,9 +2071,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `drivers/i2c-hid/Sources/I2CHID/Driver.swift` (`I2CHIDDriver`, decisions
   PD-036 to PD-038): it connects to its provider's `I2C` family, registers
   `Input` on its own node, and sleeps and wakes the device
-  (`tests/I2CHIDTests`, against the `I2CHIDSimulation` model). Gap: no I2C
-  controller driver exists to provide the family, and `I2CHIDEnvironment`
-  has no conformer outside the tests. What that environment needs from
+  (`tests/I2CHIDTests`, against the `I2CHIDSimulation` model). The family is
+  provided by `drivers/i2c-designware/Sources/DesignWareI2C/Driver.swift`
+  (`DesignWareI2CDriver`, decisions PD-040 to PD-042), the DesignWare
+  controller's driver, which registers an `I2CController` on the
+  controller's node (`tests/DesignWareI2CTests`, against the
+  `DesignWareI2CSimulation` register model, including the HID class driver
+  through the controller). Gap: no other I2C controller has a driver,
+  nothing has run against hardware or an emulator's model of the
+  controller, nothing builds the `I2CScopedDevice` a device driver's
+  `connect` should get, and `I2CHIDEnvironment` and
+  `DesignWareI2CEnvironment` have no conformer outside the tests. What that environment needs from
   firmware the platform package describes (decision PD-039): the device's
   controller, address and speed, its GPIO interrupt, and the HID
   descriptor's register (`tests/PlatformDevicesTests/I2CDescriptionTests.swift`).
