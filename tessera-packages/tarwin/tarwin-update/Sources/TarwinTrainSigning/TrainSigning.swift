@@ -109,6 +109,9 @@ public enum TrainManifestSigning: Equatable {
   case malformedManifest
   /// The change log does not record the manifest's train as §33.6 requires.
   case changeLog(ChangeLogFinding)
+  /// The trains the manifest lists are not the trains the change log
+  /// records ending at the manifest's train (§33.4).
+  case trainWindow
   case signingFailed
 
   /// The signature, when there is one.
@@ -220,12 +223,19 @@ public struct TrainSigningIdentity: Sendable {
   /// Tarwin §33.6: a train is signed only with a change log that records it,
   /// so `changes` (the bytes of `TARWIN-CHANGES.md`) must conform and hold
   /// the entry of the train the manifest names (UP-038).
+  ///
+  /// §33.4: the trains the manifest lists before its own are the ones the
+  /// same log records, so the window a device learns from a train is the
+  /// window that train's kernel was built with (UP-039).
   public func sign(manifest: [UInt8], changes: [UInt8]) -> TrainManifestSigning {
-    guard let train = manifest.withUnsafeBytes({ TrainManifest(decoding: $0)?.train }) else {
+    guard let decoded = manifest.withUnsafeBytes({ TrainManifest(decoding: $0) }) else {
       return .malformedManifest
     }
+    let train = decoded.train
     let finding = changes.withUnsafeBytes { checkChangeLog($0, required: train) }
     guard case .conforming = finding else { return .changeLog(finding) }
+    guard changes.withUnsafeBytes({ changeLogTrainWindow($0, endingAt: train) }) == decoded.window
+    else { return .trainWindow }
     var message = [UInt8](repeating: 0, count: trainManifestSigningTranscriptBytes)
     let written = manifest.withUnsafeBytes { manifest in
       message.withUnsafeMutableBytes {

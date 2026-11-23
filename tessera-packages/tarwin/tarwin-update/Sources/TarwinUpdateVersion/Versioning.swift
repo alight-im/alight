@@ -1,13 +1,14 @@
 import TarwinBoot
+import TarwinUpdateDigest
 
 // Tarwin §33: the train version, the windows derived from it and the
 // admission checks that keep a train's private interfaces private.
 
-func packedTrain(_ train: TarwinTrainVersion) -> UInt32 {
+package func packedTrain(_ train: TarwinTrainVersion) -> UInt32 {
   UInt32(train.year) << 16 | UInt32(train.month) << 8 | UInt32(train.week)
 }
 
-func unpackedTrain(_ packed: UInt32) -> TarwinTrainVersion? {
+package func unpackedTrain(_ packed: UInt32) -> TarwinTrainVersion? {
   TarwinTrainVersion(
     year: UInt8(truncatingIfNeeded: packed >> 16), month: UInt8(truncatingIfNeeded: packed >> 8),
     week: UInt8(truncatingIfNeeded: packed))
@@ -104,7 +105,7 @@ public struct TrainWindow: Sendable {
     count = 1
   }
 
-  init?(packed: InlineArray<52, UInt32>, count: Int) {
+  package init?(packed: InlineArray<52, UInt32>, count: Int) {
     guard count >= 1, count <= TrainWindow.capacity else { return nil }
     for i in 0..<TrainWindow.capacity {
       if i < count {
@@ -143,6 +144,19 @@ public struct TrainWindow: Sendable {
     return false
   }
 
+  /// The window as the list TarwinBoot's `bootTrainAccepted` and
+  /// `validBootTrainWindow` take: the trains in ascending order, ending at T.
+  public func withHistory<R>(_ body: (UnsafeBufferPointer<TarwinTrainVersion>) -> R) -> R {
+    var history = InlineArray<52, TarwinTrainVersion>(repeating: current)
+    for i in 0..<count { history[i] = self[i] }
+    let count = count
+    return withUnsafePointer(to: &history) {
+      $0.withMemoryRebound(to: TarwinTrainVersion.self, capacity: TrainWindow.capacity) {
+        body(UnsafeBufferPointer(start: $0, count: count))
+      }
+    }
+  }
+
   /// The window of the train that follows T: the oldest train leaves once 52
   /// are held. `next` must be newer than T.
   public func advanced(to next: TarwinTrainVersion) -> TrainWindow? {
@@ -156,6 +170,15 @@ public struct TrainWindow: Sendable {
       result.count = count + 1
     }
     return result
+  }
+}
+
+extension TrainWindow: Equatable {
+  /// The same trains.
+  public static func == (lhs: TrainWindow, rhs: TrainWindow) -> Bool {
+    guard lhs.count == rhs.count else { return false }
+    for i in 0..<lhs.count where lhs.trains[i] != rhs.trains[i] { return false }
+    return true
   }
 }
 
