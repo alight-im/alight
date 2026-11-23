@@ -90,6 +90,8 @@ SECTIONS {
   . += $page;
   probe_spare = .;
   . += $page;
+  probe_shadow_stack = .;
+  . += $page;
   probe_image_end = .;
   /DISCARD/ : { *(.swift_modhash) *(.comment) *(.eh_frame*) }
 }
@@ -109,9 +111,24 @@ LAYOUT
       status=$?
       expected=0 ;;
     rv64)
-      timeout 300s qemu-system-riscv64 -machine virt -cpu rv64 -accel tcg -smp 1 -m 128M \
-        -nodefaults -nographic -serial stdio -monitor none -kernel "$work/probe.elf" \
-        >"$log" 2>&1
+      # Landing pads and shadow stacks, when this QEMU models them; the
+      # guest reports the cases as not run when it does not.
+      firmware=
+      cpu=rv64,zicfilp=on,zicfiss=on,zimop=on,zcmop=on
+      timeout 2s qemu-system-riscv64 -machine virt -cpu "$cpu" -accel tcg -S \
+        -nodefaults -display none -serial none -monitor none >/dev/null 2>&1
+      if [ $? -eq 124 ]; then
+        # QEMU's own firmware may predate the SBI calls that arm them.
+        $assemble -c "$here/Firmware-rv64.S" -o "$work/Firmware.o"
+        ld.lld -e _firmware -Ttext=0x80000000 --defsym=probe_entry=$base \
+          "$work/Firmware.o" -o "$work/firmware.elf"
+        firmware="-bios $work/firmware.elf"
+      else
+        cpu=rv64
+      fi
+      timeout 300s qemu-system-riscv64 -machine virt -cpu "$cpu" -accel tcg -smp 1 -m 128M \
+        -nodefaults -nographic -serial stdio -monitor none $firmware \
+        -kernel "$work/probe.elf" >"$log" 2>&1
       status=$?
       expected=0 ;;
     x64)

@@ -7,6 +7,14 @@
  * make, and recovery from the trap each one must raise.  The SBI console
  * and reset calls are the harness's reporting path, not kernel
  * functionality.
+ *
+ * Landing pads (Zicfilp) and the shadow stack (Zicfiss) in S-mode are
+ * switched by M-mode's menvcfg, which the firmware changes for a supervisor
+ * through the SBI firmware-features extension.  The harness asks for each
+ * at start; a firmware or CPU without them answers with an error and the
+ * cases that need them are reported as not run.  The Swift code of the
+ * probe is not compiled with landing pads, so each control is armed around
+ * the routine that exercises it and disarmed before control returns.
  */
 
 /* probe_state fields */
@@ -17,6 +25,37 @@
 .set VALUE, 32
 .set GADGET, 40
 .set GUARD, 48
+.set FEATURES, 56               /* bit 0 landing pads, bit 1 shadow stack */
+.set ARMED, 64
+
+.set FWFT, 0x46574654           /* SBI firmware features; function 0 is set */
+.set FWFT_LANDING_PAD, 1
+.set FWFT_SHADOW_STACK, 2
+.set CSR_SSP, 0x011
+
+/* a0 = SBI error from setting firmware feature `feature` to `value`.
+ * Changes a0-a2, a6 and a7 only. */
+.macro firmware_feature feature, value
+    li a7, FWFT
+    li a6, 0
+    li a0, \feature
+    li a1, \value
+    li a2, 0
+    ecall
+.endm
+
+/* sspush ra / sspopchk ra, by encoding: the assembler is not told about
+ * Zicfiss, and these are executed only when the shadow stack is armed. */
+.macro shadow_push_ra
+    .4byte 0xce104073
+.endm
+.macro shadow_pop_check_ra
+    .4byte 0xcdc0c073
+.endm
+/* lpad 0 (auipc x0, 0): a landing pad any indirect branch may target. */
+.macro landing_pad
+    .4byte 0x00000017
+.endm
 
 .section .text.boot,"ax",@progbits
 .balign 4
@@ -31,6 +70,21 @@ _start:
     csrc sstatus, t0
     la sp, probe_stack_top
     mv fp, zero
+    /* A control counts as available when the firmware both grants it and
+     * takes it back. */
+    li s1, 0
+    firmware_feature FWFT_LANDING_PAD, 1
+    bnez a0, 2f
+    firmware_feature FWFT_LANDING_PAD, 0
+    bnez a0, 2f
+    ori s1, s1, 1
+2:  firmware_feature FWFT_SHADOW_STACK, 1
+    bnez a0, 3f
+    firmware_feature FWFT_SHADOW_STACK, 0
+    bnez a0, 3f
+    ori s1, s1, 2
+3:  la t0, probe_state
+    sd s1, FEATURES(t0)
     call probe_main
     bnez a0, 1f
     la a0, pass_message
@@ -70,10 +124,48 @@ probe_symbol:
     ld a0, 0(t0)
     ret
 
-/* uint64_t probe_feature(index): this harness detects none. */
+/* uint64_t probe_feature(index): 0 landing pads, 1 shadow stack; nonzero
+ * when the firmware arms the control for S-mode. */
 .globl probe_feature
 probe_feature:
-    li a0, 0
+    la t0, probe_state
+    ld t0, FEATURES(t0)
+    srl a0, t0, a0
+    andi a0, a0, 1
+    ret
+
+/* Arm landing pads for the code that follows.  Changes t0-t2 and a0-a7. */
+arm_landing_pads:
+    mv t2, ra
+    la t0, probe_state
+    li t1, 1
+    sd t1, ARMED(t0)
+    firmware_feature FWFT_LANDING_PAD, 1
+    mv ra, t2
+    ret
+
+/* Arm the shadow stack, empty, for the code that follows. */
+arm_shadow_stack:
+    mv t2, ra
+    la t0, probe_state
+    li t1, 1
+    sd t1, ARMED(t0)
+    firmware_feature FWFT_SHADOW_STACK, 1
+    la t0, probe_shadow_stack
+    li t1, 4096
+    add t0, t0, t1
+    csrw CSR_SSP, t0
+    mv ra, t2
+    ret
+
+/* Disarm both controls. */
+disarm:
+    mv t2, ra
+    firmware_feature FWFT_LANDING_PAD, 0
+    firmware_feature FWFT_SHADOW_STACK, 0
+    la t0, probe_state
+    sd zero, ARMED(t0)
+    mv ra, t2
     ret
 
 /* void probe_enable_protections(root): Sv48 translation through `root`.
@@ -193,27 +285,116 @@ routine_call:
     addi sp, sp, 16
     ret
 
-/* 5: a function that returns to its caller. */
-routine_return:
-    la t0, probe_state
-    li t1, 0x600d
-    sd t1, VALUE(t0)
-    ret
-
-/* 6: an indirect call to a function's entry. */
-routine_indirect_call:
+/* 3: a function whose saved return address an attacker's stack write
+ * replaces with the gadget's address before the epilogue runs.  Selected
+ * only when the shadow stack is available. */
+routine_return_attack:
     addi sp, sp, -16
     sd ra, 8(sp)
-    la t1, routine_landing
+    call arm_shadow_stack
+    call victim_forged
+    call disarm
+    ld ra, 8(sp)
+    addi sp, sp, 16
+    ret
+victim_forged:
+    shadow_push_ra
+    addi sp, sp, -16
+    sd ra, 8(sp)
+    la t1, gadget
+    sd t1, 8(sp)
+    ld ra, 8(sp)
+    addi sp, sp, 16
+    shadow_pop_check_ra
+    ret
+
+/* Reached only when a forged return address is accepted. */
+.balign 4
+gadget:
+    la t0, probe_state
+    li t1, 1
+    sd t1, GADGET(t0)
+    ebreak
+
+/* 4: an indirect branch into the middle of a function.  Selected only when
+ * landing pads are available. */
+routine_jump_attack:
+    addi sp, sp, -16
+    sd ra, 8(sp)
+    call arm_landing_pads
+    la t1, routine_landing_middle
     jalr t1
+    call disarm
     ld ra, 8(sp)
     addi sp, sp, 16
     ret
 
-routine_landing:
+/* 5: a function that returns to its caller, its return address checked
+ * against the shadow stack when there is one. */
+routine_return:
+    la t0, probe_state
+    ld t0, FEATURES(t0)
+    andi t0, t0, 2
+    bnez t0, 1f
     la t0, probe_state
     li t1, 0x600d
     sd t1, VALUE(t0)
+    ret
+1:  addi sp, sp, -16
+    sd ra, 8(sp)
+    call arm_shadow_stack
+    call victim_protected
+    call disarm
+    ld ra, 8(sp)
+    addi sp, sp, 16
+    ret
+victim_protected:
+    shadow_push_ra
+    addi sp, sp, -16
+    sd ra, 8(sp)
+    la t0, probe_state
+    li t1, 0x600d
+    sd t1, VALUE(t0)
+    ld ra, 8(sp)
+    addi sp, sp, 16
+    shadow_pop_check_ra
+    ret
+
+/* 6: an indirect call to a function's landing pad, with landing pads armed
+ * when there are any. */
+routine_indirect_call:
+    addi sp, sp, -16
+    sd ra, 8(sp)
+    la t0, probe_state
+    ld t0, FEATURES(t0)
+    andi t0, t0, 1
+    beqz t0, 1f
+    call arm_landing_pads
+1:  la t1, routine_landing
+    jalr t1
+    call disarm
+    ld ra, 8(sp)
+    addi sp, sp, 16
+    ret
+
+.balign 4
+routine_landing:
+    landing_pad
+    la t0, probe_state
+    li t1, 0x600d
+    sd t1, VALUE(t0)
+    ret
+
+/* A function with a landing pad at its entry and none in its middle. */
+.balign 4
+routine_guarded:
+    landing_pad
+    nop
+.balign 4
+routine_landing_middle:
+    la t0, probe_state
+    li t1, 1
+    sd t1, GADGET(t0)
     ret
 
 /* 8: frame(count): a stack-protected frame that writes `count` bytes into
@@ -246,8 +427,7 @@ probe_entropy:
     mul a0, a0, t0
     ret
 
-/* 3, 4 and 7 need Zicfiss, Zicfilp and pointer signing; Probe.swift never
- * selects them on this ISA. */
+/* 7 needs pointer signing; Probe.swift never selects it on this ISA. */
 routine_absent:
     unimp
 
@@ -268,7 +448,16 @@ probe_trap:
     ld sp, SAVED_SP(t0)
     li t2, 0x40000              /* a fault inside the window closes it */
     csrc sstatus, t2
-    jr t1
+    ld t2, ARMED(t0)
+    beqz t2, 1f
+    /* A refused branch or return leaves its control armed: disarm before
+     * the indirect jump below, and forget the expected landing pad. */
+    firmware_feature FWFT_LANDING_PAD, 0
+    firmware_feature FWFT_SHADOW_STACK, 0
+    sd zero, ARMED(t0)
+    li t2, 0x800000             /* SPELP */
+    csrc sstatus, t2
+1:  jr t1
 unexpected:
     la a0, trap_message
     call probe_write
@@ -280,18 +469,18 @@ fail_message: .asciz "FAIL security execution probe\n"
 trap_message: .asciz "FAIL unexpected trap\n"
 .balign 8
 routines:
-    .quad routine_load, routine_store, routine_call, routine_absent
-    .quad routine_absent, routine_return, routine_indirect_call, routine_absent
+    .quad routine_load, routine_store, routine_call, routine_return_attack
+    .quad routine_jump_attack, routine_return, routine_indirect_call, routine_absent
     .quad routine_frame
 symbols:
     .quad probe_text_start, probe_text_end, probe_rodata_end, probe_data_end
     .quad probe_tables_start, probe_tables_end, probe_alias_table
     .quad probe_user_data, probe_user_code, probe_spare, probe_image_end
-    .quad routine_absent, routine_landing, probe_scratch
+    .quad gadget, routine_landing, probe_scratch, probe_shadow_stack
 
 .section .bss,"aw",@nobits
 .balign 16
-probe_state: .zero 56
+probe_state: .zero 72
 .balign 16
 probe_scratch: .zero 32
 .balign 16
