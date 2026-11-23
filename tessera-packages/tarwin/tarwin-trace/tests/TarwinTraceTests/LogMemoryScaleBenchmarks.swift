@@ -109,3 +109,30 @@ private func bestNanosecondsEach(batch: Int, _ body: () -> Void) -> Double {
     large <= small * 4 + 200,
     "1 CPU, 64 records: \(small) ns, 16 CPUs, 16,384 records after 400,000 events: \(large) ns")
 }
+
+// Section 28.4 rule 2: mirroring a panic record to the firmware store costs
+// the same per byte for the largest record as for a small one, whatever the
+// store already holds.
+@Test func firmwareMirrorCostPerByteIsFlatInRecordSizeAndStoredRecords() throws {
+  func cost(bytes: Int, stored: Int) throws -> Double {
+    let firmware = ErstFirmware()
+    firmware.recordLimit = stored + 1
+    for identifier in 0..<stored { firmware.addForeignRecord(identifier: UInt64(identifier + 10)) }
+    let store = try #require(ErstStore(firmware))
+    let record = [UInt8](repeating: 0x5a, count: bytes)
+    var done = true
+    let each = bestNanosecondsEach(batch: max(1, 400_000 / bytes)) {
+      done =
+        done
+        && store.writePanic(identifier: 5, length: UInt64(bytes), byte: { record[Int($0)] })
+          == .done
+    }
+    #expect(done)
+    return each / Double(bytes)
+  }
+  let small = try cost(bytes: 4_096, stored: 0)
+  let large = try cost(bytes: 1_048_576, stored: 20_000)
+  #expect(
+    large <= small * 4 + 50,
+    "4 KiB into an empty store: \(small) ns/byte, 1 MiB into 20,000 records: \(large) ns/byte")
+}
