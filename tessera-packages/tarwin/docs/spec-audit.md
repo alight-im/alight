@@ -1389,17 +1389,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   tracking (`tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:606`), and
   the build refuses an image with a NOTRACK branch (`build-kernel.sh:217`).
   What remains:
-  - rv64 does not turn its own pads on. Supervisor landing pads are
-    enabled by `menvcfg.LPE`, a machine-mode register; the kernel entry
-    sets only `senvcfg` for user code
-    (`tarwin-arch-rv64/Sources/TarwinArchRv64Asm/Entry.S:114`) and relies
-    on whatever entered it. Under QEMU that is the staging prologue of
-    `tarwin-image-stage --machine-entry`
-    (`tarwin-image/Sources/tarwin-image-stage/main.swift:206`); `tarboot`
-    has no code for it and the kernel has no check that the pads are
-    enforced. §6.7 says each CPU "enables its security features (...
-    Zicfiss and Zicfilp ...)" and §5.1 requires SBI 2.0, which has no
-    call for this: open question 12.
+  - rv64 asks for its own pads but nothing checks the answer. Each hart's
+    entry requests supervisor landing pads and shadow stacks through the
+    SBI firmware-features extension, locked, unless firmware already
+    enabled them (`tarwin-arch-rv64/Sources/TarwinArchRv64Asm/Entry.S`,
+    `TARWIN_RV64_ENABLE_SUPERVISOR_CFI`; decision AR-057), and
+    `rv64SupervisorControlFlowIntegrity()` observes what is enforced.
+    `tarwin-arch-rv64/tests/ControlFlowProbe/run.sh` executes the request,
+    the observation and both kinds of violation on QEMU 10.1 (AR-059).
+    Remaining: no kernel image calls the observation, so a hart whose
+    firmware has neither the extension nor the bits set still runs
+    without pads; and §5.1's SBI 2.0 baseline does not contain the
+    extension: open question 12.
   - x64 enforcement has not run: the emulator the boot check uses does
     not have CET, and `ENDBR_EN` is skipped, not refused, on a processor
     without it although §5.1 makes indirect-branch tracking in supervisor
@@ -3458,7 +3459,11 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    (`tarwin-security/tests/SecurityExecutionProbe/Boot-rv64.S:31`, `:76`)
    and brings machine-mode firmware of its own to answer
    (`Firmware-rv64.S`), because the firmware QEMU carries "may predate
-   that extension". Open: whether §5.1 requires SBI 3.0 with the firmware-features
+   that extension". The kernel entry itself now does both (AR-057): it
+   accepts a hart firmware already configured and otherwise asks through
+   that extension where firmware has it, and the port can observe the
+   result (`rv64SupervisorControlFlowIntegrity()`); the specification
+   requires neither of firmware yet. Open: whether §5.1 requires SBI 3.0 with the firmware-features
    extension (the kernel asks, per hart, and refuses to boot when
    refused), or §6.6 adds "supervisor landing pads and shadow stacks
    enabled" to the rv64 entry state and to every hart `tarboot` or the
