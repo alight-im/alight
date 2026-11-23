@@ -2602,10 +2602,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tests/PL061GPIOTests`, on the `PL061Simulation` model and on QEMU's
   PL061, with the model held to the emulator). Gap: no other GPIO
   controller has a driver (the DesignWare and Intel pad controllers that
-  laptops' I2C devices use among them), `I2CHIDDriver` does not yet take
-  its interrupt from the family, nothing builds the `GPIOScopedLine` a
+  laptops' I2C devices use among them), nothing builds the `GPIOScopedLine` a
   device driver's `connect` should get, and `PL061Environment` has no
-  conformer outside the tests. What that environment needs from
+  conformer outside the tests. `I2CHIDDriver` takes its interrupt from
+  the family when firmware wires it to a line (decision PD-048;
+  `drivers/i2c-hid/Sources/I2CHID/Driver.swift`, `claim`), shown with the
+  shipped PL061 driver between the two models
+  (`drivers/i2c-hid/tests/I2CHIDTests/GPIOInterruptTests.swift`). What that environment needs from
   firmware the platform package describes (decision PD-039): the device's
   controller, address and speed, its GPIO interrupt, and the HID
   descriptor's register (`tests/PlatformDevicesTests/I2CDescriptionTests.swift`).
