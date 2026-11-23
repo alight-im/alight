@@ -128,7 +128,7 @@ final class MptcpTests: XCTestCase {
   func testJoinSynRoundTripAndWireShape() {
     let j = MpJoin(
       backup: true, addressId: 7, receiverToken: 0xdead_beef, senderNonce: 0x1234_5678,
-      truncatedHmac: [])
+      truncatedHmac: [])!
     let body = j.encode(role: .syn)
     XCTAssertEqual(body.count, 10)
     XCTAssertEqual(body[0], 0x11)  // subtype 1, backup set
@@ -147,7 +147,7 @@ final class MptcpTests: XCTestCase {
     let hmac: [UInt8] = [0x47, 0xea, 0x31, 0x4b, 0x62, 0x43, 0xdc, 0xfb]
     let j = MpJoin(
       backup: false, addressId: 3, receiverToken: nil, senderNonce: 0x2222_2222,
-      truncatedHmac: hmac)
+      truncatedHmac: hmac)!
     let body = j.encode(role: .synAck)
     XCTAssertEqual(body.count, 14)
     XCTAssertEqual(body[0], 0x10)
@@ -164,7 +164,7 @@ final class MptcpTests: XCTestCase {
       0xbd, 0xde, 0x7c, 0xde, 0x4b, 0x6a, 0x26, 0x81, 0x6d, 0xbd,
     ]
     let j = MpJoin(
-      backup: false, addressId: 0, receiverToken: nil, senderNonce: nil, truncatedHmac: hmac)
+      backup: false, addressId: 0, receiverToken: nil, senderNonce: nil, truncatedHmac: hmac)!
     let body = j.encode(role: .ack)
     XCTAssertEqual(body.count, 22)
     XCTAssertEqual(body[0], 0x10)
@@ -182,20 +182,20 @@ final class MptcpTests: XCTestCase {
     // Subtype other than 1.
     var syn = MpJoin(
       backup: false, addressId: 1, receiverToken: 1, senderNonce: 1, truncatedHmac: []
-    ).encode(role: .syn)
+    )!.encode(role: .syn)
     syn[0] = 0x20
     XCTAssertNil(MpJoin.decode(syn[...]))
     // Reserved bits in the SYN/SYNACK flags triple.
     syn = MpJoin(
       backup: false, addressId: 1, receiverToken: 1, senderNonce: 1, truncatedHmac: []
-    ).encode(role: .syn)
+    )!.encode(role: .syn)
     syn[0] |= 0x02
     XCTAssertNil(MpJoin.decode(syn[...]))
     // ACK form: reserved second octet and low nibble must be zero.
     var ack = MpJoin(
       backup: false, addressId: 0, receiverToken: nil, senderNonce: nil,
       truncatedHmac: [UInt8](repeating: 0, count: 20)
-    ).encode(role: .ack)
+    )!.encode(role: .ack)
     ack[1] = 1
     XCTAssertNil(MpJoin.decode(ack[...]))
     ack[1] = 0
@@ -267,7 +267,7 @@ final class MptcpTests: XCTestCase {
   }
 
   func testRemoveAddrRoundTripAndValidation() {
-    let r = MpRemoveAddr(addressIds: [3, 7, 9])
+    let r = MpRemoveAddr(addressIds: [3, 7, 9])!
     XCTAssertEqual(r.encode(), [0x40, 3, 7, 9])
     XCTAssertEqual(MpRemoveAddr.decode(r.encode()[...])?.addressIds, [3, 7, 9])
     // At least one ID is mandatory; reserved low nibble must be zero.
@@ -283,7 +283,7 @@ final class MptcpTests: XCTestCase {
           let hmac: [UInt8] = echoing ? [] : [UInt8](repeating: 0xab, count: 8)
           let a = MpAddAddr(
             echoing: echoing, addressId: 5, address: address, port: port,
-            truncatedHmac: hmac)
+            truncatedHmac: hmac)!
           let back = MpAddAddr.decode(a.encode()[...])
           XCTAssertEqual(back?.echoing, echoing)
           XCTAssertEqual(back?.addressId, 5)
@@ -301,7 +301,7 @@ final class MptcpTests: XCTestCase {
     let good = MpAddAddr(
       echoing: false, addressId: 5, address: [192, 0, 2, 77], port: 8080,
       truncatedHmac: [UInt8](repeating: 0xab, count: 8)
-    ).encode()
+    )!.encode()
     XCTAssertEqual(good.count, 2 + 4 + 2 + 8)
     for n in 0..<good.count {
       // Length-driven parsing is genuinely ambiguous where a prefix is

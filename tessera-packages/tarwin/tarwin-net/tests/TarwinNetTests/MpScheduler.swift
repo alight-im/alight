@@ -233,7 +233,7 @@ final class MpSchedulerTests: XCTestCase {
       ownKey: clientKey, peerKey: serverKey, addressId: 2, address: [198, 51, 100, 5],
       port: nil, sha256: TarwinNet.sha256)
     let addr = MpAddAddr(
-      echoing: false, addressId: 2, address: [198, 51, 100, 5], port: nil, truncatedHmac: hmac)
+      echoing: false, addressId: 2, address: [198, 51, 100, 5], port: nil, truncatedHmac: hmac)!
     var emitted: TcpSegment?
     XCTAssertTrue(c.sendMultipathControl(body: addr.encode(), at: 4) {
       emitted = tcpSegment($0)
@@ -248,7 +248,7 @@ final class MpSchedulerTests: XCTestCase {
     XCTAssertEqual(decoded.truncatedHmac, hmac)
     // inbound echo: drains as a control event
     let echo = MpAddAddr(
-      echoing: true, addressId: 2, address: [198, 51, 100, 5], port: nil, truncatedHmac: [])
+      echoing: true, addressId: 2, address: [198, 51, 100, 5], port: nil, truncatedHmac: [])!
     var options: [UInt8] = [30, UInt8(2 + echo.encode().count)] + echo.encode()
     while options.count % 4 != 0 { options.append(1) }
     let segment = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))!
@@ -264,7 +264,7 @@ final class MpSchedulerTests: XCTestCase {
     guard var c = openExternal() else { return XCTFail("no connection") }
     let prio = MpPrio(backup: true).encode()
     var options: [UInt8] = []
-    for body in [prio, MpRemoveAddr(addressIds: [4, 5]).encode()] {
+    for body in [prio, MpRemoveAddr(addressIds: [4, 5])!.encode()] {
       options += [30, UInt8(2 + body.count)] + body
     }
     while options.count % 4 != 0 { options.append(1) }

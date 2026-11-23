@@ -16,7 +16,7 @@ final class MpJoinHandshakeTests: XCTestCase {
     return MpJoin(
       backup: false, addressId: 2, receiverToken: nil, senderNonce: nonceB,
       truncatedHmac: Array(hmac[0..<8])
-    ).encode(role: .synAck)
+    )!.encode(role: .synAck)
   }
   private func handshake() -> MpJoinHandshake {
     MpJoinHandshake(
@@ -59,7 +59,7 @@ final class MpJoinHandshakeTests: XCTestCase {
     let synAck = MpJoin(
       backup: false, addressId: 2, receiverToken: nil, senderNonce: nonceB,
       truncatedHmac: Array(bad[0..<8])
-    ).encode(role: .synAck)
+    )!.encode(role: .synAck)
     h.receiveSynAck(synAck[...])
     XCTAssertEqual(h.outcome, .failed)
     XCTAssertNil(h.ackOptionBody())
