@@ -361,8 +361,15 @@ the code it would run on hardware in its host tests:
   PCR extend and read (one SHA-256 bank), hash and event sequences,
   non-volatile ordinary and counter indexes (define, read public, read,
   write, increment, write-lock), the platform and owner authorizations and
-  random bytes, with password sessions. A warm or cold reset restarts it
-  (PCRs cleared, locks and the platform authorization of the boot gone);
+  random bytes, read-lock and undefine, with password, HMAC, policy and
+  trial sessions (three at a time). Sealed storage is an index read only
+  under a policy: PolicyPCR binds it to the measured boot, PolicyOR to
+  either of two (an update's old and new kernel), with PolicyCommandCode,
+  PolicyAuthValue, PolicyPassword and PolicyNvWritten beside them. A
+  session authorizes by a code over the command, the names of its handles
+  and both nonces, and the answer is signed back. A warm or cold reset
+  restarts it (PCRs cleared, sessions, locks and the platform
+  authorization of the boot gone);
   a soft reboot does not; its non-volatile indexes outlive every machine
   on the domain. Its answers are checked against `swtpm` when the host has
   it.

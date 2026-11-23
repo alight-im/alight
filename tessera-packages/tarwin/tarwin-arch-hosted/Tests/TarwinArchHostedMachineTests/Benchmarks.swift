@@ -1257,4 +1257,95 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("read a TPM counter", small: small.1, large: large.1)
     assertFlat("extend a PCR", small: small.2, large: large.2)
   }
+
+  /// Section 5.2: unsealing (a policy of PCR values asserted on a session,
+  /// then the sealed index read under it) and starting and ending a
+  /// session cost the same however many indexes the TPM holds.
+  func testUnsealingAndSessionsDoNotGrowWithDefinedIndexes() throws {
+    func big(_ value: UInt64, _ width: Int) -> [UInt8] {
+      (0..<width).map { UInt8(truncatingIfNeeded: value >> UInt64(8 * (width - 1 - $0))) }
+    }
+    func plain(_ code: UInt64, _ handles: [UInt64], _ parameters: [UInt8]) -> [UInt8] {
+      let body = handles.flatMap { big($0, 4) } + parameters
+      return big(0x8001, 2) + big(UInt64(10 + body.count), 4) + big(code, 4) + body
+    }
+    func authorized(_ code: UInt64, _ handles: [UInt64], by session: UInt64, _ parameters: [UInt8])
+      -> [UInt8]
+    {
+      // No nonce and no code; the session goes on.
+      let area = big(session, 4) + [0, 0, session == 0x4000_0009 ? 0 : 1, 0, 0]
+      let body = handles.flatMap { big($0, 4) } + big(UInt64(area.count), 4) + area + parameters
+      return big(0x8002, 2) + big(UInt64(10 + body.count), 4) + big(code, 4) + body
+    }
+    func measure(indexes: Int) throws -> (Double, Double) {
+      let tpm = try XCTUnwrap(HostedResetDomain(reservedBytes: 0)).rootOfTrust
+      func submit(_ bytes: [UInt8]) -> [UInt8] {
+        tpm.store(offset: 0x18, width: 1, value: 0x40)
+        for byte in bytes { tpm.store(offset: 0x24, width: 1, value: UInt64(byte)) }
+        tpm.store(offset: 0x18, width: 1, value: 0x20)
+        var reply: [UInt8] = []
+        while tpm.load(offset: 0x18, width: 1) & 0x10 != 0 {
+          reply.append(UInt8(truncatingIfNeeded: tpm.load(offset: 0x24, width: 1)))
+        }
+        return reply
+      }
+      func failed(_ reply: [UInt8]) -> UInt64 {
+        reply.count >= 10 ? reply[6..<10].reduce(0) { $0 << 8 | UInt64($1) } : 1
+      }
+      tpm.store(offset: 0, width: 1, value: 0x02)
+      let measurement = [UInt8](repeating: 7, count: 32)
+      XCTAssertEqual(
+        failed(submit(authorized(0x182, [10], by: 0x4000_0009, big(1, 4) + big(0x000b, 2) + measurement))),
+        0)
+      let selection = big(1, 4) + big(0x000b, 2) + [3, 0, 4, 0]
+      let nonce = [UInt8](repeating: 5, count: 16)
+      let start =
+        plain(
+          0x176, [0x4000_0007, 0x4000_0007],
+          big(16, 2) + nonce + big(0, 2) + [1] + big(0x0010, 2) + big(0x000b, 2))
+      let started = submit(start)
+      XCTAssertEqual(failed(started), 0)
+      let session = started[10..<14].reduce(0) { $0 << 8 | UInt64($1) }
+      let assert = plain(0x17f, [session], big(0, 2) + selection)
+      XCTAssertEqual(failed(submit(assert)), 0)
+      let policy = Array(submit(plain(0x189, [session], []))[12...])
+      XCTAssertEqual(failed(submit(plain(0x180, [session], []))), 0)
+      let first: UInt64 = 0x0150_0000
+      for index in 0..<indexes {
+        // Written by password, read under the policy.
+        let area = big(first + UInt64(index), 4) + big(0x000b, 2) + big(0x4208_0004, 4)
+          + big(UInt64(policy.count), 2) + policy + big(8, 2)
+        XCTAssertEqual(
+          failed(
+            submit(
+              authorized(
+                0x12a, [0x4000_000c], by: 0x4000_0009,
+                big(0, 2) + big(UInt64(area.count), 2) + area))), 0)
+      }
+      let last = first + UInt64(indexes - 1)
+      XCTAssertEqual(
+        failed(
+          submit(
+            authorized(
+              0x137, [last, last], by: 0x4000_0009,
+              big(8, 2) + [UInt8](repeating: 9, count: 8) + big(0, 2)))), 0)
+      let read = authorized(0x14e, [last, last], by: session, big(8, 2) + big(0, 2))
+      var failures: UInt64 = 0
+      let unsealed = nanosPerOperation(20_000) {
+        failures += failed(submit(assert))
+        failures += failed(submit(read))
+      }
+      let sessions = nanosPerOperation(20_000) {
+        let reply = submit(start)
+        failures += failed(reply)
+        failures += failed(submit(plain(0x165, [], Array(reply[10..<14]))))
+      }
+      XCTAssertEqual(failures, 0)
+      return (unsealed, sessions)
+    }
+    let small = try measure(indexes: 1)
+    let large = try measure(indexes: 600)
+    assertFlat("unseal an index", small: small.0, large: large.0)
+    assertFlat("start and end a session", small: small.1, large: large.1)
+  }
 }
