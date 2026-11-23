@@ -15,9 +15,18 @@ let package = Package(
     .package(path: "../tarwin-arch-hosted"),
   ],
   targets: [
+    // SHA-256 and the system-call table digest, apart so that the build step
+    // below can use them.
+    .target(name: "TarwinUpdateDigest"),
     .target(
       name: "TarwinUpdate",
-      dependencies: [.product(name: "TarwinBoot", package: "tarwin-boot")]),
+      dependencies: ["TarwinUpdateDigest", .product(name: "TarwinBoot", package: "tarwin-boot")],
+      plugins: ["CallTableDigest"]),
+    // Generates `runningSystemCallTable` from the system-call package's table
+    // in every build of `TarwinUpdate`.
+    .plugin(
+      name: "CallTableDigest", capability: .buildTool(),
+      dependencies: ["tarwin-call-table-digest"]),
     // The platform's `TrainAuthority`: `tarboot`'s own verification.
     .target(
       name: "TarwinUpdateAuthority",
@@ -50,9 +59,10 @@ let package = Package(
         .product(name: "TarbootSet", package: "tarboot"),
         .product(name: "TarwinSecurity", package: "tarwin-security"), .product(name: "TarwinBoot", package: "tarwin-boot")]),
     // Hosted: reads the generated system-call table and digests it.
-    .target(name: "TarwinCallTableSource", dependencies: ["TarwinUpdate"]),
+    .target(name: "TarwinCallTableSource", dependencies: ["TarwinUpdateDigest"]),
     .executableTarget(
-      name: "tarwin-call-table-digest", dependencies: ["TarwinUpdate", "TarwinCallTableSource"]),
+      name: "tarwin-call-table-digest",
+      dependencies: ["TarwinUpdateDigest", "TarwinCallTableSource"]),
     .executableTarget(
       name: "tarwin-changes-check",
       dependencies: ["TarwinUpdate", .product(name: "TarwinBoot", package: "tarwin-boot")]),

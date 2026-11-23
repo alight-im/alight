@@ -46,13 +46,13 @@ public struct Digest256: Equatable, Sendable {
   }
 }
 
-func littleWord(_ bytes: UnsafeRawBufferPointer, at offset: Int, count: Int) -> UInt64 {
+@inlinable package func littleWord(_ bytes: UnsafeRawBufferPointer, at offset: Int, count: Int) -> UInt64 {
   var value: UInt64 = 0
   for i in 0..<count { value |= UInt64(bytes[offset + i]) << (UInt64(i) * 8) }
   return value
 }
 
-func putLittle(
+@inlinable package func putLittle(
   _ bytes: UnsafeMutableRawBufferPointer, at offset: Int, count: Int, value: UInt64
 ) {
   for i in 0..<count {
