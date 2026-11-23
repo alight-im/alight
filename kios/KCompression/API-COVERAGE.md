@@ -98,7 +98,7 @@ output chunkings, from one byte at a time to 4 MiB, and require identical traces
 
 | API | Current behavior |
 | --- | --- |
-| `Algorithm.zlib` / `.lzfse` / `.lz4` / `.lzma`, `InputFilter`, `OutputFilter`, `FilterError` | Implemented over the stream API. |
+| `Algorithm`, `FilterOperation`, `FilterError`, `InputFilter`, `OutputFilter` | Each filter drives one `compression_stream` for every stream algorithm (`lzfse`, `zlib`, `lz4`, `lzma`, `brotli`; `lzbitmap` is refused with `invalidState` as on the platform). `FilterParityTests` runs both implementations through the same calls and requires identical traces: every closure call with its size, every result and every error, for compression and decompression, finalizing twice, writing after finalizing, dropping an unfinalized filter, failing closures, truncated and damaged streams, empty input and a zero buffer capacity. Not compared: writing past the end of an LZ4, LZMA or Brotli stream to a decompressing `OutputFilter`, which never returns on the platform (kept behind `CompressionCompatibility.outputFilterWriteNeverReturnsPastStreamEnd27`), and a zero read length, which stops the program on both. `KCompressionBenchmark run --group filter` times both filters against the platform's for each stream algorithm and checks that the output is identical. |
 | `KCompressionCodec` (`encode`, `decode`, `inflateZlib`, `inflateRaw`, `decodeLZFSESelfSized`) | Swift entry points used by KImageIO and KCoreUI; the zlib encode is the byte-exact level-5 encoder. |
 
 ## Private codec families

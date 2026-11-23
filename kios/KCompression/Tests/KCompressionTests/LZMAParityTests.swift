@@ -73,16 +73,14 @@ final class LZMAParityTests: XCTestCase {
     }
 #endif
 
-    func testLZMARoundTripsThroughKCompression() {
+    func testLZMARoundTripsThroughKCompression() throws {
         for size in [0, 1, 100, 4_096, 65_536, 65_537, 200_000] {
             let input = inputBytes(size)
-            let encoded = try? KCompressionCodec.encode(input, algorithm: KCompression.COMPRESSION_LZMA)
-            XCTAssertNotNil(encoded, "encode \(size)")
-            guard let encoded else { continue }
-            let decoded = try? encoded.withUnsafeBufferPointer { buffer in
+            let encoded = try KCompressionCodec.encode(input, algorithm: KCompression.COMPRESSION_LZMA)
+            let decoded = try encoded.withUnsafeBufferPointer { buffer in
                 try XZCodec.decode(buffer)
             }
-            XCTAssertEqual(decoded ?? [], input, "roundtrip \(size)")
+            XCTAssertEqual(decoded, input, "roundtrip \(size)")
         }
     }
 

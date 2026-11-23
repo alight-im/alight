@@ -2,7 +2,7 @@ import Foundation
 
 /// One cell of the benchmark table.
 struct BenchmarkResult {
-    /// "buffer", "stream-4K", "stream-64K", "yzip", "cosl" or "cosmix".
+    /// "buffer", "stream-4K", "stream-64K", "filter", "yzip", "cosl", "cosmix" or "touchpad".
     let group: String
     /// The algorithm value (hex) or codec configuration.
     let algorithm: String

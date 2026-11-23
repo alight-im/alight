@@ -75,7 +75,13 @@ final class BufferDecodingParityTests: XCTestCase {
             }
         }
         let directory = Bundle.module.url(forResource: "Fixtures/LZX", withExtension: nil)!
-        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        let files: [URL]
+        do {
+            files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        } catch {
+            XCTFail("cannot list the LZX fixtures in \(directory.path): \(error)")
+            return []
+        }
         return files.filter { $0.pathExtension == "lzx" }.sorted { $0.path < $1.path }.compactMap { url in
             let stem = url.deletingPathExtension()
             guard let size = Int(stem.pathExtension), let data = FileManager.default.contents(atPath: url.path) else {

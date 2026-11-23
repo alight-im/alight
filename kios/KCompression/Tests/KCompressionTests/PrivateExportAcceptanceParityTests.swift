@@ -146,7 +146,7 @@ final class PrivateExportAcceptanceParityTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
-        if let directory { try? FileManager.default.removeItem(atPath: directory) }
+        if let directory { removeTestItem(atPath: directory) }
     }
 
     // MARK: Helpers
@@ -288,8 +288,8 @@ final class PrivateExportAcceptanceParityTests: XCTestCase {
                 let kPath = "\(directory!)/\(k.name)-k-\(id).codec"
                 XCTAssertEqual(k.save(kcomp, kPath, id), platform.save(apple, applePath, id), "\(k.name) save id \(id)")
                 XCTAssertEqual(FileManager.default.contents(atPath: kPath), FileManager.default.contents(atPath: applePath))
-                try? FileManager.default.removeItem(atPath: applePath)
-                try? FileManager.default.removeItem(atPath: kPath)
+                removeTestItem(atPath: applePath)
+                removeTestItem(atPath: kPath)
             }
             for path in ["\(directory!)/missing-directory/x.codec", directory!, "/dev/null"] {
                 XCTAssertEqual(k.save(kcomp, path, 7), platform.save(apple, path, 7), "\(k.name) save \(path)")

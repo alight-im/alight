@@ -130,6 +130,29 @@ private struct LZFSEIBootOutputBuffer {
         }
     }
 
+    /// Writes the leading bytes of `bytes` that fit. The LZVN block decoder carries on past a full
+    /// destination, so running out of room is not a failure there.
+    mutating func appendPrefix(_ bytes: UnsafeBufferPointer<UInt8>) {
+        for byte in bytes {
+            guard position < capacity else { return }
+            start[position] = byte
+            position += 1
+        }
+    }
+
+    /// Copies up to `length` bytes from `distance` bytes back, stopping at a full destination and
+    /// writing nothing for distance 0. The LZVN block decoder carries on past both.
+    mutating func appendMatchPrefix(length: UInt32, distance: UInt32) {
+        guard distance != 0 else { return }
+        for _ in 0..<length {
+            guard position < capacity else { return }
+            let from = position - Int(distance)
+            if from < 0 { readBeforeStart = true }
+            start[position] = from >= 0 ? start[from] : 0
+            position += 1
+        }
+    }
+
     /// Copies `length` bytes from `distance` bytes back. Distance 0 fails unless `length` is 0.
     /// Bytes before the start of the output are undetermined in Apple's decoder; zero is used.
     mutating func appendMatch(length: UInt32, distance: UInt32) throws(DecodeFailure) {
@@ -503,8 +526,8 @@ private struct StreamDecoder {
                 }
             }
             let literalStart = cursor + opcodeLength
-            try? output.append(UnsafeBufferPointer(rebasing: source[literalStart..<(literalStart + literalLength)]))
-            try? output.appendMatch(length: UInt32(matchLength), distance: distance)
+            output.appendPrefix(UnsafeBufferPointer(rebasing: source[literalStart..<(literalStart + literalLength)]))
+            output.appendMatchPrefix(length: UInt32(matchLength), distance: distance)
             cursor = literalStart + literalLength
             remaining -= opcodeLength + literalLength
         }

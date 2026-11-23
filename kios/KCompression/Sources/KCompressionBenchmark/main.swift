@@ -7,7 +7,7 @@ import KCompression
 //   KCompressionBenchmark report FILE...  turns CSV results into Markdown tables
 //   KCompressionBenchmark list            lists the algorithm values benchmarked
 //
-// Filters (comma-separated): --group buffer,stream-4K,stream-64K,yzip,cosl,cosmix,touchpad
+// Filters (comma-separated): --group buffer,stream-4K,stream-64K,filter,yzip,cosl,cosmix,touchpad
 // --algorithm 0x205,... --operation encode,decode,train --kind text,binary,...
 // --size 4K,64K,1M,16M; --budget SECONDS sets the minimum time per side and cell.
 // Build with `swift build -c release`.
@@ -26,7 +26,13 @@ arguments.removeFirst()
 if command == "report" {
     var results = [BenchmarkResult]()
     for path in arguments {
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
+        let text: String
+        do {
+            text = try String(contentsOfFile: path, encoding: .utf8)
+        } catch {
+            FileHandle.standardError.write(Data("cannot read \(path): \(error)\n".utf8))
+            exit(1)
+        }
         results += text.split(separator: "\n").compactMap { BenchmarkResult(csv: String($0)) }
     }
     print(BenchmarkReport.markdown(results), terminator: "")
@@ -106,6 +112,14 @@ for size in sizes {
                 for result in stream.run(algorithm: value, chunk: chunk, input: input, selection: selection) { print(result.csvLine) }
             }
         }
+        #if canImport(Compression)
+        if selection.includes(group: "filter") {
+            let benchmarks = FilterBenchmarks(measurement: measurement)
+            for value in FilterBenchmarks.algorithms where selection.includes(algorithm: String(format: "0x%03x", value)) {
+                for result in benchmarks.run(algorithm: value, input: input, selection: selection) { print(result.csvLine) }
+            }
+        }
+        #endif
         for family in contextFamilies {
             for level in ContextModelBenchmarks.levels where selection.includes(algorithm: "\(family)-level\(level)") {
                 let benchmarks = ContextModelBenchmarks(platform: platform, measurement: measurement)
