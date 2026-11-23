@@ -141,7 +141,19 @@ public final class ACPIPlatform {
         case 0, 1, 4:
           // Bus check and device check: the device, or something below
           // it, came or went.
-          if looked.insert(notification.path).inserted { look(notification.path, &outcome) }
+          guard looked.insert(notification.path).inserted else { continue }
+          let before = outcome.changes.count
+          look(notification.path, &outcome)
+          // A device that was there and still is has changed in a way
+          // only its driver can read (a battery put in its bay keeps the
+          // bay's node): the driver is told, as for any other value.
+          let appeared = outcome.changes[before...].contains {
+            if case .added(let node) = $0 { node.path == notification.path } else { false }
+          }
+          if !appeared, inventory.node(at: notification.path) != nil {
+            outcome.changes.append(
+              .notified(path: notification.path, value: notification.value))
+          }
         case 2: outcome.changes.append(.wake(path: notification.path))
         case 3: outcome.changes.append(.ejectRequested(path: notification.path))
         default:
