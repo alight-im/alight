@@ -2988,10 +2988,28 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     - the x64 and rv64 units have run only against their register models:
       QEMU's TCG x86 CPU has no counters and the rv64 probes boot without
       SBI firmware;
-    - the statistical profiling extensions (Arm SPE, Intel PEBS, AMD IBS)
-      are not programmed: terms searched in `tarwin-arch-*/Sources` and
-      `tarwin-trace`: `PMSCR`, `PMBLIMITR`, `PEBS`, `DS_AREA`, `IBS`
-      (the sample record's backend field alone names them).
+    - the statistical profiling extensions are programmed in the units
+      (OB-054 to OB-058): Arm SPE in `ArmProfiling.swift` (the profiling
+      buffer and its packet decoder), Intel PEBS (the debug store area,
+      record formats 2 to 5) and AMD IBS operation sampling in
+      `X64Profiling.swift`; `CpuCounters.overflow` hands each sample they
+      record to its session as a `PreciseSample`, and
+      `performanceSampleSource` (`TarwinCounterCalls`) turns it into the
+      record's backend and leading instruction. Evidence: host tests
+      against models of the extensions' registers and buffers
+      (`counters/tests/TarwinCountersTests/ArmProfiling.swift`,
+      `X64Profiling.swift`), the benchmark
+      `preciseSampleCostIsFlatInSessionsAndInSamplesTaken`, and the QEMU
+      aarch64 probe, whose CPU has no SPE, checking that the unit then
+      touches none of its registers. Still open: none has run on a CPU
+      that has the extension (QEMU's TCG CPUs emulate none of the three);
+      no composition calls `useProfiling` with a buffer page, and no
+      architecture package routes the SPE buffer interrupt (PMBIRQ) or the
+      IBS local vector to `CpuCounters.overflow`; a session whose event
+      the extension does not sample (anything but instructions on SPE,
+      but cycles on IBS, a non-branch event on PEBS before the baseline)
+      and a second sampling session on the same CPU are sampled by the
+      counter's interrupt.
   - §28.4 rule 2 ("and to the firmware's persistent error store where one
     exists"): the store is ACPI's Error Record Serialization
     Table: a bounded instruction interpreter, the panic record framed as a

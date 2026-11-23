@@ -21,11 +21,25 @@ public enum ArmPmuRegister: UInt8, Sendable {
   case commonEvents0 = 12  // PMCEID0_EL0
   case commonEvents1 = 13  // PMCEID1_EL0
   case userEnable = 14  // PMUSERENR_EL0
+  // The Statistical Profiling Extension (Arm ARM D14).
+  case profilingControl = 15  // PMSCR_EL1
+  case profilingCount = 16  // PMSICR_EL1
+  case profilingInterval = 17  // PMSIRR_EL1
+  case profilingFilter = 18  // PMSFCR_EL1
+  case profilingFeatures = 19  // PMSIDR_EL1
+  case bufferLimit = 20  // PMBLIMITR_EL1
+  case bufferPointer = 21  // PMBPTR_EL1
+  case bufferStatus = 22  // PMBSR_EL1
+  case bufferFeatures = 23  // PMBIDR_EL1
 }
 
 public protocol ArmPmuRegisters {
   func read(_ register: ArmPmuRegister) -> UInt64
   func write(_ register: ArmPmuRegister, _ value: UInt64)
+  /// Make the profiling extension finish writing what it sampled before
+  /// profiling was disabled (`PSB CSYNC`, then a data synchronization
+  /// barrier), so that the buffer and its pointer can be read.
+  func synchronizeProfiling()
 }
 
 public struct ArmPmu<Registers: ArmPmuRegisters>: CounterHardware {
@@ -38,6 +52,9 @@ public struct ArmPmu<Registers: ArmPmuRegisters>: CounterHardware {
   let kernelAtEL2: Bool
   public let overflowInterrupt: Bool
   static var cycleSlot: UInt8 { 31 }
+  /// The statistical profiling buffer and the session it samples for
+  /// (`ArmProfiling.swift`).
+  var profiling = ArmProfilingState()
 
   public var slots: UInt8 { 32 }
 

@@ -110,3 +110,49 @@ private func fill(_ sessions: CounterSessions, count: Int, base: UInt64) throws 
   print("counters start+stop: \(few) ns at 16 sessions, \(many) ns at 40,000")
   #expect(many < few * 3 + 300)
 }
+
+// §28.3 at scale, statistical profiling: taking a sample from the
+// extension costs the same whether 16 or 40,000 sessions are started on
+// the machine, and the same after a hundred thousand samples as at the first: the
+// interrupt reads the one record the extension wrote, never the table.
+@Test func preciseSampleCostIsFlatInSessionsAndInSamplesTaken() throws {
+  func cost(sessions count: Int) throws -> (first: Double, later: Double) {
+    let table = try #require(Table(capacity: 65_536))
+    let opened = try fill(table.sessions, count: count, base: 1_000_000)
+    #expect(opened * 10 >= count * 9)
+    let model = ArmModel(version: 6, count: 4)
+    model.profiling.present = true
+    let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer { page.deallocate() }
+    var unit = try #require(ArmPmu(registers: model, kernelAtEL2: false, overflowInterrupt: true))
+    let used = unit.useProfiling(page: page)
+    #expect(used)
+    var cpu = CpuCounters(hardware: unit, sessions: table.sessions)
+    cpu.switched(thread: 7, process: 3)
+    let token = cpu.start(.thread, target: 7, try selection(.instructions, period: 4096))
+    #expect(token != 0)
+    var taken: UInt64 = 0
+    var pc: UInt64 = 0x40_0000
+    func sample() {
+      // The operation that ends the interval, then the interrupt.
+      model.profiling.count = 1
+      pc += 4
+      model.profiling.operate(pc: pc, level: 0, address: 0x7000_0000, latency: 3)
+      cpu.overflow { _, precise in if precise?.pc == pc { taken += 1 } }
+    }
+    let first = bestNanosecondsEach(batch: 5_000, sample)
+    for _ in 0..<100_000 { sample() }
+    let later = bestNanosecondsEach(batch: 5_000, sample)
+    #expect(taken == 2 * 8 * 5_000 + 100_000)
+    #expect(cpu.hardware.lostSamples == 0)
+    return (first, later)
+  }
+  let few = try cost(sessions: 16)
+  let many = try cost(sessions: 40_000)
+  print(
+    "precise sample: \(few.first) ns at 16 sessions, \(many.first) ns at 40,000;"
+      + " after 100,000 more samples \(few.later) ns and \(many.later) ns")
+  #expect(many.first < few.first * 3 + 200)
+  #expect(few.later < few.first * 3 + 200)
+  #expect(many.later < many.first * 3 + 200)
+}

@@ -54,3 +54,46 @@ public func performanceSessionDestroyed<Hardware: CounterHardware & ~Copyable>(
 ) -> Bool {
   session.closeForObjectDestruction { cpu.stop($0, elsewhere: elsewhere) ?? 0 }
 }
+
+extension PerformanceSampleBackend {
+  /// The record backend of the extension that recorded a sample.
+  public init(_ source: PreciseSource) {
+    switch source {
+    case .armSPE: self = .armSPE
+    case .intelPEBS: self = .intelPEBS
+    case .amdIBS: self = .amdIBS
+    }
+  }
+}
+
+/// What one sample `CpuCounters.overflow` delivered is made of, for the
+/// record writer (`writePerformanceSessionSample`): the source that took
+/// it, as the capabilities the writer checks the backend against, and the
+/// instruction that leads the record's chain. A sample a statistical
+/// profiling extension recorded (§28.3) names that extension and the
+/// sampled operation's own address. One the counter's interrupt took (the
+/// CPU has no extension, or the extension cannot sample this session's
+/// event or is sampling for another session) names the frame-pointer
+/// chain, or the shadow stack where there are no frame pointers, and the
+/// interrupted instruction.
+public func performanceSampleSource(
+  _ precise: PreciseSample?, interruptedPC: UInt64, framePointer: Bool, shadowStack: Bool
+) -> (
+  backend: PerformanceSampleBackend, capabilities: PerformanceSamplingCapabilities,
+  sampledPC: UInt64
+)? {
+  if let precise {
+    let backend = PerformanceSampleBackend(precise.source)
+    return (
+      backend,
+      PerformanceSamplingCapabilities(
+        framePointer: framePointer, shadowStack: shadowStack, armSPE: backend == .armSPE,
+        intelPEBS: backend == .intelPEBS, amdIBS: backend == .amdIBS),
+      precise.pc
+    )
+  }
+  let capabilities = PerformanceSamplingCapabilities(
+    framePointer: framePointer, shadowStack: shadowStack)
+  guard let backend = preferredPerformanceSampleBackend(capabilities) else { return nil }
+  return (backend, capabilities, interruptedPC)
+}
