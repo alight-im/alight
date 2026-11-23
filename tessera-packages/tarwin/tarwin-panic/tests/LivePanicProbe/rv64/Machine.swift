@@ -157,6 +157,11 @@ var watchdogResetNanoseconds: UInt64 {
   return (timeout + period - 1) / period * watchdogCountNanoseconds
 }
 
+/// Whether the watchdog still says so after it has reset the machine. The
+/// 6300ESB keeps its timed-out bit across the reset until it is written
+/// back.
+let watchdogKeepsResetIndication = true
+
 /// The Watchdog Action Table for the 6300ESB, as a firmware for a board
 /// that carries one writes it. A register write is taken only after the
 /// two unlock values have been written to the reload register, so every

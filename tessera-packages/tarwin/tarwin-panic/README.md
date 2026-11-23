@@ -141,8 +141,12 @@ the specified ones. Across resets of one reset domain it shows:
 - a CPU that takes interrupts but stops scheduling found by its own timer
   after the soft interval and not before;
 - a kernel whose CPUs all stop with interrupts masked reset by the
-  watchdog one timeout after its last service, leaving no record and a
-  watchdog reset indication;
+  watchdog one timeout after its last service, leaving no record; the
+  watchdog driver then reports that reset once where the hardware keeps
+  its indication across it (the chipset's on q35, the 6300ESB on `virt`)
+  and reports none on sbsa-ref, whose reset clears the generic watchdog's
+  frame, and reports none on any boot that followed something else
+  (PN-051);
 - two CPUs failing at once leaving one owner and one record;
 - a kernel that panics on every boot of an unconfirmed slot using up the
   slot's tries through `chooseSlot`, after which the other slot boots and
@@ -216,6 +220,12 @@ that fails stops the erase where it is; `continueErase` resumes it (PN-047).
 from a `DiagnosticSource` to a `DiagnosticSink` with its SHA-256, and
 writes the slot-state artifact itself (layout at `writeSlotStateArtifact`).
 Artifacts are independent; nothing on the device changes (PN-048).
+`BootDiagnosticSource` is the source on a device `tarboot` started: the
+previous kernel's panic record at the boot information block's address,
+only when that address is inside the memory map's panic-record extent and
+a committed record validates there, as exactly that record's bytes; the
+TCG event log the block names; the recovery log and the dump as byte
+ranges the composition holds (PN-052).
 
 `swift run -c release tarwin-recovery-bench` in `recovery/` scrubs images of
 growing size on media that counts its reads. On 2026-12-03: 512 file pages
@@ -236,7 +246,13 @@ no byte of a train (0.9 and 1.1 reads per sector); with slot B damaged,
 7,879 and 65,716 reads and 3,167 and 28,950 writes, all to slot B, and that
 slot's train alone. It fails if an intact slot is written to, if an intact
 device's trains are read, or if either cost per sector grows by more than
-half.
+half. Then it finds, validates and reads out a committed panic record
+through `BootDiagnosticSource`, behind memory maps of 64 and 4,096 entries.
+On 2026-12-03: a record of 24,823 bytes cost 52,983 bytes of memory read in
+479 reads, one of 930,039 bytes 1,992,439 in 18,876: 2.05 and 2.0 bytes
+read per record byte (once to validate, once to export), the map read once.
+It fails if the map is read more than once or the cost per record byte
+grows by more than half.
 
 ## Not established here
 
@@ -245,8 +261,9 @@ on media in memory and `tarwin-update`'s real reinstallation and
 restoration, but with a model train source, a model key chain, model
 boot-set and slot-state stores, a model secure
 element and model diagnostic sources and sinks. No recovery boot set is
-built that calls it, and nothing implements `EraseDevice`,
-`DiagnosticSource` or `DiagnosticSink` for a device. It has no Embedded
+built that calls it, and nothing implements `EraseDevice` or
+`DiagnosticSink` for a device; `BootDiagnosticSource` has read model
+memory only, through a `DiagnosticMemory` no kernel implements yet. It has no Embedded
 Swift or kernel-profile gate: the modules it joins (`TarwinUpdate`, `TRFS`
 and what they import) are not compiled that way by any check of this
 package, so only the hosted build shows it compiles; its own code allocates
@@ -281,8 +298,9 @@ README lists these). It raises a kernel fault as `.kernelFault` from its
 own dispatch and does not use `TarwinPanicFaults`, which has run on the
 host only, against frames the tests lay out and read back through the
 ports' own frame views.
-The probe does not check either watchdog's
-previous-boot indication (PN-027).
+The generic watchdog's previous-boot indication (PN-027) has not been
+seen set: sbsa-ref's reset clears it, so the probe proves only that it is
+not reported falsely there.
 
 ## Tests
 

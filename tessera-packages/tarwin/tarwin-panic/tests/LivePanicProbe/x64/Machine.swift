@@ -67,6 +67,11 @@ let frameLayout: FrameRecordLayout = .atFramePointer
 /// How long after its last service the watchdog resets the machine.
 var watchdogResetNanoseconds: UInt64 { WatchdogPolicy.standard.timeoutNanoseconds }
 
+/// Whether the watchdog still says so after it has reset the machine. The
+/// chipset keeps the second-timeout status across the reset until it is
+/// written back.
+let watchdogKeepsResetIndication = true
+
 // What this boot measured, kept in the arena, which the image does not
 // occupy: the counter's rate and the local APIC timer's counts per tick.
 let measuredHertz = arena + 0x6000
