@@ -800,7 +800,7 @@ public final class NetWorker {
     adoptSession(for: koid)
     let binding = endpoints[koid]
     let linger = lingerEndpoints[koid] ?? 0
-    let application = applicationPolicy.applicationOfEndpoint[koid] ?? 0
+    let application = applicationPolicy.application(of: koid) ?? 0
     switch binding {
     case .stream(let connection, let session)?:
       let deadline = linger == 0 ? 0 : clock &+ UInt64(linger) &* 1_000_000_000
@@ -965,7 +965,7 @@ public final class NetWorker {
       return
     }
     rebind(koid, to: .unbound)
-    applicationPolicy.revoked.insert(koid)
+    applicationPolicy.revoke(koid)
     markSignalDirty(koid)
   }
 
@@ -1033,7 +1033,7 @@ public final class NetWorker {
   public func rebindStream(_ koid: UInt64, connection: UInt64, inheritingFrom listener: UInt64? = nil) {
     if let listener {
       // An accepted stream belongs to the application that listened.
-      if let application = applicationPolicy.applicationOfEndpoint[listener] {
+      if let application = applicationPolicy.application(of: listener) {
         applicationPolicy.forget(koid)
         applicationPolicy.attribute(koid, to: application)
       }
@@ -1789,7 +1789,7 @@ public final class NetWorker {
     let readable: UInt32 = 1 << 0, writable: UInt32 = 1 << 1, peerClosed: UInt32 = 1 << 2
     guard let binding = endpoints[koid] else { return peerClosed }
     // A policy-revoked endpoint has no transport left: every wait ends.
-    if applicationPolicy.revoked.contains(koid) { return peerClosed }
+    if applicationPolicy.isRevoked(koid) { return peerClosed }
     switch binding {
     case .unbound:
       return 0

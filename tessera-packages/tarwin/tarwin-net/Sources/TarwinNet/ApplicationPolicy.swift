@@ -11,44 +11,6 @@ public struct NetworkAuthority {
   }
 }
 
-/// Per-application interface policy state of one worker (Tarwin §21.3 rule
-/// 2). A worker serves one interface generation, so "which interfaces an
-/// application may use" is one bit per application here: whether it may use
-/// this interface. Every lookup is by application or endpoint identity;
-/// nothing scans endpoints that belong to other applications.
-struct ApplicationPolicyState {
-  /// Applications the network service has barred from this interface.
-  var denied: Set<UInt64> = []
-  /// Owning application of each endpoint object.
-  var applicationOfEndpoint: [UInt64: UInt64] = [:]
-  /// Live endpoint objects of each application: what a denial revokes.
-  var endpointsOfApplication: [UInt64: Set<UInt64>] = [:]
-  /// Endpoints whose traffic state a denial removed. They stay unusable for
-  /// the rest of the object's life even when the application is allowed
-  /// again: their transport state is gone.
-  var revoked: Set<UInt64> = []
-
-  mutating func attribute(_ koid: UInt64, to application: UInt64) {
-    applicationOfEndpoint[koid] = application
-    endpointsOfApplication[application, default: []].insert(koid)
-  }
-
-  mutating func forget(_ koid: UInt64) {
-    revoked.remove(koid)
-    guard let application = applicationOfEndpoint.removeValue(forKey: koid) else { return }
-    endpointsOfApplication[application]?.remove(koid)
-    if endpointsOfApplication[application]?.isEmpty == true {
-      endpointsOfApplication[application] = nil
-    }
-  }
-
-  func refuses(_ koid: UInt64) -> Bool {
-    if revoked.contains(koid) { return true }
-    guard !denied.isEmpty, let application = applicationOfEndpoint[koid] else { return false }
-    return denied.contains(application)
-  }
-}
-
 extension NetWorker {
   /// Install the network service's decision on whether `application` may
   /// use this worker's interface. Application 0 names endpoints created
@@ -63,24 +25,25 @@ extension NetWorker {
     application: UInt64, allowed: Bool, authority: NetworkAuthority
   ) {
     if allowed {
-      applicationPolicy.denied.remove(application)
+      applicationPolicy.allow(application)
       return
     }
-    guard applicationPolicy.denied.insert(application).inserted else { return }
+    guard applicationPolicy.deny(application) else { return }
     revokeClosingStreams(application: application)
-    guard let owned = applicationPolicy.endpointsOfApplication[application] else { return }
+    let owned = applicationPolicy.endpoints(of: application)
+    guard !owned.isEmpty else { return }
     for koid in owned { revokeEndpoint(koid) }
     cancelOperations(endpoints: owned)
   }
 
   /// Whether `application` may currently use this interface.
   public func applicationInterfaceAccess(_ application: UInt64) -> Bool {
-    !applicationPolicy.denied.contains(application)
+    !applicationPolicy.isDenied(application)
   }
 
   /// The application an endpoint object is attributed to.
   public func endpointApplication(_ koid: UInt64) -> UInt64? {
-    applicationPolicy.applicationOfEndpoint[koid]
+    applicationPolicy.application(of: koid)
   }
 
   /// Whether policy refuses traffic on this endpoint: its application is
