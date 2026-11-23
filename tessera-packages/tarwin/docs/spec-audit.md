@@ -38,7 +38,8 @@ clause by clause, caller by caller, at 2541, which added open question
 and 25 at 2548; at 2550 section 10 was re-read clause by clause, the
 change of 2550 was folded into sections 13 and 25, which added open
 question 12, and the specification gained TW-033; sections 16 and 20
-were re-read clause by clause, caller by caller, at 2557). Line numbers
+were re-read clause by clause, caller by caller, at 2557, and the
+change of 2553 and the QoS clause of section 21.5 were read then). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -1709,6 +1710,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - `NetInterface.swift:163` (`rssIndirection: [Int]?`) is one of the
   allocating containers that keep `TarwinNet` out of the kernel profile
   (§1.4 rule 1, Overall 1).
+- At 2557 (NET-038, landed at 2553) the gate
+  `tarwin-net/check-kernel-profile.sh:13` holds 28 of the module's 75
+  files: `FlowTable` joins them (connection slots and the keyed tuple index
+  in owner-supplied words, under `ConnectionTable.swift`).
+- **Gap, §21.5 ("Endpoint traffic carries the QoS of the thread that
+  created it"), read at 2557:** the transmit queue acts on a per-packet
+  `background` mark (`tarwin-net/Sources/TarwinNet/InterfaceTx.swift:159`)
+  and the pump keeps the mark per connection (`NetPump.swift:357`,
+  `add(_:background:)`). The one place a stream is added
+  (`NetWorker.swift:1571`) leaves it at its default, false, and the
+  endpoint calls never pass it for datagrams
+  (`EndpointCalls.swift` has no use of it). `EndpointCallContext`
+  (`EndpointCalls.swift:10`) has accessors for the caller's entitlements
+  and application and none for its thread's class, so the mark has no
+  source: no endpoint's traffic is ever `Background`.
 
 ### §22 GPU and accelerator support — Partial
 
