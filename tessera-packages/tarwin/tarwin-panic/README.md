@@ -17,15 +17,13 @@ context and every `unsafe` states its invariant. Choices the spec leaves open ar
 | Watchdog drivers (§30.2 item 1) | `GenericWatchdog.swift`, `ChipsetWatchdog.swift`, `SoCWatchdog.swift` | The Arm generic watchdog, the chipset watchdog (ACPI WDAT) and the SoC's (DesignWare APB), all over `WatchdogRegisterIO` |
 | Critical services (§30.2 item 3) | `CriticalServices.swift` | The table `tessera.init` registers; a service that is not restarted in time panics |
 | Panic entries (§30.1, §25.2) | `Sources/TarwinPanicEntry/PanicEntry.swift` | The linked kernel's entries: `tarwinPanic(_:context:)`, `tarwin_stack_check_failed` (what the stack protector's `__stack_chk_fail` calls), `tarwin_panic_stop` for the stop interrupt and NMI, `tarwin_panic_in_progress`, and the capture entries, over one installation built in boot-provided memory |
-| Firmware error store (§28.4 rule 2) | `ErrorRecordStore.swift` | The firmware's persistent error store (ACPI ERST): the table validated before any register is touched, the panic record written as checksummed chunks within a time budget, read back whole or reported damaged at the next boot, and cleared |
 | Recovery (§30.3) | `Recovery.swift` | Repair, reinstall, erase after credential confirmation and diagnostics export, for a kernel booted from the recovery boot set |
 
 ## Boundaries
 
 The kernel composition supplies `PanicPlatform` (interrupt masking, stop
 interrupts, the §28.4 record writer, reset), `WatchdogRegisterIO` (mapped
-register access), `ErrorStoreIO` (the error store's registers, its log
-range, bounded stalls) and the heartbeats: the scheduler calls
+register access) and the heartbeats: the scheduler calls
 `LockupDetector.noteScheduled`, the timer interrupt `timerInterrupt`.
 
 The linked kernel uses the `TarwinPanicEntry` module instead of composing
@@ -100,7 +98,14 @@ the specified ones. Across resets of one reset domain it shows:
 - two CPUs failing at once leaving one owner and one record;
 - a kernel that panics on every boot of an unconfirmed slot using up the
   slot's tries through `chooseSlot`, after which the other slot boots and
-  runs, each boot collecting the record the one before left.
+  runs, each boot collecting the record the one before left;
+- on a machine with a firmware error store (`tarwin-trace`'s `ErstStore`
+  over a modelled ERST), a panic's record collected from the store after
+  the reserved RAM is lost, byte for byte the record that was in RAM, with
+  records other software left in the store untouched; a later panic
+  replacing an uncollected one; and a store that never answers, is full or
+  has an unusable table costing the panic a bounded wait and leaving the
+  RAM record and the reset as they were.
 
 ## Not established here
 
@@ -110,7 +115,8 @@ tail and the stack guard is drawn from the counter because the machine has
 no entropy source. Nothing has run on physical hardware; the x64 and RISC-V watchdog
 drivers, the mirror of the record to firmware storage, the kernel dump,
 critical-service supervision and recovery have run only on the host
-against models. On the hosted machine the kernel is the test's own
+against models; the firmware error store in the hosted runs is a model of
+ERST, not a firmware's. On the hosted machine the kernel is the test's own
 composition, not the hosted kernel image, and the slot state is held by the
 test rather than by firmware storage. The panic entries have run on the host and in the probe;
 the linked kernel (`tessera/build/tarwin-kernel`) does not define
