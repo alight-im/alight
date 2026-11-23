@@ -4058,6 +4058,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   composition adds"; no package outside `tarwin-arch-hosted` names
   `HostedSoftRebootHardware` or `takeKernelEntry`, so `softReboot` has
   still run only against test platforms and the probe.
+- UP-034 closes that gap inside `tarwin-update`: target
+  `TarwinUpdateHosted`
+  (`tarwin-update/Sources/TarwinUpdateHosted/HostedSoftReboot.swift`) has
+  `HostedSoftRebootPlatform`, a `SoftRebootPlatform` over
+  `HostedSoftRebootHardware`, the reset domain's memory, a `BootSetStore`
+  and `UpdateMeasurements`, and `acceptHostedSoftReboot`, which the entered
+  kernel runs on `takeKernelEntry`. `HostedSoftRebootTests` install a
+  signed train with `PlatformTrainAuthority`, soft reboot a four-CPU
+  machine with running secondaries and have a second machine on the same
+  reset domain accept the entry (block read by `readHandoff`, boot set and
+  kernel image held to the PCR 12 event, held CPUs started, the three
+  seconds evaluated on the carried counter); a device that will not
+  quiesce and a CPU that cannot be parked end without a jump, and a
+  changed image, boot set, PCR or an out-of-window producer are refused
+  on arrival. **Gap:** the lifecycle and device members are the test's
+  models, the TPM and slot store are models, and the "next kernel" is the
+  arrival check on a second hosted machine, not a linked kernel started
+  from the placed image; step 4's "system services running" is an instant
+  the test supplies.
 
 ### §30 Panics, watchdogs and recovery — Partial
 

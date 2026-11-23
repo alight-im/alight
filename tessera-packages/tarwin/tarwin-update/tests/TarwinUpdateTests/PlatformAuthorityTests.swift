@@ -27,7 +27,7 @@ private let release = identity(0x10)
 private let user = identity(0x40)
 
 /// The installation's trust store: the roots it enrolled, by class.
-private struct Roots: EnrolledSigningRoots {
+struct Roots: EnrolledSigningRoots {
   var enrolled: [(root: [UInt8], signer: BootSignerClass)] = [
     (release.root, .tesseraRelease), (user.root, .userPlatform),
   ]
@@ -70,7 +70,7 @@ private func bootSetArchive(
 
 /// A device: its trust store, what kind of installation it is, the clock and
 /// the anti-rollback floor, and the train offered to it.
-private struct Device {
+struct Device {
   var roots = Roots()
   var trust = InstallationTrust.certified
   var now = signingTime

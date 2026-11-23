@@ -27,6 +27,7 @@ is a generic protocol.
 | `Sources/TarwinUpdateAuthority` | The platform's `TrainAuthority`: a train's manifest and boot set verified by `tarboot`'s own operations against the installation's enrolled roots (UP-029). Embedded-Swift compatible. |
 | `Sources/TarwinUpdate/RecoveryReinstall.swift` | §6.5 rule 4, §30.3: recovery reinstalls a slot from a train's whole system image (UP-032). |
 | `Sources/TarwinUpdateAuthority/RunningKernel.swift` | §29.2: the kernel digest of a boot set and the running system a kernel reports (UP-031). §29.3: where a boot set holds the kernel image soft reboot places. |
+| `Sources/TarwinUpdateHosted` | Hosted: §29.3 on the hosted machine. `HostedSoftRebootPlatform` composes the sequence's platform from the hosted architecture port, the reserved-memory layout, a boot-set store and the measurements; `acceptHostedSoftReboot` is what the entered kernel checks first (UP-034). |
 | `Sources/TarwinTrainSigning` | Hosted: signs a manifest and a boot set with a platform key. |
 | `Sources/tarwin-changes-check` | §33.6: the build step that checks `TARWIN-CHANGES.md` for the train being built. |
 | `Sources/TarwinCallTableSource`, `Sources/tarwin-call-table-digest` | Hosted: reads `tarwin-syscall`'s generated call index and writes `RunningCallTable.swift` (UP-030); `--check` fails when it is out of date. |
