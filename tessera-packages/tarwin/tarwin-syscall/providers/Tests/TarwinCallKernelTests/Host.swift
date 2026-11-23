@@ -17,6 +17,7 @@ final class Host: @unchecked Sendable {
   let wordCount: Int
   let space: UnsafeMutablePointer<KernelObjectSpace>
   let koids: UnsafeMutablePointer<KoidSource>
+  let tasks: UnsafeMutablePointer<KernelTaskSpace>
   let threadCount: Int
 
   private let condition = NSCondition()
@@ -27,6 +28,10 @@ final class Host: @unchecked Sendable {
   private(set) var lastClosed: [UInt64] = []
   private(set) var invalidatedNames: [UInt64] = []
   private(set) var signalChanges = 0
+  private(set) var kicked: [UInt64] = []
+  private(set) var stops: [(thread: UInt64, process: UInt64)] = []
+  private(set) var exits: [Int64] = []
+  private(set) var releasedMaps: [UInt64] = []
   private var storage: [UnsafeMutableRawPointer] = []
 
   private func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
@@ -35,7 +40,15 @@ final class Host: @unchecked Sendable {
     return buffer
   }
 
-  init(events: Int, threads: Int = 8, cpus: Int = 8, userWords: Int = 512) {
+  static let wide = JobLimits(
+    processes: 1 << 20, threadsPerProcess: 4096, handlesPerProcess: 1 << 20, footprint: .max,
+    cpuShare: 100, maxQos: 5, jetsamBand: 6, ioRank: 0, entitlements: .max, denials: 0,
+    killOnClose: false)
+
+  init(
+    events: Int, threads: Int = 8, cpus: Int = 8, userWords: Int = 512, jobs: Int = 16,
+    processes: Int = 16, rootLimits: JobLimits = Host.wide
+  ) {
     threadCount = threads
     ends = Array(repeating: nil, count: threads)
     blockedTickets = Array(repeating: nil, count: threads)
@@ -46,6 +59,7 @@ final class Host: @unchecked Sendable {
     koids = .allocate(capacity: 1)
     koids.initialize(to: KoidSource())
     space = .allocate(capacity: 1)
+    tasks = .allocate(capacity: 1)
     func queue() -> UnsafePointer<AddressQueue> {
       let buckets = slab(AddressBucket.self, 64)
       for index in buckets.indices { buckets.initializeElement(at: index, to: AddressBucket()) }
@@ -65,6 +79,19 @@ final class Host: @unchecked Sendable {
         eventSlots: slab(EventSlot.self, events), eventHeaders: slab(ObjectHeader.self, events * 2),
         eventRecords: slab(EventEndpoints.self, events), eventIndex: slab(Int.self, index),
         waitPins: slab(WaitPin.self, threads), pinIndex: slab(Int.self, 16))!)
+    let nodes = slab(JobNode.self, jobs)
+    nodes.initialize(repeating: JobNode())
+    let members = slab(JobMember.self, processes)
+    members.initialize(repeating: JobMember())
+    tasks.initialize(
+      to: KernelTaskSpace(
+        space: UnsafePointer(space), rootLimits: rootLimits, jobNodes: nodes, jobMembers: members,
+        jobSlots: slab(JobSlot.self, jobs * 2), jobHeaders: slab(ObjectHeader.self, jobs * 2),
+        jobOfNode: slab(Int.self, jobs), processSlots: slab(ProcessSlot.self, processes * 2),
+        processHeaders: slab(ObjectHeader.self, processes * 2),
+        processStates: slab(ProcessCallState.self, processes * 2),
+        processOfMember: slab(Int.self, processes))!)
+    space.pointee.bind(tasks: tasks)
   }
 
   deinit {
@@ -72,11 +99,49 @@ final class Host: @unchecked Sendable {
     words.deallocate()
   }
 
-  func process(handles: Int) -> UnsafeMutablePointer<ProcessCallState> {
-    let state = UnsafeMutablePointer<ProcessCallState>.allocate(capacity: 1)
-    let table = HandleTable(storage: slab(HandleCell.self, handles), salt: 5)!
-    state.initialize(to: ProcessCallState(table: table, koid: koids.pointee.issue()!, job: 1))
-    return state
+  /// A process in `job` (the root when nil), as a kernel's launch path makes it.
+  func process(
+    handles: Int, in job: UnsafePointer<ObjectHeader>? = nil, threads: Int = 4
+  ) -> UnsafeMutablePointer<ProcessCallState> {
+    let slots = slab(ThreadSlot.self, threads)
+    slots.initialize(repeating: ThreadSlot())
+    return tasks.pointee.createProcess(
+      in: job ?? tasks.pointee.rootJob, threads: slots, cells: slab(HandleCell.self, handles),
+      salt: 5, machine: machine(0))!
+  }
+
+  /// A thread admitted to `process` and started; returns its koid.
+  func thread(in process: UnsafeMutablePointer<ProcessCallState>) -> UInt64 {
+    let header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+    header.initialize(
+      to: ObjectHeader(
+        source: koids.pointee, ownerJob: process.pointee.job, kind: TarwinKind.thread,
+        maximumRights: TarwinRights.defaultCreated)!)
+    let record = UnsafeMutablePointer<ThreadExecution>.allocate(capacity: 1)
+    record.initialize(
+      to: ThreadExecution(
+        header: UnsafePointer(header), process: process.pointee.member,
+        job: process.pointee.jobKey)!)
+    record.pointee.armLaunch(
+      ThreadLaunch(
+        entry: 0x40_0000, argument: 0, stackBase: 0x7000_0000, stackSize: 1 << 20,
+        threadControlBlock: 0x6000_0000)!)
+    let admitted = tasks.pointee.join(record, to: process, qos: 2, realtimeEntitled: false)
+    precondition(admitted == .added)
+    // The creator's reference ends; the process keeps the thread object.
+    _ = header.pointee.release()
+    precondition(tasks.pointee.start(thread: header.pointee.koid, of: process))
+    return header.pointee.koid
+  }
+
+  func machine(_ thread: Int, objectWait: Bool = false) -> Machine {
+    Machine(host: self, threadSlot: thread, cpuSlot: thread, objectWait: objectWait)
+  }
+
+  func taskContext(_ process: UnsafeMutablePointer<ProcessCallState>, thread: UInt64 = 0, slot: Int = 0)
+    -> KernelTaskContext<Machine>
+  {
+    KernelTaskContext(tasks: tasks, process: process, thread: thread, machine: machine(slot))
   }
 
   func context(_ process: UnsafeMutablePointer<ProcessCallState>, thread: Int, objectWait: Bool = false)
@@ -97,6 +162,18 @@ final class Host: @unchecked Sendable {
     condition.lock()
     defer { condition.unlock() }
     return (destroyed, lastClosed, invalidatedNames, signalChanges)
+  }
+
+  func mapsReleased() -> [UInt64] {
+    condition.lock()
+    defer { condition.unlock() }
+    return releasedMaps
+  }
+
+  func taskEvents() -> (kicked: [UInt64], stops: [(thread: UInt64, process: UInt64)], exits: [Int64]) {
+    condition.lock()
+    defer { condition.unlock() }
+    return (kicked, stops, exits)
   }
 
   fileprivate func record(_ body: (Host) -> Void) {
@@ -234,6 +311,19 @@ final class Host: @unchecked Sendable {
     }
     func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {
       host.record { $0.signalChanges += 1 }
+    }
+    func kick(process: UnsafeMutablePointer<ProcessCallState>) {
+      let koid = process.pointee.koid
+      host.record { $0.kicked.append(koid) }
+    }
+    func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
+      let koid = process.pointee.koid
+      host.record { $0.stops.append((thread, koid)) }
+    }
+    func exitCurrentThread(code: Int64) { host.record { $0.exits.append(code) } }
+    func terminated(process: UnsafeMutablePointer<ProcessCallState>) {
+      let map = process.pointee.initialMap ?? 0
+      host.record { $0.releasedMaps.append(map) }
     }
   }
 }

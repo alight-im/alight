@@ -656,6 +656,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `NamespaceContext`, `ObjectWaitAsyncContext`, `PresenceContext`,
   `RandomCallContext`, `StreamContext`, `SystemInfoContext`,
   `ThreadCreationContext`, `TimeDetailsSource`, `TraceCallContext`.
+  Since EX-136 `KernelTaskContext` (`TarwinCallKernel/TaskContext.swift`)
+  also meets `CurrentProcessContext`, `CurrentThreadContext`,
+  `ExitingProcessContext`, `JobControlContext`, `ProcessControlContext` and
+  `ThreadExitContext`, so `CurrentProcessContext` leaves the last list and
+  the other five are no longer met only by the hosted kernel.
 - Re-read clause by clause at 2550. Present and unchanged: §10.2 the three
   register conventions (`Arm64Trap.swift`, `X64Trap.swift`,
   `Rv64Trap.swift`), rule 1 `syscallStatus` (`Entry.swift:26`), rule 2 the
@@ -811,9 +816,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `issueArmKeys`); nothing but tests and the probe below constructs one.
 - §11.5: `TarwinObject.ExitReason` (`ProcessExecution.swift:3`), the
   `TERMINATED` signal (`ProcessExecution.swift:667`, `:735`) and the
-  job gate above. To verify: closing handles, releasing memory and
-  notifying observers with `TERMINATED` as one path. Of the kernels,
-  only the hosted one implements `ExitingProcessContext`
+  job gate above. Since EX-136 the native path is
+  `KernelTaskSpace.settle`
+  (`tarwin-syscall/providers/Sources/TarwinCallKernel/TaskSpace.swift`):
+  every handle closed, the process detached from its job, `TERMINATED`
+  published on the process and on each job emptied for good, references
+  released; `KernelTaskContext` (`TaskContext.swift`) conforms to
+  `ExitingProcessContext`, `ProcessControlContext`, `JobControlContext`,
+  `CurrentProcessContext`, `CurrentThreadContext` and `ThreadExitContext`
+  (`providers/Tests/TarwinCallKernelTests/TaskTests.swift`,
+  `TaskBenchmarks.swift`). The address space is handed to
+  `CallMachine.terminated(process:)` on the same path. Still a **Gap:**
+  `ThreadCreationContext`,
+  `ThreadManagementContext` and `ObjectWaitAsyncContext` have no native
+  conformer, and no linked kernel conforms to `CallMachine`'s `kick`,
+  `stop`, `exitCurrentThread` and `terminated`. The hosted kernel
+  implements `ExitingProcessContext` too
   (`tessera/build/tarwin-hosted/Sources/TarwindKernel/ProcessLifecycle.swift:280`).
   Two probes implement it for one process: `tarwin-syscall/tests/ExecutionProbe/Probe.swift:89`
   feeds the dispatcher a saved program counter, and

@@ -6,29 +6,69 @@ import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
 
-/// What the call layer keeps for one process: its handle table and the lock
-/// that serializes the table's writers (Tarwin §9.3). Lookups do not take
-/// the lock; they run in the object space's read epoch.
+/// What the call layer keeps for one process (Tarwin §11): its lifecycle and
+/// threads, its handle table, and the lock that serializes both the table's
+/// writers (Tarwin §9.3) and the lifecycle. Lookups do not take the lock;
+/// they run in the object space's read epoch. A process is made by
+/// `KernelTaskSpace.createProcess` and lives in that space's storage.
+@safe
 public struct ProcessCallState: ~Copyable {
-  var table: HandleTable
+  var execution: ProcessExecution
   let reader: HandleReadView
   let lock = KernelSpinLock()
+  let tasks: UnsafeMutablePointer<KernelTaskSpace>
+  // The job-policy generation the table's limit was last narrowed under.
+  var policySeen: UInt64 = 0
   /// The process object's koid: the owner of the names in the table.
   public let koid: UInt64
   /// The koid of the job new objects of this process are charged to.
   public let job: UInt64
 
+  // Invariant: `tasks` is the pinned task space that makes this process and
+  // outlives it; the header is the pinned one the execution was made for.
   @_semantics("tarwin.context.any")
-  public init(table: consuming HandleTable, koid: UInt64, job: UInt64) {
-    self.reader = table.reader
-    self.table = table
-    self.koid = koid
-    self.job = job
+  init(execution: consuming ProcessExecution, tasks: UnsafeMutablePointer<KernelTaskSpace>) {
+    self.reader = execution.handleReader
+    self.koid = unsafe execution.header.pointee.koid
+    self.job = execution.job.id
+    self.execution = execution
+    unsafe self.tasks = tasks
+  }
+
+  /// The process object. The kernel's own reference to it lasts until the
+  /// process has terminated.
+  public var header: UnsafePointer<ObjectHeader> {
+    // Invariant: The header is pinned storage of the task space.
+    @_semantics("tarwin.context.any") get { unsafe execution.header }
+  }
+  /// The process's membership in the job tree and its job there: what a
+  /// thread record of this process is made with.
+  public var member: ProcessKey { @_semantics("tarwin.context.any") get { execution.member } }
+  public var jobKey: JobKey { @_semantics("tarwin.context.any") get { execution.job } }
+  /// The address space the process was created over, or nil.
+  public var initialMap: UInt64? {
+    @_semantics("tarwin.context.any") get { execution.initialMap }
+  }
+
+  /// The table, for a writer that holds `lock`. A job's handle limit that
+  /// was tightened since the last write is applied first (Tarwin §11.1), at
+  /// the cost of one comparison when nothing changed.
+  // Invariant: `tasks` is the pinned task space the initializer was promised.
+  @_semantics("tarwin.context.any")
+  mutating func writing<R>(_ body: (inout HandleTable) -> R) -> R {
+    let generation = unsafe tasks.pointee.policyGeneration.load(ordering: .acquiring)
+    if generation != policySeen {
+      unsafe tasks.pointee.treeLock.lock()
+      unsafe execution.applyHandlePolicy(tree: tasks.pointee.tree)
+      unsafe tasks.pointee.treeLock.unlock()
+      policySeen = generation
+    }
+    return execution.withHandlesWriter(body)
   }
 
   /// The table itself, for the kernel paths that are not calls: installing
-  /// the first handles of a new process and draining the table at exit.
-  /// `retirement` receives what the body's closes and drops release.
+  /// the first handles of a new process. `retirement` receives what the
+  /// body's closes and drops release.
   // Invariant: `self` is the caller's pinned process state, and `space` its
   // kernel's object space, both alive for the whole call.
   @_semantics("tarwin.context.any")
@@ -39,7 +79,7 @@ public struct ProcessCallState: ~Copyable {
     lock.lock()
     defer { lock.unlock() }
     var retirement = unsafe KernelRetirement(space: space, process: koid, machine: machine)
-    return body(&table, &retirement)
+    return writing { body(&$0, &retirement) }
   }
 }
 
@@ -67,9 +107,13 @@ func publishSignals<M: CallMachine>(
 func destroyObject<M: CallMachine>(
   _ space: UnsafePointer<KernelObjectSpace>, _ machine: M, _ object: UnsafePointer<ObjectHeader>
 ) {
-  let own = unsafe space.pointee.retireEvent(
+  if unsafe space.pointee.retireEvent(
     object, notify: { unsafe publishSignals(space, machine, $0) })
-  if !own { unsafe machine.destroy(object) }
+  {
+    return
+  }
+  if let tasks = unsafe space.pointee.tasks, unsafe tasks.pointee.retire(object) { return }
+  unsafe machine.destroy(object)
 }
 
 /// Where the references a handle operation releases go (Tarwin §9.1, §9.3).
@@ -112,7 +156,12 @@ public struct KernelRetirement<M: CallMachine>: HandleRetirement {
   // Invariant: `space` is the kernel's pinned object space. The read epoch
   // entered here keeps the storage of an event found by koid mapped and
   // unrecycled while its peer is told.
+  @_semantics("tarwin.context.any")
   public mutating func lastHandleClosed(koid: UInt64, kind: UInt32) {
+    if kind == TarwinKind.job, let tasks = unsafe space.pointee.tasks {
+      unsafe tasks.pointee.jobClosed(koid: koid, machine: machine)
+      return
+    }
     guard kind == TarwinKind.event || kind == TarwinKind.eventPair else {
       machine.lastHandleClosed(koid: koid, kind: kind)
       return
@@ -184,7 +233,7 @@ extension KernelCallContext: HandleCallContext {
     unsafe process.pointee.lock.lock()
     defer { unsafe process.pointee.lock.unlock() }
     var lifecycle = retirement()
-    return unsafe body(&process.pointee.table, &lifecycle)
+    return unsafe process.pointee.writing { body(&$0, &lifecycle) }
   }
 
   // Invariant: `space` and `process` are the pinned storage the initializer
@@ -214,7 +263,7 @@ extension KernelCallContext: EventNamespace {
     return unsafe space.pointee.publishEvent(
       slot, pair: pair, destroy: { unsafe destroyObject(space, machine, $0) }
     ) { record in
-      unsafe body(&record, &process.pointee.table)
+      unsafe process.pointee.writing { body(&record, &$0) }
     }
   }
 
@@ -242,7 +291,9 @@ extension KernelCallContext: EventNamespace {
       unsafe grant.drop { unsafe destroyObject(space, machine, $0) }
     }
     let result = unsafe space.pointee.withEvent(header) { record in
-      unsafe body(record, process.pointee.table, { unsafe publishSignals(space, machine, $0) })
+      unsafe process.pointee.execution.withHandlesWriter { table in
+        unsafe body(record, table, { unsafe publishSignals(space, machine, $0) })
+      }
     }
     return result ?? failure(3)
   }

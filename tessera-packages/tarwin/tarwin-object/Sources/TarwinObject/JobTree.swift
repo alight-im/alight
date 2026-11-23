@@ -85,11 +85,19 @@ public struct JobKey: Equatable {
   fileprivate let slot: Int
   fileprivate let generation: UInt64
   public let id: UInt64
+  /// The job's position in the tree's job storage, below the count the tree
+  /// was given. A composition keeps its own per-job state in a parallel
+  /// array at this index; the position names another job once this one is
+  /// removed.
+  public var index: Int { @_semantics("tarwin.context.any") get { slot } }
 }
 public struct ProcessKey: Equatable {
   fileprivate let slot: Int
   fileprivate let generation: UInt64
   public let id: UInt64
+  /// The process's position in the tree's member storage, below the count
+  /// the tree was given; it names another process once this one is detached.
+  public var index: Int { @_semantics("tarwin.context.any") get { slot } }
 }
 public struct JobUsage: Equatable {
   public fileprivate(set) var processes: UInt32 = 0
@@ -733,6 +741,11 @@ public struct JobTree: ~Copyable {
     guard valid(job), walk(job.slot, { !jobs[$0].killed }) else { return false }
     jobs[job.slot].frozen = frozen
     return true
+  }
+  /// Whether `kill` has been applied to this job itself (not an ancestor).
+  @_semantics("tarwin.context.any")
+  public func killed(_ job: JobKey) -> Bool {
+    valid(job) && jobs[job.slot].killed
   }
   @_semantics("tarwin.context.any")
   public func kill(_ job: JobKey) -> Bool {
