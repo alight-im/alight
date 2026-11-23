@@ -283,6 +283,9 @@ private protocol RoundTripCPU: DirectSwitchCPU, ~Copyable {
 
 extension BootstrapCPU: RoundTripCPU {
   fileprivate mutating func pick(now: UInt64) -> UInt64 { select(now: now, yield: true) }
+  fileprivate mutating func wake(_ id: UInt64, now: UInt64) -> Bool {
+    wake(id, now: now, owedAt: .max)
+  }
 }
 
 /// The §16.4 boundary with no scheduling policy behind it: one running
