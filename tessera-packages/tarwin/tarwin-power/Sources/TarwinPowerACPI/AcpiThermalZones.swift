@@ -1,0 +1,106 @@
+import TarwinFirmware
+import TarwinPower
+
+/// One thermal zone of an ACPI namespace (Tarwin §26.4 rule 1, "thermal
+/// zones come from firmware tables").
+public struct AcpiThermalZone: Equatable, Sendable {
+  /// The zone's namespace node, for the board to tell zones apart by name or
+  /// path (which one is the skin zone is board knowledge) and to read its
+  /// temperature with `acpiThermalTemperature`.
+  public let node: AcpiNodeID
+  /// `_TZP` in milliseconds; zero, or no `_TZP`, means the zone reports by
+  /// `Notify`.
+  public let pollingMilliseconds: UInt32
+  /// How many trips the zone has: the leading elements of the scratch.
+  public let tripCount: Int
+}
+
+/// Why an ACPI namespace's thermal zones could not be read.
+public enum AcpiThermalFailure: UInt8, Equatable, Sendable, Error {
+  /// A zone's object could not be evaluated.
+  case evaluation = 1
+  /// A zone has no `_TMP`, or one of its objects is not a temperature the
+  /// specification allows.
+  case malformedZone = 2
+  /// A zone has more trips than the caller's scratch holds.
+  case capacity = 3
+}
+
+/// Read every thermal zone of the namespace, in tree order, handing each to
+/// `zone` with its trip points: `_CRT` as critical, `_HOT` as hot, `_PSV` as
+/// passive and `_AC0` to `_AC9` as active, in that order. Returns how many
+/// zones were handed over.
+///
+/// A zone that cannot be read fails the whole read: a zone left out would be
+/// heat the policy never sees. Zones already handed over have been seen by
+/// the caller, who discards them on failure. `trips` is scratch, reused for
+/// each zone.
+public func acpiThermalZones<Host: AcpiHost>(
+  _ acpi: inout AcpiInterpreter<Host>, trips: UnsafeMutableBufferPointer<ThermalTrip>,
+  _ zone: (AcpiThermalZone, UnsafeBufferPointer<ThermalTrip>) -> Void
+) -> Result<Int, AcpiThermalFailure> {
+  let zones = acpi.namespaceObjects { $0 == .thermalZone }
+  var active = acpiName("_AC0")
+  for node in zones {
+    guard acpi.ownObject(node, acpiName("_TMP")) != nil else { return .failure(.malformedZone) }
+    var tripCount = 0
+    var failure: AcpiThermalFailure?
+    func trip(_ name: [UInt8], _ kind: ThermalTripKind) {
+      guard failure == nil else { return }
+      switch acpi.ownValue(node, name) {
+      case .absent: return
+      case .failed: failure = .evaluation
+      case .value(let value):
+        guard let deciKelvin = acpiUInt32(value),
+          let trip = ThermalTrip(kind: kind, deciKelvin: deciKelvin)
+        else {
+          failure = .malformedZone
+          return
+        }
+        guard tripCount < trips.count else {
+          failure = .capacity
+          return
+        }
+        trips.initializeElement(at: tripCount, to: trip)
+        tripCount += 1
+      }
+    }
+    trip(acpiName("_CRT"), .critical)
+    trip(acpiName("_HOT"), .hot)
+    trip(acpiName("_PSV"), .passive)
+    for index in 0..<10 {
+      active[3] = 0x30 + UInt8(index)
+      trip(active, .active)
+    }
+    if let failure { return .failure(failure) }
+
+    var polling: UInt32 = 0
+    switch acpi.ownValue(node, acpiName("_TZP")) {
+    case .absent: break
+    case .failed: return .failure(.evaluation)
+    case .value(let value):
+      // Tenths of a second.
+      guard let tenths = acpiUInt32(value), tenths <= UInt32.max / 100 else {
+        return .failure(.malformedZone)
+      }
+      polling = tenths * 100
+    }
+    zone(
+      AcpiThermalZone(node: node, pollingMilliseconds: polling, tripCount: tripCount),
+      UnsafeBufferPointer(rebasing: trips[0..<tripCount]))
+  }
+  return .success(zones.count)
+}
+
+/// A zone's current temperature in millidegrees Celsius, from its `_TMP`.
+/// Nil when the firmware gives none: the caller reports no sample, and the
+/// zone goes stale.
+public func acpiThermalTemperature<Host: AcpiHost>(
+  _ acpi: inout AcpiInterpreter<Host>, zone: AcpiNodeID
+) -> Int? {
+  guard case .value(let value) = acpi.ownValue(zone, acpiName("_TMP")),
+    let deciKelvin = acpiUInt32(value),
+    let reading = ThermalTrip(kind: .active, deciKelvin: deciKelvin)
+  else { return nil }
+  return reading.millidegrees
+}
