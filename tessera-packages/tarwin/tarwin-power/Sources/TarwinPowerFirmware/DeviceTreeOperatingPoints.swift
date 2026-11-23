@@ -1,0 +1,561 @@
+import KCore
+import TarwinBoot
+import TarwinPower
+import TarwinSched
+
+/// Why a devicetree gave no operating-point tables.
+public enum DeviceTreeOperatingPointFailure: UInt8, Equatable, Sendable, Error {
+  /// The blob is not a well-formed flattened devicetree, or has no `/cpus`.
+  case malformedTree = 1
+  /// An operating-point table states a property twice, a value the binding
+  /// does not allow, one frequency twice, or two tables carry one handle.
+  case malformedTable = 2
+  /// A CPU's `operating-points-v2` is not the handle of one table.
+  case unknownTable = 3
+  /// A CPU the kernel runs has no enabled node, or the nodes are not in the
+  /// kernel's CPU order.
+  case processors = 4
+  /// The caller's storage is too small for the tables, points or CPUs.
+  case capacity = 5
+  /// The energy points do not form a table `CPUEnergyModelSet` accepts.
+  case invalidTable = 6
+}
+
+/// One enabled node of an `operating-points-v2` table.
+public struct DeviceTreeOperatingPoint: Equatable, Sendable {
+  /// `opp-hz`, the first clock's rate.
+  public var frequencyHz: UInt64 = 0
+  /// The target of `opp-microvolt` when the table states one supply; zero
+  /// when it states none or several.
+  public var voltageMicrovolts: UInt32 = 0
+  /// `opp-microwatt`, summed over the supplies it lists; zero when absent.
+  public var statedMicrowatts: UInt32 = 0
+  /// `clock-latency-ns`; zero when absent.
+  public var transitionLatencyNS: UInt32 = 0
+  /// `turbo-mode`: a point above what the CPU sustains.
+  public var turbo = false
+  /// `opp-suspend`: the point firmware wants in force across a suspend.
+  public var suspend = false
+
+  public init() {}
+}
+
+/// One `operating-points-v2` table while the tree is being read and after:
+/// its points are `points[start ..< start + count]`, ascending in frequency.
+public struct DeviceTreeOperatingTable: Equatable, Sendable {
+  public internal(set) var handle: UInt32 = 0
+  public internal(set) var start = 0
+  public internal(set) var count = 0
+  /// `opp-shared`: the CPUs naming this table change frequency together.
+  public internal(set) var sharedClock = false
+  // The energy slice last written for this table and the coefficient it was
+  // computed with, so CPUs of one cluster share it.
+  var energyStart = -1
+  var energyCount = 0
+  var energyCoefficient: UInt32 = 0
+  // Whether some point's power has to be computed from a coefficient.
+  var usesCoefficient = false
+
+  public init() {}
+}
+
+/// What one kernel CPU's node says about its frequencies.
+public struct DeviceTreeCPUOperatingPoints: Equatable, Sendable {
+  /// Index of the CPU's table in `tables`, or -1 when its node names none.
+  public var table = -1
+  /// The CPU's points: `points[pointStart ..< pointStart + pointCount]`.
+  public var pointStart = 0
+  public var pointCount = 0
+  /// `capacity-dmips-mhz`; zero when absent.
+  public var capacityDmipsMHz: UInt32 = 0
+  /// `dynamic-power-coefficient` (µW/MHz/V²); zero when absent.
+  public var dynamicPowerCoefficient: UInt32 = 0
+  /// The highest frequency of the table; zero without a table.
+  public var maximumFrequencyHz: UInt64 = 0
+
+  public init() {}
+
+  /// The scheduler's capacity evidence for this CPU (§12.7), when the node
+  /// states a capacity and has a table.
+  public var firmwareCapacity: CPUFirmwareCapacity? {
+    .deviceTreeCapacity(
+      capacityDmipsMHz: capacityDmipsMHz, maximumFrequencyHz: maximumFrequencyHz)
+  }
+}
+
+/// How much of the caller's storage `deviceTreeOperatingPoints` filled.
+public struct DeviceTreeOperatingTables: Equatable, Sendable {
+  /// Initialized leading elements of `tables`.
+  public let tableCount: Int
+  /// Initialized leading elements of `points`.
+  public let pointCount: Int
+  /// Initialized leading elements of `energyPoints`.
+  public let energyPointCount: Int
+  /// Initialized leading elements of `cpus` and `energyRanges`.
+  public let cpuCount: Int
+}
+
+/// Read every CPU's operating points and its energy model from a flattened
+/// devicetree (Tarwin §26.5, §12.7): the `operating-points-v2` tables, and
+/// each CPU's `operating-points-v2` handle, `dynamic-power-coefficient` and
+/// `capacity-dmips-mhz`.
+///
+/// `hardwareIDs` is the kernel's CPU order, as for `deviceTreeIdleStates`.
+/// On success `tables` holds every table that has a handle, ascending in
+/// handle, and `points` their points, each table's ascending in frequency; `cpus` says which table each kernel CPU names; and
+/// `energyPoints` with `energyRanges` make a valid `CPUEnergyModelSet`. A
+/// point's power is its `opp-microwatt`, otherwise the binding's dynamic
+/// power `coefficient × V² × f` rounded up; a point with neither has no
+/// energy point, so time at its frequency is unmodelled, and a CPU without a
+/// table has an empty range. CPUs that name one table share one energy slice
+/// while the coefficient that slice was computed with is theirs. A disabled point is no point.
+///
+/// Nothing is allocated; the tree is read twice from start to end.
+public func deviceTreeOperatingPoints<Tree: ByteSource>(
+  _ tree: Tree, hardwareIDs: UnsafeBufferPointer<UInt64>,
+  tables: UnsafeMutableBufferPointer<DeviceTreeOperatingTable>,
+  points: UnsafeMutableBufferPointer<DeviceTreeOperatingPoint>,
+  cpus: UnsafeMutableBufferPointer<DeviceTreeCPUOperatingPoints>,
+  energyPoints: UnsafeMutableBufferPointer<CPUEnergyPoint>,
+  energyRanges: UnsafeMutableBufferPointer<CPUEnergyRange>
+) -> Result<DeviceTreeOperatingTables, DeviceTreeOperatingPointFailure> {
+  guard !hardwareIDs.isEmpty, cpus.count >= hardwareIDs.count,
+    energyRanges.count >= hardwareIDs.count
+  else { return .failure(.capacity) }
+  let tableCount: Int
+  let pointCount: Int
+  switch readOperatingTables(tree, tables: tables, points: points) {
+  case .success(let counts): (tableCount, pointCount) = counts
+  case .failure(let failure): return .failure(failure)
+  }
+
+  var c = openTree(tree)
+  var inCPUs = false
+  var addressCells: UInt32?
+  var isCPU = false
+  var cpuEnabled = true
+  var hardwareID: UInt64?
+  var handle: UInt32?
+  var badHandle = false
+  var coefficient: UInt32 = 0
+  var capacity: UInt32 = 0
+  var nextCPU = 0
+  var energyCount = 0
+  // The table the previous CPU named: neighbours usually name the same one.
+  var lastTable = 0
+  while !c.ended {
+    let item = nextItem(tree, c: &c)
+    guard !c.failed else { return .failure(.malformedTree) }
+    switch item.token {
+    case 1:
+      if c.depth == 2 {
+        inCPUs = treeBytesEqual(tree, at: item.nameAt, length: item.nameLength, "cpus")
+      } else if c.depth == 3, inCPUs {
+        isCPU = item.nameLength > 4
+          && treeBytesEqual(tree, at: item.nameAt, length: 4, "cpu@")
+        cpuEnabled = true
+        hardwareID = nil
+        handle = nil
+        badHandle = false
+        coefficient = 0
+        capacity = 0
+      }
+    case 3:
+      guard inCPUs else { continue }
+      func named(_ name: StaticString) -> Bool {
+        treeBytesEqual(tree, at: item.nameAt, length: item.nameLength, name)
+      }
+      if c.depth == 2 {
+        if named("#address-cells") {
+          guard let cells = treeOneCell(tree, item), cells == 1 || cells == 2 else {
+            return .failure(.malformedTree)
+          }
+          addressCells = cells
+        }
+      } else if c.depth == 3, isCPU {
+        if named("reg") {
+          guard let cells = addressCells, item.valueLength == UInt64(cells) * 4 else {
+            return .failure(.malformedTree)
+          }
+          var id = UInt64(treeCell(tree, at: item.valueAt))
+          if cells == 2 { id = id << 32 | UInt64(treeCell(tree, at: item.valueAt + 4)) }
+          hardwareID = id
+        } else if named("status") {
+          cpuEnabled = treeStatusIsOkay(tree, item)
+        } else if named("operating-points-v2") {
+          // Judged when the node ends: a CPU the kernel does not run may
+          // say what it likes.
+          if let value = treeOneCell(tree, item), handle == nil {
+            handle = value
+          } else {
+            badHandle = true
+          }
+        } else if named("dynamic-power-coefficient") {
+          guard let value = treeOneCell(tree, item), value != 0, coefficient == 0 else {
+            return .failure(.malformedTree)
+          }
+          coefficient = value
+        } else if named("capacity-dmips-mhz") {
+          guard let value = treeOneCell(tree, item), value != 0, capacity == 0 else {
+            return .failure(.malformedTree)
+          }
+          capacity = value
+        }
+      }
+    case 2:
+      if c.depth == 1 { inCPUs = false }
+      guard c.depth == 2, inCPUs, isCPU else { continue }
+      isCPU = false
+      guard cpuEnabled else { continue }
+      guard let id = hardwareID else { return .failure(.malformedTree) }
+      guard let cpu = kernelIndex(of: id, in: hardwareIDs, from: nextCPU) else { continue }
+      guard cpu == nextCPU else { return .failure(.processors) }
+      nextCPU += 1
+
+      var entry = DeviceTreeCPUOperatingPoints()
+      entry.capacityDmipsMHz = capacity
+      entry.dynamicPowerCoefficient = coefficient
+      var range = CPUEnergyRange(start: energyCount, count: 0)
+      guard !badHandle else { return .failure(.unknownTable) }
+      if let handle {
+        var index = lastTable
+        if index >= tableCount || tables[index].handle != handle {
+          var low = 0
+          var high = tableCount
+          while low < high {
+            let middle = low + (high - low) / 2
+            if tables[middle].handle < handle { low = middle + 1 } else { high = middle }
+          }
+          index = low
+        }
+        guard index < tableCount, tables[index].handle == handle else {
+          return .failure(.unknownTable)
+        }
+        lastTable = index
+        entry.table = index
+        entry.pointStart = tables[index].start
+        entry.pointCount = tables[index].count
+        if tables[index].count != 0 {
+          entry.maximumFrequencyHz =
+            points[tables[index].start + tables[index].count - 1].frequencyHz
+        }
+        guard
+          let slice = energySlice(
+            table: &tables[index], coefficient: coefficient, points: points,
+            energyPoints: energyPoints, used: &energyCount)
+        else { return .failure(.capacity) }
+        range = slice
+      }
+      guard let range else { return .failure(.capacity) }
+      cpus.initializeElement(at: cpu, to: entry)
+      energyRanges.initializeElement(at: cpu, to: range)
+    default: break
+    }
+  }
+  guard nextCPU == hardwareIDs.count else { return .failure(.processors) }
+  guard
+    CPUEnergyModelSet(
+      points: UnsafeBufferPointer(rebasing: energyPoints[0..<energyCount]),
+      ranges: UnsafeBufferPointer(rebasing: energyRanges[0..<nextCPU])) != nil
+  else { return .failure(.invalidTable) }
+  return .success(
+    DeviceTreeOperatingTables(
+      tableCount: tableCount, pointCount: pointCount, energyPointCount: energyCount,
+      cpuCount: nextCPU))
+}
+
+/// One CPU's energy points as the scheduler's firmware power states (§12.7),
+/// in ascending frequency. A state's performance is its frequency in
+/// kilohertz, which is what the binding's capacity (`capacity-dmips-mhz`
+/// times the maximum frequency) is proportional to. Returns how many leading
+/// elements of `states` were initialized, or nil when `states` is too small
+/// or a point cannot be a state (a frequency under one kilohertz or above
+/// what 32 bits of kilohertz hold); nothing is then written.
+public func deviceTreeSchedulerPowerStates(
+  _ energy: UnsafeBufferPointer<CPUEnergyPoint>,
+  into states: UnsafeMutableBufferPointer<CPUFirmwarePowerState>
+) -> Int? {
+  guard states.count >= energy.count else { return nil }
+  for point in energy {
+    let kilohertz = point.frequencyHz / 1_000
+    guard kilohertz != 0, kilohertz <= UInt64(UInt32.max) else { return nil }
+  }
+  for index in energy.indices {
+    let point = energy[index]
+    guard
+      let state = CPUFirmwarePowerState(
+        performance: UInt32(point.frequencyHz / 1_000), frequencyHz: point.frequencyHz,
+        powerMicrowatts: point.powerMicrowatts)
+    else { return nil }
+    states.initializeElement(at: index, to: state)
+  }
+  return energy.count
+}
+
+/// The energy slice of a table for one coefficient: the slice last written
+/// for it when the coefficient is the same or plays no part, otherwise a new
+/// one after the points already written. Nil when `energyPoints` is full.
+private func energySlice(
+  table: inout DeviceTreeOperatingTable, coefficient: UInt32,
+  points: UnsafeMutableBufferPointer<DeviceTreeOperatingPoint>,
+  energyPoints: UnsafeMutableBufferPointer<CPUEnergyPoint>, used: inout Int
+) -> CPUEnergyRange? {
+  let key = table.usesCoefficient ? coefficient : 0
+  if table.energyStart >= 0, table.energyCoefficient == key {
+    return CPUEnergyRange(start: table.energyStart, count: table.energyCount)
+  }
+  let start = used
+  var written = 0
+  for index in table.start..<table.start + table.count {
+    let point = points[index]
+    var power = point.statedMicrowatts
+    if power == 0, key != 0, point.voltageMicrovolts != 0 {
+      // A power 32 bits of microwatts cannot hold is no point.
+      power =
+        deviceTreeDynamicPowerMicrowatts(
+          dynamicPowerCoefficient: key, voltageMicrovolts: point.voltageMicrovolts,
+          frequencyHz: point.frequencyHz) ?? 0
+    }
+    guard let energy = CPUEnergyPoint(frequencyHz: point.frequencyHz, powerMicrowatts: power)
+    else { continue }
+    guard start + written < energyPoints.count else { return nil }
+    energyPoints.initializeElement(at: start + written, to: energy)
+    written += 1
+  }
+  used += written
+  table.energyStart = start
+  table.energyCount = written
+  table.energyCoefficient = key
+  return CPUEnergyRange(start: start, count: written)
+}
+
+/// The fields of one operating-point node as its properties arrive.
+private struct PendingOperatingPoint {
+  var point = DeviceTreeOperatingPoint()
+  var sawHz = false
+  var sawVoltage = false
+  var sawPower = false
+  var sawLatency = false
+  var sawStatus = false
+  var enabled = true
+}
+
+/// First pass: every `operating-points-v2` table of the tree, wherever its
+/// node is. Returns the number of tables and of points kept.
+private func readOperatingTables<Tree: ByteSource>(
+  _ tree: Tree, tables: UnsafeMutableBufferPointer<DeviceTreeOperatingTable>,
+  points: UnsafeMutableBufferPointer<DeviceTreeOperatingPoint>
+) -> Result<(Int, Int), DeviceTreeOperatingPointFailure> {
+  var c = openTree(tree)
+  var sawCPUs = false
+  // The node whose own properties are arriving, and what they said so far.
+  var nodeDepth: UInt64 = 0
+  var nodeHandle: UInt32?
+  var nodeShared = false
+  var nodeIsTable = false
+  var sawCompatible = false
+  // Nonzero inside a table: the depth of the table's node.
+  var tableDepth: UInt64 = 0
+  var pending: PendingOperatingPoint?
+  var tableCount = 0
+  var used = 0
+  var tableStart = 0
+  while !c.ended {
+    let item = nextItem(tree, c: &c)
+    guard !c.failed else { return .failure(.malformedTree) }
+    switch item.token {
+    case 1:
+      if c.depth == 2,
+        treeBytesEqual(tree, at: item.nameAt, length: item.nameLength, "cpus")
+      {
+        guard !sawCPUs else { return .failure(.malformedTree) }
+        sawCPUs = true
+      }
+      if tableDepth == 0, nodeIsTable, c.depth == nodeDepth + 1 {
+        // The first child of a table: its properties are complete.
+        tableDepth = nodeDepth
+        tableStart = used
+      }
+      if tableDepth != 0 {
+        if c.depth == tableDepth + 1 { pending = PendingOperatingPoint() }
+        continue
+      }
+      nodeDepth = c.depth
+      nodeHandle = nil
+      nodeShared = false
+      nodeIsTable = false
+      sawCompatible = false
+    case 3:
+      func named(_ name: StaticString) -> Bool {
+        treeBytesEqual(tree, at: item.nameAt, length: item.nameLength, name)
+      }
+      if tableDepth == 0 {
+        guard c.depth == nodeDepth else { continue }
+        if named("compatible") {
+          guard !sawCompatible else { return .failure(.malformedTree) }
+          sawCompatible = true
+          nodeIsTable = treeStringList(tree, item, holds: "operating-points-v2") ?? false
+        } else if named("phandle") || named("linux,phandle") {
+          guard let value = treeOneCell(tree, item), value != 0, value != .max,
+            nodeHandle == nil || nodeHandle == value
+          else { return .failure(.malformedTree) }
+          nodeHandle = value
+        } else if named("opp-shared") {
+          nodeShared = true
+        }
+        continue
+      }
+      guard c.depth == tableDepth + 1, var node = pending else { continue }
+      var good = true
+      if named("opp-hz") {
+        // One 64-bit rate per clock; the CPU's is the first.
+        good = !node.sawHz && item.valueLength != 0 && item.valueLength % 8 == 0
+        if good {
+          node.point.frequencyHz =
+            UInt64(treeCell(tree, at: item.valueAt)) << 32
+            | UInt64(treeCell(tree, at: item.valueAt + 4))
+          good = node.point.frequencyHz != 0
+        }
+        node.sawHz = true
+      } else if named("opp-microvolt") {
+        // One supply is a target, or a target with its minimum and maximum.
+        good = !node.sawVoltage && item.valueLength != 0 && item.valueLength % 4 == 0
+        if good, item.valueLength == 4 || item.valueLength == 12 {
+          node.point.voltageMicrovolts = treeCell(tree, at: item.valueAt)
+          good = node.point.voltageMicrovolts != 0
+        }
+        node.sawVoltage = true
+      } else if named("opp-microwatt") {
+        good = !node.sawPower && item.valueLength != 0 && item.valueLength % 4 == 0
+        if good {
+          var total: UInt32 = 0
+          var offset: UInt64 = 0
+          while offset < item.valueLength, good {
+            let (sum, overflow) = total.addingReportingOverflow(
+              treeCell(tree, at: item.valueAt + offset))
+            good = !overflow
+            total = sum
+            offset += 4
+          }
+          good = good && total != 0
+          node.point.statedMicrowatts = total
+        }
+        node.sawPower = true
+      } else if named("clock-latency-ns") {
+        guard !node.sawLatency, let value = treeOneCell(tree, item) else {
+          return .failure(.malformedTable)
+        }
+        node.sawLatency = true
+        node.point.transitionLatencyNS = value
+      } else if named("turbo-mode") {
+        good = !node.point.turbo && item.valueLength == 0
+        node.point.turbo = true
+      } else if named("opp-suspend") {
+        good = !node.point.suspend && item.valueLength == 0
+        node.point.suspend = true
+      } else if named("status") {
+        good = !node.sawStatus
+        node.sawStatus = true
+        node.enabled = treeStatusIsOkay(tree, item)
+      }
+      guard good else { return .failure(.malformedTable) }
+      pending = node
+    case 2:
+      // The cursor now reports the parent's depth.
+      if tableDepth == 0 {
+        // A table without children ends here with no points.
+        guard nodeIsTable, c.depth + 1 == nodeDepth else {
+          if c.depth < nodeDepth { nodeIsTable = false }
+          continue
+        }
+        tableStart = used
+      } else if c.depth == tableDepth {
+        guard let node = pending else { continue }
+        pending = nil
+        guard node.enabled else { continue }
+        // A table for something other than a clock rate (a performance
+        // level) is not a CPU's frequency table.
+        guard node.sawHz else { return .failure(.malformedTable) }
+        guard used < points.count else { return .failure(.capacity) }
+        points.initializeElement(at: used, to: node.point)
+        used += 1
+        continue
+      } else if c.depth + 1 != tableDepth {
+        continue
+      }
+      tableDepth = 0
+      nodeIsTable = false
+      // Nothing can name a table without a handle.
+      guard let handle = nodeHandle else {
+        used = tableStart
+        continue
+      }
+      let slice = UnsafeMutableBufferPointer(rebasing: points[tableStart..<used])
+      heapSort(slice) { $0.frequencyHz < $1.frequencyHz }
+      var suspendPoints = 0
+      var usesCoefficient = false
+      for index in slice.indices {
+        guard index == 0 || slice[index].frequencyHz != slice[index - 1].frequencyHz else {
+          return .failure(.malformedTable)
+        }
+        if slice[index].suspend { suspendPoints += 1 }
+        if slice[index].statedMicrowatts == 0, slice[index].voltageMicrovolts != 0 {
+          usesCoefficient = true
+        }
+      }
+      guard suspendPoints <= 1 else { return .failure(.malformedTable) }
+      guard tableCount < tables.count else { return .failure(.capacity) }
+      var table = DeviceTreeOperatingTable()
+      table.handle = handle
+      table.start = tableStart
+      table.count = used - tableStart
+      table.sharedClock = nodeShared
+      table.usesCoefficient = usesCoefficient
+      tables.initializeElement(at: tableCount, to: table)
+      tableCount += 1
+    default: break
+    }
+  }
+  guard sawCPUs else { return .failure(.malformedTree) }
+  // By handle, so a CPU finds its table by bisection and two tables with one
+  // handle are neighbours.
+  let kept = UnsafeMutableBufferPointer(rebasing: tables[0..<tableCount])
+  heapSort(kept) { $0.handle < $1.handle }
+  for index in kept.indices.dropFirst() where kept[index].handle == kept[index - 1].handle {
+    return .failure(.malformedTable)
+  }
+  return .success((tableCount, used))
+}
+
+/// Sort in place, allocating nothing, in n log n whatever the order.
+private func heapSort<Element>(
+  _ elements: UnsafeMutableBufferPointer<Element>, _ before: (Element, Element) -> Bool
+) {
+  func siftDown(_ rootStart: Int, heapCount: Int) {
+    var root = rootStart
+    while true {
+      var largest = root
+      let left = root * 2 + 1
+      let right = left + 1
+      if left < heapCount, before(elements[largest], elements[left]) { largest = left }
+      if right < heapCount, before(elements[largest], elements[right]) { largest = right }
+      guard largest != root else { return }
+      elements.swapAt(root, largest)
+      root = largest
+    }
+  }
+  let count = elements.count
+  guard count > 1 else { return }
+  var parent = (count - 2) / 2
+  while true {
+    siftDown(parent, heapCount: count)
+    if parent == 0 { break }
+    parent -= 1
+  }
+  var heapCount = count
+  while heapCount > 1 {
+    heapCount -= 1
+    elements.swapAt(0, heapCount)
+    siftDown(0, heapCount: heapCount)
+  }
+}

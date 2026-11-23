@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the devicetree idle-state and thermal-zone decoders
+# Builds the devicetree idle-state, thermal-zone and operating-point decoders
 # (Sources/TarwinPowerFirmware) as non-allocating Embedded Swift for the three
 # ISAs, with profile/FirmwareProfile.swift instantiating them over a pinned
 # blob so the specialized code is checked too.

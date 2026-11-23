@@ -4,6 +4,7 @@
 import KCore
 import TarwinPower
 import TarwinPowerFirmware
+import TarwinSched
 
 struct PinnedTree: ByteSource {
   let bytes: UnsafeRawBufferPointer
@@ -16,7 +17,12 @@ public func firmwareProfile(
   _ nodes: UnsafeMutablePointer<DeviceTreeIdleNode>, _ nodeCount: Int,
   _ states: UnsafeMutablePointer<CPUIdleState>, _ stateCount: Int,
   _ ranges: UnsafeMutablePointer<CPUIdleRange>, _ trips: UnsafeMutablePointer<ThermalTrip>,
-  _ tripCount: Int
+  _ tripCount: Int, _ tables: UnsafeMutablePointer<DeviceTreeOperatingTable>, _ tableCount: Int,
+  _ points: UnsafeMutablePointer<DeviceTreeOperatingPoint>, _ pointCount: Int,
+  _ cpuPoints: UnsafeMutablePointer<DeviceTreeCPUOperatingPoints>,
+  _ energyPoints: UnsafeMutablePointer<CPUEnergyPoint>, _ energyCount: Int,
+  _ energyRanges: UnsafeMutablePointer<CPUEnergyRange>,
+  _ schedulerStates: UnsafeMutablePointer<CPUFirmwarePowerState>
 ) -> Int {
   let tree = PinnedTree(bytes: UnsafeRawBufferPointer(start: blob, count: length))
   var total = 0
@@ -36,5 +42,20 @@ public func firmwareProfile(
     total += zone.tripCount + trips.count
   }
   if case .success(let count) = zones { total += count }
+  if case .success(let read) = deviceTreeOperatingPoints(
+    tree, hardwareIDs: UnsafeBufferPointer(start: hardwareIDs, count: cpus),
+    tables: UnsafeMutableBufferPointer(start: tables, count: tableCount),
+    points: UnsafeMutableBufferPointer(start: points, count: pointCount),
+    cpus: UnsafeMutableBufferPointer(start: cpuPoints, count: cpus),
+    energyPoints: UnsafeMutableBufferPointer(start: energyPoints, count: energyCount),
+    energyRanges: UnsafeMutableBufferPointer(start: energyRanges, count: cpus))
+  {
+    total += read.pointCount
+    total +=
+      deviceTreeSchedulerPowerStates(
+        UnsafeBufferPointer(start: energyPoints, count: read.energyPointCount),
+        into: UnsafeMutableBufferPointer(start: schedulerStates, count: energyCount)) ?? 0
+    if cpuPoints[0].firmwareCapacity != nil { total += 1 }
+  }
   return total
 }
