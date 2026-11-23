@@ -38,13 +38,17 @@ let package = Package(
         "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning",
         .product(name: "TarbootSet", package: "tarboot"),
         .product(name: "TarwinSecurity", package: "tarwin-security"), .product(name: "TarwinBoot", package: "tarwin-boot")]),
+    // Hosted: reads the generated system-call table and digests it.
+    .target(name: "TarwinCallTableSource", dependencies: ["TarwinUpdate"]),
+    .executableTarget(
+      name: "tarwin-call-table-digest", dependencies: ["TarwinUpdate", "TarwinCallTableSource"]),
     .executableTarget(
       name: "tarwin-changes-check",
       dependencies: ["TarwinUpdate", .product(name: "TarwinBoot", package: "tarwin-boot")]),
     .testTarget(
       name: "TarwinUpdateTests",
       dependencies: [
-        "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning",
+        "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning", "TarwinCallTableSource",
         .product(name: "TarbootSet", package: "tarboot"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),

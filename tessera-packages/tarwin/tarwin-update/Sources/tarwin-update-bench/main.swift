@@ -60,6 +60,18 @@ for megabytes in [1, 64] {
   }
 }
 
+// The system-call table's digest: per-call cost at 200 and 20,000 calls.
+for calls in [200, 20_000] {
+  let name = Array("endpointReceiveMany".utf8)
+  measure("system-call table digest, \(calls) calls", units: calls, unit: "call") {
+    var hasher = SystemCallTableHasher()
+    name.withUnsafeBytes { name in
+      for number in 1...calls { hasher.add(number: UInt64(number), name: name) }
+    }
+    return hasher.finish()!.w0
+  }
+}
+
 // Delta validation and installation onto a slot volume: per-sector cost at
 // 256 and 16,384 sectors (1 MiB and 64 MiB of new system image), and the
 // cost of finding a volume's published snapshot, which must not depend on
@@ -562,6 +574,15 @@ do {
             BootSetMember(path: "drivers/nvme", bytes: [4]),
           ])
           let signature = signer.sign(bootSet: archive)!
+          // What a kernel reads to report its own image: must not grow
+          // with the boot set.
+          measure("running kernel digest, \(megabytes) MiB boot set", units: 100_000, unit: "read") {
+            var sum: UInt64 = 0
+            archive.withUnsafeBytes { archive in
+              for _ in 0..<100_000 { sum &+= kernelImageDigest(ofBootSet: archive)!.w0 }
+            }
+            return sum
+          }
           measure("platform authority: boot set \(megabytes) MiB", units: megabytes, unit: "MiB") {
             let claims = archive.withUnsafeBytes { archive in
               signature.withUnsafeBytes {
