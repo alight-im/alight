@@ -4,7 +4,8 @@ import TarwinBoot
 
 // The boot-path test kernel: a kernel-profile image whose whole job is to
 // report, on the console, the state tarboot entered it in. It is what the
-// QEMU run of the production raw payload boots (boot.sh), so that the
+// QEMU runs of the production raw payload and of the UEFI application boot
+// (boot.sh here and in uefi/qemu), so that the
 // measurement, random placement, relocation and transfer of sections 6.4,
 // 6.6 and 7.6 are exercised by tarboot itself on a machine, not only in
 // host tests. It is not Tarwin and starts nothing.
@@ -37,24 +38,59 @@ func bytes(_ address: UInt64, _ count: UInt64) -> UnsafeRawBufferPointer {
     start: UnsafeRawPointer(bitPattern: UInt(address)), count: Int(count))
 }
 
+/// The PL011 a device tree names (a raw payload's handoff).
+func treeConsoleBase(_ address: UInt64) -> UInt64? {
+  let header = PhysicalBytes(base: address, count: 8)
+  let treeBytes =
+    UInt64(header.byteAt(4)) << 24 | UInt64(header.byteAt(5)) << 16
+    | UInt64(header.byteAt(6)) << 8 | UInt64(header.byteAt(7))
+  return socDeviceWindow(PhysicalBytes(base: address, count: treeBytes), compatible: "arm,pl011")?
+    .base
+}
+
+/// The PL011 that ACPI's SPCR names as the console (the UEFI application's
+/// handoff): RSDP, XSDT, then the table with signature "SPCR" whose
+/// interface is a PL011 (3) or the SBSA generic UART (14) in memory space.
+func tableConsoleBase(rsdp: UInt64) -> UInt64? {
+  guard rsdp != 0 else { return nil }
+  let root = PhysicalBytes(base: rsdp, count: 36)
+  let xsdt = little(root, at: 24, bytes: 8)
+  guard root.byteAt(15) >= 2, xsdt != 0 else { return nil }
+  let length = little(PhysicalBytes(base: xsdt, count: 8), at: 4, bytes: 4)
+  guard length >= 36, length < 1 << 16 else { return nil }
+  let entries = PhysicalBytes(base: xsdt, count: length)
+  var offset: UInt64 = 36
+  while offset + 8 <= length {
+    let address = little(entries, at: offset, bytes: 8)
+    offset += 8
+    guard address != 0 else { continue }
+    let table = PhysicalBytes(base: address, count: 52)
+    guard little(table, at: 0, bytes: 4) == 0x5243_5053, little(table, at: 4, bytes: 4) >= 52
+    else { continue }
+    let interface = table.byteAt(36)
+    guard interface == 3 || interface == 14, table.byteAt(40) == 0 else { return nil }
+    let base = little(table, at: 44, bytes: 8)
+    return base == 0 ? nil : base
+  }
+  return nil
+}
+
 @_cdecl("boottest_main")
 public func bootTestMain(
   _ tbib: UInt64, _ currentEL: UInt64, _ sctlr: UInt64, _ daif: UInt64,
   _ physicalBase: UInt64, _ slidBase: UInt64
 ) -> Never {
-  // Without a block there is no device tree and so no console to report on:
-  // the run then ends silent, which the harness counts as a failure.
+  // Without a block there is no firmware description and so no console to
+  // report on: the run then ends silent, which the harness counts as a
+  // failure.
   guard tbib != 0, tbib & 4095 == 0 else { stopProcessor() }
   var decoder = beginBootInfo(tbib, capacity: 4096)
   let block = bytes(tbib, 4096)
   for index in 0..<4096 { _ = acceptBootByte(&decoder, byte: block[index]) }
-  guard let claimed = decoder.decoded, claimed.deviceTree != 0 else { stopProcessor() }
-  let header = PhysicalBytes(base: claimed.deviceTree, count: 8)
-  let treeBytes =
-    UInt64(header.byteAt(4)) << 24 | UInt64(header.byteAt(5)) << 16
-    | UInt64(header.byteAt(6)) << 8 | UInt64(header.byteAt(7))
-  let tree = PhysicalBytes(base: claimed.deviceTree, count: treeBytes)
-  let console = Console(base: socDeviceWindow(tree, compatible: "arm,pl011")?.base)
+  guard let claimed = decoder.decoded else { stopProcessor() }
+  let console = Console(
+    base: claimed.deviceTree != 0
+      ? treeConsoleBase(claimed.deviceTree) : tableConsoleBase(rsdp: claimed.rsdp))
   console.line("boot-test kernel: entered")
 
   var failures = 0

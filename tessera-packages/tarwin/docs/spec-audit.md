@@ -289,11 +289,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`aarch64/Main.swift`, built by `uefi/build.sh`; decisions BO-057, BO-058).
   Under EDK II on QEMU `virt` at EL2 with Secure Boot enforcing and swtpm
   (`uefi/qemu/run.sh`) firmware loads it only when signed, it reads the
-  section 5.2 facts (Secure Boot, UEFI and ACPI versions, TPM NV state, NVMe
-  Identify of the boot disk), admits both CPUs through PSCI, and refuses the
-  machine with TARWIN-B0004 because the EDK II builds available here report
-  UEFI 2.70 and ACPI 6.3; everything after platform admission has therefore
-  not run on that path under firmware. Gaps: no PE32+ application for x64 or
+  section 5.2 facts (Secure Boot, UEFI and ACPI versions, IORT coverage, TPM
+  NV state, NVMe Identify of the boot disk) and admits both CPUs through
+  PSCI. Started directly it refuses the machine with TARWIN-B0004, because
+  the EDK II builds available here report UEFI 2.70 and ACPI 6.3.
+  `uefi/qemu/boot.sh` (decision BO-066) starts it behind a QEMU-only platform
+  stand-in that reports UEFI 2.10 and ACPI 6.5, on a machine whose IORT sends
+  every requester ID through the SMMUv3: the unchanged application then
+  selects slot A from the TPM, verifies and measures a complete signed set
+  read from the EFI system partition, exits boot services, leaves firmware's
+  translation and transfers under section 6.6 to the test kernel, which
+  passes the same checks as on the raw payload, twice at different
+  placements. Not run on that path: the composed Tarwin kernel, slot
+  fallback, and firmware that meets section 5.2 by itself.
+  Gaps: no PE32+ application for x64 or
   rv64; UFS boot storage is not read on UEFI; no raw payload for rv64.
 - §6.3: configuration parser `tarboot/Sources/Tarboot/BootConfiguration.swift`;
   member inventory (`tessera.init`, `devicekit.manager`, system image root
