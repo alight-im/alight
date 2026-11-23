@@ -14,9 +14,18 @@ It needs `swiftc`, `clang`, `ld.lld` and `qemu-system-<isa>` on `PATH`.
 
 The guest links the real `TarwinSecurity` and `TarwinLoader` sources and the
 architecture package's memory routines; nothing is replaced by a host model.
-The image is `tessera.init` from the interop fixture archive, a signed
-aarch64 image. `Extract.swift` takes it and its root certificate out of the
-archive on the host; the guest pins that root as its only trust anchor.
+Each guest judges a signed image of its own machine and pins that image's
+root as its only trust anchor.
+
+- aarch64: `tessera.init` from the interop fixture archive, signed outside
+  this repository's code. `Extract.swift` takes it and its root certificate
+  out of the archive on the host.
+- x64 and rv64: `probe-fixture` (`Sources/ProbeFixture`) lays out a minimal
+  image of the machine (one executable page holding a landing pad and a
+  return, an empty loader-record directory, the machine's baseline target
+  note) and signs it with the kernel's own Ed25519 and ML-DSA-65 code under
+  a probe-only root (decision LD-128). It writes nothing unless the loader
+  admits the image on the host.
 
 | Suite | Cases |
 | --- | --- |
@@ -35,8 +44,10 @@ count of admission, a refusal, one page-in and each relocation pass
 
 ## Limits
 
-- The fixture targets aarch64. On x64 and rv64 the same loader code judges
-  that aarch64 image; only the relocation cases use the guest's own machine.
+- The x64 and rv64 images are signed by this repository's own signing code,
+  so on those two machines signer and verifier share an implementation; only
+  the aarch64 image has an independent signer. The x64 and rv64 images have
+  no data segment, imports or loader records.
 - On aarch64 authenticated relocations are signed with `pacia` under a key
   the boot code installs, and checked with `autia`. No kernel package
   provides a `StoragePointerSigner` yet; the probe's is the only one that

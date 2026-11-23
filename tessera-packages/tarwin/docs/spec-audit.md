@@ -5993,7 +5993,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   own statement: the one signed image they judge is an aarch64 image, so
   x64 and rv64 run the admission code over it and no signed image of their
   own target; a page-in is the loader's verification of a frame the case
-  owns, with no process or pager. No on-target case
+  owns, with no process or pager. The loader execution probe
+  (`tarwin-loader/tests/LoaderExecutionProbe`, outside the guest) does
+  judge a signed image of each machine's own target since LD-128: all
+  three ISAs ran to their final line on QEMU with the x64 and rv64 images
+  made by `probe-fixture`; those two are signed by the kernel's own
+  signing code, so only the aarch64 image has an independent signer. No on-target case
   exists for the System calls, Security (probes
   outside the guest, see §25), Devices (read at 2594: there is one,
   `device.dma-isolation`, aarch64 only, see §19; `check-devices-guest.sh`
