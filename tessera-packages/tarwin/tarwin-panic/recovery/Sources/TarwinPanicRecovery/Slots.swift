@@ -100,6 +100,38 @@ public func repairSlot<
   return .bootsNext(slot: slot, slotStateRebuilt: current == nil)
 }
 
+/// Protected slot state that cannot be read or is malformed, written anew
+/// with both slots out of the boot order before `slot` is written to.
+/// Whether it was written; nil when the write did not read back.
+///
+/// This is the one write made before a train is checked. It replaces state
+/// nothing could read with state that selects recovery just the same.
+func rebuildUnreadableSlotState<P: ProtectedSlotStore>(
+  before slot: TarwinBoot.BootSlot, _ slots: inout P
+) -> Bool? {
+  guard wellFormed(slots.read()) == nil else { return false }
+  let fresh = ProtectedSlotConfiguration(
+    active: otherSlot(slot).rawValue, a: outOfOrder, b: outOfOrder)
+  _ = slots.write(fresh)
+  return slots.read() == fresh ? true : nil
+}
+
+/// The session's record of a slot that now holds a verified train.
+func noteInstalled<A: TrainAuthority>(
+  _ session: inout RecoverySession, slot: TarwinBoot.BootSlot, bootSet: BootSetObjects,
+  authority: borrowing A
+) -> RecoveryRefusal? {
+  let claims = authority.authenticateBootSet(bootSet)
+  let noted = session.reinstall(
+    slot: slot == .a ? .a : .b,
+    installed: BootSetEvidence(
+      signatureValid: claims != nil, securityVersion: claims?.securityVersion ?? 0,
+      rollbackFloor: authority.securityFloor(), targetMatches: claims != nil,
+      systemImageMatches: true))
+  if case .failure(let refusal) = noted { return refusal }
+  return nil
+}
+
 /// Reinstall `slot` with a train (`TarwinUpdate.reinstallSlot`, §6.5 rule 4),
 /// under the session's rules.
 ///
@@ -119,15 +151,8 @@ public func reinstallSlot<
   authority: A, drivers: D, snapshots: inout S, bootSets: inout B, slots: inout P
 ) -> SlotRecoveryResult {
   guard session.pendingEraseStep == nil else { return .refused(.session(.busy)) }
-  var rebuilt = false
-  if wellFormed(slots.read()) == nil {
-    // The one write made before the train is checked. It replaces state
-    // nothing could read with state that selects recovery just the same.
-    let fresh = ProtectedSlotConfiguration(
-      active: otherSlot(slot).rawValue, a: outOfOrder, b: outOfOrder)
-    _ = slots.write(fresh)
-    guard slots.read() == fresh else { return .refused(.slotStateUncertain) }
-    rebuilt = true
+  guard let rebuilt = rebuildUnreadableSlotState(before: slot, &slots) else {
+    return .refused(.slotStateUncertain)
   }
   let result = TarwinUpdate.reinstallSlot(
     slot: slot, bootedSlot: bootInfoRecoverySlot, manifest: manifest, signature: signature,
@@ -138,13 +163,8 @@ public func reinstallSlot<
   case .reinstalled: break
   }
   // What the reinstallation verified, as the session's evidence.
-  let claims = authority.authenticateBootSet(bootSet)
-  let noted = session.reinstall(
-    slot: slot == .a ? .a : .b,
-    installed: BootSetEvidence(
-      signatureValid: claims != nil, securityVersion: claims?.securityVersion ?? 0,
-      rollbackFloor: authority.securityFloor(), targetMatches: claims != nil,
-      systemImageMatches: true))
-  if case .failure(let refusal) = noted { return .refused(.session(refusal)) }
+  if let refusal = noteInstalled(&session, slot: slot, bootSet: bootSet, authority: authority) {
+    return .refused(.session(refusal))
+  }
   return .bootsNext(slot: slot, slotStateRebuilt: rebuilt)
 }
