@@ -66,7 +66,7 @@ public func grantRingPolling<M: RingPollMachine, P: RingPollingPolicy>(
 /// calls this again and again between its interrupt and preemption points;
 /// it runs with no lock held between turns.
 ///
-/// A port whose turn fails (closed, rings exhausted or corrupted by the
+/// A port whose turn fails (closed, or its rings corrupted by the
 /// process) leaves the directory: no later turn could consume from it.
 public func ringPollPass<M: RingPollMachine>(
   cpu: UInt32, budget: UInt32, machine: inout M

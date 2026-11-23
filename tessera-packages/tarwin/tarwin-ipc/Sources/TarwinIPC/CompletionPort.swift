@@ -104,7 +104,7 @@ public struct CompletionPort: ~Copyable {
   public private(set) var available = 0
   public private(set) var closed = false
   /// A published packet stays readable until the mapped consumer advances.
-  public var readable: Bool { !closed && (available > 0 || publishedThrough > consumedThrough) }
+  public var readable: Bool { !closed && (available > 0 || publishedThrough != consumedThrough) }
 
   public init?(storage: UnsafeMutableBufferPointer<PortSlot>) {
     guard (1...65536).contains(storage.count) else { return nil }
@@ -469,14 +469,23 @@ public struct CompletionPort: ~Copyable {
   public mutating func acknowledgeConsumed(
     from ring: inout RingEndpoint, armNotification: Bool = false, rearm: (PortOperation) -> Void
   ) -> RingStep? {
-    guard ring.isPortCompletionProducer, mapping == nil || mapping == ring.completionMapping,
-      ring.publishedThrough == publishedThrough
+    guard ring.isPortCompletionProducer, mapping == nil || mapping == ring.completionMapping
     else { return .wrongSide }
+    if mapping == nil {
+      // Nothing was published yet: the ring's own index is where this port
+      // starts. Indices are free-running, so only differences matter.
+      publishedThrough = ring.publishedThrough
+      consumedThrough = publishedThrough
+    }
+    guard ring.publishedThrough == publishedThrough else { return .wrongSide }
     guard let seen = ring.consumedThrough(armNotification: armNotification) else {
       return .invalidPeer
     }
     consumedThrough = seen
-    while ringHead >= 0 && slots[ringHead].published <= seen {
+    // A packet published at index p is consumed once the consumer's index
+    // is no further behind the producer's than p is (32-bit differences).
+    let unread = publishedThrough &- seen
+    while ringHead >= 0 && publishedThrough &- slots[ringHead].published >= unread {
       let i = ringHead
       ringHead = slots[i].list
       if ringHead == -1 { ringTail = -1 }

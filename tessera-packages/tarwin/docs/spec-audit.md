@@ -848,8 +848,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   which also maps it, `:31`) and the hosted kernel; no source of
   `tarwin-task`, `tarwin-mm` or `tarwin-loader` maps the page when a
   process is made.
-- **Gap, §10.5 and Appendix A.4:** a port's ring pair stops for good after
-  2^32 - 1 submissions or completions (IP-044; see §37, TW-033).
+- §10.5 and Appendix A.4: a port's ring pair carries any number of
+  submissions and completions; its indices wrap (IP-059, TW-033;
+  `tarwin-ipc/tests/TarwinIPCTests/RingIndexWrapTests.swift` runs the
+  endpoint, the submission reader and the completion port across 2^32).
 
 ### §11 Processes, jobs and threads — Mechanism
 
@@ -1534,8 +1536,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   transfers, and both are constructed only in the package's tests, there
   with `ChannelWriteNoPageTransfers`
   (`kernel/Tests/TarwinIPCKernelTests/ChannelSpaceTests.swift:16`).
-  Appendix A.4: IP-044 and `ringCursorCanAdvance` are unchanged since
-  TW-033 (see §37).
+  Appendix A.4: indices wrap as TW-033 defines (IP-059, which withdraws
+  IP-044; see §37).
 
 ### §17 Time and timers — Mechanism
 
@@ -3132,24 +3134,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   version and the eight index and idle offsets
   `tarwin-ipc/Sources/TarwinIPC/Ring.swift:3`, entries at 4,096 `:13`,
   entry size 64 or 128 `:23`.
-- **Gap, A.4 ("Indices are free-running 32-bit counters ... wraps modulo
-  2^32", TW-033, corrected at 2550):** `tarwin-ipc` ends a ring at the last
-  index instead. `ringCursorCanAdvance`
-  (`tarwin-ipc/Sources/TarwinIPC/Ring.swift:66`) is false at `UInt32.max`,
-  `RingEndpoint` then answers `exhausted` for every later attempt
-  (`RingEndpoint.swift:95`), and the peer checks compare indices as plain
-  integers (`ringProducerValid` `Ring.swift:51`, `ringConsumerValid`
-  `:58`), so a wrapped index is an invalid peer (IP-044). Nothing makes a
-  new ring: the HID and USB drivers fail the session
-  (`drivers/input/Sources/HIDInput/InputRing.swift:117`,
-  `drivers/usb/Sources/UsbDeviceRing/Session.swift:105`) and LibTessera's
-  port ring returns an error
-  (`libtessera/app/Backend/Tarwin/ring-backend/Sources/LibTesseraPortRings/NativePortRing.swift:38`).
-  A queue at one million entries a second stops after 72 minutes; a port
-  at 100,000 operations a second after 12 hours. The text IP-044 read
-  ("Indices increase without wrapping") did not say what happens at 2^32;
-  it now does. To do in `tarwin-ipc`: compare by 32-bit difference and
-  remove the exhausted state.
+- A.4 ("Indices are free-running 32-bit counters ... wraps modulo 2^32",
+  TW-033): `tarwin-ipc` compares indices by 32-bit difference
+  (`ringProducerValid`, `ringConsumerValid` in
+  `tarwin-ipc/Sources/TarwinIPC/Ring.swift`; the endpoint in
+  `RingEndpoint.swift`; packet retirement in `CompletionPort.swift`,
+  `acknowledgeConsumed`) and has no terminal state (IP-059, host evidence
+  `tarwin-ipc/tests/TarwinIPCTests/RingIndexWrapTests.swift`). **Gap:** the
+  `exhausted` cases of `RingStep` and `SubmissionStop` are never produced
+  but stay declared until their last users stop naming them
+  (`drivers/input/Sources/HIDInput/InputRing.swift`,
+  `drivers/usb/Sources/UsbDeviceRing/Session.swift`,
+  `conformance/Sources/RingFuzz/Engine.swift`,
+  `libtessera/app/Backend/Tarwin/ring-backend/Sources/LibTesseraPortRings/NativePortRing.swift`).
 - A.2: the regions are `userRegion`
   (`tarwin-mm/Sources/TarwinMM/Mapping.swift:5`); image placement is
   `ImagePlacementSpace`

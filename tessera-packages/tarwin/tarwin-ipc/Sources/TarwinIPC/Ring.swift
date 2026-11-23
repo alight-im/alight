@@ -46,23 +46,25 @@ public func ringHeaderAllowed(_ magic: UInt32, _ version: UInt16, _ flags: UInt1
   return magic == RingFormat.magic && version == RingFormat.version && flags == 0
 }
 
-// All positions are logical monotonic u32 indices, not masked offsets.
-// Compare a peer's acquire-loaded cursor with its last accepted value.
+// A.4: indices are free-running u32 counters that wrap modulo 2^32, never
+// masked offsets, so every comparison here is a 32-bit difference. A ring
+// has at most 65,536 entries, which keeps those differences exact across
+// the wrap. Compare a peer's acquire-loaded index with its last accepted
+// value.
+
+/// Whether a producer index read from the peer is acceptable to a consumer
+/// that has consumed through `consumed` and last accepted `last`: no more
+/// than `count` entries are in use, and the index did not move backwards.
 public func ringProducerValid(
   _ last: UInt32, _ producer: UInt32, _ consumed: UInt32, _ count: UInt32
 ) -> Bool {
-  if producer < last || producer < consumed { return false }
-  return producer - consumed <= count
+  let used = producer &- consumed
+  return used <= count && last &- consumed <= used
 }
 
+/// Whether a consumer index read from the peer is acceptable to a producer
+/// that has produced through `produced` and last accepted `last`: it lies
+/// between the two, so it neither moved backwards nor passed the producer.
 public func ringConsumerValid(_ last: UInt32, _ consumer: UInt32, _ produced: UInt32) -> Bool {
-  return consumer >= last && consumer <= produced
-}
-
-/// A.4's monotonic u32 indices never wrap. When the final logical index has
-/// been published the ring pair is exhausted forever; recycling it would make
-/// the simple monotonic producer/consumer comparisons ambiguous. Composition
-/// must create a fresh Memory mapping rather than resetting cursors in place.
-public func ringCursorCanAdvance(_ index: UInt32) -> Bool {
-  index != .max
+  return consumer &- last <= produced &- last
 }
