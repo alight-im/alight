@@ -222,7 +222,7 @@ extension LibTessera {
     // guard | stack | one inaccessible page | record, TLS and control block
     let gap = runtime.pageSize
     let length = guardBytes + stack + gap + area
-    let base = try memoryReserve(length: length)
+    let base = try memoryReserve(length: length, alignment: runtime.pageSize)
     let stackBase = base + guardBytes
     let areaBase = stackBase + stack + gap
     do throws(TesseraError) {
