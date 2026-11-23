@@ -2467,10 +2467,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     gets the match-all tag of its untagged address
     (`HeapTags.allocationTag`, `AllocatorStructure.swift`). Tests
     `tarwin-mm/tests/TarwinMMTests/HeapMemoryTagTests.swift` decide each
-    access against the stored tags. **Gap that remains:** no kernel
-    composition constructs a `MemoryTagPlatform` over the four aarch64
-    operations named above or turns kernel tag checking on, and no test
-    runs the heap on a machine that enforces tags.
+    access against the stored tags. Since MM-201 `tarwin-mm/ports`
+    (`TarwinMMPorts`, `Sources/TarwinMMPorts/HeapTagsAarch64.swift`) is
+    that platform over the aarch64 operations: `armHeapTagPlatform()`
+    draws with IRG and stores with STG, and
+    `armStartKernelHeapTagging(machineWideFeatures:seed:)` seeds the
+    generator and turns synchronous kernel tag checking on.
+    `tarwin-mm/ports/tests/TaggedHeapProbe/run.sh` runs `HeapArena` and
+    `LargeObjectAllocator` at EL2 on QEMU's virt machine with `mte=on`:
+    live pointers reach their objects, and a freed pointer, a pointer
+    with another tag and one object's pointer into its neighbour each
+    take a synchronous tag check fault (ESR_EL2 checked); the probe fails
+    when the store is removed. **Gap that remains:** the linked kernel
+    (`tessera/build/tarwin-kernel`) does not start a heap at all (IM-017),
+    so nothing calls these two functions outside the probe; the
+    conformance guest runs with the MMU off and cannot enforce tags.
   - §14.2, §14.4, §14.5: no change. The page allocator is still the only
     part a linked kernel starts (IM-017), for one processor and with no
     contiguous reserve.
