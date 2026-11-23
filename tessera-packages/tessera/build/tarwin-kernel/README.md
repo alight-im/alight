@@ -13,12 +13,21 @@ image per architecture (Tarwin §7.5), and the kernel's bootstrap from the
 | `Sources/TarwinKernel/MemoryStage.swift` | The memory stage: the TBIB memory map validated and carved into the page allocator (`PerCPUBuddySet`), the kernel half's regions recorded (`KernelAddressLayout`), and the first thread's stack, the boot processor's exception stack (`KernelStackTable`, guard pages unmapped) and its control block placed in the randomized kernel-stacks and per-CPU ranges on frames from the allocator. |
 | `Sources/TarwinKernel/Arch{Aarch64,X64,Rv64}.swift` | Table encodings, translation enabling, first context, trap installation and exception dispatch, each through its architecture package. |
 | `Sources/TarwinKernel/ImageBoundaries.swift`, `BootRecord.swift`, `Memory.swift` | Linker boundaries and offset-table rebasing; the record handed between stages; the freestanding memory primitives the compiler calls. |
+| `Sources/TarwinKernel/Panic.swift` | The panic path (§30.1, §28.4): the `tarwin_panic_platform_*` symbols `tarwin-panic`'s entries call. Registers and a frame-pointer backtrace of the panicking processor from its trap frame or from the processor as it runs; the record written by `tarwin-trace`'s capture into the memory map's panic-record extent through the direct map; the previous kernel's cause published at boot; reset through firmware (PSCI `SYSTEM_RESET` on aarch64, the reset control register on x64, SBI system reset on rv64). |
+| `Sources/TarwinKernelAsm/Platform.S` | The leaf routines that path needs and neither Swift nor the architecture packages provide: a snapshot of the caller's registers, interrupt masking, the wait and relax instructions, the firmware call, the x64 time-stamp counter and port write. |
 | `boot-check.sh` | Stages an image with `tarwin-image-stage` and boots it under QEMU; passes when the kernel publishes the memory stage without taking an exception. |
 
 ```
 ./build-kernel.sh <aarch64|x64|rv64> <output-directory> [train Y.M.W]
-./boot-check.sh   <aarch64|x64|rv64> <output-directory> [seed]
+./boot-check.sh   <aarch64|x64|rv64> <output-directory> [seed|-] [panic]
 ```
+
+`boot-check.sh … panic` boots the fault-probe variant
+(`TARWIN_KERNEL_FAULT_PROBE=1 ./build-kernel.sh …`, the same package objects
+with a composition that writes into the first thread's guard page after the
+bootstrap unless a panic record is already present). It passes when the
+kernel faulted, panicked, wrote its record, reset through firmware, and the
+boot after the reset found a committed record and published its cause.
 
 `boot-check.sh` needs QEMU 10.1 or later on `PATH`.
 
@@ -54,20 +63,33 @@ processor the admission accepts (for example under KVM on a host with
 enhanced IBRS). With the admission answered by hand the x64 image reaches
 the established stage under the same emulator.
 
+A kernel fault after the memory stage, a failed stack protector check and a
+returning kernel thread are panics: `tarwin-panic` runs its sequence over
+this composition's platform symbols, the record goes to the panic-record
+extent and the machine resets. `boot-check.sh <arch> <dir> - panic` proves
+that end to end on aarch64 and rv64; on x64 the path is built and linked but
+cannot be reached under the emulator, for the reason above. Before the memory stage a fault takes
+`tarwin-panic`'s early path (publish the cause, reset), and a refused boot
+still stops the processor.
+
 What is not composed yet:
 
-- `TarwinHV`, `TarwinProbe` and `TarwinNet` do not compile in the kernel
-  profile (`-no-allocations`); the build fails on them unless
-  `TARWIN_KERNEL_PARTIAL=1`, which links without them and lists them in
-  `tarwin-kernel-<arch>.excluded`.
+- A module that does not compile in the kernel profile (`-no-allocations`)
+  fails the build unless `TARWIN_KERNEL_PARTIAL=1`, which links without it
+  and lists it in `tarwin-kernel-<arch>.excluded`. `TarwinNet` is the one
+  left.
 - After the memory stage the boot processor idles: the kernel heap, the
   scheduler, secondary processors and `tessera.init` launch are not wired,
   and the memory structures are sized for the one processor that runs.
 - Kernel stacks have no shadow-stack storage mapped: supervisor shadow
   stacks (GCS, CET, Zicfiss) are not enabled over the placed stacks.
-  Any exception taken is classified by the architecture package and halts.
+- The panic record's log tail is the published cause and its trace tail is
+  empty: the kernel log and trace buffers are not composed. No firmware
+  error store, watchdog or kernel dump target is composed, so the record is
+  in RAM only. On x64 the reset does not use the ACPI reset register, and
+  the record's time is zero where CPUID does not state the TSC frequency.
 - x64 supervisor shadow stacks are not activated: the architecture
   package's `tarwin_x64_activate_shadow_stack` is not called on the
   kernel's tables yet.
 
-Decisions: IM-011 to IM-019 in `../../../tarwin/docs/decisions.md`.
+Decisions: IM-011 to IM-025 in `../../../tarwin/docs/decisions.md`.

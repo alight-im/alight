@@ -8,6 +8,7 @@
 #
 # Output: <output-directory>/tarwin-kernel-<arch>.elf  (intermediate link)
 #         <output-directory>/tarwin-kernel-<arch>.img  (unsigned kernel image)
+# With TARWIN_KERNEL_FAULT_PROBE=1 the names end in -probe.
 #
 # Tools are found on PATH (SWIFTC, CLANG and LLD override them;
 # TARWIN_STACK_DEPTH and TARWIN_IMAGE_LINK name built tools). Objects are
@@ -67,6 +68,17 @@ case $arch in
 esac
 
 obj="$out/obj-$arch"
+
+# TARWIN_KERNEL_FAULT_PROBE=1 builds the conformance variant of the
+# composition that provokes one kernel fault after the bootstrap (see
+# boot-check.sh panic). It is a separate object and a separate image; the
+# kernel packages are the same objects.
+variant=
+defines=
+if [ "${TARWIN_KERNEL_FAULT_PROBE:-0}" = 1 ]; then
+    variant=-probe
+    defines="-D TARWIN_KERNEL_FAULT_PROBE"
+fi
 mkdir -p "$obj"
 
 # The kernel profile's language: the same feature gates the packages build
@@ -85,6 +97,8 @@ modules="
 tarwin-syscall/Sources/TarwinABI
 tarwin-syscall/Sources/TarwinSyscall
 kcore/Sources/KCore
+tarwin-panic/Sources/TarwinPanic
+tarwin-panic/Sources/TarwinPanicEntry
 $archdir/Sources/$archmodule
 tarwin-time/Sources/TarwinTime
 tarwin-sched/Sources/TarwinSched
@@ -134,18 +148,20 @@ failed=
 for path in $modules; do
     module=${path##*/}
     source="$tarwin/$path"
-    object="$obj/$module.o"
+    name=$module
+    [ "$module" = TarwinKernel ] && name=$module$variant
+    object="$obj/$name.o"
     # A module is rebuilt when it, or any module before it, changed.
-    if [ -z "$stale" ] && [ -f "$object" ] && [ -f "$obj/$module.swiftmodule" ] \
+    if [ -z "$stale" ] && [ -f "$object" ] && [ -f "$obj/$name.swiftmodule" ] \
         && [ -z "$(find "$source" "$here/build-kernel.sh" -newer "$object" -print | head -n 1)" ]; then
         objects="$objects $object"
         continue
     fi
     # A module that failed the profile and has not changed since fails the
     # same way: it is not compiled again and makes nothing after it stale.
-    if [ -z "$stale" ] && [ -f "$obj/$module.failed" ] \
-        && [ -z "$(find "$source" "$here/build-kernel.sh" -newer "$obj/$module.failed" -print | head -n 1)" ]; then
-        grep -m 5 'error:' "$obj/$module.log" >&2 || true
+    if [ -z "$stale" ] && [ -f "$obj/$name.failed" ] \
+        && [ -z "$(find "$source" "$here/build-kernel.sh" -newer "$obj/$name.failed" -print | head -n 1)" ]; then
+        grep -m 5 'error:' "$obj/$name.log" >&2 || true
         failed="$failed $module"
         continue
     fi
@@ -155,44 +171,51 @@ for path in $modules; do
     # optimizer must not recognize those loops and turn each into a call to
     # the function it is the body of.
     idiom=
-    [ "$module" = TarwinKernel ] && idiom="-Xllvm -disable-loop-idiom-all"
+    [ "$module" = TarwinKernel ] && idiom="-Xllvm -disable-loop-idiom-all $defines"
     # aarch64 is entered with the MMU off, where every data access is to
     # device memory and an unaligned one faults: no module may rely on
     # unaligned loads or stores.
     [ "$arch" = aarch64 ] && idiom="$idiom -Xcc -mstrict-align"
     # shellcheck disable=SC2086
     if "$nice" -n 10 "$swiftc" "$@" $idiom -module-name "$module" -emit-module \
-        -emit-module-path "$obj/$module.swiftmodule" -c "$source"/*.swift -o "$object" \
-        > "$obj/$module.log" 2>&1; then
-        rm -f "$obj/$module.failed"
+        -emit-module-path "$obj/$name.swiftmodule" -c "$source"/*.swift -o "$object" \
+        > "$obj/$name.log" 2>&1; then
+        rm -f "$obj/$name.failed"
+        # The compiler leaves an object it would write unchanged as it was;
+        # the object's time is what the next run compares sources against.
+        touch "$object"
         objects="$objects $object"
     else
         rm -f "$object"
-        : > "$obj/$module.failed"
-        grep -m 5 'error:' "$obj/$module.log" >&2 || true
-        echo "build-kernel: full diagnostics in $obj/$module.log" >&2
+        : > "$obj/$name.failed"
+        grep -m 5 'error:' "$obj/$name.log" >&2 || true
+        echo "build-kernel: full diagnostics in $obj/$name.log" >&2
         failed="$failed $module"
     fi
 done
 # A module that does not meet the kernel profile is an error. With
 # TARWIN_KERNEL_PARTIAL=1 the link proceeds without it and the image is
 # reported as partial; the link still fails if anything linked refers to it.
-: > "$out/tarwin-kernel-$arch.excluded"
+: > "$out/tarwin-kernel-$arch$variant.excluded"
 if [ -n "$failed" ]; then
     echo "build-kernel: $arch modules failed the kernel-profile compile:$failed" >&2
     [ "${TARWIN_KERNEL_PARTIAL:-0}" = 1 ] || exit 1
-    for module in $failed; do echo "$module"; done > "$out/tarwin-kernel-$arch.excluded"
-    echo "build-kernel: PARTIAL image; excluded modules listed in tarwin-kernel-$arch.excluded" >&2
+    for module in $failed; do echo "$module"; done > "$out/tarwin-kernel-$arch$variant.excluded"
+    echo "build-kernel: PARTIAL image; excluded modules listed in tarwin-kernel-$arch$variant.excluded" >&2
 fi
 
 echo "ASSEMBLE $arch:${archmodule}Asm"
 # shellcheck disable=SC2086
 "$nice" -n 10 "$clang" --target="$asmtriple" $asmflags -c \
     "$tarwin/$archdir/Sources/${archmodule}Asm/Entry.S" -o "$obj/Entry.o"
+echo "ASSEMBLE $arch:TarwinKernelAsm"
+# shellcheck disable=SC2086
+"$nice" -n 10 "$clang" --target="$asmtriple" $asmflags -c \
+    "$here/Sources/TarwinKernelAsm/Platform.S" -o "$obj/Platform.o"
 
 # The code that rebases the global offset table runs before the table is
 # usable, so it must not reach anything through it (see ImageBoundaries.swift).
-if "$objdump" -r "$obj/TarwinKernel.o" | awk '
+if "$objdump" -r "$obj/TarwinKernel$variant.o" | awk '
     /^RELOCATION RECORDS FOR/ {
         early = ($0 ~ /tarwin_kernel_bootstrap|tarwin_kernel_rebase_offsets|rebaseGlobalOffsetsToPlacement/)
     }
@@ -211,7 +234,7 @@ echo "LINK $arch"
     -z max-page-size="$page" -z common-page-size="$page" --gc-sections \
     --no-undefined --no-allow-shlib-undefined --build-id=none \
     --defsym PAGE="$page" -e "$entry" -T "$here/kernel.ld" \
-    "$obj/Entry.o" $objects -o "$out/tarwin-kernel-$arch.elf"
+    "$obj/Entry.o" "$obj/Platform.o" $objects -o "$out/tarwin-kernel-$arch$variant.elf"
 
 # Tarwin §8.3: the deepest call path of the linked image, from every entry
 # the processor or the entry assembly gives control to, may use at most 80%
@@ -230,7 +253,7 @@ if [ -f "$here/stack-depth-$arch.annotations" ]; then
     fi
     cat "$tarwin/$archdir/Sources/${archmodule}Asm/stack-depth.annotations" \
         "$here/stack-depth-$arch.annotations" > "$obj/stack-depth.annotations"
-    "$depth" "$out/tarwin-kernel-$arch.elf" --annotations "$obj/stack-depth.annotations"
+    "$depth" "$out/tarwin-kernel-$arch$variant.elf" --annotations "$obj/stack-depth.annotations"
 else
     # An architecture whose composition has not stated its stack facts.
     echo "build-kernel: $arch stack depth NOT CHECKED (TARWIN-K0002): no stack-depth-$arch.annotations" >&2
@@ -238,7 +261,7 @@ fi
 
 # Indirect-branch tracking runs without NOTRACK: an untracked indirect jump
 # anywhere in the image would be a control-protection fault when taken.
-if [ "$arch" = x64 ] && "$objdump" -d --no-show-raw-insn "$out/tarwin-kernel-$arch.elf" | grep -q notrack; then
+if [ "$arch" = x64 ] && "$objdump" -d --no-show-raw-insn "$out/tarwin-kernel-$arch$variant.elf" | grep -q notrack; then
     echo "build-kernel: the image holds a NOTRACK indirect branch" >&2
     exit 1
 fi
@@ -255,12 +278,12 @@ fi
 # boundary of the code.
 unbranched=
 for symbol in "$vector" __tarwin_image_code_start; do
-    at=$("$objdump" -t "$out/tarwin-kernel-$arch.elf" | awk -v name="$symbol" '$NF == name { print $1; exit }')
+    at=$("$objdump" -t "$out/tarwin-kernel-$arch$variant.elf" | awk -v name="$symbol" '$NF == name { print $1; exit }')
     if [ -z "$at" ]; then
         echo "build-kernel: the image has no $symbol" >&2
         exit 1
     fi
     unbranched="${unbranched:+$unbranched,}$at"
 done
-"$linker" "$arch" "$out/tarwin-kernel-$arch.elf" "$out/tarwin-kernel-$arch.img" --train "$train" \
+"$linker" "$arch" "$out/tarwin-kernel-$arch$variant.elf" "$out/tarwin-kernel-$arch$variant.img" --train "$train" \
     --landing-pads required --not-branched "$unbranched"

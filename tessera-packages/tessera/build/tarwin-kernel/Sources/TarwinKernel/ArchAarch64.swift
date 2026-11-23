@@ -1,6 +1,8 @@
 #if arch(arm64)
   import TarwinArchAarch64
+  import TarwinBoot
   import TarwinImage
+  import TarwinPanic
 
   /// Stage-one descriptors of the EL2&0 host regime under the 16 KiB granule
   /// and the direct permission layout. The architecture package encodes user
@@ -240,7 +242,44 @@
     case .copyFixup(let resume):
       link.pointee = resume
     case .interrupt, .systemCall, .machineCheck, .enableExtendedVector, .userFault, .kernelPanic:
-      archHalt()
+      panicOnKernelFault(
+        frame: frame, pc: link.pointee,
+        address: (frame + ArmTrapLayout.faultAddress).assumingMemoryBound(to: UInt64.self).pointee,
+        syndrome: syndrome)
     }
+  }
+
+  // MARK: Panic path (Panic.swift)
+
+  @_extern(c, "tarwin_kernel_firmware_call")
+  func firmwareCall(_ function: UInt64, _ a: UInt64, _ b: UInt64, _ c: UInt64) -> UInt64
+
+  /// x0...x30, the stack pointer, ELR and SPSR as the trap frame holds them,
+  /// then the syndrome and the fault address.
+  let archPanicRegisterWords = 36
+  let archPanicProgramCounterWord = ArmTrapLayout.elr / 8
+  let archPanicFramePointerWord = 29
+  let archPanicFrameLayout = FrameRecordLayout.atFramePointer
+
+  func archPanicRegisters(from frame: UnsafeRawPointer, into words: UnsafeMutablePointer<UInt64>) {
+    var index = 0
+    while index < 34 {
+      words[index] = frame.load(fromByteOffset: index * 8, as: UInt64.self)
+      index += 1
+    }
+    words[34] = frame.load(fromByteOffset: ArmTrapLayout.esr, as: UInt64.self)
+    words[35] = frame.load(fromByteOffset: ArmTrapLayout.faultAddress, as: UInt64.self)
+  }
+
+  func archCounterFrequency(info: BootInfo, layout: KernelStartupLayout) -> UInt64 {
+    UInt64(armCounterFrequency())
+  }
+
+  func archCounter() -> UInt64 { armPhysicalCounter() }
+
+  /// PSCI SYSTEM_RESET over the secure-monitor conduit, the firmware
+  /// interface of a kernel that runs at EL2.
+  func archReset() {
+    _ = firmwareCall(UInt64(ArmPSCIFunctionID.systemReset.rawValue), 0, 0, 0)
   }
 #endif
