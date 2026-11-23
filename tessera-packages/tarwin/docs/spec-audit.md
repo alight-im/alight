@@ -47,7 +47,8 @@ TW-034, which resolved open question 11; section 1 was re-read at
 2583 and the rv64 image rebuilt and booted; at 2594 the changes of 2578,
 2580, 2585, 2586, 2588 and 2592 were folded into sections 21, 19, 18, 29,
 12 with 26, and 34, the Devices case of the conformance guest was read
-into sections 19 and 34, and the specification gained TW-035). Line numbers
+into sections 19 and 34, and the specification gained TW-035; the change of 2598 was folded into
+section 29 at 2600). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -2672,10 +2673,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   set "can reinstall both slots", which under TW-035 needs a boot set
   signed for each of A and B; nothing builds or carries them (§6 above:
   no recovery image). The other gaps of this section are unchanged:
-  `TrainTransport`, `BootSetStore`, `LiveActivationPlatform`,
-  `SoftRebootPlatform` and `TrainAuthority` have conformers only in tests,
-  the benchmark, the fuzz harness and the soft-reboot probe (searched at
-  2594; `EspBootSets` is the one `BootSetStore` in the package's sources).
+  `TrainTransport`, `LiveActivationPlatform` and `SoftRebootPlatform`
+  have conformers only in tests, the benchmark, the fuzz harness and the
+  soft-reboot probe (searched at 2594; `EspBootSets` is the one
+  `BootSetStore` in the package's sources).
+- At 2600 (UP-029, landed at 2598), §29.1 ("verifies them"):
+  `TrainAuthority` has its implementation for a real installation,
+  `PlatformTrainAuthority`
+  (`tarwin-update/Sources/TarwinUpdateAuthority/PlatformTrainAuthority.swift:93`):
+  a boot set is authenticated by `tarboot`'s own operations, the
+  manifest's detached signature against the same enrolled roots and
+  revocation list, and the anti-rollback floor is the TPM counter
+  `tarboot` reads. **Gap:** only the benchmark and the tests construct
+  one (searched for `PlatformTrainAuthority(`); no process runs the
+  update service, as above.
 
 ### §30 Panics, watchdogs and recovery — Partial
 
