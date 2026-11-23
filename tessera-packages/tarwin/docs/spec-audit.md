@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2531** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2538** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -30,7 +30,9 @@ by clause, the changes of 2522 and 2523 were folded into sections 34 and
 25, the specification gained TW-032, and the end of this file, cut off at
 2505, was restored: see "Editing this file"; the changes of 2525 and 2527 were folded into
 sections 16 and 31 and the call-context conformers of section 10 were
-recounted at 2531). Line numbers
+recounted at 2531; sections 8 and 11 were re-read clause by clause at
+2532, which added open question 10; the changes of 2533, 2534 and 2538
+were folded into sections 8, 21 and 30 at 2538). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -453,8 +455,40 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tests/MemoryRoutinesProbe/run.sh`. To do: the stage-0 build, the
   conformance guest and three probes still carry their own Swift copies
   instead of linking these.
-- §8.4: per-CPU base `tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/Entry.S:65`;
+- §8.3 sizes, at 2532: thread stacks of 32 KiB on aarch64 and 24 KiB on
+  x64 and rv64, each checked with the guard page below it and shadow-stack
+  storage beside it
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/KernelThreadStack.swift:14`,
+  `tarwin-arch-x64/Sources/TarwinArchX64/KernelThreadStack.swift:11`,
+  `tarwin-arch-rv64/Sources/TarwinArchRv64/KernelThreadStack.swift:12`);
+  per-CPU exception stacks of the same size (`ExceptionStack.swift:11` on
+  aarch64, `:12` on x64).
+  At 2533 the hosted machine models both kinds of shadow stack
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/ShadowStack.swift`,
+  decision AH-024): a kernel one of one eighth of the kernel stack between
+  two guard pages, held by one context at a time, and user ones as pages
+  ordinary stores cannot write (§11.3 rule 2); a wrong return address is
+  the shadow-stack exception, running off an end is the page fault at the
+  guard. Host code itself is not protected by one, and the port reports the
+  feature absent. Tested by
+  `tarwin-arch-hosted/Tests/TarwinArchHostedMachineTests/ShadowStackTests.swift`.
+- §8.4: per-CPU base `tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/Entry.S:65`
+  (`TPIDR_EL1`); on x64 the kernel `GS` base, exchanged by `swapgs` at entry
+  (`tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:370`, `:1247`); on rv64
+  `tp` exchanged with `sscratch` at entry
+  (`tarwin-arch-rv64/Sources/TarwinArchRv64Asm/Entry.S:359`, `:365`);
   `kcore/Sources/KCore/PerCPU.swift`.
+- §8.1 recounted at 2532: the packages whose sources declare contexts are
+  kcore, the three architecture packages, `tarwin-time`, `tarwin-sched`,
+  `tarwin-sync`, `tarwin-object`, `tarwin-syscall` and `tarwin-panic`, as at
+  2501; the seventeen others still declare none. `tarwin-power` has four
+  scripts named `check-*-profile.sh` (calls, devices, energy, policy); like
+  `tarwin-net`'s they compile the module for the three ISAs with
+  `-no-allocations` and run no `tarwin-kernel-check`, so they prove that the
+  module compiles as Embedded Swift without implicit allocation (§8.2),
+  not rules 1 to 3 of §8.1.
+  `tessera/build/tarwin-kernel/build-kernel.sh` still runs neither
+  `tarwin-kernel-check` nor a `tarwin-stack-depth-*` tool.
 
 ### §9 Objects, handles and rights — Mechanism
 
@@ -641,6 +675,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `MemoryObjectSpace.setReclaimFirst`, decision MM-189; tested by
   `tarwin-mm/tests/TarwinMMTests/FrozenReclaimTests.swift`) but no caller
   exists: the `Job.freeze`/`Job.thaw` path does not call `setFrozen` yet.
+- §11.1, policy table read row by row at 2532 (which kernel code reads each
+  field of `JobLimits`):
+  memory limit, every ancestor checked before a footprint grows
+  (`JobTree.swift:644`, `resizeFootprint`);
+  QoS ceiling (`tarwin-object/Sources/TarwinObject/ProcessExecution.swift:531`);
+  limits: processes (`JobTree.swift:615`, `attach`), threads per process
+  (`ProcessExecution.swift:532`), handles per process
+  (`ProcessExecution.swift:201`, `:442`);
+  entitlement ceiling (`ProcessExecution.swift:260`);
+  kill on close (`JobTree.swift:763`, `lastHandleClosed`).
+  **Gaps:** three fields are stored and narrowed by a child but read by
+  nothing. `jetsamBand` never reaches the victim index of §13.10
+  (`tarwin-mm/Sources/TarwinMM/Pressure.swift:363`, whose bands come from
+  its caller); `ioRank` never reaches the request queues of §20.2; `cpuShare`
+  never reaches `tarwin-sched`, so no job is held to a share of CPU time.
+  The call cannot set four of the rows either: the 64-byte `JobPolicy` of
+  16-libtessera.md has no jetsam band, I/O ceiling, entitlement ceiling or
+  kill on close, so `Job.create` and `Job.setPolicy` copy them from the
+  parent (`JobControlCalls.swift:33`, `:88`) and every job has the root
+  job's values. See open question 10.
 - §11.2: **Gap.** The kernel side of process creation is the wire decoder
   `tarwin-syscall/providers/Sources/TarwinKernelCalls/ProcessLaunchCalls.swift`
   and its `ProcessLaunchContext`, which only the hosted kernel implements
@@ -664,10 +718,40 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/InitialControlStack.swift`.
   To verify: a thread-creation path that allocates it; none calls these
   outside the architecture packages.
-- §11.5: `TarwinObject.ExitReason` (`ProcessExecution.swift:3`) and the
+  Rule 3 is the entry for §12.10 (section 12). Rule 4, at 2532: the first
+  user state of each architecture puts the TCB address in the thread
+  pointer register after checking that it is aligned, mapped as data and
+  outside the stack and its guard
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/InitialState.swift:45`,
+  `TPIDR_EL0`; `tarwin-arch-x64/Sources/TarwinArchX64/InitialState.swift:54`,
+  FS base; `tarwin-arch-rv64/Sources/TarwinArchRv64/InitialState.swift:73`,
+  `tp`), and it is part of the saved frame
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/TrapFrame.swift:81`).
+- §11.2 rule 3: five keys from the kernel generator, one bank per process
+  (`ArmProcessKeys.swift:7`, `ProcessExecution.swift:458`,
+  `issueArmKeys`); nothing but tests and the probe below constructs one.
+- §11.5: `TarwinObject.ExitReason` (`ProcessExecution.swift:3`), the
+  `TERMINATED` signal (`ProcessExecution.swift:667`, `:735`) and the
   job gate above. To verify: closing handles, releasing memory and
-  notifying observers with `TERMINATED` as one path; `ExitingProcessContext`
-  is implemented only by the hosted kernel.
+  notifying observers with `TERMINATED` as one path. Of the kernels,
+  only the hosted one implements `ExitingProcessContext`
+  (`tessera/build/tarwin-hosted/Sources/TarwindKernel/ProcessLifecycle.swift:280`).
+  Two probes implement it for one process: `tarwin-syscall/tests/ExecutionProbe/Probe.swift:89`
+  feeds the dispatcher a saved program counter, and
+  `tarboot/tests/VHEProbe/ExitProbe.swift:7` takes one `SVC` from EL0 on
+  QEMU into the exit provider and acknowledges the exit on the scheduler
+  stack.
+- Not cited before 2532: `tarboot/tests/VHEProbe` (aarch64, one CPU at EL2
+  with VHE, on QEMU). By its `README.md` it runs unsigned code at EL0 on
+  the user stack with its thread pointer, GCS and five pointer-authentication
+  keys, takes `SVC`s through the private dispatcher, reaches the
+  current-process and exit providers, reads the time page of Appendix A.2
+  at EL0 and copies through unprivileged loads and stores with fault
+  recovery. It states what it is not: no signed image, no first entry of
+  `tessera.init`, no scheduler, no second CPU. It is evidence for parts of
+  §10.1, §11.3, §11.5, §13.5 and §17, on one architecture. Not rerun for
+  this audit: it needs `EMBEDDED_SWIFTC` and QEMU 11.1; the audit machine
+  has QEMU 6.2.
 - §11.4: handler chain `tarwin-object/Sources/TarwinObject/ExceptionDelivery.swift:80`;
   backtrace `ExceptionBacktrace.swift:22`. Rule 2's runtime codes
   (`TIR-RT-0012`, `-0013`, `-0014`, `-0021`, `-0032`, and the trap-site code)
@@ -1327,6 +1411,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   application 0; §21.6 targets are unmeasured. `TarwinNet` is not in the
   kernel image: only the files named by `tarwin-net/check-kernel-profile.sh`
   compile with `-no-allocations` (NET-036); the rest still allocate.
+  At 2534 (NET-037) the gate `tarwin-net/check-kernel-profile.sh:13` holds
+  27 of the module's 74 files, with `WordMap` (a fixed open-addressed map
+  in owner-supplied words) under the multipath token counts and the accept
+  list.
   At 2500 (second tranche) that is 16 of the module's 72 files: the first
   twelve plus `TcpSegment`, `TcpReset`, `TcpReceiveCoalescing` and
   `TcpFastOpen`. The script also refuses array, dictionary, set and class
@@ -2031,6 +2119,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   the members of `PanicPlatform` that need only the machine. **Gap:**
   neither type is named outside `tarwin-arch-hosted`, so the statement
   above stands: no hosted kernel panics through `PanicCoordinator`.
+- At 2538 (decisions PN-035, PN-036): `tarwin-panic/tests/HostedPanic`, a
+  package of its own, composes the panic sequence, the lockup detector and
+  the watchdog servicer with the hosted machine, the §28.4 record writer
+  and the §6.5 slot selector. Its five tests cover §30.2 items 1 and 2 and
+  §30.1 on that machine: a hard lockup found by another CPU and recorded
+  across the reset, a soft lockup found by the CPU's own timer, a kernel
+  that stops scheduling reset by the watchdog, two CPUs failing at once
+  leaving one record, and repeated panics on an unconfirmed slot falling
+  back to the other slot
+  (`tests/HostedPanic/Tests/HostedPanicTests/HostedPanicTests.swift:53`,
+  `:93`, `:118`, `:141`, `:180`). So both hosted types are now named
+  outside `tarwin-arch-hosted`, by a test composition; the hosted kernel
+  (`tessera/build/tarwin-hosted`) still does not panic through
+  `PanicCoordinator`. A Watchdog Action Table whose longest timeout does
+  not fit 64 bits of nanoseconds is refused
+  (`Sources/TarwinPanic/ChipsetWatchdog.swift`, `unrepresentableRange`).
+  Not run for this audit.
 
 ### §31 LibTessera on Tarwin — Partial
 
@@ -2437,5 +2542,22 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    Open: whether these are new calls on the resource handle (numbers and
    LibTessera names to assign) or operations of an existing call. Not
    changed in the specification: the numbering is LibTessera's contract.
+10. Job policy that no call can set. §11.1 lists eight policies of a job.
+   The `JobPolicy` of 16-libtessera.md (64 bytes: `maxProcesses`,
+   `maxThreads`, `maxHandlesPerProcess`, `memoryLimit`, `cpuShare`,
+   `maxQos`, three deny flags) carries four of them. It has no jetsam
+   band, I/O ceiling, entitlement ceiling or kill on close, and no other
+   numbered call sets them, so the app lifecycle has no specified way to
+   move an app between the bands of §13.10 (foreground, visible,
+   background, suspended, cached). The two also differ on CPU: §11.1 says
+   "Maximum share of CPU time over a window", LibTessera says `cpuShare` is
+   a "relative weight" and has no window. `tarwin-object` follows
+   LibTessera (`JobLimits.cpuShare`); the hosted kernel's contract type
+   follows §11.1 (`tarwin-task/Sources/TarwinTaskCore/JobContract.swift:10`,
+   a limit in parts per billion over `cpuWindowNS`, with a jetsam band and
+   an I/O ceiling). Open: whether the missing rows go into the reserved
+   words of `JobPolicy` or are set by the Launcher at `Process.launch`, and
+   whether the CPU policy is a cap or a weight. Not changed in the
+   specification: both answers change LibTessera's wire contract.
 
 End of the audit.
