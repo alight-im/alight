@@ -63,6 +63,9 @@ public enum HostedFrameFault: UInt8, Sendable {
   case kernelFrame
   /// An accounting hook that does not pair with the open run.
   case accounting
+  /// A restore of a thread that has used a unit the CPU does not offer, or
+  /// at a vector length above the one it offers (section 5.1).
+  case unitUnavailable
 }
 
 /// One thread's saved machine frame.
@@ -74,6 +77,9 @@ final class HostedThreadFrame {
   /// Units the thread has used; only these are saved and restored.
   var usedUnits: UInt8 = 0
   var extended: [[UInt64]?]
+  /// The vector length the thread has each used unit at, in bits; fixed at
+  /// its first use.
+  var unitBits: [UInt16]
   /// The CPU the frame is loaded on, or -1.
   var loadedOn = -1
   var cpuTicks: UInt64 = 0
@@ -83,6 +89,7 @@ final class HostedThreadFrame {
     self.thread = thread
     self.context = context
     extended = [[UInt64]?](repeating: nil, count: HostedExtendedUnit.allCases.count)
+    unitBits = [UInt16](repeating: 0, count: HostedExtendedUnit.allCases.count)
   }
 }
 
@@ -93,6 +100,10 @@ final class HostedCPUFrameState {
   var liveExtended: [[UInt64]]
   /// Units user code may touch without trapping: the loaded thread's.
   var enabledUnits: UInt8 = 0
+  /// What the CPU has, and what the kernel lets user code use of it.
+  var hardwareUnits = HostedProcessorUnits.full
+  var offeredUnits = HostedProcessorUnits.full
+  var undefinedUnitUses: UInt64 = 0
   var loaded: HostedThreadFrame?
   var kernelFrames: [HostedFloatingPointState?]
   var idleContext: HostedMachineContext?
@@ -124,7 +135,9 @@ final class HostedCPUFrameState {
     enabledUnits = 0
   }
 
-  func reset() {
+  func reset(units: HostedProcessorUnits) {
+    hardwareUnits = units
+    offeredUnits = units
     enabledUnits = HostedExtendedUnit.allCases.reduce(0) { $0 | $1.bit }
     clearLive()
     loaded = nil
@@ -256,8 +269,11 @@ extension HostedMachine {
   /// Uses a lazy unit on the calling CPU. The first use by the loaded
   /// thread traps once: the unit is enabled with zeroed state, it enters
   /// the thread's switch mask for good, and `firstUse` (the kernel's trap
-  /// handler) is told. Later uses run `body` directly. Nil when the caller
-  /// executes for no CPU or no thread is loaded.
+  /// handler) is told. Later uses run `body` directly. The state is as
+  /// long as the vector length the CPU offered at the first use. Nil when
+  /// the caller executes for no CPU or no thread is loaded, and when the
+  /// CPU does not offer the unit: that is an undefined instruction, which
+  /// is counted and runs nothing.
   public func useExtendedUnit<R>(
     _ unit: HostedExtendedUnit,
     firstUse: (_ unit: HostedExtendedUnit, _ thread: UInt64) -> Void = { _, _ in },
@@ -266,11 +282,19 @@ extension HostedMachine {
     guard let cpu = current(), let frame = cpu.frames.loaded else { return nil }
     let state = cpu.frames
     let index = Int(unit.rawValue)
+    guard state.offeredUnits.units & unit.bit != 0 else {
+      state.undefinedUnitUses &+= 1
+      return nil
+    }
     if state.enabledUnits & unit.bit == 0 {
-      state.liveExtended[index] = [UInt64](repeating: 0, count: unit.wordCount)
+      let bits = state.offeredUnits.vectorBits(of: unit)
+      state.liveExtended[index] = [UInt64](repeating: 0, count: unit.wordCount(vectorBits: bits))
       state.enabledUnits |= unit.bit
       state.firstUseTraps += 1
-      frameTable.monitor.withLock { frame.usedUnits |= unit.bit }
+      frameTable.monitor.withLock {
+        frame.usedUnits |= unit.bit
+        frame.unitBits[index] = bits
+      }
       firstUse(unit, frame.thread)
     }
     return body(&state.liveExtended[index])
@@ -378,11 +402,18 @@ extension HostedMachine {
       frameTable.monitor.unlock()
       return frameFault(.contextUnavailable)
     }
+    // Hardware has nowhere to put the state of a unit it lacks, and would
+    // cut a longer vector down to its own length.
+    guard state.offeredUnits.holds(units: frame.usedUnits, bits: frame.unitBits) else {
+      frameTable.monitor.unlock()
+      return frameFault(.unitUnavailable)
+    }
     frame.loadedOn = cpu.index
     frame.restores &+= 1
     let floatingPoint = frame.floatingPoint
     let used = frame.usedUnits
     let extended = frame.extended
+    let unitBits = frame.unitBits
     frameTable.monitor.unlock()
 
     // Units the incoming thread never used are disabled and their live
@@ -391,7 +422,10 @@ extension HostedMachine {
       let index = Int(unit.rawValue)
       if used & unit.bit != 0, let saved = extended[index] {
         state.liveExtended[index] = saved
-      } else if state.enabledUnits & unit.bit != 0 || used & unit.bit != 0 {
+      } else if used & unit.bit != 0 {
+        state.liveExtended[index] = [UInt64](
+          repeating: 0, count: unit.wordCount(vectorBits: unitBits[index]))
+      } else if state.enabledUnits & unit.bit != 0 {
         state.liveExtended[index] = [UInt64](repeating: 0, count: unit.wordCount)
       }
     }
