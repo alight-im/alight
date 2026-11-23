@@ -1813,7 +1813,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (locking the peer process's handle table, user memory, parking and
   switching the thread, sending the service notification), so the calls do
   not run in a booted kernel; host tests and the conformance guest are the
-  only callers. LibTessera's wrapper is the `channelCall` overload
+  only callers. One constraint that context has to settle: a direct
+  switch moves handles between the caller's table and the receiver's, and
+  the engine asks for both tables held
+  (`tarwin-ipc/Sources/TarwinIPCChannels/DirectServiceCall.swift:20`), but
+  both are guarded by locks of one class (`callProcess`,
+  `tarwin-syscall/providers/Sources/TarwinCallKernel/LockClasses.swift:10`)
+  and the lock-order validator refuses a class taken twice
+  (`tarwin-sync/Sources/TarwinSync/LockOrder.swift:27`). Until the call
+  kernel offers an ordered pair of process locks, a call between two
+  processes can only take the direct path for messages without handles,
+  with the engine changed not to need the receiver's table for those, and
+  `direct: false` (IP-064) for the rest. LibTessera's wrapper is the `channelCall` overload
   without a port and `channelRequest` on top of it
   (`libtessera/Sources/LibTesseraNative/Channels.swift`, LT-021), run
   against `BlockingChannelCalls` in
