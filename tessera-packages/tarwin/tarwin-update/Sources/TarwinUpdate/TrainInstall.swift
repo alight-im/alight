@@ -18,14 +18,27 @@ public struct BootSetClaims: Equatable, Sendable {
   }
 }
 
+/// A slot's boot set as it is stored and as `tarboot` reads it (§6.3): the
+/// archive and the detached signature over it, two objects side by side.
+public struct BootSetObjects {
+  public let archive: UnsafeRawBufferPointer
+  public let signature: UnsafeRawBufferPointer
+
+  public init(archive: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer) {
+    self.archive = archive
+    self.signature = signature
+  }
+}
+
 /// The platform key chain (§25.5) as the update path uses it.
 public protocol TrainAuthority {
   /// Whether `signature` is a valid train-key signature over `manifest`.
   func manifestAuthentic(
     _ manifest: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer
   ) -> Bool
-  /// Verify a boot set's signature; nil when it does not verify.
-  func authenticateBootSet(_ bootSet: UnsafeRawBufferPointer) -> BootSetClaims?
+  /// Verify a boot set's archive against its detached signature; nil when
+  /// it does not verify.
+  func authenticateBootSet(_ bootSet: BootSetObjects) -> BootSetClaims?
   /// The anti-rollback floor: the platform's monotonic counter (§6.5).
   func securityFloor() -> UInt64
 }
@@ -61,11 +74,11 @@ public protocol SystemSnapshotStore {
 
 /// The slot's boot set storage.
 public protocol BootSetStore {
-  /// Durably replace `slot`'s boot set.
-  mutating func write(_ bootSet: UnsafeRawBufferPointer, slot: BootSlot) -> Bool
+  /// Durably replace `slot`'s boot set, archive and signature.
+  mutating func write(_ bootSet: BootSetObjects, slot: BootSlot) -> Bool
   /// Read `slot`'s boot set back from storage and hand it to `body`; false
   /// when it cannot be read or `body` returns false.
-  mutating func read(slot: BootSlot, _ body: (UnsafeRawBufferPointer) -> Bool) -> Bool
+  mutating func read(slot: BootSlot, _ body: (BootSetObjects) -> Bool) -> Bool
 }
 
 public enum TrainInstallRefusal: Equatable {
@@ -126,7 +139,7 @@ public func otherSlot(_ slot: BootSlot) -> BootSlot { slot == .a ? .b : .a }
 /// manifest and validated delta view, or the refusal.
 public func verifyTrain<A: TrainAuthority, D: RequiredDriverInventory>(
   manifest manifestBytes: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer,
-  bootSet: UnsafeRawBufferPointer, delta deltaBytes: UnsafeRawBufferPointer,
+  bootSet: BootSetObjects, delta deltaBytes: UnsafeRawBufferPointer,
   running: RunningSystem, authority: borrowing A, drivers: borrowing D
 ) -> (manifest: TrainManifest?, delta: SystemDelta?, refusal: TrainInstallRefusal?) {
   // Signature first: no field of an unauthenticated manifest is interpreted.
@@ -143,8 +156,10 @@ public func verifyTrain<A: TrainAuthority, D: RequiredDriverInventory>(
   if let driver = driverBlocking(train: manifest.train, inventory: drivers) {
     return (nil, nil, .driverBlocks(driver))
   }
-  guard UInt64(bootSet.count) == manifest.bootSetSize,
-    SHA256.hash(bootSet) == manifest.bootSetDigest
+  guard UInt64(bootSet.archive.count) == manifest.bootSetSize,
+    SHA256.hash(bootSet.archive) == manifest.bootSetDigest,
+    UInt64(bootSet.signature.count) == manifest.bootSetSignatureSize,
+    SHA256.hash(bootSet.signature) == manifest.bootSetSignatureDigest
   else { return (nil, nil, .bootSetCorrupt) }
   let claims = authority.authenticateBootSet(bootSet)
   switch bootSetError(
@@ -177,7 +192,7 @@ public func installTrain<
   P: ProtectedSlotStore
 >(
   manifest manifestBytes: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer,
-  bootSet: UnsafeRawBufferPointer, delta deltaBytes: UnsafeRawBufferPointer,
+  bootSet: BootSetObjects, delta deltaBytes: UnsafeRawBufferPointer,
   running: RunningSystem, authority: borrowing A, drivers: borrowing D,
   snapshots: inout S, bootSets: inout B, slots: inout P
 ) -> TrainInstallResult {
@@ -210,10 +225,16 @@ public func installTrain<
       return .refused(.snapshotPublishFailed)
     }
   }
-  let expected = manifest.bootSetDigest
-  let size = bootSet.count
+  let archiveSize = bootSet.archive.count
+  let signatureSize = bootSet.signature.count
   guard bootSets.write(bootSet, slot: target),
-    bootSets.read(slot: target, { $0.count == size && SHA256.hash($0) == expected })
+    bootSets.read(
+      slot: target,
+      {
+        $0.archive.count == archiveSize && SHA256.hash($0.archive) == manifest.bootSetDigest
+          && $0.signature.count == signatureSize
+          && SHA256.hash($0.signature) == manifest.bootSetSignatureDigest
+      })
   else { return .refused(.bootSetWriteFailed) }
 
   guard

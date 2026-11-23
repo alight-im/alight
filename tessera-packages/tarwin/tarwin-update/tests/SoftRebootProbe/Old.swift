@@ -20,8 +20,13 @@ struct ProbeAuthority: TrainAuthority {
   func manifestAuthentic(
     _ manifest: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer
   ) -> Bool { false }
-  func authenticateBootSet(_ bootSet: UnsafeRawBufferPointer) -> BootSetClaims? {
-    guard let set = ProbeBootSet(bootSet) else { return nil }
+  /// The probe's detached signature is the archive's SHA-256: it stands
+  /// for the boot key's signature and fails for any other archive.
+  func authenticateBootSet(_ bootSet: BootSetObjects) -> BootSetClaims? {
+    guard bootSet.signature.count == 32,
+      Digest256(bootSet.signature, at: 0) == SHA256.hash(bootSet.archive),
+      let set = ProbeBootSet(bootSet.archive)
+    else { return nil }
     return BootSetClaims(securityVersion: set.securityVersion, systemRoot: set.systemRoot)
   }
   func securityFloor() -> UInt64 { 3 }
@@ -48,14 +53,16 @@ struct OldKernel: SoftRebootPlatform {
     appsPending -= 1
   }
 
-  mutating func loadBootSet(slot: BootSlot) -> UnsafeRawBufferPointer? {
+  mutating func loadBootSet(slot: BootSlot) -> BootSetObjects? {
     guard slot == .b else { return nil }
     let stored = memory(probe_bootset_start(), Int(probe_bootset_end() - probe_bootset_start()))
     let loaded = memory(layout.bootSet.base, stored.count)
     for i in 0..<stored.count { loaded[i] = stored[i] }
     if corruptCopy { loaded[stored.count / 2] ^= 0x10 }
     steps |= 2
-    return UnsafeRawBufferPointer(loaded)
+    return BootSetObjects(
+      archive: UnsafeRawBufferPointer(loaded),
+      signature: UnsafeRawBufferPointer(memory(probe_bootset_digest(), 32)))
   }
 
   mutating func unloadBootSet() {
@@ -224,7 +231,8 @@ public func probeMain() -> Never {
   let stored = UnsafeRawBufferPointer(
     memory(probe_bootset_start(), Int(probe_bootset_end() - probe_bootset_start())))
   guard let set = ProbeBootSet(stored) else { fail(3) }
-  let bootSetDigest = Digest256(UnsafeRawBufferPointer(memory(probe_bootset_digest(), 32)), at: 0)
+  let detached = UnsafeRawBufferPointer(memory(probe_bootset_digest(), 32))
+  let bootSetDigest = Digest256(detached, at: 0)
   let kernelDigest = SHA256.hash(
     UnsafeRawBufferPointer(
       rebasing: stored[Int(set.kernelOffset)..<Int(set.kernelOffset + set.kernelSize)]))
@@ -233,7 +241,8 @@ public func probeMain() -> Never {
     let manifest = TrainManifest(
       window: window, kernelChanged: true, firmwareChanged: false, tarbootChanged: false,
       securityVersion: set.securityVersion, bootSetSize: UInt64(stored.count),
-      bootSetDigest: bootSetDigest, kernelDigest: kernelDigest, systemCallTable: runningKernel,
+      bootSetDigest: bootSetDigest, bootSetSignatureSize: 32,
+      bootSetSignatureDigest: SHA256.hash(detached), kernelDigest: kernelDigest, systemCallTable: runningKernel,
       baseRoot: runningKernel, targetRoot: set.systemRoot,
       deltaSize: UInt64(systemDeltaHeaderBytes), deltaDigest: kernelDigest)
   else { fail(4) }

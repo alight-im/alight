@@ -314,6 +314,7 @@ struct BenchTransport: TrainTransport {
   let signature: [UInt8]
   let payload: UnsafeRawBufferPointer
   let bootSetSize: Int
+  let bootSetSignature: [UInt8]
 
   mutating func read(
     _ artifact: TrainArtifact, at offset: UInt64, into buffer: UnsafeMutableRawBufferPointer
@@ -322,6 +323,7 @@ struct BenchTransport: TrainTransport {
     switch artifact {
     case .manifest: return copy(manifest, offset, buffer)
     case .signature: return copy(signature, offset, buffer)
+    case .bootSetSignature: return copy(bootSetSignature, offset, buffer)
     case .bootSet: source = UnsafeRawBufferPointer(rebasing: payload[0..<bootSetSize])
     case .delta: source = UnsafeRawBufferPointer(rebasing: payload[bootSetSize...])
     }
@@ -342,7 +344,7 @@ struct BenchDownloadAuthority: TrainAuthority {
   func manifestAuthentic(
     _ manifest: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer
   ) -> Bool { signature.count == 64 }
-  func authenticateBootSet(_ bootSet: UnsafeRawBufferPointer) -> BootSetClaims? { nil }
+  func authenticateBootSet(_ bootSet: BootSetObjects) -> BootSetClaims? { nil }
   func securityFloor() -> UInt64 { 0 }
 }
 
@@ -356,24 +358,28 @@ for megabytes in [8, 256] {
   let history = trains(2)
   let window = history.withUnsafeBufferPointer { TrainWindow(history: $0)! }
   let any = SHA256.hash(UnsafeRawBufferPointer(rebasing: whole[0..<64]))
+  let detached = [UInt8](repeating: 0x5a, count: 3373)
   let manifest = TrainManifest(
     window: window, kernelChanged: true, firmwareChanged: false, tarbootChanged: false,
     securityVersion: 1, bootSetSize: UInt64(half),
     bootSetDigest: SHA256.hash(UnsafeRawBufferPointer(rebasing: whole[0..<half])),
+    bootSetSignatureSize: UInt64(detached.count),
+    bootSetSignatureDigest: detached.withUnsafeBytes { SHA256.hash($0) },
     kernelDigest: any, systemCallTable: any, baseRoot: .zero, targetRoot: any,
     deltaSize: UInt64(half),
     deltaDigest: SHA256.hash(UnsafeRawBufferPointer(rebasing: whole[half...])))!
   var encoded = [UInt8](repeating: 0, count: trainManifestBytes)
   precondition(encoded.withUnsafeMutableBytes { manifest.encode(into: $0) })
   let staging = UnsafeMutableRawBufferPointer.allocate(
-    byteCount: trainManifestBytes + trainSignatureCapacity + 2 * half, alignment: 4096)
+    byteCount: trainManifestBytes + trainSignatureCapacity + detached.count + 2 * half,
+    alignment: 4096)
   let running = RunningSystem(
     train: history[0], slot: .a, kernelDigest: any, systemCallTable: any,
     softRebootAvailable: true)
   measure("train download \(megabytes) MiB in 64 KiB reads", units: megabytes, unit: "MiB") {
     var transport = BenchTransport(
       manifest: encoded, signature: [UInt8](repeating: 1, count: 64), payload: whole,
-      bootSetSize: half)
+      bootSetSize: half, bootSetSignature: detached)
     var download = TrainDownload(staging: staging)!
     let step = download.advance(
       transport: &transport, authority: BenchDownloadAuthority(), running: running,
@@ -385,44 +391,114 @@ for megabytes in [8, 256] {
   payload.deallocate()
 }
 
-// A boot-set partition: replacing and reading back cost per byte, not per
-// partition size.
-final class PartitionDisk: SectorMedia {
+// A slot's boot set on the EFI system partition: replacing and reading it
+// back cost per byte of boot set, not per size of the volume or per file
+// beside it.
+final class BenchEsp: EspMedia {
+  let blockBytes = 512
   let blocks: UInt64
   let bytes: UnsafeMutableRawBufferPointer
-  init(blocks: Int) {
-    self.blocks = UInt64(blocks)
-    bytes = .allocate(byteCount: blocks * 4096, alignment: 4096)
+
+  /// A FAT32 volume of `megabytes` with `\EFI\TARWIN` and `others` files in
+  /// the root, each one cluster long.
+  init(megabytes: Int, others: Int) {
+    let total = megabytes << 11
+    blocks = UInt64(total)
+    bytes = .allocate(byteCount: total * 512, alignment: 4096)
     bytes.initializeMemory(as: UInt8.self, repeating: 0)
+    // One-sector clusters: every volume here has the 65,525 clusters that
+    // make it FAT32.
+    let perCluster = 1
+    let reserved = 32
+    let fatSectors = (total / perCluster + 2) * 4 / 512 + 1
+    func put(_ value: Int, _ at: Int, _ count: Int) {
+      for i in 0..<count { bytes[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+    }
+    put(512, 11, 2)
+    put(perCluster, 13, 1)
+    put(reserved, 14, 2)
+    put(2, 16, 1)
+    put(0xf8, 21, 1)
+    put(total, 32, 4)
+    put(fatSectors, 36, 4)
+    put(2, 44, 4)
+    put(0xaa55, 510, 2)
+    let data = reserved + 2 * fatSectors
+    func link(_ cluster: Int, _ value: Int) {
+      for copy in 0..<2 { put(value, (reserved + copy * fatSectors) * 512 + cluster * 4, 4) }
+    }
+    func entry(_ at: Int, _ name: String, _ attributes: Int, _ cluster: Int, _ size: Int) {
+      var padded = Array(name.utf8)
+      while padded.count < 11 { padded.append(0x20) }
+      for i in 0..<11 { bytes[at + i] = padded[i] }
+      put(attributes, at + 11, 1)
+      put(0x21, at + 16, 2)
+      put(0x21, at + 24, 2)
+      put(cluster >> 16, at + 20, 2)
+      put(cluster & 0xffff, at + 26, 2)
+      put(size, at + 28, 4)
+    }
+    func start(_ cluster: Int) -> Int { (data + (cluster - 2) * perCluster) * 512 }
+    link(0, 0x0fff_fff8)
+    link(1, 0x0fff_ffff)
+    // Root at 2 and as many clusters after it as its entries need, then
+    // EFI, then TARWIN, then the other files.
+    let rootClusters = ((others + 1) * 32 + perCluster * 512 - 1) / (perCluster * 512)
+    for i in 0..<rootClusters { link(2 + i, i + 1 < rootClusters ? 3 + i : 0x0fff_ffff) }
+    let efi = 2 + rootClusters
+    let tarwin = efi + 1
+    link(efi, 0x0fff_ffff)
+    link(tarwin, 0x0fff_ffff)
+    entry(start(2), "EFI", 0x10, efi, 0)
+    entry(start(efi), ".", 0x10, efi, 0)
+    entry(start(efi) + 32, "..", 0x10, 0, 0)
+    entry(start(efi) + 64, "TARWIN", 0x10, tarwin, 0)
+    entry(start(tarwin), ".", 0x10, tarwin, 0)
+    entry(start(tarwin) + 32, "..", 0x10, efi, 0)
+    for i in 0..<others {
+      let digits = String(i)
+      let name = "F" + String(repeating: "0", count: 7 - digits.count) + digits + "BIN"
+      link(tarwin + 1 + i, 0x0fff_ffff)
+      entry(start(2) + 32 * (i + 1), name, 0x20, tarwin + 1 + i, 1)
+    }
   }
   deinit { bytes.deallocate() }
   func read(_ block: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool {
-    let start = Int(block) * 4096
-    into.copyMemory(from: UnsafeRawBufferPointer(rebasing: bytes[start..<(start + 4096)]))
+    let start = Int(block) * 512
+    into.copyMemory(from: UnsafeRawBufferPointer(rebasing: bytes[start..<(start + 512)]))
     return true
   }
   func write(_ block: UInt64, from: UnsafeRawBufferPointer) -> Bool {
-    UnsafeMutableRawBufferPointer(rebasing: bytes[(Int(block) * 4096)...]).copyMemory(from: from)
+    UnsafeMutableRawBufferPointer(rebasing: bytes[(Int(block) * 512)...]).copyMemory(from: from)
     return true
   }
   func flush() -> Bool { true }
 }
 
-for megabytes in [4, 64] {
+for (megabytes, volume, others) in [(4, 64, 0), (64, 1024, 0), (64, 1024, 20_000)] {
   let size = megabytes << 20
   let image = UnsafeMutableRawBufferPointer.allocate(byteCount: size, alignment: 4096)
   for i in stride(from: 0, to: size, by: 8) {
     image.storeBytes(of: UInt64(i) &* 0x9e37_79b9_7f4a_7c15, toByteOffset: i, as: UInt64.self)
   }
-  let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: size, alignment: 4096)
-  // The partition is four times the boot set: the unused part costs nothing.
-  let disk = PartitionDisk(blocks: 4 * (size / 4096))
-  var store = SlotBootSetPartitions(a: disk, b: disk, scratch: scratch)!
-  measure("boot-set partition replace and read back \(megabytes) MiB", units: megabytes, unit: "MiB") {
-    precondition(store.write(UnsafeRawBufferPointer(image), slot: .b))
+  let detached = [UInt8](repeating: 0x5a, count: 3373)
+  let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: size + 8192, alignment: 4096)
+  let disk = BenchEsp(megabytes: volume, others: others)
+  var store = EspBootSets(media: disk, scratch: scratch)!
+  measure(
+    "ESP boot set replace and read back \(megabytes) MiB, \(volume) MiB volume, \(others) other files",
+    units: megabytes, unit: "MiB"
+  ) {
+    let written = detached.withUnsafeBytes {
+      store.write(BootSetObjects(archive: UnsafeRawBufferPointer(image), signature: $0), slot: .b)
+    }
+    precondition(written)
     var read: UInt64 = 0
-    precondition(store.read(slot: .b) { read = UInt64($0.count); return true })
+    precondition(store.read(slot: .b) { read = UInt64($0.archive.count); return true })
     return read
+  }
+  measure("ESP lost-cluster reclaim, \(volume) MiB volume, \(others) other files", units: volume, unit: "MiB") {
+    UInt64(store.reclaim()!)
   }
   scratch.deallocate()
   image.deallocate()
