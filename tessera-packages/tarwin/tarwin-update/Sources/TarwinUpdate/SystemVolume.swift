@@ -174,6 +174,37 @@ public struct TrfsSlotVolumes<M: SectorMedia>: SystemSnapshotStore {
   }
 }
 
+extension TrfsSlotVolumes: SystemVolumeFormatter {
+  /// Make `slot`'s volume a formatted, empty TRFS volume, whatever it held.
+  ///
+  /// Anchor sector 0 is blanked and flushed, then sector 1 receives the
+  /// anchor of an empty volume at generation 1 and is flushed. Between the
+  /// two the volume shows what sector 1 alone held or nothing mountable,
+  /// never a mixture, and repeating the call from any cut point ends in the
+  /// same volume. Sectors after the anchors are left as they are: nothing
+  /// names them, and an installation overwrites the ones it publishes.
+  public mutating func format(slot: BootSlot) -> Bool {
+    extent = nil
+    sealed = false
+    let media = slot == .a ? a : b
+    guard media.blocks >= 4 else { return false }
+    for i in 0..<systemSectorBytes { scratch[i] = 0 }
+    guard media.write(0, from: UnsafeRawBufferPointer(scratch)), media.flush() else {
+      return false
+    }
+    putLittle(scratch, at: 0, count: 8, value: 0x0001_0000_5346_5254)
+    putLittle(scratch, at: 8, count: 8, value: 1)
+    putLittle(scratch, at: 16, count: 8, value: 2)
+    putLittle(scratch, at: 24, count: 8, value: media.blocks)
+    SHA256.hash(UnsafeRawBufferPointer(rebasing: UnsafeRawBufferPointer(scratch)[0..<4064]))
+      .write(into: scratch, at: 4064)
+    guard media.write(1, from: UnsafeRawBufferPointer(scratch)), media.flush(),
+      let state = systemVolumeState(media, scratch: scratch)
+    else { return false }
+    return state.generation == 1 && state.tail == 2 && state.head == 0 && state.root.isZero
+  }
+}
+
 /// The delta that takes a volume holding `base`'s snapshot to `target`'s.
 /// Nil unless both volumes are mountable and `target` extends `base`.
 public func systemDeltaExtent<B: SectorMedia, T: SectorMedia>(
