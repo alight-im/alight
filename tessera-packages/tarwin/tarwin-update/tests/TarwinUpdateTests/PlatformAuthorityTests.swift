@@ -26,6 +26,13 @@ private func identity(_ tag: UInt8, serial: [UInt8] = [0x21, 0x07]) -> TrainSign
 private let release = identity(0x10)
 private let user = identity(0x40)
 
+/// The manifest signature the release publishes `fixture`'s train with,
+/// holding a change log that records the train.
+private func signed(_ signer: TrainSigningIdentity, _ fixture: TrainFixture) -> [UInt8] {
+  signer.sign(manifest: fixture.manifest, changes: changeLog(recording: [fixture.decoded.train]))
+    .signature!
+}
+
 /// The installation's trust store: the roots it enrolled, by class.
 struct Roots: EnrolledSigningRoots {
   var enrolled: [(root: [UInt8], signer: BootSignerClass)] = [
@@ -99,7 +106,7 @@ struct Device {
       $0.bootSetSignatureDigest = digest(signature)
       $0.bootSetSignatureSize = UInt64(signature.count)
     }
-    fixture.signature = signer.sign(manifest: fixture.manifest)!
+    fixture.signature = signed(signer, fixture)
   }
 
   func withAuthority<R>(_ body: (borrowing PlatformTrainAuthority<Roots>) -> R) -> R {
@@ -198,7 +205,7 @@ struct Device {
     var device = Device()
     #expect(device.verify() == nil)
     device.fixture.remanifest { $0.kernelDigest = digest("some other kernel") }
-    device.fixture.signature = release.sign(manifest: device.fixture.manifest)!
+    device.fixture.signature = signed(release, device.fixture)
     #expect(device.verify() == .bootSetMismatch)
   }
 
@@ -215,7 +222,7 @@ struct Device {
       $0.bootSetSignatureDigest = digest(signature)
       $0.bootSetSignatureSize = UInt64(signature.count)
     }
-    device.fixture.signature = release.sign(manifest: device.fixture.manifest)!
+    device.fixture.signature = signed(release, device.fixture)
     #expect(device.verify() == .bootSetSignature)
   }
 
@@ -270,7 +277,7 @@ struct Device {
       $0.bootSetSignatureDigest = digest(signature)
       $0.bootSetSignatureSize = UInt64(signature.count)
     }
-    device.fixture.signature = release.sign(manifest: device.fixture.manifest)!
+    device.fixture.signature = signed(release, device.fixture)
     #expect(device.verify() == .bootSetSignature)
   }
 
@@ -292,7 +299,7 @@ struct Device {
       device.fixture.bootSet[position] ^= 1
       let archive = device.fixture.bootSet
       device.fixture.remanifest { $0.bootSetDigest = digest(archive) }
-      device.fixture.signature = release.sign(manifest: device.fixture.manifest)!
+      device.fixture.signature = signed(release, device.fixture)
       #expect(device.verify() == .bootSetSignature, "boot set byte \(position)")
     }
   }
@@ -340,5 +347,59 @@ struct Device {
           now: signingTime, securityFloor: 0, bootDrivers: .init(start: nil, count: 0),
           work: .init(rebasing: small[1...])) == nil
       })
+  }
+}
+
+/// §33.6 where a train is published: its manifest is signed only with a
+/// change log that records the train.
+@Suite struct TrainSigningChangeLogTests {
+  @Test func aTrainIsSignedOnlyWithAChangeLogThatRecordsIt() {
+    var device = Device()
+    let manifest = device.fixture.manifest
+    let train = device.fixture.decoded.train
+    let earlier = trainSequence(3).filter { $0.precedes(train) }
+    // Recorded, alone or among the trains before it: signed, and the
+    // installation takes the signature.
+    for log in [changeLog(recording: [train]), changeLog(recording: earlier + [train])] {
+      let outcome = release.sign(manifest: manifest, changes: log)
+      guard case .signed(let signature) = outcome else {
+        Issue.record("not signed: \(outcome)")
+        continue
+      }
+      device.fixture.signature = signature
+      #expect(device.verify() == nil)
+    }
+    // No entry for the train, or no log at all.
+    #expect(
+      release.sign(manifest: manifest, changes: changeLog(recording: earlier))
+        == .changeLog(.missingEntry(train)))
+    #expect(release.sign(manifest: manifest, changes: []) == .changeLog(.missingEntry(train)))
+  }
+
+  @Test func anIncompleteEntryOfAnyTrainInTheLogSignsNothing() {
+    let device = Device()
+    let train = device.fixture.decoded.train
+    let complete = changeLog(recording: [train])
+    for raw in 0..<UInt8(ChangeLogHeading.count) {
+      let heading = ChangeLogHeading(rawValue: raw)!
+      // The same log with one heading's line removed.
+      let lines = String(decoding: complete, as: UTF8.self).split(
+        separator: "\n", omittingEmptySubsequences: false)
+      let kept = lines.filter { !$0.hasPrefix("\(heading.name):") }
+      #expect(kept.count == lines.count - 1)
+      let outcome = release.sign(
+        manifest: device.fixture.manifest, changes: Array(kept.joined(separator: "\n").utf8))
+      #expect(outcome == .changeLog(.missingHeading(train, heading)))
+      #expect(outcome.signature == nil)
+    }
+  }
+
+  @Test func bytesThatAreNotAManifestAreNotSigned() {
+    let device = Device()
+    let log = changeLog(recording: [device.fixture.decoded.train])
+    #expect(release.sign(manifest: [], changes: log) == .malformedManifest)
+    var damaged = device.fixture.manifest
+    damaged[0] ^= 0xff
+    #expect(release.sign(manifest: damaged, changes: log) == .malformedManifest)
   }
 }
