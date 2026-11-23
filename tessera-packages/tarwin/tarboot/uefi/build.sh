@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build tarboot as a PE32+ UEFI application (Tarwin.md section 6.2).
 #
-#   build.sh <aarch64> <output directory>
+#   build.sh <aarch64|x64> <output directory>
 #
 # Produces `<output directory>/tarboot.efi`. The image carries the trust
 # material it enforces (decision BO-057); name each file in the environment:
@@ -14,13 +14,14 @@
 # them could boot nothing. Tools come from PATH; EMBEDDED_SWIFTC names
 # another Embedded Swift compiler.
 set -eu
-usage='usage: build.sh <aarch64> <output directory>'
+usage='usage: build.sh <aarch64|x64> <output directory>'
 arch=${1:?$usage}
 out=${2:?$usage}
 here=$(cd "$(dirname "$0")" && pwd)
 tarwin=$(cd "$here/../.." && pwd)
 case $arch in
-  aarch64) triple=aarch64-none-none-elf; pe=aarch64-unknown-windows-msvc; defines= ;;
+  aarch64) triple=aarch64-none-none-elf; pe=aarch64-unknown-windows-msvc; defines=; align=-mstrict-align ;;
+  x64) triple=x86_64-unknown-none-elf; pe=x86_64-unknown-windows-msvc; defines="-D TARBOOT_EFI_PE_COFF"; align= ;;
   *) echo "build.sh: no UEFI application for $arch" >&2; exit 2 ;;
 esac
 swiftc=${EMBEDDED_SWIFTC:-$(command -v swiftc)}
@@ -44,10 +45,11 @@ blob "${TARBOOT_RELEASE_ROOT:-}" release-root.der
 blob "${TARBOOT_PLATFORM_ROOT:-}" platform-root.der
 blob "$TARBOOT_REVOCATIONS" revocations.bin
 
-# After ExitBootServices the application leaves firmware's translation and
-# runs with the MMU off, where memory is device memory and an unaligned
-# access faults: nothing may be compiled to rely on one.
-flags="-Xcc -mstrict-align -target $triple -enable-experimental-feature Embedded -enable-experimental-feature RawLayout
+# After ExitBootServices the aarch64 application leaves firmware's
+# translation and runs with the MMU off, where memory is device memory and
+# an unaligned access faults: nothing there may be compiled to rely on one.
+# x64 keeps paging on (section 6.6) and has no such rule.
+flags="${align:+-Xcc $align} -target $triple -enable-experimental-feature Embedded -enable-experimental-feature RawLayout
   -enable-experimental-feature Extern -enable-builtin-module -wmo -O
   -Xfrontend -disable-stack-protector -parse-as-library -I $out $defines"
 module() { # name, extra flags, sources...
@@ -68,13 +70,13 @@ module Tarboot -no-allocations "$here"/../Sources/Tarboot/*.swift \
 # to itself.
 # shellcheck disable=SC2086
 nice -n 10 "$swiftc" $flags -no-allocations -module-name TarbootApplication -emit-ir \
-  -o "$out/application.ll" "$here/Support.swift" "$here/$arch/Main.swift"
+  -o "$out/application.ll" "$here/Support.swift" "$here/$arch"/*.swift
 # shellcheck disable=SC2086
 nice -n 10 "$swiftc" $flags -no-allocations -module-name TarbootRuntime -emit-ir \
   -o "$out/runtime.ll" "$here/../soc/Runtime.swift"
-nice -n 10 clang -target "$pe" -mstrict-align -mno-stack-arg-probe -flto -O2 -Wno-override-module \
+nice -n 10 clang -target "$pe" $align -mno-stack-arg-probe -flto -O2 -Wno-override-module \
   -c "$out/application.ll" -o "$out/application.obj"
-clang -target "$pe" -mstrict-align -mno-stack-arg-probe -O0 -Wno-override-module \
+clang -target "$pe" $align -mno-stack-arg-probe -O0 -Wno-override-module \
   -c "$out/runtime.ll" -o "$out/runtime.obj"
 clang -target "$pe" -Wa,-I"$out/trust" -c "$here/$arch/Entry.S" -o "$out/entry.obj"
 lld-link /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref \

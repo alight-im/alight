@@ -36,9 +36,6 @@ func stopProcessor() -> Never
 @_silgen_name("tarboot_secondary_entry")
 func secondaryProbeEntry() -> UInt64
 
-/// The train this tarboot build belongs to (Tarwin 26.11.1).
-let applicationTrain = (year: UInt8(26), month: UInt8(11), week: UInt8(1))
-
 /// The positions section 7.6 draws the kernel's virtual base from: those of
 /// a Tarwin kernel for this architecture.
 let kernelPositions = KernelPositions(machine: ElfMachine.aarch64).unsafelyUnwrapped
@@ -69,78 +66,6 @@ func probeSecondary(
   }
   discardCached(address, 18 * 8)
   return UnsafeBufferPointer(start: words, count: 17)
-}
-
-func sameSignerClass(_ a: BootSignerClass, _ b: BootSignerClass) -> Bool {
-  switch (a, b) {
-  case (.tesseraRelease, .tesseraRelease), (.device, .device), (.developer, .developer),
-    (.userPlatform, .userPlatform):
-    return true
-  default: return false
-  }
-}
-
-/// Bytes of installed RAM the firmware memory map describes: every region
-/// that is memory (not a device window, not reserved or unusable address
-/// space, not persistent memory).
-func installedMemoryBytes(_ regions: UnsafeBufferPointer<FirmwareRegion>) -> UInt64 {
-  var total: UInt64 = 0
-  for region in regions {
-    switch region.type {
-    case 1...7, 9, 10:
-      let (sum, overflow) = total.addingReportingOverflow(region.length)
-      total = overflow ? UInt64.max : sum
-    default: break
-    }
-  }
-  return total
-}
-
-/// The first section 5.2 requirement the observed facts miss, for the line
-/// printed after TARWIN-B0004. Admission itself is `admitTarwinPlatform`.
-func platformShortfall(_ facts: PlatformFacts) -> StaticString {
-  if !facts.verified { return "Secure Boot is not enforcing" }
-  if facts.firmwareMajor < 2 || (facts.firmwareMajor == 2 && facts.firmwareMinor < 9) {
-    return "firmware is older than UEFI 2.9"
-  }
-  if facts.tableMajor < 6 || (facts.tableMajor == 6 && facts.tableMinor < 4) {
-    return "ACPI is older than 6.4"
-  }
-  if !facts.iommuCoversAll { return "no IOMMU covers every DMA-capable device" }
-  if !facts.protectedRoot || !facts.monotonicCounter || !facts.sealedStorage {
-    return "no TPM 2.0 with Tarwin's slot state and rollback counter"
-  }
-  if !facts.entropySource { return "no hardware entropy source" }
-  if facts.storageBytes == 0 { return "boot storage is not an NVMe namespace" }
-  if facts.storageMajor < 1 || (facts.storageMajor == 1 && facts.storageMinor < 4) {
-    return "boot storage is older than NVMe 1.4"
-  }
-  if facts.storageBytes < 256_000_000_000 { return "boot storage is smaller than 256 GB" }
-  return "less than 16 GiB of memory"
-}
-
-let efiUnsupported = (UInt(1) << 63) | 3
-let efiSecurityViolation = (UInt(1) << 63) | 26
-
-/// Section 35, TARWIN-B0004: the machine lacks something section 5 makes
-/// mandatory. Print the code and the reason, then hand back to firmware.
-func refuseMachine(_ console: Console, _ reason: StaticString) -> UInt {
-  console.diagnostic(.mandatoryHardwareMissing)
-  console.reason(reason)
-  return efiUnsupported
-}
-
-/// Loader working memory. A global because the signature closures that draw
-/// from it may not capture a boxed variable: nothing in tarboot allocates.
-nonisolated(unsafe) var arena = Arena(next: 0, end: 0)
-
-func copied(_ name: some Any, into arena: inout Arena) -> UnsafeRawBufferPointer? {
-  var name = name
-  return withUnsafeBytes(of: &name) { bytes -> UnsafeRawBufferPointer? in
-    guard let storage = arena.bytes(bytes.count) else { return nil }
-    storage.copyMemory(from: bytes)
-    return UnsafeRawBufferPointer(storage)
-  }
 }
 
 @_cdecl("efi_main")

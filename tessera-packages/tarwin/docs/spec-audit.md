@@ -486,11 +486,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     tree node (`tarwin-boot/Sources/TarwinBoot/RV64TreeEvidence.swift`),
     SBI and the hart's own `vlenb` (BO-068). Run on QEMU 10.1 `virt`,
     where the harness names `ss1p13` for the harts.
-  - **Gap, §5.1 (x64):** `admitX64ProcessorEvidence`
-    (`tarboot/Sources/Tarboot/X64ProcessorAdmission.swift:65`) decodes its
-    column, but nothing outside tests calls it: there is no x64 `tarboot`
-    application (`tarboot/uefi/README.md`). With the kernel gap above, no
-    code path refuses an x64 machine on the mandatory column.
+  - §5.1 x64: the x64 application (`tarboot/uefi/x64`, BO-069) admits
+    every processor through `admitX64ProcessorEvidence`
+    (`tarboot/uefi/x64/Machine.swift`, `surveyProcessors`), on CPUID and
+    VMX capability words each processor reads itself; firmware's
+    multiprocessor services run the read on the application processors
+    (`tarboot/Sources/Tarboot/FirmwareProcessorService.swift`). Run on
+    QEMU `q35` under EDK II with Secure Boot enforcing: the application
+    refuses the machine with TARWIN-B0004, "a CPU lacks CET shadow
+    stacks". Gap: no emulated x64 CPU meets the column, so an admitted
+    x64 machine has not been observed; SVM machines are decoded
+    (`X64ProcessorAdmission.swift`) but the read of AVIC evidence has
+    never run on AMD hardware.
   - **Gap, §5.1 rv64 ("AIA (Ssaia, IMSIC, APLIC)"):** the rv64 admission
     takes the `Ssaia` extension bit only (`RV64ProcessorAdmission.swift`,
     `aia`); the snapshot it decodes has no word for an IMSIC or APLIC, so
@@ -564,8 +571,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `slots.sh` of `tarboot/soc/qemu` with `TARBOOT_ARCH=rv64` on QEMU 10.1
   `virt` after OpenSBI; the composed Tarwin kernel has not been booted
   through it.
-  Gaps: no PE32+ application for x64 or
-  rv64; UFS boot storage is not read on UEFI.
+  The x64 application (`tarboot/uefi/x64`, BO-069) builds with
+  `uefi/build.sh x64` and starts under EDK II on QEMU `q35` with Secure
+  Boot enforcing (`uefi/qemu/run.sh`, `TARBOOT_ARCH=x64`), where it stops
+  at the section 5.1 refusal. Its section 6.6 half (processors reset by
+  INIT, tarboot's four-level identity map entered from four-level and
+  from five-level paging, kernel entry with `rdi` = block) is run by
+  `tarboot/tests/X64TransferProbe/run.sh` with 3 and 4 processors, and
+  checked against QEMU's own register view. Not run: a signed boot set
+  through the x64 application to a kernel, which needs a CPU QEMU does
+  not emulate.
+  Gaps: no PE32+ application for rv64; UFS boot storage is not read on
+  UEFI.
 - §6.3: configuration parser `tarboot/Sources/Tarboot/BootConfiguration.swift`;
   member inventory (`tessera.init`, `devicekit.manager`, system image root
   hash) `tarboot/Sources/Tarboot/BootSetInventory.swift:165`.
@@ -615,10 +632,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     linked kernel does none of the four (Overall 1); the chain ends at the
     kernel's established stage.
   - §6.2 rule 1 ("built for each architecture as a PE32+ UEFI application
-    and as a raw payload for SoC boot chains"): `tarboot/uefi` and
-    `tarboot/soc` each hold `aarch64` only. Gap: no x64 or rv64
-    application, no rv64 payload; the x64 and rv64 kernels are entered
-    through `tarwin-image-stage`, not through `tarboot`.
+    and as a raw payload for SoC boot chains"): `tarboot/uefi` holds
+    `aarch64` and `x64` (BO-069), `tarboot/soc` holds `aarch64` and
+    `rv64` (BO-068). Gap: no rv64 application; the composed x64 and rv64
+    kernels are entered through `tarwin-image-stage`, not through
+    `tarboot`.
   - §6.3, members: `tessera.init`, `devicekit.manager`, `LibTessera`,
     `system.trfs.root`, the drivers in load order and up to sixteen
     members under `dtoverlays/` are authenticated by
