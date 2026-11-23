@@ -72,12 +72,16 @@ public protocol CallMachine {
   /// reference to an event.
   @_semantics("tarwin.context.any") func signalsChanged(_ object: UnsafePointer<ObjectHeader>)
 
-  /// The standing of `process` changed (its job was killed, frozen or thawed,
-  /// or it was suspended or resumed): make each of its threads take
-  /// `KernelTaskSpace.gate` again before it next runs user code, interrupting
-  /// the running ones and waking the held ones (Tarwin §11.1). May run under
-  /// the job-tree lock; it only queues that work and takes none of the call
-  /// layer's locks.
+  /// The standing of `process` changed (its job was killed, frozen, thawed
+  /// or given a narrower policy, or it was suspended or resumed): make each
+  /// of its threads take `KernelTaskSpace.gate` again before it next runs
+  /// user code, interrupting the running ones and waking the held ones, and
+  /// read `KernelTaskSpace.standing(of:)` for what the memory package, the
+  /// scheduler and the request queues hold about the process: frozen or not,
+  /// jetsam band, CPU share, QoS and I/O ceilings, footprint limit (Tarwin
+  /// §11.1). May run under the job-tree lock; it only queues that work and
+  /// takes none of the call layer's locks, so the standing is read by the
+  /// queued work, not here.
   @_semantics("tarwin.context.any") func kick(process: UnsafeMutablePointer<ProcessCallState>)
   /// `thread` of `process` must not run user code again: take it off its CPU
   /// and, once nothing uses its stacks, call `KernelTaskSpace.threadStopped`

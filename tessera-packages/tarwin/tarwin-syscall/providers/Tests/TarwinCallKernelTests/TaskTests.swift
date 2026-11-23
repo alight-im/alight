@@ -66,11 +66,14 @@ extension Host {
   }
 
   /// Write a job policy that states only what is given; the rest inherits.
-  func policy(processes: UInt32 = 64, handles: UInt32 = 0, maxQos: UInt32 = 5) -> UInt64 {
+  func policy(
+    processes: UInt32 = 64, handles: UInt32 = 0, maxQos: UInt32 = 5, footprint: UInt64 = 0,
+    cpuShare: UInt32 = 0
+  ) -> UInt64 {
     words[0] = UInt64(processes)
     words[1] = UInt64(handles)
-    words[2] = 0
-    words[3] = UInt64(maxQos) << 32
+    words[2] = footprint
+    words[3] = UInt64(maxQos) << 32 | UInt64(cpuShare)
     for index in 4..<8 { words[index] = 0 }
     return Host.userBase
   }
@@ -133,6 +136,60 @@ final class TaskTests: XCTestCase {
     XCTAssertTrue(host.tasks.pointee.threadStopped(directThread, of: direct, code: 0, machine: host.machine(0)))
     XCTAssertTrue(host.terminated(jobObject))
     XCTAssertFalse(host.terminated(outside.pointee.header))
+  }
+
+  /// Tarwin §11.1: what the work queued by a kick reads. A frozen job's
+  /// processes stand frozen (first in line for reclamation) until the thaw,
+  /// a narrowed policy kicks the processes beneath the job and is what they
+  /// then stand under, and a process outside the job is neither kicked nor
+  /// changed.
+  func testAKickedProcessReadsItsStanding() {
+    let host = Host(events: 4)
+    let launcher = host.process(handles: 16)
+    let root = host.install(host.tasks.pointee.rootJob, in: launcher)
+    var kernel = taskCalls(host, launcher)
+    let job = kernel.call(TarwinCall.jobCreate, [root, host.policy()])
+    let inner = kernel.call(TarwinCall.jobCreate, [job.first, host.policy()])
+    let member = host.process(handles: 4, in: host.object(inner.first, of: launcher))
+    let outside = host.process(handles: 4)
+    let tasks = host.tasks
+    let wide = tasks.pointee.standing(of: outside)!
+    XCTAssertEqual(tasks.pointee.standing(of: member), wide)
+    XCTAssertEqual(wide.gate, .run)
+
+    XCTAssertEqual(kernel.call(TarwinCall.jobFreeze, [job.first]).status, 0)
+    XCTAssertEqual(host.taskEvents().kicked, [member.pointee.koid])
+    XCTAssertEqual(tasks.pointee.standing(of: member)?.gate, .frozen)
+    XCTAssertEqual(tasks.pointee.standing(of: outside)?.gate, .run)
+    XCTAssertEqual(kernel.call(TarwinCall.jobThaw, [job.first]).status, 0)
+    XCTAssertEqual(tasks.pointee.standing(of: member)?.gate, .run)
+    XCTAssertEqual(host.taskEvents().kicked.count, 2)
+
+    // A narrower policy on an ancestor: the member is kicked and stands
+    // under it; what the call did not state is as it was.
+    let narrow = host.policy(maxQos: 2, footprint: 1 << 30, cpuShare: wide.cpuShare / 2)
+    XCTAssertEqual(kernel.call(TarwinCall.jobSetPolicy, [job.first, narrow]).status, 0)
+    XCTAssertEqual(host.taskEvents().kicked.count, 3)
+    XCTAssertEqual(host.taskEvents().kicked.last, member.pointee.koid)
+    let narrowed = tasks.pointee.standing(of: member)!
+    XCTAssertEqual(narrowed.maxQos, 2)
+    XCTAssertEqual(narrowed.footprint, 1 << 30)
+    XCTAssertEqual(narrowed.cpuShare, wide.cpuShare / 2)
+    XCTAssertEqual(narrowed.jetsamBand, wide.jetsamBand)
+    XCTAssertEqual(narrowed.ioRank, wide.ioRank)
+    XCTAssertEqual(tasks.pointee.standing(of: outside), wide)
+    // Stating the policy the job already has changes no standing and kicks
+    // nobody.
+    XCTAssertEqual(kernel.call(TarwinCall.jobSetPolicy, [job.first, narrow]).status, 0)
+    XCTAssertEqual(host.taskEvents().kicked.count, 3)
+
+    // A killed job's processes are to terminate; one that has terminated
+    // has no standing.
+    let thread = host.thread(in: member)
+    XCTAssertEqual(kernel.call(TarwinCall.jobKill, [job.first]).status, 0)
+    XCTAssertEqual(tasks.pointee.standing(of: member)?.gate, .terminate)
+    XCTAssertTrue(tasks.pointee.threadStopped(thread, of: member, code: 0, machine: host.machine(0)))
+    XCTAssertNil(tasks.pointee.standing(of: member))
   }
 
   /// Tarwin §11.1: freezing a job holds its threads at the gate and kicks
