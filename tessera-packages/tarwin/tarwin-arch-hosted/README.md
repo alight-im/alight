@@ -163,6 +163,18 @@ the code it would run on hardware in its host tests:
   or a protected alias is open. `enterSelectedIdleState` enters the state
   the scheduler chose through `enterIdle(state:)`; `idleResidency` reads
   the machine's own per-state counts.
+- Kernel-maintained translation (section 18.3): a `HostedTranslationUnit`
+  is the translation hardware under a kernel that does its own
+  invalidation. The kernel edits `HostedTranslationTable`s (`map`,
+  `unmap`, `protect`), each CPU runs one under an address-space identifier
+  (`install(_:identifier:flushLocal:)`, the fields of kcore's
+  `ContextIDAssignment`) and caches what it reads by identifier and page.
+  Nothing is dropped until `invalidateLocal`, `invalidateBroadcast` (absent
+  on a unit made without it, where the kernel sends the local one by
+  inter-processor interrupt) or a flushing install, so a missed shootdown
+  or an identifier reused without a flush reaches the old page;
+  `staleTranslationCount` is what a test asserts on before a page is
+  reused. `HostedAddressSpace` remains the space that invalidates itself.
 - The IOMMU (sections 5.2 and 19.4): a `HostedIOMMU` holds domains
   (`createDomain`, `map`, `unmap`) and the devices attached to them. A
   device model does its DMA through `deviceRead` and `deviceWrite`, which
