@@ -1282,8 +1282,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   policy or the write, and `userCopyTagsValid` (`MemoryTags.swift:24`) is
   called only by the conformance guest: the one copy primitive in a package
   source is the hosted machine's
-  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/UserAccess.swift:243`),
-  which has no tags to check.
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/UserAccess.swift`),
+  which had no tags to check.
+  Since 2589 the hosted machine models tagging
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/MemoryTagging.swift`,
+  decision AH-032): tagged memory with per-granule tags, the synchronous
+  and asymmetric user modes, `HostedUserCopy` failing a copy whose pointer
+  tag differs from any granule it touches, tag save and restore in the
+  packed layout, and synchronously checked kernel access (§14.3). Tested by
+  `tarwin-arch-hosted/Tests/TarwinArchHostedMachineTests/MemoryTaggingTests.swift`.
+  **Gap:** no source outside `tarwin-arch-hosted` uses it; tarwin-mm's tag
+  policy, pagers and heap are not yet run against it.
 - **Gap, §13.13 and §13.10 rule 4:** `processFootprint`
   (`AddressSpace.swift:1398`) takes the GPU and kernel-memory components as
   arguments "supplied by their respective owners" and has no caller outside

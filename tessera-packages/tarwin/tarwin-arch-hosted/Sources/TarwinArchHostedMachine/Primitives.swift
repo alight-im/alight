@@ -21,7 +21,9 @@ public struct HostedProcessorFeatures: Sendable, Equatable {
   public let pageBytes: Int
   /// Logical CPUs the host lets this process run on.
   public let logicalCPUCount: Int
-  /// Memory tagging is not offered hosted (TarwinHosted section 7).
+  /// Memory tagging is not offered hosted (TarwinHosted section 7): host
+  /// code is not tag-checked. `HostedTaggedMemory` models the hardware
+  /// for the kernel code under test.
   public let memoryTagging: Bool
   /// Host threads have no shadow stack the port can own, so host code is
   /// not protected by one. `HostedShadowStack` models the kernel's and the

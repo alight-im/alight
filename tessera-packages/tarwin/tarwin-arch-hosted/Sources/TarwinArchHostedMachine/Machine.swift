@@ -139,6 +139,7 @@ final class HostedCPU: @unchecked Sendable {
   var protectedAlias: HostedOpenAlias?
   /// The CPU's idle states and residency counts (section 12.7), under `monitor`.
   var idle = HostedCPUIdleState()
+  var tagging = HostedCPUTagState()
 
   let clock: HostedCounterState
 
@@ -248,6 +249,7 @@ public final class HostedMachine: @unchecked Sendable {
   let protected = HostedProtectedState()
   let deviceMemory = HostedDeviceMemoryState()
   let frequency = HostedFrequencyState()
+  let tagging = HostedTagState()
   /// What outlives this machine's reset: the reserved memory and the reset
   /// indication the next boot reads.
   public let resetDomain: HostedResetDomain
@@ -413,6 +415,7 @@ public final class HostedMachine: @unchecked Sendable {
     cpu.tlb.flushAll()
     cpu.frames.reset()
     cpu.exceptions = HostedCPUExceptionState()
+    cpu.tagging = HostedCPUTagState()
     cpu.speculation.model = speculationConfig.monitor.withLock { speculationConfig.model }
     record.cpu = cpu
     record.machine = self

@@ -10,13 +10,22 @@ public struct HostedUserAccess: OptionSet, Sendable {
   /// tokens and the kernel's shadow store, never by an ordinary store, so
   /// it cannot be combined with `write`.
   public static let shadowStack = HostedUserAccess(rawValue: 4)
+  /// The page's allocation tags are checked (section 13.11). The host
+  /// memory must be a `HostedTaggedMemory`'s; not for shadow-stack pages.
+  public static let tagged = HostedUserAccess(rawValue: 8)
 
-  var isValid: Bool { !(contains(.write) && contains(.shadowStack)) }
+  var isValid: Bool {
+    !(contains(.shadowStack) && (contains(.write) || contains(.tagged)))
+  }
 }
 
 struct HostedTranslation {
   var host: UInt
   var access: HostedUserAccess
+  /// The page's allocation tags, one byte a granule, when it is mapped
+  /// `.tagged`. Invariant: valid as long as the host page is, which the
+  /// mapping's owner guarantees for `host` too.
+  var tags: UnsafeMutablePointer<UInt8>? = nil
 }
 
 /// One slot of a CPU's translation cache, tagged by address space so
@@ -89,15 +98,22 @@ public final class HostedAddressSpace: @unchecked Sendable {
 
   /// Maps `pageCount` user pages at `address` onto host memory. False for
   /// an unaligned or out-of-range request, an access that is both
-  /// writable and shadow stack, when any page is already mapped, or when
-  /// any of the host pages is retired (section 18.5); nothing is changed
-  /// then.
+  /// writable and shadow stack, when any page is already mapped, when
+  /// any of the host pages is retired (section 18.5), or when the access
+  /// is `.tagged` and the host pages are not all in one
+  /// `HostedTaggedMemory` of the machine; nothing is changed then.
   public func map(
     _ address: UInt, host: UnsafeMutableRawPointer, pageCount: Int, access: HostedUserAccess
   ) -> Bool {
     guard let range = range(address, pageCount), access.isValid,
       UInt(bitPattern: host) & UInt(pageBytes - 1) == 0
     else { return false }
+    var tags: UnsafeMutablePointer<UInt8>?
+    if access.contains(.tagged) {
+      tags = machine.tagging.tags(
+        host: UInt(bitPattern: host), bytes: UInt(pageCount) << UInt(pageShift))
+      if tags == nil { return false }
+    }
     monitor.lock()
     defer { monitor.unlock() }
     for page in range where pages[page] != nil { return false }
@@ -108,8 +124,9 @@ public final class HostedAddressSpace: @unchecked Sendable {
     else { return false }
     var cursor = UInt(bitPattern: host)
     for page in range {
-      pages[page] = HostedTranslation(host: cursor, access: access)
+      pages[page] = HostedTranslation(host: cursor, access: access, tags: tags)
       cursor += UInt(pageBytes)
+      tags = tags.map { $0 + (pageBytes >> 4) }
     }
     return true
   }
@@ -148,16 +165,32 @@ public final class HostedAddressSpace: @unchecked Sendable {
   }
 
   /// Replaces the access of mapped pages and invalidates them everywhere.
-  /// False when the range or the access is bad or any page is unmapped;
+  /// False when the range or the access is bad, any page is unmapped, or
+  /// the access is `.tagged` and a page's host memory has no tags;
   /// nothing changes then.
   public func protect(_ address: UInt, pageCount: Int, access: HostedUserAccess) -> Bool {
     guard let range = range(address, pageCount), access.isValid else { return false }
+    let tagged = access.contains(.tagged)
     monitor.lock()
-    for page in range where pages[page] == nil {
-      monitor.unlock()
-      return false
+    var tags: [UnsafeMutablePointer<UInt8>?] = []
+    if tagged { tags.reserveCapacity(range.count) }
+    for page in range {
+      guard let found = pages[page] else {
+        monitor.unlock()
+        return false
+      }
+      guard tagged else { continue }
+      guard let pageTags = found.tags ?? machine.tagging.tags(host: found.host, bytes: UInt(pageBytes))
+      else {
+        monitor.unlock()
+        return false
+      }
+      tags.append(pageTags)
     }
-    for page in range { pages[page]?.access = access }
+    for (index, page) in range.enumerated() {
+      pages[page]?.access = access
+      pages[page]?.tags = tagged ? tags[index] : nil
+    }
     monitor.unlock()
     invalidate(range)
     return true
@@ -243,20 +276,42 @@ extension HostedMachine {
 /// (`UserCopyPrimitive` in tarwin-syscall). Every accessor fails, without
 /// touching memory, for an address that is unmapped, lacks the access, or
 /// lies outside the user half, and when the caller executes for no CPU or
-/// its CPU has no active space.
+/// its CPU has no active space. While the CPU checks user tags (section
+/// 13.11) a pointer's top byte is its tag, not address, and an access to a
+/// `.tagged` page whose tag differs fails like any other bad address, with
+/// the mismatch recorded for `takeTagFault`.
 public struct HostedUserCopy: Sendable {
   public let machine: HostedMachine
   public init(machine: HostedMachine) { self.machine = machine }
 
-  func pointer(_ address: UInt64, _ need: HostedUserAccess) -> UnsafeMutableRawPointer? {
-    guard let cpu = machine.current(), let space = cpu.space,
-      address < UInt64(HostedAddressSpace.userLimit)
-    else { return nil }
-    let user = UInt(address)
+  /// The host address of `count` bytes at `address`, which lie in one page.
+  func pointer(
+    _ address: UInt64, _ need: HostedUserAccess, count: Int = 1
+  ) -> UnsafeMutableRawPointer? {
+    guard let cpu = machine.current(), let space = cpu.space else { return nil }
+    let mode = cpu.tagging.userMode
+    var untagged = address
+    if address >> HostedMemoryTag.shift != 0 {
+      guard mode != .disabled else { return nil }
+      untagged = HostedMemoryTag.address(of: address)
+    }
+    guard untagged < UInt64(HostedAddressSpace.userLimit) else { return nil }
+    let user = UInt(untagged)
     guard let found = cpu.translate(space, page: user >> UInt(space.pageShift)),
       found.access.contains(need)
     else { return nil }
-    return UnsafeMutableRawPointer(bitPattern: found.host + (user & UInt(space.pageBytes - 1)))
+    let offset = user & UInt(space.pageBytes - 1)
+    if mode != .disabled, let tags = found.tags {
+      let tag = HostedMemoryTag.tag(of: address)
+      if let memoryTag = cpu.mismatch(tags, offset: Int(offset), count: count, tag: tag) {
+        cpu.recordTagFault(
+          HostedTagFault(
+            address: address, access: need == .read ? .read : .write, pointerTag: tag,
+            memoryTag: memoryTag, origin: .kernel, synchronous: true))
+        return nil
+      }
+    }
+    return UnsafeMutableRawPointer(bitPattern: found.host + offset)
   }
 
   public func loadUserByte(from address: UInt64) -> UInt8? {
@@ -272,7 +327,7 @@ public struct HostedUserCopy: Sendable {
   /// Loads eight little-endian bytes. All eight must be readable.
   public func loadUserWord(from address: UInt64) -> UInt64? {
     guard address <= UInt64.max - 7 else { return nil }
-    if address & 7 == 0, let source = pointer(address, .read) {
+    if address & 7 == 0, let source = pointer(address, .read, count: 8) {
       return UInt64(littleEndian: source.load(as: UInt64.self))
     }
     var value: UInt64 = 0
@@ -288,7 +343,7 @@ public struct HostedUserCopy: Sendable {
   public func storeUserWord(_ value: UInt64, to address: UInt64) -> Bool {
     guard address <= UInt64.max - 7 else { return false }
     if address & 7 == 0 {
-      guard let target = pointer(address, .write) else { return false }
+      guard let target = pointer(address, .write, count: 8) else { return false }
       target.storeBytes(of: value.littleEndian, as: UInt64.self)
       return true
     }
@@ -328,8 +383,8 @@ public struct HostedUserCopy: Sendable {
     var done = 0
     while done < count {
       let at = address + UInt64(done)
-      guard let user = pointer(at, need) else { return false }
       let chunk = min(count - done, Int(page - (at & (page - 1))))
+      guard let user = pointer(at, need, count: chunk) else { return false }
       body(user, done, chunk)
       done += chunk
     }
