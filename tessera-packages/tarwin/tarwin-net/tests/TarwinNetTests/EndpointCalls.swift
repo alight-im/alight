@@ -4179,4 +4179,117 @@ final class EndpointQosTests: XCTestCase {
     XCTAssertEqual(seen[9091], true)
     XCTAssertEqual(seen[9092], false)
   }
+
+  /// A datagram endpoint bound to `port`, and the provider's call entry.
+  private func timedSender(_ ctx: MockContext, port: UInt16) -> (UInt64, (UInt64, [UInt64]) -> CallResult) {
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let endpoint = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1000] = netAddress(port)
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [endpoint.first, 0x1000]).status, 0)
+    ctx.userMemory[0x2000] = netAddress(9090)
+    return (endpoint.first, invoke)
+  }
+
+  private func time(_ value: UInt64) -> [UInt8] {
+    (0..<8).map { UInt8(value >> UInt64($0 * 8) & 0xff) }
+  }
+
+  /// IPv4 without options: the UDP payload of a frame.
+  private func payload(_ frame: [UInt8]) -> [UInt8] { Array(frame[28...]) }
+
+  /// §21.5: a sender's per-packet transmit time is the packet's departure
+  /// time in the interface queue, and is not part of what it sends.
+  func testADatagramLeavesNoEarlierThanTheTransmitTimeItsSenderGave() {
+    let ctx = MockContext()
+    let (endpoint, invoke) = timedSender(ctx, port: 9093)
+    let body = Array("paced by the sender".utf8)
+    ctx.userMemory[0x7000] = body
+    ctx.userMemory[0x7100] = time(5_000_000)
+    ctx.userMemory[0x7200] = vector(0x7100, 8) + vector(0x7000, body.count)
+    ctx.worker.runPass(at: 1_000)
+    XCTAssertEqual(invoke(TarwinCall.endpointSendTo, [endpoint, 0x7200, 2, 0x2000, 4, 55, 1]).status, 0)
+    // The same bytes without a time leave when the worker gets to them.
+    ctx.userMemory[0x7300] = vector(0x7000, body.count)
+    XCTAssertEqual(invoke(TarwinCall.endpointSendTo, [endpoint, 0x7300, 1, 0x2000, 0, 55, 2]).status, 0)
+    // A time already past asks for nothing.
+    ctx.userMemory[0x7400] = time(7)
+    ctx.userMemory[0x7500] = vector(0x7400, 8) + vector(0x7000, body.count)
+    XCTAssertEqual(invoke(TarwinCall.endpointSendTo, [endpoint, 0x7500, 2, 0x2000, 4, 55, 3]).status, 0)
+    ctx.worker.runPass(at: 2_000)
+    let sent = ctx.worker.drainDriver()
+    XCTAssertEqual(sent.map(\.notBefore), [5_000_000, 2_000, 2_000])
+    XCTAssertEqual(sent.map { payload($0.bytes) }, [body, body, body])
+    XCTAssertEqual(Set(sent.map(\.flow)).count, 1)
+    for key: UInt64 in 1...3 {
+      let completion = ctx.completions.first { $0.key == key }
+      XCTAssertEqual(completion?.error, 0)
+      XCTAssertEqual(completion?.result0, UInt64(body.count))
+    }
+  }
+
+  func testEachMessageOfABatchCarriesItsOwnTransmitTime() {
+    let ctx = MockContext()
+    let (endpoint, invoke) = timedSender(ctx, port: 9094)
+    let bodies = [Array("first".utf8), Array("second!".utf8), [UInt8]()]
+    let times: [UInt64] = [3_000_000, 9_000_000, 4_000_000]
+    var records = [UInt8]()
+    for (i, body) in bodies.enumerated() {
+      let base = 0x7000 + UInt64(i) * 0x400
+      ctx.userMemory[base] = time(times[i])
+      var list = vector(base, 8)
+      if !body.isEmpty {
+        ctx.userMemory[base + 0x100] = body
+        list += vector(base + 0x100, body.count)
+      }
+      ctx.userMemory[base + 0x200] = list
+      var record = [UInt8](repeating: 0, count: 56)
+      for shift in 0..<8 { record[shift] = UInt8((base + 0x200) >> UInt64(shift * 8) & 0xff) }
+      record[8] = body.isEmpty ? 1 : 2
+      record.replaceSubrange(16..<48, with: netAddress(9090))
+      records += record
+    }
+    ctx.userMemory[0x9000] = records
+    ctx.worker.runPass(at: 1_000)
+    XCTAssertEqual(invoke(TarwinCall.endpointSendMany, [endpoint, 0x9000, 3, 4, 55, 9]).status, 0)
+    ctx.worker.runPass(at: 2_000)
+    let sent = ctx.worker.drainDriver()
+    XCTAssertEqual(sent.map(\.notBefore), times)
+    XCTAssertEqual(sent.map { payload($0.bytes) }, bodies)
+    XCTAssertEqual(ctx.completions.first { $0.key == 9 }?.result0, 3)
+    let written = ctx.userMemory[0x9000]!
+    for (i, body) in bodies.enumerated() {
+      XCTAssertEqual(written[i * 56 + 48], UInt8(body.count))
+    }
+  }
+
+  func testATransmitTimeIsRefusedWhereItCannotBeKept() {
+    let ctx = MockContext()
+    let (endpoint, invoke) = timedSender(ctx, port: 9095)
+    let body = Array("x".utf8)
+    ctx.userMemory[0x7000] = body
+    ctx.worker.runPass(at: 1_000)
+    // Further ahead than the queue holds a packet for.
+    ctx.userMemory[0x7100] = time(1_000 + NetPump.transmitTimeHorizon + 1)
+    ctx.userMemory[0x7200] = vector(0x7100, 8) + vector(0x7000, body.count)
+    XCTAssertNotEqual(invoke(TarwinCall.endpointSendTo, [endpoint, 0x7200, 2, 0x2000, 4, 55, 1]).status, 0)
+    // At the horizon it is kept.
+    ctx.userMemory[0x7100] = time(1_000 + NetPump.transmitTimeHorizon)
+    XCTAssertEqual(invoke(TarwinCall.endpointSendTo, [endpoint, 0x7200, 2, 0x2000, 4, 55, 2]).status, 0)
+    // The first buffer must be the time, whole.
+    ctx.userMemory[0x7300] = vector(0x7100, 4) + vector(0x7000, body.count)
+    XCTAssertNotEqual(invoke(TarwinCall.endpointSendTo, [endpoint, 0x7300, 2, 0x2000, 4, 55, 3]).status, 0)
+    ctx.userMemory[0x7400] = vector(0x7000, body.count)
+    XCTAssertNotEqual(invoke(TarwinCall.endpointSendTo, [endpoint, 0x7400, 1, 0x2000, 4, 55, 4]).status, 0)
+    // A corked fragment is not a packet.
+    XCTAssertNotEqual(invoke(TarwinCall.endpointSendTo, [endpoint, 0x7200, 2, 0x2000, 6, 55, 5]).status, 0)
+    ctx.worker.runPass(at: 2_000)
+    let sent = ctx.worker.drainDriver()
+    XCTAssertEqual(sent.map(\.notBefore), [1_000 + NetPump.transmitTimeHorizon])
+    XCTAssertEqual(ctx.completions.map(\.key), [2])
+  }
 }

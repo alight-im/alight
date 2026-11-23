@@ -176,11 +176,41 @@ func checkDatagramSend(
   XCTAssertEqual(poll(&flushBatch), .finished)
   XCTAssertEqual(ports.port.take()?.result0, 4)
   publish(1234, [99, 2, 4, 5, 99, 2, 4, 5])
+  // A transmit time (the first span, NET-047) reaches the composition that
+  // said it publishes by one, and is refused where nothing would keep it.
+  let stamp = UnsafeMutableRawBufferPointer.allocate(byteCount: 8, alignment: 8)
+  defer { stamp.deallocate() }
+  func timed(_ at: UInt64, _ flags: UInt32 = 4, keeps: Bool = true) -> EndpointIoStart<DatagramSend> {
+    stamp.storeBytes(of: at.littleEndian, as: UInt64.self)
+    return DatagramSend.begin(
+      call: TarwinCall.endpointSendTo, caller: caller, name: name, port: port, key: 12,
+      flags: flags, sources: [UnsafeRawBufferPointer(stamp)] + spans, peer: peer, maxVectors: 3,
+      transmitTimes: keeps, ports: &ports, permitted: true,
+      resolve: { $0 == object ? box : nil }, retire: { _ in XCTFail() })
+  }
+  guard case .unsupported = timed(900, keeps: false), case .invalid = timed(900, 6),
+    case .ready(var late) = timed(5 + NetPump.transmitTimeHorizon + 1)
+  else { return XCTFail() }
+  XCTAssertEqual(poll(&late), .finished)
+  XCTAssertNotEqual(ports.port.take()?.error, 0)
+  XCTAssertEqual(box.egress.count, 0)
+  guard case .ready(var paced) = timed(900) else { return XCTFail() }
+  XCTAssertEqual(poll(&paced), .finished)
+  XCTAssertEqual(ports.port.take()?.result0, 4)
+  var departures: [UInt64] = []
+  XCTAssertEqual(
+    box.publish(interface: 5, epoch: 3, permit: { _, _ in true }) { _, ip, departure in
+      guard case .accepted(let d) = decodeUdp(ip) else { return false }
+      XCTAssertEqual(Array(ip[d.payload..<d.payload + d.length]), [99, 2, 4, 5])
+      departures.append(departure)
+      return true
+    }, .published)
+  XCTAssertEqual(departures, [900])
   guard case .ready(var dead) = begin(name, 0, peer) else { return XCTFail() }
   box.close()
   XCTAssertEqual(poll(&dead), .finished)
   XCTAssertEqual(ports.port.take()?.error, 23)
   XCTAssertEqual(box.egress.bytes, 0)
   XCTAssertEqual(ports.refs, 0)
-  XCTAssertEqual(released, 13)
+  XCTAssertEqual(released, 15)
 }

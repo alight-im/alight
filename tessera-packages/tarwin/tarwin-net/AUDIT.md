@@ -310,8 +310,14 @@ that wants per-application policy must implement it.
     Congestion control now supplies departure rates: BBRv3 uses its model
     pacing rate, cubic/Prague derive window-over-SRTT rates, NetPump
     synchronizes those rates into per-connection pacers, and all connection
-    emission routes through paced egress. QUIC's per-packet transmit time
-    maps onto `notBefore` and needs nothing further.
+    emission routes through paced egress. ~~A sender could not give a
+    packet's transmit time~~ FIXED (decision NET-047): send flag bit 2 on
+    a datagram endpoint makes the first buffer of a message its transmit
+    time, which `NetPump.sendDatagram`/`scheduleDatagram` combine with the
+    flow's pacing into `notBefore`; both the referenced call path
+    (`EndpointCalls.swift`) and the grant path (`DatagramSend.swift`,
+    `DatagramEgress.swift`) carry it. Boundary: LibTessera's `SendFlags`
+    does not name the bit yet (spec-audit open question 16).
 20. ~~QoS attribution had no source~~ FIXED (decision NET-044). An
     endpoint keeps whether the thread that created it was `Background`
     (`EndpointCallContext.callerIsBackground`, asked in `Endpoint.create`),

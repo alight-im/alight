@@ -2969,16 +2969,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`tarwin-net/tests/TarwinNetTests/EndpointCalls.swift:76`); no
     composition reads a thread's QoS class (§12.1) for it, so outside the
     tests no endpoint is `Background`.
-  - **Gap, §21.5 ("pacing from departure times set by congestion control,
-    which QUIC in user space uses through a per-packet transmit time"):**
-    a datagram's departure time is always the kernel's own:
-    `NetPump.scheduleDatagram` and `publishDatagram` (`NetPump.swift:1761`,
-    `:1774`) take it from the flow's pacer at the time of the call, and no
-    endpoint call carries a time from the sender (no such parameter in
-    `EndpointCalls.swift`, `DatagramSend.swift` or `DatagramEgress.swift`).
-    The interface has no place for one either: see open question 16.
-    `tarwin-net/AUDIT.md:313` records the clause as needing "nothing
-    further"; that holds for the queue (`notBefore`), not for the call.
+  - §21.5 ("pacing from departure times set by congestion control,
+    which QUIC in user space uses through a per-packet transmit time"):
+    closed in the kernel by decision NET-047. A datagram send with flag
+    bit 2 gives its transmit time in the first buffer of the message
+    (`EndpointCalls.swift` `takeTransmitTime`; `DatagramSend.swift`
+    `DatagramSource`), and `NetPump.sendDatagram` and `scheduleDatagram`
+    schedule the flow's pacer from it. **Gap:** LibTessera's `SendFlags`
+    does not name the bit, so no library caller can set it yet: see open
+    question 16.
   - §21.5 ("fair queuing per flow") against the workspace rule that no
     operation scans: each dispatch walks every flow slot of the queue to
     pick the packet with the least finish time
@@ -5100,11 +5099,12 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    (buffers, count, flags, address, transferred;
    `tessera/roadmap/16-libtessera.md:1623`), `Endpoint.sendTo` takes
    buffers, an address and flags (`:1612`), and no endpoint option names
-   a transmit time. `tarwin-net` follows the interface, so a QUIC stack
-   cannot pace its own packets through the kernel queue (§21 above). Not
-   changed in the specification: the field belongs to the LibTessera
-   interface (a wider `Datagram` record or a control buffer), which
-   section 31 only refers to.
+   a transmit time. `tarwin-net` takes it without changing any record
+   (decision NET-047): send flag bit 2, with the time as the first,
+   eight-byte buffer of the message. Not changed in the specification:
+   naming that bit in `SendFlags`, or choosing another carrier (a wider
+   `Datagram` record or a control buffer), belongs to the LibTessera
+   interface, which section 31 only refers to.
 
 17. Calls for GPU memory and fences. §22.1 rule 1 has the driver
    describe device-local memory "as physical memory objects over the
