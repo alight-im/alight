@@ -2611,9 +2611,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `PMEVCNTR`, `perfevtsel`, `hpmcounter`, `PEBS`, `PMSCR`, `IBS`), so a
     session has nothing to count or sample with on any target.
   - §28.4 rule 2 ("and to the firmware's persistent error store where one
-    exists"): `PanicCoordinator.swift:31` has the `ramAndFirmware` case, but
-    no source writes ACPI ERST, a UEFI variable or another firmware store
-    (terms searched: `ERST`, `CPER`, `errorStore`, `persistentError`).
+    exists"): the store is ACPI's Error Record Serialization
+    Table: a bounded instruction interpreter, the panic record framed as a
+    CPER section, and collection and clearing at the next boot
+    (`tarwin-trace/Sources/TarwinTrace/FirmwareErrorStore.swift`, OB-048),
+    tested against a simulated store. No composition supplies an
+    `ErstPlatform` (the table, register and physical-memory access), so no
+    booted image writes a firmware store, and nothing has run against real
+    firmware.
   - §28.5 ("Release images contain no kernel debugger"): the image build
     has one kind of image and lists `TarwinDebugImage` among its modules
     (`tessera/build/tarwin-kernel/build-kernel.sh:101`). Nothing in the
@@ -3044,8 +3049,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `DispatchResult.terminateBadOrigin` to `TARWIN-S0001`; `PanicCause` to its
   `TARWIN-P` code; OB-046). **Gap:** no booted image constructs a
   `KernelLog`, so the trap path, the device restart path and the panic path
-  do not call these yet; `TARWIN-S0002` to `-S0010` and `-H0001` have no
-  adapter.
+  do not call these yet. `TARWIN-S0002`, `-S0003`, `-S0004`, `-S0010` and
+  `-H0001` are reported from the security, memory and hypervisor packages'
+  outcomes in
+  `tarwin-trace/observe/Sources/TarwinObserveSites/SecurityDiagnostics.swift`
+  (OB-049), with the same gap: the page-in, mapping, entitlement, jetsam
+  and hypervisor paths of a booted image do not call them.
 - Read at 2464, **Gap:** this holds for every run-time code, not only the
   `D` ones. `TarwinDiagnosticReport` and `KernelLogProducer.report`
   (`tarwin-trace/Sources/TarwinTrace/DiagnosticReport.swift:33`, `:133`)
