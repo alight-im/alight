@@ -45,11 +45,19 @@ public struct PortOperation: Equatable {
   /// observer state. It is not user input and cannot make a token valid:
   /// index and serial remain the port's authority.
   public let attachment: UInt64
+  /// The object the operation was reserved for and its completion kind, as
+  /// given to `reserve`. Both are fixed for the life of the reservation, so
+  /// whoever receives a rearm, cancellation or close callback can route it
+  /// to the operation's owner without asking the port again.
+  public let source: UInt64
+  public let kind: UInt32
 
-  fileprivate init(index: Int, serial: UInt64, attachment: UInt64) {
+  fileprivate init(index: Int, serial: UInt64, attachment: UInt64, source: UInt64, kind: UInt32) {
     self.index = index
     self.serial = serial
     self.attachment = attachment
+    self.source = source
+    self.kind = kind
   }
 }
 
@@ -243,7 +251,8 @@ public struct CompletionPort: ~Copyable {
     } else {
       order(i)
     }
-    return PortOperation(index: i, serial: serial, attachment: attachment)
+    return PortOperation(
+      index: i, serial: serial, attachment: attachment, source: object, kind: kind)
   }
 
   /// A provider can commit at most one unread MORE packet. Its first packet
@@ -349,7 +358,9 @@ public struct CompletionPort: ~Copyable {
         count += 1
         schedule(
           slots[i].object,
-          PortOperation(index: i, serial: slots[i].serial, attachment: slots[i].attachment))
+          PortOperation(
+            index: i, serial: slots[i].serial, attachment: slots[i].attachment,
+            source: slots[i].object, kind: slots[i].packet.kind))
       }
       i = next
     }
@@ -370,7 +381,9 @@ public struct CompletionPort: ~Copyable {
         count += 1
         schedule(
           slots[i].object,
-          PortOperation(index: i, serial: slots[i].serial, attachment: slots[i].attachment))
+          PortOperation(
+            index: i, serial: slots[i].serial, attachment: slots[i].attachment,
+            source: slots[i].object, kind: slots[i].packet.kind))
       }
       i = next
     }
@@ -449,7 +462,9 @@ public struct CompletionPort: ~Copyable {
     if s >= 0 {
       slots[i].state = .spare
       if slots[s].state == .pending {
-        rearm(PortOperation(index: s, serial: slots[s].serial, attachment: slots[s].attachment))
+        rearm(PortOperation(
+            index: s, serial: slots[s].serial, attachment: slots[s].attachment,
+            source: slots[s].object, kind: slots[s].packet.kind))
       }
     } else {
       recycle(i)
@@ -529,7 +544,9 @@ public struct CompletionPort: ~Copyable {
       {
         disarmSignal(
           slots[i].object,
-          PortOperation(index: i, serial: slots[i].serial, attachment: slots[i].attachment))
+          PortOperation(
+            index: i, serial: slots[i].serial, attachment: slots[i].attachment,
+            source: slots[i].object, kind: slots[i].packet.kind))
       }
       slots[i] = PortSlot()
     }

@@ -44,10 +44,19 @@ public struct SignalObservers: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<ObserverSlot>
   private var first = -1, last = -1, free: Int
   public private(set) var count = 0
+  /// The generation the next armed observer carries in its operation's
+  /// attachment, above the eight bits of its slot. It rises by one with each
+  /// arming, so of two operations that used one slot the later has the
+  /// higher generation. An owner that keeps several lists and defers the
+  /// callbacks of their operations seeds it from one counter of its own
+  /// before each arming, which makes the order hold across lists as well.
+  public var generation: UInt64 = 1
 
+  /// At most 256 slots: the attachment names a slot in eight bits.
   public init(
     object: UnsafePointer<ObjectHeader>, storage: UnsafeMutableBufferPointer<ObserverSlot>
   ) {
+    precondition(storage.count <= 256)
     self.object = object
     slots = storage
     free = storage.isEmpty ? -1 : 0
@@ -55,6 +64,24 @@ public struct SignalObservers: ~Copyable {
       storage[i] = ObserverSlot()
       storage[i].next = i + 1 < storage.count ? i + 1 : -1
     }
+  }
+
+  private mutating func nextAttachment(_ i: Int) -> UInt64 {
+    let attachment = UInt64(i) | generation << 8
+    generation += 1
+    return attachment
+  }
+
+  /// The slot an attachment names and the generation it was armed with.
+  public static func decode(attachment: UInt64) -> (slot: Int, generation: UInt64) {
+    (Int(attachment & 0xff), attachment >> 8)
+  }
+
+  /// The operation armed in `slot` and the port it delivers to, or nil when
+  /// the slot is free or outside the list.
+  public func armed(at slot: Int) -> (operation: PortOperation, port: UInt64)? {
+    guard slots.indices.contains(slot), let operation = slots[slot].operation else { return nil }
+    return (operation, slots[slot].port)
   }
 
   private mutating func remove(_ i: Int) {
@@ -103,7 +130,7 @@ public struct SignalObservers: ~Copyable {
         {
           $0.reserve(
             object: id, key: key, kind: 1, owner: owner, repeating: mode != .once,
-            attachment: UInt64(i))
+            attachment: nextAttachment(i))
         })
     else { return .invalidHandle }
     guard let op = reservation else { return .limit }
@@ -153,7 +180,7 @@ public struct SignalObservers: ~Copyable {
     guard
       let op = queue.reserve(
         object: id, key: key, kind: 1, owner: owner, repeating: mode != .once,
-        attachment: UInt64(i))
+        attachment: nextAttachment(i))
     else { return SignalRingArmResult(status: .limit, wake: 0) }
     let prev = last
     free = slots[i].next
@@ -254,8 +281,7 @@ public struct SignalObservers: ~Copyable {
   /// token equality still decides liveness, so a stale attachment left after
   /// slot reuse cannot remove a newer observer.
   private func index(of op: PortOperation, port: UInt64) -> Int? {
-    guard op.attachment <= UInt64(Int.max) else { return nil }
-    let index = Int(op.attachment)
+    let index = Self.decode(attachment: op.attachment).slot
     guard slots.indices.contains(index), slots[index].operation == op,
       slots[index].port == port
     else { return nil }

@@ -101,7 +101,7 @@ struct PortKernel {
 private func status(_ code: UInt32) -> UInt64 { syscallStatus(code, 1) }
 
 final class PortSpaceTests: XCTestCase {
-  /// Tarwin §16.2: what is posted to a port is what a wait returns, in the
+  /// Tarwin §16.3: what is posted to a port is what a wait returns, in the
   /// order it was posted, and a wait that finds nothing and may not sleep
   /// times out.
   func testPostedCompletionsAreReturnedInOrder() {

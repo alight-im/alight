@@ -2,6 +2,24 @@ import TarwinIPC
 import XCTest
 
 final class CompletionPortTests: XCTestCase {
+  /// Whoever is handed an operation by a cancellation or a rearm can route
+  /// it to its owner: the operation carries the object and the completion
+  /// kind it was reserved with.
+  func testAnOperationNamesItsSourceAndKind() {
+    var slab = [PortSlot](repeating: PortSlot(), count: 4)
+    slab.withUnsafeMutableBufferPointer {
+      var port = CompletionPort(storage: $0)!
+      let signal = port.reserve(object: 70, key: 1, kind: 1, repeating: true, attachment: 9)!
+      let timer = port.reserve(object: 80, key: 1, kind: 2)!
+      XCTAssertEqual([signal.source, timer.source], [70, 80])
+      XCTAssertNotEqual(signal.kind, timer.kind)
+      var scheduled: [PortOperation] = []
+      XCTAssertEqual(port.cancelWithSource(key: 1) { _, op in scheduled.append(op) }, 2)
+      XCTAssertEqual(Set(scheduled.map(\.source)), [70, 80])
+      XCTAssertEqual(scheduled.first { $0.source == 70 }?.kind, signal.kind)
+      XCTAssertEqual(scheduled.first { $0.source == 70 }, signal)
+    }
+  }
   func testRingPulseNeedsRealConsumerAdvanceOnTheBoundMapping() {
     let m = SharedMemory(stride: 64)
     let other = SharedMemory(stride: 64)
