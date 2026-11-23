@@ -123,7 +123,8 @@ func swiftTestRunCount(in output: String) -> Int? {
   for line in output.components(separatedBy: .newlines) {
     // Require the framework's own line shape. An arbitrary test may print the
     // same words to stdout; that text must not manufacture a run count.
-    if line.hasPrefix("✔ Test run with ") {
+    // A run that passed with known issues is summarized under another mark.
+    if line.hasPrefix("✔ Test run with ") || line.hasPrefix("━ Test run with ") {
       if let value = decimalPrefix(in: line.dropFirst("✔ Test run with ".count)) {
         seenTesting = true
         testingTotal += value
@@ -153,6 +154,17 @@ func swiftTestHasSkippedTests(in output: String) -> Bool {
   for line in output.components(separatedBy: .newlines) {
     if line.hasPrefix("➜ Test "), line.contains(" skipped") { return true }
     if line.contains("Test Case"), line.contains(" skipped") { return true }
+  }
+  return false
+}
+
+/// Whether a run that exited zero recorded a known issue: an expectation the
+/// test's author marked as an open finding. The run did not fail, and the
+/// behaviour under test was not shown either.
+func swiftTestHasKnownIssues(in output: String) -> Bool {
+  for line in output.components(separatedBy: .newlines)
+  where line.hasPrefix("━ Test ") && line.contains(" known issue") {
+    return true
   }
   return false
 }
@@ -252,10 +264,11 @@ private func runSwiftTest(
   let text = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
   let count = swiftTestRunCount(in: text)
   let skipped = swiftTestHasSkippedTests(in: text)
+  let knownIssues = swiftTestHasKnownIssues(in: text)
   let status: HostEntryStatus
   if run.expired || !terminatedCleanly {
     status = .fail
-  } else if skipped || count == nil || count == 0 {
+  } else if skipped || knownIssues || count == nil || count == 0 {
     status = .notVerified
   } else {
     status = .pass
@@ -269,6 +282,8 @@ private func runSwiftTest(
     reason = "swift-test-exit-" + String(code)
   } else if skipped {
     reason = "skipped-tests"
+  } else if knownIssues {
+    reason = "known-issues"
   } else if count == nil {
     reason = "missing-test-run-count"
   } else if count == 0 {
@@ -297,18 +312,83 @@ func hostScriptShell(firstLine: String) -> String {
 /// expands as `${NAME:?…}`, in order of first use. A host that has not set one
 /// (a firmware directory, a second toolchain) cannot run the script, which is
 /// missing harness evidence and not a failed kernel assertion.
-func hostScriptRequiredEnvironment(_ text: String) -> [String] {
+///
+/// `unconditionalOnly` keeps the expansions on lines that start in the first
+/// column: those are reached on every run, so the runner can report them
+/// without starting the script. One inside a branch or a function is needed
+/// on some runs only and is found from the shell's own refusal afterwards
+/// (`hostScriptRefusedForEnvironment`).
+func hostScriptRequiredEnvironment(_ text: String, unconditionalOnly: Bool = false) -> [String] {
   var names: [String] = []
-  var rest = text[...]
-  while let open = rest.range(of: "${") {
-    rest = rest[open.upperBound...]
-    let name = rest.prefix { $0 == "_" || ($0.isASCII && ($0.isLetter || $0.isNumber)) }
-    let after = rest[name.endIndex...]
-    guard let first = name.first, !first.isNumber, after.hasPrefix(":?") || after.hasPrefix("?")
-    else { continue }
-    if !names.contains(String(name)) { names.append(String(name)) }
+  for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+    if unconditionalOnly, let first = line.first, first == " " || first == "\t" { continue }
+    var rest = line[...]
+    while let open = rest.range(of: "${") {
+      rest = rest[open.upperBound...]
+      let name = rest.prefix { $0 == "_" || ($0.isASCII && ($0.isLetter || $0.isNumber)) }
+      let after = rest[name.endIndex...]
+      guard let first = name.first, !first.isNumber, after.hasPrefix(":?") || after.hasPrefix("?")
+      else { continue }
+      if !names.contains(String(name)) { names.append(String(name)) }
+    }
   }
   return names
+}
+
+/// The variable a failed script stopped for: one the script requires, the
+/// host has not set and the shell named in its refusal (`…: NAME: message`).
+func hostScriptRefusedForEnvironment(
+  script text: String, output: String, environment: [String: String]
+) -> String? {
+  for name in hostScriptRequiredEnvironment(text) where (environment[name] ?? "").isEmpty {
+    for line in output.split(separator: "\n") where line.contains(" " + name + ": ") || line.hasPrefix(name + ": ") {
+      return name
+    }
+  }
+  return nil
+}
+
+/// Whether a script refuses to run without a first argument (`${1:?…}`).
+func hostScriptRequiresArgument(_ text: String) -> Bool {
+  text.contains("${1:?") || text.contains("${1?")
+}
+
+/// Whether a script that exited zero said that it ran nothing: a line of its
+/// output holding the words NOT RUN. The rv64 probes (decision AR-059) report
+/// an emulator without the extension under test this way and exit zero.
+func hostScriptReportedNotRun(_ output: String) -> Bool {
+  output.contains("NOT RUN")
+}
+
+/// What a finished script is evidence of.
+func hostScriptOutcome(
+  expired: Bool, termination: ControlledTermination, output: String
+) -> (status: HostEntryStatus, reason: String) {
+  if expired { return (.fail, "timeout") }
+  switch termination {
+  case .spawnFailed: return (.notVerified, "cannot-start-script")
+  case .waitFailed: return (.notVerified, "cannot-monitor-script")
+  case .signaled(let signal): return (.fail, "signal-" + String(signal))
+  case .exit(77):
+    // The probes' convention for a host that cannot run them at all (no
+    // hardware virtualization, a processor without the extension under
+    // test). Nothing was observed, so nothing passed and nothing failed.
+    return (.notVerified, "script-skipped")
+  case .exit(2):
+    // The diagnostic scripts reserve exit 2 for an unavailable tool,
+    // emulator or invalid local invocation. That is missing harness
+    // evidence, not a failed kernel assertion.
+    return (.notVerified, "script-unavailable")
+  case .exit(0):
+    // A silent zero exit cannot be evidence that the emulator rows ran. The
+    // scripts under test print one line for each completed diagnostic.
+    if !output.contains(where: { !$0.isWhitespace }) { return (.notVerified, "empty-script-output") }
+    // Nor can one whose output says that it ran nothing.
+    if hostScriptReportedNotRun(output) { return (.notVerified, "script-not-run") }
+    return (.pass, "passed")
+  case .exit(let code):
+    return (.fail, "script-exit-" + String(code))
+  }
 }
 
 func hostScriptShell(_ script: String) -> String {
@@ -347,9 +427,25 @@ private func runScript(
   // are run through the host shell discovered by `nice`/PATH, never through a
   // fixed machine path. The process group still belongs to the controlled
   // child, so timeout cleanup reaches the shell, compiler and emulator tree.
+  var arguments = ["-n", "10", hostScriptShell(script), script]
+  var work: URL?
+  if entry.takesWorkDirectory {
+    let directory = output.appendingPathComponent(hostSafeName(entry.id) + ".work")
+    try? FileManager.default.removeItem(at: directory)
+    do {
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    } catch {
+      return HostEntryResult(
+        entry: entry, status: .notVerified, exitCode: nil, durationMilliseconds: 0,
+        logPath: logURL.path, reason: "cannot-create-work-directory")
+    }
+    arguments.append(directory.path)
+    work = directory
+  }
+  defer { if let work { try? FileManager.default.removeItem(at: work) } }
   let run = runControlledProcess(
     executable: nice,
-    arguments: ["-n", "10", hostScriptShell(script), script],
+    arguments: arguments,
     environment: environment,
     nullInput: FileHandle.nullDevice,
     output: log,
@@ -366,58 +462,17 @@ private func runScript(
       logPath: logURL.path, reason: "cannot-monitor-script")
   }
 
-  let exitCode: Int32?
-  let terminatedCleanly: Bool
-  switch run.termination {
-  case .exit(let code):
-    exitCode = code
-    terminatedCleanly = code == 0
-  case .signaled:
-    exitCode = nil
-    terminatedCleanly = false
-  case .spawnFailed, .waitFailed:
-    exitCode = nil
-    terminatedCleanly = false
-  }
+  var exitCode: Int32?
+  if case .exit(let code) = run.termination { exitCode = code }
   let text = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
-  let hasOutput = text.contains { !$0.isWhitespace }
-  let status: HostEntryStatus
-  if run.expired {
-    status = .fail
-  } else if exitCode == 77 {
-    // The probes' convention for a host that cannot run them at all (no
-    // hardware virtualization, a processor without the extension under
-    // test). Nothing was observed, so nothing passed and nothing failed.
+  var (status, reason) = hostScriptOutcome(
+    expired: run.expired, termination: run.termination, output: text)
+  if status == .fail, !run.expired, case .exit = run.termination,
+    let source = try? String(contentsOfFile: script, encoding: .utf8),
+    let name = hostScriptRefusedForEnvironment(script: source, output: text, environment: environment)
+  {
     status = .notVerified
-  } else if exitCode == 2 {
-    // The diagnostic scripts reserve exit 2 for an unavailable tool,
-    // emulator or invalid local invocation. That is missing harness
-    // evidence, not a failed kernel assertion.
-    status = .notVerified
-  } else if !terminatedCleanly {
-    status = .fail
-  } else if !hasOutput {
-    // A silent zero exit cannot be evidence that the emulator rows ran. The
-    // scripts under test print one line for each completed diagnostic.
-    status = .notVerified
-  } else {
-    status = .pass
-  }
-  let reason: String
-  if run.expired {
-    reason = "timeout"
-  } else if exitCode == 77 {
-    reason = "script-skipped"
-  } else if exitCode == 2 {
-    reason = "script-unavailable"
-  } else if case .signaled(let signal) = run.termination {
-    reason = "signal-" + String(signal)
-  } else if case .exit(let code) = run.termination, code != 0 {
-    reason = "script-exit-" + String(code)
-  } else if !hasOutput {
-    reason = "empty-script-output"
-  } else {
-    reason = "passed"
+    reason = "missing-environment-" + name
   }
   return HostEntryResult(
     entry: entry, status: status, exitCode: exitCode,
@@ -491,7 +546,7 @@ public func runHostSuites(_ args: [String]) -> Int32 {
         } else if executableInHostPath(hostScriptShell(script), path: path) == nil {
           unavailable.append("missing-shell")
         } else if let text = try? String(contentsOfFile: script, encoding: .utf8) {
-          for name in hostScriptRequiredEnvironment(text)
+          for name in hostScriptRequiredEnvironment(text, unconditionalOnly: true)
           where (environment[name] ?? "").isEmpty {
             unavailable.append("missing-environment-" + name)
           }
