@@ -43,6 +43,8 @@ final class Host: @unchecked Sendable {
   /// The scheduler's QoS of each thread slot and what was donated per fence.
   var qos: [UInt32]
   private(set) var donations: [UInt64: [UInt32]] = [:]
+  /// The fence-signal trace events the kernel was handed, per fence.
+  private(set) var signalEvents: [UInt64: [UInt64]] = [:]
   let threadCount: Int
 
   private let condition = NSCondition()
@@ -143,7 +145,8 @@ final class Host: @unchecked Sendable {
         objects: UnsafePointer(space), koids: UnsafePointer(koids),
         resources: UnsafePointer(resources), registry: registry,
         slotRecords: slab(DeviceSlotRecord.self, slotPool), slotHeaders: slab(ObjectHeader.self, slotPool),
-        slotIndex: slab(Int.self, buckets))!)
+        slotIndex: slab(Int.self, buckets),
+        rangeHeaders: slab(ObjectHeader.self, slotPool * KernelDeviceSpace.rangesPerSlot))!)
     var waitIndex = 2
     while waitIndex < waiters * 2 { waitIndex *= 2 }
     var sleepIndex = 2
@@ -192,6 +195,17 @@ final class Host: @unchecked Sendable {
     condition.lock()
     defer { condition.unlock() }
     return pins.count
+  }
+  /// How many fences had a signal traced, and every traced value.
+  func signaledKoids() -> Int {
+    condition.lock()
+    defer { condition.unlock() }
+    return signalEvents.count
+  }
+  func signaledValues() -> [UInt64] {
+    condition.lock()
+    defer { condition.unlock() }
+    return signalEvents.values.flatMap { $0 }.sorted()
   }
   func donated(_ koid: UInt64) -> [UInt32] {
     condition.lock()
@@ -380,6 +394,9 @@ final class Host: @unchecked Sendable {
     func donate(fence koid: UInt64, priority: UInt32) {
       host.record { $0.donations[koid, default: []].append(priority) }
     }
+    func fenceSignaled(fence koid: UInt64, value: UInt64) {
+      host.record { $0.signalEvents[koid, default: []].append(value) }
+    }
     func pinFenceWord(memory: UnsafePointer<ObjectHeader>, offset: UInt64) -> FenceWordPin {
       let koid = memory.pointee.koid
       var result = FenceWordPin.refused(1)
@@ -417,6 +434,16 @@ final class Host: @unchecked Sendable {
     }
     func controlHardware(of node: RegistryNode) -> BoardControl {
       BoardControl(board: host.board, node: node.id)
+    }
+    // This board's functions enumerate no register aperture (`function` in
+    // Board.swift), so there is no span a register mapping could cover.
+    var registerPageBytes: UInt64 { 4096 }
+    func mapRegisters(
+      lease: GroupLease, process: UnsafePointer<ObjectHeader>, base: UInt64, bytes: UInt64,
+      cache: DeviceCache
+    ) -> MmioMapOutcome {
+      XCTFail("a fence test mapped device registers")
+      return .unsupported
     }
     func isolate(group: UInt64, epoch: UInt64) -> Bool { host.board.isolate(group, epoch) }
     func teardown() -> HostTeardown { HostTeardown(board: BoardTeardown(board: host.board), machine: self) }

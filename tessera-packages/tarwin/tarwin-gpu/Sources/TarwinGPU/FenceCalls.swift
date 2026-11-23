@@ -63,6 +63,14 @@ public protocol FenceMachine {
   /// waiters, zero when none remain. The scheduler applies it to the threads
   /// the fence's driver registered for completion handling (section 22.4).
   func donate(fence koid: UInt64, priority: UInt32)
+  /// A `Fence.signal` of the calling thread advanced the fence with this
+  /// koid to `value`: the fence-signal event of the kernel trace (section
+  /// 28.2). Called once per signal that answers success and for no other
+  /// (a value at or behind the timeline, a removed device and a refused
+  /// handle advance nothing). Runs inside `critical` on the signalling CPU,
+  /// after the fence's lock is released, so it may write that CPU's trace
+  /// ring; it must not sleep or re-enter the pool.
+  func signaled(fence koid: UInt64, value: UInt64)
   /// Outside every lock: switch away from the calling thread until `ready`
   /// has named it. A `ready` that came before this call makes it return at
   /// once.
@@ -469,6 +477,7 @@ public struct KernelFences: @unchecked Sendable {
       // after it: a fence's own destruction takes that lock.
       var last: UnsafePointer<ObjectHeader>? = nil
       var reply = FenceReply.invalidHandle
+      let koid = grant.header.pointee.koid
       if let i = slot(of: grant.header) {
         reply =
           withFence(i, machine: machine) { fence, scheduler in
@@ -478,6 +487,7 @@ public struct KernelFences: @unchecked Sendable {
           } ?? .invalidHandle
       }
       grant.drop(retire: { last = $0 })
+      if !wait, reply == .ready { machine.signaled(fence: koid, value: value) }
       if let last { machine.retire(last) }
       return reply
     }

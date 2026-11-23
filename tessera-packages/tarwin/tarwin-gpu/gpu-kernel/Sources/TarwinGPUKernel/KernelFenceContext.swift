@@ -81,6 +81,10 @@ struct KernelFenceMachine<M: FenceCallMachine>: FenceMachine {
     machine.donate(fence: koid, priority: priority)
   }
 
+  func signaled(fence koid: UInt64, value: UInt64) {
+    machine.fenceSignaled(fence: koid, value: value)
+  }
+
   /// Sleep until the ticket ends. An end that is not the fence's (the thread
   /// must stop, or it was never queued) cancels the wait in the pool, so the
   /// call answers `Cancelled` unless a signal won the race.

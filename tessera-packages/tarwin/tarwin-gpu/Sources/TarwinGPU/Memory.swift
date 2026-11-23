@@ -184,6 +184,9 @@ public struct GpuFootprint: ~Copyable {
 
   /// Called before publishing the memory or mapping. The device manager
   /// has authenticated the driver and slot; hold the driver's handle read epoch.
+  /// The handle only names the client: no right is asked of it, since
+  /// DeviceKit gives a driver its client's handle with neither Manage nor
+  /// Inspect (Tarwin.md section 22.1 rule 2, TW-037).
   public mutating func charge(
     _ allocation: inout GpuAllocation, client: borrowing ProcessExecution, name: UInt64,
     driver: HandleReadView, nonGpu: UInt64, tree: borrowing JobTree,
@@ -192,7 +195,7 @@ public struct GpuFootprint: ~Copyable {
     guard allocation.state == .fresh, count < objectLimit, allocation.bytes <= limit - used,
       client.member == member, client.exit == nil, tree.returnGate(member) != .terminate,
       case .found(let grant) = driver.pinWithinEpoch(
-        name, kind: TarwinKind.process, need: TarwinRights.manage)
+        name, kind: TarwinKind.process, need: 0)
     else { return false }
     let matches = grant.header == client.header
     grant.drop(retire: retire)

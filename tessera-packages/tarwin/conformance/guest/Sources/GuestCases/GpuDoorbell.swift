@@ -277,7 +277,7 @@ import TvGpuGuest
       var handles = HandleTable(storage: cells, salt: 5),
       let rangeName = name(
         handles.install(range, rights: TarwinRights.map | TarwinRights.manage)),
-      let processName = name(handles.install(process, rights: TarwinRights.manage)),
+      let processName = name(handles.install(process, rights: 0)),
       slot.assign(true, driver.pointee.koid, { _, _ in true }),
       var mappings = DoorbellMappings(
         range: range, slot: slot,

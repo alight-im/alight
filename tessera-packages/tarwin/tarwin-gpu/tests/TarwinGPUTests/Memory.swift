@@ -113,11 +113,14 @@ final class MemoryTests: XCTestCase {
       XCTAssertEqual(gpu.used, 0)
     }
   }
-  func testOnlyLiveManageHandleForLedgerOwnerCanCharge() {
+  /// Section 22.1 rule 2 (TW-037): the handle names the client and needs no
+  /// right; what decides is that it is live and names the ledger's process.
+  func testOnlyLiveHandleForLedgerOwnerCanChargeAndNeedsNoRight() {
     accounting { client, driver, tree, child, sibling, siblingHeader in
-      guard case .installed(let wrong) = driver.install(siblingHeader, rights: 0x200),
-        case .installed(let inspect) = driver.install(client.header, rights: 0x100),
-        case .installed(let name) = driver.install(client.header, rights: 0x200)
+      guard
+        case .installed(let wrong) = driver.install(
+          siblingHeader, rights: TarwinRights.manage | TarwinRights.inspect),
+        case .installed(let name) = driver.install(client.header, rights: 0)
       else { return XCTFail() }
       var gpu = GpuFootprint(member: client.member, limit: 100, objectLimit: 2)
       var other = GpuFootprint(member: sibling, limit: 100, objectLimit: 2)
@@ -130,7 +133,6 @@ final class MemoryTests: XCTestCase {
           retire: retire)
       }
       XCTAssertFalse(charge(wrong, 0))
-      XCTAssertFalse(charge(inspect, 0))
       XCTAssertFalse(charge(name, .max))
       XCTAssertEqual(tree.usage(child)?.footprint, 0)
       XCTAssertTrue(charge(name, 0))
@@ -148,7 +150,7 @@ final class MemoryTests: XCTestCase {
       XCTAssertTrue(gpu.release(&a, nonGpu: 0, tree: tree, isRetired: { _ in true }))
       XCTAssertFalse(charge(name, 0))  // Retired allocation cannot be resurrected.
       XCTAssertTrue(driver.close(name, retire: retire))
-      guard case .installed(let live) = driver.install(client.header, rights: 0x200) else {
+      guard case .installed(let live) = driver.install(client.header, rights: 0) else {
         return XCTFail()
       }
       XCTAssertNotEqual(live, name)
