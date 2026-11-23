@@ -18,6 +18,8 @@ enum Script {
   /// inside one.
   static let longMessage: StaticString =
     "Log.write takes seven words, so they travel in a block the kernel copies from this process"
+  /// What the process names its event.
+  static let objectName: StaticString = "probe event"
   /// The levels of the two records, as the numbers that cross the boundary.
   static let shortLevel: UInt32 = 3
   static let longLevel: UInt32 = 5

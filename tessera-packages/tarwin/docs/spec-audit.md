@@ -2921,9 +2921,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `libtessera/Tests/check-embedded.sh` compiles the whole surface for the
   native gate as Embedded Swift with allocation forbidden on the three
   kernel targets (LT-017).
+- At 2609 the target probe also runs the events, event pairs,
+  `Object.signal`, `Object.wait`, `Object.setName`, `Object.info`,
+  `Sync.wait32`, `Sync.wake`, `Sync.requeue` and the `OwnerLock` from the
+  unprivileged process on the three targets, against the kernel's own
+  handle table, event pool and wait tables (`TarwinCallKernel`;
+  `libtessera/Tests/TargetProbe/Kernel.swift`, `User.swift`). The kernel
+  half checks that its entry count equals the one the process's gate
+  counted, so locally refused calls and the uncontended lock are shown not
+  to trap. No wait sleeps there (the probe has no scheduler): each is
+  satisfied or past its deadline.
 - Gaps: on a target only the calls of the target probe have been made
-  through this surface; every other row has been exercised on the host
-  only. Rows whose kernel
+  through this surface (handles, events, object waits and properties,
+  wait-on-address, log, time, system information), and none of its waits
+  blocks; every other row has been exercised on the host only. Rows whose
+  kernel
   mechanism is a system service ("The System channel", "Grants and
   presence", "Namespace" service side) have the client methods only; the
   Launcher, Namespace and Presence services do not exist.
