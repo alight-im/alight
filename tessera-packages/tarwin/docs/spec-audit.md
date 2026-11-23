@@ -39,7 +39,8 @@ and 25 at 2548; at 2550 section 10 was re-read clause by clause, the
 change of 2550 was folded into sections 13 and 25, which added open
 question 12, and the specification gained TW-033; sections 16 and 20
 were re-read clause by clause, caller by caller, at 2557, and the
-change of 2553 and the QoS clause of section 21.5 were read then). Line numbers
+change of 2553, the QoS clause of section 21.5 and the boot-critical
+drivers of section 4.2 were read then). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -111,6 +112,21 @@ ends with the line "End of the audit."; a copy that does not is cut.
    bootstrap reaches: the size itself shows that almost nothing of the
    subsystem packages is called from the image (item 3). rv64 was not
    rebuilt here.
+   The aarch64 image was rebuilt and booted again in round 10
+   (`TARWIN_KERNEL_PARTIAL=1 sh build-kernel.sh aarch64`, then
+   `boot-check.sh aarch64` under QEMU 10.1; the workspace went from 2557 to
+   2563 while the 44 modules compiled). The link now carries the
+   landing-pad proof of 2550 (§13.14) and passes it; the image has 24
+   relative relocations and reaches "established" with no exception. The
+   same three modules are excluded: `TarwinNet` (allocating types still in
+   three files the compiler names: `ApplicationPolicy.swift:66`,
+   `DatagramEgress.swift:44`, `LegacyArrayForms.swift:333`), `TarwinHV` on
+   the same two lines of `X64ApicBus.swift`, and `TarwinHVCalls` after it.
+   `TarwinProbe` compiles and links, so the README's list
+   (`tessera/build/tarwin-kernel/README.md:55`, "`TarwinHV`, `TarwinProbe`
+   and `TarwinNet` do not compile") is out of date for it. The README's
+   other statement stands: x64 supervisor shadow stacks are not activated
+   (`:62`).
 2. So no section is implemented in the sense of section 1.4 rule 3, and no
    milestone exit of section 36.2 has been met, including W0.
 3. The largest gaps by subject, each detailed below: every subsystem after
@@ -194,6 +210,35 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   verify: `drivers/adreno-gpu/Sources/AdrenoGPU/{Discovery,Platform,Provider}.swift`
   import the kernel module `TarwinDevice` itself, which a driver process
   cannot link on a target.
+- Re-read at 2557, the boot-critical drivers of §4.2 one by one. Present
+  as sources: GICv3 with ITS
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/GICv3.swift`,
+  `GICv3ITS.swift`) and GICv4 (`tarwin-hv/Sources/TarwinHV/GICv4.swift`);
+  x2APIC and IOAPIC
+  (`tarwin-arch-x64/Sources/TarwinArchX64/InterruptControllers.swift`); AIA
+  (`tarwin-arch-rv64/Sources/TarwinArchRv64/AIA.swift`); SMMUv3, AMD-Vi and
+  the RISC-V IOMMU (`tarwin-device/Sources/TarwinDevice/Smmuv3.swift`,
+  `AmdVi.swift`, `RiscvIommu.swift`) and VT-d
+  (`tarwin-arch-x64/Sources/TarwinArchX64/VtdTables.swift`); the TPM's TIS
+  interface (`tarwin-boot/Sources/TarwinBoot/TPMFIFO.swift:17`); a watchdog
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/GenericWatchdog.swift`);
+  the device tree (`tarwin-boot/Sources/TarwinBoot/DeviceTree.swift`).
+  `drivers/` holds sixteen packages at 2557.
+- **Gap, §4.2 ("the TPM 2.0 interfaces (CRB, TIS, firmware TPMs)"):** TIS
+  only. No source of `tarwin-boot`, `tarboot`, `tarwin-security` or
+  `tarwin-device` implements the command-response-buffer interface, which
+  is the one x64 firmware TPMs present, nor a firmware TPM reached through
+  a secure-world call. `TPMFIFO` runs over `TPMFIFORegisters`
+  (`TPMFIFO.swift:5`); it is used by `tarboot`'s SoC entry
+  (`tarboot/soc/aarch64/Main.swift`), a driver test tool and tests.
+- **Gap, §4.2 ("the SoC secure element's mailbox"):** the code that needs
+  a secure element states it as a protocol or an opaque reference
+  (`tarwin-panic/Sources/TarwinPanic/Recovery.swift:47`,
+  `tarwin-security/Sources/TarwinSecurity/VolumeKeys.swift:155`); there is
+  no mailbox driver behind either.
+- **Gap, §4.2 ("UEFI runtime services"):** no kernel package calls a
+  runtime service (variables, time, reset, capsule); the UEFI code is
+  `tarboot`'s use of boot services before the handoff.
 
 ### §5 Hardware requirements — Partial
 
