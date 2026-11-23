@@ -484,6 +484,25 @@ public struct TimerTable: ~Copyable {
     return true
   }
 
+  /// `Port.cancel` reached the operation of an arming (the port's
+  /// `scheduleCancel`, run later outside the port's lock): withdraw the
+  /// arming and complete it as Cancelled now, not at its deadline. An
+  /// operation that is no longer the timer's arming (it fired, was replaced
+  /// or was cancelled through the timer) is left alone, and so is one the
+  /// port never marked for cancellation. When the port itself is gone the
+  /// arming is only withdrawn.
+  public mutating func cancelled<P: SignalPorts & ~Copyable>(
+    _ op: PortOperation, at now: UInt64, ports: inout P
+  ) {
+    guard let i = index(of: op.source), slots[i].operation == op else { return }
+    let port = slots[i].port
+    if let result = ports.withPort(port, { $0.finishCancellation(op, at: now) }) {
+      guard let wake = result else { return }
+      if wake > 0 { ports.wake(port: port, count: wake) }
+    }
+    _ = disarm(i)
+  }
+
   /// Fire due timers in deadline order, at the Monotonic instant `now`. A
   /// Boot timer is due when the Boot clock (`now` plus the time slept) has
   /// reached its deadline. One-shot timers complete with result0 = 1 and
@@ -547,13 +566,21 @@ public struct TimerTable: ~Copyable {
       packet.result0 = slots[i].counted
       packet.result1 = instant
       var wakeCount = 0
-      let pulse = ports.withPort(port) { $0.more(op, at: now, packet) }
+      // An arming `Port.cancel` reached before its owner was told is owed
+      // its Cancelled completion here.
+      let pulse = ports.withPort(port) { queue -> PortPulse in
+        let pulse = queue.more(op, at: now, packet)
+        if case .inactive = pulse { wakeCount = queue.finishCancellation(op, at: now) ?? 0 }
+        return pulse
+      }
       var remainsArmed = true
       switch pulse {
       case .committed(let wake): wakeCount = wake
         slots[i].counted = 0
-      case .inFlight, nil: break
-      case .inactive:
+      case .inFlight: break
+      // The port was cancelled under the arming, or is gone for good (a
+      // koid is never reused): nothing can be delivered again.
+      case .inactive, nil:
         slots[i].operation = nil
         slots[i].wake = false
         slots[i].counted = 0
