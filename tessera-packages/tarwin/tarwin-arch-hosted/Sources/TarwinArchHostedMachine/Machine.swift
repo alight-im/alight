@@ -87,6 +87,18 @@ final class HostedRemoteCall: @unchecked Sendable {
   }
 }
 
+/// The machine's counter, shared with its CPUs so that a wake can be
+/// stamped where it is posted.
+final class HostedCounterState: Sendable {
+  let manual: Bool
+  let value: KernelAtomicUInt64
+  init(manual: Bool, start: UInt64) {
+    self.manual = manual
+    value = KernelAtomicUInt64(start)
+  }
+  func now() -> UInt64 { manual ? value.loadAcquire() : hostMonotonicNanos() }
+}
+
 /// One virtual CPU. Fields under "owner" are touched only by the host thread
 /// currently executing for this CPU; the rest are guarded by `monitor`.
 final class HostedCPU: @unchecked Sendable {
@@ -125,9 +137,14 @@ final class HostedCPU: @unchecked Sendable {
   var performance = HostedCPUPerformanceState()
   /// The writable alias onto protected data this CPU has open (section 25.2.1).
   var protectedAlias: HostedOpenAlias?
+  /// The CPU's idle states and residency counts (section 12.7), under `monitor`.
+  var idle = HostedCPUIdleState()
 
-  init(index: Int, vectors: Int) {
+  let clock: HostedCounterState
+
+  init(index: Int, vectors: Int, clock: HostedCounterState) {
     self.index = index
+    self.clock = clock
     ordinary = HostedVectorSet(vectors: vectors)
     nonMaskable = HostedVectorSet(vectors: vectors)
     wakePending = HostedVectorSet(vectors: vectors)
@@ -145,9 +162,17 @@ final class HostedCPU: @unchecked Sendable {
       inserted = ordinary.insert(vector)
       if wake || vector < HostedMachine.timerVector { wakePending.insert(vector) }
     }
-    attention.storeSeqCst(1)
+    raiseAttention()
     monitor.broadcast()
     return inserted
+  }
+
+  /// Something became pending. Called with `monitor` held. For a CPU in an
+  /// idle state this is the wake event, stamped here: the CPU's host thread
+  /// may notice it later than it happened.
+  func raiseAttention() {
+    attention.storeSeqCst(1)
+    if idle.current != nil, idle.wakeStamp == nil { idle.wakeStamp = clock.now() }
   }
 
   /// Withdraws a pending ordinary vector. Called with `monitor` held.
@@ -205,7 +230,7 @@ public final class HostedMachine: @unchecked Sendable {
   let messages: HostedMessageVectorState
   let cpus: [HostedCPU]
   let manual: Bool
-  private let manualCounter: KernelAtomicUInt64
+  let clock: HostedCounterState
   private static let stripeCount = 64
   let stripes: [HostMonitor]
   let lines: UnsafeMutablePointer<HostedLineState>
@@ -254,17 +279,18 @@ public final class HostedMachine: @unchecked Sendable {
     switch counter {
     case .host:
       manual = false
-      manualCounter = KernelAtomicUInt64(0)
+      clock = HostedCounterState(manual: false, start: 0)
     case .manual(let start):
       manual = true
-      manualCounter = KernelAtomicUInt64(start)
+      clock = HostedCounterState(manual: true, start: start)
     }
     stripes = (0..<Self.stripeCount).map { _ in HostMonitor() }
     let total = lineCount + messageVectorCount
     lines = .allocate(capacity: max(total, 1))
     lines.initialize(repeating: HostedLineState(), count: max(total, 1))
     let vectors = Self.firstLineVector + total
-    cpus = (0..<cpuCount).map { HostedCPU(index: $0, vectors: vectors) }
+    let shared = clock
+    cpus = (0..<cpuCount).map { HostedCPU(index: $0, vectors: vectors, clock: shared) }
   }
 
   deinit {
@@ -280,7 +306,7 @@ public final class HostedMachine: @unchecked Sendable {
 
   /// The machine's invariant counter. It never goes backwards.
   public func counter() -> UInt64 {
-    manual ? manualCounter.loadAcquire() : hostMonotonicNanos()
+    clock.now()
   }
 
   /// Moves a manual counter forward and wakes every CPU whose deadline it
@@ -289,10 +315,10 @@ public final class HostedMachine: @unchecked Sendable {
   public func advanceCounter(by ticks: UInt64) -> Bool {
     guard manual else { return false }
     while true {
-      let old = manualCounter.loadAcquire()
+      let old = clock.value.loadAcquire()
       let (new, overflow) = old.addingReportingOverflow(ticks)
       guard !overflow else { return false }
-      if manualCounter.compareExchangeSeqCst(expected: old, desired: new).exchanged { break }
+      if clock.value.compareExchangeSeqCst(expected: old, desired: new).exchanged { break }
     }
     for cpu in cpus {
       cpu.monitor.lock()
@@ -798,7 +824,7 @@ public final class HostedMachine: @unchecked Sendable {
       while cpu.online, !cpu.stopped {
         // Posted here, under the CPU's monitor, so a CPU that came online
         // while the stop was being sent is stopped as well.
-        if cpu.nonMaskable.insert(Self.stopVector) { cpu.attention.storeSeqCst(1) }
+        if cpu.nonMaskable.insert(Self.stopVector) { cpu.raiseAttention() }
         cpu.monitor.broadcast()
         cpu.monitor.wait()
       }
@@ -846,7 +872,7 @@ public final class HostedMachine: @unchecked Sendable {
     if target.stopped { return true }
     guard target.online else { return false }
     target.nonMaskable.insert(Self.stopVector)
-    target.attention.storeSeqCst(1)
+    target.raiseAttention()
     target.monitor.broadcast()
     return true
   }
@@ -876,7 +902,7 @@ public final class HostedMachine: @unchecked Sendable {
       cpu.monitor.lock()
       if cpu.online, !cpu.stopped {
         cpu.nonMaskable.insert(Self.stopVector)
-        cpu.attention.storeSeqCst(1)
+        cpu.raiseAttention()
         cpu.monitor.broadcast()
       }
       cpu.monitor.unlock()

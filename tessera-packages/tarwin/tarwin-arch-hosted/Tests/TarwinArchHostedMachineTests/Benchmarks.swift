@@ -393,4 +393,40 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("counted execution", small: small.0, large: large.0)
     assertFlat("program+sample+release", small: small.1, large: large.1)
   }
+
+  /// An idle entry reads its own CPU's table by index: neither the number
+  /// of states nor the size of the machine may show in it.
+  func testIdleStateEntryDoesNotGrowWithStatesOrMachineSize() throws {
+    func measure(cpus: Int, states count: Int) throws -> (Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus, lineCount: 1))
+      var states = [HostedIdleState.architectural]
+      for depth in 1..<count {
+        states.append(try XCTUnwrap(HostedIdleState(
+          entryLatency: 0, wakeLatency: 0, minResidency: UInt64(depth) * 1_000,
+          localTimerStops: false, losesContext: depth == count - 1)))
+      }
+      XCTAssertTrue(machine.installIdleStates(states, cpus: 0..<cpus))
+      let deepest = count - 1
+      machine.enableLine(0, target: cpus - 1)
+      return machine.run(cpu: cpus - 1) {
+        // A whole stay in the deepest state, ended by the CPU's comparator.
+        let span: UInt64 = 20_000
+        let stay = nanosPerOperation(200) {
+          machine.armDeadline(machine.counter() + span)
+          _ = machine.enterIdleState(deepest)
+          machine.disarmDeadline()
+        } - Double(span)
+        let read = nanosPerOperation(100_000) { _ = machine.idleResidency(cpu: cpus - 1, state: deepest) }
+        // With a wake already pending the CPU never leaves the running state.
+        machine.raiseLine(0)
+        let pending = nanosPerOperation(100_000) { _ = machine.enterIdleState(deepest) }
+        return (pending, max(stay, 0), read)
+      }!
+    }
+    let small = try measure(cpus: 1, states: 2)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount, states: HostedMachine.maximumIdleStateCount)
+    assertFlat("idle entry with a wake pending", small: small.0, large: large.0)
+    print("benchmark idle stay beyond its deadline: small \(Int(small.1)) ns/op, large \(Int(large.1)) ns/op")
+    assertFlat("idle residency read", small: small.2, large: large.2)
+  }
 }

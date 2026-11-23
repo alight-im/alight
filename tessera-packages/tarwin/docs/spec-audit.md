@@ -2106,6 +2106,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `CPUIdleState` values, and no architecture port enters a state other
   than the architectural wait (PSCI `CPU_SUSPEND`, SBI `hart_suspend` and
   MWAIT entry with context save and restore are not written).
+  The hosted machine does enter states: `installIdleStates`,
+  `enterIdleState` and `enterSelectedIdleState` in
+  `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/IdleStates.swift`
+  (AH-028, `IdleStateTests`).
 - Gap: no kernel composition implements `PowerCallHost` and
   `PowerCallUserMemory` or routes the power call numbers to `PowerCalls`
   over a `PowerCallBridge`, so the power system calls do not run in a
