@@ -191,6 +191,16 @@ which is recorded in sections 8 and 12; open question 26 was added: no
 call makes a work interval or sets a thread's relative priority or
 slice), and the PR-046 entry the change of 3765 wrote in section 27 was
 read against its sources and stands as written.
+At 4111 the changes of 3859, 3886, 3950, 3982, 3985, 3999, 4021, 4029,
+4047 and 4087 were folded into sections 34, 5, 21, 33, 30, 20, 19, 12,
+9 and 19 (read, tests not run: each adds a mechanism with
+its tests and none is constructed by a kernel composition; the name
+and file calls and `Object.waitAsync` now have a conformer over the
+kernel call context), and the entries other changes wrote in sections
+6, 13, 19, 23 and 24 (BO-070, AX-054 with AR-063, DV-099, LT-025 to
+LT-028, VM-047) were read
+against their sources and stand, one sentence of the DV-099 entry
+corrected.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -612,6 +622,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   tests and LibTessera's target probe. No kernel source fills the six
   topics from the admitted hardware, so nothing exposes the facts.
 - Gap: no run on a reference device (§5.2, §5.3).
+- Folded at 4111 (AH-045, the change of 3886; read, tests not run),
+  §5.2 on the hosted machine: every `HostedResetDomain` owns a TPM 2.0
+  behind the FIFO register window
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/RootOfTrust.swift`,
+  `Digest.swift`; `Tests/TarwinArchHostedMachineTests/RootOfTrustTests.swift`).
+  It is a device of the hosted machine model for code that drives a
+  TPM; `HostedTPM` has no user outside its package, so no boot path
+  measures into it and it is not evidence for a root of trust on a
+  target. The gaps above stand.
 
 ### §6 Boot — Partial
 
@@ -1359,6 +1378,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     asynchronous observers in arming order"), which nothing implements
     outside tests.
   - Status stays Mechanism.
+- Folded at 4111 (IP-072, the change of 4047; read, tests not run),
+  §9.6: the gap "`Object.waitAsync` in the kernel call context" above is
+  narrowed. `KernelObserverSpace`
+  (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelObserverSpace.swift:87`)
+  pools one list of eight observers per observed object, found from the
+  koid, and `KernelObserverContext` conforms to `SignalCaller`
+  (`KernelObserverContext.swift:104`), so `WaitAsyncCalls` composes over
+  the kernel call context; `settle` delivers in arming order to the
+  ports the observers name
+  (`kernel/Tests/TarwinIPCKernelTests/ObserverSpaceTests.swift`, with
+  `ObserverSpaceBenchmarkTests.swift`). **Gaps that stand:** nothing
+  outside `tarwin-ipc` and its tests constructs the space or the
+  context; a signal change still reaches the space only through
+  `CallMachine.signalsChanged`, and `CallMachine` has no conformer
+  outside tests and probes (section 12, the re-read of 3778); the
+  package's README lists as not done signal waits submitted through a
+  port's ring, cancellation when the name an observer was armed through
+  is closed, and timer objects; the second provider of call 80,
+  `ObjectWaitAsyncCalls`, still has no conformer of its context.
 
 ### §10 System calls — Mechanism
 
@@ -2111,6 +2149,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `ExceptionDispatch.swift:35`). None of the three has a caller
     outside tests and probes, so no first use is trapped on a target
     and no switch reads a mask. **Gap** (composition).
+- Folded at 4111 (AC-036, the change of 4029; read, not run), §12.9:
+  `sched.preemption-critical-section` has a guest case
+  (`conformance/guest/Sources/GuestCases/PreemptionBound.swift`,
+  `conformance/check-preemption-guest.sh`). It builds, per processor, a
+  run queue and a timer queue behind kcore's interrupt-masking locks
+  over `PreemptionAccountedMask` and has `PreemptionBudgetMonitor` judge
+  the windows, with QEMU's instruction counter as the clock on one
+  processor. This is the scheduler's and the timer queue's code on a
+  target instruction set, under a composition the guest makes. **The
+  gap of §12.9 stands** as the decision itself says: the bound is wall
+  time "on reference devices", an emulator's instruction count is not
+  that, no kernel composition installs the mask, and "the
+  continuous-integration tracing checks this" has no job that runs the
+  script.
 
 ### §13 Virtual memory — Mechanism
 
@@ -3340,9 +3392,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `DeviceSlot.allocateVectors` and `Interrupt.complete` run from a handle
   name to the composition's `DeviceInterruptHardware`, and
   `KernelDeviceSpace.deliver` is the lock-free entry the interrupt handler
-  calls (`kernel/Tests/TarwinDeviceKernelTests/InterruptTests.swift`). No
-  kernel implements `Object.waitAsync` yet, so the port packet of §18.2
-  rule 1 is not exercised; the tests read the object's signals.
+  calls (`kernel/Tests/TarwinDeviceKernelTests/InterruptTests.swift`). The
+  port packet of §18.2 rule 1 is not exercised: the tests read the
+  object's signals. (Corrected at 4111: the sentence said no kernel
+  implements `Object.waitAsync`; since 4047 `TarwinIPCKernel` has the
+  observers, section 9, and no test joins them to an `Interrupt`.)
   Still open: `FirmwareCallContext` and
   `DoorbellCallContext` have no kernel conformer; the hardware behind
   `DeviceCallMachine` (`configSpace`, `controlHardware`, `mapRegisters`,
@@ -3713,6 +3767,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `access-outside-configuration-space`) with a replayable seed, and
   held as a known issue by
   `conformance/fuzz/tests/FirmwareFuzzTests/FirmwareFuzzTests.swift:8`.
+- Folded at 4111 (PD-057 to PD-061, the changes of 4021 and 4087; read,
+  tests not run), DeviceKit.md 6.4 with §21.4: `drivers/usb-net`
+  (`Sources/UsbNetwork`: `Function.swift`, `Blocks.swift`,
+  `Driver.swift`) is a generic class driver for CDC ECM and NCM
+  functions over a `UsbDevice` ring session, serving one network ring
+  pair of `TarwinNetWire` records; `Sources/UsbNetworkSimulation` is the
+  device its tests run it against. By PD-061 an interface node's
+  `UsbDevice` endpoint reaches the whole function the interface leads
+  (`usbFunctionInterfaces`, `drivers/usb/Sources/UsbHost/Functions.swift`),
+  which DeviceKit.md 10.2 does not state. **Gaps:** the package has no
+  executable and nothing outside it and its tests names its driver, so
+  it runs against the simulation only, on no controller and under no
+  DeviceKit launch; the scope of PD-061 is a choice where DeviceKit.md
+  is silent, recorded as a decision and not in the specification.
 
 ### §20 Storage — Partial
 
@@ -3869,6 +3937,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     §20.4; corrected (TW-040, see Corrections). The implementation
     agrees with the added sentence: a watch is keyed to one node and
     only watches with the `Recursive` mask take a subtree event.
+- Folded at 4111 (the change of 3999; read, tests not run), §20.4: the
+  first gap above ("The calls still end where they did") is closed in
+  the package. `KernelFileContext` conforms to `NamespaceContext`
+  (`trfs/kernel/Sources/TRFSKernel/KernelNamespaceCalls.swift:29`) and
+  to `FileIoContext` (`KernelFileIoCalls.swift:20`) over
+  `KernelCallContext` and a `KernelFileSpace`
+  (`KernelFileContext.swift:148`, `:158`), so the name and file calls
+  run from a handle to a mounted TRFS volume through `KernelMount` and
+  `TrfsNamespace`; `Tests/TRFSKernelTests/FileContextTests.swift` with
+  `FileContextBenchmarkTests.swift`. **Gaps that stand:** nothing
+  outside `trfs` constructs `KernelFileContext` or `KernelFileSpace`
+  (no kernel composition mounts a volume or hands a process a `Node`),
+  and the volumes of the tests are in memory, not behind a block
+  device's rings.
 
 ### §21 Networking — Partial
 
@@ -4091,6 +4173,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   §32 has no row for them; NET-049 records both bounds as choices. The
   module as a whole still does not compile with `-no-allocations`
   (`tarwin-net/AUDIT.md`, "Kernel profile"), so the entry above stands.
+- Folded at 4111 (NET-050 and NET-051, the change of 3950; read, tests
+  not run): `ApplicationPolicyTable`
+  (`tarwin-net/Sources/TarwinNet/ApplicationPolicyTable.swift:25`) and
+  `RouterDiscoveryTable` (`RouterDiscovery.swift:178`) keep their state
+  in the owner's words and are in the list of 40 files
+  `tarwin-net/check-kernel-profile.sh` compiles without allocation
+  (line 14), of the module's 76. Neither table has a user outside the
+  package. **Gaps that stand:** the module as a whole does not compile
+  in the kernel profile, so the linked kernel has no network stack
+  (Overall 1; the kernel build of 3778 excluded it on 918 diagnostic
+  lines, the first in `ApplicationPolicy.swift:66`,
+  `DatagramEgress.swift:45` and `LegacyArrayForms.swift:333`, and it was
+  not built again here after 3950); and NET-050 and NET-051 are recorded only in
+  `tarwin-net/AUDIT.md`, with no row in `docs/decisions.md` (§1.4
+  rule 1).
 
 ### §22 GPU and accelerator support — Partial
 
@@ -6239,6 +6336,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - The change of 3088 (`tarwin-panic/README.md`) restates, in the
   package's own words, what the entry on the composed panic path above
   records; read at 3525, no difference found.
+- Folded at 4111 (PN-050, the change of 3985; read, tests not run),
+  §30.3: the gap "both slots" above is closed in the package.
+  `recoverSlots`
+  (`tarwin-panic/recovery/Sources/TarwinPanicRecovery/BothSlots.swift:125`)
+  recovers both slots as one resumable operation, the active slot last,
+  repairing first and restoring from the train what repair refuses, and
+  one slot's failure does not stop the other's. **Gap that stands:** it
+  has no caller outside its package's tests; the recovery program that
+  would run it is still absent.
 
 ### §31 LibTessera on Tarwin — Partial
 
@@ -6566,6 +6672,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     in the roadmap folder (open question 1), so the five headings the
     checker takes from it (`ChangeLog.swift`, `ChangeLogHeading`)
     cannot be compared with their source here.
+- Folded at 4111 (UP-039, the change of 3982; read, tests not run),
+  §33.1 and §33.4: the window of trains now has a source.
+  `changeLogTrainWindow` derives the up-to-52 trains ending at T from
+  the entries of `TARWIN-CHANGES.md`, and the build-tool plugin
+  `RunningTrain` (`tarwin-update/Plugins/RunningTrain`, tool
+  `Sources/tarwin-train-window`) generates `runningTrainWindow` in every
+  build of `TarwinUpdate`; `admitRunningBootBlock` judges a block with
+  it. **The gap of rule 4 above stands for the linked kernel:** none of
+  the three names has a user outside `tarwin-update`, `TarwinUpdate` is
+  a SwiftPM build and the kernel image is made by `build-kernel.sh`,
+  and `decodeHandoff` still passes a history of one train
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Bootstrap.swift:39`
+  to `:41`).
 
 ### §34 Conformance and performance — Gap
 
@@ -6709,6 +6828,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`conformance/fuzz/README.md:63` to `:66`). Neither target is
   "of the system-call interface and of rings", the fuzzing §34.1 names;
   they are evidence for §19.1 on a host.
+- §34 fuzzing at 4111 (FZ-020, the change of 3859; read, not run): the
+  fuzzer gained the harnesses `hid` and `input-ring`
+  (`conformance/fuzz/Sources/InputFuzz`), which judge `HIDInput`'s
+  report-descriptor and report parsing against a reader of their own
+  with three verdicts (sound, malformed, undecided), and the Input
+  ring's records. No campaign length or finding is recorded for them
+  here.
 
 ### §35 Diagnostics — Partial
 
