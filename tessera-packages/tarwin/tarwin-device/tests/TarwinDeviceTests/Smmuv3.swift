@@ -10,6 +10,10 @@ private final class Machine {
   var idr5: UInt32 = 1 << 4 | 5
   var r32: [UInt32: UInt32] = [0x44: 1 << 20], r64: [UInt32: UInt64] = [:]
   var stuck = false, acknowledges = true, deviceAnswers = true
+  /// What the unit does with a global bypass update: take it, leave it
+  /// pending forever, or complete it without changing the policy.
+  enum BypassUpdate { case taken, pending, ignored }
+  var bypassUpdate = BypassUpdate.taken
   var executed: [UInt8] = [], order: [String] = []
   func consume() {
     guard !stuck, r32[0x20, default: 0] & 8 != 0,
@@ -122,6 +126,13 @@ private struct Registers: Smmuv3Registers {
     m.order.append("w\(String(o, radix: 16))")
     m.r32[o] = v
     if o == 0x98 || o == 0x64 { m.consume() }
+    if o == 0x44, v & (1 << 31) != 0 {
+      switch m.bypassUpdate {
+      case .taken: m.r32[o] = v & ~(1 << 31)
+      case .pending: break
+      case .ignored: m.r32[o] = 0x1000
+      }
+    }
   }
   func write64(_ o: UInt32, _ v: UInt64) { m.r64[o] = v }
   func expired() -> Bool { true }
@@ -194,6 +205,46 @@ final class Smmuv3Tests: XCTestCase {
     let stuck = attempt { $0.stuck = true }
     XCTAssertFalse(stuck.0)
     XCTAssertEqual(stuck.1.r32[0x20]! & 1, 0, "translation not enabled")
+  }
+
+  func testBootFenceAbortsUntranslatedTrafficOnlyOnAnIdleUnit() {
+    func fence(_ change: (Machine) -> Void) -> (Bool, Machine) {
+      let machine = Machine()
+      machine.r32[0x44] = 0x1000  // reset: bypass, with the reset attributes
+      change(machine)
+      var r = Registers(m: machine)
+      return (Smmuv3Unit.abortUntranslated(registers: &r), machine)
+    }
+    // A bypassing unit is refused by start until it has been fenced, and the
+    // fence changes nothing but the abort policy.
+    let fenced = fence { _ in }
+    XCTAssertTrue(fenced.0)
+    var m = Memory(m: fenced.1)
+    var r = Registers(m: fenced.1)
+    XCTAssertEqual(fenced.1.r32[0x44]! & ~(1 << 20), 0x1000)
+    let unit = Smmuv3Unit(registerBytes: 0x20000, streamBits: 8, registers: &r, memory: &m)!
+    XCTAssertTrue(unit.start(allRequestersBlocked: true, registers: &r, memory: &m))
+    let unfenced = Machine()
+    unfenced.r32[0x44] = 0x1000
+    var um = Memory(m: unfenced)
+    var ur = Registers(m: unfenced)
+    let bypassing = Smmuv3Unit(registerBytes: 0x20000, streamBits: 8, registers: &ur, memory: &um)!
+    XCTAssertFalse(bypassing.start(allRequestersBlocked: true, registers: &ur, memory: &um))
+    // Already aborting: nothing is written.
+    let already = fence { $0.r32[0x44] = 0x1000 | 1 << 20 }
+    XCTAssertTrue(already.0)
+    XCTAssertTrue(already.1.order.isEmpty)
+    // A unit in use, mid-update, with a latched error or absent is not touched.
+    for refusal in [
+      fence { $0.r32[0x20] = 1 }, fence { $0.r32[0x50] = 1 }, fence { $0.r32[0x60] = 1 },
+      fence { $0.r32[0x44] = 0x1000 | 1 << 31 }, fence { $0.r32[0x44] = .max },
+    ] {
+      XCTAssertFalse(refusal.0)
+      XCTAssertTrue(refusal.1.order.isEmpty, "a refused fence writes nothing")
+    }
+    // An update that never completes, or completes without aborting, fails.
+    XCTAssertFalse(fence { $0.bypassUpdate = .pending }.0)
+    XCTAssertFalse(fence { $0.bypassUpdate = .ignored }.0)
   }
 
   func testDeviceReachesOnlyWhatItsDomainMaps() {

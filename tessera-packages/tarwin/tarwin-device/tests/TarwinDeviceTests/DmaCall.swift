@@ -23,8 +23,12 @@ private final class Backend: DmaCallPlatform {
     pins += 1
     return UInt64(pins)
   }
-  func mapPinned(domain: UInt64, address: UInt64, pin: UInt64, span: DmaSpan) -> Bool {
+  var readable: [Bool] = []
+  func mapPinned(
+    domain: UInt64, address: UInt64, pin: UInt64, span: DmaSpan, memoryReadable: Bool
+  ) -> Bool {
     mapped.append(span.access)
+    readable.append(memoryReadable)
     return accept
   }
   func allocateBuffer(job: UInt64, domain: UInt64) -> UnsafePointer<ObjectHeader>? {
@@ -206,6 +210,9 @@ final class DmaCreateTests: XCTestCase {
       XCTAssertEqual(r.code, 0)
       XCTAssertEqual(r.second, 0x10000)
       XCTAssertEqual(backend.mapped.last, access)
+      // Only a handle carrying read authority lets the backend make the
+      // pages device-readable; the write-only handle does not.
+      XCTAssertEqual(backend.readable.last, access != .deviceWrite)
       XCTAssertEqual(backend.recordings.last?.lease, lease)
       XCTAssertEqual(backend.recordings.last?.memory, (h + 4).pointee.koid)
       XCTAssertEqual(backend.recordings.last?.span, DmaSpan(offset: 4096, bytes: 4096, access: access))

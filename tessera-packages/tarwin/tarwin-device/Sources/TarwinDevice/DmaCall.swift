@@ -8,7 +8,15 @@ public protocol DmaCallPlatform: ~Copyable {
   mutating func size(of memory: UnsafePointer<ObjectHeader>) -> UInt64?
   mutating func randomWord() -> UInt64?
   mutating func pin(_ memory: UnsafePointer<ObjectHeader>, span: DmaSpan) -> UInt64
-  mutating func mapPinned(domain: UInt64, address: UInt64, pin: UInt64, span: DmaSpan) -> Bool
+  /// Install the pinned pages at `address` in the domain's translation
+  /// tables. `memoryReadable` is whether the caller's Memory handle carries
+  /// read authority: a translation unit without a write-only page encoding
+  /// (SMMUv3 stage 1, AMD-Vi, the RISC-V IOMMU's first stage) makes a
+  /// device-writable page device-readable too, so its `mapPage` needs this
+  /// to refuse the mapping instead of widening what the handle allowed.
+  mutating func mapPinned(
+    domain: UInt64, address: UInt64, pin: UInt64, span: DmaSpan, memoryReadable: Bool
+  ) -> Bool
   /// Supply a fresh Manage-only DmaBuffer with one initial reference. Its
   /// finalizer must find this domain even after group removal or process exit.
   mutating func allocateBuffer(job: UInt64, domain: UInt64) -> UnsafePointer<ObjectHeader>?
@@ -87,7 +95,11 @@ public struct DmaCreateQuery {
               switch backing.create(
                 domainGrant, memoryGrant, slot, owner, size, span, word,
                 { _, range in platform.pin(memory, span: range) },
-                { platform.mapPinned(domain: $0, address: $1, pin: $2, span: $3) })
+                {
+                  platform.mapPinned(
+                    domain: $0, address: $1, pin: $2, span: $3,
+                    memoryReadable: rights & TarwinRights.read != 0)
+                })
               {
               case .retry: continue
               case .refused: return dmaError(30)

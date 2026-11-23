@@ -1525,9 +1525,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   reaches a device in a kernel. The same holds for the register and table
   memory of the four IOMMU backends (`VtdRegisters`, `VtdTableMemory`,
   `Smmuv3Registers`, `Smmuv3Memory`, `AmdViRegisters`, `AmdViMemory`,
-  `RiscvIommuRegisters`, `RiscvIommuMemory`): §19.4 rule 1 has not run
-  against an IOMMU, emulated or real, outside the cold-machine SMMUv3
-  fence of the W1 bootstrap (`VirtBootFence.swift`).
+  `RiscvIommuRegisters`, `RiscvIommuMemory`). §19.4 rule 1 has run against
+  one emulated IOMMU: `conformance/check-devices-guest.sh` boots the
+  conformance guest on the aarch64 QEMU machine with an SMMUv3 and two
+  bus-mastering `edu` devices, and `device.dma-isolation` drives the SMMUv3
+  backend, `HardwareRegistry.assign` and `dma_buffer_create` through the
+  dispatcher against them (unbound, unmapped, wrong-direction, cross-domain,
+  unmapped-after-close and revoked transfers reach nothing and are
+  reported). VT-d, AMD-Vi and the RISC-V IOMMU have not run against a unit
+  outside their host models, and no backend has run on physical hardware.
 - §19.3: cache policies `kcore/Sources/KCore/CachePolicy.swift:7`.
 - §19.4: random IOVA and invalidation before reuse
   `tarwin-device/Sources/TarwinDevice/Dma.swift:9`; peer DMA `PeerDma.swift:15`;

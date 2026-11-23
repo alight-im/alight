@@ -18,6 +18,7 @@ sh conformance/check-memory-guest.sh
 sh conformance/check-probes-guest.sh
 sh conformance/check-gpu-guest.sh
 sh conformance/check-power-guest.sh
+sh conformance/check-devices-guest.sh
 ```
 
 `build.sh` writes `<image-directory>/<build>.<arch>.elf`. It needs `swiftc`
@@ -246,6 +247,35 @@ on x64 and rv64):
 None of the three QEMU machines enforces memory tags and the image runs
 without translation, so these checks observe the publication the fault entry
 returns and the bytes and tags of the frames behind it.
+
+`device.dma-isolation` (aarch64 only, `check-devices-guest.sh`) runs the
+kernel's DMA path of §19.4 against a machine with a translation unit and
+bus-mastering devices: the machine is started with an SMMUv3 in front of its
+PCI host bridge and two `edu` test devices, which copy between memory and a
+buffer of their own at whatever bus address their registers name. The bridge,
+its memory window, the unit and the requester-to-stream map are read from the
+device tree; the bridge is enumerated with the kernel's ECAM walk. The unit is
+fenced (`Smmuv3Unit.abortUntranslated`) and started by the kernel's SMMUv3
+backend, each device's stream is bound to its own domain during
+`HardwareRegistry.assign`, and every mapping is made by `dma_buffer_create`
+arriving through the system-call dispatcher and retired by closing the
+DmaBuffer handle. The stream tables, context descriptors, translation tables,
+commands and event records are the ones the backend writes and QEMU's unit
+walks. The case shows that a requester no domain is bound to reaches nothing
+and is reported; that a mapped range is reachable byte for byte at an address
+the kernel chose; that outside it a read returns no memory contents, a write
+changes nothing and the event names the stream, address and direction; that
+a device-read mapping refuses device writes and a direction the Memory handle
+lacks is denied (including the device-write mapping this unit could only make
+device-readable); that the second device reaches nothing of the first's
+domain at the same bus addresses and the reverse; that an address stops
+translating before the close of its DmaBuffer returns; and that a retired
+stream is aborted again while the other keeps working. It needs QEMU 8.0 or
+later (the unit's global bypass register). The Memory objects are the case's
+own pages, no driver process runs, and the x64 (VT-d, AMD-Vi) and rv64
+backends have no case: `device.interrupts`, `device.restart-under-load`,
+`device.virtio`, `device.network-ring` and `device.block-ring` are not run on
+target.
 
 ## Adding a case
 
