@@ -1,0 +1,14 @@
+# Stack facts of the aarch64 kernel composition that the linked image does
+# not state, for tarwin-stack-depth-aarch64 (Tarwin section 8.3,
+# TARWIN-K0002). build-kernel.sh appends them to the entry assembly's own
+# (tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/stack-depth.annotations).
+#
+# tarwin_aarch64_thread_entry calls the entry its context was made with and
+# then the exit routine. The composition makes one context: the first
+# thread's, whose entry is the address ImageBoundaries.swift keeps in
+# `virtualStage`, the C-convention closure that calls
+# bootstrapAtVirtualBase(). The symbol is that closure's; the check refuses
+# this file when the image has no such symbol, so a rename cannot pass
+# unnoticed. A composition that creates further kernel threads names their
+# entries on this line.
+calls tarwin_aarch64_thread_entry $e12TarwinKernel12virtualStage33_358204AA82C0606B9EDFF18B99088B1BLLyyXCvpfiyycfU_To tarwin_kernel_thread_exit

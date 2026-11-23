@@ -295,10 +295,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-arch-rv64/Sources/TarwinArchRv64/ProcessorFeatures.swift:304`,
   the RVA23S64 closure). The loader has a baseline feature set
   (`tarwin-loader/Sources/TarwinLoader/BaselineFeatureSet.swift`).
-  **Gap:** no source outside tests reads `supportsTarwin` of any of the
-  three, so neither `tarboot` nor the linked kernel's start-up refuses a
-  machine on it; the linked x64 kernel applies its speculation admission
-  only (Overall 1).
+  The linked aarch64 kernel reads it (AA-054): `processorFeatures()` in
+  `tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift`
+  returns nil for a processor that does not meet the column, and the
+  physical stage halts before translation is on.
+  **Gap:** no other source outside tests reads `supportsTarwin` of any of
+  the three, so `tarboot` and the linked x64 and rv64 kernels do not refuse
+  a machine on it; the linked x64 kernel applies its speculation admission
+  only (Overall 1). The aarch64 composition starts one processor, so the
+  set it checks has one member.
 - §5.2 (memory and storage minimums): the aarch64 UEFI loader refuses less
   than 16 GiB of memory or a boot device under 256 GB
   (`tarboot/uefi/aarch64/Main.swift:118`). To verify: the 8 GiB phone and
@@ -534,12 +539,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   fail the kernel-profile compile it needs the entry assembly's annotations
   plus one fact only the composition knows, `calls
   tarwin_aarch64_thread_entry <first thread entry> tarwin_kernel_thread_exit`.
-  Gap: the whole kernel image is linked
-  (`tessera/build/tarwin-kernel/build-kernel.sh`), but that script runs no
-  `tarwin-stack-depth-*` tool on it and states no such annotation, so no
-  kernel build fails with `TARWIN-K0002` yet. It does not run `tarwin-kernel-check` either, so
-  rules 1 and 3 hold in the image only for the packages their own scripts
-  hold to them.
+  At 2583 the aarch64 kernel build does this (decision AA-052):
+  `tessera/build/tarwin-kernel/build-kernel.sh` runs the tool on the link
+  with the entry assembly's annotations and
+  `tessera/build/tarwin-kernel/stack-depth-aarch64.annotations`, and the
+  build fails on `TARWIN-K0002`. Rebuilt here with
+  `TARWIN_KERNEL_PARTIAL=1` (`TarwinHV`, `TarwinHVCalls` and `TarwinNet`
+  excluded): 2,960 of 32,768 bytes, deepest from the physical entry, 241
+  functions. Gap: the x64 and rv64 kernel builds are not checked and say
+  so; `tarwin-stack-depth-x64` on the linked x64 kernel refuses indirect
+  jumps in compiled Swift (compiler jump tables it does not prove). The
+  figure is of an image that idles after its established stage: code the
+  link discards is not measured. `build-kernel.sh` does not run
+  `tarwin-kernel-check`, so rules 1 and 3 hold in the image only for the
+  packages their own scripts hold to them.
 - §8.2: `kcore` has the listed pieces (`kcore/Sources/KCore/`: intrusive
   lists, trees, locks, atomics, per-CPU, checked arithmetic, allocator).
   "Only the Embedded Swift core library is linked into the kernel": the
@@ -1146,8 +1159,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   set's page size. They call the package on the machine without address
   translation, so they are not evidence for the installed translation, the
   hardware tag fault or an IOMMU.
-- Gap: no architecture trap handler decodes its syndrome into `PageFault`
-  and calls that entry, or the stack diagnosis, in a running kernel.
+- aarch64 has the decoding (AA-053): `armMemoryFault`
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/MemoryFault.swift`) turns
+  an abort's ESR, FAR and return address into address, access, origin and
+  cause with `PageFault`'s raw values, and refuses the aborts that are not
+  page faults; `tests/TarwinArchAarch64Tests/MemoryFaultTests.swift`.
+  Gap: no trap handler calls it, or the x64 and rv64 equivalents, and then
+  `handlePageFault` or the stack diagnosis in a running kernel: the linked
+  kernel has no user address space and its exception dispatch halts.
 - Re-read at 2443, clause by clause. Present in `tarwin-mm/Sources/TarwinMM`:
   §13.1 widths including LPA2, LA57 and Sv57 `AddressSpace.swift:16`, `:37`;
   §13.2 every size in the table as `LargePageKind` `AddressSpace.swift:1518`,
