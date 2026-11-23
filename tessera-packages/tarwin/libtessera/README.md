@@ -62,7 +62,13 @@ network worker on a loopback interface (`TarwinNet`). Its stream and
 datagram transfers are marked as a known issue: a buffer list is 16 bytes
 an entry (an address and a length, what `TarwinKernelCalls.EndpointIoCalls`
 admits at entry), while `TarwinNet.EndpointSyncCalls` reads 24 bytes an
-entry. The transfers pass unchanged once `TarwinNet` reads 16.
+entry. The transfers pass unchanged once `TarwinNet` reads 16. (LT-023;
+`../docs/spec-audit.md` section 31).
+`TaskKernelTests` creates, tightens, freezes, thaws and kills jobs,
+suspends, resumes and kills processes, and creates, starts, reclasses,
+kills and exits threads over the kernel's job tree, process and thread
+pools (`TarwinCallKernel`'s task space), observing TERMINATED through
+`Object.wait`; the test stands in for the scheduler and the launch path.
 
 `SubmissionRingTests` writes operations with `SubmissionRing` and has the
 kernel's reader (`TarwinIPC.PortSubmissions`) and interpreter
@@ -120,5 +126,5 @@ prints the user-side cost per operation (marshalling, wire format, path
 check, entitlement lookup, uncontended lock, shared-page reads, serving a
 call, TLS layout and a whole thread spawn with its reclaim).
 
-Choices made where the specification is silent are LT-001 to LT-018 in
+Choices made where the specification is silent are LT-001 to LT-023 in
 `../docs/decisions.md`.
