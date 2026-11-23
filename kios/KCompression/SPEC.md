@@ -205,6 +205,15 @@ Per-algorithm constants in bytes (0 means no scratch needed or unsupported):
 | 0xE09 | 8728460 | 65536 |
 | anything else | 0 | 0 |
 
+These are the 27 release's values. The 26 release reports different sizes for four ranges, and
+agrees everywhere else from 0 to 0x10000:
+
+| Algorithm | encode (26) | decode (26) |
+| --- | --- | --- |
+| 0x200-0x209, 0x500-0x509 | 270336 | 131216 |
+| 0x8A1 | 684288 | 8088 |
+| 0xD00-0xDFF | 0 | 0 |
+
 ## 2. Stream API
 
 `compression_stream` is a 40-byte structure on 64-bit platforms:
@@ -779,6 +788,11 @@ platform LZVN opcode decoder (`LZVNOpcodeDecoder`) with the block's payload and 
 its undefined-opcode and bad-distance results fail the stream, and a split literal or match is not
 carried over to the next decode. `bvx-` blocks copy what input and output allow. Every call
 matches the platform for any chunking (`StreamDecodingChunkingParityTests`).
+
+This is the 27 release's behavior. In the 26 release a decode that needs more input fails every
+finalizing call, whether or not the caller still holds input: one finalizing call given more than
+768 KiB of an LZFSE stream takes 768 KiB, produces nothing and returns an error, where the 27
+release decodes the stream. Without the finalize flag both releases decode it.
 
 ## 4. Swift overlay filters
 

@@ -282,8 +282,13 @@ final class BufferDecodingParityTests: XCTestCase {
     }
 
     /// The scratch sizes match the platform's for every 16-bit algorithm value and just past it.
+    /// KCompression reports the 27 release's sizes; on an earlier host the four ranges whose sizes
+    /// changed in 27 are left out, and every other value is still compared.
     func testScratchBufferSizesMatchPlatform() {
+        let hostReportsCurrentSizes = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
+        let changedIn27: [ClosedRange<UInt32>] = [0x200...0x209, 0x500...0x509, 0x8A1...0x8A1, 0xD00...0xDFF]
         for value in UInt32(0)...0x10000 {
+            if !hostReportsCurrentSizes && changedIn27.contains(where: { $0.contains(value) }) { continue }
             XCTAssertEqual(
                 KCompression.compression_encode_scratch_buffer_size(KCompression.compression_algorithm(rawValue: value)),
                 Compression.compression_encode_scratch_buffer_size(Compression.compression_algorithm(rawValue: value)),

@@ -146,6 +146,74 @@ final class LZ4StreamDecoder {
         }
     }
 
+    /// Copies exactly `count` bytes between regions that do not overlap. Nothing past the last
+    /// byte is written: the bytes after a short block stay as they were, and they are observable
+    /// once the block buffer becomes the history.
+    @inline(__always)
+    private static func copy(_ count: Int, from source: UnsafePointer<UInt8>, to destination: UnsafeMutablePointer<UInt8>) {
+        let from = UnsafeRawPointer(source)
+        let to = UnsafeMutableRawPointer(destination)
+        if count >= 16 {
+            // Whole 16-byte words, then one more ending on the last byte.
+            var offset = 0
+            while offset + 16 <= count {
+                to.storeBytes(of: from.loadUnaligned(fromByteOffset: offset, as: SIMD16<UInt8>.self), toByteOffset: offset, as: SIMD16<UInt8>.self)
+                offset += 16
+            }
+            let tail = from.loadUnaligned(fromByteOffset: count - 16, as: SIMD16<UInt8>.self)
+            to.storeBytes(of: tail, toByteOffset: count - 16, as: SIMD16<UInt8>.self)
+        } else if count >= 8 {
+            let head = from.loadUnaligned(as: UInt64.self)
+            let tail = from.loadUnaligned(fromByteOffset: count - 8, as: UInt64.self)
+            to.storeBytes(of: head, as: UInt64.self)
+            to.storeBytes(of: tail, toByteOffset: count - 8, as: UInt64.self)
+        } else if count >= 4 {
+            let head = from.loadUnaligned(as: UInt32.self)
+            let tail = from.loadUnaligned(fromByteOffset: count - 4, as: UInt32.self)
+            to.storeBytes(of: head, as: UInt32.self)
+            to.storeBytes(of: tail, toByteOffset: count - 4, as: UInt32.self)
+        } else {
+            for index in 0..<count { destination[index] = source[index] }
+        }
+    }
+
+    private static let wordSize = 16
+
+    /// Copies `count` bytes a whole word at a time, writing up to `wordSize - 1` bytes past them.
+    /// The source must be at least a word behind the destination, or outside it.
+    @inline(__always)
+    private static func copyWords(_ count: Int, from source: UnsafePointer<UInt8>, to destination: UnsafeMutablePointer<UInt8>) {
+        let from = UnsafeRawPointer(source)
+        let to = UnsafeMutableRawPointer(destination)
+        var offset = 0
+        repeat {
+            to.storeBytes(of: from.loadUnaligned(fromByteOffset: offset, as: SIMD16<UInt8>.self), toByteOffset: offset, as: SIMD16<UInt8>.self)
+            offset += wordSize
+        } while offset < count
+    }
+
+    /// Copies a match of `count` bytes forward, one byte after another in effect: a source less
+    /// than `count` bytes behind the destination repeats the bytes between them.
+    @inline(__always)
+    private static func copyMatch(_ count: Int, from source: UnsafePointer<UInt8>, to destination: UnsafeMutablePointer<UInt8>) {
+        let period = UnsafePointer(destination) - source
+        if period >= count {
+            copy(count, from: source, to: destination)
+        } else if period == 1 {
+            destination.update(repeating: source.pointee, count: count)
+        } else {
+            // The first period, then the copied part doubled until the match is complete; every
+            // piece starts a whole number of periods after the destination's start.
+            copy(period, from: source, to: destination)
+            var copied = period
+            while copied < count {
+                let piece = min(copied, count - copied)
+                copy(piece, from: destination, to: destination + copied)
+                copied += piece
+            }
+        }
+    }
+
     /// Decodes the staged block into the block buffer like the platform's `lz4_decode`, returning
     /// the bytes produced or nil on a malformed sequence. Matches may reach back into the history.
     private func decodeBlock() -> Int? {
@@ -154,7 +222,12 @@ final class LZ4StreamDecoder {
         var src = 0
         var dst = Self.blockLimit
         guard dst < destinationEnd && src < sourceEnd else { return 0 }
-        return window.withUnsafeMutableBufferPointer { window -> Int? in
+        // Whole-word copies may write up to one word less a byte past what they copy, so they are
+        // used only where that stays inside the staged block's buffer and the first 64 KiB of the
+        // block buffer.
+        let sourceSlackEnd = Self.blockLimit - Self.wordSize
+        let destinationSlackEnd = 2 * Self.blockLimit - Self.wordSize
+        let produced = window.withUnsafeMutableBufferPointer { window -> Int? in
             staging.withUnsafeBufferPointer { staging -> Int? in
                 let w = window.baseAddress!
                 let s = staging.baseAddress!
@@ -177,7 +250,11 @@ final class LZ4StreamDecoder {
                         (w + dst).update(from: s + src, count: destinationEnd - dst)
                         return destinationEnd - Self.blockLimit
                     }
-                    (w + dst).update(from: s + src, count: literals)
+                    if literals <= sourceSlackEnd - src, literals <= destinationSlackEnd - dst {
+                        Self.copyWords(literals, from: s + src, to: w + dst)
+                    } else {
+                        Self.copy(literals, from: s + src, to: w + dst)
+                    }
                     src += literals
                     dst += literals
                     if src >= sourceEnd { return dst - Self.blockLimit }
@@ -198,14 +275,31 @@ final class LZ4StreamDecoder {
                     }
                     let match = dst - offset
                     if destinationEnd - dst < matchLength {
-                        for i in 0..<(destinationEnd - dst) { w[dst + i] = w[match + i] }
+                        Self.copyMatch(destinationEnd - dst, from: w + match, to: w + dst)
                         return destinationEnd - Self.blockLimit
                     }
-                    for i in 0..<matchLength { w[dst + i] = w[match + i] }
+                    if offset >= Self.wordSize, matchLength <= destinationSlackEnd - dst {
+                        Self.copyWords(matchLength, from: w + match, to: w + dst)
+                    } else {
+                        Self.copyMatch(matchLength, from: w + match, to: w + dst)
+                    }
                     dst += matchLength
                     if src >= sourceEnd { return dst - Self.blockLimit }
                 }
             }
         }
+        guard let produced else { return nil }
+        // Whatever a whole-word copy wrote past the block's last byte is put back. When a block
+        // is decoded the history still equals the first 64 KiB of the block buffer (it was copied
+        // from there after the previous block), so the bytes are restored from the history.
+        let end = Self.blockLimit + produced
+        let spilled = min(Self.wordSize, 2 * Self.blockLimit - end)
+        if spilled > 0 {
+            window.withUnsafeMutableBufferPointer {
+                guard let base = $0.baseAddress else { return }
+                (base + end).update(from: base + (end - Self.blockLimit), count: spilled)
+            }
+        }
+        return produced
     }
 }

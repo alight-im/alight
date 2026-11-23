@@ -49,7 +49,11 @@ final class StreamSPIParityTests: XCTestCase {
     }
 
     func testScratchBufferSizesMatchApple() throws {
+        // A host before the 27 release reports other sizes for these algorithm ranges.
+        let hostReportsCurrentSizes = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
+        let changedIn27: [ClosedRange<UInt32>] = [0x200...0x209, 0x500...0x509, 0x8A1...0x8A1, 0xD00...0xDFF]
         for value in algorithmValues {
+            if !hostReportsCurrentSizes && changedIn27.contains(where: { $0.contains(value) }) { continue }
             let appleAlgorithm = Compression.compression_algorithm(rawValue: value)
             let kiosAlgorithm = KCompression.compression_algorithm(rawValue: value)
             XCTAssertEqual(

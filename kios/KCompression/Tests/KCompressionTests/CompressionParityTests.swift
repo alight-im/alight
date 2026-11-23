@@ -228,7 +228,12 @@ final class CompressionParityTests: XCTestCase {
 
             let kiosStreamEncoded = runKiosStream(source, operation: KCompression.COMPRESSION_STREAM_ENCODE, algorithm: KCompression.COMPRESSION_LZFSE)
             XCTAssertEqual(kiosStreamEncoded.lastStatus, KCompression.COMPRESSION_STATUS_END.rawValue)
-            let appleStreamDecoded = runAppleStream(kiosStreamEncoded.bytes, operation: Compression.COMPRESSION_STREAM_DECODE, algorithm: Compression.COMPRESSION_LZFSE)
+            // Before the 27 release a finalizing LZFSE decode call fails once its input buffer is full
+            // while the caller still holds input, so such a host is not told the input has ended.
+            let hostFinalizesWithInputLeft = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
+            let appleStreamDecoded = runAppleStream(
+                kiosStreamEncoded.bytes, operation: Compression.COMPRESSION_STREAM_DECODE, algorithm: Compression.COMPRESSION_LZFSE,
+                finalize: hostFinalizesWithInputLeft)
             XCTAssertEqual(appleStreamDecoded.lastStatus, Compression.COMPRESSION_STATUS_END.rawValue)
             assertBytesEqual(appleStreamDecoded.bytes, source, "Apple stream decode of Kios LZFSE, size \(size)")
         }
@@ -635,7 +640,7 @@ final class CompressionParityTests: XCTestCase {
 
     private func runAppleStream(
         _ input: [UInt8], operation: Compression.compression_stream_operation, capacity: Int = 16_384,
-        algorithm: Compression.compression_algorithm = Compression.COMPRESSION_ZLIB
+        algorithm: Compression.compression_algorithm = Compression.COMPRESSION_ZLIB, finalize: Bool = true
     ) -> (bytes: [UInt8], lastStatus: Int32) {
         withSource(input) { source in
             var initialOutput: UInt8 = 0
@@ -653,7 +658,8 @@ final class CompressionParityTests: XCTestCase {
                     status = buffer.withUnsafeMutableBufferPointer { destination in
                         stream.dst_ptr = destination.baseAddress!
                         stream.dst_size = destination.count
-                        let result = Compression.compression_stream_process(&stream, Int32(Compression.COMPRESSION_STREAM_FINALIZE.rawValue))
+                        let result = Compression.compression_stream_process(
+                            &stream, finalize ? Int32(Compression.COMPRESSION_STREAM_FINALIZE.rawValue) : 0)
                         output.append(contentsOf: destination.prefix(destination.count - stream.dst_size))
                         return result.rawValue
                     }
