@@ -201,6 +201,9 @@ kernel call context), and the entries other changes wrote in sections
 LT-028, VM-047) were read
 against their sources and stand, one sentence of the DV-099 entry
 corrected.
+At 4185 the entries the changes of 4132 and 4178 wrote in sections 22
+and 14 (GP-050, GP-051, MM-201) were read against their sources and
+stand as written.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
