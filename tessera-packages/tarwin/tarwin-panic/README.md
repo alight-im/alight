@@ -227,14 +227,21 @@ critical-service supervision and the recovery rules have run only on the host
 against models; the firmware error store in the hosted runs is a model of
 ERST, not a firmware's. On the hosted machine the kernel is the test's own
 composition, not the hosted kernel image, and the slot state is held by the
-test rather than by firmware storage. The panic entries have run on the host and in the probe;
-the linked kernel (`tessera/build/tarwin-kernel`) does not define
-`tarwin_panic_platform_*` yet, and a panic before the installation has run
-only on the host. `TarwinPanicFaults` has run on the host against frames
-the tests lay out and read back through the ports' own frame views; no
-port's trap entry has filled a frame for it, since the linked kernel halts
-on a kernel fault instead of calling it. None of the three ports has a
-reset through firmware for `tarwin_panic_platform_reset` to call. The probe does not check either watchdog's
+test rather than by firmware storage. The panic entries have run on the host, in the probe and in the linked
+kernel (`tessera/build/tarwin-kernel`), whose `Panic.swift` defines the
+`tarwin_panic_platform_*` symbols: its `boot-check.sh <arch> <dir> - panic`
+faults, panics, writes the record, resets through firmware and finds the
+record on the next boot, on emulated aarch64 and rv64 by its README (not
+rerun here); on x64 that path is
+built and linked but not reached under the emulator. That kernel runs one
+processor, so no stop of other CPUs has run in it; it composes no watchdog,
+lockup detector, firmware error store, kernel log, trace rings or dump
+target, so its record is in RAM only with the cause as its log tail (its
+README lists these). It raises a kernel fault as `.kernelFault` from its
+own dispatch and does not use `TarwinPanicFaults`, which has run on the
+host only, against frames the tests lay out and read back through the
+ports' own frame views.
+The probe does not check either watchdog's
 previous-boot indication (PN-027).
 
 ## Tests
