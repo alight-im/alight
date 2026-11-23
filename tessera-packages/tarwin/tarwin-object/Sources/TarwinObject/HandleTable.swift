@@ -556,6 +556,23 @@ public struct HandleTable: ~Copyable {
     return .allowed
   }
 
+  /// Kernel-authority move of one handle that the caller already resolved to
+  /// `object` (process creation moving the child's bootstrap channel; Tarwin
+  /// §11.2). The name must still be live, not borrowed, name that same
+  /// object and carry `need`; a name that was closed or reused since the
+  /// lookup is refused and the table is unchanged.
+  // Invariant: `object` is compared with the cell's address, never followed;
+  // the cell's header is kept alive by the handle the grant takes over.
+  @_semantics("tarwin.context.any")
+  public mutating func takeForKernel(
+    _ name: UInt64, object: UnsafePointer<ObjectHeader>, need: UInt64
+  ) -> ObjectGrant? {
+    guard let c = live(name), !cells[c].borrowed else { return nil }
+    let held = unsafe snapshot(c)
+    guard unsafe held.header == object, unsafe held.rights & need == need else { return nil }
+    return remove(c)
+  }
+
   /// Drain with the same exact closeable-handle reporting as closeDetailed.
   /// Process termination uses this path: kill-on-close is a property of the
   /// last capability disappearing, not of one particular close syscall.

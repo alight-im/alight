@@ -40,6 +40,15 @@ public struct ProcessSlot: ~Copyable {
 public struct ProcessStorage {
   public let threads: UnsafeMutableBufferPointer<ThreadSlot>
   public let cells: UnsafeMutableBufferPointer<HandleCell>
+
+  // Invariant: The buffers are the caller's pinned storage, held, not followed.
+  @_semantics("tarwin.context.any")
+  public init(
+    threads: UnsafeMutableBufferPointer<ThreadSlot>, cells: UnsafeMutableBufferPointer<HandleCell>
+  ) {
+    unsafe self.threads = threads
+    unsafe self.cells = cells
+  }
 }
 
 /// Finds a process's call state from its membership in the job tree.
@@ -100,6 +109,7 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
   private let liveProcesses = Atomic<Int>(0)
   // The address of the kernel's thread space once `bind` has stored it, else 0.
   private let threadSpace = Atomic<UInt>(0)
+  private let resourceDirectory = Atomic<UInt>(0)
 
   /// All storage is the caller's, pinned for the life of the space and
   /// reached only through it. `jobNodes` and `jobMembers` are the job tree's
@@ -182,6 +192,23 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
     // pinned for the life of the space.
     @_semantics("tarwin.context.any")
     get { unsafe UnsafeMutablePointer(bitPattern: threadSpace.load(ordering: .acquiring)) }
+  }
+
+  /// Give the space the kernel's resource registry (Tarwin §9.4), once, after
+  /// boot sealed it. Without it no handle proves the `Launch` resource and
+  /// `Process.create` is refused.
+  // Invariant: The caller's promise: `resources` is pinned, sealed and
+  // outlives the space. Its address is stored, not followed.
+  @_semantics("tarwin.context.any")
+  public func bind(resources: UnsafePointer<ResourceDirectory>) {
+    resourceDirectory.store(UInt(bitPattern: resources), ordering: .releasing)
+  }
+
+  var resources: UnsafePointer<ResourceDirectory>? {
+    // Invariant: The word is zero or the address `bind` was promised stays
+    // pinned for the life of the space.
+    @_semantics("tarwin.context.any")
+    get { unsafe UnsafePointer(bitPattern: resourceDirectory.load(ordering: .acquiring)) }
   }
 
   /// The root job's object (Tarwin §11.1). The kernel holds its reference.
@@ -439,9 +466,25 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
     cells: UnsafeMutableBufferPointer<HandleCell>, salt: UInt8, initialMap: UInt64? = nil,
     executableEntitlements: UInt64 = 0, machine: M
   ) -> UnsafeMutablePointer<ProcessCallState>? {
+    unsafe makeProcess(
+      in: job, threads: threads, cells: cells, salt: salt, initialMap: initialMap,
+      executableEntitlements: executableEntitlements, machine: machine
+    ).process
+  }
+
+  /// `createProcess`, also saying why there is no process: `exhausted` when
+  /// the kernel ran out of process slots or koids, otherwise the job refused.
+  // Invariant: As `createProcess`.
+  @_semantics("tarwin.context.any")
+  func makeProcess<M: CallMachine>(
+    in job: UnsafePointer<ObjectHeader>, threads: UnsafeMutableBufferPointer<ThreadSlot>,
+    cells: UnsafeMutableBufferPointer<HandleCell>, salt: UInt8, initialMap: UInt64?,
+    executableEntitlements: UInt64, machine: M
+  ) -> (process: UnsafeMutablePointer<ProcessCallState>?, exhausted: Bool) {
     guard let jobSlot = unsafe jobSlot(of: job), jobHeaders[jobSlot].retainIfLive() else {
-      return nil
+      return (nil, false)
     }
+    var exhausted = true
     let space = unsafe self.space
     // The process is given the address the object space was bound to.
     let tasks = unsafe space.pointee.tasks
@@ -453,6 +496,7 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
       {
         processHeaders.initialize(slot, to: header)
         treeLock.lock()
+        exhausted = false
         if let key = jobSlots[jobSlot].key,
           let execution = unsafe ProcessExecution(
             header: UnsafePointer(processHeaders.address(slot)), job: key, tree: tree,
@@ -476,7 +520,7 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
     if unsafe made == nil, jobHeaders[jobSlot].release() == .destroy {
       unsafe destroyObject(space, machine, jobHeader(jobSlot))
     }
-    return unsafe made
+    return unsafe (made, made == nil && exhausted)
   }
 
   /// Admit a created thread to `process` (Tarwin §11.3). The record is

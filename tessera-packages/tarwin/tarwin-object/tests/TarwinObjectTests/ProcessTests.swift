@@ -106,6 +106,54 @@ final class ProcessTests: XCTestCase {
       XCTAssertTrue(process.finishCleanup(tree: tree, notify: { _ in }))
     }
   }
+  /// A kernel move of one handle takes it only while the name still names
+  /// the object the kernel resolved, with the rights the move needs.
+  func testKernelTakeMovesOnlyTheResolvedHandle() {
+    fixture { process, tree, a, b in
+      let object = a.pointee.header
+      let other = b.pointee.header
+      process.withHandles(tree: tree) { table in
+        guard case .installed(let name) = table.install(object, rights: 0x300),
+          case .installed(let weak) = table.install(object, rights: 0x100)
+        else { return XCTFail() }
+        XCTAssertEqual(object.pointee.handleReferenceCount, 2)
+        // Another object, a name that is not live and a handle without the
+        // right are refused, and the table keeps what it had.
+        if let taken = table.takeForKernel(name, object: other, need: 0x200) {
+          XCTFail("moved")
+          taken.drop { _ in }
+        }
+        if let taken = table.takeForKernel(name ^ 1 << 40, object: object, need: 0x200) {
+          XCTFail("moved")
+          taken.drop { _ in }
+        }
+        if let taken = table.takeForKernel(weak, object: object, need: 0x200) {
+          XCTFail("moved")
+          taken.drop { _ in }
+        }
+        XCTAssertEqual(table.count, 2)
+        guard let grant = table.takeForKernel(name, object: object, need: 0x200) else {
+          return XCTFail()
+        }
+        XCTAssertEqual(grant.rights, 0x300)
+        XCTAssertEqual(table.count, 1)
+        // The handle travels with the grant: installing it elsewhere keeps
+        // the count, and the old name is dead.
+        XCTAssertEqual(object.pointee.handleReferenceCount, 2)
+        if let taken = table.takeForKernel(name, object: object, need: 0) {
+          XCTFail("moved")
+          taken.drop { _ in }
+        }
+        guard case .installed(let moved) = table.installMoved(grant) else { return XCTFail() }
+        XCTAssertNotEqual(moved, name)
+        XCTAssertEqual(object.pointee.handleReferenceCount, 2)
+        _ = table.close(moved) { _ in XCTFail() }
+        _ = table.close(weak) { _ in XCTFail() }
+        XCTAssertEqual(object.pointee.handleReferenceCount, 0)
+      }
+    }
+  }
+
   func testCurrentThreadHandleIsPermanentPerThread() {
     fixture { process, tree, a, b in
       XCTAssertEqual(process.join(a, qos: 0, realtimeEntitled: false, tree: tree), .added)

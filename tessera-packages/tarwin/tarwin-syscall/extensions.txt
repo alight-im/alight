@@ -43,3 +43,7 @@ DmaBuffer.create
 Interrupt.complete
 Fence.wait
 Fence.signal
+# §11.2: the Launcher's process creation, authorized by its Launch resource
+@0x10200
+Process.create
+Process.start

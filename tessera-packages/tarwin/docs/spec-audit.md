@@ -1145,18 +1145,30 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   kill on close, so `Job.create` and `Job.setPolicy` copy them from the
   parent (`JobControlCalls.swift:33`, `:88`) and every job has the root
   job's values. See open question 10.
-- §11.2: **Gap.** The kernel side of process creation is the wire decoder
-  `tarwin-syscall/providers/Sources/TarwinKernelCalls/ProcessLaunchCalls.swift`
-  and its `ProcessLaunchContext`, which only the hosted kernel implements
-  (see §10). Nothing under `tessera-packages/tarwin/` composes rule 1's
-  steps (address space, handle table, suspended main thread, identity and
-  entitlements, loading through §7.2, keys, tagging mode, `vscale`,
-  shadow-stack configuration, system-call range, bootstrap channel) for a
-  native process; the pieces exist apart: per-architecture first user state
-  (`tarwin-arch-*/Sources/*/InitialState.swift`), the loader's system-call
-  range (`tarwin-loader/Sources/TarwinLoader/SystemCallRange.swift:22`),
+- §11.2: the Launcher's operation is the private call `Process.create`
+  with `Process.start` (EX-146):
+  `tarwin-syscall/providers/Sources/TarwinObjectCalls/ProcessCreationCalls.swift`
+  decodes it and
+  `tarwin-syscall/providers/Sources/TarwinCallKernel/ProcessCreation.swift`
+  runs it on `KernelTaskContext` (EX-147): the `Launch` resource is proved
+  by identity, the process is made in the named job with its handle table,
+  the main thread is admitted and held, the identity and entitlements are
+  recorded, and the bootstrap channel becomes the child's one handle. Host
+  tests and benchmark: `ProcessCreationTests`, `ProcessCreationBenchmarks`.
+  `Process.launch` (the application's request,
+  `tarwin-syscall/providers/Sources/TarwinKernelCalls/ProcessLaunchCalls.swift`)
+  is the Launcher service's to answer.
+  **Gap.** Rule 1's memory and architecture steps (address space, loading
+  through §7.2, keys, tagging mode, `vscale`, shadow-stack configuration,
+  system-call range) are `ProcessLaunchMachine.prepareProcess`, which no
+  linked kernel implements yet; the pieces exist apart: per-architecture
+  first user state (`tarwin-arch-*/Sources/*/InitialState.swift`), the
+  loader's system-call range
+  (`tarwin-loader/Sources/TarwinLoader/SystemCallRange.swift:22`),
   pointer-authentication keys
   (`tarwin-security/random/Sources/TarwinProcessKeys/ArmProcessKeys.swift:7`).
+  No boot path binds a `ResourceDirectory` to the task space
+  (`KernelTaskSpace.bind(resources:)`), and no Launcher service calls it.
 - §11.3: guard of at least 64 KiB
   `tarwin-object/Sources/TarwinObject/ProcessExecution.swift:33`
   (`ThreadLaunch.minimumGuardBytes`), checked by
