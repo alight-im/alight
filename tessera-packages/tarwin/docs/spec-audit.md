@@ -1446,6 +1446,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   messages and 64 KiB a direction
   (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Calls.swift:150`). No
   kernel composition creates a channel (`ChannelCreateContext`, §10).
+- At 2593 (IP-057, landed at 2582): `tarwin-ipc/kernel` holds the native
+  kernel's channel objects, a fixed pool in storage its creator supplies
+  (`Sources/TarwinIPCKernel/KernelChannelSpace.swift`), joined to the
+  call context by `KernelChannelContext` (`KernelChannelContext.swift:34`).
+  The two gaps above stand as written: the pool's queue depth is still a
+  parameter of its creator (`KernelChannelSpace.swift:135`, any count up
+  to `ChannelQueue.maxMessages`), the context is generic over the page
+  transfers, and both are constructed only in the package's tests, there
+  with `ChannelWriteNoPageTransfers`
+  (`kernel/Tests/TarwinIPCKernelTests/ChannelSpaceTests.swift:16`).
+  Appendix A.4: IP-044 and `ringCursorCanAdvance` are unchanged since
+  TW-033 (see §37).
 
 ### §17 Time and timers — Mechanism
 
@@ -2833,6 +2845,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `TarwinPowerCallsTests`). Rechecked on every `Package.swift` at 2471: unchanged
   (`tarwin-mm/Package.swift:8`, `:10`; `tarwin-power/Package.swift:37` is
   in the test target).
+  Rechecked at 2593 on every `Package.swift` of the kernel packages,
+  the packages nested in them included (`tarwin-ipc/kernel`,
+  `tarwin-syscall/providers`, `channel-calls` and `first-entry`,
+  `tarwin-security/hosted` and `random`, `tarwin-loader/w0`,
+  `tarwin-probe/compiler`, `tarwin-trace/observe`, `export` and
+  `debug-image`): the gap is unchanged and still the only one
+  (`tarwin-mm/Package.swift:8` declares `tarwin-syscall` and
+  `tarwin-object`, `:10` uses both in the library target). Test-only
+  upward references: `tarwin-hv` to `tvmm` (`tarwin-hv/Package.swift:15`,
+  used at `:32`), `tarwin-power` to `tarwin-trace`
+  (`tarwin-power/Package.swift:18`, used only by `TarwinPowerCallsTests`),
+  `tarwin-update` to `trfs` and `tarboot` (`tarwin-update/Package.swift:9`,
+  `:10`, used at `:26`, `:27`). A nested package sits by TW-024 in the
+  layer of what it depends on, not of the folder that holds it:
+  `tarwin-syscall/channel-calls` depends on `tarwin-ipc`
+  (`Package.swift:10`) and `tarwin-security/random` on `tarwin-loader`
+  (`Package.swift:12`), both of layer 3, and `tarwin-trace/observe` on
+  layers 4 and 5.
 - Packages the table did not name, with what each depends on:
   `tarwin-panic` (kcore), `tarwin-update` (`tarwin-boot`; `trfs` only in
   its test target, `tarwin-update/Package.swift:20`), `tarwin-image`
