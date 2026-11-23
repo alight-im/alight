@@ -130,7 +130,7 @@ for sectors in [256, 16_384] {
   measure("delta validate \(sectors) sectors", units: sectors, unit: "sector") {
     stream.withUnsafeBytes { SystemDelta($0)!.sectorCount }
   }
-  let disk = BenchDisk(blocks: sectors + 64)
+  let disk = BenchDisk(blocks: 2 * sectors + 64)
   let blank = disk.bytes
   measure("delta install \(sectors) sectors", units: sectors, unit: "sector") {
     disk.bytes = blank
@@ -140,6 +140,39 @@ for sectors in [256, 16_384] {
       precondition(volumes.begin(slot: .b, extent: delta.extent) == .append)
       precondition(delta.forEachSector { volumes.write(sector: $0, $1) })
       precondition(volumes.seal() == head && volumes.publish())
+      return delta.sectorCount
+    }
+  }
+  // A train that supersedes one installed and not booted appends to the
+  // volume that train published: the same cost per sector, whatever the
+  // volume already holds.
+  let pending = disk.bytes
+  var following = stream
+  let followingHead: Digest256 = following.withUnsafeMutableBytes { output in
+    for i in stride(from: systemDeltaHeaderBytes, to: output.count, by: 67) { output[i] ^= 0xa5 }
+    let root = SHA256.hash(UnsafeRawBufferPointer(rebasing: output[(output.count - 4096)...]))
+    let sectorBytes = Array(output[systemDeltaHeaderBytes...])
+    var writer = SystemDeltaWriter(
+      output: output,
+      extent: SystemDeltaExtent(
+        baseRoot: head, baseTail: UInt64(sectors + 2), targetRoot: root,
+        targetHead: UInt64(2 * sectors + 1), targetTail: UInt64(2 * sectors + 2)))!
+    sectorBytes.withUnsafeBytes { body in
+      for i in 0..<sectors {
+        precondition(writer.append(.init(rebasing: body[(i * 4096)..<(i * 4096 + 4096)])))
+      }
+    }
+    precondition(writer.finish())
+    return root
+  }
+  measure("superseding delta install \(sectors) sectors", units: sectors, unit: "sector") {
+    disk.bytes = pending
+    var volumes = TrfsSlotVolumes(a: disk, b: disk, scratch: page)!
+    return following.withUnsafeBytes { raw -> UInt64 in
+      let delta = SystemDelta(raw)!
+      precondition(volumes.begin(slot: .b, extent: delta.extent) == .append)
+      precondition(delta.forEachSector { volumes.write(sector: $0, $1) })
+      precondition(volumes.seal() == followingHead && volumes.publish())
       return delta.sectorCount
     }
   }
