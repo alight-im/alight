@@ -80,4 +80,16 @@ final class EntitlementPolicyTests: XCTestCase {
     // A profile byte the wire does not define admits nothing.
     XCTAssertNil(admitted("[]", profile: 4, policy: "[]"))
   }
+
+  func testDriverClaimAdmitsOnlySystemAndDriverImages() {
+    let note = "[\"tessera.driver\"]"
+    for profile: UInt8 in [1, 2] {
+      XCTAssertEqual(
+        admitted(note, profile: profile, policy: note)?.contains(.driver), true, "\(profile)")
+    }
+    // A policy that authorizes it cannot give it to an application or the kernel image.
+    for profile: UInt8 in [0, 3] {
+      XCTAssertNil(admitted(note, profile: profile, policy: note), "\(profile)")
+    }
+  }
 }
