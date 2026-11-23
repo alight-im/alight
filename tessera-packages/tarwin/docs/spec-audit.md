@@ -3088,15 +3088,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `trfs/tests/TRFSTests/SwapFile.swift`.
 - Re-read caller by caller at 2557. The rules are present in `tarwin-block`
   and `trfs`; what joins them to threads and to memory is not:
-  - **Gap, §20.2 ("queued by the issuing thread's QoS"):** the queue orders
-    by the class carried in each command (`Queue.swift:113`, `:303`). A
-    TRFS volume's commands carry the class its block link was made with
-    (`trfs/Sources/TRFSBlock/BlockVolume.swift:27`, `:64`); `at(_:)`
-    (`:47`), which gives a link of another class, has no caller in any
-    source. Nothing reads a thread's class into a command, so all I/O of a
-    volume is one class and the bypass and throttle rules have nothing to
-    separate. (`ioRank`, the job control of §11.3, also stops short of
-    the queue: §11.)
+  - §20.2 ("queued by the issuing thread's QoS"), closed in the packages
+    (ST-058): `IoQos(threadQos:ioCeiling:)`
+    (`tarwin-block/Sources/TarwinBlock/Issuer.swift`) is the thread's
+    class under the job's `ioRank`; `TrfsBlockLink.issuer()` reports it
+    and `TrfsBlockIO` stamps it on each command
+    (`trfs/Sources/TRFSBlock/BlockVolume.swift`). `TrfsBlockChannel`
+    (`BlockChannel.swift`) keeps the commands of several threads
+    outstanding together, so the bypass, throttle and one-in-flight rules
+    order kernel I/O. Tests `trfs/tests/TRFSBlockTests/Submitters.swift`,
+    `tarwin-block/tests/TarwinBlockTests/Issuer.swift`. **Gap:** no
+    device owner implements `issuer()` from a running thread and its
+    job; the conformers are the test model, the guest check and the
+    profile.
   - **Gap, §20.3 ("Its pager supplies the pages of file memory
     objects"):** `TrfsFilePager` conforms to the memory manager's
     `FilePager` (`trfs/Sources/TRFS/FilePager.swift:43`) and is constructed

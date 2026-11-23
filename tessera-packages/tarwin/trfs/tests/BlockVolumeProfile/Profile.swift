@@ -14,6 +14,8 @@ import TarwinIPC
 @_extern(c, "profile_notify") func profileNotify(_: UInt32)
 @_extern(c, "profile_wait") func profileWait(_: UInt32) -> UInt32
 @_extern(c, "profile_fault") func profileFault(_: UInt32)
+@_extern(c, "profile_thread_qos") func profileThreadQos() -> UInt8
+@_extern(c, "profile_io_ceiling") func profileIoCeiling() -> UInt8
 
 struct ProfileLink: TrfsBlockLink, ~Copyable {
   var spare: TrfsBlockRings?
@@ -32,6 +34,9 @@ struct ProfileLink: TrfsBlockLink, ~Copyable {
     }
   }
   mutating func fault(queue: UInt32) { profileFault(queue) }
+  func issuer() -> IoQos? {
+    IoQos(threadQos: profileThreadQos(), ioCeiling: profileIoCeiling())
+  }
 }
 
 typealias ProfileIO = TrfsBlockIO<ProfileLink>
@@ -76,7 +81,7 @@ public func profileBlockVolume(
 public func profileBlockChannel(
   channelMemory: UnsafeMutableRawPointer, slots: UnsafeMutablePointer<BlockSlot>,
   ringWords: UnsafeRawPointer, wordCount: Int, listPhysical: UInt64,
-  list: UnsafeMutableRawPointer
+  list: UnsafeMutableRawPointer, submissions: UnsafeMutablePointer<TrfsBlockSubmission>
 ) -> Bool {
   let words = UnsafeBufferPointer(
     start: ringWords.assumingMemoryBound(to: Atomic<UInt32>.self), count: wordCount)
@@ -89,10 +94,11 @@ public func profileBlockChannel(
       slots: .init(start: slots, count: 4)),
     let requests = RingEndpoint(fresh: words, completion: false, producer: true),
     let completions = RingEndpoint(fresh: words, completion: true, producer: false),
-    let pin = SectorPin(physical: listPhysical, bytes: .init(start: list, count: 16)),
+    let pin = SectorPin(physical: listPhysical, bytes: .init(start: list, count: 64)),
     let channel = TrfsBlockChannel(
       scheduler: scheduler, rings: TrfsBlockRings(requests: requests, completions: completions),
-      link: ProfileLink(spare: nil), vectorList: pin)
+      link: ProfileLink(spare: nil), vectorList: pin,
+      submissions: .init(start: submissions, count: 4))
   else { return false }
   channelMemory.assumingMemoryBound(to: TrfsBlockChannel<ProfileLink>.self).initialize(to: channel)
   return true

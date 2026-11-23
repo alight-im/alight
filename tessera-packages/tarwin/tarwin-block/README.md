@@ -1,6 +1,6 @@
 # tarwin-block
 
-Block scheduling, QoS bypass, barriers, replay epochs and removal. Hardware queue transport and timing are not verified.
+Block scheduling, QoS bypass, barriers, replay epochs and removal. `IoQos(threadQos:ioCeiling:)` is the class a command is issued at: its thread's QoS under its job's I/O ceiling (section 20.2, decision ST-058). Hardware queue transport and timing are not verified.
 
 Run filtered package tests on the host. For an Embedded Swift object-only check of the real scheduler and completion-port binding without heap allocation, run `sh tests/BlockProfile/check.sh`. Host tests and cross-compiled objects do not demonstrate a booted Tarwin kernel.
 
