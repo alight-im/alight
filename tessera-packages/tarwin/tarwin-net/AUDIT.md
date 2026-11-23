@@ -339,7 +339,13 @@ option parse into `TcpWireSegment`), `TcpReset`, `TcpReceiveCoalescing`
 (train restated in place), `TcpFastOpen` (option and cookies; the caller
 passes the keys), `IpHeader` (the one IP header writer and the checksum
 folding its transports share), `UdpOutput`, `RawOutput`, `Icmp`,
-`IcmpGeneration`, `TcpSegmentation` (one software segment per call).
+`IcmpGeneration`, `TcpSegmentation` (one software segment per call),
+`WordMap` (the index every converted table shares: 64-bit key to value
+words in owner-supplied storage), `MultipathTokens`
+(`MultipathTokenCounts`), `AcceptQueue` (`AcceptList`: the entries and both
+indexes in one block of owner words), `LiaControl` (`LiaCoupling` over the
+owner's `LiaPath` storage), `UdpOffload` (one segment per call; the receive
+train accumulates in the caller's writer).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
