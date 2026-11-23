@@ -244,3 +244,24 @@ Every request touches one slot. `tests/TarwinPowerDevicesTests` measures a
 suspend and resume on planes of 64 and 4,096 devices and plane construction
 on 256 and 4,096. Run `SWIFTC=swiftc sh check-devices-profile.sh` for the
 non-allocating three-ISA object check.
+
+### Kernel log (§28.1)
+
+The nested package `log` (product `TarwinPowerLog`) puts the power and
+thermal paths on the kernel log; it depends on `tarwin-trace`, so it sits
+at layer 5 and `tarwin-power` stays at layer 4 (PW-071). Make a
+`PowerLogEvent` from the value the path already has (the `PowerStateEvent`
+of a state change, `SleepRefusal(admission)` for a sleep that was not
+admitted, `WakeLockEnd(state)` for a lock that expired or was revoked, the
+exit of a shutdown, a device nobody answered for, a refused actuator) and
+call `log.report(event, cpu:at:)`. The event carries its category (`power`
+or `thermal`) and its level; for an event the log list does not record,
+neither the clock nor the text is evaluated (PW-069). The thermal poll keeps
+one `ThermalLogState` and calls `log.report(evaluation, since:&state, …)`,
+which logs only when the thermal state in force or the completeness of its
+input changed (PW-070). In `log/`, run `swift test --filter TarwinPowerLogTests` (the
+tests read the entries back through the logger service's ring view, drive
+the sites from the real state machine and zone registry, and measure an
+entry on 64- and 65,536-record logs and a disabled one) and
+`SWIFTC=swiftc sh check-profile.sh` for the non-allocating three-ISA
+object check.
