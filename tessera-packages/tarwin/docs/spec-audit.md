@@ -5398,6 +5398,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-device/tests/TarwinDeviceTests/DriverRestart.swift`, so nothing
   joins the coordinator to the block queue's replay or the network
   queues, and the restart times (500 ms and 1 s) are unmeasured.
+  Since then `KernelDeviceRestarts` (DV-102) runs the coordinator in the
+  native kernel's device space and
+  `tarwin-device/restart-paths/Sources/TarwinDeviceRestartPaths/Hardware.swift`
+  (DV-104) joins it to `PortBlockQueue`, `InterfaceTxQueue` and
+  `InterfaceRxQueue`. Still open: no linked kernel composes them, and the
+  restart times are unmeasured on hardware.
 - At 2467: `drivers/ps2` drives the 8042 controller and translates PS/2
   keyboards and mice to HID (decisions PD-024, PD-025). It reaches the
   controller through `PS2PortBackend`
