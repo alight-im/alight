@@ -5341,9 +5341,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     either page size, and `kernelHeapGuardPagesAndFreedLargePayloadsFault`
     drives a `KernelHeap` with the host's page protection and takes the
     fault one byte before and after a payload and on a freed one.
-    **Gap that remains:** no architecture port or linked kernel supplies
-    the three functions (the linked kernel starts no heap, IM-017), so
-    the fault has been taken on a host only.
+    Since MM-219 `TarwinMMPorts` supplies the three functions on each
+    architecture (`tarwin-mm/ports/Sources/TarwinMMPorts/KernelLargeRange*.swift`):
+    the leaf's valid or present bit is flipped in place, aarch64
+    invalidates by broadcast inside `withdraw`, x64 and rv64 invalidate
+    locally and `settle` carries the pending extent to the other
+    processors. Probes `tarwin-mm/ports/tests/LargeRangeProbe/run.sh`
+    (aarch64), `LargeRangeProbeX64/run.sh` and `LargeRangeProbeRv64/run.sh`
+    run the allocator with the kernel's tables in force under QEMU and
+    take the translation or page fault on guard pages and freed
+    payloads, including pages the processor had just translated.
+    **Gap that remains:** the linked kernel starts no heap (IM-017), so
+    no composition passes these platforms, and no carrier that reaches
+    other processors exists; the probes run on one processor.
     `retain`, `release` and `weakLoad` (`KernelHeap.swift:296`, `:303`,
     `:318`) take the same one lock as allocation (`locked`, `:219`),
     so every reference-count change of a heap object on any CPU is
