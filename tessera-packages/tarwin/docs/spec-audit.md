@@ -5231,6 +5231,31 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     the timer tables still have no reader outside `tarwin-ipc` and the
     tests. No native sleep path exists.
   - Status stays Partial.
+- §17.1 at 5319 (TS-132; `AcpiReferenceTimerLookupTests`,
+  `EventTimerBlockTests`, `PlatformCalibrationTests` and the boot
+  calibration tests run here and passed, the kernel profile of
+  `tarwin-time` holds on the three targets, and
+  `tarwin-time/tests/X64ReferenceTimerProbe/run.sh` passed under
+  QEMU 6.2 with KVM on q35, with and without the event timer). The
+  second reference "where available" no longer needs a port to find
+  it: `findAcpiReferenceTimers` reads the power-management timer and
+  the event timer out of firmware's ACPI tables, and
+  `calibrateCounter(report:acpiRootPointer:memory:policy:bus:)`
+  (`tarwin-time/Sources/TarwinTime/PlatformReferenceTimers.swift`)
+  calibrates against the event timer, else the power-management timer,
+  from the boot information block's root pointer and a bus of port and
+  register reads. The probe measures the time-stamp counter against
+  both timers of a real machine model, finds the two measurements
+  agree, and sees a frequency one percent off refused. Comparisons
+  whose reads trap to a hypervisor are stretched (`maximumNS`).
+  **Gap that remains:** composition only. `archCounterFrequency` of
+  `tessera/build/tarwin-kernel` (`ArchX64.swift`) still does not call
+  it; it needs a `FirmwareTableMemory` over the direct map, a
+  `PlatformTimerBus` over port reads and `mapDeviceRegisters`, and
+  `x64CounterFrequencyReport` for the CPUID leaves. The probe's host
+  stated no time-stamp counter frequency (no CPUID leaf 15H, no
+  hypervisor timing leaf, no `tsc_freq_khz`), so the measurement was
+  checked against the second timer and not against a host statement.
 
 ### §18 Interrupts, exceptions and traps — Partial
 
