@@ -7031,6 +7031,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   not `KernelTimerSpace`; the hosted kernel
   (`tessera/build/tarwin-hosted`) still constructs neither the
   timekeeper nor this platform, and the native kernel has no sleep path.
+- At 5245 (PW-089, PW-090; `MachineFormTests` run here, 8 tests passed)
+  the two facts §26.1 and §26.4 rule 3 hang on the kind of machine have
+  a source. `MachineForm` (`tarwin-power/Sources/TarwinPower/MachineForm.swift`)
+  is read by `deviceTreeMachineForm` from the root's `chassis-type` and
+  by `fixedAcpiMachineForm` from the FADT's preferred profile
+  (`tarwin-power/Sources/TarwinPowerFirmware/MachineForm.swift`);
+  `SystemSleep.init(…form:)` offers connected standby on mobile forms and
+  `ThermalZones.evaluate(now:form:)` applies skin zones on handheld ones.
+  This answers "nothing derives it from the machine" and "nothing takes
+  it from the machine's description" above for the decoders.
+  **Gaps that remain:** no kernel composition calls either reader (the
+  native kernel builds no `SystemSleep` or `ThermalZones`), the QEMU
+  device trees carry no `chassis-type`, and no reference device's
+  description has been read.
 - Gap: no suspend or wake on a reference device. No board implements
   `SuspendPlatform`, so memory self-refresh, device power states, drain and
   wake by network pattern have not run on hardware; the emulated machines

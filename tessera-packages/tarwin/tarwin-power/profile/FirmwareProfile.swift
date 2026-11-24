@@ -57,5 +57,7 @@ public func firmwareProfile(
         into: UnsafeMutableBufferPointer(start: schedulerStates, count: energyCount)) ?? 0
     if cpuPoints[0].firmwareCapacity != nil { total += 1 }
   }
+  if case .success(let form) = deviceTreeMachineForm(tree), form.isHandheld { total += 1 }
+  if case .success(let form) = fixedAcpiMachineForm(tree), form.isMobile { total += 1 }
   return total
 }
