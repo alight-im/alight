@@ -19,6 +19,12 @@
 //    pending, reaches only the hart named, and the stopped hart is the
 //    firmware's again and takes nothing afterwards.
 //
+// Each hart's block at tp is an `RvPerCPUSection` block (Tarwin section
+// 8.4): the entry assembly's control words, then two variables the probe
+// declares through the section. Every trap checks, through the running
+// hart's base, that the block is its own and counts the interrupts it
+// claims there; hart 0 reads both harts' counts at the end.
+//
 // A nonzero result of `probe_main`, or the argument of `probe_fail`, is a
 // failure number, printed by Boot.S as two letters ('a' is 0): the high and
 // low four bits of the number.
@@ -120,13 +126,44 @@ func pendingKernelIPIs() -> UInt64 {
 
 func bit(_ ipi: RvKernelIPI) -> UInt64 { 1 << UInt64(ipi.identity) }
 
-/// A hart's control block, made by hart 0 for both: hart 1 is entered with
-/// tp already naming its own.
+/// The probe's per-CPU section (Tarwin section 8.4): the entry assembly's
+/// control words, then two variables the probe declares through the
+/// section. The same value on both harts, since the declarations are made
+/// in the same order.
+struct ProbePerCPU {
+  var section: RvPerCPUSection
+  /// The hart number plus one, written when the hart's block is made.
+  let owner: PerCPUVariableOffset<UInt64>
+  /// Interrupts this hart claimed from its interrupt file.
+  let interruptsTaken: PerCPUVariableOffset<UInt64>
+}
+func probePerCPU() -> ProbePerCPU {
+  guard var section = RvPerCPUSection(), let owner = section.declare(UInt64.self),
+    let interruptsTaken = section.declare(UInt64.self),
+    // Boot.S reserves 128 bytes for each hart's block.
+    let stride = section.blockStride, stride <= 128
+  else { fail(0x04) }
+  return ProbePerCPU(section: section, owner: owner, interruptsTaken: interruptsTaken)
+}
+
+/// A hart's block, made by hart 0 for both: hart 1 is entered with tp
+/// already naming its own.
+// Invariant: Boot.S reserves and zeroes room for two blocks at
+// `probe_percpu`; hart 0 writes both before hart 1 starts and before either
+// installs a trap vector.
 func makeControlBlock(_ hart: UInt64) -> Bool {
-  let words = unsafe UnsafeMutableBufferPointer<UInt64>(
-    start: UnsafeMutablePointer<UInt64>(bitPattern: UInt(perCPUAddress(hart))), count: 16)
-  return unsafe initializeRv64PerCPUControlBlock(
-    words, exceptionStackTop: exceptionStackTop(hart), kernelSSP: shadowStackPointer(2 + hart))
+  let perCPU = probePerCPU()
+  let block = perCPUAddress(hart)
+  guard
+    unsafe perCPU.section.initializeBlock(
+      base: block,
+      control: RvPerCPUControl(
+        exceptionStackTop: exceptionStackTop(hart), kernelSSP: shadowStackPointer(2 + hart),
+        speculation: .unidentified)),
+    let owner = unsafe perCPU.owner.slot(inBlockBase: block, section: perCPU.section.layout)
+  else { return false }
+  unsafe owner.pointee = hart + 1
+  return true
 }
 
 /// What every hart does for itself. Returns zero, or the step that failed.
@@ -154,9 +191,17 @@ func dispatch(_ frame: UInt64) {
     reportUnexpected(cause, load(frame, Rv64TrapLayout.sepc))
     while true {}
   }
+  // Invariant: this runs with interrupts off on the hart whose block tp
+  // names, so both pointers are this hart's instances.
+  let perCPU = probePerCPU()
+  guard let owner = unsafe rvPerCPUVariable(perCPU.owner, in: perCPU.section),
+    let taken = unsafe rvPerCPUVariable(perCPU.interruptsTaken, in: perCPU.section),
+    unsafe owner.pointee == hart + 1
+  else { fail(0x28) }
   var claimed = 0
   while let identity = rvClaimExternalInterrupt() {
     claimed += 1
+    unsafe taken.pointee &+= 1
     guard let ipi = RvKernelIPI(acknowledged: identity) else { fail(0x21) }
     switch ipi {
     case .reschedule:
@@ -364,5 +409,27 @@ func main() -> UInt64 {
   guard read(.stopsOnBoot) == 0, read(.reschedulesOnBoot) == 1,
     read(.reschedulesOnSecondary) == 2, read(.holding) == 1, rvHartIsStopped(1)
   else { return 0x90 }
+
+  // 6. Each hart counted the interrupts it claimed in its own block: the
+  // boot hart the one reschedule, hart 1 its two reschedules, the two
+  // remote-call interrupts and the stop. Hart 1 is stopped, so its block is
+  // read at rest.
+  // Invariant: both blocks were made above; hart 1 no longer runs and this
+  // hart masks interrupts around the reads.
+  let perCPU = probePerCPU()
+  let layout = perCPU.section.layout
+  let token = rv64MaskInterrupts()
+  defer { rv64RestoreInterrupts(token) }
+  guard let ownTaken = unsafe rvPerCPUVariable(perCPU.interruptsTaken, in: perCPU.section),
+    let bootTaken = unsafe perCPU.interruptsTaken.slot(
+      inBlockBase: perCPUAddress(0), section: layout),
+    let secondaryTaken = unsafe perCPU.interruptsTaken.slot(
+      inBlockBase: perCPUAddress(1), section: layout),
+    unsafe ownTaken == bootTaken, unsafe bootTaken != secondaryTaken
+  else { return 0x91 }
+  guard unsafe bootTaken.pointee == read(.reschedulesOnBoot) + read(.stopsOnBoot),
+    unsafe bootTaken.pointee == 1
+  else { return 0x92 }
+  guard unsafe secondaryTaken.pointee == read(.reschedulesOnSecondary) + 2 + 1 else { return 0x93 }
   return 0
 }

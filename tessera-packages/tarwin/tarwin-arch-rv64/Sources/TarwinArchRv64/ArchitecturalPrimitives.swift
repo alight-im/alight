@@ -142,6 +142,10 @@
     return readThreadPointer() == address
   }
 
+  /// This hart's per-CPU base: `tp` while the hart runs kernel code.
+  @_semantics("tarwin.context.any")
+  public func rv64PerCPUBase() -> UInt64 { readThreadPointer() }
+
   // Invariant: The caller of these `@unsafe` functions vouches that tp holds
   // this hart's installed control block, at least
   // `Rv64PerCPULayout.minimumSize` bytes of pinned private kernel memory, and
