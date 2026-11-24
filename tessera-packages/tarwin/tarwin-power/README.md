@@ -76,6 +76,25 @@ measurements. Run
 `SWIFTC=swiftc sh check-energy-profile.sh` for the nonallocating three-ISA
 object check.
 
+A kernel with more than one CPU does not send its switches through that
+serialized book. It makes an `EnergyRunBook` over pinned, cache-line aligned
+memory and a ledger with `EnergyLedger(id:accounts:runs:counters:)`. Each CPU
+then accounts its own runs: `switchCPU` at dispatch and idle,
+`frequencyChanged` when its performance request is written, `settle` on its
+scheduler tick. A switch touches the CPU's own slot and the cells of the two
+processes involved, with atomic additions and no lock. The ledger takes what
+the cells hold when an account is sampled or closed, so a sample holds
+everything up to each CPU's last boundary, and a closed process's summary is
+exact. An account cannot close while a CPU runs for it, and a token of a
+closed account charges nothing. Driver reports still go through the ledger.
+
+`EnergyAccountingMachine` joins this to the scheduler: wrapped around a CPU's
+`SchedulerMachine`, it ends the run in `endCPUAccounting` and begins the next
+in `beginCPUAccounting`, for the process of the charging thread. The
+composition supplies an `EnergyDispatchBinding` (Monotonic time, the thread's
+account, the CPU's frequency), calls `settleEnergy()` from the tick and
+`frequencyChanged()` after `ClusterFrequencyActuator.applyPending`.
+
 ### CPU energy model from firmware (§26.5, §12.7)
 
 On a devicetree machine `deviceTreeOperatingPoints` (product
