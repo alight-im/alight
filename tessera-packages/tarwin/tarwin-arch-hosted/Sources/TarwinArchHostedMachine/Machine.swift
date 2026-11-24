@@ -374,7 +374,12 @@ public final class HostedMachine: @unchecked Sendable {
     cpus = (0..<cpuCount).map { HostedCPU(index: $0, vectors: vectors, clock: shared) }
     // The real-time clock counts against this machine's counter from here.
     let hostCounter = !manual
-    domain.withState { $0.anchorRealTime(at: shared.now(), hostCounter: hostCounter) }
+    domain.withState {
+      $0.anchorRealTime(at: shared.now(), hostCounter: hostCounter)
+      // The firmware error store's operations take this machine's time.
+      $0.machineClock = shared
+      $0.errorStoreSlot?.attach(clock: shared)
+    }
     // A watchdog that counted through a soft reboot still counts.
     if let carried = domain.takeCarriedWatchdog() {
       watchdog.hardware = carried.hardware
