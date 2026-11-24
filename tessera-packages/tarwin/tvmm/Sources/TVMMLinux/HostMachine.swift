@@ -12,7 +12,8 @@ import TarwinBoot
 // runs it.
 //
 // The machine: RAM from zero, a virtio console in slot 1, virtio disks
-// from slot 2, the ECAM segment and the PCI memory window below 4 GiB, the
+// from slot 2, a virtio network device on tvmm's NAT in slot 31 when the
+// guest has a network, the ECAM segment and the PCI memory window below 4 GiB, the
 // in-kernel local APIC, and ACPI power control. Nothing else exists: no
 // legacy platform devices, no interrupt lines.
 
@@ -22,6 +23,8 @@ public struct HostMachineConfiguration {
   public var cpus = 1
   /// Disk image paths, in attach order.
   public var disks: [String] = []
+  /// The guest's network attachment (nil: no network device).
+  public var network: HostMachineNetwork?
   /// Where the guest's console writes, and where it reads (nil: no input).
   public var consoleOutput: Int32 = 1
   public var consoleInput: Int32?
@@ -33,6 +36,24 @@ public struct HostMachineConfiguration {
   public var restore: HostMachineRestore?
 
   public init(memoryBytes: UInt64) { self.memoryBytes = memoryBytes }
+}
+
+/// A virtio-net device whose link is a NAT in this process (§24.3,
+/// VM-048): the guest reaches what the host reaches, from the host's
+/// address, and nothing reaches the guest that it did not ask for.
+public struct HostMachineNetwork: Sendable {
+  /// The guest's station address: six bytes, not a group address.
+  public var mac: [UInt8]
+  public var nat = TvmmNatConfiguration()
+
+  public init(mac: [UInt8]) { self.mac = mac }
+
+  /// A locally administered station address for the instance of this name.
+  public static func mac(instance: String) -> [UInt8] {
+    var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+    for byte in instance.utf8 { hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3 }
+    return [0x52, 0x54] + (0..<4).map { UInt8(truncatingIfNeeded: hash >> ($0 * 8 + 16)) }
+  }
 }
 
 /// A committed snapshot in a snapshot directory. The volume is used by
@@ -132,6 +153,8 @@ enum HostMachine {
   static var ecam: GuestAperture { .init(base: 0xe000_0000, length: 1 << 20) }
   static var pciMemory: GuestAperture { .init(base: 0xe010_0000, length: 0x0ff0_0000) }
   static let queueSize: UInt16 = 256
+  /// Disks take slots 2…30; the network device has the last.
+  static let networkSlot = 31
 
   /// Build the machine, have `install` put the boot image in its memory,
   /// and run it on the calling thread until the machine ends.
@@ -221,12 +244,34 @@ enum HostMachine {
       disks.append(disk)
     }
 
+    // One queue pair: Linux takes more only with a control queue to say
+    // how many it uses, which the model does not have yet.
+    var link: NatLink?
+    defer { link?.stop() }
+    if let network = configuration.network {
+      guard
+        let made = NatLink(
+          configuration: network.nat, memory: ram, lane: lane,
+          deliver: deliver(slot: networkSlot)),
+        let device = VirtioNet(
+          queueSize: queueSize, vectors: 3,
+          profile: VirtioNetProfile(
+            mac: network.mac, mtu: UInt64(network.nat.mtu), pairs: 1, checksum: true, tso4: true,
+            tso6: false),
+          host: made)
+      else { return .failure(.network) }
+      link = made
+      made.device = device
+      guard bridge.install(device.function, slot: networkSlot) else { return .failure(.host) }
+    }
+
     // What a snapshot holds of this machine: its RAM, every vCPU and the
     // function in each occupied slot.
     var functions: [(slot: Int, function: VirtioPCIFunction)] = [(1, consoleDevice.function)]
     for (index, disk) in disks.enumerated() {
       if let device = disk.device { functions.append((2 + index, device.function)) }
     }
+    if let device = link?.device { functions.append((networkSlot, device.function)) }
     // A disk the guest can write is captured with it; one it can only read
     // is the same under every snapshot.
     var captured: UInt64 = 0

@@ -1,0 +1,7 @@
+#!/bin/busybox sh
+# udhcpc's event script in the network test: take the lease and say what
+# it held.
+[ "$1" = bound ] || exit 0
+/bin/busybox ip addr add "$ip/$mask" dev "$interface"
+/bin/busybox ip route add default via "$router"
+echo "$ip:$router:$dns:$mask" > /tmp/lease

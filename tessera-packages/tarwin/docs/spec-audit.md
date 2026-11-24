@@ -5362,6 +5362,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-image-stage`. The cause is not found; the `memory` stage is
   unobserved on tvmm. tvmm verifies neither the image signature nor the
   boot set on this path.
+- §24.3 virtio-net, "NAT by default", narrowed (VM-048): the machine has
+  a virtio-net device in slot 31 (`HostMachine.swift`, `networkSlot`)
+  whose link is tvmm's own NAT (`TVMM/Nat.swift`, `NatStream.swift`;
+  host sockets and their poller in `TVMMLinux/NatLink.swift`), and
+  `tvmm run` gives every guest one unless `--net none`
+  (`TVMMLinux/Run.swift`). A Linux guest takes its lease, pings its
+  router, moves eight megabytes each way over TCP, exchanges datagrams
+  and is refused where nothing listens
+  (`linuxGuestReachesTheHostThroughTheNat`), and keeps the device across
+  a snapshot (`linuxGuestKeepsItsNetworkDeviceAcrossASnapshot`); the
+  engine's rules are in `tests/TVMMTests/Nat.swift`. **Gaps that
+  stand:** "multi-queue" is not reachable by a Linux guest (the model
+  has no control queue, so the machine gives one pair); no offload
+  toward the guest (no `GUEST_CSUM`/`GUEST_TSO`, no mergeable buffers),
+  so the guest receives one MTU-sized frame per buffer; no IPv6 on the
+  NAT; "bridged with the Hypervisor resource" has no attachment
+  (`--net tap` is refused on the KVM backend) and `NetPolicy`
+  (`Network.swift:3`) is still read by nothing; a Tessera guest has no
+  driver to use the device with.
 - Read at 2456, §24.2 and §24.3 by element: ballooning and free-page
   reporting `tvmm/Sources/TVMM/Balloon.swift:23`, `:71`; topology
   `CpuTopology.swift`; PCIe bridge and MSI-X `PCIBridge.swift`, `MSIX.swift`;
@@ -5400,8 +5419,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`TVMMLinux/Run.swift`) reaches it. Linux guests under load are
   restored from full and incremental snapshots
   (`tests/TVMMTests/LinuxSnapshot.swift`). **Gaps that stand:** only the
-  console and block models give a record, so a machine with any other
-  device cannot be snapshotted; aarch64 and rv64 vCPUs give none (no
+  console, block and network models give a record, so a machine with any
+  other device cannot be snapshotted; aarch64 and rv64 vCPUs give none (no
   register set carries their system state, see the section 23 gaps);
   the volume is a host
   directory, not TRFS; nothing uses the records for live migration yet,
@@ -5448,10 +5467,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     control. "Nothing else exists" (`:16`).
   - **Gaps, §24.3.** The device models of every other row are
     constructed by no source outside their own files and the tests:
-    `VirtioNet` (`NetworkPCI.swift`; `Run.swift:17` prints "the KVM
-    backend has no network device yet" and runs the guest without one, so
-    neither NAT nor a bridged attachment exists and `NetPolicy`,
-    `Network.swift:3`, is read by nothing), `VirtioRNG`, `VirtioVsock`,
+    `VirtioRNG`, `VirtioVsock`,
     `VirtioInput`, `VirtioSound`, `VirtioFS` with its DAX windows,
     `VirtioIOMMU`, `VirtioBalloon`, `VirtioGPU` (`GpuPCI.swift`, with
     `DisplayController`; no `tessera.tvgpu` device and no Venus context
