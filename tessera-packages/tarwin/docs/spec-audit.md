@@ -524,8 +524,9 @@ address spaces (rule 3) are joined to the device's PASIDs and the memory
 manager's bindings (GP-056) and constructed by tests alone; no source of
 Ember makes a shared event a `Fence`. Standing: two native contexts for
 `MmioRange.grantDoorbell`, no call that creates a fence or describes
-device-local memory (open question 17), `gpu.doorbell-revocation` on
-aarch64 and rv64, not x64 (GP-057). The specification gained TW-048 (§22.3: the mapping is
+device-local memory (open question 17), `gpu.doorbell-revocation` ran on
+aarch64 and rv64, not x64 (GP-057; x64 since GP-058, on an emulated
+processor with SVM and nested paging). The specification gained TW-048 (§22.3: the mapping is
 never executable, and the grant is refused where write-only cannot be
 enforced). The change of 6044 (IM-032 extended to rv64) was folded into
 section 8. The entries the changes of 5969 (TS-132) and 6016 (AC-041)
@@ -9365,21 +9366,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   on slot revocation, donation, and destruction with the last handle. The
   waiters there are processors parked in the call, not threads of a
   kernel scheduler.
-  `gpu.doorbell-revocation` runs on the aarch64 and rv64 machines
+  `gpu.doorbell-revocation` runs on the aarch64, rv64 and x64 machines
   (`conformance/guest/Sources/GuestCases/GpuDoorbell.swift`, GP-046,
-  GP-057): the image hosts a kernel (EL1, VS-mode) and a client (EL0,
-  VU-mode) under a second-stage translation (`ArmStageTwo`, Sv48x4
-  `GuestRadixTables`) that leaves the doorbell page unbacked, and hands
-  each access to `TvGpuDoorbellPage`. The rv64 machine of that plan has the
-  hypervisor extension turned on (`conformance/check-gpu-guest.sh`). The
-  client's leaf is the one `armUserPageCached` or `rvUserPageCached`
-  makes, the grant goes through `DoorbellEnforcement`,
+  GP-057, GP-058): the image hosts a kernel (EL1, VS-mode, CPL 0 of an SVM
+  guest) and a client (EL0, VU-mode, CPL 3) under a second-stage
+  translation (`ArmStageTwo`, Sv48x4 or nested-paging `GuestRadixTables`)
+  that leaves the doorbell page unbacked, and hands each access to
+  `TvGpuDoorbellPage`. The rv64 machine of that plan has the hypervisor
+  extension turned on and the x64 machine is an emulated processor with
+  SVM and nested paging (`conformance/check-gpu-guest.sh`). The client's
+  leaf is the one `armUserPageCached`, `rvUserPageCached` or
+  `x64UserPageCached` makes, the grant goes through `DoorbellEnforcement`,
   `grantDoorbell` and `DoorbellMappings`, and the kernel's own exception
-  registers show stores completing, loads and fetches faulting, and a
+  state shows stores completing, loads and fetches faulting, and a
   fault of the client's own translation with nothing reaching the device
-  after `DoorbellMappings.revoke`. Gap: no x64 case; the plain q35 machine
-  gives the image nothing beneath it to trap the page unless the host's
-  processor does.
+  after `DoorbellMappings.revoke`. Gap: the x64 evidence is QEMU's
+  emulation of SVM; no Intel VMX machine and no hardware run.
 - §22.3 attributes: `tarwin-gpu/Sources/TarwinGPU/Doorbell.swift`
   (`DoorbellEnforcement`, GP-044). No supported instruction set can make a
   native process's page store-only, so ordinary device memory is refused as

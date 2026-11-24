@@ -173,7 +173,8 @@ for arch in "$@"; do
             target=x86_64-unknown-none-elf
             archflags="-Xcc -mno-red-zone"
             asmflags=""
-            archmodules="" ;;
+            # As on aarch64, for the doorbell case's kernel and client.
+            archmodules="tarwin-arch-x64/Sources/TarwinArchX64" ;;
         rv64)
             target=riscv64-none-none-eabi
             archflags="-Xcc -mcmodel=medany"

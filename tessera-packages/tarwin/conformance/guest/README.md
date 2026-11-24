@@ -77,30 +77,33 @@ and compositor path run on a second processor, and every composed pixel is
 compared.
 
 `gpu.doorbell-revocation` has three parties at three privilege levels and
-exists on aarch64 and rv64 (decisions GP-046, GP-057). The image is the
+exists on all three architectures (decisions GP-046, GP-057, GP-058). The image is the
 hosting machine: its second-stage translation maps the world's few pages and
 leaves the doorbell page unbacked, and every fault of that translation on the
 page is decoded and given to the paravirtual GPU's doorbell model, which
 completes the store or has the machine deliver a fault to the world's kernel.
 The kernel owns the client's page tables, built with the architecture port's
-leaf encodings (the build links `TarwinArchAarch64` or `TarwinArchRv64`), and
+leaf encodings (the build links `TarwinArchAarch64`, `TarwinArchRv64` or
+`TarwinArchX64`), and
 grants and revokes the page through `DoorbellEnforcement`, `grantDoorbell` and
 the device registry's `DoorbellMappings`. The client stores to, loads from
 and jumps to the page; what the kernel saw is read from the kernel's trap
 registers.
 
-| | aarch64 | rv64 |
-|---|---|---|
-| hosting machine | EL2, `ArmStageTwo` | HS-mode, Sv48x4 `GuestRadixTables` |
-| kernel, client | EL1, EL0 | VS-mode, VU-mode |
-| access decoded from | the syndrome (`ArmMMIOAccess`) | the instruction, read from the client's code page |
-| the device's refusal | synchronous external abort | access fault |
-| the client's own translation refusing | translation or permission fault | page fault |
+| | aarch64 | rv64 | x64 |
+|---|---|---|---|
+| hosting machine | EL2, `ArmStageTwo` | HS-mode, Sv48x4 `GuestRadixTables` | SVM host, nested-paging `GuestRadixTables` |
+| kernel, client | EL1, EL0 | VS-mode, VU-mode | CPL 0, CPL 3 of the guest |
+| access decoded from | the syndrome (`ArmMMIOAccess`) | the instruction, read from the client's code page | the exit's direction and the instruction, read from the client's code page |
+| the device's refusal | synchronous external abort | access fault | general-protection exception, error code zero |
+| the client's own translation refusing | translation or permission fault | page fault | page fault |
 
-`boot/aarch64.S` and `boot/rv64.S` hold the world switch, the kernel's vector
-page and the client's routines. The rv64 hart needs the hypervisor extension:
-the case fails where it is missing, and `check-gpu-guest.sh` turns it on for
-this key (`TARWIN_QEMU_HARDWARE="-cpu rv64,h=true"`, `x-h` before QEMU 7.0).
+`boot/aarch64.S`, `boot/rv64.S` and `boot/x64.S` hold the world switch, the
+kernel's vector page and the client's routines. The rv64 hart needs the
+hypervisor extension and the x64 processor SVM with nested paging: the case
+fails where they are missing, and `check-gpu-guest.sh` turns them on for
+this key (`TARWIN_QEMU_HARDWARE="-cpu rv64,h=true"`, `x-h` before QEMU 7.0;
+on x64 the TCG accelerator with `-cpu max,vendor=AuthenticAMD,svm=on,npt=on`).
 Set `TARWIN_GUEST_ARCHS` to run a plan on some machines only.
 
 `limits.mappings` measures the §32 mappings per process on `TarwinMM`'s
