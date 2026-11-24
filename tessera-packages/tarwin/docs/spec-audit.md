@@ -4269,6 +4269,36 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   writer of section 25.2.1" as MM-202 intends. What the entries above say of §13.2
   to §13.5 on the hosted machine's tables is unchanged.
 
+- Folded with MM-212 to MM-214 (hosted tests and the aarch64 probe run).
+  `DirectMapTableMemory`
+  (`tarwin-mm/Sources/TarwinMM/DirectMapTableMemory.swift`) is a
+  `TranslationTableMemory` outside the tests: table frames from a
+  `TableFrameSource` (a buddy `PageArena` is one), loads and stores at
+  the frame's direct-map address through a `TableEntryWriter`, and
+  invalidation through a `TranslationInvalidator`, of which
+  `tarwin-mm/ports/Sources/TarwinMMPorts/UserInvalidation{Aarch64,X64,Rv64}.swift`
+  hold one per architecture. `tarwin-mm/ports/tests/UserTranslationsProbe/run.sh`
+  boots an aarch64 image under QEMU at EL2 with translation on and runs
+  a two-instruction program at EL0 in an address space made of
+  `MemoryObjectSpace`, `UserAddressSpace`, `UserTranslations` over
+  `Aarch64TranslationFormat` and this table memory: instruction and data
+  aborts from EL0 are decoded by `armMemoryFault`, answered by
+  `handlePageFault` and published; 128 touched pages merge into one
+  2 MiB translation and split again when one page loses write; a
+  removed page, a read-only page, a data page that is executed, an
+  unmapped address, an unmapped mapping and a copy-on-write clone each
+  fault as §13.2 and §13.6 say; teardown returns every table frame.
+  **Gaps:** the probe is a test image, not the kernel: no source under
+  `tessera/build/tarwin-kernel` constructs a `DirectMapTableMemory` or a
+  `UserTranslations`, and the trap handler of the linked kernel still
+  does not call `handlePageFault`. The probe's writer is
+  `DirectMapEntryWriter`, a plain store; no `TableEntryWriter` over the
+  gated writer of §25.2.1 exists. `X64ShootdownCarrier` and
+  `RvShootdownCarrier` have no conformer outside the tests, and nothing
+  has run user translations on an x64 or rv64 machine. The probe has one
+  CPU, so the inner-shareable invalidation was never observed to reach
+  a second one.
+
 ### §14 Kernel memory allocation — Partial
 
 - §14.1: `tarwin-mm/Sources/TarwinMM/AllocatorEntries.swift:305`.
