@@ -30,6 +30,9 @@ final class Host: @unchecked Sendable {
   let deviceRoot: UnsafeMutablePointer<ObjectHeader>
   let otherResource: UnsafeMutablePointer<ObjectHeader>
   let board = Board()
+  /// Transparent driver restart: leases are admitted while a budget is set.
+  let restarts: UnsafeMutablePointer<KernelDeviceRestarts>
+  var restartBudget: DeviceRestartBudget?
   let threadCount: Int
 
   private let condition = NSCondition()
@@ -73,6 +76,7 @@ final class Host: @unchecked Sendable {
     devices = .allocate(capacity: 1)
     registry = .allocate(capacity: 1)
     resources = .allocate(capacity: 1)
+    restarts = .allocate(capacity: 1)
     deviceRoot = .allocate(capacity: 1)
     otherResource = .allocate(capacity: 1)
     func queue() -> UnsafePointer<AddressQueue> {
@@ -124,6 +128,10 @@ final class Host: @unchecked Sendable {
     resources.pointee.seal()
     var buckets = 1
     while buckets < pool * 2 { buckets *= 2 }
+    restarts.initialize(
+      to: KernelDeviceRestarts(
+        records: slab(DeviceRestartRecord.self, pool), groupIndex: slab(Int.self, buckets),
+        nodeIndex: slab(Int.self, buckets))!)
     guard registerRanges else {
       devices.initialize(
         to: KernelDeviceSpace(
@@ -208,6 +216,13 @@ final class Host: @unchecked Sendable {
   deinit {
     for pointer in storage { pointer.deallocate() }
     words.deallocate()
+  }
+
+  /// The group teardown every path of this machine uses.
+  func teardown(announce: Bool = true) -> RestartTeardown<BoardTeardown, BoardRestart> {
+    RestartTeardown(
+      restarts: UnsafePointer(restarts), inner: BoardTeardown(board: board),
+      hardware: BoardRestart(board: board), announce: announce)
   }
 
   func process(handles: Int) -> UnsafeMutablePointer<ProcessCallState> {
@@ -414,7 +429,14 @@ final class Host: @unchecked Sendable {
         lease: lease, process: process.pointee.koid, base: base, bytes: bytes, cache: cache)
     }
     func isolate(group: UInt64, epoch: UInt64) -> Bool { host.board.isolate(group, epoch) }
-    func teardown() -> BoardTeardown { BoardTeardown(board: host.board) }
+    func teardown() -> RestartTeardown<BoardTeardown, BoardRestart> { host.teardown() }
+    func slotCreated(lease: GroupLease, koid: UInt64) {
+      guard let budget = host.restartBudget else { return }
+      var hardware = BoardRestart(board: host.board)
+      let admission = host.restarts.pointee.admit(
+        lease, koid: koid, budget: budget, hardware: &hardware)
+      host.board.note { $0.admissions.append(admission) }
+    }
     func dma() -> BoardDma { BoardDma(board: host.board) }
     func interrupts() -> BoardInterrupts { BoardInterrupts(board: host.board) }
     func firmware() -> BoardFirmware { BoardFirmware(board: host.board) }

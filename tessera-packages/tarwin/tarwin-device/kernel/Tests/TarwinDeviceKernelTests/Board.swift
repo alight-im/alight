@@ -36,6 +36,13 @@ final class Board: @unchecked Sendable {
   var resetPolls: [UInt64: Int] = [:]
   /// What the teardown of a group did, in order.
   var teardown: [String] = []
+  /// The data paths behind groups (transparent driver restart): their steps
+  /// are recorded in `teardown` as "keep-", "replay-", "net-", "gap-",
+  /// "removed-" and "abandon-<group>".
+  var clock: UInt64 = 0
+  var diagnostics: [DeviceDiagnostic] = []
+  var restartReports: [(group: UInt64, epoch: UInt64, report: DeviceRestartReport)] = []
+  var admissions: [RestartAdmission] = []
   /// A step named here ("dma-7") does not finish.
   var stuck: Set<String> = []
 
@@ -375,6 +382,24 @@ struct BoardTeardown: GroupTeardown {
   }
   mutating func retireDma(group: UInt64) -> Bool { board.step("dma-\(group)") }
   mutating func reset(group: UInt64) -> Bool { board.step("reset-\(group)") }
+}
+
+/// The block, network and stream data paths of the board's groups.
+struct BoardRestart: DeviceRestartHardware {
+  let board: Board
+  mutating func now() -> UInt64 { board.note { $0.clock } }
+  mutating func preserve(group: UInt64) -> Bool { board.step("keep-\(group)") }
+  mutating func replayBlock(group: UInt64) -> Bool { board.step("replay-\(group)") }
+  mutating func resumeNetwork(group: UInt64) -> Bool { board.step("net-\(group)") }
+  mutating func signalStreamGap(group: UInt64) -> Bool { board.step("gap-\(group)") }
+  mutating func completeRemoved(group: UInt64) { _ = board.step("removed-\(group)") }
+  mutating func abandon(group: UInt64) { _ = board.step("abandon-\(group)") }
+  mutating func report(_ diagnostic: DeviceDiagnostic) {
+    board.note { $0.diagnostics.append(diagnostic) }
+  }
+  mutating func resumed(group: UInt64, epoch: UInt64, report: DeviceRestartReport) {
+    board.note { $0.restartReports.append((group, epoch, report)) }
+  }
 }
 
 /// The interrupt controller and remapping of the board.
