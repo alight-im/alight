@@ -223,11 +223,26 @@ is due.
 blocking `Channel.call`, `Service.receive` and `Service.reply`. A kernel
 with synchronous calls gives this one context to the channel and handle
 providers too, so that an end closed by any call tears down what is bound
-to it. Each thread slot has a message area of 128 bytes and 4 handle names
-in `KernelServiceAreas`; a direct delivery lands there and the thread
-copies it out when it runs. A system call holds only its own process's
-handle table, so a message without handles switches directly and one with
-handles goes through the channel. The kernel supplies `ServiceCallMachine`:
+to it. Each thread slot has a message area of 128 bytes and 4 handles in
+`KernelServiceAreas`; a direct delivery lands there and the thread copies
+it out when it runs. A system call holds only its own process's handle
+table, so the handles of a direct message leave the sender's table at the
+switch and wait in the receiving thread's area in transit; that thread
+installs them in its own table when it runs (IP-080). A message of up to
+128 bytes and 4 handles therefore switches directly, with no copy through
+a channel's kernel buffers; a larger one goes through the channel.
+
+When the table of the thread that runs has no room for the handles, a
+`Channel.call` fails with `TooManyHandles` and the reply's handles are
+closed, as on the channel path. A `Service.receive` fails with
+`TooManyHandles` and the request stays in the thread's area: it is that
+thread's next request, returned by its next `Service.receive` on the same
+end once there is room (a receive on another end, or a `Channel.call`,
+fails with `BadState` until then). When the call the request came with
+ends first (its deadline passes or an end closes), the request is dropped
+and its handles closed at that thread's next call. A kernel calls
+`KernelServiceAreas.discard(slot:retire:)` when a thread ends, which
+closes handles it never ran to take. The kernel supplies `ServiceCallMachine`:
 the thread's identity, `onCPU` (run a step on the caller's CPU, switch,
 come back when the thread runs again), the scheduler's propagation lock
 and the service notification.
@@ -241,6 +256,9 @@ nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.ServiceContext'
 `ServiceSpaceBenchmarkTests` measures a round trip (receive, call, reply)
 and a close that crosses CPUs with 16 and with 16,384 other services bound
 with callers blocked on them, and fails when the second costs more.
+`ServiceContextBenchmarkTests` measures the round trip through the three
+system calls, without handles and carrying a handle each way, with 16 and
+with 8,192 other services bound.
 
 ## Timer objects and system sleep
 

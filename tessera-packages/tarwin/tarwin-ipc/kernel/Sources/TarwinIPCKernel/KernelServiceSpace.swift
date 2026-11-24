@@ -305,7 +305,8 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
   /// call delivers into their first 128 bytes and 4 names, or into the
   /// thread's message area `areaBytes` and `areaNames` when given (pinned as
   /// long), never more than `bytes` and `names` have room for. `table` is
-  /// the receiving process's.
+  /// the receiving process's. With `areaTransit`, a direct call whose sender
+  /// does not hold `table` leaves its handles there (`ServiceArea.transit`).
   // Invariant: `tables` is the pinned storage the initializer was promised;
   // `endpoint` is referenced by the caller and `pair` is its pair.
   @_semantics("tarwin.context.any")
@@ -315,6 +316,7 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
     size: UnsafeMutablePointer<ChannelSize>, table: inout HandleTable,
     areaBytes: UnsafeMutableRawBufferPointer? = nil,
     areaNames: UnsafeMutableBufferPointer<UInt64>? = nil,
+    areaTransit: UnsafeMutableBufferPointer<ObjectGrant>? = nil,
     cpu: inout CPU, on index: UInt32, now: UInt64,
     graph: inout WaitPropagation, baseClass: (UInt64) -> UInt8?,
     apply: (UInt64, UInt8) -> Bool, notify: (UnsafePointer<ObjectHeader>) -> Void
@@ -345,7 +347,10 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
     let area = unsafe ServiceArea(
       bytes: .init(rebasing: (areaBytes ?? bytes).prefix(min(128, bytes.count))),
       names: .init(rebasing: (areaNames ?? names).prefix(min(4, names.count))),
-      size: size, table: table)
+      size: size, table: table,
+      transit: areaTransit.map {
+        unsafe .init(start: $0.baseAddress, count: min(min($0.count, 4), names.count))
+      })
     if unsafe locals[Int(index)].waiters.receive(
       service: service, pair: pair, into: area, cpu: &cpu, now: now,
       parking: &tables.pointee.parking, on: index)

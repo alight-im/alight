@@ -83,11 +83,12 @@ struct ServiceThread {
   }
 
   /// Service.receive: the next request, or the call's failure.
-  mutating func receive(_ channel: UInt64, deadline: UInt64 = .max, capacity: UInt64 = 1024)
-    -> Message
-  {
+  mutating func receive(
+    _ channel: UInt64, deadline: UInt64 = .max, capacity: UInt64 = 1024, handleCapacity: UInt64 = 8
+  ) -> Message {
     let result = receives.call(
-      TarwinCall.serviceReceive, [channel, address + 2048, capacity, address + 3072, 8, deadline])
+      TarwinCall.serviceReceive,
+      [channel, address + 2048, capacity, address + 3072, handleCapacity, deadline])
     guard result.status == 0 else { return Message(status: result.status) }
     let request = got(result.second >> 32, result.second & 0xffff_ffff)
     return Message(
@@ -161,6 +162,26 @@ final class ServiceWorld {
     host.channels.pointee.publish(slot, retire: { _ in XCTFail("an installed end was destroyed") })
     return Channel(a: a, b: b, endA: ends.a, endB: ends.b)
   }
+
+  /// Fill the handle table of `process` until `leaving` names are free.
+  /// Returns the names it installed. Called before the threads run.
+  func fill(_ process: UnsafeMutablePointer<ProcessCallState>, leaving: Int = 0) -> [UInt64] {
+    var names: [UInt64] = []
+    while true {
+      var calls = host.context(process, thread: 7)
+      let free = calls.withWriter { table, _ in table.freeCount }
+      if free <= leaving { return names }
+      if free - leaving >= 2 {
+        let both = channel(process, process)
+        names += [both.a, both.b]
+      } else {
+        names.append(channel(process, spare).a)
+      }
+    }
+  }
+
+  /// A third process that only holds the far ends `fill` has no room for.
+  private(set) lazy var spare = host.process(handles: 16)
 
   /// The object `name` names in `process`.
   func koid(of name: UInt64, in process: UnsafeMutablePointer<ProcessCallState>) -> UInt64? {
@@ -247,7 +268,7 @@ final class ServiceContextTests: XCTestCase {
     XCTAssertEqual(rig.services.pointee.queuedCount, 0)
   }
 
-  func testAMessageWithAHandleTakesTheChannelPathAndItsReceiverInstallsIt() {
+  func testAMessageWithAHandleSwitchesDirectlyAndItsReceiverInstallsIt() {
     let world = ServiceWorld()
     let rig = world.rig
     let channel = world.channel()
@@ -287,6 +308,185 @@ final class ServiceContextTests: XCTestCase {
     // The handle left each sender when it was sent.
     XCTAssertNil(world.koid(of: gift.b, in: world.client))
     XCTAssertNil(served.0.names.first.flatMap { world.koid(of: $0, in: world.server) })
+    // The same switches as a call without handles, and nothing was queued.
+    XCTAssertEqual(rig.ran(on: 0), [1, 2, 1, 2, 1])
+    XCTAssertEqual(rig.services.pointee.queuedCount, 0)
+  }
+
+  func testFourHandlesTravelWithADirectCallInOrder() {
+    let world = ServiceWorld()
+    let rig = world.rig
+    let channel = world.channel()
+    let gifts = [world.channel(world.client, world.client), world.channel(world.client, world.client)]
+    let sent = gifts.flatMap { [$0.a, $0.b] }
+    let koids = sent.map { world.koid(of: $0, in: world.client) }
+    let request = serviceWire(3, response: false, fill: 1)
+    let answer = serviceWire(3, response: true, fill: 2)
+    let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      () -> ([UInt64?], UInt64) in
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      let got = thread.receive(channel.b)
+      return (
+        got.names.map { world.koid(of: $0, in: world.server) },
+        thread.reply(channel.b, transaction: got.transaction, answer)
+      )
+    }
+    let calling = rig.thread(client, on: 0, qos: SchedClass.background) {
+      () -> ServiceThread.Message in
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      return thread.call(channel.a, request, handles: sent)
+    }
+    guard let served = serving.result(), let called = calling.result() else { return }
+    XCTAssertEqual(served.0, koids)
+    XCTAssertEqual(served.1, 0)
+    XCTAssertEqual(called, ServiceThread.Message(status: 0, bytes: answer, names: []))
+    XCTAssertEqual(rig.ran(on: 0), [1, 2, 1, 2, 1])
+  }
+
+  func testAReceiverWithoutRoomForTheHandlesKeepsTheRequestForItsNextReceive() {
+    let world = ServiceWorld(channels: 24)
+    let rig = world.rig
+    let channel = world.channel()
+    let elsewhere = world.channel()
+    let gift = world.channel(world.client, world.client)
+    let giftKoid = world.koid(of: gift.b, in: world.client)
+    let filler = world.fill(world.server)
+    let request = serviceWire(5, response: false, fill: 4)
+    let answer = serviceWire(5, response: true, fill: 8)
+
+    let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      () -> (UInt64, UInt64, UInt64, ServiceThread.Message, UInt64?, UInt64) in
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      let refused = thread.receive(channel.b).status
+      // The request is this thread's next one: no other end may be served
+      // first, and a buffer it does not fit leaves it where it is.
+      let other = thread.receive(elsewhere.b).status
+      let small = thread.receive(channel.b, capacity: 8).status
+      XCTAssertEqual(thread.close(filler[0]), 0)
+      let got = thread.receive(channel.b)
+      let koid = got.names.first.flatMap { world.koid(of: $0, in: world.server) }
+      return (
+        refused, other, small, got, koid,
+        thread.reply(channel.b, transaction: got.transaction, answer)
+      )
+    }
+    let calling = rig.thread(client, on: 0, qos: SchedClass.background) {
+      () -> ServiceThread.Message in
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      return thread.call(channel.a, request, handles: [gift.b])
+    }
+    guard let served = serving.result(), let called = calling.result() else { return }
+    XCTAssertEqual(served.0, status(33))
+    XCTAssertEqual(served.1, status(23))
+    XCTAssertEqual(served.2 & 0xffff_ffff, status(7) & 0xffff_ffff)
+    XCTAssertEqual(served.3.status, 0)
+    XCTAssertEqual(served.3.transaction, 5)
+    XCTAssertEqual(served.3.bytes, request)
+    XCTAssertEqual(served.4, giftKoid)
+    XCTAssertEqual(served.5, 0)
+    XCTAssertEqual(called, ServiceThread.Message(status: 0, bytes: answer, names: []))
+  }
+
+  func testACallerWithoutRoomForTheReplysHandlesFailsAndTheHandlesAreClosed() {
+    let world = ServiceWorld(channels: 24)
+    let rig = world.rig
+    let channel = world.channel()
+    let gift = world.channel(world.server, world.server)
+    _ = world.fill(world.client)
+    let request = serviceWire(6, response: false, fill: 4)
+    let answer = serviceWire(6, response: true, fill: 8)
+
+    let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) { () -> UInt64 in
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      let got = thread.receive(channel.b)
+      return thread.reply(channel.b, transaction: got.transaction, answer, handles: [gift.b])
+    }
+    let calling = rig.thread(client, on: 0, qos: SchedClass.background) {
+      () -> ServiceThread.Message in
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      return thread.call(channel.a, request)
+    }
+    guard let replied = serving.result(), let called = calling.result() else { return }
+    XCTAssertEqual(replied, 0)
+    XCTAssertEqual(called, ServiceThread.Message(status: status(33)))
+    XCTAssertNil(world.koid(of: gift.b, in: world.server))
+    // The end that was sent is closed: its peer hears so.
+    let asking = rig.thread(other, on: 0, qos: SchedClass.normal) { () -> UInt64 in
+      var thread = ServiceThread(rig, world.server, slot: self.other)
+      return thread.call(gift.a, serviceWire(1, response: false)).status
+    }
+    XCTAssertEqual(asking.result(), status(27))
+  }
+
+  func testARetainedRequestWhoseCallEndedIsDroppedWithItsHandles() {
+    let world = ServiceWorld(channels: 24)
+    let rig = world.rig
+    let channel = world.channel()
+    let elsewhere = world.channel()
+    let gift = world.channel(world.client, world.client)
+    _ = world.fill(world.server)
+    let request = serviceWire(8, response: false, fill: 4)
+
+    let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      () -> (UInt64, UInt64, UInt64) in
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      let refused = thread.receive(channel.b).status
+      // Closing the service end ends the call the request came with.
+      let closed = thread.close(channel.b)
+      // The thread owes itself nothing now: it waits on another end.
+      let waited = thread.receive(
+        elsewhere.b, deadline: DispatchTime.now().uptimeNanoseconds + 20_000_000
+      ).status
+      return (refused, closed, waited)
+    }
+    let calling = rig.thread(client, on: 0, qos: SchedClass.background) { () -> (UInt64, UInt64) in
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      let called = thread.call(channel.a, request, handles: [gift.b]).status
+      // The end that travelled with the request was closed with it.
+      return (called, thread.call(gift.a, serviceWire(1, response: false)).status)
+    }
+    guard let served = serving.result(), let called = calling.result() else { return }
+    XCTAssertEqual(served.0, status(33))
+    XCTAssertEqual(served.1, 0)
+    XCTAssertEqual(served.2, status(25))
+    XCTAssertEqual(called.0, status(27))
+    XCTAssertEqual(called.1, status(27))
+  }
+
+  func testDiscardingAThreadsAreaClosesTheHandlesItNeverTook() {
+    let world = ServiceWorld(channels: 24)
+    let rig = world.rig
+    let channel = world.channel()
+    let elsewhere = world.channel()
+    let gift = world.channel(world.client, world.client)
+    _ = world.fill(world.server)
+    let request = serviceWire(8, response: false, fill: 4)
+
+    let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      () -> (UInt64, UInt64) in
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      let refused = thread.receive(channel.b).status
+      var calls = world.host.context(world.server, thread: self.server)
+      calls.withWriter { _, lifecycle in
+        rig.areas.discard(slot: self.server, retire: { lifecycle.retire($0) })
+      }
+      // Nothing is retained any more: another end may be received from.
+      return (refused, thread.receive(elsewhere.b, capacity: 0).status)
+    }
+    let calling = rig.thread(client, on: 0, qos: SchedClass.background) { () -> (UInt64, UInt64) in
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      let called = thread.call(
+        channel.a, request, handles: [gift.b],
+        deadline: DispatchTime.now().uptimeNanoseconds + 200_000_000
+      ).status
+      // The end that travelled with the request was closed with the area.
+      return (called, thread.call(gift.a, serviceWire(1, response: false)).status)
+    }
+    guard let served = serving.result(), let called = calling.result() else { return }
+    XCTAssertEqual(served.0, status(33))
+    XCTAssertNotEqual(served.1, status(23))
+    XCTAssertEqual(called.0, status(25))
+    XCTAssertEqual(called.1, status(27))
   }
 
   func testAMessageLargerThanTheMessageAreaTakesTheChannelPath() {
@@ -311,6 +511,45 @@ final class ServiceContextTests: XCTestCase {
       served.0, ServiceThread.Message(status: 0, transaction: 11, bytes: request, names: []))
     XCTAssertEqual(served.1, 0)
     XCTAssertEqual(called, ServiceThread.Message(status: 0, bytes: answer, names: []))
+  }
+
+  func testALargeMessageWithAHandleTakesTheChannelPathAndItsReceiverInstallsIt() {
+    let world = ServiceWorld()
+    let rig = world.rig
+    let channel = world.channel()
+    let gift = world.channel(world.client, world.client)
+    let giftKoid = world.koid(of: gift.b, in: world.client)
+    let request = serviceWire(12, response: false, byteCount: 300, fill: 7)
+    let answer = serviceWire(12, response: true, byteCount: 400, fill: 8)
+    let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      () -> (ServiceThread.Message, UInt64?, UInt64) in
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      let got = thread.receive(channel.b)
+      let koid = got.names.first.flatMap { world.koid(of: $0, in: world.server) }
+      return (
+        got, koid,
+        thread.reply(channel.b, transaction: got.transaction, answer, handles: got.names)
+      )
+    }
+    let calling = rig.thread(client, on: 0, qos: SchedClass.background) {
+      () -> (ServiceThread.Message, ServiceThread.Message) in
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      let first = thread.call(channel.a, request, handles: [gift.b])
+      // The thread's next call starts clean.
+      return (
+        first,
+        thread.call(
+          channel.a, request, deadline: DispatchTime.now().uptimeNanoseconds + 20_000_000)
+      )
+    }
+    guard let served = serving.result(), let called = calling.result() else { return }
+    XCTAssertEqual(served.0.bytes, request)
+    XCTAssertEqual(served.1, giftKoid)
+    XCTAssertEqual(served.2, 0)
+    XCTAssertEqual(called.0.status, 0)
+    XCTAssertEqual(called.0.bytes, answer)
+    XCTAssertEqual(called.0.names.first.flatMap { world.koid(of: $0, in: world.client) }, giftKoid)
+    XCTAssertEqual(called.1, ServiceThread.Message(status: status(25)))
   }
 
   func testACallWithinOneProcessIsServedThroughTheChannel() {

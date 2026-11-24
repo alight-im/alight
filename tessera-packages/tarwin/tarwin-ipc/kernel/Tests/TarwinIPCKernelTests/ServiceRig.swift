@@ -71,9 +71,10 @@ final class ServiceRig: @unchecked Sendable {
     let bytes = UnsafeMutableRawBufferPointer.allocate(
       byteCount: host.threadCount * 128, alignment: 8)
     let names = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: host.threadCount * 4)
+    let grants = UnsafeMutableBufferPointer<ObjectGrant>.allocate(capacity: host.threadCount * 4)
     storage += [UnsafeMutableRawPointer(threads.baseAddress!), bytes.baseAddress!,
-      UnsafeMutableRawPointer(names.baseAddress!)]
-    areas = KernelServiceAreas(threads: threads, bytes: bytes, names: names)!
+      UnsafeMutableRawPointer(names.baseAddress!), UnsafeMutableRawPointer(grants.baseAddress!)]
+    areas = KernelServiceAreas(threads: threads, bytes: bytes, names: names, grants: grants)!
     let edges = slab(WaitPropagationSlot.self, 64)
     edges.initialize(repeating: WaitPropagationSlot())
     graph.initialize(

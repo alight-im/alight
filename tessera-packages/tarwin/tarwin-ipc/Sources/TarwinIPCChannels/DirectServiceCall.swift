@@ -23,7 +23,8 @@ public struct ServiceMessage {
 
   /// `peer` is the write-locked table of the process `area` belongs to, or
   /// nil when its lock is not held: a message without handles needs nothing
-  /// of that table, one with handles is then not delivered (IP-065).
+  /// of that table, and one with handles leaves them in the area's transit
+  /// storage (IP-080) or, when the area has none, is not delivered (IP-065).
   func deliver(
     to area: ServiceArea, sender: inout HandleTable, peer: UnsafeMutablePointer<HandleTable>?,
     invalidate: (UInt64) -> Void
@@ -47,8 +48,24 @@ public struct ServiceMessage {
             i += 1
           })
       else { return false }
+    } else if names.isEmpty {
+      guard !sender.owns(area.table) else { return false }
     } else {
-      guard names.isEmpty, !sender.owns(area.table) else { return false }
+      // The receiver's table is not locked: the handles leave the sender's
+      // table and wait in the receiver's area, which the receiving thread
+      // installs from under its own table's lock when it runs (IP-080).
+      guard let transit = area.transit, names.count <= transit.count,
+        !sender.owns(area.table)
+      else { return false }
+      var i = 0
+      guard
+        case .allowed = sender.moveForChannel(
+          names, invalidate: invalidate,
+          take: { (g: consuming ObjectGrant) in
+            (transit.baseAddress! + i).initialize(to: g)
+            i += 1
+          })
+      else { return false }
     }
     if bytes.count != 0 {
       area.bytes.baseAddress!.copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
@@ -63,15 +80,61 @@ public struct ServiceArea {
   let names: UnsafeMutableBufferPointer<UInt64>
   let size: UnsafeMutablePointer<ChannelSize>
   let table: HandleReadView
+  /// Where the handles of a message wait when it is delivered without the
+  /// lock of this area's table: uninitialized storage for as many handles as
+  /// the area takes that way, nil when it takes none.
+  let transit: UnsafeMutableBufferPointer<ObjectGrant>?
   /// Pin the area and its process table until withdrawal, reply or revocation.
+  ///
+  /// With `transit`, a message delivered while this area's table is not
+  /// locked leaves its handles there, `size.handles` of them, and the thread
+  /// the area belongs to ends each exactly once with `ServiceTransit`.
   public init(
     bytes: UnsafeMutableRawBufferPointer, names: UnsafeMutableBufferPointer<UInt64>,
-    size: UnsafeMutablePointer<ChannelSize>, table: borrowing HandleTable
+    size: UnsafeMutablePointer<ChannelSize>, table: borrowing HandleTable,
+    transit: UnsafeMutableBufferPointer<ObjectGrant>? = nil
   ) {
     self.bytes = bytes
     self.names = names
     self.size = size
     self.table = table.reader
+    self.transit = transit
+  }
+
+  /// The handles a message may carry into this area when its table is not
+  /// locked.
+  var transitCapacity: Int { transit?.count ?? 0 }
+}
+
+/// The receiving thread's half of a delivery that left handles in transit
+/// (IP-080): the handles are in the first `count` slots of the area's
+/// transit storage, and each is installed or dropped exactly once.
+public enum ServiceTransit {
+  /// Install all `count` handles in `table`, the receiving process's, under
+  /// its writer lock, and write their names to `names`. False, with nothing
+  /// moved and the handles still in transit, when the table has no room for
+  /// all of them.
+  public static func install(
+    _ transit: UnsafeMutableBufferPointer<ObjectGrant>, count: Int,
+    into table: inout HandleTable, names: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    precondition(count <= transit.count && count <= names.count)
+    guard table.freeCount >= count else { return false }
+    for index in 0..<count {
+      guard case .installed(let name) = table.installMoved((transit.baseAddress! + index).move())
+      else { preconditionFailure("receiver table changed under writer lock") }
+      names[index] = name
+    }
+    return true
+  }
+
+  /// End the `count` handles without installing them, as closing them would.
+  public static func drop(
+    _ transit: UnsafeMutableBufferPointer<ObjectGrant>, count: Int,
+    retire: (UnsafePointer<ObjectHeader>) -> Void
+  ) {
+    precondition(count <= transit.count)
+    for index in 0..<count { (transit.baseAddress! + index).move().drop(retire: retire) }
   }
 }
 
@@ -127,15 +190,17 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
       receiverFree: receiver.freeCount)
   }
 
-  /// `replyWouldBlock` for a caller's table that is not locked (IP-065): no
-  /// handle can be installed there, so only a reply without handles is inline.
+  /// `replyWouldBlock` for a caller's table that is not locked (IP-065): a
+  /// reply is inline with as many handles as the caller's area takes in
+  /// transit (IP-080).
   public func replyWouldBlock(
     transaction: UInt64, channel: borrowing ChannelPair, now: UInt64, cpu: inout CPU,
     message: ServiceMessage, sender: borrowing HandleTable
   ) -> Bool {
     replyWouldBlock(
       transaction: transaction, channel: channel, now: now, cpu: &cpu, message: message,
-      sender: sender, receiverOwnsArea: !sender.owns(replyArea.table), receiverFree: 0)
+      sender: sender, receiverOwnsArea: !sender.owns(replyArea.table),
+      receiverFree: replyArea.transitCapacity)
   }
 
   private func replyWouldBlock(
@@ -177,8 +242,9 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   }
 
   /// `reply` with the caller's table as `peer`, nil when its lock is not
-  /// held (IP-065): a reply with handles then goes through the channel, where
-  /// the caller installs them itself.
+  /// held (IP-065): the reply's handles then wait in the caller's area in
+  /// transit (IP-080), or, when the area takes none that way, the reply goes
+  /// through the channel, where the caller installs them itself.
   public mutating func reply(
     transaction: UInt64, channel: inout ChannelPair, now: UInt64, cpu: inout CPU,
     message: ServiceMessage, sender: inout HandleTable,
@@ -193,7 +259,7 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     // loan and produce the caller's terminal completion exactly once.
     guard deadline == .max || now < deadline else { return false }
     let areaMatches = peer.map { $0.pointee.owns(replyArea.table) } ?? !sender.owns(replyArea.table)
-    let free = peer.map { $0.pointee.freeCount } ?? 0
+    let free = peer.map { $0.pointee.freeCount } ?? replyArea.transitCapacity
     let inline = areaMatches && message.bytes.count <= 128 && message.names.count <= 4
       && message.bytes.count <= replyArea.bytes.count && message.names.count <= replyArea.names.count
       && free >= message.names.count
