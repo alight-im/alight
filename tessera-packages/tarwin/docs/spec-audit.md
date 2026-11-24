@@ -1682,6 +1682,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     conformer outside tests and the LibTessera target probe; the hosted
     kernel cancels network operations only
     (`tarwin-net/Sources/TarwinNet/NetWorker.swift:880`, `:986`).
+  - §9.2, since EX-156: `TarwinKind.stream` is now created and checked by
+    `tarwin-syscall/streams` (`KernelStreamSpace.create`,
+    `KernelStreamContext.hold`); the statement below stands for the
+    other four types.
   - §9.2. Repeated per type: `TarwinKind.stream` (14), `.wakeLock`
     (15), `.ring` (29), `.workInterval` (30) and `.performanceSession`
     (31) are still named by no source but `ObjectKind.swift`, and no
@@ -2083,6 +2087,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `KernelNamespaceCalls.swift:29`). Four are met only by the hosted
     kernel, which did not build at 3010: `PinnedWaitWord`,
     `ProcessLaunchContext`, `ThreadSpawnContext`, `TimeCallClock`.
+    (`StreamContext` is met since EX-156 by `KernelStreamContext`,
+    `tarwin-syscall/streams`; the kernel composition does not link it.)
     Thirteen are met by nothing: `ChannelCallContext`,
     `CrashReporterContext`, `DebugCallContext`, `EndpointIoContext`,
     `LogCallContext`, `MemoryObjectContext`, `ObjectWaitAsyncContext`,
@@ -8610,7 +8616,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-syscall/providers/Sources/TarwinKernelCalls/StreamCalls.swift:45`)
   over a `StreamContext` protocol (`:28`). **Gap:** nothing conforms to
   `StreamContext` outside tests, so no kernel `Stream` object or
-  kernel-mediated ring stands behind the calls. "GPU": the specification
+  kernel-mediated ring stands behind the calls.
+  Since EX-156 `KernelStreamContext`
+  (`tarwin-syscall/streams/Sources/TarwinStreamKernel/KernelStreamContext.swift`)
+  conforms to it over `KernelStreamSpace`, which creates the two ends of a
+  stream as headers of type Stream and enforces slot ownership, rights and
+  `OVERRUN`. **Gap that remains:** the kernel composition links neither,
+  and `Device.list`, `Stream.open` and `Stream.control` end at
+  `StreamCallMachine.forwardStream`, which nothing implements, there being
+  no Devices service. "GPU": the specification
   was corrected (TW-031). The row named a `GpuDevice` object that
   LibTessera's section 17 ("LibTessera has none"), §9.1's type table and
   §22 do not have; `libtessera/Sources/LibTesseraNative` rightly has no
