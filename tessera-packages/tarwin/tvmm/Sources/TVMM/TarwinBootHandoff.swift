@@ -148,7 +148,8 @@ public enum TarwinBootComposition {
     reservations: [PhysicalRegion]
   ) -> [PhysicalRegion]? {
     guard bootExtentValid(ram.base, ram.length), bootAligned(ram.base, 4096),
-      bootAligned(ram.length, 4096), bootExtentValid(bootSet.base, bootSet.length),
+      bootAligned(ram.length, 4096), bootAligned(ram.gapBase, 4096),
+      bootAligned(ram.gapLength, 4096), bootExtentValid(bootSet.base, bootSet.length),
       bootExtentValid(handoff.base, handoff.length), bootAligned(bootSet.base, 4096),
       bootAligned(bootSet.length, 4096), bootAligned(handoff.base, 4096),
       bootAligned(handoff.length, 4096), handoff.length >= 4096,
@@ -180,26 +181,28 @@ public enum TarwinBootComposition {
       havePrevious = true
     }
 
-    let ramEnd = bootExtentEnd(ram.base, ram.length)
-    var pieces: [PhysicalRegion] = []
-    var cursor = ram.base
+    // RAM that no typed extent claims is usable; a gap in RAM is not RAM
+    // and is named only by the typed extents that lie in it.
+    var pieces: [PhysicalRegion] = typed
     func usable(_ start: UInt64, _ end: UInt64) {
       if start < end {
         pieces.append(PhysicalRegion(base: start, length: end - start, kind: 0, attributes: 0))
       }
     }
-
-    for region in typed {
-      let regionEnd = bootExtentEnd(region.base, region.length)
-      let clippedStart = max(region.base, ram.base)
-      let clippedEnd = min(regionEnd, ramEnd)
-      if clippedStart < clippedEnd {
-        usable(cursor, clippedStart)
-        cursor = max(cursor, clippedEnd)
+    for extent in ram.extents {
+      let extentEnd = bootExtentEnd(extent.base, extent.length)
+      var cursor = extent.base
+      for region in typed {
+        let regionEnd = bootExtentEnd(region.base, region.length)
+        let clippedStart = max(region.base, extent.base)
+        let clippedEnd = min(regionEnd, extentEnd)
+        if clippedStart < clippedEnd {
+          usable(cursor, clippedStart)
+          cursor = max(cursor, clippedEnd)
+        }
       }
-      pieces.append(region)
+      usable(cursor, extentEnd)
     }
-    usable(cursor, ramEnd)
     pieces.sort { $0.base < $1.base }
     return bootMemoryMapValid(pieces) ? pieces : nil
   }

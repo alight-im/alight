@@ -91,19 +91,24 @@ public struct TvmmLinuxBoot {
       guard machineApertureValid(window), !machineAperturesOverlap(window, ram) else { return nil }
     }
 
+    // RAM below its gap, where everything of the boot is placed.
+    let parts = ram.extents
+    let low = parts[0]
+
     // The initrd goes as high as the image allows, clear of the kernel.
     var initrdBase: UInt64 = 0
     if !initrd.isEmpty {
       let length = (UInt64(initrd.count) + 4095) & ~4095
-      let top = min(ram.length, (image.initrdAddressLimit + 1) & ~4095)
+      let top = min(low.length, (image.initrdAddressLimit + 1) & ~4095)
       guard top >= length, top - length >= kernel.base + kernel.length else { return nil }
       initrdBase = top - length
     }
 
-    // The kernel runs on these tables only until it builds its own; the
-    // whole of RAM is mapped so that it may read any of it meanwhile.
+    // The kernel runs on these tables only until it builds its own; RAM
+    // below the gap, which holds all that was placed, is mapped so that
+    // it may read any of it meanwhile.
     guard
-      let environment = TvmmX64BootEnvironment.compose(tables: entryTables, identity: [ram])
+      let environment = TvmmX64BootEnvironment.compose(tables: entryTables, identity: [low])
     else { return nil }
 
     var zero = [UInt8](repeating: 0, count: 4096)
@@ -126,8 +131,9 @@ public struct TvmmLinuxBoot {
     var map: [(base: UInt64, length: UInt64, type: UInt64)] = [
       (0, lowMemoryEnd, 1),
       (firmwareTables.base, firmwareTables.length, 3),
-      (highMemoryStart, ram.length - highMemoryStart, 1),
+      (highMemoryStart, low.length - highMemoryStart, 1),
     ]
+    for part in parts.dropFirst() { map.append((part.base, part.length, 1)) }
     for window in reserved { map.append((window.base, window.length, 2)) }
     guard map.count <= 128 else { return nil }
     put(UInt64(map.count), 1, at: 0x1e8)
