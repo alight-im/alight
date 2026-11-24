@@ -23,6 +23,13 @@ SECTIONS
   .text : {
     __tarwin_image_code_start = .;
     KEEP(*(.text.tarwin_entry .text.tarwin_rv64_entry))
+    /* The entry a failed stack guard takes follows the entry assembly, not
+     * a compiled function. A function's last instruction can be its call
+     * of __stack_chk_fail, which the stack-depth check reads as running on
+     * into whatever is placed next; were that this entry or the function
+     * it calls, every such
+     * function of the panic path would close a cycle through the panic. */
+    *(.text.tarwin_stack_check_failed .text.*tarwinStackCheckFailed*)
     *(.text .text.*)
   }
 
