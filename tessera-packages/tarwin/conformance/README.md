@@ -149,7 +149,10 @@ conformance/check-trace-guest.sh` build it, boot it on all three QEMU machines a
 adapter's parser and the controller's checker for each key. The cases drive
 the kernel packages on the machine directly; no kernel image with a
 system-call boundary boots yet, so none of this is acceptance evidence for
-the calls themselves. `sh conformance/check-devices-guest.sh` runs `device.dma-isolation` and `device.interrupts` on the
+the calls themselves. `sh conformance/check-dump-guest.sh` runs `trace.debug-dump` on all three
+machines with a disk behind each of QEMU's NVMe, virtio block and UFS devices
+(QEMU 8.2 or later), then reads the disk images on the host and holds each to
+the dump its guest says it wrote. `sh conformance/check-devices-guest.sh` runs `device.dma-isolation` and `device.interrupts` on the
 aarch64 machine with an SMMUv3 and two bus-mastering test devices (QEMU 8.0 or
 later). `sh conformance/check-gpu-guest.sh` does the same for the
 §22 GPU cases and Ember on the paravirtual GPU, and `sh

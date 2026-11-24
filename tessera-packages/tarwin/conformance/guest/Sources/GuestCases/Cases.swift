@@ -13,6 +13,7 @@ public func guestCases() -> [GuestCase] {
   cases.append(contentsOf: probeCases())
   cases.append(contentsOf: loaderCases())
   cases.append(contentsOf: traceCases())
+  cases.append(contentsOf: debugDumpCases())
   cases.append(contentsOf: gpuCases())
   cases.append(contentsOf: gpuDoorbellCases())
   cases.append(contentsOf: powerCases())

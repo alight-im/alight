@@ -37,6 +37,8 @@ final class UfsModel: PolledDeviceAccess {
   var failAtCommand: Int?
   var silentAtCommand: Int?
   var fatalAtCommand: Int?
+  /// The command that fails in the device with no SCSI status to say why.
+  var targetFailureAtCommand: Int?
 
   // Controller and device state.
   var enabled = false
@@ -315,8 +317,10 @@ final class UfsModel: PolledDeviceAccess {
     let opcode = request.load(fromByteOffset: 16, as: UInt8.self)
     response.storeBytes(of: 0x21, as: UInt8.self)
     response.storeBytes(of: lun, toByteOffset: 2, as: UInt8.self)
-    /// CHECK CONDITION with fixed-format sense data.
+    /// CHECK CONDITION with fixed-format sense data, reported as devices
+    /// (and QEMU's) do: a target failure.
     func check(_ key: UInt8) -> UInt8 {
+      response.storeBytes(of: 1, toByteOffset: 6, as: UInt8.self)
       response.storeBytes(of: 2, toByteOffset: 7, as: UInt8.self)
       response.storeBytes(of: 20, toByteOffset: 11, as: UInt8.self)
       response.storeBytes(of: 18, toByteOffset: 33, as: UInt8.self)
@@ -343,6 +347,10 @@ final class UfsModel: PolledDeviceAccess {
       return nil
     }
     if failAtCommand == ioCommands { return check(3) }
+    if targetFailureAtCommand == ioCommands {
+      response.storeBytes(of: 1, toByteOffset: 6, as: UInt8.self)
+      return 0
+    }
     if opcode == 0x35 {
       guard direction == 0, flags & 0x60 == 0, expected == 0 else { return 0x05 }
       flushes += 1

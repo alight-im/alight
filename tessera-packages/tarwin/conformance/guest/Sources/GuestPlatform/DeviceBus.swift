@@ -203,6 +203,30 @@ public struct GuestDeviceMachine {
       requesterBase: map.at(0), streamBase: map.at(2), requesterCount: map.at(3))
   }
 
+  /// The generic ECAM host bridge of the device tree, whatever stands in
+  /// front of it: where its configuration space is and the 32-bit memory
+  /// window device registers are placed in. Nil when the machine has no such
+  /// bridge or the window translates.
+  func guestTreePciHost() -> (configuration: UInt64, firstBus: UInt32, base: UInt64, length: UInt64)? {
+    guard let tree = Tree(guestDeviceTree),
+      let bridge = tree.node(compatible: "pci-host-ecam-generic"),
+      let registers = tree.property(bridge, "reg"), registers.length == 16,
+      let ranges = tree.property(bridge, "ranges"), ranges.length % 28 == 0
+    else { return nil }
+    var firstBus: UInt32 = 0
+    if let buses = tree.property(bridge, "bus-range"), buses.length == 8 { firstBus = buses.at(0) }
+    var index: UInt = 0
+    while index < ranges.cells() {
+      if ranges.at(index) == 0x0200_0000 {
+        let bus = ranges.pair(index &+ 1)
+        guard bus == ranges.pair(index &+ 3), ranges.pair(index &+ 5) != 0 else { return nil }
+        return (registers.pair(0), firstBus, bus, ranges.pair(index &+ 5))
+      }
+      index &+= 7
+    }
+    return nil
+  }
+
   /// One wired interrupt line of the machine's interrupt controller, as the
   /// host bridge's `interrupt-map` routes a device's interrupt pin.
   public struct GuestDeviceLine {
