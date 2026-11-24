@@ -483,3 +483,19 @@ final class VtdScalableTests: XCTestCase {
     XCTAssertLessThan(large, small * 4 + 5_000_000)
   }
 }
+
+extension VtdScalableTests {
+  func testServesTheKernelDmaPathAsATranslation() {
+    let (machine, unit, m, r) = started()
+    var translation = VtdScalableTranslation(unit: unit, registers: r, memory: m)
+    checkDmaTranslation(&translation, requesters: (0x0310, 0x0318), exactDirections: true) {
+      machine.reach(UInt16($0), $1, write: $2)
+    }
+    // A requester wider than a source identifier names no device.
+    let domain = translation.makeDomain(id: 3)!
+    switch translation.bind(domain, requester: 1 << 16, deviceCache: false) {
+    case .none: break
+    case .some: XCTFail("bound a requester outside the bus")
+    }
+  }
+}

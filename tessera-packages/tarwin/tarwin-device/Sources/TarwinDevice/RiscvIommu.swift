@@ -458,6 +458,29 @@ public struct RiscvIommuDomain: ~Copyable {
     return level + ((iova >> 12) & 511) * 8
   }
 
+  /// What the domain holds at `iova`, read without changing anything. A
+  /// missing table on the way down is a vacant page; an entry of a shape
+  /// this domain never writes is damage.
+  public func leaf<M: RiscvIommuMemory & ~Copyable>(iova: UInt64, memory: inout M) -> DmaLeaf {
+    guard iova != 0, iova & 4095 == 0, iova < (1 << 38) else { return .damaged }
+    var level = root
+    var shift = 30
+    while shift > 12 {
+      guard let entry = memory.word(level + ((iova >> shift) & 511) * 8) else { return .damaged }
+      if entry == 0 { return .vacant }
+      let next = RiscvIommuUnit.physical(entry)
+      guard entry == RiscvIommuUnit.number(next) | 1, page(next) else { return .damaged }
+      level = next
+      shift -= 9
+    }
+    guard let word = memory.word(level + ((iova >> 12) & 511) * 8) else { return .damaged }
+    if word == 0 { return .vacant }
+    let frame = RiscvIommuUnit.physical(word)
+    guard page(frame) else { return .damaged }
+    if word & 1 == 1 { return .live(frame) }
+    return word == RiscvIommuUnit.number(frame) ? .detached(frame) : .damaged
+  }
+
   /// The slot/domain owner supplies only a currently pinned, authorized
   /// frame. An existing entry cannot be widened or overwritten. RISC-V
   /// page tables have no write-only encoding, so a device-write mapping is

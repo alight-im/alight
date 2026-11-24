@@ -459,6 +459,34 @@ public struct AmdViDomain: ~Copyable {
     return table + ((iova >> 12) & 511) * 8
   }
 
+  /// What the domain holds at `iova`, read without changing anything. A
+  /// missing table on the way down is a vacant page; an entry of a shape
+  /// this domain never writes is damage.
+  public func leaf<M: AmdViMemory & ~Copyable>(iova: UInt64, memory: inout M) -> DmaLeaf {
+    guard iova != 0, iova & 4095 == 0, iova < (1 << 39) else { return .damaged }
+    var table = root
+    var level: UInt64 = 3
+    while level > 1 {
+      guard let entry = memory.word(table + ((iova >> (12 + 9 * (level - 1))) & 511) * 8) else {
+        return .damaged
+      }
+      if entry == 0 { return .vacant }
+      let next = entry & Self.address
+      guard entry == next | Self.present | (level - 1) << 9 | Self.read | Self.write,
+        AmdViUnit.page(next)
+      else { return .damaged }
+      table = next
+      level -= 1
+    }
+    guard let word = memory.word(table + ((iova >> 12) & 511) * 8) else { return .damaged }
+    if word == 0 { return .vacant }
+    if word & Self.present != 0 {
+      let frame = word & Self.address
+      return AmdViUnit.page(frame) ? .live(frame) : .damaged
+    }
+    return AmdViUnit.page(word) ? .detached(word) : .damaged
+  }
+
   /// The slot/domain owner supplies only a currently pinned, authorized
   /// frame. An existing entry cannot be widened or overwritten. The leaf
   /// carries exactly the pin's direction: a device-write mapping is not

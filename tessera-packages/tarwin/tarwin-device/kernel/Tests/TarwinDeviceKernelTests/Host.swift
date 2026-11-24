@@ -428,7 +428,11 @@ final class Host: @unchecked Sendable {
       host.board.map(
         lease: lease, process: process.pointee.koid, base: base, bytes: bytes, cache: cache)
     }
-    func isolate(group: UInt64, epoch: UInt64) -> Bool { host.board.isolate(group, epoch) }
+    func isolate(group: UInt64, epoch: UInt64) -> Bool {
+      guard host.board.isolate(group, epoch) else { return false }
+      guard let iommu = host.board.note({ $0.iommu }) else { return true }
+      return iommu.attach(group: group, epoch: epoch)
+    }
     func teardown() -> RestartTeardown<BoardTeardown, BoardRestart> { host.teardown() }
     func slotCreated(lease: GroupLease, koid: UInt64) {
       guard let budget = host.restartBudget else { return }
@@ -437,7 +441,7 @@ final class Host: @unchecked Sendable {
         lease, koid: koid, budget: budget, hardware: &hardware)
       host.board.note { $0.admissions.append(admission) }
     }
-    func dma() -> BoardDma { BoardDma(board: host.board) }
+    func dma() -> HostDma { HostDma(board: host.board) }
     func interrupts() -> BoardInterrupts { BoardInterrupts(board: host.board) }
     func firmware() -> BoardFirmware { BoardFirmware(board: host.board) }
     func doorbells() -> BoardDoorbells { BoardDoorbells(board: host.board) }

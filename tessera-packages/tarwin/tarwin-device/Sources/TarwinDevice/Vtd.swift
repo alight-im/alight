@@ -46,6 +46,27 @@ public struct VtdDomain: ~Copyable {
     }
     return level + ((iova >> 12) & 511) * 8
   }
+  /// What the domain holds at `iova`, read without changing anything. A
+  /// missing table on the way down is a vacant page; an entry of a shape
+  /// this domain never writes is damage.
+  public func leaf<M: VtdTableMemory & ~Copyable>(iova: UInt64, memory: inout M) -> DmaLeaf {
+    guard iova != 0, iova & 4095 == 0, iova < (1 << 39) else { return .damaged }
+    var level = root
+    var shift = 30
+    while shift > 12 {
+      guard let entry = memory.word(level + ((iova >> shift) & 511) * 8) else { return .damaged }
+      if entry == 0 { return .vacant }
+      let next = entry & ~UInt64(4095)
+      guard entry & 4095 == 3, Self.page(next, maximum) else { return .damaged }
+      level = next
+      shift -= 9
+    }
+    guard let word = memory.word(level + ((iova >> 12) & 511) * 8) else { return .damaged }
+    if word == 0 { return .vacant }
+    let frame = word & ~UInt64(3)
+    guard Self.page(frame, maximum) else { return .damaged }
+    return word & 3 != 0 ? .live(frame) : .detached(frame)
+  }
   /// The slot/domain owner supplies only a currently pinned, authorized frame.
   /// An existing entry cannot be widened or overwritten. Do not reuse a
   /// detached IOVA until the unit acknowledges invalidation and drain.

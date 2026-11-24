@@ -366,6 +366,10 @@ public struct VtdScalableDomain: ~Copyable {
   ) -> Bool {
     tables.mapPage(iova: iova, frame: frame, access: access, memory: &memory)
   }
+  /// What the domain holds at `iova`, read without changing anything.
+  public func leaf<M: VtdTableMemory & ~Copyable>(iova: UInt64, memory: inout M) -> DmaLeaf {
+    tables.leaf(iova: iova, memory: &memory)
+  }
   public func detach<M: VtdTableMemory & ~Copyable>(iova: UInt64, frame: UInt64, memory: inout M)
     -> Bool
   {
