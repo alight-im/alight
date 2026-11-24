@@ -11124,6 +11124,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   stays with `tarwin-syscall/tests/UserTrapProbe`), and the image is
   the conformance guest, not the composed kernel of
   `tessera/build/tarwin-kernel`.
+  **Update (AC-041):** the image now also composes the thread, process
+  and job providers that need no image or address space, so 35 calls
+  pass under each key: the 14 above and `Thread.create`, `start`, `id`,
+  `current`, `setQos`, `setRealtime`, `kill`, `exit`, `yield`, `sleep`,
+  `tlsBase` and `setTlsBase`, `Process.exit`, `kill`, `suspend` and
+  `resume`, `Job.create`, `setPolicy`, `kill`, `freeze` and `thaw`
+  (`Syscalls.swift`, `taskCallExecuted` and `taskCallRejected`; each
+  scenario in a kernel of its own, the scheduler's side a recording
+  model). **Gap:** the other 146 calls of the 181-call table remain
+  `not-composed`, among them `Object.info`, `Object.setName`,
+  `Process.create` and `Process.start` of sections 9 and 11; the
+  acceptance inventory had fallen five stream calls behind the
+  generated table, so the scoring test could not read a capture until
+  it was brought level.
 
 - §34 fuzzing at 5363 (FZ-023, the change of 5302; read, not run): the
   fuzzer gained the harness `nvme-controller`

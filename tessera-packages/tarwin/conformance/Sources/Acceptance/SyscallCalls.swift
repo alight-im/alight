@@ -183,4 +183,9 @@ let syscallCallDefinitions: [SyscallCallDefinition] = [
   SyscallCallDefinition(symbol: "mmioRangeMap", number: 65806),
   SyscallCallDefinition(symbol: "processCreate", number: 66048),
   SyscallCallDefinition(symbol: "processStart", number: 66049),
+  SyscallCallDefinition(symbol: "streamComplete", number: 66304),
+  SyscallCallDefinition(symbol: "streamConfigure", number: 66305),
+  SyscallCallDefinition(symbol: "streamCreate", number: 66306),
+  SyscallCallDefinition(symbol: "streamLost", number: 66307),
+  SyscallCallDefinition(symbol: "streamNext", number: 66308),
 ]
