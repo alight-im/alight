@@ -657,6 +657,18 @@ the code it would run on hardware in its host tests:
   The tables lie whole in memory the board reserves; a board the tables
   cannot state exactly has none. Operating points and thermal zones are
   stated by the tree only.
+- The event timer (section 17.1, `EventTimer.swift`): `HostedEventTimer`
+  is the second reference as a UEFI machine has it, a high precision event
+  timer's register block with its own oscillator. `acpiTables` given a
+  `HostedACPIEventTimer` names the block in an HPET table, and
+  `HostedPlatformTimerBus` is what a boot calibration reads it through:
+  the counter as the calling CPU reads it and the block's registers by
+  their physical addresses (the machine has no I/O ports).
+  `HostedACPITables.byte(at:)` is the memory the tables are read from. The
+  block states its period and width, firmware may leave the main counter
+  halted, a read takes the time the hardware states, and a 64-bit count
+  read in halves tears when the low half wraps between them. Its
+  comparators hold what they are written and offer no interrupt route.
 - UEFI runtime services (sections 4.2, 5.2 and 6.6, `RuntimeServices.swift`):
   `HostedResetDomain.installRuntimeServices` gives a platform the firmware
   a kernel reaches through the UEFI system table; a platform without it
@@ -679,6 +691,7 @@ the code it would run on hardware in its host tests:
 
 Higher layers' boundaries (`SchedulerMachine`, `SchedulerCounterSource`,
 `UserCopyPrimitive`, `TPMFIFORegisters`, `ErstPlatform`, `PlatformWatchdog`,
+`PlatformTimerBus`, `FirmwareTableMemory`,
 `PerformanceRequestPort`, the hardware members of `PanicPlatform`,
 `SuspendPlatform` and `SoftRebootPlatform`) are matched member for member without importing them,
 so the conformance is an empty extension in the higher package
