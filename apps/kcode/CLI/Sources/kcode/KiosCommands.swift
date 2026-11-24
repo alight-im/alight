@@ -108,6 +108,11 @@ struct KiosBuild: AsyncParsableCommand {
     help: "A flag for the C compiler, for every package (repeat for more).")
   var cFlags: [String] = []
 
+  @Option(
+    name: .customLong("exclude"),
+    help: "A framework package to leave out of the graph, such as KwiftData (repeat for more).")
+  var excluded: [String] = []
+
   func run() async throws {
     let tree = try Kios.tree(tree)
     let sdk = out.map(URL.init(fileURLWithPath:))
@@ -116,7 +121,12 @@ struct KiosBuild: AsyncParsableCommand {
     let configuration = try BuildConfiguration(argument: configuration ?? "Debug")
     let flags = swiftFlags.flatMap { ["-Xswiftc", $0] } + cFlags.flatMap { ["-Xcc", $0] }
     print("Building \(tree.packages.count) packages (\(configuration.rawValue)) from \(tree.url.path) into \(sdk.path)")
-    let built = try await tree.build(into: sdk, using: driver, configuration: configuration, extraSwiftFlags: flags)
+    let unknown = excluded.filter { name in !tree.packages.contains { $0.lastPathComponent == name } }
+    guard unknown.isEmpty else {
+      throw ValidationError("not packages of the tree: \(unknown.joined(separator: ", "))")
+    }
+    let built = try await tree.build(
+      into: sdk, using: driver, configuration: configuration, extraSwiftFlags: flags, excluding: Set(excluded))
     print("Built \(built.count) packages; SDK at \(sdk.path)")
   }
 }
