@@ -68,6 +68,10 @@ public struct KernelAllocatorEnvironment {
   ) -> Void
 
   public let context: UnsafeRawPointer?
+  /// The job charged for memory allocated on no job's behalf (section 14.5,
+  /// decision MM-220): the kernel's root job. Zero when the composition
+  /// names none, and then such an allocation fails.
+  public let kernelJob: UInt64
   private let cpuProvider: CPUProvider
   private let jobProvider: JobProvider
   private let destructorOperation: Destructor
@@ -80,9 +84,11 @@ public struct KernelAllocatorEnvironment {
     context: UnsafeRawPointer? = nil,
     cpuProvider: CPUProvider,
     jobProvider: JobProvider,
+    kernelJob: UInt64 = 0,
     destructor: Destructor
   ) {
     unsafe self.context = context
+    self.kernelJob = kernelJob
     unsafe self.cpuProvider = cpuProvider
     unsafe self.jobProvider = jobProvider
     unsafe destructorOperation = destructor
@@ -100,6 +106,18 @@ public struct KernelAllocatorEnvironment {
   // callback can run; the word is only handed back to it.
   public func currentJob() -> UInt64 {
     unsafe jobProvider(context)
+  }
+
+  /// The job an allocation made now is charged to (section 14.5): the job
+  /// the calling code acts for, and the kernel's own when it acts for none.
+  ///
+  /// The provider answers zero wherever the kernel works for itself: before
+  /// the first process exists, in an interrupt handler (whose interrupted
+  /// thread is not the one it works for), and in a kernel thread that
+  /// serves no single process, such as the pressure thread.
+  public func chargedJob() -> UInt64 {
+    let job = currentJob()
+    return job != 0 ? job : kernelJob
   }
 
   // Invariant: the callback and the context word were supplied together by
@@ -161,7 +179,8 @@ public struct TarwinKernelAllocator: ~Copyable, KernelAllocator {
     self.cache = cache
     self.large = large
     self.objects = unsafe AllocatorObjectTable(
-      objects: backing.objectSlots, chargeSlots: backing.chargeSlots)
+      objects: backing.objectSlots, chargeSlots: backing.chargeSlots,
+      kernelJob: environment.kernelJob)
     self.weakTokens = unsafe RecordTable(backing.weakTokenSlots)
     for index in weakTokens.indices {
       weakTokens[index] = KernelAllocatorWeakToken()
@@ -246,7 +265,7 @@ public struct TarwinKernelAllocator: ~Copyable, KernelAllocator {
   ) -> UnsafeMutableRawPointer? {
     guard let cpu = currentCPU(), typeID != 0, validAllocationShape(size: size, alignment: alignment)
     else { return nil }
-    let job = environment.currentJob()
+    let job = environment.chargedJob()
     guard job != 0 else { return nil }
 
     if let pointer = unsafe allocateOnce(

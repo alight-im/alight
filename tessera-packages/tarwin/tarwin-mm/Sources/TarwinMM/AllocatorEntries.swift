@@ -110,7 +110,8 @@ public struct AllocatorObjectTable: ~Copyable {
   // anything written to it here is at positions inside its own count.
   public init(
     objects: UnsafeMutableBufferPointer<AllocatorObject>,
-    chargeSlots: UnsafeMutableBufferPointer<JobChargeSlot>
+    chargeSlots: UnsafeMutableBufferPointer<JobChargeSlot>,
+    kernelJob: UInt64 = 0
   ) {
     for i in objects.indices {
       unsafe objects[i] = AllocatorObject()
@@ -118,7 +119,7 @@ public struct AllocatorObjectTable: ~Copyable {
     }
     if !objects.isEmpty { unsafe objects[0].freeHead = 0 }
     self.objects = unsafe RecordTable(objects)
-    self.ledger = unsafe JobMemoryLedger(slots: chargeSlots)
+    self.ledger = unsafe JobMemoryLedger(slots: chargeSlots, kernelJob: kernelJob)
   }
 
   public borrowing func charged(job: UInt64) -> UInt64 {

@@ -5715,6 +5715,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     before the root job exists), and no row of `decisions.md` chooses.
     With the implementation as it is, such an allocation fails. See
     open question 39.
+    Since MM-220 it is charged to the kernel's root job:
+    `KernelAllocatorEnvironment.kernelJob` and `chargedJob()`
+    (`tarwin-mm/Sources/TarwinMM/KernelAllocator.swift`) take the root
+    job's koid for an allocation whose job provider answers zero (boot,
+    an interrupt handler, a kernel thread serving no process), and
+    `JobMemoryLedger` (`AllocatorStructure.swift`) keeps that job's
+    record outside its hashed part, so the charge cannot fail for want
+    of a slot. Tests `kernelHeapChargesTheKernelsOwnJobWhenItActsForNone`
+    (`tarwin-mm/tests/TarwinMMTests/KernelHeapTests.swift`) and the two
+    `jobChargeLedger…KernelJob…` tests of `AllocatorIndexTests.swift`.
+    **Gap that remains:** no composition starts a heap (IM-017), so
+    none passes a `kernelJob` or a provider that answers zero in an
+    interrupt handler.
 
 - Folded at 9032 (IM-033 to IM-035, the change of 8870; read, the
   image neither built nor booted here; the header of this round says why). **The
@@ -16591,6 +16604,8 @@ is the later reading.
    limit (section 11; footprint, §13.13) means, and the choice is the memory manager
    owner's to record as a decision before the linked kernel starts a
    heap (IM-017).
+   Resolved by MM-220: the kernel's root job, through
+   `KernelAllocatorEnvironment.kernelJob` (section 14's entry).
 
    **At 9032:** the linked kernel starts a heap (8870) and IM-035
    records a choice for it: "Allocations are charged to job 1, the
