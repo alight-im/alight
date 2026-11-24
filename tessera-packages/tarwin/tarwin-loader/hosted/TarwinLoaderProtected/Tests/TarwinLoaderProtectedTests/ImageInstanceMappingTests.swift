@@ -57,8 +57,10 @@ final class ImageMemoryWorld {
   var mappingRecords = 8
   private var releases: [() -> Void] = []
 
-  init(storage: [UInt8], processes: Int, objectSlots: Int = 4, frames: Int = 8) throws {
-    let pagesPerObject = 4
+  init(
+    storage: [UInt8], processes: Int, objectSlots: Int = 4, frames: Int = 8,
+    pagesPerObject: Int = 4
+  ) throws {
     let records = UnsafeMutableBufferPointer<MemoryObjectRecord>.allocate(capacity: objectSlots)
     records.initialize(repeating: MemoryObjectRecord())
     let entries = UnsafeMutableBufferPointer<MemoryObjectPage>.allocate(

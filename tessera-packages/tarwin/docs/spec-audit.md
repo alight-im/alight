@@ -2071,9 +2071,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     "lays out static TLS (TVISA.md section 19.2)": `StaticTLSLayout`
     (`StaticTLSLayout.swift:15`), `reserveInitialImageTLS` and
     `reserveLateImageTLS` (`ImageTLSReservation.swift:48`, `:97`),
-    `initializeTLSBlock` (`TLSTemplate.swift:86`). **Gap:** none has a
-    caller, and no thread-creation path of any kernel builds a TLS
-    block from an image's template.
+    `initializeTLSBlock` (`TLSTemplate.swift:86`). The binders take an
+    image's reservation, and `ProcessMainThreadArea.make`
+    (`loader-memory/Sources/TarwinLoaderMemory/MainThreadArea.swift`,
+    LD-140) builds a new process's main-thread control block and
+    static TLS area over the memory manager from the layout and the
+    process's relocated templates (hosted tests
+    `MainThreadAreaTests`, both block directions). **Gap:** no kernel
+    composition calls it (no `ProcessLaunchMachine` conformer uses
+    the loader), and nothing copies a later image's template into the
+    surplus of threads that already exist (TVISA.md section 19.2).
     "and then makes relocated data read-only": `planImageLoadProtections`
     is called by `TarwinLoaderKernel` and `TarwinLoaderMemory`
     (`ImageInstanceLoad.swift`, step 5 of its order), which stand as
