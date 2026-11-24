@@ -2340,7 +2340,13 @@ tarwin_aarch64_enable_translation:
     cbz x1, 90f
     cmp x0, x1
     b.eq 90f
+    /* Lowest kernel-half address: 2^47 below the top in the 48-bit regime
+     * (T1SZ 16) and the whole 2^52 under FEAT_LPA2 (T1SZ 12). */
+    ubfx x10, x2, #16, #6
     mov x9, #0xffff800000000000
+    cmp x10, #12
+    mov x10, #0xfff0000000000000
+    csel x9, x10, x9, eq
     cmp x5, x9
     b.lo 90f
     cmp x6, x9
@@ -2412,7 +2418,14 @@ tarwin_aarch64_retire_transition_root:
     mrs x9, s3_4_c2_c0_1          /* TTBR1_EL2 */
     cmp x9, x1
     b.ne 90f
+    /* Lowest kernel-half address, from the live T1SZ: 2^47 below the top
+     * in the 48-bit regime and the whole 2^52 under FEAT_LPA2 (T1SZ 12). */
+    mrs x10, tcr_el2
+    ubfx x10, x10, #16, #6
     mov x9, #0xffff800000000000
+    cmp x10, #12
+    mov x10, #0xfff0000000000000
+    csel x9, x10, x9, eq
     adr x10, .
     cmp x10, x9
     b.lo 90f

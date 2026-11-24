@@ -3900,12 +3900,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   alignment allows", 16 KiB pages and 32 MiB blocks mixed
   (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Bootstrap.swift:184`,
   `ArchAarch64.swift:9`), and does not call the validator, which has no
-  caller; and nothing programs FEAT_LPA2, so the 64 GiB half of the row,
+  caller. The architecture package programs FEAT_LPA2
+  (`ArmEL2TranslationConfiguration(format: .bits52)`,
+  `ArmKernelTranslation.insertDirectMap64GiB`, AA-059, run on QEMU by
+  `tarwin-arch-aarch64/tests/LPA2TranslationProbe/run.sh`), but the linked
+  kernel always asks for the 48-bit format, so the 64 GiB half of the row
   and the kernel range "2^52 with FEAT_LPA2" of §13.1
-  (`AddressSpace.swift:39`, `kernelAddressWidth`), are values no
-  translation code installs.
+  (`AddressSpace.swift:39`, `kernelAddressWidth`) are installed by no
+  composition.
 - §13.1 aarch64: the translation control fixes both halves at 48 bits
-  (T0SZ and T1SZ 16, `EL2Control.swift:83`, AA-020), which is what "4
+  (T0SZ and T1SZ 16, `EL2Control.swift`, AA-020), and with the FEAT_LPA2
+  format widens the kernel half alone to 52 bits (T1SZ 12, AA-059), which is what "4
   levels with the 16 KiB granule" is; the 2^47 of the table is enforced as
   the range user mappings may take (`validUserAddressWidth`
   `AddressSpace.swift:19`, `userRegion`). Consistent.
