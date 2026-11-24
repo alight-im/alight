@@ -418,6 +418,30 @@ script between 5441 and 5442); every row identifier the file had at
 5363 is there at 5495, and DV-102 and DV-103 are still absent. No
 other change to `tessera-packages/tarwin` or
 `tessera/build/tarwin-kernel` landed between 5364 and 5495.
+At 5516 section 6, last re-read at 2645, was re-read clause by clause,
+caller by caller (the rv64 kernel image was rebuilt: it links and
+passes its stack-depth check, where `conformance/e2e/boundaries.tsv`
+still records every rv64 boot of the composed kernel as unbuildable;
+it was not booted: the machine's QEMU is 6.2; every `tarboot`
+application passes no allowed kernel option and no flag, so §6.3's
+"kernel options allowed by the image's signature" has a mechanism and
+nothing to give it; of the five security bits of the boot information
+block `tarboot` writes Secure Boot, and developer mode on SoC chains
+only; the linked kernel reads eight of the block's fields and none of
+the slot, the security state, the event log, the options or the panic
+record; the raw payload reads no key combination; nothing draws a boot
+splash), the specification gained TW-046 (the protected variable holds
+"the slot state", not a second "boot configuration") and §6.6's
+paragraph on the block was brought into agreement with Appendix A.1,
+and open question 34 was added. No change to
+`tessera-packages/tarwin` or `tessera/build/tarwin-kernel` landed
+between 5496 and 5516. The changes of 5535 (UP-042), 5602 (PW-091 to
+PW-094) and 5622 (AH-053) were folded into sections 29, 26 and 23 at
+5636; those of 5580 (the target probe's job calls, with the gap of
+section 11.5 it found), 5616 (AX-055, AR-064) and 5620 (DV-104) wrote
+their own entries in sections 34, 18 and 19, and 5567 (VM-050) its
+own in section 24, read in place and left as they are; 5610 (FZ-024,
+the `tvmm-block` fuzz target) changes no status.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -1438,6 +1462,176 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - §6.7: no secondary processor is started
     (`kernelSecondaryBootstrap` halts, `ArchAarch64.swift:355`); the
     gap above stands.
+- Re-read clause by clause, caller by caller, at 5516 (last re-read at
+  2645). The rv64 kernel image was rebuilt from main at 5516 (result
+  under §6.1 below; not booted: the machine's QEMU is 6.2 and
+  `boot-check.sh` needs 10.1). Nothing else was run. What changed and
+  what was not recorded before:
+  - §6.1 ("boot-critical drivers, memory, scheduler"): the linked
+    kernel has memory and, since 5274, the boot processor's scheduler
+    (stage 5, `tessera/build/tarwin-kernel/Sources/TarwinKernel/Scheduler.swift:293`).
+    It still starts no boot-critical driver, no early process, mounts
+    nothing and has no `tessera.init`: the last three lines of the
+    chain are run by nothing.
+  - §6.1, the composed image on rv64: `build-kernel.sh rv64` with
+    `TARWIN_KERNEL_PARTIAL=1` compiles 45 of the 46 modules, links, and
+    **passes the stack-depth check** ("stack depth 4080 of 24576 bytes,
+    deepest from tarwin_rv64_kernel_entry; 309 functions, 656 call
+    edges"); `stack-depth-rv64.annotations` has 39 lines where section
+    34 counted 21 at 4943. So rows `:16` and `:17` of
+    `conformance/e2e/boundaries.tsv` (`rv64 staged-kernel` and
+    `rv64 soc-chain`, both `kernel-composition-unbuildable`) describe a
+    tree before 5516 and have not been recorded again. `TarwinNet` is
+    the one module left out: its kernel-profile compile reports 838
+    errors, all of them allocating types under `-no-allocations`, and
+    without `TARWIN_KERNEL_PARTIAL=1` the build stops there (§1.4
+    rule 2, recorded in section 1). The x64 image was not rebuilt
+    in this round (its build was started and stopped unfinished, the
+    machine being shared); whether it passes its stack-depth check at
+    5516 is not known here.
+  - §6.1, the harness against the tree: `conformance/e2e/run.sh:483`
+    still says "tarboot has a raw payload and no UEFI application for
+    rv64" and records `rv64 tarboot-uefi` and `rv64 secure-uefi` as
+    `no-kernel-entry-path` (`boundaries.tsv:18`, `:21`);
+    `tarboot/uefi/rv64` has been that application since BO-071. The
+    x64 rows `:15` and `:20`, which the entry of 3525 above quotes as
+    `no-kernel-entry-path`, read `kernel-composition-unbuildable` since
+    4862 (section 34).
+  - §6.2 rule 2 and §6.5 rule 1, wording (TW-046, corrected here): the
+    section used "boot configuration" for two objects, the signed
+    member of the boot set (§6.3, measured into PCR 9 by §6.4 rule 1)
+    and what the protected firmware variable holds (§6.5 rule 1), and
+    §6.2 rule 2 had `tarboot` read "the boot configuration" before it
+    selects the slot whose boot set holds one. The second object is now
+    "the slot state". `tarboot` has always had two:
+    `BootConfiguration` (`tarboot/Sources/Tarboot/BootConfiguration.swift:10`,
+    BO-010) and `ProtectedSlotConfiguration` behind `ProtectedSlotStore`
+    (`tarwin-boot/Sources/TarwinBoot/ProtectedSlotSelection.swift:37`,
+    BO-012).
+  - §6.2 rule 2, the order ("reads the slot state, selects a slot,
+    loads ..., verifies ..., measures ..., applies kernel address
+    randomization, exits boot services, and jumps"):
+    `enterMeasuredKernelOnUEFI`
+    (`tarboot/Sources/Tarboot/UEFIKernelBoot.swift:228`) runs them in
+    that order: `selectProtectedBootSlot` (`:295`), the read of the
+    pair (`:300`), `prepareMeasuredKernelBoot` (`:332`: authentication,
+    then the configuration's slot and floor, then `measure`, then
+    `reserveKernel` at a drawn position), `firmware.finish` (`:415`),
+    `enterKernel` (`:446`). A set that is refused is not measured.
+  - §6.2 rule 3 ("when a key combination, a failed-boot counter or a
+    recovery request selects it"). UEFI: all three
+    (`UEFIKernelBoot.swift:293`, Ctrl-R, BO-016; `chooseSlot`,
+    `tarwin-boot/Sources/TarwinBoot/Slots.swift:23`, which returns
+    recovery when neither slot has an attempt left; the request byte of
+    the slot state, BO-036). **Gap:** the raw payload passes
+    `recoveryRequested: false` (`tarboot/soc/Boot.swift:236`) and reads
+    no input: on a SoC chain a key combination selects nothing, and no
+    decision says what stands for one there. Recovery by counter and
+    by request work on that path (`soc/qemu/slots.sh`).
+  - §6.3 ("kernel options allowed by the image's signature"; Appendix
+    A.1 offset 200, "only options the boot set's signature allows").
+    The parser takes the allowance as two arguments, a mask of options
+    and a function from a flag's spelling to its bit
+    (`parseBootConfiguration`, `BootConfiguration.swift:102`), and
+    refuses a configuration that asks for anything outside them.
+    **Gap:** every caller passes constants, `allowedKernelOptions: 0`
+    and `flagBit: { _ in nil }`: the three UEFI applications
+    (`tarboot/uefi/aarch64/Main.swift:266`, `x64/Main.swift:210`,
+    `rv64/Main.swift:207`), the raw payload (`tarboot/soc/Boot.swift:393`)
+    and the update service's authority (UP-029, "no allowed kernel
+    options and no flags"). Nothing reads an allowance from the kernel
+    image's signature, a signed note or a certificate, so a boot
+    configuration that names any flag or any kernel option is refused
+    on every path, the block's command options are always zero, and
+    no train defines a bit ("bits defined per train"). The clause's
+    mechanism exists; what it is to be given does not.
+  - §6.3 ("canonical JSON"): closed, ordered and byte-exact (BO-010).
+    The member also carries `securityVersion`, which is where §6.5
+    rule 3's "each boot set carries a security version" is kept; §6.3's
+    parenthesis lists slot, flags and kernel options and not it. Not a
+    contradiction: the parenthesis is not said to be complete.
+  - §6.5 rule 1 ("in a protected firmware variable (or the SoC's
+    equivalent)"): on every path, UEFI included, the slot state is a
+    16-byte TPM NV index (BO-012; `tarboot/Sources/Tarboot/FirmwareProtectedSlot.swift:4`
+    under firmware, `0x01505401` over the TIS FIFO on a SoC chain,
+    BO-054), not a UEFI variable. BO-012 reads the clause as naming no
+    encoding. See open question 34.
+  - §6.5 rule 2 ("`tarboot` decrements the counter before booting an
+    unconfirmed slot ... A slot whose counter reaches zero is abandoned
+    and the other slot is booted"): `chooseSlot` (`Slots.swift:23`)
+    read case by case: an unconfirmed slot with tries left boots with
+    one fewer, persisted before the boot (`selectProtectedBootSlot`
+    writes and reads back); with none left the other slot is taken if
+    it is confirmed or has tries; with neither, recovery; a stored
+    count above 3 or an active slot above 1 selects recovery. A
+    confirmed slot is never charged. `confirmRuntimeBootSuccess` still
+    has no caller outside tests and the conformance guest
+    (`conformance/guest/Sources/GuestCases/BootAndUpdate.swift:114`,
+    which confirms over a store of its own).
+  - §6.5 rule 4: the entry above ("no image contains a program that
+    calls `reinstallSlot`") is superseded by section 30's:
+    `TarwinPanicRecovery.reinstallSlot`
+    (`tarwin-panic/recovery/Sources/TarwinPanicRecovery/Slots.swift:157`)
+    and `recoverSlots` (both slots, PN-050) call it under
+    `RecoveryProgram` (PN-053). What stands is section 30's gap: no
+    recovery boot set is built that runs that program.
+  - §6.6, the paragraph on the block (corrected here to agree with
+    Appendix A.1): it had "the UEFI runtime services table" where A.1
+    offset 48 is the "UEFI system table physical address", listed three
+    of the five security bits of offset 176, and did not name the
+    physical base, the command options or the panic record of offsets
+    192, 200 and 208. `tarboot` writes the system table's address
+    (`UEFIKernelBoot.swift:274`).
+  - §6.6, who writes the security state (A.1 offset 176). **Gap:**
+    - bit 0 (Secure Boot): the UEFI composition sets it after its
+      firmware admission (`UEFIKernelBoot.swift:275`); the raw payload
+      from the chain's declaration (`tarboot/soc/Boot.swift:271`).
+    - bit 2 (developer mode): the raw payload only, from the chain's
+      declaration (`:271`, `SoCChainEvidence.swift:33`). The three UEFI
+      applications start from `emptyBootInfo()` and set the train
+      (`uefi/aarch64/Main.swift:236`), so a UEFI machine in developer
+      mode hands over a block that says it is not.
+    - bit 1 (debug image) and bit 3 (standard installation): written by
+      no `tarboot` source. Only the W1 bootstrap's own intake expects
+      bit 1 (`tessera/build/tarwin/Sources/TarwinW1Bootstrap/ColdKernelIntake.swift:56`).
+    - bit 4 (soft reboot): `tarwin-update/Sources/TarwinUpdate/SoftReboot.swift:171`.
+    §25.5 rule 3 ("Developer mode and debug images are measured and
+    appear in attestations") and §4.2 ("early console (UART or firmware
+    framebuffer, debug images only)") depend on bits 1 and 2; the attestation statement takes them
+    as arguments (section 25) that nothing fills from the block.
+  - §6.6, who reads the block. The linked kernel reads the train, the
+    eight entropy words, the two kernel bases, the memory map, the
+    device tree and the boot set's extent
+    (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Bootstrap.swift:40`,
+    `:50`, `:77`, `:107`; `DeviceMemory.swift:49`; `MemoryStage.swift:152`).
+    **Gap:** it reads none of the RSDP, the UEFI system table, the
+    framebuffer, the event log, the slot, the security state, the
+    command options or the panic record address: nothing in it
+    behaves differently in recovery, on a debug image, in developer
+    mode or after a soft reboot, and the log it would extend (§6.4
+    rule 2) is not opened.
+  - §6.6 ("the framebuffer description (for the early console on debug
+    images and the boot splash)"): `tarboot` fills the description
+    from GOP (`UEFIKernelBoot.swift:276`) and the raw payload leaves it
+    zero. **Gap:** no source of `tarwin/` or `tessera/build/` draws a
+    boot splash (no match for "splash" outside this file), and the
+    framebuffer console (`tarwin-boot/Sources/TarwinBoot/DebugConsole.swift:31`)
+    is constructed only by `tessera/build/tarwin-stage0/Kernel/Entry.swift:71`,
+    with `debugImage: true` written as a literal.
+  - §6.6, entry state, aarch64 ("data and instruction caches clean to
+    the point of coherency for the loaded images"): both aarch64
+    loaders clean the loaded range by `dc cvac` and invalidate by
+    `ic ivau` before the transfer (`tarboot/soc/aarch64/Entry.S:186`,
+    `:195`; `tarboot/uefi/aarch64/Entry.S:139`, `:148`).
+  - §6.7 ("PAN, BTI, PAC keys, CET, Zicfiss and Zicfilp, SMEP, SMAP,
+    UMIP"), the boot processor: x64 sets SMEP, SMAP, UMIP and CET in
+    `CR4` where CPUID enumerates each, and `IA32_S_CET`, before its
+    first call (`tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:564`
+    to `:618`); aarch64 sets PAN at `:135` and the keys and the
+    `SCTLR_EL2` enables at `:232` to `:250` of its `Entry.S`. The gap
+    of 2645 stands: no composition starts a secondary processor
+    (`ArchAarch64.swift:351`; the x64 and rv64 compositions name no
+    start call).
 
 ### §7 Images and the loader — Mechanism
 
@@ -7038,6 +7232,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     clock, accounts no steal time and gives no spin hint. The code also
     sits in `tarwin-hv`, above the time, lock and scheduler packages that
     would call it, so they cannot depend on it where it is.
+    At 5636 (AH-053, the change of 5622; read, tests not run) the hosted
+    machine can be a guest:
+    `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/GuestPlatform.swift`
+    has `installHypervisor` (`:118`), a hypervisor's side that takes a
+    CPU away and gives it back at a delivery point (`hypervisorPreempt`
+    `:148`, `hypervisorSchedule` `:166`), stolen time per CPU
+    (`hypervisorStolenTicks`, `:217`) and a whole-machine pause
+    (`pauseGuest`, `:236`), so code that consumes steal time or a kick
+    can be tested on the host. It is a model for such tests: no source
+    outside `tarwin-arch-hosted` names any of it, and the gap above
+    stands (no scheduler, lock, clock or watchdog code of Tarwin
+    consumes a paravirtual record on the host or on a target).
   - §33 rule 5 ("The hypervisor API is a LibTessera domain and follows
     LibTessera's versioning."): `tarwin-update/Sources/TarwinUpdate/Versioning.swift:316`
     and `:325` hold the version comparison; `tessera/roadmap/16-libtessera.md`
@@ -7988,6 +8194,31 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   profile compile check (`tarwin-power/profile/FirmwareProfile.swift:45`,
   `:55`); no composition fills a `CPUEnergyModelSet` from firmware, and
   on ACPI (`_CPC`, `_PSD`) nothing decodes the same data.
+- Folded at 5609 (PW-091 to PW-094, the change of 5602; read, tests not
+  run), §26.1 with §12.7 rule 2 ("The idle governor chooses CPU idle
+  states"): what the governor chose can now be entered.
+  `CPUIdleStateSet.enterIdle`
+  (`tarwin-power/Sources/TarwinPower/IdleEntryPath.swift:143`) enters
+  the chosen state over an `IdleEntryPort` (`:22`), waits in the
+  architectural state in the same pass when the port refuses or
+  firmware rejects the state, and withdraws a rejected state for that
+  CPU (`IdleStateWithdrawals`, `:34`, at most 64 states per CPU). The
+  ports are a nested package, `tarwin-power/power-ports`
+  (`TarwinPowerPorts`): `ArmIdlePort` (WFI and PSCI `CPU_SUSPEND`),
+  `RvIdlePort` (WFI and SBI `hart_suspend`) and `X64IdlePort`
+  (MONITOR and MWAIT). **Gaps:**
+  - No source outside `tarwin-power` names `enterIdle`,
+    `IdleEntryPort` or `TarwinPowerPorts`: the linked kernel's idle
+    thread does not call it and `build-kernel.sh` does not list the
+    module, so no processor of a linked kernel enters a state deeper
+    than its architectural wait.
+  - x64 (PW-094): a `_CST` state entered by reading a
+    processor-control I/O port is not admitted, and a CPU without
+    MONITOR and MWAIT gets no port at all, so it has no idle entry
+    from this package. §26.1 does not exempt such a CPU; §5.1's x64
+    row does not require MONITOR and MWAIT.
+  - The four decisions are in `tarwin-power/decisions.md` and not in
+    `docs/decisions.md` (§1.4 rule 1; section 38).
 
 ### §27 Probes — Partial
 
@@ -8865,6 +9096,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     needs devices running to shut down in order") covers the first
     case and not this one. Open question 33.
   - Status stays Mechanism.
+- Folded at 5609 (UP-042, the change of 5535; read, tests not run),
+  §29.1 with §33 rule 3 (the Driver API window): the inventory a train
+  is verified against can now be the DeviceKit manager's own report.
+  `DeviceKitRequiredDrivers`
+  (`tarwin-update/Sources/TarwinUpdateDrivers/RequiredDrivers.swift:29`)
+  is a `RequiredDriverInventory` over the manager's
+  `[RequiredDriverAPI]`; `admission(of:)` (`:54`) is DeviceKit's
+  `admitTrainUpdate` for the train's Driver API month and lists every
+  blocking driver, and a parity test holds the update's window,
+  DeviceKit's and the kernel's to one answer
+  (`tests/TarwinUpdateTests/RequiredDriversTests.swift`). **Gap:** no
+  source outside `tarwin-update` names `TarwinUpdateDrivers`; there is
+  no update service process to hold the manager's report, and
+  `PlatformTrainAuthority` (UP-029) is still given its driver names by
+  its caller.
 
 ### §30 Panics, watchdogs and recovery — Partial
 
@@ -10487,6 +10733,8 @@ is the later reading.
 | 4943 | §30.1, §30.2 rule 3, Appendix B | §30.1 now has "the loss of `tessera.init` or of a system-critical process that is not restarted (section 30.2 rule 3)", and rule 3 says which processes the system-critical services are (the band of section 13.10), names `TARWIN-P0005` and has the loss of `tessera.init` itself panic at once (TW-044). §30.1 listed "the loss of a system-critical process" as a cause of a panic while rule 3 has `tessera.init` restart such services and panic only for one that "cannot be restarted"; read literally the first left nothing to restart. `tarwin-panic` already reads it this way (PN-020, `CriticalServices.swift`). |
 | 5046 | §18.2 rule 1, Appendix B | Rule 1 now has the handler assert `SIGNALED` on the `Interrupt` object, names `Object.waitAsync` on the `Interrupt` handle as the binding to a port (the completion is the `Signal` completion of §9.6, and `Object.wait` is woken the same way), and has `Interrupt.complete` clear the signal and unmask (TW-045). The rule said "posts a completion to the port the driver bound it to" and no section or system call binds an interrupt to a port; main held two readings, a port fixed in the kernel with a packet kind of its own (`PortInterrupt`, used by the conformance guest and the virtio qtest tool) and the object's signal (the native device space, DV-099). The correction takes the second, which needs no call beyond §9.6 |
 | 5363 | §5.1 | The exception to "features count as present only if every core has them" is section 12.6 (rule 3, cores that differ in optional features), not 12.8 (load balancing) |
+| 5516 | §6.2 rule 2, §6.5 rule 1, Appendix B | What the protected firmware variable holds is "the slot state"; "boot configuration" names only the signed member of a boot set, which PCR 9 measures (TW-046). §6.5 rule 1 called the variable "the boot configuration" too and §6.2 rule 2 had `tarboot` read "the boot configuration" before selecting the slot whose boot set holds one; read as one object, PCR 9 would measure a tries counter |
+| 5516 | §6.6 | The paragraph on the boot information block agrees with Appendix A.1: "the UEFI system table (through which the kernel reaches the runtime services)" for "the UEFI runtime services table" (offset 48 is the system table's address), all five security bits of offset 176 where it listed three, and the physical base, the command options and the panic record address of offsets 192, 200 and 208, which it did not name |
 
 ## Open questions about the specification
 
@@ -10950,5 +11198,23 @@ is the later reading.
    undo the earlier parts of step 3 so that the shutdown of section
    26.3 can run in order, or may reset the machine as it stands, is
    an addition to §29.3, not a correction.
+34. Where the slot state is kept on a UEFI machine. §6.5 rule 1 has
+   "The slot state in a protected firmware variable (or the SoC's
+   equivalent)", and rule 3 keeps the anti-rollback counter "in the
+   TPM's NV storage or the secure element". `tarboot` keeps the slot
+   state in a TPM NV index on every machine, UEFI ones included
+   (BO-012, BO-054; section 6), on the reading that the rule names no
+   encoding. A UEFI variable and a TPM index are protected
+   differently: an authenticated variable is written only with a
+   signature under a key the platform enrolled, which `tessera.init`
+   (rule 2, the success flag) and the update service (§29.1, arming a
+   slot) would have to hold; the index of BO-012 is written by anyone
+   who can reach the TPM and knows its authorization value, which on
+   the raw payload is empty (`tarboot/soc/Boot.swift:230`). Not
+   changed in the specification: whether rule 1 means a UEFI variable
+   wherever there is UEFI, or any storage firmware and the kernel can
+   write and nothing else can, and who besides `tarboot`, the kernel
+   and `tessera.init` must be unable to write it, is a choice of
+   threat model, not a correction.
 
 End of the audit.
