@@ -101,6 +101,28 @@ final class HostedCounterState: Sendable {
     value = KernelAtomicUInt64(start)
   }
   func now() -> UInt64 { manual ? value.loadAcquire() : hostMonotonicNanos() }
+
+  // The time the machine has run as a guest (GuestPlatform.swift): the
+  // counter less what a hypervisor held the whole machine paused. Written
+  // under the guest state's monitor, odd `guestSequence` while changing.
+  let guestSequence = KernelAtomicUInt64(0)
+  let pausedTotal = KernelAtomicUInt64(0)
+  /// The counter when the pause in progress began; `.max` when running.
+  let pauseStart = KernelAtomicUInt64(.max)
+  /// The counter at the end of the last pause.
+  let resumeStamp = KernelAtomicUInt64(0)
+
+  /// The counter less every pause; it stands still during one.
+  func guestNow() -> UInt64 {
+    while true {
+      let sequence = guestSequence.loadSeqCst()
+      guard sequence & 1 == 0 else { continue }
+      let start = pauseStart.loadSeqCst()
+      let total = pausedTotal.loadSeqCst()
+      let raw = start == .max ? now() : start
+      if guestSequence.loadSeqCst() == sequence { return raw &- total }
+    }
+  }
 }
 
 /// One virtual CPU. Fields under "owner" are touched only by the host thread
@@ -169,6 +191,15 @@ final class HostedCPU: @unchecked Sendable {
   /// How far ahead of the machine's counter this CPU reads it
   /// (`TimeHardware.swift`); written while the CPU is offline.
   let counterSkew = KernelAtomicUInt64(0)
+  /// What a hypervisor under the machine does with this CPU.
+  var guest = HostedCPUGuestState()
+  /// Time the hypervisor ran something else while this CPU had work.
+  let stolen = KernelAtomicUInt64(0)
+  /// The steal record's fields other CPUs read: bit 0 the record is
+  /// enabled, bit 1 the CPU is preempted with work to do.
+  let stealRecord = KernelAtomicUInt32(0)
+  /// Set when a pause of the whole machine ended, until acknowledged.
+  let pauseFlag = KernelAtomicUInt32(0)
 
   let clock: HostedCounterState
 
@@ -203,6 +234,8 @@ final class HostedCPU: @unchecked Sendable {
   func raiseAttention() {
     attention.storeSeqCst(1)
     if idle.current != nil, idle.wakeStamp == nil { idle.wakeStamp = clock.now() }
+    // A preempted CPU that was idle has work from here: its wait is stolen.
+    if guest.preempted, guest.stolenSince == nil { beginStolenTime(at: clock.guestNow()) }
   }
 
   /// Withdraws a pending ordinary vector. Called with `monitor` held.
@@ -286,6 +319,7 @@ public final class HostedMachine: @unchecked Sendable {
   let debugger = HostedDebugState()
   let time = HostedTimeState()
   let entropy = HostedEntropyState()
+  let guest = HostedGuestState()
   /// Which boot of `resetDomain` this machine is.
   let bootSequence: UInt64
   /// What outlives this machine's reset: the reserved memory and the reset
@@ -504,6 +538,10 @@ public final class HostedMachine: @unchecked Sendable {
     cpu.online = false
     cpu.onlineFlag.storeSeqCst(0)
     powerStateChanged(of: cpu)
+    // An offline CPU is not one the hypervisor schedules.
+    endPreemption(of: cpu)
+    cpu.guest.kicked = false
+    cpu.stealRecord.storeSeqCst(0)
     let calls = cpu.calls
     cpu.calls.removeAll(keepingCapacity: true)
     cpu.withdraw(Self.remoteCallVector)
@@ -639,6 +677,7 @@ public final class HostedMachine: @unchecked Sendable {
   public func waitForInterrupt() {
     guard let cpu = current() else { return }
     cpu.monitor.lock()
+    holdForHypervisor(cpu)
     while cpu.attention.loadSeqCst() == 0 {
       let deadline = min(cpu.deadline, cpu.wakeAlarm.loadAcquire())
       if deadline != .max, counter() >= deadline { break }
@@ -669,6 +708,8 @@ public final class HostedMachine: @unchecked Sendable {
       }
       guard cpu.attention.loadSeqCst() != 0 else { return }
       cpu.monitor.lock()
+      // A CPU the hypervisor has taken runs nothing, interrupts included.
+      holdForHypervisor(cpu)
       var vector: Int?
       var isNonMaskable = false
       if !cpu.inNonMaskable {
