@@ -10,8 +10,9 @@ application built from the application's own `uefi/rv64/Machine.swift`,
 
 1. reads the hart inventory from firmware's MADT and reduces every hart's
    RHCT entry to the discovery snapshot section 5.1 is judged on, starting
-   each other hart through SBI HSM for its own `vlenb` and waiting until it
-   is stopped again;
+   each other hart through SBI HSM for its own `vlenb` and its own record
+   of landing pads and shadow stacks in supervisor mode (decision BO-076)
+   and waiting until it is stopped again;
 2. exits boot services through `FirmwareBootServices.finish` and leaves
    firmware's translation;
 3. takes the hold of the other harts from SBI HSM and checks the state with
@@ -23,6 +24,10 @@ It prints each hart's evidence and the first section 5.1 requirement the
 hart misses, without refusing on it: QEMU's `max` CPU is below RVA23S64.
 
 `run.sh <work directory> [<harts>] [<cpu model>]` builds and runs it;
-`check.py` judges the console. Needs `EDK2_CODE`, `EDK2_VARS`,
+`check.py` judges the console. `TARBOOT_SBI` names the SBI firmware image;
+the check expects every hart to report both integrity features as ones its
+firmware will grant, which OpenSBI does from 1.7, or with
+`PROBE_INTEGRITY=unavailable` as ones nothing can switch on, which is the
+answer under older firmware. Needs `EDK2_CODE`, `EDK2_VARS`,
 qemu-system-riscv64 (or `QEMU`), mtools, python3, openssl and the toolchain
 `uefi/build.sh` uses.

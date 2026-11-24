@@ -11,6 +11,8 @@ import TarwinBoot
 func bootHartID() -> UInt64
 @_silgen_name("tarboot_vlenb")
 func readVectorLengthBytes() -> UInt64
+@_silgen_name("tarboot_supervisor_integrity")
+func readSupervisorIntegrity(_ words: UnsafeMutablePointer<UInt64>)
 @_silgen_name("tarboot_hypervisor_mode")
 func hypervisorMode() -> UInt64
 @_silgen_name("tarboot_entry_state")
@@ -44,8 +46,9 @@ let sbiSystemReset: UInt64 = 0x5352_5354  // "SRST"
 /// HSM hart_get_status: 0 started, 1 stopped; anything else is in transit.
 func hartStatus(_ hart: UInt64) -> UInt64? { sbi(sbiHartState, 2, hart) }
 
-/// Probe one stopped hart: start it at the vlenb probe, wait for its word,
-/// and wait until HSM reports it stopped again.
+/// Probe one stopped hart: start it at the probe, wait for its words (its
+/// vlenb and its integrity record), and wait until HSM reports it stopped
+/// again.
 func probeSecondary(_ hart: UInt64, words: UnsafeMutablePointer<UInt64>) -> UInt64? {
   words[0] = 0
   words[1] = 0
@@ -65,6 +68,12 @@ func probeSecondary(_ hart: UInt64, words: UnsafeMutablePointer<UInt64>) -> UInt
   return words[0]
 }
 
+/// The integrity record in a hart's probe words, reduced.
+func probedIntegrity(_ words: UnsafeMutablePointer<UInt64>) -> RV64SupervisorIntegrityEvidence? {
+  rv64SupervisorIntegrityEvidence(
+    UnsafeBufferPointer(start: words + 2, count: rv64SupervisorIntegrityWords))
+}
+
 func admitMachineProcessors(
   _ tree: PhysicalBytes, _ console: Console, _ arenaState: UnsafeMutablePointer<Arena>
 ) -> MachineProcessors {
@@ -78,31 +87,50 @@ func admitMachineProcessors(
     let processorCount = treeProcessors(tree, family: .rv64, into: processors),
     processorCount > 0,
     let snapshot = arenaState.pointee.array(UInt64.self, rv64DiscoverySnapshotWords),
-    let words = arenaState.pointee.array(UInt64.self, 2)?.baseAddress
+    let words = arenaState.pointee.array(UInt64.self, rv64HartProbeWords)?.baseAddress
   else { refuseMachine(console, "no SBI hart inventory") }
   let processorInventory = UnsafeBufferPointer(rebasing: processors[..<processorCount])
   let bootHardwareID = bootHartID()
   var intersection = CpuIntersection(count: 0, common: 0, refused: false)
+  var withoutIntegrity = false
+  // `words` holds the record the hart being admitted wrote about itself.
   func admit(_ hart: UInt64, vlenb: UInt64) -> Bool {
     guard
       treeRV64ProcessorEvidence(
         tree, hardwareID: hart, sbiVersion: sbiVersion, vlenb: vlenb, into: snapshot),
+      let integrity = probedIntegrity(words),
       let admitted = admitRV64ProcessorEvidence(
         UnsafeBufferPointer(snapshot),
-        interrupts: treeRV64InterruptEvidence(tree, hardwareID: hart))
+        interrupts: treeRV64InterruptEvidence(tree, hardwareID: hart), integrity: integrity)
     else { return false }
+    if admitted.shadowStack && admitted.landingPad
+      && !(admitted.supervisorShadowStack && admitted.supervisorLandingPad)
+    {
+      withoutIntegrity = true
+    }
     return addProcessor(
       &intersection, mandatory: admitted.mandatory, optional: admitted.optionalFeatures)
   }
   let bootVlenb = readVectorLengthBytes()
+  readSupervisorIntegrity(words + 2)
   guard admit(bootHardwareID, vlenb: bootVlenb) else {
-    refuseMachine(console, "the boot hart lacks a mandatory feature")
+    refuseMachine(
+      console,
+      withoutIntegrity
+        ? "firmware gives supervisor mode no landing pads or shadow stacks"
+        : "the boot hart lacks a mandatory feature")
   }
   for processor in processorInventory where processor.hardwareID != bootHardwareID {
     // Threads move between harts: one vector register length for all.
     guard let vlenb = probeSecondary(processor.hardwareID, words: words), vlenb == bootVlenb,
       admit(processor.hardwareID, vlenb: vlenb)
-    else { refuseMachine(console, "a secondary hart lacks a mandatory feature") }
+    else {
+      refuseMachine(
+        console,
+        withoutIntegrity
+          ? "firmware gives a secondary hart no landing pads or shadow stacks in supervisor mode"
+          : "a secondary hart lacks a mandatory feature")
+    }
   }
   return MachineProcessors(
     intersection: intersection, inventory: processorInventory, bootHardwareID: bootHardwareID)

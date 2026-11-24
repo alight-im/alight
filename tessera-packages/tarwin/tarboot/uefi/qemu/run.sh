@@ -66,7 +66,8 @@ case $arch in
       -device intel-iommu,intremap=on -device tpm-tis,tpmdev=tpm0" ;;
   rv64)
     qemu=${QEMU:-qemu-system-riscv64} removable=BOOTRISCV64.EFI
-    machine="-machine virt,aia=aplic-imsic,acpi=on -device tpm-tis-device,tpmdev=tpm0" ;;
+    machine="-machine virt,aia=aplic-imsic,acpi=on -device tpm-tis-device,tpmdev=tpm0
+      ${TARBOOT_SBI:+-bios $TARBOOT_SBI}" ;;
   *) echo "run.sh: no UEFI application for $arch" >&2; exit 2 ;;
 esac
 chain="python3 $here/../../soc/qemu/soc_chain.py"

@@ -1577,19 +1577,36 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     10.1 with a composed aarch64 kernel linked from main that day: two
     boots through the raw payload, `stage 5` (`scheduled`) at two
     different virtual bases.
-  - **Gap (rv64, §5.1):** the same run with the composed rv64 kernel fails.
-    The kernel is entered, turns translation on and takes an illegal
-    instruction on `ssamoswap.d` in `tarwin_rv64_context_init`
-    (`tarwin-arch-rv64/Sources/TarwinArchRv64Asm/Entry.S:338`) with its
-    stage word at 1: QEMU 10.1's OpenSBI is v1.5.1, which has no FWFT
-    extension, so nothing can turn supervisor shadow stacks on, and the
-    trap goes to the vector `tarboot` left in `stvec`. `tarboot` admits
-    that machine because the processor has Zicfiss
-    (`RV64ProcessorAdmission.swift:190`); it does not check that the
-    firmware has enabled it for supervisor mode or offers FWFT to do so,
-    which section 5.1's "Zicfiss and Zicfilp in supervisor mode" needs.
-    The boot-test kernel does not use shadow stacks, so `boot.sh` and
-    `slots.sh` pass on rv64.
+  - rv64, §5.1 "Zicfiss and Zicfilp in supervisor mode": until 6113
+    `tarboot` admitted a hart on the two extensions alone, and the
+    composed rv64 kernel entered through it took an illegal instruction on
+    its first shadow-stack store under QEMU 10.1's OpenSBI (v1.5.1, no
+    firmware-features extension), where nothing can switch supervisor
+    shadow stacks on. Each hart is now admitted only when landing pads and
+    shadow stacks are in force for supervisor mode or its SBI firmware
+    will grant them (decision BO-076): `tarboot_supervisor_integrity`
+    (`tarboot/soc/rv64/Integrity.S`) observes the hart and asks firmware,
+    on the boot hart and on every other hart in its SBI HSM probe;
+    `rv64SupervisorIntegrityEvidence` and `admitRV64ProcessorEvidence`
+    (`tarboot/Sources/Tarboot/RV64ProcessorAdmission.swift`) reduce and
+    judge it. Tests `supervisorIntegrityIsWhatTheHartEnforcesOrItsFirmwareWillGrant`,
+    `supervisorIntegrityIsUnavailableWhereNothingCanSwitchItOn`,
+    `rv64BootAdmissionNeedsBothIntegrityFeaturesInSupervisorMode`. Run on
+    QEMU 10.1 `virt`, `-cpu max`: under OpenSBI 1.7 (`TARBOOT_SBI`)
+    `soc/qemu/boot.sh` passes with two harts, `tests/RV64TransferProbe`
+    reports both features grantable on each of four harts, and
+    `soc/qemu/tarwin.sh` with a composed rv64 kernel linked from main on
+    2026-12-03 reaches `stage 5` twice at different bases; under QEMU's
+    own OpenSBI the probe reports both unavailable on every hart and
+    `boot.sh` ends in TARWIN-B0004 ("firmware gives supervisor mode no
+    landing pads or shadow stacks").
+    **Gap:** the "in force" case has not run on a machine: no firmware
+    here enters the supervisor with menvcfg.LPE or menvcfg.SSE set.
+    `tarboot`'s own rv64 code is built without landing pads, so a chain
+    that enters it with pads enforced stops in `tarboot`'s trap vector
+    before admission. The UEFI application's refusal for this fact
+    (`uefi/rv64/Machine.swift`, `hartShortfall`) is reached only through
+    the transfer probe, since QEMU's EDK II is refused earlier.
   - §6.7: no secondary processor is started
     (`kernelSecondaryBootstrap` halts, `ArchAarch64.swift:355`); the
     gap above stands.

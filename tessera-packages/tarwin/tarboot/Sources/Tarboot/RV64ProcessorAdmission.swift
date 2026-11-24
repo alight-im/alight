@@ -22,6 +22,12 @@ import TarwinBoot
 /// it is `RV64InterruptEvidence`, read from the same platform description
 /// (decision BO-072).
 ///
+/// The snapshot does not say either whether supervisor mode can have the
+/// hart's control-flow integrity: Zicfilp and Zicfiss are switched for
+/// supervisor mode by machine-mode state a supervisor cannot write. That is
+/// `RV64SupervisorIntegrityEvidence`, observed on the hart and asked of its
+/// firmware (decision BO-076).
+///
 /// This function establishes no SMP-wide uniformity by itself.
 public struct RV64ProcessorAdmission: Equatable, Sendable {
   /// Whether this one hart satisfies every mandatory section 5.1 requirement
@@ -44,8 +50,13 @@ public struct RV64ProcessorAdmission: Equatable, Sendable {
   public let svinval: Bool
   public let svnapot: Bool
   public let sv48: Bool
+  /// The hart implements Zicfiss and Zicfilp.
   public let shadowStack: Bool
   public let landingPad: Bool
+  /// Section 5.1's "in supervisor mode": the feature is in force there or
+  /// the hart's firmware will switch it on when the kernel asks.
+  public let supervisorShadowStack: Bool
+  public let supervisorLandingPad: Bool
   /// All of section 5.1's "AIA (Ssaia, IMSIC, APLIC)": the three below.
   public let aia: Bool
   public let supervisorAIA: Bool
@@ -57,7 +68,8 @@ public struct RV64ProcessorAdmission: Equatable, Sendable {
     mandatory: Bool, optionalFeatures: UInt64, vectorLengthBytes: UInt64,
     profileBaseline: Bool, supervisorProfile: Bool, hypervisor: Bool,
     sstc: Bool, svpbmt: Bool, svinval: Bool, svnapot: Bool, sv48: Bool,
-    shadowStack: Bool, landingPad: Bool, supervisorAIA: Bool, interruptFile: Bool,
+    shadowStack: Bool, landingPad: Bool, supervisorShadowStack: Bool,
+    supervisorLandingPad: Bool, supervisorAIA: Bool, interruptFile: Bool,
     wiredDomain: Bool, sbi2: Bool
   ) {
     self.mandatory = mandatory
@@ -73,6 +85,8 @@ public struct RV64ProcessorAdmission: Equatable, Sendable {
     self.sv48 = sv48
     self.shadowStack = shadowStack
     self.landingPad = landingPad
+    self.supervisorShadowStack = supervisorShadowStack
+    self.supervisorLandingPad = supervisorLandingPad
     self.supervisorAIA = supervisorAIA
     self.interruptFile = interruptFile
     self.wiredDomain = wiredDomain
@@ -160,11 +174,78 @@ private enum RvBootExtensionBit {
   static let svinval: UInt64 = 75
 }
 
+/// Whether supervisor mode on one hart can have one control-flow integrity
+/// feature (landing pads, shadow stacks).
+public enum RV64SupervisorFeature: Equatable, Sendable {
+  /// The hart enforces it in supervisor mode now: the chain switched it on.
+  case inForce
+  /// It is off, and the hart's firmware answers the SBI firmware-features
+  /// extension for it and has not locked it off: the kernel can ask for it.
+  case grantable
+  /// It is off and nothing the kernel can call switches it on.
+  case unavailable
+}
+
+/// Section 5.1's "Zicfiss and Zicfilp in supervisor mode" for one hart.
+public struct RV64SupervisorIntegrityEvidence: Equatable, Sendable {
+  public let landingPads: RV64SupervisorFeature
+  public let shadowStacks: RV64SupervisorFeature
+
+  public init(landingPads: RV64SupervisorFeature, shadowStacks: RV64SupervisorFeature) {
+    self.landingPads = landingPads
+    self.shadowStacks = shadowStacks
+  }
+}
+
+/// Words one hart records about its supervisor control-flow integrity, by
+/// the routine the raw payload and the application share
+/// (`tarboot_supervisor_integrity`), on the hart itself:
+///
+/// - word 0: what the hart does now. Bit 0: an indirect jump to an
+///   instruction that is not a landing pad raised the software-check
+///   exception. Bit 1: senvcfg.SSE kept a one, which it does only when
+///   machine mode enabled shadow stacks for supervisor mode.
+/// - word 1, word 2: the error and value of SBI base `probe_extension` for
+///   the firmware-features extension (FWFT).
+/// - words 3...5: for LANDING_PAD, the error and value of FWFT `get`, and
+///   the error of `set(feature, 0, no flags)`, which is called only when
+///   `get` answered zero and changes nothing unless the feature is locked.
+///   All ones where the call was not made.
+/// - words 6...8: the same for SHADOW_STACK.
+public let rv64SupervisorIntegrityWords = 9
+
+/// Words a hart started only to be probed is handed: its vlenb, the word
+/// it sets to one when the record is complete, and the integrity record.
+public let rv64HartProbeWords = 2 + rv64SupervisorIntegrityWords
+
+/// Reduce one hart's record. Nil when the record is not that long.
+public func rv64SupervisorIntegrityEvidence(
+  _ raw: UnsafeBufferPointer<UInt64>
+) -> RV64SupervisorIntegrityEvidence? {
+  guard raw.count >= rv64SupervisorIntegrityWords else { return nil }
+  let firmwareFeatures = raw[1] == 0 && raw[2] != 0
+  func feature(observed: Bool, at index: Int) -> RV64SupervisorFeature {
+    if observed { return .inForce }
+    // Firmware that says the feature is on while the hart does not enforce
+    // it has answered about something else: only an off, unlocked feature
+    // can still be asked for.
+    guard firmwareFeatures, raw[index] == 0, raw[index + 1] == 0, raw[index + 2] == 0 else {
+      return .unavailable
+    }
+    return .grantable
+  }
+  return RV64SupervisorIntegrityEvidence(
+    landingPads: feature(observed: raw[0] & 1 != 0, at: 3),
+    shadowStacks: feature(observed: raw[0] & 2 != 0, at: 6))
+}
+
 /// Admit one hart's fixed rv64 discovery snapshot together with the
-/// platform's interrupt evidence for that hart. Presence bits outside the
+/// platform's interrupt evidence for that hart and the hart's own evidence
+/// of supervisor control-flow integrity. Presence bits outside the
 /// three-word discovery extent cannot satisfy any mandatory or optional fact.
 public func admitRV64ProcessorEvidence(
-  _ raw: UnsafeBufferPointer<UInt64>, interrupts: RV64InterruptEvidence
+  _ raw: UnsafeBufferPointer<UInt64>, interrupts: RV64InterruptEvidence,
+  integrity: RV64SupervisorIntegrityEvidence
 ) -> RV64ProcessorAdmission? {
   guard raw.count >= 7, raw[0] == 1 else { return nil }
   func has(_ bit: UInt64) -> Bool {
@@ -210,6 +291,8 @@ public func admitRV64ProcessorEvidence(
   let sv48 = raw[5] & 1 != 0
   let shadowStack = has(Bit.zicfiss)
   let landingPad = has(Bit.zicfilp)
+  let supervisorShadowStack = shadowStack && integrity.shadowStacks != .unavailable
+  let supervisorLandingPad = landingPad && integrity.landingPads != .unavailable
   let aia = has(Bit.ssaia) && interrupts.interruptFile && interrupts.wiredDomain
   let sbiMajor = (raw[4] >> 24) & 0x7f
   let sbi2 = sbiMajor >= 2
@@ -227,7 +310,7 @@ public func admitRV64ProcessorEvidence(
   if has(Bit.svvptc) { optional |= 1 << 4 }
 
   let mandatory = profileBaseline && supervisorProfile && hypervisor && sstc
-    && svpbmt && svinval && svnapot && sv48 && shadowStack && landingPad
+    && svpbmt && svinval && svnapot && sv48 && supervisorShadowStack && supervisorLandingPad
     && aia && sbi2 && vectorLengthValid
   return RV64ProcessorAdmission(
     mandatory: mandatory, optionalFeatures: optional,
@@ -235,6 +318,7 @@ public func admitRV64ProcessorEvidence(
     profileBaseline: profileBaseline, supervisorProfile: supervisorProfile,
     hypervisor: hypervisor, sstc: sstc, svpbmt: svpbmt, svinval: svinval,
     svnapot: svnapot, sv48: sv48, shadowStack: shadowStack,
-    landingPad: landingPad, supervisorAIA: has(Bit.ssaia),
+    landingPad: landingPad, supervisorShadowStack: supervisorShadowStack,
+    supervisorLandingPad: supervisorLandingPad, supervisorAIA: has(Bit.ssaia),
     interruptFile: interrupts.interruptFile, wiredDomain: interrupts.wiredDomain, sbi2: sbi2)
 }

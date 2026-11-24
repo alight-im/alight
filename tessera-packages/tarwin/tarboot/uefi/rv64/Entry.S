@@ -192,9 +192,10 @@ tarboot_sbi:
         ret
 
 // Entry point handed to SBI HSM hart_start for one other hart; a0 = hart
-// ID, a1 = uint64_t words[2]. The hart starts with satp = 0 at this
+// ID, a1 = uint64_t words[11]. The hart starts with satp = 0 at this
 // physical address, which firmware maps one to one. It records its vlenb in
-// word 0, publishes word 1 = 1 and stops itself again. It uses no stack and
+// word 0 and its supervisor control-flow integrity in words 2 to 10
+// (../../soc/rv64/Integrity.S), publishes word 1 = 1 and stops itself again. It uses no stack and
 // never returns: section 6.6 has every other hart stopped through HSM at
 // kernel entry.
         .balign 4
@@ -215,8 +216,11 @@ tarboot_secondary_probe:
 2:      sd      t1, 0(a1)
         lla     t0, tarboot_stop
         csrw    stvec, t0
+        mv      s1, a1                  // SBI calls return in a0 and a1
+        addi    a0, s1, 16
+        call    tarboot_supervisor_integrity
         li      t0, 1
-        sd      t0, 8(a1)
+        sd      t0, 8(s1)
         fence   rw, rw
         li      a7, 0x48534d            // HSM
         li      a6, 1                   // hart_stop
@@ -267,6 +271,8 @@ tarboot_enter_kernel:
 tarboot_read32:
         lwu     a0, 0(a0)
         ret
+
+#include "../../soc/rv64/Integrity.S"
 
 // const void *tarboot_trust_blob(uint64_t which, uint64_t *bytes)
 // The enrolled trust material this image was built with (build.sh):

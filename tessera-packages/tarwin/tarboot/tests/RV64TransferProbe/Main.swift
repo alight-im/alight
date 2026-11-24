@@ -37,6 +37,15 @@ func serial(hex value: UInt64) {
   }
 }
 
+/// 2 in force, 1 firmware will grant it, 0 unavailable.
+func featureCode(_ feature: RV64SupervisorFeature) -> UInt64 {
+  switch feature {
+  case .inForce: return 2
+  case .grantable: return 1
+  case .unavailable: return 0
+  }
+}
+
 func line(_ label: StaticString, _ value: UInt64) {
   serial(label)
   serial(hex: value)
@@ -83,7 +92,7 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> 
   arena = Arena(next: work.base, end: work.base + work.length)
   guard let map = arena.bytes(1 << 17, alignment: 4096),
     var regions = arena.array(FirmwareRegion.self, 2048),
-    let words = arena.array(UInt64.self, 2)?.baseAddress,
+    let words = arena.array(UInt64.self, rv64HartProbeWords)?.baseAddress,
     let evidence = arena.array(UInt64.self, rv64DiscoverySnapshotWords),
     let inventoryScratch = arena.array(FirmwareProcessor.self, 4096),
     let block = firmware.reserveLoaderPages(1)
@@ -106,14 +115,19 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> 
   let survey = visitHarts(
     firmware: firmware, tables: tables, regions: snapshot, inventory: inventory, words: words,
     evidence: evidence
-  ) { processor, words, interrupts in
-    guard let admitted = admitRV64ProcessorEvidence(words, interrupts: interrupts) else {
+  ) { processor, words, interrupts, integrity in
+    guard
+      let admitted = admitRV64ProcessorEvidence(
+        words, interrupts: interrupts, integrity: integrity)
+    else {
       return "a hart's evidence is not a discovery snapshot"
     }
     line("RV64-PROBE hart=", processor.hardwareID)
     for index in 1..<words.count { line("RV64-PROBE evidence=", words[index]) }
     line("RV64-PROBE interrupt-file=", interrupts.interruptFile ? 1 : 0)
     line("RV64-PROBE wired-domain=", interrupts.wiredDomain ? 1 : 0)
+    line("RV64-PROBE landing-pads=", featureCode(integrity.landingPads))
+    line("RV64-PROBE shadow-stacks=", featureCode(integrity.shadowStacks))
     serial("RV64-PROBE shortfall: ")
     serial(admitted.mandatory ? "none" : hartShortfall(admitted))
     serial("\r\n")

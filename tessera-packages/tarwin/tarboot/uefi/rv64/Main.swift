@@ -54,7 +54,7 @@ func boot(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> UInt {
   arena = Arena(next: work.base, end: work.base + work.length)
   guard let map = arena.bytes(1 << 17, alignment: 4096),
     var regions = arena.array(FirmwareRegion.self, 2048),
-    let words = arena.array(UInt64.self, 2)?.baseAddress,
+    let words = arena.array(UInt64.self, rv64HartProbeWords)?.baseAddress,
     let evidence = arena.array(UInt64.self, rv64DiscoverySnapshotWords),
     let identify = arena.bytes(8192, alignment: 4096),
     let seedProbe = arena.bytes(64),
