@@ -42,7 +42,8 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   for slot A, slot B and recovery through refusals and the restarts they
   cause (decision BO-062) and checks, per scenario, which set the kernel was
   entered from, the section 35 codes printed and the TPM's slot variable and
-  anti-rollback counter afterwards.
+  anti-rollback counter afterwards. One scenario has the chain declare the
+  recovery key combination held (decision BO-078).
 - `qemu/tarwin.sh <work directory> <directory holding tarwin-kernel-<arch>.elf>`:
   boots the composed Tarwin kernel (`tessera/build/tarwin-kernel`) as the
   kernel of a signed set and reads the stage it reached from its boot record

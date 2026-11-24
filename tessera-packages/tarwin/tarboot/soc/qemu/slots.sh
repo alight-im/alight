@@ -108,6 +108,18 @@ state "active=A a=2- b=3- recovery=0 floor=1"
 TARBOOT_TPM=keep boot "after recovery" A B recovery
 entered A
 
+# The recovery key combination boots the recovery set for as long as it is
+# held and never touches the slots (section 6.2 rule 3, decision BO-078).
+boot "before the key" A B recovery
+entered A
+state "active=A a=2- b=3- recovery=0 floor=1"
+TARBOOT_RECOVERY_KEY=1 TARBOOT_TPM=keep boot "recovery key held" A B recovery
+code B0003 0; entered R
+state "active=A a=2- b=3- recovery=0 floor=1"
+TARBOOT_TPM=keep boot "key released" A B recovery
+entered A
+state "active=A a=1- b=3- recovery=0 floor=1"
+
 # With every set refused or absent tarboot stops; it does not restart forever.
 boot "nothing bootable" A-damaged
 code B0001 3; stopped

@@ -1460,7 +1460,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - §6.2 rule 3, read at 2453: recovery by key combination, failed-boot
   counter or request `tarboot/Sources/Tarboot/FirmwareInput.swift` and
   `UEFIKernelBoot.swift:291` (Ctrl-R, `isTarbootRecoveryKey`,
-  `FirmwareInput.swift:15`); leaving boot services
+  `FirmwareInput.swift:15`); on a SoC chain the chain's
+  `tarwin,recovery-key` declaration (`SoCChainEvidence.swift`,
+  `tarboot/soc/Boot.swift`, BO-078; `soc/qemu/slots.sh` "recovery key
+  held"); leaving boot services
   `tarboot/Sources/Tarboot/FirmwareExit.swift`. No shell exists in
   `tarboot`.
 - §6.6: entropy fields `tarwin-boot/Sources/TarwinBoot/BootInfo.swift:16`.
@@ -1713,11 +1716,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`UEFIKernelBoot.swift:293`, Ctrl-R, BO-016; `chooseSlot`,
     `tarwin-boot/Sources/TarwinBoot/Slots.swift:23`, which returns
     recovery when neither slot has an attempt left; the request byte of
-    the slot state, BO-036). **Gap:** the raw payload passes
-    `recoveryRequested: false` (`tarboot/soc/Boot.swift:236`) and reads
-    no input: on a SoC chain a key combination selects nothing, and no
-    decision says what stands for one there. Recovery by counter and
-    by request work on that path (`soc/qemu/slots.sh`).
+    the slot state, BO-036). The raw payload: counter and request
+    the same way, and the key combination as the chain's
+    `tarwin,recovery-key` declaration (BO-078, `SoCChainEvidence.swift`,
+    `tarboot/soc/Boot.swift`), each exercised by `soc/qemu/slots.sh`.
+    **Gap:** the payload reads no input itself, and no chain for a
+    real device exists that reads its keys and makes the declaration;
+    the QEMU harness makes it.
   - §6.3 ("kernel options allowed by the image's signature"; Appendix
     A.1 offset 200, "only options the boot set's signature allows").
     The parser takes the allowance as two arguments, a mask of options
