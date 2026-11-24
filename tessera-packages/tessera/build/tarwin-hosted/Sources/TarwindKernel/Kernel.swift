@@ -50,6 +50,7 @@ final class KernelState: @unchecked Sendable {
   var pendingRearms: [(UInt64, TarwinIPC.PortOperation)] = []
   var pendingObserverCancels: [(UInt64, UInt64, TarwinIPC.PortOperation)] = []
   var pendingSignalNotifications: [UInt64] = []
+  let logRing = KernelLogRing()
   /// (port koid, object koid, operation) — observers disarmed by a closing
   /// destination port, deferred out of the close's queue scope.
   var pendingPortDisarms: [(UInt64, UInt64, TarwinIPC.PortOperation)] = []
