@@ -155,7 +155,7 @@ if /bin/busybox grep -q tvmm.messages /proc/cmdline; then
   read -t 120 line
   $b poweroff -f
 fi
-
+if /bin/busybox grep -q tvmm.sockets /proc/cmdline; then
   # The socket test (tests/TVMMTests/LinuxSockets.swift): the guest reaches
   # a host port and is refused at one nothing listens on, the host reaches
   # a guest port, and a connection held across a snapshot is ended in the

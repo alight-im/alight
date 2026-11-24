@@ -17,6 +17,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin" "$work/dev" "$work/proc" "$work/sys" "$work/tmp"
 cp "$busybox" "$work/bin/busybox"
+# A script that does not parse runs until its first error and then leaves
+# the guest without an init: refuse to pack one.
+"$busybox" sh -n "$here/init"
 cp "$here/init" "$work/init"
 cp "$here/lease" "$work/lease"
 chmod +x "$work/init" "$work/lease"
