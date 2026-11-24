@@ -1078,6 +1078,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     additionalSuites: ["platform"],
     requirements: [.qemu]),
   HostSuiteEntry(
+    script: "probe.x64.idle-wait", suite: "power",
+    path: "tarwin-arch-x64/tests/IdleWaitProbe/run.sh",
+    relatedCases: ["power.10000-cycles", "power.wake"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
     script: "probe.mm.tagged-heap", suite: "allocator",
     path: "tarwin-mm/ports/tests/TaggedHeapProbe/run.sh",
     relatedCases: allocatorCases,
