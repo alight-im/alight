@@ -1496,13 +1496,14 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
 
   /// Choose where periodic balancing moves one thread inside its cluster:
   /// the CPU section 12.6 ranks first among the cluster's CPUs other than
-  /// the donor that may take the thread, provided it carries less load than
-  /// the donor. Segments are taken tier by tier, best first, as a wake takes
+  /// the donor that may take the thread, provided the move narrows the
+  /// difference between the two: an unloaded CPU, or a loaded one at least
+  /// two lighter than the donor. Segments are taken tier by tier, best first, as a wake takes
   /// classes: the first unloaded CPU that may take the thread wins, lowest
   /// CPU across segments; when the tier has none, the least loaded of a
   /// bounded sample of each segment wins, the lower CPU on a tie. A tier in
   /// which no examined CPU may take the thread yields to the next; a tier
-  /// whose best CPU is no lighter than the donor ends the search, since a
+  /// whose best CPU is not that much lighter ends the search, since a
   /// worse-ranked CPU is not a useful destination either.
   // Invariant: `firstSegment..<endSegment` are the segments of one cluster,
   // whose slot ranges lie inside the board, so `slotCPU` yields indices of
@@ -1574,7 +1575,10 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
           chosenLoad = load
         }
       }
-      if let chosen { return chosenLoad < sourceLoad ? chosen : nil }
+      // A loaded destination is useful only when the move leaves the donor
+      // no lighter than it: otherwise the two only exchange their loads,
+      // and the next round moves the thread back.
+      if let chosen { return chosenLoad < sourceLoad && sourceLoad - chosenLoad >= 2 ? chosen : nil }
       floor = tier
     }
   }
