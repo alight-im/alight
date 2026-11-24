@@ -568,9 +568,8 @@ private func virtualMachines(_ context: inout CaseContext) {
 
 private func virtualProcessors(_ context: inout CaseContext) {
   let heap = HeapMark()
-  // A host with processors to spare, so only the per-machine limit binds.
   var result = measureLimit(actors: context.actors) { total in
-    total >= 1 && admitVcpu(total &- 1, false, total &- 1, .max) == .ok
+    total >= 1 && admitVcpu(total &- 1, false, total &- 1) == .ok
   }
   result.heapRestored = heap.restored
   reportMaximum(&context, unit: "virtual-cpus-per-machine", override: false, result)

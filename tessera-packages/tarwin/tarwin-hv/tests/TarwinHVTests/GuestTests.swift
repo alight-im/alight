@@ -87,13 +87,15 @@ func virtualMachineConfigurationPairsOnlyArchitecturalInterruptControllers() {
 }
 
 @Test
-func vcpuAdmissionReachesHostCountButNeverArchitecturalLimit() {
-  #expect(admitVcpu(0, false, 0, 1) == HvError.ok)
-  #expect(admitVcpu(3, false, 3, 4) == HvError.ok)
-  #expect(admitVcpu(4, false, 4, 4) == HvError.limit)
-  #expect(admitVcpu(511, false, 511, 512) == HvError.ok)
-  #expect(admitVcpu(512, false, 511, 1024) == HvError.limit)
-  #expect(admitVcpu(2, true, 2, 4) == HvError.busy)
+func vcpuAdmissionReachesThePerMachineLimitWhateverTheHostHas() {
+  // Every index and population below the section 32 bound is admitted;
+  // there is no smaller bound a host's processor count could set.
+  for count in UInt64(0)..<512 {
+    #expect(admitVcpu(count, false, count) == HvError.ok)
+  }
+  #expect(admitVcpu(512, false, 511) == HvError.limit)
+  #expect(admitVcpu(0, false, 512) == HvError.limit)
+  #expect(admitVcpu(2, true, 2) == HvError.busy)
 }
 
 @Test

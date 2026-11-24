@@ -6777,16 +6777,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     leaves `hgatp` to its caller).
   - §23.2 ("One guest CPU, run by the thread that created it"):
     `VirtualCpuState` refuses another thread (`Guest.swift:176`, `:206`) -
-    mechanism. `admitVcpu` (`Guest.swift:243` to `:249`) refuses a virtual
-    CPU once the machine has as many as the host has processors
-    (`count >= hostCount`). §23 and §32 ("Virtual CPUs per machine | 512")
-    state no such bound; §24.2 puts "Up to the host's count" on tvmm's
-    defaults, not on the kernel; no decision row records the choice, and
-    the conformance tests assert it
-    (`conformance/tests/HypervisorConformanceTests/Hypervisor.swift:108`
-    to `:112`, `conformance/tests/LimitsConformanceTests/Boundaries.swift:127`
-    to `:129`). A monitor that overcommits processors, which §23.8's
-    density target presumes, is refused by the kernel.
+    mechanism. `admitVcpu` (`Guest.swift`) bounds a machine at §32's 512
+    virtual CPUs and by nothing else (HV-029): it no longer refuses a
+    machine with as many virtual CPUs as the host has processors, a bound
+    neither §23 nor §32 states and that refused the processor overcommit
+    §23.8's density target presumes. §24.2's "Up to the host's count" is
+    tvmm's, not the kernel's.
   - §23.3, the exits ("`Exit` reports one of: MMIO access … and canceled
     run."): `GuestExit` (`Guest.swift:149`) names the ten kinds and the
     exit record carries them (`ExitWire.swift`, twelve words). `.reset`

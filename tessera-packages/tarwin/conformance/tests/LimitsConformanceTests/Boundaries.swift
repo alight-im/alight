@@ -124,9 +124,9 @@ private func channelQueueAdmits(storageCount: Int) -> Bool {
   #expect(admitGuest(host, 48, 0, false, false, true, false, 63) == .ok)
   #expect(admitGuest(host, 48, 0, false, false, true, false, 64) == .limit)
 
-  #expect(admitVcpu(511, false, 511, 512) == .ok)
-  #expect(admitVcpu(511, false, 512, 513) == .limit)
-  #expect(admitVcpu(512, false, 511, 513) == .limit)
+  #expect(admitVcpu(511, false, 511) == .ok)
+  #expect(admitVcpu(511, false, 512) == .limit)
+  #expect(admitVcpu(512, false, 511) == .limit)
 }
 
 @Test func probeInstructionAndMapCapacityLimitsAreSpecExact() {
