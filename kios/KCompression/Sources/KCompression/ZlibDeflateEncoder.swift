@@ -162,42 +162,12 @@ struct ZlibDeflateEncoder {
     }
 
     private mutating func longestMatch(_ start: Int) -> Int {
-        var chain = configuration.maxChain
-        let scanStart = stringStart
-        var bestLength = previousLength
-        var nice = configuration.niceLength
-        let limit = stringStart > Self.maxDistance ? stringStart - Self.maxDistance : 0
-        let scanEndLimit = scanStart + Self.maxMatch
-        var scanEnd1 = window[scanStart + bestLength - 1]
-        var scanEnd = window[scanStart + bestLength]
-        if previousLength >= configuration.goodLength { chain >>= 2 }
-        if nice > lookahead { nice = lookahead }
-        var candidate = start
-        repeat {
-            let match = candidate
-            if window[match + bestLength] == scanEnd, window[match + bestLength - 1] == scanEnd1,
-               window[match] == window[scanStart], window[match + 1] == window[scanStart + 1]
-            {
-                var scan = scanStart + 2
-                var other = match + 2
-                repeat {
-                    scan += 1
-                    other += 1
-                } while window[scan] == window[other] && scan < scanEndLimit
-                let length = Self.maxMatch - (scanEndLimit - scan)
-                if length > bestLength {
-                    matchStart = candidate
-                    bestLength = length
-                    if length >= nice { break }
-                    scanEnd1 = window[scanStart + bestLength - 1]
-                    scanEnd = window[scanStart + bestLength]
-                }
-            }
-            candidate = previous[candidate & Self.windowMask]
-            if candidate <= limit { break }
-            chain -= 1
-        } while chain != 0
-        return min(bestLength, lookahead)
+        let (length, position) = ZlibLongestMatch.find(
+            window: window, previous: previous, start: start, scanStart: stringStart, previousLength: previousLength,
+            lookahead: lookahead, maxChain: configuration.maxChain, goodLength: configuration.goodLength,
+            niceLength: configuration.niceLength)
+        if let position { matchStart = position }
+        return length
     }
 
     private mutating func flushBlock(last: Bool) {

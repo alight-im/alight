@@ -1315,6 +1315,9 @@ position-relative.
 
 Every algorithm value 0xD00-0xDFF selects LZRAVEN for both directions; the low byte has no effect.
 
+This is the 27 release. The 26 release has no LZRAVEN encoder: `compression_encode_buffer` returns 0
+there for these values whatever the input, so the encoder parity tests compare only on a 27 host.
+
 Encoder (byte-exact with the platform):
 - Stream: the destination capacity is clamped to 2^32 - 1 and must be at least 8; inputs above
   0xE0000000 bytes fail. Header word 1 is i << 26 for the first i below 63 with

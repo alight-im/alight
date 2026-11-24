@@ -688,17 +688,13 @@ private func processStreamCall(_ stream: UnsafeMutablePointer<compression_stream
 
     let finalize = UInt32(bitPattern: flags) & COMPRESSION_STREAM_FINALIZE.rawValue != 0
     if state.algorithm == COMPRESSION_ZLIB, state.operation == COMPRESSION_STREAM_ENCODE {
-        let encoder: ZlibDeflateStreamEncoder
-        if let existing = state.zlibEncoder {
-            encoder = existing
-        } else {
-            encoder = ZlibDeflateStreamEncoder()
-            state.zlibEncoder = encoder
-        }
-        let result = encoder.process(
-            availableIn: &stream.pointee.src_size, nextIn: &stream.pointee.src_ptr,
-            availableOut: &stream.pointee.dst_size, nextOut: &stream.pointee.dst_ptr,
-            finalize: UInt32(bitPattern: flags) & COMPRESSION_STREAM_FINALIZE.rawValue != 0)
+        if state.zlibEncoder == nil { state.zlibEncoder = ZlibDeflateStreamEncoder() }
+        // The encoder is a value held by the stream's state; the call mutates it in place.
+        guard
+            let result = state.zlibEncoder?.process(
+                availableIn: &stream.pointee.src_size, nextIn: &stream.pointee.src_ptr,
+                availableOut: &stream.pointee.dst_size, nextOut: &stream.pointee.dst_ptr, finalize: finalize)
+        else { return COMPRESSION_STATUS_ERROR }
         switch result {
         case .ok: return COMPRESSION_STATUS_OK
         case .end: return COMPRESSION_STATUS_END

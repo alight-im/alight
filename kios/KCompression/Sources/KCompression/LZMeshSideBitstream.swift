@@ -93,7 +93,7 @@ struct LZMeshSideBitstream {
 struct LZMeshHuffmanCode {
     let maxLength: Int
     /// Indexed by the next `maxLength` stream bits: symbol << 8 | length.
-    private let table: [UInt16]
+    fileprivate let table: [UInt16]
 
     init(lengths: [UInt8]) throws(LZMeshDecodeError) {
         var counts = [Int](repeating: 0, count: 11)
@@ -125,17 +125,6 @@ struct LZMeshHuffmanCode {
         guard code == 1 << 16 else { throw .malformed }
         self.table = table
     }
-
-    /// Decodes `count` symbols into `output`; symbol i comes from lane i mod 8.
-    func decode(_ count: Int, from stream: inout LZMeshSideBitstream, into output: inout [UInt8]) {
-        output.reserveCapacity(output.count + count)
-        for index in 0..<count {
-            let lane = index & 7
-            let entry = table[stream.peek(lane: lane, count: maxLength)]
-            stream.skip(lane: lane, count: Int(entry & 0xff))
-            output.append(UInt8(entry >> 8))
-        }
-    }
 }
 
 extension LZMeshSideBitstream {
@@ -151,8 +140,7 @@ extension LZMeshSideBitstream {
         guard mask != 0 else { throw .malformed }
         let groups = (0..<32).filter { mask >> $0 & 1 != 0 }
         let lengthCode = try LZMeshHuffmanCode(lengths: lengthCodeLengths)
-        var packed = [UInt8]()
-        lengthCode.decode(groups.count * 8, from: &self, into: &packed)
+        let packed = decodeSymbols(groups.count * 8, with: lengthCode)
         var lengths = [UInt8](repeating: 0, count: 256)
         for (index, group) in groups.enumerated() {
             for offset in 0..<8 {
@@ -160,8 +148,37 @@ extension LZMeshSideBitstream {
             }
         }
         let code = try LZMeshHuffmanCode(lengths: lengths)
-        var output = [UInt8]()
-        code.decode(count, from: &self, into: &output)
-        return output
+        return decodeSymbols(count, with: code)
+    }
+
+    /// Decodes `count` symbols of `code`; symbol i comes from lane i mod 8. A lane that runs past
+    /// the readable bytes reads zero bits.
+    private mutating func decodeSymbols(_ count: Int, with code: LZMeshHuffmanCode) -> [UInt8] {
+        let base = base
+        let readable = readable
+        let width = code.maxLength
+        let mask = (1 << width) - 1
+        return code.table.withUnsafeBufferPointer { table in
+            positions.withUnsafeMutableBufferPointer { positions in
+                [UInt8](unsafeUninitializedCapacity: count) { output, initialized in
+                    for index in 0..<count {
+                        let lane = index & 7
+                        let bit = positions[lane]
+                        let byte = bit >> 3
+                        let window: Int
+                        if byte + 8 <= readable {
+                            let word = UInt64(littleEndian: UnsafeRawPointer(base + byte).loadUnaligned(as: UInt64.self))
+                            window = Int(truncatingIfNeeded: word >> UInt64(bit & 7)) & mask
+                        } else {
+                            window = Self.bits(base, readable, at: bit, count: width)
+                        }
+                        let entry = table[window]
+                        positions[lane] = bit + Int(entry & 0xff)
+                        output.initializeElement(at: index, to: UInt8(entry >> 8))
+                    }
+                    initialized = count
+                }
+            }
+        }
     }
 }

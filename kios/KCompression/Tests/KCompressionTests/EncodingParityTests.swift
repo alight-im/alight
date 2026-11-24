@@ -94,11 +94,16 @@ final class EncodingParityTests: XCTestCase {
             .filter { $0 > 0 }.sorted()
     }
 
+    /// A host before 27 has no LZRAVEN encoder: the platform returns 0 for every value
+    /// 0xD00-0xDFF whatever the input, so there is nothing to compare against there.
+    static let hostEncodesLZRaven = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
+
     /// Every value 0...0x10000: the buffer encoder accepts the same values.
     func testBufferEncodeAcceptanceMatchesPlatform() {
         let input = Array(StreamDecodingChunkingParityTests.samples.first { $0.0 == "words5000" }!.1.prefix(1_000))
         var differences = [String]()
         for value in UInt32(0)...0x10000 {
+            if (0xD00...0xDFF).contains(value), !Self.hostEncodesLZRaven { continue }
             let theirs = Self.encode(input, capacity: 8_192, algorithm: value, apple: true).result != 0
             let ours = Self.encode(input, capacity: 8_192, algorithm: value, apple: false).result != 0
             if theirs != ours { differences.append("\(String(value, radix: 16)) platform \(theirs) ours \(ours)") }
@@ -110,6 +115,7 @@ final class EncodingParityTests: XCTestCase {
     func testBufferEncodingMatchesPlatformAtEveryCapacity() {
         var failures = [String]()
         for (family, algorithm) in Self.algorithms {
+            if family == "lzraven", !Self.hostEncodesLZRaven { continue }
             var exact = 0
             var total = 0
             var differences = [String]()

@@ -43,6 +43,10 @@ struct LZBitmapEncoder {
     /// The latest 16-bit position seen for each hash. Level 2 also keeps the
     /// one before it, in the entry after the hash's own.
     private var table: [UInt16]
+    /// Working storage for one row's candidate distances, their masks and their costs.
+    private var candidates = [Int](repeating: 0, count: 16)
+    private var masks = [Int](repeating: 0, count: 16)
+    private var keys = [Int](repeating: 0, count: 16)
 
     private init(parameters: Parameters, input: UnsafeBufferPointer<UInt8>, base: UnsafeRawPointer) {
         self.parameters = parameters
@@ -122,15 +126,30 @@ struct LZBitmapEncoder {
         return rowMask(position, distance) | rowMask(position + 8, distance) << 8
     }
 
-    private mutating func insert(_ hash: Int, _ position: Int) {
+    @inline(__always) private mutating func insert(_ hash: Int, _ position: Int) {
         if parameters.level == 2 { table[hash + 1] = table[hash] }
         table[hash] = UInt16(truncatingIfNeeded: position)
     }
 
-    /// The order the hashed positions of a row are inserted.
-    private static let insertionOrder = [1, 2, 3, 5, 6, 7, 4, 0]
-    /// The order a row's hashed candidates are ranked.
-    private static let candidateOrder = [0, 4, 2, 3, 1, 5, 6, 7]
+    /// Enters the eight positions of the row at `position`, whose hashes start at `first` in
+    /// `hashes`, in the order 1, 2, 3, 5, 6, 7, 4, 0.
+    @inline(__always) private mutating func insertRow(_ hashes: [Int], _ first: Int, at position: Int) {
+        insert(hashes[first + 1], position + 1)
+        insert(hashes[first + 2], position + 2)
+        insert(hashes[first + 3], position + 3)
+        insert(hashes[first + 5], position + 5)
+        insert(hashes[first + 6], position + 6)
+        insert(hashes[first + 7], position + 7)
+        insert(hashes[first + 4], position + 4)
+        insert(hashes[first], position)
+    }
+
+    /// Sets candidate `rank` (and `rank + 8`) to the distances from `position` back to the two
+    /// positions the table holds for `hash`.
+    @inline(__always) private mutating func setCandidates(_ rank: Int, _ hash: Int, at position: Int) {
+        candidates[rank] = (position - Int(table[hash])) & 0xffff
+        candidates[rank + 8] = (position - Int(table[hash + 1])) & 0xffff
+    }
 
     private struct BlockRows {
         var codes: [Int] = []
@@ -145,44 +164,56 @@ struct LZBitmapEncoder {
         }
     }
 
+    /// The cost of coding a row with `mask` (this row's literals in the low byte, the next
+    /// row's in the high byte) after `distanceBytes` bytes of a new distance.
+    @inline(__always) private func cost(_ mask: Int, distanceBytes: Int) -> Int {
+        let literals = (mask & 0xff).nonzeroBitCount + distanceBytes
+        return parameters.level == 0 ? literals : 4 * literals + (mask >> 8).nonzeroBitCount
+    }
+
     /// The candidate a row switches to, as (distance, mask, distance bytes),
-    /// or nil to keep the current distance.
+    /// or nil to keep the current distance. The row's hashes start at `first` in `hashes`.
     private mutating func chooseDistance(
-        at position: Int, hashes: ArraySlice<Int>, currentMask: Int
+        at position: Int, hashes: [Int], first: Int, currentMask: Int
     ) -> (distance: Int, mask: Int, size: Int)? {
-        let first = hashes.startIndex
-        var previous = [Int](repeating: 0, count: 8)
-        var earlier = [Int](repeating: 0, count: 8)
-        for k in 0..<8 {
-            previous[k] = Int(table[hashes[first + k]])
-            earlier[k] = Int(table[hashes[first + k] + 1])
+        // Candidates come from the table as it stood before this row was entered: the latest
+        // position of each hash, then (level 2) the one before it.
+        let count = parameters.level == 2 ? 16 : 8
+        // Ranked by the row's byte offsets 0, 4, 2, 3, 1, 5, 6, 7.
+        setCandidates(0, hashes[first], at: position)
+        setCandidates(1, hashes[first + 4], at: position + 4)
+        setCandidates(2, hashes[first + 2], at: position + 2)
+        setCandidates(3, hashes[first + 3], at: position + 3)
+        setCandidates(4, hashes[first + 1], at: position + 1)
+        setCandidates(5, hashes[first + 5], at: position + 5)
+        setCandidates(6, hashes[first + 6], at: position + 6)
+        setCandidates(7, hashes[first + 7], at: position + 7)
+        insertRow(hashes, first, at: position)
+        var exact = false
+        for index in 0..<count {
+            let candidate = candidates[index]
+            let mask = pairMask(position, candidate)
+            masks[index] = mask
+            keys[index] = cost(mask, distanceBytes: candidate > 255 ? 2 : 1)
+            if mask == 0 { exact = true }
         }
-        for k in Self.insertionOrder { insert(hashes[first + k], position + k) }
-        var candidates = Self.candidateOrder.map { k in (position + k - previous[k]) & 0xffff }
-        if parameters.level == 2 {
-            candidates += Self.candidateOrder.map { k in (position + k - earlier[k]) & 0xffff }
-        }
-        let masks = candidates.map { pairMask(position, $0) }
-        let keys = zip(candidates, masks).map { candidate, mask in
-            let literals = (mask & 0xff).nonzeroBitCount + (candidate > 255 ? 2 : 1)
-            return parameters.level == 0 ? literals : 4 * literals + (mask >> 8).nonzeroBitCount
-        }
-        let currentCost = parameters.level == 0
-            ? (currentMask & 0xff).nonzeroBitCount
-            : 4 * (currentMask & 0xff).nonzeroBitCount + (currentMask >> 8).nonzeroBitCount
+        let currentCost = cost(currentMask, distanceBytes: 0)
         var chosen: Int?
-        if parameters.level == 2 && masks.contains(0) {
+        if parameters.level == 2 && exact {
             // With a candidate that matches both rows exactly, the first
             // cheapest wins, and an exact match keeps a four-point lead.
             var best = currentCost
             var lead = 0
-            for index in candidates.indices where best > keys[index] - lead {
+            for index in 0..<count where best > keys[index] - lead {
                 best = keys[index] - lead
                 lead = masks[index] == 0 ? 4 : 0
                 chosen = index
             }
-        } else if let index = keys.indices.min(by: { keys[$0] < keys[$1] }), currentCost > keys[index] {
-            chosen = index
+        } else {
+            // The first candidate of least cost, when it beats the current distance.
+            var least = 0
+            for index in 1..<count where keys[index] < keys[least] { least = index }
+            if currentCost > keys[least] { chosen = least }
         }
         guard let index = chosen else { return nil }
         let distance = candidates[index]
@@ -208,17 +239,17 @@ struct LZBitmapEncoder {
                     position = 8
                     continue
                 }
-                let rowHashes = hashes[(position - batchStart)..<(position - batchStart + 8)]
+                let first = position - batchStart
                 if load64(position) == load64(position - distance) {
                     rows.append(0)
-                    for k in Self.insertionOrder { insert(rowHashes[rowHashes.startIndex + k], position + k) }
+                    insertRow(hashes, first, at: position)
                     position += 8
                     continue
                 }
                 let currentMask = pairMask(position, distance)
                 var mask = currentMask & 0xff
                 var size = 0
-                if let choice = chooseDistance(at: position, hashes: rowHashes, currentMask: currentMask) {
+                if let choice = chooseDistance(at: position, hashes: hashes, first: first, currentMask: currentMask) {
                     distance = choice.distance
                     mask = choice.mask
                     size = choice.size
@@ -329,7 +360,8 @@ struct LZBitmapEncoder {
         written += rows.distances.count
         let rowCount = ((length + 63) >> 3) & ~7
         var slotBits = [UInt8](repeating: 0, count: 17)
-        var modeOfCode = [Int: UInt8]()
+        // The mode of each row code that has a slot; 0 marks a code without one.
+        var modeOfCode = [UInt8](repeating: 0, count: 768)
         for (slot, entry) in slots(rows.histogram).enumerated() {
             guard entry >= 0x10000 else { break }
             let code = entry & 0xffff
@@ -342,7 +374,8 @@ struct LZBitmapEncoder {
         var modes = [UInt8]()
         var escapes = [UInt8]()
         for code in rows.codes.prefix(rowCount) {
-            if let mode = modeOfCode[code] {
+            let mode = modeOfCode[code]
+            if mode != 0 {
                 modes.append(mode)
             } else {
                 modes.append(UInt8(code >> 8))
