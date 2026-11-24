@@ -1090,6 +1090,27 @@ struct BenchManager: DeviceManagerLink {
   mutating func unanswered(_ request: DeviceSleepRequest) {}
 }
 
+struct BenchSwitchSlots: ProtectedSlotStore {
+  var configuration = ProtectedSlotConfiguration(
+    active: BootSlot.b.rawValue, a: SlotState(tries: 3, confirmed: true),
+    b: SlotState(tries: 3, confirmed: false))
+  mutating func read() -> ProtectedSlotConfiguration? { configuration }
+  mutating func write(_ next: ProtectedSlotConfiguration) -> Bool {
+    configuration = next
+    return true
+  }
+}
+// A restart through firmware asks nothing of the authority: `tarboot`
+// verifies what it boots.
+struct BenchSwitchAuthority: SoftRebootAuthority {
+  func manifestAuthentic(
+    _ manifest: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer
+  ) -> Bool { false }
+  func authenticateBootSet(_ bootSet: BootSetObjects) -> BootSetClaims? { nil }
+  func securityFloor() -> UInt64 { 0 }
+  func kernelImageSigned(kernel: UnsafeRawBufferPointer, bootSet: BootSetObjects) -> Bool { false }
+}
+
 for count in [256, 4096] {
   // Buses of sixteen: device n hangs below device n / 16.
   let hardware = (1...count).map { n -> HardwareDevice in
@@ -1125,6 +1146,82 @@ for count in [256, 4096] {
   ) {
     precondition(stopped.quiesceDevices() && stopped.devicesDown == count)
     precondition(stopped.resumeDevices() && stopped.devicesDown == 0)
+    return UInt64(count)
+  }
+  // UP-050: the switch to a train that updates firmware, on the hosted
+  // machine: applications are told, every device stops in order, every
+  // process stops and the machine resets. One request and reply for each
+  // device, so the cost per device must not rise with their number.
+  let switchWindow = trains(2)
+  let switchDigest = SHA256.hash(UnsafeRawBufferPointer(memory))
+  let switchManifest = TrainManifest(
+    window: switchWindow.withUnsafeBufferPointer { TrainWindow(history: $0)! }, slot: .b,
+    kernelChanged: true, firmwareChanged: true, tarbootChanged: false, securityVersion: 1,
+    bootSetSize: 4096, bootSetDigest: switchDigest, bootSetSignatureSize: 64,
+    bootSetSignatureDigest: switchDigest, kernelDigest: switchDigest,
+    systemCallTable: switchDigest, baseRoot: .zero, targetRoot: switchDigest, deltaSize: 4096,
+    deltaDigest: switchDigest)!
+  let switchRunning = RunningSystem(
+    train: switchWindow[0], slot: .a, kernelDigest: .zero, systemCallTable: .zero,
+    softRebootAvailable: true)
+  var switchMap = [UInt8](repeating: 0, count: 5 * 32)
+  for (i, entry) in [
+    (UInt64(0), UInt64(0x10_0000), UInt32(1)), (0x10_0000, 0x10_0000, 1), (0x20_0000, 0x2000, 8),
+    (0x20_2000, 0xe000, 7), (0x21_0000, 0x3df_0000, 0),
+  ].enumerated() {
+    switchMap.withUnsafeMutableBytes {
+      $0.storeBytes(of: entry.0.littleEndian, toByteOffset: i * 32, as: UInt64.self)
+      $0.storeBytes(of: entry.1.littleEndian, toByteOffset: i * 32 + 8, as: UInt64.self)
+      $0.storeBytes(of: entry.2.littleEndian, toByteOffset: i * 32 + 16, as: UInt32.self)
+    }
+  }
+  var switchCarried = emptyBootInfo()
+  switchCarried.year = 26
+  switchCarried.month = 11
+  switchCarried.week = 1
+  switchCarried.rsdp = 0xe_0000
+  switchCarried.mapAddress = 0x20_1000
+  switchCarried.mapCount = 5
+  switchCarried.logAddress = 0x1f_0000
+  switchCarried.logSize = UInt64(logHeader.count)
+  measure(
+    "switch to a train through firmware, \(count) devices", units: count, unit: "device"
+  ) {
+    let domain = HostedResetDomain(reservedBytes: 0x3f0_0000)!
+    let physical = HostedPhysicalMemory(domain: domain, base: 0x10_0000)!
+    physical.bytes(PhysicalExtent(base: 0x20_1000, length: UInt64(switchMap.count)))!
+      .copyBytes(from: switchMap)
+    physical.bytes(PhysicalExtent(base: 0x1f_0000, length: UInt64(logHeader.count)))!
+      .copyBytes(from: logHeader)
+    let machine = HostedMachine(cpuCount: 1, counter: .manual(start: 1), resetDomain: domain)!
+    let outcome = machine.run(cpu: 0) { () -> TrainSwitch in
+      hostedFeatures.withUnsafeBytes { features in
+        var platform = HostedSoftRebootPlatform(
+          machine: machine, memory: physical,
+          reserved: PhysicalExtent(base: 0x40_0000, length: 0x3c0_0000), carried: switchCarried,
+          ownImage: PhysicalExtent(base: 0x10_0000, length: 0x8_0000), pageSize: 4096,
+          bootSetSize: 4096, logCapacity: 4096,
+          processor: SoftRebootProcessor(
+            machine: ElfMachine.x64, trustedFeatures: features, baselineSupported: true,
+            processVScale: bootVectorScale(machine: ElfMachine.x64)),
+          port: BenchTpm(),
+          initialSystemPCR: .init(repeating: 0), initialSoftRebootPCR: .init(repeating: 0),
+          lifecycle: BenchLifecycle(),
+          devices: SoftRebootDeviceKit(
+            registry: registry, extra: UnsafeBufferPointer(start: nil, count: 0),
+            storage: SoftRebootQuiesceStorage(devices: count, dependencies: 0, memory: memory)!,
+            budget: DeviceSleepBudget(suspend: 1 << 40, resume: 1 << 40)!, link: BenchManager())!,
+          store: BenchBootSets(archive: [], signature: []))!
+        var slots = BenchSwitchSlots()
+        return switchToInstalledTrain(
+          .installed(slot: .b, path: updatePath(manifest: switchManifest, running: switchRunning)),
+          manifest: switchManifest, running: switchRunning, carried: switchCarried,
+          terminationBudget: 1_000_000, authority: BenchSwitchAuthority(), slots: &slots,
+          platform: &platform)
+      }
+    }
+    precondition(outcome == .restarting(.train) && domain.takeResetIndication() != nil)
+    _ = machine.powerOff()
     return UInt64(count)
   }
   memory.deallocate()
