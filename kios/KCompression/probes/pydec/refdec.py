@@ -1,6 +1,10 @@
 """LZBITMAP reference decoder — full pipeline."""
 import json, subprocess, os, sys
 
+# The directory holding the built harness (probes/harness.c) and allvecs.json; stream.hex is
+# written there. Given as the first argument, defaulting to the current directory.
+WORK_DIRECTORY = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
+
 def rle_decode_tracked(nibs, cap):
     """returns (output, nibbles_consumed)"""
     out = []
@@ -134,12 +138,14 @@ def decode_stream(data):
 
 def oracle(stream_hex):
     """decode with apple's implementation via the harness binary"""
-    open('/tmp/lzbtrace/stream.hex','w').write(stream_hex)
-    r = subprocess.run(['/tmp/lzbtrace/harness'], capture_output=True, text=True)
+    stream_path = os.path.join(WORK_DIRECTORY, 'stream.hex')
+    with open(stream_path, 'w') as stream_file:
+        stream_file.write(stream_hex)
+    r = subprocess.run([os.path.join(WORK_DIRECTORY, 'harness'), stream_path], capture_output=True, text=True)
     return r.stdout.strip()
 
 def main():
-    allv = json.load(open('/tmp/lzbtrace/allvecs.json'))
+    allv = json.load(open(os.path.join(WORK_DIRECTORY, 'allvecs.json')))
     # oracle outputs: use compression_decode_buffer through a swift helper — for now
     # compare structural expectations: decode and check nonzero positions
     for name in ('pos3', 'pos0', 'allzero', 'lit2pos3'):

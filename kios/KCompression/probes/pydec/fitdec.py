@@ -1,5 +1,9 @@
 """LZBITMAP reference decoder — full model with distance section."""
-import json, subprocess
+import json, subprocess, os, sys
+
+# The directory holding the built harness (probes/harness.c) and allvecs.json; stream.hex is
+# written there. Given as the first argument, defaulting to the current directory.
+WORK_DIRECTORY = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
 
 def rle_decode_tracked(nibs, cap):
     out = []
@@ -97,14 +101,16 @@ def decode_stream(data):
     return bytes(out)
 
 def oracle(stream_hex):
-    open('/tmp/lzbtrace/stream.hex','w').write(stream_hex)
-    r = subprocess.run(['/tmp/lzbtrace/harness'], capture_output=True, text=True)
+    stream_path = os.path.join(WORK_DIRECTORY, 'stream.hex')
+    with open(stream_path, 'w') as stream_file:
+        stream_file.write(stream_hex)
+    r = subprocess.run([os.path.join(WORK_DIRECTORY, 'harness'), stream_path], capture_output=True, text=True)
     line = r.stdout.strip()
     n, hexs = line.split(':', 1)
     return bytes.fromhex(hexs) if hexs else b''
 
 def main():
-    allv = json.load(open('/tmp/lzbtrace/allvecs.json'))
+    allv = json.load(open(os.path.join(WORK_DIRECTORY, 'allvecs.json')))
     passed, failed = [], []
     for name in sorted(allv):
         exp = oracle(allv[name])

@@ -20,7 +20,9 @@ int hexbyte(const char *p) {
 }
 
 int main(int argc, char **argv) {
-    FILE *f = fopen("/tmp/lzbtrace/stream.hex", "r");
+    /* The hex stream file is the first argument. */
+    if (argc < 2) { fprintf(stderr, "usage: harness <stream.hex>\n"); return 2; }
+    FILE *f = fopen(argv[1], "r");
     if (!f) { fprintf(stderr, "no stream file\n"); return 1; }
     char hexbuf[4096];
     if (!fgets(hexbuf, sizeof hexbuf, f)) { fprintf(stderr, "read fail\n"); return 1; }
