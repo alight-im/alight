@@ -122,6 +122,20 @@ func linuxGuestSnapshotRestoresIntoANewMachineThatCarriesOn(cpus: Int) throws {
   let refusedEnd = LinuxGuest.run(other)
   refused.finish()
   #expect(refusedEnd == .failure(.snapshot(.mismatch)))
+
+  // Nor one whose processors lack a feature the guest booted with.
+  if let host = KvmCallGate().map({ TvmmX64Features(rawValue: $0.hostCpuFeatures) }),
+    host.contains(.sse4)
+  {
+    var lesser = configuration
+    lesser.cpuFeatures = []
+    let lesserConsole = try GuestConsole { _ in }
+    lesser.consoleOutput = lesserConsole.fromGuest[1]
+    lesser.consoleInput = lesserConsole.toGuest[0]
+    let lesserEnd = LinuxGuest.run(lesser)
+    lesserConsole.finish()
+    #expect(lesserEnd == .failure(.snapshot(.mismatch)))
+  }
 }
 /// A snapshot directory on a file system without clones: a clone is a
 /// copy. Only for the test below, where the cost of the copy is no matter.

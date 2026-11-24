@@ -28,6 +28,14 @@ public func runLinuxGuest(_ spec: RunSpec) throws -> Int32 {
     note("the KVM backend has no bridged attachment: --net is nat or none")
     return 2
   }
+  var features: TvmmX64Features?
+  if let names = spec.cpuFeatures {
+    guard let named = TvmmX64Features(names: names) else {
+      note("--cpu-features: groups are \(TvmmX64Features.names.map(\.0).joined(separator: ", ")), or none")
+      return 2
+    }
+    features = named
+  }
   var snapshots: SnapshotService?
   if let directory = spec.snapshots {
     guard let service = SnapshotService(directory: directory, note: note) else {
@@ -45,6 +53,7 @@ public func runLinuxGuest(_ spec: RunSpec) throws -> Int32 {
       kernel: [UInt8](try Data(contentsOf: kernel)),
       bootSet: [UInt8](try Data(contentsOf: bootSet)), memoryBytes: spec.memoryMiB << 20)
     configuration.cpus = spec.vcpus
+    configuration.cpuFeatures = features
     configuration.disks = spec.volumes.map(\.path)
     configuration.network = network
     configuration.consoleInput = 0
@@ -53,7 +62,8 @@ public func runLinuxGuest(_ spec: RunSpec) throws -> Int32 {
     result = TarwinGuest.run(configuration)
   } else {
     result = try runLinux(
-      spec, kernel: kernel, network: network, control: snapshots?.control, restore: restore)
+      spec, kernel: kernel, features: features, network: network,
+      control: snapshots?.control, restore: restore)
   }
   switch result {
   case .success(.shutdown), .success(.reset), .success(.stopped):
@@ -134,8 +144,8 @@ private final class SnapshotService: @unchecked Sendable {
 }
 
 private func runLinux(
-  _ spec: RunSpec, kernel: URL, network: HostMachineNetwork?, control: HostMachineControl?,
-  restore: HostMachineRestore?
+  _ spec: RunSpec, kernel: URL, features: TvmmX64Features?, network: HostMachineNetwork?,
+  control: HostMachineControl?, restore: HostMachineRestore?
 ) throws -> Result<TvmmMachineEnd, LinuxGuestError> {
   var configuration = LinuxGuestConfiguration(
     kernel: [UInt8](try Data(contentsOf: kernel)), memoryBytes: spec.memoryMiB << 20)
@@ -144,6 +154,7 @@ private func runLinux(
   }
   configuration.commandLine = spec.commandLine ?? "console=hvc0"
   configuration.cpus = spec.vcpus
+  configuration.cpuFeatures = features
   configuration.disks = spec.volumes.map(\.path)
   configuration.network = network
   configuration.consoleInput = 0

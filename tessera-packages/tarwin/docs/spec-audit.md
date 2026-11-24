@@ -8439,15 +8439,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     file opened by path (`DiskImage`), not an image on TRFS, and its
     snapshots are tvmm's own (VM-047), not TRFS copy-on-write; requests
     of every queue complete on the machine's one device lane.
-  - **Gap, §24.2 CPUs** ("Up to the host's count; topology and features
-    the configuration selects from the host's"): `HostMachine.run`
-    accepts 1 to 254 vCPUs whatever the host has and describes the host
-    to `MachineCpuTopology` as the guest itself (`:111` to `:118`:
-    "their number is not bound by the host's, so the host is described
-    as the guest sees it"), with no selected feature
-    (`selectedFeatures: 0`, `cpuFeatures: 0`). The bound and the feature
-    selection are in `CpuTopology.swift:70` to `:88`; the composer does
-    not give them the host.
+  - **§24.2 CPUs** ("Up to the host's count; topology and features
+    the configuration selects from the host's"): `HostMachine.run` takes
+    at most the host's processor count and gives the guest the feature
+    groups the configuration selects of those the host has (VM-052,
+    HV-030); the selection is the create word, honoured by the KVM gate
+    and by `VMXGuestCpu`, and a Linux guest finds exactly the selected
+    groups (`tests/TVMMTests/LinuxCpu.swift`). **Standing**: the guest's
+    processors are always cores of one socket; a socket or thread layout
+    cannot be selected because the kernel answers the CPUID topology
+    leaves from the vCPU index and §23.3's create call carries no
+    topology. aarch64 and rv64 feature words are not defined.
   - **Gap, §24.2 Memory** ("ballooning and free-page reporting"): guest
     RAM is one memory object mapped whole (`:135` to `:146`); with no
     `VirtioBalloon` in the machine nothing returns a page.

@@ -15,6 +15,8 @@ public struct TarwinGuestConfiguration: Sendable {
   public var bootSet: [UInt8]
   public var memoryBytes: UInt64
   public var cpus = 1
+  /// The processor feature groups the guest has (nil: all the host has).
+  public var cpuFeatures: TvmmX64Features?
   public var disks: [String] = []
   /// The guest's network attachment (nil: no network device).
   public var network: HostMachineNetwork?
@@ -70,6 +72,7 @@ public enum TarwinGuest {
 
     var machine = HostMachineConfiguration(memoryBytes: configuration.memoryBytes)
     machine.cpus = configuration.cpus
+    machine.cpuFeatures = configuration.cpuFeatures
     machine.disks = configuration.disks
     machine.network = configuration.network
     machine.consoleOutput = configuration.consoleOutput
