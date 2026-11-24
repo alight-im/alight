@@ -485,6 +485,26 @@ channel message is always copied into its queue, never moved by pages. The
 synchronous calls (`Channel.call`, `Service.receive`, `Service.reply`) need
 the service context's direct switch between threads and stay uncomposed.
 
+The time calls (`Time.read`, `Time.resolution`, `Time.realtimeDetails`) and
+the time service's clock calls (`Clock.step`, `slew` and `leap`) are composed
+over the kernel's clocks (`KernelTimeContext` on a `KernelClockSpace` of
+`TarwinTimeKernel`): the counter is the case's clock, the image registers and
+seals the `Clock` and `Power` resources (§9.4) as a kernel's boot does, and a
+scenario's process is given a handle to one of them the way the boot path
+gives it to the service it belongs to. The scenarios check §17.1 through the
+calls: Monotonic and Boottime follow the counter and Monotonic is the clock a
+sleep's deadline is on, Realtime is unavailable until it was set, time asleep
+counts on Boottime and Realtime and not on Monotonic, the CPU clocks are the
+scheduler's accounts of the calling thread and process, no clock moves in
+steps above its reported resolution, a slew reaches its correction without a
+jump or a step backwards, and a leap second is gained or lost over the 24
+hours after its start and not before. Only the registered `Clock` resource
+held with Inspect sets the clock: an unknown name, another object, the `Power`
+resource, a `Clock` handle without Inspect, a source or leap kind outside its
+values, a slew or a leap before UTC was set, a leap starting in the past or
+while another is pending are refused and leave UTC, the reported details and
+the timers' notification as they were.
+
 The channel scenarios check what §16.1 says through the calls alone: a write
 wakes a thread asleep on the other end and moves its handles (the sender's
 name is gone, the receiver's names the same object with the same rights),
@@ -550,7 +570,7 @@ whether the job still admits a process.
 The image runs privileged and untranslated, so the user range is a block of
 its memory and the copy primitive a range-checked access; the trap entry and
 the unprivileged accessors are `tarwin-syscall/tests/UserTrapProbe`'s subject
-(decisions AC-040, AC-041).
+(decisions AC-040, AC-041, AC-044).
 
 ## Adding a case
 

@@ -41,6 +41,9 @@ syscall.valid-index	116	threadSetTlsBase
 syscall.valid-index	117	threadSleep
 syscall.valid-index	119	threadTlsBase
 syscall.valid-index	120	threadYield
+syscall.valid-index	121	timeRead
+syscall.valid-index	122	timeRealtimeDetails
+syscall.valid-index	123	timeResolution
 syscall.valid-index	124	timerCancel
 syscall.valid-index	125	timerCreate
 syscall.valid-index	126	timerSet
@@ -50,6 +53,9 @@ syscall.valid-index	65537	jobThaw
 syscall.valid-index	65538	objectWait
 syscall.valid-index	65547	threadCreate
 syscall.valid-index	65548	threadStart
+syscall.valid-index	66560	clockLeap
+syscall.valid-index	66561	clockSlew
+syscall.valid-index	66562	clockStep
 syscall.invalid-index	3	channelCreate
 syscall.invalid-index	4	channelPeek
 syscall.invalid-index	5	channelRead
@@ -91,6 +97,9 @@ syscall.invalid-index	116	threadSetTlsBase
 syscall.invalid-index	117	threadSleep
 syscall.invalid-index	119	threadTlsBase
 syscall.invalid-index	120	threadYield
+syscall.invalid-index	121	timeRead
+syscall.invalid-index	122	timeRealtimeDetails
+syscall.invalid-index	123	timeResolution
 syscall.invalid-index	124	timerCancel
 syscall.invalid-index	125	timerCreate
 syscall.invalid-index	126	timerSet
@@ -100,3 +109,6 @@ syscall.invalid-index	65537	jobThaw
 syscall.invalid-index	65538	objectWait
 syscall.invalid-index	65547	threadCreate
 syscall.invalid-index	65548	threadStart
+syscall.invalid-index	66560	clockLeap
+syscall.invalid-index	66561	clockSlew
+syscall.invalid-index	66562	clockStep
