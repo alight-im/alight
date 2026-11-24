@@ -1084,15 +1084,15 @@ public enum KCompressionCodec {
         case COMPRESSION_LZVN:
             return try KCompressionLZVN.decode(source, outputCapacity: decodedCount)
         case COMPRESSION_LZFSE:
-            // A stream the buffer API's decoder follows to its end-of-stream block decodes as the
-            // buffer API does; anything it does not finish goes to the block walker, which
-            // reports why. One byte of room past the count lets a stream of exactly that size end.
+            // The buffer API's decoder gives the stream's first `decodedCount` bytes, or all of a
+            // shorter stream; anything it does not get that far with goes to the block walker,
+            // which reports why.
             if decodedCount > 0, decodedCount < 1 << 30,
                 let decoded = source.withUnsafeBufferPointer({
-                    LZFSEStreamDecoder.decodeCompleteStream($0, capacity: decodedCount + 1)
+                    LZFSEStreamDecoder.decodeLeadingBytes($0, count: decodedCount)
                 })
             {
-                return decoded.count > decodedCount ? Array(decoded.prefix(decodedCount)) : decoded
+                return decoded
             }
             return try decodeLZFSE(source, outputCapacity: decodedCount)
         case COMPRESSION_LZ4:
@@ -1102,22 +1102,11 @@ public enum KCompressionCodec {
         case COMPRESSION_LZMA:
             return try decodeLZMA(source, decodedCount: decodedCount)
         case COMPRESSION_BROTLI:
-            // A whole stream that fits decodes through the buffer API's decoder; anything else
-            // goes to the reference decoder, which reports why or returns the prefix.
-            if decodedCount < 1 << 30,
-                let decoded = source.withUnsafeBufferPointer({
-                    BrotliStreamDecoder.decodeCompleteStream($0, capacity: decodedCount)
-                })
-            {
-                return decoded
-            }
-            do {
-                let full = try Array(source).withUnsafeBufferPointer { try BrotliCodec.decode($0) }
-                return Array(full.prefix(decodedCount))
-            } catch BrotliCodec.BrotliCodecError.truncated {
-                throw CompressionCodecError.truncated
-            } catch {
-                throw CompressionCodecError.invalid
+            // The stream decoder gives the stream's first `decodedCount` bytes, or all of a shorter
+            // stream, decoding at most one window past its start, and says whether a stream it cannot follow that
+            // far ended early or is damaged.
+            return try source.withUnsafeBufferPointer { source throws(CompressionCodecError) in
+                try BrotliStreamDecoder.decodeLeadingBytes(source, count: decodedCount)
             }
         default:
             throw CompressionCodecError.unsupportedAlgorithm

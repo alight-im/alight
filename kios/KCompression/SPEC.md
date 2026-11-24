@@ -889,16 +889,29 @@ algorithm value it does not handle).
 - `inflateZlib` requires the two header bytes of a zlib stream (method 8, no preset dictionary, the
   16-bit header a multiple of 31); `inflateRaw` takes the DEFLATE blocks alone. With
   `tolerateTruncation` both return what was decoded before the input ended.
-- A whole Brotli or DEFLATE stream (DEFLATE only when an output capacity is given and the stream
-  decodes to between 1 byte and that capacity, without reading past the end of its input) is
-  decoded by the buffer API's decoder for that format. Every other input (one that ends early, is
-  damaged, or does not fit) is decided by a second, block-by-block decoder, so the result or the
-  error is the same whichever decoder produced it.
-- An LZFSE stream that the buffer API's decoder follows to its end-of-stream block within
-  `decodedCount` + 1 bytes decodes as the buffer API decodes it. Every other LZFSE input is decided
-  by the block-by-block decoder. The block-by-block decoder checks each block's declared decoded
-  size, which the buffer API's decoder does not, so some damaged streams it would refuse decode
-  to the buffer API's output.
+- `decode` costs what the bytes asked for cost. For Brotli, LZFSE, LZ4 and LZMA it stops once
+  `decodedCount` bytes are decoded: input past the point those bytes come from is neither read nor
+  checked, so a stream that is cut or damaged further on still returns them, and the time and
+  memory used do not grow with the rest of the stream. The Brotli decoder hands output over a
+  window at a time, so it may decode up to one window of the stream before it sees that the room
+  is full; its cost is bounded by the stream's window size, not by `decodedCount`.
+- A whole DEFLATE stream, when an output capacity is given and the stream decodes to between 1
+  byte and that capacity without reading past the end of its input, is decoded by the buffer
+  API's decoder. Every other DEFLATE input (one that ends early, is damaged, or does not fit) is
+  decided by a second, block-by-block decoder, so the result or the error is the same whichever
+  decoder produced it.
+- A Brotli stream is decoded by the stream API's decoder in one call with room for `decodedCount`
+  bytes. A stream that ends in that room returns its whole output; a decoder that fills the room
+  returns those bytes, whether it stopped for more room or for more input. Otherwise a decoder
+  that asks for more input is `truncated` and one that reports an error is `invalid`. An empty
+  input is `truncated`.
+- An LZFSE stream is first given to the buffer API's decoder with room for `decodedCount` + 1
+  bytes. A stream that reaches its end-of-stream block in that room returns its output (at most
+  `decodedCount` bytes); a decoder that stops with the room filled to its last byte returns the
+  first `decodedCount` bytes. Every other LZFSE input is decided by the block-by-block decoder,
+  which needs each block it decodes to be whole. The block-by-block decoder checks each block's
+  declared decoded size, which the buffer API's decoder does not, so some damaged streams it
+  would refuse decode to the buffer API's output.
 - `CodecDecodingTests` holds the decoders to these rules on whole, cut and damaged streams at
   several capacities.
 - An LZ4 frame is decoded block by block into one output. A `bv41` block's matches may copy from
@@ -906,7 +919,8 @@ algorithm value it does not handle).
   table for the whole input, so its matches cross the 64 KiB block boundary); a match that reaches
   before the start of the output is `invalid`.
 - `KCompressionBenchmark run --group codec` times each of these entry points against the buffer
-  API on the same streams.
+  API on the same streams. Its `decode-leading` operation asks for the first 4096 bytes of a
+  longer stream, against the platform filling a destination of that size.
 
 ## Private codec families
 

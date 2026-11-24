@@ -6,7 +6,8 @@ import KCompression
 ///
 /// A decode cell decodes the platform's encoding of the input through `KCompressionCodec.decode`
 /// (`inflateZlib` for the zlib-wrapped value) and is exact when it returns the input. An encode
-/// cell is exact when `KCompressionCodec.encode` returns the platform's bytes.
+/// cell is exact when `KCompressionCodec.encode` returns the platform's bytes. A `decode-leading`
+/// cell asks for the first 4096 bytes of a longer stream and is exact when it returns them.
 struct CodecBenchmarks {
     let platform: PlatformLibrary
     let measurement: BenchmarkMeasurement
@@ -19,6 +20,11 @@ struct CodecBenchmarks {
 
     /// The values whose `KCompressionCodec.encode` output is the platform's.
     private static let comparableEncoders: Set<UInt32> = [0x100, 0x101, 0x205, 0x306, 0xB02]
+
+    /// The values whose decoder returns the first bytes of a longer stream, and how many of them
+    /// the `decode-leading` cell asks for.
+    private static let leadingDecoders: Set<UInt32> = [0x100, 0x306, 0x801, 0xB02]
+    private static let leadingCount = 4_096
 
     private func decode(_ encoded: [UInt8], count: Int, value: UInt32) throws -> [UInt8] {
         if value == Self.zlibWrapped { return try KCompressionCodec.inflateZlib(encoded, outputCapacity: count) }
@@ -72,6 +78,34 @@ struct CodecBenchmarks {
                             }
                         } catch {
                             results.append(failure("decode", error))
+                        }
+                    }
+                    if selection.includes(operation: "decode-leading"), Self.leadingDecoders.contains(value), size > Self.leadingCount {
+                        // The first bytes of a long stream: the cost must follow the bytes asked
+                        // for, not the stream. The platform fills a destination of that size.
+                        let count = Self.leadingCount
+                        do {
+                            let exact = try decode(reference, count: count, value: value) == Array(source.prefix(count))
+                            var failed: (any Error)?
+                            let timing = measurement.measure(
+                                platform: { platform.decodeBuffer(platformBase, count, encoded.baseAddress!, encoded.count, nil, value) },
+                                ours: {
+                                    do {
+                                        return try decode(reference, count: count, value: value).count
+                                    } catch {
+                                        failed = error
+                                        return 0
+                                    }
+                                })
+                            if let failed {
+                                results.append(failure("decode-leading", failed))
+                            } else {
+                                results.append(BenchmarkResult(
+                                    group: "codec", algorithm: label, operation: "decode-leading", input: input.name, bytes: count,
+                                    platformSeconds: timing.platform, oursSeconds: timing.ours, exact: exact ? "yes" : "NO"))
+                            }
+                        } catch {
+                            results.append(failure("decode-leading", error))
                         }
                     }
                     if selection.includes(operation: "encode"), Self.comparableEncoders.contains(value) {
