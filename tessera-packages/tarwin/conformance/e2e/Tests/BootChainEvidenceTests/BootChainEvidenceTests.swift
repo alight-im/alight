@@ -245,12 +245,19 @@ private let healthy = [
     let established = console(installed).chainResult(build: .complete, stage: .established)
     #expect(established.reached == .kernelBootstrap)
     #expect(established.boundary == .kernelCore)
-    // The memory stage is where the composed kernel idles: the same
-    // boundary, and nothing left that it stopped short of.
+    // A kernel that stopped at its memory stage is short of the same
+    // boundary, for its own reason.
     let memory = console(installed).chainResult(build: .complete, stage: .memory)
     #expect(memory.boundary == established.boundary)
     #expect(memory.reasons != established.reasons)
     #expect(memory == stagedKernelResult(build: .complete, stage: KernelStage(word: KernelStage.mark | 4), exceptions: 0))
+    // The scheduler stage is where the composed kernel sleeps: the same
+    // boundary again, and the chain ending there rather than a stop.
+    let scheduled = console(installed).chainResult(build: .complete, stage: .scheduled)
+    #expect(scheduled.boundary == memory.boundary)
+    #expect(scheduled.reasons != memory.reasons)
+    #expect(scheduled.reasons != established.reasons)
+    #expect(scheduled == stagedKernelResult(build: .complete, stage: KernelStage(word: KernelStage.mark | 5), exceptions: 0))
   }
 
   @Test func aQuietAdmittedBootIsCreditedTheStageItsKernelPublished() {
