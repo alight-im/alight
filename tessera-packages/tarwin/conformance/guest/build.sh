@@ -74,6 +74,11 @@ tarwin-time/Sources/TarwinTime
 tarwin-boot/Sources/TarwinBoot
 tarwin-sched/Sources/TarwinSched
 tarwin-object/Sources/TarwinObject
+tarwin-sync/Sources/TarwinSync
+tarwin-syscall/providers/Sources/TarwinObjectCalls
+tarwin-syscall/providers/Sources/TarwinSyncCalls
+tarwin-syscall/providers/Sources/TarwinKernelCalls
+tarwin-syscall/providers/Sources/TarwinCallKernel
 tarwin-trace/Sources/TarwinTrace
 tarwin-security/Sources/TarwinSecurity
 tarwin-loader/Sources/TarwinLoader
@@ -175,10 +180,21 @@ for arch in "$@"; do
     compile -O -Xllvm -disable-loop-idiom-all -module-name GuestRuntime -emit-module \
         -emit-module-path "$dir/GuestRuntime.swiftmodule" \
         -c "$here"/Sources/GuestRuntime/*.swift -o "$dir/GuestRuntime.o"
-    for module in GuestPlatform GuestSuite GuestCases; do
+    for module in GuestPlatform GuestSuite; do
         compile -O -module-name "$module" -emit-module \
             -emit-module-path "$dir/$module.swiftmodule" "$here/Sources/$module"/*.swift
     done
+    # The System calls cases name every call of the train by the kernel's own
+    # generated table, so the image holds no copy of it that could drift.
+    {
+        printf 'let guestCallTable: [(number: UInt64, symbol: StaticString)] = [\n'
+        sed -n 's/^ *public static let \([A-Za-z0-9]*\): UInt64 = \([0-9]*\)$/  (\2, "\1"),/p' \
+            "$root/tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift"
+        printf ']\n'
+    } > "$dir/CallTable.swift"
+    compile -O -module-name GuestCases -emit-module \
+        -emit-module-path "$dir/GuestCases.swiftmodule" "$here"/Sources/GuestCases/*.swift \
+        "$dir/CallTable.swift"
     printf 'public let guestBuild: StaticString = "%s"\n' "$build" > "$dir/Build.swift"
     compile -O -module-name GuestMain -c "$here"/Sources/GuestMain/*.swift "$dir/Build.swift" \
         -o "$dir/GuestMain.o"

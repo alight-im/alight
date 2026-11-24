@@ -23,6 +23,7 @@ sh conformance/check-gpu-guest.sh
 sh conformance/check-power-guest.sh
 sh conformance/check-devices-guest.sh
 sh conformance/check-boot-guest.sh
+sh conformance/check-syscalls-guest.sh
 ```
 
 `build.sh` writes `<image-directory>/<build>.<arch>.elf`. It needs `swiftc`
@@ -342,35 +343,6 @@ created and no page table is written: a page-in is the loader's check of a
 frame the case owns. On aarch64 the instruction key is installed and enabled
 only around each PACIA or AUTIA, so the rest of the image runs unsigned.
 
-`device.dma-isolation` (aarch64 only, `check-devices-guest.sh`) runs the
-kernel's DMA path of §19.4 against a machine with a translation unit and
-bus-mastering devices: the machine is started with an SMMUv3 in front of its
-PCI host bridge and two `edu` test devices, which copy between memory and a
-buffer of their own at whatever bus address their registers name. The bridge,
-its memory window, the unit and the requester-to-stream map are read from the
-device tree; the bridge is enumerated with the kernel's ECAM walk. The unit is
-fenced (`Smmuv3Unit.abortUntranslated`) and started by the kernel's SMMUv3
-backend, each device's stream is bound to its own domain during
-`HardwareRegistry.assign`, and every mapping is made by `dma_buffer_create`
-arriving through the system-call dispatcher and retired by closing the
-DmaBuffer handle. The stream tables, context descriptors, translation tables,
-commands and event records are the ones the backend writes and QEMU's unit
-walks. The case shows that a requester no domain is bound to reaches nothing
-and is reported; that a mapped range is reachable byte for byte at an address
-the kernel chose; that outside it a read returns no memory contents, a write
-changes nothing and the event names the stream, address and direction; that
-a device-read mapping refuses device writes and a direction the Memory handle
-lacks is denied (including the device-write mapping this unit could only make
-device-readable); that the second device reaches nothing of the first's
-domain at the same bus addresses and the reverse; that an address stops
-translating before the close of its DmaBuffer returns; and that a retired
-stream is aborted again while the other keeps working. It needs QEMU 8.0 or
-later (the unit's global bypass register). The Memory objects are the case's
-own pages, no driver process runs, and the x64 (VT-d, AMD-Vi) and rv64
-backends have no case: `device.interrupts`, `device.restart-under-load`,
-`device.virtio`, `device.network-ring` and `device.block-ring` are not run on
-target.
-
 The Trace cases run `TarwinTrace` (§28) on the machine. Every ring lies
 between two guard pages the kernel is never told about, is written through
 the kernel's emit and log sites and is read back through the mapped region
@@ -439,6 +411,55 @@ and that revoking one slot masks its line, ends its wait with the device
 lost and leaves the other slot working. It does not measure §18.2 rule 2:
 nothing here wakes a thread, and the times it notes are of a polled loop
 under emulation.
+
+## The System calls cases
+
+`syscall.valid-index` and `syscall.invalid-index` (`check-syscalls-guest.sh`)
+enter every call of the train through the kernel's dispatcher (`dispatchCall`)
+from the system library's code range. The image composes the call layer the
+way a kernel does: the providers of `tarwin-syscall` behind one
+`CallProviderRouter` chain and `UserCopyProvider`, over the kernel call
+context (`TarwinCallKernel`) with its object space, job tree, one process and
+both wait tables. The calls are named by the kernel's generated table
+(`CallNumbers.swift`, turned into the image's table by `build.sh`), so the
+image has no list of its own.
+
+For each call the capture has one `tarwin-syscall-coverage` row:
+
+| Outcome | Meaning |
+|---|---|
+| `valid-executed` | With valid arguments the call succeeded and its effect was observed through other calls (the handle names the object, the signal is seen by a wait, the sleeper is woken, the count is one). |
+| `invalid-rejected` | Each kind of invalid argument was refused with its status and changed nothing: an unknown or stale handle, missing rights, a reserved or oversized mask, an address that is null, unaligned or outside the user range. A call without arguments is given a full handle table. |
+| `valid-failed`, `invalid-accepted` | A composed call misbehaved. |
+| `no-scenario` | The image composes the call and has no test for it. |
+| `not-composed` | No provider of the image serves the call; the dispatcher answered NotSupported. |
+
+Only the first two pass, so both cases FAIL until the image serves the whole
+table: that is the suite's honest verdict, and `check-syscalls-guest.sh`
+therefore scores the captures against `conformance/syscall-boundary.tsv`, the
+recorded set of calls that reach their outcome on all three machines. The
+check fails when a recorded call no longer does, when any row is
+`valid-failed`, `invalid-accepted` or `no-scenario`, when an observation
+after the rows did not hold, or when more calls pass than are recorded;
+`check-syscalls-guest.sh --record` rewrites the record, in the same request as
+the composition that moved it. Which calls are composed is asked of the
+composition (`argumentCount(for:)`), so adding a provider to `Composition` in
+`Syscalls.swift` moves its calls out of `not-composed` and they then need a
+scenario in `validExecuted` and `invalidRejected`.
+
+A thread that sleeps does sleep: the process has two threads on one
+processor, a parked thread gives the processor to the other, which makes the
+call that ends the sleep (`Sync.wake`, `Sync.requeue`, `Object.signal`), and
+a sleep with a deadline ends when the case's clock reaches it through the
+wait table's expiry. After the rows the case checks the rules every call
+shares: a number outside the table is NotSupported, a call from outside the
+system library terminates the caller before anything runs, and the handle
+table and event pool are empty again.
+
+The image runs privileged and untranslated, so the user range is a block of
+its memory and the copy primitive a range-checked access; the trap entry and
+the unprivileged accessors are `tarwin-syscall/tests/UserTrapProbe`'s subject
+(decision AC-040).
 
 ## Adding a case
 
