@@ -102,6 +102,45 @@ public func writeSlotStateArtifact<A: TrainAuthority, B: BootSetStore, P: Protec
   return true
 }
 
+/// What a slot-state artifact says.
+public struct SlotStateReport: Equatable, Sendable {
+  /// Protected slot state, when the device could read it and it was well
+  /// formed.
+  public var slots: ProtectedSlotConfiguration?
+  public var securityFloor: UInt64
+  /// The security version of each slot's boot set, when that boot set
+  /// verifies.
+  public var versionA: UInt64?
+  public var versionB: UInt64?
+}
+
+/// Read a slot-state artifact (`writeSlotStateArtifact`). Nil when `bytes`
+/// is not one: another size, magic or revision, a reserved bit or field
+/// set, or slot state its flag promises that does not decode.
+public func readSlotStateArtifact(_ bytes: UnsafeRawBufferPointer) -> SlotStateReport? {
+  guard bytes.count == slotStateArtifactBytes, bytes[0] == 0x54, bytes[1] == 0x53,
+    bytes[2] == 0x4c, bytes[3] == 0x53, bytes[4] == 1, bytes[5] & ~7 == 0, bytes[6] == 0,
+    bytes[7] == 0
+  else { return nil }
+  func word(_ offset: Int) -> UInt64 {
+    var value: UInt64 = 0
+    for index in 0..<8 { value |= UInt64(bytes[offset + index]) << (UInt64(index) * 8) }
+    return value
+  }
+  let flags = bytes[5]
+  var slots: ProtectedSlotConfiguration?
+  if flags & 1 != 0 {
+    guard
+      let read = decodeProtectedSlotConfiguration(
+        UnsafeRawBufferPointer(rebasing: bytes[8..<(8 + protectedSlotFormatBytes)]))
+    else { return nil }
+    slots = read
+  }
+  return SlotStateReport(
+    slots: slots, securityFloor: word(24), versionA: flags & 2 != 0 ? word(32) : nil,
+    versionB: flags & 4 != 0 ? word(40) : nil)
+}
+
 /// Export every diagnostic artifact the session permits.
 ///
 /// Each artifact is streamed through `scratch` (at least
