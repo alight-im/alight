@@ -1,4 +1,4 @@
-# LZBITMAP mode-array corpus (lldb live trace — lzbitmap_decode_rle_unsafe call0 output)
+# LZBITMAP mode-array corpus (run-length decoded mode arrays)
 # cap=64 always: the interleaved nibble stream RLE-decodes to a 64-entry array.
 # input -> decoded mode array (hex bytes, one nibble value per byte)
 row2pos0:      0503040403 then 3s   (4s at indices 2,3)

@@ -1,4 +1,4 @@
-LZRAVEN decode — working notes (decoder listings: rav_decode_asm.txt, rav_block_asm.txt)
+LZRAVEN decode — working notes
 =====================================================================================
 
 Stream framing (rav_decode_buffer)
@@ -32,7 +32,7 @@ Post-filters, per 512 KiB chunk with flags f (applied after all blocks decode):
 - f bit 1: ARM64 filter, parameter p = f >> 10 (start offset): for each 4-byte word,
   0x94000000-family (BL, mask 0xfc000000) and 0x90000000-family (ADRP, mask 0x9f000000)
   instructions have their immediates converted from absolute to relative.
-  Exact arithmetic: see rav_decode_asm.txt 0x37e60-0x37ee4 and 0x37f94-0x37fe0.
+  Exact arithmetic: SPEC.md, LZRAVEN section (executable filters).
 
 Open: RavDecodeBlock (range/ANS decoder, nibble CDF adaptation RavUpdateState,
 RavGetLitLamContext, RavCopyMatchUnsafe).
@@ -40,8 +40,8 @@ RavGetLitLamContext, RavCopyMatchUnsafe).
 Entropy coder (RavDecodeBlock)
 - Payload = little-endian 32-bit words, consumed forward. 8 interleaved rANS states (u64),
   renormalized by shifting in one 32-bit word whenever state >> 32 == 0 (before each decode).
-  Initial states: 5-bit count n then n bits -> (1 << n) + bits (exact ordering: listing
-  0x79b68-0x79c78).
+  Initial states: 5-bit count n then n bits -> (1 << n) + bits (exact ordering: SPEC.md,
+  LZRAVEN section, lane initial states).
 - First value: zigzag-decoded, accumulated into model u32 at +0x4a18 -> block output size;
   size - 0x80001 must be >= -0x7ffc1 unsigned (i.e. 64 <= size <= 0x80000) and fit the dst.
 - Probability scale 2^14. Binary model p (u16):
@@ -71,16 +71,16 @@ Token loop (per output position; state s in 0..13, initially 0)
   next state = stateLUT[16][s].
 - bit 0 -> cmd = CDF(+0x70 + s*32) (14 contiguous state CDFs: 9 lit-state + 5 mat-state).
   cmd == 7: copy one byte from rep0; next state = stateLUT[7][s].
-  cmd < 7: length symbol L = CDF(+0x43f0)[cmd][pos&3]; L <= 9 -> (0x7a910);
-    L == 10 -> L = 10 + CDF(+0x47f0); L > 10 -> (0x7a638).
-  cmd > 7: (0x7a588) rep matches.
+  cmd < 7: length symbol L = CDF(+0x43f0)[cmd][pos&3]; L <= 9 -> short length;
+    L == 10 -> L = 10 + CDF(+0x47f0); L > 10 -> long length.
+  cmd > 7: rep matches.
 - Rate-7 targets: i >= s ? 0x407f - 32*(15-i) : 32*(i+1).
 - stateLUT (row*14 + s): rows 0-6 [11 x9, 13 x5]; row 7 [9 x9, 12 x5]; rows 8-15
   [10 x9, 12 x5]; row 16 (literal) [0,0,0,2,3,1,5,1,7,4,6,8,6,8].
 - lamctx[s] = [4,3,3,2,1,2,1,2,1,0,0,0,0,0] (only s >= 3 used -> 0..2).
-- Constants dump: rav_constants.txt (addresses are page offsets 0xb6c0..).
+- Constants dump: rav_constants.txt (labelled by table offset).
 
-ENCODER (listings: rav_encode_asm.txt; reference: pydec/ravenc.py)
+ENCODER (reference: pydec/ravenc.py)
 - Level byte ignored: every 0xDxx value encodes identically (RavSelectParser(model, 1) = optimal).
 - rav_encode_buffer: src >= 2^29-ish guard (x3 < 0xe0000001), dst cap clamped to 0xffffffff, cap>=8.
   Copies input; per 512 KiB chunk (>= 64 bytes): ARM64 candidate if max over phase (pos & 3) of
@@ -102,7 +102,7 @@ ENCODER (listings: rav_encode_asm.txt; reference: pydec/ravenc.py)
 - Cost: rav_cost_lut[i] = floor(-log2((32i+16)/16384)*1024) for i < 512 (indices >= 1536 read 0).
 - Caches (model+0xd440): recent-length cost [p4][len 2..63], match-length cost [cls][p4][len];
   entry 0 = 16. Long-length (w>73) match cost reads model halfword 0x4a06 (== 0).
-- Match finder search/skip: see listing 0x37024..0x374c8 / 0x374cc..0x37748 (pipelined heads:
+- Match finder search/skip: SPEC.md, LZRAVEN section (pipelined heads:
   ring[4] of (h2,h3,h4) per position; h2/h3 heads u16 positions rebuilt vs p+2).
 - RavGetOptimal: LZMA-style optimum over <= 4096 positions, 52-byte nodes; RavCreateParsing
   rebuilds the path (cmd 17 = compound). Reference: pydec/ravparse.py — token streams identical to
