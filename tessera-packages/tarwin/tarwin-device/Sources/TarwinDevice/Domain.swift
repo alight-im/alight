@@ -2,7 +2,8 @@ public enum DmaAccess: Equatable, Sendable {
   case deviceRead
   case deviceWrite
   case both
-  var memoryRights: UInt64 {
+  /// The rights the Memory handle of a mapping with this access carries.
+  public var memoryRights: UInt64 {
     switch self {
     case .deviceRead: 4
     case .deviceWrite: 8

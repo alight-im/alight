@@ -5,6 +5,11 @@ import TarwinObject
 /// §19.4 rule 1): the Memory pages behind a mapping. Every function runs
 /// under the device lock with preemption disabled.
 public protocol DmaMemoryPins {
+  /// `DeviceDmaHardware.prepare`: the one function here that runs in the
+  /// calling thread with no lock held and may wait. A memory manager whose
+  /// pins can wait answers here and leaves `bytes(of:)` nil and `pin` zero;
+  /// nil, the default, pins in `pin`.
+  mutating func prepare(_ memory: UnsafePointer<ObjectHeader>, span: DmaSpan) -> DmaPrepared?
   /// The size of a Memory object in bytes; nil when it cannot be read now.
   mutating func bytes(of memory: UnsafePointer<ObjectHeader>) -> UInt64?
   /// Pin the pages of `span` for its access, copy-on-write resolved and the
@@ -24,6 +29,11 @@ public protocol DmaMemoryPins {
 }
 
 extension DmaMemoryPins {
+  // Invariant: Nothing is read through the header.
+  @_semantics("tarwin.context.any")
+  public mutating func prepare(_ memory: UnsafePointer<ObjectHeader>, span: DmaSpan)
+    -> DmaPrepared?
+  { nil }
   @_semantics("tarwin.context.any")
   public mutating func recordDmaMap(
     lease: GroupLease, memory: UInt64, span: DmaSpan, iova: UInt64
@@ -481,6 +491,12 @@ public struct IommuDma<T: DmaTranslation, P: DmaMemoryPins>: DeviceDmaHardware {
   public func geometry(group: UInt64, epoch: UInt64) -> DmaDomainGeometry? {
     guard domains.isAttached(group: group, epoch: epoch) else { return nil }
     return DmaDomainGeometry(aperture: unit.aperture, pageBytes: unit.pageBytes)
+  }
+  // Invariant: The header is the caller's pinned Memory object.
+  public mutating func prepare(_ memory: UnsafePointer<ObjectHeader>, span: DmaSpan)
+    -> DmaPrepared?
+  {
+    unsafe pins.prepare(memory, span: span)
   }
   // Invariant: The header is the caller's pinned Memory object.
   @_semantics("tarwin.context.any")
