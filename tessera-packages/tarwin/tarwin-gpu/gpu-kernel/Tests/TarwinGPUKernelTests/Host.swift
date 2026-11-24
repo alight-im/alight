@@ -37,6 +37,7 @@ final class Host: @unchecked Sendable {
   let board = Board()
   let fences: UnsafeMutablePointer<KernelFenceSpace>
   let doorbells: UnsafeMutablePointer<KernelDoorbellSpace>
+  let deviceMemory: UnsafeMutablePointer<KernelDeviceMemorySpace>
   /// Memory objects: each a header and a run of words the Memory owner pins.
   private(set) var memories: [UInt64: (words: UnsafeMutablePointer<Atomic<UInt64>>, count: Int)] = [:]
   private(set) var pins: [UInt64: Int] = [:]
@@ -76,9 +77,10 @@ final class Host: @unchecked Sendable {
   init(
     slots slotPool: Int, devices deviceLimit: Int = 64, events: Int = 8, threads: Int = 8,
     cpus: Int = 8, userWords: Int = 64, jobs: Int = 4, processes: Int = 8, fences fencePool: Int = 8,
-    waiters: Int = 4, doorbells doorbellPool: Int = 8
+    waiters: Int = 4, doorbells doorbellPool: Int = 8, deviceMemory memoryPool: Int = 16
   ) {
     doorbells = .allocate(capacity: 1)
+    deviceMemory = .allocate(capacity: 1)
     qos = Array(repeating: 0, count: threads)
     fences = .allocate(capacity: 1)
     threadCount = threads
@@ -181,6 +183,13 @@ final class Host: @unchecked Sendable {
       to: KernelDoorbellSpace(
         devices: UnsafePointer(devices), grants: slab(DoorbellGrantRecord.self, doorbellPool),
         index: slab(Int.self, doorbellBuckets * 3))!)
+    var memoryBuckets = 1
+    while memoryBuckets < memoryPool * 2 { memoryBuckets *= 2 }
+    deviceMemory.initialize(
+      to: KernelDeviceMemorySpace(
+        devices: UnsafePointer(devices),
+        records: slab(DeviceMemorySpaceRecord.self, memoryPool),
+        index: slab(Int.self, memoryBuckets * 4))!)
   }
 
   /// A Memory object of `words` words; the caller installs its handle.
@@ -377,7 +386,7 @@ final class Host: @unchecked Sendable {
     }
   }
 
-  struct Machine: DoorbellCallMachine, FenceCallMachine {
+  struct Machine: DoorbellCallMachine, FenceCallMachine, DeviceMemoryCallMachine {
     let host: Host
     let threadSlot: Int
     let cpuSlot: Int
@@ -518,6 +527,53 @@ final class Host: @unchecked Sendable {
         return true
       }
     }
+    // The device memory half: the board is the footprints and the address
+    // spaces.
+    func chargeDeviceMemory(client: UnsafePointer<ObjectHeader>, bytes: UInt64) -> DeviceMemoryCharge {
+      let koid = client.pointee.koid
+      return host.board.note {
+        if let refusal = $0.memoryChargeRefusal { return refusal }
+        let charged = $0.gpuFootprint[koid, default: 0]
+        guard bytes <= $0.footprintLimit - charged else { return .overLimit }
+        $0.gpuFootprint[koid] = charged + bytes
+        return .charged
+      }
+    }
+    func releaseDeviceMemory(client: UnsafePointer<ObjectHeader>, bytes: UInt64) {
+      let koid = client.pointee.koid
+      host.board.note {
+        guard let charged = $0.gpuFootprint[koid], charged >= bytes else {
+          return XCTFail("device memory that was never charged was released")
+        }
+        $0.gpuFootprint[koid] = charged == bytes ? nil : charged - bytes
+      }
+    }
+    func mapDeviceMemory(_ mapping: KernelDeviceMemoryMapping, client: UnsafePointer<ObjectHeader>)
+      -> DeviceMemoryMapOutcome
+    {
+      XCTAssertEqual(mapping.process, client.pointee.koid)
+      return host.board.note {
+        if let refusal = $0.memoryMapRefusal { return refusal }
+        $0.nextMemoryAddress += mapping.bytes
+        let address = $0.nextMemoryAddress
+        $0.memoryMaps[mapping.name] = BoardMemoryMap(mapping: mapping, address: address)
+        return .mapped(address)
+      }
+    }
+    func unmapDeviceMemory(_ mapping: KernelDeviceMemoryMapping, client: UnsafePointer<ObjectHeader>)
+      -> Bool
+    {
+      host.board.note {
+        guard !$0.memoryUnmapsPending else { return false }
+        guard let made = $0.memoryMaps.removeValue(forKey: mapping.name) else {
+          XCTFail("device memory that was never mapped was unmapped")
+          return true
+        }
+        XCTAssertEqual(made.address, mapping.address)
+        XCTAssertEqual(made.mapping.process, client.pointee.koid)
+        return true
+      }
+    }
     func isolate(group: UInt64, epoch: UInt64) -> Bool { host.board.isolate(group, epoch) }
     func teardown() -> HostTeardown { HostTeardown(board: BoardTeardown(board: host.board), machine: self) }
     func recordConfig(lease: GroupLease, payload: DeviceRecordingPayload) {
@@ -591,7 +647,8 @@ func waitUntil(_ condition: () -> Bool, file: StaticString = #filePath, line: UI
 
 /// The composition's group teardown: the fences of the group are revoked
 /// before its interrupts are reported masked (Tarwin §19.6 step 1) and its
-/// doorbell grants before its mappings are reported revoked, then the board
+/// doorbell grants and device-local memory before its mappings are reported
+/// revoked, then the board
 /// does the rest.
 struct HostTeardown: GroupTeardown {
   var board: BoardTeardown
@@ -601,8 +658,9 @@ struct HostTeardown: GroupTeardown {
     return board.maskInterrupts(group: group)
   }
   mutating func revokeMaps(group: UInt64) -> Bool {
-    machine.host.doorbells.pointee.revoke(group: group, machine: machine)
-      && board.revokeMaps(group: group)
+    let doorbells = machine.host.doorbells.pointee.revoke(group: group, machine: machine)
+    let memory = machine.host.deviceMemory.pointee.revoke(group: group, machine: machine)
+    return doorbells && memory && board.revokeMaps(group: group)
   }
   mutating func retireDma(group: UInt64) -> Bool { board.retireDma(group: group) }
   mutating func reset(group: UInt64) -> Bool { board.reset(group: group) }

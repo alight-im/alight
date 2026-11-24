@@ -40,6 +40,19 @@ final class Board: @unchecked Sendable {
   var doorbellMapRefusal: DoorbellMapOutcome? = nil
   /// While set, an unmapping has not reached every CPU yet.
   var doorbellUnmapsPending = false
+  /// The GPU memory charged to each process, by koid, and the limit every
+  /// process's footprint has.
+  var gpuFootprint: [UInt64: UInt64] = [:]
+  var footprintLimit = UInt64.max
+  /// What the footprint's owner answers the next charges instead.
+  var memoryChargeRefusal: DeviceMemoryCharge? = nil
+  /// The device memory mappings that exist in address spaces, by name.
+  var memoryMaps: [UInt64: BoardMemoryMap] = [:]
+  var nextMemoryAddress: UInt64 = 0x7000_0000_0000
+  /// What the address space answers the next mappings instead of mapping.
+  var memoryMapRefusal: DeviceMemoryMapOutcome? = nil
+  /// While set, an unmapping has not reached every CPU yet.
+  var memoryUnmapsPending = false
 
   func note<R>(_ body: (Board) -> R) -> R {
     lock.lock()
@@ -127,6 +140,12 @@ struct BoardTeardown: GroupTeardown {
   mutating func revokeMaps(group: UInt64) -> Bool { board.step("maps-\(group)") }
   mutating func retireDma(group: UInt64) -> Bool { board.step("dma-\(group)") }
   mutating func reset(group: UInt64) -> Bool { board.step("reset-\(group)") }
+}
+
+/// A device memory mapping as the address space made it.
+struct BoardMemoryMap: Equatable {
+  let mapping: KernelDeviceMemoryMapping
+  let address: UInt64
 }
 
 /// A page of a device's register aperture.
