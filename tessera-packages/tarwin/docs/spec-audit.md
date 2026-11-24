@@ -7165,8 +7165,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`TVMMLinux/Run.swift`) reaches it. Linux guests under load are
   restored from full and incremental snapshots
   (`tests/TVMMTests/LinuxSnapshot.swift`). **Gaps that stand:** only the
-  console, block and network models give a record, so a machine with any
-  other device cannot be snapshotted; aarch64 and rv64 vCPUs give none (no
+  console, block, network and entropy models give a record, so a machine
+  with any other device cannot be snapshotted; aarch64 and rv64 vCPUs give none (no
   register set carries their system state, see the section 23 gaps);
   the volume is a host
   directory, not TRFS; nothing uses the records for live migration yet,
@@ -7208,12 +7208,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   any other host it prints "this build has no hypervisor backend").
   - What that machine holds (`HostMachine.swift:7` to `:17`, `:158` to
     `:180`): RAM as one aperture from zero, a virtio console in slot 1,
-    virtio disks from slot 2 (at most 29), the PCIe bridge with its ECAM
+    virtio disks from slot 2 (at most 28), the entropy device in slot 30
+    (VM-050), the network device in slot 31, the PCIe bridge with its ECAM
     segment and memory window, the in-kernel local APIC and ACPI power
     control. "Nothing else exists" (`:16`).
   - **Gaps, §24.3.** The device models of every other row are
     constructed by no source outside their own files and the tests:
-    `VirtioRNG`, `VirtioVsock`,
+    `VirtioVsock`,
     `VirtioInput`, `VirtioSound`, `VirtioFS` with its DAX windows,
     `VirtioIOMMU`, `VirtioBalloon`, `VirtioGPU` (`GpuPCI.swift`, with
     `DisplayController`; no `tessera.tvgpu` device and no Venus context
@@ -7222,6 +7223,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `MetalPresentation.swift` is named only by a check tool
     (`metal-present-check`). So of the eleven rows of the table two have
     a device in a machine that runs, and on another kernel's hypervisor.
+  - **§24.3 virtio-rng, closed for the KVM-hosted machine** (VM-050):
+    every machine has a `VirtioRNG` fed by the host's `getrandom`
+    (`EntropySource`, `TVMMLinux/Hosts.swift`), and the device gives a
+    stopped-state record. A Linux guest takes it as its hardware random
+    source and reads it (`linuxGuestDrawsEntropyFromTheMachine`). **Gaps
+    that stand:** the source is the hosting kernel's, not Tarwin's
+    `Entropy` path; the Tessera guest has no driver for it.
   - **Gap, §24.3 virtio-blk** ("Multi-queue, discard, write-zeroes;
     images on TRFS with copy-on-write snapshots"): the one composed disk
     has one queue (`HostMachine.swift:175`, `queues: 1`), offers neither

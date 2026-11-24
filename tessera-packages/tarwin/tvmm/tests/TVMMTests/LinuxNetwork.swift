@@ -376,4 +376,40 @@ func linuxGuestKeepsItsNetworkDeviceAcrossASnapshot() throws {
   refused.finish()
   #expect(refusedEnd == .failure(.snapshot(.mismatch)))
 }
+
+/// Every machine has the host's entropy (§24.3 virtio-rng, VM-050): Linux
+/// takes the device as its hardware random source and reads of it return
+/// bytes that differ from read to read, in amounts past one request's
+/// bound. Needs a kernel with the virtio-rng driver, built in or in the
+/// initramfs (`tests/linux-guest/make-initrd.sh`).
+@Test(.enabled(if: kvmAvailable && linuxKernel != nil && linuxInitrd != nil))
+func linuxGuestDrawsEntropyFromTheMachine() throws {
+  let kernel = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxKernel)))
+  let initrd = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxInitrd)))
+  let console = try Console { _ in }
+  var configuration = LinuxGuestConfiguration(kernel: [UInt8](kernel), memoryBytes: 128 << 20)
+  configuration.cpus = 2
+  configuration.initrd = [UInt8](initrd)
+  configuration.commandLine = "console=hvc0 quiet panic=-1 tvmm.entropy"
+  configuration.consoleOutput = console.fromGuest[1]
+  configuration.consoleInput = console.toGuest[0]
+  let end = LinuxGuest.run(configuration)
+  console.finish()
+  #expect(end == .success(.shutdown))
+
+  func field(_ marker: String) -> [Substring]? {
+    guard let line = console.text.split(whereSeparator: \.isNewline).first(where: { $0.hasPrefix(marker) })
+    else { return nil }
+    return Array(line.dropFirst(marker.count).split(separator: ":", omittingEmptySubsequences: false))
+  }
+  // The source is a virtio device, not one of the processor's or none.
+  let source = try #require(field("tvmm-guest-source:"))
+  #expect(source.first?.hasPrefix("virtio_rng") == true)
+  let draws = try #require(field("tvmm-guest-entropy:"))
+  try #require(draws.count >= 2)
+  #expect(draws[0].count == 64 && draws[1].count == 64)
+  #expect(draws[0] != draws[1])
+  #expect(draws[0].contains { $0 != "0" } && draws[1].contains { $0 != "0" })
+  #expect(field("tvmm-guest-entropy-bytes:")?.first == "262144")
+}
 #endif

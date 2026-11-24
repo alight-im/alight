@@ -195,6 +195,65 @@ class DeviceHost: PinnedQueueMemory {
   func setINTx(asserted: Bool) {}
 }
 
+@_silgen_name("getrandom")
+private func hostRandom(_ buffer: UnsafeMutableRawPointer?, _ count: Int, _ flags: UInt32) -> Int
+/// `GRND_NONBLOCK`: an unseeded source answers at once that it has nothing.
+private let randomWithoutWaiting: UInt32 = 1
+
+/// The host's entropy for the guest (§24.3 virtio-rng): the kernel's
+/// random source, read without waiting. Before the host's source is
+/// seeded it has nothing to give, and the device waits for it rather
+/// than hand the guest anything else.
+final class EntropySource: DeviceHost, EntropyHost, @unchecked Sendable {
+  var device: VirtioRNG?
+  /// The thread that waits for the host's source to be seeded, if one
+  /// was ever needed; a seeded source stays so. Guarded by the lane.
+  private var waiter: HostThread?
+  private let stopped = Atomic<Bool>(false)
+
+  func pin(layout: SplitQueueLayout) -> Bool { true }
+  func reset() -> Bool { true }
+
+  func entropy(_ capacity: Int) -> [UInt8] {
+    var bytes = [UInt8](repeating: 0, count: capacity)
+    let count = bytes.withUnsafeMutableBytes {
+      hostRandom($0.baseAddress, $0.count, randomWithoutWaiting)
+    }
+    return count > 0 ? Array(bytes[..<count]) : []
+  }
+
+  func schedule(waitingForEntropy: Bool) {
+    guard waitingForEntropy else {
+      lane.later { [weak self] in _ = self?.device?.resume() }
+      return
+    }
+    // The source is not seeded yet: one thread waits until it is, in
+    // steps so the machine's end is not held up, then has the device try
+    // again.
+    guard waiter == nil else { return }
+    waiter = HostThread { [weak self] in
+      var probe: UInt8 = 0
+      while true {
+        guard let self, !self.stopped.load(ordering: .relaxed) else { return }
+        if hostRandom(&probe, 1, randomWithoutWaiting) == 1 { break }
+        usleep(100_000)
+      }
+      guard let self else { return }
+      self.lane.serialized { _ = self.device?.resume() }
+    }
+  }
+
+  /// The machine ended: the device is let go and no thread is left waiting.
+  func stop() {
+    stopped.store(true, ordering: .relaxed)
+    let thread = lane.serialized { () -> HostThread? in
+      device = nil
+      return waiter
+    }
+    thread?.join()
+  }
+}
+
 /// The console port: guest output goes to one descriptor, and a thread
 /// feeds guest input from another.
 final class ConsolePort: DeviceHost, ConsoleHost, @unchecked Sendable {
