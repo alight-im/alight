@@ -523,8 +523,8 @@ only function that sums a GPU term has no caller; shared-virtual GPU
 address spaces (rule 3) are joined to the device's PASIDs and the memory
 manager's bindings (GP-056) and constructed by tests alone; no source of
 Ember makes a shared event a `Fence`. Standing: two native contexts for
-`MmioRange.grantDoorbell`, no call that creates a fence or describes
-device-local memory (open question 17), `gpu.doorbell-revocation` ran on
+`MmioRange.grantDoorbell`, calls that create a fence and describe
+device-local memory since GP-060 (open question 17), `gpu.doorbell-revocation` ran on
 aarch64 and rv64, not x64 (GP-057; x64 since GP-058, on an emulated
 processor with SVM and nested paging). The specification gained TW-048 (§22.3: the mapping is
 never executable, and the grant is refused where write-only cannot be
@@ -9627,8 +9627,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `DeviceMemoryCallMachine.chargeDeviceMemory`, and the memory is mapped
   into client processes and unmapped with the slot (§19.6 step 1) or the
   client. Tests: `DeviceMemorySpaceTests`,
-  `DeviceMemorySpaceBenchmarkTests`. Gap: the operations have no call
-  number (open question 17), and no kernel image implements
+  `DeviceMemorySpaceBenchmarkTests`, which reach the operations by
+  their call numbers (bank `0x10500`, GP-060; `DriverCallTests` for the
+  decoding). Gap: no kernel image implements
   `DeviceMemoryCallMachine`, so the footprint (§13.13; its ledger over
   the job tree is `KernelGpuFootprints`, GP-059) and the client
   address space are reached only in host tests. The portable
@@ -9778,7 +9779,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     handling signals"). No source under `ember/Sources` imports
     `TarwinGPU` or makes a `Fence`; the paravirtual presentation that
     signals a fence is a test (`ember/Tests/EmberTests/ParavirtualPresentation.swift`).
-    This follows from open question 17: no call creates a fence.
+    `Fence.create` has had a number since GP-060, so what is missing is
+    Ember's use of it.
     The trace sites now turn a signal's reply into the event of §28.2
     (`KernelPathSites.swift:59`: only a reply that advanced the
     timeline is recorded); its callers are its tests, so the 2707 gap
@@ -15598,6 +15600,16 @@ is the later reading.
    Not changed here for the reason of question 14: call numbers are
    generated from one table shared with LibTessera and the conformance
    definitions.
+   Answered by GP-060: bank `0x10500` of the private index holds
+   `Fence.create`, `DeviceSlot.setCompletionThread`,
+   `MmioRange.describeMemory`, `releaseMemory`, `mapMemory` and
+   `unmapMemory`, served by `FenceDriverCalls` and `DeviceMemoryCalls`
+   (`tarwin-gpu/Sources/TarwinGPU/DriverCalls.swift`) over the native
+   contexts, with LibTessera's native backend holding the user side
+   (`libtessera/Sources/LibTesseraNative/DeviceKit.swift`). The charge is
+   part of `describeMemory`, not a call of its own. What stands: no
+   kernel image registers the providers, and the specification's text
+   still names none of the six.
 
 18. `Default` work under thermal pressure. §26.4 rule 1 orders the
    policy over four classes: it "caps cluster frequencies, then restricts

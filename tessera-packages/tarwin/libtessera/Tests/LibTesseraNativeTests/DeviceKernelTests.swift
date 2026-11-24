@@ -230,6 +230,86 @@ private final class Timeline: FenceCallContext {
   }
 }
 
+/// What a GPU driver's kernel context is asked by the providers of the
+/// driver calls (decision GP-060): the words as the kernel decoded them.
+private final class GpuDriverKernel: FenceDriverCallContext, DeviceMemoryCallContext {
+  var asked: [[UInt64]] = []
+  var answer = CallResult()
+  func take(_ words: UInt64...) -> CallResult {
+    asked.append(words)
+    return answer
+  }
+  func createFence(slot: UInt64, memory: UInt64, offset: UInt64, initial: UInt64) -> CallResult {
+    take(slot, memory, offset, initial)
+  }
+  func setCompletionThread(slot: UInt64, register: Bool) -> CallResult {
+    take(slot, register ? 1 : 0)
+  }
+  func describeMemory(range: UInt64, client: UInt64, offset: UInt64, bytes: UInt64) -> CallResult {
+    take(range, client, offset, bytes)
+  }
+  func releaseMemory(range: UInt64, memory: UInt64) -> CallResult { take(range, memory) }
+  func mapMemory(range: UInt64, memory: UInt64, client: UInt64, writable: Bool) -> CallResult {
+    take(range, memory, client, writable ? 1 : 0)
+  }
+  func unmapMemory(range: UInt64, mapping: UInt64) -> CallResult { take(range, mapping) }
+}
+
+@Test func aDriversFenceAndDeviceMemoryCallsReachTheKernelsProviders() throws {
+  for isa in everyDeviceISA {
+    let kernel = GpuDriverKernel()
+    let provider = CallProviderRouter(
+      first: FenceDriverCalls(kernel), second: DeviceMemoryCalls(kernel))
+    var tessera = LibTessera(gate: ProviderGate(isa: isa, provider: provider))
+    let slot = Handle(raw: 0x21), memory = Handle(raw: 0x22), range = Handle(raw: 0x23)
+    let client = Handle(raw: 0x24)
+
+    kernel.answer = CallResult(first: 0x31)
+    #expect(try tessera.fenceCreate(slot: slot, memory: memory, offset: 24, initial: 7).raw == 0x31)
+    kernel.answer = CallResult()
+    try tessera.deviceSlotSetCompletionThread(slot, registered: true)
+    try tessera.deviceSlotSetCompletionThread(slot, registered: false)
+    kernel.answer = CallResult(first: 5)
+    #expect(try tessera.mmioRangeDescribeMemory(range, client: client, offset: 0x4000, length: 0x2000) == 5)
+    kernel.answer = CallResult(first: 0x7000_0000, second: 9)
+    #expect(
+      try tessera.mmioRangeMapMemory(range, memory: 5, client: client, writable: false)
+        == DeviceMemoryMapping(address: 0x7000_0000, mapping: 9))
+    #expect(
+      try tessera.mmioRangeMapMemory(range, memory: 5, client: client, writable: true).mapping == 9)
+    kernel.answer = CallResult()
+    try tessera.mmioRangeUnmapMemory(range, mapping: 9)
+    try tessera.mmioRangeReleaseMemory(range, memory: 5)
+    // The kernel saw each call's words in the order its provider decodes.
+    #expect(
+      kernel.asked == [
+        [0x21, 0x22, 24, 7], [0x21, 1], [0x21, 0], [0x23, 0x24, 0x4000, 0x2000],
+        [0x23, 5, 0x24, 0], [0x23, 5, 0x24, 1], [0x23, 9], [0x23, 5],
+      ])
+
+    // The kernel's refusals come back as the Devices errors they are, and
+    // a span that cannot exist is not sent.
+    kernel.asked = []
+    kernel.answer = CallResult(status: syscallStatus(30, 5))
+    #expect(throws: TesseraError(.outOfMemory, subsystem: .devices)) {
+      _ = try tessera.mmioRangeDescribeMemory(range, client: client, offset: 0, length: 0x1000)
+    }
+    kernel.answer = CallResult(status: syscallStatus(22, 5))
+    #expect(throws: TesseraError(.busy, subsystem: .devices)) {
+      try tessera.mmioRangeUnmapMemory(range, mapping: 9)
+    }
+    kernel.answer = CallResult(status: syscallStatus(70, 5))
+    #expect(throws: TesseraError(.deviceLost, subsystem: .devices)) {
+      _ = try tessera.fenceCreate(slot: slot, memory: memory, offset: 0, initial: 0)
+    }
+    #expect(kernel.asked.count == 3)
+    #expect(throws: TesseraError(.invalidArgument)) {
+      _ = try tessera.mmioRangeDescribeMemory(range, client: client, offset: .max, length: 2)
+    }
+    #expect(kernel.asked.count == 3)
+  }
+}
+
 /// The answer of the kernel's locked query for the calls whose query type is
 /// opaque here. The kernel's provider has decoded and checked the words
 /// before it asks.

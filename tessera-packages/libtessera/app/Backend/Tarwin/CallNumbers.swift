@@ -184,7 +184,13 @@ public enum TarwinCall {
     public static let clockLeap: UInt64 = 66560
     public static let clockSlew: UInt64 = 66561
     public static let clockStep: UInt64 = 66562
+    public static let deviceSlotSetCompletionThread: UInt64 = 66816
+    public static let fenceCreate: UInt64 = 66817
+    public static let mmioRangeDescribeMemory: UInt64 = 66818
+    public static let mmioRangeMapMemory: UInt64 = 66819
+    public static let mmioRangeReleaseMemory: UInt64 = 66820
+    public static let mmioRangeUnmapMemory: UInt64 = 66821
     public static func isAssigned(_ number: UInt64) -> Bool {
-        (number >= 1 && number <= 135) || (number >= 65536 && number <= 65559) || (number >= 65792 && number <= 65806) || (number >= 66048 && number <= 66049) || (number >= 66304 && number <= 66308) || (number >= 66560 && number <= 66562)
+        (number >= 1 && number <= 135) || (number >= 65536 && number <= 65559) || (number >= 65792 && number <= 65806) || (number >= 66048 && number <= 66049) || (number >= 66304 && number <= 66308) || (number >= 66560 && number <= 66562) || (number >= 66816 && number <= 66821)
     }
 }

@@ -61,3 +61,12 @@ Stream.configure
 Clock.step
 Clock.slew
 Clock.leap
+# §22.1, §22.2, §22.4: what a GPU or accelerator driver asks of the kernel
+# besides the three calls of the DeviceKit bank (decision GP-060)
+@0x10500
+Fence.create
+DeviceSlot.setCompletionThread
+MmioRange.describeMemory
+MmioRange.releaseMemory
+MmioRange.mapMemory
+MmioRange.unmapMemory

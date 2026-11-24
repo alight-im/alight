@@ -31,6 +31,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     "$here/Sources/TarwinGPU/CompletionOrder.swift" \
     "$here/Sources/TarwinGPU/FenceObject.swift" \
     "$here/Sources/TarwinGPU/FenceCalls.swift" \
+    "$here/Sources/TarwinGPU/DriverCalls.swift" \
     "$here/Sources/TarwinGPU/Presentation.swift" \
     "$here/Sources/TarwinGPU/Memory.swift" \
     "$here/Sources/TarwinGPU/AddressSpace.swift" \
