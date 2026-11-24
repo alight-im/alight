@@ -1149,9 +1149,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   that load it), tested over `TarwinMM`'s own object space and address
   spaces in
   `tarwin-loader/hosted/TarwinLoaderProtected/Tests/TarwinLoaderProtectedTests/ImageInstanceMappingTests.swift`.
-  No kernel composition supplies its `ImageMemoryMachine` (storage read,
-  translation revocation, object destruction) or calls these yet: the
-  linked kernel stops before process creation.
+  Since LD-135 the data half is there too:
+  `tarwin-loader/loader-memory/Sources/TarwinLoaderMemory/ImageInstanceData.swift`
+  (`ImageInstanceData`: one template object per instance made from the
+  authenticated file, a copy-on-write clone of it per process, the
+  loader's writes through a staging buffer with only changed pages
+  written back), tests
+  `tarwin-loader/hosted/TarwinLoaderProtected/Tests/TarwinLoaderProtectedTests/ImageInstanceDataTests.swift`
+  and `ImageInstanceDataBenchmarks.swift` beside it.
+  No kernel composition supplies its `ImageMemoryMachine` or
+  `ImageDataMachine` (storage read, translation revocation, object
+  destruction) or calls these yet: the linked kernel stops before process
+  creation. Only the relative-relocation applier is run through
+  `ImageInstanceData.write` in a test; the plain and Arm binding
+  installers are called on their own buffers in their tests only.
   (Read against the source at 3564 and stands: the five functions are at
   `ImageInstance.swift:82`, `:113`, `:154`, `:189` and `:206`; the
   sources naming `ImageInstanceMemory` were then that file and its test,
