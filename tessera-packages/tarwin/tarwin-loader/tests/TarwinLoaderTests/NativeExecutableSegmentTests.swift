@@ -3,7 +3,11 @@ import TarwinSecurity
 import XCTest
 
 final class NativeExecutableSegmentTests: XCTestCase {
-  private func fixture() throws -> [UInt8] {
+  private func fixture() throws -> [UInt8] { try Self.signedFixture() }
+
+  /// A signed-shape image with one executable segment, for tests that need
+  /// a page index.
+  static func signedFixture(target: [UInt8] = [0]) throws -> [UInt8] {
     var file = [UInt8](repeating: 0, count: 0x9000)
     func put(_ value: UInt64, _ at: Int, _ bytes: Int) {
       for i in 0..<bytes { file[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
@@ -52,7 +56,7 @@ final class NativeExecutableSegmentTests: XCTestCase {
     note(2, signature)
     note(3, Array("[]".utf8))
     note(4, [26, 11, 1, 26, 11, 1, 26, 11, 1])
-    note(5, [0])
+    note(5, target)
     note(7, [0, 0])
     let noteBytes = notePosition - 0x8000
     program(1, 4, 4, 0x8000, 0, UInt64(noteBytes))

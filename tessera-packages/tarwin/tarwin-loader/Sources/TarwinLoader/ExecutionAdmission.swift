@@ -91,6 +91,83 @@ public func nativeImageExecutionAdmission(
   authenticationWorkspace: NativeImageAuthenticationWorkspace,
   trustStore: (UnsafeRawBufferPointer) -> LoaderSignerClass?
 ) -> LoaderExecutionAdmission {
+  executionAdmission(
+    bytes, machine: machine, addressLimit: addressLimit, finalized: finalized,
+    requiresEntry: requiresEntry, architectureBaselineSupported: architectureBaselineSupported,
+    trustedFeatures: trustedFeatures, scale: .process(processVScale),
+    authorizedEntitlements: authorizedEntitlements, currentTrain: currentTrain,
+    revocations: revocations, at: at, signerContext: signerContext,
+    finalizationEvidence: finalizationEvidence, scratch: scratch,
+    authenticationWorkspace: authenticationWorkspace, trustStore: trustStore)
+}
+
+/// Execution admission of an image for every process of the machine: all of
+/// `nativeImageExecutionAdmission` but the comparison of a fixed `svec`
+/// scale with one process's (`TVISA-RT-0002`), which is the only step whose
+/// answer differs between processes. The target note's scalable-vector
+/// fields are still validated. A kernel judges an image this way once for a
+/// train (section 7.2, last paragraph) and then asks
+/// `nativeImageProcessScaleRefusal` for each process that loads it.
+public func nativeImageSharedAdmission(
+  _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64, finalized: Bool,
+  requiresEntry: Bool, architectureBaselineSupported: Bool,
+  trustedFeatures: UnsafeRawBufferPointer,
+  authorizedEntitlements: UnsafeRawBufferPointer,
+  currentTrain: LoaderTrainVersion, revocations: RevocationWireList, at: Int64,
+  signerContext: LoaderSignerContext,
+  finalizationEvidence: LoaderFinalizationEvidence?,
+  scratch: UnsafeMutableBufferPointer<BlakeCv>,
+  authenticationWorkspace: NativeImageAuthenticationWorkspace,
+  trustStore: (UnsafeRawBufferPointer) -> LoaderSignerClass?
+) -> LoaderExecutionAdmission {
+  executionAdmission(
+    bytes, machine: machine, addressLimit: addressLimit, finalized: finalized,
+    requiresEntry: requiresEntry, architectureBaselineSupported: architectureBaselineSupported,
+    trustedFeatures: trustedFeatures, scale: .everyProcess,
+    authorizedEntitlements: authorizedEntitlements, currentTrain: currentTrain,
+    revocations: revocations, at: at, signerContext: signerContext,
+    finalizationEvidence: finalizationEvidence, scratch: scratch,
+    authenticationWorkspace: authenticationWorkspace, trustStore: trustStore)
+}
+
+/// The process's half of admitting an image `nativeImageSharedAdmission`
+/// admitted: nil when the process may load it, otherwise the refusal
+/// (`incompatibleProcessVScale` is `TVISA-RT-0002`). `image` and `file` are
+/// the admitted image and its unchanged bytes.
+public func nativeImageProcessScaleRefusal(
+  _ image: InspectedImage, file: UnsafeRawBufferPointer, machine: UInt16, processVScale: UInt8?
+) -> LoaderAdmissionRefusal? {
+  guard let target = image.notes.target, target.lowerBound >= 0, target.upperBound <= file.count
+  else { return .invalid }
+  switch targetSVecAdmission(
+    UnsafeRawBufferPointer(rebasing: file[target]), machine: machine, processVScale: processVScale)
+  {
+  case .admitted: return nil
+  case .invalid: return .invalid
+  case .incompatibleProcessVScale: return .incompatibleProcessVScale
+  }
+}
+
+/// Whose scalable-vector scale an admission compares the image's with.
+private enum AdmissionScale {
+  case process(UInt8?)
+  /// No process yet: the image's own fixed scale stands in, so the target
+  /// note is validated and the comparison is left to each process.
+  case everyProcess
+}
+
+private func executionAdmission(
+  _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64, finalized: Bool,
+  requiresEntry: Bool, architectureBaselineSupported: Bool,
+  trustedFeatures: UnsafeRawBufferPointer, scale: AdmissionScale,
+  authorizedEntitlements: UnsafeRawBufferPointer,
+  currentTrain: LoaderTrainVersion, revocations: RevocationWireList, at: Int64,
+  signerContext: LoaderSignerContext,
+  finalizationEvidence: LoaderFinalizationEvidence?,
+  scratch: UnsafeMutableBufferPointer<BlakeCv>,
+  authenticationWorkspace: NativeImageAuthenticationWorkspace,
+  trustStore: (UnsafeRawBufferPointer) -> LoaderSignerClass?
+) -> LoaderExecutionAdmission {
   guard architectureBaselineSupported,
     let imageMemory = relocationExtent(bytes.baseAddress, bytes.count),
     let trustedMemory = relocationExtent(trustedFeatures.baseAddress, trustedFeatures.count),
@@ -157,6 +234,15 @@ public func nativeImageExecutionAdmission(
   case .admitted: break
   case .invalid: return .refused(.invalid)
   case .unsupportedCPUFeature: return .refused(.unsupportedCPUFeature)
+  }
+  let processVScale: UInt8?
+  switch scale {
+  case .process(let fixed): processVScale = fixed
+  case .everyProcess:
+    // The note passed `targetFeatureSetAdmission`, so it has its two last
+    // bytes: the mode and the scale.
+    let fixed = targetBytes.count >= 2 && targetBytes[targetBytes.count - 2] == 1
+    processVScale = fixed ? targetBytes[targetBytes.count - 1] : nil
   }
   switch targetSVecAdmission(targetBytes, machine: machine, processVScale: processVScale) {
   case .admitted: break

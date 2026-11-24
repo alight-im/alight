@@ -2452,10 +2452,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     or `launchExecutable`, and a refusal leaves nothing (tests
     `ProcessImageInstallTests`, scale `ProcessImageInstallBenchmarks`;
     inside the loader-memory embedded check).
+    A module name reaches its verified image through `ImageCatalog`
+    (`Sources/TarwinLoader/ImageCatalog.swift`, LD-144): each framework
+    of the train is judged once by `nativeImageSharedAdmission`, its
+    page index and export index built once (`ImageCatalogBuild.swift`),
+    and judged again only after the revocation list, trust store,
+    developer mode or day changed (tests and scale `ImageCatalogTests`).
     **Gap:**
     nothing implements its `ProcessImageProvider` outside tests: no
-    kernel composition finds a module by name, admits it and draws its
-    placement, so the hosted loader still loads the group its caller
+    kernel composition asks the catalog, runs the judgement and draws
+    the image's placement, so the hosted loader still loads the group its caller
     hands it (`Loader.swift:159`, `loadGroup`) and resolves through a
     closure.
     `planEagerImageLoadOrder` (`ImageDependencyPlan.swift:80`), which
