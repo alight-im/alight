@@ -7654,12 +7654,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     that stand:** the source is the hosting kernel's, not Tarwin's
     `Entropy` path; the Tessera guest has no driver for it.
   - **Gap, §24.3 virtio-blk** ("Multi-queue, discard, write-zeroes;
-    images on TRFS with copy-on-write snapshots"): the one composed disk
-    has one queue (`HostMachine.swift:175`, `queues: 1`), offers neither
-    discard nor write-zeroes (`Hosts.swift:307`, `:355`: "neither discard
-    nor write-zeroes is offered") and is a host file opened by path
-    (`DiskImage`), not an image on TRFS. The model itself has the
-    features (`Block.swift`, `BlockPCI.swift`).
+    images on TRFS with copy-on-write snapshots"): a composed disk has a
+    request queue for each guest processor and, when its image is a
+    writable regular file, discard and write-zeroes (VM-051;
+    `HostMachine.swift` disk composition, `DiskImage.applyBlockRanges` in
+    `Hosts.swift`; a Linux guest uses all three in
+    `tests/TVMMTests/LinuxBlock.swift`). Standing: the image is a host
+    file opened by path (`DiskImage`), not an image on TRFS, and its
+    snapshots are tvmm's own (VM-047), not TRFS copy-on-write; requests
+    of every queue complete on the machine's one device lane.
   - **Gap, §24.2 CPUs** ("Up to the host's count; topology and features
     the configuration selects from the host's"): `HostMachine.run`
     accepts 1 to 254 vCPUs whatever the host has and describes the host

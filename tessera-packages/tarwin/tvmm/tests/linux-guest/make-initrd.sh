@@ -3,7 +3,8 @@
 #   make-initrd.sh <output.cpio.gz> [<kernel modules directory>]
 # The entropy test needs the kernel's virtio-rng driver: built in, or as a
 # module (virtio-rng.ko) found under the modules directory given, which is
-# that of the kernel the test boots.
+# that of the kernel the test boots. The disk test needs a C compiler that
+# links statically, for zero-range.c.
 # Then run the test with TVMM_LINUX_KERNEL (an x86-64 bzImage with built-in
 # virtio-pci, virtio-console, virtio-blk and virtio-net) and TVMM_LINUX_INITRD set.
 set -eu
@@ -23,5 +24,9 @@ if [ $# -ge 2 ]; then
     mkdir -p "$work/modules"
     cp "$module" "$work/modules/virtio-rng.ko"
   fi
+fi
+# The disk test's zeroing tool, where there is a compiler to build it with.
+if command -v cc >/dev/null 2>&1; then
+  cc -static -Os -o "$work/bin/zero-range" "$here/zero-range.c" || rm -f "$work/bin/zero-range"
 fi
 (cd "$work" && find . | cpio -o -H newc 2>/dev/null | gzip) > "$out"
