@@ -634,12 +634,37 @@ The rows of `decisions.md` were compared by script between 6700 and
 7069: none was lost and 76 were added, 52 of them the mirror of
 `tarwin-power/decisions.md`; section 38 was recounted. Not run here:
 any package's host tests, any probe, the e2e record, the x64 and rv64
-images. **Not yet folded** (landed between 7070 and 7168 while
-this round was written; not read): 7073 (NET-061, the VPN tunnel
-selection and handoff queue in the kernel profile), 7088 (per-CPU
-energy accounting on the dispatch path, §26.5), 7133 (FZ-026, the
-migration fuzz target) and 7146 (NET-062, a stream's untransmitted
-payload in the kernel profile).
+images. At 7266 the eight changes that landed between 7070 and 7266
+were taken up. Folded: 7073 and 7146 (NET-061, the VPN route table
+and tunnel ring; NET-062, a stream's untransmitted payload) into
+section 21; 7088 (PW-101 to PW-104, per-CPU energy accounting on the
+dispatch path) into section 26; 7118 (PD-084, the ACPI Time and Alarm
+device as a `RealTimeClock`) into section 19; 7133 (FZ-026, the
+migration fuzz target) into sections 24 and 34; 7244 (the fuzzer's
+`pci-config` finding closed) into section 34; 7253 (AX-057 and AR-065,
+x64 and rv64 per-CPU sections over kcore's type) into section 8. The
+entry the change of 7169 (LT-034, LT-035) wrote in section 31 was read
+against its sources and stands. Run here: `EnergyRunBookTests` and
+`EnergyAccountingMachineTests` of `tarwin-power` (9 tests passed);
+`TunnelRouteTableTests`, `TunnelRingTests` and `TcpOutputRingTests`
+of `tarwin-net` (19 tests passed).
+Not run: every other test, probe and image build. At the start of
+the round the workspace held, as an unpushed difference, the file
+without the section 31 entry of 7169 (a sync had kept the older
+lines); main's lines were taken before writing, as "Editing this
+file" says. The rows of `decisions.md` were compared by script
+between 7069 and 7266: none was lost and 12 were added; section 38
+was recounted. No other change to `tessera-packages/tarwin`,
+`tessera/build/tarwin-kernel` or `tessera/roadmap` landed between
+7070 and 7266.
+At 7347 the three changes that landed between 7267 and 7347 were
+taken up. Folded: 7292 (the USB audio class driver as a DeviceKit
+driver) into section 19; 7341 (AH-059, UEFI runtime services on the
+hosted machine) into section 4. The entry the change of 7301 (DV-108,
+DV-109) wrote in section 19 was not read against its sources. None of
+the tests of these three changes was run here. `decisions.md` has
+1,947 distinct identifiers: the 1,944 of 7266 and AH-059, DV-108 and
+DV-109.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -1125,6 +1150,28 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - §4.3 rule 3 states no rule of its own beyond sections 6.4 and
     25.6; see those entries.
   - Status stays Mechanism.
+
+- Folded at 7347 (AH-059, the change of 7341; read, tests not run),
+  §4.2's firmware interfaces and §5.2 ("the UEFI system table (through
+  which the kernel reaches the runtime services)").
+  - The hosted machine has a model of the firmware's side:
+    `HostedRuntimeServices`
+    (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/RuntimeServices.swift:329`),
+    installed with `installRuntimeServices` (`:985`) and reached
+    through `HostedRuntimeServicesAccess` (`:1008`): variables
+    (`getVariable` `:1054`, `nextVariable` `:1065`, `setVariable`
+    `:1075`, `queryVariableInfo` `:1088`), time and wake-up time
+    (`:1098` to `:1154`), the virtual address map (`:1189`, `:1195`),
+    `resetSystem` (`:1212`) and capsules (`:1224`, `:1240`). A platform
+    reset reaches it from `Reset.swift:169`.
+    `RuntimeServicesTests.swift` has 16 tests.
+  - AH-059 records that authenticated variables are checked with
+    HMAC-SHA256 under an enrolled key in place of PKCS#7 signatures;
+    that is a property of the model, not of a kernel.
+  - **Gaps that stand.** This is the firmware the tests of a caller
+    would run against, and there is no caller: no source outside
+    `tarwin-arch-hosted` names `HostedRuntimeServices` or
+    `installRuntimeServices`. Status stays Mechanism.
 
 ### §5 Hardware requirements — Partial
 
@@ -2772,6 +2819,45 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     of its own. x64 and rv64 have no counterpart: their blocks are
     still `X64PerCPULayout` and `Rv64PerCPULayout` word tables
     (`ArchX64.swift:161`, `ArchRv64.swift:105`).
+
+- Folded at 7266 (AX-057 and AR-065, the change of 7253; read, tests
+  and probes not run), §8.4 ("Per-CPU variables are declared through
+  `kcore`'s per-CPU storage type, which places them in the per-CPU
+  block"). The last sentence of the entry above ("x64 and rv64 have no
+  counterpart") is **superseded in the two packages and stands in the
+  images.**
+  - x64: `X64PerCPUControl`
+    (`tarwin-arch-x64/Sources/TarwinArchX64/PerCPUBlock.swift:10`) is
+    the words the entry assembly reads through the GS base, as one
+    variable placed first in an `X64PerCPUSection` (`:59`); `declare`
+    `:85`, `slot(_:forCPU:firstBlock:)` `:110`, `initializeBlock`
+    `:129`, `x64InstallPerCPUBase(_:section:)` `:157`,
+    `x64PerCPUVariable(_:in:)` `:173`.
+  - rv64: `RvPerCPUControl`
+    (`tarwin-arch-rv64/Sources/TarwinArchRv64/PerCPUBlock.swift:10`),
+    read through `tp` and, from user mode, `sscratch`, first in an
+    `RvPerCPUSection` (`:64`); `declare` `:89`, `slot` `:114`,
+    `initializeBlock` `:133`, `rvPerCPUVariable(_:in:)` `:169`.
+  - Evidence in each package: four tests of `PerCPUBlockTests.swift`
+    (the Swift layout against the assembly source and the word
+    layout; one instance per CPU; the same words as the word
+    initializer; refused blocks), and `tests/IPIProbe/run.sh`, which
+    the registry has as `probe.x64.ipi` and `probe.rv64.ipi`
+    (`conformance/Sources/HostSuites/Registry.swift:943`, `:899`).
+  - **Gaps that stand.** No source outside the two packages names
+    `X64PerCPUSection`, `X64PerCPUControl`, `RvPerCPUSection` or
+    `RvPerCPUControl` (searched in every package's sources and in
+    `tessera/build/tarwin-kernel`). The compositions still build
+    their blocks with the word initializers the decisions keep for
+    them: `initializeX64PerCPUControlBlock` and
+    `x64InstallPerCPUBase(_:bytes:)`
+    (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchX64.swift:160`,
+    `:193`), `initializeRv64PerCPUControlBlock` (`ArchRv64.swift:104`),
+    and raw words on aarch64 (`ArchAarch64.swift:150` to `:156`). So
+    on the three architectures the type §8.4 requires exists beside
+    the entry assembly's words, no linked kernel declares a per-CPU
+    variable through it, and no kernel package outside the
+    architecture packages declares one of its own.
 
 ### §9 Objects, handles and rights — Mechanism
 
@@ -7397,6 +7483,57 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     adapter, page requests are not serviced, AMD-Vi interrupt
     remapping, x64 I/O ports, peer DMA and PASID calls.
 
+- Folded at 7266 (PD-084, the change of 7118; read, tests not run),
+  DeviceKit.md 14.3 (`RealTimeClock`: "Wall-clock persistence for the
+  time service") with §17.1 (`UTC`, "set only by the time service")
+  and §26.2 (wake sources). `drivers/rtc` gains a fourth clock,
+  firmware's own: the ACPI Time and Alarm device (`ACPI000E`).
+  - `ACPITimeAlarmClock`
+    (`drivers/rtc/Sources/RealTimeClockDriver/ACPITimeAlarm.swift:30`)
+    conforms to `RealTimeClock` and reaches the device only through
+    `ClockFirmware` (`:20`), the evaluation of one control method. A
+    device that reports no real time is not a clock; local time with
+    a zone is read as UTC; the one wake alarm is programmed into both
+    of firmware's timers (`setAlarm` `:191`, `cancelAlarm` `:218`).
+    `RealTimeClockDeviceDriver` matches it by `acpi.hid` and
+    `acpi.cid` (`Driver.swift:219`, `:221`), builds it at `:272`, and
+    takes the wake notification through `firmwareNotified` (`:340`).
+  - The control methods come from the platform's AML namespace:
+    `ACPINamespaceClockFirmware`
+    (`drivers/platform/Sources/PlatformClocks/ClockFirmware.swift:13`;
+    `notification(in:)` `:55`, `clockFirmware(of:)` `:66`), a new
+    target `PlatformClocks` of `drivers/platform`
+    (`Package.swift:18`).
+  - Tests: 17 in `drivers/rtc/tests/RealTimeClockDriverTests/TimeAlarmTests.swift`
+    and 2 in `drivers/platform/tests/PlatformDevicesTests/ClockFirmwareTests.swift`,
+    under the registry's `drivers.rtc` and `drivers.platform`.
+  - **Gaps that stand.** No source outside the driver, `PlatformClocks`
+    and their tests calls `firmwareNotified` or `clockFirmware(of:)`
+    (searched in every package's sources): no driver host carries a
+    `Notify` of the namespace to the driver, which is the gap
+    recorded for every other driver of `drivers/` (no driver host
+    loads one). The alarm is the hardware half of a wake source: §26.2
+    names "timers flagged as wake sources", and nothing joins a wake
+    timer of `tarwin-time` or `tarwin-power`'s wake alarms to a
+    clock's `setAlarm` (section 26, §26.2 entries). The status of the
+    section does not change.
+
+- Folded at 7347 (the change of 7292; read, tests not run),
+  DeviceKit.md 13.1 rule 1 ("Audio drivers (integrated codecs and
+  DSPs, USB audio class, …) implement the `Audio` family") with 6.4.
+  - `UsbAudioNodeDriver`
+    (`drivers/usb-audio/Sources/UsbAudio/NodeDriver.swift:260`) is a
+    `Driver`: `probe` `:292`, `start` `:297`, `stop` `:444`, `suspend`
+    `:460`, `resume` `:476`, `prepareForRemoval` `:497`. It opens a
+    `UsbDevice` session on the node of the function's AudioControl
+    interface, publishes one child node for each stream and registers
+    `Audio` on it (`:414`); the endpoint is `UsbAudioStreamEndpoint`
+    (`:223`). `NodeDriverTests.swift` has 10 tests.
+  - **Gaps that stand.** No source outside `drivers/usb-audio` names
+    `UsbAudioNodeDriver`: no driver bundle or image carries it, and
+    there is no audio service to open the `Audio` family (DeviceKit.md
+    13.1 rule 2: "DMA ring buffers mapped into the audio service").
+
 ### §20 Storage — Partial
 
 - §20.1: operations `tarwin-block/Sources/TarwinBlockWire/Records.swift:7`.
@@ -8248,6 +8385,54 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tessera/build/tarwin-kernel/README.md:88`–`:90` still names
   `TarwinNet` as the one module excluded from the linked kernel;
   nothing of this section runs in a kernel.
+
+- Folded at 7266 (NET-061 and NET-062, the changes of 7073 and 7146;
+  read, `TunnelRouteTableTests`, `TunnelRingTests` and
+  `TcpOutputRingTests` run here: 19 tests passed), §21.3 rule 3 ("the kernel routes the traffic
+  the VPN configuration selects into the application's tunnel ring
+  and accepts its decapsulated packets") and §21.1 with §8.1.
+  - The VPN mechanism has fixed forms in `Tunnel.swift`.
+    `TunnelRouteTable`
+    (`tarwin-net/Sources/TarwinNet/Tunnel.swift:71`): the selected
+    prefixes in words the owner supplies, found through a keyed index
+    and a count per prefix length, never by a scan; `replace` (`:254`)
+    exchanges one tunnel's set whole or not at all; `tunnel(for:)`
+    `:379`, `tunnel(forPacket:)` `:419`. `TunnelRing` (`:626`): the
+    selected packets held for the application in a byte ring, with a
+    packet and byte budget shared with what the application injected
+    (`enqueue` `:744`, `reserveInjection` `:811`, `cancelInjection`
+    `:829`). This supersedes one sentence of the §21.3 rule 3 gap
+    above, "There is no 'tunnel ring'": the ring's storage form now
+    exists.
+  - A stream's untransmitted payload is `TcpOutputRing`
+    (`tarwin-net/Sources/TarwinNet/TcpOutput.swift:30`): owned bytes
+    and ranges of pinned sources (§21.2) in storage the owner
+    supplies; `append` `:166` and `:183`, `headBytes` `:155`, and
+    `adopt` (`:296`), which replaces one source's ranges with owned
+    copies in place or leaves the queue as it was.
+  - `tarwin-net/check-kernel-profile.sh:14` now names 50 of the
+    module's 79 files (it added `Tunnel` and `TcpOutput`), which
+    supersedes the "48 of the module's 77 files" of the entry above.
+    Tests: `tests/TarwinNetTests/TunnelRouteTable.swift` (7),
+    `TunnelRing.swift` (7) and `TcpOutputRing.swift` (5), each
+    with a model comparison and a cost test at growing sizes.
+  - **Gaps that stand.** The users of the three forms are unconverted
+    and reach them through owners that allocate:
+    `NetworkTunnelTable`, `NetworkTunnel` and `TcpOutputQueue`
+    (`LegacyArrayForms.swift:3200`, `:3278`, `:3416`), held by the
+    worker's dictionary of tunnels (`NetWorker.swift:143`, `:144`)
+    and by the connection (`TcpConnection.swift:286`). 29 files of
+    the module are outside the kernel-profile check
+    (`tarwin-net/AUDIT.md`, "Not converted"), and
+    `tessera/build/tarwin-kernel/README.md:90` still names `TarwinNet`
+    as the one module excluded from the linked kernel. The rest of
+    the §21.3 rule 3 gap is unchanged: `activateTunnelEndpoint`,
+    `configureTunnel`, `clearTunnelRoutes`, `drainTunnel` and
+    `injectTunnel` (`NetWorker.swift:671` to `:733`) have no caller
+    outside the package and its tests, `Endpoint.create` names no
+    tunnel protocol, and `TunnelRing` is the worker's queue, mapped
+    into no process: an application has no ring to read (open
+    question 38). Nothing of this section runs in a kernel.
 
 ### §22 GPU and accelerator support — Partial
 
@@ -9279,6 +9464,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     the router with a reset carrying the guest's address as source.
   Neither changes the status of the section.
 
+- Folded at 7266 (FZ-026, the change of 7133; read, not run), §24.4
+  ("live migration between hosts"). The fuzz target `tvmm-migration`
+  (section 34) is the hostile peer of tvmm's migration streams: memory
+  frames, stopped-state frames and authenticated envelopes
+  (`tvmm/Sources/TVMM/MigrationWire.swift`, `MigrationStateWire.swift`,
+  `MigrationAuthentication.swift`, `MigrationTransport.swift`), judged
+  by a reader and writer written from VM-024 and by the harness's own
+  SHA-256 and HMAC, never by tvmm's encoder. It lists no open finding
+  (`conformance/fuzz/README.md`, "Open findings"), which is evidence,
+  on a host, that a refused frame moves nothing in the receivers.
+  **Gap that stands** (§24.4 entry "Gaps, §24.4" above): the receivers
+  and the emitters still have no caller outside their tests and this
+  harness; no monitor starts or accepts a migration. The two `tvmm-nat`
+  findings of the entry above are still listed (`README.md:79`, `:80`).
+
 ### §25 Security — Partial
 
 - §25.2: gated writer `tarwin-security/Sources/TarwinSecurity/GatedWriter.swift:2`;
@@ -10147,6 +10347,45 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     Which of the two the x64 idle thread uses is for their owners to
     decide before one is linked; §12.7 and §26.1 name no entry
     mechanism, so the specification is not what decides it.
+
+- Folded at 7266 (PW-101 to PW-104, the change of 7088; read,
+  `EnergyRunBookTests` and `EnergyAccountingMachineTests` run here: 9
+  tests passed), §26.5 ("CPU energy from the energy model and its run
+  time per frequency") with §12.5. The package now has the form the
+  dispatch path of a kernel with more than one CPU can use:
+  - `EnergyRunBook`
+    (`tarwin-power/Sources/TarwinPower/EnergyRunBook.swift:23`): one
+    cache-line slot a CPU and one cell a process, added to atomically
+    at each boundary (`switchCPU` `:99`, `frequencyChanged` `:150`,
+    `settle` `:166`), so a switch takes no lock shared with another
+    CPU (PW-101). A ledger made over a book
+    (`EnergyLedger.swift:133`) moves a cell into its account when the
+    account is sampled or closed; a sample holds what each CPU added
+    up to its last boundary (PW-102), and a close while a CPU runs
+    for the account is refused (PW-103).
+  - `EnergyAccountingMachine`
+    (`EnergyAccountingMachine.swift:35`) wraps a CPU's
+    `SchedulerMachine` and makes the scheduler's accounting hooks the
+    boundaries (`endCPUAccounting` `:84`, `beginCPUAccounting` `:93`),
+    charging the process of the *charging* thread, which is §12.5's
+    donated service billed to the caller (PW-104); its inputs are an
+    `EnergyDispatchBinding` (`:4`: the clock, a thread's account, the
+    CPU's frequency).
+  - `check-energy-profile.sh:23` compiles `EnergyRunBook.swift` in
+    the kernel profile for the three targets (not run here).
+  - **Gaps that stand.** No source outside `tarwin-power` and its
+    tests names `EnergyRunBook`, `EnergyAccountingMachine` or
+    `EnergyDispatchBinding` (searched in every package's sources, the
+    conformance guest and `tessera/build/tarwin-kernel`): no
+    composition wraps a scheduler machine, so the §26.5 gap of the
+    entry above ("the scheduler's context switch does not account run
+    time per frequency") is narrowed to its caller. No conformer of
+    the binding exists outside the tests, no driver reports a
+    component's energy, and there is no power service. The serialized
+    `EnergyLedger.switchCPU` is called outside the package only by
+    `conformance/tests/PowerConformanceTests/Power.swift`.
+  - Decisions. `tarwin-power/decisions.md` has 104 rows (PW-001 to
+    PW-104) and `docs/decisions.md` has all of them.
 
 ### §27 Probes — Partial
 
@@ -12071,6 +12310,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   or maps a ring's storage and cursors into a process, and nothing
   delivers a session's sample records to its owner; the counter unit and
   the signature check are the test's. Host evidence only.
+  (Read against its sources at 7266 and stands: `Performance.swift:66`
+  to `:101`, `PerformanceSample` `:119`; `Probes.swift:38`
+  `probeAttach`, `:68` `ProbeRingReader`; `InstrumentCalls` at
+  `Tests/LibTesseraNativeTests/InstrumentKernel.swift:315`; 17 tests in
+  `InstrumentKernelTests.swift`. The kernel has the operations behind
+  decoded arguments, `performanceSessionCall`
+  (`tarwin-trace/counters/Sources/TarwinCounterCalls/Calls.swift:31`)
+  and `attachSignedProbeImageAfterAuthority`
+  (`tarwin-probe/Sources/TarwinProbe/Native.swift:63`), and no
+  `CallProvider` that decodes the calls' words, as section 28.3
+  records. Not run here.)
 - At 2713 (landed at 2722): `Tests/LibTesseraNativeTests/PortKernelTests.swift` runs
   LibTessera's port methods (`Port.create` plain and with a ring
   descriptor, `Port.post`, `Port.wait`, `Port.cancel`, `Port.enter`, the
@@ -12884,6 +13134,28 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     suite runs on a booted kernel: the status of the section does not
     change.
 
+- Folded at 7266 (the changes of 7133 and 7244; read, not run), §34.1.
+  - The fuzzer gained the harness `tvmm-migration` (FZ-026;
+    `conformance/fuzz/Sources/TvmmFuzz/MigrationFuzz.swift:25`,
+    `MigrationReference.swift`, `MigrationSeeds.swift`; registered at
+    `Sources/FuzzTargets/Targets.swift:29`; three tests in
+    `tests/TvmmFuzzTests/TvmmMigrationFuzzTests.swift`, under the
+    registry's `fuzz.tvmm`). See section 24. Like the other device and
+    monitor targets it is not fuzzing "of the system-call interface
+    and of rings".
+  - The `pci-config` finding (`access-outside-configuration-space`) is
+    no longer listed: the defect was closed in `tarwin-device` at
+    6268 (section 19, the entry folded at 6370) and the harness now
+    follows it (`tests/FirmwareFuzzTests/FirmwareFuzzTests.swift:8`,
+    an empty known set). This supersedes "`pci-config` ... still
+    open" in the entries of 4111, 4400 and 5363 above. Eight findings
+    are listed (`conformance/fuzz/README.md:73` to `:80`): four of
+    `vmx-guest`, `hid`, `virtio-guest` and two of `tvmm-nat`.
+  - The host-suite registry still has 262 entries, 96 of them
+    scripts: the tests added by 7073, 7088, 7118, 7146 and 7253 run
+    under entries that name their packages' test targets, and
+    nothing was added for them.
+
 ### §35 Diagnostics — Partial
 
 - Every code is catalogued with its response
@@ -13133,6 +13405,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   same four identifiers are on two rows each (SY-001 at `:259` and
   `:315`, SY-005 at `:512` and `:514`, EX-106 at `:560` and `:578`,
   AR-045 at `:1307` and `:1309`).
+
+- **Recounted by script at 7266.** `docs/decisions.md` has 1,944
+  distinct identifiers: none of the 1,932 of 7069 was lost and 12
+  were added (AR-065, AX-057, FZ-026, LT-034, LT-035, NET-061,
+  NET-062, PD-084, PW-101 to PW-104). `tarwin-power/decisions.md`
+  has 104 rows, all in the central file, so the count of
+  package-only decisions is unchanged. The same four identifiers are
+  on two rows each, at the same lines.
+
+- **Recounted by script at 7347.** `docs/decisions.md` has 1,947
+  distinct identifiers: none of the 1,944 of 7266 was lost and three
+  were added (AH-059, DV-108, DV-109).
 
 ## Boundary protocols and what conforms to them
 
