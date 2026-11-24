@@ -26,14 +26,13 @@ public final class RawMailbox: EndpointPayload {
   public let protocolNumber: UInt8
   public let interface: UInt32
   public let epoch: UInt64
-  private let packetLimit: Int
   private var byteLimit: Int
   public private(set) var closed = false
-  public private(set) var count = 0
-  public private(set) var bytesQueued = 0
+  private var queue: MessageQueue
+  public var count: Int { queue.count }
+  public var bytesQueued: Int { queue.bytesQueued }
   public private(set) var bytesSent: UInt64 = 0
   public private(set) var bytesReceived: UInt64 = 0
-  private var messages: [RawEndpointMessage] = []
 
   public init?(
     koid: UInt64, process: UInt64, kind: RawEndpointKind, family: IpFamily,
@@ -52,17 +51,15 @@ public final class RawMailbox: EndpointPayload {
     self.protocolNumber = protocolNumber
     self.interface = interface
     self.epoch = epoch
-    packetLimit = packets
     byteLimit = bytes
+    queue = MessageQueue(packets: packets)
   }
 
   func acceptsIo(object: UInt64) -> Bool { object == koid && !closed }
 
   public func close() {
     closed = true
-    messages.removeAll()
-    count = 0
-    bytesQueued = 0
+    queue.removeAll()
   }
 
   public func noteSent(bytes: Int) { bytesSent += UInt64(bytes) }
@@ -74,26 +71,27 @@ public final class RawMailbox: EndpointPayload {
 
   public func message(at offset: Int) -> RawEndpointMessage {
     precondition(offset >= 0 && offset < count)
-    return messages[offset]
+    let held = queue.message(at: offset)
+    return RawEndpointMessage(
+      bytes: held.bytes, source: held.origin.source.bytes, sourcePort: held.origin.sourcePort,
+      receivedAt: held.origin.receivedAt)
   }
 
   public func dequeue(deliveredBytes: Int? = nil) {
     precondition(count > 0)
-    let message = messages.removeFirst()
     if let deliveredBytes { bytesReceived += UInt64(deliveredBytes) }
-    bytesQueued -= message.bytes.count
-    count -= 1
+    queue.removeFirst()
   }
 
   /// Admit one already validated input unit. A zero-length payload still
   /// costs a packet slot; byte admission follows the datagram budget rule.
   @discardableResult
   func enqueue(_ bytes: [UInt8], source: [UInt8], sourcePort: UInt16, at now: UInt64) -> Bool {
-    guard !closed, count < packetLimit, bytes.count <= byteLimit - bytesQueued else { return false }
-    messages.append(RawEndpointMessage(bytes: bytes, source: source, sourcePort: sourcePort, receivedAt: now))
-    count += 1
-    bytesQueued += bytes.count
-    return true
+    guard !closed, let source = NetAddress(source) else { return false }
+    let origin = MessageOrigin(source: source, sourcePort: sourcePort, receivedAt: now)
+    return bytes.withPacketBytes {
+      queue.admit($0, origin: origin, budget: byteLimit, direct: nil) { _, _ in false }
+    } == .queued
   }
 }
 
