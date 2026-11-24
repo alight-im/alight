@@ -5867,6 +5867,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `MountedWrite.swift:15`) carry one positional read or write of an
     open `File` to the server through a private staging share and
     complete it on the caller's port. **Gaps:**
+    - Folded here (ST-065): the kernel side now also issues `lookup`,
+      `getAttributes` and `readLink`, in `MountedLookup`
+      (`trfs/Sources/TRFS/MountedLookup.swift`), which resolves a
+      relative path under a server volume's node by `ScopedWalk`
+      (`ScopedLookup.swift`), the rule TRFS volumes use, and checks each
+      answer; tests `trfs/tests/FATTests/MountedLookup.swift`. **Gap:**
+      nothing calls it: `TRFSKernel` routes no `Node` call to a server
+      volume, so the rest of this list stands.
     - Of the twenty operations of the wire
       (`trfs/Sources/TarwinFsWire/Record.swift:5`) the kernel side
       issues `read` and `write` (`MountedRead.swift:100`,
