@@ -2009,6 +2009,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     object holds trap-site or unwind tables. The hosted loader keeps
     trap addresses for its own rewriting
     (`TarwinLoaderHosted/TrapSites.swift`).
+    Since LD-139 the registration has a place:
+    `ProcessImageTables`
+    (`tarwin-loader/Sources/TarwinLoader/ProcessImageTables.swift`), one
+    per process over records the kernel pins, sorted by address.
+    `register` keeps what `loadBoundProcess` returns
+    (`ImageBoundProcess.registration`) at the image's placement;
+    `trapCode(at:)` answers the code of a trap instruction at a program
+    counter by two binary searches (`ImageTrapCursor.code(at:)`,
+    `ImageExceptionTables.swift`), `unwindTables(containing:)` the
+    image's unwind sections at their final addresses, and
+    `systemCallRange` the one interval of §10.1; `withdraw` removes an
+    image. Tests `ProcessImageTablesTests` (six), benchmark
+    `LoaderScaleBenchmarkTests.testTrapSiteLookupIsLogarithmicInImagesAndSites`;
+    compiled allocation-free for the three targets by
+    `check-loader-core-embedded.sh`. **Gap, narrowed:** no process
+    object owns a `ProcessImageTables`, no trap path of a kernel calls
+    `trapCode(at:)` to make a `tirTrap` exception
+    (`tarwin-task/Sources/TarwinTaskCore/ExceptionRouting.swift:15`), and
+    no system-call entry reads `systemCallRange`.
   - §7.2 step 5 ("Runs initializers in priority order on the process's
     main thread ... or on the loading thread"): `inspectImageInitializers`
     (`ImageInitializers.swift:102`) and `ImageInitializerPlan` (`:40`).

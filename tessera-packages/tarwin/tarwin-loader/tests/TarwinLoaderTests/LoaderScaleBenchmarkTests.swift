@@ -505,4 +505,60 @@ final class LoaderScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThan(best, 1_000_000_000, "fixed-cost system-call range registration at 100k loads")
   }
 
+
+  // Section 7.2 step 4 at fault time: finding a trap's code is a search of
+  // the process's images, then of the image's table. Neither a process
+  // with thousands of images nor a table of hundreds of thousands of sites
+  // makes a lookup cost what a scan of either would.
+  func testTrapSiteLookupIsLogarithmicInImagesAndSites() {
+    func lookupCost(images: Int, sites: Int) -> UInt64 {
+      let fixture = trapSiteFixture(sites: sites)
+      let records = UnsafeMutableBufferPointer<ProcessImageRecord>.allocate(capacity: images)
+      records.initialize(repeating: ProcessImageRecord())
+      defer { records.deallocate() }
+      let span = UInt64((fixture.file.count + 0xffff) & ~0xffff)
+      return fixture.file.withUnsafeBytes { file in
+        var tables = ProcessImageTables(records: records)
+        guard let registration = trapSiteRegistration(file: file, table: fixture.table)
+        else {
+          XCTFail("no registration")
+          return 0
+        }
+        // Descending addresses: every registration is the worst case of
+        // the ordered insert.
+        for image in (0..<images).reversed() {
+          guard case .registered = tables.register(
+            registration, placement: placed(0x1_0000_0000 + UInt64(image) * span, span: span))
+          else {
+            XCTFail("not registered")
+            return 0
+          }
+        }
+        let lookups = 20_000
+        var found = 0
+        let cost = bestOf(5) {
+          found = 0
+          var state: UInt64 = 0x9e37_79b9_7f4a_7c15
+          for _ in 0..<lookups {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            let image = (state >> 33) % UInt64(images)
+            let site = (state >> 13) % UInt64(sites)
+            let pc = 0x1_0000_0000 + image * span + 0x10 + site * 8
+            if tables.trapCode(at: pc) == UInt16(truncatingIfNeeded: 0x100 + site) { found += 1 }
+          }
+        }
+        XCTAssertEqual(found, lookups)
+        return cost / UInt64(lookups)
+      }
+    }
+    let small = lookupCost(images: 4, sites: 64)
+    let manyImages = lookupCost(images: 4096, sites: 64)
+    let manySites = lookupCost(images: 4, sites: 262_144)
+    print("trap-site lookup: \(small) ns (4 images, 64 sites), \(manyImages) ns (4096 images), \(manySites) ns (262144 sites)")
+    // A thousand times the images, four thousand times the sites: a scan
+    // would cost three orders of magnitude more; a search costs a few
+    // more steps and cache misses.
+    XCTAssertLessThan(manyImages, max(small, 20) * 8)
+    XCTAssertLessThan(manySites, max(small, 20) * 8)
+  }
 }
