@@ -88,6 +88,8 @@ final class Host: @unchecked Sendable {
   private(set) var reports: [(reporter: UInt64, thread: UInt64, address: UInt64, recorded: Int)] = []
   /// What the signed note of every process answers for `tessera.debug.crash`.
   var crashReportsEntitled = true
+  /// The page `System.info` answers from, once a test publishes one.
+  var publishedInfo: PublishedSystemInfo?
   /// False when a reporter's channel cannot take a report.
   var reporterAccepts = true
   /// The handler's side of an offer: false refuses the message. Runs on the
@@ -688,6 +690,10 @@ extension Host.Machine: CrashReporterMachine {
     host.record { entitled = $0.crashReportsEntitled }
     return entitled
   }
+}
+
+extension Host.Machine: SystemInfoMachine {
+  var systemInfo: PublishedSystemInfo { host.publishedInfo! }
 }
 
 extension Host.Machine: ThreadSpawnMachine {
