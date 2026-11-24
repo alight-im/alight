@@ -450,7 +450,7 @@ final class Host: @unchecked Sendable {
     }
     func unpinPortRing(_ pin: UInt64) { host.unpinRing(pin) }
     func ringBackend(_ notifications: KernelPortNotifications<Machine>) -> RingBackend {
-      RingBackend(host: host, notifications: notifications)
+      RingBackend(host: host, machine: self, notifications: notifications)
     }
     // The task half of the machine. No channel test kills, stops or exits
     // anything, so reaching one of these is a failure of the test itself.
@@ -488,25 +488,35 @@ final class Host: @unchecked Sendable {
 }
 
 /// The owners of the operations a ring carries, as far as these tests go:
-/// one asynchronous call that finishes at once with the sum of its first two
-/// operands. Every other operation is refused the way an owner that does
-/// not carry it refuses.
+/// signal waits and timers go to the kernel's observer and timer spaces, as
+/// a kernel routes them, and one asynchronous call finishes at once with the
+/// sum of its first two operands. Every other operation is refused the way
+/// an owner that does not carry it refuses.
 struct RingBackend: PortRingBackend, PortNotifications {
   static let sumCall: UInt64 = 0x51
   static let kind: UInt32 = 9
   let host: Host
+  let machine: Host.Machine
   var notifications: KernelPortNotifications<Host.Machine>
 
   mutating func waitSignal(
     process: UInt64, object: UInt64, mask: UInt32, mode: SignalWaitMode,
     key: UInt64, table: inout HandleTable, at now: UInt64,
     port: UInt64, queue: inout CompletionPort
-  ) -> SignalRingArmResult { SignalRingArmResult(status: .invalidHandle, wake: 0) }
+  ) -> SignalRingArmResult {
+    KernelRingSignals(observers: UnsafePointer(host.observers)).waitSignal(
+      process: process, object: object, mask: mask, mode: mode, key: key, table: table,
+      at: now, port: port, queue: &queue)
+  }
   mutating func setTimer(
     process: UInt64, object: UInt64, first: UInt64, period: UInt64, slack: UInt64,
     wake: Bool, key: UInt64, table: inout HandleTable, at now: UInt64,
     port: UInt64, queue: inout CompletionPort
-  ) -> TimerArmResult { .invalidHandle }
+  ) -> TimerArmResult {
+    KernelRingTimers(timers: UnsafePointer(host.timers), machine: machine).setTimer(
+      process: process, object: object, first: first, period: period, slack: slack,
+      wake: wake, key: key, table: table, at: now, port: port, queue: &queue)
+  }
   mutating func writeChannel(
     process: UInt64, object: UInt64, message: ChannelMessageSubmission,
     key: UInt64, table: inout HandleTable, at now: UInt64
