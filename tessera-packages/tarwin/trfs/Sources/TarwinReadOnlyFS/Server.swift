@@ -130,3 +130,67 @@ public struct ReadOnlyServer<V: ReadOnlyVolume>: ~Copyable {
     } catch VolumeError.io { return (.io, 0) } catch { return (.invalid, 0) }
   }
 }
+
+/// What answers one A.5 request of a volume: the status and the bytes
+/// produced (output bytes, or input bytes consumed by a write).
+public protocol FsRequestHandler {
+  mutating func handle<S: ReadOnlyShares & ~Copyable>(_ request: FsRecord, shares: inout S) -> (
+    FsStatus, UInt32
+  )
+}
+
+/// The A.5 ring loop of a server whose volume changes. Same contract as
+/// `ReadOnlyServer`: request numbers increase, a malformed record stops the
+/// server, and one reply is retained under backpressure, so a request is
+/// never applied twice.
+public struct FsRequestServer<H: FsRequestHandler>: ~Copyable {
+  public private(set) var handler: H
+  private let epoch: UInt64
+  private var requests: RingEndpoint, replies: RingEndpoint, pending: FsReply?, last: UInt64 = 0,
+    stopped = false
+  public init?(
+    handler: H, epoch: UInt64, requests: consuming RingEndpoint, replies: consuming RingEndpoint
+  ) {
+    guard epoch != 0 else { return nil }
+    self.handler = handler
+    self.epoch = epoch
+    self.requests = requests
+    self.replies = replies
+  }
+  public mutating func step<S: ReadOnlyShares & ~Copyable>(
+    shares: inout S, signalSpace: () -> Void, signalReply: () -> Void
+  ) -> ReadOnlyStep {
+    guard !stopped else { return .stopped }
+    if pending == nil {
+      var wire = RingRecord()
+      switch requests.pop(into: &wire) {
+      case .wait: return .waitRequest
+      case .transferred(let wake): if wake { signalSpace() }
+      default:
+        stopped = true
+        return .stopped
+      }
+      guard let r = FsRecord(record: wire), r.id > last else {
+        stopped = true
+        return .stopped
+      }
+      last = r.id
+      let (status, n) = handler.handle(r, shares: &shares)
+      guard let reply = FsReply(epoch: epoch, id: r.id, status: status, produced: n) else {
+        stopped = true
+        return .stopped
+      }
+      pending = reply
+    }
+    switch replies.push(pending!.record()) {
+    case .wait: return .waitReply
+    case .transferred(let wake):
+      pending = nil
+      if wake { signalReply() }
+      return .replied
+    default:
+      stopped = true
+      return .stopped
+    }
+  }
+}
