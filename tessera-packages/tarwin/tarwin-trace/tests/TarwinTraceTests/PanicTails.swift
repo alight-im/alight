@@ -180,3 +180,108 @@ private func texts(in tail: [UInt8]) -> [String] {
   #expect(panicTraceTailItem(length: 0, fromNewest: 0, byte: { _ in 0 }) == nil)
   #expect(panicLogTailEntry(length: 0, fromNewest: 0, byte: { _ in 0 }) == nil)
 }
+
+// The collector finds both tails in a committed record without knowing how
+// many CPUs it holds, and finds none in a record that is not committed whole.
+@Test func aCommittedRecordSaysWhereItsTailsAre() throws {
+  let machine = try #require(Machine(cpus: 3))
+  #expect(machine.log.write(.boot, .info, cpu: 0, at: { 1 }, "started") == .stored)
+  #expect(machine.wake(cpu: 2, thread: 9, at: 1) == .stored)
+  machine.freeze()
+  var bytes = [UInt8](repeating: 0, count: 65_536)
+  #expect(
+    capturePanic(
+      .kernelAssertionFailed, machine, capacity: UInt64(bytes.count),
+      put: { bytes[Int($0)] = $1 }, persist: {}, mirrorCommitted: { _ in false }) == .ramOnly)
+  let tails = try #require(panicRecordTails(UInt64(bytes.count), { bytes[Int($0)] }))
+  let whole = try #require(machine.capture(capacity: bytes.count))
+  let log = Array(bytes[Int(tails.logOffset)..<Int(tails.logOffset + tails.logBytes)])
+  let trace = Array(bytes[Int(tails.traceOffset)..<Int(tails.traceOffset + tails.traceBytes)])
+  #expect(log == whole.log && trace == whole.trace)
+  #expect(texts(in: log) == ["started"])
+  #expect(threads(in: trace, cpus: 3) == [[], [], [9]])
+
+  // One damaged byte anywhere in the tails, or a record never committed.
+  var damaged = bytes
+  damaged[Int(tails.traceOffset)] ^= 1
+  #expect(panicRecordTails(UInt64(damaged.count), { damaged[Int($0)] }) == nil)
+  var open = bytes
+  open[0] = 0
+  #expect(panicRecordTails(UInt64(open.count), { open[Int($0)] }) == nil)
+}
+
+// Section 28.4 with no logger or trace service running: the rings are
+// unattended, so they keep the newest entries and the panic tails end at the
+// moment of the panic rather than at the moment the rings first filled.
+@Test func unattendedRingsKeepTheirNewestRecordsForThePanicTails() throws {
+  let machine = try #require(Machine(cpus: 2))
+  #expect(machine.log.unattended(true))
+  #expect(machine.rings.unattended(true))
+  let logCapacity = machine.log.capacity()
+  let traceCapacity = machine.rings.capacity()
+  let written = logCapacity * 3 + 5
+  for index in 0..<written {
+    #expect(machine.log.write(.sched, .info, cpu: 0, at: { UInt64(index) }, "entry \(index)") == .stored)
+    #expect(machine.wake(cpu: 1, thread: UInt64(index + 1), at: UInt64(index)) == .stored)
+  }
+  machine.freeze()
+  let record = try #require(machine.capture(capacity: 1 << 20))
+  let kept = texts(in: record.log)
+  #expect(kept.count == logCapacity)
+  #expect(kept == (0..<logCapacity).map { "entry \(written - 1 - $0)" })
+  let held = threads(in: record.trace, cpus: 2)
+  #expect(held[0].isEmpty)
+  #expect(held[1] == (0..<traceCapacity).map { UInt64(written - $0) })
+  // Nothing was lost by the kernel's own account either.
+  #expect(machine.log.view.lost == 0)
+  #expect(try #require(machine.rings.view(1)).lost == 0)
+}
+
+// When a service starts reading, the rings stop giving up records: it finds
+// whole records from the tail the kernel left, in order, and a ring it does
+// not drain refuses new records again.
+@Test func aServiceThatAttendsFindsTheNewestRecordsAndLosesNoneAfterwards() throws {
+  let machine = try #require(Machine(cpus: 1))
+  #expect(machine.rings.unattended(true))
+  let capacity = machine.rings.capacity()
+  for thread in 1...(capacity + 10) {
+    #expect(machine.wake(cpu: 0, thread: UInt64(thread), at: UInt64(thread)) == .stored)
+  }
+  #expect(machine.rings.unattended(false))
+  // Full, and now the service's to empty.
+  #expect(machine.wake(cpu: 0, thread: 9_999, at: 9_999) == .full)
+  let view = try #require(machine.rings.view(0))
+  var tail = view.tail()
+  let taken = drainRecords(view, from: &tail).compactMap { record -> UInt64? in
+    guard case .wakeUp(let thread, _)? = KernelEvent(record) else { return nil }
+    return thread
+  }
+  #expect(taken == ((capacity + 10 - taken.count + 1)...(capacity + 10)).map { UInt64($0) })
+  #expect(taken.count >= capacity - 1)
+  #expect(machine.wake(cpu: 0, thread: 10_000, at: 10_000) == .stored)
+
+  #expect(machine.log.unattended(true))
+  let logCapacity = machine.log.capacity()
+  for index in 0..<(logCapacity + 3) {
+    #expect(machine.log.write(.vm, .info, cpu: 0, at: { UInt64(index) }, "e\(index)") == .stored)
+  }
+  #expect(machine.log.unattended(false))
+  #expect(machine.log.write(.vm, .info, cpu: 0, at: { 1_000 }, "late") == .full)
+}
+
+// A service that died after writing a tail the kernel never published does
+// not stop an unattended ring from recording.
+@Test func anUnattendedRingIgnoresATailBeyondItsHead() throws {
+  let machine = try #require(Machine(cpus: 1))
+  let view = try #require(machine.rings.view(0))
+  view.releaseTail(1 << 40)
+  machine.log.view.releaseTail(1 << 40)
+  #expect(machine.wake(cpu: 0, thread: 1, at: 1) == .full)
+  #expect(machine.rings.unattended(true) && machine.log.unattended(true))
+  #expect(machine.wake(cpu: 0, thread: 2, at: 2) == .stored)
+  #expect(machine.log.write(.vm, .info, cpu: 0, at: { 2 }, "kept") == .stored)
+  machine.freeze()
+  let record = try #require(machine.capture(capacity: 65_536))
+  #expect(threads(in: record.trace, cpus: 1) == [[2]])
+  #expect(texts(in: record.log) == ["kept"])
+}

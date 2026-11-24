@@ -29,6 +29,8 @@ final class TestRings {
 
   // Forwarders: test macros cannot capture a noncopyable value.
   func enable(_ kind: TraceKind) -> Bool { rings.gate.set(kind, enabled: true) }
+  func unattended(_ unattended: Bool) -> Bool { rings.setUnattended(unattended) }
+  func capacity() -> Int { Int(rings.capacity) }
   func region(_ cpu: UInt64) -> UnsafeMutableRawBufferPointer? { rings.ringRegion(cpu: cpu) }
   func view(_ cpu: UInt64) -> KernelTraceRingView? {
     region(cpu).flatMap { KernelTraceRingView(mapping: $0) }

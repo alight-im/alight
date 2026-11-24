@@ -113,3 +113,33 @@ public func panicLogTailEntry(
   let start = length - (index + 1) * KernelLogWireLayout.recordBytes
   return parseKernelLogRecord { byte(start + $0) }
 }
+
+/// Where a committed panic record keeps its log and trace tails: the offset
+/// of each tail's first byte in the record and its length.
+public struct PanicRecordTails: Equatable, Sendable {
+  public let logOffset: UInt64
+  public let logBytes: UInt64
+  public let traceOffset: UInt64
+  public let traceBytes: UInt64
+}
+
+/// The tails of the panic record in `capacity` bytes, for whoever collects
+/// it at the next boot. Nil unless the record is complete and committed
+/// (`panicSize`): a record that fails its checksum or its structure has no
+/// tails to read. The two tails are the record's last two sections, so they
+/// are found from the per-CPU sections' stated lengths, one step per CPU.
+public func panicRecordTails(_ capacity: UInt64, _ get: (UInt64) -> UInt8) -> PanicRecordTails? {
+  let length = panicSize(capacity, get)
+  guard length != 0 else { return nil }
+  var at = PanicLayout.header + PanicLayout.causeRecordBytes
+  while at < length, get(at) != 3 {
+    guard let payload = panicTLVLength(length, at: at, get) else { return nil }
+    at += 5 + payload
+  }
+  guard at < length, let log = panicTLVLength(length, at: at, get) else { return nil }
+  let trace = at + 5 + log
+  guard trace < length, get(trace) == 4, let traceBytes = panicTLVLength(length, at: trace, get)
+  else { return nil }
+  return PanicRecordTails(
+    logOffset: at + 5, logBytes: log, traceOffset: trace + 5, traceBytes: traceBytes)
+}
