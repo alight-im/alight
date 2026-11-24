@@ -9449,6 +9449,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `tvmm run` has no command that changes the balloon of a running
     machine; the Tessera guest has no balloon driver; guest RAM is still
     one memory object of the hosting kernel, not a Tarwin memory object.
+  - **§24.3 virtio-vsock, closed for stream sockets on the KVM-hosted
+    machine** (VM-054): `TvmmVsockSwitch` (`TVMM/VsockSwitch.swift`) is
+    the host side the device model left open, and a machine configured
+    with sockets has the device (`HostMachine.swift`, slot 28) joined to
+    Unix sockets of one directory (`TVMMLinux/SocketPorts.swift`,
+    `tvmm run --sockets`). A Linux guest connects to a host port, is
+    refused where nothing listens, serves a host program, and is told
+    its connections are gone in a machine restored from a snapshot
+    (`tests/TVMMTests/LinuxSockets.swift`). **Standing:** "seqpacket"
+    is carried by the device model but the switch joins stream sockets
+    only; the Tessera guest has no socket driver; the §24.5 Android
+    agent that would use the channel does not exist.
   - **Gap, §24.2 Firmware.** "a virtual TPM": `VirtualTPM` is named only
     by `VirtualTPMFIFO.swift`, which nothing constructs, and neither
     `X64Acpi.swift` nor `MachineFirmware.swift` describes a TPM to the

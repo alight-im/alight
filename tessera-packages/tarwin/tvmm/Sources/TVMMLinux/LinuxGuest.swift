@@ -18,6 +18,8 @@ public struct LinuxGuestConfiguration {
   public var disks: [String] = []
   /// The guest's network attachment (nil: no network device).
   public var network: HostMachineNetwork?
+  /// The guest's sockets with its host (nil: no socket device).
+  public var sockets: HostMachineSockets?
   /// Where the guest's console writes, and where it reads (nil: no input).
   public var consoleOutput: Int32 = 1
   public var consoleInput: Int32?
@@ -43,6 +45,8 @@ public enum LinuxGuestError: Error, Equatable, Sendable {
   case disk(String)
   /// The network attachment could not be made.
   case network
+  /// The socket directory is not one tvmm can listen in.
+  case sockets
   /// The kernel, initrd and command line do not fit the guest's memory.
   case layout
   case host
@@ -73,6 +77,7 @@ public enum LinuxGuest {
     machine.cpuFeatures = configuration.cpuFeatures
     machine.disks = configuration.disks
     machine.network = configuration.network
+    machine.sockets = configuration.sockets
     machine.consoleOutput = configuration.consoleOutput
     machine.consoleInput = configuration.consoleInput
     machine.control = configuration.control

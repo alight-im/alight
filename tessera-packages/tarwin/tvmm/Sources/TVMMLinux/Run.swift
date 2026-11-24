@@ -36,6 +36,7 @@ public func runLinuxGuest(_ spec: RunSpec) throws -> Int32 {
     }
     features = named
   }
+  let sockets = spec.sockets.map { HostMachineSockets(directory: $0.path) }
   var snapshots: SnapshotService?
   if let directory = spec.snapshots {
     guard let service = SnapshotService(directory: directory, note: note) else {
@@ -56,13 +57,14 @@ public func runLinuxGuest(_ spec: RunSpec) throws -> Int32 {
     configuration.cpuFeatures = features
     configuration.disks = spec.volumes.map(\.path)
     configuration.network = network
+    configuration.sockets = sockets
     configuration.consoleInput = 0
     configuration.control = snapshots?.control
     configuration.restore = restore
     result = TarwinGuest.run(configuration)
   } else {
     result = try runLinux(
-      spec, kernel: kernel, features: features, network: network,
+      spec, kernel: kernel, features: features, network: network, sockets: sockets,
       control: snapshots?.control, restore: restore)
   }
   switch result {
@@ -145,6 +147,7 @@ private final class SnapshotService: @unchecked Sendable {
 
 private func runLinux(
   _ spec: RunSpec, kernel: URL, features: TvmmX64Features?, network: HostMachineNetwork?,
+  sockets: HostMachineSockets?,
   control: HostMachineControl?, restore: HostMachineRestore?
 ) throws -> Result<TvmmMachineEnd, LinuxGuestError> {
   var configuration = LinuxGuestConfiguration(
@@ -157,6 +160,7 @@ private func runLinux(
   configuration.cpuFeatures = features
   configuration.disks = spec.volumes.map(\.path)
   configuration.network = network
+  configuration.sockets = sockets
   configuration.consoleInput = 0
   configuration.control = control
   configuration.restore = restore

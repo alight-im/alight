@@ -117,6 +117,25 @@ if /bin/busybox grep -q tvmm.balloon /proc/cmdline; then
   echo "tvmm-guest-reused:$($b wc -c < /tmp/again):$($b tr -d x < /tmp/again | $b wc -c):"
   $b poweroff -f
 fi
+if /bin/busybox grep -q tvmm.sockets /proc/cmdline; then
+  # The socket test (tests/TVMMTests/LinuxSockets.swift): the guest reaches
+  # a host port and is refused at one nothing listens on, the host reaches
+  # a guest port, and a connection held across a snapshot is ended in the
+  # machine restored from it, which connects anew. Each step waits for the
+  # host.
+  b=/bin/busybox
+  for module in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport; do
+    [ -f /modules/$module.ko ] && $b insmod /modules/$module.ko
+  done
+  echo "tvmm-guest-sent:$(/bin/vsock send 5000 3000000):"
+  echo "tvmm-guest-nobody:$(/bin/vsock send 5001 1):"
+  /bin/vsock serve 6000 | while read word; do echo "tvmm-guest-serving:$word:"; done
+  echo "tvmm-guest-served:"
+  /bin/vsock hold 5002 | while read word; do echo "tvmm-guest-hold:$word:"; done
+  echo "tvmm-guest-again:$(/bin/vsock send 5000 70000):"
+  read -t 120 line
+  $b poweroff -f
+fi
 queues=$(/bin/busybox sed -n 's/.*tvmm.netqueues=\([0-9]*\).*/\1/p' /proc/cmdline)
 if [ -n "$queues" ]; then
   # The multi-queue test (tests/TVMMTests/LinuxNetwork.swift): the guest
