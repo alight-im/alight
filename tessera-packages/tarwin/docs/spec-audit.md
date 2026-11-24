@@ -2170,6 +2170,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     it has no caller; the hosted loader loads the group its caller
     hands it (`Loader.swift:159`, `loadGroup`) and resolves through a
     closure, so nothing outside tests loads a framework "in turn".
+    The binding itself is `ImageModuleTable` (`ImageModuleTable.swift`,
+    LD-141): a process's modules by name, `ImageImportScan` naming each
+    framework still to load and reporting a cycle, and `resolve`
+    turning every import record into its address through the module's
+    `ImageExportIndex` (`ImageExportIndex.swift`) after the RIDL link
+    check, kind and type-tag checks, each refusal `TIR-RT-0200`
+    (tests `ImageImportBindingTests`, scale
+    `ImageImportBindingBenchmarkTests`; inside the embedded
+    no-allocation gate). Its output is the `importAddresses` of
+    `PlainImageBinder` and `ArmImageBinder`. **Gap:** no kernel
+    composition owns a module table or builds an index when it caches
+    an image instance, so outside tests the addresses still come from
+    the hosted resolver closure.
     "fills runtime and dispatch slots and the feature table, signs code
     pointers in storage form with the process's keys (aarch64)": the
     appliers are reached through `bindPlainImageInPlace` and
