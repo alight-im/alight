@@ -185,8 +185,38 @@ architectural wait on x64 and rv64: the rv64 firmware QEMU 6.2 bundles
 implements SBI 0.2, which has no `hart_suspend`. The SBI entry was run once
 by hand with the same image under OpenSBI 1.4 (`-bios`), where the case
 passed in the retention state; `check-power-guest.sh` does not do that. No
-kernel architecture port enters these states yet, and no state that loses
-context or stops the local timer has been entered anywhere.
+state that loses context or stops the local timer has been entered anywhere.
+
+`CPUIdleStateSet.enterIdle(cpu:index:port:book:withdrawals:bootNow:)` is the
+way a CPU goes into the state the governor or the suspend path chose
+(PW-091, PW-092). The port (`IdleEntryPort`) is the architecture's; the path
+counts the stay in the residency book and makes sure the CPU waits whatever
+the port answers: a state firmware or the processor rejects is withdrawn for
+that CPU and the CPU waits in the architectural state instead, a refusal
+waits there once and keeps the state, and a wake that was already sent
+returns without waiting. `withdrawUnenterable` withdraws at boot every state
+the port does not admit, `schedulerStates(cpu:capabilities:withdrawals:into:)`
+gives the governor the table without the withdrawn states, and
+`IdleStateWithdrawals.reinstate(cpu:)` puts them back (after a firmware
+update, say). A CPU has at most 64 states. `swift test --filter
+IdleEntryPathTests` covers this and measures a pass on 16 and 4,096 CPUs.
+
+The ports are in `power-ports` (`TarwinPowerPorts`, PW-093, PW-094):
+
+| Port | Architectural wait | Firmware states |
+| --- | --- | --- |
+| `ArmIdlePort` | WFI | PSCI `CPU_SUSPEND`, in the `power_state` layout firmware reports |
+| `RvIdlePort` | WFI | SBI `hart_suspend` |
+| `X64IdlePort` | MWAIT C1 | MWAIT hints CPUID leaf 5 reports |
+
+`X64IdlePort` is made for one pass of the idle loop with the wake-word value
+the loop read, and exists only where MONITOR/MWAIT is usable; `_CST` states
+entered by an I/O port read are not admitted. Run `swift test --filter
+TarwinPowerPortsTests` in `power-ports` for what each port admits and how it
+reads the architecture's answers, and `sh power-ports/check-embedded.sh` to
+compile each port for its target as non-allocating Embedded Swift. The ports
+have not been run on a machine: the conformance guest still enters idle
+through its own helpers.
 
 ### The kind of machine (§26.1, §26.4 rule 3)
 
