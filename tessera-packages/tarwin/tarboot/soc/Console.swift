@@ -1,5 +1,6 @@
 import KCore
 import Tarboot
+import TarwinBoot
 
 /// Physical memory as the payload sees it with the MMU off: addresses are
 /// pointers. A `PhysicalBytes` is read-only evidence over one extent.
@@ -25,6 +26,17 @@ struct PhysicalBytes: ByteSource {
 @_silgen_name("tarboot_write32") func mmioWrite32(_ address: UInt64, _ value: UInt32)
 @_silgen_name("tarboot_read8") func mmioRead8(_ address: UInt64) -> UInt8
 @_silgen_name("tarboot_write8") func mmioWrite8(_ address: UInt64, _ value: UInt8)
+
+/// Locality 0 of a TCG TIS FIFO interface behind a memory-mapped window.
+struct TISWindow: TPMFIFORegisters {
+  let base: UInt64
+  mutating func access() -> UInt8 { mmioRead8(base) }
+  mutating func setAccess(_ value: UInt8) { mmioWrite8(base, value) }
+  mutating func status() -> UInt32 { mmioRead32(base + 0x18) }
+  mutating func setStatus(_ value: UInt8) { mmioWrite8(base + 0x18, value) }
+  mutating func receive() -> UInt8 { mmioRead8(base + 0x24) }
+  mutating func send(_ value: UInt8) { mmioWrite8(base + 0x24, value) }
+}
 
 /// The diagnostic console: the serial port the boot chain already
 /// configured, an Arm PL011 or a byte-wide 16550. A device without one boots
