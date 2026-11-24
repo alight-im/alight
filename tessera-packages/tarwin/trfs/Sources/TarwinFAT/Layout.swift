@@ -5,11 +5,7 @@ public enum FatKind: Equatable, Sendable { case fat12, fat16, fat32 }
 
 /// Why a request of a FAT volume ends; the status is what the server
 /// answers.
-public struct FatFailure: Error, Equatable {
-  private let raw: UInt16
-  public var status: FsStatus { FsStatus(rawValue: raw) ?? .io }
-  public init(_ status: FsStatus) { raw = status.rawValue }
-}
+public typealias FatFailure = FsFailure
 
 func fatWord(_ b: [UInt8], _ p: Int, _ n: Int) -> Int {
   var v = 0
