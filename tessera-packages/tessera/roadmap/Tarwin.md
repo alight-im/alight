@@ -315,11 +315,11 @@ Only the loader, the hypervisor (for guest memory, which is never executable by 
 
 ### 7.5 The kernel image
 
-The kernel is an image of profile `kernel`, linked for Tarwin's kernel code model: position independent, mapped in the upper half of the address space (TTBR1 on aarch64, the top half on x64 and rv64), with no relocations other than relative relocations applied by `tarboot`.
+The kernel is an image of profile `kernel`, linked for Tarwin's kernel code model: position independent, mapped in the upper half of the address space (TTBR1 on aarch64, the top half on x64 and rv64), with no relocations other than relative relocations applied by `tarboot` or, at a soft reboot (section 29.3), by the running kernel.
 
 ### 7.6 Kernel address randomization
 
-`tarboot` chooses the kernel's virtual base uniformly among 2^18 aligned positions in the kernel's region and its physical placement randomly among suitable memory, from the platform entropy source. The direct map, the allocator's regions and the per-CPU areas are randomized separately at startup.
+`tarboot` chooses the kernel's virtual base uniformly among 2^18 aligned positions in the kernel's region and its physical placement randomly among suitable memory, from the platform entropy source. At a soft reboot (section 29.3) the running kernel makes both choices for the next kernel, from fresh entropy. The direct map, the allocator's regions and the per-CPU areas are randomized separately at startup.
 
 ---
 
@@ -1238,8 +1238,8 @@ Each train records whether its kernel and LibTessera's system-call table differ 
 When the kernel changed, Tarwin restarts without returning to firmware:
 
 1. Applications receive their termination lifecycle event and a deadline to save state.
-2. The kernel loads the new boot set into reserved memory, verifies it, and extends PCR 12 with its hash.
-3. DeviceKit quiesces every device; the kernel stops every process, masks interrupts, parks secondary CPUs, and jumps through a reserved trampoline into the new kernel with a boot information block equivalent to `tarboot`'s.
+2. The kernel loads the new boot set into reserved memory, verifies it and its kernel image as `tarboot` does at a boot (section 6.2 rule 2), and extends PCR 12 with its hash.
+3. DeviceKit quiesces every device; the kernel stops every process, masks interrupts, parks secondary CPUs, installs the new kernel image at a freshly randomized virtual base and physical placement (sections 7.5 and 7.6), and jumps through a reserved trampoline into it with a boot information block equivalent to `tarboot`'s.
 4. Target: from step 3 to the system services running again in ≤ 3 s on reference devices.
 
 A full reboot through firmware happens when the train updates firmware or `tarboot`.
@@ -1552,4 +1552,5 @@ User-space file-system servers (section 20.5) receive requests and return comple
 | TW-046 | "Boot configuration" names only the signed member of a boot set (section 6.3: slot, flags, kernel options), which is what PCR 9 measures (section 6.4 rule 1); what the protected firmware variable holds (active slot, tries-remaining counter, success flag) is the slot state (sections 6.2 rule 2 and 6.5 rule 1) | Section 6.5 rule 1 called the protected variable "the boot configuration" too, and section 6.2 rule 2 had `tarboot` read "the boot configuration" before it selects a slot and loads the boot set that holds one. Read as one object, PCR 9 would measure a counter that changes at every attempt of an unconfirmed slot, and no attestation could expect its value. TW-035 already told the two apart ("the signed boot configuration", "a protected variable"), and `tarboot` implements them as two objects |
 | TW-047 | An image's sections are those of TVISA.md section 18.2 and `.tirload`, the section that holds the loader records of section 7.3 (section 7.1 rule 4) | Rule 4 limited an image to the sections of TVISA.md section 18.2, which does not list `.tirload`, while section 7.3 puts the loader's only inputs (rule 3) in a section of that name. Read literally, an image that follows rule 4 has no loader records and one that follows section 7.3 breaks rule 4; `tarwin-loader` and `tarboot` check an image's sections by name and both accept `.tirload` |
 | TW-048 | A doorbell mapping is write-only, uncached and never executable, and the kernel refuses the grant where it cannot enforce that: by the client's own translation, or by a device model beneath the kernel that receives every access to the page (section 22.3) | Section 22.3 required a write-only mapping and did not say what a kernel does on a processor whose user translation has no store-only page, which is every native process on aarch64, x64 and rv64; Ember.md section 29.4 already had platforms unable to enforce the attributes refuse the grant and named never-executable, which section 22.3 did not. `tarwin-gpu` decides it this way (`DoorbellEnforcement`) |
+| TW-049 | At a soft reboot the running kernel does for the next kernel what `tarboot` does at a boot: it verifies the boot set and its kernel image as `tarboot` does, applies the image's relative relocations, and chooses its virtual base and physical placement from fresh entropy (sections 7.5, 7.6 and 29.3) | Sections 7.5 and 7.6 gave relocation and address randomization to `tarboot` alone, and a soft reboot has no `tarboot`: section 29.3 had the kernel verify "it" and jump into "the new kernel" without saying who admits, relocates or places the image. Read literally, a soft-rebooted kernel either ran at the address of the one before it, so one disclosure outlived every update of a year of trains, or was entered as unrelocated file bytes; and an image `tarboot` would refuse for its train, CPU target or signer could be entered. `tarwin-update` implements the rule (`admitSoftRebootKernel`, `placeSoftRebootKernel`) |
 
