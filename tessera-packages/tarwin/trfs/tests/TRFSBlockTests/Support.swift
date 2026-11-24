@@ -61,6 +61,7 @@ final class Drive: TrfsBlockLink {
   var forgeAtRequest: Int?
   var cutAtWrite: Int?
   var unreadable: UInt64?
+  var discardFails = false
   var gone = false
   private var restartPending = false
   private var ordinal = 0, writes = 0
@@ -167,7 +168,26 @@ final class Drive: TrfsBlockLink {
       cache.removeAll()
       return .ok
     }
-    guard request.op == .read || request.op == .write, request.payload.vectors == 1,
+    if request.op == .discard {
+      guard limits.supports(request), request.payload.vectors == 0 else {
+        violations += 1
+        return .unsupported
+      }
+      if discardFails { return .media }
+      // A benchmark of the kernel's side leaves the model's media alone.
+      if !recording { return .ok }
+      // The device keeps nothing of a discarded block: it reads as a
+      // pattern of the device's own, whatever was cached or stable.
+      for block in 0..<request.blocks {
+        let lba = request.lba + block
+        cache[lba] = nil
+        stable[Int(lba)] = Data(repeating: 0xd1, count: Int(limits.blockBytes))
+      }
+      return .ok
+    }
+    let durable = request.op == .fua
+    guard request.op == .read || request.op == .write || (durable && limits.fua),
+      request.payload.vectors == 1,
       granted(request.payload.list, 16, false),
       let list = ram.memory(request.payload.list, 16)
     else {
@@ -195,7 +215,7 @@ final class Drive: TrfsBlockLink {
     if let bad = unreadable, bad >= request.lba, bad - request.lba < request.blocks {
       return .media
     }
-    if request.op == .write {
+    if request.op == .write || durable {
       if cutAtWrite == writes {
         // Power is lost: nothing in the volatile cache survives.
         cache.removeAll()
@@ -205,7 +225,14 @@ final class Drive: TrfsBlockLink {
       writes += 1
       if recording { seen.append(Data(data)) }
       for block in 0..<Int(request.blocks) {
-        cache[request.lba + UInt64(block)] = Data(data[block * size..<(block + 1) * size])
+        let lba = request.lba + UInt64(block), bytes = Data(data[block * size..<(block + 1) * size])
+        if durable {
+          // Forced unit access: these blocks, and no other cached block.
+          cache[lba] = nil
+          stable[Int(lba)] = bytes
+        } else {
+          cache[lba] = bytes
+        }
       }
     } else {
       for block in 0..<Int(request.blocks) {
@@ -238,9 +265,11 @@ final class Kernel {
   let cache: SectorPin, stage: SectorPin, list: SectorPin
   let scratch: UnsafeMutableRawBufferPointer, spare: UnsafeMutableRawBufferPointer
 
-  static func limits(flush: Bool = true, readOnly: Bool = false) -> BlockLimits {
+  static func limits(
+    flush: Bool = true, readOnly: Bool = false, fua: Bool = false, discard: Bool = false
+  ) -> BlockLimits {
     BlockLimits(
-      capacity: 512, blockBytes: 512, maxVectors: 4, flush: flush, fua: false, discard: false,
+      capacity: 512, blockBytes: 512, maxVectors: 4, flush: flush, fua: fua, discard: discard,
       zero: false, readOnly: readOnly)!
   }
 

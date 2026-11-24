@@ -12,6 +12,21 @@ public protocol TrfsRetiredBlockIO {
   func transfer(_ block: UInt64, physical: UInt64, count: Int, read: Bool) -> Int?
   func flush() -> Bool
   func erase(_ bytes: UnsafeMutableRawBufferPointer)
+  /// A write of one sector that returns its length only once the sector is
+  /// on stable media, with the same retirement rule as `transfer`.
+  func transferDurable(_ block: UInt64, physical: UInt64, count: Int) -> Int?
+  /// Tell the device that `count` sectors from `first` hold nothing. No
+  /// memory is granted. False when the device was not told.
+  func discard(_ first: UInt64, count: UInt64) -> Bool
+}
+
+extension TrfsRetiredBlockIO {
+  public func transferDurable(_ block: UInt64, physical: UInt64, count: Int) -> Int? {
+    guard let done = transfer(block, physical: physical, count: count, read: false), flush()
+    else { return nil }
+    return done
+  }
+  public func discard(_ first: UInt64, count: UInt64) -> Bool { false }
 }
 
 /// Serialize all uses of this binding. The cipher and both 4 KiB pins are
@@ -50,7 +65,7 @@ public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedi
     }
     return true
   }
-  private func operate(_ block: UInt64, read: Bool) -> Bool {
+  private func operate(_ block: UInt64, read: Bool, durable: Bool = false) -> Bool {
     guard block < blocks,
       var t = XtsSector(
         unit: .init(block: block, tweak: block, keyObject: binding.keyObject),
@@ -59,7 +74,10 @@ public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedi
     var transferred: Int?
     let ok = t.begin(read: read, cipher: &cipher.pointee, erase: { io.erase($0) }) {
       block, pin, n, direction in
-      transferred = io.transfer(block, physical: pin, count: n, read: direction)
+      transferred =
+        durable && !direction
+        ? io.transferDurable(block, physical: pin, count: n)
+        : io.transfer(block, physical: pin, count: n, read: direction)
       return true  // including a terminal short/error completion
     }
     guard ok else { return false }
@@ -81,6 +99,15 @@ public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedi
     return operate(block, read: false)
   }
   public func flush() -> Bool { io.flush() }
+  public func writeDurable(_ block: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
+    guard valid(bytes) else { return false }
+    defer { io.erase(cache.bytes) }
+    cache.bytes.copyMemory(from: bytes)
+    return operate(block, read: false, durable: true)
+  }
+  @discardableResult public func discard(_ first: UInt64, count: UInt64) -> Bool {
+    io.discard(first, count: count)
+  }
 }
 
 /// TRFS media over controller inline encryption with a hardware-wrapped key.
@@ -136,4 +163,14 @@ public struct TrfsInlineEncryptedMedia<IO: TrfsRetiredBlockIO>: TrfsMedia {
   }
 
   public func flush() -> Bool { io.flush() }
+
+  public func writeDurable(_ block: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
+    guard block < blocks, valid(bytes) else { return false }
+    pin.bytes.copyMemory(from: bytes)
+    defer { io.erase(pin.bytes) }
+    return io.transferDurable(block, physical: pin.physical, count: 4096) == 4096
+  }
+  @discardableResult public func discard(_ first: UInt64, count: UInt64) -> Bool {
+    io.discard(first, count: count)
+  }
 }
