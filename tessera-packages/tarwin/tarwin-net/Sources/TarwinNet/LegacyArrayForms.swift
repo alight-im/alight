@@ -3529,3 +3529,163 @@ struct TcpOutputQueue {
     self = TcpOutputQueue()
   }
 }
+
+/// A connection's flights over a `TcpFlightRing` whose storage this owns
+/// and grows, for the connection until it takes storage from its owner.
+struct TcpFlightQueue {
+  private var words: [UInt64]
+  private var storage: [UInt8] = []
+
+  init() {
+    words = [UInt64](repeating: 0, count: TcpFlightRing.storageWords(flights: 4)!)
+    words.withUnsafeMutableBufferPointer {
+      _ = TcpFlightRing(
+        formatting: $0, bytes: UnsafeMutableRawBufferPointer(start: nil, count: 0), flights: 4)
+    }
+  }
+
+  private mutating func withRing<R>(_ body: (TcpFlightRing) -> R) -> R {
+    words.withUnsafeMutableBufferPointer { ring in
+      storage.withUnsafeMutableBytes { body(TcpFlightRing(attaching: ring, bytes: $0)!) }
+    }
+  }
+
+  /// The ring for reading only: nothing is written through it.
+  private func reading<R>(_ body: (TcpFlightRing) -> R) -> R {
+    words.withUnsafeBufferPointer { ring in
+      storage.withUnsafeBytes {
+        body(
+          TcpFlightRing(
+            attaching: UnsafeMutableBufferPointer(mutating: ring),
+            bytes: UnsafeMutableRawBufferPointer(mutating: $0))!)
+      }
+    }
+  }
+
+  var count: Int { Int(words[3]) }
+  var isEmpty: Bool { words[3] == 0 }
+  private var capacity: Int { Int(words[1]) }
+  private var ownedBytes: Int { Int(words[5]) }
+  /// Sequence space neither selectively acknowledged nor lost.
+  var outstanding: Int { Int(words[8]) }
+  /// Payload bytes of every flight.
+  var payloadBytes: Int { Int(words[9]) }
+  var first: TcpFlight? { reading { $0.first } }
+  var last: TcpFlight? { reading { $0.last } }
+
+  subscript(index: Int) -> TcpFlight {
+    get {
+      guard let flight = reading({ $0.flight(index) }) else {
+        preconditionFailure("no flight \(index)")
+      }
+      return flight
+    }
+    set {
+      let replaced = withRing { $0.replace(index, with: newValue) }
+      precondition(replaced, "no flight \(index)")
+    }
+  }
+
+  /// Move into storage of `bytes` bytes and `flights` records.
+  private mutating func grow(bytes: Int, flights: Int) {
+    var larger = [UInt8](repeating: 0, count: bytes)
+    var largerWords = [UInt64](repeating: 0, count: TcpFlightRing.storageWords(flights: flights)!)
+    let moved = largerWords.withUnsafeMutableBufferPointer { ring in
+      larger.withUnsafeMutableBytes { room in
+        guard let ring = TcpFlightRing(formatting: ring, bytes: room, flights: flights) else {
+          return false
+        }
+        return withRing { $0.move(into: ring) }
+      }
+    }
+    precondition(moved, "a larger flight ring holds every flight")
+    words = largerWords
+    storage = larger
+  }
+
+  private mutating func reserve(_ more: Int) {
+    let needed = ownedBytes + more
+    guard needed > storage.count else { return }
+    grow(bytes: max(needed, 2 * storage.count, 4096), flights: capacity)
+  }
+
+  /// Add `flight` as the newest, owning a copy of `data`.
+  mutating func append(_ flight: TcpFlight, data: [UInt8] = []) {
+    if count == capacity { grow(bytes: storage.count, flights: 2 * capacity) }
+    reserve(data.count)
+    let taken = data.withPacketBytes { held in withRing { $0.append(flight, payload: held) } }
+    precondition(taken, "a flight has owned bytes or a range, and the ring was grown for it")
+  }
+
+  /// The owned payload of flight `index`, or `count` bytes of it from
+  /// `from`; empty when the flight owns none there.
+  func data(_ index: Int, from: Int = 0, count: Int? = nil) -> [UInt8] {
+    reading { ring in
+      guard let flight = ring.flight(index) else { return [] }
+      let n = min(count ?? Int.max, max(0, flight.ownedBytes - from))
+      guard n > 0, let held = ring.payload(index, from: from, n) else { return [] }
+      return packetArray(room: n) { $0.append(held.first) && $0.append(held.second) } ?? []
+    }
+  }
+
+  /// Give storage back once what is left is a small part of it.
+  private mutating func shrink() {
+    let bytes =
+      storage.count >= 8192 && ownedBytes <= storage.count / 4
+      ? max(2 * ownedBytes, 4096) : storage.count
+    let flights = capacity >= 64 && count <= capacity / 4 ? max(2 * count, 8) : capacity
+    if bytes != storage.count || flights != capacity { grow(bytes: bytes, flights: flights) }
+  }
+
+  mutating func removeFirst() {
+    let removed = withRing { $0.removeFirst() }
+    precondition(removed)
+    shrink()
+  }
+
+  /// Drop the first `n` payload bytes of the oldest flight.
+  mutating func trimFirst(_ n: Int) {
+    let trimmed = withRing { $0.trimFirst(n) }
+    precondition(trimmed)
+    shrink()
+  }
+
+  mutating func removeAll() {
+    self = TcpFlightQueue()
+  }
+
+  func index(ofSequence sequence: UInt32) -> Int? { reading { $0.index(ofSequence: sequence) } }
+
+  mutating func acknowledgeSelectively(
+    left: UInt32, right: UInt32, each: (TcpFlight) -> Void
+  ) {
+    withRing { $0.acknowledgeSelectively(left: left, right: right, each: each) }
+  }
+
+  mutating func markLost(
+    sentBefore advanced: UInt64, deliveredEnd: UInt32, now: UInt64, window: UInt64
+  ) -> Int {
+    withRing {
+      $0.markLost(sentBefore: advanced, deliveredEnd: deliveredEnd, now: now, window: window)
+    }
+  }
+
+  mutating func firstLost(from index: Int = 0) -> Int? {
+    withRing { $0.firstLost(from: index) }
+  }
+
+  /// Replace the range of every flight naming `source` with owned copies
+  /// of its bytes. False when a range could not be read; the flights are
+  /// then unchanged.
+  mutating func adopt(_ source: UInt64, read: (Int, Int) -> [UInt8]?) -> Bool {
+    // Room for every payload byte, whoever holds it now.
+    reserve(payloadBytes - ownedBytes)
+    return withRing { ring in
+      ring.adopt(source) { offset, room in
+        guard let copy = read(offset, room.count), copy.count == room.count else { return false }
+        room.copyBytes(from: copy)
+        return true
+      }
+    }
+  }
+}
