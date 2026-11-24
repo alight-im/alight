@@ -29,6 +29,7 @@ struct DeviceKernel {
   var interrupts: InterruptsCalls<Devices>
   var complete: InterruptCompleteCall<Devices>
   var firmware: FirmwareCalls<Devices>
+  var doorbell: DoorbellGrantCall<Devices>
   var handles: HandleCalls<Context>
   /// The process's names for the DeviceRoot resource, for another resource
   /// and for itself.
@@ -50,6 +51,7 @@ struct DeviceKernel {
     interrupts = InterruptsCalls(devices)
     complete = InterruptCompleteCall(devices)
     firmware = FirmwareCalls(devices)
+    doorbell = DoorbellGrantCall(devices)
     handles = HandleCalls(context: context)
     root = install(UnsafePointer(host.deviceRoot), rights: ResourceDirectory.maximumRights)
     other = install(UnsafePointer(host.otherResource), rights: ResourceDirectory.maximumRights)
@@ -78,6 +80,7 @@ struct DeviceKernel {
       return interrupts.call(number, arguments)
     case TarwinCall.interruptComplete: return complete.call(number, arguments)
     case TarwinCall.deviceSlotFirmwareCall: return firmware.call(number, arguments)
+    case TarwinCall.mmioRangeGrantDoorbell: return doorbell.call(number, arguments)
     default: return handles.call(number, arguments)
     }
   }
@@ -134,7 +137,10 @@ extension Host {
   func settleAll() {
     var teardown = BoardTeardown(board: board)
     var dma = BoardDma(board: board)
-    devices.pointee.settle(limit: 1 << 20, cpu: 0, teardown: &teardown, dma: &dma)
+    var doorbells = BoardDoorbells(board: board)
+    devices.pointee.settle(
+      limit: 1 << 20, cpu: 0, teardown: &teardown, dma: &dma, doorbells: &doorbells,
+      signal: { _ in }, dispose: { _ in XCTFail("a client's last reference was a doorbell's") })
   }
 }
 

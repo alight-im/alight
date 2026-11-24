@@ -9,6 +9,19 @@ import TarwinObject
 /// touched the device from one refused before it.
 final class Board: @unchecked Sendable {
   private let lock = NSLock()
+  /// Doorbell pages by node: (aperture index, byte offset) pairs the
+  /// driver designated.
+  struct Bell: Hashable { var aperture: Int, offset: UInt64 }
+  var designated: [UInt64: Set<Bell>] = [:]
+  /// The doorbell mappings that exist in clients.
+  struct BellMapping: Equatable {
+    var group: UInt64, epoch: UInt64, client: UInt64, physical: UInt64, bytes: UInt64
+  }
+  var bellMappings: [BellMapping] = []
+  var refuseBells = false
+  /// Unmaps attempted, including ones that did not finish ("bell-<group>"
+  /// in `stuck`).
+  var bellUnmaps = 0
   var registers: [UInt64: [UInt32: UInt32]] = [:]
   var withoutConfig: Set<UInt64> = []
   var configReads = 0
@@ -305,6 +318,42 @@ struct BoardDma: DeviceDmaHardware {
   }
   mutating func recordDmaUnmap(lease: GroupLease, iova: UInt64, bytes: UInt64) {
     board.note { $0.dmaRecords.append("unmap-\(lease.group)") }
+  }
+}
+
+struct BoardDoorbells: DeviceDoorbellHardware {
+  let board: Board
+  func designates(node: RegistryNode, aperture: Int, offset: UInt64, bytes: UInt64) -> Bool {
+    board.note {
+      $0.designated[node.id]?.contains(Board.Bell(aperture: aperture, offset: offset)) ?? false
+    }
+  }
+  mutating func install(
+    lease: GroupLease, client: UnsafePointer<ObjectHeader>, physical: UInt64, bytes: UInt64
+  ) -> Bool {
+    let koid = client.pointee.koid
+    return board.note {
+      guard !$0.refuseBells else { return false }
+      $0.bellMappings.append(
+        .init(
+          group: lease.group, epoch: lease.epoch, client: koid, physical: physical, bytes: bytes))
+      return true
+    }
+  }
+  mutating func unmap(
+    lease: GroupLease, client: UnsafePointer<ObjectHeader>, physical: UInt64, bytes: UInt64
+  ) -> Bool {
+    let koid = client.pointee.koid
+    return board.note {
+      $0.bellUnmaps += 1
+      $0.teardown.append("bell-\(lease.group)")
+      guard !$0.stuck.contains("bell-\(lease.group)") else { return false }
+      let mapping = Board.BellMapping(
+        group: lease.group, epoch: lease.epoch, client: koid, physical: physical, bytes: bytes)
+      // From the end: the newest mapping is found without passing the others.
+      if let found = $0.bellMappings.lastIndex(of: mapping) { $0.bellMappings.remove(at: found) }
+      return true
+    }
   }
 }
 
