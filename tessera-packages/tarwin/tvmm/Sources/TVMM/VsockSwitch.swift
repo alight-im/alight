@@ -227,6 +227,8 @@ public final class TvmmVsockSwitch {
     ready.removeAll(keepingCapacity: true)
     readyHead = 0
     stale = 0
+    // A connection that ended while it was looked at left its reset.
+    if resetsHead < resets.count { return receivePacket(maximumBytes: maximumBytes) }
     return .wait
   }
 
@@ -355,8 +357,15 @@ public final class TvmmVsockSwitch {
         connection.readable = true
         enqueue(connection)
       } else if failed {
-        end(connection, reset: true)
-        return
+        // A stream that hung up while bytes of it wait for the guest's
+        // credit has not failed: the bytes are the guest's, and reading
+        // on finds how the stream ended after them.
+        guard connection.readable, !connection.hostEnded, connection.socket.peerShut & 1 == 0
+        else {
+          end(connection, reset: true)
+          return
+        }
+        enqueue(connection)
       }
       if writable { flush(connection) } else { watch(connection) }
     }
