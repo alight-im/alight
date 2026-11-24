@@ -1,8 +1,10 @@
 # GPIO
 
-The `GPIO` family (DeviceKit.md 10.3) and the driver of the ARM PrimeCell
-PL061, the eight-line controller of ARM server and virtual platforms
-(QEMU's `virt` machine wires its power key to one). A device whose
+The `GPIO` family (DeviceKit.md 10.3) and the drivers of two controllers:
+the ARM PrimeCell PL061, the eight-line controller of ARM server and
+virtual platforms (QEMU's `virt` machine wires its power key to one), and
+the Synopsys DesignWare APB GPIO, up to four ports of 32 lines, found in
+ARM and RISC-V systems-on-chip and some x86 ones. A device whose
 interrupt is a line of such a controller (a touchpad on I2C, a button, a
 card-detect switch) gets it through this family.
 
@@ -33,7 +35,35 @@ card-detect switch) gets it through this family.
   side, and an oracle (`findings`: registers that do not exist, a line
   driven from both sides).
 
+- `DesignWareGPIOLines` is the DesignWare controller (decision PD-094),
+  built the same way. Lines are numbered `port * 32 + pin`; only port A's
+  lines interrupt. It knows both register layouts (the standard one and
+  the relocated interrupt block of `APMC0D81`). Where the build has no
+  both-edge detection, a both-edge line is followed: its polarity is
+  pointed away from the level it has, after the latch is cleared, and
+  the level is read again so a move between two register accesses is
+  never left unseen. A followed line that moved while the controller was
+  suspended, with or without power, is notified once on resume.
+- `DesignWareGPIODriver` matches `snps,dw-apb-gpio`, `apm,dw-apb-gpio` and
+  ACPI `APMC0D07`, `HISI0181`, `FUJI200A` and `APMC0D81`, with one
+  interrupt for port A or one per line, and otherwise behaves as
+  `PL061Driver` does. `designWareGPIODescription(deviceTree:path:)` reads
+  the ports and their widths from a device tree;
+  `DesignWareGPIOEnvironment` is what the driver needs from its process.
+- `DesignWareGPIOSimulation` is the register-level model of both layouts,
+  with and without both-edge detection, with the pins' other side, moves
+  scheduled between two register accesses, power loss, and an oracle.
+
 ## Evidence
+
+`tests/DesignWareGPIOTests` runs the DesignWare driver on its model only:
+QEMU does not model the controller, so nothing holds the model to an
+emulator, and the register behavior is the databook's as Linux's
+`gpio-dwapb` uses it. `InterruptTests.testOperationCostStaysFlat` is the
+cost proof: register accesses per operation do not grow with the number
+of lines claimed or with history.
+
+    swift test --filter DesignWareGPIOTests
 
 `tests/PL061GPIOTests/PL061Tests.swift` runs the driver on the model.
 `QEMUTests.swift` runs it on QEMU's PL061 (the `virt` machine, stopped,
@@ -47,10 +77,12 @@ on `PATH` (or named by `TARWIN_QEMU_AARCH64`).
 
 ## Not here
 
-- Other controllers (DesignWare, Intel and AMD pad controllers, I2C
-  expanders), pin multiplexing, pull resistors, debounce and wake
-  configuration.
-- A conformer of `PL061Environment`, and the manager code that builds a
+- Other controllers (Intel and AMD pad controllers, I2C expanders), pin
+  multiplexing, pull resistors, debounce and wake configuration.
+- Reading the DesignWare controller's ports from ACPI (`_DSD` of its
+  port children); the device tree reader is the only one.
+- A conformer of `PL061Environment` or `DesignWareGPIOEnvironment`, and the manager code that builds a
   `GPIOScopedLine` from a node's GPIO resource: the driver runtime does
   not exist yet.
-- Real hardware: nothing has run on a physical PL061.
+- Real hardware: nothing has run on a physical PL061 or DesignWare
+  controller.

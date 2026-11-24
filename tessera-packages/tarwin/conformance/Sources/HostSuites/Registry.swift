@@ -751,6 +751,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "drivers.gpio", suite: "devices", package: "drivers/gpio",
     filter: "PL061GPIOTests", relatedCases: ["device.interrupts"]),
   HostSuiteEntry(
+    "drivers.gpio-designware", suite: "devices", package: "drivers/gpio",
+    filter: "DesignWareGPIOTests", relatedCases: ["device.interrupts"]),
+  HostSuiteEntry(
     "drivers.i2c-designware", suite: "devices", package: "drivers/i2c-designware",
     filter: "DesignWareI2CTests", relatedCases: deviceCases),
   HostSuiteEntry(
