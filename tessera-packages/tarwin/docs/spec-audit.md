@@ -6348,10 +6348,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `enterIdleState` and `enterSelectedIdleState` in
   `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/IdleStates.swift`
   (AH-028, `IdleStateTests`).
-- Gap: no kernel composition implements `PowerCallHost` and
-  `PowerCallUserMemory` or routes the power call numbers to `PowerCalls`
-  over a `PowerCallBridge`, so the power system calls do not run in a
-  booted kernel yet.
+- Gap: no kernel composition links `TarwinPowerKernel` yet, so the power
+  system calls do not run in a booted kernel. The kernel side exists
+  (PW-080 to PW-085): `KernelPowerContext`
+  (`tarwin-power/power-kernel/Sources/TarwinPowerKernel/KernelPowerContext.swift`)
+  is the `PowerCallContext` over the native call context and
+  `KernelPowerSpace` (`.../KernelPowerSpace.swift`) owns the WakeLock
+  objects, the table and the wake alarms; what remains is a composition
+  whose machine conforms to `PowerCallMachine`, registers `PowerCalls`
+  for 86, 87 and 134, and routes kind `wakeLock` from `destroy`,
+  `lastHandleClosed` and `objectInfo`, cancelled wake operations and its
+  wake-capable timer to the space. Tests:
+  `tarwin-power/power-kernel/Tests/TarwinPowerKernelTests`.
+  Unstated and decided: the WakeLock `Object.info` record (PW-084), the
+  payload of a wake's completion (PW-085) and that a lock stops holding
+  power at the kernel's next settle after its last handle closes (PW-081).
   §9.4 `Power` resource and §10.5 rule 2 (dedicated polling CPU "through
   the `Power` resource's policy"), read at 2483: authority from the
   registered resource `tarwin-power/Sources/TarwinPowerPolicy/Authority.swift`;
