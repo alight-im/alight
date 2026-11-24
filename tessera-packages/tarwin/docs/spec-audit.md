@@ -677,6 +677,16 @@ the rule DV-109 had to choose (DK-D14, see Corrections). Section 24,
 last re-read at 3028, was re-read clause by clause, caller by caller:
 three statements of its entry were out of date and are corrected
 there; no status changes. Not run: every test of `tvmm`.
+At 7431 the five changes that landed between 7359 and 7431 were
+taken up. Folded: 7425 (UP-046, the mounted system snapshots of a live
+activation over TRFS) into section 29, with its tests run
+(`LiveSystemImagesTests` of `tarwin-update`, 9 tests passed). The
+entries their own changes wrote were read against the sources and
+stand: 7376 (ST-067) in section 20, 7382 (AC-042, EX-163) in section
+34, 7384 (LD-141) in section 7 and 7415 (LT-036) in section 31; their
+tests were not run here. `decisions.md` has 1,952 distinct
+identifiers: the 1,947 of 7347 and ST-067, AC-042, LD-141, LT-036 and
+UP-046; EX-163 is a row of `tarwin-syscall/decisions.md` only.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -2195,6 +2205,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     composition owns a module table or builds an index when it caches
     an image instance, so outside tests the addresses still come from
     the hosted resolver closure.
+    Read against its sources at 7431; it stands: outside
+    `tarwin-loader`'s two files and `ImageImportBindingTests.swift`
+    no source names `ImageModuleTable` or `ImageExportIndex`. Tests
+    not run here.
     "fills runtime and dispatch slots and the feature table, signs code
     pointers in storage form with the process's keys (aarch64)": the
     appliers are reached through `bindPlainImageInPlace` and
@@ -7939,6 +7953,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
       `trfs/kernel/Tests/TRFSKernelTests/ServerFileMemoryTests.swift`.
       **Gap:** A.5 has no snapshot, so a page an old version had not
       cached shows the server's file as it is at the fault.
+      Read against its sources at 7431; it stands
+      (`KernelFileMemoryCalls.swift:17`, `acquireFileMemory`; decision
+      ST-067 (a) to (e)). Tests not run here.
     - No source outside tests constructs an `FsRingSession`
       (`FsChannel` is made at `FsRingSession.swift:50` only).
     - The servers (`TarwinReadOnlyFS/Server.swift:68` to `:117`) answer
@@ -11755,6 +11772,60 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     soft reboot: no linked kernel is the new kernel of §29.3, as no
     linked kernel is the old one (the entries above).
 
+- Folded at 7431 (UP-046, the change of 7425; read, tests run), §29.2
+  ("system services restart on the new snapshot, new processes start
+  from it, and running applications continue on the old snapshot until
+  they next launch. The old snapshot is retired when no process uses
+  it") with §6.4 rule 3 (PCR 11). `LiveActivationPlatform` has a
+  conformer in a package source for the first time:
+  `LiveSystemImages`
+  (`tarwin-update/Sources/TarwinUpdateLive/LiveSystemImages.swift:60`),
+  the system snapshots a running system has mounted, over the two
+  slots' TRFS volumes.
+  - `mountMeasured` (`:162`) finds the volume whose anchor publishes
+    the root, the inactive slot's first, opens a second read-only
+    mount pinned to that root through TRFS's `mountSystem`
+    (`trfs/Sources/TRFS/SnapshotVolume.swift:229`), whose measure step
+    extends PCR 11 through `SystemRootMeasurement` (`:16`; the
+    kernel's `UpdateMeasurements` conforms, `:21`). A root no volume
+    publishes, or a full table, is `absent` with nothing measured; a
+    mount that fails after the measurement was asked for is `failed`.
+    A root mounted already is measured again and shares the mount
+    (`holds`).
+  - `restartServices` (`:205`) hands the snapshot table to a
+    `SystemServiceManager` (`:45`) and unmounts every root the
+    restart reported as left, whether or not all services came back;
+    `releaseProcess` (`:144`) unmounts the snapshot a process's exit
+    left without a user; `adoptBootSnapshot` (`:122`) takes over the
+    snapshot the kernel mounted at boot.
+  - Storage is seventeen caller-provided pages, nothing allocates, and
+    the benchmark is in the same change (`tarwin-update-bench`,
+    "live snapshot mount and unmount", `main.swift:1200`).
+  - Run here: `LiveSystemImagesTests` (9 tests passed): a train served
+    beside the one applications still run from, two trains activated
+    one after another on one volume, the refusals with nothing
+    measured, a failed measurement and services that do not come back
+    each needing a reboot.
+  - UP-046 decides what §29.2 leaves open: where the new snapshot is
+    found, how two snapshots of one volume are served at once, and
+    that "retired" is unmounting (a TRFS volume only appends, so the
+    space returns when the slot is next formatted). No contradiction
+    with the specification was found and its text is unchanged.
+  - **Gaps that stand.** `SystemServiceManager` has no conformer
+    outside the tests and the benchmark (`BenchServices`,
+    `ModelServices`), and nothing outside them constructs a
+    `LiveSystemImages`: no service manager restarts a service, and no
+    process creation calls `LiveSnapshots.bindNewProcess`, so the
+    sentence of the 4842 re-read above that `LiveActivationPlatform`
+    "has no conformer outside the tests and the benchmark" now reads:
+    it has one, which nothing composes. No module of `tarwin-update`
+    is in the linked kernel's list. The initializer's comment asks
+    page-aligned storage and its guard accepts any 8-byte aligned
+    address (`:79`, `:85`). In the table of "Boundary protocols",
+    `LiveActivationPlatform` moves from the last column to "in a
+    kernel or package source"; the table was not made again. The
+    section stays Mechanism.
+
 ### §30 Panics, watchdogs and recovery — Partial
 
 - Package `tarwin-panic` (depends on kcore only; host tests
@@ -12478,6 +12549,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   remains:** the test is the composition (it holds the port's queue and
   calls the drain); no kernel links `EndpointRingCalls` into a port's
   ring turn. Host evidence only.
+  Read against its sources at 7431; it stands (`Submissions.swift:279`,
+  `:288`, `:304`; outside tests `EndpointRingCalls` is named only by
+  `tarwin-net/Sources/TarwinNet/EndpointRing.swift`). Tests not run
+  here.
 - At 2713 (landed at 2722): `Tests/LibTesseraNativeTests/PortKernelTests.swift` runs
   LibTessera's port methods (`Port.create` plain and with a ring
   descriptor, `Port.post`, `Port.wait`, `Port.cancel`, `Port.enter`, the
@@ -13201,6 +13276,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `TaskUsageMachine`, and nothing calls `KernelTaskSpace.setFootprint`,
   so in the linked kernel a job's `residentBytes` and its memory limit
   have no input yet.
+  Read against its sources at 7431; it stands: `TaskUsageMachine` is
+  named by `TaskInfo.swift`, the guest's
+  `conformance/guest/Sources/GuestCases/Syscalls.swift` and a test
+  host only. The guest was not built or run here, so the counts of 37
+  and 144 are the change's own.
 
 - §34 fuzzing at 5363 (FZ-023, the change of 5302; read, not run): the
   fuzzer gained the harness `nvme-controller`
