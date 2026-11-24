@@ -11294,7 +11294,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `OVERRUN`. **Gap that remains:** the kernel composition links neither,
   and `Device.list`, `Stream.open` and `Stream.control` end at
   `StreamCallMachine.forwardStream`, which nothing implements, there being
-  no Devices service. "GPU": the specification
+  no Devices service. Since LT-033 LibTessera also has the device end's
+  five calls (`libtessera/Sources/LibTesseraNative/StreamDevice.swift`),
+  and `libtessera/Tests/LibTesseraNativeTests/StreamKernelTests.swift`
+  runs both ends through `KernelStreamSpace`; the gaps above are
+  unchanged. "GPU": the specification
   was corrected (TW-031). The row named a `GpuDevice` object that
   LibTessera's section 17 ("LibTessera has none"), §9.1's type table and
   §22 do not have; `libtessera/Sources/LibTesseraNative` rightly has no
