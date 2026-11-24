@@ -1,5 +1,7 @@
 import Foundation
 
+@testable import KCompression
+
 /// A canonical prefix code decoder: counts per code length plus symbols sorted by
 /// (code length, symbol value). Decoding walks bit by bit, most significant bit first.
 struct BrotliPrefixCode {
@@ -231,7 +233,7 @@ enum BrotliInsertAndCopy {
     }
 }
 
-extension BrotliCodec {
+extension BrotliReferenceDecoder {
     /// Reads the variable-length value encoding used for NBLTYPES and NTREES fields.
     static func readCountVLC(_ reader: inout BrotliBitReader) -> Int? {
         guard let first = reader.readBits(1) else { return nil }
