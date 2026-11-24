@@ -528,6 +528,20 @@ the code it would run on hardware in its host tests:
   hands the bytes to the kernel's device-tree readers and then runs on
   the machine they describe. A board that cannot be stated exactly has no
   tree; writing changes nothing on the machine.
+- ACPI tables (sections 5.2 and 6.6, `FirmwareACPI.swift`): `acpiTables`
+  writes the same machine and board as the tables of a UEFI system, for
+  the address a test keeps them at: the root pointer, the XSDT, the FADT
+  and a DSDT, the MADT (a processor per CPU, the boot CPU first), the
+  GTDT, the PPTT (clusters, cores and hardware threads), the console's
+  SPCR and, for the `HostedACPIConfigurationSpace`s given, the MCFG. The
+  namespace holds a processor device per CPU with its idle states
+  (`_LPI`) and a device per board device with its registers, interrupt
+  and compatible names. A test hands `HostedACPITables` to the kernel's
+  ACPI readers; `acpiInterrupt(ofLine:)`, `acpiTimerInterrupt` and
+  `acpiPerformanceInterrupt` are the interrupt numbers the tables use.
+  The tables lie whole in memory the board reserves; a board the tables
+  cannot state exactly has none. Operating points and thermal zones are
+  stated by the tree only.
 - UEFI runtime services (sections 4.2, 5.2 and 6.6, `RuntimeServices.swift`):
   `HostedResetDomain.installRuntimeServices` gives a platform the firmware
   a kernel reaches through the UEFI system table; a platform without it
