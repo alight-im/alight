@@ -533,6 +533,22 @@ wrote in sections 17 and 34 were found in place. The rows of
 lost, and AC-041 and TS-132 were added. No other change to
 `tessera-packages/tarwin` or `tessera/build/tarwin-kernel` landed
 between 5956 and 6045.
+At 6174 sections 14 and 15, both last re-read at 2904, were re-read
+clause by clause, caller by caller (the allocator entries are still
+called by tests only and the linked kernel is still built with
+`-no-allocations`; the on-target Allocator cases and a guest conformer
+of the pressure machine are recorded; §14.5 does not say which job the
+kernel's own allocations are charged to, open question 39; the lock
+table's sleeping locks, the wait queue and lock-order validation are
+still named by no kernel composition, while the interrupt-masking spin
+lock now runs on target in the conformance guest and `WaitDonation` has
+a second user in `tarwin-gpu`). The change of 6075 (AH-054, the hosted
+machine's PCI Express hierarchy) was folded into section 19. The entry
+the change of 6099 (BO-075) wrote in section 6 was found in place. The
+rows of `decisions.md` were compared by script between 6045 and 6174:
+none was lost, and AH-054 and BO-075 were added. No other change to
+`tessera-packages/tarwin` or `tessera/build/tarwin-kernel` landed
+between 6046 and 6174.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -4453,6 +4469,77 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     part a linked kernel starts (IM-017), for one processor and with no
     contiguous reserve.
 
+- At 6174 the section was re-read clause by clause, caller by caller
+  (last re-read at 2904). Read; `check-allocator-guest.sh` was started and
+  had built no image after 25 minutes queued behind other agents'
+  compiles, so the on-target cases below are read, not run, this round.
+  - Line numbers moved. The entries are `AllocatorEntries.swift:376`
+    to `:757` (`allocate` `:376`/`:439`, `allocateCounted`
+    `:391`/`:454`, `allocateUnique` `:406`/`:470`, `free`
+    `:530`/`:560`, `retain` `:592`, `release` `:608`/`:645`, `weakNew`
+    `:684`, `weakLoad` `:699`, `weakRelease` `:710`, `reallocate`
+    `:730`/`:757`); a zero type, a zero job, a zero size or a charge
+    the ledger refuses fails the allocation (`:276`);
+    `TarwinKernelAllocator` is `KernelAllocator.swift:127` and its
+    kcore protocol entries are `:307` to `:548`.
+  - §14.1 "`type` is the build's 64-bit type identifier of the
+    allocated Swift type, never zero": unchanged. No build step
+    produces a type identifier; every identifier in the tree is a
+    constant a test or a guest case writes.
+  - §14.1, callers: unchanged. `TarwinKernelAllocator(` is constructed
+    by `tarwin-mm/tests/TarwinMMTests/KernelAllocatorInterfaceTests.swift:63`
+    and by nothing else; the linked kernel is compiled with
+    `-no-allocations` (`tessera/build/tarwin-kernel/build-kernel.sh:104`),
+    so no kernel object in it is allocated through §14 at all.
+  - §14.2 "zones keyed by size class and type bucket": the complete
+    type identifier is the bucket key (`HeapZone.swift:438`, `:446`),
+    so two types never share a zone. Now also observed on target:
+    `allocator.type-isolation`
+    (`conformance/guest/Sources/GuestCases/Allocator.swift:64`) builds
+    a `HeapArena` in guest memory on aarch64, x64 and rv64. This entry
+    did not cite the three on-target cases (`allocator.type-isolation`,
+    `allocator.zero-tag-quarantine` `:198`, `allocator.failure` `:333`,
+    registered at `:413` to `:415`, run by
+    `conformance/check-allocator-guest.sh`); section 34's entry did.
+    They exercise `HeapArena`, the mechanism below the entries, in a
+    guest image; they are not the linked kernel allocating.
+  - §14.3 "On CPUs with MTE ... checked synchronously": unchanged. The
+    guest case states its own limit (`Allocator.swift`, header: no QEMU
+    machine of the suite enforces memory tags, so a tagged pointer is
+    never dereferenced; the case is the tag platform and compares the
+    tag stored on the memory with the tag in the pointer). A
+    synchronous tag check fault has therefore been observed on no
+    machine. `armHeapTagPlatform` and `armStartKernelHeapTagging` are
+    still called by the probe only.
+  - §14.4 "per-CPU page lists; contiguous allocations come from
+    reserved regions sized at boot": unchanged gap in the linked
+    kernel. `composedProcessorCount` is 1 (`MemoryStage.swift:61`,
+    used at `:130`) and every arena is assigned `.ordinary` (`:245`);
+    nothing assigns `.contiguousReserve`. "larger than 64 KiB are
+    mapped individually with guard pages": `AllocatorEntries.swift:337`
+    (size or alignment above 65536), observed on target by
+    `allocator.failure`.
+  - §14.5 "`Sleepable` allocations wait for reclamation":
+    `ReclamationWaitMachine` (`PressureThread.swift:109`) still has no
+    conformer outside tests, so no sleepable allocation waits anywhere
+    but in a host test. "jetsam (section 13.10) runs in its own kernel
+    thread": the statement above that `MemoryPressureService.run`
+    "runs in host tests only" is narrowed: `MemoryPressureMachine`
+    (`:157`) now has a guest conformer
+    (`conformance/guest/Sources/GuestCases/MemoryFaultEntry.swift:789`,
+    case `memory.purge-jetsam`) and the hosted kernel services pressure
+    (section 13's entry). The linked kernel still creates no such
+    thread.
+  - §14.5 "Kernel memory is charged to the job on whose behalf it is
+    allocated": the job comes from the environment's `currentJob`
+    (`KernelAllocator.swift:101`) and a zero job fails the allocation
+    (`:248` to `:249`; `AllocatorEntries.swift:276`). The specification
+    does not say which job an allocation made on no job's behalf is
+    charged to (an interrupt handler's, a kernel thread's, one made
+    before the root job exists), and no row of `decisions.md` chooses.
+    With the implementation as it is, such an allocation fails. See
+    open question 39.
+
 ### §15 Synchronization — Mechanism
 
 - §15.1: `kcore/Sources/KCore/{Locks,RwLock,SeqLock,SleepLocks,InterruptLocks}.swift`;
@@ -4653,6 +4740,67 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   parameters, budget accounting". Its "Open" (who the waiters left on a
   word lend to once the word names a new owner) is a question about
   §15.2's text; it is listed as open question 24.
+
+- At 6174 the section was re-read clause by clause, caller by caller
+  (last re-read at 2904). Read; `tarwin-sync`'s `LockOrder`,
+  `KernelLockTests` and `SpinLockTests` run, 37 passed.
+  - §15.1, table row "Spin lock ... interrupts disabled where the lock
+    is taken from interrupt context": the statement above that kcore's
+    interrupt-masking locks are constructed by tests and the
+    architecture probes is widened.
+    `InterruptMaskingTicketSpinLock` now runs on target in the
+    conformance guest
+    (`conformance/guest/Sources/GuestCases/PreemptionBound.swift:114`,
+    `:367`), and `RawSpinLock` is used by
+    `kcore/Sources/KCore/ContextIDGenerations.swift:75` and by the
+    guest (`LimitEngine.swift:113`, `CRuntime.swift:87`).
+    `tarwin-sync`'s own `KernelSpinLock.lockInterrupts`
+    (`KernelLocks.swift:74`) still has no caller outside its tests.
+  - §15.1, rows "Mutex", "Reader-writer lock", "Sequence lock", "Wait
+    queue / completion": unchanged. `KernelMutex` (`Mutex.swift:66`),
+    `KernelRwLock` (`RwLock.swift:115`), `KernelSeqLock`
+    (`SeqLock.swift:6`), `KernelWaitQueue` (`WaitQueue.swift:36`) and
+    `KernelCompletion` (`:200`) are named by no source outside
+    `tarwin-sync`, its tests and the hosted kernel's
+    `KernelSupportTests`. No kernel thread blocks on any of them.
+  - §15.1, row "Epoch reclamation": unchanged; kcore's
+    `KernelEpochDomain` has no user.
+  - §15.1 "Debug images build the kernel with lock-order validation":
+    unchanged gap. `tarwin-sync/Package.swift:19` defines
+    `TARWIN_LOCK_ORDER` for a debug build of the package;
+    `build-kernel.sh` defines only `TARWIN_KERNEL_FAULT_PROBE` (`:88`)
+    and `TARWIN_KERNEL_PREEMPT_PROBE` (`:95`), so no kernel image is
+    built with validation. `LockOrderDebug.install` and
+    `KernelLockOrderContext` have no caller outside tests.
+  - §15.2, wait on address: the conformance guest builds an
+    `AddressQueue` (`Syscalls.swift:107` to `:115`) and a
+    `WaitPropagation` (`Scheduling.swift:526` to `:543`). The provider
+    asks the context for the owner (`liveOwner32`,
+    `tarwin-syscall/providers/Sources/TarwinSyncCalls/WaitCalls.swift:32`,
+    used at `:141`).
+  - §15.2, the hosted kernel
+    (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Calls.swift`,
+    read, not built this round): `withReadable` (`:212`) keys a wait by
+    the virtual address's page for a process span, or by the object's
+    slot and page for object-backed memory, where §15.2 keys the queue
+    by the physical page; the file's own comment calls the aliasing of
+    shared slices under their own object identity a harness
+    approximation. Two mappings of one page in two processes therefore
+    do not meet on one queue there. `owner(of:ifEqualTo:)` answers 0
+    (`:246`), so the hosted kernel lends no priority to a lock owner
+    ("a waiter ... lends its scheduling parameters to the owner"), and
+    it has no `liveOwner32`, the requirement `WaitQueueContext` now
+    has, which agrees with section 10's entry that this composition no
+    longer compiles.
+  - §15.2, donation: the statement above that `WaitDonation` is named
+    by no source outside `tarwin-syscall/wait-donation` and its tests
+    is corrected: `tarwin-gpu/gpu-donation`
+    (`Sources/TarwinGPUDonation/FenceDonation.swift:283`, `:311`,
+    `:513`; GP-053, section 22's entry) lends through it for GPU
+    fences. It is still in no kernel module list
+    (`build-kernel.sh:111` onward) and no `CallMachine` holds one, so
+    a thread blocked in `Thread.wait` on a priority-inheritance word
+    in the linked kernel lends nothing.
 
 ### §16 Inter-process communication — Mechanism
 
@@ -6648,6 +6796,42 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     to applications yet" and no rule says what happens to the kept
     requests when DeviceKit gives the node up (DeviceKit.md 8.5
     rule 4, the node `Failed`). See open question 32.
+
+- At 6174, the change of 6075 (AH-054) was folded in: the hosted
+  machine models a PCI Express hierarchy. Read; `PCIExpressTests` run,
+  13 passed.
+  - What it is:
+    `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/PCIExpress.swift`
+    (`HostedPCIFunction` `:208`, `HostedPCIHostBridge` `:510` with
+    `addRootPort` `:675`, `addIntegratedEndpoint` `:695`, `insert`
+    `:716`, `insertSwitch` `:738`, `remove(below:)` `:767`, and
+    `HostedPCIConfigurationAccess` `:1050`) and `PCIExpressMemory.swift`:
+    configuration space by segment and requester, base address
+    registers that decode where they are programmed, MSI and MSI-X
+    delivered to the interrupt controller model, the interrupt pin,
+    hot-plug reported by a root port, resets (function, secondary bus,
+    slot power) and the D0 and D3hot power states with their recovery
+    times.
+  - What the decision bounds (AH-054, `docs/decisions.md`): only the
+    first 256 bytes of configuration space and no extended capability;
+    one device or switch per slot; no power state other than D0 and
+    D3hot. A driver or enumeration path that needs an extended
+    capability (AER, SR-IOV, ACS, the extended part of §19's PCI
+    evidence) finds none on this machine.
+  - What has not happened: no source outside `tarwin-arch-hosted`
+    names `HostedPCIHostBridge`, `HostedPCIFunction` or
+    `HostedPCIConfigurationAccess`. The tests drive the model with a
+    kernel written in the test file (`PCIKernel`,
+    `Tests/TarwinArchHostedMachineTests/PCIExpressTests.swift`), and
+    the package does not depend on `tarwin-device`. So §19.1 "buses
+    ... enumerate their children", §19.2's matching on PCI evidence
+    and §19.6's removal rules, as `tarwin-device` implements them
+    (`PciEnumerationAccess`,
+    `tarwin-device/Sources/TarwinFirmware/PciEvidence.swift:11`), have
+    not run over this hierarchy: no conformer of `PciEnumerationAccess`
+    reads the model, and the hosted kernel
+    (`tessera/build/tarwin-hosted`) does not construct a bridge. The
+    model is the hardware half; the status of §19 does not change.
 
 ### §20 Storage — Partial
 
@@ -12315,5 +12499,22 @@ is the later reading.
    beside them: §21.1 does not say what a UDP send larger than the
    path's MTU does (fragment or refuse); the implementation does a
    third thing (section 21's entry at 5751).
+
+39. The job the kernel's own allocations are charged to. §14.5 says
+   "Kernel memory is charged to the job on whose behalf it is
+   allocated", and §14.1's entries take no job argument. Nothing says
+   which job is charged when there is none on whose behalf: an
+   allocation from an interrupt handler, from a kernel thread (the
+   pressure thread of §13.10), or during boot
+   before the root job exists. The implementation takes the job from
+   the environment and fails the allocation when it is zero
+   (`tarwin-mm/Sources/TarwinMM/KernelAllocator.swift:248`; section
+   14's entry at 6174), and no row of `decisions.md` names a job for
+   the kernel itself. Not corrected here: whether such memory is
+   charged to the root job, to a kernel job outside every limit, or
+   to the job of the interrupted thread changes what a job's memory
+   limit (section 11; footprint, §13.13) means, and the choice is the memory manager
+   owner's to record as a decision before the linked kernel starts a
+   heap (IM-017).
 
 End of the audit.
