@@ -47,6 +47,9 @@ final class WakeSourceStressTests: XCTestCase {
       let p = WakeStressGate()
       var slots = [WakeSourceSlot](repeating: WakeSourceSlot(), count: 8)
       var buckets = [Int](repeating: -1, count: 8)
+      let deviceBuckets = UnsafeMutableBufferPointer<Int>.allocate(capacity: 8)
+      deviceBuckets.initialize(repeating: -1)
+      defer { deviceBuckets.deallocate() }
       var lockSlots = [WakeLockSlot](repeating: WakeLockSlot(), count: 1)
       var lockBuckets = [Int](repeating: -1, count: 1)
 
@@ -54,7 +57,8 @@ final class WakeSourceStressTests: XCTestCase {
         buckets.withUnsafeMutableBufferPointer { bucketBuffer in
           lockSlots.withUnsafeMutableBufferPointer { lockSlotBuffer in
             lockBuckets.withUnsafeMutableBufferPointer { lockBucketBuffer in
-              guard var registry = WakeSourceRegistry(slots: slotBuffer, ownerBuckets: bucketBuffer),
+              guard var registry = WakeSourceRegistry(
+                slots: slotBuffer, ownerBuckets: bucketBuffer, deviceBuckets: deviceBuckets),
                 var locks = WakeLocks(slots: lockSlotBuffer, deviceBuckets: lockBucketBuffer)
               else { fatalError("stress registry must validate") }
 
