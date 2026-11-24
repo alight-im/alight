@@ -15,6 +15,11 @@ enum LZ4FastSequences {
     /// over a short run, then match copies that overshoot by less than 32 bytes.
     private static let outputMargin = 64
 
+    /// A bound on how far past the returned output cursor `decode` may have written. A literal
+    /// run is stored as 16 bytes, a match 16 or more bytes back as 32 bytes and then in steps of
+    /// up to 32, a nearer match as 24 bytes; a match is at least 4 bytes long.
+    static let overshoot = 32
+
     /// Decodes sequences from `source[src...]` into `destination[dst...]` while they qualify.
     ///
     /// `history` is the count of decoded bytes directly before `destination` that matches may
