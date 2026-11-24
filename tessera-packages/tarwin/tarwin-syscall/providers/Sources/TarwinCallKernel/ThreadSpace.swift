@@ -162,6 +162,16 @@ public struct KernelThreadSpace: ~Copyable, @unchecked Sendable {
     unsafe headers.slot(of: UnsafeRawPointer(header)) != nil
   }
 
+  /// The record beside a thread object, or nil when the header is not one of
+  /// the space's threads. The caller holds a reference to the object.
+  // Invariant: The address is only located in the slab; the reference keeps
+  // the slot, whose record `mint` initialized, from being recycled.
+  @_semantics("tarwin.context.any")
+  func record(of header: UnsafePointer<ObjectHeader>) -> UnsafeMutablePointer<ThreadExecution>? {
+    guard let slot = unsafe headers.slot(of: UnsafeRawPointer(header)) else { return nil }
+    return unsafe records.address(slot)
+  }
+
   /// The last reference to `header` has gone. True when it was one of the
   /// space's threads; its slot waits for the read epoch.
   // Invariant: The address is only located in the slab. A slot's node is

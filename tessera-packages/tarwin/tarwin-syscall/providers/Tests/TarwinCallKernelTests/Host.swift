@@ -38,6 +38,8 @@ final class Host: @unchecked Sendable {
   private(set) var invalidatedNames: [UInt64] = []
   private(set) var signalChanges = 0
   private(set) var kicked: [UInt64] = []
+  private var usages: [UInt64: ProcessUsage] = [:]
+  private var cpuTimes: [UInt64: UInt64] = [:]
   private(set) var stops: [(thread: UInt64, process: UInt64)] = []
   private(set) var exits: [Int64] = []
   private(set) var releasedMaps: [UInt64] = []
@@ -272,7 +274,9 @@ final class Host: @unchecked Sendable {
   func context(_ process: UnsafeMutablePointer<ProcessCallState>, thread: Int)
     -> KernelCallContext<Machine>
   {
-    KernelCallContext(space: UnsafePointer(space), process: process, machine: machine(thread))
+    var machine = machine(thread)
+    machine.caller = process
+    return KernelCallContext(space: UnsafePointer(space), process: process, machine: machine)
   }
 
   func isBlocked(_ thread: Int) -> Bool {
@@ -379,6 +383,28 @@ final class Host: @unchecked Sendable {
     return (kicked, stops, exits)
   }
 
+  /// What the scheduler and the memory package report: a process's usage
+  /// and the CPU time of a thread or a job, by koid.
+  func report(usage: ProcessUsage, ofProcess koid: UInt64) {
+    record { $0.usages[koid] = usage }
+  }
+
+  func report(cpuTime: UInt64, of koid: UInt64) {
+    record { $0.cpuTimes[koid] = cpuTime }
+  }
+
+  fileprivate func usage(ofProcess koid: UInt64) -> ProcessUsage {
+    condition.lock()
+    defer { condition.unlock() }
+    return usages[koid] ?? ProcessUsage(startTime: 0, cpuTime: 0, residentBytes: 0, mappedBytes: 0)
+  }
+
+  fileprivate func cpuTime(of koid: UInt64) -> UInt64 {
+    condition.lock()
+    defer { condition.unlock() }
+    return cpuTimes[koid] ?? 0
+  }
+
   fileprivate func record(_ body: (Host) -> Void) {
     condition.lock()
     body(self)
@@ -481,6 +507,9 @@ final class Host: @unchecked Sendable {
     let host: Host
     let threadSlot: Int
     let cpuSlot: Int
+    /// The process the calling thread runs in, which a kernel's machine
+    /// reads from its CPU's current thread.
+    var caller: UnsafeMutablePointer<ProcessCallState>? = nil
     func yield() { host.record { $0.yields += 1 } }
     var threadPointer: UInt64 { host.threadPointer(threadSlot) }
     func setThreadPointer(_ value: UInt64) { host.record { $0.threadPointers[threadSlot] = value } }
@@ -500,12 +529,20 @@ final class Host: @unchecked Sendable {
     func park(_ ticket: SleepTicket) -> WaitEnd {
       host.park(ticket)
     }
-    /// The owner of every other object here answers version 1 of its topic
-    /// with the object's koid.
+    /// Jobs, processes and threads answer with the task space's records; the
+    /// owner of every other object here answers version 1 of its topic with
+    /// the object's koid.
     func objectInfo(
       _ object: UnsafePointer<ObjectHeader>, version: UInt32, address: UInt64,
       bytesAvailable: UInt64
     ) -> ObjectInfoOutcome {
+      if let caller,
+        let outcome = host.tasks.pointee.objectInfo(
+          object, version: version, address: address, bytesAvailable: bytesAvailable,
+          caller: caller, machine: self)
+      {
+        return outcome
+      }
       guard version == 1 else { return .unsupported }
       guard bytesAvailable >= 8 else { return .bufferTooSmall(8) }
       return copy.storeUserWord(object.pointee.koid, to: address) ? .written(8) : .fault
@@ -581,3 +618,13 @@ extension CallProvider {
 
 let cancelled = waitCallCompletion(.cancelled).status
 let timedOut = waitCallCompletion(.timeout).status
+
+extension Host.Machine: TaskUsageMachine {
+  func usage(ofProcess process: UnsafeMutablePointer<ProcessCallState>) -> ProcessUsage {
+    host.usage(ofProcess: process.pointee.koid)
+  }
+  func cpuTime(
+    ofThread thread: UnsafePointer<ObjectHeader>, of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> UInt64 { host.cpuTime(of: thread.pointee.koid) }
+  func cpuTime(ofJob job: UnsafePointer<ObjectHeader>) -> UInt64 { host.cpuTime(of: job.pointee.koid) }
+}
