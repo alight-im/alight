@@ -1,0 +1,74 @@
+# UsbBluetooth
+
+The generic driver for Bluetooth controllers on USB (DeviceKit.md 10.2 and
+section 15, `Bluetooth`: "HCI transports over UART, USB, SDIO, PCIe"): the
+USB transport of the host controller interface (Bluetooth Core 5.4, Vol 4,
+Part B), which is what dongles and the combined radios of laptops present
+when they need no firmware from a vendor's driver. The driver is a
+transport and nothing else: the host stack is the Bluetooth service's
+(Tarwin.md 4.2, DeviceKit.md section 15), and no HCI command is sent that
+the service did not send. Decisions PD-085 to PD-088 record what the
+specifications leave open.
+
+- `BluetoothTransport` (its own target) is the `Bluetooth` family as a
+  transport driver registers it: `BluetoothTransportDescription`, the
+  counters, the `BluetoothTransportEndpoint` control interface, and the
+  stream wire both sides of the transport's ring pair speak: HCI packets
+  whole, header first, in runs of 64-byte records (`BluetoothPacket`,
+  `BluetoothFragment`), a loss report for a packet that did not reach the
+  controller (`BluetoothTransportEvent.lost`), and `BluetoothPacketAssembler`,
+  which puts either direction back together and drops what is no packet.
+- `UsbBluetoothFunction` is one controller as its configuration descriptor
+  describes it: the interface of class E0/01/01 with the interrupt endpoint
+  for events and the bulk pair for data, and whether commands are addressed
+  to the device (a device that is nothing but a controller) or to the
+  interface (inside a composite device).
+- `UsbBluetoothDriver` is the driver of one controller. It holds the client
+  end of a `UsbDevice` ring session (`drivers/usb`, `UsbDeviceRing`) and
+  serves the driver end of the transport's ring pair. `service()` is one
+  turn of its loop, to be called when either ring has news; it never waits.
+  A command is one class request on the default endpoint, one at a time; a
+  data packet is one bulk transfer. Events and data are cut out of their
+  pipes by their headers, wherever the controller ends its transfers, and
+  reach the service in the order they completed. Packets are held back,
+  never dropped: a service that does not read keeps the receive transfers
+  off the bus, and a controller that does not take data keeps the service's
+  records in its ring. A packet the controller refused is reported lost
+  and the transport goes on; a halted endpoint is recovered. `suspend`
+  takes the transfers off the bus and `resume` puts them back, data that
+  was under way first.
+- `UsbBluetoothNodeDriver` is the DeviceKit driver of the controller's
+  node, the device's or the interface's: probe, start, the registered
+  `Bluetooth` endpoint, stop, suspend, resume and removal.
+- `UsbBluetoothSimulation` is a Swift model of such a controller for
+  `UsbSimulation`'s controller: it checks every command's addressing and
+  length and every data packet against its buffer size, answers Reset,
+  Read Buffer Size, Read BD_ADDR and Write Loopback Mode (local loopback
+  returns data with its Number Of Completed Packets event), and can refuse
+  a command, stall, hold its output, burst its input and put several
+  packets in one transfer.
+
+## Tests
+
+`tests/UsbBluetoothTests`: the wire, descriptor parsing, the driver against
+the simulated controller on a simulated xHCI controller, the node driver,
+and `ScaleTests`, the benchmarks: a data packet through the controller and
+back and a command with its answer cost the same after tens of thousands
+as at the start.
+
+    nice -n 10 swift test -j 2 --filter UsbBluetoothTests.DriverTests
+
+## Not written
+
+- Voice over the second interface's isochronous endpoints (SCO and eSCO
+  carried by HCI): synchronous data packets are not a kind of the stream,
+  and the interface stays in its default setting, which has no bandwidth.
+  Voice the controller routes to a codec of its own (PCM, I2S) needs
+  nothing of the transport.
+- Remote wakeup: the controller is suspended with no wake armed, so a
+  connection attempt does not wake a suspended system.
+- Vendor bring-up: controllers that need firmware or a patch loaded before
+  they answer HCI (most combined Wi-Fi and Bluetooth radios) need a
+  vendor's driver, which outranks this one by its match score.
+- The Bluetooth service itself (the host stack, pairing storage, profiles)
+  is no driver and is not in this package.
