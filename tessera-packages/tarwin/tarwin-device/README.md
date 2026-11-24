@@ -136,6 +136,18 @@ header** in the slot registry; hold the hotplug/config lock across validation
 and the entire register transaction. Unknown or side-effect registers must
 never be classified as plain writable registers.
 
+Which registers are writable is decided by `PciConfigClassifier` (DV-106), not
+by the driver: `FilteredSlotConfigSpace(classifying:extendedSpace:storage:)`
+reads the function's header and capability lists and opens the command
+register's enable bits, the cache line size, vendor-specific capability
+bodies and PCI Express Device Control and Device Control 2, each at its exact
+offset and width. BARs, bridge registers, power management, MSI and MSI-X,
+function-level reset, ACS, ATS, PRI and PASID stay read-only. Return that
+space from `DeviceCallMachine.configSpace(of:)` over
+`PciConfigClassifier.registerCapacity` pinned records; it is nil for a
+function whose capability lists cannot be parsed, which then has no
+configuration access.
+
 `SlotDomainCall` implements `DeviceSlot.iommuDomain(slot)`. Its first result
 word is a new Manage-only handle in the calling process, not a hardware domain
 ID or an address. Record the domain binding after isolation succeeds; the
