@@ -17,13 +17,13 @@ public struct RawByteWindow: ByteBuffer {
   public mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
 }
 
-private struct RawBytesView: ByteSource {
+struct RawBytesView: ByteSource {
   let bytes: UnsafeRawBufferPointer
   func byteCount() -> UInt64 { UInt64(bytes.count) }
   func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
 }
 
-private struct LabelBytes: ByteSource {
+struct LabelBytes: ByteSource {
   let text: StaticString
   func byteCount() -> UInt64 { UInt64(text.utf8CodeUnitCount) }
   func byteAt(_ offset: UInt64) -> UInt8 { text.utf8Start[Int(offset)] }

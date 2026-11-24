@@ -136,6 +136,33 @@ public struct MeasurementLog {
     self.used = used
     self.stopped = stopped
   }
+
+  /// Ends the log: a measurement was taken, or may have been, that the log
+  /// cannot record. Nothing can be recorded behind it.
+  public mutating func stop() { stopped = true }
+}
+
+/// Record one SHA-256 event of a measurement no TPM holds: on a DICE
+/// platform the secure element has already taken the measurement into its
+/// compound device identifier, and the log is what tells the kernel and a
+/// verifier which measurements those were. The log keeps the TCG format and
+/// the register numbers a TPM platform uses, so one reader serves both.
+/// A stopped log cannot be continued.
+public func recordMeasurement<H: ByteSource, E: ByteSource, B: ByteBuffer>(
+  state: inout MeasurementLog, log: inout B, pcr: UInt32, digest: H, event: E
+) -> Bool {
+  if state.stopped { return false }
+  guard let digest = MeasurementDigest(digest) else {
+    state.stopped = true
+    return false
+  }
+  let end = stagePcrEvent(pcr, digest: digest, event: event, log: &log, pos: state.used)
+  if end == 0 {
+    state.stopped = true
+    return false
+  }
+  state.used = end
+  return true
 }
 
 /// Stage and extend one SHA-256 event. The caller serializes TPM access and
