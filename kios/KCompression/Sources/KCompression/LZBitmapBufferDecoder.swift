@@ -229,23 +229,27 @@ enum LZBitmapBufferDecoder {
         /// literal mask (nibble area), taking escape masks 8 rows at a time.
         func resolveRows(_ block: UnsafePointer<UInt8>, escapesAt: Int, slotsAt: Int, rows: Int) -> Bool {
             var escape = escapesAt
-            for group in stride(from: 0, to: rows, by: 8) {
-                guard escape <= slotsAt else { return false }
-                var taken = 0
-                for row in group..<group + 8 {
-                    let mode = Int(scratch[LZBitmapBufferDecoder.modeArea + row])
-                    var mask: UInt8 = mode < 16 ? slotMasks[mode] : 0
-                    let size: UInt8 = mode < 16 ? distanceSizes[mode] : 0
-                    if mode < 3 {
-                        mask = block[escape + taken]
-                        taken += 1
+            let modes = scratch + LZBitmapBufferDecoder.modeArea
+            let masks = scratch + LZBitmapBufferDecoder.nibbleArea
+            return slotMasks.withUnsafeBufferPointer { slotMasks in
+                distanceSizes.withUnsafeBufferPointer { distanceSizes in
+                    for group in stride(from: 0, to: rows, by: 8) {
+                        guard escape <= slotsAt else { return false }
+                        // A group takes at most 8 escape bytes, so reading one for every row,
+                        // used or not, stays inside the slot table's 17 bytes.
+                        for row in group..<group + 8 {
+                            // The mode area only ever holds nibbles and the distance sizes an
+                            // earlier block left there, all below 16.
+                            let mode = Int(modes[row] & 0xF)
+                            let escaped = mode < 3
+                            masks[row] = escaped ? block[escape] : slotMasks[mode]
+                            modes[row] = distanceSizes[mode]
+                            escape += escaped ? 1 : 0
+                        }
                     }
-                    scratch[LZBitmapBufferDecoder.modeArea + row] = size
-                    scratch[LZBitmapBufferDecoder.nibbleArea + row] = mask
+                    return true
                 }
-                escape += taken
             }
-            return true
         }
 
         /// Produces the rows' bytes: the fast path while it applies, then the
@@ -259,33 +263,30 @@ enum LZBitmapBufferDecoder {
             var literal = 15, distanceCursor = distancesAt, distance = 8, row = 0, position = start
 
             if position + 64 <= target, slotsAt >= 63 {
-                repeat {
-                    for _ in 0..<8 {
-                        let size = Int(sizes[row])
-                        if size != 0 {
-                            distance = size == 1 ? Int(block[distanceCursor]) : Int(block[distanceCursor]) | Int(block[distanceCursor + 1]) << 8
+                // Every load below stays inside the block: a group of 8 rows takes at most 16
+                // distance bytes and 64 literal bytes, both cursors are at most `slotsAt` less
+                // that much when a group starts, and the slot table adds 17 bytes after it.
+                LZBitmapLiteralExpansion.steps.withUnsafeBufferPointer { steps in
+                    guard let steps = steps.baseAddress else { return }
+                    repeat {
+                        for _ in 0..<8 {
+                            let size = Int(sizes[row])
+                            let read = Int(UInt16(littleEndian: UnsafeRawPointer(block + distanceCursor).loadUnaligned(as: UInt16.self)))
+                            if size != 0 { distance = size == 1 ? read & 0xFF : read }
                             distanceCursor += size
+                            let mask = Int(masks[row])
+                            let back = position >= distance ? position - distance : 0
+                            let copied = UInt64(littleEndian: UnsafeRawPointer(destination + back).loadUnaligned(as: UInt64.self))
+                            let literals = UInt64(littleEndian: UnsafeRawPointer(block + literal).loadUnaligned(as: UInt64.self))
+                            let bytes = LZBitmapLiteralExpansion.merge(
+                                literals, into: copied, steps: steps + mask * LZBitmapLiteralExpansion.wordsPerMask)
+                            literal += mask.nonzeroBitCount
+                            UnsafeMutableRawPointer(destination + position).storeBytes(of: bytes.littleEndian, as: UInt64.self)
+                            position += 8
+                            row += 1
                         }
-                        let mask = masks[row]
-                        let back = position >= distance ? position - distance : 0
-                        var bytes = UInt64(littleEndian: UnsafeRawPointer(destination + back).loadUnaligned(as: UInt64.self))
-                        if mask == 0xFF {
-                            bytes = UInt64(littleEndian: UnsafeRawPointer(block + literal).loadUnaligned(as: UInt64.self))
-                            literal += 8
-                        } else if mask != 0 {
-                            var pending = mask
-                            repeat {
-                                let shift = UInt64(8 * pending.trailingZeroBitCount)
-                                bytes = bytes & ~(0xFF << shift) | UInt64(block[literal]) << shift
-                                literal += 1
-                                pending &= pending &- 1
-                            } while pending != 0
-                        }
-                        UnsafeMutableRawPointer(destination + position).storeBytes(of: bytes.littleEndian, as: UInt64.self)
-                        position += 8
-                        row += 1
-                    }
-                } while position + 64 <= target && distanceCursor <= slotsAt && literal + 48 <= slotsAt
+                    } while position + 64 <= target && distanceCursor <= slotsAt && literal + 48 <= slotsAt
+                }
             }
 
             while position < target {
