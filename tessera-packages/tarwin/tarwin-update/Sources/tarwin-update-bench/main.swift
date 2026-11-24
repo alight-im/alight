@@ -182,6 +182,25 @@ for sectors in [256, 16_384] {
       return delta.sectorCount
     }
   }
+  // A whole image that replaces what a slot holds (29.1, UP-043): the volume
+  // is formatted, two anchor writes, and the image appended, so the cost for
+  // each sector is that of an install onto an empty volume whatever the
+  // volume held.
+  let held = disk.bytes
+  measure("whole image replacing a volume of \(2 * sectors) sectors", units: sectors, unit: "sector") {
+    disk.bytes = held
+    var volumes = TrfsSlotVolumes(a: disk, b: disk, scratch: page)!
+    return stream.withUnsafeBytes { raw -> UInt64 in
+      let delta = SystemDelta(raw)!
+      precondition(volumes.publishedRoot(of: .b) == followingHead)
+      precondition(volumes.begin(slot: .b, extent: delta.extent) == .unavailable)
+      precondition(volumes.format(slot: .b))
+      precondition(volumes.begin(slot: .b, extent: delta.extent) == .append)
+      precondition(delta.forEachSector { volumes.write(sector: $0, $1) })
+      precondition(volumes.seal() == head && volumes.publish())
+      return delta.sectorCount
+    }
+  }
   measure("volume state with \(sectors) sectors", units: 20_000, unit: "lookup") {
     var found: UInt64 = 0
     for _ in 0..<20_000 { found &+= systemVolumeState(disk, scratch: page)!.tail }
@@ -395,12 +414,20 @@ struct BenchTransport: TrainTransport {
   let bootSetSize: Int
   let bootSetSignature: [UInt8]
 
+  /// Whether the publisher has no delta: only the whole image is there.
+  var wholeOnly = false
+  var whole = true
+
+  mutating func ask(for edition: TrainEdition) { whole = edition == .wholeImage }
+
   mutating func read(
     _ artifact: TrainArtifact, at offset: UInt64, into buffer: UnsafeMutableRawBufferPointer
   ) -> Int? {
     let source: UnsafeRawBufferPointer
     switch artifact {
-    case .manifest: return copy(manifest, offset, buffer)
+    case .manifest:
+      if wholeOnly && !whole { return 0 }
+      return copy(manifest, offset, buffer)
     case .signature: return copy(signature, offset, buffer)
     case .bootSetSignature: return copy(bootSetSignature, offset, buffer)
     case .bootSet: source = UnsafeRawBufferPointer(rebasing: payload[0..<bootSetSize])
@@ -556,8 +583,26 @@ for megabytes in [8, 256] {
     var download = TrainDownload(staging: staging)!
     let step = download.advance(
       transport: &transport, authority: BenchDownloadAuthority(), running: running,
-      chunk: 65536)
+      holding: nil, chunk: 65536)
     precondition(step == .complete)
+    return UInt64(download.staged(.delta).count)
+  }
+  // A slot that holds a snapshot the publisher has no delta from (UP-043):
+  // the download asks for that delta, finds no manifest and takes the whole
+  // image, one empty read more than the download above at either size.
+  measure(
+    "train download \(megabytes) MiB, whole image after no delta from the held root",
+    units: megabytes, unit: "MiB"
+  ) {
+    var transport = BenchTransport(
+      manifest: encoded, signature: [UInt8](repeating: 1, count: 64), payload: whole,
+      bootSetSize: half, bootSetSignature: detached)
+    transport.wholeOnly = true
+    var download = TrainDownload(staging: staging)!
+    let step = download.advance(
+      transport: &transport, authority: BenchDownloadAuthority(), running: running,
+      holding: any, chunk: 65536)
+    precondition(step == .complete && download.edition == .wholeImage)
     return UInt64(download.staged(.delta).count)
   }
   // The same train published by an HTTP server (UP-040): one range request
@@ -578,7 +623,7 @@ for megabytes in [8, 256] {
         var download = TrainDownload(staging: staging)!
         let step = download.advance(
           transport: &source, authority: BenchDownloadAuthority(), running: running,
-          chunk: 65536)
+          holding: nil, chunk: 65536)
         precondition(step == .complete && server.opens == 1)
         return UInt64(download.staged(.delta).count)
       }

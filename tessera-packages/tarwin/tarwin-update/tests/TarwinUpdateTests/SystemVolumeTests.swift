@@ -176,7 +176,6 @@ let targetContent = ImageContent(initProgram: initOfTarget, kept: [1, 2, 3], old
     let whole = packDelta(base: blank, target: RamDisk(fixture.targetImage))!
     fixture.redelta(whole, base: .zero)
     let world = InstallWorld(fixture)
-    #expect(world.install(fixture) == .refused(.baseSnapshotMissing))
     world.diskB = RamDisk(blank.live)
     #expect(world.install(fixture) == .installed(slot: .b, path: .softReboot))
     #expect(withSystemMount(world.diskB, root: fixture.targetRoot, content) == targetContent)
