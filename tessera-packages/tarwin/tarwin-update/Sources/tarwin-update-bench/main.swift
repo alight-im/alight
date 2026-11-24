@@ -13,6 +13,8 @@ import TarwinDeviceKit
 import TarwinUpdateDevices
 import TarwinUpdateDrivers
 import TarwinUpdateHosted
+import TarwinTaskCore
+import TarwinUpdateProcesses
 
 // Benchmarks for the update path. Each measurement prints the cost per unit
 // at two sizes, so growth with data shows directly: per-byte and
@@ -1088,4 +1090,65 @@ for count in [256, 65536] {
     precondition(inventory.admission(of: train) == .allow)
     return UInt64(inventory.requiredDriverCount)
   }
+}
+
+// §29.3 step 3's stop of every process (UP-044): one mark on the root job.
+// The cost of a stop must not depend on how many jobs and threads there
+// are beyond the job index's depth. A resume, which only a soft reboot that
+// failed after the stop makes, visits each job once; its figure includes
+// stopping each job's thread at its return to user space, a lookup by
+// thread each, so it too rises only with the indexes' depth.
+for count in [1_000, 200_000] {
+  let jobSlots = UnsafeMutableBufferPointer<JobSlot>.allocate(capacity: count + 1)
+  let threadSlots = UnsafeMutableBufferPointer<JobFreezeSlot>.allocate(capacity: count)
+  jobSlots.initialize(repeating: JobSlot())
+  threadSlots.initialize(repeating: JobFreezeSlot())
+  let jobs = UnsafeMutablePointer<JobTable>.allocate(capacity: 1)
+  let threads = UnsafeMutablePointer<JobFreezeController>.allocate(capacity: 1)
+  jobs.initialize(to: JobTable(storage: jobSlots))
+  threads.initialize(to: JobFreezeController(storage: threadSlots))
+  let policy = JobPolicy(
+    memoryLimit: 1 << 40, jetsamBand: 3, qosCeiling: 5, cpuLimitPpb: 1_000_000_000,
+    cpuWindowNS: 1_000, ioCeiling: 5, maximumProcesses: 1 << 20, maximumThreadsPerProcess: 64,
+    maximumHandlesPerProcess: 64, entitlementCeiling: .max, killOnClose: false,
+    realtimeLimitPpb: .max)!
+  precondition(jobs.pointee.createRoot(id: 1, policy: policy))
+  for index in 0..<count {
+    // A tree sixteen jobs wide at each level, one thread in each job.
+    let job = UInt64(index + 2)
+    precondition(jobs.pointee.createJob(parent: UInt64(index / 16 + 1), id: job, policy: policy))
+    precondition(threads.pointee.addThread(job << 8, to: job, in: jobs.pointee))
+  }
+  let stops = 100_000
+  measure("processes stopped for soft reboot, \(count) jobs", units: stops, unit: "stop") {
+    var stopped: UInt64 = 0
+    for _ in 0..<stops {
+      var stop = SoftRebootJobStop(jobs: jobs, threads: threads, root: 1)!
+      stop.stopProcesses()
+      stopped += stop.stopped ? 1 : 0
+      jobs.pointee.thaw(1)
+    }
+    precondition(stopped == UInt64(stops))
+    return stopped
+  }
+  measure("processes resumed after a failed soft reboot, \(count) jobs", units: count, unit: "job") {
+    var stop = SoftRebootJobStop(jobs: jobs, threads: threads, root: 1)!
+    stop.stopProcesses()
+    for index in 0..<count {
+      let thread = UInt64(index + 2) << 8
+      precondition(threads.pointee.enterKernel(thread, in: jobs.pointee))
+      precondition(threads.pointee.returnToUser(thread, in: jobs.pointee) == .stoppedByFreeze)
+    }
+    guard case .running(let released) = stop.resumeProcesses(releaseStop: { _ in true }) else {
+      preconditionFailure()
+    }
+    precondition(released == count)
+    return UInt64(released)
+  }
+  threads.deinitialize(count: 1)
+  jobs.deinitialize(count: 1)
+  threads.deallocate()
+  jobs.deallocate()
+  jobSlots.deallocate()
+  threadSlots.deallocate()
 }

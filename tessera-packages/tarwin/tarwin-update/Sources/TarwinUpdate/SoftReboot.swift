@@ -91,6 +91,15 @@ public protocol SoftRebootDevices: ~Copyable {
   mutating func quiesceDevices() -> Bool
 }
 
+/// The kernel's processes as soft reboot stops them (step 3).
+/// `TarwinUpdateProcesses` has the implementation over the kernel's job
+/// tree (UP-044).
+public protocol SoftRebootProcesses: ~Copyable {
+  /// Stop every process: no thread runs user code after the CPUs are
+  /// parked, and none starts.
+  mutating func stopProcesses()
+}
+
 public enum SoftRebootAbort: Equatable, Sendable {
   /// The train must reboot through firmware, or soft reboot is not available.
   case notEligible
