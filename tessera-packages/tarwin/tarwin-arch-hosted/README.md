@@ -335,6 +335,19 @@ the code it would run on hardware in its host tests:
   or an identifier reused without a flush reaches the old page;
   `staleTranslationCount` is what a test asserts on before a page is
   reused. `HostedAddressSpace` remains the space that invalidates itself.
+- Access and dirty marks (sections 13.6 to 13.8 and 13.10): a walk that
+  a CPU caches marks the entry accessed, and a store marks it dirty; a
+  store through a translation cached before the page was dirty walks
+  again. A cached translation is used without a look at the tables, so
+  marks the kernel takes back (`collectMarks` with `clear`, into a bitmap;
+  `clearMarksLarge`) are not set again by a CPU that still caches the
+  page: clearing without invalidating loses later accesses and stores.
+  `marks(at:)`, `accessedPageCount` and `dirtyPageCount` read them, a
+  large page has one set that a split hands to its pieces and a merge
+  gathers, and a device that shares the address space marks as a CPU
+  does. A unit made with `hardwareMarks: false` marks nothing: an access
+  that needs a mark the entry lacks is refused (`markFaultCount`) until
+  the kernel has set it (`setMarks`, `setMarksLarge`).
 - Large pages (section 13.2): a unit made with `largePageOrders` has them
   (`largePageOrders(forPageBytes:)` gives the section's sizes). A table
   holds one as a single entry (`mapLarge`, `unmapLarge`, `protectLarge`),

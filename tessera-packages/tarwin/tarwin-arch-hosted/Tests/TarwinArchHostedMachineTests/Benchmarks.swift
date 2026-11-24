@@ -662,6 +662,58 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("address-space switch", small: small.2, large: large.2)
   }
 
+  func testPageMarksDoNotGrowWithTablesOrMachineSize() throws {
+    func measure(cpus: Int, pages: Int) throws -> (Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      let unit = try XCTUnwrap(HostedTranslationUnit(machine: machine, broadcast: false))
+      let pageBytes = unit.pageBytes
+      let memory = UnsafeMutableRawPointer.allocate(byteCount: pageBytes, alignment: pageBytes)
+      defer { memory.deallocate() }
+      let table = unit.makeTable()
+      let base: UInt64 = 0x1_0000_0000
+      // Every user page onto the same host page, all of them marked: the
+      // tables and the marks in them are what grows.
+      for page in 0..<pages {
+        XCTAssertTrue(
+          table.map(base + UInt64(page * pageBytes), host: memory, pageCount: 1, access: [.read, .write]))
+      }
+      XCTAssertTrue(table.setMarks([.accessed, .dirty], address: base, pageCount: pages))
+      let top = base + UInt64((pages - 1) * pageBytes)
+      return machine.run(cpu: cpus - 1) {
+        var word: UInt64 = 0
+        var bitmap: UInt64 = 0
+        XCTAssertTrue(unit.install(table, identifier: 1))
+        // A store that has to mark the page: clear, invalidate, store.
+        let marking = nanosPerOperation(100_000) {
+          _ = withUnsafeMutablePointer(to: &bitmap) {
+            table.collectMarks(
+              [.accessed, .dirty], address: top, pageCount: 1, clear: true,
+              into: UnsafeMutableBufferPointer(start: $0, count: 1))
+          }
+          _ = unit.invalidateLocal(identifier: 1, address: top, pageCount: 1)
+          _ = withUnsafeBytes(of: &word) { unit.copyOut($0, to: top) }
+        }
+        let reading = nanosPerOperation(200_000) { _ = table.marks(at: top) }
+        // One page of a scan: sixty-four pages read and cleared, then
+        // marked again by the kernel.
+        let scanning = nanosPerOperation(20_000) {
+          _ = withUnsafeMutablePointer(to: &bitmap) {
+            table.collectMarks(
+              .accessed, address: base, pageCount: min(pages, 64), clear: true,
+              into: UnsafeMutableBufferPointer(start: $0, count: 1))
+          }
+          _ = table.setMarks(.accessed, address: base, pageCount: min(pages, 64))
+        } / Double(min(pages, 64))
+        return (marking, reading, scanning)
+      }!
+    }
+    let small = try measure(cpus: 1, pages: 64)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount, pages: 200_000)
+    assertFlat("store that marks a page", small: small.0, large: large.0)
+    assertFlat("read a page's marks", small: small.1, large: large.1)
+    assertFlat("scan and clear marks, per page", small: small.2, large: large.2)
+  }
+
   func testLargePagesDoNotGrowWithTablesOrMachineSize() throws {
     let order = 4
     func measure(cpus: Int, pages: Int, largePages: Int) throws -> (Double, Double, Double, Double) {
