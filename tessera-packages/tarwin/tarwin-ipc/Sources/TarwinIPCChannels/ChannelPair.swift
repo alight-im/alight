@@ -25,6 +25,16 @@ public struct ChannelPair: ~Copyable {
     refresh { _ in }
   }
 
+  /// Name the buffer account (`ChannelBufferAccounts.open`) of the process
+  /// on whose behalf the pair is about to be used, or zero for the kernel:
+  /// the messages copied into the pair's queues until the next call are
+  /// charged to it (Tarwin §13.13, §14.5). The owner calls this each time it
+  /// takes the pair's lock.
+  public mutating func setWriter(_ account: UInt64) {
+    toA.writer = account
+    toB.writer = account
+  }
+
   public func peek(at end: ChannelEnd) -> ChannelSize? {
     end == .a ? toA.nextSize : toB.nextSize
   }

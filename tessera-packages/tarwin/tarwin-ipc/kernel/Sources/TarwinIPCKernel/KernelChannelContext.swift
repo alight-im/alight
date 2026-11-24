@@ -53,6 +53,11 @@ public struct KernelChannelContext<M: CallMachine, Transfers: ChannelPageTransfe
   /// the closes its outstanding calls wait for. Nil in a kernel without
   /// asynchronous calls.
   public var routing: KernelCallRouting? = nil
+  /// The calling process's buffer account (`ChannelBufferAccounts.open` of
+  /// `channels.accounts`): the bytes its writes leave in a channel's kernel
+  /// buffer are charged to it while they are queued (Tarwin §13.13). Zero
+  /// charges nobody.
+  public var buffers: UInt64 = 0
 
   /// `channels` is pinned kernel storage that outlives the call, built over
   /// the object space `calls` uses.
@@ -190,6 +195,7 @@ extension KernelChannelContext: ChannelNamespace {
     let objects = unsafe calls.space
     let machine = calls.machine
     let routing = self.routing
+    let buffers = self.buffers
     var transfers = self.transfers
     var kept: KernelRetirement<M>? = nil
     let result = calls.withWriter { table, lifecycle -> CallResult in
@@ -204,7 +210,7 @@ extension KernelChannelContext: ChannelNamespace {
         // The table's own reference stays under its lock.
         unsafe grant.drop { unsafe lifecycle.retire($0) }
       }
-      return unsafe channels.pointee.withPair(header) { pair in
+      return unsafe channels.pointee.withPair(header, writer: buffers) { pair in
         let result = unsafe body(
           &pair, &table, { unsafe publishChannelSignals(objects, machine, $0) })
         if let routing {

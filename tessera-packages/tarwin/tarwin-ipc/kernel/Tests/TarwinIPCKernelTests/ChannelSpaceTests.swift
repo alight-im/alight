@@ -30,13 +30,14 @@ struct Kernel {
 
   init(
     _ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>, thread: Int = 0,
-    routing: KernelCallRouting? = nil
+    routing: KernelCallRouting? = nil, buffers: UInt64 = 0
   ) {
     self.host = host
     channels = Channels(
       calls: host.context(process, thread: thread, objectWait: true),
       channels: UnsafePointer(host.channels), transfers: ChannelWriteNoPageTransfers())
     channels.routing = routing
+    channels.buffers = buffers
     handles = HandleCalls(context: channels)
     create = ChannelCreateCalls(context: channels)
     write = ChannelWriteCalls(
