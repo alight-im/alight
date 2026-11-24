@@ -1363,8 +1363,7 @@ public final class NetPump {
 
   private func flow(of path: TcpPath) -> UInt64 {
     flowKey(
-      family: path.local.count == 4 ? .v4 : .v6, source: path.local,
-      destination: path.remote, sourcePort: path.localPort,
+      source: path.localAddress, destination: path.remoteAddress, sourcePort: path.localPort,
       destinationPort: path.remotePort, transportProtocol: 6)
   }
 
