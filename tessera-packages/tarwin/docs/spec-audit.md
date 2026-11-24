@@ -1066,14 +1066,34 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   Not run: a signed boot set through the rv64 application to a kernel,
   which needs RISC-V UEFI firmware with Secure Boot and a TPM, and a CPU
   model at RVA23S64.
-  Gap: UFS boot storage is not read on UEFI.
+  UFS boot storage on UEFI (BO-073): when the image did not come from an
+  NVMe namespace, `firmwareBootStorage`
+  (`tarboot/Sources/Tarboot/FirmwareStorage.swift`) asks the UFS host
+  controller on the image's device path (EFI_UFS_DEVICE_CONFIG_PROTOCOL)
+  for the Device descriptor's version and the Geometry descriptor's raw
+  capacity; tests `ufsVersionComesFromTheDeviceDescriptor`,
+  `aUFSDescriptorOfAnotherKindOrCutShortIsNotRead`,
+  `ufsCapacityIsTheWholeDeviceInHalfKilobyteUnits`,
+  `onlyAnOrdinaryUFSLogicalUnitNodeNamesAUnit`,
+  `ufsStorageMeetsTheHardwareRowOnlyFromVersionFourAndFullSize` (host).
+  Gap: the firmware calls of that path have not run: neither EDK II
+  build QEMU ships binds QEMU's `ufs` device, and there is no reference
+  device.
 - §6.3: configuration parser `tarboot/Sources/Tarboot/BootConfiguration.swift`;
   member inventory (`tessera.init`, `devicekit.manager`, system image root
   hash) `tarboot/Sources/Tarboot/BootSetInventory.swift:165`.
 - §6.4: PCR 8 and 9 `tarboot/Sources/Tarboot/ProtectedBootAdmission.swift:112`;
   PCR 10 `tarwin-boot/Sources/TarwinBoot/ProcessMeasurement.swift:34`; PCR 11
   and 12 indices `tarwin-boot/Sources/TarwinBoot/RootMeasurement.swift:4`;
-  DICE `tarwin-boot/Sources/TarwinBoot/Dice.swift:25`.
+  DICE `tarwin-boot/Sources/TarwinBoot/Dice.swift:25`. On a machine, the
+  boot-test kernel both QEMU boot runs enter (`tarboot/soc/qemu/kernel/Main.swift`)
+  checks with `eventLogRecordsBootSet`
+  (`tarwin-boot/Sources/TarwinBoot/FirmwarePCRReplay.swift`) that the event
+  log it was handed records the SHA-256 of the boot set in memory on PCR 8
+  and the configuration on PCR 9, each once (decision BO-074); host test
+  `aLogRecordsTheBootSetOnlyWithItsDigestOnceAndInOrder`.
+  Gap: no run reads PCR 8 and 9 back from the TPM after the boot and
+  compares them with the log's replay.
 - §6.5: tries and success flag `tarwin-boot/Sources/TarwinBoot/Slots.swift:4`,
   `BootSuccess.swift:16`; rollback counters
   `tarboot/Sources/Tarboot/SoCKernelBootPreparation.swift:77`; a refused set

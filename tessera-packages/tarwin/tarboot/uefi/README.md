@@ -69,8 +69,10 @@ The TPM's anti-rollback counter on a UEFI machine is written by its own
 index and write-locked by tarboot on every boot, because firmware closes the
 platform hierarchy before it starts tarboot (decision BO-067).
 
-Decisions BO-057 (the application, its trust material, CPU probing) and
-BO-058 (boot storage facts and the time signatures are checked at).
+Decisions BO-057 (the application, its trust material, CPU probing),
+BO-058 (boot storage facts and the time signatures are checked at) and
+BO-073 (UFS boot storage: the host controller reads the device's Device and
+Geometry descriptors).
 
 A refusal before ExitBootServices prints its section 35 code and one line
 naming the reason, then returns an error status so firmware moves to its
