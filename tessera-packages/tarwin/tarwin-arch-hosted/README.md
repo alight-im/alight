@@ -195,6 +195,10 @@ the code it would run on hardware in its host tests:
 - `HostedAddressSpace` and `HostedUserCopy`: user pages over host memory,
   checked access that fails instead of faulting, per-CPU translation
   caches tagged by space, invalidation by inter-processor interrupt.
+  `loadUserBytes` and `storeUserBytes` are the boundary's bulk copies
+  (section 10.3), one pass a page at a time; a refused bulk store has
+  written the pages before the one it stopped at, as a hardware copy
+  routine has, and `copyOut` is the store that writes nothing then.
 - Exceptions (section 18.4): `takeException` with a `HostedTrapFrame` and a
   cause saves the interrupted mask, masks, runs the kernel's handler with
   the disposition (system call, user fault, machine check, kernel panic)
