@@ -74,6 +74,8 @@ public struct LargePageTranslationTracker: ~Copyable {
   }
 
   public borrowing func liveCount() -> Int { live }
+  /// Whether one more translation can be recorded.
+  public var hasRoom: Bool { freeHead >= 0 }
 
   private func slotEnd(_ slot: Int) -> UInt64 { slots[slot].base + slots[slot].size }
 
@@ -304,6 +306,34 @@ public struct LargePageTranslationTracker: ~Copyable {
       visit(payload.base, payload.size, payload.kind)
     }
     return split
+  }
+
+  /// The lowest large translation that intersects [base, base+length), for
+  /// an owner that walks the ones a range edit touched. One path down the
+  /// tree.
+  public mutating func firstIntersecting(
+    base: UInt64, length: UInt64
+  ) -> (base: UInt64, size: UInt64, kind: LargePageKind)? {
+    var probes = 0
+    defer { lastLookupProbes = probes }
+    guard length != 0, validExtent(base, length: length) else { return nil }
+    if let slot = floorNode(base, probes: &probes), base < slotEnd(slot) {
+      return (slots[slot].base, slots[slot].size, slots[slot].kind)
+    }
+    // No translation holds `base`: the next one starts above it.
+    var cursor = treeRoot
+    var result = -1
+    while cursor >= 0 {
+      probes += 1
+      if slots[cursor].base > base {
+        result = cursor
+        cursor = slots[cursor].treeLeft
+      } else {
+        cursor = slots[cursor].treeRight
+      }
+    }
+    guard result >= 0, slots[result].base - base < length else { return nil }
+    return (slots[result].base, slots[result].size, slots[result].kind)
   }
 
   /// Classify one address as large-translated or base-translated. The lookup

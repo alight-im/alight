@@ -3775,6 +3775,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   Gap: no trap handler calls any of the three, and then
   `handlePageFault` or the stack diagnosis in a running kernel: the linked
   kernel has no user address space and its exception dispatch halts.
+- The step after the fault entry exists since this request (MM-208 to
+  MM-211): `UserTranslations`
+  (`tarwin-mm/Sources/TarwinMM/UserTranslations.swift`) owns an address
+  space's `UserPageTable` and its record of large translations. `settle`
+  takes a `PageFaultOutcome`, publishes the resolved page with the frame
+  `MemoryObjectSpace.translationFrame` names, merges the extent a proof
+  covers, and answers what the trap does next; `remove`, `revokeWrite` and
+  `revoke(_:of:pageRange:…)` take translations away by address range or by
+  object pages, the last through every mapping and every shared slice of
+  the frames (`forEachFrameSharer`, `UserAddressSpace.forEachMapping(of:…)`).
+  `reclaimStep` asks a `PageTranslationRevoke` before it compresses a page
+  or discards a volatile object, and passes over what is refused. Hosted
+  tests `tests/TarwinMMTests/UserTranslationsTests.swift`, over a plain
+  format and dictionary-backed tables. Gap: no composition constructs a
+  `UserTranslations` over an architecture's format and table memory, so
+  the system calls' `revokeCallerTranslations` and
+  `revokeWritableTranslations` and the pressure thread's reclaim step still
+  reach no table, and nothing has run on a machine with translation on.
 - Re-read at 2443, clause by clause. Present in `tarwin-mm/Sources/TarwinMM`:
   §13.1 widths including LPA2, LA57 and Sv57 `AddressSpace.swift:16`, `:37`;
   §13.2 every size in the table as `LargePageKind` `AddressSpace.swift:1518`,
