@@ -76,7 +76,7 @@ func establishPanicPath(
   storage: BootStorage, placed: BootProcessorStorage, entryStorage: UInt64, entryBytes: Int,
   processors: Int
 ) -> Bool {
-  guard MemoryLayout<BootRecord>.size <= previousPanicCodeOffset else { return false }
+  guard MemoryLayout<BootRecord>.size <= previousPanicTailsOffset else { return false }
   let info = record.pointee.info
   var state = PanicComposition()
   state.counterFrequency = archCounterFrequency(info: info, layout: layout)
@@ -119,6 +119,7 @@ func establishPanicPath(
       published.storeBytes(of: previous.codeByte(index), toByteOffset: Int(index), as: UInt8.self)
       index += 1
     }
+    publishPreviousPanicTails(record, region: region, bytes: state.recordBytes)
   }
 
   let aligned = (entryStorage + 63) & ~63
@@ -261,6 +262,8 @@ public func panicPlatformForceStop(_ cpu: UInt32) {}
 
 private struct CapturedProcessors: PanicSnapshots {
   let state: UnsafeMutablePointer<PanicComposition>
+  /// The kernel log and trace rings as they stand (Observation.swift).
+  let tails: ObservationTails
 
   var cpuCount: UInt32 { withPanicState { _, area in area.cpuCount } ?? 0 }
   func registerByteCount(cpu: UInt32) -> UInt32 {
@@ -275,12 +278,14 @@ private struct CapturedProcessors: PanicSnapshots {
   func frame(cpu: UInt32, index: UInt16) -> UInt64 {
     withPanicState { _, area in area.frame(cpu: cpu, index: UInt32(index)) } ?? 0
   }
-  var logBytes: UInt64 { UInt64(state.pointee.causeBytes) }
-  var traceBytes: UInt64 { 0 }
+  // A panic before the rings exist has the published cause as its log tail.
+  var logBytes: UInt64 { tails.live ? tails.logBytes : UInt64(state.pointee.causeBytes) }
+  var traceBytes: UInt64 { tails.traceBytes }
   func logByte(_ offset: UInt64) -> UInt8 {
-    withUnsafeBytes(of: &state.pointee.cause) { $0[Int(offset)] }
+    guard !tails.live else { return tails.logByte(offset) }
+    return withUnsafeBytes(of: &state.pointee.cause) { $0[Int(offset)] }
   }
-  func traceByte(_ offset: UInt64) -> UInt8 { 0 }
+  func traceByte(_ offset: UInt64) -> UInt8 { tails.traceByte(offset) }
 }
 
 /// Write the panic record (§28.4): 0 when no region took it, 1 when the
@@ -299,9 +304,16 @@ public func panicPlatformWriteRecord(_ cause: UnsafePointer<UInt8>, _ count: Int
   guard let diagnostic = parseTarwinDiagnosticCode(length: 12, byte: { code[Int($0)] }) else {
     return 0
   }
+  // The panic is the kernel log's last entry (§35): the diagnostic, with
+  // the program counter and the address the cause names.
+  if let report = TarwinDiagnosticReport(
+    diagnostic, subject: decoded.cause.pc, detail: decoded.cause.address)
+  {
+    kernelLog(report)
+  }
   let capacity = state.pointee.recordBytes
   let result = capturePanic(
-    diagnostic, CapturedProcessors(state: state), capacity: capacity,
+    diagnostic, CapturedProcessors(state: state, tails: ObservationTails()), capacity: capacity,
     put: { offset, value in if offset < capacity { region[Int(offset)] = value } },
     persist: {}, mirrorCommitted: { _ in false })
   switch result {

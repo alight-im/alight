@@ -1,7 +1,7 @@
 #!/bin/sh
 # Boot a composed kernel image under QEMU and report the stage it reached.
 #
-#   boot-check.sh <aarch64|x64|rv64> <directory holding tarwin-kernel-<arch>.img/.elf> [seed|-] [panic|preempt]
+#   boot-check.sh <aarch64|x64|rv64> <directory holding tarwin-kernel-<arch>.img/.elf> [seed|-] [panic|preempt|observe]
 #
 # The image is staged by tarwin-image-stage exactly as tarboot hands a kernel
 # over (Tarwin §6.6, §7.6): relocated for a drawn virtual base, placed at a
@@ -32,6 +32,17 @@
 # processor from each thread and the run queue gave it to the other,
 # repeatedly (Tarwin §12.9, §17).
 #
+# With `observe` the image is the observation-probe variant (build-kernel.sh
+# with TARWIN_KERNEL_OBSERVE_PROBE=1), staged with a panic-record extent. Its
+# first boot turns on the context-switch and interrupt trace classes, runs
+# the preemption probe and then faults in kernel mode. The check passes when
+# the boot after the reset finished the probe again and published what it
+# read in the previous record's tails (Tarwin §28.1, §28.2, §28.4): log
+# entries, the newest of them the diagnostic the record names as its cause,
+# and context-switch and interrupt trace records. The tails were written
+# from the live rings by the panicking kernel, preserved across the warm
+# reset and parsed back.
+#
 # qemu-system-<arch>, llvm-nm and swift are found on PATH; TARWIN_IMAGE_STAGE
 # names a built tarwin-image-stage. The emulated processor has to implement
 # what the architecture packages require: QEMU 10.1 or later (rv64 shadow
@@ -40,7 +51,7 @@
 # BOOT_X64_CPU names the accelerator and processor to use instead
 # (for example "-accel kvm -cpu host").
 set -eu
-[ $# -ge 2 ] || { echo "usage: boot-check.sh <aarch64|x64|rv64> <directory> [seed|-] [panic|preempt]" >&2; exit 2; }
+[ $# -ge 2 ] || { echo "usage: boot-check.sh <aarch64|x64|rv64> <directory> [seed|-] [panic|preempt|observe]" >&2; exit 2; }
 arch=$1; out=$2; seed=${3:-}; mode=${4:-boot}
 [ "$seed" = - ] && seed=
 variant=; reboot=-no-reboot
@@ -48,6 +59,7 @@ case $mode in
     boot) ;;
     panic) variant=-probe; reboot= ;;
     preempt) variant=-preempt ;;
+    observe) variant=-observe; reboot= ;;
     *) echo "boot-check: unknown mode $mode" >&2; exit 2 ;;
 esac
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -89,7 +101,7 @@ if [ "$arch" != x64 ]; then
     [ -s "$tree" ] || { echo "boot-check: $qemu did not write its device tree" >&2; exit 1; }
     extra="$extra --device-tree $tree"
 fi
-if [ "$mode" = panic ]; then
+if [ "$mode" = panic ] || [ "$mode" = observe ]; then
     extra="$extra --panic-record 0x100000"
     # QEMU's virt machine has a SiFive test finisher there; the staging code
     # stands in for the SBI firmware's system reset with it.
@@ -104,9 +116,10 @@ record=$("$nm" "$elf" | sed -n 's/^\([0-9a-f]*\) . __tarwin_boot_record$/\1/p')
 [ -n "$physical" ] && [ -n "$record" ] || { echo "boot-check: no placement or record symbol" >&2; exit 1; }
 word=$(printf '0x%x' $((0x$physical + 0x$record + 4088)))
 previous=$(printf '0x%x' $((0x$physical + 0x$record + 4072)))
+tails=$(printf '0x%x' $((0x$physical + 0x$record + 4064)))
 
 # shellcheck disable=SC2086
-(sleep "${BOOT_SECONDS:-5}"; echo "xp /1gx $word"; echo "xp /1gx $previous"; sleep 1; echo quit) |
+(sleep "${BOOT_SECONDS:-5}"; echo "xp /1gx $word"; echo "xp /1gx $previous"; echo "xp /1gx $tails"; sleep 1; echo quit) |
     "$qemu" $machine -m 128M -smp 1 -display none -serial null -monitor stdio \
         -d int -D "$log" > "$monitor" 2>&1 || true
 value=$(sed -n 's/^[0-9a-f]*: 0x\([0-9a-f]*\).*/\1/p' "$monitor" | tr -d '\r' | sed -n 1p)
@@ -117,7 +130,21 @@ code=$(sed -n 's/^[0-9a-f]*: 0x\([0-9a-f]*\).*/\1/p' "$monitor" | tr -d '\r' | s
 # rv64 trap, an x64 vector of 32 or above.
 faults=$(grep -E 'Taking exception|riscv_cpu_do_interrupt|check_exception|^ *[0-9]+: v=' "$log" |
     grep -c -v -E 'Taking exception [0-9]+ \[IRQ\]|async:1|: v=[2-9a-f][0-9a-f] ' || true)
+held=$(sed -n 's/^[0-9a-f]*: 0x\([0-9a-f]*\).*/\1/p' "$monitor" | tr -d '\r' | sed -n 3p)
 echo "stage word $word = ${value:-unreadable}, previous panic ${code:-unreadable}, exceptions $faults"
+if [ "$mode" = observe ]; then
+    # The tails word, high to low 16 bits each: newest log entry is the
+    # record's cause, interrupt records, context-switch records, log entries.
+    echo "previous panic tails ${held:-unreadable}"
+    named=$(printf '%s' "$held" | cut -c1-4); interrupts=$(printf '%s' "$held" | cut -c5-8)
+    switches=$(printf '%s' "$held" | cut -c9-12); entries=$(printf '%s' "$held" | cut -c13-16)
+    [ "$value" = 54415257494e0006 ] && [ "$code" = 502d4e4957524154 ] && [ "$faults" != 0 ] &&
+        [ "$named" = 0001 ] && [ $((0x${interrupts:-0})) -ge 2 ] &&
+        [ $((0x${switches:-0})) -ge 2 ] && [ $((0x${entries:-0})) -ge 2 ] || {
+        echo "boot-check: $arch did not find its log and trace in the panic record" >&2; exit 1; }
+    echo "boot-check: $arch panicked and found its log and trace tails in the panic record"
+    exit 0
+fi
 if [ "$mode" = panic ]; then
     # "TARWIN-P", the first eight bytes of a section 35 panic code.
     [ "$value" = 54415257494e0005 ] && [ "$code" = 502d4e4957524154 ] && [ "$faults" != 0 ] || {
