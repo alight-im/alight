@@ -45,6 +45,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `GenerationPage.swift` | The generation page those generators are checked against before each draw (section 10.4, TW-042, LT-031) |
 | `Performance.swift` | Performance sessions (section 28.3, LT-034): create for a thread or process of the caller or, with the `Debug` resource, the whole machine; start with a `CounterSelection`, read, stop; `PerformanceSample`, the sample record read in place |
 | `Probes.swift` | `Probe.attach` (section 27.4, LT-035) for the services holding the `Probe` resource, and `ProbeRingReader`, the no-trap reading end of a probe's ring map |
+| `TraceRing.swift` | A thread's trace ring (section 28.2, LT-037): `ThreadTraceRing` writes the six `Trace` operations as records into the ring with no kernel entry, `TraceEnableMap` is the shared bitmap that says whether a category is recorded, `TraceCategory` a category with its bit |
 | `Diagnostics.swift` | Log, trace, crash reporter, debug, `System.info` |
 
 ## Tests
@@ -91,6 +92,14 @@ when a test says so and a signature check that accepts the images a test
 signed. `PerformanceSample` is compared with the kernel's sample writer and
 parser, and `ProbeRingReader` with the kernel's ring map and its own
 consumer.
+`TraceRingTests` writes each trace operation through `ThreadTraceRing` and
+reads the record with the trace package's parser (`parseUserTraceRecord`),
+compares it byte for byte with its encoder, refuses the events its shape
+rule refuses and the rings its producer would not make, fills and drains a
+ring over many laps and from a second thread, and shows a disabled category
+read neither the clock nor the ring. The test is the trace service: it
+owns the bitmap and the count read, since nothing maps a ring into a
+process yet.
 `DeviceKernelTests` drives the fifteen device calls through the kernel's
 providers for them (`TarwinDevice`, `TarwinGPU.FenceCalls`). Register ranges
 are listed and mapped over the kernel's job tree, handle table and hardware
@@ -232,8 +241,9 @@ from one handle to 2048, a ring submission of a file read, a timer and
 an endpoint `sendTo`, the device end of a stream, with a ring of
 two slots and of thirty-two, a performance session read and start, a
 sample record of 2 and of 256 addresses, a probe attachment with no maps
-and with 64, and a probe ring record read from a ring of 64 slots and of
-65,536).
+and with 64, a probe ring record read from a ring of 64 slots and of
+65,536, and a trace event of a disabled category and one written to a ring
+of 64 slots and of 65,536).
 
-Choices made where the specification is silent are LT-001 to LT-036 in
+Choices made where the specification is silent are LT-001 to LT-037 in
 `../docs/decisions.md`.
