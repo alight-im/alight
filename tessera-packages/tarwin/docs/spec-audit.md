@@ -10137,8 +10137,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     handling signals"). No source under `ember/Sources` imports
     `TarwinGPU` or makes a `Fence`; the paravirtual presentation that
     signals a fence is a test (`ember/Tests/EmberTests/ParavirtualPresentation.swift`).
-    `Fence.create` has had a number since GP-060, so what is missing is
-    Ember's use of it.
+    Since GP-061 a presentation queue's event is exported through
+    `EmberExportedPresentation` (`ember/Sources/Ember/SharedEvent.swift`)
+    and the fence is `EmberTarwinFence`
+    (`ember/ember-tarwin/Sources/EmberTarwin/EventFence.swift`), made with
+    `Fence.create` (GP-060). `ExportedEventTests` (`tarwin-gpu/gpu-kernel`)
+    runs a queue against the kernel's fence space: a client holding the
+    fence with Wait alone wakes on exactly the frame's completion or
+    failure. What stands: the paravirtual driver's process does not make
+    the fence in any image, because no kernel image registers the fence
+    providers.
     The trace sites now turn a signal's reply into the event of §28.2
     (`KernelPathSites.swift:59`: only a reply that advanced the
     timeline is recorded); its callers are its tests, so the 2707 gap

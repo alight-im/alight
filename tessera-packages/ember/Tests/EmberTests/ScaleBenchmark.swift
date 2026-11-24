@@ -15,7 +15,7 @@ private func nanoseconds() -> UInt64 {
   return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
 }
 
-private func flat(_ label: String, iterations: Int, batch: Int, _ step: (Int) -> Bool) {
+func flat(_ label: String, iterations: Int, batch: Int, _ step: (Int) -> Bool) {
   var times: [UInt64] = []
   var failures = 0
   var start = nanoseconds()

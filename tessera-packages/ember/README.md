@@ -34,3 +34,9 @@ conformance exit of Ember.md section 30 needs the same path in a guest.
 nice -n 10 swift test -j 2 --filter EmberTests
 sh check-embedded.sh
 ```
+
+## Exported shared events
+
+A queue's shared event can be exported as a Tarwin fence (Ember.md sections 11 and 12, decision GP-061). Wrap the family backend in `EmberExportedPresentation(base:fence:value:)` and make the queue with `EmberPresentationQueue(context:exporting:)`: the event starts at the value the fence holds, and each time it advances, for the completion or the failure of exactly the work that was given that point, the queue calls the backend's `eventAdvanced(to:)` and the wrapper signals the fence. Submitting, a full ring, an empty poll and the compositor's release do not. A fence that refuses a signal is not signaled again (`fenceLost`).
+
+`ember-tarwin/` is the package `EmberTarwin`: `EmberTarwinFence` makes the fence with `Fence.create` over a word of memory the driver shares with its device, signals it with `Fence.signal`, and exports it with reduced rights through `Handle.duplicate`. Run `nice -n 10 swift test -j 2 --filter EmberExportedEventTests` here, `--filter EmberTarwinFenceTests` in `ember-tarwin/`, and `--filter ExportedEventTests` in `tarwin/tarwin-gpu/gpu-kernel/` for the same queue against the kernel's fence space.
