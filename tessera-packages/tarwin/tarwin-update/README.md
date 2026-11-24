@@ -34,6 +34,7 @@ is a generic protocol.
 | `Sources/TarwinUpdateHosted` | Hosted: §29.3 on the hosted machine. `HostedSoftRebootPlatform` composes the sequence's platform from the hosted architecture port, the reserved-memory layout, a boot-set store and the measurements; `acceptHostedSoftReboot` is what the entered kernel checks first (UP-034). |
 | `Sources/TarwinUpdateDevices` | §29.3 step 3, "DeviceKit quiesces every device": `SoftRebootDeviceKit` stops every device of the kernel's registry through the power subsystem's restart transition and the DeviceKit manager link, and leaves devices running when one will not stop (UP-041). Embedded-Swift compatible. |
 | `Sources/TarwinUpdateProcesses` | §29.3 step 3, "the kernel stops every process": `SoftRebootJobStop` freezes the root job of the kernel's job tree, so every thread stops where it would next run user code, and resumes processes when a soft reboot fails after the stop (UP-044). Embedded-Swift compatible. |
+| `Sources/TarwinUpdateLive` | §29.2 on TRFS: `LiveSystemImages`, the platform of a live activation over the two slots' volumes. It finds the volume that publishes a snapshot, mounts it by TRFS's system mount, which extends PCR 11 through the kernel's measurement state, serves each mounted snapshot to the processes that run from it, and unmounts one when its last process has left; services restart through the `SystemServiceManager` (UP-046). Embedded-Swift compatible. |
 | `Sources/TarwinUpdateDrivers` | §33.3, §29.1, DeviceKit §19.2.3: `DeviceKitRequiredDrivers` is the DeviceKit manager's report of required drivers as the inventory a train is verified against; it names the package and driver that block a train and gives DeviceKit's list of every blocker (UP-042). For the update service. |
 | `Sources/TarwinTrainSigning` | Hosted: signs a manifest and a boot set with a platform key. §33.6: a manifest is signed only with a change log that records its train (UP-038) and gives the trains it lists (UP-039). |
 | `Sources/tarwin-changes-check` | §33.6: the build step that checks `TARWIN-CHANGES.md` for the train being built. |
@@ -44,8 +45,8 @@ is a generic protocol.
 
 Integration points with other kernel packages are the protocols in
 `TrainInstall.swift`, `LiveActivation.swift`, `SoftReboot.swift`,
-`UpdateService.swift` (`TrainTransport`) and `HttpTrainSource.swift`
-(`TrainConnection`).
+`UpdateService.swift` (`TrainTransport`), `HttpTrainSource.swift`
+(`TrainConnection`) and `TarwinUpdateLive` (`SystemServiceManager`).
 `UpdateMeasurements` satisfies `SoftRebootPlatform.extendPCR12` and the measure
 step of `LiveActivationPlatform.mountMeasured` (TRFS's system mount) over
 TarwinBoot's `TpmPort`; slot state uses TarwinBoot's `ProtectedSlotStore`.

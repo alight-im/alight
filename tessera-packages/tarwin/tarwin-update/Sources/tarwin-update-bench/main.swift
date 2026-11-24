@@ -15,6 +15,8 @@ import TarwinUpdateDrivers
 import TarwinUpdateHosted
 import TarwinTaskCore
 import TarwinUpdateProcesses
+import TarwinUpdateLive
+import TRFS
 
 // Benchmarks for the update path. Each measurement prints the cost per unit
 // at two sizes, so growth with data shows directly: per-byte and
@@ -1151,4 +1153,84 @@ for count in [1_000, 200_000] {
   jobs.deallocate()
   jobSlots.deallocate()
   threadSlots.deallocate()
+}
+
+// §29.2 (UP-046): the mounted system snapshots over real TRFS volumes.
+// Mounting an installed snapshot beside the running one and unmounting it
+// again reads the volume's anchors and its head, so the cost of a mount
+// must not depend on how many files the image holds; finding the mounted
+// snapshot a process reads from must not depend on how many are mounted.
+// The measurement answers at once (PCR 12's figure above is the TPM path).
+extension BenchDisk: TrfsMedia {}
+struct BenchRootMeasure: SystemRootMeasurement {
+  mutating func measureSystemRoot(expected: Digest256, observed: Digest256) -> Bool {
+    expected == observed
+  }
+}
+struct BenchServices: SystemServiceManager {
+  mutating func restartServices(
+    _ snapshots: inout LiveSnapshots, retired: inout RetiredSnapshots
+  ) -> Bool { true }
+}
+typealias BenchImages = LiveSystemImages<BenchDisk, BenchRootMeasure, BenchServices>
+let imageStorage = UnsafeMutableRawBufferPointer.allocate(
+  byteCount: BenchImages.storageBytes, alignment: 4096)
+/// A volume whose image holds `files` files, and its root.
+func imageVolume(
+  files: Int, blocks: Int, scratch: UnsafeMutableRawBufferPointer
+) -> (BenchDisk, Digest256) {
+  let disk = BenchDisk(blocks: blocks)
+  var volume = TrfsVolume(media: disk, scratch: scratch)!
+  precondition(volume.mount())
+  let content = [UInt8](repeating: 0x5a, count: 4096)
+  for index in 0..<files {
+    let file = volume.create(1, name: Array("file-\(index)".utf8), kind: .file)!
+    precondition(content.withUnsafeBytes { volume.writePage(file, index: 0, bytes: $0) })
+  }
+  var raw = [UInt8](repeating: 0, count: 32)
+  precondition(raw.withUnsafeMutableBytes { volume.snapshot!.digest.encode(into: $0) })
+  return (disk, raw.withUnsafeBytes { Digest256($0, at: 0) })
+}
+for files in [32, 1024] {
+  let (disk, root) = imageVolume(files: files, blocks: files * 64 + 64, scratch: page)
+  let empty = BenchDisk(blocks: 16)
+  var images = BenchImages(
+    a: empty, b: disk, storage: imageStorage, measurements: BenchRootMeasure(),
+    services: BenchServices())!
+  measure("live snapshot mount and unmount, image of \(files) files", units: 2_000, unit: "mount") {
+    var done: UInt64 = 0
+    for _ in 0..<2_000 where images.mountMeasured(root) == .mounted {
+      images.retireSnapshot(root)
+      done &+= 1
+    }
+    precondition(done == 2_000)
+    return done
+  }
+}
+for mounted in [1, 16] {
+  // Each snapshot extends the one before it on the same volume, as trains
+  // activated one after another without a reboot do.
+  let disk = BenchDisk(blocks: 4096)
+  var images = BenchImages(
+    a: BenchDisk(blocks: 16), b: disk, storage: imageStorage, measurements: BenchRootMeasure(),
+    services: BenchServices())!
+  var newest = Digest256.zero
+  for index in 0..<mounted {
+    var volume = TrfsVolume(media: disk, scratch: page)!
+    precondition(volume.mount())
+    precondition(volume.create(1, name: Array("train-\(index)".utf8), kind: .file) != nil)
+    var raw = [UInt8](repeating: 0, count: 32)
+    precondition(raw.withUnsafeMutableBytes { volume.snapshot!.digest.encode(into: $0) })
+    newest = raw.withUnsafeBytes { Digest256($0, at: 0) }
+    precondition(images.mountMeasured(newest) == .mounted)
+  }
+  precondition(images.mountedCount == mounted)
+  measure("mounted snapshot found, \(mounted) mounted", units: 2_000_000, unit: "lookup") {
+    var found: UInt64 = 0
+    for _ in 0..<2_000_000 {
+      found &+= images.withSnapshot(newest) { $0.snapshot == nil ? 0 : 1 } ?? 0
+    }
+    precondition(found == 2_000_000)
+    return found
+  }
 }
