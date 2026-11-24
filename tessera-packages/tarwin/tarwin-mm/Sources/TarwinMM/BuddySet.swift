@@ -383,6 +383,72 @@ public struct LargeAllocationSlot {
   public init() {}
 }
 
+/// The kernel's mapping of the range large allocations are placed in, as
+/// `LargeObjectAllocator` drives it (section 14.4, "mapped individually with
+/// guard pages"; decision MM-218). With it, the only pages of the range any
+/// processor can reach are the payloads of live allocations: the allocator
+/// withdraws the whole range when it is constructed, exposes a payload when
+/// it allocates it and withdraws it again when it is freed, so the guard
+/// page on either side of an allocation, its alignment slack and every
+/// freed payload fault at the access.
+///
+/// Three C-convention functions and a context word are the composition's
+/// boundary, as for `MemoryTagPlatform`. Addresses carry no tag; every
+/// address and length is a whole number of the allocator's pages, the
+/// length is not zero and the range lies inside the allocator's memory.
+///
+/// - `expose`: when it returns, the pages are mapped read-write and not
+///   executable, over the frames they had when they were last reachable,
+///   and an access on any processor succeeds. (An architecture whose
+///   processors may remember that a translation was absent settles that
+///   here or in its fault path.) It cannot fail: the composition maps the
+///   range with page leaves before it constructs the allocator, so no
+///   change needs a table.
+/// - `withdraw`: when it returns, an access by the calling processor
+///   faults. Other processors may keep the old translation until `settle`.
+/// - `settle`: when it returns, every earlier `withdraw` is in effect on
+///   every processor. It is called outside the heap's lock, with whatever
+///   interrupt state its caller has, so it may wait for other processors.
+@safe
+public struct LargeMappingPlatform {
+  public typealias Change = @convention(c) (UnsafeRawPointer?, UInt, UInt) -> Void
+  public typealias Settle = @convention(c) (UnsafeRawPointer?) -> Void
+
+  private let context: UnsafeRawPointer?
+  private let exposeOperation: Change
+  private let withdrawOperation: Change
+  private let settleOperation: Settle
+
+  // Invariant: the callbacks and the context word are supplied together by
+  // the composition, which keeps the context valid for as long as any
+  // callback can run; they are only stored here.
+  public init(
+    context: UnsafeRawPointer? = nil, expose: Change, withdraw: Change, settle: Settle
+  ) {
+    unsafe self.context = context
+    unsafe exposeOperation = expose
+    unsafe withdrawOperation = withdraw
+    unsafe settleOperation = settle
+  }
+
+  // Invariant: the callback and the context word were supplied together by
+  // the composition, which keeps the context valid for as long as the
+  // callback can run; the address is passed as a number and not accessed.
+  func expose(address: UInt, length: Int) {
+    unsafe exposeOperation(context, address, UInt(length))
+  }
+
+  // Invariant: as for `expose`.
+  func withdraw(address: UInt, length: Int) {
+    unsafe withdrawOperation(context, address, UInt(length))
+  }
+
+  // Invariant: as for `expose`; no address is passed.
+  public func settle() {
+    unsafe settleOperation(context)
+  }
+}
+
 /// Individually guarded large-object mappings over one kernel VA reservation.
 /// A retired range is reusable only for the same complete typeid, preserving
 /// type isolation even after every page is freed. Guard bytes are never part
@@ -400,6 +466,9 @@ public struct LargeObjectAllocator: ~Copyable {
   public let pageSize: Int
   private let policy: HeapTagPolicy
   private let tags: MemoryTagPlatform?
+  /// The mapping of `memory`, when the composition gave one: guard pages
+  /// and freed payloads are then unreachable rather than zero-checked.
+  private let mapping: LargeMappingPlatform?
   private var epoch: UInt64 = 0
   private var inFlight = false
   private var emptyHead = -1
@@ -416,11 +485,17 @@ public struct LargeObjectAllocator: ~Copyable {
   // anything written to it here is at positions inside its own count.
   public init?(memory: UnsafeMutableRawBufferPointer,
     slots: UnsafeMutableBufferPointer<LargeAllocationSlot>, pageSize: Int,
-    policy: HeapTagPolicy = .noHardwareTags, tags: MemoryTagPlatform? = nil) {
+    policy: HeapTagPolicy = .noHardwareTags, tags: MemoryTagPlatform? = nil,
+    mapping: LargeMappingPlatform? = nil) {
     guard !slots.isEmpty, pageSize == 4096 || pageSize == 16384,
       let base = memory.baseAddress, UInt(bitPattern: base) % UInt(pageSize) == 0
     else { return nil }
     if policy == .synchronousMTE && tags == nil { return nil }
+    if let mapping {
+      // Nothing of the range is reachable until it is a live payload.
+      guard memory.count >= pageSize, memory.count % pageSize == 0 else { return nil }
+      mapping.withdraw(address: UInt(bitPattern: base), length: memory.count)
+    }
     for i in slots.indices {
       unsafe slots[i] = LargeAllocationSlot()
       unsafe slots[i].emptyNext = i + 1 == slots.count ? -1 : i + 1
@@ -430,6 +505,7 @@ public struct LargeObjectAllocator: ~Copyable {
     self.pageSize = pageSize
     self.policy = policy
     self.tags = tags
+    self.mapping = mapping
     self.emptyHead = 0
   }
 
@@ -665,17 +741,25 @@ public struct LargeObjectAllocator: ~Copyable {
     slots[selected].generation += 1
     linkActive(selected)
     let payload = unsafe memory.baseAddress! + slots[selected].offset + padding + pageSize
-    unsafe payload.initializeMemory(as: UInt8.self, repeating: 0, count: Int(layout.alignedBytes))
-    // Every non-payload byte is guard space in this logical model: alignment
-    // slack is as inaccessible as the explicit guard pages. The architecture
-    // layer owns actual unmapping, while zeroing here lets validation detect
-    // any nonzero write anywhere outside the payload.
-    let extentStart = unsafe payload - pageSize - padding
-    let leadingBytes = pageSize + padding
-    unsafe extentStart.initializeMemory(as: UInt8.self, repeating: 0, count: leadingBytes)
-    let trailingStart = unsafe payload + Int(layout.alignedBytes)
-    let trailingBytes = slots[selected].totalBytes - padding - pageSize - Int(layout.alignedBytes)
-    unsafe trailingStart.initializeMemory(as: UInt8.self, repeating: 0, count: trailingBytes)
+    if let mapping {
+      // The payload alone becomes reachable. The guard page on either side
+      // and the alignment slack stay withdrawn, as they have been since the
+      // allocator was constructed, so a write past the payload faults.
+      mapping.expose(address: UInt(bitPattern: payload), length: Int(layout.alignedBytes))
+      unsafe payload.initializeMemory(as: UInt8.self, repeating: 0, count: Int(layout.alignedBytes))
+    } else {
+      unsafe payload.initializeMemory(as: UInt8.self, repeating: 0, count: Int(layout.alignedBytes))
+      // Without a mapping platform every non-payload byte is guard space in
+      // a logical model only: alignment slack is treated like the explicit
+      // guard pages, and zeroing here lets validation detect any nonzero
+      // write anywhere outside the payload.
+      let extentStart = unsafe payload - pageSize - padding
+      let leadingBytes = pageSize + padding
+      unsafe extentStart.initializeMemory(as: UInt8.self, repeating: 0, count: leadingBytes)
+      let trailingStart = unsafe payload + Int(layout.alignedBytes)
+      let trailingBytes = slots[selected].totalBytes - padding - pageSize - Int(layout.alignedBytes)
+      unsafe trailingStart.initializeMemory(as: UInt8.self, repeating: 0, count: trailingBytes)
+    }
     if policy == .synchronousMTE {
       guard let tags else { return nil }
       // An extent's first tag is stored on its payload before any pointer
@@ -736,8 +820,16 @@ public struct LargeObjectAllocator: ~Copyable {
     }
     unlinkActive(slot)
     slots[slot].active = false
-    let extent = unsafe payload - pageSize - slots[slot].paddingBytes
-    unsafe extent.initializeMemory(as: UInt8.self, repeating: 0, count: slots[slot].totalBytes)
+    if let mapping {
+      // The contents go, then the payload itself: from here a use of the
+      // freed pointer faults on this processor, and on every other one once
+      // the composition has settled the withdrawal.
+      unsafe payload.initializeMemory(as: UInt8.self, repeating: 0, count: slots[slot].alignedBytes)
+      mapping.withdraw(address: value, length: slots[slot].alignedBytes)
+    } else {
+      let extent = unsafe payload - pageSize - slots[slot].paddingBytes
+      unsafe extent.initializeMemory(as: UInt8.self, repeating: 0, count: slots[slot].totalBytes)
+    }
     if policy == .synchronousMTE {
       linkReusable(slot)
     } else {
@@ -801,6 +893,8 @@ public struct LargeObjectAllocator: ~Copyable {
   public borrowing func guardsValidate(_ ptr: UnsafeMutableRawPointer) -> Bool {
     let value = policy == .synchronousMTE ? HeapTags.untag(UInt(bitPattern: ptr)) : UInt(bitPattern: ptr)
     guard let slot = unsafe lookupActive(ptr) else { return false }
+    // Withdrawn guard pages cannot have been written, and cannot be read.
+    if mapping != nil { return true }
     let padding = slots[slot].paddingBytes
     let leadingBytes = padding + pageSize
     let trailingBytes = slots[slot].totalBytes - padding - pageSize - slots[slot].alignedBytes
