@@ -383,4 +383,56 @@ final class HostedSystem {
     }
     system.shutDown()
   }
+
+  /// A kernel that checks its entry after it has stored into its data holds
+  /// only what it has not written to the boot set's kernel (UP-045).
+  @Test func aKernelThatWroteItsDataIsHeldToTheImageItHasNotWritten() throws {
+    let system = try HostedSystem()
+    defer { system.shutDown() }
+    #expect(try system.reboot() == .entered)
+    guard case .accepted(let arrived) = system.arrive() else {
+      Issue.record("the entry was refused")
+      return
+    }
+    let kernel = arrived.kernel
+    try #require(kernel.length >= 4)
+    let image = try #require(system.memory.bytes(kernel))
+    let unwritten = kernel.length / 2
+    func accept(unwritten: UInt64?) -> SoftRebootArrivalRefusal? {
+      let window = [system.device.fixture.running.train, system.device.fixture.decoded.train]
+      let result = window.withUnsafeBufferPointer {
+        acceptSoftReboot(
+          blockAddress: arrived.entry.blockAddress, memory: system.memory,
+          currentTrain: system.device.fixture.decoded.train, trainHistory: $0,
+          softRebootPCR: system.softRebootPCR, initialPCR: .init(repeating: 0),
+          unwrittenImageBytes: unwritten)
+      }
+      if case .refused(let why) = result { return why }
+      return nil
+    }
+    // The kernel stored into its data.
+    image[Int(kernel.length) - 1] ^= 0x5a
+    #expect(accept(unwritten: nil) == .kernelImage)
+    #expect(accept(unwritten: unwritten) == nil)
+    // Something else wrote into its code.
+    image[Int(unwritten) - 1] ^= 1
+    #expect(accept(unwritten: unwritten) == .kernelImage)
+    image[Int(unwritten) - 1] ^= 1
+    // More than the boot set's kernel holds, or nothing, is no comparison.
+    #expect(accept(unwritten: kernel.length + 1) == .kernelImage)
+    #expect(accept(unwritten: 0) == .kernelImage)
+    // A block that is not memory of the machine.
+    let outside = system.memory.extent.end
+    let window = [system.device.fixture.decoded.train]
+    let result = window.withUnsafeBufferPointer {
+      acceptSoftReboot(
+        blockAddress: outside, memory: system.memory,
+        currentTrain: system.device.fixture.decoded.train, trainHistory: $0,
+        softRebootPCR: system.softRebootPCR, initialPCR: .init(repeating: 0))
+    }
+    guard case .refused(.blockOutsideMemory) = result else {
+      Issue.record("a block outside the machine was read")
+      return
+    }
+  }
 }

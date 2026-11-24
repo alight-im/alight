@@ -1,11 +1,13 @@
 // The new kernel of the soft-reboot probe: the image inside the boot set
 // the old kernel loaded, verified, measured and entered. It checks, with
-// TarwinBoot's own readers, that it was entered exactly as `tarboot` would
-// have entered it (section 29.3 step 4) and how long the handover took.
+// the package's arrival check and TarwinBoot's own readers, that it was
+// entered exactly as `tarboot` would have entered it (section 29.3 step 4)
+// and how long the handover took.
 
 import KCore
 import TarwinBoot
 import TarwinUpdate
+import TarwinUpdateAuthority
 
 @_cdecl("probe_main")
 public func probeMain() -> Never {
@@ -13,52 +15,59 @@ public func probeMain() -> Never {
   put("SOFT-REBOOT-PROBE new kernel\n")
   let blockAddress = entryBlock()
   expect(blockAddress != 0 && blockAddress & 4095 == 0, 40)
-  let block = UnsafeRawBufferPointer(memory(blockAddress, 4096))
-  let mapAddress = block.loadUnaligned(fromByteOffset: 16, as: UInt64.self)
-  let mapCount = block.loadUnaligned(fromByteOffset: 24, as: UInt64.self)
-  expect(mapAddress != 0 && mapCount != 0 && mapCount < 4096, 41)
-  let map = UnsafeRawBufferPointer(memory(mapAddress, Int(mapCount) * 32))
-
-  // The boot information block, as the kernel of the new train reads it.
+  // What every entered kernel holds its entry to (UP-045): the block as the
+  // kernel of the new train reads it, the boot set in memory as the one that
+  // was measured, and this kernel as the image inside it, over the code and
+  // constants, which nothing has written since the entry.
+  let page = memory(stateAddress, 4096)
+  var tpmPCR = InlineArray<32, UInt8>(repeating: 0)
+  for i in 0..<32 { tpmPCR[i] = page[pcrBankOffset + 12 * 32 + i] }
+  let textBytes = Int(probe_data_start() - probe_image_start())
   var history = InlineArray<2, TarwinTrainVersion>(repeating: oldTrain)
   history[1] = newTrain
   var span = history.mutableSpan
-  let read: BootInfo? = span.withUnsafeMutableBufferPointer { trains in
-    readHandoff(
-      block: block, at: blockAddress, map: map, at: mapAddress, currentTrain: newTrain,
-      trainHistory: UnsafeBufferPointer(trains))
+  let accepted = span.withUnsafeMutableBufferPointer { trains in
+    acceptSoftReboot(
+      blockAddress: blockAddress, memory: MachineMemory(), currentTrain: newTrain,
+      trainHistory: UnsafeBufferPointer(trains), softRebootPCR: tpmPCR,
+      initialPCR: .init(repeating: 0), unwrittenImageBytes: UInt64(textBytes))
   }
-  guard let info = read else { fail(42) }
-  expect(info.security & 0x10 != 0, 43)
+  let arrival: SoftRebootArrival
+  switch accepted {
+  case .accepted(let found): arrival = found
+  case .refused(let why):
+    switch why {
+    case .blockOutsideMemory: fail(41)
+    case .handoff: fail(42)
+    case .notSoftReboot: fail(43)
+    case .bootSetOutsideMemory: fail(49)
+    case .measurement: fail(52)
+    case .kernelImage: fail(55)
+    }
+  }
+  let info = arrival.info
+  let mapAddress = info.mapAddress
+  let mapCount = info.mapCount
+  let map = UnsafeRawBufferPointer(memory(mapAddress, Int(mapCount) * 32))
   expect(info.slot == 1, 44)
   expect(info.panicRecord == 0, 45)
   expect(info.kernelPhysical == probe_image_start(), 46)
   expect(info.entropy0 != state(.oldEntropy) && info.entropy0 | info.entropy4 != 0, 47)
   expect(info.year == oldTrain.year && info.month == oldTrain.month && info.week == oldTrain.week, 48)
 
-  // The boot set in memory is the one that was measured, and this kernel
-  // is the image inside it.
+  // Exactly one event was logged: this soft reboot's.
   let bootSet = UnsafeRawBufferPointer(memory(info.bootSet, Int(info.bootSetSize)))
-  guard let set = ProbeBootSet(bootSet) else { fail(49) }
+  guard let set = ProbeBootSet(bootSet) else { fail(50) }
   let digest = SHA256.hash(bootSet)
   let log = UnsafeRawBufferPointer(memory(info.logAddress, Int(info.logSize)))
-  guard let format = EventLogFormat(log) else { fail(50) }
+  guard let format = EventLogFormat(log) else { fail(53) }
   var at = format.firstEvent
-  var last: EventLogFormat.Entry? = nil
   var events = 0
   while at < log.count, let event = format.event(log, at: at) {
-    last = event
     events += 1
     at = event.payload.upperBound
   }
-  guard let last, events == 1, last.pcr == 12 else { fail(51) }
-  expect(Digest256(log, at: last.sha256) == digest, 52)
-  guard let replayed = replayMeasuredPCR(log, index: 12, initial: .init(repeating: 0)) else {
-    fail(53)
-  }
-  let page = memory(stateAddress, 4096)
-  for i in 0..<32 { expect(page[pcrBankOffset + 12 * 32 + i] == replayed[i], 54) }
-  let textBytes = Int(probe_data_start() - probe_image_start())
+  expect(events == 1, 51)
   let running = memory(probe_image_start(), textBytes)
   expect(UInt64(textBytes) <= set.kernelSize, 55)
   func readsBack(_ extent: Range<UInt64>) -> Bool {

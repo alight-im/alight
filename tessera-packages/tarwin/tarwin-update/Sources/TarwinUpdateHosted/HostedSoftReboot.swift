@@ -22,7 +22,7 @@ public protocol SoftRebootLifecycle {
 /// The hosted machine's physical memory: the region of its reset domain,
 /// which a jump into the next kernel leaves as it is, at physical address
 /// `base`.
-public struct HostedPhysicalMemory {
+public struct HostedPhysicalMemory: SoftRebootPhysicalMemory {
   public let domain: HostedResetDomain
   public let base: UInt64
 
@@ -260,53 +260,24 @@ public func acceptHostedSoftReboot(
   initialPCR: InlineArray<32, UInt8>
 ) -> HostedSoftRebootArrivalResult {
   guard let entry = memory.domain.takeKernelEntry() else { return .refused(.noEntry) }
-  guard entry.blockAddress & 4095 == 0,
-    let block = memory.bytes(PhysicalExtent(base: entry.blockAddress, length: 4096))
-  else { return .refused(.blockOutsideMemory) }
-  // Where the map is comes from the block; the range is checked against the
-  // machine's memory before it is read, and the reader checks it again.
-  let mapAddress = UInt64(littleEndian: block.loadUnaligned(fromByteOffset: 16, as: UInt64.self))
-  let mapCount = UInt64(littleEndian: block.loadUnaligned(fromByteOffset: 24, as: UInt64.self))
-  guard mapCount != 0, mapCount < 1 << 20,
-    let map = memory.bytes(PhysicalExtent(base: mapAddress, length: mapCount * 32))
-  else { return .refused(.blockOutsideMemory) }
-  guard
-    let info = unsafe readHandoff(
-      block: UnsafeRawBufferPointer(block), at: entry.blockAddress,
-      map: UnsafeRawBufferPointer(map), at: mapAddress, currentTrain: currentTrain,
-      trainHistory: trainHistory)
-  else { return .refused(.handoff) }
-  guard info.security & 0x10 != 0 else { return .refused(.notSoftReboot) }
-  guard info.bootSetSize != 0, info.logSize != 0,
-    let bootSet = memory.bytes(PhysicalExtent(base: info.bootSet, length: info.bootSetSize)),
-    let log = memory.bytes(PhysicalExtent(base: info.logAddress, length: info.logSize))
-  else { return .refused(.bootSetOutsideMemory) }
-
-  let events = UnsafeRawBufferPointer(log)
-  guard let format = EventLogFormat(events) else { return .refused(.measurement) }
-  var at = format.firstEvent
-  var last: EventLogFormat.Entry?
-  while at < events.count, let event = format.event(events, at: at) {
-    last = event
-    at = event.payload.upperBound
+  // The checks are the ones every entered kernel makes (UP-045).
+  switch acceptSoftReboot(
+    blockAddress: entry.blockAddress, memory: memory, currentTrain: currentTrain,
+    trainHistory: trainHistory, softRebootPCR: softRebootPCR, initialPCR: initialPCR)
+  {
+  case .accepted(let arrival):
+    return .accepted(
+      HostedSoftRebootArrival(entry: entry, info: arrival.info, kernel: arrival.kernel))
+  case .refused(let why):
+    switch why {
+    case .blockOutsideMemory: return .refused(.blockOutsideMemory)
+    case .handoff: return .refused(.handoff)
+    case .notSoftReboot: return .refused(.notSoftReboot)
+    case .bootSetOutsideMemory: return .refused(.bootSetOutsideMemory)
+    case .measurement: return .refused(.measurement)
+    case .kernelImage: return .refused(.kernelImage)
+    }
   }
-  guard at == events.count, let last, last.pcr == 12,
-    Digest256(events, at: last.sha256) == SHA256.hash(UnsafeRawBufferPointer(bootSet)),
-    let replayed = replayMeasuredPCR(events, index: 12, initial: initialPCR)
-  else { return .refused(.measurement) }
-  for i in 0..<32 where replayed[i] != softRebootPCR[i] { return .refused(.measurement) }
-
-  guard let image = kernelImage(ofBootSet: UnsafeRawBufferPointer(bootSet)), image.size != 0,
-    let running = memory.bytes(
-      PhysicalExtent(base: info.kernelPhysical, length: UInt64(image.size)))
-  else { return .refused(.kernelImage) }
-  for i in 0..<image.size where running[i] != bootSet[image.offset + i] {
-    return .refused(.kernelImage)
-  }
-  return .accepted(
-    HostedSoftRebootArrival(
-      entry: entry, info: info,
-      kernel: PhysicalExtent(base: info.kernelPhysical, length: UInt64(image.size))))
 }
 
 /// The same for the kernel that owns `window`, by default the window this
