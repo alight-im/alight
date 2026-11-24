@@ -454,6 +454,27 @@ checks has fallen behind the loader's in three places), the
 specification gained TW-047 (§7.1 rule 4 names `.tirload`), and open
 question 35 was added. No change to `tessera-packages/tarwin` or
 `tessera/build/tarwin-kernel` landed between 5637 and 5653.
+At 5719 section 28, last re-read at 2645, was re-read clause by clause,
+caller by caller (the linked kernel now writes the panic record of
+§28.4 rule 2 to the reserved RAM region, with the panic cause where the
+tail of the kernel log belongs, no trace tail and no firmware store;
+its image kind is the constant `.release`; the hosted kernel answers
+`Log.write` into a ring of its own, not `KernelLog`'s; `KernelObserver`,
+the counters, the debugger stub, the crash report and the collection of
+a panic record at the next boot are still called by nothing but tests
+and the conformance guest), and open question 36 was added (§28.2's
+user trace events "without system calls" against the six trace calls of
+the call table). The changes of 5684 (OB-068, `trace.debug-dump`), 5696
+(PN-055), 5700 (NET-056) and 5664 were folded into sections 28 with 34,
+30, 21 and 34 (read; the dump case needs QEMU 8.2 and the machine's is
+6.2, so it was not run; its host test was run without a capture and
+skips). The entries the changes of 5715 (MM-208 to MM-211) and 5718
+(VM-051) wrote in sections 13 and 24 were found in place; "since this
+request" in the first is the change of 5715. The rows of `decisions.md`
+were compared by script between 5712 and 5719: none was lost, and
+MM-208 to MM-211 and VM-051 were added. No other change to
+`tessera-packages/tarwin` or `tessera/build/tarwin-kernel` landed
+between 5654 and 5719.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -7034,6 +7055,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   source outside `tarwin-net` names either, and the module as a whole
   is still outside the kernel profile.
 
+- Folded at 5719 (NET-056, the change of 5700; read, tests not run),
+  §21.1 ("Multipath TCP"): the session is `MpSessionTable`
+  (`tarwin-net/Sources/TarwinNet/MpSession.swift:44`), a value over
+  records of five words in storage its owner supplies: subflows, local
+  address identifiers, addresses observed and advertised, and withdrawn
+  addresses. A subflow the words cannot hold is refused; a withdrawal
+  that cannot be remembered makes every address count as withdrawn, so
+  a join then needs the exact port of a live subflow or of an
+  advertisement; a join nonce is the number of the draw under a keyed
+  permutation (`drawNonce`, `:244`), so none is kept. The session it
+  replaces kept every nonce and every observed and withdrawn address in
+  collections that grew for the life of a connection the peer controls
+  (the decision's own account). `MpSession.swift` joins the files
+  `tarwin-net/check-kernel-profile.sh` compiles without allocation, now
+  45 of the module's 76; `MpSession`
+  (`LegacyArrayForms.swift:2602`) is the growing form over it and is
+  what `MpPipe` and `NetPump` still hold (`MpPipe.swift:17`,
+  `NetPump.swift:1271`). **Gap that stands:** `MpSessionTable` is named
+  by that form alone, no source outside `tarwin-net` names either, and
+  the module as a whole is still outside the kernel profile.
+
 ### §22 GPU and accelerator support — Partial
 
 - §22.1: `tarwin-gpu/Sources/TarwinGPU/Memory.swift:40`. §22.2:
@@ -8927,6 +8969,160 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   against a controller or QEMU's `ufs` device". OB-067 is recorded in
   `tarwin-trace/decisions.md`, not in `docs/decisions.md`.
 
+- Re-read clause by clause, caller by caller, at 5719 (last re-read at
+  2645). Importers of the section's modules outside `tarwin-trace`, in
+  sources that are not tests, searched in every package and in
+  `tessera/build`: `TarwinTrace` by the linked kernel
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Panic.swift`),
+  `tarwin-panic/record`, `tarwin-panic/recovery`
+  (`BootDiagnostics.swift`), `tarwin-power/log` and the conformance
+  guest; `TarwinDebugImage` by the conformance guest alone;
+  `TarwinObserve`, `TarwinObserveSites`, `TarwinCounters`,
+  `TarwinCounterCalls`, `TarwinCountersHosted` and `PerfettoExport` by
+  nothing. The hosted kernel (`tessera/build/tarwin-hosted`) depends on
+  none of them.
+  - §28.1 ("The kernel logs through the system logging framework under
+    subsystem `tessera.kernel`"): unchanged in the linked kernel, which
+    constructs no `KernelLog` and no `KernelLogFilter`; outside
+    `tarwin-trace` and tests they are constructed by the conformance
+    guest (`conformance/guest/Sources/GuestCases/Trace.swift:959`) and,
+    the filter alone, by `tarwin-panic/record`
+    (`PanicRecord.swift:53`). The seven levels are those of LibTessera's
+    `LogLevel` in the same order (`KernelLog.swift:33`,
+    `libtessera/Sources/LibTesseraNative/Diagnostics.swift:6`), and a
+    log list is compiled into the 119 outcomes when it is installed
+    (`KernelLogFilter.init?(subsystemByteCount:…)`, `KernelLog.swift:116`);
+    **gap:** no call, service message or boot option reaches that
+    initializer, so nothing can set "what is recorded per category" on
+    a kernel. `LogCallContext` has a fourth conformer and the first in
+    a kernel: the hosted kernel's `CallContext`
+    (`tessera/build/tarwin-hosted/Sources/TarwindKernel/DiagnosticsIntegration.swift:28`),
+    reached from its dispatch (`Calls.swift:615`). It appends to
+    `KernelLogRing` (`DiagnosticsIntegration.swift:137`), an array of
+    256 records of Swift strings kept by that kernel, and prints each
+    to the host console; it is not `KernelLog`'s ring, no filter is
+    applied, and nothing reads it ("the ring never leaves the kernel in
+    the hosted harness", its own comment). The target probe's conformer
+    is now at `libtessera/Tests/TargetProbe/Kernel.swift:413`. "Kernel
+    log entries reach the logger service through a ring": still no
+    logger service on any kernel.
+  - §28.2 ("Per-CPU trace rings shared with the trace service carry
+    kernel trace events"): the nine kinds of the sentence are the first
+    nine of `TraceKind` (`Rings.swift:5`). `KernelTraceRings` is
+    constructed by the conformance guest alone (`Trace.swift:227`,
+    `:478`) and `KernelObserverPlatform` is still conformed to only by
+    tests, so no kernel path emits one event; the gap of the first
+    entries stands as written. ("user trace events written by
+    LibTessera's `Trace` calls into per-thread rings without system
+    calls"): **gap, and open question 36.** What exists is the
+    opposite path: the call table has six trace calls
+    (`tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift:130` to
+    `:135`), `TraceCalls`
+    (`tarwin-syscall/providers/Sources/TarwinKernelCalls/TraceCalls.swift:26`)
+    is their provider, and LibTessera enters the kernel for each of
+    them, the enabled check included
+    (`libtessera/Sources/LibTesseraNative/Diagnostics.swift:87`: "a
+    disabled category then costs one call"). The ring a thread would
+    write without a call is `UserTraceProducer`
+    (`tarwin-trace/Sources/TarwinTrace/UserTrace.swift`), constructed by
+    the guest case alone (`Trace.swift:600`); no source maps one into a
+    process and no startup field names one. `TraceCallContext` still
+    has no conformer outside tests; the hosted kernel's dispatch lists
+    `LogCalls` and not `TraceCalls`. ("The trace service exports traces
+    in the Perfetto trace format"): no source imports `PerfettoExport`.
+  - §28.3: unchanged since the entries of 3629 and 3633.
+    `performanceSessionCall`
+    (`tarwin-trace/counters/Sources/TarwinCounterCalls/Calls.swift:31`)
+    has no caller outside its tests, although the call table has the
+    four session calls (`CallNumbers.swift:141` to `:144`); `sampleChain`
+    is called outside `tarwin-trace` by the guest case alone
+    (`Trace.swift:1493`).
+  - §28.4 rule 1 ("User-space crashes produce reports (section 11.4)
+    for the crash handler service"): `captureCrashReport`
+    (`CrashReport.swift:125`) and `CrashReportWriter` (`:34`) are named
+    by no source outside `tarwin-trace`, and `CrashSnapshot` is
+    conformed to by one test fixture. The decision that a report is due
+    exists (`tarwin-task/Sources/TarwinTaskCore/ExceptionRouting.swift:103`,
+    `.processTerminated(recordCrashReport: true)`); nothing acts on it,
+    and no crash handler service exists.
+  - §28.4 rule 2: the second entry's "**Gap:** the linked kernel does
+    not call it yet" is superseded. The linked kernel finds the
+    panic-record extent in the memory map of the boot information block
+    (`Panic.swift:74`, `establishPanicPath`, bounded by
+    `PanicLayout.maxBytes`, the 1 MiB of the rule) and its panic path
+    writes the record there with `capturePanic` (`:303`). What the
+    record holds against the rule's list: "registers of every CPU,
+    backtraces": of the one processor the composition starts (`:255`);
+    "the tail of the kernel log": the bytes of the panic cause
+    (`logBytes`, `:278`), since the kernel keeps no log; "and trace":
+    nothing (`traceBytes` is 0, `:279`). It does not go through
+    `tarwin-panic/record` (`StoppedMachineSnapshots`), which reads real
+    rings and is still used only by the live probe and tests. "and to
+    the firmware's persistent error store where one exists": the
+    persist and mirror closures are empty (`:306`), `ErstStore` is
+    constructed by no source outside tests, and `ErstPlatform` has no
+    conformer outside tests. "the logger service collects it at the
+    next boot": `collectPanic` (`Recovery.swift:6`) has no caller
+    outside its tests. At its next boot the linked kernel reads the
+    cause of the record the previous kernel left and publishes its
+    twelve code bytes in the boot record page (`Panic.swift:112` to
+    `:122`); the record "stays where it is until a panic of this kernel
+    replaces it" (its comment), so nothing archives or clears it. The
+    other reader is `BootDiagnosticSource` of the recovery module
+    (section 30), which no boot set holds.
+  - §28.4 rule 3 at 5684 (OB-068; read): the first gap of the 4399
+    entry is narrowed and OB-067's "Not yet run against a controller or
+    QEMU's `ufs` device" is superseded. The conformance guest case
+    `trace.debug-dump`
+    (`conformance/guest/Sources/GuestCases/TraceDump.swift:330`) is a
+    composition of the writers on a machine: it conforms to
+    `PolledDeviceAccess` over the guest's register accessors (`:27`),
+    finds QEMU's NVMe controller, virtio block device and UFS host
+    controller on the PCI root bus, reserves the work area between
+    guard pages and has each write a dump of three ranges of seeded
+    memory to a dump partition; a partition too small is refused whole
+    and a release image writes nothing (`:186`). The host half
+    (`tarwin-trace/debug-image/tests/TarwinDebugImageTests/GuestDumpEvidence.swift`,
+    `guestDumpsOnQemuDevicesHoldTheMemoryTheGuestDumped`) reads the
+    three disk images, verifies each dump, compares every payload byte
+    with the regenerated memory and requires every byte outside the
+    dump to be the filler. Running it found that `PolledUfs` treated
+    the unit attention every unit raises after a reset as fatal; it now
+    reads the outcome from the SCSI status. **Not run here:**
+    `conformance/check-dump-guest.sh` requires QEMU 8.2 or later for
+    the UFS device (`:27`) and this machine's QEMU is 6.2; the host
+    test, run here without a capture, is skipped by its own condition.
+    **Gaps that stand:** the composition is the guest's, not a
+    kernel's: the linked kernel's dump hook still answers false
+    (`Panic.swift:316`) and its image kind is the constant `.release`
+    (`:132`), so no kernel reserves a work area, finds a dump partition
+    or writes a dump; USB storage has no polled writer; on QEMU's UFS
+    model the link stays in the low-speed mode (OB-068's own
+    statement); bus address equals physical address on these machines,
+    so the writers have not run behind an IOMMU. OB-068 is in
+    `tarwin-trace/decisions.md`, not in `docs/decisions.md`.
+  - §28.5 ("Debug images include a kernel debugger stub … Release
+    images contain no kernel debugger"): `handleDebugPacket`
+    (`tarwin-trace/debug-image/Sources/TarwinDebugImage/RemoteProtocol.swift:151`)
+    and `DebugTransport` (`Transport.swift:5`, whose `connect` takes the
+    stop of every CPU and refuses an image that is not a verified debug
+    image, `:15`) are named by no source outside `tarwin-trace`.
+    `TarwinDebugImage` is now at `build-kernel.sh:144` and
+    `--gc-sections` at `:258`; the build still has one kind of image,
+    and since the kernel's image kind is a constant there is no debug
+    image to hold a stub. The catalogue names `trace.stop-all` and
+    `trace.release-no-debugger`
+    (`conformance/Sources/Acceptance/Catalog.swift:66`); the guest has
+    no case of either name, so both rest on the host suite
+    `trace.debug-image` (`conformance/Sources/HostSuites/Registry.swift:469`).
+  - Status stays Partial. Of the section's sentences a kernel performs
+    two in part: the linked kernel writes a panic record to the
+    reserved RAM region (rule 2, without the log, the trace or the
+    firmware store), and the hosted kernel accepts `Log.write`. No
+    kernel logs under a category, fills a trace ring, has a
+    performance session, produces a crash report, writes a dump or
+    holds a debugger stub.
+
 ### §29 Updates and soft reboot — Mechanism
 
 - Package `tarwin-update` (decisions UP-001 to UP-027), host tests
@@ -9816,6 +10012,32 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     supervision of services and no recovery boot set exists in an
     image.
 
+- Folded at 5719 (PN-055, the change of 5696; read, the gate and the
+  tests not run), §30.3 ("The recovery boot set (section 6.5) can
+  repair or reinstall both slots"):
+  the recovery program is now compiled as a kernel would hold it.
+  `tarwin-panic/recovery/check-embedded.sh` compiles
+  `TarwinPanicRecovery` and the modules it joins as Embedded Swift
+  without allocation for the three targets, then a composition of its
+  own (`recovery/EmbeddedComposition/Composition.swift`:
+  `RecoveryProgram` over `TrfsSlotImages`, `TrfsSlotVolumes`,
+  `BootDiagnosticSource` and `NoCarriedTrains`, with the media, the key
+  chain, the driver inventory, the stores, the secure element, physical
+  memory and the link left as C symbols `recovery_gate_device_*`), and
+  links it with unreferenced sections dropped: only those symbols, the
+  C memory routines and the stack protector's may stay undefined, and
+  the device symbols of repair, restoration, erase, export and the link
+  must stay undefined, which shows the linker kept those paths. The
+  serial path of `tarwin-recover` is tested over a pseudoterminal
+  (`recovery/Tests/TarwinPanicRecoveryTests/SerialTests.swift`,
+  `RecoverySerialTests`, four tests). `DiagnosticMemory` and
+  `RecoveryMachine` each gain a conformer in that composition
+  (`Composition.swift:196`, `:229`), which the decision says is "the
+  check's, not an interface". **Gap that stands**, in the script's own
+  words: "It does not build or boot a recovery kernel"; no recovery
+  boot set exists and nothing implements the device symbols. PN-055 is
+  in `tarwin-panic/decisions.md`, not in `docs/decisions.md`.
+
 ### §31 LibTessera on Tarwin — Partial
 
 - Kernel side present for objects, ports, memory, threads, time, events,
@@ -10638,6 +10860,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   §19.5's block records on a host; it is not fuzzing "of the
   system-call interface".
 
+- §34.1 at 5719 (the changes of 5684 and 5664; read, not run). The
+  conformance guest has a seventh Trace case, `trace.debug-dump`
+  (`conformance/guest/Sources/GuestCases/TraceDump.swift:330`), run by
+  its own script on the three QEMU machines with an NVMe, a virtio
+  block and a UFS disk (`conformance/check-dump-guest.sh`, QEMU 8.2 or
+  later) and judged on the host from the disk images; see §28.4 rule 3.
+  The host-suite registry gained `device.restart-paths`
+  (`conformance/Sources/HostSuites/Registry.swift:757`), the tests of
+  `tarwin-device/restart-paths`, in the devices suite. Neither changes
+  the status: the case runs package code the guest composes, not a
+  kernel, and the suite of section 19 still has no run on a booted
+  kernel.
+
 ### §35 Diagnostics — Partial
 
 - Every code is catalogued with its response
@@ -11439,5 +11674,29 @@ is the later reading.
    linker, and the dispatch-field table of version 2 of `.tirload`
    (recorded in this section's entry at 2765) is a second table §7.3
    does not list.
+
+36. How a user trace event reaches its ring without a system call.
+   §28.2 has "user trace events written by LibTessera's `Trace` calls
+   into per-thread rings without system calls". The specification
+   names no way for a thread to get such a ring or the word that says
+   a category is enabled: §10 has no call for it, Appendix A.2 names
+   "Kernel time page and LibTessera shared pages" without saying a
+   trace ring or an enable bitmap is among them, and §11.2 rule 1,
+   which lists what the kernel sets up for a new process, names
+   neither. The LibTessera specification
+   (`16-libtessera.md` section 20.1) says something else again: "a
+   shared-page bitmap check" when the category is disabled and "a
+   per-process shared ring consumed by the system tracer". The
+   implementation took a third way: six trace system calls in the call
+   table (128 to 133), a provider for them, and a LibTessera that
+   enters the kernel for every event and for the enabled check, while
+   the per-thread ring of §28.2 exists as a format with a producer
+   that only a conformance case constructs (section 28's entry at
+   5719). Not corrected here: whether the ring is per thread or per
+   process, who maps it and when, and whether the six calls stay as
+   the path for a process that has no ring, are choices for the owners
+   of LibTessera and of the trace service. Until one is made, the
+   sentence of §28.2 has no conforming implementation and the calls
+   have no text in Tarwin.md.
 
 End of the audit.
