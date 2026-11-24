@@ -48,7 +48,10 @@ private final class Kernel {
     threadSlots.deallocate()
   }
 
-  func stop() -> SoftRebootJobStop { SoftRebootJobStop(jobs: jobs, threads: threads, root: 1)! }
+  func stop(refusing: Set<UInt64> = []) -> SoftRebootJobStop<Scheduler> {
+    SoftRebootJobStop(
+      jobs: jobs, threads: threads, root: 1, scheduler: Scheduler(refuses: refusing))!
+  }
 
   /// A system call by `thread`: whether it ran user code again afterwards.
   func call(_ thread: UInt64) -> Bool {
@@ -59,15 +62,28 @@ private final class Kernel {
   func location(_ thread: UInt64) -> JobThreadLocation? { threads.pointee.location(of: thread) }
 }
 
+/// The scheduler of a resume: it takes back every thread but the ones it
+/// `refuses`, and notes each it took.
+private struct Scheduler: SoftRebootThreadRelease {
+  var refuses: Set<UInt64> = []
+  var released: [UInt64] = []
+  mutating func releaseStop(thread: UInt64) -> Bool {
+    guard !refuses.contains(thread) else { return false }
+    released.append(thread)
+    return true
+  }
+}
+
 /// The model platform of the sequence with the kernel's process stop in it.
 private struct KernelPlatform: SoftRebootPlatform, ~Copyable {
   var model: ModelRebootPlatform
-  var processes: SoftRebootJobStop
+  var processes: SoftRebootJobStop<Scheduler>
   let kernel: Kernel
   /// Whether the DeviceKit manager's driver host could still run while it
   /// was asked to quiesce devices.
   var driverHostRanDuringQuiesce = false
   var stoppedWhenInterruptsWereMasked = false
+  var threadsOnParkedCPUs: [UInt64] = []
 
   func now() -> UInt64 { model.now() }
   mutating func deliverTermination(deadline: UInt64) { model.deliverTermination(deadline: deadline) }
@@ -89,12 +105,23 @@ private struct KernelPlatform: SoftRebootPlatform, ~Copyable {
     stoppedWhenInterruptsWereMasked = processes.stopped
     model.maskInterrupts()
   }
-  mutating func parkSecondaryCPUs() -> Bool { model.parkSecondaryCPUs() }
+  mutating func parkSecondaryCPUs() -> Bool {
+    // A parked CPU's thread came into the kernel, where the stop holds it.
+    for thread in threadsOnParkedCPUs { _ = kernel.call(thread) }
+    return model.parkSecondaryCPUs()
+  }
   mutating func prepareHandoff(bootSet: UnsafeRawBufferPointer) -> SoftRebootHandoff? {
     model.prepareHandoff(bootSet: bootSet)
   }
   mutating func enterKernel(blockAddress: UInt64, quiesceStarted: UInt64) {
     model.enterKernel(blockAddress: blockAddress, quiesceStarted: quiesceStarted)
+  }
+  mutating func releaseSecondaryCPUs() { model.releaseSecondaryCPUs() }
+  mutating func unmaskInterrupts() { model.unmaskInterrupts() }
+  mutating func resumeProcesses() -> Bool { processes.resumeProcesses() }
+  mutating func resumeDevices() -> Bool {
+    // The DeviceKit manager's driver host answers only if it runs again.
+    kernel.call(30) && model.resumeDevices()
   }
 }
 
@@ -145,32 +172,29 @@ private struct KernelPlatform: SoftRebootPlatform, ~Copyable {
     stop.stopProcesses()
     for thread in [UInt64(10), 30, 41] { #expect(!kernel.call(thread)) }
 
-    var released: [UInt64] = []
-    let resume = stop.resumeProcesses {
-      released.append($0)
-      return true
-    }
+    let resume = stop.resume()
     #expect(resume == .running(released: 3))
-    #expect(released.sorted() == [10, 30, 41])
+    #expect(stop.scheduler.released.sorted() == [10, 30, 41])
     let observed4 = stop.stopped
     #expect(!observed4)
     for (thread, _) in Kernel.all { #expect(kernel.call(thread)) }
     // Nothing is left to release.
-    let observed5 = stop.resumeProcesses { _ in true }
+    let observed5 = stop.resume()
     #expect(observed5 == .running(released: 0))
   }
 
   @Test func aThreadTheSchedulerDidNotTakeBackIsReleasedByAskingAgain() {
     let kernel = Kernel()
-    var stop = kernel.stop()
+    var stop = kernel.stop(refusing: [40])
     stop.stopProcesses()
     for thread in [UInt64(20), 40] { #expect(!kernel.call(thread)) }
 
-    let observed6 = stop.resumeProcesses { $0 != 40 }
+    let observed6 = stop.resume()
     #expect(observed6 == .pending(released: 1, unreleased: 1))
     #expect(kernel.location(40) == .stoppedAtUserReturn)
     #expect(kernel.location(20) == .outsideKernel)
-    let observed7 = stop.resumeProcesses { _ in true }
+    stop.scheduler.refuses = []
+    let observed7 = stop.resume()
     #expect(observed7 == .running(released: 1))
     #expect(kernel.call(40))
   }
@@ -184,7 +208,7 @@ private struct KernelPlatform: SoftRebootPlatform, ~Copyable {
     #expect(observed8)
     stop.stopProcesses()
     #expect(!kernel.call(40))
-    let observed9 = stop.resumeProcesses { _ in true }
+    let observed9 = stop.resume()
     #expect(observed9 == .heldByAnother)
     let observed10 = stop.stopped
     #expect(observed10)
@@ -194,14 +218,16 @@ private struct KernelPlatform: SoftRebootPlatform, ~Copyable {
   @Test func aResumeWithoutAStopChangesNothing() {
     let kernel = Kernel()
     var stop = kernel.stop()
-    let observed11 = stop.resumeProcesses { _ in true }
+    let observed11 = stop.resume()
     #expect(observed11 == .running(released: 0))
     #expect(kernel.call(40))
   }
 
   @Test func aJobTheTreeDoesNotHoldIsNotARoot() {
     let kernel = Kernel()
-    let made = SoftRebootJobStop(jobs: kernel.jobs, threads: kernel.threads, root: 9) != nil
+    let made =
+      SoftRebootJobStop(
+        jobs: kernel.jobs, threads: kernel.threads, root: 9, scheduler: Scheduler()) != nil
     #expect(!made)
   }
 
@@ -242,13 +268,16 @@ private struct KernelPlatform: SoftRebootPlatform, ~Copyable {
     for (thread, _) in Kernel.all { #expect(kernel.call(thread)) }
   }
 
-  @Test func aSoftRebootThatFailsAfterTheStopCanLetProcessesShutDown() {
+  /// UP-048: the sequence itself lets processes run again, and the devices'
+  /// manager with them, before it asks for the reboot through firmware.
+  @Test func aSoftRebootThatFailsAfterTheStopLetsProcessesRunForTheShutdown() {
     let world = RebootWorld()
     let kernel = Kernel()
     var slots = world.slots
     var model = world.platform
     model.failPark = true
     var platform = KernelPlatform(model: model, processes: kernel.stop(), kernel: kernel)
+    platform.threadsOnParkedCPUs = [20, 30]
     let outcome = softReboot(
       manifest: world.fixture.decoded, path: world.path, target: .b,
       running: world.fixture.running, carried: carriedBootInfo(world.fixture.running.train),
@@ -256,10 +285,28 @@ private struct KernelPlatform: SoftRebootPlatform, ~Copyable {
       platform: &platform)
     #expect(outcome == .fullRebootRequired(.parking))
     let observed15 = platform.processes.stopped
-    #expect(observed15)
-    #expect(!kernel.call(20))
-    let observed16 = platform.processes.resumeProcesses { _ in true }
-    #expect(observed16 == .running(released: 1))
+    #expect(!observed15)
+    let released = platform.processes.scheduler.released
+    #expect(released.sorted() == [20, 30])
     for (thread, _) in Kernel.all { #expect(kernel.call(thread)) }
+  }
+
+  @Test func aThreadTheSchedulerKeepsStoppedMakesTheFailureAResetOfTheMachine() {
+    let world = RebootWorld()
+    let kernel = Kernel()
+    var slots = world.slots
+    var model = world.platform
+    model.failPlacement = true
+    var platform = KernelPlatform(
+      model: model, processes: kernel.stop(refusing: [30]), kernel: kernel)
+    platform.threadsOnParkedCPUs = [30]
+    let outcome = softReboot(
+      manifest: world.fixture.decoded, path: world.path, target: .b,
+      running: world.fixture.running, carried: carriedBootInfo(world.fixture.running.train),
+      terminationBudget: world.budget, authority: world.authority, slots: &slots,
+      platform: &platform)
+    // The driver host stays stopped: it was in the kernel when the stop
+    // came, the scheduler does not take it back, and devices stay down.
+    #expect(outcome == .resetRequired(.placement))
   }
 }

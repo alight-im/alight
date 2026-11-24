@@ -77,8 +77,14 @@ function probe_smc
     smc #0
     ret
 
+/* Masks every interrupt and returns the state it found. */
 function probe_mask
+    mrs x0, daif
     msr daifset, #0xf
+    ret
+
+function probe_unmask
+    msr daif, x0
     ret
 
 #ifdef PROBE_OLD
