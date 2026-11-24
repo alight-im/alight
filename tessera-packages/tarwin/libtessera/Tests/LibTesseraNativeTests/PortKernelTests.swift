@@ -27,6 +27,7 @@ import Testing
 struct SumBackend: PortRingBackend, PortNotifications {
   static let call = TarwinCall.fileSync
   static let kind = CompletionKind.io
+  let machine: ObjectKernel.Machine
   var notifications: KernelPortNotifications<ObjectKernel.Machine>
 
   mutating func waitSignal(
@@ -37,7 +38,12 @@ struct SumBackend: PortRingBackend, PortNotifications {
     process: UInt64, object: UInt64, first: UInt64, period: UInt64, slack: UInt64, wake: Bool,
     key: UInt64, table: inout HandleTable, at now: UInt64, port: UInt64,
     queue: inout CompletionPort
-  ) -> TimerArmResult { .invalidHandle }
+  ) -> TimerArmResult {
+    // A timer written to the ring is armed in the kernel's timer pool.
+    KernelRingTimers(timers: UnsafePointer(machine.kernel.timers), machine: machine).setTimer(
+      process: process, object: object, first: first, period: period, slack: slack, wake: wake,
+      key: key, table: table, at: now, port: port, queue: &queue)
+  }
   mutating func writeChannel(
     process: UInt64, object: UInt64, message: ChannelMessageSubmission, key: UInt64,
     table: inout HandleTable, at now: UInt64
@@ -73,12 +79,14 @@ extension ObjectKernel.Machine: PortCallMachine {
   }
   func unpinPortRing(_ pin: UInt64) { kernel.unpinRing(pin) }
   func ringBackend(_ notifications: KernelPortNotifications<ObjectKernel.Machine>) -> SumBackend {
-    SumBackend(notifications: notifications)
+    SumBackend(machine: self, notifications: notifications)
   }
-  // Ring traffic needs nothing from this machine, and no operation here
-  // stays pending behind a port.
+  // Ring traffic needs nothing from this machine. The one kind of operation
+  // that stays pending behind a port here is a timer's arming.
   func portEvent(_ event: PortQueueEvent) {}
-  func cancelOperation(port: UInt64, source: UInt64, operation: PortOperation) {}
+  func cancelOperation(port: UInt64, source: UInt64, operation: PortOperation) {
+    kernel.timers.pointee.cancelled(operation)
+  }
   func disarmOperation(port: UInt64, source: UInt64, operation: PortOperation) {}
 }
 
@@ -98,6 +106,8 @@ struct PortOutput: PortWaitUserOutput {
 /// The trap of one thread: the entry dispatcher in front of the port
 /// providers over the kernel's port context, and the handle, event and
 /// object-wait providers over its call context.
+/// The four timer calls go
+/// to the timer provider over the kernel's timer context (`TimerGate`).
 struct PortGate: NativeGate {
   typealias Machine = ObjectKernel.Machine
   typealias Context = KernelCallContext<Machine>
@@ -116,6 +126,7 @@ struct PortGate: NativeGate {
       space: UnsafePointer(kernel.space), process: kernel.process,
       machine: Machine(kernel: kernel, threadSlot: thread, objectWait: sleepsOnAnObject))
     let ports = KernelPortContext(calls: context, ports: UnsafePointer(kernel.ports))
+    if TimerGate.carries(number) { return timerCall(context, number, registers) }
     var provider = CallProviderRouter(
       first: PortCalls(context: ports),
       second: CallProviderRouter(
