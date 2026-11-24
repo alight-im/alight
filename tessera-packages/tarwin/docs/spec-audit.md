@@ -5466,12 +5466,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   donation, reclamation) and `FenceSpaceBenchmarkTests.swift` (flat beside
   4,000 fences on 4,000 slots); `gpu-kernel/check-embedded.sh` compiles it
   without allocation for the three targets.
+- Narrowed by GP-053: `tarwin-gpu/gpu-donation` (`TarwinGPUDonation`,
+  `Sources/TarwinGPUDonation/FenceDonation.swift`) is the section 22.4
+  half of `FenceCallMachine`: `FenceDonation.donate` and `addWorker`
+  answer `donate(fence:group:priority:)` and
+  `completionThread(group:register:)`, and the floor a group's fences
+  lend reaches the scheduler through the wait-donation graph
+  (`lending(_:)`), so it also crosses a lock a completion thread waits
+  for. `KernelGpuFenceContext.setCompletionThread` is the driver's entry.
+  Verified by `gpu-donation/Tests/TarwinGPUDonationTests` over
+  `SchedulerHeart` and the real `WaitDonation` (a randomized run against a
+  reference model; flat beside 16,384 devices),
+  `gpu-kernel/Tests/TarwinGPUKernelTests/FenceSpaceTests.swift` (the group
+  a donation names, registration and its refusals) and
+  `gpu-donation/check-embedded.sh`.
 - Gap: no kernel image registers `FenceCalls` over `KernelGpuFenceContext`
-  in its dispatcher yet, and none implements `FenceCallMachine`: the QoS
-  and `donate` half over `SchedulerHeart` and `pinFenceWord` over the
-  Memory objects of `tarwin-mm` exist only in the host tests' machine.
-  `createFence` has no call number (the private call bank has no fence
-  creation call), so nothing in user mode reaches it.
+  in its dispatcher yet, and none implements `FenceCallMachine`: nothing
+  composes `FenceDonation` with a kernel's scheduler, and `pinFenceWord`
+  over the Memory objects of `tarwin-mm` exists only in the host tests'
+  machine. `createFence` and `setCompletionThread` have no call number
+  (the private call bank has no such calls), so nothing in user mode
+  reaches them.
   `GpuRecoveryEvidence` (`Recovery.swift`) is implemented only by host
   tests.
 - Evidence on a target: `conformance/check-gpu-guest.sh` boots the

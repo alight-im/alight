@@ -25,9 +25,26 @@ public protocol FenceCallMachine: CallMachine {
   var waitPriority: UInt32 { get }
   /// The highest QoS among the remaining waiters of the fence with this
   /// koid, zero when none remain: the scheduler applies it to the threads
-  /// the fence's driver registered for completion handling. Runs under the
-  /// fence's lock; it must not sleep or reenter the fence space.
-  @_semantics("tarwin.context.any") func donate(fence koid: UInt64, priority: UInt32)
+  /// the fence's driver registered for completion handling. `group` is the
+  /// IOMMU group of the device the fence was made for, which is what those
+  /// threads registered under (`completionThread`). Runs under the fence's
+  /// lock; it must not sleep or reenter the fence space.
+  /// `FenceDonation.donate` of `tarwin-gpu/gpu-donation` is this over the
+  /// kernel's wait-donation graph.
+  @_semantics("tarwin.context.any")
+  func donate(fence koid: UInt64, group: UInt64, priority: UInt32)
+  /// The calling thread starts (`register`) or stops handling completions
+  /// for the device of IOMMU group `group`, whose slot its process holds:
+  /// while it is registered the scheduler runs it at least at the class
+  /// `donate` last reported for any fence of the group. Zero, or the status
+  /// code the call fails with (30 when the group has no room for one more
+  /// thread, 22 when the thread handles another group's). Stopping a thread
+  /// that never started answers zero, and stopping ends the thread's
+  /// registration whatever `group` says (it is zero when the slot's lease
+  /// is gone). No lock of the call layer is held; it
+  /// does not sleep. `FenceDonation.addWorker` and `removeWorker` are this.
+  @_semantics("tarwin.context.any")
+  func completionThread(group: UInt64, register: Bool) -> UInt32
   /// A `Fence.signal` of the calling thread advanced the fence with this
   /// koid to `value` (Tarwin §28.2, "fence signals"): the kernel passes it
   /// to its observer, `KernelObserver.fenceSignal(cpu:fence:status:)` of
@@ -66,6 +83,9 @@ public struct FenceRecord {
   // the creator before the fence's handle exists and read after its
   // destruction.
   fileprivate var pin: UInt64 = 0
+  // The IOMMU group of the device the fence was made for. Written with the
+  // pin, and read under the fence's lock once the fence has waiters.
+  fileprivate var group: UInt64 = 0
   // Under the gate: the chain of destroyed fences.
   fileprivate var next = -1
   @_semantics("tarwin.context.any")
@@ -247,7 +267,15 @@ public struct KernelFenceSpace: ~Copyable, @unchecked Sendable {
 
   // Invariant: `index` is a fence the caller just created and alone knows.
   @_semantics("tarwin.context.any")
-  func record(pin: UInt64, fence index: Int) { unsafe records[index].pin = pin }
+  func record(pin: UInt64, group: UInt64, fence index: Int) {
+    unsafe records[index].pin = pin
+    unsafe records[index].group = group
+  }
+
+  /// The IOMMU group of the device the fence at `index` was made for.
+  // Invariant: `index` is the pool's own index of a fence it holds locked.
+  @_semantics("tarwin.context.any")
+  func group(of index: Int) -> UInt64 { unsafe records[index].group }
 
   /// The device group `group` is being torn down (Tarwin §19.6 step 1: the
   /// composition's `GroupTeardown.maskInterrupts` calls this before it
