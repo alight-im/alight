@@ -404,7 +404,10 @@ the fragments of a datagram still being added to, NET-058) and `Tunnel`
 (`TunnelRouteTable`: the prefixes VPN configurations select, each with the
 tunnel endpoint that owns it, replaced whole or not at all; `TunnelRing`:
 the selected packets a tunnel endpoint holds for its application, with
-their offloaded checksums finished in the held bytes, NET-061).
+their offloaded checksums finished in the held bytes, NET-061) and
+`TcpOutput` (`TcpOutputRing`: a stream's untransmitted payload, owned
+bytes in a byte ring and ranges of pinned sources in records, with the
+in-place adoption of a withdrawn source, NET-062).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
