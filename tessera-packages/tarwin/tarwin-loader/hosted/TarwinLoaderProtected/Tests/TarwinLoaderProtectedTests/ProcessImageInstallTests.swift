@@ -1,0 +1,569 @@
+import Foundation
+import TarwinArchHostedMachine
+import TarwinLoader
+import TarwinLoaderKernel
+import TarwinLoaderMemory
+import TarwinLoaderProtected
+import TarwinMM
+import TarwinSecurity
+import TarwinSecurityHosted
+import TarwinSecurityKernel
+import XCTest
+
+/// Storage a test pins until the owner goes.
+final class InstallPins {
+  private var releases: [() -> Void] = []
+  deinit { for release in releases.reversed() { release() } }
+
+  func buffer<T>(_ count: Int, _ value: T) -> UnsafeMutableBufferPointer<T> {
+    let made = UnsafeMutableBufferPointer<T>.allocate(capacity: count)
+    made.initialize(repeating: value)
+    releases.append { made.deallocate() }
+    return made
+  }
+
+  func bytes(_ count: Int, alignment: Int = 16) -> UnsafeMutableRawBufferPointer {
+    let made = UnsafeMutableRawBufferPointer.allocate(byteCount: count, alignment: alignment)
+    made.initializeMemory(as: UInt8.self, repeating: 0)
+    releases.append { made.deallocate() }
+    return made
+  }
+
+  func copy(_ source: [UInt8]) -> UnsafeRawBufferPointer {
+    let made = bytes(source.count)
+    made.copyBytes(from: source)
+    return UnsafeRawBufferPointer(made)
+  }
+
+  func pointer<T>(_ value: T) -> UnsafeMutablePointer<T> { buffer(1, value).baseAddress! }
+}
+
+/// One image the kernel of these tests has installed: its file, pinned, and
+/// its export index when it is a framework.
+final class InstallImage {
+  let fixture: CodeImageFixture
+  let name: String
+  let file: UnsafeRawBufferPointer
+  let nameBytes: UnsafeRawBufferPointer
+  let exports: ImageExportIndex?
+  let log: ImageMachineLog
+  /// What admission says of the image; a test sets a refusal.
+  var refusal: LoaderAdmissionRefusal?
+  private let pins = InstallPins()
+
+  init(_ fixture: CodeImageFixture, name: String) throws {
+    self.fixture = fixture
+    self.name = name
+    file = pins.copy(fixture.file)
+    nameBytes = pins.copy(Array(name.utf8))
+    log = ImageMachineLog(storage: fixture.pristine)
+    if name.isEmpty {
+      exports = nil
+    } else {
+      let need = try XCTUnwrap(imageExportRequirement(fixture.inspected, file: file))
+      let storage = ImageExportStorage(
+        records: pins.buffer(need.exports, ImageExportRecord()),
+        names: pins.bytes(max(need.nameBytes, 1)), metadata: pins.bytes(max(need.metadataBytes, 1)))
+      exports = try XCTUnwrap(
+        ImageExportIndex(
+          fixture.inspected, file: file, machine: ElfMachine.aarch64, storage: storage))
+    }
+  }
+
+  var admission: LoaderExecutionAdmission {
+    if let refusal { return .refused(refusal) }
+    return .admitted(
+      fixture.inspected, KernelEntitlements(mask: 1 << UInt64(KernelEntitlement.hypervisor.rawValue)))
+  }
+}
+
+/// The kernel of these tests: one object space, the image cache and the
+/// frameworks installed, by module name.
+final class InstallKernel {
+  static let pages = ImageDataWorld.pages
+  static let page = ImageMemoryWorld.page
+  let world: ImageMemoryWorld
+  var cache: ImageInstanceCache
+  var frameworks: [String: InstallImage] = [:]
+  /// Processes made so far.
+  var processes: UInt64 = 0
+  let train: LoaderTrainVersion
+  private let pins = InstallPins()
+
+  init(instances: Int = 8, loads: Int = 32) throws {
+    world = try ImageMemoryWorld(
+      storage: [], processes: 1, objectSlots: 4 * instances + 4 * loads,
+      frames: 4 * instances + 6 * loads)
+    guard
+      let made = ImageInstanceCache(
+        nodes: pins.buffer(instances, ImageSharingCacheNode()),
+        codes: pins.buffer(instances, ImageCodeState()),
+        datas: pins.buffer(instances, ImageDataState()),
+        records: pins.buffer(instances, ImageInstanceRecord()),
+        attachments: pins.buffer(loads, ImageAttachment()))
+    else { throw CancellationError() }
+    cache = made
+    train = try ImageCacheWorld.train()
+  }
+
+  var objects: UnsafePointer<MemoryObjectSpace> { UnsafePointer(world.objects) }
+
+  /// Install a framework that exports `exports` and imports `imports`.
+  @discardableResult
+  func framework(
+    _ name: String, variant: UInt8, exports: [String] = ["value"],
+    imports: [(module: String, symbol: String)] = [], tls: Bool = false
+  ) throws -> InstallImage {
+    let image = try InstallImage(
+      CodeImageFixture(
+        variant: variant, data: true, records: true, tls: tls, exports: exports, imports: imports),
+      name: name)
+    frameworks[name] = image
+    return image
+  }
+
+  func executable(
+    variant: UInt8 = 0, imports: [(module: String, symbol: String)] = [], tls: Bool = false
+  ) throws -> InstallImage {
+    try InstallImage(
+      CodeImageFixture(variant: variant, data: true, records: true, tls: tls, imports: imports),
+      name: "")
+  }
+}
+
+/// What one process of these tests pins for its images, and what the
+/// provider did for it.
+final class InstallProcessState {
+  let kernel: InstallKernel
+  let space: UnsafePointer<UserAddressSpace>
+  var occupied: [Range<UInt64>] = []
+  /// Each process draws its own placements.
+  var draws: UInt64
+  /// Resources out: token to the image and its pins.
+  var out: [UInt64: (image: InstallImage, pins: InstallPins)] = [:]
+  var nextToken: UInt64 = 1
+  var finds: [String] = []
+  /// Faults a test injects.
+  var noPlacement = false
+  var noBinderFor: String?
+  var unknownFeatureFor: String?
+  private let pins = InstallPins()
+
+  init(_ kernel: InstallKernel, images: Int) throws {
+    self.kernel = kernel
+    kernel.processes += 1
+    draws = kernel.processes << 20
+    guard
+      let made = UserAddressSpace(
+        mappings: pins.buffer(8 * images, MappingRecord()),
+        reservations: pins.buffer(images, ReservationRecord()),
+        index: pins.pointer(UserAddressSpaceIndex()), architecture: .aarch64, userBits: 47)
+    else { throw CancellationError() }
+    let space = UnsafeMutablePointer<UserAddressSpace>.allocate(capacity: 1)
+    space.initialize(to: made)
+    self.space = UnsafePointer(space)
+  }
+
+  deinit {
+    let space = UnsafeMutablePointer(mutating: space)
+    space.deinitialize(count: 1)
+    space.deallocate()
+  }
+
+  func resources(_ image: InstallImage) -> ProcessImageResources<LoggedImageMachine> {
+    let pins = InstallPins()
+    let pages = InstallKernel.pages
+    let token = nextToken
+    nextToken += 1
+    out[token] = (image, pins)
+    let imports = image.fixture.loaderRecords.withUnsafeBytes {
+      inspectLoaderRecords($0, addressLimit: UInt64(pages * InstallKernel.page))
+        .map { Int($0[.imports].count) } ?? 0
+    }
+    return ProcessImageResources(
+      file: image.file, code: image.fixture.segment, name: image.nameBytes,
+      exports: image.exports, importAddresses: pins.buffer(imports, 0),
+      plan: pins.buffer(pages, 0),
+      protection: ImageProtectionPlanBuffers(
+        sharingPlan: pins.buffer(pages, 0), relroPlan: pins.buffer(pages, 0),
+        coverage: pins.buffer(pages, 0), output: pins.buffer(pages, 0)),
+      staging: pins.bytes(pages * InstallKernel.page),
+      data: pins.pointer(ImageProcessData()),
+      machine: LoggedImageMachine(log: image.log, objects: kernel.objects), token: token)
+  }
+}
+
+struct InstallProvider: ProcessImageProvider {
+  let state: InstallProcessState
+
+  mutating func find(module: UnsafeRawBufferPointer) -> ProcessImageFound<LoggedImageMachine> {
+    let name = String(decoding: module, as: UTF8.self)
+    state.finds.append(name)
+    guard let image = state.kernel.frameworks[name] else { return .missing }
+    return .found(image.admission, state.resources(image))
+  }
+
+  mutating func giveBack(_ resources: ProcessImageResources<LoggedImageMachine>) {
+    XCTAssertNotNil(state.out.removeValue(forKey: resources.token), "given back twice")
+  }
+
+  mutating func acquire(_ code: NativeExecutableSegment) -> ImageInstanceAcquire {
+    state.kernel.cache.acquire(code, runningTrain: state.kernel.train)
+  }
+
+  mutating func release(_ hold: ImageInstanceHold) -> ImageInstanceRelease {
+    let released = state.kernel.cache.release(hold)
+    XCTAssertNotEqual(released, .refused)
+    return released
+  }
+
+  mutating func place(_ resources: ProcessImageResources<LoggedImageMachine>, bytes: UInt64)
+    -> ImagePlacementReservation?
+  {
+    guard !state.noPlacement else { return nil }
+    state.draws += 1
+    let made = state.occupied.withUnsafeBufferPointer { occupied in
+      ImagePlacementSpace(
+        machine: ElfMachine.aarch64, span: bytes, alignment: UInt64(InstallKernel.page),
+        occupied: occupied
+      ).flatMap { $0.reservation(randomWord: $0.positions + state.draws * 0x9e37_79b9) }
+    }
+    guard let made, state.space.pointee.reserve(base: made.range.lowerBound, size: bytes)
+    else { return nil }
+    let at = state.occupied.firstIndex { $0.lowerBound > made.range.lowerBound }
+    state.occupied.insert(made.range, at: at ?? state.occupied.count)
+    return made
+  }
+
+  mutating func unplace(_ placement: ImagePlacementReservation) {
+    XCTAssertTrue(state.space.pointee.unreserve(base: placement.range.lowerBound))
+    state.occupied.removeAll { $0 == placement.range }
+  }
+
+  mutating func binder(
+    for resources: ProcessImageResources<LoggedImageMachine>, directory: LoaderDirectory,
+    section: UnsafeRawBufferPointer, imports: UnsafeBufferPointer<UInt64>,
+    tls: ImageTLSReservation, context: ImageInitializerContext
+  ) -> ArmImageBinder<LaunchSigner, LaunchFeatures>? {
+    guard let (image, pins) = state.out[resources.token], state.noBinderFor != image.name,
+      let scratch = armImageBindingScratchByteCount(directory),
+      let exception = imageExceptionFrameScratchByteCount(image.fixture.inspected, file: image.file)
+    else { return nil }
+    return ArmImageBinder(
+      directory: directory, section: section, imageRole: .ordinary, importAddresses: imports,
+      runtimeBindings: UnsafeBufferPointer(start: nil, count: 0),
+      trustedFeatures: UnsafeRawBufferPointer(pins.bytes(2)), tls: tls,
+      initializerContext: context, scratch: pins.bytes(max(scratch, 1)),
+      exceptionScratch: pins.bytes(max(exception, 1)), rollback: pins.bytes(0x400),
+      signer: LaunchSigner(), provider: LaunchFeatures(known: state.unknownFeatureFor != image.name))
+  }
+}
+
+typealias InstallInstaller = ProcessImageMemoryInstaller<HostedProtectedPort, InstallProvider>
+
+/// One process: its image set and the installer under it.
+final class InstallProcess {
+  let state: InstallProcessState
+  let layout: UnsafeMutablePointer<StaticTLSLayout>
+  var images: ProcessImageSet<InstallInstaller>
+  var installer: InstallInstaller
+  private let pins = InstallPins()
+
+  init(_ kernel: InstallKernel, in protected: HostedProtectedData, images capacity: Int = 8) throws {
+    let images = capacity
+    state = try InstallProcessState(kernel, images: images)
+    layout = pins.pointer(
+      try XCTUnwrap(StaticTLSLayout(machine: ElfMachine.aarch64, threadPointerAlignment: 64)))
+    self.images = ProcessImageSet(
+      entries: .allocate(capacity: images), frames: .allocate(capacity: images),
+      modules: pins.buffer(images, ImageModuleRecord()),
+      registrations: pins.buffer(images, ProcessImageRecord()))
+    installer = ProcessImageMemoryInstaller(
+      protected: protected.kernel, provider: InstallProvider(state: state),
+      slots: pins.buffer(images, ProcessImageSlot()), objects: kernel.objects,
+      space: state.space, layout: layout, frame: pins.buffer(InstallKernel.page, 0))
+  }
+
+  /// Launch `executable` as this process: open it, then load it with what
+  /// it imports.
+  func launch(_ executable: InstallImage, owner: UInt64 = 7) -> (
+    image: Int?, load: ProcessImageSetLoad?
+  ) {
+    let opened = installer.openExecutable(
+      executable.admission, resources: state.resources(executable),
+      owner: ProcessImageOwner(process: owner, jobCeiling: ~0))
+    guard case .opened(let image, let records) = opened else { return (nil, nil) }
+    return (
+      image, images.load(image, records: records, context: installer.context, installer: &installer)
+    )
+  }
+
+  /// Load the framework `name` on the calling thread, as a later load.
+  func loadLater(_ name: String) -> (image: Int?, load: ProcessImageSetLoad?) {
+    installer.context = .loadingThread
+    let opened = Array(name.utf8).withUnsafeBytes { installer.open(module: $0) }
+    guard case .opened(let image, let records) = opened else { return (nil, nil) }
+    return (
+      image, images.load(image, records: records, context: .loadingThread, installer: &installer)
+    )
+  }
+
+  func word(_ address: UInt64) throws -> UInt64 {
+    let found = try XCTUnwrap(state.space.pointee.lookup(address, write: false, execute: false))
+    var held = [UInt8](repeating: 0, count: 8)
+    XCTAssertTrue(
+      held.withUnsafeMutableBytes {
+        state.kernel.objects.pointee.read(found.object, offset: Int(found.objectOffset), into: $0)
+      })
+    return held.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+  }
+
+  /// Map the code of the installed image and say which object the process
+  /// executes it from.
+  func codeObject(_ image: Int, of fixture: CodeImageFixture, in protected: HostedProtectedData)
+    throws -> MemoryObjectHandle
+  {
+    let frame = pins.buffer(InstallKernel.page, UInt8(0))
+    var memory = try XCTUnwrap(installer.mapping(of: image, frame: frame))
+    let instance = try XCTUnwrap(installer.instance(of: image))
+    var scratch = [UInt8](repeating: 0, count: 4096)
+    let mapped = fixture.nodes.withUnsafeBufferPointer { nodes in
+      scratch.withUnsafeMutableBytes { bytes in
+        protected.kernel.populateImageCode(
+          fixture.segment, image: instance.image, nodes: nodes, witnessScratch: bytes,
+          pageBudget: 16, memory: &memory)
+      }
+    }
+    XCTAssertEqual(mapped, .mapped)
+    return try XCTUnwrap(
+      state.space.pointee.lookup(
+        try base(of: image) + fixture.segment.rva, write: false, execute: true)
+    ).object
+  }
+
+  func index(of image: Int) -> Int? {
+    (0..<images.count).first { images.image(at: $0) == image }
+  }
+
+  func base(of image: Int) throws -> UInt64 {
+    try XCTUnwrap(images.base(of: try XCTUnwrap(index(of: image))))
+  }
+
+  /// True when the process holds nothing of any image.
+  var isEmpty: Bool {
+    images.count == 0 && installer.openCount == 0 && state.out.isEmpty && state.occupied.isEmpty
+  }
+}
+
+/// Section 7.2 as the kernel runs it for a process: the image set over the
+/// image cache and the memory manager.
+final class ProcessImageInstallTests: XCTestCase {
+  private let slot = UInt64(CodeImageFixture.importSlotRVA)
+  private let export = UInt64(CodeImageFixture.exportRVA)
+
+  func testAnExecutableIsLaunchedWithTheFrameworkItImportsBoundAtItsAddress() throws {
+    let kernel = try InstallKernel()
+    try kernel.framework("Kit", variant: 1)
+    let executable = try kernel.executable(imports: [("Kit", "value")])
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let process = try InstallProcess(kernel, in: protected)
+      let made = process.launch(executable)
+      XCTAssertEqual(made.load, .loaded(first: 0, count: 2))
+      let image = try XCTUnwrap(made.image)
+
+      // The framework went in first, at its own address, and the
+      // executable's import slot holds the address of its export.
+      let kit = try XCTUnwrap(process.images.image(at: 0))
+      let kitBase = try process.base(of: kit)
+      let base = try process.base(of: image)
+      XCTAssertNotEqual(kitBase, base)
+      XCTAssertEqual(try process.word(base + slot), kitBase + export)
+      // The executable's own relocation is applied, the framework's too.
+      XCTAssertEqual(
+        try process.word(base + UInt64(CodeImageFixture.relativeSlotRVA)),
+        base + CodeImageFixture.relativeTargetRVA)
+      XCTAssertEqual(
+        try process.word(kitBase + UInt64(CodeImageFixture.relativeSlotRVA)),
+        kitBase + CodeImageFixture.relativeTargetRVA)
+
+      // The process is the executable's: its entry and its entitlements.
+      let launched = try XCTUnwrap(process.installer.launched(image))
+      XCTAssertEqual(launched.entry, base + executable.fixture.inspected.entry)
+      XCTAssertNil(process.installer.launched(kit))
+      XCTAssertEqual(protected.liveProcessCount, 1)
+      _ = try process.codeObject(image, of: executable.fixture, in: protected)
+      XCTAssertNotNil(
+        process.state.space.pointee.lookup(launched.entry, write: false, execute: true))
+
+      // The end of the process leaves nothing.
+      process.images.unloadAll(installer: &process.installer)
+      XCTAssertTrue(process.isEmpty)
+      XCTAssertEqual(protected.liveProcessCount, 0)
+      XCTAssertEqual(kernel.cache.holds, 0)
+      XCTAssertNil(process.state.space.pointee.queryReservation(base))
+      XCTAssertNil(process.state.space.pointee.queryReservation(kitBase))
+    }
+    XCTAssertTrue(kernel.cache.validate())
+  }
+
+  func testTwoProcessesExecuteOneFrameworkFromTheSameCodeEachWithItsOwnData() throws {
+    let kernel = try InstallKernel()
+    let kit = try kernel.framework("Kit", variant: 1)
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let first = try InstallProcess(kernel, in: protected)
+      let second = try InstallProcess(kernel, in: protected)
+      let a = first.loadLater("Kit")
+      let b = second.loadLater("Kit")
+      XCTAssertEqual(a.load, .loaded(first: 0, count: 1))
+      XCTAssertEqual(b.load, .loaded(first: 0, count: 1))
+      let imageA = try XCTUnwrap(a.image)
+      let imageB = try XCTUnwrap(b.image)
+
+      // One instance in the cache, held twice, one code object.
+      XCTAssertEqual(kernel.cache.count, 1)
+      XCTAssertEqual(kernel.cache.holds, 2)
+      XCTAssertEqual(
+        first.installer.instance(of: imageA)?.image, second.installer.instance(of: imageB)?.image)
+      XCTAssertEqual(
+        try first.codeObject(imageA, of: kit.fixture, in: protected),
+        try second.codeObject(imageB, of: kit.fixture, in: protected))
+
+      // Each process has the image at its own address, relocated for it.
+      let baseA = try first.base(of: imageA)
+      let baseB = try second.base(of: imageB)
+      XCTAssertNotEqual(baseA, baseB)
+      let relative = UInt64(CodeImageFixture.relativeSlotRVA)
+      XCTAssertEqual(try first.word(baseA + relative), baseA + CodeImageFixture.relativeTargetRVA)
+      XCTAssertEqual(try second.word(baseB + relative), baseB + CodeImageFixture.relativeTargetRVA)
+
+      // The first process going leaves the second as it was.
+      first.images.unloadAll(installer: &first.installer)
+      XCTAssertTrue(first.isEmpty)
+      XCTAssertEqual(kernel.cache.holds, 1)
+      XCTAssertEqual(try second.word(baseB + relative), baseB + CodeImageFixture.relativeTargetRVA)
+      XCTAssertNotNil(
+        second.state.space.pointee.lookup(baseB + 0x4000, write: false, execute: true))
+      second.images.unloadAll(installer: &second.installer)
+      XCTAssertTrue(second.isEmpty)
+      XCTAssertEqual(kernel.cache.holds, 0)
+    }
+    XCTAssertTrue(kernel.cache.validate())
+  }
+
+  func testAFrameworkAdmissionRefusesLeavesNothingOfTheLaunch() throws {
+    let kernel = try InstallKernel()
+    try kernel.framework("Kit", variant: 1).refusal = .deliveryUnitExpired
+    let executable = try kernel.executable(imports: [("Kit", "value")])
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let process = try InstallProcess(kernel, in: protected)
+      XCTAssertEqual(process.launch(executable).load, .refused(.admission(.deliveryUnitExpired)))
+      XCTAssertTrue(process.isEmpty)
+      XCTAssertEqual(kernel.cache.holds, 0)
+      XCTAssertEqual(protected.liveProcessCount, 0)
+
+      // A module nothing provides is the same to the process.
+      let orphan = try kernel.executable(variant: 2, imports: [("Absent", "value")])
+      XCTAssertEqual(process.launch(orphan).load, .refused(.moduleMissing))
+      XCTAssertTrue(process.isEmpty)
+    }
+  }
+
+  func testAnExecutableRefusedAdmissionIsNotOpened() throws {
+    let kernel = try InstallKernel()
+    let executable = try kernel.executable()
+    executable.refusal = .signatureInvalid
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let process = try InstallProcess(kernel, in: protected)
+      let made = process.launch(executable)
+      XCTAssertNil(made.image)
+      XCTAssertTrue(process.isEmpty)
+      XCTAssertEqual(kernel.cache.count, 0)
+    }
+  }
+
+  func testAnInstallThatStopsLeavesTheProcessAsItWas() throws {
+    let kernel = try InstallKernel()
+    try kernel.framework("Kit", variant: 1, tls: true)
+    let executable = try kernel.executable(imports: [("Kit", "value")], tls: true)
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let process = try InstallProcess(kernel, in: protected)
+      let empty = process.layout.pointee.bytesAboveThreadPointer
+
+      // The kernel makes no binder for the executable: the framework,
+      // already installed, is taken out again with its TLS block.
+      process.state.noBinderFor = ""
+      XCTAssertEqual(process.launch(executable).load, .refused(.install))
+      guard case .noBinder = process.installer.lastRefusal else {
+        return XCTFail("\(String(describing: process.installer.lastRefusal))")
+      }
+      XCTAssertTrue(process.isEmpty)
+      XCTAssertEqual(process.layout.pointee.bytesAboveThreadPointer, empty)
+      XCTAssertEqual(protected.liveProcessCount, 0)
+
+      // The binding itself fails (a feature the CPU provider does not
+      // know): nothing of the image stays mapped or reserved.
+      process.state.noBinderFor = nil
+      process.state.unknownFeatureFor = ""
+      XCTAssertEqual(process.launch(executable).load, .refused(.install))
+      guard case .launch = process.installer.lastRefusal else {
+        return XCTFail("\(String(describing: process.installer.lastRefusal))")
+      }
+      XCTAssertTrue(process.isEmpty)
+      XCTAssertEqual(process.layout.pointee.bytesAboveThreadPointer, empty)
+      XCTAssertEqual(protected.liveProcessCount, 0)
+
+      // No room in the address space.
+      process.state.unknownFeatureFor = nil
+      process.state.noPlacement = true
+      XCTAssertEqual(process.launch(executable).load, .refused(.install))
+      guard case .noPlacement = process.installer.lastRefusal else {
+        return XCTFail("\(String(describing: process.installer.lastRefusal))")
+      }
+      XCTAssertTrue(process.isEmpty)
+
+      // The same process then launches.
+      process.state.noPlacement = false
+      let made = process.launch(executable)
+      XCTAssertEqual(made.load, .loaded(first: 0, count: 2))
+      XCTAssertNil(process.installer.lastRefusal)
+      XCTAssertGreaterThan(process.layout.pointee.bytesAboveThreadPointer, empty)
+      // Both images have their block in the main thread's area.
+      let image = try XCTUnwrap(made.image)
+      let kit = try XCTUnwrap(process.images.image(at: 0))
+      let blocks = [kit, image].compactMap { process.installer.threadLocals(of: $0) }
+      XCTAssertEqual(blocks.count, 2)
+      XCTAssertNotEqual(blocks[0].reservation.blockOffset, blocks[1].reservation.blockOffset)
+      process.images.unloadAll(installer: &process.installer)
+      XCTAssertTrue(process.isEmpty)
+      XCTAssertEqual(process.layout.pointee.bytesAboveThreadPointer, empty)
+    }
+    XCTAssertEqual(kernel.cache.holds, 0)
+  }
+
+  func testTheSlotsBoundTheImagesAProcessHasOpenAndNothingIsFoundBeyondThem() throws {
+    let kernel = try InstallKernel()
+    try kernel.framework("A", variant: 1)
+    try kernel.framework("B", variant: 2)
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let process = try InstallProcess(kernel, in: protected, images: 1)
+      XCTAssertEqual(process.loadLater("A").load, .loaded(first: 0, count: 1))
+      let finds = process.state.finds.count
+      let opened = Array("B".utf8).withUnsafeBytes { process.installer.open(module: $0) }
+      guard case .exhausted = opened else { return XCTFail("opened") }
+      XCTAssertEqual(process.state.finds.count, finds)
+      XCTAssertEqual(kernel.cache.holds, 1)
+      process.images.unloadAll(installer: &process.installer)
+      XCTAssertTrue(process.isEmpty)
+      // The slot is free again.
+      XCTAssertEqual(process.loadLater("B").load, .loaded(first: 0, count: 1))
+      process.images.unloadAll(installer: &process.installer)
+      XCTAssertTrue(process.isEmpty)
+    }
+  }
+}
