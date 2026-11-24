@@ -7737,11 +7737,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `gpu-kernel/Tests/TarwinGPUKernelTests/FenceSpaceTests.swift` (the group
   a donation names, registration and its refusals) and
   `gpu-donation/check-embedded.sh`.
+- Narrowed by GP-055: `tarwin-gpu/gpu-memory` (`TarwinGPUMemory`,
+  `Sources/TarwinGPUMemory/FenceWordPins.swift`) is the memory half of
+  `FenceCallMachine`: `FenceWordPins.pin` answers `pinFenceWord` over a
+  `MemoryComposition` of `tarwin-mm` (the page made resident, the
+  object's own and pinned; the word's kernel address inside frame
+  memory) and `release` answers `unpinFenceWord` from any context, the
+  unpinning itself done by the memory worker's `drain`. Verified by
+  `gpu-memory/Tests/TarwinGPUMemoryTests/FenceWordPinTests.swift` over
+  the real `MemoryObjectSpace` and `MemoryComposition` (the kernel's word
+  is the word the object reads; decommit and destruction refused while
+  pinned; a retired object destroyed after the drain; a clone's frame not
+  written; refusals leave nothing pinned; releases from eight threads
+  each drained once), `FenceWordPinBenchmarkTests.swift` (flat beside
+  8,192 pins) and `gpu-memory/check-embedded.sh`.
 - Gap: no kernel image registers `FenceCalls` over `KernelGpuFenceContext`
   in its dispatcher yet, and none implements `FenceCallMachine`: nothing
-  composes `FenceDonation` with a kernel's scheduler, and `pinFenceWord`
-  over the Memory objects of `tarwin-mm` exists only in the host tests'
-  machine. `createFence` and `setCompletionThread` have no call number
+  composes `FenceDonation` with a kernel's scheduler or `FenceWordPins`
+  with its memory worker. `createFence` and `setCompletionThread` have no call number
   (the private call bank has no such calls), so nothing in user mode
   reaches them.
   `GpuRecoveryEvidence` (`Recovery.swift`) is implemented only by host
@@ -7844,10 +7857,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `gpu.doorbell-revocation` grants with such a handle too.
 - §22.2 ("a 64-bit value in memory visible to CPUs and devices"):
   `FenceObject` and `KernelFences.create` take the word's address from
-  their caller and store the initial value before a handle exists; making
-  the word visible to the device and mapping it read-only into clients is
-  left to "the composition" (`FenceCalls.swift:309`), which no package
-  has. "Fences can be exported to other processes": a handle derived with
+  their caller and store the initial value before a handle exists. In the
+  native kernel the word is one of a Memory object, pinned by
+  `FenceWordPins` (GP-055), so every mapping of that object, the driver's
+  and a client's read-only one, reads what the kernel signals; mapping
+  the object into a client and programming its address into the device
+  are the driver's ordinary Memory and DMA calls. "Fences can be exported to other processes": a handle derived with
   fewer rights reaches the same timeline
   (`tests/TarwinGPUTests/FenceObject.swift:30`), and the fence handles of
   `tests/TarwinGPUTests/FenceCalls.swift` carry `Transfer`. The trace
