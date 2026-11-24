@@ -26,6 +26,6 @@ public func fuzzDrivers() -> [FuzzDriver] {
     FuzzDriver(UpdateFuzz.self), FuzzDriver(AcpiFuzz.self), FuzzDriver(PciConfigFuzz.self),
     FuzzDriver(HidFuzz.self), FuzzDriver(InputRingFuzz.self), FuzzDriver(VirtioGuestFuzz.self),
     FuzzDriver(UsbDescriptorFuzz.self), FuzzDriver(UsbStorageFuzz.self), FuzzDriver(UsbNetBlocksFuzz.self),
-    FuzzDriver(NvmeControllerFuzz.self), FuzzDriver(TvmmBlockFuzz.self), FuzzDriver(TvmmNatFuzz.self),
+    FuzzDriver(NvmeControllerFuzz.self), FuzzDriver(TvmmBlockFuzz.self), FuzzDriver(TvmmNatFuzz.self), FuzzDriver(TvmmMigrationFuzz.self),
   ]
 }
