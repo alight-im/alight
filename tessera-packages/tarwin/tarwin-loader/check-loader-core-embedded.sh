@@ -15,6 +15,9 @@
 # admission, and page-in of compile-service sealed code objects. The source glob is deliberate: every file in the kernel module is
 # part of this gate, so a new loader file cannot accidentally sit outside the
 # no-allocation proof. It is not a linked-kernel proof.
+# A generic type is only checked where it is specialized, so `embedded-probes`
+# holds one concrete use of each generic piece of the core; the probes are
+# compiled with the module here and are part of no product.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 out=$(mktemp -d)
@@ -39,6 +42,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         -module-name TarwinLoaderCoreEmbedded \
         -c \
         "$root/Sources/TarwinLoader"/*.swift \
+        "$root/embedded-probes"/*.swift \
         -o "$out/loader-core-$target.o"
     echo "Compiled loader core: $target"
 done

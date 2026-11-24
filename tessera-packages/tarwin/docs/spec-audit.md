@@ -2201,11 +2201,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `loadProcess` takes the base from its caller (`ImageProcessTarget.base`),
     and it has none.
     "binds imports eagerly against the images already loaded or the
-    frameworks it loads in turn": the order is planned by
-    `planEagerImageLoadOrder` (`ImageDependencyPlan.swift:80`). **Gap:**
-    it has no caller; the hosted loader loads the group its caller
-    hands it (`Loader.swift:159`, `loadGroup`) and resolves through a
-    closure, so nothing outside tests loads a framework "in turn".
+    frameworks it loads in turn": `ProcessImageSet.load`
+    (`ProcessImageSet.swift`, LD-142) opens each framework a process
+    does not hold before the image that imports it, resolves, installs,
+    binds and registers it (step 4), refuses a cycle, a missing module
+    (`TIR-RT-0200`) and a misnamed one, and on any refusal removes what
+    the load installed and closes every image once (tests
+    `ProcessImageSetTests`, scale `ProcessImageSetBenchmarkTests`;
+    inside the embedded no-allocation gate, which specializes it over
+    the installer of `embedded-probes/ProcessImageSetProbe.swift`).
+    **Gap:**
+    nothing implements its `ProcessImageInstaller` outside tests: no
+    kernel composition opens a module by name from the image cache, so
+    the hosted loader still loads the group its caller hands it
+    (`Loader.swift:159`, `loadGroup`) and resolves through a closure.
+    `planEagerImageLoadOrder` (`ImageDependencyPlan.swift:80`), which
+    orders a group known in advance, has no caller.
     The binding itself is `ImageModuleTable` (`ImageModuleTable.swift`,
     LD-141): a process's modules by name, `ImageImportScan` naming each
     framework still to load and reporting a cycle, and `resolve`
@@ -2215,10 +2226,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (tests `ImageImportBindingTests`, scale
     `ImageImportBindingBenchmarkTests`; inside the embedded
     no-allocation gate). Its output is the `importAddresses` of
-    `PlainImageBinder` and `ArmImageBinder`. **Gap:** no kernel
-    composition owns a module table or builds an index when it caches
-    an image instance, so outside tests the addresses still come from
-    the hosted resolver closure.
+    `PlainImageBinder` and `ArmImageBinder`. **Gap:** the module table
+    is owned by `ProcessImageSet`, which no kernel composition holds,
+    and none builds an index when it caches an image instance, so
+    outside tests the addresses still come from the hosted resolver
+    closure.
     Read against its sources at 7431; it stands: outside
     `tarwin-loader`'s two files and `ImageImportBindingTests.swift`
     no source names `ImageModuleTable` or `ImageExportIndex`. Tests
@@ -2281,8 +2293,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - §7.2 step 5 ("Runs initializers in priority order on the process's
     main thread ... or on the loading thread"): `inspectImageInitializers`
     (`ImageInitializers.swift:102`) and `ImageInitializerPlan` (`:40`).
-    **Gap:** called by the two installers only; nothing takes a record
-    from a plan and runs it, in any kernel. §7.3 lists no table for
+    Across a process's images `ProcessImageSet.nextInitializer(on:)`
+    gives them in load order, each image's by priority, and makes a
+    caller of the other context wait (LD-142). **Gap:** nothing takes
+    a record from it and runs it, in any kernel. §7.3 lists no table for
     initializers; the loader reads them from `.tirinit` (open question
     35).
   - §7.2, last paragraph ("the kernel caches verified,
