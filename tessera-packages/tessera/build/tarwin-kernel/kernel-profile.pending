@@ -1,0 +1,46 @@
+# Source files whose kernel profile diagnostics (Tarwin §8.1, run by
+# build-kernel.sh with tarwin-kernel-check over the whole image) were on
+# main when the check joined the kernel build. Their diagnostics are counted
+# and reported by every build; a diagnostic in any file not listed here
+# fails it. Paths are relative to tessera-packages. Remove a line when its
+# file is clean; never add one.
+#
+# ArchAarch64.swift: the exception dispatch declares @AnyContext (the entry
+# assembly enters it with interrupts masked), and what it calls in
+# Scheduler.swift, Panic.swift and Observation.swift, down to tarwin-trace's
+# emit site, does not declare a context yet.
+tarwin/tarwin-boot/Sources/TarwinBoot/MeasuredBoot.swift
+tarwin/tarwin-boot/Sources/TarwinBoot/RootMeasurement.swift
+tarwin/tarwin-boot/Sources/TarwinBoot/TPMFIFO.swift
+tarwin/tarwin-device/Sources/TarwinDevice/ConfigCalls.swift
+tarwin/tarwin-device/Sources/TarwinDevice/DmaCall.swift
+tarwin/tarwin-device/Sources/TarwinDevice/DomainCall.swift
+tarwin/tarwin-device/Sources/TarwinDevice/DoorbellResources.swift
+tarwin/tarwin-device/Sources/TarwinDevice/FirmwareCall.swift
+tarwin/tarwin-device/Sources/TarwinDevice/InterruptCall.swift
+tarwin/tarwin-device/Sources/TarwinDevice/Interrupts.swift
+tarwin/tarwin-device/Sources/TarwinDevice/MmioCalls.swift
+tarwin/tarwin-device/Sources/TarwinDevice/PowerReset.swift
+tarwin/tarwin-gpu/Sources/TarwinGPU/AddressReservation.swift
+tarwin/tarwin-hv/Sources/TarwinHVCalls/IntegerCalls.swift
+tarwin/tarwin-hv/Sources/TarwinHVCalls/MachineCalls.swift
+tarwin/tarwin-ipc/Sources/TarwinIPCChannels/ChannelPair.swift
+tarwin/tarwin-ipc/Sources/TarwinIPCChannels/PortCompletionWaits.swift
+tarwin/tarwin-ipc/Sources/TarwinIPCChannels/QueuedServiceWaits.swift
+tarwin/tarwin-ipc/Sources/TarwinIPCObservers/RingChannels.swift
+tarwin/tarwin-loader/Sources/TarwinLoader/ArmImageBindingInstallation.swift
+tarwin/tarwin-loader/Sources/TarwinLoader/ImageSharingCache.swift
+tarwin/tarwin-mm/Sources/TarwinMM/CompressedSegment.swift
+tarwin/tarwin-mm/Sources/TarwinMM/KernelAllocator.swift
+tarwin/tarwin-mm/Sources/TarwinMM/KernelHeap.swift
+tarwin/tarwin-mm/Sources/TarwinMM/MemoryObject.swift
+tarwin/tarwin-mm/Sources/TarwinMM/ZstdEntropy.swift
+tarwin/tarwin-net/Sources/TarwinNet/EndpointAccept.swift
+tarwin/tarwin-net/Sources/TarwinNet/EndpointCalls.swift
+tarwin/tarwin-net/Sources/TarwinNet/EndpointShutdown.swift
+tarwin/tarwin-power/Sources/TarwinPower/EnergyAccountingMachine.swift
+tarwin/tarwin-power/Sources/TarwinPower/FrequencyActuator.swift
+tarwin/tarwin-security/random/Sources/TarwinProcessKeys/ArmProcessKeys.swift
+tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift
+tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchX64.swift
+tessera/build/tarwin-kernel/Sources/TarwinKernel/DeviceMemory.swift

@@ -13,7 +13,8 @@
 # TARWIN_KERNEL_OBSERVE_PROBE=1 in -observe.
 #
 # Tools are found on PATH (SWIFTC, CLANG and LLD override them;
-# TARWIN_STACK_DEPTH and TARWIN_IMAGE_LINK name built tools). Objects are
+# TARWIN_KERNEL_CHECK_TOOL, TARWIN_STACK_DEPTH and TARWIN_IMAGE_LINK name
+# built tools). Objects are
 # reused when no source of their module or of an earlier module changed.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -229,6 +230,97 @@ if [ -n "$failed" ]; then
     for module in $failed; do echo "$module"; done > "$out/tarwin-kernel-$arch$variant.excluded"
     echo "build-kernel: PARTIAL image; excluded modules listed in tarwin-kernel-$arch$variant.excluded" >&2
 fi
+
+# Tarwin §8.1: the kernel profile holds over every module of the image
+# together (TARWIN-K0001 context discipline across module boundaries, the
+# floating-point rule, a stated bound on every recursion, TARWIN-K0003 an
+# invariant on every `unsafe`). The check reads each module as the compiler
+# lowers it before optimization, with source positions; that text is kept
+# beside the object and made again only when the object was. The functions
+# the entry assembly enters where nothing may block are named by the
+# architecture package's annotation file and held to @AnyContext as roots.
+#
+# kernel-profile.pending names the source files whose diagnostics were on
+# main when the check joined the build; they are counted and reported, not
+# yet refused. A diagnostic in any other file, or one that names no file,
+# fails the build. An entry leaves the list when its file is clean.
+echo "PROFILE $arch"
+check=${TARWIN_KERNEL_CHECK_TOOL:-}
+if [ -z "$check" ]; then
+    "$nice" -n 10 swift build -j 2 -c release --package-path "$tarwin/kcore" \
+        --product tarwin-kernel-check >&2
+    check="$(swift build -c release --package-path "$tarwin/kcore" --show-bin-path)/tarwin-kernel-check"
+fi
+: > "$obj/kernel-profile.arguments"
+for path in $modules; do
+    module=${path##*/}
+    name=$module
+    [ "$module" = TarwinKernel ] && name=$module$variant
+    # A module excluded from a partial image is not part of it.
+    [ -f "$obj/$name.o" ] || continue
+    if [ ! -f "$obj/$name.sil" ] || [ -n "$(find "$obj/$name.o" -newer "$obj/$name.sil" -print)" ]; then
+        idiom=
+        [ "$module" = TarwinKernel ] && idiom="$defines"
+        # shellcheck disable=SC2086
+        "$nice" -n 10 "$swiftc" "$@" $idiom -module-name "$module" -emit-silgen \
+            -Xllvm -sil-print-debuginfo "$tarwin/$path"/*.swift -o "$obj/$name.sil.new" \
+            > "$obj/$name.sil.log" 2>&1 || {
+            grep -m 5 'error:' "$obj/$name.sil.log" >&2 || true
+            echo "build-kernel: $module could not be lowered for the profile check; see $obj/$name.sil.log" >&2
+            exit 1
+        }
+        mv "$obj/$name.sil.new" "$obj/$name.sil"
+    fi
+    printf '%s\n' --module "$module" --sil "$obj/$name.sil" >> "$obj/kernel-profile.arguments"
+    for file in "$tarwin/$path"/*.swift; do
+        printf '%s\n' --source "$file" >> "$obj/kernel-profile.arguments"
+    done
+done
+for file in "$tarwin/$archdir/Sources/${archmodule}Asm/kernel-profile.annotations" \
+    "$here/kernel-profile-$arch.annotations"; do
+    [ -f "$file" ] && printf '%s\n' --annotations "$file" >> "$obj/kernel-profile.arguments"
+done
+status=0
+# Paths hold no newline; one argument a line keeps any other character.
+( IFS='
+'
+  set -f
+  # shellcheck disable=SC2046
+  "$check" $(cat "$obj/kernel-profile.arguments") ) 2> "$obj/kernel-profile.log" || status=$?
+case $status in
+    0) ;;
+    1)  # A diagnostic names its file as the compiler was given it or as the
+        # compiler normalized it; both are reduced to a path under the
+        # packages directory, the form the pending list uses.
+        awk -v packages="$packages/" -v pending="$here/kernel-profile.pending" -v arch="$arch" '
+            BEGIN {
+                while ((getline line < pending) > 0) {
+                    sub(/[ \t]*#.*/, "", line)
+                    if (line != "") listed[line] = 1
+                }
+            }
+            /(^|: )error: / {
+                file = $0
+                if (file ~ /^[^:]*:[0-9]+:[0-9]+: error: /) {
+                    sub(/:[0-9]+:[0-9]+: error: .*/, "", file)
+                    while (sub(/\/[^\/]+\/\.\.\//, "/", file)) { }
+                    if (index(file, packages) == 1) file = substr(file, length(packages) + 1)
+                    if (file in listed) { count++; seen[file] = 1; next }
+                }
+                print; refused = 1
+            }
+            END {
+                files = 0
+                for (file in seen) files++
+                if (count) printf "build-kernel: %s kernel profile: %d diagnostics in %d files listed in kernel-profile.pending are NOT YET REFUSED\n", arch, count, files
+                exit refused ? 1 : 0
+            }' "$obj/kernel-profile.log" >&2 || {
+            echo "build-kernel: $arch breaks the kernel profile (Tarwin §8.1); all diagnostics in $obj/kernel-profile.log" >&2
+            exit 1
+        } ;;
+    *)  cat "$obj/kernel-profile.log" >&2
+        exit 1 ;;
+esac
 
 echo "ASSEMBLE $arch:${archmodule}Asm"
 # shellcheck disable=SC2086
