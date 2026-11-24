@@ -44,6 +44,14 @@ Device-tree nodes the kernel drives itself (CPUs, interrupt controllers,
 timers) are listed like any other; the registry decides what a driver may
 bind.
 
+## Firmware's clock
+
+`PlatformClocks` gives `drivers/rtc` the control methods of an ACPI Time and
+Alarm device (`ACPI000E`): `ACPIPlatform.firmwareClocks` lists them,
+`clockFirmware(of:)` is the `ClockFirmware` of one, and
+`ACPINamespaceClockFirmware.notification(in:)` picks the device's
+notifications out of the platform's changes for the clock driver.
+
 ## Changes after boot
 
 `ACPIPlatform` keeps the namespace and its inventory together and follows

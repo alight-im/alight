@@ -8,6 +8,7 @@ section 14.3: wall-clock persistence for the time service).
 | `PL031Clock` | ARM PrimeCell PL031 | `dt.compatible` `arm,pl031` |
 | `GoldfishClock` | Goldfish RTC (RISC-V and Android virtual boards) | `dt.compatible` `google,goldfish-rtc` |
 | `MC146818Clock` | PC CMOS clock | `acpi.hid` `PNP0B00` |
+| `ACPITimeAlarmClock` | ACPI Time and Alarm device (firmware's clock on machines without a CMOS clock) | `acpi.hid` `ACPI000E` |
 
 `RealTimeClock` reads and sets the time in UTC and arms one wake alarm. An
 alarm that is not strictly in the device's future is refused, never fired at
@@ -17,7 +18,7 @@ CMOS clock needs.
 
 `RealTimeClockDeviceDriver` is the DeviceKit driver (`Driver`, DeviceKit.md
 section 8.2) around them. `probe` accepts a node firmware names as one of the
-three clocks; `start` turns the node's slot into registers or a port block and
+four clocks; `start` turns the node's slot into registers or a port block and
 an interrupt through `ClockSlot` (the driver runtime's side of the slot
 grant), builds the clock, binds the interrupt and registers a
 `RealTimeClockEndpoint` as the `RealTimeClock` family on the node.
@@ -37,6 +38,35 @@ binary, 12- or 24-hour), never returns a snapshot torn by an update, treats a
 clock that lost power as a hardware error rather than a time, and refuses
 alarms a day or more ahead because the chip compares time of day only.
 
+## The Time and Alarm device
+
+`ACPITimeAlarmClock` has no registers and no interrupt: it is the device's
+control methods (ACPI 6.4 section 9.18), which the driver's process gives it
+as a `ClockFirmware` through `ClockSlot.firmware` (`PlatformClocks` in
+`drivers/platform` implements it over the AML namespace). Decision PD-084.
+
+- A device that reports no real time (`_GCP` bit 2) is refused: wake timers
+  alone are not a clock.
+- Firmware keeps local time with a zone. It is read as UTC through the zone
+  (no zone means UTC) and written as UTC with zone 0.
+- The one alarm is programmed into both of firmware's timers (AC and DC), so
+  it wakes the machine on either power source. The timers count down from
+  when they are programmed, so setting the time programs them again and the
+  alarm keeps its instant.
+- The alarm arrives as the device's wake notification: whoever runs the
+  platform's event methods calls `firmwareNotified(_:)`. The driver also
+  asks the timers when it resumes, so a wake whose notification was lost is
+  still reported, once.
+- A device without timers keeps time, refuses alarms and reports
+  `power.wakeCapable` false.
+
+Nothing here has run against a real machine's firmware, and QEMU models no
+Time and Alarm device: `TimeAlarmTests` run the clock against a Swift model
+written from the ACPI specification, and `ClockFirmwareTests` in
+`drivers/platform` run it on ASL compiled by iasl. Timers whose `_GCP` says
+they cannot wake from S4 or S5 are armed all the same; the driver does not
+report which sleep states the alarm reaches.
+
 Tests: `swift test --filter RealTimeClockDriverTests`. `ClockDeviceTests` run
 each driver against QEMU's device models under the qtest accelerator
 (`qemu-system-aarch64`, `-riscv64`, `-x86_64` on `PATH`, or
@@ -44,3 +74,5 @@ each driver against QEMU's device models under the qtest accelerator
 the emulator is missing or built without qtest. `DriverTests` run the driver
 through a `DriverContext` on the same models; `testServiceCostStaysFlat` is
 the benchmark. `FaultTests` script the failures an emulator cannot produce.
+`TimeAlarmTests` cover the Time and Alarm device; its benchmark is
+`testFirmwareWorkPerOperationStaysFlat`.
