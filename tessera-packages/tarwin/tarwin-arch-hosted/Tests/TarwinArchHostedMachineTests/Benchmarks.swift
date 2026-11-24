@@ -1929,6 +1929,53 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("error store record cleared and written", small: small[3], large: large[3])
   }
 
+  /// Section 5.2 (the secure element's monotonic counters and sealed
+  /// storage): a counter raised, a slot unsealed, and a slot erased and
+  /// sealed again cost the same however many counters and sealed slots
+  /// the part holds.
+  func testSecureElementCommandsDoNotGrowWithWhatThePartHolds() throws {
+    func measure(held: Int) throws -> [Double] {
+      let domain = try XCTUnwrap(HostedResetDomain(reservedBytes: 0))
+      XCTAssertNotNil(
+        domain.installSecureElement(
+          HostedSecureElementConfiguration(
+            counterCount: held, slotCount: held, slotBytes: 64, operationMicroseconds: 0,
+            writeMicroseconds: 0)))
+      let machine = try XCTUnwrap(
+        HostedMachine(cpuCount: 1, counter: .manual(start: 0), resetDomain: domain))
+      let kernel = SecureElementKernel(
+        mailbox: try XCTUnwrap(HostedSecureElementMailbox(machine: machine)))
+      let chain = try XCTUnwrap(kernel.chain)
+      let bytes = [UInt8](repeating: 0x5A, count: 64)
+      for slot in 0..<held {
+        XCTAssertEqual(kernel.seal(UInt32(slot), to: [chain], bytes), .done)
+        XCTAssertEqual(kernel.advance(UInt32(slot), to: UInt64(slot) + 1), .done)
+      }
+      let last = UInt32(held - 1)
+      let index = SecureElementKernel.word(last)
+      return machine.run(cpu: 0) {
+        var failures = 0
+        let counted = nanosPerOperation(2_000) {
+          if kernel.status(.incrementCounter, index) != .done { failures += 1 }
+        }
+        let unsealed = nanosPerOperation(2_000) {
+          if kernel.unseal(last)?.body.count != bytes.count { failures += 1 }
+        }
+        let cycled = nanosPerOperation(1_000) {
+          if kernel.status(.erase, index) != .done { failures += 1 }
+          if kernel.seal(last, to: [chain], bytes) != .done { failures += 1 }
+        }
+        XCTAssertEqual(failures, 0)
+        return [counted, unsealed, cycled]
+      }!
+    }
+    let small = try measure(held: 4)
+    let large = try measure(held: HostedSecureElement.maximumSlots)
+    assertFlat("secure element counter raised", small: small[0], large: large[0])
+    assertFlat("secure element slot unsealed", small: small[1], large: large[1])
+    assertFlat("secure element slot erased and sealed", small: small[2], large: large[2])
+  }
+
   /// Section 4.2 (UEFI runtime services): reading, replacing, naming the
   /// next of, and creating and deleting a firmware variable cost the same
   /// however many variables the store holds, at run time with as many

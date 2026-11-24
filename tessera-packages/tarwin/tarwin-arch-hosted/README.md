@@ -477,6 +477,32 @@ the code it would run on hardware in its host tests:
   window with the members of `TPMFIFORegisters` in tarwin-boot, over the
   bus or over a device mapping, so `TPMFIFO<HostedTPMWindow>` is the
   kernel's own transport and `TpmPort` on the hosted chip.
+- Secure element (sections 4.2, 5.2, 6.4 and 6.5, `SecureElement.swift`):
+  `HostedResetDomain.installSecureElement` gives a platform the SoC
+  secure element implementing DICE that is the root of trust where there
+  is no TPM; a platform never given one has none. `HostedSecureElement` is
+  a `HostedDeviceRegisters` device behind a mailbox (a message buffer, its
+  length, a control and a status register), mapped like any other;
+  `HostedSecureElementMailbox` is one machine's way to it. Its commands
+  (`HostedSecureElementCommand`) derive the next compound device
+  identifier from a measurement and close derivation for the boot, read
+  the measurement chain, attest it to a nonce, derive keys bound to what
+  was measured, read, raise and increment monotonic counters that never
+  go back, seal bytes in a slot to one or two measurement chains (the
+  kernel that runs and the one an update replaces it with), unseal, lock
+  and erase a slot, and return entropy. The device secret and the
+  identifier never leave the part. A warm or cold reset starts the
+  identifier over from the device secret and the firmware's measurement
+  and ends the locks; a soft reboot does neither; counters and sealed
+  slots outlive every machine on the domain. A command takes the part's
+  time on the machine's counter, longer for a non-volatile write: the
+  part is busy until then, loses every register write made meanwhile
+  (`ignoredWriteCount`) and changes nothing before it is done, so a
+  command the machine resets under never happened
+  (`interruptedCommandCount`). The test is the manufacturer, who knows
+  the device secret (`verifies(attestation:nonce:firmware:inputs:)`), and
+  the rest of the world: `updateFirmware`, `setHung`,
+  `setStorageFailing`, `setEntropyFailing` and `setCommandTime`.
 - Firmware error store (section 28.4 rule 2, `FirmwareErrorStore.swift`):
   `HostedResetDomain.installErrorStore` gives the platform the persistent
   error store a panic record also goes to; a platform never given one has
