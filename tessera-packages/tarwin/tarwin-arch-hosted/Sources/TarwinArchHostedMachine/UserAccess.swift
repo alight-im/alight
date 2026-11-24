@@ -74,10 +74,14 @@ public final class HostedAddressSpace: @unchecked Sendable {
   /// never match a later space.
   public let identity: UInt64
   let pageShift: Int
-  private let monitor = HostMonitor()
+  let monitor = HostMonitor()
   /// Serialises the consumption of user shadow-stack restore tokens.
   let shadowTokens = HostMonitor()
   private var pages: [UInt: HostedTranslation] = [:]
+  /// The pages that reach a device's registers (`UserDeviceMemory.swift`),
+  /// under `monitor`. A page is in `pages` or here, never both, so every
+  /// path that reads user memory finds a device page unmapped.
+  var devicePages: [UInt: HostedUserDevicePage] = [:]
   private var writableExecutable = 0
 
   /// How many pages are mapped both writable and executable, which
@@ -99,17 +103,31 @@ public final class HostedAddressSpace: @unchecked Sendable {
     let shift = UInt(pageShift)
     machine.memoryErrors.unregister(
       space: identity, pages.map { (user: $0.key << shift, host: $0.value.host) })
+    if !devicePages.isEmpty {
+      machine.userDevices.mappedPages.wrappingSubAcqRel(UInt64(devicePages.count))
+      for page in devicePages.values { page.range.window.close() }
+    }
   }
 
   public var pageBytes: Int { 1 << pageShift }
 
-  private func range(_ address: UInt, _ count: Int) -> Range<UInt>? {
+  func range(_ address: UInt, _ count: Int) -> Range<UInt>? {
     let mask = UInt(pageBytes - 1)
     guard address & mask == 0, count > 0, address < Self.userLimit,
       UInt(count) <= (Self.userLimit - address) >> UInt(pageShift)
     else { return nil }
     let first = address >> UInt(pageShift)
     return first..<(first + UInt(count))
+  }
+
+  /// Whether no page of the range is mapped, to memory or to a device.
+  /// Called with `monitor` held.
+  func isUnmapped(_ range: Range<UInt>) -> Bool {
+    for page in range where pages[page] != nil { return false }
+    if !devicePages.isEmpty {
+      for page in range where devicePages[page] != nil { return false }
+    }
+    return true
   }
 
   /// Maps `pageCount` user pages at `address` onto host memory. False for
@@ -132,7 +150,7 @@ public final class HostedAddressSpace: @unchecked Sendable {
     }
     monitor.lock()
     defer { monitor.unlock() }
-    for page in range where pages[page] != nil { return false }
+    guard isUnmapped(range) else { return false }
     guard
       machine.memoryErrors.addMappings(
         space: identity, user: address, host: UInt(bitPattern: host), count: pageCount,
@@ -149,21 +167,29 @@ public final class HostedAddressSpace: @unchecked Sendable {
   }
 
   /// Unmaps the pages and invalidates them on every online CPU before
-  /// returning. Returns how many pages had been mapped; nil for a bad range.
+  /// returning. Device pages in the range go too: what a write-combining
+  /// mapping still held back reaches its device first, and no access made
+  /// after this returns reaches the device. Returns how many pages had
+  /// been mapped; nil for a bad range.
   public func unmap(_ address: UInt, pageCount: Int) -> Int? {
     guard let range = range(address, pageCount) else { return nil }
     monitor.lock()
     var removed: [(user: UInt, host: UInt)] = []
+    var devices: [(window: HostedDeviceWindow, last: Bool)] = []
     for page in range {
       if let found = pages.removeValue(forKey: page) {
         removed.append((user: page << UInt(pageShift), host: found.host))
         if found.access.isWritableExecutable { writableExecutable -= 1 }
+      } else if !devicePages.isEmpty, let device = devicePages.removeValue(forKey: page) {
+        device.range.live -= 1
+        devices.append((device.range.window, device.range.live == 0))
       }
     }
     machine.memoryErrors.removeMappings(space: identity, removed)
     monitor.unlock()
     if !removed.isEmpty { invalidate(range) }
-    return removed.count
+    if !devices.isEmpty { closeDevicePages(devices) }
+    return removed.count + devices.count
   }
 
   /// Removes the mapping of a retired host page at `userAddress`, if the
@@ -184,7 +210,8 @@ public final class HostedAddressSpace: @unchecked Sendable {
   }
 
   /// Replaces the access of mapped pages and invalidates them everywhere.
-  /// False when the range or the access is bad, any page is unmapped, or
+  /// False when the range or the access is bad, any page is unmapped or a
+  /// device page (a device mapping keeps the access it was made with), or
   /// the access is `.tagged` and a page's host memory has no tags;
   /// nothing changes then.
   public func protect(_ address: UInt, pageCount: Int, access: HostedUserAccess) -> Bool {
