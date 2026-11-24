@@ -17,6 +17,7 @@ let package = Package(
     .package(name: "TarwinIPC", path: "../../tarwin-ipc"),
     .package(path: "../../tarwin-object"),
     .package(path: "../../tarwin-sync"),
+    .package(name: "TarwinMM", path: "../../tarwin-mm"),
   ],
   targets: [
     .target(
@@ -37,6 +38,7 @@ let package = Package(
       dependencies: [
         "TRFSKernel",
         .product(name: "TRFS", package: "TRFS"),
+        .product(name: "TarwinMM", package: "TarwinMM"),
         .product(name: "TarwinABI", package: "TarwinSyscall"),
         .product(name: "TarwinSyscall", package: "TarwinSyscall"),
         .product(name: "TarwinObjectCalls", package: "TarwinProviders"),
