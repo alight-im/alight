@@ -9,6 +9,10 @@
         .balign 4
         .globl  probe_kernel_entry
 probe_kernel_entry:
+        .option push
+        .option norvc
+        auipc   zero, 0                 // lpad 0
+        .option pop
         lla     t0, probe_entered
         csrr    t1, satp
         sd      t1, 0(t0)

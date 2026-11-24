@@ -20,6 +20,9 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
 - `build.sh <aarch64|rv64> <output directory>`: builds `tarboot.img`, for
   strict alignment: with the MMU off an unaligned access faults (decision
   BO-063).
+  The rv64 image carries landing pads, so a chain may enter it with them
+  enforced in supervisor mode; `rv64/landing-pads.sh` fails the build when
+  a code address the image stores is not one (decision BO-079).
 - `qemu/run.sh`: boots the image on QEMU `virt` against swtpm (aarch64 at
   EL2; with `TARBOOT_ARCH=rv64` the rv64 image after SBI firmware, QEMU
   10.1 or later; `TARBOOT_SBI` names the firmware image, which has to grant
@@ -37,6 +40,11 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   (`qemu/overlay.py`); the test kernel requires the node it adds in the tree
   it is handed (decision BO-070). It also reads PCR 8 and PCR 9 from the TPM
   and requires what the event log it was handed replays to (decision BO-075).
+  On rv64 a further boot enters the image behind `qemu/integrity-stage.S`,
+  a chain stage that has firmware switch landing pads and shadow stacks on
+  for supervisor mode first (`TARBOOT_INTEGRITY=in-force` of `run.sh`); the
+  test kernel has to be entered with both enforced, and with neither on the
+  boots before (decision BO-079).
 
 - `qemu/slots.sh <work directory>`: section 6.5 on the machine. Boots sets
   for slot A, slot B and recovery through refusals and the restarts they

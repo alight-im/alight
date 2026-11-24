@@ -16,7 +16,7 @@ case $arch in
   aarch64) triple=aarch64-none-none-elf asmtriple=aarch64-none-none-elf
     machine_flags="-Xcc -mstrict-align" assemble= ;;
   rv64) triple=riscv64-none-none-eabi asmtriple=riscv64-unknown-elf
-    machine_flags="-Xcc -mstrict-align -Xcc -march=rv64gc -Xcc -mabi=lp64d -Xcc -mcmodel=medany -Xcc -mno-relax"
+    machine_flags="-Xcc -mstrict-align -Xcc -march=rv64gc_zicfilp1p0 -Xcc -menable-experimental-extensions -Xcc -fcf-protection=branch -Xcc -mabi=lp64d -Xcc -mcmodel=medany -Xcc -mno-relax -Xllvm -max-jump-table-size=0"
     assemble="-march=rv64gc -mabi=lp64d -mno-relax" ;;
   *) echo "common.sh: no raw payload for $arch" >&2; exit 2 ;;
 esac

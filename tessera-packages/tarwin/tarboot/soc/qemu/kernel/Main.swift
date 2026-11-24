@@ -13,6 +13,8 @@ import TarwinBoot
 // It checks, and prints one line each for:
 //   - the section 6.6 entry state: on aarch64 EL2, MMU off, interrupts
 //     masked; on rv64 HS-mode, satp = 0, interrupts disabled, a0 = hart ID;
+//     on rv64 also which of landing pads and shadow stacks the hart enforces
+//     in supervisor mode (printed);
 //   - the block register (x0, a1): a boot information block the kernel-side reader accepts, with a
 //     memory map that covers the block, the map, the boot set and the kernel;
 //   - placement: the block's physical base is where this code runs, and its
@@ -73,6 +75,20 @@ var otherProcessorsHeld: StaticString { "every other CPU held by PSCI" }
 func sbiCall(_ ext: UInt64, _ function: UInt64, _ a: UInt64, _ b: UInt64) -> UInt64
 @_silgen_name("boottest_hypervisor_mode")
 func hypervisorMode() -> UInt64
+@_silgen_name("tarboot_supervisor_integrity")
+func readSupervisorIntegrity(_ words: UnsafeMutablePointer<UInt64>)
+
+/// What this hart enforces in supervisor mode as the kernel was entered:
+/// bit 0 landing pads, bit 1 shadow stacks. The harness compares it with
+/// what its chain switched on.
+func supervisorIntegrityInForce() -> UInt64 {
+  var words: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
+    (0, 0, 0, 0, 0, 0, 0, 0, 0)
+  withUnsafeMutableBytes(of: &words) {
+    readSupervisorIntegrity($0.baseAddress!.assumingMemoryBound(to: UInt64.self))
+  }
+  return words.0
+}
 
 func powerOff() -> Never {
   _ = sbiCall(0x5352_5354, 0, 0, 0)  // SBI SRST: shutdown
@@ -267,6 +283,9 @@ public func bootTestMain(
     let condition = entryCondition(index, entry0, entry1, entry2)
     check(condition.0, condition.1)
   }
+  #if arch(riscv64)
+    value("supervisor-integrity", supervisorIntegrityInForce())
+  #endif
 
   let info = readHandoff(
     block: block, at: tbib, map: bytes(claimed.mapAddress, claimed.mapCount * 32),
