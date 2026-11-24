@@ -73,8 +73,14 @@ for arch in "$@"; do
     # shellcheck disable=SC2086
     nice -n 10 "$clang" -target "$target" $asmflags $cflags -O2 -ffreestanding \
         -c "$here/inherited.c" -o "$dir/inherited.o"
+    # The counter read of the time page: LibTessera's one instruction, which
+    # the process and the kernel half both link.
+    # shellcheck disable=SC2086
+    nice -n 10 "$clang" -target "$target" $asmflags \
+        -c "$tarwin/libtessera/Sources/LibTesseraCounter/counter.S" -o "$dir/counter.o"
     "$lld" -T "$here/user-$arch.ld" --gc-sections -z max-page-size=4096 \
-        -o "$dir/user.elf" "$dir/user-boot.o" "$dir/User.o" "$dir/inherited.o" "$dir/gate.o"
+        -o "$dir/user.elf" "$dir/user-boot.o" "$dir/User.o" "$dir/inherited.o" "$dir/gate.o" \
+        "$dir/counter.o"
     "$objcopy" -O binary "$dir/user.elf" "$dir/user.bin"
 
     # shellcheck disable=SC2086
@@ -86,8 +92,11 @@ for arch in "$@"; do
     # shellcheck disable=SC2086
     nice -n 10 "$clang" -target "$target" $asmflags $entryflags \
         -c "$tarwin/tarwin-arch-$arch/Sources/${archmodule}Asm/Entry.S" -o "$dir/entry.o"
+    # shellcheck disable=SC2086
+    nice -n 10 "$clang" -target "$target" $asmflags -c "$here/machine.S" -o "$dir/machine.o"
     "$lld" -T "$boot/$arch.ld" --gc-sections -z max-page-size=4096 \
-        -o "$dir/probe.elf" "$dir/boot.o" "$dir/Kernel.o" "$dir/entry.o"
+        -o "$dir/probe.elf" "$dir/boot.o" "$dir/Kernel.o" "$dir/entry.o" "$dir/machine.o" \
+        "$dir/counter.o"
 
     case $arch in
         aarch64)

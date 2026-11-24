@@ -5,3 +5,7 @@
 extern const volatile unsigned long long probe_image_header[];
 
 unsigned long long probe_inherited_job(void) { return probe_image_header[3]; }
+
+// Where the image is mapped. The kernel half publishes the time page at a
+// distance from it that both halves know.
+unsigned long long probe_image_address(void) { return (unsigned long long)probe_image_header; }
