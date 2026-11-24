@@ -419,7 +419,10 @@ public struct HIDSensorHub<Transport: HIDTransport>: ~Copyable {
     if let offset = clocks[index].offset {
       let (placed, overflow) = device.addingReportingOverflow(offset)
       let window = Int64(min(latency, 3_600_000_000_000)) + 1_000_000_000
-      if !overflow, placed <= system, system - placed <= window { estimate = placed }
+      // A device clock that went back puts the sample before the system
+      // clock's start: it is placed by its arrival, as any other that
+      // cannot be placed.
+      if !overflow, placed >= 0, placed <= system, system - placed <= window { estimate = placed }
     }
     if estimate == system { clocks[index].offset = system &- device }
     // Samples of one sensor never go back in time.
