@@ -100,10 +100,16 @@ public struct AmdViFault: Equatable, Sendable {
   /// `unassigned` only.
   public let address: UInt64
   public let write: Bool
+  /// The blocked request was an interrupt, not DMA: the device raised what
+  /// its interrupt table (`AmdViInterruptTable`) does not hold, or has no
+  /// table. `kind` still tells by the device's DMA domain whether a slot
+  /// is bound to it.
+  public let interrupt: Bool
   public init(
     kind: AmdViFaultKind, code: UInt8, device: UInt16, pasid: UInt32? = nil, address: UInt64,
-    write: Bool
+    write: Bool, interrupt: Bool = false
   ) {
+    self.interrupt = interrupt
     self.kind = kind
     self.code = code
     self.device = device
@@ -137,6 +143,10 @@ public struct AmdViUnit {
   public let pasidBits: UInt8
   /// The unit can log peripheral page requests.
   public let pageRequests: Bool
+  /// The unit remaps interrupts to x2APIC destinations (32-bit CPU
+  /// identifiers in 128-bit table entries), which `AmdViInterruptTable`
+  /// needs. Without it every device's interrupts stay blocked.
+  public let interruptRemapping: Bool
   /// The PASID table can have a second level.
   let contextLevels: Bool
   let table: UInt64, commands: UInt64, events: UInt64, completion: UInt64
@@ -151,6 +161,8 @@ public struct AmdViUnit {
   private enum Control {
     static let unit: UInt64 = 1, eventLog: UInt64 = 1 << 2, commandBuffer: UInt64 = 1 << 12
     static let guestTranslation: UInt64 = 1 << 16
+    /// 128-bit interrupt table entries, with 32-bit destinations in them.
+    static let wideInterrupts: UInt64 = 1 << 17 | 1 << 50
     // Peripheral page requests are not used; guest translation is turned
     // on by `start` only.
     static let unused: UInt64 = 1 << 13 | 1 << 15 | guestTranslation
@@ -165,6 +177,10 @@ public struct AmdViUnit {
   static let limit: UInt64 = (1 << 52) - 1
   /// A blocked device: valid, translation valid, no table, no permission.
   static let blocked: UInt64 = 3
+  /// The third word of a device's entry while it has no interrupt table:
+  /// interrupt control valid, fixed and arbitrated requests aborted, and
+  /// INIT, external, NMI and LINT requests not passed either.
+  static let interruptsBlocked: UInt64 = 1
 
   /// deviceBits is the device-ID width the trusted platform routes to this
   /// unit (16 for a whole PCI segment); ats is the firmware table's
@@ -202,6 +218,7 @@ public struct AmdViUnit {
     pasidBits = shared ? UInt8((features >> 32) & 31) + 1 : 0
     contextLevels = (features >> 14) & 3 != 0
     pageRequests = features & 2 != 0
+    interruptRemapping = features & (1 << 7) != 0 && features & (1 << 2) != 0
     self.table = table
     self.commands = commands
     self.events = events
@@ -216,10 +233,12 @@ public struct AmdViUnit {
 
   /// Cold start only. A disabled unit forwards every transaction
   /// untranslated, and so does an invalid device-table entry: the caller
-  /// asserts every device behind the unit cannot issue DMA, and every
-  /// entry is written blocked before the unit is enabled. A unit firmware
-  /// left enabled is never taken over. On failure keep every device
-  /// blocked at the bus.
+  /// asserts every device behind the unit cannot issue DMA or raise an
+  /// interrupt, and every entry is written blocked, for DMA and for
+  /// interrupts, before the unit is enabled. From then on a device's
+  /// interrupt request is aborted until an `AmdViInterruptTable` is
+  /// attached to it. A unit firmware left enabled is never taken over. On
+  /// failure keep every device blocked at the bus.
   public func start<R: AmdViRegisters & ~Copyable, M: AmdViMemory & ~Copyable>(
     allDevicesBlocked: Bool, registers r: inout R, memory: inout M
   ) -> Bool {
@@ -228,7 +247,9 @@ public struct AmdViUnit {
       control & (Control.unit | Control.eventLog | Control.commandBuffer | Control.unused) == 0
     else { return false }
     for device in 0..<UInt64(entries) {
-      guard memory.publish(table + device * 32, Self.blocked) else { return false }
+      guard memory.publish(table + device * 32, Self.blocked),
+        memory.publish(table + device * 32 + 16, Self.interruptsBlocked)
+      else { return false }
     }
     let pages = max(1, UInt64(entries) * 32 / 4096)
     let tableBase = table | (pages - 1)
@@ -248,8 +269,9 @@ public struct AmdViUnit {
       let expected = memory.word(completion + 8), memory.publish(completion, expected)
     else { return false }
     let running =
-      control & ~Control.timeoutMask | Control.timeout | Control.eventLog | Control.commandBuffer
+      control & ~(Control.timeoutMask | Control.wideInterrupts) | Control.timeout | Control.eventLog | Control.commandBuffer
       | (pasidBits != 0 ? Control.guestTranslation : 0)
+      | (interruptRemapping ? Control.wideInterrupts : 0)
     r.write64(Reg.control, running)
     r.write64(Reg.control, running | Control.unit)
     while true {
@@ -414,7 +436,7 @@ public struct AmdViUnit {
     let fault = AmdViFault(
       kind: kind, code: code, device: UInt16(truncatingIfNeeded: first),
       pasid: pasid != 0 ? pasid : nil, address: addressed ? address : 0,
-      write: addressed && first & (1 << 53) != 0)
+      write: addressed && first & (1 << 53) != 0, interrupt: code == 2 && first & (1 << 51) != 0)
     r.write64(Reg.eventHead, (head + 16) % (Self.slots * 16))
     return .fault(fault, lost: overflow)
   }
