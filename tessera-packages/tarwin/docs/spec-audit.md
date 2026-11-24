@@ -1723,18 +1723,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     The parser takes the allowance as two arguments, a mask of options
     and a function from a flag's spelling to its bit
     (`parseBootConfiguration`, `BootConfiguration.swift:102`), and
-    refuses a configuration that asks for anything outside them.
-    **Gap:** every caller passes constants, `allowedKernelOptions: 0`
-    and `flagBit: { _ in nil }`: the three UEFI applications
-    (`tarboot/uefi/aarch64/Main.swift:266`, `x64/Main.swift:210`,
-    `rv64/Main.swift:207`), the raw payload (`tarboot/soc/Boot.swift:393`)
-    and the update service's authority (UP-029, "no allowed kernel
-    options and no flags"). Nothing reads an allowance from the kernel
-    image's signature, a signed note or a certificate, so a boot
-    configuration that names any flag or any kernel option is refused
-    on every path, the block's command options are always zero, and
-    no train defines a bit ("bits defined per train"). The clause's
-    mechanism exists; what it is to be given does not.
+    refuses a configuration that asks for anything outside them. The
+    allowance is a function of the signer class the boot set's
+    signature verified under (`bootFlagBit`, `allowedBootKernelOptions`,
+    `tarboot/Sources/Tarboot/BootSecurityState.swift`, BO-077): the
+    three UEFI applications and the raw payload pass it the class their
+    `archiveSignature` just established. This train defines the flag
+    `debug`, for the release key and the user-enrolled platform key,
+    and no option bit, so the block's command options are zero and a
+    configuration naming an option is refused (host tests
+    `soCKernelBootRefusesFlagsAndOptionsTheSignatureDoesNotAllow`; on
+    QEMU `soc/qemu/boot.sh` boots a `debug` set). The update service's
+    authority still passes "no flags" (UP-029), so it refuses to
+    install a debug set.
   - §6.3 ("canonical JSON"): closed, ordered and byte-exact (BO-010).
     The member also carries `securityVersion`, which is where §6.5
     rule 3's "each boot set carries a security version" is kept; §6.3's
@@ -1772,18 +1773,32 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     physical base, the command options or the panic record of offsets
     192, 200 and 208. `tarboot` writes the system table's address
     (`UEFIKernelBoot.swift:274`).
-  - §6.6, who writes the security state (A.1 offset 176). **Gap:**
+  - §6.6, who writes the security state (A.1 offset 176; BO-077):
     - bit 0 (Secure Boot): the UEFI composition sets it after its
-      firmware admission (`UEFIKernelBoot.swift:275`); the raw payload
-      from the chain's declaration (`tarboot/soc/Boot.swift:271`).
-    - bit 2 (developer mode): the raw payload only, from the chain's
-      declaration (`:271`, `SoCChainEvidence.swift:33`). The three UEFI
-      applications start from `emptyBootInfo()` and set the train
-      (`uefi/aarch64/Main.swift:236`), so a UEFI machine in developer
-      mode hands over a block that says it is not.
-    - bit 1 (debug image) and bit 3 (standard installation): written by
-      no `tarboot` source. Only the W1 bootstrap's own intake expects
-      bit 1 (`tessera/build/tarwin/Sources/TarwinW1Bootstrap/ColdKernelIntake.swift:56`).
+      firmware admission (`UEFIKernelBoot.swift`); the raw payload
+      from the chain's declaration (`tarboot/soc/Boot.swift`).
+    - bit 1 (debug image): the `debug` flag of the signed boot
+      configuration (`bootInfoForMeasuredKernel`, `KernelPlacement.swift`).
+    - bit 2 (developer mode): byte 11 of the protected slot object,
+      read before selection on both paths (`UEFIKernelBoot.swift`,
+      `soc/Boot.swift`), or on the raw payload the chain's declaration;
+      measured into PCR 9 behind the boot configuration
+      (`measureSoCBootSet`, `FirmwareBootServices.measureBootSet`).
+      `setProtectedDeveloperMode` (`tarwin-boot`) is the write; **gap:**
+      nothing in the running system calls it yet. The recovery
+      program rebuilds an unreadable slot object with the mode off
+      (`tarwin-panic/recovery`, `Slots.swift`).
+    - bit 3 (standard installation): the boot set verified under the
+      user-enrolled platform key (`bootIsStandardInstallation`).
+    Host tests `soCKernelBootReportsDebugImageAndStandardInstallationFromWhatWasSigned`,
+    `soCMeasurementInDeveloperModeExtendsPCR9OnceMore`,
+    `developerModeIsStoredOnceAndSurvivesEveryBootTransition`; on QEMU
+    `soc/qemu/boot.sh` boots a `debug` set on a chain in developer mode
+    and the test kernel finds state 7 and the measurement;
+    `uefi/qemu/boot.sh` sets the object's byte and requires state 5,
+    the measurement, and the byte still set after the boot. **Gap:**
+    the user-platform class (bit 3) is covered by host tests only; no
+    QEMU run enrols a platform root.
     - bit 4 (soft reboot): `tarwin-update/Sources/TarwinUpdate/SoftReboot.swift:171`.
     §25.5 rule 3 ("Developer mode and debug images are measured and
     appear in attestations") and §4.2 ("early console (UART or firmware

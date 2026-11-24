@@ -30,7 +30,9 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
 - `qemu/boot.sh <work directory>`: packs and signs a complete section 6.3
   boot set and boots it through the image to `qemu/kernel`, a test kernel
   that reports the state it was entered in (decision BO-061). Passes when two
-  boots reach `BOOT-TEST PASS` at different placements. Needs an OpenSSL with
+  boots reach `BOOT-TEST PASS` at different placements and a third, of a set
+  flagged `debug` on a chain in developer mode, reports both in the security
+  state with developer mode measured (decision BO-077). Needs an OpenSSL with
   ML-DSA (`OPENSSL`). The set carries a device-tree overlay
   (`qemu/overlay.py`); the test kernel requires the node it adds in the tree
   it is handed (decision BO-070). It also reads PCR 8 and PCR 9 from the TPM

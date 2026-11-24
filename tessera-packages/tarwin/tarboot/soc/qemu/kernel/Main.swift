@@ -22,6 +22,8 @@ import TarwinBoot
 //   - section 6.4: the event log records the SHA-256 of that boot set on
 //     PCR 8, then the boot configuration on PCR 9, each once, and the TPM's
 //     PCR 8 and PCR 9 hold what that log replays to;
+//   - the security state (printed), and that the log holds the developer-mode
+//     measurement exactly when the state reports developer mode;
 //   - every other CPU is held off by PSCI, or stopped through SBI HSM.
 // then "BOOT-TEST PASS" or "BOOT-TEST FAIL", and powers the machine off.
 
@@ -313,6 +315,12 @@ public func bootTestMain(
     check(
       tpm.map { registersHoldTheLog(bytes(info.logAddress, info.logSize), tpm: $0) } ?? false,
       "the TPM's PCR 8 and PCR 9 hold what the event log replays to")
+    // Section 6.6 and 25.5 rule 3: the security state says developer mode
+    // exactly when the log holds its measurement (decision BO-077).
+    value("security", UInt64(info.security))
+    check(
+      eventLogDeveloperMode(bytes(info.logAddress, info.logSize)) == (info.security & 4 != 0),
+      "the event log measures developer mode exactly when the security state reports it")
     console.text("  slot=")
     console.put(info.slot == 0 ? 0x41 : info.slot == 1 ? 0x42 : info.slot == 2 ? 0x52 : 0x3f)
     console.line("")

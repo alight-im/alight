@@ -59,7 +59,9 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   boot set and boots it through the unchanged application, behind the
   stand-in with Secure Boot enforcing, to the test kernel of
   `../soc/qemu/kernel`. Passes when two boots reach `BOOT-TEST PASS` at
-  different placements. Needs `EDK2_CODE`, an `EDK2_VARS` that enforces
+  different placements and a third, with developer mode set in the protected
+  slot object, reports and measures it and leaves it set (decision BO-077).
+  Needs `EDK2_CODE`, an `EDK2_VARS` that enforces
   Secure Boot, `SECURE_BOOT_KEY` and `SECURE_BOOT_CERT` for a key in its
   `db`, and an OpenSSL with ML-DSA (`OPENSSL`).
 - `qemu/slots.sh <work directory>`: section 6.5 on the same path, with the

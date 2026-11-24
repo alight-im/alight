@@ -334,12 +334,14 @@ public enum FirmwareExit {
       return FirmwareDisplay.current(locate)
     }
 
-    /// Measure pinned, authenticated archive and canonical config bytes before exit.
+    /// Measure pinned, authenticated archive and canonical config bytes before exit,
+    /// then the developer-mode statement on a boot in developer mode.
     /// Does not verify their authenticity. Any failure is terminal for this boot:
     /// firmware may have extended a PCR even if it failed to log the event.
     @unsafe public mutating func measureBootSet(
       _ archive: UnsafeRawBufferPointer,
-      configuration: UnsafeRawBufferPointer
+      configuration: UnsafeRawBufferPointer,
+      developerMode: Bool = false
     ) -> Bool {
       guard measurement == .notAttempted else { return false }
       measurement = .stopped
@@ -349,6 +351,14 @@ public enum FirmwareExit {
       guard tcg.measure(archive, pcr: 8, label: "Tarwin boot set"),
         tcg.measure(configuration, pcr: 9, label: "Tarwin boot configuration")
       else { return false }
+      if developerMode {
+        // Section 25.5 rule 3 (decision BO-077): the statement is its own data.
+        let statement = UnsafeRawBufferPointer(
+          start: developerModeMeasurementLabel.utf8Start,
+          count: developerModeMeasurementLabel.utf8CodeUnitCount)
+        guard tcg.measure(statement, pcr: 9, label: developerModeMeasurementLabel)
+        else { return false }
+      }
       measurement = .complete
       return true
     }

@@ -95,6 +95,13 @@ public let socEventLogHeaderBytes = 65
 /// information block, which is composed before the measurement runs.
 public let socBootSetEventLogBytes: UInt64 = 65 + (50 + 15) + (50 + 25)
 
+/// Byte count of the complete log of a boot: `socBootSetEventLogBytes`, and
+/// in developer mode the statement's event behind it (decision BO-077).
+public func socBootEventLogBytes(developerMode: Bool) -> UInt64 {
+  socBootSetEventLogBytes
+    + (developerMode ? UInt64(50 + developerModeMeasurementLabel.utf8CodeUnitCount) : 0)
+}
+
 /// Start the TCG crypto-agile event log a raw payload owns: write the Spec
 /// ID Event03 header declaring the single SHA-256 bank the measurements
 /// below use. Nil when the storage cannot hold the header.
@@ -115,15 +122,19 @@ public func beginSoCEventLog(_ log: UnsafeMutableRawBufferPointer) -> Measuremen
 
 /// Section 6.4 on a TPM the payload drives itself: extend PCR 8 with the
 /// SHA-256 of the whole boot set and PCR 9 with that of the boot
-/// configuration, recording each in the event log first-to-last. False is
-/// terminal for the boot: a PCR may already have been extended.
+/// configuration, recording each in the event log first-to-last; in
+/// developer mode PCR 9 is then extended with the developer-mode statement.
+/// False is terminal for the boot: a PCR may already have been extended.
 @available(macOS 26, *)
 public func measureSoCBootSet<P: TpmPort>(
   _ port: inout P, state: inout MeasurementLog, log: UnsafeMutableRawBufferPointer,
-  bootSet: UnsafeRawBufferPointer, configuration: UnsafeRawBufferPointer
+  bootSet: UnsafeRawBufferPointer, configuration: UnsafeRawBufferPointer,
+  developerMode: Bool = false
 ) -> Bool {
+  // Every digest before any extension, so a refusal here extends nothing.
   guard var first = bootMeasurementSHA256(bootSet),
-    var second = bootMeasurementSHA256(configuration)
+    var second = bootMeasurementSHA256(configuration),
+    var statement = developerModeMeasurementDigest()
   else { return false }
   var window = RawByteWindow(log)
   let one = withUnsafeBytes(of: &first) { digest in
@@ -132,10 +143,18 @@ public func measureSoCBootSet<P: TpmPort>(
       event: LabelBytes(text: "Tarwin boot set"))
   }
   guard one else { return false }
-  return withUnsafeBytes(of: &second) { digest in
+  let two = withUnsafeBytes(of: &second) { digest in
     extendAndRecord(
       &port, state: &state, log: &window, pcr: 9, digest: RawBytesView(bytes: digest),
       event: LabelBytes(text: "Tarwin boot configuration"))
+  }
+  guard two else { return false }
+  guard developerMode else { return true }
+  // Section 25.5 rule 3: developer mode is measured (decision BO-077).
+  return withUnsafeBytes(of: &statement) { digest in
+    extendAndRecord(
+      &port, state: &state, log: &window, pcr: 9, digest: RawBytesView(bytes: digest),
+      event: LabelBytes(text: developerModeMeasurementLabel))
   }
 }
 

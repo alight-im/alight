@@ -257,7 +257,12 @@ public func payloadMain(
   let handedTreeSpan = SoCMemorySpan(
     base: UInt64(UInt(bitPattern: handedTree.baseAddress)), length: UInt64(treeCapacity))
   info.deviceTree = handedTreeSpan.base
-  info.security = (chain.verifiedBoot ? 1 : 0) | (chain.developerMode ? 4 : 0)
+  // Section 6.6, decision BO-077: developer mode is the chain's statement or
+  // the protected object's; it is measured with the boot set below.
+  let developerMode = chain.developerMode || (before?.developerMode ?? false)
+  info.security = bootSecurityState(
+    chain.verifiedBoot ? 1 : 0, debugImage: false, developerMode: developerMode,
+    standardInstallation: false)
   guard let seed = arenaState.pointee.bytes(64) else { halt(console, "out of working memory") }
   for half in 0..<2 {
     guard readTPMEntropy32(&tpm.pointee, into: &sample) else {
@@ -270,7 +275,7 @@ public func payloadMain(
     let bootInformation = arenaState.pointee.bytes(16384, alignment: 4096)
   else { halt(console, "out of working memory") }
   info.logAddress = UInt64(UInt(bitPattern: log.baseAddress))
-  info.logSize = socBootSetEventLogBytes
+  info.logSize = socBootEventLogBytes(developerMode: developerMode)
   // The kernel reads the log after tarboot is gone, so its page is reserved
   // memory in the map the kernel receives, like the tree's own reservations.
   reservations[inventory.reservationCount] = SoCMemorySpan(base: info.logAddress, length: 4096)
@@ -379,8 +384,10 @@ public func payloadMain(
     driverNames: UnsafeBufferPointer(driverName),
     scratch: scratch,
     digestScratch: &digestScratch,
-    allowedKernelOptions: 0,
-    flagBit: { _ in nil },
+    // Section 6.3: what the signature verified just before allows. The mask
+    // is the same for every signer class, so it needs no verified signer.
+    allowedKernelOptions: allowedBootKernelOptions(signer: nil),
+    flagBit: { name in bootFlagBit(name, signer: signer) },
     archiveSignature: { bytes in
       guard let sizes = bootSignatureAuthenticationBufferSizes(envelope: signature),
         let buffers = workspace(sizes)
@@ -397,7 +404,7 @@ public func payloadMain(
     measure: { bootSet, configuration in
       measureSoCBootSet(
         &tpm.pointee, state: &logState, log: log, bootSet: bootSet,
-        configuration: configuration)
+        configuration: configuration, developerMode: developerMode)
     },
     machine: payloadMachine,
     currentTrain: train,
@@ -427,6 +434,7 @@ public func payloadMain(
             platformAuthorization: noAuthorization, incrementBudget: 4096))
       }
     },
+    standardInstallation: { bootIsStandardInstallation(signer: signer) },
     overlayScratch: overlayScratch)
 
   guard case .prepared(let boot) = preparation else {

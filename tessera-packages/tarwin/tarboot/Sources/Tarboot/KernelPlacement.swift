@@ -152,8 +152,10 @@ public struct InstalledMeasuredKernel {
 /// extent and memory map are filled by the handoff writer, whose
 /// `validBootInfo` check remains the final structural gate. Kernel command
 /// options are copied from the authenticated configuration after its signed
-/// allowance check, and the slot encoding is the selected normal or recovery
-/// path carried by the measurement proof.
+/// allowance check, the debug-image bit of the security state is the signed
+/// `debug` flag (the other security bits stay `initial`'s), and the slot
+/// encoding is the selected normal or recovery path carried by the
+/// measurement proof.
 public func bootInfoForMeasuredKernel(
   _ initial: BootInfo, measured: MeasuredBootSet,
   virtualBase: UInt64, physicalBase: UInt64
@@ -162,6 +164,9 @@ public func bootInfoForMeasuredKernel(
   info.kernelVirtual = virtualBase
   info.kernelPhysical = physicalBase
   info.options = measured.bootSet.configuration.kernelOptions
+  // Section 6.6: a debug image is one whose signed configuration says so.
+  let debugImage = measured.bootSet.configuration.flags & debugImageBootFlag != 0
+  info.security = (info.security & ~UInt8(2)) | (debugImage ? 2 : 0)
   switch measured.path {
   case .normal(let slot): info.slot = slot.rawValue
   case .recovery: info.slot = 2

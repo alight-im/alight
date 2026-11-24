@@ -243,3 +243,84 @@ private func logEvent(_ pcr: UInt32, _ label: String, digest: [UInt8], type: UIn
   #expect(held)
   print("boot set record check, 8 MiB set and 402 events: \(elapsed)")
 }
+
+@available(macOS 26, *)
+private func developerModeStatement() -> (label: String, digest: [UInt8]) {
+  let label = String(describing: developerModeMeasurementLabel)
+  let digest = Array(label.utf8).withUnsafeBytes { bytes(firmwareSHA256($0)) }
+  return (label, digest)
+}
+
+@available(macOS 26, *)
+@Test func aLogStatesDeveloperModeOnlyOnceBehindTheConfigurationOnPCR9() {
+  let (label, digest) = developerModeStatement()
+  #expect(developerModeMeasurementDigest().map(bytes) == digest)
+  let archive = logEvent(8, "Tarwin boot set", 1)
+  let configuration = logEvent(9, "Tarwin boot configuration", 2)
+  let statement = logEvent(9, label, digest: digest)
+  let firmware = logEvent(4, "firmware", 7)
+
+  func mode(_ records: [UInt8]) -> Bool? {
+    firmwareLog(records).withUnsafeBytes { eventLogDeveloperMode($0) }
+  }
+  #expect(mode(firmware + archive + configuration) == false)
+  #expect(mode(archive + configuration + statement) == true)
+  #expect(mode(archive + configuration + firmware + statement + firmware) == true)
+  // Twice, ahead of the configuration, on another register, not extended,
+  // with another digest, or in a log that does not walk to its end.
+  #expect(mode(archive + configuration + statement + statement) == nil)
+  #expect(mode(archive + statement + configuration) == nil)
+  #expect(mode(archive + configuration + logEvent(8, label, digest: digest)) == nil)
+  #expect(mode(archive + configuration + logEvent(9, label, digest: digest, type: 3)) == nil)
+  #expect(mode(archive + configuration + logEvent(9, label, 5)) == nil)
+  #expect(mode(Array((archive + configuration + statement).dropLast())) == nil)
+}
+
+@available(macOS 26, *)
+@Test func developerModeChangesTheReplayedConfigurationRegister() throws {
+  let (label, digest) = developerModeStatement()
+  let archive = logEvent(8, "Tarwin boot set", 1)
+  let configuration = logEvent(9, "Tarwin boot configuration", 2)
+  let statement = logEvent(9, label, digest: digest)
+  let exit = logEvent(5, "Exit Boot Services Returned with Success", 3, type: 0x8000_0007)
+
+  func replay(_ records: [UInt8])
+    -> (archive: InlineArray<32, UInt8>, configuration: InlineArray<32, UInt8>)?
+  {
+    firmwareLog(records).withUnsafeBytes {
+      replayColdFirmwarePCRs(
+        $0, archive: inline32([UInt8](repeating: 1, count: 32)),
+        configuration: inline32([UInt8](repeating: 2, count: 32)), dedicatedBanks: true)
+    }
+  }
+  let plain = try #require(replay(archive + configuration + exit))
+  let developer = try #require(replay(archive + configuration + statement + exit))
+  // Same boot set, same PCR 8; PCR 9 is the plain value extended once more.
+  #expect(bytes(developer.archive) == bytes(plain.archive))
+  #expect(
+    bytes(developer.configuration)
+      == bytes(extendSHA256PCR(previous: plain.configuration, event: inline32(digest))))
+  #expect(bytes(developer.configuration) != bytes(plain.configuration))
+
+  #expect(replay(archive + configuration + statement + statement + exit) == nil)
+  #expect(replay(archive + statement + configuration + exit) == nil)
+  #expect(replay(archive + configuration + exit + statement) == nil)
+  #expect(replay(archive + configuration + logEvent(9, label, 5) + exit) == nil)
+  #expect(replay(archive + configuration + logEvent(8, label, digest: digest) + exit) == nil)
+}
+
+@available(macOS 26, *)
+@Test func developerModeRecordBenchmark() {
+  let (label, digest) = developerModeStatement()
+  var records: [UInt8] = []
+  for index in 0..<4000 { records += logEvent(UInt32(index % 8), "firmware event", 9) }
+  let log = firmwareLog(
+    records + logEvent(9, "Tarwin boot configuration", 2) + logEvent(9, label, digest: digest))
+  let clock = ContinuousClock()
+  var found: Bool? = nil
+  let elapsed = clock.measure {
+    log.withUnsafeBytes { found = eventLogDeveloperMode($0) }
+  }
+  #expect(found == true)
+  print("developer mode record check, 4002 events: \(elapsed)")
+}
