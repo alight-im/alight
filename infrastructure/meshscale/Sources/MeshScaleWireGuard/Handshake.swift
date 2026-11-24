@@ -250,10 +250,13 @@ struct ResponderHandshake {
   /// Consumes an initiation. `presharedKey` is evaluated once the
   /// initiator's identity is recovered from its encrypted static field —
   /// it looks the peer up and returns its preshared key, or throws (e.g.
-  /// for an unenrolled key) to drop the datagram.
+  /// for an unenrolled key) to drop the datagram. The initiation's own
+  /// TAI64N timestamp comes with it: rotating keys are chosen by the hour
+  /// the initiator stamped, so a handshake crossing a rotation boundary
+  /// answers with the key the initiator used, never the wrong side of it.
   func consume(
     _ initiation: HandshakeInitiation,
-    presharedKey: (WireGuardPublicKey) throws -> PresharedKey?
+    presharedKey: (WireGuardPublicKey, Data) throws -> PresharedKey?
   ) throws -> (
     initiator: WireGuardPublicKey, response: HandshakeResponse,
     peerIndex: UInt32, keys: TransportKeys, timestamp: Data
@@ -295,7 +298,7 @@ struct ResponderHandshake {
     // newest TAI64N and drops initiations that aren't strictly newer.
     hash = Blake2s.hash(hash + initiation.encryptedTimestamp)
 
-    let peerPreshared = try presharedKey(initiator)
+    let peerPreshared = try presharedKey(initiator, timestamp)
 
     let ephemeral = Curve25519.KeyAgreement.PrivateKey()
     let ephemeralPublic = Data(ephemeral.publicKey.rawRepresentation)

@@ -161,7 +161,8 @@ public struct ManagementService: Sendable {
       let (peer, token) = try await registry.enroll(
         setupKey: body.setupKey, trusted: trusted,
         name: body.name, publicKey: body.publicKey,
-        endpoints: body.endpoints, metadata: body.metadata, dnsName: body.dnsName)
+        endpoints: body.endpoints, metadata: body.metadata, dnsName: body.dnsName,
+        acsDevice: body.acsDevice)
       return try Self.json(
         ManagementAPI.EnrollResponse(
           peer: peer, peerToken: token, config: configuration.mesh))
