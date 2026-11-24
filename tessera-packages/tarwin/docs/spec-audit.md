@@ -1793,9 +1793,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `ImageDataMachine` (storage read, translation revocation, object
   destruction) or calls these yet: the linked kernel stops before process
   creation. `loadProcess` is tested with a relative rebase as the
-  loader's writes; no test runs `bindPlainImageInPlace` or
-  `bindArmImageInPlace` inside it (the hosted fixture image has no loader
-  records).
+  loader's writes. The binding installers run inside it through
+  `KernelProtectedData.loadBoundProcess`, and an executable's launch
+  (plan, load, binding, entry check, entitlement record) is
+  `launchExecutable`, undone by `endLaunchedProcess`
+  (`tarwin-loader/loader-memory/Sources/TarwinLoaderMemory/ImageProcessLaunch.swift`,
+  decision LD-137; binders `ArmImageBinder` over `bindArmImageInPlace`
+  and `PlainImageBinder` over `bindPlainImageInPlace`). Tests
+  `ImageProcessLaunchTests.swift` and `ImageProcessLaunchBenchmarks.swift`
+  in the same test directory run the aarch64 binder over a signed image
+  with loader records (relative and authenticated relocations, a feature
+  byte, empty trap and unwind tables); `PlainImageBinder` compiles for
+  all three targets but no hosted test runs it (the hosted world is
+  aarch64), and the `planMismatch` and `noEntry` outcomes have no test
+  (no admitted image reaches them).
   (Read against the source at 3564 and stands: the five functions are at
   `ImageInstance.swift:82`, `:113`, `:154`, `:189` and `:206`; the
   sources naming `ImageInstanceMemory` were then that file and its test,
@@ -8212,8 +8223,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`tarwin-syscall/providers/Tests/TarwinCallKernelTests/Host.swift:502`),
     and nothing joins that boundary to the loader's
     `KernelProtectedData.prepareProcess`
-    (`tarwin-loader/loader-kernel/Sources/TarwinLoaderKernel/ImageInstance.swift:189`),
-    which itself has no caller.
+    (`tarwin-loader/loader-kernel/Sources/TarwinLoaderKernel/ImageInstance.swift:189`).
+    Its caller is now the loader's `KernelProtectedData.launchExecutable`
+    (`tarwin-loader/loader-memory/Sources/TarwinLoaderMemory/ImageProcessLaunch.swift`,
+    LD-137), which a `ProcessLaunchMachine` conformer would call; no
+    conformer in a kernel composition does yet.
   - §25.4, the decisions: `deadlineSchedulingPermitted`,
     `virtualMachineCreationPermitted`,
     `extendedMemoryFootprintLimitPermitted`,
