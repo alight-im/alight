@@ -40,10 +40,6 @@ final class Board: @unchecked Sendable {
   var doorbellMapRefusal: DoorbellMapOutcome? = nil
   /// While set, an unmapping has not reached every CPU yet.
   var doorbellUnmapsPending = false
-  /// The GPU memory charged to each process, by koid, and the limit every
-  /// process's footprint has.
-  var gpuFootprint: [UInt64: UInt64] = [:]
-  var footprintLimit = UInt64.max
   /// What the footprint's owner answers the next charges instead.
   var memoryChargeRefusal: DeviceMemoryCharge? = nil
   /// The device memory mappings that exist in address spaces, by name.

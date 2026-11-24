@@ -9454,7 +9454,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   client. Tests: `DeviceMemorySpaceTests`,
   `DeviceMemorySpaceBenchmarkTests`. Gap: the operations have no call
   number (open question 17), and no kernel image implements
-  `DeviceMemoryCallMachine`, so the footprint (§13.13) and the client
+  `DeviceMemoryCallMachine`, so the footprint (§13.13; its ledger over
+  the job tree is `KernelGpuFootprints`, GP-059) and the client
   address space are reached only in host tests. The portable
   `DeviceMemoryTable.mapCpu`
   (`tarwin-gpu/Sources/TarwinGPU/DeviceMemory.swift:242`) still hands
@@ -9558,7 +9559,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     the one function that sums a GPU term into a process's footprint,
     `processFootprint(... gpuBytes:)`
     (`tarwin-mm/Sources/TarwinMM/AddressSpace.swift:1563`), has no
-    caller (section 13's entry on §13.13). The hosted kernel's
+    caller (section 13's entry on §13.13). For the native call
+    context the footprint now has an owner, `KernelGpuFootprints`
+    (`tarwin-gpu/gpu-kernel/Sources/TarwinGPUKernel/KernelGpuFootprints.swift`,
+    GP-059): it holds each process's GPU bytes and the memory
+    package's bytes and sets their sum with
+    `KernelTaskSpace.setFootprint`, answers
+    `DeviceMemoryCallMachine.chargeDeviceMemory` and
+    `releaseDeviceMemory`, and supplies `gpuBytes(of:)` for
+    `processFootprint`. Tests: `GpuFootprintsTests` (a real job limit,
+    termination, a random history against a model, two writers at
+    once), `GpuFootprintsBenchmarkTests`, and `DeviceMemorySpaceTests`
+    now charge through it. **Still a gap:** it is constructed by the
+    package's tests only; no kernel image holds one, `tarwin-mm` does
+    not call `setMemoryBytes`, and `ProcessInfo` does not read it. The
+    hosted kernel's
     footprint (`tessera/build/tarwin-hosted/Sources/TarwindKernel/MemoryFootprint.swift`)
     has no GPU term. So no reader of a footprint (`ProcessInfo`, the
     pressure policy of §13.10) sees GPU memory in any kernel.
