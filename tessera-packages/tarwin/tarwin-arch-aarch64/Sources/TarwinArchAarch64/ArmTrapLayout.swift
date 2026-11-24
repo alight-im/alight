@@ -3,6 +3,9 @@
 public enum ArmTrapLayout {
   public static let sp = 248, elr = 256, spsr = 264, esr = 272, tpidr = 280
   public static let fpcr = 288, fpsr = 296, userGCSPointer = 304, vectors = 320
+  /// The interrupted GCSPR_EL2, zero unless the CPU's kernel runs on a
+  /// guarded control stack.
+  public static let kernelGCSPointer = 312
   public static let size = vectors + 32 * 16
 
   /// Entry-owned metadata inside the assembly's 848-byte frame allocation.
@@ -27,6 +30,11 @@ public enum ArmTrapLayout {
 /// or fault that may sleep). Offset forty-eight is the kernel stack top of the
 /// thread this CPU runs, which the scheduler republishes at every switch; the
 /// exit path continues a lower-EL frame there when thread work is requested.
+/// Offset sixteen is a word of two bits: `userGCSActive` as above, and
+/// `kernelGCSActive`, set by `tarwin_aarch64_gcs_enter` when this CPU's
+/// kernel runs on a guarded control stack. Offset fifty-six is the pointer
+/// of this CPU's exception shadow stack; the entry reads it only under
+/// `kernelGCSActive`, so a block written before the word existed is valid.
 public enum ArmPerCPUExceptionLayout {
   public static let exceptionStackTop = 0
   public static let exceptionNesting = 8
@@ -35,8 +43,10 @@ public enum ArmPerCPUExceptionLayout {
   public static let speculation = 32
   public static let threadWork = 40
   public static let threadStackTop = 48
-  public static let minimumSize = 56
+  public static let exceptionShadowStack = 56
+  public static let minimumSize = 64
   public static let userGCSActive: UInt64 = 1
+  public static let kernelGCSActive: UInt64 = 2
 }
 
 @_semantics("tarwin.context.any")

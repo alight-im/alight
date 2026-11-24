@@ -2991,6 +2991,44 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     variable through it, and no kernel package outside the
     architecture packages declares one of its own.
 
+- §8.3 ("a shadow stack (... aarch64 GCS when present ...) beside it";
+  "Interrupts and exceptions run on per-CPU stacks of the same size"),
+  the architecture half on aarch64, added at 7897 (decision AA-062).
+  `tarwin-arch-aarch64` can now run the kernel on guarded control
+  stacks: `ArmKernelShadowStacks.admitted`
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/KernelShadowStack.swift:40`)
+  admits them when FEAT_GCS is machine-wide and the root uses the
+  guarded (FEAT_S1PIE) layout; `armKernelShadowStackPage`
+  (`StageOne.swift:296`) is the leaf an ordinary store cannot write,
+  mapped by `ArmKernelTranslation.insertShadowStack` and
+  `protectShadowStack` (`UserTranslation.swift:679`, `:692`); the
+  checked initializer (`KernelShadowStack.swift:62`) proves a thread's
+  and a CPU's exception extent against the root, each with a guard
+  page below; `enter` (`:135`, `tarwin_aarch64_gcs_enter`,
+  `Sources/TarwinArchAarch64Asm/Entry.S:3076`) turns return checking
+  on for the CPU; the exception entry moves to the per-CPU exception
+  shadow stack at the first level and returns to the interrupted one,
+  and thread work runs on the thread's. Tests:
+  `tests/TarwinArchAarch64Tests/KernelShadowStackTests.swift` and
+  `tests/KernelShadowStackProbe/run.sh`, which passed here on a QEMU
+  11.1.3 `max` CPU (store to the page faults before and after the
+  enable; a forged return is taken without GCS and raises the GCS
+  exception with it; two threads switch on their own shadow stacks; an
+  exception and one nested in it run on the exception shadow stack)
+  and reports NOT RUN on an emulator whose CPU has no FEAT_GCS (the
+  PATH's 6.2.0 here), failing instead when `TARWIN_REQUIRE_GCS=1`.
+  So `armWriteGCSControl` "has no caller" in the entry above is no
+  longer the whole state on aarch64: the package has the path.
+  **The gap that stands** is in the linked kernel, outside this
+  package: `tessera/build/tarwin-kernel` builds its aarch64 root with
+  `layout: .direct` and no optional feature
+  (`Sources/TarwinKernel/ArchAarch64.swift:78`), under which no
+  shadow-stack leaf exists, maps the placed stacks' shadow storage as
+  plain data and never calls `enter`; its per-CPU block leaves the
+  gate word zero (`ArchAarch64.swift:152`), so the entry path behaves
+  as before. The probe is not in the conformance registry, and the
+  registry's emulator was not checked for FEAT_GCS here.
+
 ### §9 Objects, handles and rights — Mechanism
 
 - §9.2: kind codes `tarwin-object/Sources/TarwinObject/ObjectKind.swift:24`.

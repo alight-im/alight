@@ -334,6 +334,21 @@ private struct ArmPrivateRoot: ~Copyable {
     return unsafe leaf != 0 && words[cell] == leaf
   }
 
+  /// Turn a kernel data page into a shadow-stack page of the same frame.
+  // Invariant: `words` is the root's whole backing, bound and zeroed by the
+  // initializer and owned exclusively by this unpublished root. A cell index is
+  // `table * 2048 + walk index`, where the walk index is below 2048 and `table`
+  // is 0 or a child link validated to be below `usedPages`, which never exceeds
+  // `words.count / 2048`; a negative (absent) cell is tested before use.
+  @_semantics("tarwin.context.any")
+  mutating func protectKernelShadow(_ va: UInt64, physical: UInt64) -> Bool {
+    let shadow = armKernelShadowStackPage(physical, layout: layout, format: format)
+    guard shadow != 0, mapsKernelData(va, physical: physical), let cell = leafCell(va), cell >= 0
+    else { return false }
+    unsafe words[cell] = shadow
+    return true
+  }
+
   // Invariant: `words` is the root's whole backing, bound and zeroed by the
   // initializer and owned exclusively by this unpublished root. A cell index is
   // `table * 2048 + walk index`, where the walk index is below 2048 and `table`
@@ -656,6 +671,34 @@ public struct ArmKernelTranslation: ~Copyable {
   @_semantics("tarwin.context.any")
   func isGuard(_ va: UInt64) -> Bool {
     va >= root.kernelBase && root.hasLeaf(va, .guardPage)
+  }
+
+  /// Map one page of a kernel shadow stack (Tarwin §8.3). Refused under the
+  /// direct layout, which has no guarded control-stack permission.
+  @_semantics("tarwin.context.any")
+  public mutating func insertShadowStack(virtual: UInt64, physical: UInt64) -> Bool {
+    guard virtual >= root.kernelBase else { return false }
+    let leaf = armKernelShadowStackPage(physical, layout: layout, format: root.format)
+    return leaf != 0 && root.insert(virtual: virtual, physical: physical, leaf: leaf)
+  }
+
+  /// Give a private data page the shadow-stack permission in this
+  /// unpublished root: the step that follows seeding a first context's
+  /// return entry with `initializeArmMachineContext`. It refuses a page
+  /// that is not the private data page of `physical`, and the direct layout.
+  /// In a live root the same change is a store of `armKernelShadowStackPage`
+  /// followed by the page's invalidation on every CPU.
+  @_semantics("tarwin.context.any")
+  public mutating func protectShadowStack(virtual: UInt64, physical: UInt64) -> Bool {
+    mapsPrivateDataPage(virtual, physical: physical)
+      && root.protectKernelShadow(virtual, physical: physical)
+  }
+
+  @_semantics("tarwin.context.any")
+  public func mapsShadowStackPage(_ va: UInt64, physical: UInt64) -> Bool {
+    va >= root.kernelBase && (va | physical) & 16383 == 0
+      && root.mapsExactly(
+        va, leaf: armKernelShadowStackPage(physical, layout: layout, format: root.format))
   }
 
   @_semantics("tarwin.context.any")

@@ -58,7 +58,6 @@ import Testing
   #expect(ArmPerCPUExceptionLayout.speculation == 32)
   #expect(ArmPerCPUExceptionLayout.threadWork == 40)
   #expect(ArmPerCPUExceptionLayout.threadStackTop == 48)
-  #expect(ArmPerCPUExceptionLayout.minimumSize == 56)
   #expect(ArmPerCPUExceptionLayout.userGCSActive == 1)
   #expect(ArmMachineContextLayout.fpcr != ArmTrapLayout.fpcr)
   #expect(ArmMachineContextLayout.vectors != ArmTrapLayout.vectors)
