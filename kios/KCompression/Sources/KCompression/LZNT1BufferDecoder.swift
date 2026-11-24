@@ -83,15 +83,22 @@ enum LZNT1BufferDecoder {
         var position = 0
         var index = 0
         while index < size {
-            var flags = chunk[index]
+            var flags = UInt32(chunk[index]) | 0x100
             index += 1
-            var bit = 0
-            while bit < 8, index < size {
+            var itemsLeft = 8
+            while itemsLeft > 0, index < size {
                 if flags & 1 == 0 {
-                    guard position < capacity else { return nil }
-                    output[position] = chunk[index]
-                    position += 1
-                    index += 1
+                    // A run of clear bits is a run of literals. The chunk's end cuts it short
+                    // without an error; a full destination is an error once the literals that
+                    // fit have been written.
+                    let run = min(flags.trailingZeroBitCount, itemsLeft, size - index)
+                    let movable = min(run, capacity - position)
+                    ExactCopy.copy(from: chunk + index, to: output + position, count: movable)
+                    position += movable
+                    index += movable
+                    guard movable == run else { return nil }
+                    flags >>= UInt32(run)
+                    itemsLeft -= run
                 } else {
                     guard size - index >= 2 else { return nil }
                     let token = UInt32(chunk[index]) | UInt32(chunk[index + 1]) << 8
@@ -102,24 +109,14 @@ enum LZNT1BufferDecoder {
                     guard offset <= position else { return nil }
                     let length = Int(token & ~(UInt32.max << shift)) + 3
                     guard length <= capacity - position else { return nil }
-                    copyMatch(output + position, offset: offset, length: length)
+                    RepeatingMatchCopy.copy(to: output + position, offset: offset, length: length)
                     position += length
                     index += 2
+                    flags >>= 1
+                    itemsLeft -= 1
                 }
-                flags >>= 1
-                bit += 1
             }
         }
         return position
-    }
-
-    /// Copies an LZ match byte by byte so overlapping offsets repeat the pattern.
-    @inline(__always)
-    static func copyMatch(_ target: UnsafeMutablePointer<UInt8>, offset: Int, length: Int) {
-        if offset >= length {
-            target.update(from: target - offset, count: length)
-        } else {
-            for i in 0..<length { target[i] = target[i - offset] }
-        }
     }
 }
