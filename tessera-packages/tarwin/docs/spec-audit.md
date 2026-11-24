@@ -2774,8 +2774,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-image/Sources/TarwinImageLink/KernelImageLinker.swift:115`,
   `:371`; the trap entry and the code boundary are excepted,
   `build-kernel.sh:232`). Enforcement: aarch64 maps every executable leaf
-  of the image as a guarded page
-  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:52`);
+  of the image as a guarded page (`armKernelPage` and
+  `armKernelBlock32MiB` with `.code`,
+  `tarwin-arch-aarch64/Sources/TarwinArchAarch64/StageOne.swift`, AA-058);
   x64 sets `IA32_S_CET.ENDBR_EN` where CPUID reports indirect-branch
   tracking (`tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:606`), and
   the build refuses an image with a NOTRACK branch (`build-kernel.sh:217`).
