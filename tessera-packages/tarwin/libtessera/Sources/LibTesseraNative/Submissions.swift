@@ -272,6 +272,47 @@ public struct SubmissionRing: ~Copyable {
     try submit(call: TarwinCall.endpointAccept, key: key, endpoint.raw, address(peer))
   }
 
+  /// `Endpoint.connect` through the ring. The kernel reads `remote` when it
+  /// carries the operation out, not when the record is written, so it stays
+  /// valid and unchanged until the completion.
+  @discardableResult
+  public mutating func endpointConnect(
+    _ endpoint: Handle, address remote: UnsafePointer<NetAddress>, key: UInt64
+  ) throws(TesseraError) -> Bool {
+    try submit(call: TarwinCall.endpointConnect, key: key, endpoint.raw, address(remote))
+  }
+
+  /// `Endpoint.sendTo` through the ring; result0 = bytes sent. `destination`
+  /// stays valid and unchanged until the completion, like the buffers.
+  @discardableResult
+  public mutating func endpointSendTo(
+    _ endpoint: Handle, buffers: UnsafeBufferPointer<Buffer>,
+    address destination: UnsafePointer<NetAddress>, flags: SendFlags = SendFlags(rawValue: 0),
+    key: UInt64
+  ) throws(TesseraError) -> Bool {
+    guard !buffers.isEmpty, flags.admits(first: buffers[0]) else {
+      throw TesseraError(.invalidArgument)
+    }
+    return try submit(
+      call: TarwinCall.endpointSendTo, key: key, endpoint.raw, address(buffers.baseAddress),
+      UInt64(buffers.count), address(destination), UInt64(flags.rawValue))
+  }
+
+  /// `Endpoint.receiveFrom` through the ring; result0 = bytes received, and
+  /// `source` holds the sender's address at the completion.
+  @discardableResult
+  public mutating func endpointReceiveFrom(
+    _ endpoint: Handle, buffers: UnsafeBufferPointer<Buffer>,
+    source: UnsafeMutablePointer<NetAddress>, flags: ReceiveFlags = ReceiveFlags(rawValue: 0),
+    key: UInt64
+  ) throws(TesseraError) -> Bool {
+    guard !buffers.isEmpty else { throw TesseraError(.invalidArgument) }
+    return try submit(
+      call: TarwinCall.endpointReceiveFrom, key: key, endpoint.raw,
+      address(buffers.baseAddress), UInt64(buffers.count), address(source),
+      UInt64(flags.rawValue))
+  }
+
   /// `Endpoint.sendMany` through the ring; result0 = messages sent.
   @discardableResult
   public mutating func endpointSendMany(

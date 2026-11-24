@@ -12339,6 +12339,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-probe/Sources/TarwinProbe/Native.swift:63`), and no
   `CallProvider` that decodes the calls' words, as section 28.3
   records. Not run here.)
+- After 7400 (section 21.2, "Operations are submitted through port
+  rings"; LT-036): `SubmissionRing` gains `endpointConnect`,
+  `endpointSendTo` and `endpointReceiveFrom`
+  (`libtessera/Sources/LibTesseraNative/Submissions.swift`), so each of
+  the eight operations `EndpointRingCalls` carries (NET-060) has a typed
+  ring method. `NetworkKernelTests.swift` writes them to a ring and has
+  the kernel's reader (`PortSubmissions`), interpreter
+  (`CorePortRingWork`) and carrier (`EndpointRingCalls`) run them on the
+  loopback worker: a stream accepted, connected, sent and received; a
+  datagram with its destination and source; a batch each way; a refusal
+  arriving as the operation's completion with the code the system call
+  returns; no gate entry and no post to a port handle for any of them.
+  This supersedes, for endpoints, the sentence of the 2713 entry below
+  that ring operations have no backend to run against. **Gap that
+  remains:** the test is the composition (it holds the port's queue and
+  calls the drain); no kernel links `EndpointRingCalls` into a port's
+  ring turn. Host evidence only.
 - At 2713 (landed at 2722): `Tests/LibTesseraNativeTests/PortKernelTests.swift` runs
   LibTessera's port methods (`Port.create` plain and with a ring
   descriptor, `Port.post`, `Port.wait`, `Port.cancel`, `Port.enter`, the
@@ -12373,7 +12390,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `bufferEntryBytes` and `decodeBufferVector` in
   `tarwin-net/Sources/TarwinNet/EndpointCalls.swift`, and
   `NetworkKernelTests` runs its transfers with no issue recorded. The
-  known-issue wrapper in that test file is the library's to remove.)
+  known-issue wrapper in that test file is the library's to remove.
+  Removed after 7400: the transfers there are plain expectations.)
 - The entry the change of 3077 wrote above (plain ports in the target
   probe, user memory through `TarwinUserCopy`) was read against
   `libtessera/Tests/TargetProbe/Kernel.swift` at 3525 (`PortCalls`,

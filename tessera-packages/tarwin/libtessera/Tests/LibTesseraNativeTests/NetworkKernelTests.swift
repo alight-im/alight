@@ -1,6 +1,9 @@
 import LibTesseraNative
 import LibTesseraTarwin
+import Synchronization
 import TarwinABI
+import TarwinIPC
+import TarwinIPCObservers
 import TarwinNet
 import TarwinObject
 import TarwinSyscall
@@ -33,8 +36,18 @@ final class NetworkKernel: EndpointCallContext {
   var posted: [Posted] = []
   var koidOf: [UInt64: UInt64] = [:]
   var clock: UInt64 = 0
+  // The port whose submission ring carries endpoint operations (NET-060).
+  static let ringPort: UInt64 = 900
+  let ringSlab = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 32)
+  let ringQueue = UnsafeMutablePointer<CompletionPort>.allocate(capacity: 1)
+  let ringOperations = EndpointRingOperations()
+  var ringWakes = 0
+  /// Kernel entries made through the gate.
+  var gateEntries = 0
 
   init() {
+    ringSlab.initialize(repeating: PortSlot())
+    ringQueue.initialize(to: CompletionPort(storage: ringSlab)!)
     worker = NetWorker(
       capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) },
       interfaceName: Array("lo".utf8), loopback: true)
@@ -45,6 +58,10 @@ final class NetworkKernel: EndpointCallContext {
   }
 
   deinit {
+    ringQueue.deinitialize(count: 1)
+    ringQueue.deallocate()
+    ringSlab.deinitialize()
+    ringSlab.deallocate()
     table.drain { _ in }
     cells.deinitialize()
     cells.deallocate()
@@ -123,6 +140,7 @@ struct NetworkGate: NativeGate {
   let isa: CallISA
 
   mutating func enter(number: UInt64, registers: CallRegisters) -> CallResult {
+    kernel.gateEntries += 1
     var provider = EndpointSyncCalls(kernel)
     var scratch = [UInt64](repeating: 0, count: 16)
     let outcome = scratch.withUnsafeMutableBufferPointer { scratch in
@@ -181,17 +199,11 @@ private final class Pinned {
 }
 
 /// A buffer list is 16 bytes an entry: an address and a length, each 64 bits
-/// (LibTessera.md section 2.1: encoded vectors keep the fixed-width layout;
-/// the kernel's entry check for these calls, `EndpointIoCalls`, validates
-/// `count * 16` bytes). `TarwinNet.EndpointSyncCalls` reads 24 bytes an entry
-/// and so refuses a list followed by anything but zeros. Until it reads the
-/// layout the entry check admits, the transfers below are a known issue; the
-/// expectations hold as written once it does.
-private func transfer(_ body: () throws -> Void) {
-  withKnownIssue("TarwinNet reads buffer lists at 24 bytes an entry", isIntermittent: true) {
-    try body()
-  }
-}
+/// (LT-023), which is what the kernel's entry check (`EndpointIoCalls`) and
+/// its reader (`TarwinNet.EndpointSyncCalls`, NET-059) both take. `Pinned`
+/// follows its one entry with memory that is not zero, so a reader with any
+/// other stride refuses or misreads the list.
+private func transfer(_ body: () throws -> Void) rethrows { try body() }
 
 private func loopback(_ port: UInt16) -> NetAddress { NetAddress(ipv4: (127, 0, 0, 1), port: port) }
 
@@ -259,7 +271,7 @@ private func loopback(_ port: UInt16) -> NetAddress { NetAddress(ipv4: (127, 0, 
     #expect(callerInfo.peer.port == 8080)
     #expect(callerInfo.local.port == peer.pointee.port)
 
-    transfer {
+    try transfer {
       let outgoing = Pinned("stream over the kernel transport")
       let incoming = Pinned(64)
       try tessera.endpointReceive(child, buffers: incoming.buffers, port: port, key: 20)
@@ -308,7 +320,7 @@ private func loopback(_ port: UInt16) -> NetAddress { NetAddress(ipv4: (127, 0, 
     let source = UnsafeMutablePointer<NetAddress>.allocate(capacity: 1)
     defer { source.deallocate() }
     source.initialize(to: NetAddress())
-    transfer {
+    try transfer {
       let incoming = Pinned(48)
       let outgoing = Pinned("datagram proof")
       // Seven words: the tail goes through the argument block where the
@@ -357,7 +369,7 @@ private func loopback(_ port: UInt16) -> NetAddress { NetAddress(ipv4: (127, 0, 
     let outgoing = Pinned("paced")
     list.initializeElement(at: 0, to: TransmitTime.buffer(time))
     list.initializeElement(at: 1, to: outgoing.buffers[0])
-    transfer {
+    try transfer {
       try tessera.endpointReceiveFrom(
         receiver, buffers: incoming.buffers, source: source, port: port, key: 801)
       try tessera.endpointSendTo(
@@ -400,7 +412,7 @@ private func loopback(_ port: UInt16) -> NetAddress { NetAddress(ipv4: (127, 0, 
       receives.initializeElement(
         at: index, to: Datagram(buffers: incoming[index].buffers, address: NetAddress()))
     }
-    transfer {
+    try transfer {
       try tessera.endpointReceiveMany(receiver, messages: receives, port: port, key: 901)
       try tessera.endpointSendMany(sender, messages: sends, port: port, key: 902)
       let sent = try #require(kernel.completion(902))
@@ -443,4 +455,264 @@ private func loopback(_ port: UInt16) -> NetAddress { NetAddress(ipv4: (127, 0, 
         }
       }?.code == .invalidArgument)
   }
+}
+
+// Section 21.2, "Operations are submitted through port rings": LibTessera
+// writes endpoint operations to a port's submission ring, the kernel's
+// reader and interpreter take them from the same memory, and the kernel's
+// carrier for endpoint operations (`EndpointRingCalls`, NET-060) runs them
+// on the loopback worker. No operation below enters the kernel through the
+// gate, and none posts to a port handle: each ends as a completion of the
+// ring's own port.
+
+extension NetworkKernel: EndpointRingContext {
+  func withLockedRingPort(_ port: UInt64, _ visit: (inout CompletionPort) -> Void) {
+    guard port == Self.ringPort else { return }
+    visit(&ringQueue.pointee)
+  }
+  func wakeRingPort(_ port: UInt64, count: Int) { ringWakes += count }
+  func ringNow() -> UInt64 { clock }
+}
+
+/// The ring interpreter's backend: endpoint calls go to the kernel's
+/// carrier; the test submits nothing else.
+private struct EndpointRingBackend: PortRingBackend, PortNotifications, ~Copyable {
+  let kernel: NetworkKernel
+
+  mutating func waitSignal(
+    process: UInt64, object: UInt64, mask: UInt32, mode: SignalWaitMode, key: UInt64,
+    table: inout HandleTable, at now: UInt64, port: UInt64, queue: inout CompletionPort
+  ) -> SignalRingArmResult { SignalRingArmResult(status: .invalidHandle, wake: 0) }
+  mutating func setTimer(
+    process: UInt64, object: UInt64, first: UInt64, period: UInt64, slack: UInt64, wake: Bool,
+    key: UInt64, table: inout HandleTable, at now: UInt64, port: UInt64,
+    queue: inout CompletionPort
+  ) -> TimerArmResult { .invalidHandle }
+  mutating func writeChannel(
+    process: UInt64, object: UInt64, message: ChannelMessageSubmission, key: UInt64,
+    table: inout HandleTable, at now: UInt64
+  ) -> RingOperationOutcome { .failure(2) }
+  mutating func readChannel(
+    process: UInt64, object: UInt64, message: ChannelMessageSubmission, key: UInt64,
+    table: inout HandleTable, at now: UInt64
+  ) -> RingOperationOutcome { .failure(2) }
+  mutating func callChannel(
+    process: UInt64, object: UInt64, parameterBlock: UInt64, deadline: UInt64, key: UInt64,
+    table: inout HandleTable, at now: UInt64, port: UInt64, queue: inout CompletionPort
+  ) -> RingOperationOutcome { .failure(2) }
+  mutating func submitCall(
+    process: UInt64, call: PortCallSubmission, table: inout HandleTable, at now: UInt64,
+    port: UInt64, queue: inout CompletionPort
+  ) -> RingCallOutcome {
+    var carrier = EndpointRingCalls(context: kernel, operations: kernel.ringOperations)
+    return carrier.submitCall(
+      process: process, call: call, table: &table, at: now, port: port, queue: &queue)
+  }
+  mutating func portEvent(_ event: PortQueueEvent) {}
+  mutating func wakeOne(port: UInt64) {}
+  mutating func scheduleCancel(port: UInt64, source: UInt64, operation: PortOperation) {}
+}
+
+/// The submission ring of the kernel's ring port: the memory both sides
+/// share, LibTessera's writer and the kernel's reader and interpreter.
+private final class EndpointRing {
+  let kernel: NetworkKernel
+  let memory: UnsafeMutableRawBufferPointer
+  var reader: PortSubmissions
+  var work: CorePortRingWork<EndpointRingBackend>
+  var writer: SubmissionRing
+  var completions: [UInt64: PortPacket] = [:]
+
+  init(_ kernel: NetworkKernel) {
+    self.kernel = kernel
+    memory = .allocate(byteCount: 4096 + 2 * 64 * 64, alignment: 4096)
+    let words = RingMapping(initializing: memory, count: 64, stride: 64)!.storage
+    reader = PortSubmissions(fresh: words)!
+    work = CorePortRingWork(backend: EndpointRingBackend(kernel: kernel))
+    writer = SubmissionRing(fresh: words)!
+  }
+
+  deinit { memory.deallocate() }
+
+  /// What a thread entering the port does: the kernel takes the records,
+  /// then carries out the work its turn parked.
+  func enter() {
+    _ = reader.drain(budget: 64) { record in
+      work.capture(
+        process: 1, port: NetworkKernel.ringPort, record: record, table: &kernel.table,
+        at: kernel.clock, queue: &kernel.ringQueue.pointee)
+    }
+    let carrier = EndpointRingCalls(context: kernel, operations: kernel.ringOperations)
+    var holding = false
+    while let parked = kernel.ringQueue.pointee.takeDeferred(holding: holding) {
+      holding = true
+      carrier.carryOut(parked, port: NetworkKernel.ringPort)
+    }
+  }
+
+  /// Runs the network task until the operation submitted with `key` has
+  /// completed on the ring's port.
+  func completion(
+    _ key: UInt64, sourceLocation: SourceLocation = #_sourceLocation
+  ) -> PortPacket? {
+    for _ in 0..<200 {
+      while let packet = kernel.ringQueue.pointee.take() { completions[packet.key] = packet }
+      if let found = completions[key] { return found }
+      kernel.clock += 1_000
+      kernel.worker.runPass(at: kernel.clock)
+    }
+    Issue.record("no ring completion for key \(key)", sourceLocation: sourceLocation)
+    return nil
+  }
+}
+
+@Test func aStreamIsAcceptedConnectedAndCarriedThroughThePortRing() throws {
+  let kernel = NetworkKernel()
+  kernel.entitlements = client | server
+  var tessera = kernel.tessera(isa: .aarch64)
+  let ring = EndpointRing(kernel)
+
+  let listener = try tessera.endpointCreate(family: .ipv4, protocol: .tcp)
+  try tessera.endpointBind(listener, address: loopback(8180))
+  try tessera.endpointListen(listener, backlog: 4)
+  let caller = try tessera.endpointCreate(family: .ipv4, protocol: .tcp)
+  let entries = kernel.gateEntries
+
+  let addresses = UnsafeMutablePointer<NetAddress>.allocate(capacity: 2)
+  defer { addresses.deallocate() }
+  addresses.initialize(to: NetAddress())
+  (addresses + 1).initialize(to: loopback(8180))
+  try ring.writer.endpointAccept(listener, peer: addresses, key: 10)
+  try ring.writer.endpointConnect(caller, address: addresses + 1, key: 11)
+  // Nothing has happened until the kernel reads the ring.
+  #expect(kernel.info(caller)?.state == EndpointInfo.State.unbound.rawValue)
+  ring.enter()
+
+  let connected = try #require(ring.completion(11))
+  #expect(connected.error == 0)
+  #expect(connected.kind == endpointCompletionKind)
+  let accepted = try #require(ring.completion(10))
+  #expect(accepted.error == 0)
+  let child = Handle(raw: accepted.result0)
+  #expect(kernel.info(child)?.state == EndpointInfo.State.connected.rawValue)
+  #expect(addresses.pointee.family == .ipv4)
+  #expect(addresses.pointee.port == kernel.info(caller)?.local.port)
+
+  let outgoing = Pinned("stream through the port ring")
+  let incoming = Pinned(64)
+  try ring.writer.endpointReceive(child, buffers: incoming.buffers, key: 20)
+  try ring.writer.endpointSend(caller, buffers: outgoing.buffers, flags: .push, key: 21)
+  ring.enter()
+  let sent = try #require(ring.completion(21))
+  #expect(sent.error == 0)
+  #expect(sent.result0 == UInt64(outgoing.bytes.count))
+  let received = try #require(ring.completion(20))
+  #expect(received.error == 0)
+  #expect(incoming.text(received.result0) == "stream through the port ring")
+
+  // The ring's operations never used the gate or a port handle.
+  #expect(kernel.gateEntries == entries)
+  #expect(kernel.posted.isEmpty)
+  #expect(kernel.ringOperations.outstanding == 0)
+}
+
+@Test func aDatagramIsSentAndReceivedWithItsAddressesThroughThePortRing() throws {
+  let kernel = NetworkKernel()
+  kernel.entitlements = client | server
+  var tessera = kernel.tessera(isa: .x64)
+  let ring = EndpointRing(kernel)
+  let receiver = try tessera.endpointCreate(family: .ipv4, protocol: .udp)
+  try tessera.endpointBind(receiver, address: loopback(9190))
+  let sender = try tessera.endpointCreate(family: .ipv4, protocol: .udp)
+  try tessera.endpointBind(sender, address: loopback(9191))
+
+  let addresses = UnsafeMutablePointer<NetAddress>.allocate(capacity: 2)
+  defer { addresses.deallocate() }
+  addresses.initialize(to: NetAddress())
+  (addresses + 1).initialize(to: loopback(9190))
+  let incoming = Pinned(48)
+  let outgoing = Pinned("datagram by ring")
+  try ring.writer.endpointReceiveFrom(
+    receiver, buffers: incoming.buffers, source: addresses, key: 701)
+  try ring.writer.endpointSendTo(
+    sender, buffers: outgoing.buffers, address: addresses + 1, key: 702)
+  ring.enter()
+  let sent = try #require(ring.completion(702))
+  #expect(sent.error == 0)
+  #expect(sent.result0 == UInt64(outgoing.bytes.count))
+  let received = try #require(ring.completion(701))
+  #expect(received.error == 0)
+  #expect(incoming.text(received.result0) == "datagram by ring")
+  #expect(addresses.pointee.family == .ipv4)
+  #expect(addresses.pointee.port == 9191)
+
+  // A batch each way.
+  let texts = ["ring batch one", "ring batch two!"]
+  let batch = texts.map { Pinned($0) }
+  let slots = (0..<3).map { _ in Pinned(48) }
+  let sends = UnsafeMutableBufferPointer<Datagram>.allocate(capacity: 2)
+  let receives = UnsafeMutableBufferPointer<Datagram>.allocate(capacity: 3)
+  defer {
+    sends.deallocate()
+    receives.deallocate()
+  }
+  for index in 0..<2 {
+    sends.initializeElement(
+      at: index, to: Datagram(buffers: batch[index].buffers, address: loopback(9190)))
+  }
+  for index in 0..<3 {
+    receives.initializeElement(
+      at: index, to: Datagram(buffers: slots[index].buffers, address: NetAddress()))
+  }
+  try ring.writer.endpointReceiveMany(receiver, messages: receives, key: 901)
+  try ring.writer.endpointSendMany(sender, messages: sends, key: 902)
+  ring.enter()
+  #expect(try #require(ring.completion(902)).result0 == 2)
+  let many = try #require(ring.completion(901))
+  #expect(many.error == 0)
+  #expect(many.result0 == 2)
+  for index in 0..<2 {
+    #expect(slots[index].text(receives[index].transferred) == texts[index])
+    #expect(receives[index].address.port == 9191)
+  }
+  #expect(kernel.posted.isEmpty)
+}
+
+@Test func aRingOperationTheKernelRefusesCompletesWithTheRefusal() throws {
+  let kernel = NetworkKernel()
+  kernel.entitlements = client | server
+  var tessera = kernel.tessera(isa: .rv64)
+  let ring = EndpointRing(kernel)
+  let endpoint = try tessera.endpointCreate(family: .ipv4, protocol: .tcp)
+  let other = Handle(raw: kernel.object(kind: TarwinKind.port, rights: 15)!.handle)
+  let remote = UnsafeMutablePointer<NetAddress>.allocate(capacity: 1)
+  defer { remote.deallocate() }
+  remote.initialize(to: loopback(8190))
+  let incoming = Pinned(16)
+
+  // A handle of another type, a handle that names nothing, and a receive on
+  // a stream that is not connected: each is the call's own refusal, and it
+  // arrives as the operation's completion.
+  try ring.writer.endpointConnect(other, address: remote, key: 1)
+  try ring.writer.endpointConnect(Handle(raw: 0x7777), address: remote, key: 2)
+  try ring.writer.endpointReceive(endpoint, buffers: incoming.buffers, key: 3)
+  ring.enter()
+  let wrongType = try #require(ring.completion(1))
+  #expect(TesseraError(status: UInt64(wrongType.error), detail: 0)?.code == .wrongType)
+  let invalid = try #require(ring.completion(2))
+  #expect(TesseraError(status: UInt64(invalid.error), detail: 0)?.code == .invalidHandle)
+  let unconnected = try #require(ring.completion(3))
+  let synchronous = failure {
+    try tessera.endpointReceive(endpoint, buffers: incoming.buffers, port: other, key: 4)
+  }
+  #expect(synchronous != nil)
+  #expect(TesseraError(status: UInt64(unconnected.error), detail: 0)?.code == synchronous?.code)
+  #expect(kernel.ringOperations.outstanding == 0)
+
+  // What LibTessera refuses before a trap it refuses before a record too.
+  let none = UnsafeBufferPointer<Buffer>(start: nil, count: 0)
+  #expect(failure { try ring.writer.endpointSendTo(endpoint, buffers: none, address: remote, key: 5) }?.code == .invalidArgument)
+  #expect(failure { try ring.writer.endpointReceiveFrom(endpoint, buffers: none, source: remote, key: 6) }?.code == .invalidArgument)
+  ring.enter()
+  #expect(kernel.ringQueue.pointee.take() == nil)
 }

@@ -23,7 +23,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `Kernel.swift` | `LibTessera<Gate>`, register and argument-block calls |
 | `Objects.swift` | Handles, `Object.*`, Event, EventPair |
 | `Ports.swift`, `PortRings.swift` | Ports and completions; waiting through the mapped rings |
-| `Submissions.swift` | Writing operations to a port's submission ring (section 10.5): waits, timers, channel operations, and every asynchronous call by its number |
+| `Submissions.swift` | Writing operations to a port's submission ring (section 10.5): waits, timers, channel operations, file and endpoint operations (LT-036), and every other asynchronous call by its number |
 | `Memory.swift` | Memory objects and mappings |
 | `Threads.swift` | Threads, wait-on-address, the owner lock (priority inheritance) |
 | `ThreadCreation.swift` | Thread creation composed here (section 11.3): guarded stack, static TLS layout, control block, reclaiming exited threads |
@@ -66,12 +66,15 @@ resizes, locks, maps, protects, queries, reserves and unmaps memory through
 the memory manager's object space, address space and call handlers
 (`TarwinMM`). `NetworkKernelTests` creates, binds, listens, connects, accepts
 and sets options on endpoints through the kernel's endpoint calls and its
-network worker on a loopback interface (`TarwinNet`). Its stream and
-datagram transfers are marked as a known issue: a buffer list is 16 bytes
-an entry (an address and a length, what `TarwinKernelCalls.EndpointIoCalls`
-admits at entry), while `TarwinNet.EndpointSyncCalls` reads 24 bytes an
-entry. The transfers pass unchanged once `TarwinNet` reads 16. (LT-023;
-`../docs/spec-audit.md` section 31).
+network worker on a loopback interface (`TarwinNet`), and transfers a
+stream, a datagram with its source address, a timed datagram and a batch.
+It also writes each endpoint operation to a port's submission ring and has
+the kernel's ring reader, interpreter and carrier for endpoint operations
+(`TarwinNet.EndpointRingCalls`) run them: accept, connect, send and receive
+on a stream, `sendTo` and `receiveFrom`, a batch each way, and a refusal
+that arrives as the operation's completion, with no gate entry for any of
+them. The test holds the ring port's queue and drains it, since no kernel
+composition links the carrier into a port (LT-036).
 `HypervisorKernelTests` drives the eleven hypervisor calls through the
 kernel's providers for them (`TarwinHVCalls`) over its handle table, exit
 wire, register banks, exit completion and idle-aware run (`TarwinHV`); the
@@ -225,11 +228,12 @@ check and a random draw, serving a
 call, TLS layout, a whole thread spawn with its reclaim, a virtual CPU's
 exit decode, a dirty log per page from 16 MiB to 64 GiB of guest memory,
 the device calls, with an interrupt inventory and a vector allocation
-from one handle to 2048, the device end of a stream, with a ring of
+from one handle to 2048, a ring submission of a file read, a timer and
+an endpoint `sendTo`, the device end of a stream, with a ring of
 two slots and of thirty-two, a performance session read and start, a
 sample record of 2 and of 256 addresses, a probe attachment with no maps
 and with 64, and a probe ring record read from a ring of 64 slots and of
 65,536).
 
-Choices made where the specification is silent are LT-001 to LT-035 in
+Choices made where the specification is silent are LT-001 to LT-036 in
 `../docs/decisions.md`.
