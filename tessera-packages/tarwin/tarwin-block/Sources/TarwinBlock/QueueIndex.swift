@@ -157,9 +157,16 @@ extension BlockQueue {
     if newest >= 0 { slots[Int(newest)].after = Int32(index) } else { oldest = Int32(index) }
     newest = Int32(index)
     count += 1
-    if priority(slots[index].qos) >= priority(.initiated) { foreground += 1 }
+    if priority(slots[index].qos) >= priority(.initiated) {
+      foreground += 1
+      foregroundArrivals &+= 1
+    }
     let lane = Int(slots[index].queue)
-    if slots[index].qos == .background { slots[lane].laneBackground += 1 }
+    if slots[index].qos == .background {
+      slots[lane].laneBackground += 1
+      background += 1
+      backgroundArrivals &+= 1
+    }
 
     if slots[index].op == .flush {
       slots[index].span.left = lastFlush
@@ -245,7 +252,14 @@ extension BlockQueue {
     let lane = Int(slots[index].queue)
     slots[lane].laneActive += 1
     if low(index) { slots[lane].laneLow += 1 }
-    if slots[index].qos == .background { slots[lane].laneBackground -= 1 }
+    if slots[index].qos == .background {
+      slots[lane].laneBackground -= 1
+      slots[index].rivalPresent = foreground > 0
+      slots[index].rivalMark = foregroundArrivals
+    } else {
+      slots[index].rivalPresent = background > 0
+      slots[index].rivalMark = backgroundArrivals
+    }
   }
 
   mutating func unschedule(at index: Int) {
@@ -267,6 +281,7 @@ extension BlockQueue {
     slots[index].scheduled = false
     count -= 1
     if priority(slots[index].qos) >= priority(.initiated) { foreground -= 1 }
+    if slots[index].qos == .background { background -= 1 }
 
     if slots[index].op == .flush {
       let earlier = slots[index].span.left

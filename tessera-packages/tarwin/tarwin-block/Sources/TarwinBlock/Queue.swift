@@ -70,6 +70,10 @@ public struct BlockSlot: ~Copyable {
   var reservation: BlockReservation?
   var terminal: BlockStatus?
   var cancelling = false
+  /// Share accounting (section 20.2): the other side's arrival count when
+  /// this operation was issued, and whether the other side had work then.
+  var rivalMark: UInt64 = 0
+  var rivalPresent = false
 
   // Scheduler index, kept in the same fixed slab so no operation scans it.
   /// Earlier scheduled operations whose block range conflicts with this one.
@@ -152,6 +156,13 @@ public struct BlockQueue: ~Copyable {
   let slots: UnsafeMutableBufferPointer<BlockSlot>
   /// Scheduled operations at UserInitiated or above, device-wide.
   var foreground = 0
+  /// Scheduled Background operations, device-wide.
+  var background = 0
+  /// Foreground and Background operations ever scheduled. An operation in
+  /// flight compares the other side's count with the one it was issued at
+  /// to learn whether that side had work while it held the device.
+  var foregroundArrivals: UInt64 = 0
+  var backgroundArrivals: UInt64 = 0
   var oldest: Int32 = -1
   var newest: Int32 = -1
   var vacantHead: Int32 = -1
@@ -161,10 +172,16 @@ public struct BlockQueue: ~Copyable {
   var lastFlush: Int32 = -1
   var firstReplay: Int32 = -1
   var lastReplay: Int32 = -1
-  /// §20.2 adaptive throttle accounting: decayed blocks completed per side.
+  /// §20.2 throttle accounting: the blocks each side completed while the
+  /// other side had work on the device, over a window of recent work.
   /// Foreground is UserInitiated and above — the classes that bypass.
+  /// Work a side did with the device to itself took nothing from the other
+  /// and is not counted, so neither side is charged or credited for it.
   public internal(set) var bandwidthForeground: UInt64 = 0
   public internal(set) var bandwidthBackground: UInt64 = 0
+  /// The window, in blocks. When the counted blocks reach it both sides
+  /// are halved, which keeps their ratio and lets older work fade.
+  public let shareWindow: UInt64
 
   /// Initialize a scheduler over exactly `pendingLimit` empty fixed slots.
   /// The caller keeps the slab pinned and exclusive for the device lifetime.
@@ -195,6 +212,7 @@ public struct BlockQueue: ~Copyable {
     self.pendingLimit = pendingLimit
     self.depth = depth
     self.slots = slots
+    self.shareWindow = BlockQueue.shareWindow(blockBytes: limits.blockBytes)
     prepareIndex()
   }
 
@@ -254,12 +272,21 @@ public struct BlockQueue: ~Copyable {
     return lastId
   }
 
+  /// The window of the share measurement for a device of this block size:
+  /// 64 MiB of transfers. The scheduler has no clock, so "recent" is counted
+  /// in work; a byte count gives devices of different block sizes the same
+  /// memory.
+  static func shareWindow(blockBytes: UInt32) -> UInt64 {
+    max(64, (UInt64(64) << 20) / UInt64(max(blockBytes, 1)))
+  }
+
   /// §20.2: while foreground I/O exists, Background is throttled to a share
-  /// of device bandwidth — a floor of one eighth of completed blocks. With
-  /// no foreground the share rises unchecked; the decaying counters keep the
-  /// measurement recent rather than lifetime-average. Foreground presence is
-  /// device-wide: pending or issued work at UserInitiated or above on any
-  /// hardware queue, because bandwidth belongs to the device.
+  /// of device bandwidth — a floor of one eighth of the blocks completed
+  /// under contention within the window. With no foreground the share rises
+  /// unchecked, and what Background did then is not held against it when
+  /// foreground work returns. Foreground presence is device-wide: pending or
+  /// issued work at UserInitiated or above on any hardware queue, because
+  /// bandwidth belongs to the device.
   private func backgroundThrottled() -> Bool {
     guard foreground > 0 else { return false }
     guard bandwidthForeground != 0 || bandwidthBackground != 0 else { return false }
@@ -270,7 +297,7 @@ public struct BlockQueue: ~Copyable {
   }
 
   /// A nonzero floor share is a guarantee, not only a cap: once foreground
-  /// completions dominate the decaying window, Background must receive one
+  /// completions dominate the window, Background must receive one
   /// hardware-queue lane even under saturated foreground queue depth.
   private func backgroundBelowFloor() -> Bool {
     guard foreground > 0, bandwidthForeground != 0 || bandwidthBackground != 0 else {
@@ -403,26 +430,39 @@ public struct BlockQueue: ~Copyable {
     unschedule(at: index)
   }
 
-  /// Count a terminal device transfer in the adaptive bandwidth window.
-  /// This is deliberately separate from removing the ticket: port-backed
+  /// Count a terminal device transfer in the share window. This is
+  /// deliberately separate from removing the operation: port-backed
   /// operations stay scheduler-visible until DMA retirement, while the
   /// device bandwidth was already consumed by the completion being accounted.
-  mutating func accountCompletion(_ ticket: BlockTicket) {
-    guard ticket.command.blocks > 0 else { return }
+  ///
+  /// A transfer counts only if the other side had work on the device at
+  /// some time while it was in flight: present when it was issued, arrived
+  /// since, or present now.
+  mutating func accountCompletion(at index: Int) {
+    let blocks = slots[index].blocks
+    guard blocks > 0 else { return }
     func saturatingAdd(_ value: UInt64, _ amount: UInt64) -> UInt64 {
       let (sum, overflow) = value.addingReportingOverflow(amount)
       return overflow ? UInt64.max : sum
     }
-    if ticket.command.qos == .background {
-      bandwidthBackground = saturatingAdd(bandwidthBackground, ticket.command.blocks)
-    } else if priority(ticket.command.qos) >= priority(.initiated) {
-      bandwidthForeground = saturatingAdd(bandwidthForeground, ticket.command.blocks)
+    if slots[index].qos == .background {
+      guard slots[index].rivalPresent || foreground > 0
+        || slots[index].rivalMark != foregroundArrivals
+      else { return }
+      bandwidthBackground = saturatingAdd(bandwidthBackground, blocks)
+    } else if priority(slots[index].qos) >= priority(.initiated) {
+      guard slots[index].rivalPresent || background > 0
+        || slots[index].rivalMark != backgroundArrivals
+      else { return }
+      bandwidthForeground = saturatingAdd(bandwidthForeground, blocks)
+    } else {
+      return
     }
-    // Decaying window: halve both sides once either side reaches 2^32
-    // blocks. A single very large request can need several halvings; the
-    // 64-bit width makes this loop statically bounded and it cannot wrap.
-    let window = UInt64(1) << 32
-    while bandwidthForeground >= window || bandwidthBackground >= window {
+    // Halve both sides while the counted blocks reach the window. One very
+    // large request can need several halvings; 64 bits bound the loop.
+    while bandwidthForeground >= shareWindow || bandwidthBackground >= shareWindow
+      || bandwidthForeground + bandwidthBackground >= shareWindow
+    {
       bandwidthForeground /= 2
       bandwidthBackground /= 2
     }
@@ -432,7 +472,7 @@ public struct BlockQueue: ~Copyable {
     guard !offline, sourceEpoch == epoch, let index = index(of: id), slots[index].scheduled,
       slots[index].queue == queue, slots[index].state == .issued
     else { return false }
-    accountCompletion(ticket(at: index))
+    accountCompletion(at: index)
     clearSchedulerIdentity(at: index)
     return true
   }

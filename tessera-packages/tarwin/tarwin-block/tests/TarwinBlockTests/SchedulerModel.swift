@@ -180,13 +180,17 @@ final class SchedulerModelTests: XCTestCase {
       zero: true, readOnly: false, atomicUnit: 1)!
   }
 
-  /// Put Background at or above its share of the completed-block window.
+  /// A Background read completes while a foreground read waits on the
+  /// device, which leaves Background over its share.
   private func saturateBackground(_ queue: inout BlockQueue) {
-    for (qos, lba) in [(IoQos.interactive, UInt64(2000)), (.background, 2100)] {
-      let id = queue.enqueue(BlockCommand(op: .read, lba: lba, blocks: 8, qos: qos, queue: 0))
-      XCTAssertEqual(queue.dispatch(0), id)
-      XCTAssertTrue(queue.complete(0, queue.epoch, id))
-    }
+    let background = queue.enqueue(
+      BlockCommand(op: .read, lba: 2100, blocks: 8, qos: .background, queue: 0))
+    XCTAssertEqual(queue.dispatch(0), background)
+    let foreground = queue.enqueue(
+      BlockCommand(op: .read, lba: 2000, blocks: 8, qos: .interactive, queue: 0))
+    XCTAssertTrue(queue.complete(0, queue.epoch, background))
+    XCTAssertEqual(queue.dispatch(0), foreground)
+    XCTAssertTrue(queue.complete(0, queue.epoch, foreground))
   }
 
   func testThrottledBackgroundWorkStillLeavesWhenForegroundWorkWaitsOnIt() {
