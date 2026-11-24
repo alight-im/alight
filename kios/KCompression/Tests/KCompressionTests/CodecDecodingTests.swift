@@ -120,6 +120,32 @@ final class CodecDecodingTests: XCTestCase {
         return Array(output.prefix(min(written, capacity)))
     }
 
+    /// The in-place dictionary word transformation of the stream decoder writes the same bytes
+    /// as the reference decoder's transformation, for every transformation and word length.
+    func testBrotliDictionaryTransformsMatchTheReferenceDecoder() {
+        var scratch = [UInt8](repeating: 0, count: 64)
+        for length in 4...24 {
+            let wordCount = 1 << BrotliStaticDictionarySearch.sizeBitsByLength[length]
+            let base = BrotliStaticDictionarySearch.offsetsByLength[length]
+            for wordIndex in stride(from: 0, to: wordCount, by: 41) {
+                let offset = base + wordIndex * length
+                let word = BrotliDictionaryData.bytes[offset..<(offset + length)]
+                for (index, transform) in BrotliTransforms.all.enumerated() {
+                    let written = BrotliDictionaryData.bytes.withUnsafeBufferPointer { dictionary in
+                        scratch.withUnsafeMutableBufferPointer { destination in
+                            transform.write(dictionary.baseAddress! + offset, count: length, to: destination.baseAddress!)
+                        }
+                    }
+                    let expected = BrotliCodec.applyTransform(index, word: word)
+                    guard Array(scratch[..<written]) == expected else {
+                        XCTFail("transformation \(index) differs for word \(wordIndex) of length \(length)")
+                        return
+                    }
+                }
+            }
+        }
+    }
+
     func testBrotliMatchesTheReferenceDecoder() {
         for (name, input) in Self.comparedInputs {
             for (variant, stream) in variants(of: encoded(input, KCompression.COMPRESSION_BROTLI)) {
