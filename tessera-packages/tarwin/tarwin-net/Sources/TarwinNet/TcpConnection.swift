@@ -1426,21 +1426,19 @@ public struct TcpConnection: ~Copyable {
     // The connection plane ingests only bytes the subflow accepted in
     // order: drops, PAWS rejects and overlaps never data-acknowledge.
     guard delta(p.sequence, rx.acknowledgement.next) == 0 else { return }
-    guard fullDsn == mpRecvTip, let plane = mpPlane else { return }
+    guard fullDsn == mpRecvTip, mpPlane != nil else { return }
     // First-subflow invariant: the accepted payload is exactly the mapping
     // payload, the fin its trailing position. The plane's emit is discarded
     // — the subflow's own rx window delivers these same bytes to the
     // endpoint, and multi-subflow reordering is the session layer's input
     // path, not this one.
-    var copy = plane
-    if copy.receive(
+    if mpPlane?.receive(
       dsn: fullDsn, payload: p.payload, dataFin: dss.dataFin, capacity: capacity,
-      emit: { _ in })
+      emit: { _ in }) == true
     {
       mpPeerFin = true
     }
-    mpPlane = copy
-    mpRecvTip = copy.dataAck
+    if let position = mpPlane?.dataAck { mpRecvTip = position }
     if !initialCapable, dss.dataAck == nil,
       Int(length) == p.payload.count + (dss.dataFin ? 1 : 0),
       Int(length) > 0, p.payload.count <= Int(rx.acknowledgement.window)

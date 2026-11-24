@@ -180,6 +180,21 @@ final class MptcpDataTests: XCTestCase {
     XCTAssertNil(plane.unacknowledgedTip)
   }
 
+  func testSendNothingIsUnacknowledgedOnceTheFinSettles() {
+    var plane = MpSendPlane(idsn: 1000)
+    _ = plane.write([1, 2, 3])
+    XCTAssertTrue(plane.writeFin())
+    guard let (mapping, _) = plane.schedule(subflow: 1, limit: 10) else {
+      return XCTFail("the data and its fin are owed")
+    }
+    XCTAssertTrue(mapping.dataFin)
+    XCTAssertEqual(plane.unacknowledgedTip, 1000)
+    plane.chunkSubflowAcknowledged(dsn: mapping.dsn, subflow: 1)
+    XCTAssertTrue(plane.dataAck(mapping.end))
+    XCTAssertNil(plane.unacknowledgedTip)
+    XCTAssertEqual(plane.nextDataSequence, mapping.end)
+  }
+
   // MARK: - Receive plane
 
   private func collect(
