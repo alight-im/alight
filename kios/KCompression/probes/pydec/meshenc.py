@@ -417,8 +417,8 @@ def encode(src, level):
         if length:
             e.emit(cur, length, code)
             return cur + length
-        x8 = e.u64(cur)
-        k7, k5, k3 = h7(x8), h5(x8), h3(x8)
+        word_here = e.u64(cur)
+        k7, k5, k3 = h7(word_here), h5(word_here), h3(word_here)
         c7, c5, c3 = table[k7], table[k5], table3[k3]
         st["ins"] += 1
         if st["ins"] < cur:
@@ -426,7 +426,7 @@ def encode(src, level):
                 insert3(st["ins"]); st["ins"] += 1
             st["ins"] = cur
         table3[k3] = cur; table[k5] = cur; table[k7] = cur
-        length, dist = candidate3(cur, x8, k7, k5, k3, c7, c5, c3)
+        length, dist = candidate3(cur, word_here, k7, k5, k3, c7, c5, c3)
         if length == 0:
             return miss(cur)
         start, length, moved = backward(cur, length, dist)
@@ -443,8 +443,8 @@ def encode(src, level):
                 return nxt + l2
         after = None
         if full_lazy:
-            x14 = e.u64(nxt)
-            q7, q5, q3 = h7(x14), h5(x14), h3(x14)
+            word_next = e.u64(nxt)
+            q7, q5, q3 = h7(word_next), h5(word_next), h3(word_next)
             d7, d5, d3 = table[q7], table[q5], table3[q3]
             after = st["ins"] + 1
             if after < nxt:
@@ -452,15 +452,15 @@ def encode(src, level):
                     insert3(p)
                 after = nxt
             table3[q3] = nxt; table[q5] = nxt; table[q7] = nxt
-            l2, d2 = candidate3(nxt, x14, q7, q5, q3, d7, d5, d3)
+            l2, d2 = candidate3(nxt, word_next, q7, q5, q3, d7, d5, d3)
             if l2 and cost(d2) + (length - l2) * 4 + 4 < costd:
                 st["ins"] = after
                 e.emit(nxt, l2, d2)
                 return nxt + l2
         else:
-            x11 = e.u64(nxt)
-            c = table[h7(x11)]
-            if (e.u64(c) ^ x11) & 0x00FFFFFFFFFFFFFF == 0:
+            word_after = e.u64(nxt)
+            c = table[h7(word_after)]
+            if (e.u64(c) ^ word_after) & 0x00FFFFFFFFFFFFFF == 0:
                 d2 = nxt - c
                 l2 = e.extend(nxt, c, 7)
                 if l2 and cost(d2) + (length - l2) * 4 + 4 < costd:

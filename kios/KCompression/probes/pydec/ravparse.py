@@ -193,14 +193,14 @@ class Caches:
         first = m.len_first[cls * 4 + p4]
         if w <= 9:
             return sym_cost(first, w)
-        x0 = w - 10
-        if x0 <= 63:
-            c = sym_cost(first, 10 + (x0 >> 4))
-            table = m.len_ext10 if x0 < 16 else m.len_low[p4]
-            return c + sym_cost(table, x0 & 15)
+        beyond = w - 10
+        if beyond <= 63:
+            c = sym_cost(first, 10 + (beyond >> 4))
+            table = m.len_ext10 if beyond < 16 else m.len_low[p4]
+            return c + sym_cost(table, beyond & 15)
         c = sym_cost(first, 14)
         c += LUT[(((0 - (m.len_ext14[10] & 0x3FFF)) & M32) >> 5) & 0x7FF]
-        return c + sym_cost(m.len_low[p4], x0 & 15)
+        return c + sym_cost(m.len_low[p4], beyond & 15)
 
     def recent_cost(self, p4, length):
         m = self.m
@@ -209,10 +209,10 @@ class Caches:
         x = length - 18
         if x <= 9:
             return sym_cost(m.rep_long[p4], x)
-        x0 = x - 10
-        c = sym_cost(m.rep_long[p4], 10 + (x0 >> 4))
-        table = m.rep_long_ext10 if x0 < 16 else m.rep_long_low[p4]
-        return c + sym_cost(table, x0 & 15)
+        beyond = x - 10
+        c = sym_cost(m.rep_long[p4], 10 + (beyond >> 4))
+        table = m.rep_long_ext10 if beyond < 16 else m.rep_long_low[p4]
+        return c + sym_cost(table, beyond & 15)
 
     def refresh_recent(self, p4):
         b = p4 * 64

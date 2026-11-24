@@ -169,7 +169,7 @@ def rans_pass(records, tail):
             s = ((s << n) + value) & M64
         states[lane] = s
     acc = states[0]
-    x17 = 0
+    fold = 0
     for lane in range(7, 0, -1):
         st = states[lane]
         hi = st >> 32
@@ -182,14 +182,14 @@ def rans_pass(records, tail):
         if acc >> 59:
             emitted.append(acc & M32)
             acc >>= 32
-            x17 = (n & 31) | ((acc << 5) & M64)
-            emitted.append(x17 & M32)
-            x17 = acc >> 27
+            fold = (n & 31) | ((acc << 5) & M64)
+            emitted.append(fold & M32)
+            fold = acc >> 27
         else:
-            x17 = (n & 31) | ((acc << 5) & M64)
+            fold = (n & 31) | ((acc << 5) & M64)
             if acc >> 27:
-                emitted.append(x17 & M32)
-                x17 = acc >> 27
-        acc = ((x17 & M32) << 32) | (st & M32)
-    words = [x17 & M32, states[1] & M32] + emitted[::-1]
+                emitted.append(fold & M32)
+                fold = acc >> 27
+        acc = ((fold & M32) << 32) | (st & M32)
+    words = [fold & M32, states[1] & M32] + emitted[::-1]
     return b"".join(w.to_bytes(4, "little") for w in words)

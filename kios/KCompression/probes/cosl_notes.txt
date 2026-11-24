@@ -5,7 +5,7 @@ API (confirmed end to end with cosloracle.c):
   void   *cosl_model_create(int level)                 level 0..5, else NULL
   long    cosl_model_update(void *model, const void *bytes, size_t count)
   long    cosl_model_save_codec(void *model, const char *path, uint32_t id)   0 = success
-  void   *cosl_codec_map(const char *path)             open + fstat + mmap; NULL on bad file
+  void   *cosl_codec_map(const char *path)             maps the file; NULL on bad file
   void    cosl_codec_unmap(void *codec)
   void    cosl_model_destroy(void *model)
   uint32_t cosl_codec_get_id(void *codec)              id from the codec header
@@ -14,7 +14,7 @@ API (confirmed end to end with cosloracle.c):
   size_t  cosl_codec_decode(void *codec, void *dst, size_t cap, const void *src, size_t count)
   cosmix_* has the same ten entry points.
 
-Model (cosl_model_create): 0x100030-byte object; hash table of (0x40000 << level) | 0x100
+Model (cosl_model_create): hash table of (0x40000 << level) | 0x100
 8-byte entries; context hashing multiplies by 0x9e3779b1.
 
 cosl codec file (cosl_codec_map):

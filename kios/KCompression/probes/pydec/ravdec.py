@@ -115,41 +115,41 @@ def init_lanes(payload):
     n = len(payload) // 4
     words = [int.from_bytes(payload[4 * i:4 * i + 4], "little") for i in range(n)]
     L = Lanes(words)
-    w12 = words[0] if n >= 1 else 0
-    x13 = words[1] if n >= 2 else 0
+    first_word = words[0] if n >= 1 else 0
+    second_word = words[1] if n >= 2 else 0
     L.idx = 2 - n
-    x10 = x13 | (w12 << 32)
+    window = second_word | (first_word << 32)
     for lane in range(1, 8):
-        if x10 >> 32:
-            x16 = x10
+        if window >> 32:
+            current = window
         else:
-            x16 = (L.word(L.idx) | (x10 << 32)) & M64
+            current = (L.word(L.idx) | (window << 32)) & M64
             L.idx += 1
         cur = L.idx
         L.idx = cur + 1
         if cur >= 0:
-            n17, w3 = 0, 0
-            x10 = (x16 >> 5) & 0x7FFFFFFF8000000
+            width, field = 0, 0
+            window = (current >> 5) & 0x7FFFFFFF8000000
         else:
-            w3 = L.word(cur)
-            x10 = ((x16 & 0xFFFFFFFF00000000) | w3) >> 5
-            n17 = w3 & 0x1F
-            if n17:
-                if (x16 >> 37) == 0:
-                    x6 = L.word(cur + 1)
+            field = L.word(cur)
+            window = ((current & 0xFFFFFFFF00000000) | field) >> 5
+            width = field & 0x1F
+            if width:
+                if (current >> 37) == 0:
+                    extra_word = L.word(cur + 1)
                     L.idx = cur + 2
-                    x10 = (x6 | (x10 << 32)) & M64
-                w3 = (x10 & 0xFFFFFFFF) & ((1 << n17) - 1)
-                x10 >>= n17
+                    window = (extra_word | (window << 32)) & M64
+                field = (window & 0xFFFFFFFF) & ((1 << width) - 1)
+                window >>= width
             else:
-                w3 = 0
-        hi = (w3 + (1 << n17)) & 0xFFFFFFFF
-        L.states[lane] = (x16 & 0xFFFFFFFF) | (hi << 32)
-    if x10 >> 32 == 0:
-        x10 = (L.word(L.idx) | (x10 << 32)) & M64
+                field = 0
+        hi = (field + (1 << width)) & 0xFFFFFFFF
+        L.states[lane] = (current & 0xFFFFFFFF) | (hi << 32)
+    if window >> 32 == 0:
+        window = (L.word(L.idx) | (window << 32)) & M64
         L.idx += 1
-    L.states[0] = x10 >> 5
-    n0 = x10 & 0x1F
+    L.states[0] = window >> 5
+    n0 = window & 0x1F
     if n0:
         s1 = L.refill(1)
         bits = (s1 & 0xFFFFFFFF) & ((1 << n0) - 1)
