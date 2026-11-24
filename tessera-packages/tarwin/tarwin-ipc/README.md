@@ -350,6 +350,36 @@ the ring with 16 and with 16,384 other channels and ports open, and
 and with 16,384 other operations pending; each fails when the second costs
 more.
 
+### The calls outstanding on a channel end
+
+`KernelCallSpace` keeps the asynchronous `Channel.call` transactions of the
+kernel's channel ends (§16.4 rule 2, §16.5): which calls are outstanding on
+an end, where each reply goes, and which call expires next. An end holds a
+`ChannelCallTable` from a fixed pool only while it has calls in flight, so
+the pool is sized by the ends calling at once, not by the channels that
+exist. The table is found from the end's index (`KernelChannelSpace.end(of:)`),
+never searched for.
+
+Every operation on an end (`begin`, `activate`, `abandon`, `match`,
+`cancel`, `takeExpired`, `takeClosed`) runs under the lock of that end's
+pair, which the caller holds. That one lock makes a reply, a deadline, a
+cancellation and a close exclusive, so a call ends exactly once. The kernel
+arms a timer for `nextDeadline` (one load) and calls `expire`, which locks
+one pair at a time and hands over each call that is due.
+
+The space is the store only. The `Channel.call` system call with a
+completion port and the `channelCall` record of a ring are not joined to it
+yet: the kernel contexts still pass those to the machine's backend.
+
+```sh
+cd kernel
+nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.CallSpaceTests'
+```
+
+`CallSpaceBenchmarkTests` measures a call begun and then answered, cancelled
+or expired with 16 and with 16,384 other ends holding calls, and fails when
+the second costs more.
+
 ## Checking a change
 
 Run the tests of what you changed, with capped parallelism:

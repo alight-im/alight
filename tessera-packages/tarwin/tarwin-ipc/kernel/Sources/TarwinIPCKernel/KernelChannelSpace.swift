@@ -382,6 +382,37 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
     return body(&pairs[end >> 1])
   }
 
+  /// The number of channel ends the space has storage for: an end's index
+  /// (`end(of:)`) is below it.
+  public var endCount: Int {
+    @_semantics("tarwin.context.any") get { headers.count }
+  }
+
+  /// The index of the end `header` is, stable for the life of its channel,
+  /// or nil when the header is not one of the space's channel ends. What
+  /// another table keeps per end is kept under this index.
+  // Invariant: The address is only located in the slab, never followed.
+  @_semantics("tarwin.context.any")
+  public func end(of header: UnsafePointer<ObjectHeader>) -> Int? {
+    unsafe headers.slot(of: UnsafeRawPointer(header))
+  }
+
+  /// Run `body` on the pair that owns end `end`, under its lock, with that
+  /// end's header. The slot may have been retired and reused since the
+  /// caller learned the index, so `body` checks, under the lock, whatever it
+  /// keeps for the end before it believes the pair is the one it meant.
+  // Invariant: `end` is below `endCount`, checked here; a slot's lock, pair
+  // and headers are storage of the space for its whole life.
+  @_semantics("tarwin.context.any")
+  public func withPair<R>(
+    end: Int, _ body: (inout ChannelPair, UnsafePointer<ObjectHeader>) -> R
+  ) -> R? {
+    guard UInt(bitPattern: end) < UInt(bitPattern: headers.count) else { return nil }
+    slots[end >> 1].lock.lock()
+    defer { slots[end >> 1].lock.unlock() }
+    return unsafe body(&pairs[end >> 1], UnsafePointer(headers.address(end)))
+  }
+
   // MARK: Lifecycle
 
   // Caller holds the gate.
