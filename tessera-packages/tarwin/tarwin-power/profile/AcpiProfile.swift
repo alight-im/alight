@@ -88,6 +88,23 @@ public func acpiProfile(
         total &+= Int(truncatingIfNeeded: limit)
       }
       if performanceCPUs[cpu].collaborative?.firmwareCapacity != nil { total += 1 }
+      // What the frequency actuator is built from.
+      var control = FrequencyControlPoint(hz: 0, control: 0, transitionNanoseconds: 0)
+      withUnsafeMutablePointer(to: &control) {
+        total +=
+          acpiFrequencyControlPoints(
+            performanceCPUs[cpu], states: UnsafeBufferPointer(performanceStates),
+            into: UnsafeMutableBufferPointer(start: $0, count: 1)) ?? 0
+      }
+      total += Int(acpiFrequencyCoordination(performanceCPUs[cpu].domain).rawValue)
+      if let collaborative = performanceCPUs[cpu].collaborative {
+        if let scale = acpiCollaborativeScale(collaborative) {
+          total += Int(scale.performance(hz: control.hz) ?? 0)
+        }
+        if let register = acpiCollaborativeRequest(collaborative)?.desired {
+          total += register.accessBytes ?? 0
+        }
+      }
       let range = energyRanges[cpu]
       total +=
         acpiSchedulerPowerStates(
