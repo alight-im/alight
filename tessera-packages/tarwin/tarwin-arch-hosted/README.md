@@ -317,6 +317,18 @@ the code it would run on hardware in its host tests:
   for a peer's aperture to the peer without the unit seeing it, whatever
   the domains map, and `reachesDirectly` is that fact for the kernel to
   read before it treats two devices as isolated.
+- Device assignment (section 23.5): `assign(device:to:)` gives a device
+  to a virtual machine, after which the addresses of its DMA are guest
+  physical addresses translated by the machine's `HostedGuestSpace` with
+  the access it gives the guest, and its stores reach the dirty log.
+  `bindGuestStage` adds the guest's own tables (`HostedGuestDMAEntry`,
+  laid out by `guestStageLevels` and `guestStageIndex`) as a first stage,
+  which the unit reads through stage two as it walks them. A device is
+  attached to a domain or assigned, never both; `detach` ends either.
+  Nested translations stay cached after the guest edits its tables or the
+  kernel unmaps, protects or clears the dirty marks of guest pages, until
+  `invalidateGuestStage` and `invalidateStageTwo` drop them;
+  `staleAssignedTranslationCount` says whether any is left.
 - Memory tagging (sections 13.11 and 14.3): a `HostedTaggedMemory` is
   host pages with a four-bit allocation tag for every 16 bytes, which the
   kernel manages by offset (`setTags`, `tag(at:)`, `pointer(at:)`) and

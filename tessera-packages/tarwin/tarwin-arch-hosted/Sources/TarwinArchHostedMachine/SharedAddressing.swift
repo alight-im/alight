@@ -234,7 +234,8 @@ extension HostedIOMMU {
       let entry = attached(device)
     else { return false }
     return entry.domain.lock.withLock {
-      guard entry.attached, entry.shared == nil else { return false }
+      // An assigned device's addresses are its guest's (section 23.5).
+      guard entry.attached, entry.shared == nil, entry.domain.nested == nil else { return false }
       entry.shared = DMASharedState(
         pasidBits: pasidBits, outstandingCapacity: outstandingPageRequests,
         cacheEntries: cacheEntries, deviceCache: entry.keepsTranslations)
