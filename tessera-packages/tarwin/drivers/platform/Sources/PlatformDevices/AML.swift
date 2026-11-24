@@ -32,8 +32,7 @@ public enum AMLError: Error, Equatable, Sendable {
   case malformed(at: Int)
   /// A name that is not in the namespace.
   case undefined(String)
-  /// An opcode this interpreter does not carry out (`Unload`, a field
-  /// behind a GPIO or serial-bus connection).
+  /// An opcode this interpreter does not carry out (`Unload`).
   case unsupported(opcode: UInt16)
   /// The step budget, call depth or an object-size bound was exceeded.
   case limit
@@ -67,10 +66,81 @@ public protocol AMLHost {
   /// ID and OEM table ID, for `DataTableRegion` and `LoadTable`. An empty
   /// OEM ID or OEM table ID matches any. Nil when there is none.
   func table(signature: [UInt8], oemID: [UInt8], oemTableID: [UInt8]) -> [UInt8]?
+  /// The levels of `count` pins (at most 64) of a `GeneralPurposeIo`
+  /// field, the first being pin `first` of the connection's pin list; bit 0
+  /// of the answer is that pin. Nil refuses.
+  func readPins(region: String, connection: [UInt8], first: Int, count: Int) -> UInt64?
+  /// Drives the same pins to the low bits of `value`.
+  func writePins(region: String, connection: [UInt8], first: Int, count: Int, value: UInt64)
+    -> Bool
+  /// Carries out one transaction of a field whose region speaks the buffer
+  /// protocol (SMBus, IPMI, GenericSerialBus, ...). `buffer` is the
+  /// two-way buffer of ACPI 6.4 section 5.5.2.4.6.2: status, length, data.
+  /// On a write it holds what firmware stored; what it holds afterwards is
+  /// what firmware reads back. False refuses.
+  func transact(_ transaction: AMLTransaction, buffer: inout [UInt8]) -> Bool
 }
 
 extension AMLHost {
   public func table(signature: [UInt8], oemID: [UInt8], oemTableID: [UInt8]) -> [UInt8]? { nil }
+  public func readPins(region: String, connection: [UInt8], first: Int, count: Int) -> UInt64? {
+    nil
+  }
+  public func writePins(
+    region: String, connection: [UInt8], first: Int, count: Int, value: UInt64
+  ) -> Bool { false }
+  public func transact(_ transaction: AMLTransaction, buffer: inout [UInt8]) -> Bool { false }
+}
+
+/// Operation-region address spaces whose fields are not plain storage.
+public enum AMLSpace {
+  public static let smBus: UInt8 = 4
+  public static let ipmi: UInt8 = 7
+  public static let generalPurposeIO: UInt8 = 8
+  public static let genericSerialBus: UInt8 = 9
+  public static let platformRuntime: UInt8 = 0x0b
+  public static let fixedHardware: UInt8 = 0x7f
+
+  /// The size of the two-way buffer a field of `space` exchanges (header
+  /// included), or nil when the space is not a buffer-protocol space or
+  /// the access attribute is not one of its protocols. Sizes are ACPICA's.
+  public static func transactionBytes(space: UInt8, attribute: UInt8, accessLength: UInt8) -> Int?
+  {
+    switch space {
+    case smBus: return 34
+    case ipmi: return 66
+    case platformRuntime: return 26
+    case fixedHardware: return 256
+    case genericSerialBus:
+      switch attribute {
+      case 0x02: return 2
+      case 0x04, 0x06: return 3
+      case 0x08, 0x0c: return 4
+      case 0x0a, 0x0d: return 34
+      case 0x0b, 0x0e, 0x0f: return 2 + Int(accessLength)
+      default: return nil
+      }
+    default: return nil
+    }
+  }
+}
+
+/// One access to a field of a buffer-protocol region.
+public struct AMLTransaction: Equatable, Sendable {
+  public let space: UInt8
+  /// The operation region's namespace path.
+  public let region: String
+  /// The resource descriptor of the field's `Connection` (an
+  /// `I2cSerialBus` descriptor for a GenericSerialBus field; see
+  /// `acpiConnection`); empty when the field has none.
+  public let connection: [UInt8]
+  /// The region's base plus the field's byte offset: the command value.
+  public let command: UInt64
+  /// The access attribute (`AttribByte` 0x06, `AttribBytes` 0x0b, ...).
+  public let attribute: UInt8
+  /// The length an `AttribBytes`-style attribute carries.
+  public let accessLength: UInt8
+  public let isWrite: Bool
 }
 
 /// `Notify(object, value)` as firmware issued it.
@@ -108,6 +178,8 @@ public enum AMLLimits {
   /// Notifications held until they are taken; past this the namespace says
   /// only that some were lost.
   public static let notifications = 256
+  /// The resource descriptor of a field's `Connection`.
+  public static let connectionBytes = 4096
 }
 
 struct AMLField {
@@ -118,7 +190,19 @@ struct AMLField {
     /// `value` before each access.
     case bank(region: String, selector: String, value: UInt64)
   }
+  /// The resource descriptor a `Connection` gave the field.
+  enum Connection {
+    case descriptor([UInt8])
+    /// A named buffer, read when the field is accessed.
+    case named(String)
+  }
   var backing: Backing
+  var connection: Connection? = nil
+  /// The access attribute and length of `AccessAs`.
+  var attribute: UInt8 = 0
+  var accessLength: UInt8 = 0
+  /// The field's bit offset from its connection: a pin index.
+  var pin: UInt64 = 0
   var bit: UInt64
   var bits: Int
   var access: Int
