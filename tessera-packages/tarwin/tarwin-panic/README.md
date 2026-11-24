@@ -21,6 +21,7 @@ context and every `unsafe` states its invariant. Choices the spec leaves open ar
 | Kernel faults (§18.3, §30.1) | `faults/Sources/TarwinPanicFaults/` (package `faults/`) | A kernel fault as each architecture port's trap frame holds it: `cause` is the panic's cause (unexpected fault, tag-check corruption, trap site), `captureKernelFault` the faulting CPU's registers and backtrace |
 | Recovery rules (§30.3) | `Recovery.swift` | What a kernel booted from the recovery boot set may do and in what order: repair, reinstall, erase after credential confirmation, diagnostics export |
 | Recovery operations (§30.3) | `recovery/Sources/TarwinPanicRecovery/` (package `recovery/`) | Those rules joined to what they govern: `repairSlot` verifies a slot's boot set and reads its whole system image before making it bootable, `reinstallSlot` runs `tarwin-update`'s reinstallation under the session, `restoreSlot` fetches a slot's train and writes back what the slot has lost, `recoverSlots` recovers both slots in one operation (repair in place, restore from the slot's train when repair refuses), `eraseDevice` performs the erase, `exportDiagnostics` streams the permitted artifacts, and `RecoveryProgram` performs each of these when a host asks over a `RecoveryLink` |
+| Recovery link over a serial port (§30.3) | `recovery/Sources/TarwinPanicRecovery/SerialLink.swift`, `recovery/LiveRecoveryProbe/` | `SerialRecoveryLink`, a polled `RecoveryLink` over a PL011 or a 16550 (PN-056), and the probe that runs `RecoveryProgram` over it on emulated aarch64 and rv64 machines against `tarwin-recover` (PN-057). |
 | Recovery host (§30.3) | `recovery/Sources/TarwinRecoveryHost/`, `recovery/Sources/tarwin-recover/` | The other end of the `RecoveryLink`, for the machine a device in recovery is cabled to: `RecoveryHost` makes each request and serves the device's train reads and artifact frames, `TrainDirectories` and `ExportDirectory` are trains and exports as files, `tarwin-recover` is the command-line tool |
 
 ## Boundaries
@@ -324,28 +325,64 @@ to 67 microseconds a round trip on both; exports of 1, 16 and 128 MiB cost
 1.0006, 1.0003 and 1.0002 cable bytes per byte stored, at about 100 MiB/s
 with both ends hashing. It fails on the same conditions, and if the host
 reads more of a train than the train holds.
+Last it moves bytes through `SerialRecoveryLink` (PN-056) over both ports,
+against registers that always have the next byte and always have room. On
+2026-12-03: 1 and 16 MiB each way cost 2.0 register accesses per byte
+received on both ports and 2.0 (PL011) and 1.06 (16550, which fills its
+FIFO on one status read) per byte sent, at 120 to 190 MiB/s on the host;
+the wire, not the link, bounds a real line. It fails if the accesses per
+byte grow with the transfer.
+
+`recovery/LiveRecoveryProbe` (PN-057) runs the program where it is meant to
+run: `build.sh` compiles `RecoveryProgram` over the probe's machine as
+no-allocation Embedded Swift and links it for QEMU's `virt` machine
+(aarch64 over a PL011, rv64 over a 16550); `run.sh` loads two slots (B
+with a damaged file), a device block and a preserved panic record into the
+machine's RAM, and drives the program with `tarwin-recover` through the
+machine's serial port: `status`; `export`, whose panic record must equal
+the one loaded; `recover` with no train, which repairs A and must leave B
+refused; `recover --train-b`, which restores B; `erase` with a wrong
+credential and then the right one; `recover` with both trains, which
+reinstalls the erased device; `restart`, after which the machine must
+reset. After the restore, the refused erase and the reinstall it saves the
+machine's memory through the emulator's monitor, and
+`tarwin-recovery-bench probe-check` scrubs each saved slot against its
+train's root and checks that the keys, credential and user data are kept
+or gone. On 2026-12-03 both runs passed, the restore of slot B (12.4 MiB
+of train) taking 268 s on aarch64 and 630 s on rv64 on a loaded host: the
+emulated processor is busy throughout and the host tool waits on it, so the
+time is the emulator's and says nothing of a device's line.
 
 ## Not established here
 
-`TarwinPanicRecovery` has run only on the host: against real TRFS volumes
-on media in memory and `tarwin-update`'s real reinstallation and
+`TarwinPanicRecovery` has run on the host and, as Embedded Swift, on
+emulated aarch64 and rv64 machines (`recovery/LiveRecoveryProbe`, PN-057):
+against real TRFS volumes and `tarwin-update`'s real reinstallation and
 restoration, but with a model train source, a model key chain, model
 boot-set and slot-state stores, a model secure
-element and model diagnostic sources. No recovery boot set is
-built that runs `RecoveryProgram`, and nothing implements `RecoveryLink`
-on a device (a USB function or serial driver), nor `RecoveryMachine` or
-`EraseDevice`. `TarwinRecoveryHost` and `tarwin-recover` have talked only to
-the program on the same host, over socket pairs, a Unix socket and a
-pseudoterminal: the serial path (`openRecoveryDevice` putting a terminal in
+element and, on the host, model diagnostic sources. In the probe the slots
+are ranges of the machine's RAM, not a storage device, and the program was
+started bare, not by a boot loader from a recovery boot set: no recovery
+boot set is built. `RecoveryLink` is implemented for a serial port only
+(`SerialRecoveryLink`, PN-056), polled, on QEMU's PL011 and 16550, whose
+lines lose and damage nothing and have no speed: damage, overrun and a
+real baud rate have been met only by the host tests' models. There is no
+USB function. `RecoveryMachine` and `EraseDevice` exist only as the
+probe's and the tests' models. `TarwinRecoveryHost` and `tarwin-recover`
+have talked to the program on the same host (socket pairs, a Unix socket,
+a pseudoterminal) and to the probe through the emulator's serial port as a
+Unix socket: the serial path (`openRecoveryDevice` putting a terminal in
 raw mode at the speed asked) has carried exports and a restore through the
-host kernel's line discipline, but not over a serial port or to a device,
+host kernel's line discipline, but not over a physical serial port,
 and they have been built and run on Linux only. `BootDiagnosticSource` has
-read model memory only, through a `DiagnosticMemory` no kernel implements
+read model memory on the host and the probe's RAM, through a
+`DiagnosticMemory` no kernel implements
 yet. `recovery/check-embedded.sh` (PN-055) compiles the module, the modules
 it joins and `RecoveryProgram` composed over a device's parts as
 no-allocation Embedded Swift for the three targets and links the result;
 that composition (`recovery/EmbeddedComposition`) leaves every device
-part as an undefined symbol and has never run. The module is not run
+part as an undefined symbol and has never run; the probe is the
+composition that runs. The module is not run
 through the §8.1 kernel-profile checker (context discipline, an invariant on
 every `unsafe`).
 
@@ -399,5 +436,9 @@ hosted machine.
 `swift run -c release tarwin-recovery-bench` in `recovery/` for the recovery
 operations; `--filter RecoveryHostTests` there runs the host library and the
 `tarwin-recover` tool against the program, `--filter RecoverySerialTests`
-runs them over a pseudoterminal, and `recovery/check-embedded.sh` compiles
-and links the recovery program as a kernel would for the three targets.
+runs them over a pseudoterminal, `--filter SerialLinkTests` runs the serial
+link against models of both UARTs, `recovery/check-embedded.sh` compiles
+and links the recovery program as a kernel would for the three targets, and
+`recovery/LiveRecoveryProbe/run.sh [aarch64|rv64]` runs it on the emulated
+machines against `tarwin-recover` (`RECOVERY_PROBE_SCRATCH` names a build
+directory for the host tools other than the package's own).
