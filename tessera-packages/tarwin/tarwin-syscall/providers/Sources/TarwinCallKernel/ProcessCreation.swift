@@ -80,23 +80,13 @@ extension KernelTaskContext: ProcessCreationContext where M: ProcessLaunchMachin
   /// Nil when `name` is the registered `Launch` resource (Tarwin §9.4): the
   /// object's identity is the authority, so another resource, or any
   /// resource before the registry is bound, is `accessDenied`.
-  // Invariant: `tasks` is the pinned task space; the header is read while
-  // the grant holds its reference.
   @_semantics("tarwin.context.any")
   private func proveLaunch(_ name: UInt64) -> ProcessCreateOutcome? {
-    let machine = self.machine
-    let space = unsafe tasks.pointee.space
-    switch pin(name, kind: TarwinKind.resource, need: TarwinRights.inspect) {
+    switch proveResource(name, kind: .launch) {
     case .invalidHandle: return .invalidHandle
     case .wrongType: return .wrongType
     case .accessDenied: return .accessDenied
-    case .found(let grant):
-      var proven = false
-      if let resources = unsafe tasks.pointee.resources {
-        proven = unsafe resources.pointee.authorizes(grant.header.pointee, kind: .launch)
-      }
-      unsafe grant.drop { unsafe destroyObject(space, machine, $0) }
-      return proven ? nil : .accessDenied
+    case .proven: return nil
     }
   }
 

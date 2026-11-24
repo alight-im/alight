@@ -188,4 +188,7 @@ let syscallCallDefinitions: [SyscallCallDefinition] = [
   SyscallCallDefinition(symbol: "streamCreate", number: 66306),
   SyscallCallDefinition(symbol: "streamLost", number: 66307),
   SyscallCallDefinition(symbol: "streamNext", number: 66308),
+  SyscallCallDefinition(symbol: "clockLeap", number: 66560),
+  SyscallCallDefinition(symbol: "clockSlew", number: 66561),
+  SyscallCallDefinition(symbol: "clockStep", number: 66562),
 ]
