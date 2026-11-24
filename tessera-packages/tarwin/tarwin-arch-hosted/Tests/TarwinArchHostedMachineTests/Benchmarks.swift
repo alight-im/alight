@@ -2229,7 +2229,8 @@ final class HostedMachineBenchmarks: XCTestCase {
       XCTAssertEqual(misses, 0)
       // Every access was charged, to one node or another.
       let counts = try XCTUnwrap(machine.memoryAccessCounts(cpu: nodes - 1))
-      XCTAssertGreaterThan(counts.remote, counts.local)
+      XCTAssertGreaterThan(counts.local, 0)
+      XCTAssertGreaterThanOrEqual(counts.remote, counts.local)
       return (lookup, touch)
     }
     let small = try measure(nodes: 2, rangesPerNode: 1)
