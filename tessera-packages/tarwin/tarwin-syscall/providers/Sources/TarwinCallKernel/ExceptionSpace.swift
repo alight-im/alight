@@ -121,7 +121,7 @@ public struct KernelExceptionSpace: ~Copyable, @unchecked Sendable {
     for bucket in 0..<handlerIndex.count { handlerIndex.initialize(bucket, to: -1) }
   }
 
-  /// Lanes that have a handler.
+  /// Lanes that have a handler, and processes that have a crash reporter.
   public var laneCount: Int {
     @_semantics("tarwin.context.any") get { boundLanes.load(ordering: .acquiring) }
   }
@@ -217,6 +217,50 @@ public struct KernelExceptionSpace: ~Copyable, @unchecked Sendable {
   public func bind<M: CallMachine>(
     _ lane: ExceptionLane, to handler: UnsafePointer<ObjectHeader>, machine: M
   ) -> ExceptionBinding {
+    unsafe install(handler, machine: machine) { unsafe Self.key(lane) }
+  }
+
+  /// Make `channel` the crash reporter of `process` (LibTessera 20.2,
+  /// `Crash.setReporter`), in place of the one it had: the channel the
+  /// report of a fatal fault in the process is written to before the
+  /// process terminates. It is not a lane: it is offered nothing to decide
+  /// and no thread waits on it. The space keeps a reference to it until the
+  /// process has terminated; a terminated process is refused.
+  // Invariant: `process` and `channel` are objects the caller holds
+  // references to; the space takes its own to `channel` before the lock is
+  // released.
+  @_semantics("tarwin.context.any")
+  public func bindReporter<M: CallMachine>(
+    ofProcess process: UnsafePointer<ObjectHeader>, to channel: UnsafePointer<ObjectHeader>,
+    machine: M
+  ) -> ExceptionBinding {
+    unsafe install(channel, machine: machine) {
+      unsafe (
+        Self.reporterTag, process.pointee.koid,
+        process.pointee.kind == TarwinKind.process
+          && process.pointee.signals & TarwinSignal.terminated == 0
+      )
+    }
+  }
+
+  /// The crash reporter of the process, with a reference the caller
+  /// releases, or nil.
+  @_semantics("tarwin.context.any")
+  func reporter(ofProcess koid: UInt64) -> UnsafePointer<ObjectHeader>? {
+    unsafe handler(tag: Self.reporterTag, subject: koid)
+  }
+
+  /// The record tag of a process's crash reporter; 1 to 4 are the lanes.
+  private static var reporterTag: UInt8 { 5 }
+
+  // Invariant: `handler` is an object the caller holds a reference to; the
+  // space takes its own before the lock is released. `key` reads headers the
+  // caller keeps.
+  @_semantics("tarwin.context.any")
+  private func install<M: CallMachine>(
+    _ handler: UnsafePointer<ObjectHeader>, machine: M,
+    key: () -> (tag: UInt8, subject: UInt64, live: Bool)
+  ) -> ExceptionBinding {
     // An exception channel is a channel (§11.4 rule 1); a lane that could
     // hold a thread, a process or a job would also make the end of one
     // subject the end of another without bound.
@@ -226,7 +270,7 @@ public struct KernelExceptionSpace: ~Copyable, @unchecked Sendable {
     var result = ExceptionBinding.bound
     lock.lock()
     // Read under the lock: `forget` runs after `TERMINATED` is published.
-    let (tag, subject, live) = unsafe Self.key(lane)
+    let (tag, subject, live) = key()
     if !live {
       result = .badState
     } else {
@@ -273,6 +317,8 @@ public struct KernelExceptionSpace: ~Copyable, @unchecked Sendable {
   func forget<M: CallMachine>(_ destination: ExceptionDestination, machine: M) {
     let (tag, subject) = Self.key(destination)
     _ = forget(tag, subject, machine: machine)
+    // A process's crash reporter ends with the process.
+    if case .process = destination { _ = forget(Self.reporterTag, subject, machine: machine) }
   }
 
   // Invariant: The handler's reference is the space's own, dropped once.
@@ -311,8 +357,14 @@ public struct KernelExceptionSpace: ~Copyable, @unchecked Sendable {
   // and the lock keeps it bound while the caller's reference is taken.
   @_semantics("tarwin.context.any")
   func handler(for destination: ExceptionDestination) -> UnsafePointer<ObjectHeader>? {
-    guard boundLanes.load(ordering: .acquiring) != 0 else { return unsafe nil }
     let (tag, subject) = Self.key(destination)
+    return unsafe handler(tag: tag, subject: subject)
+  }
+
+  // Invariant: As `handler(for:)`.
+  @_semantics("tarwin.context.any")
+  private func handler(tag: UInt8, subject: UInt64) -> UnsafePointer<ObjectHeader>? {
+    guard boundLanes.load(ordering: .acquiring) != 0 else { return unsafe nil }
     lock.lock()
     defer { lock.unlock() }
     let slot = findLane(tag, subject)

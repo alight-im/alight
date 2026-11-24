@@ -83,6 +83,13 @@ final class Host: @unchecked Sendable {
   /// Every crash the crash handler recorded.
   private var threadObjects: [UInt64: UnsafePointer<ObjectHeader>] = [:]
   private(set) var crashes: [(thread: UInt64, address: UInt64, code: UInt16?)] = []
+  /// Every crash report written to a process's reporter, in order, with how
+  /// many crashes the crash handler had recorded by then.
+  private(set) var reports: [(reporter: UInt64, thread: UInt64, address: UInt64, recorded: Int)] = []
+  /// What the signed note of every process answers for `tessera.debug.crash`.
+  var crashReportsEntitled = true
+  /// False when a reporter's channel cannot take a report.
+  var reporterAccepts = true
   /// The handler's side of an offer: false refuses the message. Runs on the
   /// faulting thread, with no host lock held, so it may answer at once.
   var onOffer: ((_ lane: ExceptionDestination, _ exchange: UInt64, _ handler: UInt64) -> Bool)?
@@ -225,6 +232,7 @@ final class Host: @unchecked Sendable {
     condition.lock()
     offers.removeAll()
     crashes.removeAll()
+    reports.removeAll()
     condition.unlock()
   }
 
@@ -236,6 +244,12 @@ final class Host: @unchecked Sendable {
     condition.lock()
     defer { condition.unlock() }
     return (offers, crashes)
+  }
+
+  func crashReports() -> [(reporter: UInt64, thread: UInt64, address: UInt64, recorded: Int)] {
+    condition.lock()
+    defer { condition.unlock() }
+    return reports
   }
 
   func machine(_ thread: Int) -> Machine {
@@ -654,6 +668,25 @@ extension Host.Machine: ExceptionMachine {
   func recordCrash(_ message: borrowing ExceptionMessage) {
     let entry = (message.threadKoid, message.faultingAddress, message.tirRuntimeCode)
     host.record { $0.crashes.append(entry) }
+  }
+  func sendCrashReport(
+    _ message: borrowing ExceptionMessage, to reporter: UnsafePointer<ObjectHeader>
+  ) -> Bool {
+    let entry = (reporter.pointee.koid, message.threadKoid, message.faultingAddress)
+    var accepted = true
+    host.record {
+      $0.reports.append((entry.0, entry.1, entry.2, $0.crashes.count))
+      accepted = $0.reporterAccepts
+    }
+    return accepted
+  }
+}
+
+extension Host.Machine: CrashReporterMachine {
+  func permitsCrashReporter(of process: UnsafeMutablePointer<ProcessCallState>) -> Bool {
+    var entitled = false
+    host.record { entitled = $0.crashReportsEntitled }
+    return entitled
   }
 }
 

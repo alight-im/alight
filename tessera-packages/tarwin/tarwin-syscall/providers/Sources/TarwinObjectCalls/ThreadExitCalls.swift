@@ -42,6 +42,11 @@ public enum CrashReporterLookup: Equatable {
   case invalidHandle
   case wrongType
   case accessDenied
+  /// The process is terminating, or the kernel delivers no exceptions:
+  /// there is nothing left to report.
+  case badState
+  /// The kernel has no record left to hold the registration.
+  case outOfMemory
 }
 
 public protocol CrashReporterContext {
@@ -73,6 +78,8 @@ public struct CrashReporterCalls<C: CrashReporterContext>: CallProvider {
     case .notEntitled: return Self.error(5)
     case .invalidHandle: return Self.error(2)
     case .wrongType: return Self.error(3)
+    case .badState: return Self.error(23)
+    case .outOfMemory: return Self.error(30)
     }
   }
 }

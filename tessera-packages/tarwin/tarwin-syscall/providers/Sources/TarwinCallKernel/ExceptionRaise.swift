@@ -19,6 +19,18 @@ public protocol ExceptionMachine: CallMachine {
   /// (Tarwin §11.4 rule 3, §28.4). Called once per unhandled exception, by
   /// the faulting thread, before its process is told to terminate.
   func recordCrash(_ message: borrowing ExceptionMessage)
+
+  /// Nothing handled `message` and its process registered `reporter` with
+  /// `Crash.setReporter` (LibTessera 20.2): write the process's crash report
+  /// into that channel. Called once per unhandled exception, by the faulting
+  /// thread with no lock held, before `recordCrash` and before the process
+  /// is told to terminate; it must not sleep for the channel's reader. False
+  /// when the channel cannot take it (its peer is closed, its queue is
+  /// full); the crash is recorded and the process ends either way. The
+  /// reporter is kept by the caller's reference for the call.
+  func sendCrashReport(
+    _ message: borrowing ExceptionMessage, to reporter: UnsafePointer<ObjectHeader>
+  ) -> Bool
 }
 
 extension KernelTaskContext where M: ExceptionMachine {
@@ -29,7 +41,8 @@ extension KernelTaskContext where M: ExceptionMachine {
   /// answer that resumes or terminates the thread ends the route; a lane
   /// with no handler, a handler that cannot take the message, one that
   /// answers "unhandled" and one that goes away pass it on. At the end of
-  /// the route the crash is recorded and the process terminates.
+  /// the route the process's crash reporter, when it registered one, is
+  /// written its report, the crash is recorded and the process terminates.
   ///
   /// The thread stays admitted to its process throughout. When it is told to
   /// stop while it waits (`Thread.kill`, its process exiting, its job
@@ -81,6 +94,16 @@ extension KernelTaskContext where M: ExceptionMachine {
         case .stopping: return .threadTerminated(lane)
         case .unhandled, .pending, .idle: continue
         }
+      }
+    }
+    // The process's own reporter first: the system writes the report, the
+    // crashing process runs nothing more (LibTessera 20.2).
+    if let exceptions = unsafe tasks.pointee.exceptions,
+      let reporter = unsafe exceptions.pointee.reporter(ofProcess: process.pointee.koid)
+    {
+      _ = unsafe machine.sendCrashReport(message, to: reporter)
+      if unsafe reporter.pointee.release() == .destroy {
+        unsafe destroyObject(exceptions.pointee.space, machine, reporter)
       }
     }
     machine.recordCrash(message)
