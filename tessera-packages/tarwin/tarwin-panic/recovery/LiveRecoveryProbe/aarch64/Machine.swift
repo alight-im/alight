@@ -5,6 +5,10 @@ import TarwinPanicRecovery
 
 var machineRAMBase: UInt { 0x4000_0000 }
 
+/// The RAM the composition may read as physical memory.
+var machineMemoryBase: UInt { machineRAMBase }
+var machineMemoryBytes: UInt { 0x3000_0000 }
+
 @_extern(c, "probe_read32")
 func probeRead32(_ address: UInt) -> UInt32
 @_extern(c, "probe_write32")
