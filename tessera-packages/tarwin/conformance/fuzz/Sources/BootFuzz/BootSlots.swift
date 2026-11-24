@@ -48,7 +48,7 @@ extension BootFuzz {
     let intact = presented.count == 16 && Array(presented[0..<5]) == [0x54, 0x53, 0x4c, 0x54, 1]
       && little(presented, 12, 4) == UInt64(checksum(presented[..<12]))
     let fieldsValid = intact && presented[5] <= 1 && presented[6] <= 3 && presented[8] <= 3
-      && presented[7] <= 1 && presented[9] <= 1 && presented[10] <= 1 && presented[11] == 0
+      && presented[7] <= 1 && presented[9] <= 1 && presented[10] <= 1 && presented[11] <= 1
     let decoded = presented.withUnsafeBytes { decodeProtectedSlotConfiguration($0) }
     var configuration: ProtectedSlotConfiguration
     if let decoded {
@@ -61,7 +61,8 @@ extension BootFuzz {
           decoded.active == presented[5] && decoded.a.tries == presented[6]
             && decoded.a.confirmed == (presented[7] == 1) && decoded.b.tries == presented[8]
             && decoded.b.confirmed == (presented[9] == 1)
-            && decoded.recoveryRequested == (presented[10] == 1), "slot-fields-differ")
+            && decoded.recoveryRequested == (presented[10] == 1)
+            && decoded.developerMode == (presented[11] == 1), "slot-fields-differ")
       }
       var again = [UInt8](repeating: 0xa5, count: 16)
       let wrote = again.withUnsafeMutableBytes { encodeProtectedSlotConfiguration(decoded, into: $0) }
