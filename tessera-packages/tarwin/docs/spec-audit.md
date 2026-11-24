@@ -7757,6 +7757,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`EndpointRegistration.swift`, `postCompletion`). The change of
     5905 (IP-076) carries `Channel.write` and `Channel.read` through
     the ring in the linked kernel and no endpoint operation.
+    (Narrowed by NET-060: `EndpointRingCalls` in
+    `tarwin-net/Sources/TarwinNet/EndpointRing.swift` conforms to it
+    for the eight asynchronous endpoint operations, with
+    `tests/TarwinNetTests/EndpointRing.swift` driving transfers,
+    refusals, cancellation and port close through a real
+    `CompletionPort`. What stands: no kernel composition supplies
+    `EndpointRingContext`, hands the backend to its ring work or gives
+    it the port's parked work of kind 7, and `TarwinNet` is not in the
+    kernel profile.)
   - §21.2 "Sends of large buffers pin pages and transmit without
     copying". **Gap that stands, narrower:** the mechanism is there
     (NET-013, NET-029) and runs in tests. In the one composition, the
@@ -11387,6 +11396,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   its stream and datagram transfers as a known issue for that reason.
   Endpoint creation, bind, listen, connect, accept and options are not
   affected.
+  (Closed by NET-059: `TarwinNet` reads 16 bytes an entry,
+  `bufferEntryBytes` and `decodeBufferVector` in
+  `tarwin-net/Sources/TarwinNet/EndpointCalls.swift`, and
+  `NetworkKernelTests` runs its transfers with no issue recorded. The
+  known-issue wrapper in that test file is the library's to remove.)
 - The entry the change of 3077 wrote above (plain ports in the target
   probe, user memory through `TarwinUserCopy`) was read against
   `libtessera/Tests/TargetProbe/Kernel.swift` at 3525 (`PortCalls`,
@@ -11515,7 +11529,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `:728`, `:830`), the provider still checks 16
     (`EndpointIoCalls.swift:104`, `:168`, `:176`), and
     `NetworkKernelTests.swift:191` still marks the transfers a known
-    issue.
+    issue. (The stride is closed by NET-059: both readers take 16
+    bytes an entry.)
   - Device streams: unchanged. `StreamContext` has no conformer outside
     tests, and no source names the object kind `stream`
     (`tarwin-object/Sources/TarwinObject/ObjectKind.swift:18`) or
