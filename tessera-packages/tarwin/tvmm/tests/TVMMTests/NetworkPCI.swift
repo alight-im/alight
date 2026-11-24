@@ -8,12 +8,12 @@ import Testing
   import Darwin
 #endif
 
-private final class NetPort: QueueTestRAM, NetHost {
-  let ram = GuestAperture(base: 0, length: 16_384)
+final class NetPort: QueueTestRAM, NetHost {
+  let ram = GuestAperture(base: 0, length: 65_536)
 
   override init() {
     super.init()
-    bytes = Array(repeating: 0, count: 16_384)
+    bytes = Array(repeating: 0, count: 65_536)
   }
 
   var pinned = false
@@ -60,9 +60,12 @@ private final class NetPort: QueueTestRAM, NetHost {
     packets.append(packet)
     return .completed
   }
+  /// Frames the link has for the guest, in order; `receiveAnswer` when
+  /// there are none.
+  var incoming: [[UInt8]] = []
   func receiveFrame(maximumBytes: Int) -> NetFrameAnswer {
-    #expect(pinned)
     receiveCalls += 1
+    if !incoming.isEmpty { return .frame(incoming.removeFirst()) }
     return receiveAnswer
   }
   func schedule(queue: Int, waiting: Bool) { self.waiting.append((queue, waiting)) }
@@ -70,7 +73,7 @@ private final class NetPort: QueueTestRAM, NetHost {
   func setINTx(asserted: Bool) { line = asserted }
 }
 
-private func netProfile(
+func netProfile(
   pairs: Int = 1, checksum: Bool = true, tso4: Bool = true, tso6: Bool = true
 ) -> VirtioNetProfile {
   VirtioNetProfile(
@@ -110,14 +113,14 @@ private func netHeader(
   host.transmitAnswer = .wait
   #expect(
     VirtioNet.transfer(
-      segments: chain, queue: 1, host: host, profile: netProfile(), acceptedFeatures: 1)
+      segments: chain, host: host, profile: netProfile(), acceptedFeatures: 1)
       == .waitForHost)
   #expect(host.transmitCalls == 1 && host.packets.isEmpty)
 
   host.transmitAnswer = .completed
   #expect(
     VirtioNet.transfer(
-      segments: chain, queue: 1, host: host, profile: netProfile(), acceptedFeatures: 1)
+      segments: chain, host: host, profile: netProfile(), acceptedFeatures: 1)
       == .complete(0))
   try #require(host.packets.count == 1)
   let packet = host.packets[0]
@@ -128,7 +131,7 @@ private func netHeader(
   // NEEDS_CSUM is driver-visible only after the checksum feature negotiation.
   #expect(
     VirtioNet.transfer(
-      segments: chain, queue: 1, host: host, profile: netProfile(), acceptedFeatures: 0)
+      segments: chain, host: host, profile: netProfile(), acceptedFeatures: 0)
       == .invalid)
 }
 
@@ -142,11 +145,11 @@ private func netHeader(
 
   #expect(
     VirtioNet.transfer(
-      segments: chain, queue: 1, host: host, profile: netProfile(), acceptedFeatures: 1)
+      segments: chain, host: host, profile: netProfile(), acceptedFeatures: 1)
       == .invalid)
   #expect(
     VirtioNet.transfer(
-      segments: chain, queue: 1, host: host, profile: netProfile(),
+      segments: chain, host: host, profile: netProfile(),
       acceptedFeatures: (1 << 0) | (1 << 11)) == .complete(0))
   try #require(host.packets.count == 1)
   let packet = host.packets[0]
@@ -160,35 +163,8 @@ private func netHeader(
   writeNetBytes(host, 1024, ecn)
   #expect(
     VirtioNet.transfer(
-      segments: chain, queue: 1, host: host, profile: netProfile(),
+      segments: chain, host: host, profile: netProfile(),
       acceptedFeatures: (1 << 0) | (1 << 11)) == .invalid)
-}
-
-@Test func virtioNetReceivePublishesOneHeaderAndFrameAcrossAtomicWait() {
-  let host = NetPort()
-  let frame = Array(repeating: UInt8(0xa5), count: 60)
-  host.receiveAnswer = .frame(frame)
-  for index in 0..<100 { host.bytes[2048 + index] = 0xff }
-  let chain = [Segment(address: 2048, length: 100, writable: true)]
-  #expect(
-    VirtioNet.transfer(
-      segments: chain, queue: 0, host: host, profile: netProfile(), acceptedFeatures: 0)
-      == .complete(72))
-  #expect(host.bytes[2048] == 0 && host.bytes[2058] == 1 && host.bytes[2059] == 0)
-  #expect(host.bytes[2060] == 0xa5 && host.bytes[2119] == 0xa5)
-  #expect(host.receiveCalls == 1)
-
-  host.receiveAnswer = .wait
-  for index in 0..<100 { host.bytes[2048 + index] = 0xff }
-  #expect(
-    VirtioNet.transfer(
-      segments: chain, queue: 0, host: host, profile: netProfile(), acceptedFeatures: 0)
-      == .waitForHost)
-  #expect(host.bytes[2048] == 0xff && host.bytes[2119] == 0xff)
-  #expect(
-    VirtioNet.transfer(
-      segments: [Segment(address: 2048, length: 20, writable: true)], queue: 0,
-      host: host, profile: netProfile(), acceptedFeatures: 0) == .invalid)
 }
 
 @Test func virtioNetPublishesMacStatusMtuAndMultiqueueConfiguration() throws {
@@ -264,8 +240,8 @@ private func netHeader(
   #expect(host.waiting.count == 1 && host.waiting[0].0 == 0 && host.waiting[0].1)
   #expect(host.load16Acquire(130) == 0)
 
-  host.receiveAnswer = .frame(Array(repeating: 0x66, count: 60))
-  #expect(device.resume(queue: 0))
+  host.incoming = [Array(repeating: 0x66, count: 60)]
+  device.linkReady()
   #expect(host.load16Acquire(130) == 1 && vword(host.bytes, 136, 4) == 72)
   #expect(host.bytes[1024 + 10] == 1 && host.bytes[1024 + 12] == 0x66)
   #expect(host.bytes[1024 + 71] == 0x66)
@@ -302,7 +278,7 @@ private func networkScaleBatchesAreConstant(_ times: [UInt64], floor: UInt64) ->
   var start = netTimerNanoseconds()
   for iteration in 0..<6_000 {
     if VirtioNet.transfer(
-      segments: chain, queue: 1, host: host, profile: netProfile(), acceptedFeatures: 0)
+      segments: chain, host: host, profile: netProfile(), acceptedFeatures: 0)
       == .complete(0)
     { completed += 1 }
     if (iteration + 1) % 500 == 0 {

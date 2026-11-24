@@ -314,7 +314,7 @@ final class NatLink: DeviceHost, NetHost {
     sockets.engine = engine
     // A frame for a guest that has posted buffers and is not looking.
     engine.onDeliverable = { [unowned self] in
-      self.lane.later { [weak self] in _ = self?.device?.resume(queue: 0) }
+      self.lane.later { [weak self] in self?.device?.linkReady() }
     }
     guard sockets.start() else { return nil }
   }

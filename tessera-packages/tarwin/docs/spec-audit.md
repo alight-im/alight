@@ -6085,10 +6085,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and is refused where nothing listens
   (`linuxGuestReachesTheHostThroughTheNat`), and keeps the device across
   a snapshot (`linuxGuestKeepsItsNetworkDeviceAcrossASnapshot`); the
-  engine's rules are in `tests/TVMMTests/Nat.swift`. **Gaps that
-  stand:** "multi-queue" is not reachable by a Linux guest (the model
-  has no control queue, so the machine gives one pair); no offload
-  toward the guest (no `GUEST_CSUM`/`GUEST_TSO`, no mergeable buffers),
+  engine's rules are in `tests/TVMMTests/Nat.swift`. "Multi-queue"
+  (VM-049): the device has a control queue, the machine offers a pair
+  for each vCPU, and a Linux guest with four processors takes four,
+  fetches on all at once with each pair's receive queue carrying its
+  processor's answers, and changes its receive mode and station address
+  (`linuxGuestUsesAQueuePairForEachProcessor`; the device's rules are in
+  `tests/TVMMTests/NetworkControl.swift`). **Gaps that stand:** no
+  receive-side scaling beyond automatic steering (no `RSS`/hash
+  report); no VLAN filter or announce commands; no offload toward the
+  guest (no `GUEST_CSUM`/`GUEST_TSO`, no mergeable buffers),
   so the guest receives one MTU-sized frame per buffer; no IPv6 on the
   NAT; "bridged with the Hypervisor resource" has no attachment
   (`--net tap` is refused on the KVM backend) and `NetPolicy`
