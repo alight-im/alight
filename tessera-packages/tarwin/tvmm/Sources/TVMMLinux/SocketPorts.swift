@@ -14,6 +14,12 @@ import TVMM
 //   listens on: a client connects, writes `CONNECT <port>\n`, and reads
 //   `OK <host port>\n` once the guest has accepted; from then on the socket
 //   is the connection. A guest that refuses closes it with nothing written.
+//
+//   Connections of messages (seqpacket, VM-056) are Unix seqpacket sockets
+//   at the same places: a guest's seqpacket socket reaches `<directory>/P`
+//   only where a seqpacket socket listens, and the host reaches a guest's
+//   seqpacket port through `<directory>/guest-messages`, where the request
+//   and the answer are each one message.
 
 // accept4(2), which Glibc's module does not declare.
 @_silgen_name("accept4")
@@ -41,16 +47,19 @@ final class SocketPorts: TvmmVsockStreams, @unchecked Sendable {
   private let wake: Int32
   private let listener: Int32
   private let listenerPath: String
+  private let messageListener: Int32
+  private let messageListenerPath: String
   private var descriptors: [UInt64: Int32] = [:]
   /// Clients of the listener that have not said which port they want.
-  private var clients: [UInt64: (descriptor: Int32, line: [UInt8])] = [:]
-  private var nextNumber: UInt64 = 3
+  private var clients: [UInt64: (descriptor: Int32, line: [UInt8], messages: Bool)] = [:]
+  private var nextNumber: UInt64 = 4
   private var waiter: HostThread?
   private var stopping = false
   weak var engine: TvmmVsockSwitch?
 
   private static let wakeNumber: UInt64 = 1
   private static let listenerNumber: UInt64 = 2
+  private static let messageListenerNumber: UInt64 = 3
   /// `CONNECT ` and a port of at most ten digits, with its newline.
   private static let lineLimit = 19
   /// Clients that may be between connecting and naming their port.
@@ -62,23 +71,35 @@ final class SocketPorts: TvmmVsockStreams, @unchecked Sendable {
     listenerPath = directory + "/guest"
     poller = pollerCreate(closeOnExec)
     wake = eventDescriptor(0, closeOnExec | nonblocking)
+    messageListenerPath = directory + "/guest-messages"
     listener = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue) | closeOnExec | nonblocking, 0)
-    var bound = false
-    if poller >= 0, wake >= 0, listener >= 0, var name = Self.address(listenerPath) {
-      // A socket left by a machine that ended without cleaning up.
-      unlink(listenerPath)
-      bound = withUnsafePointer(to: &name) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-          bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
+    messageListener = socket(
+      AF_UNIX, Int32(SOCK_SEQPACKET.rawValue) | closeOnExec | nonblocking, 0)
+    var bound: [String] = []
+    if poller >= 0, wake >= 0, listener >= 0, messageListener >= 0 {
+      for (descriptor, path) in [(listener, listenerPath), (messageListener, messageListenerPath)] {
+        guard var name = Self.address(path) else { break }
+        // A socket left by a machine that ended without cleaning up.
+        unlink(path)
+        let done = withUnsafePointer(to: &name) {
+          $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
+          }
         }
+        guard done else { break }
+        bound.append(path)
       }
     }
-    guard bound, listen(listener, 16) == 0,
+    guard bound.count == 2, listen(listener, 16) == 0, listen(messageListener, 16) == 0,
       control(poller, controlAdd, wake, bits: readyIn, name: Self.wakeNumber),
-      control(poller, controlAdd, listener, bits: readyIn, name: Self.listenerNumber)
+      control(poller, controlAdd, listener, bits: readyIn, name: Self.listenerNumber),
+      control(
+        poller, controlAdd, messageListener, bits: readyIn, name: Self.messageListenerNumber)
     else {
-      if bound { unlink(listenerPath) }
-      for descriptor in [poller, wake, listener] where descriptor >= 0 { Glibc.close(descriptor) }
+      for path in bound { unlink(path) }
+      for descriptor in [poller, wake, listener, messageListener] where descriptor >= 0 {
+        Glibc.close(descriptor)
+      }
       return nil
     }
   }
@@ -87,7 +108,9 @@ final class SocketPorts: TvmmVsockStreams, @unchecked Sendable {
     for descriptor in descriptors.values { Glibc.close(descriptor) }
     for client in clients.values { Glibc.close(client.descriptor) }
     unlink(listenerPath)
+    unlink(messageListenerPath)
     Glibc.close(listener)
+    Glibc.close(messageListener)
     Glibc.close(poller)
     Glibc.close(wake)
   }
@@ -125,7 +148,9 @@ final class SocketPorts: TvmmVsockStreams, @unchecked Sendable {
               var value: UInt64 = 0
               _ = read(wake, &value, 8)
             case Self.listenerNumber:
-              accept()
+              accept(listener, messages: false)
+            case Self.messageListenerNumber:
+              accept(messageListener, messages: true)
             default:
               if clients[number] != nil {
                 hear(number, engine: engine)
@@ -164,7 +189,7 @@ final class SocketPorts: TvmmVsockStreams, @unchecked Sendable {
   }
 
   /// Take the clients waiting at the listener.
-  private func accept() {
+  private func accept(_ listener: Int32, messages: Bool) {
     while true {
       let descriptor = accept4(listener, nil, nil, closeOnExec | nonblocking)
       guard descriptor >= 0 else { return }
@@ -177,7 +202,7 @@ final class SocketPorts: TvmmVsockStreams, @unchecked Sendable {
         Glibc.close(descriptor)
         continue
       }
-      clients[number] = (descriptor, [])
+      clients[number] = (descriptor, [], messages)
     }
   }
 
@@ -188,6 +213,18 @@ final class SocketPorts: TvmmVsockStreams, @unchecked Sendable {
     guard var client = clients[number] else { return }
     var port: UInt32?
     var refused = false
+    if client.messages {
+      // The request is one message, with or without the line's end.
+      var line = [UInt8](repeating: 0, count: Self.lineLimit + 1)
+      let count = recv(client.descriptor, &line, line.count, Int32(MSG_DONTWAIT | MSG_TRUNC))
+      if count < 0, errno == EINTR || errno == EAGAIN { return }
+      if count > 0, count <= line.count {
+        line.removeLast(line.count - count)
+        if line.last == UInt8(ascii: "\n") { line.removeLast() }
+        port = Self.port(inRequest: line)
+      }
+      refused = port == nil
+    }
     while port == nil, !refused {
       var byte: UInt8 = 0
       let count = recv(client.descriptor, &byte, 1, Int32(MSG_DONTWAIT))
@@ -219,7 +256,7 @@ final class SocketPorts: TvmmVsockStreams, @unchecked Sendable {
     // The switch says what the stream is watched for from here on.
     _ = control(poller, controlModify, client.descriptor, bits: 0, name: number)
     descriptors[number] = client.descriptor
-    if !engine.open(guestPort: port, stream: number) { close(number) }
+    if !engine.open(guestPort: port, stream: number, messages: client.messages) { close(number) }
   }
 
   /// The port a client's line asks for: `CONNECT ` and a decimal number
@@ -238,9 +275,11 @@ final class SocketPorts: TvmmVsockStreams, @unchecked Sendable {
 
   // MARK: TvmmVsockStreams
 
-  func connect(port: UInt32) -> UInt64? {
+  func connect(port: UInt32, messages: Bool) -> UInt64? {
     guard var name = Self.address("\(directory)/\(port)") else { return nil }
-    let descriptor = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue) | closeOnExec | nonblocking, 0)
+    // A listener of the other kind refuses the socket.
+    let kind = messages ? SOCK_SEQPACKET : SOCK_STREAM
+    let descriptor = socket(AF_UNIX, Int32(kind.rawValue) | closeOnExec | nonblocking, 0)
     guard descriptor >= 0 else { return nil }
     // A Unix socket connects at once or not at all: a listener whose
     // queue is full refuses the guest as one that is not there does.
@@ -283,6 +322,38 @@ final class SocketPorts: TvmmVsockStreams, @unchecked Sendable {
         count = recv(descriptor, buffer.baseAddress, maximum, Int32(MSG_DONTWAIT))
         initialized = max(count, 0)
       }
+      if count > 0 { return .data(bytes) }
+      if count == 0 { return .end }
+      if errno == EAGAIN { return .none }
+      if errno != EINTR { return .failed }
+    }
+  }
+
+  func sendMessage(_ stream: UInt64, _ bytes: ArraySlice<UInt8>) -> Bool? {
+    guard let descriptor = descriptors[stream] else { return nil }
+    while true {
+      // A message is taken whole or not at all.
+      let count = bytes.withUnsafeBytes {
+        Glibc.send(
+          descriptor, $0.baseAddress, $0.count, Int32(MSG_NOSIGNAL | MSG_DONTWAIT | MSG_EOR))
+      }
+      if count >= 0 { return count == bytes.count ? true : nil }
+      if errno == EAGAIN { return false }
+      if errno != EINTR { return nil }
+    }
+  }
+
+  func receiveMessage(_ stream: UInt64, maximum: Int) -> TvmmVsockReceive {
+    guard let descriptor = descriptors[stream], maximum > 0 else { return .failed }
+    while true {
+      // With the flag the count is the message's whole length, so one
+      // that did not fit is seen.
+      var count = 0
+      let bytes = [UInt8](unsafeUninitializedCapacity: maximum) { buffer, initialized in
+        count = recv(descriptor, buffer.baseAddress, maximum, Int32(MSG_DONTWAIT | MSG_TRUNC))
+        initialized = min(max(count, 0), maximum)
+      }
+      if count > maximum { return .failed }
       if count > 0 { return .data(bytes) }
       if count == 0 { return .end }
       if errno == EAGAIN { return .none }

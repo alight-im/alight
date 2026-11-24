@@ -105,6 +105,10 @@ public let usage = """
   <dir>/guest and writing "CONNECT P" and a newline: it reads "OK" with
   the host port and a newline once the guest accepted, and the socket
   is the connection from then on; a refused one is closed.
+  Sockets of messages (seqpacket) are joined the same way to Unix
+  seqpacket sockets: the guest's reach <dir>/P where one listens, and
+  a host program reaches the guest's through <dir>/guest-messages,
+  where "CONNECT P" and the answer are one message each.
 
   --dir holds the guest's inputs: user-data and authorized_keys seed
   cloud-init (a cidata-labelled FAT image is generated as seed.img),

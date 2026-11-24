@@ -11,6 +11,15 @@
 //                               connection's end: prints "connected", then
 //                               the error number the wait ended with (0: an
 //                               orderly end)
+//   vsock messages <port> <n>   connect a socket of messages (seqpacket) to
+//                               the host's port, send n messages of
+//                               different lengths, and after each read the
+//                               one that comes back: prints
+//                               "<sent>:<came back as sent>:<others>"
+//   vsock serve-messages <port> listen with a socket of messages, print
+//                               "listening", and send the one connection
+//                               that comes each message it sends, to its
+//                               end: prints how many
 // A connection that cannot be made prints "refused:<error number>".
 #include <errno.h>
 #include <stdio.h>
@@ -30,15 +39,17 @@ struct address {
 
 static unsigned char pattern(size_t at) { return (unsigned char)(at * 131 + (at >> 9)); }
 
-static int dial(const char *port) {
+static int dial_as(const char *port, int kind) {
   struct address to = {AF_VSOCK, 0, (unsigned)strtoul(port, 0, 10), 2, {0}};
-  int fd = socket(AF_VSOCK, SOCK_STREAM, 0);
+  int fd = socket(AF_VSOCK, kind, 0);
   if (fd < 0 || connect(fd, (struct sockaddr *)&to, sizeof to) != 0) {
     printf("refused:%d\n", errno);
     exit(1);
   }
   return fd;
 }
+
+static int dial(const char *port) { return dial_as(port, SOCK_STREAM); }
 
 static int all(int fd, const unsigned char *bytes, size_t count) {
   while (count > 0) {
@@ -93,6 +104,45 @@ int main(int argc, char **argv) {
     }
     all(peer, whole, held);
     close(peer);
+    return 0;
+  }
+  if (argc == 4 && strcmp(argv[1], "messages") == 0) {
+    static unsigned char message[131072], back[131072];
+    size_t total = strtoul(argv[3], 0, 10), sent = 0, same = 0, other = 0;
+    int fd = dial_as(argv[2], SOCK_SEQPACKET);
+    for (size_t i = 0; i < total; i++) {
+      size_t length = (i * 7919) % 100000 + 1;
+      for (size_t at = 0; at < length; at++) message[at] = pattern(at + i);
+      ssize_t done;
+      do done = send(fd, message, length, MSG_NOSIGNAL); while (done < 0 && errno == EINTR);
+      if (done != (ssize_t)length) break;
+      sent++;
+      do done = recv(fd, back, sizeof back, MSG_TRUNC); while (done < 0 && errno == EINTR);
+      if (done <= 0) break;
+      if ((size_t)done == length && memcmp(message, back, length) == 0) same++; else other++;
+    }
+    close(fd);
+    printf("%zu:%zu:%zu\n", sent, same, other);
+    return 0;
+  }
+  if (argc == 3 && strcmp(argv[1], "serve-messages") == 0) {
+    static unsigned char message[262144];
+    struct address at = {AF_VSOCK, 0, (unsigned)strtoul(argv[2], 0, 10), 0xffffffffu, {0}};
+    int fd = socket(AF_VSOCK, SOCK_SEQPACKET, 0);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&at, sizeof at) != 0 || listen(fd, 1) != 0) return 1;
+    printf("listening\n");
+    int peer = accept(fd, 0, 0);
+    if (peer < 0) return 1;
+    size_t count = 0;
+    for (;;) {
+      ssize_t length = recv(peer, message, sizeof message, 0);
+      if (length < 0 && errno == EINTR) continue;
+      if (length <= 0) break;
+      if (send(peer, message, (size_t)length, MSG_NOSIGNAL) != length) break;
+      count++;
+    }
+    close(peer);
+    printf("%zu\n", count);
     return 0;
   }
   if (argc == 3 && strcmp(argv[1], "hold") == 0) {

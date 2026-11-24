@@ -12,6 +12,9 @@ private final class Streams: TvmmVsockStreams {
     var ended = false
     var failed = false
     var fromGuest: [UInt8] = []
+    /// Of a stream of messages; `capacity` then counts messages.
+    var messagesToGuest: [[UInt8]] = []
+    var messagesFromGuest: [[UInt8]] = []
     /// How many bytes the stream takes before it stops taking any.
     var capacity = Int.max
     var finished = false
@@ -20,6 +23,8 @@ private final class Streams: TvmmVsockStreams {
     var watch: (Bool, Bool) = (false, false)
   }
   var listeners: Set<UInt32> = []
+  /// The listeners that take messages.
+  var messageListeners: Set<UInt32> = []
   var streams: [UInt64: Stream] = [:]
   var order: [UInt64] = []
   var next: UInt64 = 1
@@ -33,7 +38,22 @@ private final class Streams: TvmmVsockStreams {
     next += 1
     return next - 1
   }
-  func connect(port: UInt32) -> UInt64? { listeners.contains(port) ? make() : nil }
+  func connect(port: UInt32, messages: Bool) -> UInt64? {
+    guard listeners.contains(port), messageListeners.contains(port) == messages else { return nil }
+    return make()
+  }
+  func sendMessage(_ stream: UInt64, _ bytes: ArraySlice<UInt8>) -> Bool? {
+    guard let stream = streams[stream], !stream.failed else { return nil }
+    guard stream.messagesFromGuest.count < stream.capacity else { return false }
+    stream.messagesFromGuest.append(Array(bytes))
+    return true
+  }
+  func receiveMessage(_ stream: UInt64, maximum: Int) -> TvmmVsockReceive {
+    guard let stream = streams[stream], !stream.failed else { return .failed }
+    guard !stream.messagesToGuest.isEmpty else { return stream.ended ? .end : .none }
+    let message = stream.messagesToGuest.removeFirst()
+    return message.count <= maximum ? .data(message) : .failed
+  }
   func connection(_ stream: UInt64) -> TvmmVsockConnection { streams[stream]?.state ?? .refused }
   func send(_ stream: UInt64, _ bytes: ArraySlice<UInt8>) -> Int? {
     guard let stream = streams[stream], !stream.failed else { return nil }
@@ -64,6 +84,7 @@ private struct Packet: Equatable {
   var bufferSize: UInt32
   var forwarded: UInt32
   var payload: [UInt8]
+  var type = 1
 }
 
 private final class Guest {
@@ -123,18 +144,21 @@ private final class Guest {
     try #require(raw.count <= maximum)
     try #require(
       VirtioVsock.validPacket(
-        raw, guestCid: cid, transmittedByGuest: false, seqpacketAccepted: false))
+        raw, guestCid: cid, transmittedByGuest: false, seqpacketAccepted: true))
     return Packet(
       sourcePort: UInt32(vword(raw, 16, 4)), destinationPort: UInt32(vword(raw, 20, 4)),
       operation: Int(vword(raw, 30, 2)), flags: Int(vword(raw, 32, 4)),
       bufferSize: UInt32(vword(raw, 36, 4)), forwarded: UInt32(vword(raw, 40, 4)),
-      payload: Array(raw[44...]))
+      payload: Array(raw[44...]), type: Int(vword(raw, 28, 2)))
   }
 
   /// A connection the guest made to a listening host port.
-  func connect(from port: UInt32, to hostPort: UInt32) throws -> (UInt64, Streams.Stream) {
+  func connect(
+    from port: UInt32, to hostPort: UInt32, messages: Bool = false
+  ) throws -> (UInt64, Streams.Stream) {
     streams.listeners.insert(hostPort)
-    #expect(send(1, from: port, to: hostPort) == .completed)
+    if messages { streams.messageListeners.insert(hostPort) }
+    #expect(send(1, from: port, to: hostPort, type: messages ? 2 : 1) == .completed)
     let number = try #require(streams.order.last)
     let response = try #require(try next())
     #expect(response.operation == 2 && response.sourcePort == hostPort)
@@ -534,4 +558,145 @@ private func pattern(_ count: Int, _ seed: UInt8) -> [UInt8] {
   print("vsock: 20000 connections made and reset among 1001 in \(churning)")
   #expect(guest.net.connectionCount == 1001)
   #expect(churning < .seconds(2))
+}
+
+// Connections of messages (seqpacket, VM-056).
+
+@Test func guestMessagesReachTheHostWholeAndInOrder() throws {
+  let guest = Guest()
+  let (number, stream) = try guest.connect(from: 1030, to: 80, messages: true)
+  let first = pattern(9000, 1)
+  // A message in three packets is nothing to the host until its last.
+  guest.send(5, from: 1030, to: 80, payload: Array(first[..<4000]), type: 2)
+  guest.send(5, from: 1030, to: 80, payload: Array(first[4000..<8000]), type: 2)
+  #expect(stream.messagesFromGuest.isEmpty)
+  guest.send(5, from: 1030, to: 80, flags: 1, payload: Array(first[8000...]), type: 2)
+  #expect(stream.messagesFromGuest == [first])
+  // A host that takes none now gets them later, each whole, in order.
+  stream.capacity = 1
+  let more = (2...4).map { pattern(100 * $0, UInt8($0)) }
+  for message in more {
+    guest.send(5, from: 1030, to: 80, flags: 3, payload: message, type: 2)
+  }
+  #expect(stream.messagesFromGuest == [first])
+  #expect(stream.watch.1)
+  stream.capacity = .max
+  guest.net.streamReady(number, readable: false, writable: true, failed: false)
+  #expect(stream.messagesFromGuest == [first] + more)
+  // A message of no bytes is not given to the host.
+  guest.send(5, from: 1030, to: 80, flags: 1, type: 2)
+  #expect(stream.messagesFromGuest.count == 4)
+  // One the guest never ends is no message; the host is told there are
+  // no more.
+  guest.send(5, from: 1030, to: 80, payload: pattern(500, 7), type: 2)
+  guest.send(4, from: 1030, to: 80, flags: 2, type: 2)
+  #expect(stream.messagesFromGuest.count == 4)
+  #expect(stream.finished && !stream.closed)
+  while let packet = try guest.next() { #expect(packet.type == 2 && packet.operation != 3) }
+}
+
+@Test func hostMessagesReachTheGuestWholeUnderItsCredit() throws {
+  let guest = Guest()
+  guest.bufferSize = 200_000
+  let (_, stream) = try guest.connect(from: 1030, to: 80, messages: true)
+  let messages = [pattern(150_000, 1), pattern(1, 2), pattern(70_000, 3)]
+  stream.messagesToGuest = messages
+  stream.ended = true
+  var whole: [[UInt8]] = []
+  var current: [UInt8] = []
+  var received = 0
+  var ended = false
+  while !ended {
+    var progressed = false
+    while let packet = try guest.next(maximum: 44 + 3000) {
+      progressed = true
+      #expect(packet.type == 2)
+      if packet.operation == 4 {
+        ended = true
+        continue
+      }
+      try #require(packet.operation == 5)
+      current += packet.payload
+      received += packet.payload.count
+      // No more is sent than the guest has room for.
+      try #require(received - Int(guest.forwarded) <= 200_000)
+      if packet.flags & 1 != 0 {
+        whole.append(current)
+        current = []
+        // The guest reads a message when it has all of it.
+        guest.forwarded = UInt32(received)
+      }
+    }
+    try #require(progressed)
+    guest.send(6, from: 1030, to: 80, type: 2)
+  }
+  #expect(whole == messages && current.isEmpty)
+}
+
+@Test func messagesTheGuestCouldNeverHoldAndSocketsOfTheOtherKindAreRefused() throws {
+  let guest = Guest()
+  guest.bufferSize = 5000
+  let (_, stream) = try guest.connect(from: 1030, to: 80, messages: true)
+  stream.messagesToGuest = [pattern(5001, 1)]
+  let reset = try #require(try guest.next())
+  #expect(reset.operation == 3 && reset.type == 2)
+  #expect(stream.closed)
+
+  // A port that takes a stream does not take messages, nor the reverse.
+  guest.streams.listeners.insert(81)
+  guest.send(1, from: 1031, to: 81, type: 2)
+  let refused = try #require(try guest.next())
+  #expect(refused.operation == 3 && refused.type == 2)
+  guest.send(1, from: 1032, to: 80, type: 1)
+  #expect(try guest.next()?.operation == 3)
+
+  // A packet of the other kind on a connection ends it.
+  let (_, live) = try guest.connect(from: 1033, to: 80, messages: true)
+  guest.send(5, from: 1033, to: 80, payload: [1, 2, 3], type: 1)
+  #expect(try guest.next()?.operation == 3)
+  #expect(live.closed && live.messagesFromGuest.isEmpty)
+}
+
+@Test func hostOpensAConnectionOfMessagesToTheGuest() throws {
+  let guest = Guest()
+  let number = guest.streams.make()
+  let stream = try #require(guest.streams.streams[number])
+  #expect(guest.net.open(guestPort: 700, stream: number, messages: true))
+  let request = try #require(try guest.next())
+  #expect(request.operation == 1 && request.type == 2 && request.destinationPort == 700)
+  guest.send(2, from: 700, to: request.sourcePort, type: 2)
+  #expect(stream.established == request.sourcePort)
+  stream.messagesToGuest = [pattern(300, 5)]
+  guest.net.streamReady(number, readable: true, writable: false, failed: false)
+  let data = try #require(try guest.next())
+  #expect(data.operation == 5 && data.flags & 1 != 0 && data.payload == pattern(300, 5))
+  guest.send(5, from: 700, to: request.sourcePort, flags: 1, payload: pattern(40, 6), type: 2)
+  #expect(stream.messagesFromGuest == [pattern(40, 6)])
+}
+
+/// A guest that keeps ahead of a host stream that is always a little
+/// behind: what the stream took is not kept, however much has passed.
+@Test func bytesTheHostTookAreNotHeldForALongConnection() throws {
+  let guest = Guest()
+  let (number, stream) = try guest.connect(from: 1030, to: 80)
+  let piece = pattern(4096, 4)
+  var sent = 0
+  var first: Duration = .zero
+  var last: Duration = .zero
+  let rounds = 4000
+  for round in 0..<rounds {
+    // The stream takes all but the last byte it is offered.
+    let start = ContinuousClock.now
+    stream.capacity = stream.fromGuest.count + 4096 - (round == 0 ? 1 : 0)
+    #expect(guest.send(5, from: 1030, to: 80, payload: piece) == .completed)
+    sent += piece.count
+    guest.net.streamReady(number, readable: false, writable: true, failed: false)
+    while try guest.next() != nil {}
+    let took = ContinuousClock.now - start
+    if round < rounds / 10 { first += took }
+    if round >= rounds - rounds / 10 { last += took }
+  }
+  #expect(stream.fromGuest.count == sent - 1)
+  // The cost of a packet does not grow with what went before it.
+  #expect(last < first * 4 + .milliseconds(20), "\(last) against \(first)")
 }
