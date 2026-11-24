@@ -69,4 +69,36 @@ final class MatchCopyTests: XCTestCase {
             }
         }
     }
+
+    /// A match copied with the overrunning copies holds what a byte-by-byte copy writes, and
+    /// nothing changes before the match or more than 32 bytes past it.
+    func testOverrunningMatchCopiesMatchByteByByteCopy() {
+        let start = 80
+        let overrun = 32
+        for offset in 1...start {
+            for length in Array(0...100) + [127, 128, 129, 200, 257] {
+                var expected = seededBytes(start + length + overrun + 16)
+                var actual = expected
+                for index in 0..<length { expected[start + index] = expected[start + index - offset] }
+                actual.withUnsafeMutableBufferPointer { buffer in
+                    let target = buffer.baseAddress! + start
+                    if offset >= 16 {
+                        let match = UnsafePointer(target - offset)
+                        OverrunningCopy.copy16(from: match, to: target)
+                        OverrunningCopy.copy16(from: match + 16, to: target + 16)
+                        if length > 32 { OverrunningCopy.copyFarMatchTail(from: match, to: target, offset: offset, length: length) }
+                    } else {
+                        OverrunningCopy.copyNearMatchHead(to: target, offset: offset)
+                        if length > OverrunningCopy.nearMatchHead {
+                            OverrunningCopy.copyNearMatchTail(to: target, offset: offset, length: length)
+                        }
+                    }
+                }
+                XCTAssertTrue(actual[..<(start + length)] == expected[..<(start + length)], "offset \(offset) length \(length)")
+                XCTAssertTrue(
+                    actual[(start + length + overrun)...] == expected[(start + length + overrun)...],
+                    "offset \(offset) length \(length): wrote more than \(overrun) bytes past the match")
+            }
+        }
+    }
 }

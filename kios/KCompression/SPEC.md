@@ -113,6 +113,16 @@ returns 0. The decoders' rules:
   stream returns the bytes written, a full destination returns its size (also when an LZVN block
   stopped short of it), and anything else 0. The bytes left in the destination include those of the
   platform's word-wide LZVN copies and of an LZVN opcode rolled back on truncated input.
+  A stream whose block headers, followed one to the next, reach `bvx$` through uncompressed, `bvx1`
+  and `bvx2` blocks only, each wholly inside the input, decodes straight into the destination; any
+  other stream (an LZVN block, an unknown magic, a block cut short) decodes in a private buffer and
+  is copied out. A direct decode returns the bytes written at the end of stream, the capacity when
+  the destination fills, and 0 otherwise. While 32 bytes or more stay free past a match, literal
+  runs are copied in 16-byte blocks and matches in 16- or 32-byte blocks, so up to 32 bytes past the
+  bytes decoded so far hold scratch data; nearer the end of the destination the copies are exact.
+  The FSE bit reader keeps spent bits in its accumulator and only counts them off: a refill leaves
+  56 to 63 unread bits and the pulls between two refills take at most 54 (four literals of up to
+  10 bits each, or an L, M and D of up to 14, 17 and 23 bits).
 - **LZFSE iBoot (0x8A1).** The destination start and end must be 4-byte aligned. Only `bvx$` returns
   non-zero; every error, a truncated stream and a full destination in raw or LZFSE blocks return 0.
   LZVN blocks silently drop output past the destination and zero-distance matches. `n_raw_bytes` is
