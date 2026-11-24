@@ -4797,9 +4797,37 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-mm/Sources/TarwinMM/PressureThread.swift`, MM-190, MM-045): an
   `anyContext` allocation is one attempt, a `sleepable` one waits on the
   pressure thread through `ReclamationTickets` and is retried when memory
-  was freed. **Gap:** no kernel source calls it; outside tests nothing
-  conforms to `ReclamationWaitMachine` or constructs a sleepable
-  allocation context.
+  was freed. `KernelHeapHandle.allocate(size:alignment:type:flags:waitingOn:)`
+  (`tarwin-mm/Sources/TarwinMM/KernelHeap.swift`, MM-216) is the entry
+  that does so over the heap; covered by
+  `kernelHeapSleepableAllocationWaitsForReclamationAndAnyContextDoesNot`.
+  **Gap:** outside tests nothing conforms to `ReclamationWaitMachine`, so
+  no linked kernel sleeps in it.
+- §14 as a whole, the heap a kernel starts (MM-215, MM-216):
+  `KernelHeapShape` divides one extent into the allocator's tables and
+  storage for 4 KiB or 16 KiB pages, `KernelHeap` is the allocator behind
+  an interrupt-masking lock, and `KernelHeapHandle` is the kcore
+  `KernelAllocator` over it (`KernelHeap.swift`). Destruction of a counted
+  or unique object runs outside the lock, so a destructor releases what
+  its object owned (`kernelHeapDestructorsReleaseWhatTheirObjectOwned`),
+  and an object being destroyed cannot be retained, freed again or loaded
+  through a weak reference
+  (`kernelHeapObjectBeingDestroyedCannotBeRevived`). §14.3 ("freed memory
+  is held in a quarantine before reuse"): `advanceQuarantine()` is the
+  step, and freed memory is not served again before two of them
+  (`kernelHeapHoldsFreedMemoryUntilTheQuarantineAdvancesTwice`). kcore's
+  `KernelVector` grows and is destroyed through the handle
+  (`kernelHeapBacksKCoreCollections`). At scale: 200,000 live objects in
+  1,500 zones of a 64 MiB heap, with allocation cost flat from the first
+  40,000 to the last
+  (`kernelHeapScaleHundredsOfThousandsOfObjectsAcrossManyZones`; 16 to
+  19 µs each in a debug build on a loaded machine), and four threads
+  sharing one heap (`kernelHeapIsSharedByProcessors`). **Gaps:** the
+  linked kernel (`tessera/build/tarwin-kernel`) does not construct a
+  `KernelHeap` yet, nor call `advanceQuarantine` from a timer; every
+  entry takes the one lock, so the per-CPU caches save zone work but not
+  contention; the record tables cost about as much memory as the small
+  storage they describe at the default sizing (MM-216).
 
 - At 2604 (IM-017, landed at 2604), §14.4 ("the page allocator is a buddy
   allocator with per-CPU page lists; contiguous allocations come from
@@ -4840,12 +4868,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `drivers/virtio/tests/GuestController/Heap.swift:11`). None is over
     the entries of `tarwin-mm` (how each backs its memory was not
     read).
-    `TarwinKernelAllocator` is constructed in one place, a test
-    (`tarwin-mm/tests/TarwinMMTests/KernelAllocatorInterfaceTests.swift:63`).
+    `TarwinKernelAllocator` is constructed by `KernelHeap`
+    (`tarwin-mm/Sources/TarwinMM/KernelHeap.swift`, MM-216) and by one
+    test fixture; `KernelHeap` itself is constructed only by tests so far.
     The two generic containers written against kcore's `KernelAllocator`
     (`kcore/Sources/KCore/Vector.swift`, `HashMap.swift`) are named by no
-    source outside kcore. So the entries have no caller of either kind:
-    not the compiler's lowering, not a kernel package.
+    kernel source outside kcore. So the entries still have no caller in a
+    linked kernel: not the compiler's lowering, not a kernel package.
+    The kernel is compiled without implicit allocations
+    (`tarwin-mm/tests/check-kernel-profile.sh`), so its packages reach the
+    entries by calling them through a `KernelHeapHandle`, not through a
+    lowering of `swift_allocObject`.
   - **Gap, §14.1** ("`type` is the build's 64-bit type identifier of the
     allocated Swift type"): no build step produces one. No source of
     `tessera/build/tarwin-kernel` or of a build script names a type
