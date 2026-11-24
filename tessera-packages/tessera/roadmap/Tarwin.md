@@ -185,7 +185,7 @@ Hardware and firmware
 | x64 | The `x64.v3` target of TVISA.md section 30.2, including CET shadow stacks and indirect branch tracking in user and supervisor mode; SMEP, SMAP, UMIP; x2APIC; invariant TSC with TSC-deadline mode; VMX with EPT, unrestricted guest and posted interrupts, or SVM with NPT and AVIC | LA57, AVX-512 and AVX10, AMX, APX, PKS, LASS, FRED, TDX or SEV-SNP |
 | rv64 | The `rv64.base` target of TVISA.md section 30.2; the RVA23S64 supervisor profile (including the H extension, Sstc, Svpbmt, Svinval, Svnapot, Sv48); Zicfiss and Zicfilp in supervisor mode; AIA (Ssaia, IMSIC, APLIC); SBI 2.0 | Sv57, Smmtt and confidential-computing extensions, later profile extensions |
 
-A system whose CPUs do not all meet the mandatory column is not supported. Heterogeneous systems (performance and efficiency cores) are supported; features count as present only if every core has them, except where section 12.8 allows otherwise.
+A system whose CPUs do not all meet the mandatory column is not supported. Heterogeneous systems (performance and efficiency cores) are supported; features count as present only if every core has them, except where section 12.6 allows otherwise.
 
 ### 5.2 Platform
 
