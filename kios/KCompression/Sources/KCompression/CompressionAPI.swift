@@ -981,6 +981,12 @@ public enum KCompressionCodec {
     public static func inflateZlib(
         _ data: [UInt8], tolerateTruncation: Bool = false, outputCapacity: Int? = nil
     ) throws -> [UInt8] {
+        // The stream's header rules are the careful decoder's; a whole stream then takes the fast path.
+        if data.count >= 2, data[0] & 0x0F == 8, data[1] & 0x20 == 0, (Int(data[0]) << 8 | Int(data[1])) % 31 == 0,
+            let decoded = inflateCompleteStream(data[2...], outputCapacity: outputCapacity)
+        {
+            return decoded
+        }
         do {
             return try Inflater.inflateZlib(
                 data, tolerateTruncation: tolerateTruncation, outputCapacity: outputCapacity,
@@ -996,6 +1002,7 @@ public enum KCompressionCodec {
     public static func inflateRaw(
         _ data: [UInt8], tolerateTruncation: Bool = false, outputCapacity: Int? = nil
     ) throws -> [UInt8] {
+        if let decoded = inflateCompleteStream(data[...], outputCapacity: outputCapacity) { return decoded }
         do {
             return try Inflater.inflateRaw(
                 data, tolerateTruncation: tolerateTruncation, outputCapacity: outputCapacity,
@@ -1005,6 +1012,30 @@ public enum KCompressionCodec {
         } catch {
             throw CompressionCodecError.invalid
         }
+    }
+
+    /// The output of a whole, well-formed raw DEFLATE stream that decodes to between 1 and
+    /// `outputCapacity` bytes, through the buffer API's decoder. Nil for every other stream and
+    /// when no capacity is given; the careful decoder then decides the result or the error.
+    private static func inflateCompleteStream(_ stream: ArraySlice<UInt8>, outputCapacity: Int?) -> [UInt8]? {
+        guard let outputCapacity, outputCapacity > 0, outputCapacity < 1 << 30, !stream.isEmpty else { return nil }
+        // One byte of room past the capacity tells a stream that ends at the capacity from one
+        // that goes on.
+        let room = outputCapacity + 1
+        var complete = false
+        let output = stream.withUnsafeBufferPointer { source in
+            [UInt8](unsafeUninitializedCapacity: room) { destination, written in
+                written = 0
+                guard let sourceBase = source.baseAddress, let destinationBase = destination.baseAddress,
+                    let size = ZlibStreamDecoder.decodeCompleteStream(
+                        sourceBase, count: source.count, into: destinationBase, capacity: room),
+                    size <= outputCapacity
+                else { return }
+                written = size
+                complete = true
+            }
+        }
+        return complete ? output : nil
     }
 
     /// Decodes one LZMA stream (.xz, .lzma or lzip, as the stream API accepts) and returns at most
@@ -1053,6 +1084,16 @@ public enum KCompressionCodec {
         case COMPRESSION_LZVN:
             return try KCompressionLZVN.decode(source, outputCapacity: decodedCount)
         case COMPRESSION_LZFSE:
+            // A stream the buffer API's decoder follows to its end-of-stream block decodes as the
+            // buffer API does; anything it does not finish goes to the block walker, which
+            // reports why. One byte of room past the count lets a stream of exactly that size end.
+            if decodedCount > 0, decodedCount < 1 << 30,
+                let decoded = source.withUnsafeBufferPointer({
+                    LZFSEStreamDecoder.decodeCompleteStream($0, capacity: decodedCount + 1)
+                })
+            {
+                return decoded.count > decodedCount ? Array(decoded.prefix(decodedCount)) : decoded
+            }
             return try decodeLZFSE(source, outputCapacity: decodedCount)
         case COMPRESSION_LZ4:
             return try KCompressionLZ4.decodeFrame(source, outputCapacity: decodedCount)
@@ -1061,6 +1102,15 @@ public enum KCompressionCodec {
         case COMPRESSION_LZMA:
             return try decodeLZMA(source, decodedCount: decodedCount)
         case COMPRESSION_BROTLI:
+            // A whole stream that fits decodes through the buffer API's decoder; anything else
+            // goes to the reference decoder, which reports why or returns the prefix.
+            if decodedCount < 1 << 30,
+                let decoded = source.withUnsafeBufferPointer({
+                    BrotliStreamDecoder.decodeCompleteStream($0, capacity: decodedCount)
+                })
+            {
+                return decoded
+            }
             do {
                 let full = try Array(source).withUnsafeBufferPointer { try BrotliCodec.decode($0) }
                 return Array(full.prefix(decodedCount))

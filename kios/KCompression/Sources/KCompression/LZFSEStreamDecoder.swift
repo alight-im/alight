@@ -247,6 +247,23 @@ final class LZFSEStreamDecoder {
         return status == .ok ? written : capacity
     }
 
+    /// Decodes a stream that is expected to be whole and to decode to at most `capacity` bytes.
+    ///
+    /// Returns the decoded bytes when the end-of-stream block is reached inside `capacity`, and nil
+    /// for anything else (input that ends early, damaged data the decoder refuses, output that
+    /// does not fit), leaving the caller to classify the failure. Blocks hold up to 40000 literals.
+    static func decodeCompleteStream(_ source: UnsafeBufferPointer<UInt8>, capacity: Int) -> [UInt8]? {
+        guard let sourceBase = source.baseAddress, capacity > 0,
+            let decoder = LZFSEStreamDecoder(
+                algorithm: 0x801, sourceCapacity: source.count, destinationCapacity: capacity, pooled: false)
+        else { return nil }
+        decoder.base.update(from: sourceBase, count: source.count)
+        decoder.srcEnd = source.count
+        guard decoder.decode() == .ok else { return nil }
+        let written = Swift.min(Swift.max(decoder.dst, decoder.outputWritten), decoder.dstEnd) - decoder.dstBegin
+        return Array(UnsafeBufferPointer(start: decoder.base + decoder.dstBegin, count: written))
+    }
+
     func process(
         availableIn: inout Int, nextIn: inout UnsafePointer<UInt8>, availableOut: inout Int,
         nextOut: inout UnsafeMutablePointer<UInt8>, finalize: Bool

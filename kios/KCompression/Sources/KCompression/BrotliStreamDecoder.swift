@@ -1936,4 +1936,27 @@ final class BrotliStreamDecoder {
             availableIn: &availableIn, nextIn: &nextIn, availableOut: &availableOut, nextOut: &nextOut)
         return result == .success ? capacity - availableOut : 0
     }
+
+    /// Decodes a stream that is expected to be whole into exactly `capacity` bytes of room, with
+    /// default parameters. Returns the decoded bytes when the stream ends inside `capacity`, and
+    /// nil for anything else (input that ends early, damaged data, output that does not fit),
+    /// leaving the caller to classify the failure.
+    static func decodeCompleteStream(_ source: UnsafeBufferPointer<UInt8>, capacity: Int) -> [UInt8]? {
+        guard let sourceBase = source.baseAddress, capacity > 0 else { return nil }
+        var succeeded = false
+        let output = [UInt8](unsafeUninitializedCapacity: capacity) { destination, written in
+            written = 0
+            guard let destinationBase = destination.baseAddress else { return }
+            let decoder = BrotliStreamDecoder(largeWindow: false)
+            var availableIn = source.count
+            var nextIn = sourceBase
+            var availableOut = capacity
+            var nextOut = destinationBase
+            let result = decoder.decompressStream(
+                availableIn: &availableIn, nextIn: &nextIn, availableOut: &availableOut, nextOut: &nextOut)
+            succeeded = result == .success
+            if succeeded { written = capacity - availableOut }
+        }
+        return succeeded ? output : nil
+    }
 }
