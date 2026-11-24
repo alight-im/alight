@@ -1,0 +1,495 @@
+import AudioDevice
+import TarwinDeviceKit
+
+// A USB audio function as its configuration descriptor describes it (USB
+// Audio 1.0 and 2.0; DeviceKit.md section 6.4, "USB audio class"): an
+// AudioControl interface whose class descriptors draw the function's
+// terminals and units, and AudioStreaming interfaces whose alternate
+// settings each carry one format over one isochronous endpoint.
+
+public enum UsbAudioVersion: Equatable, Sendable {
+  case one, two
+}
+
+/// How an isochronous data endpoint keeps time (USB 2.0, section 5.12.4.1).
+public enum UsbAudioSync: UInt8, Equatable, Sendable {
+  case none = 0
+  /// The device's own clock; a playback device says how fast through
+  /// its feedback endpoint.
+  case asynchronous = 1
+  /// The device follows the rate the host sends at.
+  case adaptive = 2
+  /// The device follows the bus's frames.
+  case synchronous = 3
+}
+
+/// One alternate setting of a streaming interface.
+public struct UsbAudioSetting: Equatable, Sendable {
+  public let alternate: UInt8
+  public let sample: AudioSampleFormat
+  public let validBits: UInt8
+  public let channels: UInt8
+  public let layout: AudioChannelLayout
+  /// The rates the setting's descriptors list; empty for revision 2,
+  /// where the clock source says.
+  public let rates: [AudioRateRange]
+  public let endpoint: UsbEndpointDescription
+  public let sync: UsbAudioSync
+  /// The endpoint an asynchronous playback device reports its rate on.
+  public let feedback: UsbEndpointDescription?
+  /// Revision 1: the endpoint has a sampling frequency control.
+  public let setsRate: Bool
+
+  public var frameBytes: Int { sample.bytes * Int(channels) }
+}
+
+/// The feature unit in a stream's path, and which of its channels have
+/// the controls: channel zero is the master.
+public struct UsbAudioControl: Equatable, Sendable {
+  public let unit: UInt8
+  public let volumeChannels: [UInt8]
+  public let muteChannels: [UInt8]
+  public init(unit: UInt8, volumeChannels: [UInt8], muteChannels: [UInt8]) {
+    self.unit = unit
+    self.volumeChannels = volumeChannels
+    self.muteChannels = muteChannels
+  }
+}
+
+/// One streaming interface.
+public struct UsbAudioStream: Equatable, Sendable {
+  public let interface: UInt8
+  public let direction: AudioDirection
+  public let kind: AudioEndpointKind
+  /// Revision 2: the clock source the stream's terminal runs on, and
+  /// whether the host may set its frequency.
+  public let clock: UInt8?
+  public let clockSettable: Bool
+  /// Revision 2: the terminal at the far end of the stream's path, when
+  /// it has a connector control that tells whether something is plugged in.
+  public let connector: UInt8?
+  public let settings: [UsbAudioSetting]
+  public let control: UsbAudioControl?
+}
+
+private func le16(_ bytes: [UInt8], _ at: Int) -> UInt32 {
+  UInt32(bytes[at]) | UInt32(bytes[at + 1]) << 8
+}
+private func le24(_ bytes: [UInt8], _ at: Int) -> UInt32 {
+  le16(bytes, at) | UInt32(bytes[at + 2]) << 16
+}
+private func le32(_ bytes: [UInt8], _ at: Int) -> UInt32 {
+  le24(bytes, at) | UInt32(bytes[at + 3]) << 24
+}
+
+/// What the AudioControl interface's descriptors draw.
+private enum Entity {
+  case inputTerminal(type: UInt32, channels: UInt8, layout: UInt32, clock: UInt8?, connector: Bool)
+  case outputTerminal(type: UInt32, source: UInt8, clock: UInt8?, connector: Bool)
+  /// `controls[0]` is the master's, then one per channel.
+  case feature(source: UInt8, volume: [Bool], mute: [Bool])
+  case unit(sources: [UInt8])
+  case clockSource(settable: Bool)
+  case clockMultiplier(source: UInt8)
+}
+
+private struct RawSetting {
+  var terminal: UInt8?
+  var formatTag: UInt32 = 0
+  var channels: UInt8 = 0
+  var layout: UInt32?
+  var subslot: UInt8 = 0
+  var bits: UInt8 = 0
+  var typeOne = false
+  var rates: [AudioRateRange] = []
+  /// Endpoint address to bmAttributes, and to the class endpoint's.
+  var attributes: [UInt8: UInt8] = [:]
+  var classAttributes: [UInt8: UInt8] = [:]
+}
+
+public struct UsbAudioFunction: Equatable, Sendable {
+  public let controlInterface: UInt8
+  public let version: UsbAudioVersion
+  public let streams: [UsbAudioStream]
+  /// The interrupt endpoint on which the function says that one of its
+  /// controls changed.
+  public let status: UsbEndpointDescription?
+
+  /// The interfaces a session for this function has to hold.
+  public var interfaces: Set<UInt8> { Set(streams.map(\.interface)).union([controlInterface]) }
+
+  /// The function whose AudioControl interface is `controlInterface`: nil
+  /// when that interface is not one, its descriptors are malformed, or
+  /// none of its streaming interfaces has a setting this driver can run
+  /// (linear PCM of two to four bytes a sample, or 32-bit float).
+  public init?(
+    configuration: UsbConfigurationDescription, bytes: [UInt8], controlInterface: UInt8
+  ) {
+    guard
+      let control = configuration.interfaces.first(where: {
+        $0.number == controlInterface && $0.alternateSetting == 0
+      }), control.interfaceClass == 1, control.interfaceSubclass == 1,
+      control.interfaceProtocol == 0 || control.interfaceProtocol == 0x20
+    else { return nil }
+    let two = control.interfaceProtocol == 0x20
+
+    var entities: [UInt8: Entity] = [:]
+    var raw: [UInt16: RawSetting] = [:]
+    var order: [UInt8] = []
+    // Where the walk is: this function's control interface, one of its
+    // streaming settings, or elsewhere.
+    var inControl = false
+    var streaming: UInt16?
+    var following = false
+    var lastEndpoint: UInt8?
+    var sawHeader = false
+    var offset = 0
+    while offset + 2 <= bytes.count {
+      let size = Int(bytes[offset])
+      guard size >= 2, offset + size <= bytes.count else { return nil }
+      let d = Array(bytes[offset..<offset + size])
+      offset += size
+      switch d[1] {
+      case 4:
+        guard size >= 9 else { return nil }
+        inControl = false
+        streaming = nil
+        lastEndpoint = nil
+        if d[5] == 1, d[6] == 1 {
+          // Streaming interfaces belong to the control interface they follow.
+          following = d[2] == controlInterface
+          inControl = following && d[3] == 0
+        } else if d[5] == 1, d[6] == 2, following, d[7] == control.interfaceProtocol {
+          streaming = UInt16(d[2]) << 8 | UInt16(d[3])
+          raw[streaming!] = RawSetting()
+          if !order.contains(d[2]) { order.append(d[2]) }
+        } else if d[5] != 1 {
+          following = false
+        }
+      case 5:
+        guard size >= 7 else { return nil }
+        lastEndpoint = d[2]
+        if let streaming { raw[streaming]!.attributes[d[2]] = d[3] }
+      case 0x25:
+        if let streaming, let lastEndpoint, size >= 4, d[2] == 1 {
+          raw[streaming]!.classAttributes[lastEndpoint] = d[3]
+        }
+      case 0x24 where inControl && size >= 3:
+        guard let entity = Self.entity(d, two: two, sawHeader: &sawHeader) else { return nil }
+        if let (id, entity) = entity {
+          // Two entities with one number describe no function.
+          guard entities.updateValue(entity, forKey: id) == nil else { return nil }
+        }
+      case 0x24 where streaming != nil && size >= 3:
+        var setting = raw[streaming!]!
+        if two {
+          if d[2] == 1, size >= 16 {
+            setting.terminal = d[3]
+            setting.typeOne = d[5] == 1
+            setting.formatTag = le32(d, 6)
+            setting.channels = d[10]
+            setting.layout = le32(d, 11)
+          } else if d[2] == 2, size >= 6, d[3] == 1 {
+            setting.subslot = d[4]
+            setting.bits = d[5]
+          }
+        } else {
+          if d[2] == 1, size >= 7 {
+            setting.terminal = d[3]
+            setting.formatTag = le16(d, 5)
+          } else if d[2] == 2, size >= 8, d[3] == 1 {
+            setting.typeOne = true
+            setting.channels = d[4]
+            setting.subslot = d[5]
+            setting.bits = d[6]
+            let count = Int(d[7])
+            if count == 0 {
+              guard size >= 14 else { return nil }
+              setting.rates = [AudioRateRange(le24(d, 8), le24(d, 11))]
+            } else {
+              guard size >= 8 + 3 * count else { return nil }
+              setting.rates = (0..<count).map {
+                let rate = le24(d, 8 + 3 * $0)
+                return AudioRateRange(rate, rate)
+              }
+            }
+          }
+        }
+        raw[streaming!] = setting
+      default: break
+      }
+    }
+    guard sawHeader else { return nil }
+
+    var streams: [UsbAudioStream] = []
+    for number in order {
+      var settings: [UsbAudioSetting] = []
+      var terminal: UInt8?
+      var direction: AudioDirection?
+      for interface in configuration.interfaces where interface.number == number {
+        guard let found = raw[UInt16(number) << 8 | UInt16(interface.alternateSetting)],
+          let link = found.terminal, found.typeOne, found.channels > 0,
+          found.bits > 0, Int(found.bits) <= 8 * Int(found.subslot),
+          let sample = Self.sample(found, two: two)
+        else { continue }
+        // The data endpoint, and for playback the one that reports the rate.
+        func usage(_ endpoint: UsbEndpointDescription) -> UInt8 {
+          (found.attributes[endpoint.address] ?? 0) >> 4 & 3
+        }
+        let isochronous = interface.endpoints.filter { $0.transferType == .isochronous }
+        guard
+          let data = isochronous.first(where: { usage($0) != 1 && $0.maxPacketBytes > 4 }),
+          found.rates.allSatisfy({ $0.minimum > 0 && $0.minimum <= $0.maximum })
+        else { continue }
+        let way: AudioDirection = data.isInput ? .capture : .playback
+        // One interface is one stream: settings that disagree with the
+        // first about its terminal or direction are left out.
+        guard terminal ?? link == link, direction ?? way == way else { continue }
+        terminal = link
+        direction = way
+        let sync = UsbAudioSync(rawValue: (found.attributes[data.address] ?? 0) >> 2 & 3) ?? .none
+        let feedback =
+          way == .playback && sync == .asynchronous
+          ? isochronous.first(where: {
+            $0.isInput && $0.address != data.address && (usage($0) == 1 || $0.maxPacketBytes <= 4)
+          }) : nil
+        settings.append(
+          UsbAudioSetting(
+            alternate: interface.alternateSetting, sample: sample, validBits: found.bits,
+            channels: found.channels, layout: AudioChannelLayout(rawValue: found.layout ?? 0),
+            rates: found.rates, endpoint: data, sync: sync, feedback: feedback,
+            setsRate: !two && (found.classAttributes[data.address] ?? 0) & 1 != 0))
+      }
+      guard let terminal, let direction, !settings.isEmpty,
+        let path = Self.path(entities, terminal: terminal, direction: direction)
+      else { continue }
+      // Revision 1 says where the channels are at the terminal only.
+      if !two, case .inputTerminal(_, let channels, let layout, _, _)? = entities[path.cluster] {
+        settings = settings.map {
+          UsbAudioSetting(
+            alternate: $0.alternate, sample: $0.sample, validBits: $0.validBits,
+            channels: $0.channels,
+            layout: $0.channels == channels ? AudioChannelLayout(rawValue: layout) : [],
+            rates: $0.rates, endpoint: $0.endpoint, sync: $0.sync, feedback: $0.feedback,
+            setsRate: $0.setsRate)
+        }
+      }
+      var clock: UInt8?
+      var settable = false
+      var connector: UInt8?
+      if two {
+        // A stream whose clock cannot be found cannot be given a rate.
+        guard let source = Self.clockSource(entities, terminal: terminal) else { continue }
+        clock = source
+        if case .clockSource(true)? = entities[source] { settable = true }
+        switch entities[path.far] {
+        case .inputTerminal(_, _, _, _, true)?, .outputTerminal(_, _, _, true)?: connector = path.far
+        default: break
+        }
+      }
+      streams.append(
+        UsbAudioStream(
+          interface: number, direction: direction, kind: path.kind, clock: clock,
+          clockSettable: settable, connector: connector, settings: settings,
+          control: path.control))
+    }
+    guard !streams.isEmpty else { return nil }
+    self.controlInterface = controlInterface
+    version = two ? .two : .one
+    status = control.endpoints.first { $0.transferType == .interrupt && $0.isInput }
+    self.streams = streams
+  }
+
+  private static func sample(_ setting: RawSetting, two: Bool) -> AudioSampleFormat? {
+    let pcm = two ? setting.formatTag & 1 != 0 : setting.formatTag == 1
+    let float = two ? setting.formatTag & 4 != 0 : setting.formatTag == 3
+    switch setting.subslot {
+    case 2 where pcm: return .signed16
+    case 3 where pcm: return .signed24
+    case 4 where pcm: return .signed32
+    case 4 where float: return .float32
+    default: return nil
+    }
+  }
+
+  /// One class descriptor of the control interface. The outer nil is a
+  /// malformed descriptor; the inner one a descriptor that draws nothing.
+  private static func entity(_ d: [UInt8], two: Bool, sawHeader: inout Bool) -> (UInt8, Entity)?? {
+    let size = d.count
+    func sources(count at: Int) -> [UInt8]? {
+      guard size > at, size >= at + 1 + Int(d[at]) else { return nil }
+      return Array(d[at + 1..<at + 1 + Int(d[at])])
+    }
+    switch (d[2], two) {
+    case (1, _):
+      guard size >= (two ? 9 : 8), !sawHeader else { return nil }
+      sawHeader = true
+      return .some(nil)
+    case (2, false):
+      guard size >= 12 else { return nil }
+      return (d[3], .inputTerminal(
+          type: le16(d, 4), channels: d[7], layout: le16(d, 8), clock: nil, connector: false)
+      )
+    case (2, true):
+      guard size >= 17 else { return nil }
+      return (d[3], .inputTerminal(
+          type: le16(d, 4), channels: d[8], layout: le32(d, 9), clock: d[7],
+          connector: d[14] & 0x04 != 0)
+      )
+    case (3, false):
+      guard size >= 9 else { return nil }
+      return (d[3], .outputTerminal(type: le16(d, 4), source: d[7], clock: nil, connector: false))
+    case (3, true):
+      guard size >= 12 else { return nil }
+      return (d[3], .outputTerminal(type: le16(d, 4), source: d[7], clock: d[8], connector: d[9] & 0x04 != 0)
+      )
+    case (4, _), (5, _):
+      guard let sources = sources(count: 4) else { return nil }
+      return (d[3], .unit(sources: sources))
+    case (6, false):
+      guard size >= 7, d[5] >= 1, (size - 7) % Int(d[5]) == 0, size - 7 >= Int(d[5]) else {
+        return nil
+      }
+      let controls = stride(from: 6, to: size - 1, by: Int(d[5])).map { d[$0] }
+      return (
+        d[3],
+        .feature(
+          source: d[4], volume: controls.map { $0 & 2 != 0 }, mute: controls.map { $0 & 1 != 0 })
+      )
+    case (6, true):
+      guard size >= 10, (size - 6) % 4 == 0 else { return nil }
+      let controls = stride(from: 5, to: size - 1, by: 4).map { d[$0] }
+      // Both bits of a pair: the host may set the control.
+      return (
+        d[3],
+        .feature(
+          source: d[4], volume: controls.map { $0 >> 2 & 3 == 3 },
+          mute: controls.map { $0 & 3 == 3 })
+      )
+    case (7, false), (8, true), (8, false), (9, true):
+      // Processing and extension units: bNrInPins after the type word.
+      guard let sources = sources(count: 6) else { return nil }
+      return (d[3], .unit(sources: sources))
+    case (7, true):
+      guard size >= 7 else { return nil }
+      return (d[3], .unit(sources: [d[6]]))
+    case (0x0a, true):
+      guard size >= 8 else { return nil }
+      // bmControls: both bits of the first pair, the frequency may be set.
+      return (d[3], .clockSource(settable: d[5] & 3 == 3))
+    case (0x0c, true):
+      guard size >= 7 else { return nil }
+      return (d[3], .clockMultiplier(source: d[4]))
+    case (0x0d, true):
+      guard size >= 8 else { return nil }
+      return (d[3], .unit(sources: [d[4]]))
+    default: return .some(nil)
+    }
+  }
+
+  private static func kind(_ type: UInt32) -> AudioEndpointKind {
+    switch type {
+    case 0x0201...0x02ff: return .microphone
+    case 0x0302: return .headphones
+    case 0x0301, 0x0303...0x03ff: return .speaker
+    case 0x0401: return .handset
+    case 0x0402: return .headset
+    case 0x0601, 0x0603: return .line
+    case 0x0602, 0x0605: return .digital
+    default: return .other
+    }
+  }
+
+  /// From the stream's USB terminal to the terminal at the other end of
+  /// its path: what kind that is, the feature unit passed on the way, and
+  /// the input terminal that says where the channels are.
+  private static func path(_ entities: [UInt8: Entity], terminal: UInt8, direction: AudioDirection)
+    -> (kind: AudioEndpointKind, control: UsbAudioControl?, cluster: UInt8, far: UInt8)?
+  {
+    func control(_ id: UInt8) -> UsbAudioControl? {
+      guard case .feature(_, let volume, let mute)? = entities[id] else { return nil }
+      func channels(_ has: [Bool]) -> [UInt8] {
+        if has.first == true { return [0] }
+        return has.indices.dropFirst().filter { has[$0] }.map { UInt8($0) }
+      }
+      let found = UsbAudioControl(
+        unit: id, volumeChannels: channels(volume), muteChannels: channels(mute))
+      return found.volumeChannels.isEmpty && found.muteChannels.isEmpty ? nil : found
+    }
+    // Upstream from `id` to an input terminal `accepts` takes; the first
+    // feature unit met is the one nearest the start.
+    var visited: Set<UInt8> = []
+    func upstream(_ id: UInt8, _ accepts: (UInt8, UInt32) -> Bool) -> (UInt8, UInt32, UsbAudioControl?)? {
+      guard visited.insert(id).inserted, let entity = entities[id] else { return nil }
+      switch entity {
+      case .inputTerminal(let type, _, _, _, _): return accepts(id, type) ? (id, type, nil) : nil
+      case .feature(let source, _, _):
+        guard let (end, type, further) = upstream(source, accepts) else { return nil }
+        return (end, type, control(id) ?? further)
+      case .unit(let sources):
+        for source in sources {
+          if let found = upstream(source, accepts) { return found }
+        }
+        return nil
+      case .outputTerminal, .clockSource, .clockMultiplier: return nil
+      }
+    }
+    switch direction {
+    case .playback:
+      // The stream enters at a USB input terminal; find an output terminal
+      // that is not USB and is fed from it.
+      guard case .inputTerminal(let type, _, _, _, _)? = entities[terminal], type >> 8 == 1 else {
+        return nil
+      }
+      for id in entities.keys.sorted() {
+        guard case .outputTerminal(let type, let source, _, _)? = entities[id], type >> 8 != 1 else {
+          continue
+        }
+        visited = []
+        if let (_, _, control) = upstream(source, { found, _ in found == terminal }) {
+          return (kind(type), control, terminal, id)
+        }
+      }
+      return nil
+    case .capture:
+      guard case .outputTerminal(let type, let source, _, _)? = entities[terminal], type >> 8 == 1
+      else { return nil }
+      guard let (end, type, control) = upstream(source, { _, type in type >> 8 != 1 }) else {
+        return nil
+      }
+      return (kind(type), control, end, end)
+    }
+  }
+
+  private static func clockSource(_ entities: [UInt8: Entity], terminal: UInt8) -> UInt8? {
+    var id: UInt8
+    switch entities[terminal] {
+    case .inputTerminal(_, _, _, let clock?, _)?, .outputTerminal(_, _, let clock?, _)?: id = clock
+    default: return nil
+    }
+    for _ in 0..<8 {
+      switch entities[id] {
+      case .clockSource?: return id
+      case .clockMultiplier(let source)?: id = source
+      default: return nil
+      }
+    }
+    return nil
+  }
+
+  /// Every audio function of a configuration, by AudioControl interface.
+  public static func functions(configuration: UsbConfigurationDescription, bytes: [UInt8])
+    -> [UsbAudioFunction]
+  {
+    var seen: Set<UInt8> = []
+    var found: [UsbAudioFunction] = []
+    for interface in configuration.interfaces where interface.alternateSetting == 0 {
+      guard seen.insert(interface.number).inserted,
+        let function = UsbAudioFunction(
+          configuration: configuration, bytes: bytes, controlInterface: interface.number)
+      else { continue }
+      found.append(function)
+    }
+    return found
+  }
+}
