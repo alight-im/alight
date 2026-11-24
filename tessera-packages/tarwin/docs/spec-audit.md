@@ -361,6 +361,14 @@ entries the changes of 5128 and 5156 wrote in sections 20 and 24
 (ST-064; VM-049) were checked for the sources they cite, which exist.
 No other change to `tessera-packages/tarwin` landed between 5100 and
 5156.
+At 5259 the changes of 5177, 5206 and 5216 were folded into sections
+13, 23 and 34 (MM-202 to MM-205, the user page table, which nothing
+composes; the hosted machine's device assignment, which no hypervisor
+source calls; AC-040, the System calls suite on target, 14 of 176 calls
+served; read, tests not run), and the entries the changes of 5170 and
+5244 wrote in sections 5 and 26 (BO-072; PW-086 to PW-088) were found
+in place. No other change to `tessera-packages/tarwin` landed between
+5156 and 5259.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -3203,6 +3211,28 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     behind the `OPENSSL` variable, which the repository's rule on
     hard-coded paths forbids ("A hard-coded fallback behind an
     environment variable is still a hard-coded path").
+
+- Folded at 5259 (MM-202 to MM-205, the change of 5177; read, tests not
+  run). `UserPageTable` (`tarwin-mm/Sources/TarwinMM/UserPageTable.swift:128`)
+  is the translation tables of a user address space as an editor over
+  two things it is given, a `TranslationFormat` (`:50`, the entry
+  encodings; aarch64, x64 and rv64 ones are in
+  `tarwin-mm/ports/Sources/TarwinMMPorts/TranslationFormat*.swift`) and
+  a `TranslationTableMemory` (`:89`, table pages, loads, stores and
+  invalidation): `publish` (`:336`), `remove` (`:503`), `revokeWrite`
+  (`:515`), `promote` (`:689`), `splitLargePages` (`:774`) and `lookup`
+  (`:823`). Edits are ordered break, invalidate, make (MM-203); a
+  writable and executable leaf is refused and a large-page proof is
+  verified against the entries before a merge (MM-205, §13.6, §13.8).
+  **Gap:** it is a mechanism with no caller. No source outside its own
+  file, the three formats and their tests names `UserPageTable`; the
+  fault path of this section (`resolveFault`,
+  `tarwin-mm/Sources/TarwinMM/AddressSpace.swift:1085`) returns its
+  outcome and nothing publishes it into a table, and no
+  `TranslationTableMemory` exists outside the tests, so the stores are
+  not yet "the composition's, which routes them through the gated
+  writer of section 25.2.1" as MM-202 intends. What the entries above say of §13.2
+  to §13.5 on the hosted machine's tables is unchanged.
 
 ### §14 Kernel memory allocation — Partial
 
@@ -6264,6 +6294,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   posted interrupts" step of `Assignment.swift` are still not run
   against it, and the gaps of §23.4 and §23.5 above stand as written.
 
+- Folded at 5259 (the change of 5206; read, tests not run; it records
+  no decision). The hosted machine now models §23.5's translation:
+  `assign(device:to:)`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/DeviceAssignment.swift:247`)
+  gives a device to a `HostedGuestSpace`, whose stage two then
+  translates the device's DMA with the guest's access and feeds the
+  dirty log; `bindGuestStage` (`:312`) adds the guest's own tables as a
+  first stage walked through stage two; a device is attached to a
+  domain or assigned, never both; `invalidateGuestStage` (`:349`,
+  `:361`) and `invalidateStageTwo` (`:377`, `:391`) drop cached nested
+  translations and `staleAssignedTranslationCount` (`:401`) counts
+  those left. **Gap:** nothing of the hypervisor uses it. `assign(device:to:)`,
+  `bindGuestStage` and the invalidations are named by no source outside
+  `tarwin-arch-hosted` and its `DeviceAssignmentTests`: `tarwin-hv`'s
+  hosted port answers the call by appending the slot's name to a list
+  (`tests/TarwinHVPortTests/HostedKernel.swift:281`), and the "install
+  nested translation" closure of `Assignment.swift` is still supplied
+  by nothing, so what the entries above record of §23.5 stands, with
+  the model that closure would drive now present.
+
 ### §24 The reference virtual machine monitor — Partial
 
 - §24.3: device models under `tvmm/Sources/TVMM/` (`Vsock`, `FileSystem`,
@@ -9219,6 +9269,29 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   entry describes is false for TW-040 to TW-044. Counted from the two
   files, not by running the test; the catalogue is its owner's to
   extend.
+
+- Folded at 5259 (AC-040, the change of 5216; read, not run: the check
+  boots QEMU machines). §34.1's System calls suite ("every call with
+  valid and invalid arguments") has its first cases on target:
+  `conformance/check-syscalls-guest.sh` boots the conformance guest on
+  aarch64, x64 and rv64 with `syscall.valid-index` and
+  `syscall.invalid-index`
+  (`conformance/guest/Sources/GuestCases/Syscalls.swift`), which enter
+  every call of the generated table through `dispatchCall` with the
+  `tarwin-syscall` providers and `TarwinCallKernel` composed into the
+  guest image. `conformance/syscall-boundary.tsv` records what passes:
+  14 calls under each key (`Event.create`, `EventPair.create`,
+  `Handle.close`, `closeMany`, `duplicate`, `info` and `replace`,
+  `Object.signal`, `Object.wait`, `Process.current`, `Sync.requeue`,
+  `wait32`, `wait64` and `wake`). **Gap, as recorded by the change:**
+  the other 162 calls of the table are served by no provider of the
+  image and are reported `not-composed`, a failing outcome, so the
+  suite's verdict is FAIL; the script fails only on a regression
+  against the record. The cases enter the dispatcher in a privileged,
+  untranslated image, not through the trap from user mode (that path
+  stays with `tarwin-syscall/tests/UserTrapProbe`), and the image is
+  the conformance guest, not the composed kernel of
+  `tessera/build/tarwin-kernel`.
 
 ### §35 Diagnostics — Partial
 
