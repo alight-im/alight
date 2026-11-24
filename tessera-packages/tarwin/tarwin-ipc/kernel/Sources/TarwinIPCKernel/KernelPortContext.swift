@@ -154,8 +154,9 @@ public struct KernelPortContext<M: PortCallMachine> {
   @_semantics("tarwin.context.any")
   public func waiter() -> KernelPortWaiter<M> { KernelPortWaiter(calls: calls) }
 
-  /// Carry out pending port closes and destructions, at most `settleLimit`
-  /// of them. The caller holds no handle-table or port lock.
+  /// Carry out pending port closes and destructions and the cancellations
+  /// owed for closed handle names, at most `settleLimit` of them. The caller
+  /// holds no handle-table or port lock.
   // Invariant: `ports` and the object space are the pinned storage the
   // initializers were promised. A notified header is a live port whose lock
   // is held.
@@ -172,7 +173,12 @@ public struct KernelPortContext<M: PortCallMachine> {
         var work = unsafe KernelPortNotifications(objects: objects, machine: machine, header: header)
         unsafe work.portEvent(.readiness(header.pointee.koid, header.pointee.signals))
       },
-      unpin: { machine.unpinPortRing($0) })
+      unpin: { machine.unpinPortRing($0) },
+      cancel: { machine.cancelOperation(port: $0, source: $1, operation: $2) },
+      event: { header, event in
+        var work = unsafe KernelPortNotifications(objects: objects, machine: machine, header: header)
+        work.portEvent(event)
+      })
   }
 
   /// Take a port from the pool for the caller's job, giving an empty pool

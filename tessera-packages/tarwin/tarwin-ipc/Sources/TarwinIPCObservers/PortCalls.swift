@@ -175,6 +175,12 @@ public struct PortObject: ~Copyable {
     return result
   }
 
+  /// `CompletionPort.takeNewOwner` of the port's queue, for the owner of the
+  /// port's lock to drain before it releases the lock.
+  public mutating func takeNewOwner() -> (slot: Int, owner: OperationHandle?)? {
+    queue.takeNewOwner()
+  }
+
   private func recordReadiness(_ notify: (PortQueueEvent) -> Void) {
     let old = header.pointee.signals
     let new = queue.readable ? old | 1 : old & ~1

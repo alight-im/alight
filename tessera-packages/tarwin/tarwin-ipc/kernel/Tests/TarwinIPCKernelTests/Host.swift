@@ -79,7 +79,8 @@ final class Host: @unchecked Sendable {
     channels pool: Int, messages: Int = 4, queueBytes: Int = 256, events: Int = 8,
     threads: Int = 8, cpus: Int = 8, userWords: Int = 512, jobs: Int = 4, processes: Int = 8,
     ports portPool: Int = 4, portCapacity: Int = 8, observed: Int = 4,
-    timers timerPool: Int = 4, timerShards: Int = 2, timersPerShard: Int? = nil
+    timers timerPool: Int = 4, timerShards: Int = 2, timersPerShard: Int? = nil,
+    portOwners: Bool = true
   ) {
     threadCount = threads
     ends = Array(repeating: nil, count: threads)
@@ -149,7 +150,8 @@ final class Host: @unchecked Sendable {
         objects: UnsafePointer(space), koids: UnsafePointer(koids),
         portRecords: slab(PortRecord.self, portPool), portHeaders: slab(ObjectHeader.self, portPool),
         portObjects: slab(PortObject.self, portPool), portIndex: slab(Int.self, portBuckets),
-        capacity: portCapacity, portPackets: slab(PortSlot.self, portPool * portCapacity))!)
+        capacity: portCapacity, portPackets: slab(PortSlot.self, portPool * portCapacity),
+        portOwners: portOwners ? slab(PortOwnerEntry.self, portPool * portCapacity) : nil)!)
     var observerBuckets = 1
     while observerBuckets < observed * 2 { observerBuckets *= 2 }
     observers.initialize(
@@ -424,6 +426,7 @@ final class Host: @unchecked Sendable {
       host.record { $0.lastClosed.append(koid) }
     }
     func invalidated(process: UInt64, name: UInt64) {
+      host.ports.pointee.invalidated(process: process, name: name)
       host.record { $0.invalidatedNames.append(name) }
     }
     func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {

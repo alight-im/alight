@@ -126,9 +126,6 @@ does. The context settles before `Object.waitAsync` returns; a kernel calls
 `settle` on its way out of every other call and from its timer tick while
 `pendingCount` is nonzero.
 
-Cancellation of an observer when the name it was armed through is closed is
-not in the native kernel yet.
-
 ```sh
 cd kernel
 nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.ObserverSpaceTests'
@@ -138,6 +135,43 @@ nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.ObserverSpaceTests'
 observer, a signal change on an unobserved object and one report of a
 repeating observer with 16 and with 16,384 other objects observed, and
 fails when the second costs more.
+
+### Closing a handle name
+
+Closing, replacing or transferring a handle name cancels the asynchronous
+operations started through it (Tarwin §9.1): signal observers, timer
+armings and every other operation that reserved its completion with that
+name as its owner. An operation started through a duplicate, or through
+another process's name of the same number, is untouched.
+
+The kernel's machine passes `CallMachine.invalidated(process:name:)` to
+`KernelPortSpace.invalidated(process:name:)`. The port space keeps an index
+from (process, name) to the completion slots reserved through that name, in
+`portOwners` storage the kernel hands to its initializer: one
+`PortOwnerEntry` per completion slot of the pool, so the index cannot run
+out. Every reservation made while a port's lock is held is entered before
+the lock is released, whichever backend made it. An entry whose operation
+ended stays until its slot is reserved again or its port is destroyed; it
+costs a later close of that name one look at a port that answers "nothing
+pending".
+
+`invalidated` runs under the closing process's handle-table lock and only
+queues the name's entries. `settle` then asks each entry's port to cancel
+what the name still has pending there and tells the machine
+(`cancelOperation`), which routes it to the backend as `Port.cancel` does;
+the backend's own `settle` posts the Cancelled completion. A space made
+without `portOwners` keeps no index and cancels nothing.
+
+`NameCloseBenchmarkTests` measures duplicate + arm + close + take of the
+Cancelled completion, and the close of a name nothing was armed through,
+with 16 and with 16,384 operations armed through other names, and fails
+when the larger costs more.
+
+```sh
+cd kernel
+nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.NameCloseTests'
+nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.NameCloseBenchmarkTests'
+```
 
 ## The kernel's synchronous calls
 

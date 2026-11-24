@@ -191,6 +191,44 @@ final class CompletionPortTests: XCTestCase {
     }
   }
 
+  /// Each reservation made through a handle name is reported once, with the
+  /// slot it took; one that ended before it was reported, or was made
+  /// through no name, reports no owner, and a slot used again is reported
+  /// again.
+  func testReservationsThroughANameAreReportedOnce() {
+    var storage = [PortSlot](repeating: PortSlot(), count: 2)
+    storage.withUnsafeMutableBufferPointer { slab in
+      var port = CompletionPort(storage: slab)!
+      let a = OperationHandle(process: 1, name: 5)!
+      let b = OperationHandle(process: 1, name: 6)!
+      XCTAssertNil(port.takeNewOwner())
+      let first = port.reserve(object: 10, key: 1, kind: 1, owner: a)!
+      XCTAssertNotNil(port.reserve(object: 11, key: 2, kind: 1))
+      var reported = port.takeNewOwner()
+      XCTAssertEqual(reported?.owner, a)
+      XCTAssertNil(port.takeNewOwner())
+      guard let slot = reported?.slot else { return XCTFail() }
+
+      // Ended before anyone asked: the slot is reported, its owner is not.
+      XCTAssertEqual(port.finish(first, at: 1) { PortPacket() }, 1)
+      XCTAssertNotNil(port.take())
+      let second = port.reserve(object: 10, key: 3, kind: 1, owner: b)!
+      XCTAssertEqual(port.finish(second, at: 2) { PortPacket() }, 1)
+      reported = port.takeNewOwner()
+      XCTAssertEqual(reported?.slot, slot)
+      XCTAssertNil(reported?.owner)
+      XCTAssertNil(port.takeNewOwner())
+
+      // The slot's next reservation is reported with its own owner.
+      XCTAssertNotNil(port.take())
+      XCTAssertNotNil(port.reserve(object: 10, key: 4, kind: 1, owner: b))
+      reported = port.takeNewOwner()
+      XCTAssertEqual(reported?.slot, slot)
+      XCTAssertEqual(reported?.owner, b)
+      XCTAssertNil(port.takeNewOwner())
+    }
+  }
+
   func testCancelWaitsForProviderAndDoesNotInstallResults() {
     var slab = [PortSlot](repeating: PortSlot(), count: 3)
     slab.withUnsafeMutableBufferPointer { storage in

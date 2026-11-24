@@ -27,6 +27,29 @@ public struct PortRecord: ~Copyable {
   fileprivate var koid: UInt64 = 0
   fileprivate var work: UInt8 = 0
   fileprivate var workNext = -1
+  // Under the gate: how many of the port's completion slots are in the
+  // index of handle names.
+  fileprivate var owned = 0
+  @_semantics("tarwin.context.any")
+  public init() {}
+}
+
+/// One completion slot of one port in the space's index of handle names
+/// (see `KernelPortSpace.invalidated`). The entry at the same position as a
+/// port's completion slot says which handle name the operation last
+/// reserved there was started through. Each entry is also the head of one
+/// chain of the index. Everything is under the space's gate.
+public struct PortOwnerEntry {
+  // Zero while the entry is in no chain.
+  fileprivate var process: UInt64 = 0
+  fileprivate var name: UInt64 = 0
+  fileprivate var head = -1
+  fileprivate var previous = -1
+  fileprivate var next = -1
+  // The chain of entries whose name stopped naming its object.
+  fileprivate var workNext = -1
+  fileprivate var queued = false
+  fileprivate var invalidated = false
   @_semantics("tarwin.context.any")
   public init() {}
 }
@@ -62,6 +85,21 @@ private let workDestroyed: UInt8 = 8  // `destroy` was called; sticky
 /// could still see its header has left the object space's read epoch
 /// (Tarwin §9.3, §15.1), as for channels.
 ///
+/// Closing a handle name cancels the asynchronous operations started
+/// through it (Tarwin §9.1). The kernel's `CallMachine.invalidated` gives
+/// only the process and the name, so the space keeps an index from the two
+/// to the completion slots of the operations reserved through them, in
+/// storage parallel to the completion slots: nothing can exhaust it. Every
+/// path that locks a port takes the port's new reservations into the index
+/// before it unlocks, and an arming holds the handle table of the name it
+/// resolved until then, so a close that follows finds the operation. An
+/// entry is not removed when its operation ends: it is replaced when its
+/// slot is reserved again and removed with its port. `invalidated` marks the
+/// entries of the name; `settle` then asks the port of each to cancel what
+/// is still pending for exactly that name, which the port answers from its
+/// own chains, so an entry whose operation has ended costs one look. A
+/// space made without `portOwners` keeps no index and cancels nothing.
+///
 /// Locks, outermost first: a process's handle-table lock, a port's lock, a
 /// wait table's bucket lock, then the gate here (a leaf). Every entry runs
 /// with preemption disabled.
@@ -78,6 +116,7 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
   private let ports: ChannelSlab<PortObject>
   private let index: ChannelSlab<Int>
   private let packets: ChannelSlab<PortSlot>
+  private let owners: ChannelSlab<PortOwnerEntry>?
 
   private let gate = KernelSpinLock()
   // All under the gate; -1 ends a chain.
@@ -92,6 +131,10 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
   // Slots on the retired chain and in the batch waiting out its grace period.
   private let waiting = Atomic<Int>(0)
   private let graceCount = Atomic<Int>(0)
+  private let ownerWorkHead = Atomic<Int>(-1)
+  private let ownerWorkTail = Atomic<Int>(-1)
+  // Entries in the index of handle names. Read without the gate.
+  private let owned = Atomic<Int>(0)
   // Read without the gate.
   private let live = Atomic<Int>(0)
   private let pending = Atomic<Int>(0)
@@ -100,7 +143,8 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
   /// All storage is the caller's, pinned for the life of the space and
   /// reached only through it. For `n` ports: `portRecords`, `portHeaders`
   /// and `portObjects` hold `n` each, `portIndex` has a power-of-two count
-  /// and `portPackets` holds `n * capacity`. All of it may be uninitialized.
+  /// and `portPackets` holds `n * capacity`, as does `portOwners` when it is
+  /// given. All of it may be uninitialized.
   /// The koid source and the object space outlive this space.
   // Invariant: The caller's promise above, taken once. Every slab index
   // written below is inside the count just checked.
@@ -111,7 +155,8 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
     portHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
     portObjects: UnsafeMutableBufferPointer<PortObject>,
     portIndex: UnsafeMutableBufferPointer<Int>,
-    capacity: Int, portPackets: UnsafeMutableBufferPointer<PortSlot>
+    capacity: Int, portPackets: UnsafeMutableBufferPointer<PortSlot>,
+    portOwners: UnsafeMutableBufferPointer<PortOwnerEntry>? = nil
   ) {
     guard let records = unsafe ChannelSlab(portRecords),
       let headers = unsafe ChannelSlab(portHeaders), let ports = unsafe ChannelSlab(portObjects),
@@ -120,6 +165,15 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
       headers.count == records.count, ports.count == records.count,
       index.count & (index.count - 1) == 0, packets.count == records.count * capacity
     else { return nil }
+    if let portOwners = unsafe portOwners {
+      guard let owners = unsafe ChannelSlab(portOwners), owners.count == packets.count else {
+        return nil
+      }
+      for entry in 0..<owners.count { owners.initialize(entry, to: PortOwnerEntry()) }
+      self.owners = owners
+    } else {
+      self.owners = nil
+    }
     unsafe self.objects = objects
     unsafe self.koids = koids
     self.capacity = capacity
@@ -140,7 +194,8 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
   public var portCount: Int {
     @_semantics("tarwin.context.any") get { live.load(ordering: .acquiring) }
   }
-  /// Ports whose close or destruction `settle` has still to carry out.
+  /// Ports whose close or destruction, and operations of closed handle
+  /// names whose cancellation, `settle` has still to carry out.
   public var pendingCount: Int {
     @_semantics("tarwin.context.any") get { pending.load(ordering: .acquiring) }
   }
@@ -291,7 +346,10 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
   ) -> R? {
     guard let slot = unsafe headers.slot(of: UnsafeRawPointer(header)) else { return nil }
     records[slot].lock.lock()
-    defer { records[slot].lock.unlock() }
+    defer {
+      reportOwners(slot)
+      records[slot].lock.unlock()
+    }
     return body(&ports[slot])
   }
 
@@ -315,12 +373,173 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
       gate.unlock()
       guard slot != -1 else { return nil }
       records[slot].lock.lock()
-      defer { records[slot].lock.unlock() }
+      defer {
+        reportOwners(slot)
+        records[slot].lock.unlock()
+      }
       // `closed` and `gone` are the lock's; the koid is the gate's, and is
       // rewritten only when the slot is created anew, after the epoch.
       guard !records[slot].closed, !records[slot].gone else { return nil }
       return unsafe body(&ports[slot], UnsafePointer(headers.address(slot)))
     }
+  }
+
+  // MARK: Handle names
+
+  @_semantics("tarwin.context.any")
+  private func ownerBucket(
+    _ owners: ChannelSlab<PortOwnerEntry>, process: UInt64, name: UInt64
+  ) -> Int {
+    fixedBucket(process ^ (name &* 0x9e37_79b9_7f4a_7c15), slots: owners.count)
+  }
+
+  // Caller holds the gate; the entry is in a chain.
+  @_semantics("tarwin.context.any")
+  private func unlinkOwner(_ owners: ChannelSlab<PortOwnerEntry>, _ entry: Int) {
+    let previous = owners[entry].previous
+    let next = owners[entry].next
+    if previous == -1 {
+      let b = ownerBucket(owners, process: owners[entry].process, name: owners[entry].name)
+      owners[b].head = next
+    } else {
+      owners[previous].next = next
+    }
+    if next != -1 { owners[next].previous = previous }
+    owners[entry].process = 0
+    owners[entry].name = 0
+    owners[entry].previous = -1
+    owners[entry].next = -1
+    // What was owed for the name is not owed by whatever comes next.
+    owners[entry].invalidated = false
+    records[entry / capacity].owned -= 1
+    owned.wrappingSubtract(1, ordering: .relaxed)
+  }
+
+  /// Take the port's new reservations into the index. The caller holds the
+  /// port's lock and is about to release it.
+  @_semantics("tarwin.context.any")
+  private func reportOwners(_ slot: Int) {
+    guard let owners else { return }
+    while let reserved = ports[slot].takeNewOwner() {
+      let entry = slot * capacity + reserved.slot
+      gate.lock()
+      if owners[entry].process != 0 { unlinkOwner(owners, entry) }
+      if let owner = reserved.owner {
+        let b = ownerBucket(owners, process: owner.process, name: owner.name)
+        let first = owners[b].head
+        owners[entry].process = owner.process
+        owners[entry].name = owner.name
+        owners[entry].previous = -1
+        owners[entry].next = first
+        if first != -1 { owners[first].previous = entry }
+        owners[b].head = entry
+        records[slot].owned += 1
+        owned.wrappingAdd(1, ordering: .relaxed)
+      }
+      gate.unlock()
+    }
+  }
+
+  /// Take a dead port's slots out of the index, a bounded run under the gate
+  /// at a time. The port is shut, so nothing is reserved on it again.
+  @_semantics("tarwin.context.any")
+  private func forgetOwners(_ slot: Int) {
+    guard let owners else { return }
+    var at = 0
+    while at < capacity {
+      gate.lock()
+      guard records[slot].owned != 0 else {
+        gate.unlock()
+        return
+      }
+      let end = Swift.min(capacity, at + 64)
+      while at < end {
+        if owners[slot * capacity + at].process != 0 { unlinkOwner(owners, slot * capacity + at) }
+        at += 1
+      }
+      gate.unlock()
+    }
+  }
+
+  /// A handle name of `process` stopped naming its object (the kernel's
+  /// `CallMachine.invalidated`): the operations started through it that are
+  /// still pending on a port are cancelled and complete with Cancelled.
+  /// Work under the gate in proportion to the operations ever reserved
+  /// through the name and not replaced since, under any lock; `settle`
+  /// carries the cancellations out.
+  @_semantics("tarwin.context.any")
+  public func invalidated(process: UInt64, name: UInt64) {
+    guard let owners, process != 0, name != 0, owned.load(ordering: .acquiring) != 0 else {
+      return
+    }
+    gate.lock()
+    var entry = owners[ownerBucket(owners, process: process, name: name)].head
+    while entry != -1 {
+      if owners[entry].process == process, owners[entry].name == name,
+        !owners[entry].invalidated
+      {
+        owners[entry].invalidated = true
+        if !owners[entry].queued {
+          owners[entry].queued = true
+          owners[entry].workNext = -1
+          let tail = ownerWorkTail.load(ordering: .relaxed)
+          if tail == -1 {
+            ownerWorkHead.store(entry, ordering: .relaxed)
+          } else {
+            owners[tail].workNext = entry
+          }
+          ownerWorkTail.store(entry, ordering: .relaxed)
+          pending.wrappingAdd(1, ordering: .relaxed)
+        }
+      }
+      entry = owners[entry].next
+    }
+    gate.unlock()
+  }
+
+  // One entry of the chain `invalidated` fills. False when it is empty.
+  // Invariant: The entry's port is in a slot that cannot be recycled before
+  // this CPU leaves the read epoch the caller entered; its header address is
+  // located in the slab and handed on under that contract.
+  @_semantics("tarwin.context.any")
+  private func settleOwner(
+    cancel: (_ port: UInt64, _ source: UInt64, PortOperation) -> Void,
+    event: (UnsafePointer<ObjectHeader>, PortQueueEvent) -> Void
+  ) -> Bool {
+    guard let owners else { return false }
+    gate.lock()
+    let entry = ownerWorkHead.load(ordering: .relaxed)
+    var owner: OperationHandle? = nil
+    if entry != -1 {
+      let next = owners[entry].workNext
+      ownerWorkHead.store(next, ordering: .relaxed)
+      if next == -1 { ownerWorkTail.store(-1, ordering: .relaxed) }
+      owners[entry].queued = false
+      owners[entry].workNext = -1
+      // An entry replaced or removed since owes nothing.
+      if owners[entry].invalidated {
+        owners[entry].invalidated = false
+        owner = OperationHandle(process: owners[entry].process, name: owners[entry].name)
+      }
+      pending.wrappingSubtract(1, ordering: .relaxed)
+    }
+    gate.unlock()
+    guard entry != -1 else { return false }
+    guard let owner else { return true }
+    let slot = entry / capacity
+    records[slot].lock.lock()
+    if !records[slot].closed, !records[slot].gone {
+      let koid = records[slot].koid
+      let header = unsafe UnsafePointer(headers.address(slot))
+      // The port answers from its own chain of the name, so every operation
+      // of the name on this port is cancelled at its first entry.
+      ports[slot].withQueue(
+        notify: { unsafe event(header, $0) },
+        { queue in _ = queue.cancel(owner: owner) { cancel(koid, $0.source, $0) } })
+    }
+    reportOwners(slot)
+    records[slot].lock.unlock()
+    return true
   }
 
   // MARK: Lifecycle
@@ -367,14 +586,19 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
     return true
   }
 
-  /// Carry out at most `limit` pending closes and destructions and return
-  /// how many were done. Call it holding no handle-table or port lock, and
-  /// from a timer tick or an idle CPU while `pendingCount` is nonzero.
+  /// Carry out at most `limit` pending closes, destructions and
+  /// cancellations for closed handle names and return how many were done.
+  /// Call it holding no handle-table or port lock, and from a timer tick or
+  /// an idle CPU while `pendingCount` is nonzero.
   /// `disarm` receives the port's koid, the source object and the operation
   /// of each signal observer that still delivered to a port being shut;
   /// `notify` a port that is still referenced and whose signals changed,
-  /// under its lock. Neither may reenter the port. `unpin` receives the ring
-  /// pin of a destroyed port, with no lock held.
+  /// under its lock. `cancel` receives the port's koid, the source object
+  /// and the operation of each pending operation whose handle name was
+  /// closed, as `Port.cancel` would report it, and `event` what the port
+  /// reports while it is asked, both under the port's lock. None may
+  /// reenter the port. `unpin` receives the ring pin of a destroyed port,
+  /// with no lock held.
   // Invariant: A port taken from the work chain is in a slot that cannot be
   // recycled before this CPU leaves the read epoch entered around it: a slot
   // is retired only by the work of its destruction, and returns to the pool
@@ -386,7 +610,9 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
     limit: Int, cpu: Int,
     disarm: (_ port: UInt64, _ source: UInt64, PortOperation) -> Void,
     notify: (UnsafePointer<ObjectHeader>) -> Void,
-    unpin: (_ ringPin: UInt64) -> Void
+    unpin: (_ ringPin: UInt64) -> Void,
+    cancel: (_ port: UInt64, _ source: UInt64, PortOperation) -> Void = { _, _, _ in },
+    event: (UnsafePointer<ObjectHeader>, PortQueueEvent) -> Void = { _, _ in }
   ) -> Int {
     var done = 0
     while done < limit, pending.load(ordering: .acquiring) != 0 {
@@ -403,7 +629,7 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
           pending.wrappingSubtract(1, ordering: .relaxed)
         }
         gate.unlock()
-        guard slot != -1 else { return false }
+        guard slot != -1 else { return unsafe settleOwner(cancel: cancel, event: event) }
         let dead = bits & workDead != 0
         records[slot].lock.lock()
         if dead { records[slot].gone = true }
@@ -425,6 +651,7 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
         records[slot].lock.unlock()
         if pinned { unpin(pin) }
         guard dead else { return true }
+        forgetOwners(slot)
         gate.lock()
         unlink(slot)
         records[slot].next = -1
