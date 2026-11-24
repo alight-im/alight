@@ -286,6 +286,23 @@ recovery program; read, tests not run), the entries the changes of 4600
 and 4613 wrote in sections 24, and 5 with 6 (VM-048, BO-071) were
 checked for the sources they cite, which exist, and the change of 4665
 changes a test of `libtessera` only.
+At 4824 section 13, last re-read at 2541, was re-read clause by clause,
+caller by caller (the hosted kernel is the one composition that answers
+the memory system calls, over decision records only: a successful
+`Memory.map` reaches no translation of the task, file-backed mappings
+fail closed, and its context draws no placement entropy, so a `map` or
+`reserve` with `hint` 0 fails; the hosted kernel's pressure source
+passes `HostedPressureAddressSpace` an argument and reads a member the
+library does not have, and nothing calls its pressure service outside a
+test; the hosted footprint is computed by the kernel composition and
+not by `processFootprint`; the linked kernel builds the direct map,
+the startup ranges and the stacks and stops there: no fault entry, no
+pressure thread, no swap, and no step write-protects the page tables
+that map code; `PageFaultEntryTests`, `PressureThreadTests`,
+`KernelAddressSpaceTests` and `MemoryCallTests` run here, 27 and 54
+passed), the change of 4770 was folded into section 21 (NET-054; read,
+tests not run), and the entry the change of 4808 wrote in section 17
+(TS-130) was checked for the sources it cites, which exist.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -2783,6 +2800,164 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     relative to the program counter in hand-written assembly has no
     relocation and is not checked.
 
+- Re-read at 4824, clause by clause, caller by caller (last re-read at
+  2541). Run here: `PageFaultEntryTests`, `PressureThreadTests` and
+  `KernelAddressSpaceTests` of `tarwin-mm`, 27 passed; `MemoryCallTests`
+  of `tarwin-mm/calls`, 54 passed. The hosted kernel
+  (`tessera/build/tarwin-hosted`) targets macOS 26 and was read, not
+  built. The bullets above cite the lines of the sequence they were
+  written at; the memory system calls moved at 2635 to
+  `tarwin-mm/calls/Sources/TarwinMMCalls/MemoryCalls.swift`, and the
+  lines given here are those of 4824. Status stays Mechanism.
+  - Who composes what. Three compositions use `tarwin-mm`. The W1
+    bootstrap (`tessera/build/tarwin`) uses `ImageReservations` only
+    (`Sources/TarwinW1Bootstrap/ImagePlacement.swift`). The linked
+    kernel (`tessera/build/tarwin-kernel`) uses `KernelAddressLayout`
+    and `KernelStackTable` in its memory stage
+    (`Sources/TarwinKernel/MemoryStage.swift`) and nothing of user
+    memory. The hosted kernel (`tessera/build/tarwin-hosted`) is the
+    only source outside tests that conforms to `MemoryCallContext`
+    (`Sources/TarwindKernel/MemoryObjects.swift:132`) and constructs
+    `MemorySyncCalls` (`Calls.swift:542`, dispatched at `:631`).
+  - §13.3, §13.4 in the hosted kernel: the calls decide over records and
+    change no translation. The caller's `UserAddressSpace` is a table of
+    128 mapping and 32 reservation records for aarch64 with 47 bits
+    (`MemoryObjects.swift:13`; its comment: "In the hosted harness no
+    guest page tables exist — the task host owns real translation").
+    The task's real space, `HostedAddressSpace`, is reached by copy-in
+    and copy-out (`Calls.swift:43`, `:56`; `MemoryObjects.swift:164`,
+    `:176`), by thread stacks and their guards
+    (`HostedThreading.swift:40`, `:50`, `:97`) and by pressure; the
+    only real mappings are the loader's
+    (`tarwin-loader/hosted/TarwinLoaderHosted/Sources/TarwinLoaderHosted/Loader.swift:193`)
+    and the stacks. **Gap:** no source applies a successful
+    `Memory.map`, `protect` or `unmap` to the task's space, so §13.4's
+    rules (W^X at `MemoryCalls.swift:647` and `:815`, sealed `Code` at
+    `:545`) are decided and returned but a task that reads the address
+    `map` returned reads nothing of the object. `Sync.wait` reads its
+    word from the object's bytes through the record
+    (`Calls.swift:212`), which its own comment calls "a harness
+    approximation". **Gap:** `acquireFileBacking` returns nil
+    (`MemoryObjects.swift:226`), so a `File` object (§13.3) cannot be
+    mapped. `MemoryComposition` is built with no backing provider
+    (`Kernel.swift:138`, `:145`).
+  - §13.3 entitlement in the hosted kernel: `callerEntitlements`
+    (`MemoryObjects.swift:153`) returns every entitlement for a task
+    whose entitlement set is nil, and `tessera.driver` only for a set
+    that names it; `MemoryCalls.swift:299` and `:1032` then refuse a
+    `Contiguous` object and a cache policy with error 5. A process
+    launched with no entitlement set carries every bit there (its
+    comment: "unrestricted kernel authority (a nil set) carries every
+    bit"), so for such a process §13.3's "without it either fails with
+    `NotEntitled`" does not hold; which launches leave the set nil was
+    not traced here.
+  - §13.9: `placeDynamically` (`MemoryCalls.swift:583`) takes a nonzero
+    `hint` as the lowest address and, for `hint` 0, a draw of
+    `requiredRandomEntropy(.heapSpan)` above
+    `ordinaryMappingRegionBase` — the clause as written. The draw comes
+    from `drawPlacementEntropy` (`:96`), whose default returns nil
+    (`:104`). **Gap that stands, now with its consequence:** the hosted
+    context does not implement it (the only implementations are in
+    tests, one at
+    `libtessera/Tests/LibTesseraNativeTests/MemoryKernelTests.swift:38`),
+    so in the hosted kernel a `Memory.map` without `Fixed`, or a
+    `Memory.reserve`, whose `hint` is 0 fails rather than being
+    "placed at the first free range at or above a position the kernel
+    draws". The image, stack and heap rows of §13.9's table are the
+    loader's and the hosted host's; the kernel row is drawn by the
+    linked kernel (`Bootstrap.swift:181`, the stream "Tarwin 1.0
+    kernel startup ranges").
+  - §13.5: `handlePageFault`
+    (`tarwin-mm/Sources/TarwinMM/PageFaultEntry.swift`) is named
+    outside its file only by an observation site
+    (`tarwin-trace/observe/Sources/TarwinObserveSites/KernelPathSites.swift`)
+    and tests; `armMemoryFault`, `x64MemoryFault` and `rvMemoryFault`
+    by tests only. **Gap that stands:** no trap handler of any
+    composition calls them; on the hosted kernel XNU resolves the
+    task's faults, and the linked kernel has no user memory.
+    `compressionCodec` and `taggedFrameFaultValid`
+    (`FaultPolicy.swift:103`, `:110`) are referenced nowhere, tests
+    included; `readAheadPages` (`:66`) is called at
+    `MemoryObject.swift:2560`.
+  - §13.6, §13.7: the hosted kernel creates no compressed page and no
+    swap (`tarwin-mm/hosted/README.md`: "Tarwin delegates hosted memory
+    compression to XNU"; `MemoryObjects.swift`: "the hosted harness
+    wires neither compression nor swap"). §13.6's "LZ4 for pages
+    compressed on the reclaim path, zstd at level 1 when the background
+    compactor recompresses long-unused pages", and §13.7's swap file
+    under an ephemeral key, are therefore run by no composition: `backgroundCompactionStep`, `SwapLedger`,
+    `BootSwapKey`, `trfsSwapOut` and `TrfsSwapStore` have no caller
+    outside tests. **Gap that stands.**
+  - §13.10 in the hosted kernel. `serviceMemoryPressure`
+    (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Pressure.swift:23`)
+    collects each process's band, limit and space, signals through a
+    sink (`:56`), and hands the set to `HostedJetsam.handle`
+    (`tarwin-mm/hosted/TarwinMMHosted/Sources/TarwinMMHosted/Pressure.swift:85`),
+    which picks the victim with `selectVictim` and never picks band 6.
+    Three gaps. (1) **The two sources do not agree:**
+    `Pressure.swift:47` of the kernel constructs
+    `HostedPressureAddressSpace(id:band:additionalFootprint:limit:space:)`
+    and `:66` reads its `footprint`, and the library's type
+    (`Pressure.swift:34`–`:48`) has the initializer
+    `init(id:band:limit:space:)` and no `footprint` member;
+    `additionalFootprint` occurs nowhere else in the repository. As
+    read, `TarwindKernel` does not compile against `TarwinMMHosted` at
+    4824; not built here. (2) Nothing calls `noteHostPressure` (`:10`)
+    or `serviceMemoryPressure` outside
+    `Tests/TarwindKernelTests/MemoryPressureTests.swift:57`, so no host
+    pressure event reaches rule 2 ("to processes through LibTessera,
+    starting with the lowest bands") or rule 3. (3) Rule 5's "the
+    system panics with a diagnostic" is `memoryPressureMisconfigured`
+    (`:94`) there, behind the same uncalled service. Rule 4 does run: after a system call
+    `synchronizeFootprint` (`ProcessLifecycle.swift:237`) resizes the
+    job tree's footprint and on refusal calls
+    `HostedJetsam.enforceLimit` (`:258`) with the job's limit and band.
+    `MemoryPressureMachine` and `MemoryPressureService`
+    (`tarwin-mm/Sources/TarwinMM/PressureThread.swift:157`, `:228`),
+    `enforceFootprintLimit` (`Pressure.swift:279`) and
+    `criticalPressureAction` (`:311`) still have no caller outside
+    tests.
+  - §13.13 in the hosted kernel: the footprint is computed by the
+    composition (`MemoryFootprint.swift`: `memoryObjectFootprints`
+    `:29`, `exactFootprint` `:626`, `synchronizeAllFootprints` `:651`),
+    adding kernel metadata of handles, threads, ports, channels,
+    timers and the like to the task space's footprint. It does not
+    call `processFootprint`
+    (`tarwin-mm/Sources/TarwinMM/AddressSpace.swift:1537`), which
+    still has no caller. **Gap:** of §13.13's "its compressed memory
+    at compressed size, its GPU memory" neither is a component (no
+    compressed page exists there, and no GPU term is summed); page
+    tables are XNU's and are not charged.
+    `synchronizeAllFootprints` recomputes every family for every
+    process after a system call that mutates; its cost follows the
+    number of processes and objects, not the call.
+  - §13.11, §13.12: unchanged. `userTagCheckMode`, `userCopyTagsValid`
+    (`MemoryTags.swift:11`, `:24`) and `SharedVirtualAddressingTable`
+    (`SharedVirtualMemory.swift:72`) have no caller outside tests;
+    `armMTEWriteUserTagCheckMode` has none at all. The hosted copy
+    routines check no tag.
+  - §13.14 in the linked kernel. Present: the direct map of every
+    extent of the memory map, writable and never executable
+    (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Bootstrap.swift:192`–`:207`,
+    `protection: .data`); the stack, per-CPU and allocator ranges
+    drawn separately (`:181`, `MemoryStage.swift`). **Gap:** "kernel
+    page tables for code are made read-only after boot" has no step:
+    `KernelAddressLayout.finishBoot`
+    (`tarwin-mm/Sources/TarwinMM/KernelAddressSpace.swift:282`), which
+    marks the table regions sealed in the layout's record, has no
+    caller outside tests, and no source of `Bootstrap.swift` or the
+    architecture files changes the protection of a table frame; the
+    table frames lie in the direct map, which is writable.
+    `validKernelDirectMapBlocks` (`:368`) and
+    `kernelDirectMapBlockLength` (`:308`) still have no caller: the
+    linked kernel chooses its direct-map leaves itself.
+  - Outside §13 but found on the way:
+    `tessera/build/tarwin-hosted/Sources/TarwindHostedSign/main.swift:52`
+    names `/opt/homebrew/opt/openssl@3/bin/openssl` as the fallback
+    behind the `OPENSSL` variable, which the repository's rule on
+    hard-coded paths forbids ("A hard-coded fallback behind an
+    environment variable is still a hard-coded path").
+
 ### §14 Kernel memory allocation — Partial
 
 - §14.1: `tarwin-mm/Sources/TarwinMM/AllocatorEntries.swift:305`.
@@ -5157,6 +5332,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   **Gap that stands:** no source outside the package's tests constructs
   either, and the module as a whole is still outside the kernel profile
   (the entry at 4581 above).
+- Folded at 4824 (NET-054, the change of 4770; read, tests not run),
+  §21.1 ("Multipath TCP"): `MpSendStream` and `MpReceiveStream`
+  (`tarwin-net/Sources/TarwinNet/MptcpData.swift:55`, `:576`) hold the
+  connection-level send and receive data in a ring and words their
+  owner supplies; `MptcpData.swift` joins the files
+  `tarwin-net/check-kernel-profile.sh:14` compiles without allocation,
+  now 43 of the module's 76. `MpSendPlane` and `MpReceivePlane`
+  (`LegacyArrayForms.swift:2257`, `:2361`) are the allocating forms over
+  them. **Gap that stands:** the only sources that name either stream
+  are those two forms, and the module as a whole is still outside the
+  kernel profile.
 
 ### §22 GPU and accelerator support — Partial
 
