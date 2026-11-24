@@ -9692,6 +9692,40 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `CrashReporterContext` by nothing outside tests; crash reporting
     is as section 11.4 records it (the re-read of 4230).
 
+- The row "Processes and jobs" on a target, and section 11.5, at 5565.
+  The target probe (`libtessera/Tests/TargetProbe`) now makes the job
+  calls and `Process.current` from the unprivileged process on the
+  three instruction sets: `JobControlCalls` and `ProcessCurrentCalls`
+  over `KernelTaskContext` and the kernel's task space, with the
+  process started holding a handle to the root job. It checks a job
+  made under the caller's, a looser policy refused at creation and by
+  `Job.setPolicy`, `Manage` required, a process refused as a job,
+  freeze, thaw, kill, a killed job admitting nothing, and at the end
+  the job reclaimed with only the root left. A test composition, like
+  the rest of the probe; processes and threads are not created in it.
+  - **Gap, section 11.5 (a job with no process left that can have none
+    again signals TERMINATED):** `Job.kill` of a job that is already
+    empty publishes nothing. `JobControlCalls` kills with
+    `tree.kill(key)`
+    (`tarwin-syscall/providers/Sources/TarwinObjectCalls/JobControlCalls.swift:161`),
+    the form without an observer, and `JobTree.publishTerminationIfDead`
+    (`tarwin-object/Sources/TarwinObject/JobTree.swift:505`) marks the
+    job's exactly-once publication as made there. The kill that
+    `KernelTaskContext.withJob` makes afterwards with `jobTerminated`
+    as its observer
+    (`tarwin-syscall/providers/Sources/TarwinCallKernel/TaskContext.swift:220`)
+    then finds it already published, so the object's signal word never
+    gains TERMINATED and a waiter on the job sleeps for ever. A job
+    emptied after the kill is not affected: its last `detach` carries
+    the observer. Seen on all three targets in the probe (a wait on the
+    killed job timed out) and on the host:
+    `libtessera/Tests/LibTesseraNativeTests/TaskKernelTests.swift`
+    (`killingAnEmptyJobTerminatesIt`) marks the signal a known issue,
+    and the probe does not ask for it. The fix is the provider's or the
+    tree's (kill through the context's observer, or do not mark the
+    publication made when there is no observer); neither is
+    LibTessera's.
+
 ### §32 Limits — Partial
 
 - Enforced in source: handles (`tarwin-object/Sources/TarwinObject/Handle.swift:2`),

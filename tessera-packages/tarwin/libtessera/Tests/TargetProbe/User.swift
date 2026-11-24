@@ -11,6 +11,7 @@ import TarwinABI
 
 @_extern(c, "outside_call") func outsideCallStub(_ number: UInt64, _ argument: UInt64)
 @_extern(c, "user_report") func report(_ verdict: UInt64)
+@_extern(c, "probe_inherited_job") func inheritedJob() -> UInt64
 
 /// A failed check leaves its number as the verdict and ends the process the
 /// same way a pass does, so the kernel reports which check it was.
@@ -516,10 +517,94 @@ func portChecks(_ kernel: inout Kernel, passed: UInt64, kernelAddress: UInt64) -
   return 0
 }
 
+/// Section 31 "Processes and jobs": the job calls on the process's own job
+/// and on jobs it makes beneath it, and `Process.current`. `job` is the
+/// handle the process was started with. The process's own name from
+/// `Process.current` is borrowed and stays.
+func jobChecks(_ kernel: inout Kernel, job: Handle, passed: UInt64) -> UInt64 {
+  func policy(processes: UInt32, maxQos: Qos) -> JobPolicy {
+    var policy = JobPolicy()
+    policy.maxProcesses = processes
+    policy.maxQos = maxQos.rawValue
+    return policy
+  }
+  // The handle names a job, and a job made under it is a job of its own.
+  guard let info = try? kernel.handleInfo(job), info.type == .job,
+    let child = try? kernel.jobCreate(parent: job, policy: policy(processes: 1, maxQos: .utility)),
+    let childInfo = try? kernel.handleInfo(child), childInfo.type == .job,
+    childInfo.objectId != info.objectId
+  else { return 80 }
+  // A child's policy may not exceed its parent's on any axis, and a policy
+  // is only ever tightened.
+  guard refusal({ () throws(TesseraError) in
+      _ = try kernel.jobCreate(parent: child, policy: policy(processes: 2, maxQos: .utility))
+    }) == .accessDenied,
+    refusal({ () throws(TesseraError) in
+      _ = try kernel.jobCreate(parent: child, policy: policy(processes: 1, maxQos: .userInitiated))
+    }) == .accessDenied,
+    refusal({ () throws(TesseraError) in
+      try kernel.jobSetPolicy(child, policy: policy(processes: 2, maxQos: .utility))
+    }) == .accessDenied,
+    refusal({ () throws(TesseraError) in
+      try kernel.jobSetPolicy(child, policy: policy(processes: 1, maxQos: .background))
+    }) == .ok,
+    refusal({ () throws(TesseraError) in
+      try kernel.jobSetPolicy(child, policy: policy(processes: 1, maxQos: .utility))
+    }) == .accessDenied
+  else { return 81 }
+  // A QoS class that does not exist is refused by LibTessera itself.
+  var beyond = policy(processes: 1, maxQos: .realtime)
+  beyond.maxQos += 1
+  let entries = kernel.gate.entries
+  guard refusal({ () throws(TesseraError) in _ = try kernel.jobCreate(parent: job, policy: beyond) })
+      == .invalidArgument, kernel.gate.entries == entries
+  else { return 82 }
+  // Managing a job takes Manage, and a job handle.
+  guard let inspectOnly = try? kernel.handleDuplicate(child, rights: .inspect),
+    refusal({ () throws(TesseraError) in try kernel.jobKill(inspectOnly) }) == .accessDenied,
+    refusal({ () throws(TesseraError) in
+      _ = try kernel.jobCreate(parent: inspectOnly, policy: policy(processes: 1, maxQos: .background))
+    }) == .accessDenied,
+    refusal({ () throws(TesseraError) in try kernel.handleClose(inspectOnly) }) == .ok,
+    refusal({ () throws(TesseraError) in try kernel.jobFreeze(inspectOnly) }) == .invalidHandle
+  else { return 83 }
+  // Process.current names this process, the same name each time, and a
+  // process is not a job.
+  let own = kernel.processCurrent()
+  guard own.isValid, own != job, kernel.processCurrent() == own,
+    let ownInfo = try? kernel.handleInfo(own), ownInfo.type == .process,
+    refusal({ () throws(TesseraError) in try kernel.jobKill(own) }) == .wrongType
+  else { return 84 }
+  // A job with nothing in it freezes and thaws.
+  guard refusal({ () throws(TesseraError) in try kernel.jobFreeze(child) }) == .ok,
+    refusal({ () throws(TesseraError) in try kernel.jobThaw(child) }) == .ok
+  else { return 85 }
+  // A job that has not been killed is not terminated.
+  guard refusal({ () throws(TesseraError) in
+      _ = try kernel.objectWait(child, signals: .terminated, deadline: passed) }) == .timeout
+  else { return 86 }
+  // A killed job admits nothing more. Its TERMINATED is not asked for here:
+  // the kernel's `Job.kill` does not publish it for a job that was already
+  // empty (`killingAnEmptyJobTerminatesIt` in TaskKernelTests.swift).
+  guard refusal({ () throws(TesseraError) in try kernel.jobKill(child) }) == .ok else { return 87 }
+  guard refusal({ () throws(TesseraError) in
+      _ = try kernel.jobCreate(parent: child, policy: policy(processes: 1, maxQos: .background))
+    }) != .ok
+  else { return 88 }
+  // A job's name closes like any other.
+  guard refusal({ () throws(TesseraError) in try kernel.handleClose(child) }) == .ok,
+    refusal({ () throws(TesseraError) in try kernel.jobKill(child) }) == .invalidHandle,
+    refusal({ () throws(TesseraError) in try kernel.handleClose(job) }) == .ok
+  else { return 89 }
+  return 0
+}
+
 @_cdecl("user_main")
 public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress: UInt64) -> Never {
   var kernel = LibTessera(gate: CountedGate())
   let original = Handle(raw: first)
+  // The job handle waits where the verdict will go.
+  let job = Handle(raw: inheritedJob())
 
   // 1. Handle.info fills a record on this process's stack; the object is the
   // one the kernel installed.
@@ -620,7 +705,11 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
   let failedPort = portChecks(&kernel, passed: t0, kernelAddress: kernelAddress)
   guard failedPort == 0 else { stop(failedPort) }
 
-  // 11. Close-many takes its names from this process's memory; afterwards
+  // 11. Jobs under the process's own, and the process's name for itself.
+  let failedJob = jobChecks(&kernel, job: job, passed: t0)
+  guard failedJob == 0 else { stop(failedJob) }
+
+  // 12. Close-many takes its names from this process's memory; afterwards
   // every name is dead.
   var names = (replaced, original)
   var closed = false
@@ -636,7 +725,7 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
     guard error.code == .invalidHandle else { stop(13) }
   }
 
-  // 12. The same instruction outside LibTessera's code ends the process.
+  // 13. The same instruction outside LibTessera's code ends the process.
   // The verdict carries how often LibTessera entered the kernel.
   report(passVerdict &+ kernel.gate.entries)
   outsideCallStub(TarwinCall.handleClose, 0)

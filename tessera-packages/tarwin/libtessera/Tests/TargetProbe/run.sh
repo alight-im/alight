@@ -68,8 +68,13 @@ for arch in "$@"; do
     compile -module-name ProbeUser -c "$here/User.swift" "$here/Shared.swift" -o "$dir/User.o"
     # shellcheck disable=SC2086
     nice -n 10 "$clang" -target "$target" $asmflags -c "$boot/$arch-user.S" -o "$dir/user-boot.o"
+    # The C helper takes the code model the Swift code of the image has.
+    cflags=$(printf '%s' "$archflags" | sed 's/-Xcc //g')
+    # shellcheck disable=SC2086
+    nice -n 10 "$clang" -target "$target" $asmflags $cflags -O2 -ffreestanding \
+        -c "$here/inherited.c" -o "$dir/inherited.o"
     "$lld" -T "$here/user-$arch.ld" --gc-sections -z max-page-size=4096 \
-        -o "$dir/user.elf" "$dir/user-boot.o" "$dir/User.o" "$dir/gate.o"
+        -o "$dir/user.elf" "$dir/user-boot.o" "$dir/User.o" "$dir/inherited.o" "$dir/gate.o"
     "$objcopy" -O binary "$dir/user.elf" "$dir/user.bin"
 
     # shellcheck disable=SC2086
