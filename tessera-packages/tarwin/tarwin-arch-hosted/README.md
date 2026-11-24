@@ -255,6 +255,23 @@ the code it would run on hardware in its host tests:
   `frequency(ofCPU:)` read what is really delivered, and
   `operatingPointResidency` is the hardware's count of the time at each
   point, which a kernel's run-time-per-frequency book is checked against.
+- Performance requests (sections 12.7 and 26.4, `PerformanceRequests.swift`):
+  `installPerformanceControls` gives clusters the request registers a CPU
+  really writes, with a control value for each operating point (the
+  `control` of tarwin-power's `FrequencyControlPoint`) and a coordination.
+  `writePerformanceRequest` writes the calling CPU's and
+  `readPerformanceRequest` reads it. With `anyCPU` the cluster has one
+  register and any of its CPUs changes it; with `everyCPU` each CPU has
+  its own and the cluster runs at the highest request among the CPUs that
+  execute, so one CPU the kernel did not write holds the whole cluster up.
+  A CPU's own register is back at the boot point's value when the CPU
+  comes online and after an idle state that loses context.
+  `setPerformanceRequestsRefused` is firmware that answers with an error;
+  a refused write changes nothing. `performanceRequest(ofCPU:)` and
+  `performanceRequestWriteCount(cpu:)` are what a test checks the kernel
+  left behind. `HostedPerformanceRequestHardware` has the members of
+  `PerformanceRequestPort` in tarwin-power, and refuses a request for a
+  CPU other than the caller.
 - Heat and energy (sections 26.4 and 26.5): a CPU draws its cluster's
   delivered operating point's power while it executes, and nothing while
   it is offline, stopped, parked for suspend, waiting for an interrupt or
@@ -589,7 +606,8 @@ the code it would run on hardware in its host tests:
   a shadow stack, so both are reported as not offered.
 
 Higher layers' boundaries (`SchedulerMachine`, `SchedulerCounterSource`,
-`UserCopyPrimitive`, `TPMFIFORegisters`, `ErstPlatform`, `PlatformWatchdog`, the hardware members of `PanicPlatform`,
+`UserCopyPrimitive`, `TPMFIFORegisters`, `ErstPlatform`, `PlatformWatchdog`,
+`PerformanceRequestPort`, the hardware members of `PanicPlatform`,
 `SuspendPlatform` and `SoftRebootPlatform`) are matched member for member without importing them,
 so the conformance is an empty extension in the higher package
 (`CounterHardware` takes a wrapper that converts its selection and its
