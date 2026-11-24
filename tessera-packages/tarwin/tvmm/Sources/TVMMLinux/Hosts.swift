@@ -94,9 +94,72 @@ final class GuestRam: @unchecked Sendable {
   /// on the machine lane, where every device model writes.
   private var written: [UInt64]?
 
-  init(aperture: GuestAperture, base: UnsafeMutableRawPointer) {
+  /// Gives the host back the storage of a range of the memory, by offset
+  /// and length in host pages; the range then reads as zeroes.
+  private let release: (UInt64, UInt64) -> Bool
+
+  init(
+    aperture: GuestAperture, base: UnsafeMutableRawPointer,
+    release: @escaping (UInt64, UInt64) -> Bool = { _, _ in false }
+  ) {
     self.aperture = aperture
     self.base = base
+    self.release = release
+  }
+
+  /// Give the host back the storage of `count` guest bytes at `guest`,
+  /// whole pages of RAM (§24.2 ballooning and free-page reporting): what
+  /// they held is gone, and they read as zeroes until written again. That
+  /// is a change of their contents no guest write made, so it counts as
+  /// the VMM's own. False when the host kept them.
+  func discard(_ guest: UInt64, _ count: UInt64) -> Bool {
+    guard count != 0, guest % 4096 == 0, count % 4096 == 0, pointer(guest, count) != nil,
+      release(guest - aperture.base, count)
+    else { return false }
+    wrote(guest, count)
+    return true
+  }
+
+  /// Put `bytes`, whole pages of a snapshot's memory image, at `guest` in
+  /// memory nothing has written yet. A page of zeroes is left alone: the
+  /// memory already reads so, and stays without storage, as the page was
+  /// when the snapshot was taken of a guest that had given it back.
+  func fill(_ guest: UInt64, _ bytes: [UInt8]) -> Bool {
+    guard bytes.count % 4096 == 0, let target = pointer(guest, UInt64(bytes.count)) else {
+      return false
+    }
+    bytes.withUnsafeBytes { source in
+      var page = 0
+      while page < source.count {
+        var any: UInt64 = 0
+        var word = page
+        while word < page + 4096 {
+          any |= source.loadUnaligned(fromByteOffset: word, as: UInt64.self)
+          word += 8
+        }
+        if any != 0 {
+          (target + page).copyMemory(from: source.baseAddress! + page, byteCount: 4096)
+        }
+        page += 4096
+      }
+    }
+    return true
+  }
+
+  /// How much of the guest's RAM the host holds storage for right now.
+  func residentBytes() -> UInt64 {
+    let chunk = 64 << 20
+    var vector = [UInt8](repeating: 0, count: chunk >> 12)
+    var resident: UInt64 = 0
+    var offset = 0
+    let length = Int(aperture.length)
+    while offset < length {
+      let count = min(chunk, length - offset)
+      guard mincore(base + offset, count, &vector) == 0 else { return resident }
+      for page in 0..<((count + 4095) >> 12) where vector[page] & 1 != 0 { resident += 4096 }
+      offset += count
+    }
+    return resident
   }
 
   /// Record that the VMM wrote `count` bytes at `guest`, which are RAM.
@@ -251,6 +314,58 @@ final class EntropySource: DeviceHost, EntropyHost, @unchecked Sendable {
       return waiter
     }
     thread?.join()
+  }
+}
+
+/// The guest's memory balloon (§24.2, §24.3 virtio-balloon, VM-053): a
+/// page the guest puts in the balloon, and a range it reports free, goes
+/// back to the host at once, and comes back zero-filled when the guest
+/// next touches it. Taking a page out of the balloon needs nothing of the
+/// host: the page is the guest's again and is given storage when written.
+final class MemoryBalloon: DeviceHost, BalloonHost, @unchecked Sendable {
+  var device: VirtioBalloon?
+  /// Bytes given back to the host since the machine started, by either
+  /// way. Guarded by the lane.
+  private(set) var releasedBytes: UInt64 = 0
+
+  func reset() -> Bool { true }
+
+  func applyBalloon(_ queue: BalloonQueue, pages: [UInt64]) -> Bool {
+    guard queue == .inflate else { return queue == .deflate }
+    // Runs of adjacent pages go back in one step each. The driver sends
+    // them in the order it allocated them, which is mostly descending or
+    // ascending, so runs are joined in either direction.
+    var start: UInt64 = 0
+    var count: UInt64 = 0
+    for page in pages {
+      if count != 0, page == start + count {
+        count += 4096
+      } else if count != 0, page + 4096 == start {
+        start = page
+        count += 4096
+      } else {
+        if count != 0 { give(start, count) }
+        start = page
+        count = 4096
+      }
+    }
+    if count != 0 { give(start, count) }
+    return true
+  }
+
+  func discardReported(_ extents: [Segment]) -> Bool {
+    for extent in extents { give(extent.address, extent.length) }
+    return true
+  }
+
+  /// A range the host would not take stays as it is, which the guest
+  /// cannot tell from one it took: its contents were the guest's to lose.
+  private func give(_ guest: UInt64, _ count: UInt64) {
+    if memory.discard(guest, count) { releasedBytes &+= count }
+  }
+
+  func schedule(queue: Int, waiting: Bool) {
+    lane.later { [weak self] in _ = self?.device?.resume(queue: queue) }
   }
 }
 

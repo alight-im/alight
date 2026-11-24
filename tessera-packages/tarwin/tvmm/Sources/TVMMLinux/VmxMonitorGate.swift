@@ -25,6 +25,12 @@ public protocol TvmmHostGate: TvmmCallGate {
   /// The memory object's bytes in this process, valid until it is closed.
   func bytes(ofMemory handle: UInt64) -> UnsafeMutableRawBufferPointer?
   @discardableResult func close(handle: UInt64) -> Bool
+  /// Give the host back the storage of `length` bytes at `offset` of the
+  /// memory object, both whole pages inside it; they read as zeroes
+  /// afterwards, in this process and in the guests the object is mapped
+  /// in (§24.2 ballooning and free-page reporting). False when the host
+  /// kept the storage, with the bytes as they were.
+  func discard(memory handle: UInt64, offset: UInt64, length: UInt64) -> Bool
   /// How many vCPUs a machine of this host may have (§24.2 "Up to the
   /// host's count"), and the processor features every one of its
   /// processors has, as a create word (`TvmmX64Features`).
@@ -248,6 +254,17 @@ public final class VmxMonitorGate: TvmmHostGate, @unchecked Sendable {
     locked {
       guard let length = memories[handle] else { return nil }
       return UnsafeMutableRawBufferPointer(start: base + Int(handle), count: Int(length))
+    }
+  }
+
+  /// The object is a range of the file the monitor's machine has as its
+  /// RAM: the range's storage is taken out of the file, for both.
+  public func discard(memory handle: UInt64, offset: UInt64, length: UInt64) -> Bool {
+    locked {
+      guard let size = memories[handle], length != 0, offset % 4096 == 0, length % 4096 == 0,
+        offset <= size, length <= size - offset
+      else { return false }
+      return madvise(base + Int(handle + offset), Int(length), MADV_REMOVE) == 0
     }
   }
 

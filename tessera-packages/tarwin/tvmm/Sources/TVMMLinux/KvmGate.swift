@@ -189,6 +189,18 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
     }
   }
 
+  /// Give the host back the storage of a range of the memory object: the
+  /// pages leave this process and every guest mapping of them, and are
+  /// zero-filled anew when next touched.
+  public func discard(memory handle: UInt64, offset: UInt64, length: UInt64) -> Bool {
+    locked {
+      guard case .memory(let memory)? = objects[handle], length != 0, offset % page == 0,
+        length % page == 0, offset <= memory.length, length <= memory.length - offset
+      else { return false }
+      return madvise(memory.base + Int(offset), Int(length), MADV_DONTNEED) == 0
+    }
+  }
+
   /// Close a handle. A machine's vCPUs must have left `run` and be closed
   /// first; a mapped memory object lives until its mappings are gone.
   @discardableResult
