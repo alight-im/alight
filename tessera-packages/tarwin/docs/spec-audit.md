@@ -4226,6 +4226,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     updated") are `KernelTaskSpace.settle` (`TaskSpace.swift:672`) as
     recorded above; "its memory released" is
     `CallMachine.terminated(process:)`, which no kernel implements.
+- §11.3, the fused `Thread.spawn` (LibTessera 7.3), after EX-167 and
+  EX-168: `ThreadSpawnContext` has a kernel conformer,
+  `KernelTaskContext` over a `ThreadSpawnMachine`
+  (`tarwin-syscall/providers/Sources/TarwinCallKernel/ThreadSpawn.swift`),
+  which supersedes "met only by the hosted kernel" in the section 10 and
+  section 31 entries for this protocol. Admission, the handle and the
+  start are one step under the process's lock (`admit`,
+  `ThreadSpace.swift`). Host evidence only
+  (`providers/Tests/TarwinCallKernelTests/ThreadSpawnTests.swift`).
+  **Gap.** `ThreadSpawnMachine` (the address space's reservation of guard,
+  stack and control page) has a conformer only in that test host; no
+  kernel composition routes `TarwinCall.threadSpawn`.
 
 ### §12 Scheduling — Mechanism
 
