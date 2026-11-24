@@ -6,6 +6,7 @@ tarwin_vector_common
 tarwin_aarch64_context_switch_common
 tarwin_aarch64_fp_save
 tarwin_aarch64_fp_restore
+tarwin_aarch64_fp_kernel_defaults
 tarwin_aarch64_eret_frame
 tarwin_aarch64_sve_save
 tarwin_aarch64_sve_restore
