@@ -2,8 +2,9 @@
 # Compile TarwinPowerPorts as freestanding Embedded Swift with heap
 # allocation disabled, for every Tarwin target, against that target's
 # architecture package. The ports are kernel code only, so a hosted build
-# compiles their decisions and not the ports; this does. It does not link
-# or boot a kernel.
+# compiles their decisions and not the ports; this does, and assembles the
+# x64 idle routines. It does not link or boot a kernel
+# (`tests/HaltIdleProbe/run.sh` does, for x64).
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -39,7 +40,16 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
             port=ArmIdlePort
             compile_module TarwinArchAarch64 tarwin-arch-aarch64/Sources/TarwinArchAarch64 ;;
         x86_64-*)
-            port=X64IdlePort
+            port="X64IdlePort X64HaltIdlePort"
+            clang --target=x86_64-unknown-elf -ffreestanding -c \
+                "$root/tarwin-power/power-ports/Sources/TarwinPowerPortsX64Asm/Idle.S" \
+                -o "$dir/Idle.o"
+            for routine in tarwin_power_x64_halt tarwin_power_x64_port_idle; do
+                if ! llvm-nm --defined-only --extern-only "$dir/Idle.o" | grep -qw "$routine"; then
+                    echo "Idle.S ($target) does not define $routine" >&2
+                    exit 1
+                fi
+            done
             compile_module TarwinArchX64 tarwin-arch-x64/Sources/TarwinArchX64 ;;
         riscv64-*)
             port=RvIdlePort
@@ -53,9 +63,11 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         exit 1
     fi
     # The port itself is compiled only for its own target; make sure it was.
-    if ! strings "$dir/TarwinPowerPorts.swiftmodule" | grep -q "$port"; then
-        echo "TarwinPowerPorts ($target) has no $port" >&2
-        exit 1
-    fi
+    for name in $port; do
+        if ! strings "$dir/TarwinPowerPorts.swiftmodule" | grep -q "$name"; then
+            echo "TarwinPowerPorts ($target) has no $name" >&2
+            exit 1
+        fi
+    done
     echo "Compiled TarwinPowerPorts with $port: $target"
 done
