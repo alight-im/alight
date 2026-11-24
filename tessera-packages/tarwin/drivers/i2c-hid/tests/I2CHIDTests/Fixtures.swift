@@ -1,4 +1,6 @@
 import HIDInput
+import HIDSensors
+import HIDSensorsSimulation
 import I2CBus
 import I2CHID
 import I2CHIDSimulation
@@ -106,6 +108,17 @@ enum Fixtures {
     return configuration
   }
 
+  /// A sensor hub: an accelerometer that can wake the system, a light
+  /// sensor and an orientation sensor, as the firmware leaves them.
+  static func sensorHubDevice() -> SimulatedI2CHIDConfiguration {
+    var configuration = SimulatedI2CHIDConfiguration(
+      reportDescriptor: SensorHubFixture.hub(wake: true), maxInputLength: 14, usesReportIDs: true)
+    for (id, report) in SensorHubFixture.featureDefaults {
+      configuration.defaults[SimulatedI2CHIDConfiguration.key(type: 3, reportID: id)] = report
+    }
+    return configuration
+  }
+
   /// A touchpad report with one finger down at `x`, `y`.
   static func touch(x: UInt16, y: UInt16, scan: UInt16) -> [UInt8] {
     [4, 0x03, UInt8(x & 0xff), UInt8(x >> 8), UInt8(y & 0xff), UInt8(y >> 8)]
@@ -141,6 +154,9 @@ final class RingMemory: @unchecked Sendable {
       stride: 64, device: device)
   }
   func consumer() -> RingEndpoint { RingEndpoint(fresh: view, completion: false, producer: false)! }
+  func sensorWriter() -> SensorSampleWriter {
+    SensorSampleWriter(ring: RingEndpoint(fresh: view, completion: false, producer: true)!, hub: 0)
+  }
 }
 
 /// What the input service sees of one device: its ring, read to the end.

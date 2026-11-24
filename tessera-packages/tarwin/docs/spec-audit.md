@@ -5075,7 +5075,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `drivers/i2c-hid/Sources/I2CHID/Driver.swift` (`I2CHIDDriver`, decisions
   PD-036 to PD-038): it connects to its provider's `I2C` family, registers
   `Input` on its own node, and sleeps and wakes the device
-  (`tests/I2CHIDTests`, against the `I2CHIDSimulation` model). The family is
+  (`tests/I2CHIDTests`, against the `I2CHIDSimulation` model). A device
+  whose report descriptor is a sensor hub's gets `Sensors` (13.3) instead,
+  through `drivers/hid-sensors` (`I2CHIDSensorDevice`, decision PD-071;
+  `tests/I2CHIDTests/SensorHubTests.swift`); a hub on USB is still brought
+  up as an input device. The `I2C` family is
   provided by `drivers/i2c-designware/Sources/DesignWareI2C/Driver.swift`
   (`DesignWareI2CDriver`, decisions PD-040 to PD-042), the DesignWare
   controller's driver, which registers an `I2CController` on the

@@ -1,10 +1,12 @@
 // HID over I2C as a DeviceKit driver (DeviceKit.md sections 6.4 and 8.2):
 // the generic class driver for the firmware node of a device that speaks
 // the protocol. It reaches the device through the `I2C` family of the
-// node's provider and registers `Input` on the node itself.
+// node's provider and registers `Input` on the node itself, or `Sensors`
+// when the device's report descriptor is a sensor hub's.
 
 import GPIOBus
 import HIDInput
+import HIDSensors
 import I2CBus
 import Synchronization
 import TarwinDeviceKit
@@ -40,15 +42,64 @@ public protocol I2CHIDEnvironment: Sendable {
   func inputStream() throws(DriverError) -> InputReportWriter
   /// The input service sleeps on that ring: wake it.
   func signalInput()
+  /// The producer side of a new ring to the sensor service, asked for when
+  /// the device turns out to be a sensor hub.
+  func sensorStream() throws(DriverError) -> SensorSampleWriter
+  /// The sensor service sleeps on that ring: wake it.
+  func signalSensors()
 }
+
+/// What the driver's state holds of the device: an input device or a
+/// sensor hub, each over the same bus.
+protocol I2CHIDFunction: ~Copyable {
+  var phase: I2CHIDPhase { get }
+  var counters: I2CHIDCounters { get }
+  /// What `summary` says of the device beyond its counters.
+  var note: String { get }
+  mutating func interrupt(timestampNanoseconds: UInt64) -> Result<I2CHIDService, DriverError>
+  mutating func sleep() -> Result<Void, DriverError>
+  mutating func wake() -> Result<Void, DriverError>
+  /// Leaves the device quiet for good.
+  mutating func quiesce() -> Result<Void, DriverError>
+  /// Wakes the service that sleeps on the device's ring.
+  static func signal(_ environment: any I2CHIDEnvironment)
+}
+
+extension I2CHIDDevice: I2CHIDFunction {
+  var note: String { "native mode \(device.nativeMode)" }
+  mutating func quiesce() -> Result<Void, DriverError> {
+    phase == .running ? sleep() : .success(())
+  }
+  static func signal(_ environment: any I2CHIDEnvironment) { environment.signalInput() }
+}
+
+extension I2CHIDSensorDevice: I2CHIDFunction {
+  var note: String {
+    let counters = hub.counters
+    return "sensors \(hub.sensors.count), samples left out \(counters.ignored)"
+  }
+  static func signal(_ environment: any I2CHIDEnvironment) { environment.signalSensors() }
+}
+
+/// The driver's state as the driver itself holds it, whatever the device is.
+protocol I2CHIDServing: AnyObject, Sendable {
+  var log: any DriverLog { get }
+  func service() -> Bool
+  func suspend() -> Result<Void, DriverError>
+  func resume() -> Result<Bool, DriverError>
+  func close(to phase: I2CHIDCorePhase, quiesce: Bool) -> Result<Void, DriverError>
+  func summary() -> String
+}
+
+enum I2CHIDCorePhase { case running, suspended, leaving, stopped, removed }
 
 /// The driver's state, under one lock: a request to the device is several
 /// bytes in one transaction and an answer in the next read.
-final class I2CHIDCore: Sendable {
-  enum Phase { case running, suspended, leaving, stopped, removed }
+final class I2CHIDCore<Function: I2CHIDFunction & ~Copyable>: I2CHIDServing {
+  typealias Phase = I2CHIDCorePhase
 
   struct State: ~Copyable {
-    var device: I2CHIDDevice
+    var device: Function
     var phase = Phase.running
     /// An interrupt was taken while suspended; it is served on resume.
     var owed = false
@@ -58,8 +109,7 @@ final class I2CHIDCore: Sendable {
   let log: any DriverLog
   let state: Mutex<State>
 
-  init(environment: any I2CHIDEnvironment, log: any DriverLog, device: consuming sending I2CHIDDevice
-  ) {
+  init(environment: any I2CHIDEnvironment, log: any DriverLog, device: consuming sending Function) {
     self.environment = environment
     self.log = log
     state = Mutex(State(device: device))
@@ -91,28 +141,8 @@ final class I2CHIDCore: Sendable {
         return (false, false)
       }
     }
-    if notify { environment.signalInput() }
+    if notify { Function.signal(environment) }
     return complete
-  }
-
-  func report(kind: HIDReportKind, reportID: UInt8, sending bytes: [UInt8]?)
-    -> Result<[UInt8], DriverError>
-  {
-    state.withLock { state in
-      switch state.phase {
-      case .running: break
-      case .suspended: return .failure(.invalidRequest("device is suspended"))
-      case .leaving, .stopped, .removed: return .failure(.deviceRemoved)
-      }
-      let result: Result<[UInt8], DriverError>
-      if let bytes {
-        result = state.device.send(bytes, kind: kind).map { [] }
-      } else {
-        result = state.device.read(kind, reportID: reportID)
-      }
-      if case .failure(.deviceRemoved) = result { state.phase = .removed }
-      return result
-    }
   }
 
   func suspend() -> Result<Void, DriverError> {
@@ -154,8 +184,10 @@ final class I2CHIDCore: Sendable {
       let was = state.phase
       guard was != .removed else { return .failure(.deviceRemoved) }
       state.phase = phase
-      guard quiesce, was == .running, state.device.phase == .running else { return .success(()) }
-      switch state.device.sleep() {
+      guard quiesce, was == .running || was == .suspended, state.device.phase != .failed else {
+        return .success(())
+      }
+      switch state.device.quiesce() {
       case .success, .failure(.deviceRemoved): return .success(())
       case .failure(let error): return .failure(error)
       }
@@ -174,19 +206,84 @@ final class I2CHIDCore: Sendable {
       case .removed: phase = "removed"
       }
       return
-        "\(phase), native mode \(state.device.device.nativeMode), delivered \(counters.delivered)"
+        "\(phase), \(state.device.note), delivered \(counters.delivered)"
         + ", refused \(counters.refused), dropped \(counters.dropped)"
         + ", malformed \(counters.malformed), resets \(counters.resets)"
     }
   }
 }
 
+extension I2CHIDCore where Function == I2CHIDDevice {
+  func report(kind: HIDReportKind, reportID: UInt8, sending bytes: [UInt8]?)
+    -> Result<[UInt8], DriverError>
+  {
+    state.withLock { state in
+      switch state.phase {
+      case .running: break
+      case .suspended: return .failure(.invalidRequest("device is suspended"))
+      case .leaving, .stopped, .removed: return .failure(.deviceRemoved)
+      }
+      let result: Result<[UInt8], DriverError>
+      if let bytes {
+        result = state.device.send(bytes, kind: kind).map { [] }
+      } else {
+        result = state.device.read(kind, reportID: reportID)
+      }
+      if case .failure(.deviceRemoved) = result { state.phase = .removed }
+      return result
+    }
+  }
+}
+
+extension I2CHIDCore where Function == I2CHIDSensorDevice {
+  func configure(sensor: Int, _ request: SensorRequest) -> Result<SensorSetting, DriverError> {
+    state.withLock { state in
+      switch state.phase {
+      case .running: break
+      case .suspended: return .failure(.invalidRequest("device is suspended"))
+      case .leaving, .stopped, .removed: return .failure(.deviceRemoved)
+      }
+      let result = state.device.configure(sensor: sensor, request)
+      if case .failure(.deviceRemoved) = result { state.phase = .removed }
+      return result
+    }
+  }
+
+  func setting(sensor: Int) -> Result<SensorSetting, DriverError> {
+    state.withLock { state in
+      switch state.phase {
+      case .running, .suspended: return state.device.setting(sensor: sensor)
+      case .leaving, .stopped, .removed: return .failure(.deviceRemoved)
+      }
+    }
+  }
+}
+
+/// The `Sensors` family endpoint of a device that is a sensor hub.
+public final class I2CHIDSensorsEndpoint: SensorHubEndpoint {
+  private let core: I2CHIDCore<I2CHIDSensorDevice>
+  public let sensors: [SensorInfo]
+
+  init(core: I2CHIDCore<I2CHIDSensorDevice>, sensors: [SensorInfo]) {
+    self.core = core
+    self.sensors = sensors
+  }
+
+  public func configure(sensor: Int, _ request: SensorRequest) -> Result<SensorSetting, DriverError>
+  {
+    core.configure(sensor: sensor, request)
+  }
+  public func setting(sensor: Int) -> Result<SensorSetting, DriverError> {
+    core.setting(sensor: sensor)
+  }
+}
+
 /// The `Input` family endpoint of the device.
 public final class I2CHIDInputEndpoint: InputDeviceEndpoint {
-  private let core: I2CHIDCore
+  private let core: I2CHIDCore<I2CHIDDevice>
   public let reportDescriptor: [UInt8]
 
-  init(core: I2CHIDCore, reportDescriptor: [UInt8]) {
+  init(core: I2CHIDCore<I2CHIDDevice>, reportDescriptor: [UInt8]) {
     self.core = core
     self.reportDescriptor = reportDescriptor
   }
@@ -204,7 +301,7 @@ public final class I2CHIDInputEndpoint: InputDeviceEndpoint {
 /// interrupt arrives.
 public final class I2CHIDDriver: Driver {
   private struct Running: Sendable {
-    let core: I2CHIDCore
+    let core: any I2CHIDServing
     let interrupt: InterruptSource
     /// The GPIO line the interrupt was taken from, when it was.
     let line: (any GPIOLineEndpoint)?
@@ -231,7 +328,7 @@ public final class I2CHIDDriver: Driver {
 
   /// The driver's entry for its package manifest (DeviceKit.md A.1): a
   /// generic class driver, which a vendor's driver outranks. A touch or a
-  /// key can wake the system.
+  /// key can wake the system, and so can a sensor asked to.
   public static let manifestEntry = DriverManifestEntry(
     name: "I2CHID", executable: "I2CHID.Main",
     matchDictionaries: [
@@ -241,9 +338,9 @@ public final class I2CHIDDriver: Driver {
         forms: [("acpi.hid", .anyOf(acpiIdentities.map { .string($0) }))], score: 400)!,
       MatchDictionary(forms: [("dt.compatible", .scalar(.string(deviceTreeCompatible)))], score: 400)!,
     ],
-    familiesOffered: [InputFamily.familyName],
+    familiesOffered: [InputFamily.familyName, SensorsFamily.familyName],
     familiesUsed: [I2CFamily.familyName, GPIOFamily.familyName],
-    power: DriverPowerCapabilities(runtimeIdleMilliseconds: 0, wakeEvents: ["input"]))
+    power: DriverPowerCapabilities(runtimeIdleMilliseconds: 0, wakeEvents: ["input", "sensor"]))
 
   private static func names(_ properties: [String: PropertyValue]) -> Bool {
     func holds(_ key: String, _ wanted: [String]) -> Bool {
@@ -344,26 +441,46 @@ public final class I2CHIDDriver: Driver {
       return .failure(error)
     }
     let log = context.log()
-    let core: I2CHIDCore
-    let endpoint: I2CHIDInputEndpoint
+    let core: any I2CHIDServing
     let properties: [(key: String, value: PropertyValue)]
+    let registered: Result<FamilyEndpoint, DriverError>
     do throws(DriverError) {
-      let device = try I2CHIDDevice(
+      let link = try I2CHIDLink(
         bus: bus, descriptorRegister: register,
-        bringUp: BringUp(environment: environment, interrupt: interrupt),
-        writer: try environment.inputStream())
-      properties = device.device.nodeProperties
-      let descriptor = device.device.descriptorBytes
-      core = I2CHIDCore(environment: environment, log: log, device: device)
-      endpoint = I2CHIDInputEndpoint(core: core, reportDescriptor: descriptor)
+        bringUp: BringUp(environment: environment, interrupt: interrupt))
+      // What the device is, is in its report descriptor: a hub of sensors
+      // goes to the sensor service, anything else to the input service.
+      var transport = link.transport
+      let bytes = try HIDInputDevice<I2CHIDTransport>.readDescriptor(&transport)
+      if let parsed = try? HIDReportDescriptor(bytes: bytes), HIDSensorLayout.describesSensors(parsed)
+      {
+        let device = try I2CHIDSensorDevice(
+          link: link, reportDescriptor: bytes, writer: try environment.sensorStream())
+        properties = device.hub.nodeProperties
+        let sensors = device.hub.sensors
+        let hub = I2CHIDCore(environment: environment, log: log, device: device)
+        core = hub
+        for (key, value) in properties { context.setProperty(key: key, value: value) }
+        registered = context.register(
+          node: own, implementation: I2CHIDSensorsEndpoint(core: hub, sensors: sensors),
+          as: SensorsFamily.self)
+      } else {
+        let device = try I2CHIDDevice(
+          link: link, reportDescriptor: bytes, writer: try environment.inputStream())
+        properties = device.device.nodeProperties
+        let descriptor = device.device.descriptorBytes
+        let input = I2CHIDCore(environment: environment, log: log, device: device)
+        core = input
+        for (key, value) in properties { context.setProperty(key: key, value: value) }
+        registered = context.register(
+          node: own, implementation: I2CHIDInputEndpoint(core: input, reportDescriptor: descriptor),
+          as: InputFamily.self)
+      }
     } catch {
       _ = line?.releaseInterrupt()
       return .failure(error)
     }
-    for (key, value) in properties { context.setProperty(key: key, value: value) }
-    if case .failure(let error) = context.register(
-      node: own, implementation: endpoint, as: InputFamily.self)
-    {
+    if case .failure(let error) = registered {
       _ = core.close(to: .stopped, quiesce: true)
       _ = line?.releaseInterrupt()
       return .failure(error)

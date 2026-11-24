@@ -1,5 +1,6 @@
 import GPIOBus
 import HIDInput
+import HIDSensors
 import I2CBus
 import I2CHID
 import I2CHIDSimulation
@@ -156,6 +157,10 @@ final class GPIOInterruptTests: XCTestCase {
         return listener.memory.writer()
       }
       func signalInput() { board.signals += 1 }
+      func sensorStream() throws(DriverError) -> SensorSampleWriter {
+        throw .unsupported("the device is not a sensor hub")
+      }
+      func signalSensors() {}
     }
 
     init(

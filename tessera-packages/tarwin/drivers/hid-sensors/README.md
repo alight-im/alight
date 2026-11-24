@@ -28,6 +28,8 @@ carry a hub.
   ring records. A full ring drops the newest sample and marks the loss on
   the next. `SensorSample` refuses any record that is not a sample.
 - `SensorsFamily` and `SensorHubEndpoint` are the family's control side.
+- `HIDSensorsSimulation` is a hub's report descriptor and reports
+  (`SensorHubFixture`), for this package's tests and those of bus bindings.
 
 Kinds served: accelerometer, gyroscope, magnetometer, barometer, ambient
 light (illuminance), proximity (a range, or presence only), gravity,
@@ -57,9 +59,10 @@ real hardware.
 
 ## Not here
 
-- A bus binding: `drivers/i2c-hid` and the USB HID class driver bring
-  every HID device up as an input device, and do not yet hand a hub to
-  this package. No `Driver` registers `SensorsFamily`.
+- A USB binding: `drivers/i2c-hid` hands a hub behind HID over I2C to
+  this package and registers `SensorsFamily` (`I2CHIDSensorDevice`); the
+  USB HID class driver still brings every HID device up as an input
+  device.
 - Hinge angle (a vendor-defined custom sensor), inclinometers, linear
   acceleration, step counters, the colour channels of a light sensor,
   temperature in kelvin.

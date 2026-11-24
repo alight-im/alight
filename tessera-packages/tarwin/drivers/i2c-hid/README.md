@@ -26,6 +26,14 @@ descriptor parsing, report checking and ring records as a USB one.
   reporting contacts). Input that cannot be read is counted; a run of it
   gets the device reset once, and a second run gets it given up, so a
   broken device cannot hold the driver in its interrupt.
+- `I2CHIDSensorDevice` is a sensor hub (DeviceKit.md 13.3): a device
+  whose report descriptor is of the Sensors page is handed to
+  `drivers/hid-sensors` instead, and the driver registers the `Sensors`
+  family on the node with a ring to the sensor service (decision PD-071).
+  On system sleep a hub with a sensor asked to wake the system stays on
+  with only that sensor reporting; any other hub is switched off and put
+  in its sleep state. `I2CHIDLink` is what both kinds share: the bring-up
+  on the bus, the input read, and the recovery above.
 - `I2CHIDDriver` is the DeviceKit driver (`Driver`, DeviceKit.md 8.2) of the
   device's node. `I2CHIDEnvironment` is the driver runtime's side: the HID
   descriptor's register (function 1 of the device's `_DSM`, or
@@ -34,7 +42,7 @@ descriptor parsing, report checking and ring records as a USB one.
   controller (`I2CHIDInterruptWiring`): the driver then connects to that
   controller's `GPIO` family (`drivers/gpio`), asks for the line as a
   level interrupt of firmware's polarity, takes over a claim a driver that
-  died left on it, and gives the line back when it stops or fails to start. `start` registers the `Input` family on the node. `suspend`
+  died left on it, and gives the line back when it stops or fails to start. `start` registers the `Input` family on the node (`Sensors` for a hub). `suspend`
   puts the device in its sleep state, where it still interrupts; that
   interrupt is left masked and served by `resume`, so the touch or key that
   woke the system is not lost. `manifestEntry` is the manifest entry.
@@ -50,6 +58,9 @@ bring-up, reports, touchpad native mode, output and feature reports with
 report IDs above 14, hostile devices, the DeviceKit lifecycle, device-side
 fuzzing (DeviceKit.md 20.4), and `testReportCostStaysFlat`, which shows a
 report costs one bus transaction however many came before.
+`SensorHubTests` do the same for a hub: which family it gets, samples,
+sleep with and without a wake sensor, a hub that resets itself, stop,
+removal, a hub whose answers are damaged, and `testSampleCostStaysFlat`.
 `GPIOInterruptTests` put the shipped PL061 driver and its register model
 between the device's line and the driver.
 

@@ -24,7 +24,7 @@ public enum I2CHIDInput: Equatable, Sendable {
   case empty
 }
 
-public struct I2CHIDTransport: HIDTransport {
+public struct I2CHIDTransport: HIDTransport, Sendable {
   public let bus: any I2CDeviceEndpoint
   public let descriptor: I2CHIDDescriptor
 
