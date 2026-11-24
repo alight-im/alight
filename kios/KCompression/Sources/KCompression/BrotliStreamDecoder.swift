@@ -440,6 +440,10 @@ struct BrotliDecoderState {
     private var ringBuffer: UnsafeMutablePointer<UInt8>?
     private var rbRoundtrips = 0
     private var partialPosOut = 0
+    /// The number of decoded bytes after which the decoder stops at the next command or
+    /// meta-block boundary and reports `needsMoreOutput`, instead of decoding on until the ring
+    /// buffer is full. Not part of the stream API: only `decodeLeadingBytes` sets it.
+    private var outputLimit = Int.max
     private var shouldWrapRingBuffer = false
     private var loopCounter = 0
     private var metaBlockRemainingLength = 0
@@ -522,8 +526,9 @@ struct BrotliDecoderState {
     private var contextMapTable: UnsafeMutablePointer<HuffmanCode>
     private var allocations: [UnsafeMutableRawPointer] = []
 
-    init(largeWindow: Bool) {
+    init(largeWindow: Bool, outputLimit: Int = .max) {
         self.largeWindow = largeWindow
+        self.outputLimit = outputLimit
         parked = .allocate(capacity: 8)
         parked.initialize(repeating: 0, count: 8)
         readerNext = UnsafePointer(parked)
@@ -1136,6 +1141,14 @@ struct BrotliDecoderState {
         return .success
     }
 
+    /// Writes what the ring buffer holds once `outputLimit` bytes are decoded and asks for more
+    /// room, leaving the state where decoding stopped.
+    private mutating func handOverAtOutputLimit(
+        _ availableOut: inout Int, _ nextOut: inout UnsafeMutablePointer<UInt8>
+    ) -> Code {
+        writeRingBuffer(&availableOut, &nextOut, force: true) == .failure ? .failure : .needsMoreOutput
+    }
+
     private mutating func wrapRingBuffer() {
         if shouldWrapRingBuffer, let ringBuffer {
             ringBuffer.update(from: ringBuffer + ringBufferSize, count: pos)
@@ -1300,6 +1313,8 @@ struct BrotliDecoderState {
         var i = loopCounter
         var result = Code.success
         let ring = ringBuffer!
+        // The ring position at which `outputLimit` bytes have been decoded.
+        let limitPosition = outputLimit == .max ? Int.max : outputLimit - rbRoundtrips * ringBufferSize
         var step: CommandStep
         switch state {
         case .commandBegin: step = .begin
@@ -1312,6 +1327,10 @@ struct BrotliDecoderState {
             switch step {
             case .begin:
                 state = .commandBegin
+                if position >= limitPosition {
+                    result = .needsMoreOutput
+                    break commands
+                }
                 if blockLength[1] == 0 {
                     guard decodeCommandBlockSwitch() else {
                         result = .needsMoreInput
@@ -1673,6 +1692,10 @@ struct BrotliDecoderState {
                 for p in blockTypeTrees + blockLengthTrees { allocations.append(UnsafeMutableRawPointer(p)) }
                 state = .metablockBegin
             case .metablockBegin:
+                if ringBuffer != nil, rbRoundtrips * ringBufferSize + pos >= outputLimit {
+                    result = handOverAtOutputLimit(&availableOut, &nextOut)
+                    break
+                }
                 metablockBegin()
                 state = .metablockHeader
             case .metablockHeader:
@@ -1837,6 +1860,7 @@ struct BrotliDecoderState {
                 state = .commandBegin
             case .commandBegin, .commandInner, .commandPostDecodeLiterals, .commandPostWrapCopy:
                 result = processCommands()
+                if result == .needsMoreOutput { result = handOverAtOutputLimit(&availableOut, &nextOut) }
             case .commandInnerWrite, .commandPostWrite1, .commandPostWrite2:
                 result = writeRingBuffer(&availableOut, &nextOut, force: false)
                 if result != .success { break }
@@ -1903,8 +1927,11 @@ final class BrotliStreamDecoder {
 
     /// `largeWindow` is `BROTLI_DECODER_PARAM_LARGE_WINDOW`: libcompression sets it for streams but
     /// not for `BrotliDecoderDecompress`, which leaves the decoder at its defaults.
-    init(largeWindow: Bool = true) {
-        state = BrotliDecoderState(largeWindow: largeWindow)
+    ///
+    /// With an `outputLimit` the decoder stops at the first command or meta-block boundary at or
+    /// after that many decoded bytes and reports `needsMoreOutput`, however much room it has.
+    init(largeWindow: Bool = true, outputLimit: Int = .max) {
+        state = BrotliDecoderState(largeWindow: largeWindow, outputLimit: outputLimit)
     }
 
     deinit {
@@ -1942,10 +1969,10 @@ final class BrotliStreamDecoder {
     ///
     /// Returns the whole output when the stream ends within `count` bytes, and the first `count`
     /// bytes when the decoder produced them before it stopped for more room or more input. The
-    /// decoder hands output over a window at a time, so it decodes at most about one window
-    /// of the stream; the rest is not decoded, and the cost
-    /// does not grow with the length of the stream. Input that ends before `count` bytes are
-    /// decoded is `truncated`; damaged data is `invalid`.
+    /// decoder stops at the first command or meta-block boundary at or after `count` decoded
+    /// bytes; the rest of the stream is not decoded, and the cost does not grow with the length
+    /// of the stream or with its window. Input that ends before `count` bytes are decoded is
+    /// `truncated`; damaged data is `invalid`.
     static func decodeLeadingBytes(
         _ source: UnsafeBufferPointer<UInt8>, count: Int
     ) throws(CompressionCodecError) -> [UInt8] {
@@ -1957,7 +1984,7 @@ final class BrotliStreamDecoder {
             // The decoder needs a valid output pointer even when no byte is wanted.
             var spare: UInt8 = 0
             withUnsafeMutablePointer(to: &spare) { spare in
-                let decoder = BrotliStreamDecoder(largeWindow: false)
+                let decoder = BrotliStreamDecoder(largeWindow: false, outputLimit: count)
                 var availableIn = source.count
                 var nextIn = sourceBase
                 var availableOut = count
