@@ -59,23 +59,42 @@ public struct TCSBridge: Sendable {
   /// `whoami`, then tcsd's `iam/simulate` evaluates `meshscale:Federate`
   /// on this mesh's ARN. Only an explicit `allow` grants.
   public func federationPermitted(requesterToken: String, mesh: MeshDescriptor) async throws -> Bool {
-    let requester = try await authenticate(token: requesterToken)
+    try await permits(token: requesterToken, action: "meshscale:Federate", resource: resource(mesh: mesh.id.rawValue))
+  }
+
+  /// Whether `token` — an Alight Account session or ACS API key — may
+  /// administer this mesh: list peers, mint setup keys, manage
+  /// federation. ACS decides with `meshscale:Administer` on the mesh's
+  /// ARN (`mesh/local` for a control plane without a federation
+  /// identity), so the console signs in with Alight Account instead of
+  /// holding the root `MESH_ADMIN_TOKEN`.
+  public func administrationPermitted(token: String, meshID: String?) async throws -> Bool {
+    try await permits(token: token, action: "meshscale:Administer", resource: resource(mesh: meshID ?? "local"))
+  }
+
+  /// The mesh's ARN in ACS's scheme (`arn:acs:`; ACS rejects any other).
+  func resource(mesh: String) -> String {
+    "arn:acs:meshscale::\(requiredProject ?? "*"):mesh/\(mesh)"
+  }
+
+  /// Resolves `token` to its principal, then asks ACS whether that
+  /// principal may perform `action` on `resource`.
+  private func permits(token: String, action: String, resource: String) async throws -> Bool {
+    let requester = try await authenticate(token: token)
     guard let arn = requester.arn else {
       throw MeshScaleError.unauthorized("tcs token resolved to no principal arn")
     }
     guard let serviceToken else {
       throw MeshScaleError.unauthorized(
-        "federation needs the control plane's TCS service token (TCS_TOKEN)")
+        "\(action) checks need the control plane's TCS service token (TCS_TOKEN)")
     }
-    let project = requiredProject ?? "*"
-    let resource = "arn:tcs:meshscale::\(project):mesh/\(mesh.id.rawValue)"
     var request = URLRequest(url: address.appending(path: "v1/iam/simulate"))
     request.httpMethod = "POST"
     request.setValue("Bearer \(serviceToken)", forHTTPHeaderField: "Authorization")
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.httpBody = try JSONSerialization.data(withJSONObject: [
       "principal": arn,
-      "action": "meshscale:Federate",
+      "action": action,
       "resource": resource,
     ])
     let (data, response) = try await URLSession.shared.data(for: request)
@@ -88,7 +107,7 @@ public struct TCSBridge: Sendable {
       throw MeshScaleError.malformed("tcsd simulate reply had no decision")
     }
     if decision != "allow" {
-      #log(.notice, "tcs denied federation", in: "meshscale.mgmt") {
+      #log(.notice, "tcs denied \(action)", in: "meshscale.mgmt") {
         "principal" => arn
         "resource" => resource
         "decision" => decision

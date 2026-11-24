@@ -56,6 +56,15 @@ meshscale ping other-mac.mesh
 meshscale down            # tear the tunnel down
 ```
 
+## Reaching it from outside a cloud
+
+Management can sit behind an HTTP proxy or tunnel (ACS publishes it
+through Cloudflare as `mesh-<region>.alight.im`); its network-map
+long-poll is held at most 90 seconds so a proxy's response timeout never
+cuts it. Signal and relay are raw TCP and must be reachable directly:
+advertise addresses devices can dial (`MESH_SIGNAL_URL=[2600:…]:9772`).
+See DESIGN.md, "Reaching a mesh from anywhere".
+
 ## TCS integration
 
 Point the management server at `tcsd` (`--tcs-url https://tcs…` /

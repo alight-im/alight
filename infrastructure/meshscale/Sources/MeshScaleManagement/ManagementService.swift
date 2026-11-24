@@ -12,8 +12,9 @@ import NIOSSL
 /// peers call to refresh their reachability and publish external routes.
 ///
 /// Auth model: `POST /v1/enroll` needs a setup key or a TCS token;
-/// everything else takes the peer's bearer token. `POST /v1/setup-keys`
-/// takes the admin token.
+/// admin routes (setup keys, peers, federation) take the root admin token
+/// or an Alight Account session ACS allows `meshscale:Administer`;
+/// everything else takes the peer's bearer token.
 public struct ManagementService: Sendable {
   public struct Configuration: Sendable {
     public var host: String
@@ -37,13 +38,19 @@ public struct ManagementService: Sendable {
     /// control plane reachable beyond loopback needs them.
     public var tlsCertificate: String?
     public var tlsPrivateKey: String?
+    /// The Alight Account service that mints ACS sessions for this control
+    /// plane, published in `v1/health` so the console can sign in with an
+    /// Alight Account instead of the admin token.
+    public var alightAccountURL: String?
 
     public init(
       host: String = "::", port: Int = 8081, adminToken: String,
       mesh: ManagementAPI.MeshConfig, tcsBridge: TCSBridge? = nil,
       identity: MeshDescriptor? = nil, federationSecret: String? = nil,
-      tlsCertificate: String? = nil, tlsPrivateKey: String? = nil
+      tlsCertificate: String? = nil, tlsPrivateKey: String? = nil,
+      alightAccountURL: String? = nil
     ) {
+      self.alightAccountURL = alightAccountURL
       self.tlsCertificate = tlsCertificate
       self.tlsPrivateKey = tlsPrivateKey
       self.host = host
@@ -59,6 +66,7 @@ public struct ManagementService: Sendable {
   private let registry: PeerRegistry
   private let federation: FederationRegistry?
   private let federationClient = FederationClient()
+  private let adminSessions = AdminSessions()
   private let configuration: Configuration
 
   public init(registry: PeerRegistry, configuration: Configuration) {
@@ -76,7 +84,7 @@ public struct ManagementService: Sendable {
     let router = Router()
 
     router.get("v1/health") { _, _ in
-      try Self.json(["ok": true])
+      try Self.json(ManagementAPI.Health(ok: true, alightAccount: self.configuration.alightAccountURL))
     }
     router.post("v1/enroll") { request, _ in
       try await self.enroll(request)
@@ -177,19 +185,32 @@ public struct ManagementService: Sendable {
     }
     let known = UInt64(
       request.uri.queryParameters["serial"].map(String.init) ?? "0") ?? 0
-    let wait = TimeInterval(
-      Int(request.uri.queryParameters["wait"].map(String.init) ?? "0") ?? 0)
+    let requested = Int(request.uri.queryParameters["wait"].map(String.init) ?? "0") ?? 0
     let serial = await registry.waitForSerial(
-      beyond: known, timeout: min(wait, 120))
+      beyond: known, timeout: Self.networkMapHold(requested: requested))
     let result = try await registry.networkMap(for: peer.id)
     return try Self.json(
       ManagementAPI.NetworkMapResponse(
         serial: serial, map: result.map, selfPeer: result.selfPeer))
   }
 
+  /// The longest a network-map long-poll is held, in seconds. Management
+  /// is published through a Cloudflare Tunnel, whose edge gives up on an
+  /// origin that has not started answering after 100 seconds (HTTP 524);
+  /// a poll held longer would fail every time nothing changed, and the
+  /// agent would back off instead of polling again. Held under that, every
+  /// poll ends in an answer, whatever proxy sits in front.
+  public static let longestNetworkMapHold: TimeInterval = 90
+
+  /// How long to hold a network-map poll that asked to wait `requested`
+  /// seconds: never negative, never past ``longestNetworkMapHold``.
+  public static func networkMapHold(requested: Int) -> TimeInterval {
+    min(TimeInterval(max(requested, 0)), longestNetworkMapHold)
+  }
+
   private func createSetupKey(_ request: Request) async throws -> Response {
-    guard bearerToken(in: request) == configuration.adminToken else {
-      return try Self.error(.unauthorized, "admin token required")
+    guard await isAdministrator(request) else {
+      return try Self.error(.unauthorized, "admin token or an Alight Account allowed meshscale:Administer required")
     }
     let body: ManagementAPI.CreateSetupKeyRequest = try await decode(request)
     let (key, secret) = await registry.createSetupKey(
@@ -217,8 +238,8 @@ public struct ManagementService: Sendable {
   }
 
   private func listPeers(_ request: Request) async throws -> Response {
-    guard bearerToken(in: request) == configuration.adminToken else {
-      return try Self.error(.unauthorized, "admin token required")
+    guard await isAdministrator(request) else {
+      return try Self.error(.unauthorized, "admin token or an Alight Account allowed meshscale:Administer required")
     }
     return try Self.json(await registry.allPeers())
   }
@@ -280,8 +301,8 @@ public struct ManagementService: Sendable {
   /// Admin-triggered outbound federation: send our offer to the remote
   /// and record the grant it returns.
   private func requestFederation(_ request: Request) async throws -> Response {
-    guard bearerToken(in: request) == configuration.adminToken else {
-      return try Self.error(.unauthorized, "admin token required")
+    guard await isAdministrator(request) else {
+      return try Self.error(.unauthorized, "admin token or an Alight Account allowed meshscale:Administer required")
     }
     guard let federation else {
       return try Self.error(.forbidden, "this control plane does not federate")
@@ -309,8 +330,8 @@ public struct ManagementService: Sendable {
   }
 
   private func listFederations(_ request: Request) async throws -> Response {
-    guard bearerToken(in: request) == configuration.adminToken else {
-      return try Self.error(.unauthorized, "admin token required")
+    guard await isAdministrator(request) else {
+      return try Self.error(.unauthorized, "admin token or an Alight Account allowed meshscale:Administer required")
     }
     guard let federation else { return try Self.json([ManagementAPI.FederationStatus]()) }
     let statuses = await federation.allLinks().map {
@@ -361,6 +382,39 @@ public struct ManagementService: Sendable {
       header.hasPrefix("Bearer ")
     else { return nil }
     return String(header.dropFirst("Bearer ".count))
+  }
+
+  /// Whether the request may use an admin route: it carries the root
+  /// `MESH_ADMIN_TOKEN`, or — with a TCS bridge — an Alight Account
+  /// session or ACS key that ACS allows `meshscale:Administer`.
+  private func isAdministrator(_ request: Request) async -> Bool {
+    guard let token = bearerToken(in: request), !token.isEmpty else { return false }
+    if Self.constantTimeEqual(token, configuration.adminToken) { return true }
+    guard let bridge = configuration.tcsBridge else { return false }
+    if let remembered = await adminSessions.answer(for: token) { return remembered }
+    let permitted: Bool
+    do {
+      permitted = try await bridge.administrationPermitted(
+        token: token, meshID: configuration.identity?.id.rawValue)
+    } catch {
+      // Not remembered: an ACS outage shouldn't lock a session out for a minute.
+      #log(.notice, "admin session check failed", in: "meshscale.mgmt") {
+        "error" => "\(error)"
+      }
+      return false
+    }
+    await adminSessions.remember(permitted, for: token)
+    return permitted
+  }
+
+  /// Compares two secrets in time that depends only on their lengths.
+  static func constantTimeEqual(_ left: String, _ right: String) -> Bool {
+    let leftBytes = Array(left.utf8)
+    let rightBytes = Array(right.utf8)
+    guard leftBytes.count == rightBytes.count else { return false }
+    var difference: UInt8 = 0
+    for index in leftBytes.indices { difference |= leftBytes[index] ^ rightBytes[index] }
+    return difference == 0
   }
 
   private func authenticatedPeer(_ request: Request) async throws -> Peer? {

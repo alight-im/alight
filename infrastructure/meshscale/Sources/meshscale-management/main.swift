@@ -30,7 +30,10 @@ import NIOPosix
 ///   TCS_ADDRESS          tcsd URL; set to accept TCS tokens at enroll
 ///   TCS_PROJECT          optional required tcsd project
 ///   TCS_TOKEN            this control plane's TCS service token — needed
-///                        for iam/simulate federation permission checks
+///                        for iam/simulate federation and admin checks
+///   MESH_ALIGHT_ACCOUNT_URL  the Alight Account service minting ACS
+///                        sessions; published in v1/health so the console
+///                        signs in with it (needs TCS_ADDRESS and TCS_TOKEN)
 ///   MESH_LOG_URL         a log service to send entries to as well as
 ///                        standard error; MESH_LOG_TOKEN its bearer token
 let env = ProcessInfo.processInfo.environment
@@ -98,7 +101,8 @@ let service = ManagementService(
     tcsBridge: tcsBridge,
     identity: identity,
     federationSecret: env["MESH_FED_SECRET"],
-    tlsCertificate: env["MESH_TLS_CERT"], tlsPrivateKey: env["MESH_TLS_KEY"]))
+    tlsCertificate: env["MESH_TLS_CERT"], tlsPrivateKey: env["MESH_TLS_KEY"],
+    alightAccountURL: tcsBridge == nil ? nil : env["MESH_ALIGHT_ACCOUNT_URL"]))
 
 if let logShipper {
   try await logShipper.sending { try await service.run() }
