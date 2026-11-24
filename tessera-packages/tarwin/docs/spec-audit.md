@@ -568,6 +568,23 @@ MM-214, section 13) wrote were found in place. The rows of
 was lost and fourteen were added (AH-055, AH-056, DV-102, DV-103,
 DV-106, IP-077, LD-138, MM-212, MM-213, MM-214, NET-057, PD-072,
 UP-043, UP-044); section 38 was recounted.
+At 6511 the changes of 6381 (FZ-025, the `tvmm-nat` fuzz target and
+its two open findings), 6400 (NET-058, the datagram send side), 6421
+(PD-073 to PD-077, the USB serial class driver and the `Serial`
+family) and 6440 (PW-095 and PW-096, the x64 idle ports that wait for
+an interrupt, which close the x64 gap of PW-094) were folded into
+sections 34 with 24, 21, 19 and 26; `HaltIdleProbe` was run here on
+QEMU 6.2 and passed emulated and under hardware virtualization. The
+entries the changes of 6402 (LD-139, section 7), 6413 (ST-066, section
+20), 6444 (BO-076, section 6), 6445 (GP-055, section 22) and 6466
+(HV-030 and VM-052, sections 23 and 24) wrote were found in place. A
+copy of this file in the audit's workspace still held the section 24.2
+CPUs gap that 6466 closed; it was replaced with main's before anything
+was written (see "Editing this file"). The rows of `decisions.md` were
+compared by script between 6370 and 6511: none was lost and thirteen
+were added (BO-076, FZ-025, GP-055, HV-030, LD-139, NET-058, PD-073 to
+PD-077, ST-066, VM-052); the host-suite registry did not change, and
+section 38 was recounted.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -604,6 +621,11 @@ removed DV-102 and DV-103, which main at 5363 does not have although
 has both rows). Every other identifier of the file's rows from 5259 to
 5338 is still there (compared by script). The change of 6268 put
 DV-102 and DV-103 back; both are rows of the file at 6370.
+At 6497 the audit's workspace held, as an unpushed difference, the
+text of section 24.2 CPUs from before 6466: a sync had left the older
+lines where another writer's request had replaced them. Before
+writing, compare the workspace with main (`cairn diff`) and take
+main's lines for anything this round did not write.
 The file
 ends with the line "End of the audit."; a copy that does not is cut.
 
@@ -6952,6 +6974,40 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `docs/decisions.md:1867`, `:1868` at 6370). The entry above headed
   "The decisions are not on main" is superseded, and what it copied
   from the file at 5319 is now what the rows say.
+- Folded at 6511 (PD-073 to PD-077, the change of 6421; read, tests
+  not run), §19 and DeviceKit.md 10.2, 11.2. DeviceKit.md's family
+  table lists `Serial` ("USB CDC-ACM and other serial devices",
+  `tessera/roadmap/DeviceKit.md:576`) and defines no interface for it;
+  `drivers/usb-serial` now gives it one and its first driver.
+  - The family is the target `SerialPort`
+    (`drivers/usb-serial/Sources/SerialPort/Family.swift:57`
+    `SerialPortEndpoint`, `:65` `SerialFamily`;
+    `Wire.swift:131` `SerialRequest`, `:225` `SerialEvent`): a control
+    interface and one ring pair of 64-byte records with bytes inline
+    (PD-073), a non-data request as a barrier in the byte stream
+    (PD-074).
+  - The class driver is `UsbSerialDriver`
+    (`Sources/UsbSerial/Driver.swift:68`) over a `UsbDevice` ring
+    session scoped to the function's interfaces, with
+    `UsbSerialFunction` (`Function.swift:10`) reading the CDC ACM
+    descriptors and `UsbSerialNodeDriver` (`NodeDriver.swift:224`) as
+    the DeviceKit driver of the node. Bytes are held back, never
+    dropped (PD-075).
+  - **Gaps.** `UsbSerialEnvironment` (`NodeDriver.swift:35`) has one
+    conformer, in the tests (`tests/UsbSerialTests/NodeDriverTests.swift:113`);
+    the device is `UsbSerialSimulation`'s model on the simulated xHCI
+    controller, so nothing has run against a device or an emulator's.
+    No `Package.swift` or script other than its own names
+    `usb-serial` or `UsbSerial`: no driver host loads it and no client
+    of the family exists. The package states what it does not do
+    (`drivers/usb-serial/README.md`, "Not written"): a class control
+    request the device never answers stays outstanding after bring-up
+    (PD-077: a `UsbDevice` ring session has no time limit on control
+    requests), no remote wake, no vendor bridges. The package's tests
+    are not in the host-suite registry (section 34).
+  - Not a gap of §19: the kernel side of DeviceKit names no family.
+    The family's interface is fixed here by PD-073 and not by
+    DeviceKit.md; DeviceKit.md 11.2 is unchanged.
 
 ### §20 Storage — Partial
 
@@ -7779,6 +7835,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tessera/build/tarwin-kernel/README.md:88`–`:90` still names
   `TarwinNet` as the one module excluded from the linked kernel for
   failing that compile; nothing of this section runs in a kernel.
+- Folded at 6511 (NET-058, the change of 6400; read, tests not run),
+  §21.1 and §21.5. The datagram send path has fixed forms:
+  `DatagramEgressRing`
+  (`tarwin-net/Sources/TarwinNet/DatagramEgress.swift:90`; `reserve`
+  `:190`, `write` `:223`, `commit` `:240`), `HeldPacket` (`:29`) and
+  `DatagramCork` (`:377`). `tarwin-net/check-kernel-profile.sh:14` now
+  names 48 of the module's 77 files (it added `DatagramEgress`), which
+  supersedes the "47 of the module's 77 files" of the entry above.
+  **Gap that stands:** `DatagramSend.swift`, `UdpMailbox.swift` and
+  `LegacyArrayForms.swift` are not in that list, and the mailbox
+  classes that own and grow the rings' storage are not converted
+  (`tarwin-net/AUDIT.md:405`–`:412`); 29 files of the module are
+  outside the kernel-profile check, and
+  `tessera/build/tarwin-kernel/README.md:88`–`:90` still names
+  `TarwinNet` as the one module excluded from the linked kernel;
+  nothing of this section runs in a kernel.
 
 ### §22 GPU and accelerator support — Partial
 
@@ -8632,6 +8704,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `bootstrapAtVirtualBase` stands as last observed; since 2983 a
     kernel that passes that check and faults later would panic and
     reset instead (§30).
+- Folded at 6511 (FZ-025, the change of 6381; read, not run), §24.2
+  Network ("NAT through the host's stack"). The fuzz target `tvmm-nat`
+  (section 34) lists two open findings against `TvmmNat`
+  (`conformance/fuzz/README.md:79`, `:80`), both read here in the
+  source and still there:
+  - `frame-longer-than-asked`: `segment(of:maximumBytes:)`
+    (`tvmm/Sources/TVMM/NatStream.swift:406`) returns a connection's
+    answer and bare acknowledgments whatever the buffer, and a buffer
+    of 54 bytes or fewer makes `receiveFrame`'s loop over ready streams
+    (`tvmm/Sources/TVMM/Nat.swift:266`–`:278`) take the same stream
+    again without end. `VirtioNet` always passes the link's frame
+    limit, so no guest reaches it today; any other caller of the
+    public interface does.
+  - `frame-from-guest-address`: `refuse` (`NatStream.swift:131`)
+    answers a segment the guest addressed to its own address through
+    the router with a reset carrying the guest's address as source.
+  Neither changes the status of the section.
 
 ### §25 Security — Partial
 
@@ -9315,6 +9404,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     MONITOR and MWAIT gets no port at all, so it has no idle entry
     from this package. §26.1 does not exempt such a CPU; §5.1's x64
     row does not require MONITOR and MWAIT.
+    (Closed in the package at 6440, PW-095 and PW-096; last entry of
+    this section.)
   - The four decisions are in `tarwin-power/decisions.md` and not in
     `docs/decisions.md` (§1.4 rule 1; section 38).
 - **Section re-read at 6370** (last at 2719), clause by clause, caller
@@ -9423,6 +9514,37 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - Decisions. `tarwin-power/decisions.md` has 94 rows (PW-001 to
     PW-094) and `docs/decisions.md` has 48 of them: PW-049 to PW-094
     are only in the package file (§1.4 rule 1; section 38).
+- Folded at 6511 (PW-095 and PW-096, the change of 6440; read,
+  `tests/HaltIdleProbe/run.sh` run here on QEMU 6.2: "passed emulated
+  and under hardware virtualization"; the package's host tests not
+  run), §26.1. The x64 gap of the entry folded at 5609 is closed in
+  the package:
+  - A CPU without usable MONITOR and MWAIT has `X64HaltIdlePort`
+    (`tarwin-power/power-ports/Sources/TarwinPowerPorts/X64.swift:278`):
+    its architectural wait is `sti; hlt; cli` in the package's own
+    assembly (`Sources/TarwinPowerPortsX64Asm/Idle.S`), and its wake is
+    `X64IdleInterruptWake` (`X64.swift:101`; `x64InterruptWait`,
+    `:164`), two atomic words with which a waker sends an interrupt
+    only to a CPU that marked itself waiting (PW-095).
+  - Both x64 ports admit a `_CST` state entered by a processor-control
+    port read when the board gives them an `X64PortReadIdle`
+    (`:81`; `x64IdleAdmits` `:32`, `x64HaltIdleAdmits` `:48`); port
+    zero is never admitted, and a board is to make the value only for
+    a processor that needs neither bus-master arbitration turned off
+    nor a cache flush in those states (PW-096).
+  - **Gaps that stand.** No source outside `tarwin-power` constructs
+    `X64HaltIdlePort`, `X64PortReadIdle` or `X64IdleInterruptWake`
+    (searched in `tarwin-arch-x64`, `tarwin-sched`, the conformance
+    guest and `tessera/build/tarwin-kernel`), and
+    `build-kernel.sh` still lists `tarwin-power/Sources/TarwinPower`
+    (`:153`) and not `TarwinPowerPorts`: the first gap of the 5609
+    entry is unchanged, and the linked x64 kernel's idle thread still
+    waits with `tarwin-arch-x64`'s own halt. A `_CST` C3 that needs
+    `ARB_DIS` or a cache flush stays withdrawn on every board (PW-096
+    says why: an `IdleEntry` carries a port and no C type). The probe
+    is not in the host-suite registry (section 34).
+  - Decisions. `tarwin-power/decisions.md` now has 96 rows (PW-001 to
+    PW-096); PW-049 to PW-096 are only in the package file.
 
 ### §27 Probes — Partial
 
@@ -12138,6 +12260,28 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   composed in one kernel; only
   `tarwin-loader/w0/Sources/TarwinW0Verify/UserPlacement.swift:61`
   constructs `ImagePlacementSpace`.
+- Recounted by script at 6511 (the changes of 6381, 6421, 6440 and
+  6445; read, not run), §34.1 and §34 fuzzing.
+  - The fuzzer gained the harness `tvmm-nat` (FZ-025;
+    `conformance/fuzz/Sources/TvmmFuzz/NatGuestFuzz.swift`,
+    `NatHostModel.swift`, `NatJudge.swift`; listed at
+    `conformance/fuzz/README.md:33`), which plays the guest and the
+    host's sockets against `TvmmNat` and judges every socket call and
+    every frame with a reference written from VM-048, RFC 1122 and
+    RFC 2131. It has two open findings, recorded in section 24. Like
+    `tvmm-block` it is evidence about the monitor of section 24
+    against a hostile guest, on a host; it is not fuzzing "of the
+    system-call interface".
+  - The host-suite registry
+    (`conformance/Sources/HostSuites/Registry.swift`) is byte for byte
+    the file of 6370: 261 entries, 95 of them scripts. Not registered,
+    added since: the tests of `drivers/usb-serial` (6421) and of
+    `tarwin-gpu/gpu-memory` (6445), and the probe
+    `tarwin-power/power-ports/tests/HaltIdleProbe/run.sh` (6440; its
+    host tests are in `power.ports` through the package's filter).
+    `tarwin-mm/ports/tests/UserTranslationsProbe/run.sh` is still not
+    registered. The status of the section does not change.
+
 
 ### §38 Appendix B: decisions — Mechanism
 
@@ -12175,6 +12319,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   rows each (AR-045 at `:1305` and `:1307`, EX-106 at `:560` and
   `:578`, SY-001 at `:259` and `:315`, SY-005 at `:512` and `:514`).
   The count of 176 above was 3717's.
+- **Recounted by script at 6511.** `docs/decisions.md` has 1,854
+  distinct identifiers. 220 decisions of package files are in no row
+  of it: the 218 of the count at 6370 and PW-095 and PW-096 of
+  `tarwin-power/decisions.md` (96 rows, 48 of them only there). The
+  same four identifiers are on two rows each (AR-045 at `:1306` and
+  `:1308`, EX-106 at `:560` and `:578`, SY-001 at `:259` and `:315`,
+  SY-005 at `:512` and `:514`).
 
 ## Boundary protocols and what conforms to them
 
