@@ -804,6 +804,8 @@ A match dictionary is a JSON object whose keys are property names and whose valu
 | `{ "prefix": "text" }` | A string with that prefix |
 | `{ "present": true }` | The property exists |
 
+A property whose value is an array (section 5.2), such as `dt.compatible` or `acpi.cid`, is matched by a form other than `present` when the whole value or any one of the array's own elements satisfies the form; arrays nested inside an element are not read. A match dictionary that names one `compatible` string or one `_CID` therefore matches a node that carries several (DK-D14). Specificity (section 6.2) counts the dictionary's keys, not the elements that matched.
+
 The key `score` (0 to 1,000) is the declared score of section 6.2. Every other key MUST be a registered property name (A.3); unknown keys are rejected at packaging.
 
 ### A.3 Well-known properties
@@ -841,4 +843,5 @@ The key `score` (0 to 1,000) is the declared score of section 6.2. Every other k
 | DK-D11 | Drivers are GPLv3, reproducible from source, shipped as TIR; firmware may be proprietary and never runs on the CPU | Open, auditable drivers on every architecture |
 | DK-D12 | New PCIe tunnels over Thunderbolt and USB4 require user approval | Defense in depth beyond the IOMMU for external devices |
 | DK-D13 | Device simulation, recording and two-sided fuzzing are part of the model | Drivers are testable without hardware |
+| DK-D14 | A match form other than `present` matches an array-valued property when the whole value or any one of its elements satisfies it | `dt.compatible` and `acpi.cid` are lists, and a driver names the one entry it supports |
 
