@@ -367,9 +367,46 @@ cancellation and a close exclusive, so a call ends exactly once. The kernel
 arms a timer for `nextDeadline` (one load) and calls `expire`, which locks
 one pair at a time and hands over each call that is due.
 
-The space is the store only. The `Channel.call` system call with a
-completion port and the `channelCall` record of a ring are not joined to it
-yet: the kernel contexts still pass those to the machine's backend.
+### Asynchronous calls joined to the kernel
+
+`KernelCallRouting` joins the space to the ports (decision IP-078). A kernel
+builds one over its call space and its port space and gives it to every
+context that touches channels or ports:
+
+- `KernelChannelContext.routing` and `KernelServiceContext.routing`, so
+  that every operation on a pair looks, before it lets go of the pair's
+  lock, for a reply at the head of an end with calls outstanding and for an
+  end that was shut;
+- `KernelRingPortContext.join(_:)` (the machine is a `ChannelCallMachine`),
+  which makes the context carry out the calls. `PortCalls`, `PortWaitCalls`
+  and `PortEnterCalls` are composed over that context, so `Port.wait`,
+  `Port.cancel` and `Port.enter` all finish the calls of their port.
+
+`KernelRingPortContext.callChannel(words:)` is `Channel.call` with a
+completion port; `KernelChannelCalls` is the provider of the system call,
+sending a call without a port to `BlockingChannelCalls`. A `channelCall`
+record of a submission ring is the same call.
+
+What ends a call is found under a pair's lock, where the caller's memory
+cannot be written. It is parked on the call's port as work (the port reads
+READABLE while work is owed and one sleeper is woken), and a thread of the
+calling process that enters the port carries it out: it copies the reply
+into the buffers the call named, or completes the call as `PeerClosed`,
+`Timeout` or `Cancelled`, discarding a reply that came for a call already
+ended. A thread of another process waiting on the same port leaves the work
+where it is.
+
+The machine is told the earliest deadline when a call brings it forward
+(`callDeadlineChanged`); its timer calls `expireCalls(limit:)`.
+
+```sh
+cd kernel
+nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.AsyncCallTests'
+```
+
+`AsyncCallBenchmarkTests` measures a call made, answered and collected with
+16 and with 16,384 other channels and ports open, each of those channels
+with a call outstanding, and fails when the second costs more.
 
 ```sh
 cd kernel

@@ -190,9 +190,34 @@ public struct PortObject: ~Copyable {
     queue.takeDeferred(holding: holding)
   }
 
+  /// `takeDeferred(holding:)` for a thread of `process`: work another
+  /// process submitted is left for that process.
+  public mutating func takeDeferred(holding: Bool, process: UInt64) -> PortDeferredTake {
+    queue.takeDeferred(holding: holding, process: process)
+  }
+
+  /// Park work with a pending operation of this port from outside a turn
+  /// of the port (`CompletionPort.deferWork`): what a backend learned under
+  /// its own lock is left for a thread that waits on the port. `readiness`
+  /// is given the port's signal word when parking the work changed it; the
+  /// caller then wakes one of the port's sleepers.
+  public mutating func deferWork(
+    _ operation: PortOperation, operands: (UInt64, UInt64, UInt64), extra: UInt64,
+    readiness: (UInt32) -> Void
+  ) -> Bool {
+    let parked = queue.deferWork(operation, operands: operands, extra: extra)
+    recordReadiness { event in
+      if case .readiness(_, let signals) = event { readiness(signals) }
+    }
+    return parked
+  }
+
+  // Parked work that nobody is carrying out is a completion in waiting: a
+  // thread that enters the port for it carries it out and takes the
+  // completion, so the port reads as READABLE for those who watch it.
   private func recordReadiness(_ notify: (PortQueueEvent) -> Void) {
     let old = header.pointee.signals
-    let new = queue.readable ? old | 1 : old & ~1
+    let new = queue.readable || queue.owesDeferredWork ? old | 1 : old & ~1
     if new != old {
       _ = header.pointee.updateSignals(clear: 1, set: new & 1)
       notify(.readiness(header.pointee.koid, new))

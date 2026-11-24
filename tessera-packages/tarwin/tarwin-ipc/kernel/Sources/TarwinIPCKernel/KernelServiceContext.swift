@@ -193,6 +193,28 @@ public struct KernelServiceContext<
   public var memory: Memory
   public var transfers: Transfers
   public let settleLimit: Int
+  /// The join to the kernel's asynchronous `Channel.call` transactions
+  /// (`KernelCallRouting`), as for `KernelChannelContext.routing`: every
+  /// pair a call of this context changes or closes is looked at for the
+  /// replies and the closes its outstanding asynchronous calls wait for.
+  public var routing: KernelCallRouting? = nil
+
+  /// Look at a pair this context changed, under its lock.
+  // Invariant: The object space is pinned storage; the pair is locked.
+  @_semantics("tarwin.context.any")
+  private static func route(
+    _ routing: KernelCallRouting?, _ pair: inout ChannelPair,
+    _ objects: UnsafePointer<KernelObjectSpace>, _ machine: M, _ transfers: Transfers,
+    retire: (UnsafePointer<ObjectHeader>) -> Void
+  ) {
+    guard let routing else { return }
+    // The transfer owner is a handle on the memory manager; a copy acts on
+    // the same pages.
+    var transfers = transfers
+    unsafe routing.route(
+      &pair, objects: objects, machine: machine, transfers: &transfers, retire: retire,
+      notify: { unsafe publishChannelSignals(objects, machine, $0) })
+  }
 
   /// `services` and the storage of `areas` are pinned kernel memory that
   /// outlives the call; `areas` has a slot for every thread slot of `M`.
@@ -226,6 +248,8 @@ public struct KernelServiceContext<
     let objects = unsafe calls.space
     let machine = calls.machine
     let limit = settleLimit
+    let routing = self.routing
+    let routed = self.transfers
     var transfers = self.transfers
     var lifecycle = calls.withWriter { _, lifecycle in lifecycle }
     let (count, _) = machine.onCPU(deadline: .max) { cpu, index in
@@ -237,6 +261,8 @@ public struct KernelServiceContext<
           unsafe services.pointee.endpointClosed(
             header, pair: pair, cpu: &cpu, on: index, now: machine.monotonic(),
             retire: { unsafe lifecycle.retire($0) }, notify: { machine.notifyService(cpu: $0) })
+          unsafe Self.route(
+            routing, &pair, objects, machine, routed, retire: { unsafe lifecycle.retire($0) })
         })
     }
     self.transfers = transfers
@@ -320,6 +346,8 @@ extension KernelServiceContext: BlockingChannelCallCaller {
         rebasing: areas.names(slot).prefix(Int(min(4, parameters.responseHandleCapacity)))),
       size: &state.pointee.size)
     var calls = self.calls
+    let routing = self.routing
+    let routed = self.transfers
     var start = BlockingCallStart.failed(code: 1)
     var notify: UInt32? = nil
     let captured = unsafe memory.withCaptured(
@@ -343,12 +371,15 @@ extension KernelServiceContext: BlockingChannelCallCaller {
           }
           let started = unsafe channels.pointee.withPair(header) { pair -> KernelServiceStart in
             guard let end = unsafe pair.end(of: header) else { return .failed(code: 2) }
-            return unsafe services.pointee.startCall(
+            let started = unsafe services.pointee.startCall(
               pair: &pair, from: end, caller: machine.thread, deadline: deadline,
               message: message, output: output, sender: &table, peer: nil, cpu: &cpu, on: index,
               now: machine.monotonic(), invalidate: { lifecycle.invalidate($0) },
               retire: { unsafe lifecycle.retire($0) },
               notify: { unsafe publishChannelSignals(objects, machine, $0) })
+            unsafe Self.route(
+              routing, &pair, objects, machine, routed, retire: { unsafe lifecycle.retire($0) })
+            return started
           }
           switch started {
           case .started(let how, let service, let other):
@@ -432,6 +463,7 @@ extension KernelServiceContext: BlockingChannelCallCaller {
     }
     var calls = self.calls
     var transfers = self.transfers
+    let routing = self.routing
     var result = BlockingCallCollect.failed(code: 1, detail: 0)
     _ = unsafe memory.withWritable(
       bytes: parameters.responseAddress..<parameters.responseAddress
@@ -440,7 +472,7 @@ extension KernelServiceContext: BlockingChannelCallCaller {
         + parameters.responseHandleCapacity * 8
     ) { bytes, names in
       let output = unsafe BlockingCallOutput(bytes: bytes, names: names, size: &state.pointee.size)
-      calls.withWriter { table, _ in
+      calls.withWriter { table, lifecycle in
         let found: Void? = unsafe channels.pointee.withPair(header) { pair in
           guard let end = unsafe pair.end(of: header) else { return }
           result = unsafe BlockingChannelCall<M.CPU>.collect(
@@ -448,6 +480,10 @@ extension KernelServiceContext: BlockingChannelCallCaller {
             now: machine.monotonic(), donated: wait.donated, output: output, table: &table,
             transfers: &transfers,
             notify: { unsafe publishChannelSignals(objects, machine, $0) })
+          // A reply to an asynchronous call of the same end that stood
+          // behind this call's reply is at the head now.
+          unsafe Self.route(
+            routing, &pair, objects, machine, transfers, retire: { unsafe lifecycle.retire($0) })
           unsafe state.pointee.behind = result == .pending && pair.peek(at: end) != nil
         }
         if found == nil { result = .failed(code: 27, detail: 0) }
@@ -502,6 +538,8 @@ extension KernelServiceContext: ServiceReceiveContext {
     let areaBytes = areas.bytes(slot)
     let areaNames = areas.names(slot)
     var calls = self.calls
+    let routing = self.routing
+    let routed = self.transfers
     var outcome: ServiceReceiveOutcome? = nil
     let written = unsafe memory.withWritable(
       bytes: request..<request + requestCapacity,
@@ -517,7 +555,12 @@ extension KernelServiceContext: ServiceReceiveContext {
               return
             }
             let received = unsafe channels.pointee.withPair(header) { pair in
-              machine.withPropagation { graph, baseClass, apply in
+              defer {
+                unsafe Self.route(
+                  routing, &pair, objects, machine, routed,
+                  retire: { unsafe lifecycle.retire($0) })
+              }
+              return machine.withPropagation { graph, baseClass, apply in
                 unsafe services.pointee.receive(
                   endpoint: header, pair: &pair, server: machine.thread, bytes: bytes,
                   names: names, size: &state.pointee.size, table: &table,
@@ -589,6 +632,8 @@ extension KernelServiceContext: ServiceReplyContext {
     let objects = unsafe calls.space
     let machine = calls.machine
     var calls = self.calls
+    let routing = self.routing
+    let routed = self.transfers
     var outcome = ServiceReplyOutcome.failed(.invalidArgument)
     let captured = unsafe memory.withCaptured(
       names: responseHandles..<responseHandles + UInt64(responseHandleCount) * 8,
@@ -604,7 +649,11 @@ extension KernelServiceContext: ServiceReplyContext {
             return
           }
           let replied = unsafe channels.pointee.withPair(header) { pair in
-            unsafe services.pointee.reply(
+            defer {
+              unsafe Self.route(
+                routing, &pair, objects, machine, routed, retire: { unsafe lifecycle.retire($0) })
+            }
+            return unsafe services.pointee.reply(
               endpoint: header, pair: &pair, transaction: transaction, message: message,
               sender: &table, receiver: nil, cpu: &cpu, on: index, now: machine.monotonic(),
               invalidate: { lifecycle.invalidate($0) }, retire: { unsafe lifecycle.retire($0) },
@@ -636,8 +685,10 @@ extension KernelServiceContext {
   // Invariant: `services` is the pinned space the initializer was promised.
   private var plain: KernelChannelContext<M, Transfers> {
     @_semantics("tarwin.context.any") get {
-      unsafe KernelChannelContext(
+      var plain = unsafe KernelChannelContext(
         unsettled: calls, channels: services.pointee.channels, transfers: transfers)
+      plain.routing = routing
+      return plain
     }
   }
 
