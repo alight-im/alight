@@ -751,11 +751,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     x64 machine has not been observed; SVM machines are decoded
     (`X64ProcessorAdmission.swift`) but the read of AVIC evidence has
     never run on AMD hardware.
-  - **Gap, §5.1 rv64 ("AIA (Ssaia, IMSIC, APLIC)"):** the rv64 admission
-    takes the `Ssaia` extension bit only (`RV64ProcessorAdmission.swift`,
-    `aia`); the snapshot it decodes has no word for an IMSIC or APLIC, so
-    a hart with the extension on a platform without the two controllers
-    would pass. The kernel side is the same (`RvProcessorSetFeatures`).
+  - §5.1 rv64 ("AIA (Ssaia, IMSIC, APLIC)"), BO-072: tarboot's rv64
+    admission takes, beside the `Ssaia` bit, each hart's interrupt
+    evidence from the platform description
+    (`tarwin-boot/Sources/TarwinBoot/RV64InterruptEvidence.swift`: a
+    supervisor-level IMSIC interrupt file for the hart and an APLIC that
+    delivers to that IMSIC by message; from the device tree on the raw
+    payload, `tarboot/soc/rv64/Main.swift`, from the MADT in the
+    application, `tarboot/uefi/rv64/Machine.swift`), and
+    `admitRV64ProcessorEvidence`
+    (`tarboot/Sources/Tarboot/RV64ProcessorAdmission.swift`) refuses a
+    hart without all three. Tests `RV64InterruptEvidenceTests`,
+    `rv64BootAdmissionNeedsTheInterruptFileAndTheWiredDomainBesideSsaia`.
+    **Gap:** the kernel side is unchanged (`RvProcessorSetFeatures` takes
+    the extension bit only).
   - **Gap, §5.2 SoC path:** on the SoC payload the IOMMU, verified-boot
     and storage rows are what the boot chain declares in the device tree
     (`tarwin,iommu-covers-all`, `tarwin,verified-boot`,

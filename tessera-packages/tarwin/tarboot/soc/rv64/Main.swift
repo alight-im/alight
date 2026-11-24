@@ -87,7 +87,9 @@ func admitMachineProcessors(
     guard
       treeRV64ProcessorEvidence(
         tree, hardwareID: hart, sbiVersion: sbiVersion, vlenb: vlenb, into: snapshot),
-      let admitted = admitRV64ProcessorEvidence(UnsafeBufferPointer(snapshot))
+      let admitted = admitRV64ProcessorEvidence(
+        UnsafeBufferPointer(snapshot),
+        interrupts: treeRV64InterruptEvidence(tree, hardwareID: hart))
     else { return false }
     return addProcessor(
       &intersection, mandatory: admitted.mandatory, optional: admitted.optionalFeatures)

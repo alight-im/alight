@@ -311,6 +311,26 @@ func fadtPSCI<S: ByteSource>(_ s: S) -> PSCIConduit? {
     rhct, processorUID: uid, sbiVersion: sbiVersion, vlenb: vlenb, into: words)
 }
 
+/// Section 5.1 on rv64, "AIA (Ssaia, IMSIC, APLIC)": what firmware says of
+/// one hart's interrupt file and of a wired domain delivering to it
+/// (decision BO-072). With ACPI that is the MADT; without, the device tree.
+/// No evidence when the description is absent, malformed or ambiguous.
+@unsafe public func firmwareRV64InterruptEvidence(
+  _ locations: FirmwareTableLocations, processor: FirmwareProcessor,
+  in map: UnsafeBufferPointer<FirmwareRegion>
+) -> RV64InterruptEvidence {
+  if locations.rsdp == 0 {
+    guard let tree = view(locations.deviceTree, acpi: false, in: map), tree.length >= 40 else {
+      return .none
+    }
+    return treeRV64InterruptEvidence(tree, hardwareID: processor.hardwareID)
+  }
+  guard let madt = childTable(locations.rsdp, signature: 0x4349_5041, in: map) else {
+    return .none
+  }
+  return madtRV64InterruptEvidence(madt, hardwareID: processor.hardwareID)
+}
+
 /// Call before reclaiming any pages. Only firmware data in a single validated,
 /// identity-mapped descriptor is readable, never an address from the ESP.
 @unsafe public func inspectFirmwareTables(
