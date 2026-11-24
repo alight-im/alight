@@ -133,6 +133,51 @@ final class SchedulerPerformanceTests: XCTestCase {
   /// Enter/leave must remain a fixed-depth LIFO operation even at the portable
   /// nesting ceiling; there must be no allocation, scan or deferred queue work
   /// when no preemption arrived. This exercises the maximum-depth worst case.
+  /// A switch between threads that own lazy units reads each thread's mask
+  /// by its identity and never walks the resident set: the same rotation
+  /// as the dispatch benchmark, with every thread's units saved and
+  /// restored through the machine.
+  func testExtendedVectorSwitchBenchmarkAtFullResidentSet() {
+    final class UnitMachine: SchedulerMachine {
+      var saved = 0
+      var restored = 0
+      func save(thread: UInt64) {}
+      func restore(thread: UInt64) {}
+      func saveUserFPForKernel(thread: UInt64, depth: Int) {}
+      func restoreUserFPForKernel(thread: UInt64, depth: Int) {}
+      func enterIdle() {}
+      func endCPUAccounting(executing: UInt64, charging: UInt64) {}
+      func beginCPUAccounting(executing: UInt64, charging: UInt64) {}
+      func saveExtendedVectors(thread: UInt64, mask: UInt8) { saved += 1 }
+      func restoreExtendedVectors(thread: UInt64, mask: UInt8) { restored += 1 }
+      func enableExtendedVector(_ unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8) -> Bool {
+        true
+      }
+    }
+    let machine = UnitMachine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    var now = UInt64(0)
+    for id in UInt64(1)...UInt64(64) {
+      XCTAssertTrue(heart.create(id: id, qos: SchedClass.normal))
+      XCTAssertNotNil(heart.wake(id, now: 0))
+    }
+    // Each thread takes its first use when it first runs.
+    for _ in 0..<64 {
+      XCTAssertEqual(heart.extendedVectorFirstUse(.sve, thread: heart.running, now: now), .enabled)
+      now += 1_000
+      _ = heart.dispatch(now: now, yield: true)
+    }
+    let before = machine.saved
+    measure {
+      for _ in 0..<1_024 {
+        now += 1_000
+        _ = heart.dispatch(now: now, yield: true)
+      }
+    }
+    XCTAssertGreaterThan(machine.saved, before)
+    XCTAssertEqual(machine.saved + 1, machine.restored)
+  }
+
   func testKernelFloatingPointMaximumDepthBenchmark() {
     var heart = SchedulerHeart(now: 0, identity: 1, machine: BenchmarkMachine())
     XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
