@@ -1365,12 +1365,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   written back), tests
   `tarwin-loader/hosted/TarwinLoaderProtected/Tests/TarwinLoaderProtectedTests/ImageInstanceDataTests.swift`
   and `ImageInstanceDataBenchmarks.swift` beside it.
+  Since LD-136 the two halves and the protected record are used in one
+  order by one function, with the undo of a load that stops part-way:
+  `tarwin-loader/loader-memory/Sources/TarwinLoaderMemory/ImageInstanceLoad.swift`
+  (`KernelProtectedData.loadProcess`, `unloadProcess`; the first process
+  names and marks the instance, a later one shares its record and code),
+  tests `ImageInstanceLoadTests.swift` and `ImageInstanceLoadBenchmarks.swift`
+  in the same test directory. The binding installers have in-place forms
+  for the staging buffer (`bindPlainImageInPlace`,
+  `tarwin-loader/Sources/TarwinLoader/PlainImageBindingInstallation.swift`;
+  `bindArmImageInPlace`, `ArmImageBindingInstallation.swift`); each is
+  tested against its full installer in
+  `tarwin-loader/tests/TarwinLoaderTests/PlainImageBindingInstallationTests.swift`
+  and `ArmImageBindingInstallationTests.swift`.
   No kernel composition supplies its `ImageMemoryMachine` or
   `ImageDataMachine` (storage read, translation revocation, object
   destruction) or calls these yet: the linked kernel stops before process
-  creation. Only the relative-relocation applier is run through
-  `ImageInstanceData.write` in a test; the plain and Arm binding
-  installers are called on their own buffers in their tests only.
+  creation. `loadProcess` is tested with a relative rebase as the
+  loader's writes; no test runs `bindPlainImageInPlace` or
+  `bindArmImageInPlace` inside it (the hosted fixture image has no loader
+  records).
   (Read against the source at 3564 and stands: the five functions are at
   `ImageInstance.swift:82`, `:113`, `:154`, `:189` and `:206`; the
   sources naming `ImageInstanceMemory` were then that file and its test,
