@@ -11730,6 +11730,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (Read against its sources at 4230 and stands: `Launcher.swift:62`,
   `:79`; the three tests at `TaskKernelTests.swift:900`, `:961` and
   `:1040`, the first two on the three ISAs. Not run here.)
+- After 6690: `Sources/LibTesseraNative/Performance.swift` and `Probes.swift`
+  add the last five assigned calls that had no LibTessera method: the four
+  `PerformanceSession` calls (section 28.3, EX-003, LT-034) and
+  `Probe.attach` (section 27.4, LT-035), with `PerformanceSample` and the
+  no-trap `ProbeRingReader`. `InstrumentKernelTests.swift` runs them on the
+  three ISAs over the kernel's handle table, `ResourceDirectory`, session
+  objects, `CpuCounters`, `attachSignedProbeImage` and last-close detach,
+  and compares the sample reader and the ring reader with the kernel's
+  writer, parser, ring map and consumer. **Gap that remains:** no kernel
+  call provider decodes these five calls (the test's `InstrumentCalls`
+  does, with the words of LT-034 and LT-035), no call creates a probe map
+  or maps a ring's storage and cursors into a process, and nothing
+  delivers a session's sample records to its owner; the counter unit and
+  the signature check are the test's. Host evidence only.
 - At 2713 (landed at 2722): `Tests/LibTesseraNativeTests/PortKernelTests.swift` runs
   LibTessera's port methods (`Port.create` plain and with a ring
   descriptor, `Port.post`, `Port.wait`, `Port.cancel`, `Port.enter`, the
