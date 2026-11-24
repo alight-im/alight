@@ -967,6 +967,101 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("store+dirty collect+invalidate", small: small.2, large: large.2)
   }
 
+  /// Section 23.6: a confidential guest's instructions, page repair and
+  /// attestation, and a guest hypervisor's register accesses, at one
+  /// private page on one CPU and at thousands on the largest machine.
+  func testConfidentialAndNestedGuestsDoNotGrowWithPrivateMemoryOrMachineSize() throws {
+    func measure(cpus: Int, pages: Int) throws -> (Double, Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      let unit = try XCTUnwrap(HostedVirtualizationUnit(machine: machine))
+      let page = UInt64(unit.pageBytes)
+      let code: UInt64 = 0x10_0000
+      let data: UInt64 = 0x4000_0000
+      let size = UInt64(HostedGuestInstruction.byteCount)
+      let image = GuestPages(1)
+      HostedGuestInstruction.assemble(
+        [
+          // A loop of 1,000 stores and loads of private memory.
+          .move(register: 1, value: 1_000),
+          .store(register: 1, base: 0, offset: data, width: 8),
+          .load(register: 2, base: 0, offset: data, width: 8),
+          .add(register: 1, value: UInt64.max),
+          .branchIfNotZero(register: 1, to: code + size),
+          .hypercall(1),
+          .branch(to: code),
+          // Touches a page the guest does not have, again and again.
+          .move(register: 3, value: data + page),
+          .store(register: 1, base: 3, offset: 0, width: 8),
+          .add(register: 3, value: page),
+          .branch(to: code + 8 * size),
+          // A report.
+          .move(register: 4, value: data),
+          .move(register: 5, value: data + 64),
+          .attest(challenge: 4, report: 5),
+          .hypercall(2),
+          .branch(to: code + 11 * size),
+        ], into: image.page(0))
+      let guest = try XCTUnwrap(unit.makeConfidentialGuest())
+      // The measured page is the last of many.
+      let frames = GuestPages(pages + 1)
+      XCTAssertTrue(guest.populate(code, frame: frames.page(0), from: image.page(0)))
+      for index in 0..<pages {
+        XCTAssertTrue(
+          guest.populate(data - UInt64(pages - 1 - index) * page, frame: frames.page(1 + index)))
+      }
+      let loop = try XCTUnwrap(guest.makeCPU(entry: code))
+      let faulting = try XCTUnwrap(guest.makeCPU(entry: code + 7 * size))
+      let attesting = try XCTUnwrap(guest.makeCPU(entry: code + 11 * size))
+      XCTAssertTrue(guest.activate())
+      let shared = unit.makeSpace()
+      // A guest hypervisor beside it, writing and reading its registers.
+      let memory = GuestPages(2)
+      let register = HostedGuestCPU.nestedRegisterBase + 9
+      HostedGuestInstruction.assemble(
+        [
+          .move(register: 1, value: 1_000),
+          .writeSystemRegister(id: register, register: 1),
+          .readSystemRegister(id: register, register: 2),
+          .add(register: 1, value: UInt64.max),
+          .branchIfNotZero(register: 1, to: code + size),
+          .enterGuest,
+        ], into: memory.page(0))
+      let space = unit.makeSpace()
+      XCTAssertTrue(space.map(code, host: memory.page(0), pageCount: 1, access: [.read, .execute]))
+      XCTAssertTrue(space.map(data, host: memory.page(1), pageCount: 1, access: [.read, .write]))
+      let hypervisor = HostedGuestCPU()
+      XCTAssertTrue(unit.setNestedVirtualization(hypervisor, registerPage: data))
+      let spare = GuestPages(1)
+      var next = data + page
+      return machine.run(cpu: cpus - 1) {
+        let instruction = nanosPerOperation(50) {
+          _ = unit.enter(loop, space: shared, identifier: 1)
+        } / 4_000
+        let repair = nanosPerOperation(5_000) {
+          _ = unit.enter(faulting, space: shared, identifier: 1)
+          _ = guest.populate(next, frame: spare.page(0))
+          _ = unit.enter(faulting, space: shared, identifier: 1, instructionBudget: 2)
+          _ = guest.reclaim(next)
+          next += page
+        }
+        let report = nanosPerOperation(200) {
+          _ = unit.enter(attesting, space: shared, identifier: 1)
+        }
+        let nested = nanosPerOperation(50) {
+          hypervisor.setProgramCounter(code)
+          _ = unit.enter(hypervisor, space: space, identifier: 2)
+        } / 4_000
+        return (instruction, repair, report, nested)
+      }!
+    }
+    let small = try measure(cpus: 1, pages: 1)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount, pages: 8_192)
+    assertFlat("confidential guest instruction", small: small.0, large: large.0)
+    assertFlat("private fault+populate+reclaim", small: small.1, large: large.1)
+    assertFlat("attestation report", small: small.2, large: large.2)
+    assertFlat("nested register access", small: small.3, large: large.3)
+  }
+
   func testDirectInjectionDoesNotGrowWithInterruptsVectorsOrMachineSize() throws {
     func measure(cpus: Int, interrupts: Int, vectors: Int) throws -> (Double, Double, Double) {
       let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus, messageVectorCount: vectors))
