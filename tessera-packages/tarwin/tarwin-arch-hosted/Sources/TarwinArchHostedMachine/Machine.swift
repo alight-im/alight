@@ -153,6 +153,8 @@ final class HostedCPU: @unchecked Sendable {
   var performanceUnit = HostedPerformanceUnitDescription.standard
   /// The writable alias onto protected data this CPU has open (section 25.2.1).
   var protectedAlias: HostedOpenAlias?
+  /// The CPU's protection-key register (`ProtectionKeys.swift`).
+  var keys = HostedCPUKeyState()
   /// The CPU's idle states and residency counts (section 12.7), under `monitor`.
   var idle = HostedCPUIdleState()
   /// The vector units the CPU has (section 5.1); under `monitor`, and
@@ -275,6 +277,7 @@ public final class HostedMachine: @unchecked Sendable {
   let coreTopology = HostedCoreTopologyState()
   let suspend = HostedSuspendState()
   let protected = HostedProtectedState()
+  let protectionKeys = HostedKeyState()
   let deviceMemory = HostedDeviceMemoryState()
   let frequency = HostedFrequencyState()
   let thermal = HostedThermalState()
@@ -470,6 +473,8 @@ public final class HostedMachine: @unchecked Sendable {
     cpu.tagging = HostedCPUTagState()
     cpu.execution = HostedCPUExecutionState()
     cpu.debug = HostedDebugRegisters()
+    // The key register comes up with every key open.
+    cpu.keys = HostedCPUKeyState()
     cpu.executionControls.storeSeqCst(0)
     cpu.speculation.model = speculationConfig.monitor.withLock { speculationConfig.model }
     cpu.siblingLeak.storeSeqCst(cpu.speculation.model.leaksAcrossThreads ? 2 : 1)

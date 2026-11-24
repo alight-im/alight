@@ -177,6 +177,21 @@ the code it would run on hardware in its host tests:
   wide, needs ordinary interrupts masked, and is the only way to change
   them: with the machine's interrupt mask these are the architecture's
   pieces of `GatedWriter.write` in tarwin-security.
+- Protection keys (sections 25.2 and 25.2.1, `ProtectionKeys.swift`): a
+  machine given keys with `installProtectionKeys` has the other way to
+  open protected data, the supervisor protection keys of x64 and the
+  permission overlay of AArch64. A `HostedKeyedMemory` is pages mapped
+  once under a key, and each CPU has a register (`HostedKeyRegister`,
+  `protectionKeyRegister`, `loadProtectionKeyRegister`) that says what it
+  may do with each key. A store reaches the pages only on a CPU whose
+  register has the key open for writes; anywhere else, another CPU
+  included, it is a fault (`takeProtectionKeyFault`,
+  `protectionKeyFaultCount`). A CPU comes online, and comes back from an
+  idle state that loses context, with every key open, so the kernel loads
+  the register at bring-up and on resume. `HostedProtectionKey` is one
+  key with the members of `ProtectionKeyHardware` in tarwin-security
+  (`openWrites`, `closeWrites`). A machine never given keys has none and
+  uses the alias.
 - `HostedAddressSpace` and `HostedUserCopy`: user pages over host memory,
   checked access that fails instead of faulting, per-CPU translation
   caches tagged by space, invalidation by inter-processor interrupt.
