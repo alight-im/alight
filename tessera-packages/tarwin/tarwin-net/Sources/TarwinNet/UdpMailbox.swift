@@ -64,9 +64,11 @@ public final class UdpMailbox: EndpointPayload {
   /// delivered by a non-peek receive operation. Queue admission alone and
   /// close-time drops count neither.
   public private(set) var bytesSent: UInt64 = 0, bytesReceived: UInt64 = 0
-  /// MSG_MORE accumulation: fragments share one fixed destination and are
-  /// emitted as one datagram by the first fragment without More.
-  var corked: (destination: [UInt8], port: UInt16, payload: [UInt8])?
+  /// MSG_MORE accumulation (`DatagramCork`): fragments share one fixed
+  /// destination and are emitted as one datagram by the first fragment
+  /// without More. The bytes grow with the fragments held.
+  private(set) var cork = DatagramCork()
+  private var corkBytes: [UInt8] = []
   /// The most recent ICMP hard error quoting this endpoint's traffic.
   /// Socket semantics: the next operation consumes it — take semantics,
   /// never a queue (RFC 1122 §4.1.3.3 asynchronous errors are merged).
@@ -167,18 +169,26 @@ public final class UdpMailbox: EndpointPayload {
   func applyCork(
     destination: [UInt8], port: UInt16, chunk: [UInt8], more: Bool
   ) -> (emit: [UInt8]?, error: UInt32) {
-    var combined = chunk
-    if let pending = corked {
-      guard pending.destination == destination, pending.port == port else { return (nil, 1) }
-      guard pending.payload.count + chunk.count <= 65527 else { return (nil, 1) }
-      combined = pending.payload + chunk
+    guard let address = NetAddress(destination),
+      cork.admits(chunk.count, destination: address, port: port, capacity: .max) == .held
+    else { return (nil, 1) }
+    let needed = cork.length + chunk.count
+    if corkBytes.count < needed {
+      corkBytes.append(
+        contentsOf: repeatElement(0, count: max(needed, 2 * corkBytes.count, 256) - corkBytes.count))
     }
-    if more {
-      corked = (destination, port, combined)
-      return (nil, 0)
+    let held = corkBytes.withUnsafeMutableBytes { storage in
+      chunk.withPacketBytes { cork.append($0, destination: address, port: port, in: storage) }
     }
-    corked = nil
-    return (combined, 0)
+    precondition(held == .held, "an admitted fragment fits the grown bytes")
+    return more ? (nil, 0) : (takeCork(), 0)
+  }
+  /// The fragments held, which are then forgotten; nil when none is held.
+  func takeCork() -> [UInt8]? {
+    guard cork.isHeld else { return nil }
+    let payload = Array(corkBytes[..<cork.length])
+    cork.clear()
+    return payload
   }
   func message(at offset: Int) -> UdpMessage {
     precondition(offset >= 0 && offset < count)
@@ -200,7 +210,7 @@ public final class UdpMailbox: EndpointPayload {
     withDirect { $0?.removeAll() }
     directWrites.removeAll()
     egress.clear()
-    corked = nil
+    cork.clear()
   }
   /// Endpoint multicast membership mutation. The pump owns the wire-side
   /// IGMP/MLD reporting these imply; this is only the endpoint state.
@@ -265,5 +275,28 @@ public final class UdpMailbox: EndpointPayload {
         }
       }
     }
+  }
+}
+extension UdpMailbox {
+  /// Under the endpoint's worker lock. Pacing / neighbor resolution belongs
+  /// to publish. It takes ownership only on success. Never reroute stale TX.
+  public func publish(
+    interface: UInt32, epoch: UInt64, permit: (UInt64, UdpRoute) -> Bool,
+    send: (UdpRoute, [UInt8]) -> Bool
+  ) -> DatagramPublish {
+    publish(interface: interface, epoch: epoch, permit: permit) { route, ip, _ in send(route, ip) }
+  }
+  /// The same, for a composition that paces: `send` is also given the
+  /// packet's transmit time (zero for none), which it queues the packet by.
+  /// Sends reach here with a time only when their operation began with
+  /// `transmitTimes`.
+  public func publish(
+    interface: UInt32, epoch: UInt64, permit: (UInt64, UdpRoute) -> Bool,
+    send: (UdpRoute, [UInt8], UInt64) -> Bool
+  ) -> DatagramPublish {
+    guard !closed, egress.count > 0 else { return .empty }
+    guard interface == self.interface, epoch == self.epoch else { return .denied }
+    let process = binding.process
+    return egress.publish(permit: { permit(process, $0) }, send: send)
   }
 }

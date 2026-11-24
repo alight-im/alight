@@ -3054,3 +3054,117 @@ struct MessageQueue {
 
   mutating func removeAll() { withRing { $0.removeAll() } }
 }
+
+extension DatagramPath {
+  /// The path `route` spells; nil when its addresses are not of its family.
+  init?(_ route: UdpRoute) {
+    guard let source = NetAddress(route.source), let destination = NetAddress(route.destination),
+      source.family == route.family, destination.family == route.family
+    else { return nil }
+    self.init(
+      path: IpPath(
+        source: source, destination: destination, hops: route.hops, mtu: route.mtu,
+        dscp: route.dscp),
+      sourcePort: route.sourcePort, destinationPort: route.destinationPort)
+  }
+
+  var udpRoute: UdpRoute {
+    UdpRoute(
+      family: path.source.family, source: path.source.bytes, destination: path.destination.bytes,
+      sourcePort: sourcePort, destinationPort: destinationPort, hops: path.hops, mtu: path.mtu,
+      dscp: path.dscp)
+  }
+}
+
+/// The packets an endpoint holds for its interface while its owner still
+/// allocates: it owns the ring's storage and grows the bytes, up to the
+/// send budget, when a packet needs them. Every decision is
+/// `DatagramEgressRing`'s.
+struct DatagramEgress {
+  /// The endpoint's send buffer: the most packet bytes held at once.
+  var byteLimit: Int
+  private var words: [UInt64]
+  private var storage: [UInt8] = []
+
+  init(packets: Int, bytes: Int) {
+    byteLimit = bytes
+    words = [UInt64](repeating: 0, count: DatagramEgressRing.storageWords(packets: packets)!)
+    words.withUnsafeMutableBufferPointer {
+      _ = DatagramEgressRing(
+        formatting: $0, bytes: UnsafeMutableRawBufferPointer(start: nil, count: 0),
+        packets: packets)
+    }
+  }
+
+  var count: Int { Int(words[0]) }
+  var bytes: Int { Int(words[4]) }
+  var room: Int { Int(words[1]) - count }
+
+  private mutating func withRing<R>(_ body: (DatagramEgressRing) -> R) -> R {
+    words.withUnsafeMutableBufferPointer { ring in
+      storage.withUnsafeMutableBytes { body(DatagramEgressRing(attaching: ring, bytes: $0)!) }
+    }
+  }
+
+  /// Make room for `length` more packet bytes when the ring's bytes are
+  /// the only thing in the way.
+  private mutating func reserve(_ length: Int) {
+    let needed = bytes + length
+    guard needed > storage.count else { return }
+    var larger = [UInt8](repeating: 0, count: max(needed, 2 * storage.count, 2048))
+    var largerWords = [UInt64](repeating: 0, count: words.count)
+    let packets = Int(words[1])
+    let moved = largerWords.withUnsafeMutableBufferPointer { ring in
+      larger.withUnsafeMutableBytes { room in
+        guard let ring = DatagramEgressRing(formatting: ring, bytes: room, packets: packets) else {
+          return false
+        }
+        return withRing { $0.move(into: ring) }
+      }
+    }
+    precondition(moved, "a larger ring of as many slots holds every packet")
+    words = largerWords
+    storage = larger
+  }
+
+  /// Hold one datagram on `route` whose payload is `prefix` followed by
+  /// `spans`. False, holding nothing, when the ring refuses it.
+  mutating func append(
+    _ route: UdpRoute, prefix: [UInt8]?, spans: [UnsafeRawBufferPointer], departure: UInt64
+  ) -> Bool {
+    guard let path = DatagramPath(route) else { return false }
+    var payloadBytes = prefix?.count ?? 0
+    for span in spans { payloadBytes += span.count }
+    let length = path.headerBytes + payloadBytes
+    // Bytes are grown only for a packet the ring is about to hold.
+    if room > 0, length <= byteLimit - bytes { reserve(length) }
+    let budget = byteLimit
+    return withRing { ring in
+      guard case (.written, var reservation?) = ring.reserve(
+        path, payloadBytes: payloadBytes, budget: budget)
+      else { return false }
+      if let prefix {
+        guard prefix.withPacketBytes({ ring.write($0, to: &reservation) }) else { return false }
+      }
+      for span in spans {
+        guard ring.write(PacketBytes(span), to: &reservation) else { return false }
+      }
+      return ring.commit(reservation, departure: departure)
+    }
+  }
+
+  /// `DatagramEgressRing.publish`, with the packet copied out for `send`.
+  mutating func publish(
+    permit: (UdpRoute) -> Bool, send: (UdpRoute, [UInt8], UInt64) -> Bool
+  ) -> DatagramPublish {
+    withRing { ring in
+      ring.publish(permit: { permit($0.udpRoute) }) { packet in
+        let ip = packetArray(room: packet.length) { packet.write(to: &$0) }
+        guard let ip else { return false }
+        return send(packet.route.udpRoute, ip, packet.departure)
+      }
+    }
+  }
+
+  mutating func clear() { withRing { $0.removeAll() } }
+}
