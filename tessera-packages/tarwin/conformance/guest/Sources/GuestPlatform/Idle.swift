@@ -44,7 +44,7 @@ private func scale(_ value: UInt64, _ multiplier: UInt64, _ divisor: UInt64) -> 
 
   /// Wakes this processor's redistributor, enables `interrupt` there as a
   /// group 1 interrupt and turns the CPU interface on.
-  private func interruptControllerEnable(_ interrupt: UInt64) -> Bool {
+  func interruptControllerEnable(_ interrupt: UInt64) -> Bool {
     let affinity = processorAffinity()
     let own = UInt32(truncatingIfNeeded: (affinity >> 32 & 0xff) << 24 | affinity & 0xff_ffff)
     var frame = redistributors

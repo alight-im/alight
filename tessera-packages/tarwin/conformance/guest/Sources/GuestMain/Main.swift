@@ -32,6 +32,11 @@ public func guestSecondaryEntry(_ index: UInt) {
   guestSecondary(index)
 }
 
+@_cdecl("guest_debug_stop_interrupt")
+public func guestDebugStopInterruptEntry(_ frame: UnsafeMutablePointer<UInt8>, _ identity: UInt64) {
+  guestDebugStopInterrupt(frame, identity)
+}
+
 #if arch(x86_64)
   @_cdecl("guest_trap_x64")
   public func guestTrapX64(

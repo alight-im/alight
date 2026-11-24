@@ -265,9 +265,12 @@ for arch in "$@"; do
     # shellcheck disable=SC2086
     "$nicecmd" -n 10 "$clang" -target "$target" $asmflags \
         -c "$root/tarwin-probe/Sources/TarwinProbeEntryAsm/Enter.S" -o "$dir/probe-enter.o"
+    # shellcheck disable=SC2086
+    "$nicecmd" -n 10 "$clang" -target "$target" $asmflags \
+        -c "$here/boot/debug-stop.S" -o "$dir/debug-stop.o"
     "$nicecmd" -n 10 "$lld" -T "$here/boot/$arch.ld" --gc-sections -z max-page-size=4096 \
         -o "$dir/guest.elf" "$dir/boot.o" "$dir/loader-fixture.o" "$dir/probe-fixture.o" \
-        "$dir/probe-enter.o" "$dir/GuestMain.o" "$dir/GuestRuntime.o"
+        "$dir/probe-enter.o" "$dir/debug-stop.o" "$dir/GuestMain.o" "$dir/GuestRuntime.o"
     # Publish atomically: the adapter hashes the image before and after a run.
     cp "$dir/guest.elf" "$images/.$build.$arch.elf.tmp"
     mv "$images/.$build.$arch.elf.tmp" "$images/$build.$arch.elf"

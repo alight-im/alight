@@ -20,6 +20,7 @@ sh conformance/check-probes-guest.sh
 sh conformance/check-loader-guest.sh
 sh conformance/check-trace-guest.sh
 sh conformance/check-dump-guest.sh
+sh conformance/check-stop-guest.sh
 sh conformance/check-gpu-guest.sh
 sh conformance/check-power-guest.sh
 sh conformance/check-devices-guest.sh
@@ -382,6 +383,7 @@ with the views and parsers the trace and logger services use.
 | `trace.monotonic` | With the machine's clock: on every processor's ring the instants of successive events never go backwards and lie between the readings around them; an event whose reading is older than the ring's newest record is recorded at that record's instant; events emitted one after another on different processors carry instants in that order; a ring producer refuses an older record. |
 | `trace.counter-callchains` | A frame-pointer chain is sampled caller by caller while the shadow stack agrees and ends at a return address that is not code, a mismatch, or a frame that points backwards, off the stack or at no frame. A sample is written only through a counting session, by its owner, for a thread in its scope, from the statistical extension where the processor has one; the record holds both chains exactly, and a deeper chain is cut at the record's bound. |
 | `trace.debug-dump` | (`check-dump-guest.sh`, QEMU 8.2 or later) The debug image's polled writers (§28.4 rule 3) find QEMU's NVMe controller, virtio block device and UFS host controller on the PCI root bus, take each over and write a kernel memory dump of three ranges of seeded memory to a dump partition on its disk. A partition too small for the dump is refused whole, a release image writes nothing, and no controller writes outside the work area it was given. The script then reads the three disk images on the host: each holds a committed dump where the capture says, every dumped byte equals the regenerated memory, and every byte outside the dump is the filler the disk started with. |
+| `trace.stop-all` | (`check-stop-guest.sh`, with LLDB) The debug image's debugger stub (§28.5) is served by polling on a PCI 16550 serial port whose far end is a socket, and LLDB connects to it from the host. On the connection's first byte every other processor is interrupted where it is counting (a software-generated interrupt on aarch64, the supervisor software interrupt on rv64, a non-maskable interrupt on x64) and held with its registers; a second stop of the stopped machine is refused. LLDB lists one thread per processor, reads each one's program counter and the image's memory, writes memory and one processor's register, and detaches. No processor counted between the stop and the detach, all count again afterwards except the one whose step register LLDB zeroed, and the memory LLDB wrote changed. The script then holds LLDB's output to the capture: the threads, each program counter (the counting processors inside the counting loop by LLDB's symbols), and the memory before and after. |
 
 There is no trace service, logger service or user thread in the image, and
 no PMU: the reader is the case, the counter unit a session programs and the

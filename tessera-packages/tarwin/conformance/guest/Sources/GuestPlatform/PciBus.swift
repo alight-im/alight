@@ -78,12 +78,70 @@ public struct GuestPciFunction {
   }
 }
 
+extension GuestPciFunction {
+  /// I/O register range `index` (0 to 5), with the function's port decoding
+  /// on. On the device-tree machines a range nothing placed yet is placed in
+  /// the bridge's port window. Nil for a memory range, a range that is not
+  /// implemented, or a machine whose bridge has no port window left.
+  public func ports(_ index: UInt32) -> GuestPciPorts? {
+    guard index < 6 else { return nil }
+    let register = 0x10 &+ index &* 4
+    let low = read32(register)
+    guard low & 1 == 1 else { return nil }
+    var port = UInt64(low & ~3)
+    if port == 0 {
+      write16(4, UInt16(read16(4) & ~1))
+      write32(register, .max)
+      let mask = read32(register) & ~3
+      guard mask != 0 else {
+        write32(register, low)
+        return nil
+      }
+      let size = UInt64(~mask &+ 1) & 0xffff
+      guard let placed = host.placePorts(size) else {
+        write32(register, low)
+        return nil
+      }
+      port = placed
+      write32(register, UInt32(truncatingIfNeeded: port))
+    }
+    guard let base = host.portAddress(port) else { return nil }
+    write16(4, UInt16(read16(4) | 1))
+    return GuestPciPorts(base: base)
+  }
+}
+
+/// A function's I/O registers: ports on x64, the bridge's port window in
+/// memory on the device-tree machines.
+public struct GuestPciPorts {
+  fileprivate let base: UInt64
+
+  public func read8(_ offset: UInt32) -> UInt8 {
+    #if arch(x86_64)
+      return UInt8(truncatingIfNeeded: in8(UInt32(truncatingIfNeeded: base) &+ offset))
+    #else
+      return mmioRead8(UInt(base) &+ UInt(offset))
+    #endif
+  }
+
+  public func write8(_ offset: UInt32, _ value: UInt8) {
+    #if arch(x86_64)
+      out8(UInt32(truncatingIfNeeded: base) &+ offset, UInt32(value))
+    #else
+      mmioWrite8(UInt(base) &+ UInt(offset), value)
+    #endif
+  }
+}
+
 nonisolated(unsafe) private var windowCursor: UInt64 = 0
+nonisolated(unsafe) private var portCursor: UInt64 = 0
 
 #if arch(x86_64)
   @_silgen_name("guest_out16") private func out16(_ port: UInt32, _ value: UInt32)
   @_silgen_name("guest_out32") private func out32(_ port: UInt32, _ value: UInt32)
   @_silgen_name("guest_in32") private func in32(_ port: UInt32) -> UInt32
+  @_silgen_name("guest_in8") private func in8(_ port: UInt32) -> UInt32
+  @_silgen_name("guest_out8") private func out8(_ port: UInt32, _ value: UInt32)
 #endif
 
 public struct GuestPciHost {
@@ -108,6 +166,8 @@ public struct GuestPciHost {
     }
     /// Firmware placed every range; one it left out stays out.
     fileprivate func place(_ size: UInt64) -> UInt64? { nil }
+    fileprivate func placePorts(_ size: UInt64) -> UInt64? { nil }
+    fileprivate func portAddress(_ port: UInt64) -> UInt64? { port <= 0xffff ? port : nil }
 
     fileprivate init?() {}
   #else
@@ -138,6 +198,26 @@ public struct GuestPciHost {
       guard start >= windowBase, start &- windowBase <= windowLength &- size else { return nil }
       windowCursor = start &+ size
       return start
+    }
+
+    /// The next free naturally aligned `size` ports of the port window. The
+    /// first 4,096 ports are left alone: legacy devices decode them.
+    fileprivate func placePorts(_ size: UInt64) -> UInt64? {
+      guard let window = guestTreePciPorts(), size != 0, size & (size &- 1) == 0 else {
+        return nil
+      }
+      if portCursor < window.bus &+ 0x1000 { portCursor = window.bus &+ 0x1000 }
+      let start = (portCursor &+ size &- 1) & ~(size &- 1)
+      guard start &- window.bus <= window.length, size <= window.length &- (start &- window.bus)
+      else { return nil }
+      portCursor = start &+ size
+      return start
+    }
+    fileprivate func portAddress(_ port: UInt64) -> UInt64? {
+      guard let window = guestTreePciPorts(), port >= window.bus,
+        port &- window.bus < window.length
+      else { return nil }
+      return window.processor &+ (port &- window.bus)
     }
 
     fileprivate init?() {
