@@ -1,0 +1,294 @@
+import Foundation
+import TarwinSched
+import TarwinSchedKernel
+import TarwinTime
+
+// A kernel's processors and threads on the host, to run `KernelScheduler` as
+// a kernel does. Every processor's idle context and every scheduler thread is
+// a host thread; exactly the context a processor is on runs, the others wait
+// on their semaphores, and a register switch is a hand-over between two of
+// them. Processors run in parallel, so the scheduler lock is contended for
+// real. Interrupts are taken where a context enables them or polls.
+
+struct HostMachine: SchedulerMachine {
+  mutating func save(thread: UInt64) {}
+  mutating func restore(thread: UInt64) {}
+  mutating func saveUserFPForKernel(thread: UInt64, depth: Int) {}
+  mutating func restoreUserFPForKernel(thread: UInt64, depth: Int) {}
+  mutating func enterIdle() {}
+  mutating func endCPUAccounting(executing: UInt64, charging: UInt64) {}
+  mutating func beginCPUAccounting(executing: UInt64, charging: UInt64) {}
+}
+
+/// One context: a thread, or a processor's idle context.
+final class HostContext: @unchecked Sendable {
+  let world: HostWorld
+  let turn = DispatchSemaphore(value: 0)
+  /// Written by the context that hands the processor over, before it
+  /// signals `turn`.
+  var cpu: Int
+  var masked = true
+  var exiting = false
+
+  init(world: HostWorld, cpu: Int) {
+    self.world = world
+    self.cpu = cpu
+  }
+
+  static var current: HostContext {
+    Thread.current.threadDictionary["context"] as! HostContext
+  }
+  func adopt() { Thread.current.threadDictionary["context"] = self }
+}
+
+final class HostProcessor: @unchecked Sendable {
+  let wake = NSCondition()
+  var reschedule = false
+  var deadline: UInt64?
+  var stopped = false
+  var deadlinesSet = 0
+}
+
+final class HostWorld: @unchecked Sendable {
+  typealias Scheduler = KernelScheduler<HostPlatform>
+
+  let cpus: Int
+  let threadLimit: Int
+  let origin = DispatchTime.now().uptimeNanoseconds
+  let processors: [HostProcessor]
+  let records: UnsafeMutablePointer<KernelSchedulerThread>
+  let clocks: UnsafeMutablePointer<SystemClocks>
+  private let memory: UnsafeMutableRawBufferPointer
+  private let guardContexts = NSLock()
+  private var idle: [HostContext] = []
+  private var threads: [UInt64: HostContext] = [:]
+  private(set) var scheduler: Scheduler!
+  /// Signalled by the test's threads when they have their result.
+  let done = DispatchSemaphore(value: 0)
+
+  init(cpus: Int, clusters: [UInt32]? = nil, threadLimit: Int = 64, timerSlots: Int = 64) {
+    self.cpus = cpus
+    self.threadLimit = threadLimit
+    processors = (0..<cpus).map { _ in HostProcessor() }
+    records = .allocate(capacity: threadLimit + 1)
+    unsafe records.initialize(repeating: KernelSchedulerThread(), count: threadLimit + 1)
+    clocks = .allocate(capacity: 1)
+    unsafe clocks.initialize(to: SystemClocks(frequency: 1_000_000_000, counter: 0)!)
+    let bytes = Scheduler.storageBytes(
+      cpus: cpus, threadsPerCPU: threadLimit, timerSlots: timerSlots)!
+    memory = .allocate(byteCount: bytes, alignment: 64)
+    let described = (0..<cpus).map { cpu in
+      KernelSchedulerCPU(
+        cluster: clusters?[cpu] ?? 0, features: .max, capacity: 1_000, energy: 1,
+        efficiency: false, isolatedSiblings: false)
+    }
+    scheduler = described.withUnsafeBufferPointer { described in
+      unsafe Scheduler.compose(
+        in: memory, cpus: described, clocks: UnsafePointer(clocks),
+        threadsPerCPU: threadLimit, timerSlots: timerSlots, now: 0,
+        machine: { _ in HostMachine() })
+    }!
+    idle = (0..<cpus).map { HostContext(world: self, cpu: $0) }
+  }
+
+  func ticks() -> UInt64 { DispatchTime.now().uptimeNanoseconds - origin }
+
+  func context(of thread: UInt64, on cpu: Int) -> HostContext {
+    if thread == 0 { return idle[cpu] }
+    guardContexts.lock()
+    defer { guardContexts.unlock() }
+    return threads[thread]!
+  }
+
+  /// Start every processor. The first creates thread 1 running `main` and
+  /// then, like the others, has nothing of its own to do.
+  func boot(_ main: @escaping @Sendable (HostWorld) -> Void) {
+    for cpu in 0..<cpus {
+      let context = idle[cpu]
+      let host = Thread { [self] in
+        context.adopt()
+        if cpu == 0 { precondition(spawn(1, qos: SchedClass.interactive, main)) }
+        scheduler.idle()
+      }
+      host.stackSize = 1 << 20
+      host.start()
+    }
+  }
+
+  private func host(_ thread: UInt64, _ body: @escaping @Sendable (HostWorld) -> Void) {
+    let context = HostContext(world: self, cpu: 0)
+    guardContexts.lock()
+    threads[thread] = context
+    guardContexts.unlock()
+    let host = Thread { [self] in
+      context.adopt()
+      context.turn.wait()
+      scheduler.threadStarted()
+      body(self)
+      context.exiting = true
+      _ = scheduler.remove(thread)
+      fatalError("a removed thread ran on")
+    }
+    host.stackSize = 1 << 20
+    host.start()
+  }
+
+  /// Create a thread and make it runnable. Called from a context.
+  @discardableResult
+  func spawn(_ thread: UInt64, qos: UInt8, _ body: @escaping @Sendable (HostWorld) -> Void) -> Bool {
+    guard scheduler.create(thread: thread, qos: qos) else { return false }
+    host(thread, body)
+    return scheduler.wake(thread)
+  }
+
+  /// Take the interrupts pending on the caller's processor, as hardware
+  /// does when they are enabled.
+  func deliver() {
+    while true {
+      let context = HostContext.current
+      guard !context.masked else { return }
+      let processor = processors[context.cpu]
+      processor.wake.lock()
+      let reschedule = processor.reschedule
+      processor.reschedule = false
+      var timer = false
+      if let deadline = processor.deadline, ticks() >= deadline {
+        // The entry silences the timer.
+        processor.deadline = nil
+        timer = true
+      }
+      processor.wake.unlock()
+      guard reschedule || timer else { return }
+      context.masked = true
+      if timer { scheduler.timerInterrupt() }
+      if reschedule { scheduler.rescheduleInterrupt() }
+      scheduler.interruptThreadWork()
+      context.masked = false
+    }
+  }
+
+  /// A preemption point of a thread that computes.
+  func poll() {
+    deliver()
+    sched_yield()
+  }
+
+  /// Compute until `condition` holds; false when it does not within
+  /// `seconds`.
+  func spin(seconds: Double = 20, until condition: () -> Bool) -> Bool {
+    let end = ticks() + UInt64(seconds * 1e9)
+    while !condition() {
+      if ticks() > end { return false }
+      poll()
+    }
+    return true
+  }
+
+  var timerInterrupts: UInt64 {
+    (0..<cpus).reduce(0) { $0 + scheduler.processorCounts($1)!.timerInterrupts }
+  }
+
+  /// Wait for the test's threads, then stop the idle processors.
+  func finish(seconds: Int = 60) -> Bool {
+    let finished = done.wait(timeout: .now() + .seconds(seconds)) == .success
+    for processor in processors {
+      processor.wake.lock()
+      processor.stopped = true
+      processor.wake.broadcast()
+      processor.wake.unlock()
+    }
+    return finished
+  }
+}
+
+enum HostPlatform: KernelSchedulerPlatform {
+  typealias Machine = HostMachine
+
+  static func counterTicks() -> UInt64 { HostContext.current.world.ticks() }
+
+  static func maskInterrupts() -> UInt64 {
+    let context = HostContext.current
+    let was: UInt64 = context.masked ? 1 : 0
+    context.masked = true
+    return was
+  }
+
+  static func restoreInterrupts(_ state: UInt64) {
+    if state == 0 { enableInterrupts() }
+  }
+
+  static func enableInterrupts() {
+    let context = HostContext.current
+    context.masked = false
+    context.world.deliver()
+  }
+
+  static func currentCPU() -> Int { HostContext.current.cpu }
+
+  static func setDeadline(_ monotonic: UInt64?) -> Bool {
+    let context = HostContext.current
+    let processor = context.world.processors[context.cpu]
+    processor.wake.lock()
+    processor.deadline = monotonic
+    processor.deadlinesSet += 1
+    processor.wake.unlock()
+    return true
+  }
+
+  static func switchThread(from: UInt64, to: UInt64, on cpu: Int) {
+    let context = HostContext.current
+    let next = context.world.context(of: to, on: cpu)
+    next.cpu = cpu
+    next.turn.signal()
+    if context.exiting { Thread.exit() }
+    context.turn.wait()
+  }
+
+  static func sendReschedule(to cpu: Int) -> Bool {
+    let processor = HostContext.current.world.processors[cpu]
+    processor.wake.lock()
+    processor.reschedule = true
+    processor.wake.signal()
+    processor.wake.unlock()
+    return true
+  }
+
+  static func spinHint() { sched_yield() }
+
+  static func waitForInterrupt() {
+    let context = HostContext.current
+    let world = context.world
+    let processor = world.processors[context.cpu]
+    processor.wake.lock()
+    while !processor.reschedule {
+      if processor.stopped {
+        processor.wake.unlock()
+        Thread.exit()
+      }
+      guard let deadline = processor.deadline else {
+        processor.wake.wait()
+        continue
+      }
+      let now = world.ticks()
+      if now >= deadline { break }
+      _ = processor.wake.wait(until: Date(timeIntervalSinceNow: Double(deadline - now) / 1e9))
+    }
+    processor.wake.unlock()
+  }
+
+  static func record(of thread: UInt64) -> UnsafeMutablePointer<KernelSchedulerThread>? {
+    let world = HostContext.current.world
+    guard thread >= 1, thread <= UInt64(world.threadLimit) else { return nil }
+    return unsafe world.records + Int(thread)
+  }
+
+  static func placement(of thread: UInt64) -> SchedulerThreadPlacement {
+    SchedulerThreadPlacement(
+      job: 1, requiredFeatures: 0, demand: 0, jobUsedPpb: 0,
+      jobLimitPpb: UInt64(HostContext.current.world.cpus) * 1_000_000_000, entitled: true)
+  }
+
+  static func fault(_ fault: KernelSchedulerFault) -> Never {
+    fatalError("scheduler fault \(fault)")
+  }
+}

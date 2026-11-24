@@ -3792,6 +3792,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §12 Scheduling — Mechanism
 
+- TS-136, TS-137, §12.7, §12.8, §17.2 (composition): `tarwin-sched/sched-kernel`
+  (`TarwinSchedKernel`) is the SMP composition as a product a kernel can
+  link: `KernelScheduler` (`Sources/TarwinSchedKernel/KernelScheduler.swift`,
+  `Threads.swift`) over `KernelSchedulerPlatform` (`Platform.swift`). It
+  runs hosted with host threads as processors
+  (`sched-kernel/tests/TarwinSchedKernelTests`), and
+  `sched-kernel/check-embedded.sh` instantiates every operation for the
+  three targets under the kernel profile. What stands: no linked kernel
+  composes it (`tessera/build/tarwin-kernel` still runs one processor on
+  its own queue), and the SMP scheduling probes under `tarwin-sched/tests`
+  still carry their own copy of the composition in
+  `SMPSchedulingProbe/Scenario.swift` instead of running this module, so
+  the module itself has not run on a target. `sleep(until:)` is the first
+  caller of `timerTolerance(forSchedulingClass:)` (open question 19; the
+  system-call waits that take no slack do not call it yet).
 - §12.2: fairness and starvation bound
   `tarwin-sched/Sources/TarwinSched/BootstrapCPU.swift:124`.
 - §12.3: 90% admission `Reservation.swift:8`. §12.4: `WorkInterval.swift:4`.

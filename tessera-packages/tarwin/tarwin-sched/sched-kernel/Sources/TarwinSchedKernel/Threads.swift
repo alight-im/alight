@@ -1,0 +1,371 @@
+import KCore
+import TarwinSched
+import TarwinTime
+
+// What threads ask of the scheduler. Each operation is called from a thread
+// (or a processor's idle context), in any interrupt state, with no scheduler
+// lock held; it takes the lock with `enter` and gives it back with `leave`.
+//
+// For every `unsafe` in this file: the storage is what `compose`
+// laid out for `cpuCount` processors; a processor index comes from the
+// platform, a run queue or a thread's record and is below `cpuCount`; a
+// thread's record is the one the platform keeps in the thread, in place
+// while the run queues hold the thread, and it is read and written under the
+// scheduler lock, which every operation here holds from `enter` to `leave`.
+extension KernelScheduler {
+  /// Put a new thread in the caller's processor's run queue, asleep. The
+  /// owner prepares its first register frame and then calls `wake`. False
+  /// when the thread has no record or the run queue refuses it.
+  // Invariant: The storage, the processor indices and the thread's record
+  // are as this file's header states, used under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  public func create(
+    thread: UInt64, qos: UInt8, priority: Int = 0, slice: UInt64 = 3_000_000
+  ) -> Bool {
+    let mask = enter()
+    defer { leave(mask) }
+    let cpu = Platform.currentCPU()
+    guard let record = unsafe Platform.record(of: thread) else { return false }
+    guard unsafe heart(cpu).pointee.create(id: thread, qos: qos, priority: priority, slice: slice)
+    else { return false }
+    unsafe record.pointee = KernelSchedulerThread()
+    unsafe record.pointee.resident = cpu
+    return true
+  }
+
+  /// Put a new deadline thread in the caller's processor's run queue,
+  /// asleep, when its cluster admits the reservation (section 12.3).
+  // Invariant: The storage, the processor indices and the thread's record
+  // are as this file's header states, used under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  public func createDeadline(
+    thread: UInt64, budget: UInt64, period: UInt64, deadline: UInt64,
+    priority: Int = 0, slice: UInt64 = 3_000_000
+  ) -> SchedulerDeadlineMutationOutcome {
+    let mask = enter()
+    defer { leave(mask) }
+    let cpu = Platform.currentCPU()
+    guard let record = unsafe Platform.record(of: thread) else {
+      return .rejected(.unknownThread)
+    }
+    let facts = Platform.placement(of: thread)
+    let outcome = unsafe coordinator.pointee.createDeadline(
+      thread: thread, cpu: cpu, budget: budget, period: period, deadline: deadline,
+      priority: priority, slice: slice, jobUsedPpb: facts.jobUsedPpb,
+      jobLimitPpb: facts.jobLimitPpb, entitled: facts.entitled, ledger: &ledger.pointee)
+    if case .admitted(let at) = outcome {
+      unsafe record.pointee = KernelSchedulerThread()
+      unsafe record.pointee.resident = at
+    }
+    return outcome
+  }
+
+  /// Wake a sleeping thread. False when it does not exist or is not
+  /// waiting.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func wake(_ thread: UInt64) -> Bool {
+    let mask = enter()
+    let cpu = Platform.currentCPU()
+    let woke = wakeLocked(thread, now: monotonic(), from: cpu)
+    settle(cpu)
+    leave(mask)
+    return woke
+  }
+
+  /// Give the processor to another runnable thread of the caller's class,
+  /// if the run queue has one.
+  // Invariant: The storage, the processor indices and the thread's record
+  // are as this file's header states, used under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  public func yield() {
+    let mask = enter()
+    let cpu = Platform.currentCPU()
+    _ = unsafe heart(cpu).pointee.dispatch(now: monotonic(), yield: true)
+    settle(cpu)
+    leave(mask)
+  }
+
+  /// Sleep until another thread wakes the caller. False when the caller is
+  /// not a thread the run queue can block, and so did not sleep.
+  // Invariant: The storage, the processor indices and the thread's record
+  // are as this file's header states, used under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func park() -> Bool {
+    let mask = enter()
+    let cpu = Platform.currentCPU()
+    let blocked = unsafe heart(cpu).pointee.blockRunning(now: monotonic()) != nil
+    if blocked { settle(cpu) }
+    leave(mask)
+    return blocked
+  }
+
+  /// Sleep until a Monotonic deadline, or until another thread wakes the
+  /// caller. The timer may fire up to `tolerance` late so that wakes
+  /// coalesce (section 17.2 rule 2).
+  @_semantics("tarwin.context.any")
+  public func sleep(until deadline: UInt64, tolerance: TimerTolerance) -> KernelSleepEnd {
+    let mask = enter()
+    let end = sleepLocked(until: deadline, tolerance: tolerance)
+    leave(mask)
+    return end
+  }
+
+  /// Sleep until a Monotonic deadline with the slack of the caller's
+  /// scheduling class as it stands now, inheritance included (section 17.2
+  /// rule 2: timer slack defaults by QoS class).
+  // Invariant: The storage, the processor indices and the thread's record
+  // are as this file's header states, used under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  public func sleep(until deadline: UInt64) -> KernelSleepEnd {
+    let mask = enter()
+    let cpu = Platform.currentCPU()
+    guard let qos = unsafe heart(cpu).pointee.runningEffectiveClass(now: monotonic()) else {
+      leave(mask)
+      return .refused
+    }
+    let end = sleepLocked(until: deadline, tolerance: timerTolerance(forSchedulingClass: qos))
+    leave(mask)
+    return end
+  }
+
+  // Invariant: The storage, the processor indices and the thread's record
+  // are as this file's header states, used under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  func sleepLocked(until deadline: UInt64, tolerance: TimerTolerance) -> KernelSleepEnd {
+    let cpu = Platform.currentCPU()
+    let now = time(at: Platform.counterTicks())
+    let thread = unsafe heart(cpu).pointee.running
+    guard thread != 0, let record = unsafe Platform.record(of: thread) else { return .refused }
+    if deadline <= now.monotonic { return .deadline }
+    guard
+      let key = unsafe timers(cpu).pointee.arm(
+        deadline: deadline, at: now, tolerance: tolerance, cookie: thread)
+    else { return .refused }
+    guard unsafe heart(cpu).pointee.blockRunning(now: now.monotonic) != nil else {
+      _ = unsafe timers(cpu).pointee.cancel(key)
+      return .refused
+    }
+    unsafe record.pointee.sleepTimer = key
+    unsafe record.pointee.sleepCPU = cpu
+    settle(cpu)
+    // Running again, perhaps on another processor. The timer is still armed
+    // exactly when something else woke the thread.
+    guard let armed = unsafe record.pointee.sleepTimer else { return .deadline }
+    unsafe record.pointee.sleepTimer = nil
+    let armedOn = unsafe record.pointee.sleepCPU
+    _ = unsafe timers(armedOn).pointee.cancel(armed)
+    // This processor's timer no longer waits for it. Another processor's
+    // finds its queue changed at its next scheduler operation or interrupt,
+    // which costs no more than the interrupt that would tell it.
+    let here = Platform.currentCPU()
+    if armedOn == here { settle(here) }
+    return .woken
+  }
+
+  /// Take a thread off the run queue where it stands, as if it slept, and
+  /// wait until its processor has let go of it. Any wake ends it; a thread
+  /// that blocks itself returns when it is woken. False
+  /// when the thread does not exist or its run queue refuses.
+  // Invariant: The storage, the processor indices and the thread's record
+  // are as this file's header states, used under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  public func block(_ thread: UInt64) -> Bool {
+    let mask = enter()
+    let cpu = Platform.currentCPU()
+    guard let record = unsafe Platform.record(of: thread) else {
+      leave(mask)
+      return false
+    }
+    let resident = unsafe record.pointee.resident
+    guard resident >= 0, resident < cpuCount,
+      unsafe heart(resident).pointee.block(thread, now: monotonic()) != nil
+    else {
+      leave(mask)
+      return false
+    }
+    // A thread that blocks itself is off its processor once it switches.
+    let own = unsafe processor(cpu).pointee.onProcessor == thread
+    notify(resident, from: cpu)
+    settle(cpu)
+    leave(mask)
+    if !own { waitUntilOffProcessor(thread, resident) }
+    return true
+  }
+
+  /// Take a thread out of the scheduler for good, releasing its reservation
+  /// and its sleep timer, and wait until its processor has let go of it. A
+  /// thread that removes itself does not return.
+  // Invariant: The storage, the processor indices and the thread's record
+  // are as this file's header states, used under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  public func remove(_ thread: UInt64) -> SchedulerDeadlineMutationOutcome {
+    let mask = enter()
+    let cpu = Platform.currentCPU()
+    guard let record = unsafe Platform.record(of: thread) else {
+      leave(mask)
+      return .rejected(.unknownThread)
+    }
+    let resident = unsafe record.pointee.resident
+    let outcome = unsafe coordinator.pointee.removeThread(
+      thread, resident: resident, now: monotonic(), ledger: &ledger.pointee)
+    guard case .removed(let from, _) = outcome else {
+      leave(mask)
+      return outcome
+    }
+    if let armed = unsafe record.pointee.sleepTimer {
+      unsafe record.pointee.sleepTimer = nil
+      _ = unsafe timers(record.pointee.sleepCPU).pointee.cancel(armed)
+    }
+    let own = unsafe processor(cpu).pointee.onProcessor == thread
+    notify(from, from: cpu)
+    settle(cpu)
+    if own { Platform.fault(.removedThreadResumed) }
+    leave(mask)
+    waitUntilOffProcessor(thread, from)
+    return outcome
+  }
+
+  // Reads one word another processor writes with the lock held; the wait
+  // ends once that processor has switched away.
+  // Invariant: The storage, the processor indices and the thread's record
+  // are as this file's header states, used under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  func waitUntilOffProcessor(_ thread: UInt64, _ cpu: Int) {
+    while true {
+      let mask = lock()
+      let on = unsafe processor(cpu).pointee.onProcessor == thread
+      leave(mask)
+      if !on { return }
+      Platform.spinHint()
+    }
+  }
+
+  /// Move a thread to another QoS class (section 12.2), releasing a
+  /// deadline reservation it held.
+  // Invariant: The storage, the processor indices and the thread's record
+  // are as this file's header states, used under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  public func reclassify(_ thread: UInt64, qos: UInt8) -> SchedulerDeadlineMutationOutcome {
+    let mask = enter()
+    let cpu = Platform.currentCPU()
+    guard let record = unsafe Platform.record(of: thread) else {
+      leave(mask)
+      return .rejected(.unknownThread)
+    }
+    let outcome = unsafe coordinator.pointee.reclassify(
+      thread: thread, resident: record.pointee.resident, qos: qos, now: monotonic(),
+      ledger: &ledger.pointee)
+    if case .reclassified(let at, _) = outcome { notify(at, from: cpu) }
+    settle(cpu)
+    leave(mask)
+    return outcome
+  }
+
+  /// Move a thread into the deadline class, or change its reservation, when
+  /// its cluster admits it (section 12.3).
+  // Invariant: The storage, the processor indices and the thread's record
+  // are as this file's header states, used under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  public func reclassifyDeadline(
+    _ thread: UInt64, budget: UInt64, period: UInt64, deadline: UInt64
+  ) -> SchedulerDeadlineMutationOutcome {
+    let mask = enter()
+    let cpu = Platform.currentCPU()
+    guard let record = unsafe Platform.record(of: thread) else {
+      leave(mask)
+      return .rejected(.unknownThread)
+    }
+    let facts = Platform.placement(of: thread)
+    let outcome = unsafe coordinator.pointee.reclassifyDeadline(
+      thread: thread, resident: record.pointee.resident, budget: budget, period: period,
+      deadline: deadline, now: monotonic(), jobUsedPpb: facts.jobUsedPpb,
+      jobLimitPpb: facts.jobLimitPpb, entitled: facts.entitled, ledger: &ledger.pointee)
+    if case .reclassified(let at, _) = outcome { notify(at, from: cpu) }
+    settle(cpu)
+    leave(mask)
+    return outcome
+  }
+
+  /// The processor time a thread has had, in nanoseconds.
+  // Invariant: The storage, the processor indices and the thread's record
+  // are as this file's header states, used under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  public func serviceTime(_ thread: UInt64) -> UInt64? {
+    let mask = enter()
+    defer { leave(mask) }
+    guard let record = unsafe Platform.record(of: thread) else { return nil }
+    let resident = unsafe record.pointee.resident
+    guard resident >= 0, resident < cpuCount else { return nil }
+    return unsafe heart(resident).pointee.serviceTime(thread, now: monotonic())
+  }
+
+  /// The processor whose run queue holds a thread.
+  // Invariant: The storage, the processor indices and the thread's record
+  // are as this file's header states, used under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  public func resident(of thread: UInt64) -> Int? {
+    let mask = enter()
+    defer { leave(mask) }
+    guard let record = unsafe Platform.record(of: thread) else { return nil }
+    return unsafe record.pointee.resident
+  }
+
+  /// Take a processor out of placement, or put it back. Threads already in
+  /// its run queue stay until balancing or their next wake moves them.
+  // Invariant: The storage, the processor indices and the thread's record
+  // are as this file's header states, used under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  public func setOnline(_ cpu: Int, _ online: Bool) -> Bool {
+    guard cpu >= 0, cpu < cpuCount else { return false }
+    let mask = enter()
+    let old = unsafe environments[cpu]
+    unsafe environments[cpu] = SchedulerCPUEnvironment(
+      online: online, thermalHeadroom: old.thermalHeadroom,
+      runningSiblingJob: old.runningSiblingJob)
+    unsafe coordinator.pointee.setOnline(cpu: cpu, online)
+    leave(mask)
+    return true
+  }
+
+  /// Record whether a processor has thermal headroom, which energy-aware
+  /// placement requires of a performance core (section 12.6).
+  // Invariant: The storage, the processor indices and the thread's record
+  // are as this file's header states, used under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  public func setThermalHeadroom(_ cpu: Int, _ headroom: Bool) -> Bool {
+    guard cpu >= 0, cpu < cpuCount else { return false }
+    let mask = enter()
+    let old = unsafe environments[cpu]
+    unsafe environments[cpu] = SchedulerCPUEnvironment(
+      online: old.online, thermalHeadroom: headroom, runningSiblingJob: old.runningSiblingJob)
+    leave(mask)
+    return true
+  }
+
+  /// One round of periodic balancing in a cluster (section 12.8). True when
+  /// a thread moved.
+  // Invariant: The storage, the processor indices and the thread's record
+  // are as this file's header states, used under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func balance(cluster: UInt32) -> Bool {
+    let mask = enter()
+    let cpu = Platform.currentCPU()
+    var moved = false
+    let outcome = unsafe coordinator.pointee.balanceCluster(
+      cluster, now: monotonic(), environments: environmentBuffer, ledger: &ledger.pointee,
+      placement: { thread, _ in Platform.placement(of: thread) },
+      migrateMachineFrame: { thread, from, to in frameMayMove(thread, from, to) })
+    if case .migrated(let thread, let from, let to, _) = outcome {
+      setResident(thread, to)
+      notify(from, from: cpu)
+      notify(to, from: cpu)
+      moved = true
+    }
+    settle(cpu)
+    leave(mask)
+    return moved
+  }
+}
