@@ -132,6 +132,8 @@ let package = Package(
         "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning",
         .product(name: "TarbootSet", package: "tarboot"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
+        .product(name: "TarwinImage", package: "tarwin-image"),
+        .product(name: "TarwinImageLink", package: "tarwin-image"),
       ]),
     // Hosted: a linked and signed kernel image, for the tests and the
     // benchmark of soft reboot's kernel admission and placement.

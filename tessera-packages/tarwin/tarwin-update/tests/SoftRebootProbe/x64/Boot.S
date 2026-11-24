@@ -75,8 +75,15 @@ _start:
     mov %rax, probe_evidence_words + 48(%rip)
     cli
     cld
-    /* The old kernel's descriptor table is in memory this kernel may reuse. */
-    lgdt probe_gdtr(%rip)
+    /* The old kernel's descriptor table is in memory this kernel may reuse.
+     * This image runs where it was installed, not at the virtual base its
+     * relocated words name, so the table's address is taken from here. */
+    lea probe_gdt(%rip), %rax
+    sub $16, %rsp
+    movw $23, (%rsp)
+    mov %rax, 2(%rsp)
+    lgdt (%rsp)
+    add $16, %rsp
     movw $16, %ax
     movw %ax, %ds
     movw %ax, %es
@@ -138,8 +145,18 @@ function \name
     lea \symbol(%rip), %rax
     ret
 .endm
+#ifdef PROBE_OLD
 address_of probe_image_start, probe_image_start_symbol
-address_of probe_data_start, probe_data_start_symbol
+#else
+/* kernel.ld asserts _start is 0x4000 above the image's base. */
+function probe_image_start
+    lea _start - 0x4000(%rip), %rax
+    ret
+/* The one relocated word: the address the image was relocated to run at. */
+function probe_slot
+    mov probe_slot_word(%rip), %rax
+    ret
+#endif
 address_of probe_image_end, probe_image_end_symbol
 
 function probe_in32
@@ -206,10 +223,10 @@ probe_gdt:
     .quad 0
     .quad 0x00af9b000000ffff      /* 0x08: flat 64-bit code */
     .quad 0x00cf93000000ffff      /* 0x10: flat data */
+#ifdef PROBE_OLD
 probe_gdtr:
     .word 23
     .quad probe_gdt
-#ifdef PROBE_OLD
 /* The boot identity map: the low 4 GiB with 2 MiB pages. */
 .balign 4096
 probe_l4:
@@ -233,3 +250,8 @@ probe_l2:
 .balign 16
 probe_stack_bottom: .zero 262144
 probe_stack_top:
+#ifndef PROBE_OLD
+.section .data.rel.ro,"aw",@progbits
+.balign 8
+probe_slot_word: .quad _start
+#endif

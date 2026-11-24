@@ -87,8 +87,15 @@ public struct HostedSoftRebootPlatform<
   public var devices: Devices
   public var store: Store
   public var measurements: UpdateMeasurements<Port>
-  /// Where the next kernel's image was placed, once it was.
-  public private(set) var placedKernel: PhysicalExtent?
+  /// The processors as a kernel image is admitted to them.
+  public let processor: SoftRebootProcessor
+  /// The kernel image step 2 admitted, until it is installed or the boot
+  /// set is unloaded.
+  private var admitted: AdmittedSoftRebootKernel?
+  /// Why step 2 refused the boot set's kernel image, when it did.
+  public private(set) var kernelRefusal: SoftRebootKernelRefusal?
+  /// Where the next kernel's image was installed, once it was.
+  public private(set) var placedKernel: PlacedSoftRebootKernel?
   private let signature = HeldSignature()
   private var random = SystemRandomNumberGenerator()
   /// The interrupt state `maskInterrupts` found, until it is put back.
@@ -101,13 +108,15 @@ public struct HostedSoftRebootPlatform<
   /// `reserved` is the memory kept for soft reboot and `bootSetSize` the
   /// size the train's manifest signs for its boot set. The event log is the
   /// `logCapacity` bytes at `carried.logAddress`, of which `carried.logSize`
-  /// hold events. Nil when the reserved range, the carried map, the log or
+  /// hold events. `processor` is what `tarboot` established of the
+  /// processors at boot, which the next kernel image is admitted against;
+  /// its feature set must stay valid while this value is used. Nil when the reserved range, the carried map, the log or
   /// this kernel's image is not memory of the machine, or the range cannot
   /// hold the boot set.
   public init?(
     machine: HostedMachine, memory: HostedPhysicalMemory, reserved: PhysicalExtent,
     carried: BootInfo, ownImage: PhysicalExtent, pageSize: UInt64, bootSetSize: UInt64,
-    logCapacity: UInt64, port: consuming Port, initialSystemPCR: InlineArray<32, UInt8>,
+    logCapacity: UInt64, processor: SoftRebootProcessor, port: consuming Port, initialSystemPCR: InlineArray<32, UInt8>,
     initialSoftRebootPCR: InlineArray<32, UInt8>, lifecycle: consuming Lifecycle,
     devices: consuming Devices, store: consuming Store, parkBound: UInt64 = 1_000_000_000
   ) {
@@ -128,6 +137,7 @@ public struct HostedSoftRebootPlatform<
     self.carried = carried
     self.ownImage = ownImage
     self.pageSize = pageSize
+    self.processor = processor
     self.lifecycle = lifecycle
     self.devices = devices
     self.store = store
@@ -163,7 +173,26 @@ public struct HostedSoftRebootPlatform<
     return read ? loaded : nil
   }
 
+  public mutating func admitKernelImage(
+    bootSet: BootSetObjects, train: TarwinTrainVersion,
+    signed: (_ kernel: UnsafeRawBufferPointer) -> Bool
+  ) -> Bool {
+    admitted = nil
+    switch admitSoftRebootKernel(
+      bootSet: bootSet.archive, train: train, processor: processor, signed: signed)
+    {
+    case .admitted(let kernel):
+      admitted = kernel
+      kernelRefusal = nil
+      return true
+    case .refused(let why):
+      kernelRefusal = why
+      return false
+    }
+  }
+
   public mutating func unloadBootSet() {
+    admitted = nil
     memory.bytes(layout.bootSet)?.initializeMemory(as: UInt8.self, repeating: 0)
     signature.drop()
   }
@@ -191,27 +220,24 @@ public struct HostedSoftRebootPlatform<
   public mutating func resumeDevices() -> Bool { devices.resumeDevices() }
 
   public mutating func prepareHandoff(bootSet: UnsafeRawBufferPointer) -> SoftRebootHandoff? {
-    guard let image = kernelImage(ofBootSet: bootSet), image.size != 0,
-      let whole = memory.bytes(reserved),
+    guard let admitted, let whole = memory.bytes(reserved),
       let oldMap = memory.bytes(
         PhysicalExtent(base: carried.mapAddress, length: carried.mapCount * 32))
     else { return nil }
     var entropy = InlineArray<8, UInt64>(repeating: 0)
     for i in 0..<8 { entropy[i] = random.next() }
+    // The two bases come from words the next kernel never sees.
     guard
-      let kernel = layout.placingKernel(
-        size: UInt64(image.size), alignment: pageSize, slide: entropy[0]),
-      let placed = memory.bytes(kernel)
+      let placed = placeSoftRebootKernel(
+        admitted, bootSet: bootSet, layout: layout, memory: memory,
+        physicalWord: random.next(), virtualWord: random.next())
     else { return nil }
-    placed.copyMemory(
-      from: UnsafeRawBufferPointer(rebasing: bootSet[image.offset..<(image.offset + image.size)]))
-    placedKernel = kernel
+    placedKernel = placed
     return composeSoftRebootHandoff(
       reserved: whole, layout: layout, oldMap: UnsafeRawBufferPointer(oldMap),
-      oldCount: carried.mapCount, kernel: kernel, released: ownImage,
-      kernelVirtual: 0xffff_ffff_8000_0000 + (entropy[1] & 0x3ff) << 21, pageSize: pageSize,
-      options: carried.options, logAddress: carried.logAddress, logSize: measurements.logUsed,
-      entropy: entropy)
+      oldCount: carried.mapCount, kernel: placed.physical, released: ownImage,
+      kernelVirtual: placed.virtualBase, pageSize: pageSize, options: carried.options,
+      logAddress: carried.logAddress, logSize: measurements.logUsed, entropy: entropy)
   }
 
   /// The hosted machine has no trampoline to run: its jump is the machine's
@@ -270,9 +296,11 @@ public enum HostedSoftRebootArrivalResult {
 /// of `trainHistory`, and hold what it was handed to what was measured: the
 /// boot set in memory is the one PCR 12 was last extended with, the event
 /// log replays to `softRebootPCR` (PCR 12 as the TPM reports it) from
-/// `initialPCR`, and the image this kernel runs is that boot set's kernel.
+/// `initialPCR`, and the code this kernel runs is that of the boot set's
+/// kernel image as an installation for `machine`, this kernel's ELF machine,
+/// leaves it.
 public func acceptHostedSoftReboot(
-  memory: HostedPhysicalMemory, currentTrain: TarwinTrainVersion,
+  memory: HostedPhysicalMemory, machine: UInt16, currentTrain: TarwinTrainVersion,
   trainHistory: UnsafeBufferPointer<TarwinTrainVersion>, softRebootPCR: InlineArray<32, UInt8>,
   initialPCR: InlineArray<32, UInt8>
 ) -> HostedSoftRebootArrivalResult {
@@ -280,7 +308,8 @@ public func acceptHostedSoftReboot(
   // The checks are the ones every entered kernel makes (UP-045).
   switch acceptSoftReboot(
     blockAddress: entry.blockAddress, memory: memory, currentTrain: currentTrain,
-    trainHistory: trainHistory, softRebootPCR: softRebootPCR, initialPCR: initialPCR)
+    trainHistory: trainHistory, softRebootPCR: softRebootPCR, initialPCR: initialPCR,
+    installedMachine: machine)
   {
   case .accepted(let arrival):
     return .accepted(
@@ -301,12 +330,12 @@ public func acceptHostedSoftReboot(
 /// build states from `TARWIN-CHANGES.md` (UP-039): the kernel of the build's
 /// train accepting an entry from the trains that train's log records.
 public func acceptHostedSoftReboot(
-  memory: HostedPhysicalMemory, window: TrainWindow = runningTrainWindow,
+  memory: HostedPhysicalMemory, machine: UInt16, window: TrainWindow = runningTrainWindow,
   softRebootPCR: InlineArray<32, UInt8>, initialPCR: InlineArray<32, UInt8>
 ) -> HostedSoftRebootArrivalResult {
   window.withHistory {
     acceptHostedSoftReboot(
-      memory: memory, currentTrain: window.current, trainHistory: $0,
+      memory: memory, machine: machine, currentTrain: window.current, trainHistory: $0,
       softRebootPCR: softRebootPCR, initialPCR: initialPCR)
   }
 }

@@ -1,9 +1,11 @@
-// The release side of the soft-reboot probe (tests/SoftRebootProbe): packs a
-// kernel image into the slot B boot set of train 26.11.2 as `tarboot` reads
-// one (Tarwin §6.3), signs it and the train's manifest with a development
+// The release side of the soft-reboot probe (tests/SoftRebootProbe): turns
+// the static position-independent link of the probe's new kernel into a
+// kernel image of train 26.11.2 with the kernel's linker, signs it, packs it
+// into the slot B boot set of that train as `tarboot` reads one (Tarwin
+// §6.3), signs the set and the train's manifest with the same development
 // platform key, and writes what the probe's machine holds.
 //
-//   tarwin-probe-train <kernel image> <output directory>
+//   tarwin-probe-train <kernel link> <output directory>
 //
 // Written to the directory:
 //   boot-b.tir, boot-b.sig     the boot set and its detached signature
@@ -19,6 +21,8 @@
 import Foundation
 import TarbootSet
 import TarwinBoot
+import TarwinImage
+import TarwinImageLink
 import TarwinTrainSigning
 import TarwinUpdate
 import TarwinUpdateAuthority
@@ -31,8 +35,8 @@ func stop(_ status: Int32, _ message: String) -> Never {
 func sha256(_ bytes: [UInt8]) -> Digest256 { bytes.withUnsafeBytes { SHA256.hash($0) } }
 
 let arguments = CommandLine.arguments
-guard arguments.count == 3 else { stop(2, "usage: tarwin-probe-train <kernel image> <output directory>") }
-guard let kernel = try? Data(contentsOf: URL(fileURLWithPath: arguments[1])), !kernel.isEmpty else {
+guard arguments.count == 3 else { stop(2, "usage: tarwin-probe-train <kernel link> <output directory>") }
+guard let link = try? Data(contentsOf: URL(fileURLWithPath: arguments[1])), link.count >= 64 else {
   stop(1, "cannot read \(arguments[1])")
 }
 let output = URL(fileURLWithPath: arguments[2], isDirectory: true)
@@ -53,6 +57,32 @@ func identity(_ tag: UInt8, _ name: String) -> TrainSigningIdentity {
 let signer = identity(0x50, "Soft-reboot probe")
 let stranger = identity(0x70, "Unenrolled")
 
+// The kernel image: the link converted for the architecture its header
+// names, built for and expiring with the train, and signed by the signer of
+// the boot set (decision BO-052).
+let architecture: KernelImageArchitecture
+switch UInt16(link[18]) | UInt16(link[19]) << 8 {
+case KernelImageArchitecture.aarch64.machine: architecture = .aarch64
+case KernelImageArchitecture.x64.machine: architecture = .x64
+case KernelImageArchitecture.rv64.machine: architecture = .rv64
+default: stop(1, "\(arguments[1]) is not a kernel link for a Tarwin architecture")
+}
+let kernelTrain = KernelImageVersion(year: 26, month: 11, week: 2)
+guard
+  let metadata = KernelImageMetadata.baseline(
+    architecture, buildTrain: kernelTrain, tirVersion: kernelTrain, expiryTrain: kernelTrain)
+else { stop(1, "no baseline target for the architecture") }
+let kernel: [UInt8]
+do {
+  let linked = try linkKernelImage(Array(link), architecture: architecture, metadata: metadata)
+  let prepared = try prepareImageSignature(
+    linked.bytes, architecture: architecture, chain: signer.certificateChain)
+  guard let values = signer.signatures(over: prepared.message) else {
+    stop(1, "cannot sign the kernel image")
+  }
+  kernel = try completeImageSignature(prepared, ed25519: values.ed25519, mldsa65: values.mldsa65)
+} catch { stop(1, "cannot make the kernel image: \(error)") }
+
 // The boot set: every member `tarboot` requires of a release set, with the
 // probe machine's boot-storage driver.
 let systemRoot = sha256(Array("system image root of train 26.11.2".utf8))
@@ -63,7 +93,7 @@ let configuration =
 let archive: [UInt8]
 do {
   archive = try packBootSetArchive([
-    BootSetMember(path: "kernel", bytes: Array(kernel)),
+    BootSetMember(path: "kernel", bytes: kernel),
     BootSetMember(path: "boot.json", bytes: Array(configuration.utf8)),
     BootSetMember(path: "tessera.init", bytes: Array("probe init".utf8)),
     BootSetMember(path: "devicekit.manager", bytes: Array("probe manager".utf8)),

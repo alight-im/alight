@@ -1,5 +1,6 @@
 import Foundation
 import KCore
+import Tarboot
 import TarwinArchHostedMachine
 import TarwinBoot
 import TarwinUpdate
@@ -64,7 +65,10 @@ final class HostedSystem {
   static let logCapacity: UInt64 = 0x8000
   static let bootTime: UInt64 = 5_000_000_000
 
-  let device = Device()
+  let device: Device
+  /// The processors as `tarboot` found them: the x64 baseline.
+  let features: UnsafeMutableRawBufferPointer
+  var kernelRefusal: SoftRebootKernelRefusal?
   let world: InstallWorld
   let domain: HostedResetDomain
   let memory: HostedPhysicalMemory
@@ -73,7 +77,7 @@ final class HostedSystem {
   var tpm = ModelTpm()
   var lifecycle: HostedApplications?
   var devices: HostedDevices?
-  var placedKernel: PhysicalExtent?
+  var placedKernel: PlacedSoftRebootKernel?
   var refusal: HostedKernelEntryRefusal?
   /// Whether the rebooting CPU had interrupts masked when the sequence
   /// returned.
@@ -83,7 +87,11 @@ final class HostedSystem {
   private var threads: [HostedCPUThread] = []
 
   /// `maskedCPU` never unmasks interrupts, so it cannot be parked.
-  init(maskedCPU: Int? = nil) throws {
+  init(maskedCPU: Int? = nil, device: Device = Device(kernelFor: .x64)) throws {
+    self.device = device
+    features = .allocate(
+      byteCount: baselineCPUFeatureSetByteCount(ElfMachine.x64), alignment: 8)
+    try #require(writeBaselineCPUFeatureSet(ElfMachine.x64, into: features) == features.count)
     world = InstallWorld(device.fixture)
     let fixture = device.fixture
     var snapshots = world.volumes
@@ -175,7 +183,11 @@ final class HostedSystem {
         var platform = HostedSoftRebootPlatform(
           machine: machine, memory: memory, reserved: Self.reserved, carried: carried,
           ownImage: Self.ownImage, pageSize: 4096, bootSetSize: fixture.decoded.bootSetSize,
-          logCapacity: Self.logCapacity, port: tpm, initialSystemPCR: .init(repeating: 0),
+          logCapacity: Self.logCapacity,
+          processor: SoftRebootProcessor(
+            machine: ElfMachine.x64, trustedFeatures: UnsafeRawBufferPointer(features),
+            baselineSupported: true, processVScale: bootVectorScale(machine: ElfMachine.x64)),
+          port: tpm, initialSystemPCR: .init(repeating: 0),
           initialSoftRebootPCR: .init(repeating: 0),
           lifecycle: HostedApplications(machine: machine), devices: devices,
           store: world.bootSets, parkBound: parkBound)
@@ -190,6 +202,7 @@ final class HostedSystem {
       lifecycle = platform.lifecycle
       finished(platform.devices)
       placedKernel = platform.placedKernel
+      kernelRefusal = platform.kernelRefusal
       refusal = platform.refusal
       maskedAfterReboot = machine.interruptsMasked
       return outcome
@@ -211,7 +224,8 @@ final class HostedSystem {
     let window = history ?? [device.fixture.running.train, device.fixture.decoded.train]
     return window.withUnsafeBufferPointer {
       acceptHostedSoftReboot(
-        memory: memory, currentTrain: train ?? device.fixture.decoded.train, trainHistory: $0,
+        memory: memory, machine: ElfMachine.x64,
+        currentTrain: train ?? device.fixture.decoded.train, trainHistory: $0,
         softRebootPCR: softRebootPCR, initialPCR: .init(repeating: 0))
     }
   }
@@ -221,6 +235,8 @@ final class HostedSystem {
     _ = machine.powerOff()
     threads.forEach { $0.join() }
   }
+
+  deinit { features.deallocate() }
 }
 
 @Suite struct HostedSoftRebootTests {
@@ -261,7 +277,15 @@ final class HostedSystem {
         && arrival.info.week == running.week)
     #expect(arrival.info.slot == BootSlot.b.rawValue && arrival.info.panicRecord == 0)
     #expect(arrival.info.bootSetSize == UInt64(fixture.bootSet.count))
-    #expect(arrival.kernel == system.placedKernel)
+    // The kernel was installed where the block says, relocated for the
+    // virtual base the block names, at one of the positions `tarboot` draws
+    // from, and neither base can be read off the seed it was handed.
+    let placed = try #require(system.placedKernel)
+    #expect(arrival.kernel == placed.physical)
+    #expect(arrival.info.kernelPhysical == placed.physical.base)
+    #expect(arrival.info.kernelVirtual == placed.virtualBase)
+    let positions = try #require(KernelPositions(machine: ElfMachine.x64))
+    #expect(positions.region.contains(placed.virtualBase))
     #expect(HostedSystem.reserved.contains(arrival.kernel))
     let loaded = try #require(
       system.memory.bytes(
@@ -345,7 +369,7 @@ final class HostedSystem {
       let window = try #require(
         log.withUnsafeBytes { changeLogTrainWindow($0, endingAt: released[kernel]) })
       let arrival = acceptHostedSoftReboot(
-        memory: system.memory, window: window, softRebootPCR: system.softRebootPCR,
+        memory: system.memory, machine: ElfMachine.x64, window: window, softRebootPCR: system.softRebootPCR,
         initialPCR: .init(repeating: 0))
       switch arrival {
       case .accepted(let arrived): #expect(reaches && arrived.info.security & 0x10 != 0)
@@ -356,11 +380,11 @@ final class HostedSystem {
   }
 
   @Test func theEnteredKernelRefusesWhatWasNotMeasuredOrIsOutsideItsWindow() throws {
-    // A device that was not quiesced wrote into the placed kernel.
+    // A device that was not quiesced wrote into the installed kernel's code.
     var system = try HostedSystem()
     #expect(try system.reboot() == .entered)
     let kernel = try #require(system.placedKernel)
-    try #require(system.memory.bytes(kernel))[Int(kernel.length / 2)] ^= 1
+    try #require(system.memory.bytes(kernel.physical))[Int(kernel.entryOffset)] ^= 1
     guard case .refused(.kernelImage) = system.arrive() else {
       Issue.record("a changed kernel image was accepted")
       return
@@ -403,8 +427,38 @@ final class HostedSystem {
     system.shutDown()
   }
 
-  /// A kernel that checks its entry after it has stored into its data holds
-  /// only what it has not written to the boot set's kernel (UP-045).
+  /// §29.3 step 2: a boot set whose kernel image `tarboot` would not
+  /// install is not entered, and the running system goes on as it was:
+  /// nothing was measured, nothing stopped and the slot keeps its tries.
+  @Test func aBootSetWhoseKernelImageTarbootWouldRefuseIsNotEntered() throws {
+    let other = makeFixture().running.train
+    for (device, why) in [
+      (Device(kernelFor: .x64, kernelTrain: other), SoftRebootKernelRefusal.train),
+      (Device(kernelFor: .aarch64), .image),
+      (Device(kernelFor: .x64, userSignedKernel: true), .signature),
+    ] {
+      let system = try HostedSystem(device: device)
+      defer { system.shutDown() }
+      let before = try #require(system.world.slots.configuration)
+      #expect(try system.reboot() == .aborted(.kernelImage))
+      #expect(system.kernelRefusal == why)
+      #expect(system.tpm.pcrs[12] == [UInt8](repeating: 0, count: 32))
+      #expect(system.devices?.quiesced == false && system.lifecycle?.stopped == false)
+      #expect(system.domain.kernelEntryCount == 0 && system.placedKernel == nil)
+      let slots = try #require(system.world.slots.configuration)
+      #expect(slots.b.tries == before.b.tries && slots.active == before.active)
+      // The reserved copy is gone.
+      let layout = try #require(
+        SoftRebootLayout(
+          reserved: HostedSystem.reserved, bootSetSize: device.fixture.decoded.bootSetSize,
+          mapEntries: system.carried.mapCount + 8, pageSize: 4096))
+      #expect(try #require(system.memory.bytes(layout.bootSet)).allSatisfy { $0 == 0 })
+    }
+  }
+
+  /// A kernel that is entered as its boot set's member, and checks its
+  /// entry after it has stored into its data, holds only what it has not
+  /// written to the boot set's kernel (UP-045).
   @Test func aKernelThatWroteItsDataIsHeldToTheImageItHasNotWritten() throws {
     let system = try HostedSystem()
     defer { system.shutDown() }
@@ -413,9 +467,14 @@ final class HostedSystem {
       Issue.record("the entry was refused")
       return
     }
-    let kernel = arrived.kernel
+    // Such a kernel: the member's bytes themselves at the kernel's address.
+    let member = try #require(
+      system.device.fixture.bootSet.withUnsafeBytes { kernelImage(ofBootSet: $0) })
+    let kernel = PhysicalExtent(base: arrived.kernel.base, length: UInt64(member.size))
     try #require(kernel.length >= 4)
     let image = try #require(system.memory.bytes(kernel))
+    image.copyBytes(
+      from: system.device.fixture.bootSet[member.offset..<(member.offset + member.size)])
     let unwritten = kernel.length / 2
     func accept(unwritten: UInt64?) -> SoftRebootArrivalRefusal? {
       let window = [system.device.fixture.running.train, system.device.fixture.decoded.train]

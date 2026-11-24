@@ -69,8 +69,21 @@ function \name
     lla a0, \symbol
     ret
 .endm
+#ifdef PROBE_OLD
 address_of probe_image_start, probe_image_start_symbol
-address_of probe_data_start, probe_data_start_symbol
+#else
+/* kernel.ld asserts _start is 0x4000 above the image's base. */
+function probe_image_start
+    lla a0, _start
+    li t0, 0x4000
+    sub a0, a0, t0
+    ret
+/* The one relocated word: the address the image was relocated to run at. */
+function probe_slot
+    lla a0, probe_slot_word
+    ld a0, 0(a0)
+    ret
+#endif
 address_of probe_image_end, probe_image_end_symbol
 
 /* int64 probe_sbi(extension, function, a, b, c): the value, or -1 on error. */
@@ -145,3 +158,8 @@ probe_table_page: .zero 4096
 .balign 16
 probe_stack_bottom: .zero 262144
 probe_stack_top:
+#ifndef PROBE_OLD
+.section .data.rel.ro,"aw",@progbits
+.balign 8
+probe_slot_word: .quad _start
+#endif
