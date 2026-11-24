@@ -253,6 +253,21 @@ changes of 4449, 4451 and 4480 wrote in sections 11, 21 and 7 were
 checked for the sources they cite, which exist; they were not read
 clause by clause in this round. The push that landed as 4449 cut this
 file: see "Editing this file".
+At 4581 section 31, last re-read at 2465, was re-read row by row,
+caller by caller, with the enforcement ledger it cites (no source
+outside the package's own tests and benchmark imports
+`LibTesseraNative`, so no process of any image runs on it; the linked
+kernel has none of the call contexts behind its rows; the generation
+the per-thread random generators are checked against has no publisher
+and no reader outside tests; no source makes a `Stream`, `WakeLock` or
+`Presence` object), the specification gained TW-042 (the generation
+page, sections 10.4 and 31), the changes of 4490 and 4542 were folded
+into sections 19, and 5 with 28 (DV-100, `FirmwareTests` run here, 9
+passed; AH-048, read, tests not run), and the entries the changes of
+4510, 4533 and 4559 wrote in sections 17, 22 and 31 (TS-126 to TS-129,
+GP-052, LT-030) were checked for the sources they cite, which exist;
+the "Still open" sentence of section 19.2 was brought up to date with
+GP-052.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -705,6 +720,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   against `swtpm`). `HostedTPM` is still constructed only by
   `HostedResetDomain` (`Reset.swift:55`) and driven only by its tests:
   nothing seals a key of section 32 into it, and the gaps above stand.
+- Folded at 4581 (AH-048, the change of 4542; read, tests not run):
+  the hosted machine has a 16550A serial port
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/SerialPort.swift:55`,
+  `HostedSerialPort`), eight byte-wide registers mapped as device
+  memory, with FIFOs, the divisor latch, loopback, overrun and its
+  interrupt line; `Tests/TarwinArchHostedMachineTests/SerialPortTests.swift`
+  (ten tests) and a benchmark (`Benchmarks.swift:911`). It is a device
+  model for the code that will drive the early console (§4.2, §6.6)
+  and the debugger's serial line (§28.5): no source outside the
+  package constructs a `HostedSerialPort`, and no kernel package has a
+  16550A driver for it to run. The gaps above stand.
 
 ### §6 Boot — Partial
 
@@ -3927,8 +3953,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   object's signals. (Corrected at 4111: the sentence said no kernel
   implements `Object.waitAsync`; since 4047 `TarwinIPCKernel` has the
   observers, section 9, and no test joins them to an `Interrupt`.)
-  Still open: `FirmwareCallContext` and
-  `DoorbellCallContext` have no kernel conformer; the hardware behind
+  Narrowed by DV-100 (the change of 4490, folded at 4581):
+  `KernelDeviceContext` conforms to `FirmwareCallContext`
+  (`kernel/Sources/TarwinDeviceKernel/KernelDeviceFirmware.swift:47`),
+  so `DeviceSlot.firmwareCall` runs from a handle name to the
+  composition's `DeviceFirmwareHardware` (`:11`). The call is admitted
+  under the device lock, the input words are copied with no lock held,
+  and it is admitted again under the hold that covers the invocation,
+  so a slot revoked, a device removed or a reset begun during the copy
+  does not reach firmware; a pending reset or power transition answers
+  `Busy`. `kernel/Tests/TarwinDeviceKernelTests/FirmwareTests.swift`
+  (run here at 4581, 9 passed). The only `DeviceFirmwareHardware` other
+  than `NoDeviceFirmware`, whose devices have no services, is the test
+  board's (`Tests/TarwinDeviceKernelTests/Board.swift:358`): no source
+  builds a service table from ACPI methods or SCMI messages, which is
+  what the row of §19.2 names.
+  Narrowed by GP-052 (the change of 4533): `KernelGpuDoorbellContext`
+  conforms to `DoorbellCallContext`
+  (`tarwin-gpu/gpu-kernel/Sources/TarwinGPUKernel/KernelDoorbellContext.swift:38`;
+  section 22.3).
+  Still open: the hardware behind
   `DeviceCallMachine` (`configSpace`, `controlHardware`, `mapRegisters`,
   `teardown`, `isolate`, `dma`, `interrupts`) is supplied only by the package's tests; no linked kernel
   constructs the space; and no system call creates a slot (open
@@ -6571,6 +6615,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - §28.5: `TarwinDebugImage` is at `build-kernel.sh:116` and
     `--gc-sections` at `:211`; the build still has no release or debug
     switch.
+  - §28.5 at 4581 ("over the network or a serial line"): the hosted
+    machine now models the serial line (AH-048, section 5); nothing
+    joins `TarwinDebugImage`'s remote protocol to it or to any UART.
   - Evidence on a target, new at 2629 (AC-033): six Trace cases of the
     conformance guest run `TarwinTrace` on the aarch64, x64 and rv64 QEMU
     machines (`conformance/guest/Sources/GuestCases/Trace.swift:1690`:
@@ -7431,6 +7478,138 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `probeAttach` have call numbers and no kernel provider, and no
   method.
 
+- Re-read row by row, caller by caller, at 4581 (last at 2465). What
+  the earlier entries say of each row's tests stands; this entry is who
+  runs the row outside tests.
+  - **Gap, the section's first sentence ("Tarwin is LibTessera's native
+    backend"):** no process runs on the native backend.
+    `import LibTesseraNative` occurs only under `libtessera/Tests` and
+    `libtessera/Benchmarks` (searched in every package and in
+    `tessera/build`): no early process, system service, driver, `tvmm`
+    or conformance guest is built on it, so every row below has host
+    tests and, for the calls of the target probe, an unprivileged test
+    process as its only callers.
+  - **Gap, "Every LibTessera guarantee is enforced by the kernel":** the
+    linked kernel enforces none, since its exception dispatch panics on
+    a system call (section 10, the re-read of 4254). `TarwinCallKernel`,
+    `TarwinIPCKernel`, `TRFSKernel`, `TarwinDeviceKernel`,
+    `TarwinGPUKernel`, `TarwinMMCalls` and `TarwinPowerCalls`, which
+    hold the call contexts of the rows, are not in its module list
+    (`tessera/build/tarwin-kernel/build-kernel.sh:96` to `:142`); the
+    kernels that answer LibTessera's calls are the hosted one
+    (`tessera/build/tarwin-hosted`) and the test compositions. Of the
+    nine guarantees of the enforcement ledger the sentence cites
+    (`tessera/roadmap/16-libtessera.md` section 21.4, column "Native
+    kernel"), the kernel packages hold a mechanism for the handle
+    rights (section 9), the rights on received handles (section 16),
+    file access per handle and name resolution from a `Node` (section
+    20.4) and process and job limits and kill (section 11);
+    "Entitlements (network, jit, realtime, devices)" is as section 25
+    records it, decisions without a caller in a kernel.
+  - Objects and handles; Events; Threads and synchronization; Processes
+    and jobs: the kernel call context conforms to the providers'
+    contexts (`HandleCallContext`, `ObjectPropertyContext`,
+    `EventNamespace`, `WaitCallContext`, `ObjectWaitParkContext`,
+    `ThreadObjectContext`:
+    `tarwin-syscall/providers/Sources/TarwinCallKernel/CallContext.swift`;
+    the job, process and thread contexts: `TaskContext.swift`,
+    `ThreadSpace.swift`, `ThreadControl.swift`, `ProcessCreation.swift`).
+    Its machine boundaries (`CallMachine`, `ThreadControlMachine`,
+    `ExceptionMachine`, `ProcessLaunchMachine`) have conformers only in
+    tests and probes. `ThreadSpawnContext` and `ProcessLaunchContext`
+    have a conformer only in the hosted kernel. "the Launcher holds the
+    `Launch` resource": the check exists, no source constructs the
+    resource registry (section 9, the re-read of 3607), and there is no
+    Launcher.
+  - Ports and completions: `KernelPortContext` and
+    `KernelObserverContext` (`tarwin-ipc/kernel/Sources/TarwinIPCKernel`)
+    are generic over `PortCallMachine`, which only tests and the target
+    probe implement (section 16, the re-read of 4400).
+  - Memory: `MemoryCallContext`
+    (`tarwin-mm/calls/Sources/TarwinMMCalls/MemoryCalls.swift:14`) has
+    one conformer outside tests, the hosted kernel's
+    (`tessera/build/tarwin-hosted/Sources/TarwindKernel/MemoryObjects.swift:132`);
+    `MemoryObjectContext`
+    (`tarwin-syscall/providers/Sources/TarwinKernelCalls/MemoryObjectCalls.swift`)
+    has none. No native kernel context joins the memory calls to
+    `tarwin-mm`.
+  - Time: `TimePage` reads the counter through `CounterSource`
+    (`libtessera/Sources/LibTesseraNative/Time.swift:39`, `:45`), which
+    only `Tests/LibTesseraNativeTests/FastPathTests.swift:14`
+    implements, so the library has no reader of an architectural
+    counter. `TimeCallClock` is implemented by tests and the target probe,
+    `TimeDetailsSource` by tests; the timer calls end at
+    `TimerCallMachine`, implemented by tests (section 17).
+  - Channels and IPC: `KernelChannelContext` conforms to the creation
+    and handle contexts; `ChannelCallContext` has no conformer outside
+    tests, and the service contexts end at `ServiceCallMachine`,
+    implemented by one test rig (section 16).
+  - The System channel: the client is
+    `libtessera/Sources/LibTesseraNative/SystemChannel.swift`; no source
+    is the other end of `tessera.system` (unchanged).
+  - Namespace: `NamespaceContext` and `FileIoContext` have conformers
+    in `trfs/kernel/Sources/TRFSKernel` (`KernelNamespaceCalls.swift`,
+    `KernelFileIoCalls.swift`; section 20, folded at 4111), which
+    supersedes the sentence above that `TRFSKernel` has no call context
+    over it. They end at `FileCallMachine`, implemented by its tests.
+    Nothing registers the `Namespace` resource, and there is no
+    Namespace service.
+  - Grants and presence: the rule on rights is enforced where a handle
+    is made and where an object is created
+    (`tarwin-object/Sources/TarwinObject/Handle.swift:49`,
+    `ObjectHeader.swift:56`). **Gap:** `PresenceContext` has no
+    conformer outside tests, and no source outside the tests and the
+    conformance guest creates an object of kind `presence`.
+  - Network: `EndpointCallContext` has a conformer in the hosted kernel
+    only (`tessera/build/tarwin-hosted/Sources/TarwindKernel/EndpointRegistration.swift`);
+    `EndpointIoContext` has none. The disagreement over the buffer
+    list stands as written above: `tarwin-net` still copies 24 bytes
+    an entry (`tarwin-net/Sources/TarwinNet/EndpointCalls.swift:548`,
+    `:728`, `:830`), the provider still checks 16
+    (`EndpointIoCalls.swift:104`, `:168`, `:176`), and
+    `NetworkKernelTests.swift:191` still marks the transfers a known
+    issue.
+  - Device streams: unchanged. `StreamContext` has no conformer outside
+    tests, and no source names the object kind `stream`
+    (`tarwin-object/Sources/TarwinObject/ObjectKind.swift:18`) or
+    raises `OVERRUN` for one: the two user-space rings that count
+    overruns are drivers' own (`drivers/mac-audio`, `drivers/mac-hid`),
+    not kernel-mediated.
+  - GPU devices, buffers and fences: the fence and doorbell contexts
+    have kernel conformers (`KernelFenceContext`,
+    `KernelGpuDoorbellContext`, GP-052) over `FenceCallMachine` and
+    `DoorbellCallMachine`, which tests implement (section 22).
+  - Power and thermal: `PowerCallBridge`
+    (`tarwin-power/Sources/TarwinPowerCalls/PowerCallBridge.swift:64`)
+    conforms to `PowerCallContext` over `PowerCallHost` and
+    `PowerCallUserMemory`, which no source outside tests implements; no
+    source outside tests names the object kind `wakeLock`, so no
+    `WakeLock` object is made (section 26).
+  - Random: **gap, "reseeds them when the kernel reports a
+    virtual-machine generation change".** The kernel side returns the
+    generation with each seed and requires the caller to compare it
+    with a shared observation before every draw
+    (`tarwin-security/random/Sources/TarwinRandomCore/Epoch.swift:23`
+    to `:45`; `TarwinRandomCalls/RandomCalls.swift:5`), and
+    `ThreadRandom.fill` takes that observation as a `RandomEpochSource`
+    (`libtessera/Sources/LibTesseraNative/Random.swift:13`). Nothing
+    conforms to `RandomEpochSource` outside
+    `Tests/LibTesseraNativeTests/FastPathTests.swift:161`, and nothing
+    conforms to `KernelRandomCallContext` or `RandomCallContext`
+    outside tests: no kernel publishes the generation to a process and
+    no process reads it. The generation itself is read from the
+    platform by `tarboot` (`Sources/Tarboot/QEMUGeneration.swift`,
+    `Q35GenerationTable.swift`) and by the W1 bootstrap on aarch64
+    (`tessera/build/tarwin/Sources/TarwinW1Bootstrap/KernelGeneration.swift`).
+    The specification named no way
+    for the kernel to report a change; corrected (TW-042: a read-only
+    page mapped into every process, section 10.4). The two providers
+    of `Random.fill` still take different words (section 10).
+  - Diagnostics: `LogCallContext` is implemented by tests and the
+    target probe, `TraceCallContext` by tests, `DebugCallContext` and
+    `CrashReporterContext` by nothing outside tests; crash reporting
+    is as section 11.4 records it (the re-read of 4230).
+
 ### §32 Limits — Partial
 
 - Enforced in source: handles (`tarwin-object/Sources/TarwinObject/Handle.swift:2`),
@@ -8080,6 +8259,7 @@ is the later reading.
 | 2904 | §15.2, Appendix B | `Sync.requeue` named with the other wait-on-address calls, and the inheritance rule for a waiter it moves: it stops donating to the owner of the word it left, and a 32-bit waiter donates to the owner the target word names, read once at the move (TW-039). 16-libtessera.md section 7.4 defines the call and `tarwin-sync` implements exactly this (`AddressQueue.swift`, `requeue`), but §15.2 named three calls and no rule |
 | 3717 | §20.4, §20.5, Appendix B | `Watch` named with `Node` and `File` as a kernel object over TRFS and over file-system servers, with its rule: made from a `Node` handle under that handle's rights, reporting changes to that node or, where the handle allows traversal, its subtree, and nothing outside it (TW-040). §31 sent the Namespace row's `Watch` objects to §20.4, 16-libtessera.md section 13 defines `Node.watch` and `Watch.read` and Appendix A.5 has a `watch` operation, but neither section named the object; `TRFSKernel` implements it this way (ST-059) |
 | 4484 | §19.5, §20.1, Appendix B | A block device has one ring pair per hardware queue, and §19.5 refers to §20.1 for the block layer's rings (TW-041). §20.1 said "block rings, one per hardware queue" while §19.5 has "one ring pair per hardware queue", §21.4 says the same of network rings and Appendix A.4 defines a pair as a request ring and a completion ring; §19.5 cited §20.2, which names no ring. The implementation agrees with the corrected text: a block channel holds a request and a completion endpoint (`trfs/Sources/TRFSBlock/BlockChannel.swift:10`, `:11`) |
+| 4581 | §10.4, §31, Appendix B | §10.4 gained the row "Random": the virtual-machine generation on a read-only kernel page mapped into every process, read before each draw; the Random row of §31 refers to it (TW-042). §31 had the kernel "report" a generation change and no section said how; `tarwin-security` (`TarwinRandomCore/Epoch.swift`) and LibTessera's random backend already compare a shared observation before every draw |
 
 ## Open questions about the specification
 
