@@ -303,6 +303,56 @@ final class DriverTests: XCTestCase {
     rig.assertClean()
   }
 
+  /// Runs turns with `step` of bus time each: the USB host's time limits
+  /// are long next to a turn.
+  private func pass(
+    _ rig: Rig, step: UInt64 = 10_000, turns: Int = 4000, until finished: () -> Bool
+  ) throws -> Bool {
+    for _ in 0..<turns {
+      if finished() { return true }
+      try rig.turn()
+      rig.model.advance(microseconds: step)
+    }
+    return finished()
+  }
+
+  func testARequestTheDeviceNeverAnswersFailsAndThePortGoesOn() throws {
+    let rig = try Rig()
+    XCTAssertNotNil(try rig.start())
+    let was = rig.driver.lineCoding
+    rig.adapter.unresponsive = true
+    rig.client.request(.setLineCoding(SerialLineCoding(bitsPerSecond: 115_200), tag: 1))
+    XCTAssertTrue(try pass(rig) { rig.client.replies[1] != nil })
+    XCTAssertEqual(rig.client.replies[1], .failed)
+    XCTAssertEqual(rig.driver.lineCoding, was)
+    XCTAssertEqual(rig.driver.state, .running)
+
+    // The device comes back: the same request and bytes after it go through.
+    rig.adapter.unresponsive = false
+    rig.client.request(.setLineCoding(SerialLineCoding(bitsPerSecond: 115_200), tag: 2))
+    let bytes = pattern(300, seed: 5)
+    XCTAssertEqual(rig.client.send(bytes), bytes.count)
+    XCTAssertTrue(try pass(rig) { rig.client.replies[2] != nil && rig.adapter.sent == bytes })
+    XCTAssertEqual(rig.client.replies[2], .done)
+    XCTAssertEqual(rig.driver.lineCoding, SerialLineCoding(bitsPerSecond: 115_200))
+    rig.assertClean()
+  }
+
+  func testAFunctionThatNeverAnswersIsNotBroughtUp() throws {
+    let rig = try Rig()
+    rig.adapter.unresponsive = true
+    rig.collect(rig.driver.start())
+    XCTAssertTrue(try pass(rig) { rig.driver.state != .starting })
+    XCTAssertEqual(rig.driver.state, .failed)
+    XCTAssertNil(rig.driver.registration)
+    XCTAssertTrue(
+      rig.events.contains { event in
+        if case .failed = event { return true }
+        return false
+      })
+    rig.assertClean()
+  }
+
   func testABreakIsNotAskedOfAFunctionWithoutOne() throws {
     var options = SimulatedSerialAdapter.Options()
     options.capabilities = 0b0010
