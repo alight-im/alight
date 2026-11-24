@@ -6355,6 +6355,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `tarwin-security/Sources/TarwinSecurity/IommuSecurity.swift:46`, a
     predicate over a flag its caller supplies. On aarch64 the equivalent
     is the ITS device and collection tables (AA-049, above).
+    **At 7680 (DV-112):** the VT-d backend now has the table:
+    `VtdInterruptRemapping`
+    (`tarwin-device/Sources/TarwinDevice/VtdInterrupts.swift`) starts
+    remapping for x2APIC destinations over a cleared table, installs
+    source-verified entries, retargets and retires them through the
+    invalidation queue and gives the remappable message to program;
+    `VtdInterruptTests` (14 run here, passed) hold it to an independent
+    model of the unit's request handling. **Gaps that stand:** nothing
+    outside the tests calls it (no x64 `DeviceInterruptHardware` exists,
+    and `x64WriteInterruptRemappingEntry` still has no caller), AMD-Vi
+    and the RISC-V IOMMU install no interrupt tables, and nothing has
+    run against an emulated or physical unit.
   - §18.1, rv64 row: the IMSIC interrupt-file and APLIC register model is
     `tarwin-arch-rv64/Sources/TarwinArchRv64/AIA.swift` (`RvIMSIC`, `:5`;
     `RvAPLICRegister`, `:113`; MSI delivery mode `RvAPLICDomainConfig`,
