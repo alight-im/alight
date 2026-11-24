@@ -7,6 +7,26 @@ public struct FirmwareVtd: Equatable {
   public let addressBits: UInt8
 }
 
+/// The unit that checks the interrupts of an I/O APIC or HPET block, and the
+/// source identifier its requests carry: what the source's
+/// `VtdInterruptRemapping` entries verify (Tarwin §18.1).
+public struct FirmwareVtdInterruptSource: Equatable {
+  public let unit: FirmwareVtd
+  public let requester: UInt16
+}
+
+/// Nil unless exactly one scope of the table names `source`; the table is
+/// otherwise held to what `firmwareVtd` accepts.
+public func firmwareVtdInterruptSource<S: ByteSource>(
+  _ table: S, segment: UInt16, source: FirmwareInterruptSource,
+  reservedRegisters: (DeviceRange) -> Bool
+) -> FirmwareVtdInterruptSource? {
+  guard
+    let found = vtd(table, segment: segment, requester: nil, source: source, reservedRegisters)
+  else { return nil }
+  return FirmwareVtdInterruptSource(unit: found.unit, requester: found.requester)
+}
+
 /// Conservative legacy subset: a single DRHD and direct endpoint scopes (or
 /// INCLUDE_PCI_ALL). Reject RMRR and extra/unknown structures rather than
 /// drive a device without the firmware's complete translation constraints.
@@ -15,6 +35,23 @@ public func firmwareVtd<S: ByteSource>(
   _ table: S, segment: UInt16, requester: UInt16,
   reservedRegisters: (DeviceRange) -> Bool
 ) -> FirmwareVtd? {
+  vtd(table, segment: segment, requester: requester, source: nil, reservedRegisters)?.unit
+}
+
+// One walk for both questions: `requester` a PCI function, or `source` an
+// interrupt controller or timer; exactly one is given.
+private func vtd<S: ByteSource>(
+  _ table: S, segment: UInt16, requester: UInt16?, source: FirmwareInterruptSource?,
+  _ reservedRegisters: (DeviceRange) -> Bool
+) -> (unit: FirmwareVtd, requester: UInt16)? {
+  let scope: UInt8
+  let number: UInt8
+  switch source {
+  case .ioApic(let id): (scope, number) = (3, id)
+  case .timer(let id): (scope, number) = (4, id)
+  case nil: (scope, number) = (0, 0)
+  }
+  var named: UInt16 = requester ?? 0
   let length = table.byteCount()
   guard length >= 64, length <= 65536 else { return nil }
   func le(_ at: UInt64, _ size: UInt64) -> UInt64 {
@@ -56,10 +93,16 @@ public func firmwareVtd<S: ByteSource>(
       }
     case 3, 4:
       if requester == id { excluded = true }
+      if table.byteAt(at) == scope, table.byteAt(at + 4) == number {
+        guard !matched else { return nil }
+        matched = true
+        named = id
+      }
     default: return nil
     }
     at += 8
   }
-  guard !excluded, all || matched, reservedRegisters(registers) else { return nil }
-  return FirmwareVtd(registers: registers, addressBits: bits)
+  guard !excluded, matched || (all && source == nil), reservedRegisters(registers)
+  else { return nil }
+  return (FirmwareVtd(registers: registers, addressBits: bits), named)
 }

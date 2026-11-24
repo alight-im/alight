@@ -12,6 +12,27 @@ public struct FirmwareAmdVi: Equatable {
   public let requester: UInt16
 }
 
+/// An interrupt source that is not a PCI function and that the firmware's
+/// remapping table names by its own number: an I/O APIC by its identifier,
+/// an HPET block by its number (Tarwin §18.1).
+public enum FirmwareInterruptSource: Equatable, Sendable {
+  case ioApic(UInt8)
+  case timer(UInt8)
+}
+
+/// The unit that checks the interrupts of `source` and the device-table
+/// index they arrive under (Tarwin §18.1): where its `AmdViInterruptTable`
+/// is attached. Nil unless exactly one special-device entry of the segment
+/// names the source; the table is otherwise held to what `firmwareAmdVi`
+/// accepts. The entry's pass-through settings are not honoured: the kernel
+/// remaps every interrupt of the source or blocks it.
+public func firmwareAmdViInterruptSource<S: ByteSource>(
+  _ table: S, segment: UInt16, source: FirmwareInterruptSource,
+  reservedRegisters: (DeviceRange) -> Bool
+) -> FirmwareAmdVi? {
+  amdVi(table, segment: segment, requester: nil, source: source, reservedRegisters)
+}
+
 /// Conservative subset of the ACPI IVRS: the one unit of the selected
 /// segment whose device entries cover the requester. Unity-mapped memory
 /// blocks (IVMD), device settings that pass interrupts or system
@@ -22,6 +43,22 @@ public func firmwareAmdVi<S: ByteSource>(
   _ table: S, segment: UInt16, requester: UInt16,
   reservedRegisters: (DeviceRange) -> Bool
 ) -> FirmwareAmdVi? {
+  amdVi(table, segment: segment, requester: requester, source: nil, reservedRegisters)
+}
+
+// One walk for both questions: `requester` a PCI function, or `source` an
+// interrupt controller or timer; exactly one is given.
+private func amdVi<S: ByteSource>(
+  _ table: S, segment: UInt16, requester: UInt16?, source: FirmwareInterruptSource?,
+  _ reservedRegisters: (DeviceRange) -> Bool
+) -> FirmwareAmdVi? {
+  let variety: UInt8
+  let handle: UInt8
+  switch source {
+  case .ioApic(let id): (variety, handle) = (1, id)
+  case .timer(let number): (variety, handle) = (2, number)
+  case nil: (variety, handle) = (0, 0)
+  }
   let length = table.byteCount()
   guard length >= 48, length <= 1 << 20 else { return nil }
   func le(_ at: UInt64, _ size: UInt64) -> UInt64 {
@@ -53,7 +90,7 @@ public func firmwareAmdVi<S: ByteSource>(
       if le(at + 16, 2) == UInt64(segment) {
         var entry = at + header
         var covered = false
-        var alias = requester
+        var alias = requester ?? 0
         var range: (first: UInt16, alias: UInt16?)?
         while entry < end {
           let kind = table.byteAt(entry)
@@ -75,7 +112,7 @@ public func firmwareAmdVi<S: ByteSource>(
           case 0: break
           case 1:
             guard setting == 0 else { return nil }
-            covered = true
+            if requester != nil { covered = true }
           case 2, 0x42, 0x46:
             if id == requester {
               guard setting == 0, !covered else { return nil }
@@ -87,7 +124,7 @@ public func firmwareAmdVi<S: ByteSource>(
             range = (id, kind == 0x43 ? UInt16(le(entry + 5, 2)) : nil)
           case 4:
             guard let open = range, id >= open.first else { return nil }
-            if requester >= open.first && requester <= id {
+            if let requester, requester >= open.first, requester <= id {
               guard !covered else { return nil }
               covered = true
               if let named = open.alias { alias = named }
@@ -96,7 +133,17 @@ public func firmwareAmdVi<S: ByteSource>(
           case 0x48, 0xf0:
             // An interrupt controller, timer or ACPI device: not a
             // requester a slot can name.
-            if kind == 0x48 && UInt16(le(entry + 5, 2)) == requester { return nil }
+            if kind == 0x48 {
+              let named = UInt16(le(entry + 5, 2))
+              if named == requester { return nil }
+              if source != nil, table.byteAt(entry + 7) == variety,
+                table.byteAt(entry + 4) == handle
+              {
+                guard !covered else { return nil }
+                covered = true
+                alias = named
+              }
+            }
           default: return nil
           }
           entry += width
