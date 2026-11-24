@@ -475,6 +475,27 @@ were compared by script between 5712 and 5719: none was lost, and
 MM-208 to MM-211 and VM-051 were added. No other change to
 `tessera-packages/tarwin` or `tessera/build/tarwin-kernel` landed
 between 5654 and 5719.
+At 5751 section 21, last re-read at 2695, was re-read clause by clause,
+caller by caller (read; no test was run for it). New: nothing selects
+a congestion-control law, so every connection made through the calls
+is BBRv3 and none negotiates accurate ECN or L4S; a datagram larger
+than the route's MTU leaves as several UDP datagrams, neither
+fragmented nor refused. Standing: one composition, the hosted kernel
+with its frames looped back, constructs the stack; no endpoint
+operation goes through a port ring; no send there is without copy; no
+buffer is registered in advance; the policy and tunnel functions have
+no caller and LibTessera section 15 no call for them. Open questions
+37 (what `tessera.network.local` allows, where Tarwin.md and
+LibTessera disagree) and 38 (the calls of the `Network` resource, of
+tunnel endpoints and of the choice of control law) were added. The
+change of 5736 (UP-043) was folded into section 29 (read,
+`TrainEditionTests` run, 9 tests passed) and open question 30 was
+brought up to it. The entry the change of 5740 (GP-054) wrote in
+section 22 was found in place. The changes of 5790 (AA-059) and 5905
+(IP-076) landed while this was written and are not folded, except for
+what 5905 does not carry (section 21.2); the rows of `decisions.md`
+were not compared this round. No other change to
+`tessera-packages/tarwin` landed between 5720 and 5751.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -7080,6 +7101,143 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `NetPump.swift:1271`). **Gap that stands:** `MpSessionTable` is named
   by that form alone, no source outside `tarwin-net` names either, and
   the module as a whole is still outside the kernel profile.
+- Re-read at 5751, clause by clause, caller by caller (last re-read at
+  2695; read, no test was run for this
+  entry). What composes the stack first, because every clause below
+  depends on it: one program constructs a `NetWorker`, the hosted
+  kernel (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Kernel.swift:113`,
+  one worker, interface 1), and its frames are looped back to itself
+  ("Until a real driver bridge exists", the comment of
+  `serviceNetwork()` there). The linked kernel excludes `TarwinNet`
+  (`tessera/build/tarwin-kernel/README.md:90`);
+  `tarwin-net/check-kernel-profile.sh:14` still names 45 of the
+  module's 76 files. Outside `tarwin-net`, its tests, the fuzz target
+  and the `BlockQTest` tool, the module is imported by
+  `tarwin-device/restart-paths` and `tarwin-trace/observe` only.
+  - §21.1 "TCP (RFC 9293 with SACK, timestamps, window scaling,
+    RACK-TLP, accurate ECN and L4S; BBRv3 by default, CUBIC
+    selectable; Multipath TCP v1)". **Gap, new:** nothing selects a
+    control law. `TcpControlLaw` (`TcpConnection.swift:159`) is a
+    parameter of the worker's `listen` with the default `.bbr`
+    (`NetWorker.swift:1420`); the worker's connect builds its
+    connection without one, no endpoint call passes one, and the
+    `EndpointOption` list of LibTessera section 15
+    (`16-libtessera.md:1556`–`1562`) has no such option. Every
+    connection made through the calls is therefore BBRv3, and CUBIC is
+    selectable by a test alone. Accurate ECN is negotiated only when
+    the law is `.prague` (`TcpConnection.swift:563`, `:602`;
+    `TcpListener.swift:540`), so a kernel reached through the calls
+    negotiates neither accurate ECN nor L4S. Open question 38.
+  - §21.1 "UDP with segmentation and receive offload in both
+    directions". Receive: a coalesced frame is expanded when the
+    driver's completion reports it (`NetWorker.swift:3172`–`3179`).
+    Send: the caller cannot ask for segmentation (no call or option
+    carries a segment size). **Gap, new:** what the stack does instead
+    is segment a datagram the caller never asked to have segmented. A
+    datagram larger than the route's MTU is sent, on an interface
+    without the offload, as several UDP datagrams of at most the MTU
+    each (`NetPump.swift:1721`–`1736`, `udpSegmentedOutput`,
+    `LegacyArrayForms.swift:650`), and with the offload as one frame
+    the hardware splits the same way (`sendDatagramMerged`,
+    `NetPump.swift:1750`). The test
+    `testOversizedDatagramSoftwareSplitsWithoutOffload`
+    (`tests/TarwinNetTests/NetWorker.swift:1364`) states it: 3,000
+    bytes leave as three packets, "each an independently valid wire
+    packet", so the peer receives three datagrams where one was sent.
+    Nothing on the send side fragments (the only fragment code is
+    `IpReassembly`), and no error tells the caller. The section does
+    not say what a send larger than the path allows does; "implements
+    IPv6 and IPv4" and UDP leave two answers, fragment (IPv4, and IPv6
+    at the source) or refuse, and this is neither.
+  - §21.1 last sentence, "DHCPv4 and DHCPv6 clients, DNS, TLS, QUIC and
+    VPN protocols run in user space": holds. No source of `tarwin-net`
+    names any of them; the one mention is the comment of
+    `NetInterface.swift:43`, addresses "from the network service".
+    That no such user-space program exists is a gap of Ember and
+    LibTessera, not of this section.
+  - §21.2 "`Endpoint` objects (LibTessera.md section 15) are the
+    kernel's sockets." `EndpointSyncCalls`
+    (`EndpointCalls.swift:116`) now answers all fourteen endpoint
+    calls and the hosted kernel routes them
+    (`TarwindKernel/Calls.swift:557`, `:603`; `CallContext` conforms
+    at `EndpointRegistration.swift:9`). **Gaps that stand:** the
+    hosted context takes the defaults `callerApplication() -> 0` and
+    `callerIsBackground() -> false` (`EndpointCalls.swift:83`, `:86`),
+    so every endpoint belongs to application 0 and none is ever
+    background (§21.3 rule 2 and §21.5 have nothing to act on).
+  - §21.2 "Operations are submitted through port rings." **Gap that
+    stands.** The ring's backend for "file, network, stream, GPU,
+    fence and service-backed calls" is
+    `PortRingAsyncCallBackend.submitCall`
+    (`tarwin-ipc/Sources/TarwinIPCObservers/RingExecution.swift:76`–`81`);
+    nothing in `tarwin-net`, the hosted kernel or the linked kernel
+    conforms to it for endpoints. An endpoint operation is a system
+    call that later posts a packet to a port handle
+    (`EndpointRegistration.swift`, `postCompletion`). The change of
+    5905 (IP-076) carries `Channel.write` and `Channel.read` through
+    the ring in the linked kernel and no endpoint operation.
+  - §21.2 "Sends of large buffers pin pages and transmit without
+    copying". **Gap that stands, narrower:** the mechanism is there
+    (NET-013, NET-029) and runs in tests. In the one composition, the
+    context does not implement `pinTransmit`, and the defaults
+    `canPinContiguousTransmit` and `canPinTransmit` are false
+    (`EndpointZeroCopy.swift:70`, `:76`): every send of the hosted
+    kernel copies.
+  - §21.2 "receives may use buffers registered in advance, which the
+    network stack fills directly". **Gap that stands**, in the
+    package's own words: "the registration model does not exist as
+    such" (`tarwin-net/AUDIT.md:208`–`213`). A receive fills the
+    buffers of the operation that was posted; no call registers
+    buffers ahead of operations, and LibTessera section 15 defines
+    none.
+  - §21.3 rule 1. The four entitlement bits match
+    `tarwin-security/Sources/TarwinSecurity/CodeImage.swift:73`–`81`.
+    `NetWorker.networkLocal` exists (`NetWorker.swift:1323`) and
+    `create` still writes the literal `(1 << 3)`
+    (`EndpointCalls.swift:204`). An endpoint whose process holds only
+    the local entitlement may bind 169.254/16, 224/4, fe80::/10 and
+    ff00::/8 (`isLocalOnlyTuple`, `NetWorker.swift:1257`–`1265`),
+    which is the rule's "link-local and multicast discovery"; it may
+    not bind loopback. `16-libtessera.md:1528` says the reverse of the
+    same entitlement, "(loopback only)". Open question 37. **Gap that
+    stands:** the hosted context maps client, server and local only
+    (`EndpointRegistration.swift:16`–`21`), so no process there holds
+    raw or VPN.
+  - §21.3 rule 2 "The network service, holding the `Network` resource,
+    installs per-application policy". **Gap that stands.**
+    `setApplicationInterfaceAccess` (`ApplicationPolicy.swift:24`) and
+    `NetworkAuthority` (`:7`) have no caller outside the package's
+    tests, no system call reaches them, and LibTessera section 15
+    defines no call for them. "Filters run as packet-filter probes
+    (section 27)": filters are attached only by
+    `tarwin-trace/observe/Sources/TarwinObserveNet/NetworkFilters.swift:64`,
+    `:111` and `:142`, a module that only the conformance registry
+    names (`conformance/Sources/HostSuites/Registry.swift:608`). Open
+    question 38.
+  - §21.3 rule 3 "VPN applications with `tessera.network.vpn` receive
+    tunnel endpoints". **Gap that stands.** `activateTunnelEndpoint`,
+    `configureTunnel`, `clearTunnelRoutes`, `drainTunnel` and
+    `injectTunnel` (`NetWorker.swift:660`–`710`) have no caller outside
+    the package and its tests; `Endpoint.create` accepts protocols 0
+    to 3 (`16-libtessera.md:1533`), none of them a tunnel, and no call
+    carries "the traffic the VPN configuration selects". There is no
+    "tunnel ring": the two functions that move packets are calls on
+    the worker. Open question 38.
+  - §21.4. No program registers an interface from a driver: no source
+    outside `tarwin-net`, its hosted package, its benchmarks and tests
+    constructs a `NetRxDriver` or a `NetTxBridge`, and
+    `drivers/virtio/Sources/VirtioNetService` imports `TarwinNetWire`
+    alone. The finding FZ-021 stands: `VirtioGuest/Net.swift:137`–`140`
+    writes the checksum start at bytes 8 and 9 of the transmit header
+    (`conformance/fuzz/README.md:77`,
+    `transmit-header-differs-from-layout`, still open).
+  - §21.5. `EndpointIoCalls.swift:105` still refuses send flag bit 2
+    (`flags & ~3 == 0`) where `EndpointSyncCalls` accepts it
+    (`flags & ~7`), and `EndpointIoContext` has no conformer outside
+    tests.
+  - §21.6. No target of the table is measured on a reference machine
+    (`tarwin-net/AUDIT.md`: "remains unmeasured on reference
+    hardware").
 
 ### §22 GPU and accelerator support — Partial
 
@@ -9421,6 +9579,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`SystemVolumeTests.swift:125`, `:185`; `SupersedeTests.swift:141`
   sends both trains to slot B); none installs two trains with a reboot
   between them.
+  **Closed in `tarwin-update` at 5736 (UP-043):** (a), (b) and (c) no
+  longer hold; see the fold of 5751 at the end of this section. What
+  stands: no program is the update service that would call it.
   **§29.2.** `updatePath` (`UpdatePath.swift`) returns live activation
   only when the manifest's kernel flag is clear, its previous train is
   the running train, and its kernel digest and system-call table equal
@@ -9514,6 +9675,56 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   no update service process to hold the manager's report, and
   `PlatformTrainAuthority` (UP-029) is still given its driver names by
   its caller.
+- Folded at 5751 (UP-043, the change of 5736; `TrainEditionTests` run
+  here, 9 tests passed), §29.1's second paragraph (TW-043), each of its
+  three clauses:
+  - "asks for a train by the root of the snapshot the inactive slot
+    holds": `TrainDownload.advance(…holding:)`
+    (`tarwin-update/Sources/TarwinUpdate/UpdateService.swift:193`)
+    takes the root and tells the transport which edition its reads are
+    of, `TrainTransport.ask(for:)` (`:39`) with `TrainEdition` (`:25`):
+    `.delta(from:)` or `.wholeImage`. `SystemSnapshotStore`
+    gained `publishedRoot(of:)` (`TrainInstall.swift:85`,
+    `SystemVolume.swift:107`) to supply it. Over HTTP the delta's
+    manifest, signature and delta are under `FROM-<64 hexadecimal
+    digits of the root>/` below the train's prefix
+    (`HttpTrainSource.swift:107`–`110`, `:198`).
+  - "takes the train's whole system image when no delta from that
+    snapshot is published": a manifest that ends at offset zero is an
+    edition not published, and the download asks again for the whole
+    image (`UpdateService.swift:236`–`246`); a slot that holds no
+    snapshot is given the whole image without asking for a delta
+    (`:225`–`227`). `installTrain` applies a whole image to a slot that
+    holds another snapshot by taking the slot out of the boot order,
+    formatting its volume and installing (`TrainInstall.swift:291`–
+    `316`); `aPowerCutWhileAWholeImageReplacesASlotLeavesTheRunningSlotNextAndARetryCompletes`
+    cuts power at each write.
+  - "refuses a delta whose base the inactive slot does not hold before
+    it downloads the delta": `.baseNotHeld` on the authenticated
+    manifest, before the boot set or the delta is fetched
+    (`UpdateService.swift:283`–`290`;
+    `aDeltaWhoseBaseTheSlotDoesNotHoldIsRefusedBeforeItIsDownloaded`).
+  - **Gap:** the caller that reads the root and passes it does not
+    exist. `publishedRoot(of:)` is called by the benchmark only
+    (`Sources/tarwin-update-bench/main.swift:195`), and
+    `advance(…holding:)` by the benchmark and the tests; no program is
+    the update service (the entry above), so on a device nothing asks.
+  - Not in the specification, chosen by UP-043 and recorded here: (1) a
+    whole image is refused, `.systemImageInUse`
+    (`UpdateService.swift:226`, `:241`; `TrainInstall.swift:295`–`297`),
+    when the inactive slot's volume is the one the running system image
+    was activated from without a reboot (§29.2), because taking it
+    would format the volume the system runs from; §29.1 says "takes"
+    without this exception, and the device then stays on its train
+    until it reboots. The case needs a publisher that has no delta
+    from the train it last published a live activation for. (2) Media
+    that carry a train carry the whole image only
+    (`EspBootSets.swift:872`–`874`). (3) The form of the request over
+    HTTP, which open question 30 asked about, is the path; the
+    specification still names no download protocol.
+  - UP-043 is a row of `tarwin-update/decisions.md:50` and not of
+    `docs/decisions.md`, whose last update row is UP-042 (§1.4 rule 1;
+    the count in the section 1 entry was made at 3717).
 
 ### §30 Panics, watchdogs and recovery — Partial
 
@@ -11616,6 +11827,13 @@ is the later reading.
    §33.4 bound the kernels a soft reboot accepts, and no clause bounds
    the bases). Not changed in the specification: both belong with the
    download protocol, which no roadmap document defines.
+   At 5736 `tarwin-update` chose the path (UP-043: the delta from root
+   R is under `FROM-<R in hexadecimal>/`, the whole image at the
+   train's prefix, and a missing manifest means "no delta from R").
+   The second half stands. UP-043 also made one exception §29.1 does
+   not state: no whole image is taken onto the volume a system image
+   was activated from without a reboot (section 29 of this ledger,
+   the fold of 5751).
 31. How `tessera.init` and the kernel agree that a system-critical
    service cannot be restarted. §30.2 rule 3 (as corrected at 4943,
    TW-044) has `tessera.init` restart the processes of the
@@ -11728,5 +11946,38 @@ is the later reading.
    of LibTessera and of the trace service. Until one is made, the
    sentence of §28.2 has no conforming implementation and the calls
    have no text in Tarwin.md.
+
+37. What `tessera.network.local` allows. §21.3 rule 1 says
+   "`tessera.network.local` for link-local and multicast discovery".
+   LibTessera section 15 (`16-libtessera.md:1528`) says of the same
+   entitlement "(loopback only)". `tarwin-net` follows Tarwin.md: a
+   process holding only this entitlement may bind link-local and
+   multicast addresses and is refused loopback (section 21's entry at
+   5751). Tarwin.md is the kernel's normative text and reads as the
+   intended meaning (discovery of devices on the local network), so it
+   was left; the sentence to correct is LibTessera's, which this audit
+   does not own. Until it is, an application written to LibTessera's
+   sentence is refused the one thing that sentence promises.
+
+38. The calls of the `Network` resource, of tunnel endpoints and of the
+   choice of control law. §21.3 rule 2 has the network service install
+   "per-application policy: which interfaces an application may use
+   (for example, no cellular data), and filtering rules"; rule 3 has
+   VPN applications "receive tunnel endpoints" and names "the
+   application's tunnel ring"; §21.1 makes CUBIC "selectable". No
+   roadmap document defines a call for any of the three: LibTessera
+   section 15 lists endpoint calls for protocols 0 to 3 and an option
+   list with no control law, and Tarwin.md's call table has no entry
+   for policy, filtering rules or tunnels. `tarwin-net` has the
+   functions and nothing can call them (section 21's entry at 5751).
+   Not corrected here: which object the `Network` resource is
+   exercised on, whether a tunnel endpoint is a fifth protocol of
+   `Endpoint.create` or its own object with a ring, who selects the
+   control law (the application per endpoint, or the network service
+   per application or system-wide) are choices for the owners of
+   LibTessera and of the network service. A second question sits
+   beside them: §21.1 does not say what a UDP send larger than the
+   path's MTU does (fragment or refuse); the implementation does a
+   third thing (section 21's entry at 5751).
 
 End of the audit.
