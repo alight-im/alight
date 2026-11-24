@@ -116,6 +116,11 @@ public struct ChannelPair: ~Copyable {
     return WaitingService(wait: wait, area: area)
   }
 
+  /// Whether `waitForRequest(service:)` would park a receiver now.
+  func canWaitForRequest(service: ServiceEnd) -> Bool {
+    service.bound(to: self) && directWaitingOpen(at: service.end)
+  }
+
   /// An older queued message always wins. On nil nothing was sent: continue
   /// through the ordinary channel path, including its handle error semantics.
   public func directCall<CPU: DirectSwitchCPU & ~Copyable>(

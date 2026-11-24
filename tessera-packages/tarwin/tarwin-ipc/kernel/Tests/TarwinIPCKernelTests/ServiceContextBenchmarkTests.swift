@@ -22,7 +22,7 @@ final class ServiceContextBenchmarkTests: XCTestCase {
     return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
   }
 
-  private func measure(population: Int, handle: Bool = false) -> Double {
+  private func measure(population: Int, handle: Bool = false, combined: Bool = false) -> Double {
     let world = ServiceWorld(
       channels: population + 4, bindings: population + 4, queued: population + 4)
     let rig = world.rig
@@ -42,13 +42,23 @@ final class ServiceContextBenchmarkTests: XCTestCase {
       var thread = ServiceThread(rig, world.server, slot: 0)
       var failures = 0
       var donated = 0
-      for _ in 0..<rounds {
-        let got = thread.receive(channel.b)
+      var got = thread.receive(channel.b)
+      for round in 0..<rounds {
         if rig.cpus[0].charging == 2 { donated += 1 }
         if got.bytes != request { failures += 1 }
         if got.names.count != (handle ? 1 : 0) { failures += 1 }
-        if thread.reply(channel.b, transaction: got.transaction, answer, handles: got.names) != 0 {
-          failures += 1
+        if round == rounds - 1 || !combined {
+          if thread.reply(channel.b, transaction: got.transaction, answer, handles: got.names) != 0
+          {
+            failures += 1
+          }
+          if round < rounds - 1 { got = thread.receive(channel.b) }
+        } else {
+          // One system call answers this request and brings the next.
+          let next = thread.replyAndReceive(
+            channel.b, transaction: got.transaction, answer, handles: got.names)
+          if next.waited != 0 { failures += 1 }
+          got = next.request
         }
       }
       return (failures, donated)
@@ -103,6 +113,24 @@ final class ServiceContextBenchmarkTests: XCTestCase {
     print(
       "KernelServiceContext call+receive+reply with a handle: \(small) ns at 16 bound, "
         + "\(large) ns at 8192")
+    XCTAssertLessThan(large, small * 4)
+  }
+
+  /// The round trip with the server answering and waiting in one system call
+  /// (Service.reply's waiting form): one kernel entry fewer per request,
+  /// at a cost that does not grow with what else is bound.
+  func testARoundTripWhoseReplyWaitsCostsTheSameHoweverManyServicesAreBound() {
+    var small = Double.infinity
+    var large = Double.infinity
+    var separate = Double.infinity
+    for _ in 0..<3 {
+      small = min(small, measure(population: 16, combined: true))
+      large = min(large, measure(population: 8_192, combined: true))
+      separate = min(separate, measure(population: 16))
+    }
+    print(
+      "KernelServiceContext call+reply-and-receive: \(small) ns at 16 bound, \(large) ns at 8192; "
+        + "with a separate receive \(separate) ns at 16")
     XCTAssertLessThan(large, small * 4)
   }
 }

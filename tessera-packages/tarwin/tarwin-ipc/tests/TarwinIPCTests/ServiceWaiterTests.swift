@@ -820,6 +820,186 @@ final class ServiceWaiterTests: XCTestCase {
     XCTAssertEqual(fixture.pair.peek(at: .b)?.bytes, 64)
   }
 
+  /// One direct call of `transaction` from thread 2, served by thread 1
+  /// and answered with the server asking to wait. Returns how the call was
+  /// submitted and whether the reply left the server parked and published.
+  private func callAndReplyWaiting(
+    _ fixture: WaiterFixture, _ cpu: inout DirectSwitchHarness,
+    _ waiters: inout ServiceWaiters<DirectSwitchHarness>,
+    _ active: inout ActiveServiceCalls<DirectSwitchHarness>, transaction: UInt64
+  ) -> (submitted: TrackedServiceSubmission, parked: Bool) {
+    let submitted = active.submitTracked(
+      service: fixture.service, pair: &fixture.pair, from: .a,
+      transaction: transaction, deadline: .max, now: 1, cpu: &cpu,
+      waiters: &waiters, message: wireRequestMessage(transaction),
+      replyTo: fixture.clientArea, sender: &fixture.sender, receiver: &fixture.receiver,
+      invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in })
+    guard submitted == .direct else { return (submitted, false) }
+    XCTAssertEqual(cpu.running, 1)
+    XCTAssertEqual(cpu.charging, 2)
+    let wait = waiters.canAdopt(service: fixture.service, pair: fixture.pair)
+    var parked: DirectSwitchHarness.Receiver? = nil
+    XCTAssertEqual(
+      withUnsafeMutablePointer(to: &fixture.sender) { peer in
+        active.reply(
+          service: fixture.service, transaction: transaction, channel: &fixture.pair,
+          now: 2, cpu: &cpu, message: wireReplyMessage(transaction),
+          sender: &fixture.receiver, peer: peer, wait: wait, parked: &parked,
+          invalidate: { _ in XCTFail() })
+      }, .replied)
+    // The caller runs again, on its own context, with its reply.
+    XCTAssertEqual(cpu.running, 2)
+    XCTAssertEqual(cpu.charging, 2)
+    XCTAssertEqual(fixture.areaSizes[0].bytes, 24)
+    guard let parked else { return (submitted, false) }
+    waiters.adopt(parked, service: fixture.service, into: fixture.serverArea)
+    return (submitted, true)
+  }
+
+  /// A server that replies and waits in one step is a receiver again
+  /// before its caller runs: every later call switches to it directly
+  /// although the server, which does not outrank the caller, never ran in
+  /// between (IP-082).
+  func testReplyThatWaitsLeavesTheServerParkedForTheNextCall() {
+    let fixture = WaiterFixture()
+    var cpu = DirectSwitchHarness(now: 0, identity: 1)
+    XCTAssertTrue(cpu.create(id: 1, qos: 1))
+    XCTAssertTrue(cpu.create(id: 2, qos: 5))
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 1)
+    let waiterStorage = waiterSlots(1)
+    defer { destroyWaiterSlots(waiterStorage) }
+    var waiters = ServiceWaiters<DirectSwitchHarness>(slots: waiterStorage)!
+    let activeStorage = activeServiceSlots(1)
+    defer { destroyActiveServiceSlots(activeStorage) }
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: activeStorage)!
+    XCTAssertTrue(
+      waiters.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.serverArea,
+        cpu: &cpu, now: 0))
+    XCTAssertTrue(cpu.wake(2, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 2)
+    for transaction in UInt64(31)...40 {
+      let round = callAndReplyWaiting(
+        fixture, &cpu, &waiters, &active, transaction: transaction)
+      XCTAssertEqual(round.submitted, .direct)
+      XCTAssertTrue(round.parked)
+      XCTAssertEqual(waiters.count, 1)
+      XCTAssertEqual(active.count, 0)
+      XCTAssertNil(fixture.pair.peek(at: .b))
+      // The server is not runnable: it waits. Only the caller is.
+      XCTAssertEqual(cpu.select(now: 3), 2)
+    }
+    // The parked server is an ordinary receiver: its wait can be withdrawn.
+    XCTAssertTrue(waiters.withdraw(thread: 1, cpu: &cpu, now: 4))
+    XCTAssertEqual(waiters.count, 0)
+  }
+
+  /// A call answered by a reply that waits, with the server adopted as a
+  /// receiver again, costs the same in a table of 16 slots and of 16,384:
+  /// adopting takes the free head and links two hash chains, never a scan.
+  func testReplyThatWaitsCostsTheSameHoweverLargeTheTables() {
+    func measure(capacity: Int) -> Double {
+      let fixture = WaiterFixture()
+      var cpu = DirectSwitchHarness(now: 0, identity: 1)
+      XCTAssertTrue(cpu.create(id: 1, qos: 1))
+      XCTAssertTrue(cpu.create(id: 2, qos: 5))
+      XCTAssertTrue(cpu.wake(1, now: 0))
+      XCTAssertEqual(cpu.select(now: 0), 1)
+      let waiterStorage = waiterSlots(capacity)
+      defer { destroyWaiterSlots(waiterStorage) }
+      var waiters = ServiceWaiters<DirectSwitchHarness>(slots: waiterStorage)!
+      let activeStorage = activeServiceSlots(capacity)
+      defer { destroyActiveServiceSlots(activeStorage) }
+      var active = ActiveServiceCalls<DirectSwitchHarness>(slots: activeStorage)!
+      XCTAssertTrue(
+        waiters.receive(
+          service: fixture.service, pair: fixture.pair, into: fixture.serverArea,
+          cpu: &cpu, now: 0))
+      XCTAssertTrue(cpu.wake(2, now: 0))
+      XCTAssertEqual(cpu.select(now: 0), 2)
+      let rounds: UInt64 = 2_000
+      var parked = 0
+      let start = DispatchTime.now().uptimeNanoseconds
+      for transaction in 1...rounds {
+        let round = callAndReplyWaiting(
+          fixture, &cpu, &waiters, &active, transaction: transaction)
+        if round.submitted == .direct && round.parked { parked += 1 }
+      }
+      let span = DispatchTime.now().uptimeNanoseconds - start
+      XCTAssertEqual(parked, Int(rounds))
+      return Double(span) / Double(rounds)
+    }
+    var small = Double.infinity
+    var large = Double.infinity
+    for _ in 0..<5 {
+      small = min(small, measure(capacity: 16))
+      large = min(large, measure(capacity: 16_384))
+    }
+    print("call + reply-and-wait + adopt: \(small) ns at 16 slots, \(large) ns at 16384")
+    XCTAssertLessThan(large, small * 4)
+  }
+
+  /// A scheduler that does not park a replying server answers as a plain
+  /// reply does: the server is schedulable, nothing is published for it and
+  /// the next call does not find a receiver until the server waits itself.
+  func testReplyThatWaitsOnASchedulerWithoutTheOperationOnlyReplies() {
+    let fixture = WaiterFixture()
+    var cpu = cpuWithServerAndClient()
+    cpu.parksOnReply = false
+    let waiterStorage = waiterSlots(1)
+    defer { destroyWaiterSlots(waiterStorage) }
+    var waiters = ServiceWaiters<DirectSwitchHarness>(slots: waiterStorage)!
+    let activeStorage = activeServiceSlots(1)
+    defer { destroyActiveServiceSlots(activeStorage) }
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: activeStorage)!
+    XCTAssertTrue(
+      waiters.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.serverArea,
+        cpu: &cpu, now: 0))
+    XCTAssertTrue(cpu.wake(2, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 2)
+    let round = callAndReplyWaiting(fixture, &cpu, &waiters, &active, transaction: 31)
+    XCTAssertEqual(round.submitted, .direct)
+    XCTAssertFalse(round.parked)
+    XCTAssertEqual(waiters.count, 0)
+    XCTAssertFalse(waiters.waiting(for: fixture.service))
+    // The server, which outranks the caller, runs and waits by itself.
+    XCTAssertEqual(cpu.select(now: 3), 1)
+    XCTAssertTrue(
+      waiters.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.serverArea,
+        cpu: &cpu, now: 3))
+    XCTAssertEqual(cpu.select(now: 3), 2)
+    XCTAssertEqual(
+      callAndReplyWaiting(fixture, &cpu, &waiters, &active, transaction: 32).submitted, .direct)
+  }
+
+  /// A server may be left waiting only where `receive` would park it: not
+  /// with a request already queued for its end, and not without a slot to
+  /// record it in.
+  func testAServerIsNotLeftWaitingBehindAQueuedRequestOrWithoutASlot() {
+    let fixture = WaiterFixture()
+    let none = waiterSlots(1)
+    defer { destroyWaiterSlots(none) }
+    var waiters = ServiceWaiters<DirectSwitchHarness>(slots: none)!
+    XCTAssertTrue(waiters.canAdopt(service: fixture.service, pair: fixture.pair))
+    var cpu = cpuWithServerAndClient()
+    XCTAssertTrue(
+      waiters.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.serverArea,
+        cpu: &cpu, now: 0))
+    // The only slot is taken.
+    XCTAssertFalse(waiters.canAdopt(service: fixture.service, pair: fixture.pair))
+    XCTAssertTrue(waiters.withdraw(thread: 1, cpu: &cpu, now: 1))
+    XCTAssertTrue(waiters.canAdopt(service: fixture.service, pair: fixture.pair))
+    let message = wireRequestMessage(77)
+    XCTAssertEqual(
+      fixture.pair.send(
+        from: .a, message.bytes, names: message.names, table: &fixture.sender,
+        invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in }), .ok)
+    XCTAssertFalse(waiters.canAdopt(service: fixture.service, pair: fixture.pair))
+  }
 }
 
 /// §16.4 on a multiprocessor: a receiver parked on one CPU must be reachable

@@ -252,6 +252,26 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in },
     notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
   ) -> Bool {
+    var parked: CPU.Receiver? = nil
+    return reply(
+      transaction: transaction, channel: &channel, now: now, cpu: &cpu, message: message,
+      sender: &sender, peer: peer, wait: false, parked: &parked, invalidate: invalidate,
+      retire: retire, notify: notify)
+  }
+
+  /// `reply`; with `wait` the server asks to be left waiting for its next
+  /// request (IP-082). `parked` is then the receiver the scheduler parked
+  /// it as, for the caller to publish under the service lock it holds, nil
+  /// when the scheduler left the server schedulable.
+  public mutating func reply(
+    transaction: UInt64, channel: inout ChannelPair, now: UInt64, cpu: inout CPU,
+    message: ServiceMessage, sender: inout HandleTable,
+    peer: UnsafeMutablePointer<HandleTable>?, wait: Bool, parked: inout CPU.Receiver?,
+    invalidate: (UInt64) -> Void,
+    retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in },
+    notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
+  ) -> Bool {
+    parked = nil
     guard let open = channel.serviceOpen(openService), open else { return false }
     // Deadline and peer death have their own exactly-once owners. If either
     // has already become observable, this reply is merely late: leave the
@@ -265,25 +285,54 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
       && free >= message.names.count
     var next = call
     guard serviceReplyTransactionValid(message.bytes, transaction: transaction),
-      sender.owns(serverTable), next.reply(transaction, cpu.running, now),
-      cpu.reply(
+      sender.owns(serverTable), next.reply(transaction, cpu.running, now)
+    else { return false }
+    if wait {
+      let ended = cpu.replyAndWait(
         loan, now: now,
         deliver: {
-          if inline {
-            return message.deliver(
-              to: replyArea, sender: &sender, peer: peer, invalidate: invalidate)
-          }
-          guard areaMatches,
-            channel.canSend(
-              from: serverEnd, byteCount: message.bytes.count, handleCount: message.names.count)
-          else { return false }
-          return channel.send(
-            from: serverEnd, message.bytes, names: message.names, table: &sender,
-            invalidate: invalidate, retire: retire, notify: notify) == .ok
+          publish(
+            message, inline: inline, areaMatches: areaMatches, channel: &channel,
+            sender: &sender, peer: peer, invalidate: invalidate, retire: retire, notify: notify)
         })
-    else { return false }
+      switch ended {
+      case .failed: return false
+      case .replied: break
+      case .parked(let receiver): parked = receiver
+      }
+    } else {
+      guard
+        cpu.reply(
+          loan, now: now,
+          deliver: {
+            publish(
+              message, inline: inline, areaMatches: areaMatches, channel: &channel,
+              sender: &sender, peer: peer, invalidate: invalidate, retire: retire, notify: notify)
+          })
+      else { return false }
+    }
     call = next
     return true
+  }
+
+  /// Put the reply where its caller takes it: its message area, or its end
+  /// of the channel.
+  private func publish(
+    _ message: ServiceMessage, inline: Bool, areaMatches: Bool, channel: inout ChannelPair,
+    sender: inout HandleTable, peer: UnsafeMutablePointer<HandleTable>?,
+    invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
+    notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> Bool {
+    if inline {
+      return message.deliver(to: replyArea, sender: &sender, peer: peer, invalidate: invalidate)
+    }
+    guard areaMatches,
+      channel.canSend(
+        from: serverEnd, byteCount: message.bytes.count, handleCount: message.names.count)
+    else { return false }
+    return channel.send(
+      from: serverEnd, message.bytes, names: message.names, table: &sender,
+      invalidate: invalidate, retire: retire, notify: notify) == .ok
   }
 
   public mutating func expire(_ now: UInt64, cpu: inout CPU) -> Bool {

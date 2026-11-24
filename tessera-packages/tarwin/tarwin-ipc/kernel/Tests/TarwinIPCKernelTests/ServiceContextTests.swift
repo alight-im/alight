@@ -105,6 +105,33 @@ struct ServiceThread {
     ).status
   }
 
+  /// Service.reply in its waiting form: the reply, then the next request in
+  /// the same buffers. `status` is the call's; a reply that went out with no
+  /// request after it has `transaction` 0 and the wait's error in `waited`.
+  mutating func replyAndReceive(
+    _ channel: UInt64, transaction: UInt64, _ response: [UInt8], handles names: [UInt64] = [],
+    capacity: UInt64 = 1024, handleCapacity: UInt64 = 8
+  ) -> (request: Message, waited: UInt64) {
+    put(response, names)
+    let result = replies.call(
+      TarwinCall.serviceReply,
+      [
+        channel, transaction, address,
+        ServiceReplyWait.byteWord(count: UInt64(response.count), capacity: capacity),
+        address + 1024,
+        ServiceReplyWait.handleWord(count: UInt64(names.count), capacity: handleCapacity),
+      ])
+    guard result.status == 0 else { return (Message(status: result.status), 0) }
+    guard result.first != 0 else { return (Message(status: 0), result.second & 0xffff_ffff) }
+    let bytes = (0..<Int(result.second >> 32)).map {
+      memory.load(fromByteOffset: $0, as: UInt8.self)
+    }
+    let handles = (0..<Int(result.second & 0xffff_ffff)).map {
+      memory.load(fromByteOffset: 1024 + $0 * 8, as: UInt64.self)
+    }
+    return (Message(status: 0, transaction: result.first, bytes: bytes, names: handles), 0)
+  }
+
   mutating func close(_ name: UInt64) -> UInt64 {
     handles.call(TarwinCall.handleClose, [name]).status
   }
@@ -665,6 +692,147 @@ final class ServiceContextTests: XCTestCase {
     }
     XCTAssertEqual(calling.result(), ServiceThread.Message(status: status(25)))
     XCTAssertEqual(rig.services.pointee.queuedCount, 0)
+  }
+
+  func testAReplyThatWaitsAnswersOneCallAndReturnsTheNextInOneSystemCall() {
+    let world = ServiceWorld()
+    let rig = world.rig
+    let channel = world.channel()
+    let rounds = 6
+    let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      () -> ([ServiceThread.Message], Int, UInt64) in
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      var seen = [thread.receive(channel.b)]
+      var donated = rig.cpus[0].charging == 2 ? 1 : 0
+      while seen.count < rounds, let last = seen.last, last.status == 0 {
+        let next = thread.replyAndReceive(
+          channel.b, transaction: last.transaction,
+          serviceWire(last.transaction, response: true, fill: UInt8(last.transaction)))
+        guard next.waited == 0 else { break }
+        if rig.cpus[0].charging == 2 { donated += 1 }
+        seen.append(next.request)
+      }
+      let last = seen.last!
+      return (
+        seen, donated,
+        thread.reply(
+          channel.b, transaction: last.transaction,
+          serviceWire(last.transaction, response: true, fill: UInt8(last.transaction)))
+      )
+    }
+    let calling = rig.thread(client, on: 0, qos: SchedClass.background) {
+      () -> [ServiceThread.Message] in
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      return (1...rounds).map {
+        thread.call(channel.a, serviceWire(UInt64($0), response: false, fill: UInt8($0 + 40)))
+      }
+    }
+    guard let served = serving.result(), let called = calling.result() else { return }
+    XCTAssertEqual(
+      served.0,
+      (1...rounds).map {
+        ServiceThread.Message(
+          status: 0, transaction: UInt64($0),
+          bytes: serviceWire(UInt64($0), response: false, fill: UInt8($0 + 40)), names: [])
+      })
+    // Every request reached the server by a direct switch on the caller's
+    // scheduling context; none went through the channel's queue.
+    XCTAssertEqual(served.1, rounds)
+    XCTAssertEqual(served.2, 0)
+    XCTAssertEqual(
+      called,
+      (1...rounds).map {
+        ServiceThread.Message(
+          status: 0, bytes: serviceWire(UInt64($0), response: true, fill: UInt8($0)), names: [])
+      })
+    XCTAssertEqual(rig.services.pointee.queuedCount, 0)
+  }
+
+  func testAReplyThatWaitsCarriesHandlesBothWays() {
+    let world = ServiceWorld()
+    let rig = world.rig
+    let channel = world.channel()
+    let gift = world.channel(world.client, world.client).b
+    let koid = world.koid(of: gift, in: world.client)
+    let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      () -> (Int, Int, UInt64?, UInt64) in
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      let first = thread.receive(channel.b)
+      // The first request's handle goes back with its reply, and the second
+      // request brings it again, into the buffers the reply left from.
+      let second = thread.replyAndReceive(
+        channel.b, transaction: first.transaction, serviceWire(1, response: true),
+        handles: first.names)
+      let seen = second.request.names.first.flatMap { world.koid(of: $0, in: world.server) }
+      return (
+        first.names.count, second.request.names.count, seen,
+        thread.reply(
+          channel.b, transaction: second.request.transaction, serviceWire(2, response: true),
+          handles: second.request.names)
+      )
+    }
+    let calling = rig.thread(client, on: 0, qos: SchedClass.background) {
+      () -> (ServiceThread.Message, ServiceThread.Message) in
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      let first = thread.call(channel.a, serviceWire(1, response: false), handles: [gift])
+      let second = thread.call(channel.a, serviceWire(2, response: false), handles: first.names)
+      return (first, second)
+    }
+    guard let served = serving.result(), let called = calling.result() else { return }
+    XCTAssertEqual(served.0, 1)
+    XCTAssertEqual(served.1, 1)
+    XCTAssertEqual(served.2, koid)
+    XCTAssertEqual(served.3, 0)
+    XCTAssertEqual(called.0.names.count, 1)
+    XCTAssertEqual(called.1.names.count, 1)
+    XCTAssertEqual(called.1.names.first.flatMap { world.koid(of: $0, in: world.client) }, koid)
+  }
+
+  func testAReplyThatWaitsReportsAnAcceptedReplyWhoseWaitEndedWithoutARequest() {
+    let world = ServiceWorld()
+    let rig = world.rig
+    let channel = world.channel()
+    let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      () -> (ServiceThread.Message, UInt64) in
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      let got = thread.receive(channel.b)
+      return thread.replyAndReceive(
+        channel.b, transaction: got.transaction, serviceWire(got.transaction, response: true))
+    }
+    let calling = rig.thread(client, on: 0, qos: SchedClass.background) {
+      () -> (ServiceThread.Message, UInt64) in
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      let reply = thread.call(channel.a, serviceWire(5, response: false))
+      return (reply, thread.close(channel.a))
+    }
+    guard let served = serving.result(), let called = calling.result() else { return }
+    // The caller had its reply before its end closed; the server's call
+    // succeeds, with no request and the reason its wait ended.
+    XCTAssertEqual(called.0, ServiceThread.Message(status: 0, bytes: serviceWire(5, response: true), names: []))
+    XCTAssertEqual(called.1, 0)
+    XCTAssertEqual(served.0, ServiceThread.Message(status: 0))
+    XCTAssertEqual(served.1, 27)
+  }
+
+  func testAReplyThatWaitsAndIsRefusedWaitsForNothing() {
+    let world = ServiceWorld()
+    let rig = world.rig
+    let channel = world.channel()
+    let running = rig.thread(server, on: 0, qos: SchedClass.normal) { () -> [UInt64] in
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      return [
+        // A name that is no channel, and a reply to a call nobody made:
+        // each returns at once instead of parking the thread.
+        thread.replyAndReceive(0x7777, transaction: 1, serviceWire(1, response: true))
+          .request.status,
+        thread.replyAndReceive(channel.b, transaction: 99, serviceWire(99, response: true))
+          .request.status,
+      ]
+    }
+    guard let results = running.result() else { return }
+    XCTAssertEqual(results[0], status(2))
+    XCTAssertNotEqual(results[1], 0)
+    XCTAssertEqual(rig.parked(channel.endB, on: 0), 0)
   }
 
   func testTheCallsRefuseANameThatIsNotAChannelTheyMayUse() {

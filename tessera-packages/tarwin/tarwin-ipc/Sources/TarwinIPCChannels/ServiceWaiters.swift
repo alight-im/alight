@@ -166,6 +166,31 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     count -= 1
   }
 
+  /// Whether a server replying on `service` may be left waiting for its
+  /// next request (IP-082): the table has a slot for it and its end is
+  /// open with nothing queued, as `receive` requires. Checked before the
+  /// reply, under the locks the reply and `adopt` run under.
+  public func canAdopt(service: ServiceEnd, pair: borrowing ChannelPair) -> Bool {
+    freeHead >= 0 && pair.canWaitForRequest(service: service)
+  }
+
+  /// Publish `wait`, the receiver a replying server was parked as
+  /// (`DirectSwitchCPU.replyAndWait`), as `receive` publishes the one it
+  /// parks. `canAdopt` held before the reply and the locks were not
+  /// released since.
+  public mutating func adopt(_ wait: CPU.Receiver, service: ServiceEnd, into area: ServiceArea) {
+    let free = freeHead
+    guard free >= 0, wait.service == service.service else {
+      preconditionFailure("a parked receiver has no waiter slot")
+    }
+    freeHead = slots[free].nextFree
+    slots[free].nextFree = -1
+    slots[free].service = service.service
+    slots[free].waiting = WaitingService(wait: wait, area: area)
+    link(free, service: service.service, thread: wait.thread)
+    count += 1
+  }
+
   /// Park the running server and publish its per-thread area atomically from
   /// the service owner's point of view. Capacity is checked first so a full
   /// registry never parks a thread it cannot later find or wake.

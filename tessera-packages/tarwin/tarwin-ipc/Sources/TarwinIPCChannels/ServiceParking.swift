@@ -240,6 +240,25 @@ extension ServiceWaiters where CPU: ~Copyable {
     return true
   }
 
+  /// `canAdopt` with the directory's room for one more receiver.
+  public func canAdopt(
+    service: ServiceEnd, pair: borrowing ChannelPair, parking: borrowing ServiceParking,
+    on cpuIndex: UInt32
+  ) -> Bool {
+    parking.canPark(service: service.service, cpu: cpuIndex) && canAdopt(service: service, pair: pair)
+  }
+
+  /// `adopt`, recording the receiver in the directory.
+  public mutating func adopt(
+    _ wait: CPU.Receiver, service: ServiceEnd, into area: ServiceArea,
+    parking: inout ServiceParking, on cpuIndex: UInt32
+  ) {
+    adopt(wait, service: service, into: area)
+    guard parking.park(service: service.service, cpu: cpuIndex) else {
+      preconditionFailure("service parking directory changed under the service lock")
+    }
+  }
+
   /// Fast path against a receiver parked on this CPU.
   public mutating func directCall(
     service: ServiceEnd, pair: borrowing ChannelPair, from end: ChannelEnd,
