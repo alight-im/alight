@@ -171,6 +171,7 @@ func kernelStage(_ arguments: [String]) -> Never {
   case .established: print("stage established")
   case .memory: print("stage memory")
   case .scheduled: print("stage scheduled")
+  case .preempted: print("stage preempted")
   case .other(let number): print("stage " + String(KernelStage.mark | UInt64(number), radix: 16))
   }
   exit(0)
