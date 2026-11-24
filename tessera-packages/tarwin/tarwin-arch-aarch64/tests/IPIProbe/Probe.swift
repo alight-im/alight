@@ -20,6 +20,12 @@
 //    broadcast stop IPI is delivered through the mask, CPU 1 turns itself
 //    off, and the boot CPU does not receive its own broadcast.
 //
+// Each CPU's block at TPIDR_EL1 is an `ArmPerCPUSection` block (Tarwin
+// section 8.4): the entry assembly's control words, then two variables the
+// probe declares through the section. Every interrupt checks, through the
+// running CPU's base, that it is in its own CPU's block and counts itself
+// there; at the end each CPU's count is what that CPU took and no more.
+//
 // A nonzero result of `probe_main`, or the argument of `probe_fail`, is a
 // failure number, printed by Boot.S as two letters ('a' is 0): the high and
 // low four bits of the number. Numbers from 0x80 are CPU 1's.
@@ -146,21 +152,46 @@ func policy(_ space: ArmGICPrioritySpace) -> ArmGICPseudoNMIPolicy? {
 func thisCPU() -> UInt64 { armProcessorAffinity() & 0xff }
 func affinity(_ cpu: UInt64) -> ArmGICAffinity { ArmGICAffinity(mpidr: cpu) }
 
+/// The probe's per-CPU section: the same value on both CPUs, since the
+/// declarations are made in the same order.
+struct ProbePerCPU {
+  var section: ArmPerCPUSection
+  /// The CPU number plus one, written by the CPU when it installs its block.
+  let owner: PerCPUVariableOffset<UInt64>
+  /// Interrupts this CPU's dispatcher took.
+  let interruptsTaken: PerCPUVariableOffset<UInt64>
+}
+func probePerCPU() -> ProbePerCPU {
+  guard var section = ArmPerCPUSection(), let owner = section.declare(UInt64.self),
+    let interruptsTaken = section.declare(UInt64.self),
+    // Boot.S reserves 128 bytes for each CPU's block.
+    let stride = section.blockStride, stride <= 128
+  else { fail(0x04) }
+  return ProbePerCPU(section: section, owner: owner, interruptsTaken: interruptsTaken)
+}
+
 /// What every CPU does for itself: its control block, vectors, redistributor
 /// and CPU interface, then the kernel IPIs. Returns the policy, or nil with
 /// the step that failed in `step`.
 func bringUpThisCPU(_ cpu: UInt64, threadStackTop: UInt64, step: inout UInt64)
   -> ArmGICPseudoNMIPolicy?
 {
-  let perCPU = perCPUBlocksAddress() + cpu * 64
-  store(
-    perCPU, ArmPerCPUExceptionLayout.exceptionStackTop,
-    exceptionStacksAddress() + (cpu + 1) * stackBytes)
+  // Invariant: Boot.S reserves and zeroes room for two blocks at
+  // `probe_percpu`; each CPU initializes and installs only its own, before
+  // its vectors exist, and with interrupts masked reads its own instance.
+  let perCPU = probePerCPU()
   step = 1
-  guard armInstallPerCPUBase(perCPU),
-    unsafe armPublishThreadStackTop(threadStackTop),
+  guard let block = perCPU.section.blockBase(forCPU: Int(cpu), firstBlock: perCPUBlocksAddress()),
+    unsafe perCPU.section.initializeBlock(
+      base: block,
+      control: ArmPerCPUControl(
+        exceptionStackTop: exceptionStacksAddress() + (cpu + 1) * stackBytes,
+        speculation: .none, threadStackTop: threadStackTop)),
+    armInstallPerCPUBase(block),
+    let owner = unsafe armPerCPUVariable(perCPU.owner, in: perCPU.section),
     unsafe installArmExceptionVectors(table: vectorsAddress())
   else { return nil }
+  unsafe owner.pointee = cpu + 1
   step = 2
   guard let redistributor = ArmGICRedistributorMMIO(
     rdBase: redistributorBase + cpu * redistributorStride)
@@ -190,6 +221,14 @@ func dispatch(_ frame: UInt64, _ slot: UInt64) {
   let top = exceptionStacksAddress() + (cpu + 1) * stackBytes
   let sp = stackPointer()
   guard sp < top, sp >= top - stackBytes else { fail(0x20) }
+  // Invariant: this runs with IRQs masked on the CPU whose block
+  // `bringUpThisCPU` installed, so both pointers are this CPU's instances.
+  let perCPU = probePerCPU()
+  guard let owner = unsafe armPerCPUVariable(perCPU.owner, in: perCPU.section),
+    let taken = unsafe armPerCPUVariable(perCPU.interruptsTaken, in: perCPU.section),
+    unsafe owner.pointee == cpu + 1
+  else { fail(0x27) }
+  unsafe taken.pointee &+= 1
   guard ArmExceptionVectorSlot(rawValue: UInt8(truncatingIfNeeded: slot)) == .currentSPxIRQ,
     let interrupt = ArmGICGroup1InterruptIO.acknowledge(),
     let ipi = ArmKernelIPI(acknowledged: interrupt)
@@ -370,5 +409,28 @@ func main() -> UInt64 {
   guard read(.stopsOnBoot) == 0, read(.reschedulesOnBoot) == 1,
     read(.reschedulesOnSecondary) == 2, read(.holding) == 1
   else { return 0x7e }
+
+  // 6. Each CPU counted its interrupts in its own block: the boot CPU the
+  // one reschedule, CPU 1 its two reschedules, the two remote-call
+  // interrupts and the stop. CPU 1 is off, so its block is read at rest.
+  // Invariant: both blocks were initialized by their CPUs above; CPU 1 no
+  // longer runs and this CPU masks interrupts around the reads.
+  let perCPU = probePerCPU()
+  let first = perCPUBlocksAddress()
+  let token = armMaskArchitectedExceptions()
+  defer { armRestoreArchitectedExceptionMask(token) }
+  guard let ownTaken = unsafe armPerCPUVariable(perCPU.interruptsTaken, in: perCPU.section),
+    let bootTaken = unsafe perCPU.section.slot(perCPU.interruptsTaken, forCPU: 0, firstBlock: first),
+    let secondaryTaken = unsafe perCPU.section.slot(
+      perCPU.interruptsTaken, forCPU: 1, firstBlock: first),
+    let bootOwner = unsafe perCPU.section.slot(perCPU.owner, forCPU: 0, firstBlock: first),
+    let secondaryOwner = unsafe perCPU.section.slot(perCPU.owner, forCPU: 1, firstBlock: first),
+    unsafe ownTaken == bootTaken, unsafe bootTaken != secondaryTaken
+  else { return 0x05 }
+  guard unsafe bootOwner.pointee == 1, unsafe secondaryOwner.pointee == 2 else { return 0x06 }
+  guard unsafe bootTaken.pointee == read(.reschedulesOnBoot) + read(.stopsOnBoot),
+    unsafe bootTaken.pointee == 1
+  else { return 0x07 }
+  guard unsafe secondaryTaken.pointee == read(.reschedulesOnSecondary) + 2 + 1 else { return 0x08 }
   return 0
 }

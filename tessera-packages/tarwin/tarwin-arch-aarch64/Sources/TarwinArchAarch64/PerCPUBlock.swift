@@ -1,0 +1,157 @@
+import KCore
+
+/// The exception-entry control words as one per-CPU variable (Tarwin §8.4).
+///
+/// The entry assembly reads and writes these seven words at fixed offsets
+/// from TPIDR_EL1 (`TARWIN_PERCPU_*` in `TarwinArchAarch64Layout.h`, mirrored
+/// by `ArmPerCPUExceptionLayout`); the stored properties are in that order,
+/// so the type's layout is the assembly's. `ArmPerCPUSection` declares it
+/// through kcore's per-CPU storage type as the first variable of every
+/// CPU's block.
+public struct ArmPerCPUControl {
+  /// Top of this CPU's exception stack.
+  public var exceptionStackTop: UInt64
+  /// Exception frames active on this CPU; owned by the entry assembly.
+  public var exceptionNesting: UInt64
+  /// `ArmPerCPUExceptionLayout.userGCSActive` once user GCS execution is on.
+  public var userGCS: UInt64
+  /// The value `armMTEExceptionControl` computed, zero until MTE is admitted.
+  public var memoryTagging: UInt64
+  /// This CPU's `ArmEntrySpeculationControl` word.
+  public var speculation: UInt64
+  /// Nonzero while the running thread has work for its own kernel stack.
+  public var threadWork: UInt64
+  /// Kernel stack top of the thread this CPU runs.
+  public var threadStackTop: UInt64
+
+  @_semantics("tarwin.context.any")
+  public init(
+    exceptionStackTop: UInt64, speculation: ArmEntrySpeculationControl,
+    threadStackTop: UInt64 = 0
+  ) {
+    self.exceptionStackTop = exceptionStackTop
+    exceptionNesting = 0
+    userGCS = 0
+    memoryTagging = 0
+    self.speculation = speculation.rawValue
+    threadWork = 0
+    self.threadStackTop = threadStackTop
+  }
+}
+
+/// The aarch64 kernel's per-CPU block (Tarwin §8.4): a kcore per-CPU section
+/// whose first variable is the entry assembly's control words, replicated
+/// once per CPU and addressed through TPIDR_EL1.
+///
+/// The composition makes one value, declares every other package's per-CPU
+/// variables through `declare` before any block exists, allocates
+/// `blockStride` bytes of pinned private kernel memory per CPU, and has each
+/// CPU call `initializeBlock` and then `armInstallPerCPUBase` on its own
+/// block before it installs vectors. A variable is then reached on the
+/// running CPU with `armPerCPUVariable` and on a named CPU with
+/// `slot(_:forCPU:firstBlock:)`.
+public struct ArmPerCPUSection: Sendable {
+  /// The entry assembly loads TPIDR_EL1-relative words with the block base
+  /// in a register that also seeds stack pointers: sixteen-byte alignment.
+  public static let blockAlignment = 16
+
+  public private(set) var layout: PerCPUSectionLayout
+  /// The control words, at byte zero of every block.
+  public let control: PerCPUVariableOffset<ArmPerCPUControl>
+
+  /// Nil only if the control type no longer has the entry assembly's layout.
+  @_semantics("tarwin.context.any")
+  public init?() {
+    var layout = PerCPUSectionLayout()
+    guard let control = layout.place(ArmPerCPUControl.self),
+      control.byteOffset == 0,
+      control.byteStride == ArmPerCPUExceptionLayout.minimumSize,
+      layout.requireBlockAlignment(Self.blockAlignment)
+    else { return nil }
+    self.layout = layout
+    self.control = control
+  }
+
+  /// Declare one more per-CPU variable. Its storage is `Element`'s stride in
+  /// every CPU's block, after everything declared so far; a variable never
+  /// moves once declared.
+  @_semantics("tarwin.context.any")
+  public mutating func declare<Element>(
+    _ type: Element.Type = Element.self
+  ) -> PerCPUVariableOffset<Element>? {
+    layout.place(type)
+  }
+
+  /// Bytes one CPU's block occupies, and the distance between blocks laid
+  /// out contiguously.
+  @_semantics("tarwin.context.any")
+  public var blockStride: Int? { layout.blockStride }
+
+  /// The block of CPU `cpu` in a contiguous array of blocks.
+  @_semantics("tarwin.context.any")
+  public func blockBase(forCPU cpu: Int, firstBlock: UInt64) -> UInt64? {
+    layout.blockBase(forCPU: cpu, firstBlock: firstBlock)
+  }
+
+  /// A named CPU's instance of a variable, for code that reaches across
+  /// CPUs (bring-up, accounting, a remote-call sender).
+  // Invariant: The address is the block base the layout computed for `cpu`
+  // plus an offset the layout was checked to contain; forming the pointer
+  // dereferences nothing. The caller of this `@unsafe` function vouches that
+  // `firstBlock` is the base of blocks for at least `cpu + 1` CPUs and owns
+  // the exclusion against that CPU's own accesses.
+  @_semantics("tarwin.context.any")
+  @unsafe public func slot<Element>(
+    _ variable: PerCPUVariableOffset<Element>, forCPU cpu: Int, firstBlock: UInt64
+  ) -> UnsafeMutablePointer<Element>? {
+    guard let base = blockBase(forCPU: cpu, firstBlock: firstBlock) else { return nil }
+    return unsafe variable.slot(inBlockBase: base, section: layout)
+  }
+
+  /// Write a CPU's control words into its block before the block is
+  /// published in TPIDR_EL1. Every byte of the block after the control
+  /// words is zeroed, so each declared variable starts as all-zero bytes;
+  /// a variable whose zero pattern is not a valid value is initialized by
+  /// its owner through `slot` before the CPU installs the block.
+  // Invariant: The caller of this `@unsafe` function vouches that `base` is
+  // `blockStride` bytes of pinned private kernel memory used by nothing
+  // else yet. `validBlockBase` checks its alignment, the control words are
+  // the layout's first `minimumSize` bytes, and the zeroed words run from
+  // there to `blockStride`, a multiple of sixteen, so every store is inside
+  // the block and aligned.
+  @_semantics("tarwin.context.any")
+  @unsafe public func initializeBlock(base: UInt64, control value: ArmPerCPUControl) -> Bool {
+    guard let stride = blockStride, layout.validBlockBase(base),
+      base <= UInt64.max - UInt64(stride),
+      value.exceptionStackTop != 0, value.exceptionStackTop & 15 == 0,
+      value.threadStackTop & 15 == 0,
+      let slot = unsafe control.slot(inBlockBase: base, section: layout),
+      let words = unsafe UnsafeMutablePointer<UInt64>(bitPattern: UInt(base))
+    else { return false }
+    unsafe slot.pointee = value
+    var index = ArmPerCPUExceptionLayout.minimumSize / 8
+    while index < stride / 8 {
+      unsafe words[index] = 0
+      index += 1
+    }
+    return true
+  }
+}
+
+#if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+/// The running CPU's instance of a per-CPU variable declared in `section`
+/// (Tarwin §8.4: the per-CPU base is TPIDR_EL1).
+// Invariant: TPIDR_EL1 holds the base `armInstallPerCPUBase` accepted, a
+// block `initializeBlock` wrote for `section`, and the variable's offset is
+// checked against that section's layout, so the pointer is inside this
+// CPU's block and aligned; nil before a base is installed. The caller of
+// this `@unsafe` function vouches that the thread cannot move to another
+// CPU while it uses the pointer (it runs in an exception, with interrupts
+// masked or with migration disabled).
+@_semantics("tarwin.context.any")
+@unsafe public func armPerCPUVariable<Element>(
+  _ variable: PerCPUVariableOffset<Element>, in section: borrowing ArmPerCPUSection
+) -> UnsafeMutablePointer<Element>? {
+  unsafe variable.slot(inBlockBase: armPerCPUBase(), section: section.layout)
+}
+#endif
