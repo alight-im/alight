@@ -195,19 +195,111 @@
     return x64InstallIDT(pointer: UnsafeRawBufferPointer(start: idtPointerBytes, count: 16))
   }
 
-  // The architecture package has no wait primitive, so a stopped processor
-  // spins with interrupts masked. Each turn calls into the architecture
-  // package: an empty loop would let the optimizer discard the record
-  // stores that precede it as unobservable.
+  // A stopped processor: interrupts masked, halted.
   @inline(never)
   func archHalt() -> Never {
-    while true { _ = x64ReadControl0() }
+    _ = x64MaskInterrupts()
+    while true { x64WaitForInterrupt() }
   }
 
-  @inline(never)
-  func archIdle() -> Never {
-    while true { _ = x64ReadControl0() }
+  /// Device registers: present, writable, never executable, uncached
+  /// (PCD and PWT select the uncacheable entry of the reset PAT).
+  func archDeviceLeaf(_ physical: UInt64) -> UInt64 {
+    guard physical & 4095 == 0, physical >> 52 == 0 else { return 0 }
+    return physical | 1 | 1 << 1 | 1 << 3 | 1 << 4 | 1 << 63
   }
+
+  // MARK: Scheduler stage (Scheduler.swift)
+
+  func archContextBytes() -> UInt64? { UInt64(X64MachineContextLayout.size) }
+  let archContextAlignment = UInt64(X64MachineContextLayout.alignment)
+
+  /// Supervisor shadow stacks are not enabled by this composition, so the
+  /// context carries no restore token; the thread's shadow-stack storage
+  /// is mapped and unused.
+  func archInitializeContext(
+    _ context: UInt64, stackTop: UInt64, entry: UInt64, argument: UInt64, shadowBase: UInt64,
+    shadowEnd: UInt64
+  ) -> Bool {
+    unsafe initializeX64MachineContext(
+      storage: context, stackTop: stackTop, entry: entry, argument: argument, shadowToken: 0)
+  }
+
+  /// The task state segment follows the control block in the boot
+  /// processor's block (archInstallTraps).
+  func archPublishThreadStackTop(_ stackTop: UInt64) -> Bool {
+    guard let tss = UnsafeMutableRawPointer(bitPattern: UInt(x64PerCPUBase() + 1024)) else {
+      return false
+    }
+    return unsafe x64PublishThreadStack(top: stackTop, supervisorShadowToken: 0, tss: tss)
+  }
+
+  /// The local timer's vector and the spurious vector: the first vector
+  /// above the exceptions, and the last.
+  private let timerVector: UInt8 = 32
+  private let spuriousVector: UInt8 = 255
+
+  /// What the processor states about itself, in the architecture package's
+  /// snapshot order: CPUID leaves 0, 80000000h, 1, 7, 80000001h, 80000007h,
+  /// Dh and 8000000Ah. The virtualization capability words stay zero:
+  /// nothing here launches a guest.
+  private func targetFeatures() -> X64TargetFeatures? {
+    var words = InlineArray<36, UInt64>(repeating: 0)
+    let leaves: InlineArray<8, UInt32> = [
+      0, 0x8000_0000, 1, 7, 0x8000_0001, 0x8000_0007, 0xd, 0x8000_000a,
+    ]
+    guard let basic = cpuid(0, 0), let extended = cpuid(0x8000_0000, 0) else { return nil }
+    for index in 0..<8 {
+      let leaf = leaves[index]
+      // A leaf above the highest the processor states reads as absent.
+      guard leaf <= (leaf < 0x8000_0000 ? basic[0] : extended[0]), let row = cpuid(leaf, 0)
+      else { continue }
+      for register in 0..<4 { words[index * 4 + register] = UInt64(row[register]) }
+    }
+    return withUnsafeBytes(of: &words) { bytes in
+      X64TargetFeatures(bytes.bindMemory(to: UInt64.self))
+    }
+  }
+
+  /// The local APIC in x2APIC mode with every local input masked except the
+  /// timer, which is in TSC-deadline mode and disarmed. There is no fallback
+  /// to another timer: a processor without an invariant counter, x2APIC or
+  /// the deadline timer is refused.
+  func archStartTimer(info: BootInfo, layout: KernelStartupLayout) -> Bool {
+    guard let features = targetFeatures(), features.hasX2APICAndTSC, features.invariantCounter,
+      features.deadlineTimer, x64EnableX2APIC(),
+      let masked = x64LVTEntry(vector: spuriousVector),
+      let timer = x64LVTimerEntry(vector: timerVector, mode: .tscDeadline, masked: false)
+    else { return false }
+    // The version register's bits 16 to 23 hold the last local-vector entry.
+    let last = x64MSR(X64X2APICMSR.version) >> 16 & 0xff
+    x64WriteMSR(X64X2APICMSR.lvtLINT0, masked)
+    x64WriteMSR(X64X2APICMSR.lvtLINT1, masked)
+    x64WriteMSR(X64X2APICMSR.lvtError, masked)
+    if last >= 4 { x64WriteMSR(X64X2APICMSR.lvtPerformance, masked) }
+    if last >= 5 { x64WriteMSR(X64X2APICMSR.lvtThermal, masked) }
+    x64WriteMSR(X64X2APICMSR.lvtTimer, timer)
+    x64WriteMSR(X64X2APICMSR.taskPriority, 0)
+    guard x64InstallSpuriousVector(spuriousVector) else { return false }
+    // The architecture package's own check of the state just programmed.
+    var registers = X64LocalDeadlineRegisters()
+    return applyX64Deadline(nil, features: features, vector: timerVector, registers: &registers)
+  }
+
+  /// Program the deadline in time-stamp counter units; nil, like the zero
+  /// the register reads once a deadline has fired, disarms the timer.
+  /// archStartTimer proved the processor and the local APIC state.
+  func archSetTimer(_ counter: UInt64?) -> Bool {
+    x64WriteMSR(X64X2APICMSR.tscDeadline, counter.map { max($0, 1) } ?? 0)
+    return true
+  }
+
+  func archMaskInterrupts() -> UInt64 { x64MaskInterrupts() }
+  func archRestoreInterrupts(_ token: UInt64) { x64RestoreInterrupts(token) }
+  func archUnmaskInterrupts() { x64UnmaskInterrupts() }
+  func archWaitForInterrupt() { x64WaitForInterrupt() }
+  func archRequestThreadWork() { unsafe x64RequestThreadWork() }
+  func archTakeThreadWork() -> Bool { unsafe x64TakeThreadWork() }
 
   @_cdecl("tarwin_kernel_bootstrap")
   public func kernelBootstrap(_ handoff: UInt64) {
@@ -216,16 +308,15 @@
   }
 
   /// Thread work the exception exit runs on the interrupted thread's stack.
-  /// Nothing in this composition requests any; a request found pending is
-  /// taken so the exit does not come back for it.
   @_cdecl("tarwin_x64_thread_work")
   public func threadWork(_ frameBase: UInt64, _ vector: UInt64) {
-    _ = unsafe x64TakeThreadWork()
+    runThreadWork()
   }
 
-  /// Every trap this composition can take is a kernel fault: no interrupt
-  /// source is enabled and no user thread exists. Classify it the way the
-  /// architecture package defines and resume only an expected copy fault.
+  /// The one interrupt this composition enables is the local timer's; no
+  /// user thread exists, so every other trap is a kernel fault. Classify it
+  /// the way the architecture package defines and resume only an expected
+  /// copy fault.
   @_cdecl("tarwin_x64_exception_dispatch")
   public func exceptionDispatch(_ frameBase: UInt64, _ vector: UInt64) {
     guard let frame = UnsafeMutableRawPointer(bitPattern: UInt(frameBase)) else { archHalt() }
@@ -244,6 +335,13 @@
     {
     case .copyFixup(let resume):
       frame.storeBytes(of: resume, toByteOffset: X64TrapLayout.rip, as: UInt64.self)
+    case .interrupt where vector == UInt64(timerVector):
+      timerInterrupt()
+      x64EndOfInterrupt()
+    case .interrupt where vector == UInt64(spuriousVector):
+      // A spurious interrupt sets no in-service bit and takes no end of
+      // interrupt.
+      break
     case .interrupt, .systemCall, .machineCheck, .enableExtendedVector, .userFault, .kernelPanic:
       // The vector and the error code are the syndrome.
       panicOnKernelFault(

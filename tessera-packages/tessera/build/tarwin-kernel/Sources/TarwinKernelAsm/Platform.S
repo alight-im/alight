@@ -78,7 +78,10 @@ tarwin_kernel_firmware_call:
  * stack (and which, earlier, is the stack that failed: restarting at its top
  * gives up frames nothing returns to). The frame pointer and the return
  * address are left as they were, so the panic record's backtrace is the
- * failed stack's. */
+ * failed stack's.
+ *
+ * The panic is entered by an indirect jump: to the stack-depth check that
+ * is the root of a new stack, not a callee of the frame that failed. */
     .globl __stack_chk_fail
     .balign 4
 __stack_chk_fail:
@@ -164,13 +167,17 @@ tarwin_kernel_port_write8:
  * stack (and which, earlier, is the stack that failed: restarting at its top
  * gives up frames nothing returns to). The frame pointer and the return
  * address are left as they were, so the panic record's backtrace is the
- * failed stack's. */
+ * failed stack's.
+ *
+ * The panic is entered by an indirect jump: to the stack-depth check that
+ * is the root of a new stack, not a callee of the frame that failed. */
     .globl __stack_chk_fail
 __stack_chk_fail:
     endbr64
     leaq __tarwin_boot_thread_stack_top(%rip), %rsp
     subq $8, %rsp
-    jmp tarwin_stack_check_failed
+    leaq tarwin_stack_check_failed(%rip), %rax
+    jmp *%rax
 
 #elif defined(__riscv)
     .text
@@ -248,13 +255,17 @@ tarwin_kernel_firmware_call:
  * stack (and which, earlier, is the stack that failed: restarting at its top
  * gives up frames nothing returns to). The frame pointer and the return
  * address are left as they were, so the panic record's backtrace is the
- * failed stack's. */
+ * failed stack's.
+ *
+ * The panic is entered by an indirect jump: to the stack-depth check that
+ * is the root of a new stack, not a callee of the frame that failed. */
     .globl __stack_chk_fail
     .balign 4
 __stack_chk_fail:
     .4byte 0x00000017 /* lpad 0 */
     lla sp, __tarwin_boot_thread_stack_top
-    tail tarwin_stack_check_failed
+    lla t2, tarwin_stack_check_failed
+    jr t2
 
 #else
 #error "unsupported architecture"

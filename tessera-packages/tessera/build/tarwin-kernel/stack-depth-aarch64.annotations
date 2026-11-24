@@ -4,14 +4,15 @@
 # (tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/stack-depth.annotations).
 #
 # tarwin_aarch64_thread_entry calls the entry its context was made with and
-# then the exit routine. The composition makes one context: the first
+# then the exit routine. The boot stages make one context: the first
 # thread's, whose entry is the address ImageBoundaries.swift keeps in
 # `virtualStage`, the C-convention closure that calls
 # bootstrapAtVirtualBase(). The symbol is that closure's; the check refuses
 # this file when the image has no such symbol, so a rename cannot pass
-# unnoticed. A composition that creates further kernel threads names their
-# entries on this line.
-calls tarwin_aarch64_thread_entry $e12TarwinKernel12virtualStage33_358204AA82C0606B9EDFF18B99088B1BLLyyXCvpfiyycfU_To tarwin_kernel_thread_exit
+# unnoticed.
+# Every thread the scheduler stage creates (Scheduler.swift) has the one
+# entry `threadEntry`, the second symbol.
+calls tarwin_aarch64_thread_entry $e12TarwinKernel12virtualStage33_358204AA82C0606B9EDFF18B99088B1BLLyyXCvpfiyycfU_To $e12TarwinKernel11threadEntry33_06B9B315AE0AA5C026486347BBDB6350LLyys6UInt64VXCvpfiyAEcfU_To tarwin_kernel_thread_exit
 
 # The kernel-region index is an AVL tree over the region table the memory
 # stage carves (kernelRegionSlots in MemoryStage.swift, 16). An insertion

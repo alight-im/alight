@@ -23,6 +23,9 @@ struct BootRecord {
   var memory: UInt64
   /// What the panic path needs of this boot (Panic.swift).
   var panic: PanicComposition
+  /// Address of the boot processor's scheduling state (`KernelScheduler`),
+  /// zero until the scheduler stage establishes it.
+  var scheduler: UInt64 = 0
 }
 
 enum BootStage: UInt8 {
@@ -35,6 +38,12 @@ enum BootStage: UInt8 {
   /// Page allocator and kernel regions established; the boot processor runs
   /// on its stack and control block in the randomized startup ranges.
   case memory = 4
+  /// The boot processor has its clock, timer and run queue; the startup
+  /// thread runs under the scheduler and the first thread is the idle one.
+  case scheduled = 5
+  /// Preemption-probe build only: two threads that never yield have each
+  /// been preempted by the timer repeatedly.
+  case preempted = 6
 }
 
 /// Offset in the record page of the word that publishes the stage reached
