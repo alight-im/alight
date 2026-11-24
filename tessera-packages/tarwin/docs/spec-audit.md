@@ -6721,6 +6721,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   test's, and nothing calls it from a `Power.setPolicy` request); the
   other conformers remain the conformance guest's two (`conformance/guest/Sources/GuestCases/Power.swift:18`,
   `PowerWake.swift:20`).
+- At 5173 (PW-086 to PW-088; `ClockedSuspendTests` run here, 10 tests
+  passed) the suspend path takes the kernel's timers and tells the clocks.
+  `SuspendPlatform.timersOwed()`
+  (`tarwin-power/Sources/TarwinPower/SuspendCycleSuite.swift`) is the
+  `SystemSleepTimers` fold a platform owes a sleep, and
+  `SystemSleep.admit(_:on:…)` and `runSuspendCycles` admit against it.
+  `HostedClockedSuspendPlatform`
+  (`tarwin-power/hosted-clocks/Sources/TarwinPowerHostedClocks/ClockedSuspendPlatform.swift`)
+  is `HostedSuspendPlatform` over `HostedTimekeeper`: Boot time and the
+  alarm's counter value come from the published clocks, and the boot
+  CPU's idle runs inside `HostedTimekeeper.sleep`, so `Monotonic` does
+  not advance over it and `Boot` does (§17.1). This closes "the suspend
+  path of `tarwin-power` ... tells no clock that the system slept" and
+  "builds no `SystemSleepTimers`" of the §17 entries for the hosted
+  platform. **Gaps that remain:** the tables in the tests are one
+  `OneShotTimers` queue and two words standing for a timer-object table,
+  not `KernelTimerSpace`; the hosted kernel
+  (`tessera/build/tarwin-hosted`) still constructs neither the
+  timekeeper nor this platform, and the native kernel has no sleep path.
 - Gap: no suspend or wake on a reference device. No board implements
   `SuspendPlatform`, so memory self-refresh, device power states, drain and
   wake by network pattern have not run on hardware; the emulated machines

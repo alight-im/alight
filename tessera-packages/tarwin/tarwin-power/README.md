@@ -243,6 +243,27 @@ lines), not part of the Embedded kernel build.
 a four-CPU machine, wakes by line and by a non-interrupt producer, a CPU that
 never parks, and measures a cycle's cost beyond its sleep on 2 and 8 CPUs.
 
+### The hosted suspend platform on the kernel's clocks
+
+The nested package `hosted-clocks` (product `TarwinPowerHostedClocks`) joins
+that platform to tarwin-time's `HostedTimekeeper` (PW-086 to PW-088). Give
+`HostedClockedSuspendPlatform(base:keeper:powerResource:timers:)` the platform
+above, the machine's timekeeper, the `Power` resource word the timekeeper was
+booted with and your `HostedSleepTimerTables`: `include` adds every timer queue
+and timer-object table to the sleep's `SystemSleepTimers`, and `systemSlept`
+hears how long the system slept before any other CPU runs. Admit with
+`SystemSleep.admit(_:on:locks:alarms:…)`, which asks the platform what its
+tables owe; `suspend(_:on:)` then converts the wake instant with the published
+clocks, stops `Monotonic` for the boot CPU's idle and leaves `Boot` counting.
+`lastPark` reports the slept time or why the CPU did not idle. The package is
+separate because SwiftPM names local packages by folder and two are `hosted`.
+
+`swift test --filter ClockedSuspendTests` in `hosted-clocks` covers the two
+clocks across a sleep, a kernel wake timer and a timer-object table ending it,
+tables that refuse it, another wake source, a missing `Power` resource, the
+§34.1 runner on these clocks, and the cost of asking the tables with 4 and
+60,000 timers armed.
+
 ## Devices in a transition (§26.3)
 
 The `TarwinPowerDevices` product connects system sleep and shutdown to the
