@@ -606,15 +606,40 @@ gave no verdict: `conformance/check-probes-guest.sh` and
 `tarwin-hv/check-profile.sh` waited on the machine's compiler queue
 until the workspace's file system went away under them ("Transport
 endpoint is not connected"), which is the case the change of 6529
-describes. **Not yet folded** (landed between 6701 and 7059 while
-this round was written; those marked * wrote entries of their own in
-this file, which were not checked): 6701* (NET-059, NET-060), 6720
-(aarch64 per-CPU variables), 6754* (VM-053), 6763 (AX-056), 6790 (the
-kernel link for general-purpose registers), 6802* (BO-077), 6809 (USB
-control time limit), 6824* (BO-078), 6848* (LD-140), 6867 (UP-045),
-6873* (lazy vector units), 6879 (AH-058), 6896* (DV-107), 6948*
-(GP-056), 6985* (PW-097 to PW-100), 6986 (IP-078), 7025 (the e2e
-record re-recorded) and 7059 (USB audio).
+describes. At 7069 the eighteen changes that landed between 6701 and 7059 while
+the round of 6700 was written were taken up. Folded: 6720 (AA-060,
+aarch64 per-CPU variables through kcore's type) and 6790 (AA-061, the
+kernel link compiled for general-purpose registers) into section 8;
+6763 (AX-056, the x64 halt and port-read idle waits) into section 26
+with 34; 6809 (PD-078, the USB control time limit), 7059 (PD-079 to
+PD-083, the USB audio class driver and the `Audio` family) and 6879
+(AH-058, the hosted machine's firmware device tree) into section 19;
+6867 (UP-045, the soft-reboot arrival check) into section 29; 6986
+(IP-078, asynchronous `Channel.call`) into section 16; 7025 (the e2e
+record) into section 34. The entries the changes of 6701 (NET-059,
+NET-060, section 21 with 31), 6754 (VM-053, section 24), 6802 and
+6824 (BO-077, BO-078, section 6), 6848 (LD-140, section 7), 6873
+(TS-133 to TS-135, section 12), 6896 (DV-107, section 19), 6948
+(GP-056, section 22) and 6985 (PW-097 to PW-100, section 26) wrote
+were found in place, and every file path they cite was resolved by
+script; their statements were not re-read against the sources. The
+aarch64 kernel image was built here at 7069
+(`TARWIN_KERNEL_PARTIAL=1`): it links without `TarwinHV`,
+`TarwinHVCalls` and `TarwinNet`, passes the new register gate and the
+stack-depth check. **Closed:** the §8.1 rule 2 gap of 3778 for the
+aarch64 image. **New gaps:** two unlinked implementations of the x64
+halt and port-read idle (section 26), and the aarch64 kernel stopping
+one stage earlier under UEFI than with a device tree (section 34).
+The rows of `decisions.md` were compared by script between 6700 and
+7069: none was lost and 76 were added, 52 of them the mirror of
+`tarwin-power/decisions.md`; section 38 was recounted. Not run here:
+any package's host tests, any probe, the e2e record, the x64 and rv64
+images. **Not yet folded** (landed between 7070 and 7168 while
+this round was written; not read): 7073 (NET-061, the VPN tunnel
+selection and handoff queue in the kernel profile), 7088 (per-CPU
+energy accounting on the dispatch path, §26.5), 7133 (FZ-026, the
+migration fuzz target) and 7146 (NET-062, a stream's untransmitted
+payload in the kernel profile).
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -2672,6 +2697,81 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   file system went away under it).
   The repair is the hypervisor owner's: the two sets written from raw
   values (`X64GuestFeatures(rawValue:)`), which allocate nothing.
+
+- Folded at 7069 (AA-061, the change of 6790; read, and the aarch64
+  image built here at 7069 with `TARWIN_KERNEL_PARTIAL=1`), §8.1
+  rule 2 ("Everything else is compiled for general-purpose registers
+  only"). **The gap of 3778 is closed for aarch64 and narrowed for
+  x64.**
+  - `tessera/build/tarwin-kernel/build-kernel.sh` now forwards
+    `-Xcc -mgeneral-regs-only` to every aarch64 module (`:46`) and
+    `-Xcc -mno-sse -Xcc -mno-sse2 -Xcc -mno-mmx -Xcc -mno-red-zone` to
+    every x64 module (`:60`); rv64 modules stay `rv64imac_zicfilp1p0`
+    (`:74`), an ISA string with no floating-point or vector extension.
+  - On aarch64 the build then reads the link
+    (`:295`, `tarwin-arch-aarch64/tests/check-image-general-registers.sh`):
+    an instruction that names a `v`, `q`, `d`, `s`, `h`, `b`, `z`,
+    `p`, `za` or `zt` register, FPCR or FPSR fails the build unless
+    its function is one of the eleven entry routines of
+    `tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/floating-point.symbols`,
+    and a listed routine that names none fails too.
+  - Built here: the gate printed "general-purpose registers only
+    outside 11 floating-point routine(s)". Counted independently from
+    the disassembly of `tarwin-kernel-aarch64.elf` (431 functions) with
+    the gate's own pattern: 325 instructions name such a register, all
+    in those eleven routines (`tarwin_aarch64_sve_save` 51,
+    `tarwin_aarch64_sve_restore` 50, the two streaming routines 48
+    each, `tarwin_vector_common` and
+    `tarwin_aarch64_context_switch_common` 36 each,
+    `tarwin_aarch64_fp_save`, `tarwin_aarch64_fp_restore` and
+    `tarwin_aarch64_eret_frame` 18 each, the two ZA routines one
+    each); no compiled Swift function does (15 functions and 70
+    instructions at the last count above). The stack-depth check of
+    the same build passed ("stack depth 3392 of 32768 bytes").
+  - **Gaps that stand.** The x64 link has no such gate: AA-061 says so
+    itself ("The x64 image has no equivalent gate yet; the flags alone
+    hold it"), and the x64 image was not built here. rv64 has none
+    either; its ISA string is what holds it. No function of the
+    composition is marked for floating point, so the first sentence of
+    rule 2 (a bracket around every use) still has no subject in the
+    image, as the entries above record.
+  - The image is still partial. The build excluded `TarwinHV`,
+    `TarwinHVCalls` and `TarwinNet`
+    (`tarwin-kernel-aarch64.excluded`): the gap of 6700 above stands
+    (`tarwin-hv/Sources/TarwinHV/X64GuestFeatures.swift:26` still
+    builds `all` from an array literal), and `TarwinHVCalls` now falls
+    with the module it imports, which the 6700 entry did not name.
+- Folded at 7069 (AA-060 with KC-027, the change of 6720; read, tests
+  not run), §8.4 ("Per-CPU variables are declared through `kcore`'s
+  per-CPU storage type, which places them in the per-CPU block").
+  The gap above ("kcore has the types and nothing declares a variable
+  through them") is **narrowed in the aarch64 package and stands in
+  the image.**
+  - `ArmPerCPUControl`
+    (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/PerCPUBlock.swift:11`)
+    is the seven words the entry assembly reads through the per-CPU
+    base, as one variable placed first in an `ArmPerCPUSection`
+    (`:53`), which is a `PerCPUSectionLayout` of kcore; the section
+    cannot be made if the variable is not at offset 0 with the
+    assembly's size. Another package declares its variables with
+    `declare(_:)` (`:79`); `initializeBlock(base:control:)` (`:123`)
+    writes the control words and zeroes the rest; the running CPU's
+    instance is `armPerCPUVariable(_:in:)` (`:152`, through TPIDR_EL1)
+    and a named CPU's is `slot(_:forCPU:firstBlock:)` (`:104`).
+    `tests/IPIProbe/run.sh` runs two QEMU CPUs on blocks made this way
+    (not run here).
+  - **Gaps that stand.** No source outside `tarwin-arch-aarch64` and
+    kcore names `ArmPerCPUSection`, `ArmPerCPUControl`,
+    `PerCPUVariableOffset` or `PerCPUSectionLayout` (searched in every
+    package's sources and in `tessera/build/tarwin-kernel`). The
+    composition still writes the block as raw words at
+    `ArmPerCPUExceptionLayout` offsets
+    (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:150`
+    to `:156`), so the linked aarch64 kernel declares no per-CPU
+    variable through kcore's type, and no kernel package declares one
+    of its own. x64 and rv64 have no counterpart: their blocks are
+    still `X64PerCPULayout` and `Rv64PerCPULayout` word tables
+    (`ArchX64.swift:161`, `ArchRv64.swift:105`).
 
 ### §9 Objects, handles and rights — Mechanism
 
@@ -5382,6 +5482,50 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   peer's closure" is therefore still not something a thread of a kernel
   does.
 
+- Folded at 7069 (IP-078, the change of 6986; read, tests not run),
+  §16.5 ("fails pending calls with `PeerClosed`. A caller's deadline
+  expiring cancels its call; the server's reply to a cancelled call is
+  discarded") with §10.5's `callChannel`. The first half of the gap
+  of the IP-077 entry above ("nothing in `tarwin-ipc/kernel/Sources`
+  implements `callChannel` over it, no timer path calls `expire`") is
+  **closed in the package.**
+  - `KernelCallRouting`
+    (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelCallRouting.swift:45`)
+    joins a channel pair's operations to `KernelCallSpace`: what ends
+    a call (its reply, a peer close, a passed deadline, a
+    cancellation) is parked on the call's completion port as deferred
+    work, and a thread of the calling process that enters the port
+    carries it out, copying the reply into the buffers the call named.
+    A ring port context takes the routing with `join(_:)`
+    (`KernelRingCalls.swift:56`); its `callChannel(words:)` (`:508`)
+    is the asynchronous system call and the `channelCall` record of a
+    submission ring, and `expireCalls(limit:)` (`:72`) is what a timer
+    path calls when `ChannelCallMachine.callDeadlineChanged` (`:21`)
+    told it of an earlier deadline.
+  - Tests: `AsyncCallTests` (16 tests: reply, wake of a sleeper,
+    handles in a reply, a reply too large, matching by transaction,
+    deadline, cancellation, close of the name and of the peer, the
+    ring path, another process on the same port) and
+    `AsyncCallBenchmarkTests` (a call costs the same however many
+    others are outstanding). They are in the registry's `ipc.kernel`
+    entry through its filter.
+  - IP-078 decides what the specification leaves open: which thread
+    copies the reply (one of the calling process, on entering the
+    port), and that a reply the call's buffers cannot hold fails the
+    call with `BufferTooSmall` and is destroyed. Its row cites "§16.4
+    rule 2 says the reply arrives as a completion"; that sentence is
+    LibTessera's, not Tarwin §16.4 rule 2, which describes only the
+    direct switch of a synchronous call. Tarwin's own words for the
+    asynchronous form are §10.5's and §16.5's. Not a defect of the
+    specification; the row's citation is its writer's.
+  - **Gaps that stand.** `ChannelCallMachine` has one conformer, in
+    the tests (`kernel/Tests/TarwinIPCKernelTests/Host.swift:374`),
+    and `expireCalls` is called only by `AsyncCallTests`: no kernel
+    timer calls it. `TarwinIPCKernel` is still not in the linked
+    kernel's module list (`tessera/build/tarwin-kernel/build-kernel.sh`)
+    nor in the conformance guest's, so §16.5 is still not something a
+    thread of a kernel does.
+
 ### §17 Time and timers — Partial
 
 - §17.1: clocks `tarwin-time/Sources/TarwinTime/OneShotTimers.swift:2`; slew
@@ -7139,6 +7283,85 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - Not a gap of §19: the kernel side of DeviceKit names no family.
     The family's interface is fixed here by PD-073 and not by
     DeviceKit.md; DeviceKit.md 11.2 is unchanged.
+
+- Folded at 7069 (PD-078, the change of 6809; read, tests not run),
+  §19 with DeviceKit.md 10.2. The limitation the 6511 entry above
+  quotes from PD-077 ("a `UsbDevice` ring session has no time limit on
+  control requests") is closed: a control request queued on the
+  default endpoint has the host's time limit, measured on the
+  controller's microframe counter
+  (`drivers/usb/Sources/UsbHost/Controller.swift:150`
+  `controlDeadlines`, kept in queue order; `:551` and `:681` complete
+  the expired request `timedOut` and those behind it `cancelled`;
+  `:868` the sweep `service()` makes). Bulk, interrupt and isochronous
+  transfers keep no limit of the host's. `UsbSerialDriver` now answers
+  a line request the device never answers `failed`. The other gaps of
+  the 6511 entry (one conformer of `UsbSerialEnvironment`, in the
+  tests; no driver host loads the driver) stand.
+- Folded at 7069 (PD-079 to PD-083, the change of 7059; read, tests
+  not run), §19 and DeviceKit.md 6.4, 10.2, 13.1. DeviceKit.md 13.1
+  names what the `Audio` family carries ("endpoints for playback and
+  capture with supported formats, sample rates and channel layouts;
+  jack and connection detection; volume and mute controls exposed by
+  the hardware") and not its shape; `drivers/usb-audio` gives it one
+  and its first driver, as `usb-serial` did for `Serial`.
+  - The family is the target `AudioDevice`
+    (`drivers/usb-audio/Sources/AudioDevice/Family.swift:190`
+    `AudioEndpoint`, `:198` `AudioFamily`; `Wire.swift:36`
+    `AudioRequest`, `:139` `AudioEvent`): one endpoint is one
+    direction, its client holds an A.4 ring pair of 64-byte records
+    and a sample buffer (PD-079). The buffer
+    (`Buffer.swift:77` `AudioBufferDriver`, `:157`
+    `AudioBufferClient`) carries the hardware position with its
+    monotonic time in a header the driver writes under a sequence
+    word (PD-080), which is 13.1 item 2 ("the driver reports the
+    hardware position with timestamps on the monotonic clock at least
+    once per period").
+  - The class driver is `UsbAudioDriver`
+    (`Sources/UsbAudio/Driver.swift:158`) over a `UsbDevice` ring
+    session, with `UsbAudioFunction` (`Function.swift:110`) reading
+    the AudioControl topology and the streaming settings of revisions
+    1 and 2 (PD-083); positions are stamped from the controller's
+    frame counter carried to the monotonic clock (PD-081), and
+    playback packets follow the rate or the device's feedback
+    endpoint (PD-082). `ScaleTests` is its benchmark.
+  - **Gaps.** There is no DeviceKit node driver around
+    `UsbAudioDriver` (`drivers/usb-audio/README.md`, "Not written":
+    "probe, bring-up budget, endpoint registration, power
+    transitions"), so unlike `usb-serial` nothing presents it as the
+    driver of a node. The device is `UsbAudioSimulation`'s headset on
+    the simulated xHCI controller: nothing has run against a device
+    or an emulator's. No source outside `drivers/usb-audio` names
+    `AudioDevice` or `UsbAudio` (searched in every package and in
+    `tessera/build`; `drivers/mac-audio` has types of its own), so no
+    driver host loads it and the family has no client: 13.1 item 4's
+    audio service does not exist in the tree. Also not written:
+    implicit feedback, revision 3, compressed and 8-bit formats,
+    selector and mixer controls, DSP offload (13.1 item 3, which is
+    optional). The package's tests are not in the host-suite registry
+    (section 34).
+  - Not a gap of §19: the kernel side of DeviceKit names no family.
+    The family's interface is fixed by PD-079 and PD-080 and not by
+    DeviceKit.md; 13.1 is unchanged.
+- Folded at 7069 (AH-058, the change of 6879; read, tests not run),
+  §19.1 ("The kernel enumerates the firmware-described devices (ACPI
+  namespace or device tree)") with §5.2 and §6.6, on the hosted
+  machine only. `HostedMachine.firmwareTree(_:)`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/FirmwareTree.swift:285`)
+  writes the machine a test built (CPUs, idle tables, clusters and
+  operating points, thermal zones, the counter's frequency) and a
+  `HostedFirmwareDescription` of its board (`:69`) as a flattened
+  device tree, version 17, with the arm64 bindings, or nil for a board
+  that cannot be stated exactly. **To verify:** the decision's purpose
+  is "so a test reads the same machine from firmware that it then runs
+  on", and no reader of the kernel is yet such a test. The ten tests
+  of `FirmwareTreeTests.swift` read the bytes back with a reader of
+  their own (`ReadTree`, `:9`), and no source outside
+  `tarwin-arch-hosted` calls `firmwareTree`: `tarwin-device`'s
+  device-tree enumeration, `tarwin-power`'s idle and operating-point
+  readers and `tarboot`'s firmware tables have not been given a tree
+  it wrote. It changes no status: the hosted machine is a model a host
+  test runs, not a target of §5.
 
 ### §20 Storage — Partial
 
@@ -9851,6 +10074,46 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - Decisions. `tarwin-power/decisions.md` now has 96 rows (PW-001 to
     PW-096); PW-049 to PW-096 are only in the package file.
 
+- Folded at 7069 (AX-056, the change of 6763; read, the probe not run
+  here), §12.7 rule 2 ("The idle governor chooses CPU idle states")
+  and §26.1, with §18.4 and §25.8. `tarwin-arch-x64` now has the two
+  x64 idle entries that need no wake word, beside the MONITOR and
+  MWAIT of AX-053:
+  - `x64HaltWait(clearBuffers:)`
+    (`tarwin-arch-x64/Sources/TarwinArchX64/IdleWait.swift:70`): STI
+    directly before HLT, CLI after, so an interrupt pending at the
+    call ends the halt; `x64PortWait(_:clearBuffers:)` (`:90`) enters
+    an ACPI state by a byte read of its system I/O port
+    (`X64PortIdleState`, `:12`) with interrupts masked. Both are
+    refused with interrupts unmasked, and `clearBuffers` executes VERW
+    last (§25.8). System I/O ports are `x64PortRead8/16/32` and
+    `x64PortWrite8/16/32` (`PortIO.swift:27` to `:62`;
+    `x64PortAccessValid`, `:73`).
+  - Two changes to the exception path, which bear on §18.4
+    ("Exception entry saves the interrupted context ... and
+    dispatches"): a trap delivered exactly on the HLT or MWAIT of a
+    wait resumes past it, and a return to a kernel address other than
+    the interrupted one rewrites the supervisor shadow stack's copy
+    with WRSS. AX-056 states what was executed nowhere: a port read
+    that stops a CPU, and the shadow-stack rewrite (no emulator here
+    has CET shadow stacks); `tests/check-entry-assembly.sh` checks
+    only that the instructions are in the exit.
+  - The probe is registered: `probe.x64.idle-wait`, suite `power`
+    (`conformance/Sources/HostSuites/Registry.swift:1081`).
+  - **Gaps that stand.** No source outside `tarwin-arch-x64` names
+    `x64HaltWait`, `x64PortWait`, `X64PortIdleState` or the port
+    accessors (searched in every package's sources, the conformance
+    guest and `tessera/build/tarwin-kernel`). So there are now two
+    implementations of the same x64 idle, this one and
+    `tarwin-power/power-ports`' `X64HaltIdlePort` and
+    `X64PortReadIdle` of PW-095 and PW-096 (the entry folded at 6511
+    above), each with its own assembly, and neither is called by a
+    governor or by the linked kernel; `build-kernel.sh` lists
+    `tarwin-power/Sources/TarwinPower` and not `TarwinPowerPorts`.
+    Which of the two the x64 idle thread uses is for their owners to
+    decide before one is linked; §12.7 and §26.1 name no entry
+    mechanism, so the specification is not what decides it.
+
 ### §27 Probes — Partial
 
 - §27.2: budget `tarwin-probe/compiler/Sources/ProbeAnalysis/Analyze.swift:139`.
@@ -11048,6 +11311,36 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-update/decisions.md` is superseded. Every row of
   `tarwin-update/decisions.md` is in the central file (compared by
   script).
+
+- Folded at 7069 (UP-045, the change of 6867; read, the probe and
+  tests not run), §29.3 step 3 ("jumps through a reserved trampoline
+  into the new kernel with a boot information block equivalent to
+  `tarboot`'s") with §33 rule 4. What the entered kernel checks before
+  it trusts its entry is now one allocation-free function,
+  `acceptSoftReboot`
+  (`tarwin-update/Sources/TarwinUpdateAuthority/SoftRebootArrival.swift:61`),
+  over the machine's memory as that kernel reads it
+  (`SoftRebootPhysicalMemory`, `:12`): it reads the block with the
+  train window, requires the soft-reboot flag, holds the boot set in
+  memory to the event log's last PCR 12 event and the log's replay to
+  the TPM's PCR 12, and holds the image at the kernel's address to the
+  boot set's `kernel` member; each refusal is a case of
+  `SoftRebootArrivalRefusal` (`:18`). The hosted arrival
+  (`Sources/TarwinUpdateHosted/HostedSoftReboot.swift:264`) and the
+  QEMU probe's new kernel (`tests/SoftRebootProbe/New.swift:30`) call
+  it in place of the two copies there were. The row is in both
+  `tarwin-update/decisions.md` and `docs/decisions.md`.
+  - UP-045 decides what §29.3 leaves open (the section says how the
+    new kernel is entered and nothing about what makes the block
+    trustworthy). Not a defect of the specification: step 2 already
+    has PCR 12 extended with the boot set's hash, which is what the
+    check holds the entry to.
+  - **Gap that stands.** Those are its only two callers. No module of
+    `tarwin-update` is in the linked kernel's list
+    (`tessera/build/tarwin-kernel/build-kernel.sh`), and the
+    composition's entry does not ask whether its block came from a
+    soft reboot: no linked kernel is the new kernel of §29.3, as no
+    linked kernel is the old one (the entries above).
 
 ### §30 Panics, watchdogs and recovery — Partial
 
@@ -12519,6 +12812,44 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `probes.signed-native` and `probes.resource`; "overhead" still has
     no on-target case.
 
+- Folded at 7069 (the changes of 6763, 7025 and 7059; read, the e2e
+  run not made here), §34.1.
+  - The host-suite registry
+    (`conformance/Sources/HostSuites/Registry.swift`) has 262 entries,
+    96 of them scripts: one more than at 6700, `probe.x64.idle-wait`
+    (`:1081`, AX-056, section 26). Not registered, added since: the
+    tests of `drivers/usb-audio` (7059) and of `tarwin-sched/ports`
+    (6873). Those of `drivers/usb-serial` and
+    `tarwin-gpu/gpu-memory` and the probes
+    `tarwin-power/power-ports/tests/HaltIdleProbe/run.sh` and
+    `tarwin-mm/ports/tests/UserTranslationsProbe/run.sh` are still not
+    registered.
+  - `conformance/e2e` (7025): the harness now reads a fifth stage word
+    of the kernel, `scheduled`, and boots tarboot's UEFI application
+    on rv64 as well. Three rows of `boundaries.tsv` changed (compared
+    with the file at 7024). aarch64 `secure-uefi` went from
+    `chain-ends` to `kernel-stopped-at-memory-stage`: through UEFI the
+    kernel publishes `memory` and never `scheduled`, because its
+    scheduler stage finds the interrupt controller in a device tree
+    and a UEFI handoff carries ACPI tables and none
+    (`conformance/e2e/README.md:167` to `:176`). rv64 `tarboot-uefi`
+    and `secure-uefi` went from `no-kernel-entry-path` to
+    `kernel-composition-unbuildable`: the application exists and there
+    is no composed rv64 kernel to give it. aarch64 `staged-kernel` and
+    `soc-chain` keep their rows, and the stage they reach is now
+    `scheduled` (`README.md:183`, `:196`).
+  - **Gap, made visible by the record (§6.1, §19.1):** the linked
+    aarch64 kernel goes one stage less far when it is booted the way
+    §6.2 boots a UEFI platform than when it is entered with a device
+    tree. The repair is the composition owner's (the interrupt
+    controller from the ACPI MADT).
+  - The record still says x64 and rv64 do not compose (the stack-depth
+    check, `TARWIN-K0002`; `README.md:207`). Neither was built here.
+    The aarch64 image was built here at 7069 and composes partially
+    (section 8). No boot reaches `kernel-core`, and no conformance
+    suite runs on a booted kernel: the status of the section does not
+    change.
+
 ### §35 Diagnostics — Partial
 
 - Every code is catalogued with its response
@@ -12752,6 +13083,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   of the count at 6511 and PR-047 of `tarwin-probe/decisions.md` (41
   rows, two of them only there). The same four identifiers are on two
   rows each, at the lines given at 6511.
+
+- **Recounted by script at 7069.** `docs/decisions.md` has 1,932
+  distinct identifiers: none of the 1,856 of 6700 was lost and 76 were
+  added (AA-060, AA-061, AH-058, AX-056, BO-077, BO-078, DV-107,
+  GP-056, IP-078, KC-027, LD-140, NET-059, NET-060, PD-078 to PD-083,
+  PW-049 to PW-100, TS-133 to TS-135, UP-045, VM-053). The change of
+  6985 mirrored `tarwin-power/decisions.md` whole (100 rows, none
+  only there now), which takes 48 from the count of package-only
+  decisions: 173 decisions of package files are in no row of the
+  central file (all 55 of `tarwin-panic`, all 20 of `tarwin-sync`,
+  all 3 of `tarwin-task`, 39 of the 46 of `tarwin-syscall`, 35 of the
+  60 of `tarwin-trace`, 19 of the 20 of `tarwin-object`, 2 of the 41
+  of `tarwin-probe`; `tarwin-update` repeats all 45 of its rows). The
+  same four identifiers are on two rows each (SY-001 at `:259` and
+  `:315`, SY-005 at `:512` and `:514`, EX-106 at `:560` and `:578`,
+  AR-045 at `:1307` and `:1309`).
 
 ## Boundary protocols and what conforms to them
 
