@@ -405,7 +405,8 @@ enum HostMachine {
           queueSize: queueSize, vectors: UInt16(pairs * 2 + 2),
           profile: VirtioNetProfile(
             mac: network.mac, mtu: UInt64(network.nat.mtu), pairs: pairs, checksum: true,
-            tso4: true, tso6: false),
+            tso4: true, tso6: false, receiveChecksum: true, receiveTso4: true,
+            mergeable: true),
           host: made)
       else { return .failure(.network) }
       link = made

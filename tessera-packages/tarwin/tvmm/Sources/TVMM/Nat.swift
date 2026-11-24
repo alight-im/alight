@@ -187,7 +187,7 @@ public final class TvmmNat {
   /// Whom frames are sent to: the station last heard, every station until
   /// one was.
   var guestMac: [UInt8] = [UInt8](repeating: 0xff, count: 6)
-  private var identification: UInt16 = 0
+  var identification: UInt16 = 0
 
   /// Frames that are whole already: answers and datagrams. Bounded; what
   /// does not fit is lost, as on any link.
@@ -250,6 +250,16 @@ public final class TvmmNat {
   /// The next frame for the guest, of at most `maximumBytes`; nil when
   /// there is none now.
   public func receiveFrame(maximumBytes: Int) -> [UInt8]? {
+    receivePacket(NetRxOffer(frameBytes: maximumBytes))?.frame
+  }
+
+  /// The next packet for a guest that takes what `offer` says (VM-057):
+  /// with the checksum offered a connection's segments leave theirs to the
+  /// guest, and with large packets offered a connection sends as much as
+  /// the guest's window takes in one. Nil when there is none now, which
+  /// includes a connection whose next segment `offer` has no room for: it
+  /// stays due for a reader that has.
+  public func receivePacket(_ offer: NetRxOffer) -> NetRxPacket? {
     // The reader is here: it needs no telling of what this call leaves.
     reading = true
     defer { reading = false }
@@ -261,9 +271,13 @@ public final class TvmmNat {
         frames.removeAll(keepingCapacity: true)
         framesHead = 0
       }
-      if frame.count <= maximumBytes { return frame }
+      if frame.count <= offer.frameBytes { return NetRxPacket(frame: frame) }
     }
-    while readyHead < ready.count {
+    // Each connection that was due is asked once: one with no room for
+    // its segment is due again, and is not asked again by this call.
+    var due = ready.count - readyHead
+    while due > 0, readyHead < ready.count {
+      due -= 1
       let key = ready[readyHead]
       readyHead += 1
       if readyHead == ready.count {
@@ -272,9 +286,9 @@ public final class TvmmNat {
       }
       guard let stream = streams[key] else { continue }
       stream.queued = false
-      let frame = segment(of: stream, maximumBytes: maximumBytes)
+      let packet = segment(of: stream, offer: offer)
       settle(stream)
-      if let frame { return frame }
+      if let packet { return packet }
     }
     return nil
   }
@@ -370,6 +384,17 @@ public final class TvmmNat {
     let sum = natFold(natSum(message[...], pseudoSum(proto, source, destination, message.count)))
     // UDP sends an all-ones checksum for a computed zero.
     message.natSet16(checksumAt, proto == 17 && sum == 0 ? 0xffff : sum)
+    return message
+  }
+
+  /// A transport message whose checksum field holds the sum of the
+  /// pseudo-header alone, for a reader that adds the rest (virtio 1.3
+  /// §5.1.6.4.1).
+  func unsealed(
+    _ message: [UInt8], proto: UInt8, source: UInt32, destination: UInt32, checksumAt: Int
+  ) -> [UInt8] {
+    var message = message
+    message.natSet16(checksumAt, ~natFold(pseudoSum(proto, source, destination, message.count)))
     return message
   }
 

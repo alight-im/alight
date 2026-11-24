@@ -798,3 +798,76 @@ private func options(_ message: ArraySlice<UInt8>) -> [UInt8: [UInt8]] {
   print("nat: 100000 idle ticks over 1000 streams in \(ticking)")
   #expect(ticking < .seconds(1))
 }
+
+// MARK: Toward a guest that takes offloads (VM-057)
+
+/// What a reader that takes plain frames gets, a reader that finishes
+/// checksums itself and a reader that takes large packets and divides
+/// them: the same frames, so the guest's stack sees one stream whichever
+/// its driver negotiated.
+@Test func natGivesTheSameSegmentsHoweverTheReaderTakesThem() throws {
+  func run(_ offer: NetRxOffer) throws -> (frames: [[UInt8]], packets: Int) {
+    let guest = Guest()
+    let peer = try guest.open(scale: 7)
+    peer.toGuest = pattern(40_000, 3)
+    peer.ended = true
+    guest.ready()
+    var frames: [[UInt8]] = []
+    var packets = 0
+    while let packet = guest.nat.receivePacket(offer) {
+      packets += 1
+      #expect(packet.partial == offer.checksum && (offer.largeBytes > 0 || !packet.large))
+      #expect(packet.frame.count <= (packet.large ? offer.largeBytes : offer.frameBytes))
+      if packet.large {
+        frames += try #require(NetSegmenter.frames(of: packet))
+      } else {
+        frames.append(try #require(NetSegmenter.completed(packet)))
+      }
+    }
+    return (frames, packets)
+  }
+  let plain = try run(NetRxOffer(frameBytes: 1514))
+  let finished = try run(NetRxOffer(frameBytes: 1514, checksum: true))
+  let large = try run(NetRxOffer(frameBytes: 1514, checksum: true, largeBytes: 14 + 65_535))
+  #expect(plain.frames.count == plain.packets && plain.frames.count > 20)
+  #expect(finished.frames == plain.frames)
+  #expect(large.frames == plain.frames)
+  // The large reader was handed far fewer packets for it.
+  #expect(large.packets * 8 < plain.packets)
+}
+
+@Test func natNeverGivesAFrameLongerThanTheReaderAsked() throws {
+  let guest = Guest()
+  // A connection's answer, which a reader with no room for it does not get.
+  guest.segment(flags: 2, acknowledgment: 0, options: [2, 4] + put(UInt16(1460)))
+  guest.sequence += 1
+  for room in [0, 20, 53, 57] { #expect(guest.nat.receiveFrame(maximumBytes: room) == nil) }
+  let answer = try guest.answer()
+  #expect(answer.syn && answer.acknowledgment == guest.sequence)
+  guest.expected = answer.sequence &+ 1
+  guest.segment(flags: 16)
+  // Nor its data, in whole or in a part with no room for the headers.
+  let peer = try #require(guest.sockets.streams[guest.sockets.order.last!])
+  peer.toGuest = pattern(3000)
+  guest.ready()
+  for room in [0, 40, 53] { #expect(guest.nat.receiveFrame(maximumBytes: room) == nil) }
+  let part = try #require(guest.nat.receiveFrame(maximumBytes: 154))
+  #expect(part.count == 154)
+  // The reader with room gets all of it, from where the short one stopped.
+  guest.expected &+= 100
+  #expect(try guest.drain() == Array(pattern(3000)[100...]))
+}
+
+@Test func natAnswersNothingInTheGuestsOwnName() throws {
+  let guest = Guest()
+  guest.remote = guest.configuration.guest
+  // A segment of no connection and a connection attempt, both to the
+  // guest's own address: a reset would come from that address.
+  guest.segment(flags: 16, acknowledgment: 77)
+  guest.segment(flags: 2, acknowledgment: 0)
+  #expect(try guest.packet() == nil)
+  // Refusals to anywhere else are still said.
+  guest.remote = guest.configuration.network | 99
+  guest.segment(flags: 16, acknowledgment: 77)
+  #expect(try guest.reset())
+}

@@ -10299,11 +10299,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   fetches on all at once with each pair's receive queue carrying its
   processor's answers, and changes its receive mode and station address
   (`linuxGuestUsesAQueuePairForEachProcessor`; the device's rules are in
-  `tests/TVMMTests/NetworkControl.swift`). **Gaps that stand:** no
+  `tests/TVMMTests/NetworkControl.swift`). "With offloads", toward the
+  guest (VM-057): the machine offers `GUEST_CSUM`, `GUEST_TSO4` and
+  `MRG_RXBUF`; the NAT hands a guest that took them TCP packets of up to
+  one IPv4 datagram with the checksum left to it, the device spreads a
+  packet over the receive chains it needs and divides one the buffers
+  cannot hold (`TVMM/NetworkReceive.swift`, `NetworkPCI.swift` `deliver`,
+  `PCINotify.swift` `peek`/`complete`; rules in
+  `tests/TVMMTests/NetworkReceive.swift` and the three VM-057 tests of
+  `tests/TVMMTests/Nat.swift`). **Gaps that stand:** no
   receive-side scaling beyond automatic steering (no `RSS`/hash
-  report); no VLAN filter or announce commands; no offload toward the
-  guest (no `GUEST_CSUM`/`GUEST_TSO`, no mergeable buffers),
-  so the guest receives one MTU-sized frame per buffer; no IPv6 on the
+  report); no VLAN filter or announce commands; no large UDP or IPv6
+  packets toward the guest and no `GUEST_ANNOUNCE`; no IPv6 on the
   NAT; "bridged with the Hypervisor resource" has no attachment
   (`--net tap` is refused on the KVM backend) and `NetPolicy`
   (`Network.swift:3`) is still read by nothing; a Tessera guest has no
@@ -10541,6 +10548,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `bootstrapAtVirtualBase` stands as last observed; since 2983 a
     kernel that passes that check and faults later would panic and
     reset instead (§30).
+  - Cause of that halt, read at 8030 (not rerun: `build-kernel.sh x64`
+    produced no image at 8030, see TARWIN-CHANGES "Fix, tarwin-hv kernel
+    profile"): the x64 kernel leaves the `virtual` stage only when
+    `archInstallTraps` succeeds
+    (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchX64.swift:138`),
+    and that needs the §5.1 speculation admission
+    (`tarwin-arch-x64/Sources/TarwinArchX64/Speculation.swift:316`),
+    which refuses an Intel processor that does not report `RDCL_NO` in
+    `ARCH_CAPABILITIES`. The KVM guest sees the host's processor, and
+    the host these tests run on (family 6 model 94, no
+    `arch_capabilities`, Meltdown mitigated by page-table isolation) is
+    such a processor. The kernel is doing what §5.1 says; a Tessera
+    guest past `virtual` needs a host processor the kernel admits, not a
+    change in tvmm.
 - Folded at 6511 (FZ-025, the change of 6381; read, not run), §24.2
   Network ("NAT through the host's stack"). The fuzz target `tvmm-nat`
   (section 34) lists two open findings against `TvmmNat`
@@ -10558,6 +10579,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     answers a segment the guest addressed to its own address through
     the router with a reset carrying the guest's address as source.
   Neither changes the status of the section.
+  Both are fixed with VM-057 (`natNeverGivesAFrameLongerThanTheReaderAsked`,
+  `natAnswersNothingInTheGuestsOwnName` in `tests/TVMMTests/Nat.swift`);
+  the fuzz target's known-issue list
+  (`conformance/fuzz/tests/TvmmFuzzTests/TvmmNatFuzzTests.swift:7`) and
+  the README's rows still name them and are that target's to clear.
+  Run with VM-057 on this host: `linuxGuestReachesTheHostThroughTheNat`
+  (two processors, eight megabytes each way with the offloads taken) and
+  `linuxGuestKeepsItsNetworkDeviceAcrossASnapshot` pass.
+  `linuxGuestUsesAQueuePairForEachProcessor` did not finish: the guest
+  printed nothing in 100 seconds with every vCPU idle in the host, and
+  did the same with the sources of main at 8030 and with three
+  processors, so the stall is not VM-057's; its cause is not found, and
+  multi-queue with the receive offloads is therefore not shown on a
+  Linux guest.
 
 - Folded at 7266 (FZ-026, the change of 7133; read, not run), §24.4
   ("live migration between hosts"). The fuzz target `tvmm-migration`
