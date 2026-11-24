@@ -133,11 +133,12 @@ public struct FsRingSession: ~Copyable {
     return channel.disconnect(revoke, fail)
   }
   public mutating func pollRetired(
-    signalSpace: () -> Void, revoke: (FsRecord) -> Bool, deliver: (FsReceipt) -> Void
+    signalSpace: () -> Void, revoke: (FsRecord) -> Bool, events: (FsEvent) -> Void = { _ in },
+    deliver: (FsReceipt) -> Void
   ) -> FsPoll {
     let v = volume
     let e = epoch
-    return poll(signalSpace: signalSpace, revoke: revoke) { r, reply in
+    return poll(signalSpace: signalSpace, revoke: revoke, events: events) { r, reply in
       deliver(FsReceipt(v, e, r.id, reply.status, reply.produced))
     }
   }

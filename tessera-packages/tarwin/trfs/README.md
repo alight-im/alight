@@ -124,6 +124,36 @@ compares the walk through a server with the rule run directly on random
 trees, walks an archive volume through its links, and answers a walk by hand
 with what a faulty server could say.
 
+### A server's volume as Node, File and Watch objects (20.5, ST-066)
+
+`ServerVolume` (`Sources/TRFS/ServerVolume.swift`) is the kernel's side of
+one mounted server volume: it owns the ring session and two private stages
+and carries one request at a time (grant the stages, submit, wake the
+server, wait, retire, revoke). A server that goes away, or answers what the
+protocol does not allow, ends the volume: every later operation says the
+mount is gone. Names are checked before anything is sent, and the server is
+only ever given a node number and one name.
+
+`ServerNamespace.swift` gives the volume the Node and File operations with
+the rights rules of `TrfsNamespace` itself, checked before the server is
+asked, so a handle allows on a server volume exactly what it allows on a
+TRFS volume. What the A.5 wire cannot express answers unsupported: a
+recursive delete of a non-empty directory, an exchange rename, attribute
+changes, allocation and cloning. A `File` has no Map right, because server
+data has no pager yet.
+
+`TRFSKernel` routes a Node, File or Watch call to the server volume when
+the handle's volume is one (`kernel/Sources/TRFSKernel/KernelServerCalls.swift`;
+the machine supplies it through `FileCallMachine.withServer`). Watches see
+changes made through the kernel; a recursive watch is told to rescan,
+because the wire names no parent.
+
+Tests: `hosted/trfs-hosted/tests/TRFSHostedTests/ServerVolumeTests.swift`
+drives a real folder through the host-folder server;
+`kernel/Tests/TRFSKernelTests/ServerVolumeCallTests.swift` drives the system
+calls against an in-memory server. Both end with a benchmark showing a
+call's cost and request count do not grow with the volume or its history.
+
 ### Read-only removable FAT16 and FAT32 server
 
 For a positional File.read on an A.5 mount, `MountedRead.begin` resolves the caller's File with Read and Port with Write, then reserves an Io completion tagged with the caller's process KOID and the exact File handle. Serialize registration with handle invalidation. The close path cancels by this pair, not by object, port key or slot number: closing a duplicate must not cancel the original read. File and port references and buffer pins remain live until the backend retires its share, even after cancellation. Only the trusted File payload supplies the volume, mount generation and local node. The request refers to a private staging share, not the client's writable destination.

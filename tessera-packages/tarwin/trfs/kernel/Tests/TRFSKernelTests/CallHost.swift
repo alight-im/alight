@@ -53,6 +53,8 @@ final class CallHost {
   let portHeader: UnsafeMutablePointer<ObjectHeader>
   var port: CompletionPort
   var mounted: KernelMount<MemoryDisk>?
+  /// A file-system server's volume, when a test mounted one (`serve`).
+  var served: KernelServerMount<MemoryServerLink>?
   var memories: [UInt64: UnsafeMutableRawBufferPointer] = [:]
   var containers: [String: SharedContainerLookup] = [:]
   var paths: [UInt64: String] = [:]
@@ -65,6 +67,9 @@ final class CallHost {
   var flushMemory: ((UInt64) -> Bool)?
   var signalChanges = 0
   private var storage: [UnsafeMutableRawPointer] = []
+  func keep(_ pointer: UnsafeMutableRawPointer) { storage.append(pointer) }
+  /// What the server's link saw, once `serve` mounted one.
+  var links: MemoryServerLink.State?
 
   private func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
     let buffer = UnsafeMutableBufferPointer<T>.allocate(capacity: count)
@@ -302,6 +307,16 @@ final class CallHost {
       else { return nil }
       let result = body(&taken)
       host.mounted = consume taken
+      return result
+    }
+    func withServer<R>(
+      volume: UInt64, mount: UInt64, _ body: (inout KernelServerMount<MemoryServerLink>) -> R
+    ) -> R? {
+      guard volume == MemoryServer.volume, mount == MemoryServer.epoch,
+        var taken = host.served.take()
+      else { return nil }
+      let result = body(&taken)
+      host.served = consume taken
       return result
     }
     func flushFileMemory(_ memory: UInt64) -> Bool { host.flushMemory?(memory) ?? true }

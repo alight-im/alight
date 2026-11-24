@@ -38,6 +38,8 @@ let package = Package(
       dependencies: [
         "TRFSKernel",
         .product(name: "TRFS", package: "TRFS"),
+        .product(name: "TarwinFsWire", package: "TRFS"),
+        .product(name: "TarwinDevice", package: "TarwinDevice"),
         .product(name: "TarwinMM", package: "TarwinMM"),
         .product(name: "TarwinABI", package: "TarwinSyscall"),
         .product(name: "TarwinSyscall", package: "TarwinSyscall"),

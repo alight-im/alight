@@ -33,7 +33,7 @@ extension KernelFileContext: FileIoContext {
   /// version new mappings of it would share.
   // Invariant: `files` and `memory` are the pinned storage the initializer
   // was promised.
-  private func modified(_ view: FileObjectView) {
+  func modified(_ view: FileObjectView) {
     let none = unsafe UnsafeBufferPointer<UInt8>(start: nil, count: 0)
     unsafe files.pointee.post(
       volume: view.volume, mount: view.mount, object: view.object, event: TrfsWatchMask.modified,
@@ -141,7 +141,10 @@ extension KernelFileContext: FileIoContext {
       if done == 0, let failure { return .failed(failure) }
       return FileAnswer(result0: done)
     }
-    complete(reservation, ran ?? .failed(FileCode.invalidHandle))
+    let answer =
+      ran
+      ?? serverIo(found, offset: offset, buffers: buffers, bufferCount: bufferCount, write: write)
+    complete(reservation, answer ?? .failed(FileCode.invalidHandle))
     return .submitted
   }
 
@@ -195,7 +198,12 @@ extension KernelFileContext: FileIoContext {
         }
         return FileAnswer(result0: done)
       }
-      complete(reservation, ran ?? .failed(FileCode.invalidHandle))
+      let answer =
+        unsafe ran
+        ?? context.serverIoMemory(
+          found, offset: offset, header: header, memoryOffset: memoryOffset, length: length,
+          write: write)
+      complete(reservation, answer ?? .failed(FileCode.invalidHandle))
       result = .submitted
     } else if let code = portRefusal(port) {
       result = outcome(code)
@@ -301,7 +309,8 @@ extension KernelFileContext: FileIoContext {
       return FileAnswer()
     }
     if let reservation = reservation.take() {
-      complete(reservation, ran ?? .failed(FileCode.invalidHandle))
+      let answer = unsafe ran ?? context.serverControl(number, words, found)
+      complete(reservation, answer ?? .failed(FileCode.invalidHandle))
     }
     return .submitted
   }
@@ -314,9 +323,10 @@ extension KernelFileContext: FileIoContext {
     case .success(let operand): found = operand
     }
     let view = found.view
-    let read = calls.machine.withMount(volume: view.volume, mount: view.mount) { mount in
-      mount.namespace.fileInfo(in: mount.volume, file: found.file)
-    }
+    let read =
+      calls.machine.withMount(volume: view.volume, mount: view.mount) { mount in
+        mount.namespace.fileInfo(in: mount.volume, file: found.file)
+      } ?? serverFileInfo(found)
     guard case .success(let info)? = read else {
       return read == nil ? .invalidHandle : .internalError
     }

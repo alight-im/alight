@@ -7165,27 +7165,38 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `MountedWrite.swift:15`) carry one positional read or write of an
     open `File` to the server through a private staging share and
     complete it on the caller's port. **Gaps:**
-    - Folded here (ST-065): the kernel side now also issues `lookup`,
-      `getAttributes` and `readLink`, in `MountedLookup`
-      (`trfs/Sources/TRFS/MountedLookup.swift`), which resolves a
-      relative path under a server volume's node by `ScopedWalk`
-      (`ScopedLookup.swift`), the rule TRFS volumes use, and checks each
-      answer; tests `trfs/tests/FATTests/MountedLookup.swift`. **Gap:**
-      nothing calls it: `TRFSKernel` routes no `Node` call to a server
-      volume, so the rest of this list stands.
-    - Of the twenty operations of the wire
-      (`trfs/Sources/TarwinFsWire/Record.swift:5`) the kernel side
-      issues `read` and `write` (`MountedRead.swift:100`,
-      `MountedWrite.swift:90`). No kernel source issues `lookup`,
-      `readDirectory`, `getAttributes`, `create`, `watch` or any other,
-      so nothing presents a server's contents as `Node` or `Watch`
-      objects; `MountedFile` (`MountedRead.swift:9`) is an identity the
-      caller already holds, and `KernelFileSpace` keys its records to a
-      TRFS volume (the gap recorded at 3717).
+    - Folded here (ST-065, ST-066): the kernel presents a server's
+      volume as `Node`, `File` and `Watch` objects. `ServerVolume`
+      (`trfs/Sources/TRFS/ServerVolume.swift`) issues `lookup`,
+      `getAttributes`, `readLink` (through `MountedLookup`, the
+      `ScopedWalk` rule TRFS volumes use), `readDirectory`, `create`,
+      `remove`, `rename`, `read`, `write`, `setAttributes`, `sync` and
+      `statFileSystem`, one request at a time, granting its two stages
+      for that request only and checking every answer;
+      `ServerNamespace.swift` applies `TrfsNamespace`'s own rights
+      rules before the server is asked; `TRFSKernel` routes the Node,
+      File and Watch calls of a handle whose volume is a server's
+      (`trfs/kernel/Sources/TRFSKernel/KernelServerCalls.swift`,
+      `FileCallMachine.withServer`). Tests:
+      `trfs/hosted/trfs-hosted/tests/TRFSHostedTests/ServerVolumeTests.swift`
+      (against the host-folder server) and
+      `trfs/kernel/Tests/TRFSKernelTests/ServerVolumeCallTests.swift`
+      (through the system calls). **Gaps:** the wire removes one name
+      and names no parent in a change, so a recursive delete of a
+      non-empty directory, an exchange rename, `Node.setAttributes`,
+      `File.allocate` and `File.clone` answer unsupported on a server
+      volume, and a recursive watch is told to rescan; changes a server
+      makes by itself reach no watch (the wire's `watch` operation is
+      not asked); the engine is synchronous under the mount's lock (the
+      caller waits for the server), where `MountedRead`/`MountedWrite`
+      complete a read or write on the port later; the kernel
+      composition does not yet supply `withServer` with a mounted
+      server.
     - "and caches their data in memory objects": each read goes to the
       server; no source keeps a server's file data in a memory object
       or gives it a pager (`FilePager`'s only conformer is
-      `TrfsFilePager`).
+      `TrfsFilePager`). A `File` of a server volume therefore carries no
+      `Map` right (ST-066).
     - No source outside tests constructs an `FsRingSession`
       (`FsChannel` is made at `FsRingSession.swift:50` only).
     - The servers (`TarwinReadOnlyFS/Server.swift:68` to `:117`) answer
