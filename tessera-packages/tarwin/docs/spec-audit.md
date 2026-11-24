@@ -4161,6 +4161,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   table is one `TimerTable`, not the sharded `KernelTimerSpace`, whose
   two words are the same over every shard. Class slack (open question
   19) and the `Clock` calls (open question 20) are unchanged.
+- §17.1 at 5293 (TS-131; `BootCalibrationTests` run here, 12 tests and
+  one benchmark passed, `HostedTimekeeperTests` passed, and the kernel
+  profile of `tarwin-time` holds on the three targets). "calibrated at
+  boot against the firmware-reported frequency and, where available, a
+  second reference" is now one procedure of the kernel profile,
+  `calibrateCounter`
+  (`tarwin-time/Sources/TarwinTime/BootCalibration.swift`), which the
+  hosted machine's `bootCounter` calls and any port can: it corroborates
+  an exact report against the reference, accepts it alone where there
+  is no reference, and measures a counter nothing states exactly (an
+  x64 processor without CPUID leaf 15H) from two agreeing comparisons.
+  **Gap that remains:** the native kernel still calibrates nothing;
+  `archCounterFrequency` of `tessera/build/tarwin-kernel`
+  (`ArchX64.swift`) reads the CPUID leaves itself, takes leaf 16H's
+  nominal frequency as the counter's and reads no second reference.
 
 ### §18 Interrupts, exceptions and traps — Partial
 
