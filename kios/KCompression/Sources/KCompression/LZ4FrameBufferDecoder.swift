@@ -72,6 +72,7 @@ enum LZ4FrameBufferDecoder {
     ) -> Bool {
         guard dst < destinationEnd, src < sourceEnd else { return true }
         while true {
+            LZ4FastSequences.decode(source, &src, sourceEnd, destination, &dst, destinationEnd, history: 0)
             let token = Int(source[src])
             src += 1
             var literals = token >> 4
