@@ -7874,11 +7874,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
       complete a read or write on the port later; the kernel
       composition does not yet supply `withServer` with a mounted
       server.
-    - "and caches their data in memory objects": each read goes to the
-      server; no source keeps a server's file data in a memory object
-      or gives it a pager (`FilePager`'s only conformer is
-      `TrfsFilePager`). A `File` of a server volume therefore carries no
-      `Map` right (ST-066).
+    - Folded here (ST-067): "and caches their data in memory objects".
+      A `File` of a server volume carries `Map`;
+      `KernelFileContext.acquireFileMemory` gives its mapping a
+      `KernelFileMemory` version sized by the server's `getAttributes`,
+      and `KernelFilePageStore` (the store behind `TrfsFilePager`) reads
+      a faulted page from the server and writes a changed one back,
+      never past the server file's end. Tests:
+      `trfs/kernel/Tests/TRFSKernelTests/ServerFileMemoryTests.swift`.
+      **Gap:** A.5 has no snapshot, so a page an old version had not
+      cached shows the server's file as it is at the fault.
     - No source outside tests constructs an `FsRingSession`
       (`FsChannel` is made at `FsRingSession.swift:50` only).
     - The servers (`TarwinReadOnlyFS/Server.swift:68` to `:117`) answer

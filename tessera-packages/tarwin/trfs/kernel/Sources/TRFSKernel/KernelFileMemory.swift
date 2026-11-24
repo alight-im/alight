@@ -28,10 +28,12 @@ public struct FileMemory: Equatable {
   public let size: UInt64
 }
 
-/// What the pager's store needs to read or write a version.
+/// What the pager's store needs to read or write a version. `root` is the
+/// snapshot a version of a TRFS file reads; a version of a file on a
+/// file-system server's volume has none, and reads the server.
 public struct FileMemoryVersion {
   public let volume, mount, object, size: UInt64
-  public let root: TrfsSnapshot
+  public let root: TrfsSnapshot?
   public let writable: Bool
 }
 
@@ -40,7 +42,9 @@ public struct FileMemoryVersion {
 /// the TRFS pager caches are the pages mappings see.
 ///
 /// A version is the contents of one file as one snapshot of its volume has
-/// them, at the size it had. Every mapping of a file made while no file
+/// them, at the size it had. A file-system server's volume (section 20.5)
+/// has no snapshots: a version of one of its files is the file between two
+/// changes the kernel made to it, at the size the server gave. Every mapping of a file made while no file
 /// call changed it shares one version, and so one set of cached pages; the
 /// version stays, with its pages, after the last mapping went, until the
 /// file changes or the table needs the record. A file call that changes the
@@ -163,13 +167,14 @@ public struct KernelFileMemory: ~Copyable, @unchecked Sendable {
 
   /// Take one reference to the version of file `object` that is its
   /// contents now, making it when the file has none: `root` is the volume's
-  /// snapshot and `size` the file's length in it. The caller holds the
+  /// snapshot (nil on a file-system server's volume) and `size` the file's
+  /// length in it. The caller holds the
   /// mount, so no file call changes the file between reading those and
   /// here. `writable` says the mapping may write the file back. Nil when
   /// every record is mapped.
   @_semantics("tarwin.context.any")
   public func acquire(
-    volume: UInt64, mount: UInt64, object: UInt64, root: TrfsSnapshot, size: UInt64,
+    volume: UInt64, mount: UInt64, object: UInt64, root: TrfsSnapshot?, size: UInt64,
     writable: Bool
   ) -> FileMemory? {
     gate.lock()
@@ -314,10 +319,10 @@ public struct KernelFileMemory: ~Copyable, @unchecked Sendable {
   public func version(_ id: UInt64) -> FileMemoryVersion? {
     gate.lock()
     defer { gate.unlock() }
-    guard let slot = slot(of: id), let root = records[slot].root else { return nil }
+    guard let slot = slot(of: id) else { return nil }
     return FileMemoryVersion(
       volume: records[slot].volume, mount: records[slot].mount, object: records[slot].object,
-      size: records[slot].size, root: root, writable: records[slot].writable)
+      size: records[slot].size, root: records[slot].root, writable: records[slot].writable)
   }
 
   /// A page of the version `id` was written back into its file: `root` is
