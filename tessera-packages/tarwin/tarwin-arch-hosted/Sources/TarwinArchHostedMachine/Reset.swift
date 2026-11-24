@@ -215,6 +215,7 @@ extension HostedMachine {
   ) -> Bool {
     guard resetState.compareExchangeSeqCst(expected: 0, desired: 1).exchanged else { return false }
     haltForReset(excluding: caller)
+    abandonPendingStarts()
     resetDomain.recordReset(kind: kind, cause: cause, counter: counter, cpu: caller?.index)
     return true
   }

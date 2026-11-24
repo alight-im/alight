@@ -92,6 +92,24 @@ the code it would run on hardware in its host tests:
   one zeroes, and the reset indication the next boot (a new machine on the
   same domain) reads once. A watchdog expiry is such a reset.
   `HostedPanicHardware` is the hardware half of `PanicPlatform`.
+- Bringing up CPUs (sections 6.6 and 6.7, `CPUStart.swift`): a machine
+  given start firmware (`installStartFirmware`) holds its other CPUs the
+  way PSCI, SBI HSM and the wakeup mailbox do. The kernel declares the
+  code a CPU can be sent to (`declareSecondaryEntry(at:)`) and asks for a
+  CPU from one that runs (`startCPU(_:entry:context:)`); the answer is a
+  `HostedCPUStartStatus` and the call does not wait. An accepted CPU is
+  `onPending` (`cpuPowerState`) for the firmware's start latency on the
+  machine counter, then executes at the entry with the context word, on a
+  host thread of its own, in the state `enter(cpu:)` gives: ordinary
+  interrupts masked, no per-CPU base and no execution control, so
+  enabling them is the first thing its entry does. A CPU that returns
+  from its entry is off and can be started again. `setCPUStartFault` is
+  the platform refusing a CPU, failing, or accepting a start that never
+  arrives, which a kernel finds only by giving up waiting. A start still
+  on its way refuses the jump into the next kernel, and one overtaken by
+  a reset never runs (`cpuStartFailureCount`). `start(cpu:)` and
+  `enter(cpu:)` remain the way a test puts a CPU online without firmware;
+  `joinStartedCPUs` is the test's teardown.
 - Soft reboot (section 29.3 step 3, `SoftReboot.swift`):
   `enterKernel(blockAddress:quiesceStarted:)` jumps into the next kernel
   without a reset. It is refused, with the reason, unless ordinary
