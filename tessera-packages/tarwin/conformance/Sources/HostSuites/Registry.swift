@@ -754,6 +754,10 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "device.kernel", suite: "devices", package: "tarwin-device/kernel",
     filter: "TarwinDeviceKernelTests", relatedCases: deviceCases),
   HostSuiteEntry(
+    "device.restart-paths", suite: "devices", package: "tarwin-device/restart-paths",
+    filter: "TarwinDeviceRestartPathsTests",
+    relatedCases: ["device.restart-under-load", "device.hotplug-removal"]),
+  HostSuiteEntry(
     "gpu.kernel", suite: "gpu", package: "tarwin-gpu/gpu-kernel",
     filter: "TarwinGPUKernelTests", relatedCases: gpuCases),
   HostSuiteEntry(
