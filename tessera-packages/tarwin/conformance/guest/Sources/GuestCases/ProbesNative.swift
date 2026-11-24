@@ -1,0 +1,1467 @@
+import GuestPlatform
+import GuestSuite
+import Synchronization
+import TarwinProbe
+import TarwinProbeEntries
+
+// On-target cases of the §34.1 Probes suite that enter compiled probes
+// (§27.2 rules 3 and 4). build.sh has the probe compiler verify and link
+// `probes/tally.swift` and `probes/guard.swift` for the machine's
+// architecture; here the kernel's dispatcher maps each text below a helper
+// vector, enters it through the entry trampoline with the hook's context,
+// and the helpers the image calls act on real maps.
+//
+// The image is the architecture port: it answers `tarwin_probe_current_frame`
+// from the running case's dispatcher. Native hits are entered on the boot processor, which
+// acts as each kernel CPU in turn; the concurrent part runs the same helper
+// frames on every processor of the machine at once. No trap is taken here:
+// trap recovery inside an image is `tarwin-probe/tests/NativeHitProbe`.
+
+/// One row of `boot/probe-fixture.S`: a compiled probe's text, its entry's
+/// offset in the text and the worst-case cost the verifier proved.
+private struct CompiledProbe {
+  let text: UInt
+  let end: UInt
+  let entry: UInt64
+  let cost: UInt64
+}
+
+@_silgen_name("guest_probe_table") nonisolated(unsafe) private var probeTable: CompiledProbe
+
+/// The rows of the table, in its order.
+private enum Compiled: Int {
+  case tally, guardFilter, route, deliver
+  case tracepoint, entry, exit, scheduler, sysEnter, sysExit, block, fileEvent, audit
+
+  var probe: CompiledProbe { withUnsafePointer(to: &probeTable) { $0[rawValue] } }
+}
+
+@_extern(c, "guest_probe_sync_text")
+private func syncText(_ start: UnsafeMutableRawPointer, _ bytes: UInt)
+
+/// The dispatcher of the running case and the kernel CPU the boot processor
+/// is acting as.
+nonisolated(unsafe) private var dispatcher: UnsafeMutablePointer<ProbeDispatcher>? = nil
+nonisolated(unsafe) private var actingCpu: UInt64 = 0
+
+/// What the architecture port reports as the helper frame of the hit running
+/// on this processor (`GuestMain/ProbePort.swift`).
+public func guestProbeCurrentFrame() -> UnsafeMutableRawPointer? {
+  dispatcher?.pointee.currentFrame(cpu: actingCpu)
+}
+
+private let kernelCpus: UInt64 = 4
+private let guardBytes = 64
+private let guardByte: UInt8 = 0xa5
+
+/// Heap blocks of one case, returned together.
+private struct Blocks {
+  private var held = InlineArray<128, UnsafeMutableRawPointer?>(repeating: nil)
+  private var count = 0
+
+  mutating func take(_ bytes: Int, alignment: Int = 16) -> UnsafeMutableRawBufferPointer {
+    let pointer = UnsafeMutableRawPointer.allocate(byteCount: bytes, alignment: alignment)
+    precondition(count < 128)
+    held[count] = pointer
+    count &+= 1
+    let block = UnsafeMutableRawBufferPointer(start: pointer, count: bytes)
+    for index in block.indices { block[index] = 0 }
+    return block
+  }
+
+  mutating func place<T: ~Copyable>(_ value: consuming T) -> UnsafeMutablePointer<T> {
+    let pointer = take(MemoryLayout<T>.size, alignment: MemoryLayout<T>.alignment).baseAddress!
+      .bindMemory(to: T.self, capacity: 1)
+    pointer.initialize(to: value)
+    return pointer
+  }
+
+  mutating func words(_ count: Int) -> UnsafeMutablePointer<UInt64> {
+    take(count &* 8, alignment: 8).baseAddress!.bindMemory(to: UInt64.self, capacity: count)
+  }
+
+  /// Map storage of `bytes` bytes followed by a guard the map must not reach.
+  mutating func guarded(_ bytes: Int) -> UnsafeMutableRawBufferPointer {
+    let block = take(bytes &+ guardBytes)
+    var index = bytes
+    while index < block.count {
+      block[index] = guardByte
+      index &+= 1
+    }
+    return UnsafeMutableRawBufferPointer(rebasing: block[0..<bytes])
+  }
+
+  mutating func release() {
+    while count > 0 {
+      count &-= 1
+      held[count]?.deallocate()
+      held[count] = nil
+    }
+  }
+}
+
+private func guardIntact(_ storage: UnsafeMutableRawBufferPointer) -> Bool {
+  guard let base = storage.baseAddress else { return false }
+  var index = 0
+  while index < guardBytes {
+    if (base + storage.count + index).load(as: UInt8.self) != guardByte { return false }
+    index &+= 1
+  }
+  return true
+}
+
+private func allZero(_ storage: UnsafeMutableRawBufferPointer) -> Bool {
+  for index in storage.indices where storage[index] != 0 { return false }
+  return true
+}
+
+private let arrayShape = ProbeMapShape(kind: .arrayMap, capacity: 64, elementSize: 8)
+private let perCpuShape = ProbeMapShape(kind: .perCpu, capacity: 8, elementSize: 8)
+private let hashShape = ProbeMapShape(
+  kind: .hashTable, capacity: 64, elementSize: ProbeHashMap.entryBytes)
+private let ringShape = ProbeMapShape(kind: .ring, capacity: 64, elementSize: 24)
+
+/// The four maps `probes/tally.swift` declares, as pinned kernel storage.
+private struct TallyMaps {
+  let arrayBytes: UnsafeMutableRawBufferPointer
+  let perCpuBytes: UnsafeMutableRawBufferPointer
+  let hashBytes: UnsafeMutableRawBufferPointer
+  let ringBytes: UnsafeMutableRawBufferPointer
+  let ring: UnsafeMutablePointer<ProbeRingMap>
+  let hash: UnsafeMutablePointer<ProbeHashMap>
+  let head: UnsafeMutablePointer<Atomic<UInt64>>
+  let tail: UnsafeMutablePointer<Atomic<UInt64>>
+  let bindings: UnsafeMutablePointer<ProbeMapBinding>
+
+  /// `array` is the shape the first map is created with; the probe was
+  /// verified against `arrayShape`.
+  init?(_ blocks: inout Blocks, array: ProbeMapShape = arrayShape) {
+    guard let arrayPlan = ProbeMapBackingPlan(shape: array, cpus: kernelCpus, byteQuota: 1 << 20),
+      let perCpuPlan = ProbeMapBackingPlan(
+        shape: perCpuShape, cpus: kernelCpus, byteQuota: 1 << 20),
+      let hashPlan = ProbeMapBackingPlan(shape: hashShape, cpus: kernelCpus, byteQuota: 1 << 20),
+      let ringPlan = ProbeMapBackingPlan(shape: ringShape, cpus: kernelCpus, byteQuota: 1 << 20)
+    else { return nil }
+    arrayBytes = blocks.guarded(Int(arrayPlan.bytes))
+    perCpuBytes = blocks.guarded(Int(perCpuPlan.bytes))
+    hashBytes = blocks.guarded(Int(hashPlan.bytes))
+    ringBytes = blocks.guarded(Int(ringPlan.bytes))
+    guard
+      let arrayMap = ProbeElementMap(
+        shape: array, cpus: kernelCpus, byteQuota: arrayPlan.bytes, slots: arrayBytes),
+      let perCpuMap = ProbeElementMap(
+        shape: perCpuShape, cpus: kernelCpus, byteQuota: perCpuPlan.bytes, slots: perCpuBytes),
+      let hashMap = ProbeHashMap(
+        capacity: hashShape.capacity, byteQuota: hashPlan.bytes, slots: hashBytes),
+      let ringMap = ProbeRingMap(shape: ringShape, byteQuota: ringPlan.bytes, slots: ringBytes)
+    else { return nil }
+    let elements = blocks.place(arrayMap)
+    let perCpu = blocks.place(perCpuMap)
+    hash = blocks.place(hashMap)
+    ring = blocks.place(ringMap)
+    head = blocks.place(Atomic<UInt64>(0))
+    tail = blocks.place(Atomic<UInt64>(0))
+    let locks = blocks.take(
+      4 &* MemoryLayout<ProbeMapLock>.stride, alignment: MemoryLayout<ProbeMapLock>.alignment
+    ).baseAddress!.bindMemory(to: ProbeMapLock.self, capacity: 4)
+    var index = 0
+    while index < 4 {
+      (locks + index).initialize(to: ProbeMapLock())
+      index &+= 1
+    }
+    bindings = blocks.take(
+      4 &* MemoryLayout<ProbeMapBinding>.stride, alignment: MemoryLayout<ProbeMapBinding>.alignment
+    ).baseAddress!.bindMemory(to: ProbeMapBinding.self, capacity: 4)
+    bindings.initialize(to: ProbeMapBinding(map: .elements(elements), lock: UnsafePointer(locks)))
+    (bindings + 1).initialize(
+      to: ProbeMapBinding(map: .elements(perCpu), lock: UnsafePointer(locks + 1)))
+    (bindings + 2).initialize(
+      to: ProbeMapBinding(
+        map: .hash(hash, key: (0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210)),
+        lock: UnsafePointer(locks + 2)))
+    (bindings + 3).initialize(
+      to: ProbeMapBinding(
+        map: .ring(ring, head: UnsafePointer(head), tail: UnsafePointer(tail)),
+        lock: UnsafePointer(locks + 3)))
+  }
+
+  var bound: UnsafeBufferPointer<ProbeMapBinding> {
+    UnsafeBufferPointer(start: bindings, count: 4)
+  }
+
+  var untouched: Bool {
+    allZero(arrayBytes) && allZero(perCpuBytes) && allZero(hashBytes) && allZero(ringBytes)
+      && head.pointee.load(ordering: .acquiring) == 0 && ring.pointee.head == 0
+  }
+
+  var guardsIntact: Bool {
+    guardIntact(arrayBytes) && guardIntact(perCpuBytes) && guardIntact(hashBytes)
+      && guardIntact(ringBytes)
+  }
+
+  func ringWord(slot: UInt64, word: Int) -> UInt64 {
+    ringBytes.loadUnaligned(fromByteOffset: Int(slot) &* 24 &+ word &* 8, as: UInt64.self)
+  }
+}
+
+/// A probe text mapped the way an architecture port maps it: the helper
+/// vector page, then the text.
+private struct MappedText {
+  let base: UInt64
+  let bytes: UInt64
+  let entry: UInt64
+  let vector: UnsafeMutableRawBufferPointer
+}
+
+private func mapText(_ blocks: inout Blocks, _ which: Compiled) -> MappedText? {
+  let probe = which.probe
+  let page = Int(ProbeHelperVector.pageBytes)
+  guard probe.end > probe.text, let first = UnsafeRawPointer(bitPattern: probe.text),
+    probe.entry < UInt64(probe.end &- probe.text)
+  else { return nil }
+  let bytes = Int(probe.end &- probe.text)
+  let mapped = blocks.take(page &+ (bytes &+ page &- 1) / page &* page, alignment: page)
+  let vector = UnsafeMutableRawBufferPointer(rebasing: mapped[0..<page])
+  guard ProbeHelperVector.fill(vector, entry: probeHelperEntryAddress),
+    let text = mapped.baseAddress.map({ $0 + page })
+  else { return nil }
+  text.copyMemory(from: first, byteCount: bytes)
+  syncText(text, UInt(bytes))
+  let base = UInt64(UInt(bitPattern: text))
+  return MappedText(base: base, bytes: UInt64(bytes), entry: base &+ probe.entry, vector: vector)
+}
+
+private func mapTally(_ blocks: inout Blocks) -> MappedText? { mapText(&blocks, .tally) }
+
+private func mapGuard(_ blocks: inout Blocks) -> MappedText? { mapText(&blocks, .guardFilter) }
+
+private func loaded(
+  _ blocks: inout Blocks, _ text: MappedText, hook: ProbeHook,
+  maps: UnsafeBufferPointer<ProbeMapBinding>
+) -> UInt64? {
+  guard
+    let image = ProbeLoadedImage(
+      entry: text.entry, textBase: text.base, textBytes: text.bytes, hook: hook, maps: maps)
+  else { return nil }
+  return ProbeDispatcher.image(UnsafePointer(blocks.place(image)))
+}
+
+private func installDispatcher(_ blocks: inout Blocks) -> Bool {
+  guard let bytes = ProbeDispatcher.storageBytes(cpus: kernelCpus),
+    let made = ProbeDispatcher(storage: blocks.take(Int(bytes)), cpus: kernelCpus)
+  else { return false }
+  dispatcher = blocks.place(made)
+  actingCpu = 0
+  return true
+}
+
+/// One hit of `image` on kernel CPU `cpu`.
+private func hit(
+  _ image: UInt64, cpu: UInt64, _ context: borrowing ProbeContext, packet: ProbePacket = .none
+) -> UInt64 {
+  guard let dispatcher else { return ProbeNativeVerdict.failed }
+  actingCpu = cpu
+  let word = dispatcher.pointee.enter(image: image, cpu: cpu, context: context, packet: packet)
+  // A hit leaves no frame current, whatever its outcome.
+  return dispatcher.pointee.currentFrame(cpu: cpu) == nil ? word : UInt64.max
+}
+
+private let noMaps = UnsafeBufferPointer<ProbeMapBinding>(start: nil, count: 0)
+private let noVerdict = ProbeNativeVerdict.encode(.none) ?? .max
+
+private func schedulerContext(event: UInt64, thread: UInt64, cpu: UInt64, target: UInt64)
+  -> ProbeContext
+{
+  ProbeContext.scheduler(
+    ProbeSchedulerEvent(rawValue: event) ?? .contextSwitch, thread: thread, cpu: cpu,
+    sourceCPU: cpu, targetCPU: target)
+}
+
+// MARK: probes.maps-and-rings
+
+private func fixedCapacities(_ checks: inout Observations, _ blocks: inout Blocks) {
+  // A map's storage is exactly what its shape plans, inside the quota.
+  var planned = true
+  var refusedOverQuota = true
+  var refusedOtherStorage = true
+  for shape in [arrayShape, perCpuShape, hashShape, ringShape] {
+    guard let plan = ProbeMapBackingPlan(shape: shape, cpus: kernelCpus, byteQuota: 1 << 20)
+    else {
+      planned = false
+      continue
+    }
+    let copies = shape.kind == .perCpu ? kernelCpus : 1
+    if plan.bytes != copies &* shape.capacity &* shape.elementSize { planned = false }
+    if ProbeMapBackingPlan(shape: shape, cpus: kernelCpus, byteQuota: plan.bytes) == nil {
+      planned = false
+    }
+    if ProbeMapBackingPlan(shape: shape, cpus: kernelCpus, byteQuota: plan.bytes &- 1) != nil {
+      refusedOverQuota = false
+    }
+    let short = blocks.take(Int(plan.bytes) &- 1)
+    let long = blocks.take(Int(plan.bytes) &+ 1)
+    switch shape.kind {
+    case .arrayMap, .perCpu:
+      if ProbeElementMap(shape: shape, cpus: kernelCpus, byteQuota: plan.bytes, slots: short) != nil
+        || ProbeElementMap(shape: shape, cpus: kernelCpus, byteQuota: plan.bytes, slots: long)
+          != nil
+      {
+        refusedOtherStorage = false
+      }
+    case .hashTable:
+      if ProbeHashMap(capacity: shape.capacity, byteQuota: plan.bytes, slots: short) != nil
+        || ProbeHashMap(capacity: shape.capacity, byteQuota: plan.bytes, slots: long) != nil
+      {
+        refusedOtherStorage = false
+      }
+    case .ring:
+      if ProbeRingMap(shape: shape, byteQuota: plan.bytes, slots: short) != nil
+        || ProbeRingMap(shape: shape, byteQuota: plan.bytes, slots: long) != nil
+      {
+        refusedOtherStorage = false
+      }
+    }
+  }
+  checks.expect(planned, "each kind of map plans exactly its capacity, per CPU for a per-CPU array")
+  checks.expect(refusedOverQuota, "a map one byte past its quota is not created")
+  checks.expect(refusedOtherStorage, "a map is created only over storage of exactly its size")
+}
+
+private func nativeTally(_ checks: inout Observations, _ blocks: inout Blocks) {
+  guard let maps = TallyMaps(&blocks), let text = mapTally(&blocks),
+    let image = loaded(&blocks, text, hook: .scheduler, maps: maps.bound),
+    var consumer = ProbeRingConsumer(shape: ringShape)
+  else {
+    checks.fail("the tracing probe and its maps are set up")
+    return
+  }
+  let threads: UInt64 = 150
+  let rounds: UInt64 = 3000
+  let modelSlots = blocks.words(64)
+  let modelEvents = blocks.words(Int(kernelCpus) &* 8)
+  let modelHits = blocks.words(Int(threads))
+  let modelDrops = blocks.words(Int(kernelCpus))
+  let modelRecords = blocks.words(Int(rounds) &* 3)
+  var modelHead: UInt64 = 0
+  var modelTail: UInt64 = 0
+  var verdicts = true
+  var recordsInOrder = true
+  var drained = true
+  var backpressureKept = false
+
+  /// The session's side: take up to `limit` records and compare each with
+  /// the model's next one.
+  func drain(_ limit: UInt64) {
+    var taken: UInt64 = 0
+    while taken < limit {
+      let expected = modelRecords + Int(modelTail) &* 3
+      var matches = false
+      let result = consumer.step(
+        head: maps.head.pointee.load(ordering: .acquiring),
+        copyByte: { slot, byte in
+          slot < ringShape.capacity && byte < 24 ? maps.ringBytes[Int(slot &* 24 &+ byte)] : nil
+        },
+        sink: { bytes, read in
+          guard bytes == 24 else { return true }
+          var same = true
+          var index: UInt64 = 0
+          while index < 24 {
+            let want = UInt8((expected[Int(index / 8)] >> ((index % 8) &* 8)) & 255)
+            if read(index) != want { same = false }
+            index &+= 1
+          }
+          matches = same
+          return true
+        },
+        releaseTail: { maps.tail.pointee.store($0, ordering: .releasing) })
+      if result == .empty { return }
+      guard result == .progress else {
+        drained = false
+        return
+      }
+      if !matches || modelTail >= modelHead { recordsInOrder = false }
+      modelTail &+= 1
+      taken &+= 1
+    }
+  }
+
+  var state: UInt64 = 0x5eed
+  var round: UInt64 = 0
+  while round < rounds {
+    state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+    let event = 1 &+ (state >> 40) % 3
+    let thread = 1000 &+ (state >> 20) % threads
+    let cpu = round % kernelCpus
+    let target = (state >> 10) % kernelCpus
+    // probes/tally.swift, restated. The hash table is judged afterwards.
+    modelSlots[Int(thread % 64)] &+= 1
+    modelEvents[Int(cpu &* 8 &+ event % 4)] &+= 1
+    modelHits[Int(thread &- 1000)] &+= 1
+    if event == 3 {
+      if modelHead &- modelTail < ringShape.capacity {
+        let record = modelRecords + Int(modelHead) &* 3
+        record[0] = thread
+        record[1] = cpu
+        record[2] = target
+        modelHead &+= 1
+      } else {
+        modelDrops[Int(cpu)] &+= 1
+      }
+    }
+    let context = schedulerContext(event: event, thread: thread, cpu: cpu, target: target)
+    if hit(image, cpu: cpu, context) != noVerdict { verdicts = false }
+    if round % 64 == 63 { drain(10) }
+    round &+= 1
+  }
+  checks.expect(verdicts, "every hit of the compiled tracing probe ends with no verdict")
+
+  // The array, as the bytes of its storage.
+  var arrayMatches = true
+  var slot = 0
+  while slot < 64 {
+    if maps.arrayBytes.loadUnaligned(fromByteOffset: slot &* 8, as: UInt64.self) != modelSlots[slot]
+    {
+      arrayMatches = false
+    }
+    slot &+= 1
+  }
+  checks.expect(arrayMatches, "the array holds what the probe's source stores")
+
+  // The per-CPU array and the hash table, read the way a probe reads them.
+  var perCpuMatches = true
+  var hashConsistent = true
+  var present: UInt64 = 0
+  var refusedHits: UInt64 = 0
+  var countedRefusals: UInt64 = 0
+  var countedDrops = true
+  var totalDrops: UInt64 = 0
+  var cpu: UInt64 = 0
+  while cpu < kernelCpus {
+    if var frame = ProbeHelperFrame(hook: .scheduler, cpu: cpu, maps: maps.bound) {
+      var kind: UInt64 = 0
+      while kind < 4 {
+        if frame.mapLoad(1, kind, 0, 8) != modelEvents[Int(cpu &* 8 &+ kind)] {
+          perCpuMatches = false
+        }
+        kind &+= 1
+      }
+      countedRefusals &+= frame.mapLoad(1, 4, 0, 8)
+      if frame.mapLoad(1, 5, 0, 8) != modelDrops[Int(cpu)] { countedDrops = false }
+      totalDrops &+= modelDrops[Int(cpu)]
+      if cpu == 0 {
+        var key: UInt64 = 0
+        while key < threads {
+          let stored = frame.hashLookup(2, 1000 &+ key, UInt64.max)
+          if stored == UInt64.max {
+            refusedHits &+= modelHits[Int(key)]
+          } else {
+            present &+= 1
+            if stored != modelHits[Int(key)] { hashConsistent = false }
+          }
+          key &+= 1
+        }
+      }
+      if frame.faulted { perCpuMatches = false }
+    } else {
+      perCpuMatches = false
+    }
+    cpu &+= 1
+  }
+  checks.expect(perCpuMatches, "each CPU's copy of the per-CPU array holds that CPU's events only")
+  checks.expect(
+    hashConsistent && present > 0 && present <= hashShape.capacity,
+    "the hash table holds a thread's hits for no more threads than its capacity")
+  checks.expect(
+    present < threads && countedRefusals == refusedHits,
+    "an insert the full table refused is reported to the probe and stores nothing")
+  checks.expect(maps.hash.pointee.canonicallyEncoded(), "the hash table's storage is canonical")
+
+  // The ring: nothing unconsumed was overwritten, every refusal was counted.
+  checks.expect(
+    maps.ring.pointee.head == modelHead
+      && maps.head.pointee.load(ordering: .acquiring) == modelHead,
+    "the ring published exactly the records that had room")
+  checks.expect(
+    totalDrops > 0 && countedDrops && maps.ring.pointee.dropped == totalDrops,
+    "a record emitted into a full ring is dropped, counted and reported to the probe")
+
+  // A session that cannot take a record yet keeps it.
+  if modelTail < modelHead {
+    let before = consumer.consumed
+    let held = consumer.step(
+      head: maps.head.pointee.load(ordering: .acquiring),
+      copyByte: { slot, byte in maps.ringBytes[Int(slot &* 24 &+ byte)] },
+      sink: { _, _ in false },
+      releaseTail: { maps.tail.pointee.store($0, ordering: .releasing) })
+    backpressureKept =
+      held == .backpressure && consumer.consumed == before
+      && maps.tail.pointee.load(ordering: .acquiring) == before
+  }
+  checks.expect(backpressureKept, "a record the session refuses stays in the ring")
+  drain(UInt64.max)
+  checks.expect(
+    drained && recordsInOrder && modelTail == modelHead && modelHead > ringShape.capacity,
+    "the session reads every published record once, in order, across the ring's wrap")
+
+  // A session cursor is not trusted beyond the ring's capacity.
+  if var stray = ProbeRingConsumer(shape: ringShape) {
+    let result = stray.step(
+      head: ringShape.capacity &+ 1, copyByte: { _, _ in 0 }, sink: { _, _ in true },
+      releaseTail: { _ in })
+    checks.expect(
+      result == .invalid && !stray.valid, "a head further ahead than the ring holds is refused")
+  }
+
+  // Past the capacity there is no element.
+  if var frame = ProbeHelperFrame(hook: .scheduler, cpu: 0, maps: maps.bound) {
+    frame.mapStore(0, 64, 0, 8, 1)
+    frame.mapStore(1, 8, 0, 8, 1)
+    frame.mapStore(0, 63, 4, 8, 1)
+    checks.expect(
+      frame.faults == 3 && frame.mapLoad(0, 63, 0, 8) == modelSlots[63],
+      "a store past a map's last element, or past an element's end, is refused")
+  }
+  checks.expect(maps.guardsIntact, "no map wrote outside its storage")
+}
+
+/// Per-processor results of the concurrent part.
+private struct ActorTally {
+  var emitted: UInt64 = 0
+  var refused: UInt64 = 0
+  var consumed: UInt64 = 0
+  var misordered: UInt64 = 0
+  var lastValue = InlineArray<8, UInt64>(repeating: UInt64.max)
+}
+
+private func concurrentMaps(_ checks: inout Observations, _ blocks: inout Blocks, actors: Int) {
+  let actors = min(actors, Int(kernelCpus))
+  guard actors > 0, let maps = TallyMaps(&blocks),
+    let made = ProbeRingConsumer(shape: ringShape)
+  else {
+    checks.fail("the maps of the concurrent part are set up")
+    return
+  }
+  let consumer = blocks.place(made)
+  let tallies = blocks.take(
+    actors &* MemoryLayout<ActorTally>.stride, alignment: MemoryLayout<ActorTally>.alignment
+  ).baseAddress!.bindMemory(to: ActorTally.self, capacity: actors)
+  var index = 0
+  while index < actors {
+    (tallies + index).initialize(to: ActorTally())
+    index &+= 1
+  }
+  let each: UInt64 = 2000
+
+  /// Processor 0 is also the session: it takes what is in the ring and
+  /// checks each producer's records arrive in the order it emitted them.
+  func consume() {
+    while true {
+      let result = consumer.pointee.step(
+        head: maps.head.pointee.load(ordering: .acquiring),
+        copyByte: { slot, byte in
+          slot < ringShape.capacity && byte < 24 ? maps.ringBytes[Int(slot &* 24 &+ byte)] : nil
+        },
+        sink: { _, read in
+          var producer: UInt64 = 0
+          var sequence: UInt64 = 0
+          var byte: UInt64 = 0
+          while byte < 8 {
+            producer |= UInt64(read(byte)) << (byte &* 8)
+            sequence |= UInt64(read(8 &+ byte)) << (byte &* 8)
+            byte &+= 1
+          }
+          if producer < UInt64(actors) {
+            if sequence != tallies[Int(producer)].consumed { tallies[0].misordered &+= 1 }
+            tallies[Int(producer)].consumed &+= 1
+          } else {
+            tallies[0].misordered &+= 1
+          }
+          return true
+        },
+        releaseTail: { maps.tail.pointee.store($0, ordering: .releasing) })
+      if result != .progress {
+        if result != .empty { tallies[0].misordered &+= 1 }
+        return
+      }
+    }
+  }
+
+  guestConcurrently(actors: actors) { actor in
+    let cpu = UInt64(actor)
+    guard var frame = ProbeHelperFrame(hook: .scheduler, cpu: cpu, maps: maps.bound) else {
+      tallies[actor].misordered &+= 1
+      return
+    }
+    var round: UInt64 = 0
+    while round < each {
+      // This CPU's element of the per-CPU array.
+      frame.mapStore(1, 6, 0, 8, frame.mapLoad(1, 6, 0, 8) &+ 1)
+      // Keys of this processor's own in the shared hash table.
+      let key = round % 8
+      if frame.hashInsert(2, cpu << 32 | key, round) == 1 {
+        tallies[actor].lastValue[Int(key)] = round
+      }
+      // A record to the shared ring.
+      if frame.ringEmit(3, 3, cpu, tallies[actor].emitted, round, 0) == 1 {
+        tallies[actor].emitted &+= 1
+      } else {
+        tallies[actor].refused &+= 1
+      }
+      if actor == 0 { consume() }
+      round &+= 1
+    }
+  }
+  consume()
+
+  var perCpuExact = true
+  var accounted = true
+  var delivered = true
+  var hashHeld = true
+  var emitted: UInt64 = 0
+  index = 0
+  while index < actors {
+    let tally = tallies[index]
+    if tally.emitted &+ tally.refused != each { accounted = false }
+    if tally.consumed != tally.emitted { delivered = false }
+    emitted &+= tally.emitted
+    if var frame = ProbeHelperFrame(hook: .scheduler, cpu: UInt64(index), maps: maps.bound) {
+      if frame.mapLoad(1, 6, 0, 8) != each { perCpuExact = false }
+      var key: UInt64 = 0
+      while key < 8 {
+        let stored = frame.hashLookup(2, UInt64(index) << 32 | key, UInt64.max)
+        if stored != tally.lastValue[Int(key)] { hashHeld = false }
+        key &+= 1
+      }
+    } else {
+      perCpuExact = false
+    }
+    index &+= 1
+  }
+  checks.expect(
+    perCpuExact, "processors storing to a per-CPU array at once each see only their own element")
+  checks.expect(
+    hashHeld && maps.hash.pointee.canonicallyEncoded(),
+    "a hash table written from every processor at once holds each key's last accepted value")
+  checks.expect(
+    accounted && delivered && tallies[0].misordered == 0
+      && maps.head.pointee.load(ordering: .acquiring) == emitted
+      && emitted > ringShape.capacity,
+    "a ring written from every processor at once delivers each accepted record once, in order")
+  checks.expect(maps.guardsIntact, "no map wrote outside its storage under concurrent use")
+}
+
+private func mapsAndRings(_ checks: inout Observations, actors: Int) {
+  var blocks = Blocks()
+  defer {
+    dispatcher = nil
+    blocks.release()
+  }
+  guard checks.expect(installDispatcher(&blocks), "the probe dispatcher is built") else { return }
+  fixedCapacities(&checks, &blocks)
+  nativeTally(&checks, &blocks)
+  concurrentMaps(&checks, &blocks, actors: actors)
+}
+
+// MARK: probes.helper-isolation
+
+/// A packet its owner gives out only through bounded reads, and what was
+/// asked of it.
+private struct OwnedPacket {
+  var bytes = InlineArray<40, UInt8>(repeating: 0)
+  var length: UInt64 = 40
+  var reads: UInt64 = 0
+  var furthest: UInt64 = 0
+}
+
+private let readOwnedPacket: ProbePacket.Reader = { owner, index, width, value in
+  let packet = UnsafeMutablePointer(mutating: owner.assumingMemoryBound(to: OwnedPacket.self))
+  packet.pointee.reads &+= 1
+  guard index <= packet.pointee.length, width <= packet.pointee.length &- index else {
+    return false
+  }
+  if index &+ width > packet.pointee.furthest { packet.pointee.furthest = index &+ width }
+  var result: UInt64 = 0
+  var byte: UInt64 = 0
+  while byte < width {
+    result = result << 8 | UInt64(packet.pointee.bytes[Int(index &+ byte)])
+    byte &+= 1
+  }
+  value.pointee = result
+  return true
+}
+
+private func helperIsolation(_ checks: inout Observations) {
+  var blocks = Blocks()
+  defer {
+    dispatcher = nil
+    blocks.release()
+  }
+  guard checks.expect(installDispatcher(&blocks), "the probe dispatcher is built"),
+    let maps = TallyMaps(&blocks), let tally = mapTally(&blocks), let filter = mapGuard(&blocks),
+    let tracing = loaded(&blocks, tally, hook: .scheduler, maps: maps.bound),
+    let filtering = loaded(&blocks, filter, hook: .packet, maps: noMaps)
+  else {
+    checks.fail("the probes and their maps are set up")
+    return
+  }
+
+  // The helper vector holds the helpers' entries and nothing else.
+  var vectorExact = true
+  var slot: UInt64 = 0
+  while slot < ProbeHelperVector.pageBytes / 8 {
+    let word = filter.vector.loadUnaligned(fromByteOffset: Int(slot &* 8), as: UInt64.self)
+    if let helper = ProbeHelper(rawValue: slot) {
+      if word == 0 || word != probeHelperEntryAddress(helper) { vectorExact = false }
+    } else if word != 0 {
+      vectorExact = false
+    }
+    slot &+= 1
+  }
+  checks.expect(vectorExact, "the helper vector holds each helper's entry and is otherwise zero")
+  let page = blocks.take(Int(ProbeHelperVector.pageBytes))
+  checks.expect(
+    !ProbeHelperVector.fill(page, entry: { $0 == .ringEmit ? 0 : 1 })
+      && !ProbeHelperVector.fill(
+        UnsafeMutableRawBufferPointer(rebasing: page[0..<64]), entry: { _ in 1 }),
+    "a vector with a helper missing, or of another size, is not filled")
+
+  // The compiled filter decides from its context lanes and the packet.
+  let packet = blocks.place(OwnedPacket())
+  func verdict(
+    direction: ProbePacketDirection = .ingress, version: UInt8 = 4, proto: UInt8 = 6,
+    port: UInt16 = 443, length: UInt64 = 40, flow: UInt64 = 0x12_3456, owned: Bool = false,
+    image: UInt64? = nil
+  ) -> UInt64 {
+    packet.pointee.bytes = .init(repeating: 0)
+    packet.pointee.bytes[0] = version << 4 | 5
+    packet.pointee.bytes[9] = proto
+    packet.pointee.bytes[22] = UInt8(port >> 8)
+    packet.pointee.bytes[23] = UInt8(port & 255)
+    packet.pointee.length = length
+    let context = ProbeContext.packet(
+      interface: 2, direction: direction, byteCount: length, transportProtocol: UInt64(proto),
+      flow: flow)
+    if owned {
+      return hit(
+        image ?? filtering, cpu: 1, context,
+        packet: ProbePacket(owner: UnsafeRawPointer(packet), reader: readOwnedPacket))
+    }
+    return withUnsafeBytes(of: &packet.pointee.bytes) { bytes in
+      hit(
+        image ?? filtering, cpu: 1, context,
+        packet: ProbePacket(bytes: UnsafeRawBufferPointer(rebasing: bytes[0..<Int(length)])))
+    }
+  }
+  let pass = ProbeNativeVerdict.encode(.pass) ?? .max
+  let drop = ProbeNativeVerdict.encode(.drop) ?? .max
+  checks.expect(
+    verdict() == ProbeNativeVerdict.encode(.mark(0x3456)) && verdict(port: 80) == pass
+      && verdict(proto: 17) == drop && verdict(version: 6, proto: 17) == pass,
+    "the compiled filter's verdict follows the packet bytes it reads")
+  checks.expect(
+    verdict(direction: .egress, proto: 17) == pass && verdict(flow: 0xabcd_0007)
+      == ProbeNativeVerdict.encode(.mark(7)),
+    "the compiled filter's verdict follows its hook's context lanes")
+  checks.expect(
+    verdict(length: 23) == pass && verdict(proto: 17, length: 9) == pass,
+    "a read past the packet's end gives zero, never the bytes that follow")
+
+  // A packet reaches the probe only through the bounded reads of its owner.
+  packet.pointee.reads = 0
+  packet.pointee.furthest = 0
+  let viaOwner = verdict(owned: true)
+  let reads = packet.pointee.reads
+  checks.expect(
+    viaOwner == ProbeNativeVerdict.encode(.mark(0x3456)) && reads == 3
+      && packet.pointee.furthest == 24,
+    "the filter gets the packet only through the reads it makes of the packet's owner")
+  packet.pointee.reads = 0
+  let egress = verdict(direction: .egress, owned: true)
+  checks.expect(egress == pass && packet.pointee.reads == 0, "a hit that reads nothing reads nothing")
+
+  // An image is entered only with its own hook family's context.
+  let failed = ProbeNativeVerdict.failed
+  packet.pointee.reads = 0
+  let scheduler = schedulerContext(event: 1, thread: 1, cpu: 1, target: 1)
+  let wrongContext = hit(
+    filtering, cpu: 1, scheduler,
+    packet: ProbePacket(owner: UnsafeRawPointer(packet), reader: readOwnedPacket))
+  let packetContext = ProbeContext.packet(
+    interface: 2, direction: .ingress, byteCount: 40, transportProtocol: 6, flow: 1)
+  checks.expect(
+    wrongContext == failed && packet.pointee.reads == 0 && hit(tracing, cpu: 1, packetContext)
+      == failed && maps.untouched,
+    "an image is not entered with another hook family's context")
+  checks.expect(
+    hit(tracing, cpu: kernelCpus, scheduler) == failed && maps.untouched,
+    "an image is not entered on a CPU the dispatcher has no slot for")
+
+  // A helper the hook does not have fails the hit: the filter's text as a
+  // scheduler probe reads the packet, the tracing text as a packet filter
+  // writes maps.
+  packet.pointee.reads = 0
+  if let misfiled = loaded(&blocks, filter, hook: .scheduler, maps: noMaps),
+    let overreaching = loaded(&blocks, tally, hook: .packet, maps: maps.bound)
+  {
+    checks.expect(
+      hit(
+        misfiled, cpu: 1, scheduler,
+        packet: ProbePacket(owner: UnsafeRawPointer(packet), reader: readOwnedPacket)) == failed
+        && packet.pointee.reads == 0,
+      "a packet read from a hook that has no packet fails the hit and reads nothing")
+    checks.expect(
+      hit(overreaching, cpu: 1, packetContext) == failed && maps.untouched,
+      "a map or ring write from a filter hook fails the hit and writes nothing")
+  } else {
+    checks.fail("the misfiled images are loaded")
+  }
+
+  // A map the attachment does not bind, or binds as another kind, is not
+  // reached.
+  if let unbound = loaded(&blocks, tally, hook: .scheduler, maps: noMaps),
+    let other = TallyMaps(&blocks)
+  {
+    let shuffled = blocks.take(
+      4 &* MemoryLayout<ProbeMapBinding>.stride, alignment: MemoryLayout<ProbeMapBinding>.alignment
+    ).baseAddress!.bindMemory(to: ProbeMapBinding.self, capacity: 4)
+    var index = 0
+    while index < 4 {
+      (shuffled + index).initialize(to: other.bindings[3 &- index])
+      index &+= 1
+    }
+    let migration = schedulerContext(event: 3, thread: 77, cpu: 1, target: 2)
+    checks.expect(
+      hit(unbound, cpu: 1, migration) == failed && maps.untouched,
+      "a probe whose attachment binds no maps reaches none")
+    if let crossed = loaded(
+      &blocks, tally, hook: .scheduler, maps: UnsafeBufferPointer(start: shuffled, count: 4))
+    {
+      checks.expect(
+        hit(crossed, cpu: 1, migration) == failed && other.untouched && other.guardsIntact,
+        "a helper given a map of another kind fails the hit and writes nothing")
+    } else {
+      checks.fail("the crossed image is loaded")
+    }
+  } else {
+    checks.fail("the unbound image is loaded")
+  }
+
+  // The kernel's bounds hold whatever the image was verified against: the
+  // tracing text over an array of 8 elements instead of its declared 64.
+  if let small = TallyMaps(
+    &blocks, array: ProbeMapShape(kind: .arrayMap, capacity: 8, elementSize: 8)),
+    let narrowed = loaded(&blocks, tally, hook: .scheduler, maps: small.bound)
+  {
+    let inside = hit(narrowed, cpu: 2, schedulerContext(event: 1, thread: 64 &+ 5, cpu: 2, target: 2))
+    let stored = small.arrayBytes.loadUnaligned(fromByteOffset: 5 &* 8, as: UInt64.self)
+    let outside = hit(
+      narrowed, cpu: 2, schedulerContext(event: 1, thread: 64 &+ 9, cpu: 2, target: 2))
+    checks.expect(
+      inside == noVerdict && stored == 1, "an element inside the bound map is stored")
+    checks.expect(
+      outside == failed && small.guardsIntact
+        && small.arrayBytes.loadUnaligned(fromByteOffset: 5 &* 8, as: UInt64.self) == 1,
+      "an element past the bound map's capacity fails the hit and stores nothing")
+  } else {
+    checks.fail("the narrowed image is loaded")
+  }
+
+  // The helper entries act only for a running hit.
+  let lanes = blocks.words(8)
+  tarwinProbeMapStore(0, 3, 0, 8, 99)
+  let outsideHit =
+    tarwinProbeMapLoad(0, 3, 0, 8) == 0 && tarwinProbeHashInsert(2, 5, 6) == 0
+    && tarwinProbeRingEmit(3, 3, 1, 2, 3, 0) == 0 && tarwinProbePacketRead(0, 1) == 0
+  checks.expect(
+    outsideHit && maps.untouched && lanes[0] == 0,
+    "a helper entry reached with no hit running does nothing")
+
+  // After every refused hit the probes still run to their verdicts.
+  let after = hit(tracing, cpu: 3, schedulerContext(event: 3, thread: 1007, cpu: 3, target: 0))
+  checks.expect(
+    after == noVerdict && maps.ring.pointee.head == 1 && maps.ringWord(slot: 0, word: 0) == 1007
+      && maps.ringWord(slot: 0, word: 1) == 3 && maps.ringWord(slot: 0, word: 2) == 0
+      && verdict(proto: 17) == drop,
+    "after the refused hits both probes still run to their verdicts")
+  checks.expect(maps.guardsIntact, "no hit wrote outside a map's storage")
+}
+
+// MARK: probes.hook.*
+
+private let seenShape = ProbeMapShape(kind: .arrayMap, capacity: 16, elementSize: 8)
+private let sessionShape = ProbeMapShape(kind: .ring, capacity: 64, elementSize: 32)
+
+/// The two maps `probes/record.swift` declares.
+private struct RecordMaps {
+  let seen: UnsafeMutableRawBufferPointer
+  let session: UnsafeMutableRawBufferPointer
+  let ring: UnsafeMutablePointer<ProbeRingMap>
+  let head: UnsafeMutablePointer<Atomic<UInt64>>
+  let bindings: UnsafeMutablePointer<ProbeMapBinding>
+
+  init?(_ blocks: inout Blocks) {
+    guard let seenPlan = ProbeMapBackingPlan(shape: seenShape, cpus: kernelCpus, byteQuota: 1 << 16),
+      let sessionPlan = ProbeMapBackingPlan(
+        shape: sessionShape, cpus: kernelCpus, byteQuota: 1 << 16)
+    else { return nil }
+    seen = blocks.guarded(Int(seenPlan.bytes))
+    session = blocks.guarded(Int(sessionPlan.bytes))
+    guard
+      let seenMap = ProbeElementMap(
+        shape: seenShape, cpus: kernelCpus, byteQuota: seenPlan.bytes, slots: seen),
+      let sessionMap = ProbeRingMap(
+        shape: sessionShape, byteQuota: sessionPlan.bytes, slots: session)
+    else { return nil }
+    ring = blocks.place(sessionMap)
+    head = blocks.place(Atomic<UInt64>(0))
+    let tail = blocks.place(Atomic<UInt64>(0))
+    let locks = blocks.take(
+      2 &* MemoryLayout<ProbeMapLock>.stride, alignment: MemoryLayout<ProbeMapLock>.alignment
+    ).baseAddress!.bindMemory(to: ProbeMapLock.self, capacity: 2)
+    locks.initialize(to: ProbeMapLock())
+    (locks + 1).initialize(to: ProbeMapLock())
+    bindings = blocks.take(
+      2 &* MemoryLayout<ProbeMapBinding>.stride, alignment: MemoryLayout<ProbeMapBinding>.alignment
+    ).baseAddress!.bindMemory(to: ProbeMapBinding.self, capacity: 2)
+    bindings.initialize(
+      to: ProbeMapBinding(map: .elements(blocks.place(seenMap)), lock: UnsafePointer(locks)))
+    (bindings + 1).initialize(
+      to: ProbeMapBinding(
+        map: .ring(ring, head: UnsafePointer(head), tail: UnsafePointer(tail)),
+        lock: UnsafePointer(locks + 1)))
+  }
+
+  var bound: UnsafeBufferPointer<ProbeMapBinding> {
+    UnsafeBufferPointer(start: bindings, count: 2)
+  }
+
+  func word(_ element: Int) -> UInt64 {
+    seen.loadUnaligned(fromByteOffset: element &* 8, as: UInt64.self)
+  }
+
+  func sent(_ record: UInt64, _ word: Int) -> UInt64 {
+    session.loadUnaligned(fromByteOffset: Int(record) &* 32 &+ word &* 8, as: UInt64.self)
+  }
+
+  var published: UInt64 { head.pointee.load(ordering: .acquiring) }
+}
+
+/// What the hits at one observing hook showed.
+private struct Observed {
+  var ready = true
+  var completed = true
+  var lanes = true
+  var records = true
+  var foreign = true
+  var unrepresentable = true
+  var detached = true
+  var contained = true
+
+  mutating func report(_ checks: inout Observations) {
+    guard checks.expect(ready, "the compiled probe is armed at the hook's point") else { return }
+    checks.expect(completed, "every hit runs the probe inside its verified cost, with no verdict")
+    checks.expect(lanes, "the probe sees exactly the lanes of the site's context")
+    checks.expect(records, "each hit sends one record to the session, in the order of the hits")
+    checks.expect(
+      foreign, "a context of another hook family is a counted failed hit that enters nothing")
+    checks.expect(
+      unrepresentable, "a site with no representable context is a counted failed hit")
+    checks.expect(detached, "once the point is drained a hit builds no context and runs nothing")
+    checks.expect(contained, "the probe wrote nothing outside its maps")
+  }
+}
+
+private func isNone(_ result: ProbeHitResult) -> Bool {
+  if case .completed(.none) = result { return true }
+  return false
+}
+
+private func isInactive(_ result: ProbeHitResult) -> Bool {
+  if case .inactive = result { return true }
+  return false
+}
+
+private func isWrongHook(_ result: ProbeHitResult) -> Bool {
+  if case .wrongHook = result { return true }
+  return false
+}
+
+/// Arms the compiled record probe of `hook` at a hook point of that family
+/// and hits it with `count` contexts of the site; `context(n)` is the n-th.
+/// The point is armed with the cost the verifier proved. The instruction
+/// meter is the case's counter: it charges each hit exactly that cost, the
+/// most the point admits.
+private func observe(
+  _ observed: inout Observed, _ blocks: inout Blocks, _ which: Compiled, hook: ProbeHook,
+  count: Int, context: (Int) -> ProbeContext?, foreign: ProbeContext
+) {
+  guard let maps = RecordMaps(&blocks), let text = mapText(&blocks, which),
+    let image = loaded(&blocks, text, hook: hook, maps: maps.bound), let dispatcher,
+    let made = ProbeHookPoint(identifier: UInt64(which.rawValue) &+ 1, hook: hook)
+  else {
+    observed.ready = false
+    return
+  }
+  let point = blocks.place(made)
+  let cost = which.probe.cost
+  guard point.pointee.claim(image: image), point.pointee.arm(image: image, worstCaseCost: cost),
+    point.pointee.armed
+  else {
+    observed.ready = false
+    return
+  }
+  var meter: UInt64 = 0
+  let laneCount = Int(ProbeContextLayout.lanes(for: hook))
+  var index = 0
+  while index < count {
+    let cpu = UInt64(index) % kernelCpus
+    actingCpu = cpu
+    let result = point.pointee.hit(
+      cpu: cpu, context: { context(index) },
+      meter: {
+        meter &+= cost
+        return meter
+      },
+      enter: { image, lanes in dispatcher.pointee.enter(image: image, cpu: cpu, context: lanes) })
+    if !isNone(result) { observed.completed = false }
+    if let expected = context(index) {
+      expected.withLanes { expected in
+        var lane = 0
+        while lane < 15 {
+          let want = lane < laneCount ? expected[lane] : 0
+          if maps.word(lane) != want { observed.lanes = false }
+          lane &+= 1
+        }
+        if maps.published != UInt64(index) &+ 1 {
+          observed.records = false
+        } else {
+          var word = 0
+          while word < 4 {
+            if maps.sent(UInt64(index), word) != expected[word] { observed.records = false }
+            word &+= 1
+          }
+        }
+      }
+    } else {
+      observed.ready = false
+    }
+    if maps.word(15) != UInt64(index) &+ 1 { observed.lanes = false }
+    index &+= 1
+  }
+  if point.pointee.failureCount != 0 { observed.completed = false }
+
+  // Another family's context, and no context at all.
+  let hits = maps.word(15)
+  let other = point.pointee.hit(
+    cpu: 0, context: { foreign }, meter: { 0 },
+    enter: { image, lanes in dispatcher.pointee.enter(image: image, cpu: 0, context: lanes) })
+  if !isWrongHook(other) || point.pointee.failureCount != 1 || maps.word(15) != hits
+    || maps.published != hits
+  {
+    observed.foreign = false
+  }
+  var entered = false
+  let absent = point.pointee.hit(
+    cpu: 0, context: { nil }, meter: { 0 },
+    enter: { _, _ in
+      entered = true
+      return 0
+    })
+  if !isWrongHook(absent) || entered || point.pointee.failureCount != 2 || maps.word(15) != hits {
+    observed.unrepresentable = false
+  }
+
+  // Detach: unpublish, drain, and the site is one load and one compare.
+  var built = false
+  if !point.pointee.unpublishAndDrain(image: image) || point.pointee.armed || point.pointee.owned {
+    observed.detached = false
+  }
+  let after = point.pointee.hit(
+    cpu: 0,
+    context: {
+      built = true
+      return context(0)
+    }, meter: { 0 },
+    enter: { image, lanes in dispatcher.pointee.enter(image: image, cpu: 0, context: lanes) })
+  if !isInactive(after) || built || maps.word(15) != hits || maps.published != hits {
+    observed.detached = false
+  }
+  if !guardIntact(maps.seen) || !guardIntact(maps.session) { observed.contained = false }
+}
+
+private func hookCase(
+  _ checks: inout Observations, _ body: (inout Observed, inout Blocks) -> Void
+) {
+  var blocks = Blocks()
+  defer {
+    dispatcher = nil
+    blocks.release()
+  }
+  guard checks.expect(installDispatcher(&blocks), "the probe dispatcher is built") else { return }
+  var observed = Observed()
+  body(&observed, &blocks)
+  observed.report(&checks)
+}
+
+private let foreignPacket = ProbeContext.packet(
+  interface: 1, direction: .ingress, byteCount: 60, transportProtocol: 6, flow: 9)
+private let foreignScheduler = ProbeContext.scheduler(
+  .wakeUp, thread: 5, cpu: 1, sourceCPU: 1, targetCPU: 2)
+
+private func tracepointHook(_ checks: inout Observations) {
+  hookCase(&checks) { observed, blocks in
+    // Records of every length a tracepoint context carries, longest first so
+    // a shorter record shows its unused words as zero.
+    observe(
+      &observed, &blocks, .tracepoint, hook: .tracepoint, count: 20,
+      context: { n in
+        ProbeContext.tracepoint(wordCount: UInt64(4 &- n % 5)) { word in
+          0x7000 &+ UInt64(n) &* 16 &+ word
+        }
+      }, foreign: foreignScheduler)
+  }
+  // A record longer than the context carries is not truncated into one.
+  checks.expect(
+    ProbeContext.tracepoint(wordCount: 5, word: { $0 }) == nil,
+    "a tracepoint record longer than four words has no context")
+}
+
+private func functionHook(_ checks: inout Observations) {
+  hookCase(&checks) { observed, blocks in
+    observe(
+      &observed, &blocks, .entry, hook: .entry, count: 21,
+      context: { n in
+        ProbeContext.functionEntry(argumentCount: UInt64(6 &- n % 7)) { argument in
+          0xa000 &+ UInt64(n) &* 16 &+ argument
+        }
+      }, foreign: foreignScheduler)
+    observe(
+      &observed, &blocks, .exit, hook: .exit, count: 21,
+      context: { n in
+        ProbeContext.functionExit(
+          argumentCount: UInt64(6 &- n % 7),
+          argument: { argument in 0xb000 &+ UInt64(n) &* 16 &+ argument },
+          result: 0xffff_0000 &+ UInt64(n))
+      },
+      // An entry context does not reach an exit probe.
+      foreign: ProbeContext.functionEntry(argumentCount: 1, argument: { _ in 1 })
+        ?? foreignScheduler)
+  }
+  checks.expect(
+    ProbeContext.functionEntry(argumentCount: 7, argument: { $0 }) == nil
+      && ProbeContext.functionExit(argumentCount: 7, argument: { $0 }, result: 0) == nil,
+    "a function with more than six integer arguments has no context")
+}
+
+private func schedulerHook(_ checks: inout Observations) {
+  hookCase(&checks) { observed, blocks in
+    observe(
+      &observed, &blocks, .scheduler, hook: .scheduler, count: 24,
+      context: { n in
+        let cpu = UInt64(n) % kernelCpus
+        switch n % 3 {
+        case 0:
+          return ProbeContext.scheduler(
+            .contextSwitch, thread: 0x100 &+ UInt64(n), cpu: cpu, sourceCPU: cpu, targetCPU: cpu)
+        case 1:
+          return ProbeContext.scheduler(
+            .wakeUp, thread: 0x200 &+ UInt64(n), cpu: cpu, sourceCPU: cpu,
+            targetCPU: (cpu &+ 1) % kernelCpus)
+        default:
+          return ProbeContext.scheduler(
+            .migration, thread: 0x300 &+ UInt64(n), cpu: cpu, sourceCPU: (cpu &+ 2) % kernelCpus,
+            targetCPU: (cpu &+ 3) % kernelCpus)
+        }
+      }, foreign: foreignPacket)
+  }
+}
+
+private func systemCallHook(_ checks: inout Observations) {
+  hookCase(&checks) { observed, blocks in
+    observe(
+      &observed, &blocks, .sysEnter, hook: .sysEnter, count: 16,
+      context: { n in
+        ProbeContext.systemCallEntry(number: 3 &+ UInt64(n)) { argument in
+          0xc000 &+ UInt64(n) &* 16 &+ argument
+        }
+      }, foreign: foreignScheduler)
+    observe(
+      &observed, &blocks, .sysExit, hook: .sysExit, count: 16,
+      context: { n in
+        ProbeContext.systemCallExit(
+          number: 3 &+ UInt64(n),
+          argument: { argument in 0xd000 &+ UInt64(n) &* 16 &+ argument },
+          status: UInt64(n % 4), detail: 0xe0 &+ UInt64(n), first: 0xf000 &+ UInt64(n),
+          second: 0xf800 &+ UInt64(n))
+      },
+      // An entry context does not reach an exit probe.
+      foreign: ProbeContext.systemCallEntry(number: 3, argument: { $0 }))
+  }
+}
+
+private func blockAndFileHook(_ checks: inout Observations) {
+  hookCase(&checks) { observed, blocks in
+    observe(
+      &observed, &blocks, .block, hook: .block, count: 16,
+      context: { n in
+        ProbeContext.block(
+          n % 2 == 0 ? .request : .completion, device: 2, request: 0x500 &+ UInt64(n / 2),
+          firstBlock: UInt64(n / 2) &* 8, blockCount: 8, quality: UInt64(n % 3),
+          status: n % 2 == 0 ? 0 : UInt64(n % 5))
+      },
+      // A file event does not reach a block probe.
+      foreign: ProbeContext.file(
+        .request, volume: 1, node: 2, request: 3, operation: 4, status: 0))
+    observe(
+      &observed, &blocks, .fileEvent, hook: .fileEvent, count: 16,
+      context: { n in
+        ProbeContext.file(
+          n % 2 == 0 ? .request : .completion, volume: 4, node: 0x900 &+ UInt64(n / 2),
+          request: 0x600 &+ UInt64(n / 2), operation: UInt64(n % 4),
+          status: n % 2 == 0 ? 0 : UInt64(n % 3))
+      },
+      foreign: ProbeContext.block(
+        .request, device: 1, request: 2, firstBlock: 3, blockCount: 4, quality: 0, status: 0))
+  }
+}
+
+private func auditHook(_ checks: inout Observations) {
+  hookCase(&checks) { observed, blocks in
+    observe(
+      &observed, &blocks, .audit, hook: .audit, count: 18,
+      context: { n in
+        switch n % 3 {
+        case 0:
+          return ProbeContext.audit(
+            .handleCreation, process: 0x40 &+ UInt64(n), object: 0x8000 &+ UInt64(n),
+            right: 0b1011, result: 0)
+        case 1:
+          return ProbeContext.audit(
+            .entitlementCheck, process: 0x40 &+ UInt64(n), object: 0, right: 0x77 &+ UInt64(n),
+            result: UInt64(n % 2))
+        default:
+          return ProbeContext.audit(
+            .processCreation, process: 0x40 &+ UInt64(n), object: 0x9000 &+ UInt64(n), right: 0,
+            result: 0)
+        }
+      }, foreign: foreignPacket)
+  }
+}
+
+/// A filter image armed at a point of its family.
+private func armed(
+  _ blocks: inout Blocks, _ which: Compiled, hook: ProbeHook, identifier: UInt64
+) -> (point: UnsafeMutablePointer<ProbeHookPoint>, image: UInt64)? {
+  guard let text = mapText(&blocks, which),
+    let image = loaded(&blocks, text, hook: hook, maps: noMaps),
+    let made = ProbeHookPoint(identifier: identifier, hook: hook)
+  else { return nil }
+  let point = blocks.place(made)
+  guard point.pointee.claim(image: image),
+    point.pointee.arm(image: image, worstCaseCost: which.probe.cost)
+  else { return nil }
+  return (point, image)
+}
+
+private func packetHook(_ checks: inout Observations) {
+  var blocks = Blocks()
+  defer {
+    dispatcher = nil
+    blocks.release()
+  }
+  guard checks.expect(installDispatcher(&blocks), "the probe dispatcher is built"),
+    let dispatcher, let (point, image) = armed(&blocks, .route, hook: .packet, identifier: 21)
+  else {
+    checks.fail("the compiled packet filter is armed at the hook's point")
+    return
+  }
+  // Endpoints 1...8 resolve; the site checks a redirect's endpoint.
+  func decide(
+    interface: UInt64, direction: ProbePacketDirection = .ingress, bytes: UInt64 = 60,
+    proto: UInt64 = 6, flow: UInt64 = 0, cpu: UInt64 = 0
+  ) -> ProbePacketDecision {
+    actingCpu = cpu
+    return point.pointee.filterPacket(
+      cpu: cpu,
+      context: {
+        ProbeContext.packet(
+          interface: interface, direction: direction, byteCount: bytes, transportProtocol: proto,
+          flow: flow)
+      }, meter: { 0 },
+      enter: { image, lanes in dispatcher.pointee.enter(image: image, cpu: cpu, context: lanes) },
+      redirectEndpointValid: { $0 >= 1 && $0 <= 8 })
+  }
+
+  // probes/route.swift, restated, over every combination of its lanes.
+  var agrees = true
+  var seen = InlineArray<4, Bool>(repeating: false)
+  var step: UInt64 = 0
+  while step < 480 {
+    let interface = 1 &+ step % 8
+    let direction: ProbePacketDirection = step % 5 == 4 ? .egress : .ingress
+    let bytes: UInt64 = step % 3 == 2 ? 9000 : 40 &+ step
+    let proto: UInt64 = step % 4 == 3 ? 17 : 6
+    let flow = step &* 0x9e37 &+ step / 7
+    let expected: ProbePacketDecision
+    if direction == .egress {
+      expected = .pass
+    } else if proto == 17 {
+      expected = .drop
+    } else if bytes > 1500 {
+      expected = .redirect(interface)
+    } else if flow & 1 == 1 {
+      expected = .mark((flow >> 1) & 0xffff)
+    } else {
+      expected = .pass
+    }
+    let decision = decide(
+      interface: interface, direction: direction, bytes: bytes, proto: proto, flow: flow,
+      cpu: step % kernelCpus)
+    if decision != expected { agrees = false }
+    switch decision {
+    case .pass: seen[0] = true
+    case .drop: seen[1] = true
+    case .redirect: seen[2] = true
+    case .mark: seen[3] = true
+    }
+    step &+= 1
+  }
+  checks.expect(agrees, "the site does with each packet what the compiled filter's source says")
+  checks.expect(
+    seen[0] && seen[1] && seen[2] && seen[3] && point.pointee.failureCount == 0,
+    "pass, drop, redirect and mark each come back from the compiled filter")
+
+  // A redirect is only as good as its endpoint.
+  let unresolved = decide(interface: 40, bytes: 9000)
+  checks.expect(
+    unresolved == .drop && point.pointee.failureCount == 1,
+    "a redirect to an endpoint that does not resolve drops the packet and is counted")
+  let nowhere = decide(interface: 0, bytes: 9000)
+  checks.expect(
+    nowhere == .drop && point.pointee.failureCount == 2,
+    "a redirect to no endpoint drops the packet and is counted")
+
+  // A hit that fails drops the packet.
+  let failed = decide(interface: 1, cpu: kernelCpus)
+  checks.expect(
+    failed == .drop && point.pointee.failureCount == 3,
+    "a hit that cannot run drops the packet and is counted")
+
+  // No probe, no opinion.
+  var built = false
+  let drained = point.pointee.unpublishAndDrain(image: image)
+  let unfiltered = point.pointee.filterPacket(
+    cpu: 0,
+    context: {
+      built = true
+      return nil
+    }, meter: { 0 }, enter: { _, _ in 2 }, redirectEndpointValid: { _ in true })
+  checks.expect(
+    drained && unfiltered == .pass && !built && point.pointee.failureCount == 3,
+    "with the filter detached the packet passes and no context is built")
+}
+
+private func endpointHook(_ checks: inout Observations) {
+  var blocks = Blocks()
+  defer {
+    dispatcher = nil
+    blocks.release()
+  }
+  guard checks.expect(installDispatcher(&blocks), "the probe dispatcher is built"),
+    let dispatcher, let (point, image) = armed(&blocks, .deliver, hook: .endpoint, identifier: 22)
+  else {
+    checks.fail("the compiled endpoint filter is armed at the hook's point")
+    return
+  }
+  let payload = blocks.take(64)
+  func delivers(
+    _ point: UnsafeMutablePointer<ProbeHookPoint>, endpoint: UInt64, bytes: UInt64 = 60,
+    proto: UInt64 = 6, flow: UInt64 = 0, first: UInt8 = 0x45, cpu: UInt64 = 0
+  ) -> Bool {
+    payload[0] = first
+    actingCpu = cpu
+    return point.pointee.filterEndpoint(
+      cpu: cpu,
+      context: {
+        ProbeContext.endpoint(
+          endpoint: endpoint, byteCount: bytes, transportProtocol: proto, flow: flow)
+      }, meter: { 0 },
+      enter: { image, lanes in
+        dispatcher.pointee.enter(
+          image: image, cpu: cpu, context: lanes,
+          packet: ProbePacket(bytes: UnsafeRawBufferPointer(payload)))
+      })
+  }
+
+  // probes/deliver.swift, restated, over every combination of its inputs.
+  var agrees = true
+  var delivered: UInt64 = 0
+  var withheld: UInt64 = 0
+  var step: UInt64 = 0
+  while step < 480 {
+    let endpoint = 7 &+ step % 4
+    let bytes: UInt64 = step % 7 == 6 ? 1501 &+ step : 1500 &- step
+    let proto: UInt64 = step % 3 == 2 ? 17 : 6
+    let flow = step % 11 == 10 ? step << 8 | 0xff : step << 8 | (step % 0xff)
+    let first: UInt8 = step % 13 == 12 ? 0 : 0x45
+    let expected =
+      !(proto == 17 && endpoint == 9) && bytes <= 1500 && flow & 0xff != 0xff && first != 0
+    let got = delivers(
+      point, endpoint: endpoint, bytes: bytes, proto: proto, flow: flow, first: first,
+      cpu: step % kernelCpus)
+    if got != expected { agrees = false }
+    if got { delivered &+= 1 } else { withheld &+= 1 }
+    step &+= 1
+  }
+  checks.expect(
+    agrees, "the site delivers exactly the packets the compiled filter's source passes")
+  checks.expect(
+    delivered > 0 && withheld > 0 && point.pointee.failureCount == 0,
+    "pass and drop each come back from the compiled filter")
+
+  // A hit that fails does not deliver.
+  checks.expect(
+    !delivers(point, endpoint: 7, cpu: kernelCpus) && point.pointee.failureCount == 1,
+    "a hit that cannot run withholds the packet and is counted")
+
+  // An endpoint filter has two verdicts. The packet filter's text at an
+  // endpoint point answers with a redirect, which is not one of them.
+  if let (other, _) = armed(&blocks, .route, hook: .endpoint, identifier: 23) {
+    let redirected = delivers(other, endpoint: 7, bytes: 1, proto: 9000, flow: 6)
+    checks.expect(
+      !redirected && other.pointee.failureCount == 1,
+      "a verdict an endpoint filter does not have withholds the packet and is counted")
+  } else {
+    checks.fail("the packet filter's text is armed at an endpoint point")
+  }
+
+  var built = false
+  let drained = point.pointee.unpublishAndDrain(image: image)
+  let unfiltered = point.pointee.filterEndpoint(
+    cpu: 0,
+    context: {
+      built = true
+      return nil
+    }, meter: { 0 }, enter: { _, _ in 2 })
+  checks.expect(
+    drained && unfiltered && !built,
+    "with the filter detached the packet is delivered and no context is built")
+}
+
+func nativeProbeCases() -> [GuestCase] {
+  [
+    GuestCase("probes.maps-and-rings") { context in
+      let actors = context.actors
+      measured(&context) { mapsAndRings(&$0, actors: actors) }
+    },
+    GuestCase("probes.helper-isolation") { context in measured(&context, helperIsolation) },
+    GuestCase("probes.hook.tracepoint") { context in measured(&context, tracepointHook) },
+    GuestCase("probes.hook.function") { context in measured(&context, functionHook) },
+    GuestCase("probes.hook.scheduler") { context in measured(&context, schedulerHook) },
+    GuestCase("probes.hook.syscall") { context in measured(&context, systemCallHook) },
+    GuestCase("probes.hook.block-file") { context in measured(&context, blockAndFileHook) },
+    GuestCase("probes.hook.packet") { context in measured(&context, packetHook) },
+    GuestCase("probes.hook.endpoint") { context in measured(&context, endpointHook) },
+    GuestCase("probes.hook.audit") { context in measured(&context, auditHook) },
+  ]
+}
