@@ -1315,8 +1315,11 @@ position-relative.
 
 Every algorithm value 0xD00-0xDFF selects LZRAVEN for both directions; the low byte has no effect.
 
-This is the 27 release. The 26 release has no LZRAVEN encoder: `compression_encode_buffer` returns 0
-there for these values whatever the input, so the encoder parity tests compare only on a 27 host.
+This is the 27 release. The 26 release has no LZRAVEN codec: `compression_encode_buffer` returns 0
+there for these values whatever the input, `compression_decode_buffer` returns 0 for the streams
+described here, and both scratch buffer sizes are 0. The parity tests therefore compare with the
+platform only on a 27 host; on an earlier host they are skipped, and a round trip through the
+KCompression encoder and decoder is what runs.
 
 Encoder (byte-exact with the platform):
 - Stream: the destination capacity is clamped to 2^32 - 1 and must be at least 8; inputs above

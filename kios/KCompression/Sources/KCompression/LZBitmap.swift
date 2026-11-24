@@ -56,7 +56,7 @@ enum LZBitmapCodec {
                 guard let decoded = decodeCompressedBlock(block, size: uncompressed, history: history, header: header)
                 else { return 0 }
                 let count = target - outPos
-                if count > 0 { decoded.withUnsafeBufferPointer { memcpy(dst + outPos, $0.baseAddress!, count) } }
+                if count > 0 { decoded.withUnsafeBufferPointer { _ = memcpy(dst + outPos, $0.baseAddress!, count) } }
             }
             outPos = target
             inPos += span

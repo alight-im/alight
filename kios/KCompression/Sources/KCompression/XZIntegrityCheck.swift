@@ -63,7 +63,7 @@ extension XZCRC32 {
 
 /// CRC-64 (reflected ECMA-182 polynomial 0xC96C5795D7870F42) as used by xz check ID 0x04.
 enum XZCRC64 {
-    nonisolated(unsafe) static let table: [UInt64] = (0..<256).map { index in
+    static let table: [UInt64] = (0..<256).map { index in
         var value = UInt64(index)
         for _ in 0..<8 {
             value = (value & 1) != 0 ? (value >> 1) ^ 0xC96C_5795_D787_0F42 : value >> 1

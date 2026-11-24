@@ -182,7 +182,9 @@ struct LZ4SequenceEncoder {
                     }
                     position += 5
                 } while position < searchEnd
-                guard var (matchStart, distance) = match else { break sequences }
+                guard let match else { break sequences }
+                var matchStart = match.0
+                let distance = match.1
 
                 var matchEnd = matchStart + 4
                 repeat {
