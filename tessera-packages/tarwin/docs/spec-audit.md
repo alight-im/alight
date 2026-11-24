@@ -637,6 +637,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     tree node (`tarwin-boot/Sources/TarwinBoot/RV64TreeEvidence.swift`),
     SBI and the hart's own `vlenb` (BO-068). Run on QEMU 10.1 `virt`,
     where the harness names `ss1p13` for the harts.
+    The rv64 application (`tarboot/uefi/rv64`, BO-071) admits every hart
+    through the same function on evidence from the hart's RHCT entry
+    (`tarwin-boot/Sources/TarwinBoot/RV64TableEvidence.swift`,
+    `firmwareRV64ProcessorEvidence` in
+    `tarboot/Sources/Tarboot/FirmwareTables.swift`); on QEMU 10.1 under
+    EDK II `tarboot/tests/RV64TransferProbe` shows every hart's evidence
+    and the shortfall "a hart is below RVA23S64". IOMMU coverage on rv64
+    is read from RIMT (`rimtCoversAllDevices`,
+    `tarboot/Sources/Tarboot/FirmwareIOMMU.swift`, BO-071).
   - §5.1 x64: the x64 application (`tarboot/uefi/x64`, BO-069) admits
     every processor through `admitX64ProcessorEvidence`
     (`tarboot/uefi/x64/Machine.swift`, `surveyProcessors`), on CPUID and
@@ -750,8 +759,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   checked against QEMU's own register view. Not run: a signed boot set
   through the x64 application to a kernel, which needs a CPU QEMU does
   not emulate.
-  Gaps: no PE32+ application for rv64; UFS boot storage is not read on
-  UEFI.
+  The rv64 application (`tarboot/uefi/rv64`, BO-071) builds with
+  `uefi/build.sh rv64` and starts under EDK II on QEMU 10.1 `virt`
+  (`uefi/qemu/run.sh`, `TARBOOT_ARCH=rv64`), where it stops at the first
+  section 5.2 refusal: that firmware has no Secure Boot and no TPM driver.
+  Its section 5.1 and 6.6 half (every hart's evidence from MADT, RHCT, SBI
+  and the hart's own `vlenb`; ExitBootServices; `satp` = 0; the other harts
+  stopped per SBI HSM; kernel entry in HS-mode with `a0` = hart, `a1` =
+  block) is run by `tarboot/tests/RV64TransferProbe/run.sh` with 4 harts.
+  Not run: a signed boot set through the rv64 application to a kernel,
+  which needs RISC-V UEFI firmware with Secure Boot and a TPM, and a CPU
+  model at RVA23S64.
+  Gap: UFS boot storage is not read on UEFI.
 - §6.3: configuration parser `tarboot/Sources/Tarboot/BootConfiguration.swift`;
   member inventory (`tessera.init`, `devicekit.manager`, system image root
   hash) `tarboot/Sources/Tarboot/BootSetInventory.swift:165`.
@@ -803,7 +822,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - §6.2 rule 1 ("built for each architecture as a PE32+ UEFI application
     and as a raw payload for SoC boot chains"): `tarboot/uefi` holds
     `aarch64` and `x64` (BO-069), `tarboot/soc` holds `aarch64` and
-    `rv64` (BO-068). Gap: no rv64 application; the composed x64 and rv64
+    `rv64` (BO-068); `tarboot/uefi/rv64` is the rv64 application
+    (BO-071), a PE32+ image whose header is written by hand because no
+    toolchain emits PE32+ for RISC-V. Gap: the composed x64 and rv64
     kernels are entered through `tarwin-image-stage`, not through
     `tarboot`.
   - §6.3, members: `tessera.init`, `devicekit.manager`, `LibTessera`,

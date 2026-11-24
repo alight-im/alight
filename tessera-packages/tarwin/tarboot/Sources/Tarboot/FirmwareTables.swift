@@ -256,28 +256,59 @@ func fadtPSCI<S: ByteSource>(_ s: S) -> PSCIConduit? {
 }
 
 /// Section 5.2 on UEFI systems: whether ACPI places every DMA-capable device
-/// behind a remapping unit (decision BO-056). Exactly one of DMAR, IVRS and
-/// IORT must be present, reached through the validated RSDP/XSDT chain; DMAR
-/// and IVRS are judged against the sole MCFG. Absent, duplicate or malformed
-/// tables are not coverage.
+/// behind a remapping unit (decisions BO-056, BO-071). Exactly one of DMAR,
+/// IVRS, IORT and RIMT must be present, reached through the validated
+/// RSDP/XSDT chain; DMAR, IVRS and RIMT are judged against the sole MCFG.
+/// Absent, duplicate or malformed tables are not coverage.
 @unsafe public func firmwareIOMMUCoversAllDevices(_ locations: FirmwareTableLocations,
   in map: UnsafeBufferPointer<FirmwareRegion>) -> Bool {
   guard locations.rsdp != 0, rootDirectory(locations.rsdp, in: map) != nil else { return false }
   let dmar = childTable(locations.rsdp, signature: 0x5241_4d44, in: map)
   let ivrs = childTable(locations.rsdp, signature: 0x5352_5649, in: map)
   let iort = childTable(locations.rsdp, signature: 0x5452_4f49, in: map)
+  let rimt = childTable(locations.rsdp, signature: 0x544d_4952, in: map)
   let mcfg = childTable(locations.rsdp, signature: 0x4746_434d, in: map)
-  switch (dmar, ivrs, iort) {
-  case (let dmar?, nil, nil):
+  switch (dmar, ivrs, iort, rimt) {
+  case (let dmar?, nil, nil, nil):
     guard let mcfg else { return false }
     return dmarCoversAllDevices(dmar: dmar, mcfg: mcfg)
-  case (nil, let ivrs?, nil):
+  case (nil, let ivrs?, nil, nil):
     guard let mcfg else { return false }
     return ivrsCoversAllDevices(ivrs: ivrs, mcfg: mcfg)
-  case (nil, nil, let iort?):
+  case (nil, nil, let iort?, nil):
     return iortCoversAllDevices(iort: iort)
+  case (nil, nil, nil, let rimt?):
+    guard let mcfg else { return false }
+    return rimtCoversAllDevices(rimt: rimt, mcfg: mcfg)
   default: return false
   }
+}
+
+/// Section 5.1 on rv64: reduce what firmware says about one hart to the
+/// discovery snapshot `admitRV64ProcessorEvidence` decodes (decision
+/// BO-071). With ACPI the hart's capabilities are its RHCT hart info node,
+/// found by the ACPI processor UID its MADT entry gave it; without ACPI they
+/// are its device-tree node. `sbiVersion` and `vlenb` are the caller's own
+/// readings. False, leaving `words` zero, when the description is absent,
+/// duplicated, malformed or silent about the hart.
+@unsafe public func firmwareRV64ProcessorEvidence(
+  _ locations: FirmwareTableLocations, processor: FirmwareProcessor,
+  sbiVersion: UInt64, vlenb: UInt64, in map: UnsafeBufferPointer<FirmwareRegion>,
+  into words: UnsafeMutableBufferPointer<UInt64>
+) -> Bool {
+  for index in 0..<words.count { words[index] = 0 }
+  if locations.rsdp == 0 {
+    guard let tree = view(locations.deviceTree, acpi: false, in: map), tree.length >= 40 else {
+      return false
+    }
+    return treeRV64ProcessorEvidence(
+      tree, hardwareID: processor.hardwareID, sbiVersion: sbiVersion, vlenb: vlenb, into: words)
+  }
+  guard let uid = processor.acpiUID,
+    let rhct = childTable(locations.rsdp, signature: 0x5443_4852, in: map)
+  else { return false }
+  return tableRV64ProcessorEvidence(
+    rhct, processorUID: uid, sbiVersion: sbiVersion, vlenb: vlenb, into: words)
 }
 
 /// Call before reclaiming any pages. Only firmware data in a single validated,

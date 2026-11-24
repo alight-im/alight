@@ -19,20 +19,35 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   through a 32-bit segment so it also leaves five-level paging; every other
   processor reset to wait-for-SIPI by an INIT); kernel entry with `rdi`
   holding the boot information block; the trust material (decision BO-069).
-- `Support.swift`: what both share: firmware text console, loader working
+- `rv64/Main.swift`: the same sequence for rv64. Every hart is admitted
+  from its RHCT entry (ISA string and MMU type), the SBI version and the
+  `vlenb` the hart itself reads: each other hart is started through SBI HSM
+  for that read and stopped again.
+- `rv64/Machine.swift`, `rv64/Entry.S`, `rv64/application.ld`: those reads;
+  the section 6.6 entry state (HS-mode, firmware's translation dropped
+  after ExitBootServices, every other hart stopped as SBI HSM reports it);
+  kernel entry with `a0` the boot hart and `a1` the boot information block.
+  No toolchain emits PE32+ for RISC-V: the image is a position-independent
+  ELF copied out flat behind a PE32+ header written in `Entry.S`, whose
+  entry applies the image's own relocations (decision BO-071).
+- `Support.swift`: what all three share: firmware text console, loader working
   memory, access to the built-in trust material, the refusal lines.
-- `build.sh <aarch64|x64> <output directory>`: builds `tarboot.efi`. It
+- `build.sh <aarch64|x64|rv64> <output directory>`: builds `tarboot.efi`. It
   needs the release root and/or platform root and the train's revocation
   list (decision BO-057). The aarch64 image is compiled for strict
   alignment: after ExitBootServices it runs with the MMU off, where an
   unaligned access faults (decision BO-063).
 - `qemu/run.sh`: starts the image under EDK II on QEMU from an NVMe disk,
   with swtpm holding Tarwin's NV indices (decision BO-054): `virt` at EL2,
-  or `q35` with `TARBOOT_ARCH=x64`. Started directly, tarboot refuses that
+  `q35` with `TARBOOT_ARCH=x64`, or the RISC-V `virt` in HS-mode with
+  `TARBOOT_ARCH=rv64`. Started directly, tarboot refuses that
   firmware for its UEFI 2.70 and old ACPI (TARWIN-B0004). On x64 it then
   refuses QEMU's CPU, which has no CET (TARWIN-B0004 again): no emulated
   x64 CPU meets section 5.1, so the x64 application's path past admission
-  is run by `../tests/X64TransferProbe` instead.
+  is run by `../tests/X64TransferProbe` instead. On rv64 the EDK II build
+  QEMU ships has no Secure Boot and no TPM driver, and tarboot refuses it at
+  the first of those facts; the hart survey and the section 6.6 transfer
+  are run by `../tests/RV64TransferProbe`.
 - `qemu/platform`: a stand-in for firmware that meets section 5.2's version
   rows, for QEMU only and not part of tarboot. Firmware starts it; it reports
   UEFI 2.10 and ACPI 6.5 and has firmware load and start tarboot
@@ -61,4 +76,4 @@ A refusal before ExitBootServices prints its section 35 code and one line
 naming the reason, then returns an error status so firmware moves to its
 next boot option. A refused boot set is charged to its slot first, and when
 another selection is left the application restarts the machine instead
-(decision BO-062). There is no rv64 application yet.
+(decision BO-062).

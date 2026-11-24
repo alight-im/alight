@@ -2,8 +2,8 @@ import KCore
 
 // Section 5.2: an IOMMU "covering all DMA-capable devices" is mandatory. On
 // UEFI platforms the only description tarboot has is ACPI: DMAR (Intel
-// VT-d), IVRS (AMD-Vi) or IORT (Arm SMMU). These readers answer one
-// question, conservatively (decision BO-056): does the table place every
+// VT-d), IVRS (AMD-Vi), IORT (Arm SMMU) or RIMT (the RISC-V IOMMU). These
+// readers answer one question, conservatively (decisions BO-056, BO-071): does the table place every
 // device it or MCFG names behind a remapping unit? Anything malformed,
 // truncated or partial is "no".
 
@@ -168,4 +168,104 @@ public func iortCoversAllDevices<I: ByteSource>(iort: I) -> Bool {
     at += size
   }
   return devices > 0
+}
+
+/// RISC-V RIMT (decision BO-071): there is at least one device node; every
+/// platform device node maps its IDs to an IOMMU node; every PCIe root
+/// complex node maps the whole requester-ID space of its segment,
+/// contiguously from zero, to IOMMU nodes; and every PCI segment group MCFG
+/// describes has such a root complex node. `Number of IDs` is a count, so a
+/// mapping covers `base ..< base + count`. The one requester ID a mapping may
+/// leave out is that of an IOMMU which is itself a PCIe function of the
+/// segment: it issues no DMA of its own to translate.
+public func rimtCoversAllDevices<R: ByteSource, M: ByteSource>(rimt: R, mcfg: M) -> Bool {
+  guard let length = acpiTable(rimt, signature: 0x544d_4952, minimum: 48) else { return false }
+  let count = little(rimt, at: 36, bytes: 4)
+  let first = little(rimt, at: 40, bytes: 4)
+  guard first >= 48 else { return false }
+  /// Calls `body` with each node's offset, type and size; false when the
+  /// node array is malformed or `body` refuses a node.
+  func everyNode(_ body: (UInt64, UInt8, UInt64) -> Bool) -> Bool {
+    var at = first
+    for _ in 0..<count {
+      guard at < length, length - at >= 8 else { return false }
+      let size = little(rimt, at: at + 2, bytes: 2)
+      guard size >= 8, size <= length - at, body(at, rimt.byteAt(at), size) else { return false }
+      at += size
+    }
+    return true
+  }
+  func isIOMMU(_ offset: UInt64) -> Bool {
+    var found = false
+    return everyNode { at, type, size in
+      if at == offset { found = type == 0 && size >= 40 }
+      return true
+    } && found
+  }
+  /// Whether `id` in `segment` is the requester ID of a PCIe IOMMU node.
+  func isIOMMUFunction(_ id: UInt64, segment: UInt64) -> Bool {
+    var found = false
+    return everyNode { at, type, size in
+      if type == 0, size >= 40, little(rimt, at: at + 24, bytes: 4) & 1 != 0,
+        little(rimt, at: at + 32, bytes: 2) == segment, little(rimt, at: at + 34, bytes: 2) == id
+      {
+        found = true
+      }
+      return true
+    } && found
+  }
+  /// The node's ID mappings all reach IOMMU nodes; for a root complex they
+  /// also leave no requester ID of `segment` out.
+  func mapped(_ at: UInt64, size: UInt64, array: UInt64, segment: UInt64?) -> Bool {
+    let offset = little(rimt, at: at + array, bytes: 2)
+    let mappings = little(rimt, at: at + array + 2, bytes: 2)
+    guard mappings > 0, offset >= array + 4, offset <= size, (size - offset) / 20 >= mappings
+    else { return false }
+    var next: UInt64 = 0  // lowest requester ID not yet accounted for
+    var known: UInt64 = 0  // the IOMMU node the last mapping was checked against
+    for index in 0..<mappings {
+      let map = at + offset + index * 20
+      let base = little(rimt, at: map, bytes: 4)
+      let ids = little(rimt, at: map + 4, bytes: 4)
+      let target = little(rimt, at: map + 12, bytes: 4)
+      guard ids > 0, target == known || isIOMMU(target) else { return false }
+      known = target
+      guard let segment else { continue }
+      while next < base {
+        guard next <= 0xffff, isIOMMUFunction(next, segment: segment) else { return false }
+        next += 1
+      }
+      if base + ids > next { next = base + ids }
+    }
+    guard let segment else { return true }
+    while next <= 0xffff {
+      guard isIOMMUFunction(next, segment: segment) else { return false }
+      next += 1
+    }
+    return true
+  }
+  var devices = 0
+  let wellFormed = everyNode { at, type, size in
+    switch type {
+    case 0: return size >= 40
+    case 1:
+      devices += 1
+      guard size >= 20 else { return false }
+      return mapped(at, size: size, array: 16, segment: little(rimt, at: at + 14, bytes: 2))
+    case 2:
+      devices += 1
+      guard size >= 12 else { return false }
+      return mapped(at, size: size, array: 8, segment: nil)
+    default: return false
+    }
+  }
+  guard wellFormed, devices > 0 else { return false }
+  let segments = everyPCISegment(mcfg) { segment in
+    var found = false
+    return everyNode { at, type, _ in
+      if type == 1, little(rimt, at: at + 14, bytes: 2) == UInt64(segment) { found = true }
+      return true
+    } && found
+  }
+  return segments == true
 }
