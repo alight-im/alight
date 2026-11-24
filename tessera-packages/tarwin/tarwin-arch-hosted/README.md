@@ -459,6 +459,16 @@ the code it would run on hardware in its host tests:
   there (`undefinedExtendedUnitUseCount`), and a thread that has used a
   unit or a vector length a CPU does not offer cannot be restored on it
   (`HostedFrameFault.unitUnavailable`).
+- Memory nodes (sections 5.2 and 32, `MemoryNodes.swift`):
+  `installMemoryNodes` gives the machine up to 64 NUMA nodes, each with
+  its CPUs and its ranges of physical memory, and the distance from every
+  node to every other. `memoryNode(ofCPU:)`, `memoryNode(ofAddress:)` and
+  `memoryNodeDistance` are what the hardware is; `touchMemory(at:)` is
+  the calling CPU's access, charged the distance and counted per CPU as
+  local or remote (`memoryAccessCounts`), so a test sees where placement
+  put the memory a CPU uses. The firmware tree states the nodes with
+  `numa-node-id` and `/distance-map`, the ACPI tables with SRAT and SLIT;
+  a machine never given nodes is one node and states none.
 - Time hardware (section 17.1, `TimeHardware.swift`): the counter always
   counts `counterFrequency`; `advertisedCounterFrequency` is what firmware
   reports for it, which `installTimeHardware` can make wrong or absent.
