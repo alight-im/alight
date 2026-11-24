@@ -346,6 +346,21 @@ NET-055; AH-049; read, tests not run). No other change to
 `tessera-packages/tarwin` landed between 4975 and 5099; the entry the
 change of 5100 wrote in section 22 (GP-053) was checked for the sources
 it cites, which exist.
+At 5156 section 8, last re-read at 2532, was re-read clause by clause,
+caller by caller (the aarch64 kernel image was rebuilt: it passes its
+stack-depth check, and 15 of its compiled functions still use
+floating-point or vector registers with no bracket; no source marks a
+function for floating point and the three ports' save and restore
+brackets have no caller; seven more modules declare contexts and no
+gate checks them; kcore's per-CPU storage type is named by no
+source outside kcore; the placed kernel stacks have shadow-stack storage
+that nothing maps or enables; the image was not booted: the machine's
+QEMU is 6.2), the change of 5115 was folded into section 19 (PD-066 to
+PD-070, the HID sensor hub driver; read, tests not run), and the
+entries the changes of 5128 and 5156 wrote in sections 20 and 24
+(ST-064; VM-049) were checked for the sources they cite, which exist.
+No other change to `tessera-packages/tarwin` landed between 5100 and
+5156.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -1395,6 +1410,173 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   recursive AVL inserts of `TarwinMM` are admitted with a stated limit
   of 96 activations, which is a bound the annotation states and the
   tool does not prove.
+
+- Re-read at 5156, clause by clause, caller by caller. The aarch64
+  kernel image was rebuilt here (`build-kernel.sh aarch64`,
+  `TARWIN_KERNEL_PARTIAL=1`; `TarwinNet` alone is excluded, as before)
+  and disassembled; it was not booted, since `boot-check.sh` needs QEMU
+  10.1 and this machine has 6.2. No `check-kernel-profile.sh` was run in
+  this round. What the entries above record still holds where this entry
+  does not say otherwise:
+  - §8.1 rule 2 ("Floating-point and vector types appear only in
+    functions marked `@KernelFloatingPoint`, which bracket their use
+    with the scheduler's lazy state save"). **Gap:** the rule has a
+    checker and no subject. No source of any package marks a function
+    `@_semantics("tarwin.floatingpoint")`: the string occurs in the
+    checker (`kcore/Sources/KernelProfileCheck/ContextCheck.swift:17`)
+    and in its fixture and test only. The three ports' brackets,
+    `saveArmKernelFloatingPointState` and
+    `restoreArmKernelFloatingPointState`
+    (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/KernelFloatingPoint.swift:33`,
+    `:47`), `saveX64KernelFloatingPointState` and its restore
+    (`tarwin-arch-x64/Sources/TarwinArchX64/KernelFloatingPoint.swift:32`,
+    `:45`) and `saveRv64KernelFloatingPointState` and its restore
+    (`tarwin-arch-rv64/Sources/TarwinArchRv64/KernelFloatingPoint.swift:48`,
+    `:62`), are named by no source but the file that defines them, test
+    sources included. The scheduler's side of the bracket,
+    `enterKernelFloatingPoint` and `leaveKernelFloatingPoint`
+    (`tarwin-sched/Sources/TarwinSched/SchedulerHeart.swift:220`,
+    `:243`), is called by the scheduler's tests and the conformance
+    guest (`conformance/guest/Sources/GuestCases/Scheduling.swift:772`
+    to `:807`, `PreemptionBound.swift:222`), which count depths and save
+    no register; the hosted machine brackets its own model
+    (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/ThreadFrames.swift:507`,
+    `:516`). So no kernel function uses floating point under a bracket,
+    and nothing joins the scheduler's bracket to a port's.
+  - §8.1 rule 2, second sentence: **the gap of 3778 stands, smaller.**
+    `build-kernel.sh` still gives aarch64 modules `-Xcc
+    -mbranch-protection=bti` and `-Xcc -mstrict-align` (`:43`, `:175`)
+    and x64 modules `-Xcc -fcf-protection=branch` (`:53`), with no
+    `-mgeneral-regs-only` and no `-mno-sse`; rv64 modules are
+    `rv64imac_zicfilp1p0` (`:62`). In the image built here
+    (`tarwin-kernel-aarch64.elf`, 18,488 instructions) a search of the
+    disassembly for the register names `v`, `q`, `d`, `s`, `b` and `h`
+    0 to 31 finds 195 instructions in 21 functions. Six are the entry
+    assembly's own (`tarwin_vector_common`,
+    `tarwin_aarch64_context_switch_common`, `tarwin_aarch64_fp_save`,
+    `tarwin_aarch64_fp_restore`, `tarwin_aarch64_eret_frame`,
+    `tarwin_aarch64_cpu_suspend`, 125 instructions); the other 15 are
+    compiled Swift, 70 instructions (26 functions and 184 instructions
+    at 3778): the memory-map carve of `TarwinMM` (`forEachUsableLeaf`),
+    `processorFeatures`, `admitOwnPlacement`, `exceptionDispatch`,
+    `establishPanicPath` and `establishMemory` of the composition,
+    `panicSequence` and the record writer of `TarwinPanicEntry`,
+    `PanicState.run`, `KernelImageMap.extents` and three specializations of
+    `KernelBootTables` functions in `TarwinImage`, `takePages`, and the ChaCha
+    stream's `fill`. None is marked for floating point. The x64 image
+    was not built here.
+  - §8.1 rule 3. The modules that declare contexts were recounted.
+    Beside the ten packages of 2532, these now carry
+    `@_semantics("tarwin.context…")`: `TarwinIPCKernel` (12 files of
+    `tarwin-ipc/kernel`), `TarwinDeviceKernel` (10 files of
+    `tarwin-device/kernel`), `TRFSKernel` (7 files of `trfs/kernel`),
+    `TarwinGPUKernel` and `TarwinGPUDonation` (5 files of `tarwin-gpu`),
+    `TarwinPowerKernel` (`power-kernel/Sources/TarwinPowerKernel/PowerSlab.swift`),
+    `TarwinMM` (`RecordTable.swift`) and `TarwinMMPorts` (two files of
+    `tarwin-mm/ports`). **Gap:** `tarwin-kernel-check` is run by twelve
+    scripts and, of these, on `TarwinMM` alone: the scripts are
+    those of kcore, the three architecture packages, `tarwin-time`,
+    `tarwin-sched`, `tarwin-sync`, `tarwin-object`, `tarwin-syscall`
+    (which also holds `TarwinCallKernel`, `TarwinUserCopy` and
+    `TarwinWaitDonation`, `tests/check-kernel-profile.sh:93` to `:117`),
+    `tarwin-mm`, and `tarwin-panic` twice (`tests/` and
+    `faults/check-kernel-profile.sh`, the latter for
+    `TarwinPanicFaults`). The native kernel packages have a
+    `check-embedded.sh` each (`tarwin-ipc/kernel`, `tarwin-device/kernel`,
+    `trfs/kernel`, `tarwin-gpu/gpu-kernel`, `tarwin-power/power-kernel`,
+    `tarwin-loader/loader-kernel`, `tarwin-security/security-kernel`),
+    which compiles the module for the three ISAs with `-no-allocations`
+    and checks no context (so does `tarwin-mm/ports/check-embedded.sh`
+    for `TarwinMMPorts`): the declarations of those seven modules are
+    stated and unchecked, so an `@AnyContext` function of theirs that calls a sleepable one is
+    refused by nothing. The packages with no context declaration in any
+    source are now `tarwin-boot`, `tarwin-loader`, `tarwin-security`,
+    `tarwin-block`, `tarwin-net`, `tarwin-hv`, `tarwin-probe`,
+    `tarwin-trace`, `tarwin-image`, `tarwin-update` and `tarwin-task`,
+    and the core modules of `tarwin-ipc`, `tarwin-device`, `tarwin-gpu`,
+    `tarwin-power` and `trfs`. `tarwin-device`, `tarwin-gpu` and
+    `tarwin-hv` each have a `check-profile.sh`, and `tarwin-power` two
+    more (`check-acpi-profile.sh`, `check-firmware-profile.sh`), of the
+    same compile-only kind as those of 2532.
+  - §8.1 rule 1. The "To do" of the first item is narrower: strict
+    memory safety is now on in the manifests of the three architecture
+    packages, `tarwin-time`, `tarwin-sched`, `tarwin-sync`,
+    `tarwin-object`, `tarwin-syscall` with its `providers`, `arch-copy`
+    and `wait-donation`, `tarwin-panic/faults` and `record`, and the
+    native kernel packages `tarwin-ipc/kernel`, `tarwin-device/kernel`,
+    `trfs/kernel`, `tarwin-gpu/gpu-kernel` and `gpu-donation` and
+    `tarwin-power/power-kernel`, and in the scripts of kcore,
+    `tarwin-mm`, `tarwin-mm/ports` and `tarwin-security/ports`. The
+    `// Invariant:` rule (`TARWIN-K0003`) is checked only where
+    `tarwin-kernel-check` runs (above), so the native kernel packages
+    write `unsafe` and are not held to the comment. **Unchanged:**
+    `build-kernel.sh` compiles the image's modules without
+    `-strict-memory-safety` (its flags are at `:89`) and runs no
+    `tarwin-kernel-check`, so in the linked kernel rules 1 and 3 hold
+    for the modules their own package's script holds to them and for no
+    other.
+  - §8.1 rule 4 ("the kernel is built without unwind tables"): the
+    link discards them. `tessera/build/tarwin-kernel/kernel.ld:101`
+    drops `.eh_frame` and `.eh_frame_hdr`, and the image built here has
+    no `.eh_frame`, `.debug_frame` or exception-table section. `build-kernel.sh` passes
+    the compiler no flag about the tables; the object gates of KC-023 check that for kcore
+    and the architecture packages as they compile them.
+  - §8.1 rule 5 and §8.3, the check: run here on the aarch64 link, it
+    passes, "stack depth 3344 of 32768 bytes, deepest from
+    tarwin_aarch64_thread_entry; 349 functions, 467 call edges" (3,248
+    bytes and 289 functions at 2781). The step is at
+    `build-kernel.sh:256`. The x64 and rv64 images were not relinked;
+    section 34 has their state at 4862 (refused by this check).
+  - §8.3 ("a shadow stack ... beside it"), in the linked kernel. The
+    memory stage places the first thread's stack and the boot
+    processor's exception stack as `KernelStackExtent`s, each a guard
+    page, the data stack of the architecture's size and one page of
+    shadow-stack storage
+    (`tessera/build/tarwin-kernel/Sources/TarwinKernel/MemoryStage.swift:325`,
+    `:328`; `tarwin-mm/Sources/TarwinMM/KernelStacks.swift:53`), and
+    maps the data stacks only: the shadow storage "stays unmapped ...
+    until the architecture's supervisor shadow stack is enabled over it"
+    (`MemoryStage.swift:315`). **Gap:** nothing enables one over it. The
+    x64 composition makes its contexts with `shadowToken: 0` ("Shadow
+    stacks are not enabled in the boot window", `ArchX64.swift:119`) and
+    `x64ActivateSupervisorShadowStack`
+    (`tarwin-arch-x64/Sources/TarwinArchX64/ArchitecturalPrimitives.swift:327`)
+    has no caller; on aarch64 `armWriteGCSControl` (`:407` of that
+    package's `ArchitecturalPrimitives.swift`) has no caller, so no
+    source turns GCS on for the kernel; the aarch64 and rv64 contexts
+    are given the storage the link reserves in the image
+    (`__tarwin_boot_shadow_stack`, 16 KiB, `kernel.ld:78`), which rv64
+    divides into a trap lane and two thread lanes (`ArchRv64.swift:79`)
+    and keeps using after the first thread moves to its placed stack
+    (`Bootstrap.swift:268`). So the placed stack of the one thread the
+    kernel runs has no shadow stack beside it on any architecture, and
+    on rv64 the one in use is shared storage in the image with no guard.
+    No kernel thread other than the first exists, so "Each thread" has
+    one subject.
+  - §8.4 ("Per-CPU variables are declared through `kcore`'s per-CPU
+    storage type, which places them in the per-CPU block"). **Gap:**
+    kcore has the types and nothing declares a variable through them.
+    `PerCPUVariable` (`kcore/Sources/KCore/PerCPU.swift:5`),
+    `PerCPUVariableOffset` and `PerCPUSectionLayout`
+    (`PerCPULayout.swift:6`, `:47`) are named by no source outside kcore
+    and its tests; the layout's own comment calls it "the exact
+    architecture-independent boundary until that attribute is generated
+    by the compiler". What the per-CPU block of the linked kernel holds
+    is each architecture package's table of fixed word offsets
+    (`ArmPerCPUExceptionLayout`, `X64PerCPULayout`, `Rv64PerCPULayout`),
+    written by the composition (`ArchAarch64.swift:150` to `:156`,
+    `ArchX64.swift:161`, `ArchRv64.swift:105`) into three pages mapped
+    for the boot processor (`MemoryStage.swift:55`, `:336`). The base
+    registers are as the entry of 2180 records. The page allocator's
+    per-CPU state, the one other per-CPU structure the image has, is
+    `PerCPUBuddySet` in the memory stage's own storage
+    (`MemoryStage.swift:32`), indexed by processor and not in the
+    block.
+  - §8.2: unchanged. The link takes the composition's objects, the
+    architecture's `Entry.S` and `Memory.S` and `Platform.S`, with
+    `--no-undefined` and no library (`build-kernel.sh:243` to `:247`),
+    so nothing but compiled Embedded Swift and the kernel's assembly is
+    in the image.
 
 ### §9 Objects, handles and rights — Mechanism
 
@@ -4986,6 +5168,33 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `tarwin-block/Sources/TarwinBlock/PortBlockQueue.swift:131`) is
     called by the `BlockQTest` harness only. "DeviceKit's watchdog
     declares it hung" has no source: no DeviceKit manager exists.
+
+- Folded at 5156 (PD-066 to PD-070, the change of 5115; read, tests not
+  run). `drivers/hid-sensors` is the first driver of DeviceKit.md 13.3's
+  `Sensors` family other than the ACPI lid: `HIDSensorLayout`
+  (`drivers/hid-sensors/Sources/HIDSensors/Layout.swift:113`) finds the
+  sensors of a HID report descriptor of the Sensors usage page,
+  `HIDSensorHub` (`Hub.swift:34`) reads what each declares and
+  configures rate, batching and wake (13.3 items 2 and 3), and samples
+  go to the service as ring records (`SampleRing.swift:42`, `:85`),
+  with `SensorsFamily` and `SensorHubEndpoint` (`Family.swift:73`,
+  `:66`) as the control side. Kinds served: accelerometer, gyroscope,
+  magnetometer, barometer, illuminance, proximity, gravity, rotation
+  vector, temperature and humidity. **Gaps, as its README states:** no
+  bus binding hands a hub to it (`drivers/i2c-hid` and the USB HID class
+  driver bring every HID device up as an input device; no source
+  outside the package names `HIDSensors`) and no `Driver` registers
+  `SensorsFamily`, so the family has no instance; of 13.3 item 1's
+  list, hinge angle, the tablet-mode switch and the colour of ambient
+  light have no driver; the usage and unit numbers are "from the HID
+  Sensor Usages tables as the author knows them", checked against no
+  captured descriptor (PD-067); the sensor service of items 2 and 4
+  does not exist. DeviceKit.md fixes neither the units of a sample nor
+  the record of the ring; PD-066 and PD-068 choose them, with the kinds
+  numbered as LibTessera 16.2 numbers them. Its temperature sensor is
+  not a thermal zone: nothing carries a reading to the kernel's
+  registry, so §26.4 rule 1's "and from sensor drivers" is where the
+  acpi-thermal entry above left it.
 
 ### §20 Storage — Partial
 
