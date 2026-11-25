@@ -82,6 +82,25 @@ public struct KernelPowerPolicySpace: ~Copyable, @unchecked Sendable {
     return cpu
   }
 
+  /// `Power.setFrequencyCeiling` once authority is proven. The machine owns
+  /// where a cluster's governor lives and how it is serialized with
+  /// dispatch; the policy operation itself runs here, under the same lock,
+  /// so the authority-bearing decision is the operation the governor sees.
+  // Invariant: As for `withPolicy`. The machine calls its `apply` closure
+  // at most once and does not reenter this space.
+  public func setFrequencyCeiling<M: PowerCallMachine>(
+    _ authority: PowerAuthority, machine: M, cluster: UInt32, hertz: UInt64
+  ) -> PowerFrequencyCeilingApplication {
+    lock.lock()
+    let result = machine.powerFrequencyCeiling(cluster: cluster, hertz: hertz) {
+      governor, effective, program in
+      unsafe state.pointee.policy.setFrequencyCeiling(
+        authority, of: &governor, hertz: effective, programMaximum: program)
+    }
+    lock.unlock()
+    return result
+  }
+
   /// The process exited: its allowance goes with it, whoever it was. The
   /// kernel calls it for every process; the cost is that process's hash
   /// chain.

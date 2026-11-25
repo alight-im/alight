@@ -9,13 +9,15 @@ import TarwinSyscall
 
 // What the power service asks of the kernel through its `Power` resource
 // (Tarwin §9.4, §26.2; decision PW-110): the train-private calls of the
-// banks at 0x10900, 0x10910 and 0x10920. `Power.wakeLocks` is how "the power service sees who holds
-// what", and `Power.revokeWakeLock` is its revocation under thermal or
-// battery policy. The thermal calls (§26.4; decision PW-111) carry a sensor
-// driver's zones and samples to the kernel's zones and give the service the
-// thermal state in force, which it publishes in the power page. The polling
-// calls (§10.5 rule 2; decision PW-112) grant and withdraw the dedicated
-// polling CPUs of system services.
+// banks at 0x10900, 0x10910, 0x10920 and 0x10930. `Power.wakeLocks` is how
+// "the power service sees who holds what", and `Power.revokeWakeLock` is
+// its revocation under thermal or battery policy. The thermal calls (§26.4;
+// decision PW-111) carry a sensor driver's zones and samples to the kernel's
+// zones and give the service the thermal state in force, which it publishes
+// in the power page. The polling calls (§10.5 rule 2; decision PW-112) grant
+// and withdraw the dedicated polling CPUs of system services, and
+// `Power.setFrequencyCeiling` (§9.4; decision PW-113) is the service's CPU
+// power policy for one frequency cluster.
 
 /// How one call of the power service ended.
 public enum PowerServiceOutcome: Equatable, Sendable {
@@ -71,6 +73,10 @@ public protocol PowerServiceContext {
     -> PowerServiceOutcome
   /// Withdraw a process's polling allowance.
   mutating func withdrawPolling(resource: UInt64, process: UInt64) -> PowerServiceOutcome
+  /// Set or clear (zero) one frequency cluster's policy ceiling (§9.4).
+  /// `cluster` already fits 32 bits; the decoder checked.
+  mutating func setFrequencyCeiling(resource: UInt64, cluster: UInt32, hertz: UInt64)
+    -> PowerServiceOutcome
 }
 
 /// The first result word of `Power.thermalState`: bits 0 to 7 the state (0
@@ -143,6 +149,7 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
     case TarwinCall.powerThermalState: 1
     case TarwinCall.powerAllowPolling: 3
     case TarwinCall.powerWithdrawPolling: 2
+    case TarwinCall.powerSetFrequencyCeiling: 3
     default: nil
     }
   }
@@ -209,6 +216,10 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
     case TarwinCall.powerWithdrawPolling:
       guard unsafe words[1] != 0 else { return Self.error(1) }
       return unsafe Self.map(context.withdrawPolling(resource: words[0], process: words[1]))
+    case TarwinCall.powerSetFrequencyCeiling:
+      guard unsafe words[1] <= UInt64(UInt32.max) else { return Self.error(1) }
+      return unsafe Self.map(
+        context.setFrequencyCeiling(resource: words[0], cluster: UInt32(words[1]), hertz: words[2]))
     default: break
     }
     guard unsafe words[1] == WakeLockListing.version,
@@ -229,7 +240,8 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
 ///         calls: calls, space: power, thermal: thermal, policy: policy,
 ///         resources: resources))
 ///
-/// for the call numbers of the banks at 0x10900, 0x10910 and 0x10920.
+/// for the call numbers of the banks at 0x10900, 0x10910, 0x10920 and
+/// 0x10930.
 @safe
 public struct KernelPowerServiceContext<M: PowerCallMachine>: PowerServiceContext {
   public var calls: KernelCallContext<M>
@@ -461,5 +473,27 @@ public struct KernelPowerServiceContext<M: PowerCallMachine>: PowerServiceContex
     let withdrawn = unsafe policy.pointee.withdrawPolling(
       authority, machine: calls.machine, process: process)
     return withdrawn == nil ? .notFound : .done(first: 0, second: 0)
+  }
+
+  /// §9.4: the service's CPU power policy lowers a cluster below what the
+  /// thermal band allows, and zero lifts that policy ceiling again. The
+  /// machine applies it to the cluster's real governor under the
+  /// power-policy lock; an actuator refusal leaves the governor fail-closed
+  /// and is the `BadState` answer the service must log and retry policy
+  /// against.
+  // Invariant: `policy` is the pinned policy space.
+  public mutating func setFrequencyCeiling(resource: UInt64, cluster: UInt32, hertz: UInt64)
+    -> PowerServiceOutcome
+  {
+    let (authority, refused) = provenAuthority(resource)
+    if let refused { return refused }
+    guard let authority else { return .accessDenied }
+    switch unsafe policy.pointee.setFrequencyCeiling(
+      authority, machine: calls.machine, cluster: cluster, hertz: hertz)
+    {
+    case .applied: return .done(first: 0, second: 0)
+    case .noSuchCluster, .unsatisfiable: return .invalidArgument
+    case .actuatorRefused: return .badState
+    }
   }
 }

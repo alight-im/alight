@@ -20363,9 +20363,12 @@ is the later reading.
    calls its poll yet, and no driver of the `Thermal` family exists.
    PW-112 adds bank `0x10920`: the dedicated-polling grants of §10.5 rule
    2 (`Power.allowPolling`, `Power.withdrawPolling`) over
-   `KernelPowerPolicySpace` (`PowerPollingCallTests`). Still without a
-   number: sleep, restart and shutdown, the frequency ceiling, wake
-   sources and network wake patterns, the energy accounts.
+   `KernelPowerPolicySpace` (`PowerPollingCallTests`). PW-113 adds bank
+   `0x10930`: the per-cluster frequency ceiling
+   (`Power.setFrequencyCeiling`) through the composition's serialized
+   cluster governors (`PowerFrequencyCallTests`). Still without a number:
+   sleep, restart and shutdown, wake sources and network wake patterns,
+   the energy accounts.
 10. Job policy that no call can set. §11.1 lists eight policies of a job.
    The `JobPolicy` of 16-libtessera.md (64 bytes: `maxProcesses`,
    `maxThreads`, `maxHandlesPerProcess`, `memoryLimit`, `cpuShare`,

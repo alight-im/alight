@@ -30,6 +30,9 @@ final class Host: @unchecked Sendable {
   let power: UnsafeMutablePointer<KernelPowerSpace>
   let thermal: UnsafeMutablePointer<KernelThermalSpace>
   let powerPolicy: UnsafeMutablePointer<KernelPowerPolicySpace>
+  /// Two real cluster governors standing where a composition keeps them:
+  /// serialized with their dispatches and programmed through the machine.
+  let frequencyClusters: UnsafeMutableBufferPointer<ClusterGovernor>
   let page: UnsafeMutableRawBufferPointer
   var writer: PowerPageWriter
 
@@ -57,6 +60,8 @@ final class Host: @unchecked Sendable {
   var frontMost: Set<UInt64> = []
   var audio: Set<UInt64> = []
   var systemServices: Set<UInt64> = []
+  var refuseFrequencyActuator = false
+  private(set) var programmedMaximums: [Int: UInt64] = [:]
   private(set) var pollingGranted: [(process: UInt64, cpu: UInt32)] = []
   private(set) var pollingRevoked: [(process: UInt64, cpu: UInt32)] = []
   private(set) var audits: [WakeHolder] = []
@@ -70,6 +75,17 @@ final class Host: @unchecked Sendable {
     let buffer = UnsafeMutableBufferPointer<T>.allocate(capacity: count)
     storage.append(UnsafeMutableRawPointer(buffer.baseAddress!))
     return buffer
+  }
+
+  static let frequencyControlPoints: [UInt64] = [
+    500_000_000, 800_000_000, 1_000_000_000, 1_200_000_000, 1_500_000_000, 2_000_000_000,
+  ]
+
+  static var frequencyLimits: ClusterThermalLimits {
+    ClusterThermalLimits(
+      nominalHz: 2_000_000_000, fairHz: 1_500_000_000, seriousHz: 1_000_000_000,
+      criticalHz: 500_000_000, windowNs: 1_000_000, utilityBackgroundNs: 200_000,
+      userInitiatedNs: 500_000)!
   }
 
   static let wide = JobLimits(
@@ -96,7 +112,7 @@ final class Host: @unchecked Sendable {
     locks lockLimit: Int = 8, alarms alarmLimit: Int = 8, objects objectPool: Int? = nil,
     threads: Int = 8, cpus: Int = 8, userWords: Int = 64, processes: Int = 8,
     policy: WakeLockPolicy = Host.policy(), zones zoneLimit: Int = 8,
-    form: MachineForm = .desktop
+    clusters clusterCount: Int = 2, form: MachineForm = .desktop
   ) {
     ends = Array(repeating: nil, count: threads)
     blockedTickets = Array(repeating: nil, count: threads)
@@ -111,9 +127,20 @@ final class Host: @unchecked Sendable {
     power = .allocate(capacity: 1)
     thermal = .allocate(capacity: 1)
     powerPolicy = .allocate(capacity: 1)
+    let clusters: UnsafeMutableBufferPointer<ClusterGovernor> = .allocate(capacity: clusterCount)
+    for index in 0..<clusters.count {
+      var governor = ClusterGovernor(limits: Host.frequencyLimits, now: 1_000)
+      _ = governor.refresh(
+        evaluation: ThermalZoneEvaluation(
+          band: .nominal, zoneCount: 1, skinZoneCount: 0, staleCount: 0, complete: true),
+        programMaximum: { _ in true })
+      clusters.initializeElement(at: index, to: governor)
+    }
+    frequencyClusters = clusters
     page = .allocate(byteCount: 4096, alignment: 4096)
     writer = PowerPageWriter(initializing: page)!
     precondition(writer.publish(Host.sample(), notify: {}))
+    storage.append(UnsafeMutableRawPointer(frequencyClusters.baseAddress!))
     let jobs = 4
     let events = 8
     func queue() -> UnsafePointer<AddressQueue> {
@@ -485,6 +512,27 @@ final class Host: @unchecked Sendable {
     }
     func powerPollingRevoked(process: UInt64, cpu: UInt32) {
       host.record { if $0.recording { $0.pollingRevoked.append((process, cpu)) } }
+    }
+    func powerFrequencyCeiling(
+      cluster: UInt32, hertz: UInt64,
+      apply: (inout ClusterGovernor, UInt64, (UInt64) -> Bool) -> Bool
+    ) -> PowerFrequencyCeilingApplication {
+      guard Int(cluster) < host.frequencyClusters.count else { return .noSuchCluster }
+      let effective: UInt64
+      if hertz == 0 {
+        effective = 0
+      } else if let point = Host.frequencyControlPoints.last(where: { $0 <= hertz }) {
+        effective = point
+      } else {
+        return .unsatisfiable
+      }
+      let index = Int(cluster)
+      let applied = apply(&host.frequencyClusters[index], effective) { hz in
+        guard !host.read({ $0.refuseFrequencyActuator }) else { return false }
+        host.record { $0.programmedMaximums[index] = hz }
+        return true
+      }
+      return applied ? .applied : .actuatorRefused
     }
     // The task half: these tests run no thread calls.
     func kick(process: UnsafeMutablePointer<ProcessCallState>) {}

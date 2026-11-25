@@ -603,6 +603,28 @@ handle tables and resource directory, the withdrawal-on-exit and
 CPU-offline paths and the consult the polling grant makes of the policy;
 its benchmark holds a grant and a withdrawal level from 16 to 4,096 CPUs.
 
+The frequency-ceiling call (§9.4, bank `0x10930`, PW-113) is the CPU
+power-policy operation of the same policy space:
+
+- `Power.setFrequencyCeiling(power, cluster, hertz)`: set one frequency
+  cluster's policy ceiling, or clear it when `hertz` is zero. A nonzero
+  ceiling is a maximum rather than necessarily a control point: the
+  machine applies the greatest certified control point not above it. The
+  ceiling can lower what the thermal band allows, never raise it. An
+  unknown cluster or one below every control point is `InvalidArgument`;
+  an actuator refusal is `BadState` and leaves that governor fail-closed
+  until a later programming succeeds.
+
+The composition implements `powerFrequencyCeiling` because only it knows
+where a cluster's `ClusterGovernor` lives, how that governor is serialized
+with dispatch and how the actuator is programmed. It finds the cluster and
+calls the application closure once under the power-policy lock; the closure
+runs `PowerResourcePolicy.setFrequencyCeiling` with the authority the call
+proved. `swift test --filter PowerFrequencyCallTests` runs the call through
+the real handle tables, resource directory and governors, including
+rounding to a control point, thermal's upper bound, fail-closed actuator
+refusal and recovery; its benchmark holds a change level from 16 to 4,096
+clusters.
+
 The other operations the service has no call for yet (sleep and shutdown,
-the frequency ceiling, wake sources, energy accounts) are the
-rest of spec-audit open question 9.
+wake sources, energy accounts) are the rest of spec-audit open question 9.
