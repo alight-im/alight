@@ -451,9 +451,28 @@ cause `networkPattern`; the packet is delivered to the stack either way.
 match with 16 and with 4,096 devices holding patterns (about 0.25 ns per
 packet apiece in a debug build on the development machine).
 
-Not joined yet: no receive path calls `PacketWakeWatch.received`. tarwin-net's
-ingress packet-filter hook sees every received packet and is where a join
-would attach, and no network driver registers with `wakeOnPattern` set.
+The network worker is that receive path (PW-108). The nested package
+`net-wake` (product `TarwinPowerNetWake`) adds two calls to tarwin-net's
+`NetWorker`, both made on the network task. `beginPacketWake(sleep:watch:gate:kick:match:woke:)`
+is the arming of a kernel-matched device's patterns: it attaches the watch
+to the worker's ingress packet-filter site and opens it for the sleep, or
+refuses with nothing changed (no room on the worker, or the watch open for
+another sleep), in which case the patterns are not armed. `match` answers
+`matchPacket` for the device under the registry's lock; `woke` hears the one
+packet wake of the sleep. `endPacketWake(sleep:watch:)` is the disarming. A
+running interface has no handler. The tap sits behind the filters the
+interface already has, so a packet one of them drops or redirects wakes
+nothing; it reads the unit the driver delivered, so a pattern's offset counts
+from that unit's first byte; and it always passes the packet on.
+
+In `net-wake/`, `swift test --filter TarwinPowerNetWakeTests` delivers
+datagrams to a real worker beside a real registry, gate and watch: a match
+wakes once with its attribution and still reaches the rest of the chain, a
+miss, a short packet, another device's pattern and a filtered packet do not
+wake, an earlier wake is kept, refusals leave nothing behind, and a tapped
+packet is measured with 16 and 4,096 devices holding patterns. No network
+driver registers with `wakeOnPattern` set yet, and no kernel composition
+calls the pair from its sleep path.
 
 Every request touches one slot. `tests/TarwinPowerDevicesTests` measures a
 suspend and resume on planes of 64 and 4,096 devices and plane construction
