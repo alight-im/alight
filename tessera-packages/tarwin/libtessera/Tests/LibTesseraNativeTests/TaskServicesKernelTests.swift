@@ -19,6 +19,13 @@ import Testing
 // memory manager (where a thread's guard, stack and control block lie), the
 // fault that raises an exception, the channel package that would write the
 // report, and the boot code that publishes the system information.
+//
+// `Debug.isAttached` and `Debug.break` (LibTessera 20.2) run on the same
+// context through `DebugCalls` (`DebugBreak.swift`, LT-045). The exception
+// lanes, the route a breakpoint takes and the exchange a handler answers
+// are the kernel's. The test binds the lanes, since no call does; it is the
+// entry path that knows the caller's saved state, and the debugger, whose
+// answer arrives while the message is being written to it.
 
 /// What the machine under `TaskKernel` keeps for these calls.
 final class TaskServices: @unchecked Sendable {
@@ -29,6 +36,29 @@ final class TaskServices: @unchecked Sendable {
     var reporter, thread, address: UInt64
     /// Crashes the crash handler had recorded when the report was written.
     var recordedBefore: Int
+  }
+
+  /// What the handler behind a lane does with an exception offered to it.
+  enum DebuggerAnswer {
+    case resume, terminate, unhandled
+    /// It goes away with the exception still unanswered.
+    case leaves
+    /// Its channel has no room for the message.
+    case hasNoRoom
+  }
+  /// An exception message as the channel package was asked to write it.
+  struct Offer: Equatable {
+    var handler: UInt64
+    var lane: ExceptionDestination
+    var thread: UInt64
+    var cause: ExceptionCause
+    var address: UInt64
+    var registers, backtrace: [UInt64]
+  }
+  /// What the entry path saved of a thread as it entered the kernel.
+  struct CallerState {
+    var address: UInt64
+    var registers, backtrace: [UInt64]
   }
 
   static let pageBytes: UInt64 = 16384
@@ -62,6 +92,10 @@ final class TaskServices: @unchecked Sendable {
   private var memoryRoom: UInt64 = .max
   private var crashEntitled = true
   private var reporterAccepts = true
+  private var debuggers: [UInt64: DebuggerAnswer] = [:]
+  private var offers: [Offer] = []
+  private var caller = CallerState(
+    address: 0, registers: [UInt64](repeating: 0, count: 34), backtrace: [])
   private var written: [Report] = []
   private var crashes: [UInt64] = []
   private var destroyedObjects: [UInt64] = []
@@ -116,6 +150,21 @@ final class TaskServices: @unchecked Sendable {
     }
   }
   fileprivate func record(crashOf thread: UInt64) { lock.withLock { crashes.append(thread) } }
+  fileprivate func offered(_ offer: Offer) -> DebuggerAnswer? {
+    lock.withLock {
+      offers.append(offer)
+      return debuggers[offer.handler]
+    }
+  }
+  fileprivate var callerState: CallerState { lock.withLock { caller } }
+
+  /// The handler object `handler` is a debugger that answers so.
+  func debugger(_ handler: UInt64, answers answer: DebuggerAnswer) {
+    lock.withLock { debuggers[handler] = answer }
+  }
+  /// The calling thread entered the kernel with this state.
+  func entered(_ state: CallerState) { lock.withLock { caller = state } }
+  var offeredExceptions: [Offer] { lock.withLock { offers } }
 
   /// The reservation a live thread holds, and the launch the kernel built
   /// from it.
@@ -162,12 +211,36 @@ extension TaskKernel.Machine: CrashReporterMachine {
 }
 
 extension TaskKernel.Machine: ExceptionMachine {
-  /// No test binds a lane: an exception goes straight to the end of its
-  /// route.
+  /// The channel package and the handler behind the channel at once: the
+  /// message is recorded, and a handler the test gave an answer to answers
+  /// before the thread is put to sleep, since no thread sleeps in this
+  /// kernel. A handler with no answer cannot take the message.
   func offerException(
     _ message: borrowing ExceptionMessage, exchange: UInt64, lane: ExceptionDestination,
     to handler: UnsafePointer<ObjectHeader>
-  ) -> Bool { false }
+  ) -> Bool {
+    let koid = handler.pointee.koid
+    let answer = kernel.services.offered(
+      TaskServices.Offer(
+        handler: koid, lane: lane, thread: message.threadKoid, cause: message.cause,
+        address: message.faultingAddress, registers: Array(message.registers),
+        backtrace: Array(message.backtrace)))
+    guard let answer, let exceptions = kernel.services.exceptions else { return false }
+    let response: ExceptionResponse
+    switch answer {
+    case .resume: response = .resumeThread
+    case .terminate: response = .terminateThread
+    case .unhandled: response = .unhandled
+    case .leaves:
+      exceptions.pointee.handlerClosed(koid: koid, machine: self)
+      return true
+    case .hasNoRoom: return false
+    }
+    exceptions.pointee.answer(
+      thread: message.threadKoid, exchange: exchange, handler: koid, response: response,
+      machine: self)
+    return true
+  }
   func recordCrash(_ message: borrowing ExceptionMessage) {
     kernel.services.record(crashOf: message.threadKoid)
   }
@@ -175,6 +248,22 @@ extension TaskKernel.Machine: ExceptionMachine {
     _ message: borrowing ExceptionMessage, to reporter: UnsafePointer<ObjectHeader>
   ) -> Bool {
     kernel.services.report(reporter.pointee.koid, message.threadKoid, message.faultingAddress)
+  }
+}
+
+extension TaskKernel.Machine: DebugBreakMachine {
+  func withCallerState(
+    _ body: (
+      _ address: UInt64, _ registers: UnsafeBufferPointer<UInt64>,
+      _ backtrace: UnsafeBufferPointer<UInt64>
+    ) -> Void
+  ) {
+    let state = kernel.services.callerState
+    state.registers.withUnsafeBufferPointer { registers in
+      state.backtrace.withUnsafeBufferPointer { backtrace in
+        body(state.address, registers, backtrace)
+      }
+    }
   }
 }
 
@@ -193,6 +282,23 @@ extension TaskKernel {
   }
 
   var reporterCount: Int { services.exceptions?.pointee.laneCount ?? 0 }
+
+  private var anyThread: Machine {
+    Machine(kernel: self, threadSlot: 0, objectWait: false, thread: 0, process: nil)
+  }
+
+  /// Make `handler` the object the lane's exceptions are offered to, as the
+  /// part of the kernel that sets a thread's, a process's or a job's
+  /// exception channel does.
+  func bind(_ lane: ExceptionLane, to handler: UnsafePointer<ObjectHeader>) -> ExceptionBinding {
+    guard let exceptions = services.exceptions else { return .badState }
+    return exceptions.pointee.bind(lane, to: handler, machine: anyThread)
+  }
+
+  func unbind(_ lane: ExceptionLane) -> Bool {
+    guard let exceptions = services.exceptions else { return false }
+    return exceptions.pointee.unbind(lane, machine: anyThread)
+  }
 
   /// An object of another part of the kernel that `holder`'s table holds the
   /// only reference to.
@@ -242,6 +348,11 @@ extension LibTessera where G == TaskGate {
     var copy = self
     return (try? copy.objectWait(handle, signals: .terminated, deadline: 0))?.contains(.terminated)
       ?? false
+  }
+  /// Whether the thread this enters from has a debugger.
+  fileprivate var hasDebugger: Bool {
+    var copy = self
+    return copy.debugIsAttached()
   }
   fileprivate func koid(_ handle: Handle) -> UInt64? {
     var copy = self
@@ -678,5 +789,228 @@ private func rounded(_ bytes: UInt64) -> UInt64 {
     #expect(
       code { _ = try bytes.withUnsafeMutableBytes { try tessera.systemInfo(.version, version: 2, out: $0) } }
         == .invalidArgument)
+  }
+}
+
+// MARK: Debug
+
+/// A process with two started threads, each with its handle, its object and
+/// LibTessera entered from it.
+private struct Debuggee {
+  let kernel: TaskKernel
+  let process: TaskKernel.Process
+  /// The process and the job it runs in.
+  let processObject, jobObject: UnsafePointer<ObjectHeader>
+  var threads: [(handle: Handle, id: UInt64, object: UnsafePointer<ObjectHeader>)] = []
+  let isa: CallISA
+
+  init(_ kernel: TaskKernel, isa: CallISA) throws {
+    self.kernel = kernel
+    self.isa = isa
+    process = try #require(kernel.launch())
+    var tessera = kernel.tessera(process, isa: isa)
+    processObject = try #require(
+      kernel.object(named: kernel.handle(to: process, in: process), in: process))
+    jobObject = try #require(kernel.object(named: kernel.rootHandle(in: process), in: process))
+    for index in 0..<2 {
+      let handle = try tessera.threadSpawnInKernel(entry: 0x4000, argument: UInt64(index))
+      threads.append(
+        (
+          handle, try tessera.threadId(handle),
+          try #require(kernel.object(named: handle, in: process))
+        ))
+    }
+  }
+
+  /// LibTessera as thread `index` of the process enters it.
+  func tessera(on index: Int) -> LibTessera<TaskGate> {
+    kernel.tessera(process, thread: threads[index].id, isa: isa)
+  }
+  /// LibTessera entered from outside both threads, to look at them.
+  var watcher: LibTessera<TaskGate> { kernel.tessera(process, isa: isa) }
+
+  /// A channel of the process that is the handler of a lane.
+  func handler() throws -> (object: UnsafePointer<ObjectHeader>, koid: UInt64) {
+    let made = kernel.held(TarwinKind.channel, by: process)
+    return (try #require(kernel.object(named: made.handle, in: process)), made.koid)
+  }
+}
+
+@Test func aDebuggerIsAttachedWhenTheThreadOrItsProcessHasAHandler() throws {
+  for isa in isas {
+    let kernel = TaskKernel(rootLimits: TaskKernel.wide)
+    kernel.bindExceptions(lanes: 8)
+    let debuggee = try Debuggee(kernel, isa: isa)
+    var first = debuggee.tessera(on: 0)
+    let second = debuggee.tessera(on: 1)
+    let handler = try debuggee.handler()
+    #expect(!first.hasDebugger)
+
+    // What takes the exceptions a process could not handle is no debugger
+    // of it: its job's handler and its crash reporter.
+    #expect(kernel.bind(.job(debuggee.jobObject), to: handler.object) == .bound)
+    try first.crashSetReporter(kernel.held(TarwinKind.channel, by: debuggee.process).handle)
+    #expect(!first.hasDebugger)
+    // Nor is the handler of another process.
+    let neighbour = try Debuggee(kernel, isa: isa)
+    #expect(kernel.bind(.process(neighbour.processObject), to: handler.object) == .bound)
+    #expect(!first.hasDebugger)
+    let inNeighbour = neighbour.tessera(on: 0)
+    #expect(inNeighbour.hasDebugger)
+
+    // A thread's handler is that thread's.
+    #expect(kernel.bind(.thread(debuggee.threads[1].object), to: handler.object) == .bound)
+    #expect(second.hasDebugger)
+    #expect(!first.hasDebugger)
+    // The process's is every thread's.
+    #expect(kernel.bind(.process(debuggee.processObject), to: handler.object) == .bound)
+    #expect(first.hasDebugger)
+    #expect(second.hasDebugger)
+    // A debugger that detaches is attached no more.
+    #expect(kernel.unbind(.process(debuggee.processObject)))
+    #expect(!first.hasDebugger)
+    #expect(second.hasDebugger)
+    #expect(kernel.unbind(.thread(debuggee.threads[1].object)))
+    #expect(!second.hasDebugger)
+  }
+}
+
+@Test func aKernelThatDeliversNoExceptionsHasNoDebugger() throws {
+  let kernel = TaskKernel(rootLimits: TaskKernel.wide)
+  let debuggee = try Debuggee(kernel, isa: .aarch64)
+  var tessera = debuggee.tessera(on: 0)
+
+  #expect(!tessera.hasDebugger)
+  tessera.debugBreak()
+  #expect(kernel.services.offeredExceptions.isEmpty)
+  #expect(!debuggee.watcher.terminated(debuggee.threads[0].handle))
+}
+
+@Test func debugBreakWithoutADebuggerDoesNothing() throws {
+  for isa in isas {
+    let kernel = TaskKernel(rootLimits: TaskKernel.wide)
+    kernel.bindExceptions()
+    let debuggee = try Debuggee(kernel, isa: isa)
+    var tessera = debuggee.tessera(on: 0)
+    // The job's handler would end the thread, and the crash reporter would
+    // be written to, if the break were a fault.
+    let handler = try debuggee.handler()
+    kernel.services.debugger(handler.koid, answers: .terminate)
+    #expect(kernel.bind(.job(debuggee.jobObject), to: handler.object) == .bound)
+    try tessera.crashSetReporter(kernel.held(TarwinKind.channel, by: debuggee.process).handle)
+
+    tessera.debugBreak()
+
+    #expect(kernel.services.offeredExceptions.isEmpty)
+    #expect(kernel.services.reports.isEmpty)
+    #expect(kernel.services.recordedCrashes.isEmpty)
+    #expect(!debuggee.watcher.terminated(debuggee.threads[0].handle))
+    #expect(kernel.gate(debuggee.threads[0].id, of: debuggee.process) == .dispatch)
+    #expect(kernel.ended.isEmpty)
+  }
+}
+
+@Test func debugBreakIsABreakpointOfferedToTheThreadsDebuggerThenTheProcesss() throws {
+  for isa in isas {
+    let kernel = TaskKernel(rootLimits: TaskKernel.wide)
+    kernel.bindExceptions()
+    let debuggee = try Debuggee(kernel, isa: isa)
+    var tessera = debuggee.tessera(on: 0)
+    let state = TaskServices.CallerState(
+      address: 0x1014, registers: (0..<34).map { 0xA000 + $0 },
+      backtrace: [0x1014, 0x2020, 0x3030])
+    kernel.services.entered(state)
+    let ofThread = try debuggee.handler()
+    let ofProcess = try debuggee.handler()
+    #expect(kernel.bind(.thread(debuggee.threads[0].object), to: ofThread.object) == .bound)
+    #expect(kernel.bind(.process(debuggee.processObject), to: ofProcess.object) == .bound)
+    func offer(_ handler: UInt64, _ lane: ExceptionDestination) -> TaskServices.Offer {
+      TaskServices.Offer(
+        handler: handler, lane: lane, thread: debuggee.threads[0].id, cause: .breakpoint,
+        address: state.address, registers: state.registers, backtrace: state.backtrace)
+    }
+    let toThread = offer(ofThread.koid, .thread(threadKoid: debuggee.threads[0].id))
+    let toProcess = offer(ofProcess.koid, .process(processKoid: debuggee.process.pointee.koid))
+
+    // The thread's debugger resumes it: the process's is not asked.
+    kernel.services.debugger(ofThread.koid, answers: .resume)
+    kernel.services.debugger(ofProcess.koid, answers: .terminate)
+    tessera.debugBreak()
+    #expect(kernel.services.offeredExceptions == [toThread])
+    #expect(!debuggee.watcher.terminated(debuggee.threads[0].handle))
+
+    // It leaves the breakpoint: the process's debugger is asked next.
+    kernel.services.debugger(ofThread.koid, answers: .unhandled)
+    kernel.services.debugger(ofProcess.koid, answers: .resume)
+    tessera.debugBreak()
+    #expect(kernel.services.offeredExceptions == [toThread, toThread, toProcess])
+    #expect(!debuggee.watcher.terminated(debuggee.threads[0].handle))
+
+    // The other thread has only the process's debugger.
+    var other = debuggee.tessera(on: 1)
+    other.debugBreak()
+    #expect(kernel.services.offeredExceptions.count == 4)
+    #expect(kernel.services.offeredExceptions.last?.handler == ofProcess.koid)
+    #expect(kernel.services.offeredExceptions.last?.thread == debuggee.threads[1].id)
+    #expect(kernel.gate(debuggee.threads[0].id, of: debuggee.process) == .dispatch)
+    #expect(kernel.gate(debuggee.threads[1].id, of: debuggee.process) == .dispatch)
+    #expect(kernel.services.recordedCrashes.isEmpty)
+  }
+}
+
+@Test func aBreakNoDebuggerTakesGoesNoFurther() throws {
+  for isa in isas {
+    for answer in [TaskServices.DebuggerAnswer.unhandled, .leaves, .hasNoRoom] {
+      let kernel = TaskKernel(rootLimits: TaskKernel.wide)
+      kernel.bindExceptions()
+      let debuggee = try Debuggee(kernel, isa: isa)
+      var tessera = debuggee.tessera(on: 0)
+      let ofThread = try debuggee.handler()
+      let ofProcess = try debuggee.handler()
+      let ofJob = try debuggee.handler()
+      #expect(kernel.bind(.thread(debuggee.threads[0].object), to: ofThread.object) == .bound)
+      #expect(kernel.bind(.process(debuggee.processObject), to: ofProcess.object) == .bound)
+      #expect(kernel.bind(.job(debuggee.jobObject), to: ofJob.object) == .bound)
+      try tessera.crashSetReporter(kernel.held(TarwinKind.channel, by: debuggee.process).handle)
+      kernel.services.debugger(ofThread.koid, answers: answer)
+      kernel.services.debugger(ofProcess.koid, answers: answer)
+      kernel.services.debugger(ofJob.koid, answers: .terminate)
+
+      tessera.debugBreak()
+
+      // Both debuggers were asked, and nothing outside the process: a
+      // fault they left would have gone to the job and ended the process.
+      #expect(kernel.services.offeredExceptions.map(\.handler) == [ofThread.koid, ofProcess.koid])
+      #expect(kernel.services.reports.isEmpty)
+      #expect(kernel.services.recordedCrashes.isEmpty)
+      #expect(!debuggee.watcher.terminated(debuggee.threads[0].handle))
+      #expect(kernel.gate(debuggee.threads[0].id, of: debuggee.process) == .dispatch)
+      #expect(kernel.ended.isEmpty)
+      // The thread waits on nothing: it breaks again and is asked again.
+      tessera.debugBreak()
+      #expect(kernel.services.offeredExceptions.count == 4)
+    }
+  }
+}
+
+@Test func aDebuggerThatTerminatesTheThreadEndsOnlyThatThread() throws {
+  for isa in isas {
+    let kernel = TaskKernel(rootLimits: TaskKernel.wide)
+    kernel.bindExceptions()
+    let debuggee = try Debuggee(kernel, isa: isa)
+    var tessera = debuggee.tessera(on: 0)
+    let handler = try debuggee.handler()
+    #expect(kernel.bind(.process(debuggee.processObject), to: handler.object) == .bound)
+    kernel.services.debugger(handler.koid, answers: .terminate)
+
+    tessera.debugBreak()
+
+    #expect(kernel.services.offeredExceptions.map(\.thread) == [debuggee.threads[0].id])
+    #expect(debuggee.watcher.terminated(debuggee.threads[0].handle))
+    #expect(!debuggee.watcher.terminated(debuggee.threads[1].handle))
+    #expect(kernel.gate(debuggee.threads[1].id, of: debuggee.process) == .dispatch)
+    // It is no crash: nothing is reported and the process runs on.
+    #expect(kernel.services.recordedCrashes.isEmpty)
+    #expect(kernel.ended.isEmpty)
   }
 }
