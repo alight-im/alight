@@ -102,7 +102,8 @@ public final class UsbDeviceRingSession {
       switch requests.pop(into: &record) {
       case .transferred: accept(record, &result)
       case .wait: return result
-      case .exhausted, .invalidPeer, .wrongSide: fail(&result)
+      case .invalidPeer, .wrongSide: fail(&result)
+      default: fail(&result)
       }
     }
     return result
@@ -372,7 +373,8 @@ public final class UsbDeviceRingSession {
         head = 0
       }
       backlog.append(completion)
-    case .exhausted, .invalidPeer, .wrongSide: fail(&result)
+    case .invalidPeer, .wrongSide: fail(&result)
+    default: fail(&result)
     }
   }
 
@@ -383,7 +385,8 @@ public final class UsbDeviceRingSession {
         head += 1
         if notify { result.notifyClient = true }
       case .wait: return
-      case .exhausted, .invalidPeer, .wrongSide: fail(&result)
+      case .invalidPeer, .wrongSide: fail(&result)
+      default: fail(&result)
       }
     }
     if head == backlog.count, head > 0 {
