@@ -359,6 +359,18 @@
       rangeSelectorsSupported: memory.pointee.processors.rangeSelectors != 0)
   }
 
+  /// Make processor `index` run what its remote-call queue holds: the
+  /// remote-call interrupt (§18.3).
+  func archRequestRemoteCall(_ index: Int) -> Bool {
+    guard let record = bootRecord(),
+      let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory)),
+      index >= 0, index < memory.pointee.processors.count
+    else { return false }
+    return armSendKernelIPI(
+      .remoteCall, to: ArmGICAffinity(mpidr: memory.pointee.processors.hardwareIDs[index]),
+      rangeSelectorsSupported: memory.pointee.processors.rangeSelectors != 0)
+  }
+
   /// Program the EL2 physical timer's comparator in counter units; nil
   /// stops the timer, which also withdraws its level-triggered interrupt.
   func archSetTimer(_ counter: UInt64?) -> Bool {
@@ -382,6 +394,7 @@
     armRestoreArchitectedExceptionMask(armArchitectedExceptionMask() & ~(UInt64(1) << 7))
   }
   func archWaitForInterrupt() { armWaitForInterrupt() }
+  @_semantics("tarwin.context.any")
   func archRequestThreadWork() { armRequestThreadWork() }
   func archTakeThreadWork() -> Bool { armTakeThreadWork() }
 
@@ -625,7 +638,7 @@
   }
 
   /// The interrupts this composition enables are, on every processor, the
-  /// EL2 physical timer's and the reschedule and stop requests; no user
+  /// EL2 physical timer's and the reschedule, remote-call and stop requests; no user
   /// thread exists, so every other exception is a kernel
   /// fault. Classify it the way the architecture package defines and resume
   /// only an expected copy fault.
@@ -670,6 +683,11 @@
         ArmGICGroup1InterruptIO.finish(interrupt)
         return
       }
+      if ArmKernelIPI(acknowledged: interrupt) == .remoteCall {
+        remoteCallInterrupt(number: UInt64(interrupt))
+        ArmGICGroup1InterruptIO.finish(interrupt)
+        return
+      }
       guard interrupt == timerInterruptID else {
         panicOnKernelFault(
           frame: frame, pc: link.pointee, address: UInt64(interrupt), syndrome: syndrome)
@@ -711,6 +729,7 @@
     UInt64(armCounterFrequency())
   }
 
+  @_semantics("tarwin.context.any")
   func archCounter() -> UInt64 { armPhysicalCounter() }
 
   /// PSCI SYSTEM_RESET over the secure-monitor conduit, the firmware
