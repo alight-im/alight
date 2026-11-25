@@ -414,9 +414,10 @@ it joins and `RecoveryProgram` composed over a device's parts as
 no-allocation Embedded Swift for the three targets and links the result;
 that composition (`recovery/EmbeddedComposition`) leaves every device
 part as an undefined symbol and has never run; the probe is the
-composition that runs. The module is not run
-through the §8.1 kernel-profile checker (context discipline, an invariant on
-every `unsafe`).
+composition that runs. The recovery sources do not yet carry Swift's
+strict-memory-safety `unsafe` markings, so the profile check examines the
+`unsafe` expressions written there but does not yet compile the module with
+`-strict-memory-safety`.
 
 The probe runs on emulators only. On x64 and rv64 the Watchdog Action Table
 is the probe's own, written as a firmware for the device would, not one a
@@ -466,7 +467,11 @@ hosted machine.
 `check-kernel-profile.sh` in `faults/` for the kernel-fault module.
 `swift test --filter TarwinPanicRecoveryTests` and
 `swift run -c release tarwin-recovery-bench` in `recovery/` for the recovery
-operations; `--filter RecoveryHostTests` there runs the host library and the
+operations; `recovery/check-kernel-profile.sh` runs the §8.1 kernel-profile
+checker over the recovery program and every kernel module it joins (the
+diagnostics files outside tarwin-panic already had on main are listed in
+`recovery/kernel-profile.pending`, counted and reported, and any new one
+fails); `--filter RecoveryHostTests` there runs the host library and the
 `tarwin-recover` tool against the program, `--filter RecoverySerialTests`
 runs them over a pseudoterminal, `--filter SerialLinkTests` runs the serial
 link against models of both UARTs, `recovery/check-embedded.sh` compiles

@@ -1,0 +1,22 @@
+# Source files outside tarwin-panic whose kernel-profile diagnostics were on
+# main when the recovery program was first checked. They are counted and
+# reported by `check-kernel-profile.sh`, not yet refused; a diagnostic in any
+# other file fails the check. Paths are relative to tessera-packages. Remove
+# a line when its file is clean; never add a file under tarwin-panic.
+#
+# The TarwinMM and TarwinBoot context diagnostics are the ones the kernel
+# image already lists in tessera/build/tarwin-kernel/kernel-profile.pending:
+# protocol witnesses of @AnyContext requirements do not declare that context
+# yet. TarwinObject and TarwinUpdate have unsafe expressions written before
+# strict memory safety required an invariant comment. Their owning packages
+# are outside tarwin-panic.
+tarwin/tarwin-boot/Sources/TarwinBoot/MeasuredBoot.swift
+tarwin/tarwin-boot/Sources/TarwinBoot/RootMeasurement.swift
+tarwin/tarwin-boot/Sources/TarwinBoot/TPMFIFO.swift
+tarwin/tarwin-mm/Sources/TarwinMM/CompressedSegment.swift
+tarwin/tarwin-mm/Sources/TarwinMM/KernelAllocator.swift
+tarwin/tarwin-mm/Sources/TarwinMM/KernelHeap.swift
+tarwin/tarwin-mm/Sources/TarwinMM/MemoryObject.swift
+tarwin/tarwin-mm/Sources/TarwinMM/ZstdEntropy.swift
+tarwin/tarwin-object/Sources/TarwinObject/HandleTable.swift
+tarwin/tarwin-update/Sources/TarwinUpdate/Measurement.swift
