@@ -49,7 +49,7 @@ This document is the single normative specification of DeviceKit, Tessera's driv
 | `Tarwin.md` | The kernel mechanisms drivers use: device slots, MMIO, interrupts, DMA and the IOMMU, rings, driver restart (Tarwin.md section 19), the block and network data paths (sections 20 and 21), GPU memory, fences and doorbells (section 22) |
 | `TIR.md` | The driver profile (TIR.md section 31.2): languages, license, source reproducibility, firmware resources, the 52-train window |
 | `LibTessera.md` | The system interface every driver links |
-| `Ember.md` | The GPU driver contract (Ember.md section 29.3) the GPU family implements |
+| KMetal (`kios/KMetal/ARCHITECTURE.md`) | The GPU API (Metal) and its driver contract, the `MTL4Driver` protocols, which KMetal's hardware drivers implement over the GPU family. KMetal supersedes Ember (DK-D15) |
 | `TVISA.md` | GPU family identifiers (TVISA.md section 31.1) GPU drivers report |
 | `MosaicDisplay.md` | The consumer of the display and input families |
 | `KLF.md` | RIDL, in which every DeviceKit interface is declared |
@@ -76,7 +76,7 @@ DeviceKit covers every device a Tessera system can have, through families for ev
 | Provider | The node (and its driver) a node hangs from: a bus controller for its devices, a device for its functions |
 | Family | A device class with a RIDL protocol between its drivers and the system (sections 10 to 15) |
 | Driver | A process that drives one or more nodes and implements one or more families |
-| Client | The system service or application that uses a family's protocol (for example the block layer, MosaicDisplay, the audio service, Ember) |
+| Client | The system service or application that uses a family's protocol (for example the block layer, MosaicDisplay, the audio service, KMetal) |
 | Slot | The kernel `DeviceSlot` granting access to one hardware device (Tarwin.md section 19.2) |
 | Driver API version | The `YY.M` version of all DeviceKit interfaces drivers use (section 19) |
 
@@ -113,7 +113,7 @@ DeviceKit covers every device a Tessera system can have, through families for ev
 
 ```
 clients: block layer and network stack (kernel), MosaicDisplay, audio service, camera service,
-         sensor service, input service, Ember (in applications), Bluetooth service, …
+         sensor service, input service, KMetal (in applications), Bluetooth service, …
             │ family protocols (RIDL over channels; rings and shared memory for data)
             ▼
 driver processes ── each in its own job and sandbox, holding its slots and family endpoints
@@ -452,7 +452,7 @@ Modem drivers implement the `Cellular` family: SIM and eSIM management (through 
 
 ### 12.1 GPU
 
-GPU drivers implement the `Gpu` family, which is the driver contract of Ember.md section 29.3: contexts per process, memory allocation, mapping and residency, sparse binding, user-mode or mediated queues, timelines, fault reporting, performance counters, video and protected contexts. In addition the driver:
+GPU drivers implement the `Gpu` family, which is what KMetal's hardware drivers stand on beneath the `MTL4Driver` protocols (`kios/KMetal/ARCHITECTURE.md`): contexts per process, memory allocation, mapping and residency, sparse binding, user-mode or mediated queues, timelines, fault reporting, performance counters, video and protected contexts. In addition the driver:
 
 1. Reports the GPU's family code and revision (TVISA.md section 31.3) and its capabilities.
 2. Loads and manages the GPU's firmware scheduler and power management firmware.
@@ -471,24 +471,24 @@ Display controller drivers implement the `Display` family, MosaicDisplay's inter
 | Plane | Primary, overlay and cursor planes with formats and modifiers, scaling, rotation, blending, per-plane color pipeline (degamma, 3×3 matrix, gamma, 3D LUT, HDR tone mapping where present) |
 | Writeback | Writeback connectors for screen capture |
 
-1. Configuration is atomic: MosaicDisplay builds a complete state and either tests it or commits it. A commit names, per plane, the Ember texture to scan out and the shared-event value it must wait for, and returns, per pipe, the time the frame is first shown.
+1. Configuration is atomic: MosaicDisplay builds a complete state and either tests it or commits it. A commit names, per plane, the KMetal texture to scan out and the shared-event value it must wait for, and returns, per pipe, the time the frame is first shown.
 2. Variable refresh, panel self-refresh, adaptive sync and frame pacing are controlled per commit.
 3. Foldable and multi-segment panels expose each segment and the hinge relationship; the hinge angle comes from the sensors family.
 4. Backlights are a separate `Backlight` family on the panel's node.
-5. Output protection (HDCP) is negotiated by the driver for protected content and reported to MosaicDisplay (Ember.md section 24).
+5. Output protection (HDCP) is negotiated by the driver for protected content and reported to MosaicDisplay.
 
 ### 12.3 NPU
 
-NPU drivers implement the `Npu` family: contexts, memory, queues, timelines, firmware, performance states, and the NPU's family code for the ML compiler (Ember.md section 23). Like GPUs, NPUs run only code compiled by Tessera's backends.
+NPU drivers implement the `Npu` family: contexts, memory, queues, timelines, firmware, performance states, and the NPU's family code for the ML compiler. Like GPUs, NPUs run only code compiled by Tessera's backends.
 
 ### 12.4 Video engines
 
-Standalone video encoders and decoders (separate from a GPU) implement the `VideoEngine` family, whose sessions and operations are Ember's explicit video model (Ember.md section 22), so Ember exposes them through the same API whatever engine performs the work.
+Standalone video encoders and decoders (separate from a GPU) implement the `VideoEngine` family, whose sessions and operations are explicit decode and encode sessions, so one API exposes them whatever engine performs the work.
 
 ### 12.5 Camera
 
 1. Camera sensor drivers (`CameraSensor`) control sensors over I2C or I3C and describe their modes, controls (exposure, gain, focus, stabilization) and CSI-2 links.
-2. Image signal processor drivers (`ImageSignalProcessor`) expose the processing pipeline: inputs from sensors, statistics outputs, parameter blocks, and output streams into Ember textures.
+2. Image signal processor drivers (`ImageSignalProcessor`) expose the processing pipeline: inputs from sensors, statistics outputs, parameter blocks, and output streams into KMetal textures.
 3. The camera service runs auto-exposure, auto-white-balance and auto-focus algorithms (open source) over the statistics and programs parameters each frame. Applications reach cameras only through the camera service, which enforces grants and reports activity to the system's privacy indicators; drivers cannot deliver frames to any other client.
 4. Secure face authentication paths route frames directly to the security service's protected memory (section 14.4).
 
@@ -649,7 +649,7 @@ Clients reach families through the manager, which checks:
 | --- | --- |
 | Kernel-backed (`Block`, `NetworkInterface`) | The kernel only |
 | System-service families (`Display`, `Input`, `Audio`, `Sensors`, `Camera`, `Bluetooth`, `Wifi`, `Cellular`, `Battery` and the other power families, `Biometric`, `Gnss`, `Nfc`, `Uwb`, `Haptics`) | The one system service the family names |
-| `Gpu`, `Npu`, `VideoEngine` | Any process, through Ember, with Ember's entitlements enforced |
+| `Gpu`, `Npu`, `VideoEngine` | Any process, through KMetal, with the GPU entitlements (`tessera.ember.*`, Tarwin.md section 25.4) enforced |
 | `Serial`, `UsbDevice` for vendor devices | Applications with the device-access entitlement for the matching vendor and product, after user consent |
 
 ### 18.5 Privacy
@@ -709,7 +709,7 @@ Drivers are fuzzed on two sides in continuous integration: family protocol messa
 
 ## 21. Logging and diagnostics
 
-1. The manager logs under subsystem `tessera.devicekit` with categories `registry`, `match`, `launch`, `lifecycle`, `restart`, `power`, `firmware`, `security`, `update`, `family.<name>`; each driver logs under `tessera.driver.<package>` with categories it defines. Log lists control both (Ember.md section 6.4 describes the mechanism).
+1. The manager logs under subsystem `tessera.devicekit` with categories `registry`, `match`, `launch`, `lifecycle`, `restart`, `power`, `firmware`, `security`, `update`, `family.<name>`; each driver logs under `tessera.driver.<package>` with categories it defines. Log lists control both.
 2. Every state change of section 8.3, every restart with its cause and duration, and every failed match are logged at Info or above.
 3. Driver crashes produce crash reports like application crashes, attributed to the driver package, and are delivered to its maker through the pipeline with the user's consent.
 4. `devicekit status` lists the registry with states, drivers, versions, power states and restart counts.
@@ -751,11 +751,11 @@ Drivers for certified devices pass their families' suites and source-reproducibi
 | --- | --- | --- |
 | D0 | Manager core: registry, matching, launch, lifecycle; virtio drivers | Manager suite in `tvmm` |
 | D1 | Restart path with kernel data-path preservation; block and network families | Restart transparency tests with fault injection |
-| D2 | GPU family with the paravirtual GPU; display and input families for MosaicDisplay | Ember and MosaicDisplay running on `tvmm` |
+| D2 | GPU family with the paravirtual GPU; display and input families for MosaicDisplay | KMetal and MosaicDisplay running on `tvmm` |
 | D3 | PCIe and USB (xHCI, hubs, HID, mass storage, audio, video classes) | USB suites on hardware |
 | D4 | NVMe, Ethernet, Wi-Fi, Bluetooth transports | Suites on hardware |
 | D5 | Power management, platform families, sensors, power supplies, thermal | Power suites; 1,000 suspend–resume cycles |
-| D6 | First hardware GPU family; display hardware | Ember and MosaicDisplay suites on hardware |
+| D6 | First hardware GPU family; display hardware | KMetal and MosaicDisplay suites on hardware |
 | D7 | Camera, audio DSPs, cellular, NFC, GNSS, UWB, biometrics | Suites on phone-class hardware |
 | D8 | Simulator, recording, fuzzing infrastructure, `devicekit migrate` | Every generic driver in simulation; migration across two versions |
 
@@ -844,4 +844,5 @@ The key `score` (0 to 1,000) is the declared score of section 6.2. Every other k
 | DK-D12 | New PCIe tunnels over Thunderbolt and USB4 require user approval | Defense in depth beyond the IOMMU for external devices |
 | DK-D13 | Device simulation, recording and two-sided fuzzing are part of the model | Drivers are testable without hardware |
 | DK-D14 | A match form other than `present` matches an array-valued property when the whole value or any one of its elements satisfies it | `dt.compatible` and `acpi.cid` are lists, and a driver names the one entry it supports |
+| DK-D15 | The GPU API and its driver contract are KMetal's (Metal; the `MTL4Driver` protocols of `kios/KMetal/ARCHITECTURE.md`), not Ember's; every reference of this document to Ember or to a section of `Ember.md` is replaced by KMetal or by the rule itself | Direction of the project's owner, as Tarwin.md TW-050; `Ember.md` is superseded |
 
