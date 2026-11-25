@@ -993,6 +993,40 @@ the loader's suites, and every `check-embedded.sh`.
 none of the 2,034 of 9247 lost (compared by script; section 38).
 Main stood at 9441 when this was written; the changes of 9419 to
 9441 are not read yet, and every statement of this round is of 9418.
+At 9598 the changes under `tessera-packages/tarwin/` that landed
+between 9419 and 9598 were taken up: 9491, 9513, 9525, 9528, 9531,
+9537 and 9583 (found in Cairn's log and checked against the rows the
+decision files gained since 9418). Folded: the TCP receive
+path on views (NET-070, section 21), the `gpu-memory` fuzz target
+(FZ-030, sections 22 and 34), four corrections of the Intel run path
+(HV-031, section 23), the socket switch told what the guest accepted
+and the IOMMU's faults kept for a ready driver (VM-059, section 24,
+which closes the finding of 9418 there), the hosted machine's
+firmware idle entry (AH-070, section 26), LibTessera's
+`Probe.attach` entering the kernel-side provider (LT-042, sections
+27 and 31) and the debugger stub's breakpoints, step and interrupt
+(OB-078 to OB-082, section 28). One finding is new and is another
+owner's: `conformance/fuzz` fails on main at 9598, partly because
+its known findings were corrected by HV-031 and VM-059 (9537, which
+touched no file of the harness), and partly on the NAT and the
+file-system device for causes this audit did not settle (section
+34). No status word changed and no text of the specification was
+changed. Run here at 9598, with `swift test -j 2 --filter` at
+lowered priority: `conformance/fuzz`
+`TvmmFuzzTests|HypervisorFuzzTests` (9 of 18 failed, as section 34
+records), three `tvmm` tests of VM-059 (passed),
+`tarwin-trace/debug-image` `TarwinDebugImageTests` (69),
+`tarwin-arch-hosted` `IdleEntryTests` (9), `tarwin-net`
+`TcpReceiveViewTests` (4), `libtessera`
+`ProbeKernelTests|ProbeRingReaderTests` (9), `tarwin-hv`
+`VMXGuestCpuTests` (19). Not run: the kernel
+image, the conformance guest and every probe under QEMU (QEMU on
+this machine is 6.2), `GpuFuzzTests` and every
+`check-embedded.sh`.
+`decisions.md` has 2,060 distinct identifiers at 9598: six added,
+none of the 2,054 of 9418 lost (compared by script; section 38).
+Main stood at 9860 when this was written; the changes of 9599 to
+9860 are not read yet, and every statement of this round is of 9598.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -10439,6 +10473,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     is still the listener's array". So the connection's send path is
     not yet free of arrays. No protocol behavior of §21 changes;
     `TcpSendViews` (5 tests) holds the two forms to the same bytes.
+- Folded at 9598 (NET-070, the change of 9583; read,
+  `TcpReceiveViewTests` run), §21.1 with §8.1 rule 2. The TCP receive path takes what arrived from views:
+  `TcpArrival` (`tarwin-net/Sources/TarwinNet/TcpSegment.swift:230`)
+  names a segment's ranges inside the packet and its initializer
+  refuses a range that leaves the packet (`:242`), and the connection
+  sums a payload that spans mappings through `withReadable`
+  (`TcpReceive.swift:281`, `TcpConnection.swift:1139`). The array forms
+  stay, marked `@_disfavoredOverload` (17 uses in the module's
+  sources). `TcpArrival` is named only inside `tarwin-net`.
+  - **What stands**, read here and in the row's words:
+    `TcpReceiveWindow` (`LegacyArrayForms.swift:941`), "Receive half
+    of a stream while its connection still allocates", still owns its
+    ring as `[UInt8]` and its run words as `[UInt64]`; and "The Fast
+    Open cookie the connection keeps, the peer's crossed SYN
+    (`TcpPeerSyn`) and the events drained for the session are still
+    copied to arrays". So the receive path is not yet free of arrays.
+    No protocol behavior of §21 changes and no status changes.
 
 ### §22 GPU and accelerator support — Partial
 
@@ -10832,6 +10883,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   The change landed before TW-050 (9406): what it adds is on the Ember
   side, which that correction supersedes, and the kernel's fence it
   runs against is unaffected.
+- Folded at 9598 (FZ-030, the change of 9525; read, not run), §22.1 with §13.9 and
+  Appendix A.2. A fuzz target, `gpu-memory`
+  (`conformance/fuzz/Sources/GpuFuzz/GpuMemoryFuzz.swift`, with
+  `GpuMemoryModel.swift`, `GpuScript.swift` and `GpuSeeds.swift`),
+  plays a driver and its client asking for one process's GPU memory
+  and judges every answer against a model written from the three
+  sections, not from `tarwin-gpu`. Its tests are
+  `tests/GpuFuzzTests/GpuMemoryFuzzTests.swift` (three). Host evidence
+  only; the target's README row lists no open finding for it
+  (`conformance/fuzz/README.md:38`). It changes no status.
 
 ### §23 The hypervisor — Partial
 
@@ -11266,6 +11327,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`tarwin-hv/Sources/TarwinHV/X64GuestFeatures.swift:26`, `:50`);
     section 8 has the entry. The statement of the entry of 2973 that
     `check-profile.sh` passes is of 2916.
+- Folded at 9598 (HV-031, the change of 9537; read,
+  `VMXGuestCpuTests` and the `vmx-guest` fuzz tests run), §23.3. Four defects of the Intel run
+  path that the `vmx-guest` fuzz target had listed as open are
+  corrected in `tarwin-hv/Sources/TarwinHV/VMXGuestCpu.swift`: an NMI
+  whose delivery an exit cut short is injected again with blocking by
+  NMI, STI and MOV SS cleared (`:739` to `:745`); INIT marks the
+  interruptibility state reset and the next run writes zero
+  (`blockingReset`, `:277`, `:1127` to `:1130`); R8 to R15 are words 7
+  to 14 of the register save area; and a paravirtual clock or
+  wall-clock record at an address that is not a multiple of four is
+  refused with #GP (`Paravirtual.swift:372`). Section 23.3 says
+  nothing of NMI blocking, INIT or the records' alignment, so the row
+  is where each is chosen, as §1.4 rule 1 asks.
+  - **Finding, the fuzz harness's owner's to fix:** the harness still
+    treats the four as open, so its test fails on main; section 34
+    has the entry of this sequence.
 
 ### §24 The reference virtual machine monitor — Partial
 
@@ -11821,6 +11898,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     the driver's buffer, which Virtio 1.3 section 3.1.1 forbids. Read
     here: the function has no such check at 9418, where the request
     path has (`:533`). It is `tvmm`'s owner's to fix.
+- Folded at 9598 (VM-059, the change of 9537; read, three `tvmm`
+  tests and the `tvmm` fuzz tests run), §24.3. **The finding of 9418 above is closed:**
+  `IommuBackend.drainEvents` now returns before it takes a buffer
+  unless `function.common.transport.ready()`
+  (`tvmm/Sources/TVMM/Iommu.swift:771`), so a host fault that arrives
+  before DRIVER_OK or after FAILED stays in the bounded queue
+  (`virtioIommuKeepsAHostFaultUntilTheDriverIsReady`,
+  `tvmm/tests/TVMMTests/IommuPCI.swift:828`). The socket switch is
+  told what the guest accepted: `VsockHost.guestAccepted(seqpacket:)`
+  (`VsockPCI.swift:233`) sets `guestTakesMessages`
+  (`VsockSwitch.swift:102`), and a host connection of messages to a
+  guest that did not accept the feature is refused (`:401`), which is
+  the fuzz finding `unnegotiated-kind-sent`.
+  - **Finding, the fuzz harness's owner's to fix:** the `tvmm-iommu`
+    and `tvmm-vsock` tests still list the two as known, and the
+    socket-switch model does not tell the switch what the guest
+    accepted, so `TvmmFuzzTests` fails on main at 9598; section 34
+    has the entry of this sequence, with what else that run showed
+    of the NAT and the file-system device.
 
 ### §25 Security — Partial
 
@@ -12780,6 +12876,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     packet, so the earlier sentence "no network driver ... hands a
     received packet" still holds with the new entry points in place
     of `activate(id:rawPacket:)`. It changes no status.
+- Folded at 9598 (AH-070, the change of 9531; read,
+  `IdleEntryTests` run), §26.1 with §12.7 and §5.2. The hosted machine has a firmware idle entry:
+  `HostedIdleEntryPort`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/IdleEntry.swift:247`)
+  over `idleEntry(cpu:index:)` (`:116`), `admitsIdleEntry` (`:141`)
+  and `enterIdle(by:)` (`:163`), with firmware that can be told to
+  reject or deny a state (`:208`, `:228`) and a count of the calls
+  made (`:237`). It is named only by that file, its tests
+  (`IdleEntryTests`, nine) and the package's benchmarks: no kernel
+  composition and no power suite enters idle through it. Host
+  evidence of the hosted HAL only; the status stays Mechanism.
+- Read at 9598 (the change of 9491; not run): the Power suite's
+  cycle runner as PW-107 describes it (the entry of 9032 above) is
+  what `tarwin-power/Sources/TarwinPower/SuspendCycleSuite.swift` and
+  `conformance/guest/Sources/GuestCases/Power.swift:225` hold; the
+  change adds no decision row and no finding.
 
 ### §27 Probes — Partial
 
@@ -13096,6 +13208,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     decoding of the call (LT-040's last sentence). Host evidence only
     (`ProbeSpaceTests.swift`, 7 tests, and one benchmark). The status
     stays Partial.
+- Folded at 9598 (LT-042, the change of 9528; read,
+  `ProbeKernelTests` and `ProbeRingReaderTests` run), §27.2 and §27.4 rule 1. **The sentence
+  above that LibTessera's tests carry their own decoding of the call
+  no longer holds.** `probeAttach(probe:image:hook:point:maps:)`
+  (`libtessera/Sources/LibTesseraNative/Probes.swift:79`) packs the
+  call as PR-048 and PR-049 decode it, refuses before the call an
+  image longer than `ProbeLimits.signatureBytes`, a hook point of
+  zero, more than 64 maps and an invalid or repeated map handle, and
+  `ProbeKernelTests`
+  (`libtessera/Tests/LibTesseraNativeTests/InstrumentKernelTests.swift:49`,
+  three tests) enters `ProbeAttachCalls` over `KernelProbeSpace`
+  (`ProbeKernel.swift`; `libtessera/Package.swift:29`, `:32` take
+  `tarwin-probe` and `TarwinProbeKernel`). `ProbeRingReader`
+  (`Probes.swift:156`) reads a ring map's records from the mapped
+  memory. So the caller's words and the provider's are shown the same
+  by a run. **What stands:** the importer is a test target and no
+  kernel dispatches `Probe.attach` (the entry of 9418 above). The
+  status stays Partial.
 
 ### §28 Observability and debugging — Partial
 
@@ -13720,6 +13850,31 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   is a test target; `CounterCallMachine` still has no conformer in a
   kernel, each CPU's counter unit and the timer tick are the test's,
   and no kernel dispatches the four calls. The status stays Partial.
+- Folded at 9598 (OB-078 to OB-082, the change of 9513; read,
+  `TarwinDebugImageTests` run), §28.5 ("a kernel debugger stub speaking the GDB remote
+  protocol"). The stub gained what a debugger needs beyond stopping:
+  software breakpoints (`Z0` and `z0`, `DebugBreakpointTable`,
+  `tarwin-trace/debug-image/Sources/TarwinDebugImage/Breakpoints.swift:11`;
+  hardware breakpoints and watchpoints are answered as unsupported,
+  OB-078); a memory view in which reads show the kernel's own bytes
+  under a breakpoint and writes change the saved bytes (OB-079);
+  a step of one processor while the others stay held
+  (`DebugStopBoard.step`, `stepped` and `withdraw`,
+  `StopAll.swift:194`, `:207`, `:218`; OB-080); the step itself by
+  the trap flag on x64, by `PSTATE.SS` with `MDSCR_EL1.SS` on aarch64
+  and by a temporary break at the computed successor on rv64, where
+  `ebreak`, `sret` and `mret` are not stepped (`armStep`,
+  `Step.swift:60`; OB-081); and the interrupt byte 0x03, which the
+  transport reports as `interrupted` (`RemoteProtocol.swift:10`;
+  OB-082). Section 28.5 names the protocol and not which of its
+  packets a stub answers, so the rows are where that is chosen.
+  - **What stands:** `DebugBreakpointTable` and `armStep` are named
+    only by `tarwin-trace/debug-image` and its tests (`Breakpoints`,
+    `Step` and `Transport`, 25 tests): no kernel composition and no
+    case of the conformance guest sets a breakpoint or steps, so the
+    evidence is the host's. The five rows are in
+    `tarwin-trace/decisions.md` only; §1.4 rule 1 names
+    `docs/decisions.md`. The status stays Partial.
 
 ### §29 Updates and soft reboot — Mechanism
 
@@ -15662,6 +15817,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   service's three train-private calls as LibTessera methods; see the
   section 17 entry of the same date. They are outside LibTessera's
   public index, as §9.4 keeps them to the holder of `Clock`.
+- Folded at 9598 (LT-042, the change of 9528; read, run):
+  `Probe.attach` as LibTessera
+  packs it now enters the kernel-side provider in a test
+  (`ProbeKernelTests`), which supersedes the sentence above that
+  LibTessera's tests do not yet enter that provider and keep their
+  own decoding (LT-040); see the section 27 entry of the same date.
 
 ### §32 Limits — Partial
 
@@ -16483,6 +16644,54 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   The change of 9365 edits the wording of `conformance/e2e/README.md`
   only. No row of §34.1 or §34.2 changes status: the guest image and
   the end-to-end boots were not built or run here.
+- Folded at 9598 (FZ-030, the change of 9525; HV-031 and VM-059,
+  9537; read; `TvmmFuzzTests` and
+  `HypervisorFuzzTests` of `conformance/fuzz` run here at 9598),
+  §34.1's System calls row ("continuous coverage-guided fuzzing"). The harness gained the `gpu-memory` target
+  (the section 22 entry of the same date).
+  - **Finding, the fuzz harness's owner's to fix: the harness fails
+    on main.** `swift test --filter 'TvmmFuzzTests|HypervisorFuzzTests'`
+    ended with 8 of 14 `TvmmFuzzTests` and 1 of 4
+    `HypervisorFuzzTests` failing. Five failures are the harness not
+    following a correction that landed:
+    `seedGuestsAreJudgedFromAttachToFault`
+    (`tests/TvmmFuzzTests/TvmmIommuFuzzTests.swift:11`) and
+    `noGuestOrVMMMakesTheKernelLoadStateTheProcessorRefuses`
+    (`tests/HypervisorFuzzTests/VMXGuestFuzzTests.swift:39`) report
+    "Known issue was not recorded", since VM-059 and HV-031 corrected
+    what their known sets name (`dma-before-driver-ok`; the four of
+    `vmx-guest`); the three socket-switch tests
+    (`TvmmVsockFuzzTests.swift:7`, `:27`, `:44`) report
+    `sound-open-refused` and never reach the edge `message:refused`,
+    since the model (`Sources/TvmmFuzz/VsockGuestFuzz.swift:235`)
+    opens connections of messages without `guestAccepted(seqpacket:)`
+    having been called, which VM-059 now refuses
+    (`tvmm/Sources/TVMM/VsockSwitch.swift:401`), and `:53` reports
+    the known `unnegotiated-kind-sent` as not recorded.
+  - **Not established here, `tvmm`'s owner's or the harness's:** the
+    two NAT tests (`TvmmNatFuzzTests.swift:11`, `:33`) report
+    `frame-without-notice` (the model's rule at
+    `NatGuestFuzz.swift:674`: after the engine said it had nothing,
+    it says when it has something), with counterexamples
+    `400100000200ffff073f` and two longer ones in the run, and their
+    known findings (`frame-longer-than-asked`,
+    `frame-from-guest-address`) are no longer recorded;
+    `NatEngine.receivePacket` leaves a connection "due for a reader
+    that has" room and does not call `onDeliverable` while a read is
+    in progress (`tvmm/Sources/TVMM/Nat.swift:259` to `:310`,
+    VM-057), which is where the rule and the engine may differ. The
+    two file-system tests (`TvmmFsFuzzTests.swift:13`, `:36`) report
+    `unsound-frame-succeeded` (a frame the model holds malformed is
+    answered with success, `FsHostModel.swift:693`), and their known
+    findings (`advertised-write-size-refused`,
+    `advertised-read-size-refused`) are no longer recorded. Whether
+    the model or the device is right in these two was not decided by
+    this audit; §24.3 with Virtio 1.3 is what decides it.
+  - **Stale text:** the "Open findings" table of
+    `conformance/fuzz/README.md` (`:68`) still lists the four of
+    `vmx-guest` (`:77` on), `unnegotiated-kind-sent` (`:87`) and
+    `dma-before-driver-ok` (`:88`) as open.
+  - No row of §34.1 or §34.2 changes status.
 
 ### §35 Diagnostics — Partial
 
@@ -16840,6 +17049,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-syscall/decisions.md` only and UP-051 (9338) of
   `tarwin-update/decisions.md` only; §1.4 rule 1 names
   `docs/decisions.md`.
+- **Recounted by script at 9598.** `docs/decisions.md` has 2,060
+  distinct identifiers: none of the 2,054 of 9418 was lost and six
+  were added: AH-070, FZ-030, HV-031, LT-042, NET-070 and VM-059.
+  OB-078 to OB-082 are rows of `tarwin-trace/decisions.md` only;
+  §1.4 rule 1 names `docs/decisions.md`.
 
 ## Boundary protocols and what conforms to them
 
