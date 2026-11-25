@@ -2,6 +2,7 @@ import GuestSuite
 import TarwinABI
 import TarwinCallKernel
 import TarwinChannelCalls
+import TarwinDiagnosticsKernel
 import TarwinIPC
 import TarwinIPCChannels
 import TarwinIPCKernel
@@ -130,6 +131,25 @@ private final class CallWorld {
   static let pageBytes: UInt64 = 4096
   var dataRange: Range<UInt64> { userBase..<userBase + CallWorld.dataBytes }
 
+  /// The kernel's diagnostics rings (LibTessera 20.1): one log ring and one
+  /// trace ring for the image's one processor, in pinned regions the logger
+  /// and trace services would map, and the shared bitmap of the categories
+  /// being recorded. The scenarios read the rings back through the kernel's
+  /// own readers over these mappings.
+  var diagnostics: UnsafeMutablePointer<KernelDiagnosticsSpace>
+  var logMapping = UnsafeMutableRawBufferPointer(start: nil, count: 0)
+  var traceMapping = UnsafeMutableRawBufferPointer(start: nil, count: 0)
+  var bitmapMapping = UnsafeMutableRawBufferPointer(start: nil, count: 0)
+  /// Whether the calling process holds `tessera.trace`, which every signed
+  /// note grants unless it is taken away.
+  var traceEntitled = true
+  /// How often the calls woke the log reader and the trace reader.
+  var logWakes = 0
+  var traceWakes = 0
+  static let logRingBytes = 32_768
+  static let traceRingSlots = 64
+  static let traceBitmapBytes = 64
+
   static let threads = 2
   static let cells = 12
   static let events = 8
@@ -169,6 +189,8 @@ private final class CallWorld {
     observers = .allocate(capacity: 1)
     timers = .allocate(capacity: 1)
     channels = .allocate(capacity: 1)
+    diagnostics = .allocate(capacity: 1)
+    storage.append(UnsafeMutableRawPointer(diagnostics))
     storage.append(UnsafeMutableRawPointer(channels))
     storage.append(UnsafeMutableRawPointer(ports))
     storage.append(UnsafeMutableRawPointer(observers))
@@ -343,8 +365,33 @@ private final class CallWorld {
         maxChannelQueueBytes: UInt64(queueBytes), maxPortUserPackets: UInt32(capacity),
         defaultStackSize: UInt32(CallWorld.defaultStackBytes), maxPathBytes: 0, maxNameBytes: 64,
         maxFileSize: 0, maxMappingBytes: UInt64(block), maxThreads: UInt32(CallWorld.threads),
-        maxProcessesInJob: UInt32(processes), maxStreamBuffers: 0, maxLogMessageBytes: 0))
+        maxProcessesInJob: UInt32(processes), maxStreamBuffers: 0, maxLogMessageBytes: 4096))
     if systemInfo == nil { return nil }
+    // The diagnostics rings of the image's one processor, pinned as a
+    // kernel pins them: the regions the logger and trace services would
+    // map, the cursor slabs the kernel keeps outside them and the bitmap.
+    guard let logBytes = UserLogLayout.regionBytes(rings: 1, capacity: CallWorld.logRingBytes),
+      let traceBytes = UserTraceRingLayout.regionBytes(
+        rings: 1, capacity: CallWorld.traceRingSlots)
+    else { return nil }
+    let logRegion = UnsafeMutableRawBufferPointer.allocate(byteCount: logBytes, alignment: 4096)
+    let traceRegion = UnsafeMutableRawBufferPointer.allocate(byteCount: traceBytes, alignment: 4096)
+    let bitmapRegion = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: CallWorld.traceBitmapBytes, alignment: 8)
+    storage.append(logRegion.baseAddress!)
+    storage.append(traceRegion.baseAddress!)
+    storage.append(bitmapRegion.baseAddress!)
+    guard
+      let rings = KernelDiagnosticsSpace(
+        cpus: 1, logCapacity: CallWorld.logRingBytes, logRegion: logRegion,
+        logCursors: slab(UserLogCursor.self, 1), traceCapacity: CallWorld.traceRingSlots,
+        traceRegion: traceRegion, traceCursors: slab(UserTraceCursor.self, 1),
+        enableRegion: bitmapRegion)
+    else { return nil }
+    diagnostics.initialize(to: rings)
+    logMapping = logRegion
+    traceMapping = traceRegion
+    bitmapMapping = bitmapRegion
     process = launch(in: tasks.pointee.rootJob, entitlements: 0)
     if process == nil { return nil }
   }
@@ -492,8 +539,15 @@ private struct GuestWaitWord: PinnedWaitWord {
 }
 
 private struct CallGuestMachine: ThreadControlMachine, TaskUsageMachine, TimerCallMachine,
-  TimeCallMachine, ThreadSpawnMachine, SystemInfoMachine
+  TimeCallMachine, ThreadSpawnMachine, SystemInfoMachine, DiagnosticsMachine
 {
+  /// `tessera.trace`, which every signed note grants unless it is taken
+  /// away: the image grants it to its processes while the scenario says so.
+  var callerMayTrace: Bool { world.traceEntitled }
+  /// The logger service's thread is made runnable; the image has none, so
+  /// the wake is only recorded.
+  func wakeLogReader() { world.logWakes &+= 1 }
+  func wakeTraceReader() { world.traceWakes &+= 1 }
   var systemInfo: PublishedSystemInfo { world.systemInfo! }
   var pageBytes: UInt64 { CallWorld.pageBytes }
   var defaultStackBytes: UInt64 { CallWorld.defaultStackBytes }
@@ -904,12 +958,21 @@ private typealias ThreadProviders = Pair<
 /// `System.info` and the fused `Thread.spawn`, over the task space.
 private typealias SystemProviders = Pair<SystemInfoCalls<TaskContext>, ThreadSpawnCalls<TaskContext>>
 
+/// `Log.write` and the six trace calls, over the kernel's diagnostics space.
+private typealias DiagnosticsProviders = Pair<
+  LogCalls<KernelDiagnosticsContext<CallGuestMachine>>,
+  TraceCalls<KernelDiagnosticsContext<CallGuestMachine>>
+>
+
 private typealias Composition = UserCopyProvider<
   Pair<
     Pair<SystemProviders, ObjectProviders>,
     Pair<
       ProcessProviders,
-      Pair<ThreadProviders, Pair<IPCProviders, Pair<ChannelProviders, TimeProviders>>>
+      Pair<
+        ThreadProviders,
+        Pair<IPCProviders, Pair<ChannelProviders, Pair<TimeProviders, DiagnosticsProviders>>>
+      >
     >
   >, GuestUserCopy
 >
@@ -1027,6 +1090,12 @@ private struct Calls {
       second: Pair(first: TimeDetailsCalls(context: time), second: ClockCalls(context: time)))
     let system: SystemProviders = Pair(
       first: SystemInfoCalls(context: tasks), second: ThreadSpawnCalls(context: tasks))
+    let diagnosticsContext = KernelDiagnosticsContext(
+      diagnostics: UnsafePointer(world.diagnostics), process: process.pointee.koid,
+      thread: running(slot), machine: machine)
+    let diagnostics: DiagnosticsProviders = Pair(
+      first: LogCalls(context: diagnosticsContext),
+      second: TraceCalls(context: diagnosticsContext))
     return UserCopyProvider(
       domain: Pair(
         first: Pair(first: system, second: objects),
@@ -1034,7 +1103,9 @@ private struct Calls {
           first: processes,
           second: Pair(
             first: threads,
-            second: Pair(first: ipc, second: Pair(first: channels, second: clocks))))),
+            second: Pair(
+              first: ipc,
+              second: Pair(first: channels, second: Pair(first: clocks, second: diagnostics)))))),
       primitive: machine.copy, userRange: machine.userRange)
   }
 
@@ -1677,6 +1748,45 @@ extension Calls {
   func fill(_ offset: UInt64, _ count: UInt64, with byte: UInt8) {
     UnsafeMutableRawPointer(bitPattern: UInt(user + offset))!.initializeMemory(
       as: UInt8.self, repeating: byte, count: Int(count))
+  }
+
+  /// `bytes` placed in user memory at `at`; the user address and how many.
+  func placed(_ bytes: [UInt8], at: UInt64) -> (address: UInt64, count: UInt64) {
+    for (index, byte) in bytes.enumerated() {
+      UnsafeMutableRawPointer(bitPattern: UInt(user + at) + UInt(index))!.storeBytes(
+        of: byte, as: UInt8.self)
+    }
+    return (user + at, UInt64(bytes.count))
+  }
+
+  /// `Log.write` as the system library makes it: seven words, so all but
+  /// the leading ones in a block of user memory.
+  func log(
+    _ level: UInt64, subsystem: (address: UInt64, count: UInt64),
+    category: (address: UInt64, count: UInt64), message: (address: UInt64, count: UInt64)
+  ) -> CallResult {
+    wide(
+      TarwinCall.logWrite,
+      [
+        level, subsystem.address, subsystem.count, category.address, category.count,
+        message.address, message.count,
+      ])
+  }
+
+  /// The trace service starts or stops recording `category`: its bit of the
+  /// shared bitmap by the rule LibTessera and the kernel share (LT-037).
+  func record(_ category: [UInt8], _ on: Bool = true) {
+    let region = world.bitmapMapping
+    var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+    for byte in category {
+      hash ^= UInt64(byte)
+      hash = hash &* 0x0000_0100_0000_01b3
+    }
+    let bit = Int((hash ^ (hash >> 32)) & UInt64(region.count * 8 - 1))
+    guard let base = region.baseAddress else { return }
+    var word = UInt64(littleEndian: base.load(fromByteOffset: bit / 64 * 8, as: UInt64.self))
+    if on { word |= 1 << UInt64(bit % 64) } else { word &= ~(1 << UInt64(bit % 64)) }
+    base.storeBytes(of: word.littleEndian, toByteOffset: bit / 64 * 8, as: UInt64.self)
   }
 
   /// A thread that was created and not started.
@@ -3144,7 +3254,7 @@ private func timeCallExecuted(_ shared: Calls, _ number: UInt64) -> Bool? {
       return k.now(2) == after + day + nanosecondsInSecond
     }
   default:
-    return nil
+    return diagnosticsCallExecuted(shared, number)
   }
 }
 
@@ -3239,6 +3349,354 @@ private func timeCallRejected(_ shared: Calls, _ number: UInt64) -> Bool? {
         guard k.now(2) == someUTC + 1500 else { return false }
       }
       return true
+    }
+  default:
+    return diagnosticsCallRejected(shared, number)
+  }
+}
+
+// MARK: Diagnostics calls
+
+/// Where the diagnostics scenarios place their fields in user memory: the
+/// high end of the user block, past every thread region these scenarios
+/// have. Subsystem at +0, category at +64, name at +128, arguments or the
+/// message at +256.
+private let diagnosticsAt: UInt64 = 192 * 1024
+
+/// The bytes of a copied-out log record field.
+private func field(_ scratch: UnsafeRawBufferPointer, _ range: Range<Int>) -> [UInt8] {
+  guard range.lowerBound >= 0, range.upperBound <= scratch.count else { return [] }
+  return Array(scratch[range])
+}
+
+/// One slot copied out of a trace ring, parsed: the kernel's attribution,
+/// the record's counts and scalars, and the payload after them.
+private func traceSlot(_ slot: UnsafeRawBufferPointer) -> (
+  process: UInt64, thread: UInt64, kind: UInt64, categoryCount: Int, nameCount: Int,
+  phase: UInt64, argsCount: Int, monotonic: UInt64, value: UInt64, payload: [UInt8]
+)? {
+  guard slot.count >= UserTraceRingLayout.slotBytes else { return nil }
+  let record = UserTraceRingLayout.attributionBytes
+  let first = UInt64(littleEndian: slot.load(fromByteOffset: record, as: UInt64.self))
+  guard first & 0xff == 1 else { return nil }
+  let category = Int((first >> 24) & 0xff)
+  let name = Int((first >> 32) & 0xff)
+  let args = Int((first >> 48) & 0xffff)
+  let start = record + UserTraceRingLayout.payloadOffset
+  guard start + category + name + args <= slot.count else { return nil }
+  return (
+    process: UInt64(littleEndian: slot.load(fromByteOffset: 0, as: UInt64.self)),
+    thread: UInt64(littleEndian: slot.load(fromByteOffset: 8, as: UInt64.self)),
+    kind: (first >> 8) & 0xff,
+    categoryCount: category, nameCount: name,
+    phase: (first >> 40) & 0xff, argsCount: args,
+    monotonic: UInt64(littleEndian: slot.load(fromByteOffset: record + 8, as: UInt64.self)),
+    value: UInt64(littleEndian: slot.load(fromByteOffset: record + 16, as: UInt64.self)),
+    payload: Array(slot[start..<start + category + name + args])
+  )
+}
+
+/// The payload of a trace event is exactly `segments` end to end.
+private func payloadIs(_ payload: [UInt8], _ segments: [[UInt8]]) -> Bool {
+  var at = 0
+  for segment in segments {
+    guard at + segment.count <= payload.count else { return false }
+    for (index, byte) in segment.enumerated() where payload[at + index] != byte { return false }
+    at += segment.count
+  }
+  return at == payload.count
+}
+
+private func diagnosticsCallExecuted(_ shared: Calls, _ number: UInt64) -> Bool? {
+  let at = diagnosticsAt
+  switch number {
+  case TarwinCall.logWrite:
+    // The record the kernel stamps — the level, the Monotonic time and the
+    // calling process and thread, none of which the caller chooses — read
+    // back through the logger's own reader. Empty fields and the longest
+    // ones are records too. A full ring drops its oldest records, never
+    // the newest, and a reader that said it was about to sleep is woken by
+    // a record published after.
+    return scene { k in
+      guard let made = k.thread(on: 0),
+        let reader = UserLogReader(mapping: k.world.logMapping), reader.rings == 1
+      else { return false }
+      let scratch = UnsafeMutableRawBufferPointer.allocate(
+        byteCount: UserLogLayout.maximumRecordBytes, alignment: 8)
+      defer { scratch.deallocate() }
+      let subsystem = k.placed(Array("com.tessera.test".utf8), at: at)
+      let category = k.placed(Array("boot".utf8), at: at + 64)
+      let message = k.placed(Array("the machine is up".utf8), at: at + 256)
+      let stamp = k.world.clock
+      guard k.ok(k.log(3, subsystem: subsystem, category: category, message: message))
+      else { return false }
+      var position: UInt64 = 0
+      let raw = UnsafeRawBufferPointer(scratch)
+      guard let first = reader.next(ring: 0, position: &position, into: scratch),
+        first.level == 3, first.sequence == 0, first.monotonicNanos == stamp,
+        first.process == k.koid, first.thread == made.koid,
+        field(raw, first.subsystem) == Array("com.tessera.test".utf8),
+        field(raw, first.category) == Array("boot".utf8),
+        field(raw, first.message) == Array("the machine is up".utf8),
+        reader.next(ring: 0, position: &position, into: scratch) == nil
+      else { return false }
+      // Empty fields, and the longest ones.
+      let longSubsystem = k.placed([UInt8](repeating: 97, count: 64), at: at)
+      let longCategory = k.placed([UInt8](repeating: 98, count: 64), at: at + 64)
+      let longMessage = k.placed([UInt8](repeating: 99, count: 4096), at: at + 256)
+      guard k.ok(k.log(0, subsystem: (k.user + at, 0), category: (k.user + at, 0), message: (k.user + at, 0))),
+        k.ok(k.log(6, subsystem: longSubsystem, category: longCategory, message: longMessage)),
+        let empty = reader.next(ring: 0, position: &position, into: scratch),
+        empty.level == 0, empty.subsystem.isEmpty, empty.category.isEmpty, empty.message.isEmpty,
+        let full = reader.next(ring: 0, position: &position, into: scratch),
+        full.level == 6, full.monotonicNanos == stamp,
+        field(raw, full.subsystem) == [UInt8](repeating: 97, count: 64),
+        field(raw, full.category) == [UInt8](repeating: 98, count: 64),
+        field(raw, full.message) == [UInt8](repeating: 99, count: 4096)
+      else { return false }
+      // A reader that said it was about to sleep is woken by the record
+      // published after; one that did not is not.
+      let wakes = k.world.logWakes
+      guard k.ok(k.log(1, subsystem: (k.user + at, 0), category: (k.user + at, 0), message: message)),
+        k.world.logWakes == wakes
+      else { return false }
+      reader.announceWaiting()
+      guard k.ok(k.log(1, subsystem: (k.user + at, 0), category: (k.user + at, 0), message: message)),
+        k.world.logWakes == wakes + 1
+      else { return false }
+      // A full ring drops its oldest records and never the newest: write
+      // past the capacity and the records that remain are the latest ones,
+      // in order, ending with the last write.
+      var writes: UInt64 = 5
+      while writes < 705 {
+        guard k.ok(k.log(2, subsystem: (k.user + at, 0), category: (k.user + at, 0), message: message)) else {
+          return false
+        }
+        writes &+= 1
+      }
+      var scan: UInt64 = 0
+      var seen: UInt64 = 0
+      var firstSequence: UInt64 = 0
+      var lastSequence: UInt64 = 0
+      while let record = reader.next(ring: 0, position: &scan, into: scratch) {
+        if seen == 0 { firstSequence = record.sequence }
+        guard record.sequence == firstSequence &+ seen else { return false }
+        lastSequence = record.sequence
+        seen &+= 1
+      }
+      return seen > 0 && firstSequence > 0 && lastSequence == writes - 1
+    }
+  case TarwinCall.traceEnabled:
+    // A category is enabled while the service records it and the calling
+    // process holds tessera.trace, and not otherwise; an empty name is no
+    // category and costs the trap alone.
+    return scene { k in
+      let cat = k.placed(Array("io".utf8), at: at)
+      let off = k.call(number, cat.address, cat.count)
+      guard k.ok(off), off.first == 0 else { return false }
+      k.record(Array("io".utf8))
+      let on = k.call(number, cat.address, cat.count)
+      guard k.ok(on), on.first == 1 else { return false }
+      k.world.traceEntitled = false
+      let blind = k.call(number, cat.address, cat.count)
+      k.world.traceEntitled = true
+      guard k.ok(blind), blind.first == 0 else { return false }
+      k.record(Array("io".utf8), false)
+      let again = k.call(number, cat.address, cat.count)
+      let empty = k.call(number, cat.address, 0)
+      return k.ok(again) && again.first == 0 && k.ok(empty) && empty.first == 0
+    }
+  case TarwinCall.traceBegin, TarwinCall.traceInstant:
+    // An event of a recorded category lies in the ring whole: the kernel's
+    // attribution of it, its Monotonic stamp, its kind and every byte of
+    // its fields. One of a category nobody records, or one the process may
+    // not write, costs the copies and writes nothing; one without a name
+    // is counted lost. A reader that said it was about to sleep is woken.
+    return scene { k in
+      guard let made = k.thread(on: 0),
+        let reader = UserTraceReader(mapping: k.world.traceMapping), reader.rings == 1
+      else { return false }
+      let slot = UnsafeMutableRawBufferPointer.allocate(
+        byteCount: UserTraceRingLayout.slotBytes, alignment: 8)
+      defer { slot.deallocate() }
+      let raw = UnsafeRawBufferPointer(slot)
+      let categoryText = Array("io".utf8)
+      let cat = k.placed(categoryText, at: at)
+      let name = k.placed(Array("read".utf8), at: at + 128)
+      let args = k.placed([1, 2, 3, 4], at: at + 256)
+      k.record(categoryText)
+      let kind: UInt64 = number == TarwinCall.traceBegin ? 1 : 3
+      let stamp = k.world.clock
+      guard k.ok(k.wide(number, [cat.address, cat.count, name.address, name.count, args.address, args.count])),
+        reader.take(ring: 0, into: slot),
+        let event = traceSlot(raw)
+      else { return false }
+      guard event.process == k.koid, event.thread == made.koid, event.kind == kind,
+        event.monotonic == stamp, event.categoryCount == categoryText.count,
+        event.nameCount == 4, event.argsCount == 4,
+        payloadIs(event.payload, [categoryText, Array("read".utf8), [1, 2, 3, 4]]),
+        !reader.take(ring: 0, into: slot)
+      else { return false }
+      // A category nobody records, and one the process may not write.
+      let unrecorded = k.placed(Array("off".utf8), at: at + 64)
+      guard k.ok(k.wide(number, [unrecorded.address, unrecorded.count, name.address, name.count, args.address, args.count])),
+        !reader.take(ring: 0, into: slot)
+      else { return false }
+      k.world.traceEntitled = false
+      let blind = k.wide(number, [cat.address, cat.count, name.address, name.count, args.address, args.count])
+      k.world.traceEntitled = true
+      guard k.ok(blind), !reader.take(ring: 0, into: slot) else { return false }
+      // An event without a name is counted lost, not written.
+      let lost = reader.lost(ofRing: 0)
+      guard k.ok(k.wide(number, [cat.address, cat.count, name.address, 0, args.address, args.count])),
+        reader.lost(ofRing: 0) == lost + 1, !reader.take(ring: 0, into: slot)
+      else { return false }
+      // A reader that said it was about to sleep is woken by the event
+      // published after.
+      let wakes = k.world.traceWakes
+      guard k.ok(k.wide(number, [cat.address, cat.count, name.address, name.count, args.address, args.count])),
+        k.world.traceWakes == wakes
+      else { return false }
+      reader.announceWaiting()
+      guard k.ok(k.wide(number, [cat.address, cat.count, name.address, name.count, args.address, args.count])),
+        k.world.traceWakes == wakes + 1, reader.take(ring: 0, into: slot)
+      else { return false }
+      return true
+    }
+  case TarwinCall.traceEnd:
+    // The end of a span names its category and nothing more.
+    return scene { k in
+      guard let reader = UserTraceReader(mapping: k.world.traceMapping) else { return false }
+      let slot = UnsafeMutableRawBufferPointer.allocate(
+        byteCount: UserTraceRingLayout.slotBytes, alignment: 8)
+      defer { slot.deallocate() }
+      let raw = UnsafeRawBufferPointer(slot)
+      let categoryText = Array("io".utf8)
+      let cat = k.placed(categoryText, at: at)
+      k.record(categoryText)
+      guard k.ok(k.call(number, cat.address, cat.count)),
+        reader.take(ring: 0, into: slot), let event = traceSlot(raw),
+        event.kind == 2, event.categoryCount == categoryText.count, event.nameCount == 0,
+        event.argsCount == 0, event.payload == categoryText,
+        !reader.take(ring: 0, into: slot)
+      else { return false }
+      let unrecorded = k.placed(Array("off".utf8), at: at + 64)
+      return k.ok(k.call(number, unrecorded.address, unrecorded.count))
+        && !reader.take(ring: 0, into: slot)
+    }
+  case TarwinCall.traceCounter:
+    // A counter carries its value as the caller gave it, sign and all.
+    return scene { k in
+      guard let reader = UserTraceReader(mapping: k.world.traceMapping) else { return false }
+      let slot = UnsafeMutableRawBufferPointer.allocate(
+        byteCount: UserTraceRingLayout.slotBytes, alignment: 8)
+      defer { slot.deallocate() }
+      let raw = UnsafeRawBufferPointer(slot)
+      let categoryText = Array("io".utf8)
+      let cat = k.placed(categoryText, at: at)
+      let name = k.placed(Array("depth".utf8), at: at + 128)
+      k.record(categoryText)
+      let value = UInt64(bitPattern: -7)
+      guard k.ok(k.wide(number, [cat.address, cat.count, name.address, name.count, value])),
+        reader.take(ring: 0, into: slot), let event = traceSlot(raw),
+        event.kind == 4, event.value == value, event.nameCount == 5, event.argsCount == 0,
+        payloadIs(event.payload, [categoryText, Array("depth".utf8)])
+      else { return false }
+      return true
+    }
+  case TarwinCall.traceFlow:
+    // A flow carries its identifier and each of the three phases.
+    return scene { k in
+      guard let reader = UserTraceReader(mapping: k.world.traceMapping) else { return false }
+      let slot = UnsafeMutableRawBufferPointer.allocate(
+        byteCount: UserTraceRingLayout.slotBytes, alignment: 8)
+      defer { slot.deallocate() }
+      let raw = UnsafeRawBufferPointer(slot)
+      let categoryText = Array("io".utf8)
+      let cat = k.placed(categoryText, at: at)
+      let name = k.placed(Array("request".utf8), at: at + 128)
+      k.record(categoryText)
+      var phase: UInt64 = 0
+      while phase <= 2 {
+        guard k.ok(k.wide(number, [cat.address, cat.count, name.address, name.count, 0xfeed, phase])),
+          reader.take(ring: 0, into: slot), let event = traceSlot(raw),
+          event.kind == 5, event.value == 0xfeed, event.phase == phase,
+          payloadIs(event.payload, [categoryText, Array("request".utf8)])
+        else { return false }
+        phase &+= 1
+      }
+      return !reader.take(ring: 0, into: slot)
+    }
+  default:
+    return nil
+  }
+}
+
+private func diagnosticsCallRejected(_ shared: Calls, _ number: UInt64) -> Bool? {
+  let at = diagnosticsAt
+  switch number {
+  case TarwinCall.logWrite:
+    // A level there is none of, a field longer than its cap and a buffer
+    // outside the process are refused and write nothing.
+    return scene { k in
+      guard let reader = UserLogReader(mapping: k.world.logMapping) else { return false }
+      let scratch = UnsafeMutableRawBufferPointer.allocate(
+        byteCount: UserLogLayout.maximumRecordBytes, alignment: 8)
+      defer { scratch.deallocate() }
+      let subsystem = k.placed(Array("sub".utf8), at: at)
+      let category = k.placed(Array("cat".utf8), at: at + 64)
+      let message = k.placed(Array("hello".utf8), at: at + 256)
+      var position: UInt64 = 0
+      guard k.refused(k.log(7, subsystem: subsystem, category: category, message: message), 1),
+        k.refused(k.log(1 << 32 | 1, subsystem: subsystem, category: category, message: message), 1),
+        k.refused(k.log(1, subsystem: (subsystem.address, 65), category: category, message: message), 1),
+        k.refused(k.log(1, subsystem: subsystem, category: (category.address, 65), message: message), 1),
+        k.refused(k.log(1, subsystem: subsystem, category: category, message: (message.address, 4097)), 1),
+        k.refused(k.log(1, subsystem: (k.userEnd, 1), category: category, message: message), 1),
+        k.refused(k.log(1, subsystem: (k.userEnd - 2, 4), category: category, message: message), 1),
+        k.refused(k.log(1, subsystem: subsystem, category: category, message: (0, 1)), 1)
+      else { return false }
+      return reader.next(ring: 0, position: &position, into: scratch) == nil
+    }
+  case TarwinCall.traceEnabled, TarwinCall.traceEnd:
+    // A category longer than its cap or outside the process is refused.
+    return scene { k in
+      let cat = k.placed(Array("io".utf8), at: at)
+      return k.refused(k.call(number, cat.address, 65), 1)
+        && k.refused(k.call(number, k.userEnd, 4), 1)
+        && k.refused(k.call(number, k.userEnd - 1, 4), 1)
+        && k.refused(k.call(number, 0, 4), 1)
+    }
+  case TarwinCall.traceBegin, TarwinCall.traceInstant:
+    // A name or a payload longer than its cap, and any field outside the
+    // process, is refused.
+    return scene { k in
+      let cat = k.placed(Array("io".utf8), at: at)
+      let name = k.placed(Array("read".utf8), at: at + 128)
+      let args = k.placed([1, 2], at: at + 256)
+      return k.refused(k.wide(number, [cat.address, cat.count, name.address, 129, args.address, 2]), 1)
+        && k.refused(k.wide(number, [cat.address, cat.count, name.address, name.count, args.address, 4097]), 1)
+        && k.refused(k.wide(number, [cat.address, cat.count, k.userEnd, 4, args.address, 2]), 1)
+        && k.refused(k.wide(number, [cat.address, cat.count, name.address, name.count, k.userEnd - 1, 2]), 1)
+        && k.refused(k.wide(number, [k.userEnd, 2, name.address, name.count, args.address, 2]), 1)
+    }
+  case TarwinCall.traceCounter:
+    return scene { k in
+      let cat = k.placed(Array("io".utf8), at: at)
+      let name = k.placed(Array("depth".utf8), at: at + 128)
+      return k.refused(k.wide(number, [cat.address, cat.count, name.address, 129, 7]), 1)
+        && k.refused(k.wide(number, [cat.address, 65, name.address, name.count, 7]), 1)
+        && k.refused(k.wide(number, [cat.address, cat.count, k.userEnd - 2, 5, 7]), 1)
+    }
+  case TarwinCall.traceFlow:
+    // A phase there is none of is refused, as is one wider than its field.
+    return scene { k in
+      let cat = k.placed(Array("io".utf8), at: at)
+      let name = k.placed(Array("request".utf8), at: at + 128)
+      return k.refused(k.wide(number, [cat.address, cat.count, name.address, name.count, 1, 3]), 1)
+        && k.refused(k.wide(number, [cat.address, cat.count, name.address, name.count, 1, 1 << 32]), 1)
+        && k.refused(k.wide(number, [cat.address, cat.count, name.address, name.count, 1, 1 << 32 | 2]), 1)
+        && k.refused(k.wide(number, [cat.address, cat.count, name.address, 129, 1, 0]), 1)
     }
   default:
     return nil

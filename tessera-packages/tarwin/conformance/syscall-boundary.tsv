@@ -14,6 +14,7 @@ syscall.valid-index	48	handleReplace
 syscall.valid-index	49	jobCreate
 syscall.valid-index	50	jobKill
 syscall.valid-index	51	jobSetPolicy
+syscall.valid-index	52	logWrite
 syscall.valid-index	77	objectInfo
 syscall.valid-index	78	objectSetName
 syscall.valid-index	79	objectSignal
@@ -50,6 +51,12 @@ syscall.valid-index	124	timerCancel
 syscall.valid-index	125	timerCreate
 syscall.valid-index	126	timerSet
 syscall.valid-index	127	timerSetPeriodic
+syscall.valid-index	128	traceBegin
+syscall.valid-index	129	traceCounter
+syscall.valid-index	130	traceEnabled
+syscall.valid-index	131	traceEnd
+syscall.valid-index	132	traceFlow
+syscall.valid-index	133	traceInstant
 syscall.valid-index	65536	jobFreeze
 syscall.valid-index	65537	jobThaw
 syscall.valid-index	65538	objectWait
@@ -72,6 +79,7 @@ syscall.invalid-index	48	handleReplace
 syscall.invalid-index	49	jobCreate
 syscall.invalid-index	50	jobKill
 syscall.invalid-index	51	jobSetPolicy
+syscall.invalid-index	52	logWrite
 syscall.invalid-index	77	objectInfo
 syscall.invalid-index	78	objectSetName
 syscall.invalid-index	79	objectSignal
@@ -108,6 +116,12 @@ syscall.invalid-index	124	timerCancel
 syscall.invalid-index	125	timerCreate
 syscall.invalid-index	126	timerSet
 syscall.invalid-index	127	timerSetPeriodic
+syscall.invalid-index	128	traceBegin
+syscall.invalid-index	129	traceCounter
+syscall.invalid-index	130	traceEnabled
+syscall.invalid-index	131	traceEnd
+syscall.invalid-index	132	traceFlow
+syscall.invalid-index	133	traceInstant
 syscall.invalid-index	65536	jobFreeze
 syscall.invalid-index	65537	jobThaw
 syscall.invalid-index	65538	objectWait
