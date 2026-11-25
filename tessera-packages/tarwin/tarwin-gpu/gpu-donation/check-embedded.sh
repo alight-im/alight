@@ -11,7 +11,10 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 kcore=$(CDPATH= cd -- "$root/kcore" && pwd)
 out=$(mktemp -d)
-trap 'rm -rf "$out"' EXIT HUP INT TERM
+trap 'rm -rf "$out"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 compiler=${SWIFTC:-swiftc}
 
 if [ -n "${TARWIN_KERNEL_CHECK_TOOL:-}" ]; then
@@ -60,6 +63,7 @@ held() {
 
     case $target in
         aarch64-*) registers="-Xcc -mgeneral-regs-only" ;;
+        x86_64-*) registers="-Xcc -mno-sse" ;;
         *) registers= ;;
     esac
     # shellcheck disable=SC2086
@@ -72,17 +76,26 @@ held() {
         echo "$module ($target) was built with unwind tables" >&2
         exit 1
     fi
+    llvm-objdump -d --no-show-raw-insn "$stage/$module.o" >"$stage/$module.disassembly"
     case $target in
         aarch64-*)
-            llvm-objdump -d --no-show-raw-insn "$stage/$module.o" \
-                | awk -F'\t' 'NF >= 3 { print $2 "\t" $3 }' | sed 's/<[^>]*>//g' \
-                | grep -E '(^|[[:space:],[{(])[vqdshbz][0-9]+([] ,.})]|$)' >"$stage/$module.fp" || true
-            if [ -s "$stage/$module.fp" ]; then
-                head -n 20 "$stage/$module.fp" >&2
-                echo "$module ($target) uses floating-point or vector registers" >&2
-                exit 1
-            fi ;;
+            awk -F'\t' 'NF >= 3 { print $2 "\t" $3 }' "$stage/$module.disassembly" \
+                | sed 's/<[^>]*>//g' \
+                | grep -E '(^|[[:space:],[{(])[vqdshbz][0-9]+([] ,.})]|$)' >"$stage/$module.fp" || true ;;
+        x86_64-*)
+            sed 's/<[^>]*>//g; s/%/ /g' "$stage/$module.disassembly" \
+                | grep -E '(^|[[:space:],(])((xmm|ymm|zmm|mm)[0-9]+|st\([0-9]+\))' \
+                >"$stage/$module.fp" || true ;;
+        riscv64-*)
+            sed 's/<[^>]*>//g' "$stage/$module.disassembly" \
+                | grep -E '(^|[[:space:],(])[fv][0-9]+([] ,.)]|$)' >"$stage/$module.fp" || true ;;
+        *) : >"$stage/$module.fp" ;;
     esac
+    if [ -s "$stage/$module.fp" ]; then
+        head -n 20 "$stage/$module.fp" >&2
+        echo "$module ($target) uses floating-point or vector registers" >&2
+        exit 1
+    fi
 }
 
 probe() {

@@ -4085,7 +4085,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `TarwinGPUKernel` and `TarwinGPUDonation` to strict memory safety,
     context and recursion discipline, stated unsafe invariants,
     allocation-free object builds, rejection of unwind tables and
-    rejection of floating-point/vector registers in the aarch64 object.
+    rejection of floating-point/vector registers in the object on every
+    target.
     `TarwinMM` and the core modules of the pre-existing profile
     scripts keep their earlier coverage. Of the native kernel
     packages named here, `tarwin-ipc/kernel`, `tarwin-device/kernel`,
