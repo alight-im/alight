@@ -5299,6 +5299,36 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     evened with no caller of `balance(cluster:)`.
     A round moves a thread to a loaded processor only when that
     narrows the difference between the two (TS-142).
+  - §12.5 and §16.4 (scheduling-context donation, direct switch),
+    closed by TS-143 and TS-144: `direct`
+    (`Sources/TarwinSchedKernel/Donation.swift`) runs the thread states
+    of a synchronous call on the caller's processor through
+    `KernelDirectCPU`, whose operations have the shapes of the IPC
+    boundary (`DirectSwitchCPU`), and reports a wait's deadline to
+    `Platform.directWaitExpired`
+    (`KernelDonationTests.testCallRunsTheServerOnTheCallersContextAndTheReplyReturnsIt`,
+    `testAParkedReceiverLeavesAtItsDeadlineOrWhenCancelled`).
+    `replyAndWait` (TS-147) is the boundary's reply that leaves the
+    server parked for its next request
+    (`SchedulerHeartTests.testReplyAndWaitLeavesTheServerParkedForTheNextCall`,
+    `KernelDonationTests.testAServerThatRepliesAndWaitsServesTheNextCallWithoutRunningBetween`).
+    What stands: no kernel in the tree declares the conformance and
+    links `TarwinIPCKernel`'s `ServiceCallMachine` to it (the
+    conformance has to map `BootstrapCPU.ReplyWait` to the boundary's
+    `DirectSwitchReplyWait`). A receiver is served directly only by a
+    caller on the processor it parked on (the receiver token of
+    `BootstrapCPU` is bound to one run queue), which is the boundary's
+    design: `TarwinIPCChannels` keeps its receivers per processor and
+    queues a call from another processor.
+  - §12.2 rule 3 (QoS propagation), closed by TS-145:
+    `withPropagation` runs the one `WaitPropagation` graph under the
+    scheduler lock and applies inherited classes to the run queue that
+    holds each thread
+    (`testAnOwnerRunsAtItsWaitersClassUntilTheWaitEnds`, on one and
+    two processors). A removed thread's own wait ends with it. What
+    stands: waits on a removed thread are left to their owner, and no
+    owner of a wait in the tree
+    (channel, mutex, wait-on-address, port) calls it yet.
   - §12.7 rule 2 (idle governor), closed by TS-139: `idle()` computes
     `idleGovernorPlan` from the deadline `settle` programmed and the
     resident classes and waits through
@@ -5322,8 +5352,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`lock`, `unlock` in `KernelScheduler.swift`), which narrows the
     composition gap recorded below. An exceeded window is counted
     (`disabledWindowsOverBudget`) and handed to
-    `Platform.preemptionWindowClosed`, whose default does nothing; no
-    test reads the counter. Since TS-141 `interruptThreadWork` wakes
+    `Platform.preemptionWindowClosed`, whose default does nothing
+    (`testAWindowOverTheBoundIsCountedAndReported` stalls a host
+    processor inside a window and sees the window counted and handed
+    over with its length). Since TS-141 `interruptThreadWork` wakes
     at most `policy.timerBatch` due sleepers in one window and leaves
     the rest for the next interrupt
     (`testInterruptWorkDoesNotGrowWithTheSleepersDue`,
