@@ -6575,10 +6575,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and two benchmarks in `MemorySpaceBenchmarkTests.swift`. **Gaps:** no
   machine entry calls `pageFault` (no image links the composition); no driver
   package pins through `KernelMemorySpace.pinObject` yet (they pin
-  through `MemoryComposition.pinObject`, which revokes nothing);
-  large-page publication
-  through this composition has no test. The pressure thread calls
+  through `MemoryComposition.pinObject`, which revokes nothing).
+  The pressure thread calls
   `KernelMemorySpace.reclaimStep` since MM-224 (`KernelMemoryPressure`).
+  Large-page publication through this composition is tested since this
+  request: `TranslationTests.testACompletedExtentPublishesOneLargeTranslation`
+  faults a 2 MiB aligned extent in page by page over a format with a depth-1
+  large leaf, sees no page merged before the extent is complete, the one
+  large translation afterwards, stores through it read back through the
+  object's handle at either end, and an unmap of one interior page splitting
+  it back into base pages.
 - Corrected at 2524 (TW-032): §13.3 and §25.4 now state that creating a
   `Contiguous` object and setting a cache policy require `tessera.driver`
   and fail with `NotEntitled` without it. That is what
