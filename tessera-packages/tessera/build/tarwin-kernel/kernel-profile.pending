@@ -29,8 +29,6 @@ tarwin/tarwin-ipc/Sources/TarwinIPCChannels/ChannelPair.swift
 tarwin/tarwin-ipc/Sources/TarwinIPCChannels/PortCompletionWaits.swift
 tarwin/tarwin-ipc/Sources/TarwinIPCChannels/QueuedServiceWaits.swift
 tarwin/tarwin-ipc/Sources/TarwinIPCObservers/RingChannels.swift
-tarwin/tarwin-loader/Sources/TarwinLoader/ArmImageBindingInstallation.swift
-tarwin/tarwin-loader/Sources/TarwinLoader/ImageSharingCache.swift
 tarwin/tarwin-mm/Sources/TarwinMM/CompressedSegment.swift
 tarwin/tarwin-mm/Sources/TarwinMM/KernelAllocator.swift
 tarwin/tarwin-mm/Sources/TarwinMM/KernelHeap.swift
@@ -46,7 +44,6 @@ tarwin/tarwin-net/Sources/TarwinNet/EndpointCalls.swift
 tarwin/tarwin-net/Sources/TarwinNet/EndpointShutdown.swift
 tarwin/tarwin-power/Sources/TarwinPower/EnergyAccountingMachine.swift
 tarwin/tarwin-power/Sources/TarwinPower/FrequencyActuator.swift
-tarwin/tarwin-security/random/Sources/TarwinProcessKeys/ArmProcessKeys.swift
 tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift
 tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchX64.swift
 tessera/build/tarwin-kernel/Sources/TarwinKernel/DeviceMemory.swift

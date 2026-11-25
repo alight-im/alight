@@ -21,6 +21,14 @@ private func signerTestEpoch(
   return 1
 }
 
+private func armTestLaunch(_ thread: inout ThreadExecution) {
+  let launch = ThreadLaunch(
+    entry: 0x0000_0001_0000_1000, argument: 0,
+    stackBase: 0x0000_7000_0000_0000, stackSize: 128 * 1024,
+    threadControlBlock: 0x0000_7000_0020_0000)!
+  precondition(thread.armLaunch(launch))
+}
+
 private func withChild(
   _ ids: borrowing KoidSource, _ tree: borrowing JobTree, _ root: UInt64,
   _ body: (inout ProcessExecution) -> Void
@@ -93,6 +101,7 @@ final class ProcessKeyTests: XCTestCase {
                     source: ids, ownerJob: job.koid, kind: TarwinKind.thread, maximumRights: 0)!
                   withUnsafePointer(to: header) { h in
                     var t = ThreadExecution(header: h, process: child.member, job: tree.root)!
+                    armTestLaunch(&t)
                     withUnsafeMutablePointer(to: &t) { th in
                       XCTAssertEqual(
                         child.join(th, qos: 0, realtimeEntitled: false, tree: tree), .added)
@@ -219,6 +228,7 @@ final class ProcessKeyTests: XCTestCase {
                 source: ids, ownerJob: j.koid, kind: TarwinKind.thread, maximumRights: 0)!
               withUnsafePointer(to: th) { h in
                 var t = ThreadExecution(header: h, process: child.member, job: tree.root)!
+                armTestLaunch(&t)
                 withUnsafeMutablePointer(to: &t) { thread in
                   func canInstall() -> Bool {
                     keys.withThreadKeys(
