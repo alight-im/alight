@@ -11,10 +11,22 @@ import Synchronization
 //
 // The composition owns the memory: one slot per processor, a state word and
 // the processor's register set in the debugger's byte order.
+/// How a processor left `DebugStopBoard.hold`.
+public enum DebugHold: UInt8, Sendable {
+  /// No stop was in force; the processor was not held.
+  case notStopped = 0
+  /// The debugger let the machine run.
+  case resumed = 1
+  /// The debugger asked this processor for one instruction.
+  case step = 2
+}
+
 public struct DebugStopBoard: ~Copyable {
   /// Odd while a stop is requested or held.
   private let generation = Atomic<UInt64>(0)
   private let parked = Atomic<UInt32>(0)
+  /// The held processor asked to run one step, plus one; zero when none is.
+  private let stepping = Atomic<UInt32>(0)
   private let slots: UnsafeMutableRawPointer
   public let cpus: UInt32
   public let registerBytes: UInt32
@@ -76,6 +88,7 @@ public struct DebugStopBoard: ~Copyable {
       ).exchanged
     else { return false }
     let stop = before + 1
+    stepping.store(0, ordering: .releasing)
     var offset: UInt32 = 0
     while offset < registerBytes {
       register(cpu, offset).pointee = registers(offset)
@@ -116,15 +129,31 @@ public struct DebugStopBoard: ~Copyable {
   /// reads the interrupted register set and `restore` writes it back, with
   /// whatever the debugger changed, before the interrupt returns. `relax`
   /// is one turn of the processor's wait. False when no stop is requested:
-  /// the signal belonged to a stop that has ended.
+  /// the signal belonged to a stop that has ended. A composition whose
+  /// debugger can step uses `hold` instead.
   public func park(
     cpu: UInt32, registers: (UInt32) -> UInt8, restore: (UInt32, UInt8) -> Void,
     relax: () -> Void
   ) -> Bool {
-    guard cpu < cpus else { return false }
+    hold(cpu: cpu, registers: registers, restore: restore, relax: relax) != .notStopped
+  }
+
+  /// `park`, for a processor the debugger may step. A processor enters it
+  /// from the stop signal's interrupt, from the trap that ends a step, and
+  /// from a breakpoint trap when another processor already stopped the
+  /// machine. `.step` means the debugger asked this processor for one
+  /// instruction: it returns from the trap with the registers `restore` was
+  /// given, in which the step is armed, and enters `hold` again from the
+  /// trap that follows. `.notStopped` from that trap means the debugger left
+  /// meanwhile; the composition then takes the arming back out itself.
+  public func hold(
+    cpu: UInt32, registers: (UInt32) -> UInt8, restore: (UInt32, UInt8) -> Void,
+    relax: () -> Void
+  ) -> DebugHold {
+    guard cpu < cpus else { return .notStopped }
     let stop = generation.load(ordering: .acquiring)
     guard stop & 1 == 1, state(cpu).pointee.load(ordering: .acquiring) != stop else {
-      return false
+      return .notStopped
     }
     var offset: UInt32 = 0
     while offset < registerBytes {
@@ -133,7 +162,14 @@ public struct DebugStopBoard: ~Copyable {
     }
     state(cpu).pointee.store(stop, ordering: .releasing)
     parked.add(1, ordering: .sequentiallyConsistent)
-    while generation.load(ordering: .acquiring) == stop { relax() }
+    var step = false
+    while generation.load(ordering: .acquiring) == stop {
+      if stepping.load(ordering: .acquiring) == cpu + 1 {
+        step = true
+        break
+      }
+      relax()
+    }
     offset = 0
     while offset < registerBytes {
       restore(offset, register(cpu, offset).pointee)
@@ -141,6 +177,63 @@ public struct DebugStopBoard: ~Copyable {
     }
     state(cpu).pointee.store(0, ordering: .releasing)
     parked.subtract(1, ordering: .sequentiallyConsistent)
+    // Last: the stopper reads "no step asked and the processor held" as the
+    // step's end, so the request goes only after the processor is not held.
+    // Only its own request: a later stop may already have asked another.
+    if step {
+      _ = stepping.compareExchange(
+        expected: cpu + 1, desired: 0, ordering: .sequentiallyConsistent)
+    }
+    return step ? .step : .resumed
+  }
+
+  /// Asks held processor `cpu` for one instruction, from the processor that
+  /// stopped the machine. The debugger armed the step in `cpu`'s registers
+  /// on the board first. Every other processor stays held. False when
+  /// `cpu` is not held by the caller's stop or a step is already asked.
+  public func step(cpu: UInt32, from stopper: UInt32) -> Bool {
+    let stop = generation.load(ordering: .acquiring)
+    guard cpu < cpus, stopper < cpus, cpu != stopper, stop & 1 == 1,
+      state(stopper).pointee.load(ordering: .acquiring) == stop,
+      state(cpu).pointee.load(ordering: .acquiring) == stop,
+      stepping.load(ordering: .acquiring) == 0
+    else { return false }
+    stepping.store(cpu + 1, ordering: .releasing)
+    return true
+  }
+
+  /// Whether the step asked of `cpu` has ended: the processor is held again,
+  /// with the registers it trapped with on the board.
+  public func stepped(cpu: UInt32) -> Bool {
+    guard cpu < cpus else { return false }
+    let stop = generation.load(ordering: .acquiring)
+    return stop & 1 == 1 && stepping.load(ordering: .acquiring) == 0
+      && state(cpu).pointee.load(ordering: .acquiring) == stop
+  }
+
+  /// The stopping processor's own step: `restore` receives its register set
+  /// as the debugger left it, and the processor leaves the stub to run one
+  /// instruction while every other processor stays held. It comes back with
+  /// `publish`. False when `cpu` did not stop the machine.
+  public func withdraw(from cpu: UInt32, restore: (UInt32, UInt8) -> Void) -> Bool {
+    guard held(cpu, 0), parked.load(ordering: .acquiring) == cpus - 1 else { return false }
+    var offset: UInt32 = 0
+    while offset < registerBytes {
+      restore(offset, register(cpu, offset).pointee)
+      offset += 1
+    }
+    return true
+  }
+
+  /// The stopping processor back in the stub after its own step, with the
+  /// registers it trapped with.
+  public func publish(from cpu: UInt32, registers: (UInt32) -> UInt8) -> Bool {
+    guard held(cpu, 0) else { return false }
+    var offset: UInt32 = 0
+    while offset < registerBytes {
+      register(cpu, offset).pointee = registers(offset)
+      offset += 1
+    }
     return true
   }
 
@@ -160,6 +253,8 @@ public struct DebugStopBoard: ~Copyable {
     }
     state(cpu).pointee.store(0, ordering: .releasing)
     generation.store(stop + 1, ordering: .sequentiallyConsistent)
+    // A step asked of a processor that had not taken it yet is withdrawn.
+    stepping.store(0, ordering: .releasing)
     while parked.load(ordering: .acquiring) != 0 {
       if !wait() { return false }
     }

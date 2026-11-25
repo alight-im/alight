@@ -67,10 +67,16 @@ public struct DebugTransport: ~Copyable {
     currentThread: UInt64 = 1,
     selectThread: (UInt64) -> Bool = { $0 == 1 },
     registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)? = { _ in nil },
+    selectRunThread: (UInt64) -> Bool = { _ in true },
     resumeAll: () -> Void,
     send: (UInt8) -> Void
   ) -> DebugPacketResult? {
     if !connected { return nil }
+    // The interrupt byte, outside a packet, asks a running machine to stop.
+    // It has no reply of its own: the stop reply follows `machineStopped`.
+    if byte == 3 && reader.state == .idle {
+      return stop.running ? .interrupted : nil
+    }
     switch reader.receive(byte, savePacketByte) {
     case .more, .ack:
       return nil
@@ -96,6 +102,7 @@ public struct DebugTransport: ~Copyable {
         currentThread: currentThread,
         selectThread: selectThread,
         registerSpan: registerSpan,
+        selectRunThread: selectRunThread,
         send: send)
       if case .detached = result { disconnect(resumeAll: resumeAll) }
       return result
