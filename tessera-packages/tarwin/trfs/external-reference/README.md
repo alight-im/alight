@@ -82,11 +82,12 @@ answers.
 `tools/xts_ref.py write-corpus` runs `tools/trfs_write.py`, the second write
 side. It emits two deterministic plaintext images and validates them with the
 reader before printing their root digests: a namespace image with a symlink,
-sparse EOF, file and directory renames, clone, truncation, unlink and reserved
-extent, and a wide image whose live page entries require an internal index node
-after a history of 140 page publications and a range-removing truncation.
-`IndependentWriterTests` mounts both images through the Swift implementation at
-their pinned digests and checks the namespace, the moved directory's parent,
+sparse EOF, no-replace, replacing and exchanging file renames, a directory
+rename, clone, truncation, unlink and reserved extent, and a wide image whose
+live page entries require an internal index node after a history of 140 page
+publications and a range-removing truncation. `IndependentWriterTests` mounts
+both images through the Swift implementation at their pinned digests and checks
+the namespace, the moved directory's parent, replaced and exchanged file bytes,
 shared clone pages, holes, EOF bytes, selected wide-file pages and deterministic
 regeneration. This is a second writer and corpus inside
 the repository, not the third-party reference whose absence the first section
