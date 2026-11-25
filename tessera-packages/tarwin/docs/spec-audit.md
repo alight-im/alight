@@ -6933,21 +6933,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Pressure.swift:23`)
     collects each process's band, limit and space, signals through a
     sink (`:56`), and hands the set to `HostedJetsam.handle`
-    (`tarwin-mm/hosted/TarwinMMHosted/Sources/TarwinMMHosted/Pressure.swift:85`),
+    (`tarwin-mm/hosted/TarwinMMHosted/Sources/TarwinMMHosted/Pressure.swift:102`),
     which picks the victim with `selectVictim` and never picks band 6.
-    Three gaps. (1) **The two sources do not agree:**
-    `Pressure.swift:47` of the kernel constructs
-    `HostedPressureAddressSpace(id:band:additionalFootprint:limit:space:)`
-    and `:66` reads its `footprint`, and the library's type
-    (`Pressure.swift:34`–`:48`) has the initializer
-    `init(id:band:limit:space:)` and no `footprint` member;
-    `additionalFootprint` occurs nowhere else in the repository. As
-    read, `TarwindKernel` does not compile against `TarwinMMHosted` at
-    4824; not built here. (2) Nothing calls `noteHostPressure` (`:10`)
-    or `serviceMemoryPressure` outside
+    Two gaps remain; the interface mismatch recorded here at 4824 is
+    closed by MM-226. The library's `HostedPressureAddressSpace` now
+    carries `additionalFootprint` and its `footprint` is the space's
+    bytes plus that charged kernel memory
+    (`tarwin-mm/hosted/TarwinMMHosted/Sources/TarwinMMHosted/Pressure.swift:34`–`:66`),
+    so the constructor at `Pressure.swift:47` and the read at `:66`
+    agree. `jetsamVictimOrderCountsKernelMemoryChargedToTheProcess`
+    proves the victim order and event use the sum. (1) Nothing calls
+    `noteHostPressure` (`:10`) or `serviceMemoryPressure` outside
     `Tests/TarwindKernelTests/MemoryPressureTests.swift:57`, so no host
     pressure event reaches rule 2 ("to processes through LibTessera,
-    starting with the lowest bands") or rule 3. (3) Rule 5's "the
+    starting with the lowest bands") or rule 3. (2) Rule 5's "the
     system panics with a diagnostic" is `memoryPressureMisconfigured`
     (`:94`) there, behind the same uncalled service. Rule 4 does run: after a system call
     `synchronizeFootprint` (`ProcessLifecycle.swift:237`) resizes the

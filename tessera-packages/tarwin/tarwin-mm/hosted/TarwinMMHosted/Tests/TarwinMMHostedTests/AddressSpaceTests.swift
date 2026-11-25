@@ -108,6 +108,36 @@ private final class TaskMappings: HostedTaskMappings {
   #expect(bytes[1] == 0)
 }
 
+@Test func jetsamVictimOrderCountsKernelMemoryChargedToTheProcess() throws {
+  // §13.13: the footprint jetsam compares includes the kernel memory
+  // charged to the process, so a process whose space holds less can still
+  // be the larger victim.
+  let page = hostedPageSize
+  let small = try HostedAddressSpace(window: page..<(4 * page), task: TaskMappings())
+  let large = try HostedAddressSpace(window: page..<(4 * page), task: TaskMappings())
+  let backing = HostedFileBacking(size: 3 * page) { _, buffer in buffer.count }
+  try small.reserveFile(address: page, size: page, backing: backing, offset: 0, protection: .read)
+  try large.reserveFile(address: page, size: 2 * page, backing: backing, offset: page, protection: .read)
+  #expect(try small.fault(address: page, access: .read) == .mapped)
+  #expect(try large.fault(address: page, access: .read) == .mapped)
+  #expect(try large.fault(address: 2 * page, access: .read) == .mapped)
+  #expect(small.footprint < large.footprint)
+  let spaces = [
+    HostedPressureAddressSpace(
+      id: 1, band: 0, additionalFootprint: 8 * page, limit: 0, space: small),
+    HostedPressureAddressSpace(id: 2, band: 0, limit: 0, space: large),
+  ]
+  #expect(spaces[0].footprint == small.footprint + 8 * page)
+  #expect(spaces[1].footprint == large.footprint)
+  #expect(spaces[0].footprint > spaces[1].footprint)
+  var killed: [HostedJetsamEvent] = []
+  _ = try HostedJetsam.handle(
+    .critical, addressSpaces: spaces, signal: { _, _ in },
+    reclaimed: { false }, terminate: { killed.append($0) })
+  #expect(killed.map(\.process) == [1])
+  #expect(killed.first?.footprint == spaces[0].footprint)
+}
+
 @Test func jetsamSignalsInBandOrderAndChoosesLargestEligibleVictim() {
   let processes = [
     HostedPressureProcess(id: 1, band: 6, footprint: 1000, limit: 1),
