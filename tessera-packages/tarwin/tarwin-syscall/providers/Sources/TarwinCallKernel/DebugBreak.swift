@@ -48,7 +48,7 @@ extension KernelTaskContext: DebugCallContext where M: DebugBreakMachine {
     let machine = self.machine
     let thread = self.thread
     let process = unsafe self.process.pointee.koid
-    var context = unsafe self
+    var context = self
     unsafe machine.withCallerState { address, registers, backtrace in
       guard
         let message = unsafe ExceptionMessage(

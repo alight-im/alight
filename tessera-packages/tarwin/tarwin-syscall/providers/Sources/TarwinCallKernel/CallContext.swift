@@ -30,6 +30,9 @@ public struct ProcessCallState: ~Copyable {
   /// process.
   public internal(set) var identity = ProcessIdentity()
   public internal(set) var mainThread: UInt64 = 0
+  /// The `Process.launch` requests of this process the Launcher has not
+  /// answered yet (the launch space bounds them per process).
+  public let pendingLaunches = Atomic<UInt32>(0)
 
   // Invariant: `tasks` is the pinned task space that makes this process and
   // outlives it; the header is the pinned one the execution was made for.
@@ -85,6 +88,26 @@ public struct ProcessCallState: ~Copyable {
   ) -> R {
     lock.lock()
     defer { lock.unlock() }
+    var retirement = unsafe KernelRetirement(space: space, process: koid, machine: machine)
+    return writing { body(&$0, &retirement) }
+  }
+
+  /// `withTable` for a process another one answers (the Launcher completing
+  /// a `Process.launch`): nil, with the body not run, once the process is
+  /// ending, when its table is being or has been drained and a handle
+  /// installed now would outlive it.
+  // Invariant: As `withTable`.
+  @_semantics("tarwin.context.any")
+  public mutating func withLiveTable<M: CallMachine, R>(
+    space: UnsafePointer<KernelObjectSpace>, machine: M,
+    _ body: (inout HandleTable, inout KernelRetirement<M>) -> R
+  ) -> R? {
+    lock.lock()
+    defer { lock.unlock() }
+    switch execution.phase {
+    case .created, .running, .suspended: break
+    case .stopping, .cleaning, .terminated: return nil
+    }
     var retirement = unsafe KernelRetirement(space: space, process: koid, machine: machine)
     return writing { body(&$0, &retirement) }
   }

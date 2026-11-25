@@ -1,4 +1,5 @@
 import TarwinObject
+import TarwinSync
 import TarwinObjectCalls
 import TarwinSyscall
 

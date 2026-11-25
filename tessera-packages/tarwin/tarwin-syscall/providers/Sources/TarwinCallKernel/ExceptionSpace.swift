@@ -32,7 +32,7 @@ public struct ExceptionLaneSlot: ~Copyable {
   fileprivate var tag: UInt8 = 0
   fileprivate var subject: UInt64 = 0
   // Invariant: Empty; no pointer is formed or followed.
-  fileprivate var handler: UnsafePointer<ObjectHeader>? = unsafe nil
+  fileprivate var handler: UnsafePointer<ObjectHeader>? = nil
   fileprivate var next = -1
   @_semantics("tarwin.context.any")
   public init() {}
@@ -159,7 +159,7 @@ public struct KernelExceptionSpace: ~Copyable, @unchecked Sendable {
       previous = slot
       slot = lanes[slot].next
     }
-    guard slot != -1 else { return unsafe nil }
+    guard slot != -1 else { return nil }
     if previous == -1 { laneIndex[bucket] = lanes[slot].next } else {
       lanes[previous].next = lanes[slot].next
     }
@@ -177,7 +177,7 @@ public struct KernelExceptionSpace: ~Copyable, @unchecked Sendable {
   // keeps it.
   @_semantics("tarwin.context.any")
   private static func key(_ lane: ExceptionLane) -> (tag: UInt8, subject: UInt64, live: Bool) {
-    switch unsafe lane {
+    switch lane {
     case .thread(let header):
       return unsafe (
         1, header.pointee.koid,
@@ -217,7 +217,7 @@ public struct KernelExceptionSpace: ~Copyable, @unchecked Sendable {
   public func bind<M: CallMachine>(
     _ lane: ExceptionLane, to handler: UnsafePointer<ObjectHeader>, machine: M
   ) -> ExceptionBinding {
-    unsafe install(handler, machine: machine) { unsafe Self.key(lane) }
+    unsafe install(handler, machine: machine) { Self.key(lane) }
   }
 
   /// Make `channel` the crash reporter of `process` (LibTessera 20.2,
@@ -266,7 +266,7 @@ public struct KernelExceptionSpace: ~Copyable, @unchecked Sendable {
     // subject the end of another without bound.
     guard unsafe handler.pointee.kind == TarwinKind.channel else { return .notAChannel }
     guard unsafe handler.pointee.retainIfLive() else { return .handlerGone }
-    var previous: UnsafePointer<ObjectHeader>? = unsafe nil
+    var previous: UnsafePointer<ObjectHeader>? = nil
     var result = ExceptionBinding.bound
     lock.lock()
     // Read under the lock: `forget` runs after `TERMINATED` is published.
@@ -308,7 +308,7 @@ public struct KernelExceptionSpace: ~Copyable, @unchecked Sendable {
   @_semantics("tarwin.context.any")
   @discardableResult
   public func unbind<M: CallMachine>(_ lane: ExceptionLane, machine: M) -> Bool {
-    let (tag, subject, _) = unsafe Self.key(lane)
+    let (tag, subject, _) = Self.key(lane)
     return forget(tag, subject, machine: machine)
   }
 
@@ -377,13 +377,13 @@ public struct KernelExceptionSpace: ~Copyable, @unchecked Sendable {
   // Invariant: As `handler(for:)`.
   @_semantics("tarwin.context.any")
   private func handler(tag: UInt8, subject: UInt64) -> UnsafePointer<ObjectHeader>? {
-    guard boundLanes.load(ordering: .acquiring) != 0 else { return unsafe nil }
+    guard boundLanes.load(ordering: .acquiring) != 0 else { return nil }
     lock.lock()
     defer { lock.unlock() }
     let slot = findLane(tag, subject)
     guard slot != -1, let handler = unsafe lanes[slot].handler,
       unsafe handler.pointee.retainIfLive()
-    else { return unsafe nil }
+    else { return nil }
     return unsafe handler
   }
 
