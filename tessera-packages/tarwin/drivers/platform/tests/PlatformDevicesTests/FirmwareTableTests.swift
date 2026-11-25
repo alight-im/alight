@@ -105,6 +105,9 @@ final class FirmwareTableTests: XCTestCase {
           "\\_SB_",
           [AML.device("NEW0", [AML.name("_HID", AML.string("ACME0100"))])]),
         AML.name("NEWV", AML.integer(value)),
+        AML.method(
+          "GONE", arguments: 1,
+          [AML.unload(AML.argument(0)), AML.return(AML.integer(0x55))]),
       ], signature: "SSDT")
   }
 
@@ -114,38 +117,85 @@ final class FirmwareTableTests: XCTestCase {
     for (offset, byte) in block.enumerated() { host.memory[0x4000 + UInt64(offset)] = byte }
     var broken = extra(0x78)
     broken[broken.count - 1] ^= 0xff
+    host.tables["SUB0"] = AML.table(
+      [AML.name("SUBV", AML.integer(9))], signature: "SUB0")
     let namespace = loaded(
       [
         AML.name("GOOD", AML.buffer(block)),
         AML.name("BADB", AML.buffer(broken)),
         AML.name("WORD", AML.integer(5)),
+        AML.name("HNDL", AML.integer(0)),
+        AML.name("HND2", AML.integer(0)),
         AML.region("HELD", space: 0, base: 0x4000, length: 0x1000),
         AML.method("LDBD", [AML.load("BADB", AML.local(0)), AML.return(AML.local(0))]),
         AML.method("LDWD", [AML.load("WORD", AML.local(0)), AML.return(AML.local(0))]),
-        AML.method("LDRG", [AML.load("HELD", AML.local(0)), AML.return(AML.local(0))]),
+        AML.method("LDRG", [AML.load("HELD", AML.path("HNDL")), AML.return(AML.call("HNDL"))]),
         AML.method(
           "LDGD",
           [
-            AML.load("GOOD", AML.local(0)),
-            AML.return(AML.add(AML.local(0), AML.call("\\NEWV"))),
+            AML.load("GOOD", AML.path("HNDL")),
+            AML.store(AML.call("HNDL"), AML.path("HND2")),
+            AML.return(AML.call("\\NEWV")),
           ]),
         AML.method("UNLD", [AML.unload(AML.integer(1))]),
+        AML.method("ULDL", [AML.unload(AML.call("HNDL"))]),
+        AML.method("ULD2", [AML.unload(AML.call("HND2"))]),
+        AML.method(
+          "LDSB",
+          [AML.return(AML.loadTable("SUB0", "", "", root: "\\_SB.NEW0"))]),
+        AML.method(
+          "SLFU",
+          [
+            AML.load("GOOD", AML.path("HNDL")),
+            AML.return(AML.call("\\GONE", [AML.call("HNDL")])),
+          ]),
       ], host: host)
     XCTAssertNil(namespace.kind(of: "\\_SB_.NEW0"))
     // A block whose checksum is wrong loads nothing and firmware is told.
     XCTAssertEqual(integer(namespace, "\\LDBD"), 0)
     XCTAssertNil(namespace.kind(of: "\\_SB_.NEW0"))
     XCTAssertEqual(namespace.evaluate("\\LDWD").failure, .type)
-    // From a region: the header says how much of it the table is.
-    XCTAssertEqual(integer(namespace, "\\LDRG"), ~0)
+    // An integer is not a DdbHandle, however it happens to be valued.
+    XCTAssertEqual(namespace.evaluate("\\UNLD").failure, .type)
+    // From a buffer: what was loaded outlives the method that loaded it,
+    // and the method goes on to use it.
+    XCTAssertEqual(integer(namespace, "\\LDGD"), 0x77)
+    XCTAssertEqual(namespace.kind(of: "\\_SB_.NEW0"), .device)
+    XCTAssertEqual(namespace.evaluate("\\_SB_.NEW0._HID").failure, nil)
+    // Another table may be loaded below the first table's device.
+    XCTAssertEqual(integer(namespace, "\\LDSB"), ~0)
+    XCTAssertEqual(integer(namespace, "\\_SB_.NEW0.SUBV"), 9)
+    // Unloading through that handle removes exactly what the block defined,
+    // including the namespace subtree another table put below it.
+    XCTAssertNil(namespace.evaluate("\\ULDL").failure)
+    XCTAssertNil(namespace.kind(of: "\\_SB_.NEW0"))
+    XCTAssertNil(integer(namespace, "\\NEWV"))
+    // The handle is now stale, so using it again is a type error.
+    XCTAssertEqual(namespace.evaluate("\\ULDL").failure, .type)
+    // From a region: the header says how much of it the table is. Success is
+    // a DdbHandle, not an integer success flag.
+    guard case .success(.definitionBlock) = namespace.evaluate("\\LDRG") else {
+      return XCTFail("Load did not return a definition-block handle: \(namespace.evaluate("\\LDRG"))")
+    }
     XCTAssertEqual(namespace.kind(of: "\\_SB_.NEW0"), .device)
     XCTAssertEqual(integer(namespace, "\\NEWV"), 0x77)
-    // What was loaded outlives the method that loaded it, and the method
-    // goes on to use it.
-    XCTAssertEqual(integer(namespace, "\\LDGD"), 0x76)
-    XCTAssertEqual(namespace.evaluate("\\_SB_.NEW0._HID").failure, nil)
-    // Unloading is not carried out, and says so.
-    XCTAssertEqual(namespace.evaluate("\\UNLD").failure, .unsupported(opcode: 0x5b2a))
+    XCTAssertNil(integer(namespace, "\\_SB_.NEW0.SUBV"))
+    // The copy of the first handle is stale even though the table slot it
+    // came from was reused for this table.
+    XCTAssertEqual(namespace.evaluate("\\ULD2").failure, .type)
+    // Unloading frees a table slot for the next load; the table count is a
+    // bound on live tables, not on how often firmware may replace one.
+    for _ in 0..<(AMLLimits.tables + 2) {
+      XCTAssertNil(namespace.evaluate("\\ULDL").failure)
+      guard case .success(.definitionBlock) = namespace.evaluate("\\LDRG") else {
+        return XCTFail("a load after unload did not reuse the table slot")
+      }
+    }
+    XCTAssertNil(namespace.evaluate("\\ULDL").failure)
+    // A method that unloads its own table still finishes the bytes it was
+    // already running, and the table is gone when it returns.
+    XCTAssertEqual(integer(namespace, "\\SLFU"), 0x55)
+    XCTAssertNil(namespace.kind(of: "\\_SB_.NEW0"))
   }
 
   func testLoadTableFindsTheTableByItsHeaderAndPassesItsParameter() {
@@ -299,8 +349,8 @@ final class FirmwareTableTests: XCTestCase {
           Method (B001) { AAA3 = 0x5a  Return (BANK) }
           Method (B002) { BANK = 9  CCC3 = 0xc  BBB3 = 0x3  Return ((BANK << 8) | CCC3) }
           Name (BUF0, Buffer () { \(bytes) })
-          Method (L001) { Load (BUF0, Local0)  Return (NEWV) }
-          Method (L002) { Return (NEWM (14)) }
+          Method (L001) { Load (BUF0, Local0)  Return (ObjectType (Local0)) }
+          Method (L002) { Return (NEWM (14) + NEWV) }
       }
       """)
     let namespace = AMLNamespace(host: MemoryHost())
