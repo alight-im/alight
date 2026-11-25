@@ -365,8 +365,13 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
   @_semantics("tarwin.context.any")
   func lock() -> UInt64 {
     let mask = Platform.maskInterrupts()
+    // Sample the counter before identifying the processor and converting the
+    // sample. Converting later still gives the window's real opening time;
+    // sampling only after that work would leave the first part of the masked
+    // interval outside the section 12.9 measurement.
+    let enteredCounter = Platform.counterTicks()
     let cpu = Platform.currentCPU()
-    let now = monotonic()
+    let now = time(at: enteredCounter).monotonic
     guard unsafe processor(cpu).pointee.budget.enter(.spinlock, at: now) else {
       Platform.fault(.preemptionWindow)
     }

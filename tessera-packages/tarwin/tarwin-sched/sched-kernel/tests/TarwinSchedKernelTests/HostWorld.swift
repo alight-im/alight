@@ -157,9 +157,16 @@ final class HostWorld: @unchecked Sendable {
   /// thread's record takes this long, as a processor stolen by a hypervisor
   /// or stopped by firmware would make it.
   let stall = Atomic<UInt64>(0)
+  /// Time the next processor lookup takes. The scheduler's preemption window
+  /// opens before this lookup, so the time belongs to the measured window.
+  let cpuLookupStall = Atomic<UInt64>(0)
   private let lateness = Atomic<UInt64>(0)
   func takeStall() {
     let lost = stall.exchange(0, ordering: .relaxed)
+    if lost != 0 { lateness.add(lost, ordering: .relaxed) }
+  }
+  func takeCPULookupStall() {
+    let lost = cpuLookupStall.exchange(0, ordering: .relaxed)
     if lost != 0 { lateness.add(lost, ordering: .relaxed) }
   }
 
@@ -310,7 +317,11 @@ enum HostPlatform: KernelSchedulerPlatform {
     context.world.deliver()
   }
 
-  static func currentCPU() -> Int { HostContext.current.cpu }
+  static func currentCPU() -> Int {
+    let context = HostContext.current
+    context.world.takeCPULookupStall()
+    return context.cpu
+  }
 
   static func setDeadline(_ monotonic: UInt64?) -> Bool {
     let context = HostContext.current
