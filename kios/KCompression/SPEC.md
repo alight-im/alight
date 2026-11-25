@@ -26,6 +26,22 @@ and behavior described here is part of the contract.
 | 0xD05 | COMPRESSION_LZRAVEN | Buffer API only |
 | 0xE05 | COMPRESSION_LZMESH | Buffer API only |
 
+### Source shape of the C-style declarations
+
+Client source written for the platform module compiles unchanged against KCompression
+(`ClientSourceShapeTests`):
+
+- `compression_algorithm`, `compression_stream_operation` and `compression_stream_flags` wrap a
+  `UInt32`, `compression_status` an `Int32`. Each has `init(_ rawValue:)`, `init(rawValue:)` and
+  `rawValue`, and is `Equatable`; none has a zero-argument initializer.
+- `compression_stream` has only the memberwise initializer
+  `init(dst_ptr:dst_size:src_ptr:src_size:state:)`; `dst_ptr` and `src_ptr` are non-optional and
+  `state` is optional.
+- `compression_stream_process` takes its flags as `Int32`.
+- Every function that returns a value may be called as a statement: its result is discardable, so
+  `compression_stream_destroy(stream)` in a `defer` produces no unused-result diagnostic.
+- Array arguments convert implicitly: `&array` for the destination, `array` for the source.
+
 ### compression_encode_buffer / compression_decode_buffer
 
 ```
