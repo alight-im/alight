@@ -63,6 +63,7 @@
   /// One root translates both halves.
   let archTransitionWindowHasOwnRoot = false
 
+  @_semantics("tarwin.context.any")
   private func cpuid(_ leaf: UInt32, _ subleaf: UInt32) -> InlineArray<4, UInt32>? {
     var words = InlineArray<4, UInt32>(repeating: 0)
     let read = withUnsafeMutableBytes(of: &words) {
@@ -303,8 +304,46 @@
   func archRestoreInterrupts(_ token: UInt64) { x64RestoreInterrupts(token) }
   func archUnmaskInterrupts() { x64UnmaskInterrupts() }
   func archWaitForInterrupt() { x64WaitForInterrupt() }
-  /// No other processor is started on this architecture yet (Processors.swift).
-  func archRequestReschedule(_ index: Int) -> Bool { false }
+
+  /// The target processor's x2APIC identifier. `KernelProcessorTable` keeps
+  /// architecture hardware identifiers in words; on x64 they are the local
+  /// or x2APIC identifiers the MADT states.
+  private func processorAPICID(_ index: Int) -> UInt32? {
+    guard let record = bootRecord(),
+      let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory)),
+      index >= 0, index < memory.pointee.processors.count
+    else { return nil }
+    let hardwareID = memory.pointee.processors.hardwareIDs[index]
+    guard hardwareID <= UInt64(UInt32.max) else { return nil }
+    return UInt32(hardwareID)
+  }
+
+  /// No other processor is started on this architecture yet (Processors.swift);
+  /// these are the fixed x2APIC requests one takes when it is.
+  func archRequestReschedule(_ index: Int) -> Bool {
+    guard let target = processorAPICID(index) else { return false }
+    return x64SendKernelIPI(.reschedule, to: target)
+  }
+
+  func archRequestRemoteCall(_ index: Int) -> Bool {
+    guard let target = processorAPICID(index) else { return false }
+    return x64SendKernelIPI(.remoteCall, to: target)
+  }
+
+  /// Run the kernel-half shootdown request of a remote call on this CPU.
+  /// The request names no user PCID, so the local instruction sequence needs
+  /// no per-processor PCID record.
+  @_semantics("tarwin.context.any")
+  func archServeTranslationShootdown(_ argument: UInt64) -> Bool {
+    guard let request = unsafe UnsafePointer<X64Shootdown>(bitPattern: UInt(argument)),
+      request.pointee.addressSpace == nil
+    else { return false }
+    var invpcid = false
+    if let structured = cpuid(7, 0) { invpcid = structured[1] & (1 << 10) != 0 }
+    _ = x64InvalidateLocally(unsafe request.pointee, invpcid: invpcid)
+    return true
+  }
+
   func archRequestThreadWork() { unsafe x64RequestThreadWork() }
   func archTakeThreadWork() -> Bool { unsafe x64TakeThreadWork() }
 
@@ -344,6 +383,12 @@
       frame.storeBytes(of: resume, toByteOffset: X64TrapLayout.rip, as: UInt64.self)
     case .interrupt where vector == UInt64(timerVector):
       timerInterrupt(number: vector)
+      x64EndOfInterrupt()
+    case .interrupt where vector == UInt64(X64KernelIPI.remoteCall.vector.unsafelyUnwrapped):
+      remoteCallInterrupt(number: vector)
+      x64EndOfInterrupt()
+    case .interrupt where vector == UInt64(X64KernelIPI.reschedule.vector.unsafelyUnwrapped):
+      rescheduleInterrupt(number: vector)
       x64EndOfInterrupt()
     case .interrupt where vector == UInt64(spuriousVector):
       // A spurious interrupt sets no in-service bit and takes no end of
@@ -420,15 +465,30 @@
   /// changed in place by the memory package's x64 port (Tarwin §14.4).
   typealias ArchLargeRange = X64KernelLargeRange
 
+  /// INVLPGB/TLBSYNC where this machine has them (§18.3); nil where it
+  /// does not, so the caller uses remote calls.
+  private func broadcastShootdown(_ shootdown: X64Shootdown) -> Bool? {
+    guard let extended = cpuid(0x8000_0000, 0), extended[0] >= 0x8000_0008,
+      let leaf = cpuid(0x8000_0008, 0),
+      x64InvlpgbSupported(cpuid80000008EBX: leaf[1])
+    else { return nil }
+    return x64BroadcastShootdown(
+      shootdown, maximumPages: x64InvlpgbMaximumPages(cpuid80000008EDX: leaf[3]))
+  }
+
   /// Removes cached translations of kernel addresses on every processor
-  /// the composition runs: the one that calls. Secondary processors join
-  /// here. The context word is not nil when the processor has INVPCID.
-  private let largeRangeCarrier: KernelRangeCarrier.Run = { context, start, end in
+  /// the composition runs. Broadcast invalidation reaches them directly;
+  /// without it each processor runs the pinned request as a remote call.
+  /// Each CPU detects its own INVPCID support when it serves the request.
+  private let largeRangeCarrier: KernelRangeCarrier.Run = { _, start, end in
     guard let shootdown = x64KernelRangeShootdown(start: start, end: end, la57: false)
     else { return false }
-    let token = archMaskInterrupts()
-    _ = x64InvalidateLocally(shootdown, invpcid: context != nil)
-    archRestoreInterrupts(token)
+    if broadcastShootdown(shootdown) == true { return true }
+    var pinned = shootdown
+    withUnsafePointer(to: &pinned) { request in
+      runOnEveryProcessor(
+        .invalidateTranslations, argument: UInt64(UInt(bitPattern: request)))
+    }
     return true
   }
 
