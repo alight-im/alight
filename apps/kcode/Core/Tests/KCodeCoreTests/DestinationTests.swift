@@ -18,6 +18,8 @@ struct DestinationTests {
     #expect(destination.osVersion == "26.2")
     #expect(destination.name == "iPhone 17")
     #expect(destination.swiftPMFlags == ["--triple", "arm64-apple-ios26.2-simulator"])
+    #expect(destination.iOSFamilySwiftPMFlags.contains("-enable-cross-import-overlays"))
+    #expect(destination.iOSFamilySwiftPMFlags.contains("-lc++"))
   }
 
   @Test func genericDestination() throws {
@@ -34,6 +36,8 @@ struct DestinationTests {
     // Mac nor a device build.
     let flags = destination.swiftPMFlags
     #expect(flags.contains("arm64-apple-ios\(destination.osVersion)-macabi"))
+    #expect(destination.iOSFamilySwiftPMFlags.contains("-enable-cross-import-overlays"))
+    #expect(destination.iOSFamilySwiftPMFlags.contains("-lc++"))
     #expect(flags != (try Destination(specifier: "platform=macOS").swiftPMFlags))
     #expect(flags != (try Destination(specifier: "generic/platform=iOS").swiftPMFlags))
   }
@@ -43,6 +47,7 @@ struct DestinationTests {
     #expect(simulator.swiftPMFlags == ["--triple", "x86_64-apple-ios27.0-simulator"])
     let mac = try Destination(specifier: "platform=macOS,arch=x86_64")
     #expect(mac.swiftPMFlags == ["--triple", "x86_64-apple-macosx27.0"])
+    #expect(mac.iOSFamilySwiftPMFlags.isEmpty)
   }
 
   @Test func buildCommandPlansTheWholePackageForTheDestination() throws {
@@ -51,6 +56,8 @@ struct DestinationTests {
     let command = try SwiftPMDriver(console: .quiet).buildCommand(for: request)
     #expect(command.arguments.contains("--triple"))
     #expect(command.arguments.contains("arm64-apple-ios27.0-macabi"))
+    #expect(command.arguments.contains("-enable-cross-import-overlays"))
+    #expect(command.arguments.contains("-lc++"))
     #expect(!command.arguments.contains("-target"))
   }
 
