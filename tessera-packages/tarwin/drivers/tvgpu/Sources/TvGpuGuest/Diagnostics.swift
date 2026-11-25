@@ -31,18 +31,20 @@ public enum TvGpuFaultKind: UInt8, Sendable {
   case removal = 6
 }
 
-/// Terminal lane revocation causes that can honestly be reported as reset or
-/// removal. Keeping this separate from the general fault-kind enumeration
-/// prevents a revocation path from mislabeling itself as a command or
-/// transport fault.
+/// Terminal lane revocation causes. Keeping this separate from the general
+/// fault-kind enumeration prevents a revocation path from mislabeling itself
+/// as a command fault; a client's doorbell-contract violation is transport
+/// corruption rather than a reset or removal.
 public enum TvGpuRevocationCause: Equatable, Sendable {
   case reset
   case removal
+  case protocolViolation
 
   public var faultKind: TvGpuFaultKind {
     switch self {
     case .reset: return .reset
     case .removal: return .removal
+    case .protocolViolation: return .transportCorruption
     }
   }
 }
