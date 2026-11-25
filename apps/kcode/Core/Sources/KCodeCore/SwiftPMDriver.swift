@@ -446,7 +446,7 @@ public struct SwiftPMDriver: Sendable {
       if sdk?.version == nil {
         lines.append(("SDK_VERSION", destination.osVersion))
       }
-      lines.append(("TARGET_TRIPLE", destination.platform.triple(osVersion: destination.osVersion) ?? "host"))
+      lines.append(("TARGET_TRIPLE", destination.targetTriple ?? "host"))
     }
     for (key, value) in request.settings.sorted(by: { $0.key < $1.key }) {
       lines.append((key, value))
