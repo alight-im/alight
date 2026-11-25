@@ -67,6 +67,12 @@ for isa in "$@"; do
     -O -no-allocations $flags -Xfrontend -function-sections -I $work"
 
   $assemble -c "$here/Boot-$isa.S" -o "$work/Boot.o"
+  portsasm=
+  if [ "$isa" = aarch64 ]; then
+    $assemble -c "$security/ports/Sources/TarwinSecurityPortsAsm/Aarch64ProcessSigner.S" \
+      -o "$work/ProcessSigner.o"
+    portsasm="$work/ProcessSigner.o"
+  fi
   $compile -module-name TarwinSecurity \
     -emit-module -emit-module-path "$work/TarwinSecurity.swiftmodule" \
     "$security/Sources/TarwinSecurity"/*.swift \
@@ -143,7 +149,7 @@ LAYOUT
   ld.lld --gc-sections -z max-page-size=$page -T "$work/layout.ld" \
     "$work/Boot.o" "$work/Probe.o" "$work/Frame.o" "$work/Security.o" \
     "$work/TarwinSecurityPorts.o" "$work/TarwinSecurityKernel.o" "$work/$archmodule.o" \
-    "$work/KCore.o" "$work/Entry.o" "$work/Memory.o" $unreached -o "$work/probe.elf"
+    "$work/KCore.o" "$work/Entry.o" "$work/Memory.o" $portsasm $unreached -o "$work/probe.elf"
 
   log="$work/capture"
   set +e

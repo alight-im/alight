@@ -84,6 +84,14 @@ func resetObservations()
 /// type tag.
 @_extern(c, "probe_sign_slot")
 func signSlot(_ slot: UInt64, _ tag: UInt64)
+
+/// The security port's process-IA PACIA leaf.
+@_extern(c, "tarwin_security_aarch64_sign_process_ia")
+func signProcessIA(_ keyPair: UInt64, _ target: UInt64, _ modifier: UInt64) -> UInt64
+
+/// Whether the host IA key pair is exactly the pair boot installed.
+@_extern(c, "probe_kernel_ia_matches")
+func kernelIAMatches() -> UInt64
 #endif
 
 enum Routine {
@@ -120,6 +128,10 @@ enum Place {
   static var portState: UInt64 { symbol(17) }
   #if arch(riscv64)
   static var shadowStack: UInt64 { symbol(14) }
+  #endif
+  #if arch(arm64)
+  /// The harness-fixed process IA pair, outside the copy window scratch.
+  static var processKeys: UInt64 { symbol(18) }
   #endif
 }
 
@@ -651,6 +663,23 @@ func codePointers(_ report: inout Report) {
     suite, "unsigned-pointer", "refused",
     attempt(Routine.pointerUse, second, tag) == 1
       && Machine.authenticationRefused(target: Place.landing) && observedValue() == 0)
+
+  // The loader-facing primitive signs under a process IA pair lent for that
+  // one call. The pair has its own bss words: the copy window scratch and
+  // the ports' state are not key storage. It is harness-fixed so the run is
+  // reproducible, and independent of the host pair installed by boot.
+  let keyBank = Place.processKeys
+  store(keyBank, 0x243f_6a88_85a3_08d3)
+  store(keyBank + 8, 0x1319_8a2e_0370_7344)
+  let modifier = (first & 0x0000_ffff_ffff_ffff) | (tag << 48)
+  let processSigned = signProcessIA(keyBank, Place.landing, modifier)
+  let repeated = signProcessIA(keyBank, Place.landing, modifier)
+  signSlot(first, tag)
+  report.check(
+    suite, "process-ia-signature", "distinct-and-reproducible",
+    processSigned != 0 && processSigned == repeated && processSigned != load(first))
+  report.check(
+    suite, "kernel-ia-after-process-sign", "restored", kernelIAMatches() == 1)
   #else
   // Section 25.2 signs code pointers in memory on aarch64 only.
   report.notRun(suite, "pointer-moved-to-another-slot", "isa-without-pointer-signing")
