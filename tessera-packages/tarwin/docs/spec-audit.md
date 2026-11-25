@@ -1823,6 +1823,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   block (Appendix A.1, offset 96), and the admission of §5.2's row
   (`admitsPlatform`, above) is the one place the source is asked for.
 
+- Worked on for aarch64 (AA-065; `HardwareEntropyTests` run here, 18
+  passed; `tests/EntropyProbe/run.sh` run here on QEMU, passed), §5.2
+  Random: `armFillEntropy`
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/HardwareEntropy.swift`)
+  is the retry the gap above says nothing does, bounded in draws and
+  health-tested, over RNDRRS (`ArmProcessorEntropy`) or a SoC TRNG
+  behind the Arm TRNG firmware interface (`ArmFirmwareEntropy`,
+  through the new `tarwin_aarch64_smccc_call`). **Still a gap:** no
+  source of `tessera/build` calls it, so the linked kernel's only
+  entropy remains the boot information block's seed; x64, rv64 and the
+  hosted machine have no such fill.
+
 - Folded at 7724 (AH-060, the change of 7551; `FirmwareACPITests`
   run here, 11 passed), §5.2 Tables ("ACPI 6.4 or later on UEFI
   systems; device tree (specification 0.4 or later) otherwise"):
