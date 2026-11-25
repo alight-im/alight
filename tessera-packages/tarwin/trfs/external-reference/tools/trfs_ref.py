@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+"""A second, dependency-free reading of the TRFS v1 disk format.
+
+This module is deliberately small and uses only Python's standard library.  It
+authenticates anchors, records, data references and index nodes, replays the
+record chain, and requires the index rooted at the selected head to answer
+exactly what the chain answers.  It shares no code with the Swift
+implementation; TRFS.md is its input.
+"""
+
+import hashlib
+
+SECTOR = 4096
+ANCHOR_MAGIC = bytes.fromhex("5452465300000100")
+RECORD_MAGIC = bytes.fromhex("5452464e00000100")
+INDEX_MAGIC = bytes.fromhex("5452465800000100")
+EMPTY_REF = bytes(40)
+MASK64 = (1 << 64) - 1
+
+
+class Damage(Exception):
+    pass
+
+
+def u16(b, o):
+    return int.from_bytes(b[o:o + 2], "little")
+
+
+def u64(b, o):
+    return int.from_bytes(b[o:o + 8], "little")
+
+
+def key_order(obj, tag, key):
+    return (obj, tag, key)
+
+
+def key_precedes(a, b):
+    return key_order(*a) < key_order(*b)
+
+
+def ref_bytes(index, digest):
+    return index.to_bytes(8, "little") + digest
+
+
+def parse_ref(b, offset):
+    return (u64(b, offset), bytes(b[offset + 8:offset + 40]))
+
+
+def empty_ref(ref):
+    return ref[0] == 0 and ref[1] == bytes(32)
+
+
+def valid_name(name):
+    if not 1 <= len(name) <= 255 or name in (b".", b".."):
+        return False
+    return not any(c < 32 or c == 47 for c in name)
+
+
+def valid_link_target(target):
+    if not 1 <= len(target) <= 4096 or target.startswith(b"/"):
+        return False
+    for component in target.split(b"/"):
+        if len(component) == 0 or len(component) > 255:
+            return False
+        if any(c < 32 for c in component):
+            return False
+    return True
+
+
+class Image:
+    def __init__(self, data):
+        if len(data) < 2 * SECTOR or len(data) % SECTOR:
+            raise Damage("image is not a positive number of TRFS sectors")
+        self.data = data
+        self.sectors = len(data) // SECTOR
+
+    def sector(self, index):
+        if not 0 <= index < self.sectors:
+            raise Damage(f"sector {index} outside image")
+        return self.data[index * SECTOR:(index + 1) * SECTOR]
+
+    def deref(self, ref, before=None, what="reference"):
+        index, digest = ref
+        if index < 2 or index >= self.sectors or digest == bytes(32):
+            raise Damage(f"{what}: empty or out-of-range reference")
+        if before is not None and index >= before:
+            raise Damage(f"{what}: reference to sector {index} is not strictly before {before}")
+        sector = self.sector(index)
+        if hashlib.sha256(sector).digest() != digest:
+            raise Damage(f"{what}: sector {index} hash mismatch")
+        return index, sector
+
+
+def anchors(image):
+    found = []
+    for slot in (0, 1):
+        sector = image.sector(slot)
+        digest = hashlib.sha256(sector[:4064]).digest()
+        authentic_shape = digest == sector[4064:]
+        if sector == bytes(SECTOR):
+            continue
+        if sector[:8] != ANCHOR_MAGIC or not authentic_shape:
+            # A checksum-invalid anchor may be a torn publication and is ignored.
+            # A checksum-authentic sector in an anchor slot that does not have the
+            # one supported shape is malformed or unsupported and fails the mount.
+            if authentic_shape:
+                raise Damage(f"anchor {slot}: unsupported or malformed authentic anchor")
+            continue
+        generation = u64(sector, 8)
+        tail = u64(sector, 16)
+        size = u64(sector, 24)
+        if generation == 0 or generation & 1 != slot:
+            raise Damage(f"anchor {slot}: bad generation")
+        if tail < 2 or tail > image.sectors or size != image.sectors:
+            raise Damage(f"anchor {slot}: bad geometry")
+        if any(sector[72:4064]):
+            raise Damage(f"anchor {slot}: nonzero reserved bytes")
+        found.append((generation, tail, parse_ref(sector, 32)))
+    if not found:
+        raise Damage("no valid anchor")
+    return max(found, key=lambda a: a[0])
+
+
+def parse_record(image, index, sector, before):
+    if sector[:8] != RECORD_MAGIC:
+        raise Damage(f"record {index}: bad magic")
+    if any(sector[115:128]):
+        raise Damage(f"record {index}: nonzero reserved bytes")
+    obj = u64(sector, 8)
+    key = u64(sector, 16)
+    value = u64(sector, 24)
+    previous = parse_ref(sector, 32)
+    blob = parse_ref(sector, 72)
+    tag = sector[112]
+    subtype = sector[113]
+    name_length = sector[114]
+    name = bytes(sector[128:128 + name_length])
+    if obj == 0 or tag not in (1, 2, 3, 4, 5):
+        raise Damage(f"record {index}: invalid object or tag")
+    if any(sector[128 + name_length:4056]):
+        raise Damage(f"record {index}: nonzero name padding")
+    index_ref = parse_ref(sector, 4056)
+    if not empty_ref(index_ref):
+        image.deref(index_ref, before=index, what=f"record {index} index")
+    if not empty_ref(previous):
+        # The walk itself authenticates the predecessor; only its ordering is here.
+        if previous[0] >= index:
+            raise Damage(f"record {index}: forward predecessor")
+
+    if tag == 1:
+        if key != 0 or subtype != 0 or not empty_ref(blob) or not valid_name(name):
+            raise Damage(f"record {index}: malformed directory entry")
+    elif tag == 2:
+        if key != 0 or name_length != 0 or subtype not in (1, 2, 3):
+            raise Damage(f"record {index}: malformed inode")
+        if subtype == 1 and not empty_ref(blob):
+            raise Damage(f"record {index}: file inode carries a blob")
+        if subtype == 2 and (value != 0 or not empty_ref(blob)):
+            raise Damage(f"record {index}: malformed directory inode")
+        if subtype == 3:
+            if not 1 <= value <= SECTOR or empty_ref(blob):
+                raise Damage(f"record {index}: malformed link inode")
+            blob_index, target_sector = image.deref(blob, before=index, what=f"record {index} link target")
+            del blob_index
+            if any(target_sector[value:]) or not valid_link_target(target_sector[:value]):
+                raise Damage(f"record {index}: invalid link target")
+    elif tag == 3:
+        if subtype != 0 or value != 0 or name_length != 0 or empty_ref(blob):
+            raise Damage(f"record {index}: malformed page mapping")
+        image.deref(blob, before=index, what=f"record {index} page")
+    elif tag == 4:
+        if value != 0 or subtype != 0 or name_length != 0 or not empty_ref(blob):
+            raise Damage(f"record {index}: malformed truncate barrier")
+    else:
+        if subtype != 0 or name_length != 0 or not empty_ref(blob):
+            raise Damage(f"record {index}: malformed reserved extent")
+        if key < 2 or value == 0 or key + value - 1 > MASK64 or key + value - 1 >= index:
+            raise Damage(f"record {index}: extent does not lie wholly before its record")
+
+    return {
+        "index": index, "object": obj, "key": key, "value": value,
+        "previous": previous, "blob": blob, "tag": tag, "subtype": subtype,
+        "name": name, "index_ref": index_ref,
+    }
+
+
+def chain(image, head, tail):
+    result = []
+    ref = head
+    before = tail
+    while not empty_ref(ref):
+        index, sector = image.deref(ref, before=before, what="metadata chain")
+        record = parse_record(image, index, sector, before)
+        result.append(record)
+        ref = record["previous"]
+        before = index
+    return result
+
+
+def dirent_find(state, name):
+    key = int.from_bytes(hashlib.sha256(name).digest()[:8], "little")
+    first_free = None
+    for _ in range(len(state) + 1):
+        entry = state.get(key)
+        if entry is None:
+            return ("absent", first_free if first_free is not None else key, None)
+        if entry["child"] == 0:
+            if first_free is None:
+                first_free = key
+        elif entry["name"] == name:
+            return ("found", key, entry)
+        key = (key + 1) & MASK64
+    raise Damage("directory hash-collision chain wraps the key space")
+
+
+def dirent_remove(state, key):
+    if ((key + 1) & MASK64) in state:
+        state[key] = {"name": None, "child": 0}
+    else:
+        del state[key]
+        previous = (key - 1) & MASK64
+        steps = 0
+        while previous in state and state[previous]["child"] == 0:
+            del state[previous]
+            previous = (previous - 1) & MASK64
+            steps += 1
+            if steps > len(state) + 1:
+                raise Damage("gap-marker chain wraps the key space")
+
+
+def replay(records):
+    """Replay oldest-first and return the live state the index must answer."""
+    inodes = {}
+    pages = {}
+    extents = {}
+    dirents = {}
+
+    for record in reversed(records):
+        obj = record["object"]
+        tag = record["tag"]
+        if obj != 1 and obj not in inodes and not (tag == 2 and record["index"] == obj):
+            raise Damage(f"record {record['index']}: object {obj} is used before its creation inode")
+
+        if tag == 2:
+            if obj == 1:
+                raise Damage(f"record {record['index']}: directory 1 has an inode record")
+            if obj not in inodes and record["index"] != obj:
+                raise Damage(f"record {record['index']}: creation inode is not at its allocation index")
+            old = inodes.get(obj)
+            if old is not None and old["subtype"] != record["subtype"]:
+                raise Damage(f"record {record['index']}: inode subtype changed")
+            inodes[obj] = {
+                "subtype": record["subtype"], "value": record["value"], "blob": record["blob"],
+            }
+        elif tag == 1:
+            parent_kind = 2 if obj == 1 else inodes.get(obj, {}).get("subtype")
+            if parent_kind != 2:
+                raise Damage(f"record {record['index']}: entry in a non-directory")
+            state = dirents.setdefault(obj, {})
+            if record["value"] != 0 and record["value"] not in inodes:
+                raise Damage(f"record {record['index']}: entry points at an object before its inode")
+            if record["value"] == 0:
+                outcome, key, _ = dirent_find(state, record["name"])
+                if outcome != "found":
+                    raise Damage(f"record {record['index']}: whiteout of an absent name")
+                dirent_remove(state, key)
+            else:
+                outcome, key, _ = dirent_find(state, record["name"])
+                state[key] = {"name": record["name"], "child": record["value"]}
+        elif tag == 3:
+            if inodes.get(obj, {}).get("subtype") != 1:
+                raise Damage(f"record {record['index']}: page of a non-file")
+            pages[(obj, record["key"])] = record["blob"]
+        elif tag == 4:
+            if inodes.get(obj, {}).get("subtype") != 1:
+                raise Damage(f"record {record['index']}: truncate barrier of a non-file")
+            for victim in [k for k in pages if k[0] == obj and k[1] >= record["key"]]:
+                del pages[victim]
+        else:
+            if inodes.get(obj, {}).get("subtype") != 1:
+                raise Damage(f"record {record['index']}: extent of a non-file")
+            if obj in extents:
+                raise Damage(f"record {record['index']}: second reserved extent")
+            extents[obj] = (record["key"], record["value"])
+
+    expected = {}
+
+    def put(obj, tag, key, subtype, name_length, value, payload):
+        expected[(obj, tag, key)] = (subtype, name_length, value, payload)
+
+    for parent, state in dirents.items():
+        for key, entry in state.items():
+            if entry["child"] == 0:
+                put(parent, 1, key, 0, 0, 0, b"")
+            else:
+                child = entry["child"]
+                inode = inodes.get(child)
+                if inode is None:
+                    raise Damage(f"directory {parent}: live entry has no inode")
+                name = entry["name"]
+                payload = name + bytes((8 - len(name) % 8) % 8)
+                put(parent, 1, key, inode["subtype"], len(name), child, payload)
+
+    directory_links = {}
+    for parent, state in dirents.items():
+        for key, entry in state.items():
+            child = entry["child"]
+            if child and inodes.get(child, {}).get("subtype") == 2:
+                if child in directory_links:
+                    raise Damage(f"directory {child}: two live parent entries")
+                directory_links[child] = (parent, key)
+
+    for obj, inode in inodes.items():
+        subtype = inode["subtype"]
+        if subtype == 1:
+            payload = bytes(40)
+        elif subtype == 2:
+            parent, key = directory_links.get(obj, (0, 0))
+            payload = parent.to_bytes(8, "little") + key.to_bytes(8, "little") + bytes(24)
+        else:
+            payload = ref_bytes(*inode["blob"])
+        put(obj, 2, 0, subtype, 0, inode["value"], payload)
+
+    for (obj, page), blob in pages.items():
+        put(obj, 3, page, 0, 0, 0, ref_bytes(*blob))
+    for obj, (first, count) in extents.items():
+        put(obj, 5, 0, 0, 0, count, first.to_bytes(8, "little") + bytes(32))
+    return expected
+
+
+def parse_index_node(image, ref, level, tail):
+    index, sector = image.deref(ref, what="index node")
+    if index >= tail:
+        raise Damage(f"index node {index}: outside committed tail")
+    if sector[:8] != INDEX_MAGIC or sector[9] != 0 or any(sector[14:32]):
+        raise Damage(f"index node {index}: bad header")
+    node_level = sector[8]
+    if node_level != level or node_level > 15:
+        raise Damage(f"index node {index}: bad level")
+    count = u16(sector, 10)
+    used = u16(sector, 12)
+    return index, sector, count, used
+
+
+def leaf_entries(image, index, sector, count, used, tail):
+    if used > 4064 or any(sector[32 + used:]):
+        raise Damage(f"index leaf {index}: bad used bytes or nonzero tail")
+    result = {}
+    offset = 32
+    previous = None
+    for _ in range(count):
+        if offset + 32 > 32 + used:
+            raise Damage(f"index leaf {index}: truncated entry")
+        obj = u64(sector, offset)
+        key = u64(sector, offset + 8)
+        tag = sector[offset + 16]
+        subtype = sector[offset + 17]
+        name_length = sector[offset + 18]
+        value = u64(sector, offset + 24)
+        if any(sector[offset + 19:offset + 24]) or obj == 0 or tag not in (1, 2, 3, 5):
+            raise Damage(f"index leaf {index}: malformed entry header")
+        ordered = (obj, tag, key)
+        if previous is not None and not key_precedes(previous, ordered):
+            raise Damage(f"index leaf {index}: entries out of order")
+        payload_length = ((name_length + 7) & ~7) if tag == 1 else 40
+        end = offset + 32 + payload_length
+        if end > 32 + used:
+            raise Damage(f"index leaf {index}: truncated payload")
+        payload = bytes(sector[offset + 32:end])
+
+        if tag == 1:
+            if value == 0:
+                if subtype != 0 or name_length != 0 or payload:
+                    raise Damage(f"index leaf {index}: malformed gap marker")
+            else:
+                name = payload[:name_length]
+                if subtype not in (1, 2, 3) or not valid_name(name):
+                    raise Damage(f"index leaf {index}: malformed name")
+                if any(payload[name_length:]):
+                    raise Damage(f"index leaf {index}: nonzero name padding")
+        elif tag == 2:
+            if key != 0 or name_length != 0 or obj <= 1:
+                raise Damage(f"index leaf {index}: malformed inode entry")
+            if subtype == 1:
+                if payload != bytes(40):
+                    raise Damage(f"index leaf {index}: nonzero file payload")
+            elif subtype == 2:
+                if value != 0 or payload[16:] != bytes(24):
+                    raise Damage(f"index leaf {index}: malformed directory payload")
+            elif subtype == 3:
+                if not 1 <= value <= SECTOR:
+                    raise Damage(f"index leaf {index}: bad link length")
+                image.deref(parse_ref(payload, 0), before=index, what=f"index leaf {index} link target")
+            else:
+                raise Damage(f"index leaf {index}: bad inode subtype")
+        elif tag == 3:
+            if subtype != 0 or name_length != 0 or value != 0:
+                raise Damage(f"index leaf {index}: malformed page entry")
+            image.deref(parse_ref(payload, 0), before=index, what=f"index leaf {index} page")
+        else:
+            first = u64(payload, 0)
+            if key != 0 or subtype != 0 or name_length != 0 or obj <= 1 or value == 0:
+                raise Damage(f"index leaf {index}: malformed extent entry")
+            if first < 2 or first + value - 1 > MASK64 or first + value > tail or payload[8:] != bytes(32):
+                raise Damage(f"index leaf {index}: extent outside the volume")
+        result[ordered] = (subtype, name_length, value, payload)
+        previous = ordered
+        offset = end
+    if offset != 32 + used:
+        raise Damage(f"index leaf {index}: entry bytes do not equal used bytes")
+    return result
+
+
+def check_bounds(entries, lower, upper, where):
+    for key in entries:
+        if lower is not None and key_precedes(key, lower):
+            raise Damage(f"{where}: entry below its parent's bound")
+        if upper is not None and not key_precedes(key, upper):
+            raise Damage(f"{where}: entry above its parent's bound")
+
+
+def read_index(image, root, tail):
+    """Validate the tree and return exactly the leaf entries it holds."""
+    entries = {}
+    seen = set()
+
+    def walk(ref, level, lower, upper):
+        if ref in seen:
+            raise Damage("index node has two parents")
+        seen.add(ref)
+        node_index, sector, count, used = parse_index_node(image, ref, level, tail)
+        if level == 0:
+            leaf = leaf_entries(image, node_index, sector, count, used, tail)
+            check_bounds(leaf, lower, upper, f"index leaf {node_index}")
+            for key, value in leaf.items():
+                if key in entries:
+                    raise Damage("index holds one key twice")
+                entries[key] = value
+            return
+
+        if not 1 <= count <= 63 or used != 0 or any(sector[32 + 64 * count:]):
+            raise Damage(f"index node {node_index}: bad internal shape")
+        separators = []
+        children = []
+        previous = (0, 0, 0)
+        for slot in range(count):
+            offset = 32 + 64 * slot
+            separator = (u64(sector, offset), sector[offset + 16], u64(sector, offset + 8))
+            if any(sector[offset + 17:offset + 24]):
+                raise Damage(f"index node {node_index}: nonzero separator padding")
+            child = parse_ref(sector, offset + 24)
+            if empty_ref(child):
+                raise Damage(f"index node {node_index}: empty child reference")
+            if slot == 0:
+                if separator != (0, 0, 0):
+                    raise Damage(f"index node {node_index}: first separator is not zero")
+            else:
+                if separator[0] == 0 or separator[1] not in (1, 2, 3, 5) or not key_precedes(previous, separator):
+                    raise Damage(f"index node {node_index}: bad separator order")
+            separators.append(separator)
+            children.append(child)
+            previous = separator
+        for slot, child in enumerate(children):
+            child_lower = separators[slot] if slot else lower
+            child_upper = separators[slot + 1] if slot + 1 < count else upper
+            # The zero first separator is a sentinel, not a lower bound.
+            if slot and child_lower == (0, 0, 0):
+                raise Damage(f"index node {node_index}: nonzero slot has a zero separator")
+            walk(child, level - 1, child_lower, child_upper)
+
+    if empty_ref(root):
+        if entries:
+            raise Damage("empty index root with entries")
+        return entries
+    root_index, root_sector = image.deref(root, what="index root")
+    del root_sector
+    if root_index >= tail:
+        raise Damage("index root outside committed tail")
+    root_level = image.sector(root_index)[8]
+    if root_level > 15:
+        raise Damage("index root level above 15")
+    walk(root, root_level, None, None)
+    return entries
+
+
+def check_image(data, root_digest_hex):
+    """Authenticate one plaintext image and return (generation, tail, records).
+
+    The selected head must have the externally supplied root digest.  If its
+    record carries an index, the tree is validated and must equal the chain's
+    live state exactly.  A chain volume must remain a chain volume throughout.
+    """
+    image = Image(data)
+    generation, tail, head = anchors(image)
+    if head[1].hex() != root_digest_hex:
+        raise Damage("head digest differs from the writer's root")
+    records = chain(image, head, tail)
+    if records:
+        head_index = records[0]["index_ref"]
+        if empty_ref(head_index):
+            if any(not empty_ref(r["index_ref"]) for r in records):
+                raise Damage("a chain-volume history contains an index")
+        else:
+            indexed = read_index(image, head_index, tail)
+            expected = replay(records)
+            if indexed != expected:
+                only_index = sorted(set(indexed) - set(expected))[:4]
+                only_chain = sorted(set(expected) - set(indexed))[:4]
+                different = sorted(k for k in set(indexed) & set(expected) if indexed[k] != expected[k])[:4]
+                raise Damage(
+                    "index and chain answers differ: "
+                    f"index-only={only_index} chain-only={only_chain} different={different}"
+                )
+    return generation, tail, records, image
