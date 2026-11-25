@@ -171,11 +171,15 @@ final class TestExtents {
   }
   #expect(Array(maps.storage[0]) == before)
 
-  // Filter hooks have no maps.
+  // A filter reads its declared maps but cannot mutate them.
   let filter = maps.frame(.packet)
-  #expect(filter.mapLoad(0, 3, 0, 4) == 0)
+  #expect(filter.mapLoad(0, 3, 0, 4) == 0x1122_3344)
+  clean = filter.faulted
+  #expect(!clean)
+  filter.mapStore(0, 3, 0, 4, 0xffff_ffff)
   clean = filter.faulted
   #expect(clean)
+  #expect(frame.mapLoad(0, 3, 0, 4) == 0x1122_3344)
 }
 
 @Test func perCPUArraysKeepOneCopyPerCPU() {
@@ -223,16 +227,24 @@ final class TestExtents {
   var clean = frame.faulted
   #expect(!clean)
 
-  // Not a hash table, or no map access at this hook.
+  // Not a hash table, or a mutation at a filter hook. The filter may read
+  // the table its attachment declares.
   #expect(frame.hashLookup(0, 7, 99) == 0)
   clean = frame.faulted
   #expect(clean)
-  let filter = maps.frame(.endpoint)
-  #expect(filter.hashInsert(2, 9, 9) == 0)
+  let filterMaps = HelperMaps()
+  let writer = filterMaps.frame()
+  #expect(writer.hashInsert(2, 9, 9) == 1)
+  let filter = filterMaps.frame(.endpoint)
+  #expect(filter.hashLookup(2, 9, 99) == 9)
+  clean = filter.faulted
+  #expect(!clean)
+  #expect(filter.hashInsert(2, 10, 10) == 0)
+  #expect(filter.hashErase(2, 9) == 0)
   clean = filter.faulted
   #expect(clean)
-  let reader = maps.frame()
-  #expect(reader.hashLookup(2, 9, 99) == 99)
+  let reader = filterMaps.frame()
+  #expect(reader.hashLookup(2, 9, 99) == 9)
 }
 
 @Test func theKeyedHashDependsOnTheMapsKey() {

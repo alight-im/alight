@@ -303,7 +303,12 @@ public struct ProbeHelperFrame: ~Copyable {
   mutating func hashOperate(_ map: UInt64, _ key: UInt64, _ value: UInt64, _ operation: HashOp)
     -> HashReply?
   {
-    guard effectAllowed(hook, .mapAccess), let binding = binding(map),
+    let effect: ProbeEffect
+    switch operation {
+    case .lookup: effect = .mapRead
+    case .insert, .erase: effect = .mapAccess
+    }
+    guard effectAllowed(hook, effect), let binding = binding(map),
       case .hash(let table, let hashKey) = binding.map,
       binding.lock.pointee.acquire(cpu: cpu)
     else {

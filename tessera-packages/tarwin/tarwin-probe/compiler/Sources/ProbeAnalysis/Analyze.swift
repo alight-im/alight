@@ -125,7 +125,9 @@ func mapHelperAccessValid(_ access: MapHelperAccess, _ hook: ProbeHook, _ maps: 
   let shape = maps[access.map]
   guard validProbeMapShape(shape) else { return false }
   switch access.operation {
-  case .hashLookup, .hashInsert, .hashErase:
+  case .hashLookup:
+    return shape.kind == .hashTable && effectAllowed(hook, .mapRead)
+  case .hashInsert, .hashErase:
     return shape.kind == .hashTable && effectAllowed(hook, .mapAccess)
   case .ringEmit:
     return shape.kind == .ring && effectAllowed(hook, .ringWrite)
@@ -154,7 +156,9 @@ public func worstCase(
       n = UInt64(1)
 
     case .helper(let action):
-      if action == .mapAccess || action == .ringWrite { return .failure(.mapAccess) }
+      if action == .mapRead || action == .mapAccess || action == .ringWrite {
+        return .failure(.mapAccess)
+      }
       if action == .readContext || !effectAllowed(hook, action) {
         return .failure(.hookEffect)
       }
@@ -164,7 +168,12 @@ public func worstCase(
       if !mapHelperAccessValid(access, hook, maps) { return .failure(.mapAccess) }
       n = UInt64(1)
 
-    case .mapLoad(let access), .mapStore(let access):
+    case .mapLoad(let access):
+      if !effectAllowed(hook, .mapRead) { return .failure(.hookEffect) }
+      if !directMapAccessValid(access, maps) { return .failure(.mapAccess) }
+      n = UInt64(1)
+
+    case .mapStore(let access):
       if !effectAllowed(hook, .mapAccess) { return .failure(.hookEffect) }
       if !directMapAccessValid(access, maps) { return .failure(.mapAccess) }
       n = UInt64(1)

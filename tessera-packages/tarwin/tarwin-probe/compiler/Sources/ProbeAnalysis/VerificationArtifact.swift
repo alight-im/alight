@@ -57,6 +57,7 @@ func artifactEffect(_ value: UInt64) -> ProbeEffect? {
   case 5: return .drop
   case 6: return .redirect
   case 7: return .mark
+  case 8: return .mapRead
   default: return nil
   }
 }
@@ -250,6 +251,7 @@ func writeArtifactInteger(
 func artifactEffectValue(_ effect: ProbeEffect) -> UInt64 {
   switch effect {
   case .readContext: return 1
+  case .mapRead: return 8
   case .mapAccess: return 2
   case .ringWrite: return 3
   case .pass: return 4
