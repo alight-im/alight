@@ -273,6 +273,13 @@ extension KernelScheduler {
     }
     if let record = unsafe record { unsafe record.pointee.directEnd = .resumed }
     unsafe processor(cpu).pointee.inDirect = true
+    // The body runs with interrupts masked while the scheduler lock is
+    // released. That is one continuous per-CPU critical section with the
+    // lock windows around it; opening the bracket here keeps the temporary
+    // release from ending the section 12.9 measurement.
+    guard unsafe processor(cpu).pointee.budget.enter(.perCPU, at: monotonic()) else {
+      Platform.fault(.preemptionWindow)
+    }
     unlock()
     // Interrupts stay masked: the processor stays on this thread, and only
     // this processor makes its run queue run another.
@@ -280,6 +287,8 @@ extension KernelScheduler {
     let result = body(&queue)
     if expired, queue.running != thread { Platform.directWaitExpired(thread, on: &queue) }
     _ = lock()
+    guard case .stillDisabled = unsafe processor(cpu).pointee.budget.exit(.perCPU, at: monotonic())
+    else { Platform.fault(.preemptionWindow) }
     unsafe processor(cpu).pointee.inDirect = false
     // A run queue that names another thread to run was told which by a
     // call or a reply: that is the direct switch, with no selection. One
