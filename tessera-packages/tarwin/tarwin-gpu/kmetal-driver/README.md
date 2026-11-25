@@ -39,7 +39,7 @@ composes Tarwin's fence timeline and device-recovery epochs from
 `tarwin/tarwin-gpu`. This is a hosted test: the guest and device sides run in
 one process, without a booted Tessera guest, a virtual machine, doorbell MMIO
 or interrupts. The conformance guest (`tarwin/conformance/guest`, case
-`device.ember-paravirtual-gpu`) runs the same path on QEMU.
+`device.kmetal-paravirtual-gpu`) runs the same path on QEMU.
 
 ```sh
 nice -n 10 swift test -j 2 --filter TarwinKMetalTests
