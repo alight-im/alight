@@ -191,7 +191,9 @@ extension HostedMachine {
     suspend.monitor.unlock()
 
     var asked: [HostedCPU] = []
-    for cpu in cpus where cpu !== me && cpu.onlineFlag.loadSeqCst() != 0 {
+    onlineCPUSet.forEach { index in
+      let cpu = cpus[index]
+      guard cpu !== me, cpu.onlineFlag.loadSeqCst() != 0 else { return }
       cpu.monitor.lock()
       if cpu.online, !cpu.stopped {
         cpu.parkWanted = true
@@ -353,12 +355,16 @@ extension HostedMachine {
     guard suspend.phase == .secondariesParked, suspend.owner == me.index else { return false }
     // Set first: a CPU coming online now sees it and is refused.
     suspend.selfRefresh.storeSeqCst(1)
-    for cpu in cpus where cpu !== me && cpu.onlineFlag.loadSeqCst() != 0 {
-      let quiet = cpu.monitor.withLock { !cpu.online || cpu.parked || cpu.stopped }
-      guard quiet else {
-        suspend.selfRefresh.storeSeqCst(0)
-        return false
-      }
+    var quiet = true
+    onlineCPUSet.forEach { index in
+      guard quiet else { return }
+      let cpu = cpus[index]
+      guard cpu !== me, cpu.onlineFlag.loadSeqCst() != 0 else { return }
+      quiet = cpu.monitor.withLock { !cpu.online || cpu.parked || cpu.stopped }
+    }
+    guard quiet else {
+      suspend.selfRefresh.storeSeqCst(0)
+      return false
     }
     suspend.phase = .selfRefresh
     return true
