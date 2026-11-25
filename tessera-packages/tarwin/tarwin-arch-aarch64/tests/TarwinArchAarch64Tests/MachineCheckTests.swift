@@ -113,3 +113,129 @@ private func esr(
   #expect(
     armMemoryErrorException(slot: .currentSPxIRQ, syndrome: esr(.sError, iss: 0)) == nil)
 }
+
+private let machineCheckCopyFaults = ArmExpectedUserCopyFaults(
+  load8Access: 0x1000, load8Fixup: 0x2000,
+  store8Access: 0x1010, store8Fixup: 0x2010)
+
+private func containedUserMemoryAction() -> ArmMemoryErrorAction {
+  ArmMemoryErrorAction(
+    physicalPage: 0x4000, retirePage: true, terminateUserMappings: true)
+}
+
+@Test func machineCheckEventRequiresAFinishedRecordScan() {
+  var event = ArmMachineCheckEvent(
+    exception: ArmMemoryErrorException(
+      kind: .sError(.architected(.corrected)), fromUser: true))
+  #expect(event.outcome(instructionPointer: 0, copyFaults: machineCheckCopyFaults) == .panic)
+  event.finishRecordScan()
+  #expect(event.outcome(instructionPointer: 0, copyFaults: machineCheckCopyFaults) == .resume)
+}
+
+@Test func machineCheckEventResumesCorrectedAndContainedRestartableErrors() {
+  var corrected = ArmMachineCheckEvent(
+    exception: ArmMemoryErrorException(
+      kind: .sError(.architected(.corrected)), fromUser: false))
+  corrected.finishRecordScan()
+  #expect(corrected.outcome(instructionPointer: 0, copyFaults: machineCheckCopyFaults) == .resume)
+
+  for type in [ArmAsynchronousErrorType.restartable, .recoverable] {
+    var isolated = ArmMachineCheckEvent(
+      exception: ArmMemoryErrorException(
+        kind: .sError(.architected(type)), fromUser: false))
+    isolated.note(containedUserMemoryAction())
+    isolated.finishRecordScan()
+    #expect(isolated.outcome(instructionPointer: 0x1000, copyFaults: machineCheckCopyFaults) == .resume)
+
+    var unproven = ArmMachineCheckEvent(
+      exception: ArmMemoryErrorException(
+        kind: .sError(.architected(type)), fromUser: false))
+    unproven.finishRecordScan()
+    #expect(unproven.outcome(instructionPointer: 0x1000, copyFaults: machineCheckCopyFaults) == .panic)
+
+    var onlyCounted = ArmMachineCheckEvent(
+      exception: ArmMemoryErrorException(
+        kind: .sError(.architected(type)), fromUser: false))
+    onlyCounted.note(
+      ArmMemoryErrorAction(physicalPage: 0x4000, countCorrected: true, retirePage: true))
+    onlyCounted.finishRecordScan()
+    #expect(onlyCounted.outcome(instructionPointer: 0x1000, copyFaults: machineCheckCopyFaults) == .panic)
+  }
+}
+
+@Test func machineCheckEventTerminatesConsumedUserExecution() {
+  var event = ArmMachineCheckEvent(
+    exception: ArmMemoryErrorException(
+      kind: .sError(.architected(.unrecoverable)), fromUser: true))
+  event.note(containedUserMemoryAction())
+  event.finishRecordScan()
+  #expect(
+    event.outcome(instructionPointer: 0x5000, copyFaults: machineCheckCopyFaults)
+      == .terminateInterruptedThread)
+
+  var synchronous = ArmMachineCheckEvent(
+    exception: ArmMemoryErrorException(
+      kind: .synchronousExternalAbort(
+        ArmExternalMemoryAbort(
+          tableWalkLevel: nil, parityOrECC: false, instructionFetch: false)),
+      fromUser: true))
+  synchronous.note(containedUserMemoryAction())
+  synchronous.finishRecordScan()
+  #expect(
+    synchronous.outcome(instructionPointer: 0x5000, copyFaults: machineCheckCopyFaults)
+      == .terminateInterruptedThread)
+}
+
+@Test func machineCheckEventUsesOnlyExactSynchronousDataCopyFixups() {
+  var copy = ArmMachineCheckEvent(
+    exception: ArmMemoryErrorException(
+      kind: .synchronousExternalAbort(
+        ArmExternalMemoryAbort(
+          tableWalkLevel: nil, parityOrECC: false, instructionFetch: false)),
+      fromUser: false))
+  copy.note(containedUserMemoryAction())
+  copy.finishRecordScan()
+  #expect(
+    copy.outcome(instructionPointer: 0x1000, copyFaults: machineCheckCopyFaults)
+      == .copyFixup(0x2000))
+  #expect(copy.outcome(instructionPointer: 0x1010, copyFaults: machineCheckCopyFaults) == .copyFixup(0x2010))
+  #expect(copy.outcome(instructionPointer: 0x1004, copyFaults: machineCheckCopyFaults) == .panic)
+
+  var fetch = ArmMachineCheckEvent(
+    exception: ArmMemoryErrorException(
+      kind: .synchronousExternalAbort(
+        ArmExternalMemoryAbort(
+          tableWalkLevel: nil, parityOrECC: false, instructionFetch: true)),
+      fromUser: false))
+  fetch.note(containedUserMemoryAction())
+  fetch.finishRecordScan()
+  #expect(fetch.outcome(instructionPointer: 0x1000, copyFaults: machineCheckCopyFaults) == .panic)
+
+  var asynchronous = ArmMachineCheckEvent(
+    exception: ArmMemoryErrorException(
+      kind: .sError(.architected(.unrecoverable)), fromUser: false))
+  asynchronous.note(containedUserMemoryAction())
+  asynchronous.finishRecordScan()
+  #expect(asynchronous.outcome(instructionPointer: 0x1000, copyFaults: machineCheckCopyFaults) == .panic)
+}
+
+@Test func machineCheckEventPanicsForUncontainedOrUnknownEvidence() {
+  for kind in [
+    ArmSErrorKind.architected(.uncontainable),
+    .implementationDefined(0x105a5),
+    .reserved(4),
+  ] {
+    var event = ArmMachineCheckEvent(
+      exception: ArmMemoryErrorException(kind: .sError(kind), fromUser: true))
+    event.note(containedUserMemoryAction())
+    event.finishRecordScan()
+    #expect(event.outcome(instructionPointer: 0, copyFaults: machineCheckCopyFaults) == .panic)
+  }
+
+  var kernelMemory = ArmMachineCheckEvent(
+    exception: ArmMemoryErrorException(
+      kind: .sError(.architected(.corrected)), fromUser: false))
+  kernelMemory.note(ArmMemoryErrorAction(physicalPage: 0x8000, panic: true))
+  kernelMemory.finishRecordScan()
+  #expect(kernelMemory.outcome(instructionPointer: 0, copyFaults: machineCheckCopyFaults) == .panic)
+}
