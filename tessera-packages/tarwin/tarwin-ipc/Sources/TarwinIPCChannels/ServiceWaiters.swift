@@ -295,6 +295,26 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     retire: (UnsafePointer<ObjectHeader>) -> Void, notify: (UnsafePointer<ObjectHeader>) -> Void,
     direct: Bool = true
   ) -> ServiceSubmission<CPU> {
+    var transfers = NoServicePageTransfers()
+    return submitCall(
+      service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
+      now: now, cpu: &cpu, message: message, replyTo: area, sender: &sender, peer: peer,
+      transfers: &transfers, invalidate: invalidate, retire: retire, notify: notify,
+      direct: direct)
+  }
+
+  /// Transfer-aware `submitCall`. The queued fallback uses the memory
+  /// manager's §16.1 snapshot for an eligible large payload and the ordinary
+  /// one-copy channel write otherwise.
+  public mutating func submitCall<Transfers: ChannelPageTransfers & ~Copyable>(
+    service: ServiceEnd, pair: inout ChannelPair, from end: ChannelEnd,
+    transaction: UInt64, deadline: UInt64, now: UInt64, cpu: inout CPU,
+    message: ServiceMessage, replyTo area: ServiceArea, sender: inout HandleTable,
+    peer: UnsafeMutablePointer<HandleTable>?, transfers: inout Transfers,
+    invalidate: (UInt64) -> Void,
+    retire: (UnsafePointer<ObjectHeader>) -> Void, notify: (UnsafePointer<ObjectHeader>) -> Void,
+    direct: Bool = true
+  ) -> ServiceSubmission<CPU> {
     guard deadline == .max || now < deadline else { return .expired }
     // A service request is meaningful only when it is written toward the end
     // this Service object is bound to. Do not let a fast-path miss turn a
@@ -326,8 +346,8 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     {
       return .direct(call)
     }
-    let status = pair.send(
-      from: end, message.bytes, names: message.names, table: &sender,
+    let status = pair.sendServiceMessage(
+      from: end, message: message, transfers: &transfers, table: &sender,
       invalidate: invalidate, retire: retire, notify: notify)
     guard status == .ok else { return .failed(status) }
     if waiting(for: service),

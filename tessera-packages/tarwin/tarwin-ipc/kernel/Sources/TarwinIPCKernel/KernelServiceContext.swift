@@ -407,6 +407,7 @@ extension KernelServiceContext: BlockingChannelCallCaller {
     let routing = self.routing
     let buffers = self.buffers
     let routed = self.transfers
+    var serviceTransfers = self.transfers
     var start = BlockingCallStart.failed(code: 1)
     var notify: UInt32? = nil
     let captured = unsafe memory.withCaptured(
@@ -415,7 +416,13 @@ extension KernelServiceContext: BlockingChannelCallCaller {
       bytes: parameters.requestAddress..<parameters.requestAddress + parameters.requestByteCount
     ) { names, bytes in
       guard let bytes = unsafe bytes else { return done() }
-      let message = unsafe ServiceMessage(bytes: bytes, names: names)
+      let requestByteCount = parameters.requestByteCount <= UInt64(Int.max)
+        ? Int(parameters.requestByteCount) : 0
+      let copyOnWriteAddress = channelCopyOnWriteEligible(
+        address: parameters.requestAddress, byteCount: requestByteCount,
+        pageSize: serviceTransfers.pageSize) ? parameters.requestAddress : nil
+      let message = unsafe ServiceMessage(
+        bytes: bytes, names: names, copyOnWriteAddress: copyOnWriteAddress)
       _ = machine.onCPU(deadline: .max) { cpu, index in
         calls.withWriter { table, lifecycle in
           // A thread that still owes itself a retained request (IP-080) has
@@ -441,7 +448,8 @@ extension KernelServiceContext: BlockingChannelCallCaller {
             guard let end = unsafe pair.end(of: header) else { return .failed(code: 2) }
             let started = unsafe services.pointee.startCall(
               pair: &pair, from: end, caller: machine.thread, deadline: deadline,
-              message: message, output: output, sender: &table, peer: nil, cpu: &cpu, on: index,
+              message: message, output: output, sender: &table, peer: nil,
+              transfers: &serviceTransfers, cpu: &cpu, on: index,
               now: machine.monotonic(), invalidate: { lifecycle.invalidate($0) },
               retire: { unsafe lifecycle.retire($0) },
               notify: { unsafe publishChannelSignals(objects, machine, $0) })
@@ -668,6 +676,7 @@ extension KernelServiceContext: ServiceReceiveContext {
     let routing = self.routing
     let buffers = self.buffers
     let routed = self.transfers
+    var serviceTransfers = self.transfers
     var outcome: ServiceReceiveOutcome? = nil
     let written = unsafe memory.withWritable(
       bytes: request..<request + requestCapacity,
@@ -682,7 +691,12 @@ extension KernelServiceContext: ServiceReceiveContext {
           bytes: replying.bytes..<replying.bytes + replying.byteCount
         ) { replyNames, replyBytes in
           guard let replyBytes = unsafe replyBytes else { return done() }
-          let message = unsafe ServiceMessage(bytes: replyBytes, names: replyNames)
+          let replyByteCount = replying.byteCount <= UInt64(Int.max) ? Int(replying.byteCount) : 0
+          let copyOnWriteAddress = channelCopyOnWriteEligible(
+            address: replying.bytes, byteCount: replyByteCount,
+            pageSize: serviceTransfers.pageSize) ? replying.bytes : nil
+          let message = unsafe ServiceMessage(
+            bytes: replyBytes, names: replyNames, copyOnWriteAddress: copyOnWriteAddress)
           var parked = false
           let (_, resume) = machine.onCPU(deadline: .max) { cpu, index in
             calls.withWriter { table, lifecycle in
@@ -710,7 +724,8 @@ extension KernelServiceContext: ServiceReceiveContext {
                 }
                 return unsafe services.pointee.reply(
                   endpoint: header, pair: &pair, transaction: replying.transaction,
-                  message: message, sender: &table, receiver: nil, wait: wait, cpu: &cpu,
+                  message: message, sender: &table, receiver: nil,
+                  transfers: &serviceTransfers, wait: wait, cpu: &cpu,
                   on: index, now: machine.monotonic(),
                   invalidate: { lifecycle.invalidate($0) },
                   retire: { unsafe lifecycle.retire($0) },
@@ -772,7 +787,7 @@ extension KernelServiceContext: ServiceReceiveContext {
                   endpoint: header, pair: &pair, server: machine.thread, bytes: bytes,
                   names: names, size: &state.pointee.size, table: &table,
                   areaBytes: areaBytes, areaNames: areaNames, areaTransit: areaTransit,
-                  cpu: &cpu, on: index,
+                  transfers: &serviceTransfers, cpu: &cpu, on: index,
                   now: machine.monotonic(), graph: &graph, baseClass: baseClass, apply: apply,
                   notify: { unsafe publishChannelSignals(objects, machine, $0) })
               }
@@ -939,13 +954,19 @@ extension KernelServiceContext: ServiceReplyContext {
     let routing = self.routing
     let buffers = self.buffers
     let routed = self.transfers
+    var serviceTransfers = self.transfers
     var outcome = ServiceReplyOutcome.failed(.invalidArgument)
     let captured = unsafe memory.withCaptured(
       names: responseHandles..<responseHandles + UInt64(responseHandleCount) * 8,
       bytes: response..<response + responseCount
     ) { names, bytes in
       guard let bytes = unsafe bytes else { return done() }
-      let message = unsafe ServiceMessage(bytes: bytes, names: names)
+      let responseByteCount = responseCount <= UInt64(Int.max) ? Int(responseCount) : 0
+      let copyOnWriteAddress = channelCopyOnWriteEligible(
+        address: response, byteCount: responseByteCount,
+        pageSize: serviceTransfers.pageSize) ? response : nil
+      let message = unsafe ServiceMessage(
+        bytes: bytes, names: names, copyOnWriteAddress: copyOnWriteAddress)
       _ = machine.onCPU(deadline: .max) { cpu, index in
         calls.withWriter { table, lifecycle in
           let (found, code) = unsafe Self.end(channel, need: TarwinRights.write, table, &lifecycle)
@@ -960,7 +981,8 @@ extension KernelServiceContext: ServiceReplyContext {
             }
             return unsafe services.pointee.reply(
               endpoint: header, pair: &pair, transaction: transaction, message: message,
-              sender: &table, receiver: nil, cpu: &cpu, on: index, now: machine.monotonic(),
+              sender: &table, receiver: nil, transfers: &serviceTransfers,
+              cpu: &cpu, on: index, now: machine.monotonic(),
               invalidate: { lifecycle.invalidate($0) }, retire: { unsafe lifecycle.retire($0) },
               notify: { unsafe publishChannelSignals(objects, machine, $0) })
           }
