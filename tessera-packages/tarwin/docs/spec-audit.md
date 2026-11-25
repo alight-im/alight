@@ -905,6 +905,41 @@ row again (section 38).
 Main stood at 9216 when this was written. At 9137 `decisions.md` had
 four more identifiers (AH-067, GP-060, NET-068, UP-050; none lost);
 the changes of 9033 to 9216 are not read yet, and every statement of this round is of 9032.
+A later round folded the changes of 9033 to 9247 (entries headed
+"Folded at 9247"): the kernel build now runs the profile check on
+every module of the image, with 35 files excused by a pending list
+(KC-028, section 8); `Crash.setReporter` has a provider and the
+crash record is sent to the registered channel (EX-169, EX-170,
+section 11); `Probe.attach` has a provider and a probe space
+(PR-048 to PR-050, sections 27 and 31); a recovery boot set is
+built whose kernel is the recovery program (PN-059, sections 6 and
+30); the hosted machine has a firmware framebuffer and an event
+timer as second reference (AH-067, AH-068, sections 6 and 17);
+`Service.reply` has a waiting form (IP-082, section 16); the update
+package decides between a soft reboot and a restart through
+firmware (UP-050, section 29); TCP option space (NET-068, section
+21); LibTessera's performance sessions run over the counter kernel
+(LT-040, sections 28 and 31). Four changes of the range had written
+their own entries (GP-060, EX-167 and EX-168, PD-094, LT-039), which
+were read against the sources and stand. No status word changed:
+each new provider is a boundary protocol that only its own package
+and tests conform to. Three open questions were added (42 to 44).
+EX-170's reason quotes words as section 11.4 rule 3 that are in
+LibTessera's section 20.2 and not in the specification (section 11
+entry). Run here, between 9283 and 9311, each filtered and passing:
+`tarwin-arch-hosted` `EventTimerTests` and `FirmwareFramebufferTests`
+(19 tests), `tarwin-update` `TrainSwitchTests` (11),
+`tarwin-probe/probe-kernel` `ProbeSpaceTests` (7),
+`tarwin-syscall/providers` `CrashReporterTests` (8). Not run: the
+kernel build and its profile step, the recovery boot set (its
+`run.sh` needs a newer QEMU than this machine's 6.2), the tvmm guest
+tests of 9111, `tarwin-ipc`'s and `tarwin-net`'s and LibTessera's
+suites. `decisions.md` has 2,034 distinct identifiers at 9247: 12
+added, none lost, and LT-034 and LT-035 are rows again (section 38).
+Main stood at 9311 when this was written; the Tarwin changes of
+9248 to 9311 are not read yet (among them EX-171, LT-041, MM-220,
+TS-139 to TS-142 and the aarch64 platform description), and every
+statement of this round is of 9247.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -2370,6 +2405,63 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     still starts none (`composedProcessorCount` is 1). It changes no
     status. The change also restored the row AH-061, lost at 8015
     (section 38).
+- Folded at 9247 (AH-067, the change of 9058; read), §4.2 ("early
+  console (UART or firmware framebuffer, debug images only)"), §6.6
+  ("the framebuffer description (for the early console on debug images
+  and the boot splash)") and Appendix A.1 (offset 56, "Framebuffer:
+  `u64` base, `u32` width, `u32` height, `u32` stride, `u32` format").
+  The hosted machine had no display. `HostedFramebuffer`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/FirmwareFramebuffer.swift:129`)
+  is one: 32-bit pixels in a mode the firmware chose
+  (`HostedFramebufferMode`, `:40`), no registers, an aperture mapped
+  like device memory (`mapFramebuffer`, `:310`), and a description
+  with the five fields of A.1 (`bootDescription`, `:211`;
+  `framebufferDescription`, `:298`). The display is the platform's,
+  not a machine's (`framebufferSlot`, `Reset.swift:64`): a soft reboot
+  leaves what is shown and describes the same aperture to the next
+  kernel, a reset sets the mode again (`platformReset`, `Reset.swift:171`),
+  and after a display driver takes the controller (`takeDisplay`,
+  `:221`) no framebuffer is described.
+  - Not in the specification, chosen by AH-067: the stride counts
+    pixels and may exceed the width; the format values are those of
+    the UEFI graphics output protocol's two linear formats (0 red in
+    the low byte, 1 blue); a base of zero means no framebuffer; a
+    kernel entered by soft reboot after a driver took the display is
+    described none. A.1 gives the fields and none of these meanings.
+    The row says this is what `tarwin-boot`'s `DebugFramebufferMode`
+    reads; no source has a type of that name, and the one that reads
+    the stride and format this way is `DisplayMode`
+    (`tarwin-boot/Sources/TarwinBoot/DebugConsole.swift:2`).
+    No contradiction was found; no text was changed. The stride's
+    unit and the format's values are part of the handoff between
+    `tarboot` and the kernel, so they are open question 42.
+  - **Gap that stands.** No source outside `tarwin-arch-hosted` names
+    `HostedFramebuffer`, `mapFramebuffer` or `takeDisplay` (searched
+    the sources and scripts of every package and of `tessera/build`):
+    no hosted kernel draws an early console or a boot splash into it,
+    and the linked kernel's early console is still the UART alone.
+    Host evidence only (`FirmwareFramebufferTests.swift`, 10 tests).
+    It changes no status.
+- Folded at 9247 (PN-059, the change of 9244; read, not run), §6.5
+  rule 4 ("A recovery boot set lives in its own partition, signed with
+  the same chain, and can reinstall both slots") and §6.6. A recovery
+  boot set is now built: `tarwin-panic/recovery/RecoveryBootSet` links
+  the recovery program as a kernel image (`build.sh`, `kernel.ld`),
+  and `run.sh` has `tarboot`'s own tools sign it and pack it as the
+  kernel of `BOOT-RECOVERY` (`run.sh:83`), then starts `tarboot`'s SoC
+  payload on QEMU's aarch64 `virt` with a TPM. `Kernel.swift` decodes
+  the boot information block with `TarwinBoot`, refuses a producer
+  outside its train window, and serves only when the block's slot is
+  recovery (`Kernel.swift:37`). This supersedes "no recovery boot set
+  is built" in this section's entries above (the reinstallation entry
+  and the `recoverSlots` entry) for aarch64. The rest is section 30's
+  entry of the same sequence.
+  - **Gaps that stand** (stated by `tarwin-panic/README.md:380` to
+    `:392` and confirmed in the sources): the set is loaded from
+    memory the harness filled, not from "its own partition"; there is
+    no rv64 or x64 entry (`RecoveryBootSet/` has an `aarch64` folder
+    only, and `run.sh:40` accepts no other architecture); `tarboot`
+    hands over no panic record address on that path.
 
 ### §7 Images and the loader — Mechanism
 
@@ -3453,6 +3545,43 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     yet"). **Not confirmed here** that the gap of 6700 is closed: no
     image was built this round (the header says why), so the
     paragraph of 6700 is not withdrawn, only its named cause.
+- Folded at 9247 (KC-028, the change of 9200; read, the image not
+  built here), §8.1 rules 1 and 3 and §8.3. `build-kernel.sh` now
+  runs `tarwin-kernel-check` over every module of the image together
+  (`tessera/build/tarwin-kernel/build-kernel.sh:247`, step `PROFILE`):
+  each module is lowered again with `-emit-silgen` and the check is
+  given all of them, so a callee in another package is seen. The
+  function the aarch64 vector enters is named as a root by
+  `entry tarwin_aarch64_exception_dispatch`
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/kernel-profile.annotations`)
+  and must declare `@AnyContext`
+  (`kcore/Sources/KernelProfileCheck/ContextCheck.swift:343` to `:365`;
+  the composition's function is
+  `tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:375`);
+  an entry no module defines is refused. A diagnostic fails the build
+  unless its file is listed in
+  `tessera/build/tarwin-kernel/kernel-profile.pending`. This
+  supersedes "`build-kernel.sh` does not run `tarwin-kernel-check`"
+  and "runs no `tarwin-kernel-check`" in this section's entries
+  above.
+  - **Gaps that stand.** (a) `kernel-profile.pending` lists 35 source
+    files (9 of `tarwin-device`, 5 of `tarwin-mm`, 4 of `tarwin-ipc`,
+    3 each of `tarwin-boot`, `tarwin-net` and the composition, 2 each
+    of `tarwin-hv`, `tarwin-loader` and `tarwin-power`, 1 each of
+    `tarwin-gpu` and `tarwin-security`) whose diagnostics are counted
+    and reported, not refused; among them are the composition's
+    callees of the aarch64 exception dispatch, which declare no
+    context yet. Rules 1 and 3 therefore hold in the image for every
+    file not on the list and for no file on it. (b) Only
+    `tarwin-arch-aarch64` has a `kernel-profile.annotations`: the x64
+    and rv64 dispatches (`ArchX64.swift:320`, `ArchRv64.swift:191`)
+    are named as entries by no file and carry no context attribute,
+    so on those two architectures the interrupt path is not a root of
+    the check. `kcore/PLATFORM.md` states both. (c) The image's
+    modules are still compiled without `-strict-memory-safety` (the
+    flag does not occur in `build-kernel.sh`). (d) How many
+    diagnostics the pending files carry is printed by a build and was
+    not observed here. The status stays Partial.
 
 ### §9 Objects, handles and rights — Mechanism
 
@@ -4386,6 +4515,45 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   **Gap.** `ThreadSpawnMachine` (the address space's reservation of guard,
   stack and control page) has a conformer only in that test host; no
   kernel composition routes `TarwinCall.threadSpawn`.
+- Folded at 9247 (EX-169 and EX-170, the change of 9168; read), §11.4
+  rule 3 ("When nothing handles an exception, the process terminates
+  and the crash handler records a crash report (section 28.4)") and
+  LibTessera.md section 20.2. `Crash.setReporter` has a kernel
+  conformer: `KernelTaskContext` conforms to `CrashReporterContext`
+  over a `CrashReporterMachine`
+  (`tarwin-syscall/providers/Sources/TarwinCallKernel/CrashReporter.swift:6`,
+  `:15`, `:29`), which supersedes "conformed to by a test only" in the
+  §11.4 entry above. A reporter is a record of `KernelExceptionSpace`
+  keyed by the process's koid (`ExceptionSpace.swift:223`, tag 5
+  beside the four lanes, `:254`); a new registration replaces the
+  process's previous one. At the end of an unhandled route the
+  faulting thread writes the report with no lock held, before
+  `recordCrash` and before the process is told to terminate
+  (`ExceptionRaise.swift:104`, `:109`); a channel that cannot take
+  the report does not hold the crash back.
+  - Not in the specification, chosen by EX-169 and EX-170: where the
+    registration lives, that `tessera.debug.crash` is an exact-name
+    query on the signed note and not a bit of the entitlement word
+    (it is not in §25.4's kernel-enforced table), and that the report
+    precedes termination. EX-170's reason gives "to the registered
+    reporter channel" as the words of rule 3; Tarwin.md has no such
+    words (rule 3 is quoted above, and "reporter" occurs nowhere in
+    it): the registered channel is LibTessera.md section 20.2's
+    ("Registers a channel that receives CrashReport ... before
+    termination"). The choice agrees with both documents; the row's
+    citation is the owner's to correct. No text was changed.
+  - **Gaps that stand.** `CrashReporterMachine`
+    (`permitsCrashReporter(of:)`) and `ExceptionMachine.sendCrashReport`
+    have no conformer outside the package's test host (searched the
+    sources of every package and of `tessera/build`), and no trap
+    handler of the linked kernel calls `raise` (the §18.4 entry, gap
+    (a)), so no kernel registers a reporter or writes a report. EX-169
+    and EX-170 are rows of `tarwin-syscall/decisions.md` only; §1.4
+    rule 1 names `docs/decisions.md`. Host evidence only
+    (`CrashReporterTests.swift`, 8 tests). The status stays Mechanism.
+- Read at 9247: the entry above on the fused `Thread.spawn` (EX-167,
+  EX-168; written by the change of 9074) was compared with its
+  sources and stands.
 
 ### §12 Scheduling — Mechanism
 
@@ -6605,6 +6773,36 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `linux/run.sh` its Linux pipe, Unix-socket and futex comparator.
     A trial with a wrong answer has no value. Section 34 has what
     this does and does not gate.
+- Folded at 9247 (IP-082, the change of 9241; read), §16.4 rules 1 and
+  2 ("Server threads wait in `Service.receive`"; "`Service.reply`
+  switches directly back"). `Service.reply` (private call 65546) has a
+  waiting form, selected by bit 63 of its sixth word, that replies and
+  waits for the next request in one system call (`ServiceReplyWait`,
+  `tarwin-ipc/Sources/TarwinIPCObservers/ServiceCalls.swift:237`;
+  decoded at `:282`; `ServiceReplyContext.replyAndReceive`, `:140`;
+  the kernel context's, `tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelServiceContext.swift:990`).
+  Below the call, `DirectSwitchCPU.replyAndWait`
+  (`tarwin-ipc/Sources/TarwinIPCChannels/DirectSwitch.swift:87`) lets a
+  scheduler leave the server parked as a receiver of the same service,
+  so the next call switches to it without the server having run.
+  - Not in the specification, chosen by IP-082: the form itself. §16.4
+    gives a server two calls and none that does both; the choice adds
+    no call number, keeps the two calls as they were, and fails only
+    when nothing was replied. It contradicts no rule: rule 2's direct
+    switch back is unchanged, and what the form adds is that the
+    server is waiting again when rule 2's next caller arrives. The
+    words of the call are LibTessera.md's to carry (the sixth word's
+    bit 63 and the packed capacities); no text of Tarwin.md was
+    changed.
+  - **Gaps that stand.** The only `replyAndWait` that parks the
+    server is the tests' harness
+    (`tarwin-ipc/tests/TarwinIPCTests/DirectSwitchHarness.swift:156`);
+    every other `DirectSwitchCPU` has the default (`DirectSwitch.swift:97`),
+    which replies and leaves the server schedulable, so in package
+    sources the form saves one kernel entry and not the server's run.
+    LibTessera's native backend does not send the form (no source
+    under `libtessera/Sources` or `tessera-packages/libtessera/app/Backend/Tarwin`
+    names it). The status stays Mechanism.
 
 ### §17 Time and timers — Partial
 
@@ -7056,6 +7254,40 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `TimeDetailsSource` outside its first column; they now have a
     conformer in a package source. EX-164 to EX-166 are rows of
     `tarwin-syscall/decisions.md` only. It changes no status.
+- Folded at 9247 (AH-068, the change of 9247; read), §17.1 ("calibrated
+  at boot against the firmware-reported frequency and, where
+  available, a second reference"). The hosted machine had the second
+  reference only as a call with the finding and the reading already
+  done (`readReferenceTimer`, AH-044). `HostedEventTimer`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/EventTimer.swift:88`)
+  is a high precision event timer in the IA-PC HPET register layout
+  on the machine counter with the oscillator's own error; a 64-bit
+  count read as two halves can tear, and the main counter may be left
+  halted by firmware. `acpiTables` given a `HostedACPIEventTimer`
+  (`EventTimer.swift:244`; `FirmwareACPI.swift:275`) writes the HPET
+  table, and `HostedPlatformTimerBus` (`EventTimer.swift:275`) has the
+  members of `tarwin-time`'s `PlatformTimerBus`
+  (`tarwin-time/Sources/TarwinTime/PlatformReferenceTimers.swift:249`)
+  and `FirmwareTableMemory` (`:8`), so the calibration that finds the
+  timer in the tables and reads it through registers can be run
+  against it.
+  - Not in the specification, chosen by AH-068: the comparators raise
+    nothing (the machine's deadlines stay the per-CPU comparators),
+    the main counter is written only while halted, and the device
+    tree states no event timer. None contradicts §17.1, which asks
+    for a reference to calibrate against and for no second source of
+    deadlines.
+  - **Gap that stands.** `tarwin-arch-hosted` does not depend on
+    `tarwin-time` (its `Package.swift` names no such package), so
+    `HostedPlatformTimerBus` matches the two protocols member for
+    member without conforming to them, and its tests restate
+    `tarwin-time`'s finding and reading (`EventTimerTests.swift:7`,
+    `:43`) instead of calling them. No source outside
+    `tarwin-arch-hosted` names `HostedEventTimer` or
+    `HostedPlatformTimerBus`: no hosted kernel calibrates against it,
+    and the linked kernel still reads no second reference (the entry
+    above on its calibration). Host evidence only
+    (`EventTimerTests.swift`, 9 tests). The status stays Partial.
 
 ### §18 Interrupts, exceptions and traps — Partial
 
@@ -9851,6 +10083,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     so a multipath segment can still allocate and `TarwinNet` is still
     the module the linked kernel's build excludes
     (`tessera/build/tarwin-kernel/README.md`). It changes no status.
+- Folded at 9247 (NET-068, the change of 9118; read), §21 with §8.1
+  (the kernel profile's rule against allocation). A connection now
+  puts every segment together through a `PacketWriter`:
+  `TcpConnection.writePacket`
+  (`tarwin-net/Sources/TarwinNet/TcpConnection.swift:856`) builds the
+  options in a `TcpOptionSpace`
+  (`tarwin-net/Sources/TarwinNet/TcpOptionSpace.swift:11`), the forty
+  bytes of a header's options held inline, with `writeMultipathOption`
+  (`:45`) and `placeMultipathOption` (`:67`); the checksum of a
+  partial retransmission is summed over the flight ring in place. The
+  bytes on the wire are stated to be those of the array form it
+  replaces. It implements no rule of §21 that was missing; it removes
+  an array per option and a copy per partial retransmission from the
+  path.
+  - **Gap that stands.** `TcpOptionSpace` is compiled by
+    `tarwin-net/check-kernel-profile.sh`; `TcpConnection` is not in
+    that script's list, and NET-068 says why: `packet` "remains as the
+    one array a segment is written into until the connection takes its
+    storage from its owner". The connection is therefore still outside
+    the kernel profile, as the entries above record. The status stays
+    Partial.
 
 ### §22 GPU and accelerator support — Partial
 
@@ -11120,6 +11373,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   9013 wrote in this section (VM-057, receive offloads) was found in
   place and read against `tvmm/Sources/TVMM/NetworkReceive.swift:58`
   and `Nat.swift:262`; it stands.
+- Folded at 9247 (the change of 9111; read, not run). Tests only: the
+  Linux guest's test `init` runs its socket section only when the
+  kernel command line asks (`tvmm/tests/linux-guest/init:158`), a
+  guard whose loss had stalled the queue-pair test, and
+  `make-initrd.sh:22` refuses an `init` that does not parse. No rule
+  of §24 changes; the guest tests were not run here.
 
 ### §25 Security — Partial
 
@@ -12346,6 +12605,55 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     run then waited on the machine's compiler queue and ended when the
     workspace's file system went away under it. The ten cases were
     not seen to pass or fail here.
+- Folded at 9247 (PR-048 to PR-050, the change of 9246; read), §27.4
+  rule 2 ("Attaching a probe requires the `Probe` resource (held by
+  the trace service and the network service) and a signed probe whose
+  declared hook and maps match the attachment") and §27.1. The call
+  has a provider over the native call context:
+  `ProbeAttachCalls`
+  (`tarwin-probe/probe-kernel/Sources/TarwinProbeKernel/ProbeAttachCalls.swift:43`),
+  `KernelProbeContext.attachProbe` (`KernelProbeContext.swift:152`)
+  and `KernelProbeSpace` (`KernelProbeSpace.swift:111`), with Probe
+  objects, image slots, loaded-image records and map owners from fixed
+  slabs (`ProbeSlab.swift`). This supersedes "no `CallProvider`" in
+  the §10 entry and "no kernel call provider decodes" for
+  `Probe.attach` in the §31 entry. The resource handle is checked
+  type first, then for `Inspect`, then against the registered `Probe`
+  resource; the buffer (image followed by its detached signature) is
+  copied once into the probe's slot and the signature decided over
+  that copy before a byte is parsed; a probe stays attached until its
+  object is destroyed, and `settle` (`KernelProbeSpace.swift:414`)
+  detaches with no lock held, keeping the image sealed while hits are
+  still inside it.
+  - Not in the specification, chosen by PR-048 to PR-050: the seven
+    words of the call, the refusal for each failure, the rights of
+    the new handle, and that a map handle is a `Memory` object handle
+    with `Read` and `Write` whose pages the kernel pins (PR-049: "The
+    spec defines no probe-map object type or creating call"). The
+    last answers, for the implementation, what the §31 entry recorded
+    as missing ("no call creates a probe map or maps a ring's storage
+    and cursors into a process"): the service creates and maps the
+    memory itself. §27.2 rule 3 has maps "created as kernel objects
+    with fixed capacities" and §9 lists no probe-map object type; in
+    PR-049's reading the kernel object is the `Memory` object and the
+    capacity is the signed manifest's. The rule can also be read as
+    asking for a map object of its own, which is open question 44.
+    No text was changed.
+  - **Gaps that stand.** `ProbeCallMachine`
+    (`KernelProbeSpace.swift:34`: the device-key check, sealing and
+    unsealing the text, pinning a memory object's pages, the hash
+    key) has no conformer outside the package's test host, and no
+    source outside `tarwin-probe` imports `TarwinProbeKernel`
+    (searched the sources and scripts of every package and of
+    `tessera/build`), so no kernel dispatches the call, verifies a
+    probe against the device key or seals its text.
+    `check-embedded.sh` compiles the module for the targets without
+    linking it. PR-048 to PR-050 are rows of
+    `tarwin-probe/decisions.md` only; §1.4 rule 1 names
+    `docs/decisions.md`. LibTessera's tests still carry their own
+    decoding of the call (LT-040's last sentence). Host evidence only
+    (`ProbeSpaceTests.swift`, 7 tests, and one benchmark). The status
+    stays Partial.
 
 ### §28 Observability and debugging — Partial
 
@@ -12956,6 +13264,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     "Sampling records call chains from frame pointers and shadow
     stacks") is unchanged. The
     status stays Partial.
+- Folded at 9247 (LT-040, the change of 9205; read), §28.3. The gap of
+  the OB-075 entry above, "`TarwinCounterKernel` is imported by no
+  source outside its own package", is closed for tests:
+  `libtessera/Package.swift:28` takes the package and
+  `libtessera/Tests/LibTesseraNativeTests/SessionKernel.swift` runs
+  LibTessera's four `PerformanceSession` methods through `dispatchCall`
+  into `PerformanceSessionCalls` over `KernelCounterSpace`, with the
+  kernel's handle calls, object space, task space and sealed resource
+  directory (`PerformanceSessionKernelTests.swift`, 13 tests). So the
+  words LT-034 chose and the words the provider decodes are shown to
+  be the same by a run, not by reading. **What stands:** the importer
+  is a test target; `CounterCallMachine` still has no conformer in a
+  kernel, each CPU's counter unit and the timer tick are the test's,
+  and no kernel dispatches the four calls. The status stays Partial.
 
 ### §29 Updates and soft reboot — Mechanism
 
@@ -13671,6 +13993,41 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     processors' features are "the architecture's baseline as the
     harness states it", since nothing booted its old kernel through
     `tarboot` (UP-049 says so). The section stays Mechanism.
+- Folded at 9247 (UP-050, the change of 9078; read), §29.2 and §29.3
+  ("A full reboot through firmware happens when the train updates
+  firmware or `tarboot`"). Until now `fullRebootRequired`,
+  `resetRequired`, `.installed(…, .fullReboot)` and `.rebootRequired`
+  were outcomes nothing acted on. `switchToInstalledTrain`
+  (`tarwin-update/Sources/TarwinUpdate/TrainSwitch.swift:138`) takes
+  the installation's outcome and a `TrainSwitchPlatform` (`:26`:
+  `SoftRebootPlatform` plus `restartThroughFirmware()` and
+  `resetMachine()`) and ends in `entered`, `restarting`, `reset` or
+  `stayed` (`:79`). A train whose path is the soft reboot is entered
+  by `softReboot`; one that updates firmware or `tarboot`, or one on
+  a system without soft reboot, restarts through firmware; a soft
+  reboot that ends `fullRebootRequired` restarts through firmware and
+  one that ends `resetRequired` is reset; a refused restart resets the
+  machine only when the measurement log may describe software that
+  does not run (`:121` to `:123`), and otherwise the system stays
+  with the train armed.
+  - Not in the specification, chosen by UP-050: applications are given
+    the termination event and budget of §29.3 step 1 before a restart
+    through firmware too ("the spec states the save-state step only
+    for the soft reboot"); which aborts restart and which leave the
+    system running; what a refused restart does. The first is a
+    reading the text allows and does not state: §29.3's step 1 is a
+    step of the soft reboot, and no sentence says what applications
+    are told before a full reboot. It is open question 43. No text
+    was changed.
+  - **Gaps that stand.** `TrainSwitchPlatform` is conformed to by
+    `HostedSoftRebootPlatform`
+    (`tarwin-update/Sources/TarwinUpdateHosted/HostedSoftReboot.swift:256`)
+    and the tests; `switchToInstalledTrain` is called by the benchmark
+    (`Sources/tarwin-update-bench/main.swift:1216`) and the tests and
+    by no kernel or service (searched the sources of every package
+    and of `tessera/build`): nothing that installs a train on a
+    target acts on the outcome. Host evidence only
+    (`TrainSwitchTests.swift`, 11 tests). The status stays Mechanism.
 
 ### §30 Panics, watchdogs and recovery — Partial
 
@@ -14237,6 +14594,40 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     "trace.panic-recovery", `Registry.swift:831`, runs the package's
     host tests). PN-056 to PN-058 are rows of
     `tarwin-panic/decisions.md` only. It changes no status.
+- Folded at 9247 (PN-059, the change of 9244; read, not run), §30.3
+  ("The recovery boot set (section 6.5) can repair or reinstall both
+  slots, erase the device after confirming the user's credential, and
+  export diagnostics"). The recovery program is now the kernel of a
+  boot set that a boot loader verifies and enters:
+  `tarwin-panic/recovery/RecoveryBootSet` (`Kernel.swift`,
+  `aarch64/Entry.S`, `aarch64/Machine.swift`, `build.sh`, `kernel.ld`,
+  `run.sh`). `tarboot` verifies and measures the set and enters the
+  kernel under §6.6; the entry maps the image at the virtual base
+  `tarboot` drew before any compiled code runs, code read-only and
+  executable, data writable and never executable, and stays at EL2;
+  the kernel serves only when the block's slot is recovery
+  (`Kernel.swift:37`) and otherwise stops, so the erase is not
+  reachable from a normal slot. The composition under it is the
+  probe's (`serveRecovery`, `LiveRecoveryProbe/Probe.swift`, PN-057).
+  This supersedes "no recovery boot set is built", "no recovery
+  kernel is built or booted" and "no recovery boot set exists" in
+  this section's entries above, for aarch64 and for the boot path
+  only.
+  - Not in the specification, chosen by PN-059: that the recovery
+    kernel refuses to serve as slot A's or B's kernel, that it stays
+    at EL2, and that an exception in it records its cause and stops
+    the CPU. §6.5 and §30.3 state none; none contradicts them.
+  - **Gaps that stand** (`tarwin-panic/README.md:380` to `:392`,
+    confirmed in the sources): aarch64 only, on QEMU, from memory the
+    harness loaded and not from a recovery partition; the storage,
+    key chain, secure element, boot-set and slot-state stores are the
+    probe's models, so "reinstall both slots" and "erase the device"
+    act on models; `tarboot` hands over no panic record address on
+    that path; the link is a polled serial port. `run.sh` is in no
+    entry of the host-suite registry. PN-059 is a row of
+    `tarwin-panic/decisions.md` only. `run.sh` needs
+    `qemu-system-aarch64` 8.2 or later; this machine's is 6.2, so it
+    was not run here. The status stays Partial.
 
 ### §31 LibTessera on Tarwin — Partial
 
@@ -14752,6 +15143,29 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     the 14 tests. The package is in no entry of the host-suite
     registry. LT-038's row has two cells and no reason (section 38).
     It changes no status.
+- Folded at 9247 (LT-040 and PR-048 to PR-050, the changes of 9205 and
+  9246; read). Of the "gap that remains" of the entry "After 6690"
+  above: the four `PerformanceSession` calls are now run from
+  LibTessera's methods into the kernel's own provider
+  (`Tests/LibTesseraNativeTests/PerformanceSessionKernelTests.swift`,
+  13 tests; section 28's entry of this sequence), and the tests' own
+  decoding of them is removed; `Probe.attach` has a kernel provider
+  (`tarwin-probe/probe-kernel`, section 27's entry of this sequence)
+  but LibTessera's tests do not yet enter it, and keep their decoding
+  (LT-040: "`Probe.attach` still has no provider, so its test
+  decoding stays", written before 9246 landed). Whether the seven
+  words LT-035 sends are the seven PR-048 takes was compared here by
+  reading both rows: the same seven in the same order (resource,
+  family, point, image address and length, map names' address and
+  count); PR-048 adds that the image buffer ends with the 3,373-byte
+  detached signature, which LT-035's "the signed image" does not
+  state. Not shown by a run. Still missing: delivery of a session's
+  sample records to its owner. Host evidence only.
+- Read at 9247: the entry above on LT-039 (the target probe's time
+  page; written by the change of 9167) and the restored rows LT-034
+  and LT-035 were compared with `docs/decisions.md` and stand; the
+  statement "LT-034 and LT-035 are still not rows" in section 38's
+  counts is of before 9167.
 
 ### §32 Limits — Partial
 
@@ -15902,6 +16316,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   linked kernel's log and trace rings) recorded its choices (ring
   capacities, unattended rings, the published tails word) in no row
   of `docs/decisions.md`.
+- **Recounted by script at 9247.** `docs/decisions.md` has 2,034
+  distinct identifiers (2,022 at 9032). Added: AH-067, AH-068,
+  GP-060, IP-082, KC-028, LT-034, LT-035, LT-039, LT-040, NET-068,
+  PD-094, UP-050. None was lost. **LT-034 and LT-035 are rows
+  again** (restored by the change of 9167), so the loss recorded at
+  7724 is closed. Decisions that landed since 9032 in a package's own
+  file and not in `docs/decisions.md`: EX-167 to EX-170
+  (`tarwin-syscall/decisions.md`), PN-059
+  (`tarwin-panic/decisions.md`), PR-048 to PR-050
+  (`tarwin-probe/decisions.md`). EX-170's reason quotes words as
+  §11.4 rule 3's that Tarwin.md does not have (section 11's entry of
+  this sequence).
 
 ## Boundary protocols and what conforms to them
 
@@ -16679,5 +17105,57 @@ is the later reading.
    DeviceKit.md: the interface is a design choice (formats, frame
    delivery, controls) that the first driver has made alone, with no
    camera service yet to be its other side.
+
+42. What the stride and the format of the framebuffer description
+   mean. Appendix A.1 has, at offset 56, "Framebuffer: `u64` base,
+   `u32` width, `u32` height, `u32` stride, `u32` format" and no more:
+   not whether the stride counts pixels or bytes, not the values of
+   the format, not what says that there is no framebuffer. The block
+   is the interface between `tarboot` and every kernel of the train
+   window (§33), so both sides must read the same thing. AH-067
+   chose, for the hosted machine: the stride in pixels, the format
+   numbered as the UEFI graphics output protocol numbers its two
+   linear formats (0 red in the low byte, 1 blue), 32-bit pixels, and
+   a base of zero for none. `tarwin-boot` reads the same stride and
+   formats (`DisplayMode`,
+   `tarwin-boot/Sources/TarwinBoot/DebugConsole.swift:2`: "Stride
+   counts 32-bit pixels, including padding", `format <= 1`); the type
+   AH-067's row names for this, `DebugFramebufferMode`, is in no
+   source. Not corrected here: the
+   values are right to state in A.1, but which formats a boot loader
+   may hand over (a UEFI bit-mask format, a device tree's
+   `simple-framebuffer` formats) is `tarboot`'s and `tarwin-boot`'s
+   to settle first, and the row that settles it should be cited by
+   the text.
+
+43. Whether applications are told before a full reboot. §29.3 step 1
+   ("Applications receive their termination lifecycle event and a
+   deadline to save state") is a step of the soft reboot; the
+   section's last sentence ("A full reboot through firmware happens
+   when the train updates firmware or `tarboot`") says when the other
+   path is taken and nothing of what precedes it. UP-050 gives a
+   restart through firmware the same event and budget, with the
+   reason that otherwise a train's contents would decide whether
+   unsaved state is lost. That is the reading every user would
+   expect, and the text does not state it. Not corrected here only
+   because the order of a shutdown (applications, services,
+   DeviceKit, the machine) belongs to §26 and to the session
+   service's specification as much as to §29, and one sentence in
+   §29.3 would state half of it.
+
+44. Whether a probe map is a kernel object of its own. §27.2 rule 3
+   has "State lives in probe maps: arrays, hash tables, per-CPU
+   arrays, and rings to user space, created as kernel objects with
+   fixed capacities", §32 bounds a map at 2^24 entries, and §9 lists
+   no probe-map type and no call that creates one. PR-049 makes a map
+   out of a `Memory` object the attaching service created, pinned and
+   laid out by the kernel as the signed manifest declares; the
+   service maps the same memory to read arrays and consume rings.
+   That gives rule 3 its kernel object and its fixed capacity without
+   a new type, and it means a service can write a probe's array or
+   hash table directly, which a map object with its own calls would
+   not allow. Rule 3 neither permits nor forbids that. Not corrected
+   here: the choice is the probe owner's, recorded so far in
+   `tarwin-probe/decisions.md` only.
 
 End of the audit.
