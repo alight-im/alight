@@ -74,6 +74,9 @@ final class HostedThreadFrame {
   /// The kernel context the thread continues on, when it has one.
   var context: HostedMachineContext?
   var floatingPoint = HostedFloatingPointState()
+  /// The thread pointer register (section 11.3 rule 4): the address of the
+  /// thread control block from creation on, then whatever the thread left.
+  var threadPointer: UInt64
   /// Units the thread has used; only these are saved and restored.
   var usedUnits: UInt8 = 0
   var extended: [[UInt64]?]
@@ -85,9 +88,10 @@ final class HostedThreadFrame {
   var cpuTicks: UInt64 = 0
   var restores: UInt64 = 0
 
-  init(thread: UInt64, context: HostedMachineContext?) {
+  init(thread: UInt64, context: HostedMachineContext?, threadPointer: UInt64 = 0) {
     self.thread = thread
     self.context = context
+    self.threadPointer = threadPointer
     extended = [[UInt64]?](repeating: nil, count: HostedExtendedUnit.allCases.count)
     unitBits = [UInt16](repeating: 0, count: HostedExtendedUnit.allCases.count)
   }
@@ -98,6 +102,8 @@ final class HostedThreadFrame {
 final class HostedCPUFrameState {
   var live = HostedFloatingPointState()
   var liveExtended: [[UInt64]]
+  /// The thread pointer register user code reads and writes.
+  var liveThreadPointer: UInt64 = 0
   /// Units user code may touch without trapping: the loaded thread's.
   var enabledUnits: UInt8 = 0
   /// What the CPU has, and what the kernel lets user code use of it.
@@ -129,6 +135,7 @@ final class HostedCPUFrameState {
 
   func clearLive() {
     live = HostedFloatingPointState()
+    liveThreadPointer = 0
     for unit in HostedExtendedUnit.allCases where enabledUnits & unit.bit != 0 {
       liveExtended[Int(unit.rawValue)] = [UInt64](repeating: 0, count: unit.wordCount)
     }
@@ -168,13 +175,18 @@ extension HostedMachine {
   /// Creates the zeroed frame of a thread. With `context`, the thread
   /// continues on that context after a restore (`completeSwitch`);
   /// without, the thread has no kernel continuation of its own and a
-  /// restore only loads its registers. False
+  /// restore only loads its registers. `threadPointer` is the address of
+  /// the thread control block, which the thread pointer register holds
+  /// when the thread first runs (section 11.3 rule 4). False
   /// for thread zero or a thread that already has a frame.
-  public func createThreadFrame(_ thread: UInt64, context: HostedMachineContext? = nil) -> Bool {
+  public func createThreadFrame(
+    _ thread: UInt64, context: HostedMachineContext? = nil, threadPointer: UInt64 = 0
+  ) -> Bool {
     guard thread != 0 else { return false }
     return frameTable.monitor.withLock {
       guard frameTable.frames[thread] == nil else { return false }
-      frameTable.frames[thread] = HostedThreadFrame(thread: thread, context: context)
+      frameTable.frames[thread] = HostedThreadFrame(
+        thread: thread, context: context, threadPointer: threadPointer)
       return true
     }
   }
@@ -225,6 +237,25 @@ extension HostedMachine {
     }
   }
 
+  /// A saved thread's thread pointer register. Nil without a frame or
+  /// while the thread is loaded, when the register is live on a CPU.
+  public func savedThreadPointer(ofThread thread: UInt64) -> UInt64? {
+    frameTable.monitor.withLock {
+      guard let frame = frameTable.frames[thread], frame.loadedOn < 0 else { return nil }
+      return frame.threadPointer
+    }
+  }
+
+  /// Replaces a saved thread's thread pointer register (a debugger write).
+  /// False without a frame or while the thread is loaded.
+  public func setSavedThreadPointer(_ value: UInt64, ofThread thread: UInt64) -> Bool {
+    frameTable.monitor.withLock {
+      guard let frame = frameTable.frames[thread], frame.loadedOn < 0 else { return false }
+      frame.threadPointer = value
+      return true
+    }
+  }
+
   /// The lazy units a thread has used: its switch mask, which stays with
   /// the thread on whichever CPU restores it.
   public func extendedUnitMask(ofThread thread: UInt64) -> UInt8? {
@@ -264,6 +295,15 @@ extension HostedMachine {
   public var liveFloatingPoint: HostedFloatingPointState {
     get { current()?.frames.live ?? HostedFloatingPointState() }
     set { current()?.frames.live = newValue }
+  }
+
+  /// The calling CPU's thread pointer register, which user code reads and
+  /// writes without the kernel: the loaded thread's, zero on an idle CPU.
+  /// A switch saves it with the outgoing thread and loads the incoming
+  /// thread's (section 11.3 rule 4).
+  public var userThreadPointer: UInt64 {
+    get { current()?.frames.liveThreadPointer ?? 0 }
+    set { current()?.frames.liveThreadPointer = newValue }
   }
 
   /// Uses a lazy unit on the calling CPU. The first use by the loaded
@@ -368,6 +408,7 @@ extension HostedMachine {
       frame = found
     }
     frame.floatingPoint = state.live
+    frame.threadPointer = state.liveThreadPointer
     for unit in HostedExtendedUnit.allCases where frame.usedUnits & unit.bit != 0 {
       frame.extended[Int(unit.rawValue)] = state.liveExtended[Int(unit.rawValue)]
     }
@@ -411,6 +452,7 @@ extension HostedMachine {
     frame.loadedOn = cpu.index
     frame.restores &+= 1
     let floatingPoint = frame.floatingPoint
+    let threadPointer = frame.threadPointer
     let used = frame.usedUnits
     let extended = frame.extended
     let unitBits = frame.unitBits
@@ -431,6 +473,7 @@ extension HostedMachine {
     }
     state.enabledUnits = used
     state.live = floatingPoint
+    state.liveThreadPointer = threadPointer
     state.loaded = frame
     state.idle = false
     state.boot = false
