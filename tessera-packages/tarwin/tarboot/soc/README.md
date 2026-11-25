@@ -60,7 +60,9 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   the test kernel requires the mode the block describes and draws to it,
   and a boot whose chain declares it in usable memory
   (`TARBOOT_FRAMEBUFFER=unreserved`; `none` leaves it out) has to be told
-  of none (decision BO-082).
+  of none (decision BO-082). A last boot is on a chain that declares the
+  set's root as the root the device's owner enrolled (`TARBOOT_ROOT=platform`
+  of `run.sh`), and has to report a standard installation (decision BO-077).
 
 - `qemu/slots.sh <work directory>`: section 6.5 on the machine. Boots sets
   for slot A, slot B and recovery through refusals and the restarts they

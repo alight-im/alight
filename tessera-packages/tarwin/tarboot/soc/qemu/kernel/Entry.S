@@ -67,6 +67,11 @@ tarboot_write8:
         strb    w1, [x0]
         ret
 
+        .globl  boottest_write16
+boottest_write16:
+        strh    w1, [x0]
+        ret
+
 #elif defined(__riscv)
         .section .text.startup, "ax"
         .globl  _start
@@ -160,6 +165,11 @@ tarboot_read8:
         .globl  tarboot_write8
 tarboot_write8:
         sb      a1, 0(a0)
+        ret
+
+        .globl  boottest_write16
+boottest_write16:
+        sh      a1, 0(a0)
         ret
 
 #endif

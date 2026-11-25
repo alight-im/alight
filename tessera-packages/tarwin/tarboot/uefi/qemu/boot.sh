@@ -15,6 +15,12 @@
 #    boot to report and measure it and to leave it set (decision BO-077).
 #    That boot continues with the firmware variables of the one before, and
 #    has to be handed the same panic record region (decision BO-081).
+# 5. has the kernel commit a panic record and reset the machine, and requires
+#    the boot firmware starts after the reset to be told of that record and
+#    to find it intact (decision BO-081).
+# 6. builds tarboot with the set's root enrolled as the root the machine's
+#    owner enrolled, and requires that boot to report a standard
+#    installation (decision BO-077).
 #
 # Exit status 0 only then. Needs what run.sh needs with Secure Boot: EDK2_CODE,
 # an EDK2_VARS that enforces Secure Boot, and SECURE_BOOT_KEY and
@@ -82,6 +88,26 @@ case $(word panic-record "$work/console.developer") in
 esac
 echo "boot.sh: the panic record region is the same pages across boots"
 
+# A kernel that commits a record in the region and resets warm is followed,
+# through firmware and tarboot again, by a boot that is told where the record
+# is and finds every byte of it: firmware kept the pages' contents and
+# tarboot claimed them before anything else was allocated. The TPM is a new
+# one, so the slot has the tries for two boots.
+TARBOOT_VARS=keep TARBOOT_PANIC_RESET=1 TARBOOT_PLATFORM_STANDIN=1 TARBOOT_PREBUILT=1 "$uefi/run.sh" \
+  "$work/root.der" "$work/uefi" "$set/BOOT-A.TIR" "$set/BOOT-A.SIG" -- "$((seconds * 2))" \
+  > "$work/console.panic"
+cat "$work/console.panic"
+grep -q '^boot-test kernel: panic record committed, resetting' "$work/console.panic" &&
+  grep -q '^boot-test kernel: previous panic record collected' "$work/console.panic" &&
+  [ "$(grep -c '^BOOT-TEST PASS' "$work/console.panic")" = 1 ] &&
+  ! grep -q '^BOOT-TEST FAIL' "$work/console.panic" || {
+  echo "boot.sh: the boot after a panic was not handed the panic record" >&2; exit 1; }
+[ "$(word panic-region "$work/console.panic" | sort -u)" = "$kept" ] &&
+  [ "$(word panic-record "$work/console.panic" | tail -n 1)" = "$kept" ] || {
+  echo "boot.sh: the panic record was not stated in the region both boots were handed" >&2
+  exit 1; }
+echo "boot.sh: panic record handed to the boot after a reset"
+
 # Section 6.6, decision BO-082: where firmware drives a display (aarch64
 # here), the kernel is told of its framebuffer; the test kernel has checked
 # that the mode is one it can draw to and that the map keeps it from usable
@@ -95,3 +121,15 @@ if [ "${TARBOOT_ARCH:-aarch64}" = aarch64 ]; then
     echo "boot.sh: the kernel could not draw to firmware's framebuffer" >&2; exit 1; }
   echo "boot.sh: firmware's framebuffer described to the kernel"
 fi
+
+# Section 6.6, the standard-installation bit (decision BO-077): the same set
+# on a machine whose tarboot holds the set's root as the root its owner
+# enrolled, and no release root. This rebuilds tarboot, so it comes last.
+TARBOOT_ROOT=platform TARBOOT_PLATFORM_STANDIN=1 "$uefi/run.sh" "$work/root.der" \
+  "$work/uefi" "$set/BOOT-A.TIR" "$set/BOOT-A.SIG" -- "$seconds" > "$work/console.platform"
+cat "$work/console.platform"
+grep -q '^BOOT-TEST PASS' "$work/console.platform" || {
+  echo "boot.sh: the set under the owner's root did not reach the kernel's PASS" >&2; exit 1; }
+[ "$(state "$work/console.platform")" = 9 ] || {
+  echo "boot.sh: the set under the owner's root reported another security state" >&2; exit 1; }
+echo "boot.sh: a set under the owner's root reported as a standard installation"

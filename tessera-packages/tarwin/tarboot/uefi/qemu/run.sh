@@ -31,6 +31,11 @@
 # QEMU ships does not program one, and behind an unprogrammed IOMMU its NVMe
 # driver cannot read the disk tarboot is on.
 # TARBOOT_PREBUILT=1 uses the tarboot.efi already in <work directory>/build.
+# TARBOOT_ROOT=platform builds tarboot with the root given enrolled as the
+# root the machine's owner enrolled instead of the Tessera release root.
+# TARBOOT_PANIC_RESET=1 asks the boot-path test kernel, through a file in
+# QEMU's firmware configuration, to commit a panic record and reset the
+# machine.
 #
 # The machine runs, across any restarts tarboot asks for, until the kernel
 # powers it off, tarboot hands back to firmware (`tarboot: stopped`) or
@@ -83,8 +88,13 @@ seconds=60
 mkdir -p "$work"
 tpm_offline() { (here=$soc && . "$soc/tpm.sh" && tpm_offline "$@"); }
 $chain revocations 26 11 1 "$work/revocations"
+case ${TARBOOT_ROOT:-release} in
+  release) enrolled=TARBOOT_RELEASE_ROOT ;;
+  platform) enrolled=TARBOOT_PLATFORM_ROOT ;;
+  *) echo "run.sh: TARBOOT_ROOT is release or platform" >&2; exit 2 ;;
+esac
 [ "${TARBOOT_PREBUILT:-}" = 1 ] ||
-  TARBOOT_RELEASE_ROOT=$root TARBOOT_REVOCATIONS=$work/revocations \
+  env "$enrolled=$root" TARBOOT_REVOCATIONS="$work/revocations" \
     "$here/../build.sh" "$arch" "$work/build"
 
 # The EFI system partition, as a whole-disk FAT volume in a sparse file of
@@ -161,6 +171,7 @@ rm -f "$work/console" && : > "$work/console"
   -chardev socket,id=tpm,path="$work/tpm.ctrl" -tpmdev emulator,id=tpm0,chardev=tpm \
   -drive if=none,id=boot,format=raw,file="$work/esp.img" \
   -device nvme,drive=boot,serial=tarwin0 -device virtio-rng-pci $recovery \
+  ${TARBOOT_PANIC_RESET:+-fw_cfg name=opt/tarboot-test/panic-reset,string=1} \
   >"$work/qemu.log" 2>&1 &
 machine_pid=$!
 # The kernel powers the machine off; a tarboot that hands back to firmware
