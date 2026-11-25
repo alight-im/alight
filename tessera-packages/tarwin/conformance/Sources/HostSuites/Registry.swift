@@ -1166,6 +1166,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     relatedCases: ["diagnostic.TARWIN-P0007", "train.diagnostics"],
     requirements: [.qemu]),
   HostSuiteEntry(
+    script: "probe.x64.control-flow", suite: "security",
+    path: "tarwin-arch-x64/tests/ControlFlowProbe/run.sh",
+    relatedCases: ["security.control-flow", "security.shadow-stack", "security.indirect-control-flow"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
     script: "probe.boot.firmware", suite: "boot-update",
     path: "tarboot/tests/FirmwareProbe/run.sh",
     relatedCases: ["boot.ab-fallback", "boot.rollback", "security.measured-firmware"],
