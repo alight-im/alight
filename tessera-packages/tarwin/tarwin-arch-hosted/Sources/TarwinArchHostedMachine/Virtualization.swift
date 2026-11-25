@@ -409,6 +409,9 @@ public final class HostedGuestCPU: @unchecked Sendable {
   var lists = [HostedListRegister](
     repeating: .empty, count: HostedGuestCPU.listRegisterCount)
   var offset: UInt64 = 0
+  /// The guest counter's fixed-point multiplier against the machine's
+  /// counter (`HostedVirtualizationUnit.guestCounterScaleOne` is one).
+  var counterScale: UInt64 = HostedVirtualizationUnit.guestCounterScaleOne
   var maintenance = false
   var executed: UInt64 = 0
   var file: HostedGuestInterruptFile?
@@ -519,7 +522,8 @@ public final class HostedGuestCPU: @unchecked Sendable {
   /// Whether the guest has its interrupts masked. A guest CPU starts masked.
   public var interruptsMasked: Bool? { idle { owner == nil ? masked : nil } }
 
-  /// What the guest's counter reads below the machine's (section 23.4).
+  /// What the guest's counter reads below the scaled machine counter
+  /// (section 23.4). The difference wraps with the counter.
   @discardableResult
   public func setCounterOffset(_ value: UInt64) -> Bool {
     idle { () -> Bool? in
@@ -529,6 +533,10 @@ public final class HostedGuestCPU: @unchecked Sendable {
       return true
     } ?? false
   }
+
+  /// The counter scaling the kernel last gave this guest CPU, in the
+  /// fixed-point units of `HostedVirtualizationUnit.guestCounterScaleOne`.
+  public var counterScaling: UInt64? { idle { counterScale } }
 
   /// Whether ending the last list-register interrupt leaves the guest.
   @discardableResult
@@ -598,6 +606,12 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
   /// Whether the unit makes confidential guests
   /// (`makeConfidentialGuest`, section 23.6 item 2).
   public let hasConfidentialGuests: Bool
+  /// Whether guest counters can be scaled (`setCounterScaling`, section 23.4).
+  public let hasCounterScaling: Bool
+  /// The fixed-point multiplier at which a guest counter runs at the
+  /// machine counter's rate. The fractional bits are the low 32, so one
+  /// and a half is `0x1_8000_0000`.
+  public static let guestCounterScaleOne: UInt64 = 1 << 32
   let pageShift: UInt64
   /// Frames the kernel has given to confidential guests.
   let granules = HostedGranuleTable()
@@ -664,7 +678,7 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
   public init?(
     machine: HostedMachine, guestAddressBits: Int = 40, identifierBits: Int = 16,
     cacheEntries: Int = 256, broadcast: Bool = true, directInjection: Bool = true,
-    nested: Bool = true, confidential: Bool = true
+    nested: Bool = true, confidential: Bool = true, counterScaling: Bool = true
   ) {
     let page = hostPageBytes()
     guard
@@ -680,6 +694,7 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
     hasBroadcast = broadcast
     hasDirectInjection = directInjection
     hasNestedVirtualization = nested
+    hasCounterScaling = counterScaling
     var key = [UInt8](repeating: 0, count: 32)
     // Without host entropy there is no key to vouch with, so no
     // confidential guests either.
@@ -692,6 +707,35 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
   /// A new, empty set of stage-two tables.
   public func makeSpace() -> HostedGuestSpace {
     HostedGuestSpace(pageBytes: pageBytes, addressLimit: UInt64(1) << UInt64(guestAddressBits))
+  }
+
+  /// The machine counter scaled by a fixed-point multiplier: the exact
+  /// product shifted down by the 32 fractional bits, modulo 2^64. TSC
+  /// scaling is periodic with the counter in the same way; nothing
+  /// saturates or gains a wider counter here.
+  static func scaledGuestCounter(_ counter: UInt64, multiplier: UInt64) -> UInt64 {
+    let product = counter.multipliedFullWidth(by: multiplier)
+    return (product.high &<< 32) | (product.low >> 32)
+  }
+
+  /// What a guest CPU's counter reads now: the machine counter scaled,
+  /// then its virtual offset taken away, in wrapping counter arithmetic.
+  func guestCounter(_ guest: HostedGuestCPU) -> UInt64 {
+    Self.scaledGuestCounter(machine.counter(), multiplier: guest.counterScale) &- guest.offset
+  }
+
+  /// Gives a guest CPU the TSC scaling of section 23.4 as a fixed-point
+  /// multiplier (`guestCounterScaleOne` is no scaling). False on a unit
+  /// without the feature, for a zero multiplier, on a confidential guest
+  /// whose construction is closed, or while the CPU is in the guest.
+  @discardableResult
+  public func setCounterScaling(_ guest: HostedGuestCPU, multiplier: UInt64) -> Bool {
+    guard hasCounterScaling, multiplier != 0 else { return false }
+    return guest.idle { () -> Bool? in
+      if let owner = guest.owner, !owner.isNew { return false }
+      guest.counterScale = multiplier
+      return true
+    } ?? false
   }
 
   /// Turns nested virtualization on for a guest CPU, with the guest
@@ -1089,7 +1133,7 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
         return .systemRegister(id: id, isWrite: isWrite, register: register)
       }
     case .waitForInterrupt: if !guest.hasPending { return .waitForInterrupt }
-    case .readCounter(let register): guest.registers[register] = machine.counter() &- guest.offset
+    case .readCounter(let register): guest.registers[register] = guestCounter(guest)
     case .maskInterrupts: guest.masked = true
     case .unmaskInterrupts: guest.masked = false
     case .setInterruptVector(let address): guest.vector = address

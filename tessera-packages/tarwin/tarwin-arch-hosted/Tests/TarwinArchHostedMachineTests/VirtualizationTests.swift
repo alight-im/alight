@@ -346,6 +346,41 @@ final class VirtualizationTests: XCTestCase {
     }
   }
 
+  func testTheGuestCounterScalesBeforeItsOffsetAndWrapsWithTheCounter() throws {
+    let guest = try makeGuest(
+      [.readCounter(register: 1), .hypercall(0)], counter: .manual(start: 5_000))
+    XCTAssertEqual(guest.cpu.counterScaling, HostedVirtualizationUnit.guestCounterScaleOne)
+    XCTAssertTrue(guest.unit.setCounterScaling(guest.cpu, multiplier: 0x1_8000_0000))
+    XCTAssertEqual(guest.cpu.counterScaling, 0x1_8000_0000)
+    XCTAssertTrue(guest.cpu.setCounterOffset(500))
+    guest.machine.run(cpu: 0) {
+      XCTAssertEqual(guest.unit.enter(guest.cpu, space: guest.space, identifier: 1), .hypercall(0))
+      XCTAssertEqual(guest.cpu.register(1), 7_000, "5,000 at 1.5, less 500")
+    }
+
+    // Fractions are truncated at the fixed point, and the scaled value is
+    // the counter's own modulo-2^64 value rather than a wider one.
+    XCTAssertEqual(
+      HostedVirtualizationUnit.scaledGuestCounter(5, multiplier: 0x8000_0000), 2)
+    XCTAssertEqual(
+      HostedVirtualizationUnit.scaledGuestCounter(
+        .max - 1, multiplier: 2 * HostedVirtualizationUnit.guestCounterScaleOne),
+      .max - 3)
+  }
+
+  func testCounterScalingIsAFeatureAndAZeroRatioIsNoCounter() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, lineCount: 0))
+    let unscaled = try XCTUnwrap(
+      HostedVirtualizationUnit(machine: machine, counterScaling: false))
+    let scaled = try XCTUnwrap(HostedVirtualizationUnit(machine: machine))
+    let cpu = HostedGuestCPU()
+    XCTAssertFalse(unscaled.hasCounterScaling)
+    XCTAssertFalse(unscaled.setCounterScaling(cpu, multiplier: HostedVirtualizationUnit.guestCounterScaleOne))
+    XCTAssertTrue(scaled.hasCounterScaling)
+    XCTAssertFalse(scaled.setCounterScaling(cpu, multiplier: 0))
+    XCTAssertEqual(cpu.counterScaling, HostedVirtualizationUnit.guestCounterScaleOne)
+  }
+
   func testAnUnmappedPageStaysReachableUntilItsTranslationIsInvalidated() throws {
     let guest = try makeGuest([
       .load(register: 2, base: 0, offset: dataAddress, width: 8),

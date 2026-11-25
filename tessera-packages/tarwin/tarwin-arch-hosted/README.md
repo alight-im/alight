@@ -473,8 +473,11 @@ the code it would run on hardware in its host tests:
   physical interrupt (which is also how another CPU kicks it out), and
   the rest of section 23.3's list. The kernel's interrupt controller
   hands interrupts over in list registers (`setListRegister`), and the
-  guest's counter reads below the machine's by `setCounterOffset`
-  (section 23.4). Each CPU caches stage-two translations by identifier:
+  guest's counter is the machine counter through the CPU's fixed-point
+  scaling (`setCounterScaling`, for the TSC scaling of x64) less the
+  virtual offset of `setCounterOffset` (section 23.4); a unit can be
+  made without scaling where the architecture has none. Each CPU caches
+  stage-two translations by identifier:
   an unmapped page stays reachable, and a store after a dirty-log clear
   unseen, until `invalidateLocal` or `invalidateBroadcast`;
   `staleTranslationCount` says whether any is left.
