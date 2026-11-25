@@ -13,59 +13,63 @@ import TarwinNetWire
 /// returns pinned bytes to the caller, composition reads them and supplies
 /// the same queue number to `RssIngress`; RSS reclassification happens in
 /// the input lane, while this object preserves hardware-queue provenance.
+///
+/// This is the hosted owning wrapper of `NetRxLanes` (decision NET-078):
+/// the packet mechanism itself is allocation-free in the lanes' owner
+/// storage; this class merely supplies that storage for the hosted worker.
 public final class NetRxBridge {
-  /// Class-boxed because InterfaceRxQueue is noncopyable. The box owns the
-  /// slot storage for exactly the life of its queue.
-  private final class QueueBox {
-    var queue: InterfaceRxQueue
-    private let slots: UnsafeMutableBufferPointer<RxSlot>
-
-    init?(number: UInt32, maximum: UInt32, slotCount: Int) {
-      guard slotCount > 0 else { return nil }
-      let slots = UnsafeMutableBufferPointer<RxSlot>.allocate(capacity: slotCount)
-      slots.initialize(repeating: RxSlot())
-      guard let queue = InterfaceRxQueue(queue: number, maximum: maximum, slots: slots) else {
-        slots.deinitialize()
-        slots.deallocate()
-        return nil
-      }
-      self.slots = slots
-      self.queue = queue
-    }
-
-    deinit {
-      slots.deinitialize()
-      slots.deallocate()
-    }
-  }
-
-  private let boxes: [QueueBox]
-  /// Dense queue number owning each posted pin. Pin ownership is bridge-wide:
-  /// the same writable DMA buffer may never be live on two hardware queues.
-  private var pinOwners: [UInt64: Int] = [:]
+  private let laneBytes: UnsafeMutableRawBufferPointer
+  private let slotStorage: UnsafeMutableBufferPointer<RxSlot>
+  private let pinStorage: UnsafeMutableBufferPointer<UInt64>
+  private let lanes: NetRxLanes
   public let queueCount: Int
   public let slotsPerQueue: Int
   public let maximumFrameBytes: UInt32
 
   public init?(queueCount: Int, slotsPerQueue: Int, maximumFrameBytes: UInt32) {
-    guard queueCount > 0, slotsPerQueue > 0, UInt64(queueCount) <= UInt64(UInt32.max)
+    guard queueCount > 0, slotsPerQueue > 0,
+      let laneByteCount = NetRxLanes.storageBytes(queueCount: queueCount),
+      let pinWordCount = NetRxLanes.pinStorageWords(
+        queueCount: queueCount, slotsPerQueue: slotsPerQueue)
     else { return nil }
-    var boxes: [QueueBox] = []
-    for index in 0..<queueCount {
-      guard let box = QueueBox(
-        number: UInt32(index), maximum: maximumFrameBytes, slotCount: slotsPerQueue)
-      else { return nil }
-      boxes.append(box)
+
+    let laneBytes = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: laneByteCount, alignment: NetRxLanes.laneAlignment)
+    let slotStorage = UnsafeMutableBufferPointer<RxSlot>.allocate(
+      capacity: queueCount * slotsPerQueue)
+    slotStorage.initialize(repeating: RxSlot())
+    let pinStorage = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: pinWordCount)
+    pinStorage.initialize(repeating: 0)
+
+    guard let lanes = NetRxLanes(
+      formatting: laneBytes, slots: slotStorage, pinWords: pinStorage,
+      queueCount: queueCount, slotsPerQueue: slotsPerQueue,
+      maximumFrameBytes: maximumFrameBytes)
+    else {
+      slotStorage.deinitialize()
+      slotStorage.deallocate()
+      pinStorage.deinitialize()
+      pinStorage.deallocate()
+      laneBytes.deallocate()
+      return nil
     }
-    self.boxes = boxes
+
+    self.laneBytes = laneBytes
+    self.slotStorage = slotStorage
+    self.pinStorage = pinStorage
+    self.lanes = lanes
     self.queueCount = queueCount
     self.slotsPerQueue = slotsPerQueue
     self.maximumFrameBytes = maximumFrameBytes
   }
 
-  private func box(_ queue: Int) -> QueueBox? {
-    guard queue >= 0, queue < boxes.count else { return nil }
-    return boxes[queue]
+  deinit {
+    lanes.deinitialize()
+    slotStorage.deinitialize()
+    slotStorage.deallocate()
+    pinStorage.deinitialize()
+    pinStorage.deallocate()
+    laneBytes.deallocate()
   }
 
   /// Post one writable receive pin on a hardware queue. Nil means the queue
@@ -75,23 +79,14 @@ public final class NetRxBridge {
   public func post(
     queue: Int, pin: UInt64, iova: UInt64, ring: inout RingEndpoint
   ) -> RingStep? {
-    guard let box = box(queue) else { return nil }
-    guard pinOwners[pin] == nil else { return .wait }
-    let step = box.queue.post(pin: pin, iova: iova, ring: &ring)
-    if case .transferred = step { pinOwners[pin] = queue }
-    return step
+    lanes.post(queue: queue, pin: pin, iova: iova, ring: &ring)
   }
 
   /// Route one completion record to the hardware queue it names. A stale,
   /// malformed or cross-queue completion is ignored by the underlying queue
   /// and returns nil here as well.
   public func receive(_ record: borrowing RingRecord) -> (queue: Int, id: UInt64)? {
-    guard let done = NetFrameDone(record: record), done.direction == .receive else {
-      return nil
-    }
-    let queue = Int(done.queue)
-    guard let box = box(queue), let id = box.queue.receive(record) else { return nil }
-    return (queue, id)
+    lanes.receive(record)
   }
 
   /// Synchronize and consume one completed buffer. The closure receives the
@@ -105,9 +100,7 @@ public final class NetRxBridge {
     queue: Int, id: UInt64, sync: (UInt64) -> Bool,
     consume: (UInt64, UInt64, UInt32, UInt32, UInt32) -> Void
   ) -> Bool {
-    deliver(queue: queue, id: id, sync: sync) { pin, iova, bytes, offloads, segmentSize, _ in
-      consume(pin, iova, bytes, offloads, segmentSize)
-    }
+    lanes.deliver(queue: queue, id: id, sync: sync, consume: consume)
   }
 
   /// As `deliver(queue:id:sync:consume:)`, with the 802.1Q tag the driver
@@ -117,19 +110,11 @@ public final class NetRxBridge {
     queue: Int, id: UInt64, sync: (UInt64) -> Bool,
     consumeTagged consume: (UInt64, UInt64, UInt32, UInt32, UInt32, UInt16) -> Void
   ) -> Bool {
-    guard let box = box(queue) else { return false }
-    return box.queue.deliver(
-      id: id, sync: sync,
-      consumeTagged: { pin, iova, bytes, offloads, segmentSize, vlanTag in
-        pinOwners.removeValue(forKey: pin)
-        consume(pin, iova, bytes, offloads, segmentSize, vlanTag)
-      })
+    lanes.deliver(queue: queue, id: id, sync: sync, consumeTagged: consume)
   }
 
   /// Stop every queue before driver teardown or restart.
-  public func stop() {
-    for box in boxes { box.queue.stop() }
-  }
+  public func stop() { lanes.stop() }
 
   /// Recover every queue as one epoch transition. Drain is evaluated once
   /// for the whole bridge, not once per queue; shape checks happen before
@@ -139,16 +124,6 @@ public final class NetRxBridge {
   public func recover(
     removed: Bool, drainOldDomain: () -> Bool, reclaim: (Int, UInt64) -> Void
   ) -> Bool {
-    guard boxes.allSatisfy({ $0.queue.phase == .stopped }),
-      removed || boxes.allSatisfy({ $0.queue.epoch < .max }),
-      drainOldDomain()
-    else { return false }
-    for (index, box) in boxes.enumerated() {
-      guard box.queue.recover(removed: removed, drain: { true }, reclaim: { pin in
-        pinOwners.removeValue(forKey: pin)
-        reclaim(index, pin)
-      }) else { return false }
-    }
-    return true
+    lanes.recover(removed: removed, drainOldDomain: drainOldDomain, reclaim: reclaim)
   }
 }
