@@ -45,7 +45,8 @@ struct PortKernel {
     self.host = host
     self.thread = thread
     let context = host.context(process, thread: thread, objectWait: true)
-    ports = Ports(calls: context, ports: UnsafePointer(host.ports))
+    ports = Ports(
+      calls: context, ports: UnsafePointer(host.ports), polling: host.polling.map { UnsafePointer($0) })
     calls = PortCalls(context: ports)
     wait = PortWaitCalls(space: ports, memory: PortMemory(host: host), scheduler: ports.waiter())
     handles = HandleCalls(context: context)
