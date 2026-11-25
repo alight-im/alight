@@ -441,7 +441,10 @@ by tuple and chained by admission, NET-073) and `NetRxLanes` (the
 owner's lane storage, with their bridge-wide pin ownership index in owner
 words, NET-078) and `EndpointRingTable` (the endpoint operations taken
 from port rings and not yet completed, one inline record each with a keyed
-ticket index and per-port chains in the owner's words, NET-079).
+ticket index and per-port chains in the owner's words, NET-079) and
+`TcpReferenceReleaseTable` (the source-release reports connections make
+and workers have not drained, one inline record each in reporting order
+with a keyed source index, NET-080).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
