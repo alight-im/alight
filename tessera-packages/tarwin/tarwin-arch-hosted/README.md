@@ -517,6 +517,29 @@ the code it would run on hardware in its host tests:
   nothing, decodes nothing and can send nothing.
   `HostedPCIConfigurationAccess` has the members of tarwin-device's
   `PciEnumerationAccess`.
+- PCI Express isolation (sections 10.9, 19.2 and 19.4 item 4,
+  `PCIExpressIsolation.swift`): functions have extended configuration
+  space. A port states the access control services it implements
+  (`HostedPCIAccessControl`, all five by default, chosen with
+  `addRootPort(accessControl:)` and `insertSwitch(accessControl:)`) and
+  holds only the control bits it implements, off until the kernel writes
+  them and off again after a reset; a function of a multi-function device
+  can state the redirect controls, and an endpoint its address
+  translation service, page request and process address space
+  capabilities (`translationQueueDepth`, `pageRequestCapacity`,
+  `processAddressSpaceBits`), whose enables a device model reads back
+  (`translationServiceEnabled`, `pageRequestsEnabled`,
+  `processAddressSpacesEnabled`). `HostedPCIFunction.request` is a memory
+  request of the function's own, routed hop by hop as the hierarchy
+  routes it: a sibling function or a card under another port of the same
+  switch takes it directly (`.peer`, counted in `directPeerRequestCount`)
+  unless the kernel enabled request redirect and upstream forwarding on
+  the way, in which case it arrives at the root complex under its
+  requester identifier (`.upstream`) for the test to take to the IOMMU
+  unit; a port told to validate the source or block translated requests
+  stops them (`.blocked`, `accessControlViolationCount`). A kernel that
+  did not program access control therefore sees devices reach each other
+  behind the IOMMU's back, as on hardware.
 - Serial port (sections 4, 6 and 28.5, `SerialPort.swift`): a 16550A
   behind eight byte-wide registers, mapped with `mapDeviceMemory` like any
   device: the UART behind a debug image's early console and behind the
