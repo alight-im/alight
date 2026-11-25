@@ -12,7 +12,8 @@ import TarwinBoot
 // runs it.
 //
 // The machine: RAM from zero, a virtio console in slot 1, virtio disks
-// from slot 2, a virtio socket device in slot 28 when the guest has sockets
+// from slot 2 and the virtio-fs devices of its folders after them, a
+// virtio socket device in slot 28 when the guest has sockets
 // with its host, a virtio memory balloon in slot 29, a virtio entropy device in slot 30, a virtio network device
 // on tvmm's NAT in slot 31 when the guest has a network, the ECAM segment and the PCI memory window below 4 GiB, the
 // in-kernel local APIC, and ACPI power control. Nothing else exists: no
@@ -27,6 +28,9 @@ public struct HostMachineConfiguration {
   public var cpuFeatures: TvmmX64Features?
   /// Disk image paths, in attach order.
   public var disks: [String] = []
+  /// The host folders the guest was granted (§24.3 virtio-fs), each a
+  /// device the guest mounts by the folder's tag.
+  public var folders: [HostMachineFolder] = []
   /// The guest's network attachment (nil: no network device).
   public var network: HostMachineNetwork?
   /// The guest's sockets with its host (nil: no socket device).
@@ -221,7 +225,7 @@ enum HostMachine {
   static var ecam: GuestAperture { .init(base: 0xe000_0000, length: 1 << 20) }
   static var pciMemory: GuestAperture { .init(base: 0xe010_0000, length: 0x0ff0_0000) }
   static let queueSize: UInt16 = 256
-  /// Disks take slots 2…27; the socket device, the balloon, the entropy
+  /// Disks and then folders take slots 2…27; the socket device, the balloon, the entropy
   /// device and the network device have the last four.
   static let socketSlot = 28
   static let balloonSlot = 29
@@ -248,8 +252,16 @@ enum HostMachine {
     guard configuration.cpus >= 1, configuration.cpus <= 254 else {
       return .failure(.configuration("1 to 254 vCPUs"))
     }
-    guard configuration.disks.count <= socketSlot - 2 else {
-      return .failure(.configuration("at most \(socketSlot - 2) disks"))
+    guard configuration.disks.count + configuration.folders.count <= socketSlot - 2 else {
+      return .failure(.configuration("at most \(socketSlot - 2) disks and folders"))
+    }
+    for (index, folder) in configuration.folders.enumerated() {
+      // A tag is how the guest names the folder: one device has it.
+      guard !folder.tag.isEmpty, folder.tag.utf8.count <= 36, !folder.tag.utf8.contains(0),
+        !configuration.folders[..<index].contains(where: { $0.tag == folder.tag })
+      else {
+        return .failure(.configuration("a folder's tag is 1 to 36 bytes and no other folder's"))
+      }
     }
     if let sockets = configuration.sockets {
       guard sockets.guestCid >= 3, sockets.guestCid < 0xffff_ffff else {
@@ -355,6 +367,28 @@ enum HostMachine {
       disks.append(disk)
     }
 
+    // The folders the guest was granted (§24.3 virtio-fs, VM-058), each
+    // served from this process by the folder service.
+    var folders: [FolderPort] = []
+    defer { for folder in folders { folder.stop() } }
+    for (index, folder) in configuration.folders.enumerated() {
+      let slot = 2 + disks.count + index
+      guard
+        let port = FolderPort(
+          folder: folder, memory: ram, lane: lane, deliver: deliver(slot: slot))
+      else { return .failure(.folder(folder.path)) }
+      // One request queue: requests complete on the machine's lane, one
+      // at a time.
+      guard
+        let device = VirtioFS(
+          queueSize: queueSize, requestQueues: 1, vectors: 3, tag: Array(folder.tag.utf8),
+          host: port)
+      else { return .failure(.configuration("a folder's tag is 1 to 36 bytes of UTF-8")) }
+      guard bridge.install(device.function, slot: slot) else { return .failure(.host) }
+      port.device = device
+      folders.append(port)
+    }
+
     // The guest's sockets with its host (§24.3 virtio-vsock, VM-054): the
     // switch's streams end in the configuration's directory.
     var socketLink: SocketLink?
@@ -419,6 +453,14 @@ enum HostMachine {
     var functions: [(slot: Int, function: VirtioPCIFunction)] = [(1, consoleDevice.function)]
     for (index, disk) in disks.enumerated() {
       if let device = disk.device { functions.append((2 + index, device.function)) }
+    }
+    // A folder's device has no stopped state (VM-058): what the guest
+    // holds of the folder is files of the host's, which a snapshot does
+    // not hold, so a machine with a folder is not snapshotted.
+    for (index, folder) in folders.enumerated() {
+      if let device = folder.device {
+        functions.append((2 + disks.count + index, device.function))
+      }
     }
     if let device = socketLink?.device { functions.append((socketSlot, device.function)) }
     functions.append((balloonSlot, balloonDevice.function))

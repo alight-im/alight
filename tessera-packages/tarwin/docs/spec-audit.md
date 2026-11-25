@@ -11361,6 +11361,46 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`conformance/fuzz/tests/TvmmFuzzTests/TvmmFsFuzzTests.swift:7`).
     The section stays Partial.
 
+- At 9111 (VM-058), §24.3 "virtio-fs | Host folders the user granted
+  through the picker, with DAX windows", narrowed: the KVM-hosted
+  machine has a virtio-fs device for each folder of its configuration
+  (`tvmm/Sources/TVMMLinux/HostMachine.swift`, `folders`; `tvmm run
+  --share <tag>=<dir>` and `--share-ro`, `TVMMHost/RunSpec.swift`),
+  served by tvmm's own folder service
+  (`tvmm/Sources/TVMM/FolderService.swift`) over the host directory
+  (`TVMMLinux/FolderGrant.swift`). A Linux guest mounts a folder it may
+  change and one it may only read, reads three megabytes and 1500
+  directory entries, writes, renames, links, truncates and removes, is
+  refused every change of the read-only one, and is led nowhere on the
+  host by links out of the folder (`linuxGuestMountsHostFolders`,
+  `tests/TVMMTests/LinuxFolders.swift`; run here on KVM with the
+  6.8 kernel's `virtiofs.ko`). The service's rules are in
+  `tests/TVMMTests/FolderService.swift` (with its scale benchmark) and
+  the host volume's in `LinuxFolders.swift`.
+  - The two gaps of the entry of 7724 just above are closed in the
+    device: INIT advertises 120 pages and as many bytes, and the largest
+    WRITE and READ so advertised are taken
+    (`virtioFsTakesTheLargestRequestsItAdvertises`,
+    `tests/TVMMTests/FileSystem.swift`). The fuzz harness still lists
+    both as known findings (`conformance/fuzz/README.md:82`, `:83`).
+  - Found by the guest test: the transport refused an INIT whose
+    payload is not 16 bytes, and every Linux driver since FUSE 7.36
+    sends 64, so no current Linux guest could have mounted the device.
+    It now reads the first sixteen. The fuzz reference still holds the
+    old rule (`conformance/fuzz/Sources/TvmmFuzz/FsReference.swift:169`,
+    `init-shape`) and will report the device's acceptance as a
+    difference until it follows.
+  - **Gap, DAX windows:** the device model has the window
+    (`VirtioFS(daxWindowSize:)`), the machine constructs the device
+    without one: nothing maps a file's pages into the guest.
+  - **Gap, snapshots:** a machine with a folder is not snapshotted (the
+    device has no stopped state; `tvmm run` refuses the two together).
+  - **Gap, "the picker":** the folder comes from `tvmm run`'s argument;
+    no picker grant (§31) reaches tvmm. The hosted macOS backend passes
+    the same folders to Virtualization.framework
+    (`tvmm/Sources/tvmm-cli/VZRunner.swift`; not built here).
+  The section stays Partial.
+
 - At 7912. The entry VM-055 wrote in "§24.2 Memory" above (the change
   of 7857) was read against its sources and stands:
   `HostMachine.ramAperture` is

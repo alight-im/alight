@@ -1,0 +1,323 @@
+#if os(Linux) && arch(x86_64)
+import Foundation
+import Glibc
+import Testing
+
+@testable import TVMM
+@testable import TVMMLinux
+
+// Host folders behind virtio-fs (§24.3, VM-058): the folder service over a
+// directory of this host, and a Linux guest mounting two of them.
+
+private let kvmAvailable: Bool = KvmCallGate() != nil
+
+/// A scratch directory holding `folder` (what is granted) beside `secret`
+/// (what is not).
+private final class Scratch {
+  let base: URL
+  var folder: URL { base.appendingPathComponent("folder") }
+  var secret: URL { base.appendingPathComponent("secret") }
+
+  init() throws {
+    base = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "tvmm-f-\(UInt32.random(in: 0...UInt32.max))")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: secret, withIntermediateDirectories: true)
+    try Data("outside".utf8).write(to: secret.appendingPathComponent("secret"))
+    // Links out of the folder: by a path from the root, and by one from
+    // the folder.
+    try FileManager.default.createSymbolicLink(
+      atPath: folder.appendingPathComponent("absolute").path,
+      withDestinationPath: secret.appendingPathComponent("secret").path)
+    try FileManager.default.createSymbolicLink(
+      atPath: folder.appendingPathComponent("relative").path, withDestinationPath: "../secret")
+  }
+  deinit { try? FileManager.default.removeItem(at: base) }
+
+  func path(_ name: String) -> String { folder.appendingPathComponent(name).path }
+  func text(_ name: String) -> String? {
+    FileManager.default.contents(atPath: path(name)).map { String(decoding: $0, as: UTF8.self) }
+  }
+  func client(writable: Bool = true) throws -> FolderClient {
+    let volume = try #require(HostFolderVolume(path: folder.path))
+    var grant = TvmmFolderGrant()
+    grant.writable = writable
+    return FolderClient(service: TvmmFolderService(volume: volume, grant: grant))
+  }
+}
+
+/// What the guest makes, writes, renames, links and removes through the
+/// service is what the host's folder then holds, and what the host put
+/// there is what the guest reads.
+@Test func hostFolderHoldsWhatTheGuestDidToIt() throws {
+  let scratch = try Scratch()
+  try Data("from the host".utf8).write(to: URL(fileURLWithPath: scratch.path("hosted")))
+  let client = try scratch.client()
+
+  let hosted = try #require(client.lookup("hosted"))
+  #expect(hosted.mode & 0o170000 == 0o100000 && hosted.size == 13)
+  let reading = try #require(client.open(hosted.node))
+  #expect(client.read(hosted.node, reading, at: 5, 100) == .reply(Array("the host".utf8)))
+  #expect(client.read(hosted.node, reading, at: 100, 100) == .reply([]))
+  // Opened to read, it is not written through that handle.
+  #expect(client.write(hosted.node, reading, at: 0, [1]) == .error(9))
+
+  let directory = try #require(client.makeDirectory("made"))
+  let file = try #require(client.create("file", in: directory))
+  let body = (0..<300_000).map { UInt8(truncatingIfNeeded: $0 &* 7) }
+  var written = 0
+  while written < body.count {
+    let part = Array(body[written..<min(written + 100_000, body.count)])
+    guard case .reply(let reply) = client.write(file.node, file.handle, at: UInt64(written), part)
+    else {
+      Issue.record("write refused")
+      return
+    }
+    written += Int(client.order.load32(reply, 0))
+  }
+  #expect(FileManager.default.contents(atPath: scratch.path("made/file")) == Data(body))
+  #expect(client.read(file.node, file.handle, at: 299_990, 100) == .reply(Array(body[299_990...])))
+  // Creating it again, alone, is refused; creating over it opens it.
+  #expect(client.call(35, node: directory, FolderClient.words([0o200 | 2, 0o644, 0, 0]) + FolderClient.name("file")) == .error(17))
+  let reopened = try #require(client.create("file", in: directory))
+  #expect(reopened.node == file.node)
+
+  // Truncate through the node, then rename, link, and remove.
+  var truncate = FolderClient.words([8, 0]) + [UInt8](repeating: 0, count: 80)
+  truncate.replaceSubrange(16..<24, with: FolderClient.longs([10]))
+  guard case .reply = client.call(4, node: file.node, truncate) else {
+    Issue.record("truncate refused")
+    return
+  }
+  #expect(FileManager.default.contents(atPath: scratch.path("made/file")) == Data(body[..<10]))
+  #expect(
+    client.call(12, node: directory, FolderClient.longs([1]) + FolderClient.name("file") + FolderClient.name("moved"))
+      == .reply([]))
+  #expect(scratch.text("made/file") == nil && scratch.text("moved")?.utf8.count == 10)
+  // Renaming onto a name that exists, when asked not to replace it.
+  #expect(
+    client.call(45, FolderClient.longs([1, 1]) + FolderClient.name("moved") + FolderClient.name("hosted"))
+      == .error(17))
+  #expect(client.entry(client.call(13, FolderClient.longs([file.node]) + FolderClient.name("second")))?.node == file.node)
+  #expect(scratch.text("second")?.utf8.count == 10)
+  #expect(client.call(11, FolderClient.name("moved")) == .error(20))
+  #expect(client.call(10, FolderClient.name("moved")) == .reply([]))
+  #expect(client.call(11, FolderClient.name("made")) == .reply([]))
+  #expect(scratch.text("moved") == nil)
+  #expect(!FileManager.default.fileExists(atPath: scratch.path("made")))
+  // The file is still the guest's through the handle it holds.
+  #expect(client.read(file.node, file.handle, at: 0, 100) == .reply(Array(body[..<10])))
+  #expect(client.names(1) == ["absolute", "hosted", "relative", "second"])
+}
+
+/// A link in the folder is a link to the guest, never a way out: the
+/// service names the link itself, does not open it, and finds nothing
+/// through it; and what the guest links leads the host nowhere either.
+@Test func hostFolderLinksAreNeverFollowed() throws {
+  let scratch = try Scratch()
+  let client = try scratch.client()
+  for name in ["absolute", "relative"] {
+    let link = try #require(client.lookup(name))
+    #expect(link.mode & 0o170000 == 0o120000)
+    // Its target is text for the guest to resolve where the guest is.
+    guard case .reply(let target) = client.call(5, node: link.node) else {
+      Issue.record("no target")
+      return
+    }
+    #expect(String(decoding: target, as: UTF8.self).hasSuffix("secret"))
+    for flags: UInt32 in [0, 1, 2, 0o1000] {
+      guard case .error = client.call(14, node: link.node, FolderClient.words([flags, 0])) else {
+        Issue.record("a link was opened")
+        return
+      }
+    }
+    #expect(client.open(link.node, directory: true) == nil)
+    #expect(client.lookup("secret", in: link.node) == nil)
+    // Creating over the link does not make or open what it names.
+    guard case .error = client.call(35, FolderClient.words([2, 0o644, 0, 0]) + FolderClient.name(name))
+    else {
+      Issue.record("a link was created through")
+      return
+    }
+    var truncate = FolderClient.words([8, 0]) + [UInt8](repeating: 0, count: 80)
+    truncate.replaceSubrange(16..<24, with: FolderClient.longs([0]))
+    guard case .error = client.call(4, node: link.node, truncate) else {
+      Issue.record("a link was truncated through")
+      return
+    }
+  }
+  // Changing a link's permissions or times changes nothing it names.
+  let secret = scratch.secret.appendingPathComponent("secret").path
+  var before = stat()
+  #expect(stat(secret, &before) == 0)
+  for name in ["absolute", "relative"] {
+    let link = try #require(client.lookup(name))
+    var change = FolderClient.words([1 | 0x10 | 0x20, 0]) + [UInt8](repeating: 0, count: 80)
+    change.replaceSubrange(32..<48, with: FolderClient.longs([1000, 2000]))
+    change.replaceSubrange(68..<72, with: FolderClient.words([0o777]))
+    _ = client.call(4, node: link.node, change)
+    change.replaceSubrange(0..<4, with: FolderClient.words([0x10 | 0x20]))
+    _ = client.call(4, node: link.node, change)
+  }
+  var after = stat()
+  #expect(stat(secret, &after) == 0)
+  #expect(after.st_mode == before.st_mode && after.st_mtim.tv_sec == before.st_mtim.tv_sec)
+  var directory = stat()
+  #expect(stat(scratch.secret.path, &directory) == 0)
+  #expect(directory.st_mode & 0o777 != 0o777 && directory.st_mtim.tv_sec != 2000)
+  // A link the guest makes to a path of the host's is text.
+  let made = try #require(
+    client.entry(
+      client.call(
+        6, FolderClient.name("mine") + FolderClient.name(scratch.secret.path + "/secret"))))
+  #expect(made.mode & 0o170000 == 0o120000)
+  #expect(client.open(made.node) == nil)
+  #expect(
+    try String(contentsOf: scratch.secret.appendingPathComponent("secret"), encoding: .utf8)
+      == "outside")
+  #expect(try FileManager.default.contentsOfDirectory(atPath: scratch.secret.path) == ["secret"])
+}
+
+/// A directory of the host's is read whole, and a file held by the guest
+/// is the same node however it is named.
+@Test func hostFolderDirectoryIsReadWhole() throws {
+  let scratch = try Scratch()
+  var expected = ["absolute", "relative"]
+  for index in 0..<700 {
+    let name = "n\(index)" + String(repeating: "y", count: index % 50)
+    try Data().write(to: URL(fileURLWithPath: scratch.path(name)))
+    expected.append(name)
+  }
+  let client = try scratch.client(writable: false)
+  #expect(client.names(1, room: 512) == expected.sorted())
+  #expect(client.names(1, room: 65536) == expected.sorted())
+  guard case .reply(let space) = client.call(17) else {
+    Issue.record("no statistics")
+    return
+  }
+  #expect(space.count == 80 && client.order.load32(space, 40) != 0)
+}
+
+/// A Linux guest mounts a folder it may change and one it may only read
+/// (§24.3 virtio-fs): what the host put in them the guest reads, what the
+/// guest does beneath the first is what the host then finds there, the
+/// second is unchanged, and links out of a folder lead the guest nowhere
+/// on the host. Needs the kernel image and initramfs of `tests/linux-guest`.
+@Test(.enabled(if: kvmAvailable && linuxKernel != nil && linuxInitrd != nil))
+func linuxGuestMountsHostFolders() throws {
+  let kernel = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxKernel)))
+  let initrd = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxInitrd)))
+  let scratch = try Scratch()
+  let kept = scratch.base.appendingPathComponent("kept")
+  try FileManager.default.createDirectory(at: kept, withIntermediateDirectories: true)
+  try Data("kept as it was".utf8).write(to: kept.appendingPathComponent("from-host"))
+  try Data("host says hello\n".utf8).write(to: URL(fileURLWithPath: scratch.path("from-host")))
+  let big = Data((0..<3_000_000).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ $0 >> 9) })
+  try big.write(to: URL(fileURLWithPath: scratch.path("big")))
+  try Data("x".utf8).write(to: URL(fileURLWithPath: scratch.path("gone")))
+  try Data("to be emptied".utf8).write(to: URL(fileURLWithPath: scratch.path("emptied")))
+  for directory in ["empty", "many"] {
+    try FileManager.default.createDirectory(
+      atPath: scratch.path(directory), withIntermediateDirectories: true)
+  }
+  for index in 0..<1500 {
+    try Data().write(to: URL(fileURLWithPath: scratch.path("many/file-\(index)")))
+  }
+
+  var pipes: [Int32] = [0, 0]
+  #expect(pipe(&pipes) == 0)
+  var configuration = LinuxGuestConfiguration(kernel: [UInt8](kernel), memoryBytes: 256 << 20)
+  configuration.cpus = 2
+  configuration.initrd = [UInt8](initrd)
+  configuration.commandLine = "console=hvc0 quiet panic=-1 tvmm.folders"
+  configuration.folders = [
+    HostMachineFolder(tag: "shared", path: scratch.folder.path),
+    HostMachineFolder(tag: "kept", path: kept.path, writable: false),
+  ]
+  configuration.consoleOutput = pipes[1]
+  let output = pipes[0]
+  final class Text: @unchecked Sendable { var value = "" }
+  let text = Text()
+  let reader = try #require(
+    HostThread {
+      var buffer = [UInt8](repeating: 0, count: 4096)
+      while true {
+        let count = read(output, &buffer, buffer.count)
+        guard count > 0 else { return }
+        text.value += String(decoding: buffer[..<count], as: UTF8.self)
+      }
+    })
+  let end = LinuxGuest.run(configuration)
+  close(pipes[1])
+  reader.join()
+  close(pipes[0])
+  #expect(end == .success(.shutdown))
+  let console = text.value
+
+  // What the guest read.
+  let sum = try #require(
+    { () -> String? in
+      let process = Process()
+      process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+      process.arguments = ["md5sum", scratch.path("big")]
+      let out = Pipe()
+      process.standardOutput = out
+      try? process.run()
+      process.waitUntilExit()
+      return String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        .split(separator: " ").first.map(String.init)
+    }())
+  for line in [
+    "tvmm-guest-mounted:", "tvmm-guest-read:host says hello:", "tvmm-guest-sum:\(sum):",
+    "tvmm-guest-owner:0:0:", "tvmm-guest-through:guest-wrote:", "tvmm-guest-list:1500:",
+    "tvmm-guest-outside::", "tvmm-guest-target:\(scratch.secret.path)/secret:",
+    "tvmm-guest-kept:kept as it was:", "tvmm-guest-refused-new:", "tvmm-guest-refused-write:",
+    "tvmm-guest-refused-remove:", "tvmm-guest-space:", "tvmm-guest-unmounted:",
+  ] {
+    #expect(console.contains(line), "\(line) not in \(console)")
+  }
+
+  // What the guest left.
+  #expect(scratch.text("made/renamed") == "guest-wrote\n" && scratch.text("made/file") == nil)
+  #expect(scratch.text("made/hard") == "guest-wrote\n")
+  #expect(FileManager.default.contents(atPath: scratch.path("made/copy")) == big)
+  #expect(try FileManager.default.destinationOfSymbolicLink(atPath: scratch.path("made/link")) == "renamed")
+  #expect(!FileManager.default.fileExists(atPath: scratch.path("gone")))
+  #expect(!FileManager.default.fileExists(atPath: scratch.path("empty")))
+  #expect(scratch.text("emptied") == "")
+  #expect(scratch.text("from-host") == "host says hello\nmore\n")
+  var status = stat()
+  #expect(stat(scratch.path("made/renamed"), &status) == 0)
+  #expect(status.st_mode & 0o777 == 0o600 && status.st_nlink == 2)
+  #expect(try FileManager.default.contentsOfDirectory(atPath: kept.path) == ["from-host"])
+  #expect(try String(contentsOf: kept.appendingPathComponent("from-host"), encoding: .utf8) == "kept as it was")
+  #expect(try FileManager.default.contentsOfDirectory(atPath: scratch.secret.path) == ["secret"])
+}
+
+/// A folder that is not there, and two folders of one tag, are not a
+/// machine.
+@Test(.enabled(if: kvmAvailable && linuxKernel != nil))
+func machineRefusesFoldersItCannotServe() throws {
+  let kernel = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxKernel)))
+  let scratch = try Scratch()
+  var configuration = LinuxGuestConfiguration(kernel: [UInt8](kernel), memoryBytes: 128 << 20)
+  let missing = scratch.path("missing")
+  configuration.folders = [HostMachineFolder(tag: "a", path: missing)]
+  #expect(LinuxGuest.run(configuration) == .failure(.folder(missing)))
+  configuration.folders = [
+    HostMachineFolder(tag: "a", path: scratch.folder.path),
+    HostMachineFolder(tag: "a", path: scratch.secret.path),
+  ]
+  guard case .failure(.configuration) = LinuxGuest.run(configuration) else {
+    Issue.record("two folders of one tag were a machine")
+    return
+  }
+  configuration.folders = [
+    HostMachineFolder(tag: String(repeating: "t", count: 37), path: scratch.folder.path)
+  ]
+  guard case .failure(.configuration) = LinuxGuest.run(configuration) else {
+    Issue.record("a tag too long was a machine")
+    return
+  }
+}
+#endif

@@ -16,6 +16,8 @@ public struct LinuxGuestConfiguration {
   public var cpuFeatures: TvmmX64Features?
   /// Disk image paths, in attach order.
   public var disks: [String] = []
+  /// The host folders the guest was granted, each mounted by its tag.
+  public var folders: [HostMachineFolder] = []
   /// The guest's network attachment (nil: no network device).
   public var network: HostMachineNetwork?
   /// The guest's sockets with its host (nil: no socket device).
@@ -43,6 +45,8 @@ public enum LinuxGuestError: Error, Equatable, Sendable {
   /// Memory size, CPU count or disk count outside what the machine has.
   case configuration(String)
   case disk(String)
+  /// The folder is not a directory tvmm can reach.
+  case folder(String)
   /// The network attachment could not be made.
   case network
   /// The socket directory is not one tvmm can listen in.
@@ -76,6 +80,7 @@ public enum LinuxGuest {
     machine.cpus = configuration.cpus
     machine.cpuFeatures = configuration.cpuFeatures
     machine.disks = configuration.disks
+    machine.folders = configuration.folders
     machine.network = configuration.network
     machine.sockets = configuration.sockets
     machine.consoleOutput = configuration.consoleOutput

@@ -191,7 +191,6 @@ private func removeMappingPayload(_ ranges: [(UInt64, UInt64)]) -> [UInt8] {
   // BIG_WRITES and PARALLEL_DIROPS survive; MAP_ALIGNMENT does not because
   // this device did not publish shared-memory region zero.
   #expect(vword(host.bytes, 1052, 4) == (1 << 5) | (1 << 18))
-  #expect(vword(host.bytes, 1060, 4) == VirtioFS.maximumWrite)
 
   let bigHost = FolderPort()
   let bigState = FuseSessionState()
@@ -639,4 +638,71 @@ private func fileSystemScaleBatchesAreConstant(_ times: [UInt64], floor: UInt64)
   #expect(dax.window.live.count == 1)
   #expect(initialize(host, state: state, dax: dax) == .complete(80))
   #expect(host.sessionResets == 1 && dax.window.live.isEmpty)
+}
+
+/// What INIT tells the driver it may send and ask for, the device takes:
+/// a write of the most bytes, and a read of the most, each a page to a
+/// descriptor beside the headers as a driver lays them out. A driver of a
+/// later minor, whose INIT is longer, is answered as well.
+@Test func virtioFsTakesTheLargestRequestsItAdvertises() throws {
+  let host = FolderPort()
+  host.bytes = [UInt8](repeating: 0, count: 3 * 4096)
+  host.recordRequests = true
+  let state = FuseSessionState()
+  var longInit = initPayload(minor: 39, flags: 1 << 5)
+  longInit += [UInt8](repeating: 0, count: 48)
+  let answered = VirtioFS.transfer(
+    segments: post(host, fuseInput(opcode: 26, unique: 1, payload: longInit)),
+    highPriority: false, host: host, state: state, dax: nil)
+  #expect(answered == .complete(80) && state.initialized)
+  let most = vword(host.bytes, 1060, 4)
+  let pages = Int(vword(host.bytes, 1068, 2))
+  #expect(most >= 4096 && UInt64(pages) * 4096 >= most)
+
+  // WRITE: the header, the operation's fixed part, then the pages.
+  var fixed: [UInt8] = []
+  FuseByteOrder.little.append64(7, to: &fixed)
+  FuseByteOrder.little.append64(0, to: &fixed)
+  FuseByteOrder.little.append32(UInt32(most), to: &fixed)
+  fixed += [UInt8](repeating: 0, count: 20)
+  let header = Array(fuseInput(opcode: 16, unique: 2, payload: fixed).prefix(40))
+  var input = header + fixed
+  input.replaceSubrange(0..<4, with: (0..<4).map { UInt8(truncatingIfNeeded: (80 + most) >> ($0 * 8)) })
+  for (index, byte) in input.enumerated() { host.bytes[128 + index] = byte }
+  var write = [
+    Segment(address: 128, length: 40, writable: false),
+    Segment(address: 168, length: 40, writable: false),
+  ]
+  var left = most
+  while left != 0 {
+    write.append(Segment(address: 4096, length: min(left, 4096), writable: false))
+    left -= min(left, 4096)
+  }
+  write.append(Segment(address: 1024, length: 16, writable: true))
+  write.append(Segment(address: 1040, length: 8, writable: true))
+  host.answers = [.reply([UInt8](repeating: 0, count: 8))]
+  #expect(
+    VirtioFS.transfer(segments: write, highPriority: false, host: host, state: state, dax: nil)
+      == .complete(24))
+  #expect(host.requests.last?.opcode == 16 && host.requests.last?.payload.count == 40 + Int(most))
+
+  // READ: the reply's header, then the pages it fills.
+  for (index, byte) in fuseInput(opcode: 15, unique: 3, payload: fixed).enumerated() {
+    host.bytes[128 + index] = byte
+  }
+  var read = [
+    Segment(address: 128, length: 40, writable: false),
+    Segment(address: 168, length: 40, writable: false),
+    Segment(address: 1024, length: 16, writable: true),
+  ]
+  left = most
+  while left != 0 {
+    read.append(Segment(address: 8192, length: min(left, 4096), writable: true))
+    left -= min(left, 4096)
+  }
+  host.answers = [.reply([UInt8](repeating: 0x5a, count: Int(most)))]
+  #expect(
+    VirtioFS.transfer(segments: read, highPriority: false, host: host, state: state, dax: nil)
+      == .complete(16 + most))
+  #expect(host.bytes[8192] == 0x5a)
 }
