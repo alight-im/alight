@@ -4,10 +4,10 @@ Boots the Tarwin boot chain of specification section 6 on QEMU for aarch64,
 x64 and rv64, from firmware start as far as the tree implements it, and
 records the exact stage each boot stops at.
 
-    ./run.sh                 # all three architectures, compared with boundaries.tsv
-    ./run.sh aarch64         # one architecture
-    ./run.sh --record        # rewrite boundaries.tsv from what the boots did
-    ./run.sh --keep x64      # keep the work directory (console captures, logs)
+    bash ./run.sh                 # all three architectures, compared with boundaries.tsv
+    bash ./run.sh aarch64         # one architecture
+    bash ./run.sh --record        # rewrite boundaries.tsv from what the boots did
+    bash ./run.sh --keep x64      # keep the work directory (console captures, logs)
 
 `TARWIN_E2E_SECONDS` bounds one boot (default 120),
 `TARWIN_E2E_UEFI_SECONDS` a boot of tarboot's UEFI application (default 600)
@@ -120,6 +120,26 @@ For each architecture `run.sh`:
 8. **Evaluates** (`tarwin-boot-e2e`): reads the console capture or the
    observed stage, places the boot on the stage ladder below and compares it
    with `boundaries.tsv`.
+
+The branching rules of section 6.5 are not stages on that ladder: fallback
+spends a slot's tries over restarts, confirmation changes later behavior,
+anti-rollback refuses an older set, recovery is selected by request or key,
+and tarboot stops when nothing bootable remains. `slot-scenarios.sh` runs
+tarboot's own machine scenarios for those rules end to end and checks the
+console plus the protected slot variable and anti-rollback counter after
+each boot:
+
+    bash ./slot-scenarios.sh soc aarch64 <work>     # raw payload chain
+    bash ./slot-scenarios.sh soc rv64 <work>        # raw payload chain after SBI
+    bash ./slot-scenarios.sh uefi aarch64 <work>    # Secure Boot UEFI chain
+
+The scenarios boot tarboot's boot-path test kernel, not the composed kernel:
+they validate slot selection, authentication refusal, rollback protection,
+recovery selection and kernel entry, while `boundaries.tsv` remains the
+record of how far the composed kernel continues the chain. The UEFI chain
+uses tarboot's aarch64 platform stand-in because that is the only one the
+tree implements; x64 and rv64 therefore have no section 6.5 UEFI scenario to
+run on QEMU yet, separate from their recorded admission boundaries.
 
 The guest decides nothing: every verdict is tarboot's (`firmwareBootMode`,
 `meetsFirmwareMinimum`, `locateTables`, `memoryMapSnapshot`,
