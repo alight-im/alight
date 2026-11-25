@@ -532,4 +532,14 @@ private func offset(_ answer: [UInt8]) -> UInt64 {
     #expect(device.program.machine.element.performed.isEmpty)
     #expect(device.host.answers.isEmpty)
   }
+
+  @Test func aDriverBlockedTrainHasItsOwnDownloadReasonOnTheWire() {
+    let driver = RequiredDriver(identifier: 77, api: .first)
+    // The reason is the link's fixed-width wire contract (PN-061); the
+    // driver's identity stays in the device's local refusal value.
+    #expect(
+      recoveryReason(TrainDownloadRefusal.driverBlocks(driver))
+        == RecoveryReason(class: 5, code: 11))
+    #expect(recoveryReason(TrainDownloadRefusal.driverBlocks(driver)).artifact == 0)
+  }
 }
