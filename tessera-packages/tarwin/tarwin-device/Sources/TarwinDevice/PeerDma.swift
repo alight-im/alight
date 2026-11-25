@@ -12,7 +12,7 @@ public enum DmaReservation: Equatable {
 /// kernel composition under the registry and domain locks. A value of this
 /// type is not user-minted authority: `validateConsent` in `createPeer` is the
 /// trusted authentication step.
-public struct PeerDmaConsent: Equatable {
+public struct PeerDmaConsent: Equatable, Sendable {
   public let id: UInt64
   public let source: GroupLease
   public let target: GroupLease
