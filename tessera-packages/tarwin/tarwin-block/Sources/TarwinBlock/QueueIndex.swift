@@ -59,6 +59,7 @@ extension BlockQueue {
       slots[index].laneActive = 0
       slots[index].laneLow = 0
       slots[index].laneBackground = 0
+      slots[index].laneLowMark = 0
       for level in 0..<BlockQueue.readyLevels { setReadyRoot(index, level, -1) }
       slots[index].scheduled = false
       slots[index].chain = vacantHead
@@ -270,7 +271,10 @@ extension BlockQueue {
       if slots[index].qos == .background { slots[lane].laneBackground -= 1 }
     } else {
       slots[lane].laneActive -= 1
-      if low(index) { slots[lane].laneLow -= 1 }
+      if low(index) {
+        slots[lane].laneLow -= 1
+        slots[lane].laneLowMark = lastId
+      }
     }
     let previous = slots[index].before
     let following = slots[index].after

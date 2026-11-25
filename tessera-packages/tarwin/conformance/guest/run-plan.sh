@@ -12,6 +12,8 @@
 # memory, not the virtualization extensions the adapter enables for other
 # suites.
 #
+# TARWIN_QEMU_RV64_CPU names the rv64 processor model, for a plan whose cases
+# use an optional extension; unset, the machine's default processor runs.
 # TARWIN_GUEST_ARCHS names the machines to run, for a plan whose cases exist
 # on some architectures only; without it every accepted architecture runs.
 # TARWIN_QEMU_HARDWARE is extra QEMU options for a plan whose cases need
@@ -54,7 +56,7 @@ for arch in $archs; do
     case $arch in
         aarch64) qemu=qemu-system-aarch64; machine="-accel tcg -machine virt,virtualization=on,gic-version=3 -cpu max" ;;
         x64) qemu=qemu-system-x86_64; machine="-accel $x64accel -machine q35 -cpu max" ;;
-        rv64) qemu=qemu-system-riscv64; machine="-accel tcg -machine virt" ;;
+        rv64) qemu=qemu-system-riscv64; machine="-accel tcg -machine virt${TARWIN_QEMU_RV64_CPU:+ -cpu $TARWIN_QEMU_RV64_CPU}" ;;
     esac
     command -v "$qemu" > /dev/null || { echo "$label: $qemu is not on PATH" >&2; exit 1; }
     serial="$work/$arch.serial.log"

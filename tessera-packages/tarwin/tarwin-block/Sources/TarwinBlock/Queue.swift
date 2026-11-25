@@ -99,6 +99,10 @@ public struct BlockSlot: ~Copyable {
   var laneActive: UInt32 = 0
   var laneLow: UInt32 = 0
   var laneBackground: UInt32 = 0
+  /// `lastId` when a Utility or Background request last left this queue's
+  /// device lanes: every operation accepted up to it has already had one
+  /// lower-class request in flight ahead of it here.
+  var laneLowMark: UInt64 = 0
   var ready0: Int32 = -1
   var ready1: Int32 = -1
   var ready2: Int32 = -1
@@ -326,7 +330,26 @@ public struct BlockQueue: ~Copyable {
     // request instead of letting saturation by higher classes consume every
     // lane forever. Depth one has no lane to reserve, so the deficit request
     // is ranked above ordinary foreground work below.
-    let reserveBackgroundLane = floorDeficit && depth > 1
+    //
+    // The floor never costs one foreground request a second lower-class
+    // wait (§20.2: at most one in-flight request per queue behind lower
+    // classes). A foreground request accepted before the last lower-class
+    // request left this queue has had its one; while such a request is next
+    // in its class, Background gets neither the reserved lane nor the
+    // depth-one turn, and takes it once those requests are issued.
+    var rescue = floorDeficit
+    if rescue {
+      let mark = slots[lane].laneLowMark
+      for level in 0..<BlockQueue.readyLevels {
+        let at = Int(first(readyRoot(lane, level), .turn))
+        if at >= 0, !slots[at].replay, priority(slots[at].qos) >= priority(.initiated),
+          slots[at].id <= mark, slots[at].blockers == 0, pastBarrier(at)
+        {
+          rescue = false
+        }
+      }
+    }
+    let reserveBackgroundLane = rescue && depth > 1
 
     var best = -1
     var rank = -1
@@ -357,7 +380,7 @@ public struct BlockQueue: ~Copyable {
       // foreground traffic. Time-multiplex that queue instead: a Background
       // request below its floor outranks ordinary foreground work, but still
       // sits behind deadline and replay ordering.
-      if floorDeficit && depth == 1 && qos == .background && !slots[at].replay { score = 9 }
+      if rescue && depth == 1 && qos == .background && !slots[at].replay { score = 9 }
       if score > rank || (score == rank && slots[at].id < slots[best].id) {
         best = at
         rank = score

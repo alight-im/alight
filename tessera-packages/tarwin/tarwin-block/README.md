@@ -63,6 +63,11 @@ bounded amount of foreground work. While no foreground work is scheduled
 Background is not throttled at all. While foreground work is scheduled,
 Background at or over its share waits, and Background under its share gets
 one lane on a hardware queue even when foreground work fills the queue depth.
+That lane (on a single-deep queue, that turn) is never taken from a
+foreground request that already had a lower-class request in flight ahead of
+it on the queue: Background takes it after the foreground requests accepted
+before the last Utility or Background request left the queue are issued, so a
+UserInteractive read waits for at most one lower-class request (ST-071).
 
 ## Block driver channel (26.11, A.4)
 

@@ -27,6 +27,7 @@ sh conformance/check-devices-guest.sh
 sh conformance/check-device-restart-guest.sh
 sh conformance/check-boot-guest.sh
 sh conformance/check-syscalls-guest.sh
+sh conformance/check-storage-suite-guest.sh
 ```
 
 `build.sh` writes `<image-directory>/<build>.<arch>.elf`. It needs `swiftc`
@@ -607,6 +608,27 @@ the unprivileged accessors are `tarwin-syscall/tests/UserTrapProbe`'s subject
 (decisions AC-040, AC-041, AC-044).
 
 ## Adding a case
+
+The Storage cases run the kernel's own storage path as it is linked into a
+kernel: the TRFS volume, sector encryption, the block client, the block
+scheduler and the A.4 ring pair. Behind the rings a block device with a
+volatile write cache and its driver are modelled in guest memory; the driver
+is given ring records and the DMA spans granted for the commands in flight,
+and refuses any other address.
+
+| Key | What the machine does |
+| --- | --- |
+| `storage.power-cut` | An encrypted TRFS volume takes a history of eight publications (format, create, write, overwrite, directory, rename, extend, create). Power is then cut at every device write of that history in turn, over a device without and with forced unit access and discard, once losing the whole write cache and once persisting an arbitrary part of it and half of the write in flight. Each time the kernel sees the device removed with no grant left and its plaintext page erased, and after a reboot the volume mounts as the last acknowledged publication or the one in flight, reads as exactly that publication and takes another. |
+| `storage.encryption` | The cipher reproduces the whole-block NIST CAVP XTS-AES-256 vectors in both directions, portable and on the CPU's AES instructions where the processor has them (the two write identical media). With the kernel's cipher the driver is handed ciphertext only, is granted neither key bytes, schedules nor the plaintext page, and the media show neither a private name nor private contents; the same volume in the clear shows both. The volume mounts after a reboot, not under another key, and a binding for another partition, key object or geometry is refused. With a hardware-held key the controller is programmed with the key's object reference and writes the same media; a controller that does not take the wrapped key is not used. |
+| `storage.qos` | Queued UserInteractive and UserInitiated requests are issued before earlier Utility and Background requests, without reordering overlapping commands. Over one to four hardware queues, depths 1 to 32 and random lower-class backlogs, a UserInteractive 4 KiB read waits for at most one in-flight lower-class request on its queue. Background work is unthrottled on an idle device, held over its share while foreground work is pending and issued when the device is idle; Utility is not throttled. Requests reach the driver carrying the class of the work they serve. |
+
+`check-storage-suite-guest.sh` gives the rv64 machine the scalar AES
+extensions (`TARWIN_QEMU_RV64_CPU`) when the installed QEMU models them; the
+guest reads them from the device tree's `riscv,isa`. On a QEMU without them
+(6.2 has none) the rv64 guest runs the same cases on the portable cipher, and
+its transcript notes `cpu-aes absent`.
+The device model is not hardware: media that survive a real power loss, a
+controller's keyslot and device latency are measured on hardware targets.
 
 Add a `GuestCase("<catalog key>") { context in ... }` to the list
 `guestCases()` returns, import the kernel module it exercises (add the module

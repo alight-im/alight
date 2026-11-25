@@ -98,6 +98,12 @@ tarwin-power/Sources/TarwinPower
 tarwin-gpu/Sources/TarwinGPU
 tarwin-device/Sources/TarwinIoCompletion
 tarwin-device/Sources/TarwinDevice
+tarwin-block/Sources/TarwinBlockWire
+tarwin-block/Sources/TarwinBlock
+trfs/Sources/TarwinFsWire
+trfs/Sources/TRFS
+trfs/Sources/TRFSBlock
+trfs/Sources/TRFSCpuAes
 drivers/tvgpu/Sources/TvGpuGuest
 tarwin-gpu/kmetal-driver/Sources/TarwinKMetal
 tarwin-gpu/kmetal-driver/Sources/TarwinKMetalTvGpu
@@ -301,9 +307,23 @@ drivers/virtio/Sources/VirtioBlockService" ;;
     # shellcheck disable=SC2086
     "$nicecmd" -n 10 "$clang" -target "$target" $asmflags \
         -c "$here/boot/debug-stop.S" -o "$dir/debug-stop.o"
+    # The Storage cases: the NIST XTS vectors TRFS's external-reference
+    # tests hold, and the AES-instruction routines of this architecture
+    # (the other two files assemble to nothing).
+    # shellcheck disable=SC2086
+    "$nicecmd" -n 10 "$clang" -target "$target" $asmflags \
+        -I "$root/trfs/external-reference/vectors" \
+        -c "$here/boot/storage-fixture.S" -o "$dir/storage-fixture.o"
+    for aes in X64 Aarch64 Rv64; do
+        # shellcheck disable=SC2086
+        "$nicecmd" -n 10 "$clang" -target "$target" $asmflags \
+            -c "$root/trfs/Sources/TRFSAesAsm/$aes.S" -o "$dir/trfs-aes-$aes.o"
+    done
     "$nicecmd" -n 10 "$lld" -T "$here/boot/$arch.ld" --gc-sections -z max-page-size=4096 \
         -o "$dir/guest.elf" "$dir/boot.o" "$dir/loader-fixture.o" "$dir/probe-fixture.o" \
-        "$dir/probe-enter.o" "$dir/debug-stop.o" "$dir/GuestMain.o" "$dir/GuestRuntime.o"
+        "$dir/probe-enter.o" "$dir/debug-stop.o" "$dir/storage-fixture.o" \
+        "$dir/trfs-aes-X64.o" "$dir/trfs-aes-Aarch64.o" "$dir/trfs-aes-Rv64.o" \
+        "$dir/GuestMain.o" "$dir/GuestRuntime.o"
     # Publish atomically: the adapter hashes the image before and after a run.
     cp "$dir/guest.elf" "$images/.$build.$arch.elf.tmp"
     mv "$images/.$build.$arch.elf.tmp" "$images/$build.$arch.elf"
