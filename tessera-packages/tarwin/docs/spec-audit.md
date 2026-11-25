@@ -1469,6 +1469,56 @@ their entries. Nothing here changes a section
 status: all are package, host-harness or probe evidence, while the
 linked-kernel and end-to-end composition gaps stand.
 
+Audited at main sequence 12358 (round 74). The round folds the Tarwin
+changes of 12230 to 12358 and re-reads section 15 (Synchronization),
+last re-read at 6174, clause by clause, caller by caller. Folded:
+12232 (memory system-call semantic fuzzing; sections 13 and 34),
+12243 (the synchronous IPC copy-on-write decision restored centrally,
+a repair of one row of the cut of 11967 round 71 recorded), 12254
+(the independent TRFS writer's rename modes; section 20), 12268 (the
+e2e harness booting x64 tarboot chains on the host processor;
+sections 6 and 34), 12274 (the conformance guest's DeviceHotPlug
+fallback compile fix; section 34), 12277 (BO-089, tarboot's complete
+x64 AMX feature closure beside BO-088's AVX-512 one; sections 5 and
+6), 12279 (the timer-slack cap of section 17.2 rule 1 applied in
+`Timer.set` and `Timer.setPeriodic`; sections 17 and 26), 12285
+(UP-055, tarwin-update's own freestanding compile gate over the three
+targets; sections 29 and 33), 12276 and 12295 (decision-record
+centralizations, no behaviour), 12301 (the observation probe entry
+adapted to the one boot-time dispatcher; sections 27 and 28), 12306
+(DV-125, DeviceKit's peer-to-peer DMA consent broker; section 19),
+12310 (the System calls guest composing `Log.write` and the six trace
+calls over `KernelDiagnosticsSpace`; sections 10, 28 and 34), 12317
+(the loader and random modules satisfying the kernel profile's
+contexts; sections 7, 8 and 25), 12318 (GPU fence donation held to
+the kernel profile; sections 8 and 22), 12327 (tarwin-panic's
+recovery memory safety strictened; sections 30 and 33), 12330 (the
+power service's wake-source calls; sections 10 and 26) and 12347
+(memory fuzzing extended across mappings; sections 13 and 34). No
+specification text changed in this interval: every file of the
+roadmap folder was compared with 12229 by hash and `Tarwin.md`,
+`TRFS.md`, `DeviceKit.md` and `Ember.md` are unchanged (`TIR.md` and
+`TVISA.md` do not exist in the folder at 12229 or at 12358; the
+folder is now the numbered series `01-principles.md` onward). The
+section-15 evidence is in section 15's entry; nothing there changes
+the section's status word: the mechanisms gain a native call-context
+conformance and the linked kernel's module list now compiles the
+sync modules, but no kernel composition's own paths enter a primitive
+of the section's table and the sleeping-lock backend still has one
+conformer. Central decisions were recounted by script: 2,260 distinct
+identifiers in 2,264 rows at 12358, against 2,244 in 2,248 at 12229.
+Not run this round: every test (the round's reading was interrupted
+twice by the machine dropping the workspace's Cairn file-system
+transport, and a `cairn sync` whose answer the connection closed
+mid-write left the workspace holding pre-sync bytes of 39 paths as
+phantom local edits, 9 of them deletions in `kios/` and `languages/`
+this agent never touches; every path was restored byte-identical from
+the base sequence with `cairn cat --at 12358` before this entry was
+written, and `cairn status` then reported no local changes), the
+kernel image, the conformance guest and every QEMU probe. No status
+word changed and no text of the specification was changed. Main stood
+at 12358 in this workspace when the round was written.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -8107,6 +8157,56 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`build-kernel.sh:111` onward) and no `CallMachine` holds one, so
     a thread blocked in `Thread.wait` on a priority-inheritance word
     in the linked kernel lends nothing.
+- At 12358 the section was re-read clause by clause, caller by caller
+  (last re-read at 6174). Read; no test was run this round.
+  - The kernel image's build script now lives at
+    `tessera-packages/tessera/build/tarwin-kernel/build-kernel.sh`
+    (the citations at and before 6174 name the path it had then,
+    `tessera/build/tarwin-kernel`); its module list compiles
+    `TarwinSync`, `TarwinSyncObjects` and the `TarwinSyncCalls`
+    providers (`:154` to `:156`). The composition itself, the
+    fourteen files of `Sources/TarwinKernel` searched whole, imports
+    neither
+    `TarwinSync` nor the sync call providers, references no primitive
+    of the section's table and dispatches no system call, so on a
+    target nothing enters a lock, an epoch, a wait queue or a wait on
+    an address through the linked kernel's own paths; every clause
+    below is package, host-harness or guest evidence as before.
+  - §15.2, the native call context: `KernelCallContext` now conforms
+    to `WaitCallContext`
+    (`tarwin-syscall/providers/Sources/TarwinCallKernel/CallContext.swift:337`),
+    its `withReadable` enforcing the machine's user range and holding
+    the pin through the body and its `liveOwner32` resolving the owner
+    bits to a live thread (`:354`). The hosted kernel's dispatch
+    reaches the split wait and object-wait calls
+    (`tessera-packages/tessera/build/tarwin-hosted/Sources/TarwindKernel/Calls.swift:646`,
+    `:647`), but its context still keys a wait by the virtual page
+    (`:215`, `frame: address / 4096`), which the file's own comment
+    calls a harness approximation of §15.2's physical-page keying
+    (`:220`), and its owner lookup still answers zero
+    (`owner(of:ifEqualTo:)`, `:246`), so no hosted wait donates.
+  - §15.1, row "Mutex": narrowed. kcore's `KernelMutex` now has
+    package callers outside the lock families:
+    `tarwin-mm/memory-kernel`'s memory space
+    (`KernelMemorySpace.swift:123`, `:189`) and pressure ledger
+    (`KernelMemoryPressure.swift:150`, `:182`). Two gaps stand. The
+    backend gap of 2443: the hosted machine's `KernelSleepLockBackend`
+    is still the only conformer outside tests, so where these locks
+    are exercised the blocking is the hosted harness's. And the
+    composition gap: no non-test source of the tree imports
+    `TarwinMemoryKernel` and the module is in no kernel image's module
+    list, so no kernel thread blocks on a sleeping lock of either
+    family in any composition. `KernelRwLock`, `KernelSeqLock`,
+    `KernelWaitQueue` and `KernelCompletion` of both families are
+    still named by no source outside the defining packages and their
+    tests (searched again at 12358).
+  - §15.1, the interrupt-masking variants, the debug lock-order
+    validation and the epoch rows: unchanged from 6174, each searched
+    again. `KernelSpinLock.lockInterrupts` (`KernelLocks.swift:74`)
+    has no caller outside its tests; `build-kernel.sh` passes no
+    `-D TARWIN_LOCK_ORDER` and `LockOrderDebug.install` is called by
+    test files only; kcore's `KernelEpochDomain` has no user; grace
+    periods are still driven only on demand.
 
 ### §16 Inter-process communication — Mechanism
 
