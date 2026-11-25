@@ -1303,6 +1303,27 @@ under QEMU, the kernel image, the hosted kernel and the conformance
 guest. No status word changed and no text of the specification was
 changed.
 Main stood at 11264 when this was written.
+Audited at main sequence 11421 (round 70). The round folds the Tarwin
+changes of 11265 to 11414 and re-read §26.2 and §26.4 against them. New
+evidence includes PD-118 and DV-120 (section 19), AH-075 to AH-077
+(sections 5, 10, 26 and 29), BO-086 (section 6), PW-109 to PW-111
+(section 26), MM-225 (section 13), NET-078 and `tcp-stream` (section 21),
+OB-087 and AA-067 (section 28), SE-063 (section 25), TS-148 (section 26),
+PN-061 (section 30), and QE-014 with the refreshed x64 boot boundaries
+(section 34); EX-190 leaves one Random.fill ABI provider (section 10).
+The entries written into this file by 11297 and 11313 were read against
+their current sources and stand. Two decision-record defects remain:
+central PW-110/PW-111 cite banks `0x10600`/`0x10610` while the
+implementation assigns `0x10900`/`0x10910`, and the four long-standing
+duplicate identifiers remain. §38 was recounted by script: 2,218 distinct
+central identifiers in 2,222 rows and 167 package-only decisions. Run
+with `nice -n 10 swift test -j 2 --filter
+'PowerServiceCallTests|PowerThermalCallTests'` from
+`tarwin-power/power-kernel`: 17 tests passed, including flat-cost samples
+beside 4,096 locks/zones. Not run: every probe and script under QEMU, the
+kernel image, the hosted kernel, the e2e suite, the new fuzz target and
+the conformance guest. No status word changed and no text of the
+specification was changed. Main stood at 11421 when this was written.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -2270,6 +2291,33 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `platform-tests.sh:18`). Its gap is as it says: no source outside
   the package's tests and probe calls the fill.
 
+- Folded at 11326 (AH-075, the change of 11275; read, tests not run),
+  §5.2's protected root on the hosted machine.
+  `TarwinArchHostedBoot`
+  (`tarwin-arch-hosted/kernel-ports/Sources/TarwinArchHostedBoot/RootOfTrustWindow.swift`)
+  makes the hosted TPM window tarwin-boot's `TPMFIFORegisters`, and
+  `HostedTPMFIFOTests` drive the real FIFO transport with a PCR-read
+  command and with tarwin-boot's malformed-command refusal. This
+  replaces part of the earlier "driven only by its tests" evidence for
+  the model: the generic transport now runs against it on the host.
+  Nothing boots through it, no boot path measures into the hosted TPM,
+  and the target-root gaps stand.
+
+- Folded at 11387 (AH-077, the change of 11383; read, tests not run),
+  §5.2's entropy row on the hosted machine. `hostedFillEntropyWords`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/HardwareEntropy.swift:101`)
+  is the same bounded all-or-zero fill shape as the aarch64 port: the draw
+  budget counts successful and failed attempts, `busy` may be retried,
+  a repeated word latches the SP 800-90B repetition-test failure, and a
+  starved or failed fill erases every word. `HostedMachineEntropy` (`:243`)
+  adapts the machine's entropy instruction, failing closed with no
+  instruction, a health-failed source or a draw made off a CPU; the tests
+  and `testEntropyFillCostDoesNotGrowWithHistory` are its evidence.
+  **Gap:** the grep of `tarwin/` finds no user outside the package's own
+  tests and benchmark, so no kernel composition draws a seed through it;
+  this is host-machine mechanism only. The target hardware admission and
+  composition gaps stand.
+
 ### §6 Boot — Partial
 
 - §6.2: UEFI path `tarboot/Sources/Tarboot/UEFIKernelBoot.swift`; SoC path
@@ -2949,6 +2997,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   its sources (`socPanicRecordRegion`, `reservePanicRecord` and the
   four host tests it names exist as cited) and stands. `soc/qemu/boot.sh`
   was not run here.
+
+- Folded at 11326 (BO-086, the change of 11298; read, the UEFI scripts
+  not run). §6.2's UEFI order is now observable at the last point where
+  tarboot still has firmware's console: `enterMeasuredKernelOnUEFI`
+  takes `kernelInstalled` and calls it after `prepareMeasuredKernelBoot`
+  has authenticated, measured and installed the relocated kernel, before
+  the handoff allocations and `ExitBootServices`
+  (`tarboot/Sources/Tarboot/UEFIKernelBoot.swift:414` to `:434`). The
+  aarch64, x64 and rv64 applications write the fixed line "tarboot:
+  kernel measured and installed"; `uefi/qemu/run.sh` inspects the machine
+  only after that line, and `uefi/qemu/tarwin.sh` requires it of both
+  randomized boots. This is evidence plumbing, not a new boot step: the
+  line does not claim that firmware exit or kernel entry succeeded, and
+  the harness still requires the kernel's own stage word. No gap of §6
+  is closed.
 
 ### §7 Images and the loader — Mechanism
 
@@ -5255,6 +5318,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   evidence is useful but does not satisfy the row.
 - Status stays **Mechanism**.
 
+- Folded at 11326 (AH-075, the change of 11275; read, tests not run),
+  §10.3 on the hosted machine. `TarwinArchHostedSyscall`
+  (`tarwin-arch-hosted/kernel-ports/Sources/TarwinArchHostedSyscall/UserCopy.swift`)
+  is the leaf conformance of the hosted machine's `HostedUserCopy` to
+  `UserCopyPrimitive`; `HostedUserCopyTests` run `copyWordsFromUser`,
+  `UserCopyProvider` and the byte-granular bulk copies through a hosted
+  address space rather than a scripted primitive. This narrows the
+  hosted half of the copy-boundary evidence only. It does not compose a
+  kernel: no non-test machine yet registers the system-call providers,
+  and the §10 composition gaps above stand.
+
 ### §11 Processes, jobs and threads — Mechanism
 
 - Correction at 2430 to the first pass: `tarwin-task` is not kernel code.
@@ -7078,6 +7152,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     explained, the statement that one lock serializes every Memory
     call is shown by a test that does not pass reliably.
     `MemorySpaceBenchmarkTests` and `check-embedded.sh` were not run.
+
+- Folded at 11326 (MM-225, the change of 11310; read, tests not run),
+  §13.6 ("zstd ... when the background compactor recompresses
+  long-unused pages") with §14.5's pressure thread.
+  `KernelMemoryPressure.kickAgingEpoch`
+  (`tarwin-mm/memory-kernel/Sources/TarwinMemoryKernel/KernelMemoryPressure.swift:351`)
+  is a second wake reason beside `kick`: each notice increments a count,
+  a step consumes one, takes the memory lock once, runs
+  `MemoryComposition.ageMemoryColdness` and then at most one bounded
+  `backgroundCompactionStep(coldThreshold:)`, forwards the resulting
+  compressed-footprint changes, and reports `maintenancePending` while
+  notices remain (`:617` to `:647`). `PressureTests` proves that an
+  ordinary pressure step does not age memory and that two notices are
+  not coalesced away. **Gaps:** the composition's aging timer does not
+  exist — nothing outside the test calls `kickAgingEpoch` — and the
+  older composition gaps stand: no linked image creates the pressure
+  thread, nothing outside the tests conforms to `MemoryPressureHost`
+  (event delivery, termination, footprint publication and the rule 5
+  panic), and no target runs compression or swap. Status unchanged.
 
 ### §14 Kernel memory allocation — Partial
 
@@ -10854,6 +10947,46 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   family interfaces are decisions where DeviceKit.md is silent, so
   nothing in the specification was changed.
 
+- Folded at 11326 (PD-118, the change of 11271; read, tests not run),
+  §19.2's last paragraph ("Clocks, resets, regulators and pin control
+  ... through DeviceKit's platform services"). The device-tree half of
+  the platform inventory now carries those references:
+  `PlatformDependency` (`drivers/platform/Sources/PlatformDevices/Node.swift:58`)
+  names clock, reset, power-domain, interconnect, GPIO, regulator and
+  pin-control dependencies by controller firmware path and the unchanged
+  cells; parsing (`DeviceTree.swift:434` to `:533`) sizes each entry by
+  the controller's `#...-cells`, stops at an unknown or ambiguous
+  phandle rather than trusting later bytes, keeps supplies and pin states,
+  and bounds the list. `powerControlName` gives clocks, resets and
+  regulators one exact hexadecimal spelling for `PowerControl`
+  (`Node.swift:102`); power domains, interconnects, GPIO lines and pin
+  states remain evidence because that family has no operation for them.
+  Tests cover the full inventory and the duplicate/unresolved-handle
+  truncation (`EnumerationTests.swift:220` to `:328`). **Gaps:** ACPI
+  dependencies are still empty by design (firmware-managed power
+  resources are evaluated rather than named by controller and cells);
+  no DeviceKit manager exists to publish or consume the inventory, no
+  platform-service driver resolves a dependency, and no driver host
+  passes one to a driver. This is enumeration evidence only; the slot
+  and platform-service gaps of §19 stand.
+
+- Folded at 11387 (DV-120, the change of 11336; read, tests not run),
+  §19.2's `DeviceSlot` surface with DeviceKit.md 9.2. The native user-space
+  proxy `NativeDeviceSlot`
+  (`devicekit/tarwin/Sources/NativeDriverKit/NativeDeviceAccess.swift:42`)
+  now performs the two-phase MMIO and interrupt inventories exactly: count
+  first, exact capacity second, all published handles adopted atomically,
+  and every handle of a malformed successful answer closed before the error
+  is thrown. `allocateVectors` has the same all-or-none shape; mapping,
+  interrupt completion, configuration access, power, reset and firmware
+  calls carry the generated call arguments while leaving rights, epochs,
+  aperture bounds, write filtering and service policy in the kernel.
+  **Gaps:** this is client glue, not kernel implementation. No driver or
+  device manager outside `NativeDriverKitTests` names `NativeDeviceSlot`,
+  `NativeMmioRange` or `NativeInterrupt` (the manager imports the package
+  but does not use these types), and the kernel-side slot creation,
+  platform-service and driver-host gaps of §19 stand.
+
 ### §20 Storage — Partial
 
 - §20.1: operations `tarwin-block/Sources/TarwinBlockWire/Records.swift:7`.
@@ -12057,6 +12190,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `TcpConnection.swift` names no sink object. No protocol behavior of
   §21 changes; the connection's remaining growing storage is as
   NET-076 records. The status stays Partial.
+
+- Folded at 11387 (NET-078, the change of 11345, and the `tcp-stream`
+  fuzz target of 11376; read, tests not run), §21.2's packet path and §34.1's
+  networking suite. `NetRxLanes`
+  (`tarwin-net/Sources/TarwinNet/NetRxLanes.swift`) places one
+  `InterfaceRxQueue` per hardware receive queue in owner-supplied contiguous
+  storage and uses a `WordMap` sized to the total receive slots for the
+  bridge-wide live-pin exclusion; posting, completion, delivery and recovery
+  use dense queue numbers, and the file is in `check-kernel-profile.sh`'s
+  allocation-free compile. `tcp-stream`
+  (`conformance/fuzz/Sources/NetFuzz/TcpStreamFuzz.swift`) is an independent
+  oracle over hostile reordered, overlapping and conflicting TCP segments,
+  FINs, window edges, refusing reads, peeks, acknowledgements and SACK
+  blocks, with a named failure vocabulary. **Gaps:** the lanes are still a
+  mechanism in `tarwin-net`, not a driver or kernel composition; no NIC
+  driver or network stack running in the linked kernel uses them. The fuzz
+  target is registered but was not run in this round, so it is harness
+  evidence rather than a recorded result. §21's composition and device
+  gaps stand.
 
 ### §22 GPU and accelerator support — Partial
 
@@ -14306,6 +14458,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     here is 6.2, and the x64 admission needs a host processor), the
     hosted kernel's suites.
 
+- Folded at 11421 (SE-063, the change of 11393; read, tests not run),
+  §25.2/§25.2.1's aarch64 protected-data mechanism. `Aarch64PermissionOverlay`
+  (`tarwin-security/ports/Sources/TarwinSecurityPorts/Aarch64.swift:71`) is
+  the FEAT_S1POE gate: assembly reads and writes `POR_EL2`, a gate uses a
+  nonzero overlay index, `leafWithOverlayIndex` marks the leaf read-write
+  and never executable, `install` sets TCR2_EL2.POE on the calling CPU,
+  reads it back and closes the index, and open/close change only that
+  index's four-bit field. **Gaps, stated by SE-063 and confirmed by grep:**
+  the aarch64 feature decoder does not yet report S1POE and no kernel image
+  installs the overlay or marks protected-data leaves with it; the evidence
+  is host tests and the Embedded Swift compile, not a target. Status
+  unchanged.
+
 ### §26 Power and thermal management — Mechanism
 
 - §26.1: `tarwin-power/Sources/TarwinPower/SystemSleep.swift:3`; the state
@@ -14972,6 +15137,64 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   finding of 9032 (who matches) therefore moves one step: the mechanism
   reaches the network worker, not yet a sleep. The status stays
   Mechanism.
+
+- Folded at 11326 (PW-109 to PW-111, the change of 11297; read; test
+  result in the header), §26.2 and §26.4 with §9.4. The operations the
+  power service makes with its `Power` resource now have train-private
+  numbers and a native provider:
+  `PowerServiceCalls` and `KernelPowerServiceContext`
+  (`tarwin-power/power-kernel/Sources/TarwinPowerKernel/PowerServiceCalls.swift`).
+  `Power.wakeLocks` writes a bounded page of PW-109's oldest-first holder
+  view (112-byte version-1 records, at most 16, built in kernel scratch
+  and copied out after the power lock is released) and
+  `Power.revokeWakeLock` revokes the lock a record names. Bank
+  `0x10910` carries `Power.registerThermalZone`, `recordThermalSample`,
+  `removeThermalZone` and `thermalState` over `KernelThermalSpace`
+  (`KernelThermalSpace.swift`): zones are owned by the registering
+  process, samples are stamped by the kernel's Boot clock, a dead
+  owner's zones are dropped, and the service reads the same evaluation
+  the governors were given rather than a fresh walk. The resource handle
+  is checked as the registered `Power` resource with `Inspect`.
+  **Gaps:** no kernel composition constructs the thermal space or
+  registers this provider, no `PowerCallMachine` outside tests backs
+  the context, no user-space power service calls it, no driver of the
+  `Thermal` family reports zones through it, and the conformance
+  registry only names the new numbers (`conformance/Sources/Acceptance/SyscallCalls.swift:209`
+  to `:214`). Sleep, shutdown, frequency ceilings, polling CPUs, wake
+  sources and energy accounts remain unnumbered. Status unchanged.
+  **Decision-record finding:** the central rows PW-110 and PW-111 say
+  the banks are `0x10600` and `0x10610`, but `extensions.txt:93` and
+  `:98`, the generated call numbers and the implementation use
+  `0x10900` and `0x10910` (`0x10600` is the Launch bank). The rows are
+  their writer's to correct; the implemented numbers are the latter.
+
+- Folded at 11326 (AH-076, the change of 11275; read, tests not run),
+  §26.1's bounded suspend transition with §29.3's handoff scan. The
+  hosted machine now keeps online CPUs in eight seq-cst bitmap words
+  (`HostedOnlineCPUSet`,
+  `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/Machine.swift:262`);
+  `enter` inserts the bit before publishing the per-CPU online flag and
+  checking the self-refresh and kernel-handoff flags (`:558` to `:581`),
+  `leave` clears the per-CPU online state and flag and then removes the
+  bit (`:615` to `:634`), and the suspend, memory-self-refresh and
+  soft-reboot paths scan only the
+  bitmap before confirming each selected CPU under its monitor
+  (`Suspend.swift:194`, `:359`; `SoftReboot.swift:137`). The publication
+  protocol is the same as the scan it replaces, while an offline CPU no
+  longer costs a cache miss. **Limit of evidence:** eight words are the
+  hosted machine's own `maximumCPUCount` of 512 (`Machine.swift:339`),
+  so the flat-cost evidence does not reach §32's kernel limit of 4,096
+  CPUs; and this remains the hosted model, not a target suspend or soft
+  reboot. No status changes.
+
+- Folded at 11421 (TS-148, the change of 11404; read, tests not run),
+  §26.4 rule 1. `Default` work now shares the `UserInitiated` CPU-time cap
+  when the power composer supplies one, the least restrictive reading that
+  does not invert §12.1's class order. The scheduler-side throttle remains
+  mechanism in `tarwin-sched`; no power composer, thermal poll or linked
+  kernel supplies the cap. This does not answer the specification's silence:
+  open question 18 records the choice. The wake-lock, thermal-call and
+  composition gaps of this section stand.
 
 ### §27 Probes — Partial
 
@@ -16108,6 +16331,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   network transport or release-image exclusion evidence. The status
   stays Partial.
 
+- Folded at 11387 (OB-087 of 11337 and AA-067 of 11377; read, probes
+  not run), §28.2 and §28.5. The linked kernel image now emits wake-up
+  trace records where its run queue accepts a wake
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Scheduler.swift:260`
+  to `:308`): a same-processor wake names the running thread, while a
+  cross-processor wake whose origin is not recorded and a timer expiry
+  name no waker; `Observation.swift` enables the class in the observation
+  probe and stores the wake count in the record tails. On aarch64,
+  `ArmDebugProcessorSetFeatures.sessionFeatures`
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/KernelDebug.swift:98`)
+  intersects breakpoint count, watchpoint count and the backward-compatible
+  debug baseline across CPUs, failing closed for an empty machine or a CPU
+  below the architecture baseline; the probe now uses that machine-wide
+  value. **Gaps:** neither probe was run here, the wake counter is
+  harness evidence rather than a debugger/client surface, and
+  `sessionFeatures` has no user outside the architecture package's tests
+  and probe, so no composed machine-wide debug session yet exists. The
+  rest of §28's external trace, debugger and panic-wire gaps stand.
+
 ### §29 Updates and soft reboot — Mechanism
 
 - Package `tarwin-update` (decisions UP-001 to UP-027), host tests
@@ -17021,6 +17263,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   DeviceKit inventory is not connected to a running update service,
   and the publication/server gaps recorded above are unchanged. The
   status stays Mechanism.
+
+- Folded at 11387 (PN-061, the change of 11368; read, tests not run),
+  §30.3 and §30.5 with §29.1. A recovery train download refused because a
+  built-in device's required driver falls outside the train's Driver API
+  window (`TrainDownloadRefusal.driverBlocks`) is now reported on the
+  recovery link as download reason 11, distinct from staging or transport
+  damage and naming no artifact; the install-time refusal remains class 4
+  code 5. This preserves the wire's total refusal mapping after UP-053.
+  The recovery boot set, media driver inventory and real-device gaps stand.
 
 ### §30 Panics, watchdogs and recovery — Partial
 
@@ -19309,6 +19560,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     objects) were read against their sources in this round and stand.
     No row of §34.1 or §34.2 changes status.
 
+- Folded at 11387 (QE-014 and the e2e change of 11354; read, the suite
+  not run), §34.1's boot-chain evidence. `conformance/e2e/run.sh` now
+  builds and boots from an executable-bit-preserving local copy of the
+  tree (`snapshot-tree.sh`) rather than depending on workspace metadata.
+  The recorded x64 rows are current evidence rather than the stale
+  `no-kernel-entry-path` rows quoted above: x64 composes a partial kernel
+  and reaches `kernel-entry` in the staged kernel and probe variants,
+  stopping before `kernel-bootstrap` at the virtual stage, while both
+  tarboot UEFI rows reach `boot-services` and stop before firmware
+  admission because no emulated x64 CPU has CET shadow stacks. On an x64
+  host offering KVM, QE-014 makes the staged boots default to the host
+  processor, with `BOOT_X64_CPU` as the override. **Gaps:** the suite was
+  not run in this round; aarch64 and rv64 still stop at their recorded
+  partial-composition boundaries, and x64 secure hardware admission has
+  never been observed. These are recorded boundaries, not passing
+  conformance.
+
 ### §35 Diagnostics — Partial
 
 - Every code is catalogued with its response
@@ -19699,6 +19967,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   AH-073 (10471, a push that landed "merged", authored on 10305)
   and NET-075 (10516).
   The identifiers counted are those that begin a row.
+
+- **Recounted by script at 11421.** `docs/decisions.md` has 2,218
+  distinct identifiers in 2,222 rows. The same four identifiers are on
+  two rows each (AR-045, EX-106, SY-001 and SY-005). Counted by the same
+  script, 167 decisions remain only in package files: 54 of
+  `tarwin-trace`, 66 of `tarwin-syscall`, all 20 of `tarwin-sync`, 19 of
+  the 20 of `tarwin-object`, 5 of the 44 of `tarwin-probe` (PR-046 to
+  PR-050) and all 3 of `tarwin-task`; the panic, power and update rows
+  repeat centrally. **Accuracy finding:** central PW-110 and PW-111 cite
+  banks `0x10600` and `0x10610`, but the implementation and
+  `extensions.txt` assign `0x10900` and `0x10910` (section 26's entry of
+  this round). Appendix B is therefore numerically wrong there until the
+  rows' owner corrects it.
 
 ## Boundary protocols and what conforms to them
 
