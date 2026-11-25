@@ -523,3 +523,56 @@ real providers, handle tables and completion ports on host threads, and a
 benchmark holds acquire + close, admission and schedule + wake level from
 16 to 4,096 standing locks and alarms) and `SWIFTC=swiftc sh
 check-embedded.sh` for the non-allocating three-ISA build.
+
+The power service reaches the same space through its `Power` resource
+(§9.4): bank `0x10900` of the private call index (PW-110). Register
+
+    PowerServiceCalls(
+      context: KernelPowerServiceContext(
+        calls: calls, space: power, thermal: thermal, resources: resources))
+
+for `TarwinCall.powerWakeLocks`, `TarwinCall.powerRevokeWakeLock` and the
+four thermal calls below.
+`Power.wakeLocks(power, version, cursor, address, bytes)` writes the locks
+holding power, oldest first, as 112-byte version-1 records (identifier,
+process, kind, scope, device, deadline, reason), at most 16 a call, and
+answers the count and the cursor of the next page (zero at the end; a
+cursor whose lock stopped holding power is `BadState` and the reader
+starts again, PW-109). `Power.revokeWakeLock(power, lock)` revokes the lock
+a record names. Only a handle to the registered `Power` resource carrying
+`Inspect` is accepted. `swift test --filter PowerServiceCallTests` runs
+both through the real handle tables and resource directory, and its
+benchmark holds a page read from the middle of the list and a revocation
+level from 32 to 4,096 locks holding power.
+
+The thermal calls (§26.4, bank `0x10910`, PW-111) are over
+`KernelThermalSpace`, the kernel's owner of the `ThermalZones` table and of
+the thermal state in force. The kernel makes one at boot from pinned
+storage and the machine's `MachineForm`, registers firmware's zones through
+`withZones`, and calls `evaluate(now:)` from its thermal poll: the answer
+goes to the cluster governors and stays in the space as the state in force.
+`processExited(_:)` removes the zones of a process that exited.
+
+- `Power.registerThermalZone(power, role, fair, serious, critical,
+  staleAfter)`: a sensor driver's zone, owned by the calling process. Role
+  0 is a platform zone, 1 a skin zone; the thresholds are millidegrees
+  Celsius, strictly rising; the window is how long a sample counts, in
+  nanoseconds. Answers the zone.
+- `Power.recordThermalSample(power, zone, millidegrees)`: one sample,
+  taken as read at the kernel's Boot clock.
+- `Power.removeThermalZone(power, zone)`.
+- `Power.thermalState(power)`: the state in force (`ThermalStateWord`: the
+  state, whether every applicable zone had a fresh sample, how many had
+  none, how many apply) and the Boot time of the evaluation that set it.
+  The service publishes it in the power page. It is a stored answer: a
+  sample changes it at the kernel's next poll.
+
+`swift test --filter PowerThermalCallTests` runs them through the real
+handle tables and resource directory; its benchmark holds a sample, a
+state read and a registration with its removal level from 16 to 4,096
+zones. Nothing composes the space into a kernel yet, and no `Thermal`
+driver exists to feed the service.
+
+The other operations the service has no call for yet (sleep and shutdown,
+the frequency ceiling, polling CPUs, wake sources, energy accounts) are the
+rest of spec-audit open question 9.

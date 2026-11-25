@@ -199,7 +199,13 @@ public enum TarwinCall {
     public static let workIntervalCreate: UInt64 = 67586
     public static let workIntervalJoin: UInt64 = 67587
     public static let workIntervalLeave: UInt64 = 67588
+    public static let powerRevokeWakeLock: UInt64 = 67840
+    public static let powerWakeLocks: UInt64 = 67841
+    public static let powerRecordThermalSample: UInt64 = 67856
+    public static let powerRegisterThermalZone: UInt64 = 67857
+    public static let powerRemoveThermalZone: UInt64 = 67858
+    public static let powerThermalState: UInt64 = 67859
     public static func isAssigned(_ number: UInt64) -> Bool {
-        (number >= 1 && number <= 135) || (number >= 65536 && number <= 65559) || (number >= 65792 && number <= 65806) || (number >= 66048 && number <= 66049) || (number >= 66304 && number <= 66308) || (number >= 66560 && number <= 66562) || (number >= 66816 && number <= 66821) || (number >= 67072 && number <= 67073) || (number >= 67328 && number <= 67329) || (number >= 67584 && number <= 67588)
+        (number >= 1 && number <= 135) || (number >= 65536 && number <= 65559) || (number >= 65792 && number <= 65806) || (number >= 66048 && number <= 66049) || (number >= 66304 && number <= 66308) || (number >= 66560 && number <= 66562) || (number >= 66816 && number <= 66821) || (number >= 67072 && number <= 67073) || (number >= 67328 && number <= 67329) || (number >= 67584 && number <= 67588) || (number >= 67840 && number <= 67841) || (number >= 67856 && number <= 67859)
     }
 }

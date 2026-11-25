@@ -438,6 +438,31 @@ public struct WakeLocks: ~Copyable {
     }
   }
 
+  /// One page of that view: at most `limit` holders after the lock `cursor`
+  /// names, or from the oldest assertion when `cursor` is zero, oldest
+  /// first. The answer is the cursor of the next page (zero when the list
+  /// ended with this one), or nil when `cursor` names a lock that no longer
+  /// holds power, so its place in the list is gone and the reader starts
+  /// again. A page follows the links of what it yields and of nothing else:
+  /// its cost is its own length whatever the table holds (PW-109).
+  public func holders(after cursor: UInt64, limit: Int, _ yield: (WakeHolder) -> Void) -> UInt64? {
+    var slot = powerHead
+    if cursor != 0 {
+      guard let at = liveSlot(cursor), slots[at].state == .active else { return nil }
+      slot = slots[at].powerNext
+    }
+    var last = cursor
+    var yielded = 0
+    while slot >= 0, yielded < limit {
+      guard let holder = slots[slot].holder else { break }
+      yield(holder)
+      last = holder.id
+      yielded += 1
+      slot = slots[slot].powerNext
+    }
+    return slot >= 0 ? last : 0
+  }
+
   public func holder(id: UInt64) -> WakeHolder? {
     guard let slot = liveSlot(id) else { return nil }
     return slots[slot].holder
