@@ -90,6 +90,12 @@ public final class Tarwind: @unchecked Sendable {
     return kernel
   }
   public func shutdown() { state.shutdown() }
+  /// Inject a host memory-pressure transition. On macOS the kernel's
+  /// HostMemoryPressure observer calls this same seam; Linux hosts use it
+  /// directly because Linux has no portable pressure source (HK-002).
+  public func injectHostMemoryPressure(_ level: HostPressureLevel) {
+    state.noteHostPressure(level)
+  }
   /// Creates a handle namespace without an OS task; quota exhaustion returns a non-live identity.
   public func createKernelProcess(name: String) -> TarwindProcessID { state.createProcess(name: name) }
   public func containsProcess(_ process: TarwindProcessID) -> Bool {

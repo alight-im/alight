@@ -15,6 +15,7 @@ import TRFSHosted
 import TarwinNet
 import TarwinNetHosted
 import TarwinMM
+import TarwinMMHosted
 
 final class KernelState: @unchecked Sendable {
   let lock = NSLock()
@@ -42,6 +43,18 @@ final class KernelState: @unchecked Sendable {
   /// suspend, so one fire clock serves both honestly.
   let timerTable: UnsafeMutablePointer<TarwinIPCObservers.TimerTable>
   var timerClocks: [UInt64: UInt64] = [:]
+  /// Host memory pressure waiting to be serialized by the kernel worker, the
+  /// latest level the worker applied, and the observer keeping the host's
+  /// pressure source alive (HK-002).
+  var pendingHostPressureLevel: HostPressureLevel?
+  var hostPressureLevel: HostPressureLevel = .normal
+  private var memoryPressureObserver: HostMemoryPressure?
+  /// Bounded jetsam evidence, read through the kernel lock.
+  let jetsamLedger: UnsafeMutablePointer<JetsamEventLedger>
+  /// Test and lifecycle-service observation seams for pressure delivery and
+  /// victim termination. Both run under the kernel lock.
+  var pressureNoticeSink: ((UInt64, HostPressureLevel) -> Void)?
+  var pressureTerminationHandler: ((HostedJetsamEvent, TarwindProcessID) -> Void)?
   /// Async object-signal waiters, one small FIFO per observed object, vended
   /// lazily by the lane registry (TarwinIPCObservers). Rearm events are
   /// deferred here because re-evaluation takes port locks and must not run
@@ -106,6 +119,8 @@ final class KernelState: @unchecked Sendable {
       identity: 1, domain: .monotonic, wakesSystem: false)!)
     timerTable = arena.store(TarwinIPCObservers.TimerTable(
       storage: arena.initialized(TarwinIPCObservers.TimerSlot(), count: 64)))
+    jetsamLedger = arena.store(JetsamEventLedger(
+      entries: arena.initialized(JetsamEvent(), count: 64)))
     signalRegistry = arena.store(TarwinIPCObservers.SignalRegistry(
       entries: arena.initialized(TarwinIPCObservers.ObserverSlot(), count: 64 * 8),
       index: arena.initialized(TarwinIPCObservers.SignalRegistry.Entry(), count: 64),
@@ -159,6 +174,9 @@ final class KernelState: @unchecked Sendable {
 
   func start() throws {
     host.bootStage("scheduler")
+    memoryPressureObserver = HostMemoryPressure { [weak self] level in
+      self?.noteHostPressure(level)
+    }
     networkWorker.signalSink = { [weak self] koid, bits in
       guard let self, let header = headers.first(where: { $0.pointee.koid == koid }) else { return }
       _ = header.pointee.updateSignals(clear: 7, set: bits & 7)
@@ -188,6 +206,8 @@ final class KernelState: @unchecked Sendable {
               networkReady(event)
             }
           }
+          serviceMemoryPressure()
+          guard !stopped else { return }
           serviceHostedProcessExits()
           serviceNetwork()
           serviceTimers()
@@ -526,6 +546,7 @@ final class KernelState: @unchecked Sendable {
   func shutdown() {
     let (thread, tasks): (HostThread?, [SpawnedTask]) = lock.withLock {
       stopped = true
+      memoryPressureObserver = nil
       var found: [ObjectIdentifier: SpawnedTask] = [:]
       for watch in hostedProcessWatches.values {
         found[ObjectIdentifier(watch.task)] = watch.task

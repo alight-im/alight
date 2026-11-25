@@ -6976,20 +6976,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     sink (`:56`), and hands the set to `HostedJetsam.handle`
     (`tarwin-mm/hosted/TarwinMMHosted/Sources/TarwinMMHosted/Pressure.swift:102`),
     which picks the victim with `selectVictim` and never picks band 6.
-    Two gaps remain; the interface mismatch recorded here at 4824 is
-    closed by MM-226. The library's `HostedPressureAddressSpace` now
-    carries `additionalFootprint` and its `footprint` is the space's
-    bytes plus that charged kernel memory
+    The interface mismatch recorded here at 4824 is closed by MM-226.
+    The library's `HostedPressureAddressSpace` carries
+    `additionalFootprint` and its `footprint` is the space's bytes plus
+    that charged kernel memory
     (`tarwin-mm/hosted/TarwinMMHosted/Sources/TarwinMMHosted/Pressure.swift:34`–`:66`),
     so the constructor at `Pressure.swift:47` and the read at `:66`
     agree. `jetsamVictimOrderCountsKernelMemoryChargedToTheProcess`
-    proves the victim order and event use the sum. (1) Nothing calls
-    `noteHostPressure` (`:10`) or `serviceMemoryPressure` outside
-    `Tests/TarwindKernelTests/MemoryPressureTests.swift:57`, so no host
-    pressure event reaches rule 2 ("to processes through LibTessera,
-    starting with the lowest bands") or rule 3. (2) Rule 5's "the
-    system panics with a diagnostic" is `memoryPressureMisconfigured`
-    (`:94`) there, behind the same uncalled service. Rule 4 does run: after a system call
+    proves the victim order and event use the sum. Host pressure now
+    reaches rule 2 ("to processes through LibTessera, starting with the
+    lowest bands") and rule 3: `Tarwind.injectHostMemoryPressure`
+    enters `noteHostPressure` (`API.swift`), the macOS
+    `HostMemoryPressure` observer retained by `KernelState.start`
+    enters the same seam, and the kernel worker calls
+    `serviceMemoryPressure` under the kernel lock on every event-loop
+    pass (`Kernel.swift`). Rule 5's "the system panics with a
+    diagnostic" is `memoryPressureMisconfigured` (`:94`) behind that
+    service. **Gap:** `TarwindKernel` does not compile because other
+    hosted kernel conformances have fallen behind their protocols
+    (recorded in this audit), so the pressure tests, including
+    `testInjectedWarningIsServicedByKernelWorker`, are source that has
+    not yet run. Rule 4 does run: after a system call
     `synchronizeFootprint` (`ProcessLifecycle.swift:237`) resizes the
     job tree's footprint and on refusal calls
     `HostedJetsam.enforceLimit` (`:258`) with the job's limit and band.

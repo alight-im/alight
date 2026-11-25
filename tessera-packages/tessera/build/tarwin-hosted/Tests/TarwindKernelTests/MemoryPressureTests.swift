@@ -88,6 +88,23 @@ final class MemoryPressureTests: XCTestCase {
     return result
   }
 
+  func testInjectedWarningIsServicedByKernelWorker() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    makeRootCached(kernel)
+    let process = kernel.createKernelProcess(name: "pressure-worker")
+    _ = try attachHosted(kernel, process)
+
+    kernel.injectHostMemoryPressure(.warning)
+    let deadline = Date().addingTimeInterval(1)
+    var notice: HostPressureLevel?
+    while notice != .warning && Date() < deadline {
+      Thread.sleep(forTimeInterval: 0.005)
+      notice = kernel.state.lock.withLock { kernel.state.processes[process]?.lastPressureNotice }
+    }
+    XCTAssertEqual(notice, .warning)
+  }
+
   func testCriticalVictimFootprintIncludesMemoryObjectsAfterVolatileReclaim() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
