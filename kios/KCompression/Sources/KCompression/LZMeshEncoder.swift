@@ -73,8 +73,9 @@ struct LZMeshEncoder {
         self.capacity = capacity
         self.level = level
         hashBits = min(level >= 9 ? 21 : 18, Int.bitWidth - (count + 1).leadingZeroBitCount + 4)
-        table = [Int32](repeating: 0, count: 1 << hashBits)
-        table3 = [Int32](repeating: 0, count: 4_096)
+        // Level 0 codes literals only and never looks a position up.
+        table = [Int32](repeating: 0, count: level == 0 ? 0 : 1 << hashBits)
+        table3 = [Int32](repeating: 0, count: level == 0 ? 0 : 4_096)
         streams.literals.append(source[0])
     }
 
