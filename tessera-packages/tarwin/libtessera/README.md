@@ -233,6 +233,17 @@ a waiting caller, deadlines and a closed peer are the kernel's.
 `BlockingCallTests` keeps a scripted channel only for what a test cannot bring
 about on the kernel at will: a reply left queued for a second call with more
 room, and a reply that is not the response to its request.
+`RandomKernelTests` runs the Random row on the kernel's generator (LT-046):
+a `ThreadRandom` over the generation page is seeded through the dispatcher
+by `RandomCalls` from a `KernelRandom` (`tarwin-security/random`). What a
+thread draws is the stream of the seed the kernel gave it and nothing else,
+each thread gets its own seed and asks once, a restored machine gives
+nothing until the kernel has a fresh entropy sample and then seeds anew, two
+copies of one snapshot that drew the same bytes share none afterwards, a
+seed of another generation than the page shows is dropped, the kernel seeds
+no more threads than one sample covers, and a seed the kernel cannot write
+to the process seeds nothing. The test hands the kernel its boot seed and
+samples, reports the machine's generation and writes the page.
 `SharedPageTests` reads the host's own counter through `ArchitecturalCounter`
 under a time page the kernel's writer calibrated, and draws from per-thread
 generators against a generation page a second thread replaces.
@@ -330,5 +341,5 @@ and with 64, a probe ring record read from a ring of 64 slots and of
 65,536, and a trace event of a disabled category and one written to a ring
 of 64 slots and of 65,536).
 
-Choices made where the specification is silent are LT-001 to LT-045 in
+Choices made where the specification is silent are LT-001 to LT-046 in
 `../docs/decisions.md`.
