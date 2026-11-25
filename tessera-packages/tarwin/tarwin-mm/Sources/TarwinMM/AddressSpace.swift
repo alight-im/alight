@@ -1244,7 +1244,7 @@ public struct UserAddressSpace: ~Copyable {
   /// removed — never a scan of unrelated mappings or empty fixed slots.
   public borrowing func unmapRange(
     base: UInt64, size: UInt64,
-    removedMapping: ((MemoryObjectHandle, UInt64) -> Void)? = nil
+    removedMapping: ((MemoryObjectHandle, UInt64, UInt64) -> Void)? = nil
   ) -> Bool {
     guard size != 0, alignedTo(base, alignment: pageSize), alignedTo(size, alignment: pageSize),
       validExtent(base, length: size)
@@ -1262,9 +1262,14 @@ public struct UserAddressSpace: ~Copyable {
       // partial fragment here is internal index corruption; stop rather than
       // widening the removal beyond the caller's exact range.
       guard mappingEnd <= end else { return false }
-      if let removedMapping { removedMapping(mappings[slot].object, mappings[slot].size) }
+      let object = mappings[slot].object
+      let objectOffset = mappings[slot].objectOffset
+      let removed = mappings[slot].size
       removeIndex(slot)
       releaseMappingSlot(slot)
+      // The fragment is out of the index when its owner hears of it, so
+      // what the owner then reads of this address space is what remains.
+      if let removedMapping { removedMapping(object, objectOffset, removed) }
     }
     return true
   }
@@ -1276,7 +1281,7 @@ public struct UserAddressSpace: ~Copyable {
   /// never unrelated reservations elsewhere in the address space.
   public borrowing func unmapAndReleaseRange(
     base: UInt64, size: UInt64,
-    removedMapping: ((MemoryObjectHandle, UInt64) -> Void)? = nil
+    removedMapping: ((MemoryObjectHandle, UInt64, UInt64) -> Void)? = nil
   ) -> Bool {
     guard size != 0, alignedTo(base, alignment: pageSize), alignedTo(size, alignment: pageSize),
       validExtent(base, length: size)
