@@ -13903,6 +13903,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   put a virtual TPM in every KVM-hosted machine and DAX windows in its
   folder devices; the entries it wrote above were read and stand.
 
+- At 11422 (VM-064), §24.2's virtual TPM command core closes the
+  five device defects the `tvmm-tpm` entry above records. TPM2_Shutdown
+  now saves or discards state and nothing more: it is not `_TPM_Init`,
+  so a guest's later TPM2_Startup CLEAR or STATE fails with
+  `TPM_RC_INITIALIZE` and cannot reset the PCRs to attest a boot that
+  did not happen (`tpmShutdownDoesNotLetTheGuestStartAgain`). PCR_Read
+  returns the first eight selected PCRs at most and makes
+  `pcrSelectionOut` exactly those PCRs (`tpmPcrReadReturnsOnlyTheDigestsItsListCanHold`),
+  GetRandom is bounded by the TPM's stated 32-byte maximum digest
+  (`tpmRandomIsBoundedByTheTpmDigestSize`), and NV_Read refuses an
+  unwritten index and a size beyond the stated 1024-byte NV buffer
+  (`tpmNvReadHonoursWrittenStateAndTheStatedBufferLimit`; all in
+  `tvmm/tests/TVMMTests/VirtualTPM.swift`). The unit suite filtered to
+  `tpm` passes 14/14. `TvmmTpmFuzzTests` run against the fix records
+  none of the seven listed failures: its two seed tests pass, and the
+  hostile-guest test's one issue is the harness's own expected-failure
+  wrapper reporting that the known issues were not recorded. The
+  conformance harness's known-issue list is its owner's to narrow; the
+  FIFO rows already stale at 11264 remain unrelated to this change. The
+  section stays Partial for the machine composition gaps above.
+
 ### §25 Security — Partial
 
 - §25.2: gated writer `tarwin-security/Sources/TarwinSecurity/GatedWriter.swift:2`;
