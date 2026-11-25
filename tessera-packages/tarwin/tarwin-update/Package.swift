@@ -101,10 +101,27 @@ let package = Package(
         .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
       ]),
+    // Hosted: publishes a train, for a server or carried media.
+    .target(
+      name: "TarwinTrainPublish",
+      dependencies: [
+        "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning",
+        .product(name: "Tarboot", package: "tarboot"),
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
+      ]),
+    .executableTarget(
+      name: "tarwin-train-publish",
+      dependencies: [
+        "TarwinUpdate", "TarwinTrainPublish", "TarwinTrainSigning",
+        .product(name: "Tarboot", package: "tarboot"),
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
+      ]),
     .executableTarget(
       name: "tarwin-update-bench",
       dependencies: [
         "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning", "TarwinUpdateHosted",
+        "TarwinTrainPublish",
         "TarwinUpdateDevices", "TarwinUpdateDrivers", "TarwinUpdateProcesses", "TarwinUpdateLive",
         "TarwinKernelImageFixture", .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarwinImage", package: "tarwin-image"),
@@ -151,6 +168,7 @@ let package = Package(
       dependencies: [
         "TarwinKernelImageFixture",
         "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning", "TarwinCallTableSource",
+        "TarwinTrainPublish",
         "TarwinUpdateHosted", "TarwinUpdateDevices", "TarwinUpdateDrivers",
         "TarwinUpdateProcesses", "TarwinUpdateLive",
         .product(name: "TarwinTaskCore", package: "tarwin-task"),

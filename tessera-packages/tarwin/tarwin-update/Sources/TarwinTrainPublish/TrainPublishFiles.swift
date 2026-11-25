@@ -1,0 +1,134 @@
+import Foundation
+import TarwinUpdate
+
+// The files a release publishes from and into: a system volume image as
+// sector media, and a directory as the sink of a publication.
+
+/// A TRFS volume image in a file, read only. Sectors are read through a
+/// window of the file, so publishing reads an image front to back in large
+/// pieces and holds none of it.
+public final class VolumeImageFile: SectorMedia {
+  public let blocks: UInt64
+  private let file: FileHandle
+  private var window: Data = Data()
+  private var windowStart: UInt64 = 0
+  private let windowSectors: UInt64 = 256
+
+  /// Nil when the file cannot be opened or is not a whole number of sectors.
+  public init?(path: String) {
+    guard let file = FileHandle(forReadingAtPath: path),
+      let size = try? file.seekToEnd(), size % UInt64(systemSectorBytes) == 0
+    else { return nil }
+    self.file = file
+    blocks = size / UInt64(systemSectorBytes)
+  }
+
+  deinit { try? file.close() }
+
+  public func read(_ block: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool {
+    guard block < blocks, into.count == systemSectorBytes else { return false }
+    let held = UInt64(window.count / systemSectorBytes)
+    if block < windowStart || block >= windowStart + held {
+      let count = min(windowSectors, blocks - block)
+      do {
+        try file.seek(toOffset: block * UInt64(systemSectorBytes))
+        guard let data = try file.read(upToCount: Int(count) * systemSectorBytes),
+          data.count == Int(count) * systemSectorBytes
+        else { return false }
+        window = data
+        windowStart = block
+      } catch { return false }
+    }
+    let start = Int(block - windowStart) * systemSectorBytes
+    window.withUnsafeBytes { bytes in
+      into.copyMemory(
+        from: UnsafeRawBufferPointer(rebasing: bytes[start..<(start + systemSectorBytes)]))
+    }
+    return true
+  }
+
+  /// An image a release publishes from is never written.
+  public func write(_ block: UInt64, from: UnsafeRawBufferPointer) -> Bool { false }
+  public func flush() -> Bool { false }
+}
+
+/// A directory as the sink of a publication. An object is written beside its
+/// name and takes the name when it is whole, so a server that serves the
+/// directory never serves part of an object, and publishing a train again
+/// replaces each object in one step.
+public struct TrainDirectory: TrainPublishSink {
+  let directory: URL
+  private var open: (file: FileHandle, partial: URL, final: URL)? = nil
+
+  public init(path: String) { directory = URL(fileURLWithPath: path, isDirectory: true) }
+
+  private func location(_ path: String) -> URL? {
+    // Object names are the publisher's: plain components, never a way out
+    // of the directory.
+    let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+    guard !parts.isEmpty, !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+      return nil
+    }
+    var url = directory
+    for part in parts { url.appendPathComponent(String(part)) }
+    return url
+  }
+
+  public mutating func abandon() {
+    guard let current = open else { return }
+    try? current.file.close()
+    try? FileManager.default.removeItem(at: current.partial)
+    open = nil
+  }
+
+  public mutating func begin(_ path: String) -> Bool {
+    abandon()
+    guard let final = location(path) else { return false }
+    let partial = final.appendingPathExtension("partial")
+    do {
+      try FileManager.default.createDirectory(
+        at: final.deletingLastPathComponent(), withIntermediateDirectories: true)
+      guard FileManager.default.createFile(atPath: partial.path, contents: nil) else { return false }
+      open = (try FileHandle(forWritingTo: partial), partial, final)
+      return true
+    } catch { return false }
+  }
+
+  public mutating func append(_ bytes: UnsafeRawBufferPointer) -> Bool {
+    guard let current = open else { return false }
+    do {
+      try current.file.write(contentsOf: Data(bytes))
+      return true
+    } catch {
+      abandon()
+      return false
+    }
+  }
+
+  public mutating func end() -> Bool {
+    guard let current = open else { return false }
+    do {
+      try current.file.synchronize()
+      try current.file.close()
+      open = nil
+      return rename(current.partial.path, current.final.path) == 0
+    } catch {
+      abandon()
+      return false
+    }
+  }
+
+  public mutating func alias(_ path: String, of existing: String) -> Bool {
+    guard let final = location(path), let source = location(existing) else { return false }
+    let partial = final.appendingPathExtension("partial")
+    try? FileManager.default.removeItem(at: partial)
+    do {
+      // The same bytes under a second name; a copy where the file system
+      // has no links.
+      do { try FileManager.default.linkItem(at: source, to: partial) } catch {
+        try FileManager.default.copyItem(at: source, to: partial)
+      }
+      return rename(partial.path, final.path) == 0
+    } catch { return false }
+  }
+}
