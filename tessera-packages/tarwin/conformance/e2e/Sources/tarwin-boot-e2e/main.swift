@@ -8,7 +8,7 @@ import Foundation
 //   tarwin-boot-e2e tarboot <architecture> <configuration> <build outcome> <console capture|-> <kernel stage> [<ledger>] [--record]
 //   tarwin-boot-e2e tarboot-state <console capture>
 //   tarwin-boot-e2e staged-kernel <architecture> <configuration> <build outcome> <kernel stage> <exceptions> [<ledger>] [--record]
-//   tarwin-boot-e2e kernel-probe <architecture> <configuration> <build outcome> <preempt|panic> <kernel stage> <previous panic word> <exceptions> [<ledger>] [--record]
+//   tarwin-boot-e2e kernel-probe <architecture> <configuration> <build outcome> <preempt|panic|observe|guard> <kernel stage> <previous panic word> <panic tails word> <exceptions> [<ledger>] [--record]
 //   tarwin-boot-e2e kernel-stage <monitor socket> <scratch file> <ram base> <ram bytes> [--quit]
 //   tarwin-boot-e2e counter <monitor socket>
 //   tarwin-boot-e2e end-machine <monitor socket>
@@ -21,10 +21,12 @@ import Foundation
 // through one of tarboot's own images from its console and the stage the
 // kernel published (`kernel-stage` reads that out of the running machine);
 // `staged-kernel` a composed kernel entered directly, and `kernel-probe` one
-// of its conformance variants (the previous panic word is the hexadecimal
-// word the kernel published for the panic record it found, or `unreadable`).
-// A kernel stage is `none`, `physical`, `virtual`, `established`, `memory`,
-// `scheduled`, `preempted` or the published word in hexadecimal. All exit 0 when they agree (or the boot was recorded
+// of its conformance variants (the previous panic word and the panic tails
+// word are the hexadecimal words the kernel published for the panic record
+// it found, or `unreadable`). A kernel stage is `none`, the kernel's name for
+// the stage or the published word in hexadecimal; the kernel's stage numbers
+// are read from its declaration, the file `TARWIN_KERNEL_STAGES` names. All
+// exit 0 when they agree (or the boot was recorded
 // with `--record`), 1 when they differ and 2 when it could not run.
 
 func fail(_ message: String) -> Never {
@@ -123,20 +125,33 @@ func kernelEntry(_ arguments: [String]) -> Never {
   settle(outcome.chainResult, for: key, ledger: positional[3], record: record)
 }
 
-/// The kernel stage an argument names; `.some(nil)` for `none`.
-func stageArgument(_ text: String) -> KernelStage?? {
-  switch text {
-  case "none", "unreadable": return .some(nil)
-  case "physical": return .physical
-  case "virtual": return .virtual
-  case "established": return .established
-  case "memory": return .memory
-  case "scheduled": return .scheduled
-  case "preempted": return .preempted
-  default:
-    guard let word = UInt64(text, radix: 16), let stage = KernelStage(word: word) else { return nil }
-    return stage
+/// The kernel's stage numbers, from the declaration the environment names
+/// (`TARWIN_KERNEL_STAGES`: the kernel composition's `BootRecord.swift`).
+func kernelStageTable() -> KernelStageTable {
+  guard let path = ProcessInfo.processInfo.environment["TARWIN_KERNEL_STAGES"] else {
+    fail("TARWIN_KERNEL_STAGES does not name the kernel's stage declaration")
   }
+  guard let source = FileManager.default.contents(atPath: path),
+    let table = KernelStageTable(declaration: String(decoding: source, as: UTF8.self))
+  else { fail("no kernel stage declaration in " + path) }
+  return table
+}
+
+/// The kernel stage an argument names; `.some(nil)` for `none`. A stage is
+/// the kernel's name for it, the published word in hexadecimal, or what
+/// `kernel-stage` prints for a stage this harness does not know (`<number>`
+/// or `<name>=<number>`).
+func stageArgument(_ text: String) -> KernelStage?? {
+  if text == "none" || text == "unreadable" { return .some(nil) }
+  if let stage = KernelStage(name: text) { return stage }
+  if text.count == 16, let word = UInt64(text, radix: 16) {
+    return KernelStage(word: word, table: kernelStageTable())
+  }
+  let parts = text.split(separator: "=", omittingEmptySubsequences: false)
+  guard parts.count <= 2, let last = parts.last, let number = UInt8(last), number != 0 else {
+    return nil
+  }
+  return .other(number, name: parts.count == 2 ? String(parts[0]) : nil)
 }
 
 func tarboot(_ arguments: [String]) -> Never {
@@ -200,26 +215,28 @@ func stagedKernel(_ arguments: [String]) -> Never {
 
 func kernelProbe(_ arguments: [String]) -> Never {
   let (positional, record) = split(arguments)
-  guard positional.count == 7 || positional.count == 8,
+  guard positional.count == 8 || positional.count == 9,
     let architecture = Architecture(rawValue: positional[0]),
     let build = BuildOutcome(rawValue: positional[2]),
     let probe = KernelProbe(rawValue: positional[3]), let stage = stageArgument(positional[4]),
     positional[5] == "unreadable" || UInt64(positional[5], radix: 16) != nil,
-    let exceptions = Int(positional[6]), exceptions >= 0
+    positional[6] == "unreadable" || UInt64(positional[6], radix: 16) != nil,
+    let exceptions = Int(positional[7]), exceptions >= 0
   else {
     fail(
       "usage: kernel-probe <aarch64|x64|rv64> <configuration> <"
         + BuildOutcome.allCases.map(\.rawValue).joined(separator: "|") + "> <"
         + KernelProbe.allCases.map(\.rawValue).joined(separator: "|")
-        + "> <kernel stage> <previous panic word|unreadable> <exceptions> [<ledger>] [--record]")
+        + "> <kernel stage> <previous panic word|unreadable> <panic tails word|unreadable> <exceptions> [<ledger>] [--record]"
+    )
   }
   let key = BoundaryLedger.Key(architecture: architecture, configuration: positional[1])
   let result = kernelProbeResult(
     build: build, probe: probe, stage: stage, previousPanic: UInt64(positional[5], radix: 16),
-    exceptions: exceptions)
+    tails: UInt64(positional[6], radix: 16), exceptions: exceptions)
   print(key.architecture.rawValue + " " + key.configuration + ": " + describe(result))
-  guard positional.count == 8 else { exit(0) }
-  settle(result, for: key, ledger: positional[7], record: record)
+  guard positional.count == 9 else { exit(0) }
+  settle(result, for: key, ledger: positional[8], record: record)
 }
 
 /// Reading a console capture is one pass over its bytes: the time per byte
@@ -285,15 +302,16 @@ func benchmark(_ arguments: [String]) -> Never {
   // count of the span, far below reading it. Spans of 256 MiB and more,
   // with the word in the last page.
   let pages = [megabytes * 8, megabytes * 16]
+  let table = KernelStageTable(declaration: "enum BootStage: UInt8 {\n  case memory = 1\n}\n")!
   measure("kernel stage word", pages) { size in
     let bytes = size << 20
     let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 4096)
     defer { memory.deallocate() }
     memory.initializeMemory(as: UInt8.self, repeating: 0)
     memory.storeBytes(
-      of: (KernelStage.mark | 4).littleEndian,
+      of: (KernelStage.mark | 1).littleEndian,
       toByteOffset: bytes - KernelStage.pageGranule + KernelStage.wordOffsetInPage, as: UInt64.self)
-    guard let found = KernelStage.find(inPages: UnsafeRawBufferPointer(memory)),
+    guard let found = KernelStage.find(inPages: UnsafeRawBufferPointer(memory), table: table),
       found.stage == .memory
     else { print("FAIL: the stage word was not found"); exit(1) }
   }

@@ -122,9 +122,15 @@ public enum BoundaryReason: String, CaseIterable, Sendable, Comparable {
   /// The kernel finished its memory stage and did not finish its scheduler
   /// stage (the boot processor's clock, local timer and run queue).
   case kernelStoppedAtMemoryStage = "kernel-stopped-at-memory-stage"
+  /// The kernel finished its scheduler stage and did not finish its heap
+  /// stage (the kernel heap of section 14 and its startup check).
+  case kernelStoppedAtScheduledStage = "kernel-stopped-at-scheduled-stage"
+  /// The kernel finished its heap stage and did not finish its processors
+  /// stage (every processor firmware describes started and online).
+  case kernelStoppedAtHeapStage = "kernel-stopped-at-heap-stage"
   /// The kernel took an exception while bootstrapping.
   case kernelException = "kernel-exception"
-  /// The preemption probe reached its scheduler stage, and its two threads
+  /// The preemption probe finished the composition's stages, and its two threads
   /// were not seen preempting each other (sections 12.9 and 17).
   case preemptionUnobserved = "preemption-unobserved"
   /// The panic probe took no exception: the fault it provokes never happened.
@@ -133,6 +139,10 @@ public enum BoundaryReason: String, CaseIterable, Sendable, Comparable {
   /// cause: the record was not written, not kept across the reset or not
   /// read back, or the machine did not reset (sections 30.1 and 28.4).
   case panicRecordUnrecovered = "panic-record-unrecovered"
+  /// The observation probe panicked and found its record, and the record's
+  /// tails did not hold its log entries ending in the cause and records of
+  /// both trace classes (sections 28.1, 28.2 and 28.4).
+  case panicTailsUnrecovered = "panic-tails-unrecovered"
   /// The kernel published a stage this harness does not know.
   case kernelStageUnknown = "kernel-stage-unknown"
   /// Everything the booted image implements passed; nothing in the tree
