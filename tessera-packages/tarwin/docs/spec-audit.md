@@ -1519,6 +1519,31 @@ kernel image, the conformance guest and every QEMU probe. No status
 word changed and no text of the specification was changed. Main stood
 at 12358 in this workspace when the round was written.
 
+Audited at main sequence 12438 (round 75). The round folds the Tarwin
+changes of 12359 to 12438: 12392 (the gpu-fences fuzz target, fence
+timeline wait/signal/cancel/removal and QoS donation; sections 22 and
+34), 12398 (the conformance catalog and system-call definitions kept
+current with the train; section 34), 12401 (TS-149: the native timer
+path carries the QoS slack cap of TS-148, `TimerCallMachine` gaining
+`callerSchedulingClass`; sections 17 and 26 — the cap of section 17.2
+rule 1 now reaches a native kernel timer, where 12279 applied it in
+the observer-layer `Timer.set` and `Timer.setPeriodic`), 12409
+(NET-082, `EndpointGrant` converted to the kernel profile; sections 8
+and 21), 12411 (the e2e harness booting x64 Secure Boot through the
+platform stand-in; sections 6 and 34), 12431 (x64 optional
+machine-feature evidence decoded beside the eager AVX-512 state;
+sections 5 and 8) and 12432 (both TPM FIFO driver forms covered in
+the fuzz seeds; sections 24 and 34). No specification text changed in
+this interval (`Tarwin.md` compared with 12358 by hash). Checked
+again at 12438: the round-66 finding stands — the whole-link
+general-register check still runs for aarch64 only
+(`tessera-packages/tessera/build/tarwin-kernel/build-kernel.sh:413`
+to `:417`). Central decisions: 2,265 distinct identifiers at 12438,
+five added since 12358. Not run: every test, the kernel image, the
+conformance guest and every QEMU probe. No status word changed and no
+text of the specification was changed. Main stood at 12438 in this
+workspace when the round was written.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
