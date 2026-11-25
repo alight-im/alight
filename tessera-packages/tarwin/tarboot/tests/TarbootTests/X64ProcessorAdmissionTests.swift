@@ -129,3 +129,33 @@ private func capableX64(vmx: Bool = true) -> [UInt64] {
   #expect(admission(words)?.namedBaseline == false)
   #expect(admission(words)?.mandatory == false)
 }
+
+@Test func x64BootAdmissionDecodesTheV4ClosureOnlyComplete() {
+  var words = capableX64()
+  #expect((admission(words)?.optionalFeatures ?? 0) & 1 == 0)
+
+  words[13] |= (1 << 16) | (1 << 17) | (1 << 28) | (1 << 30) | (1 << 31)
+  words[24] |= 7 << 5
+  #expect((admission(words)?.optionalFeatures ?? 0) & 1 == 1)
+
+  // Every instruction subset and every wide-vector state component is
+  // needed: the closure is complete or absent.
+  for bit in [16, 17, 28, 30, 31] {
+    var missing = words
+    missing[13] &= ~(1 << UInt64(bit))
+    #expect((admission(missing)?.optionalFeatures ?? 0) & 1 == 0)
+  }
+  for bit in [5, 6, 7] {
+    var missing = words
+    missing[24] &= ~(1 << UInt64(bit))
+    #expect((admission(missing)?.optionalFeatures ?? 0) & 1 == 0)
+  }
+
+  // Rows past the CPU-reported leaf maximum are never evidence.
+  var noLeaf7 = words
+  noLeaf7[0] = 1
+  #expect((admission(noLeaf7)?.optionalFeatures ?? 0) & 1 == 0)
+  var noLeafD = words
+  noLeafD[0] = 7
+  #expect((admission(noLeafD)?.optionalFeatures ?? 0) & 1 == 0)
+}
