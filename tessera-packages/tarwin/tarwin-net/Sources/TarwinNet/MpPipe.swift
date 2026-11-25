@@ -573,13 +573,7 @@ public struct MpPipe {
       removalProbes.removeValue(forKey: id)
     }
     if fastClosed {
-      _ = connection.drainMultipathInbound()
-      _ = connection.drainMultipathControl()
-      _ = connection.drainMultipathChecksumFailures()
-      _ = connection.drainMultipathAckFacts()
-      _ = connection.drainMultipathDataAckCandidates()
-      _ = connection.drainTcpRst()
-      _ = connection.drainMultipathSubflowAcked()
+      connection.discardMultipathEvents()
       return
     }
     if connection.multipathProtocolResetPending {
@@ -592,19 +586,13 @@ public struct MpPipe {
         scheduler.removeSubflow(id)
         scheduler.subflowFailed(id)
       }
-      _ = connection.drainMultipathInbound()
-      _ = connection.drainMultipathControl()
-      _ = connection.drainMultipathChecksumFailures()
-      _ = connection.drainMultipathAckFacts()
-      _ = connection.drainMultipathDataAckCandidates()
-      _ = connection.drainTcpRst()
-      _ = connection.drainMultipathSubflowAcked()
+      connection.discardMultipathEvents()
       return
     }
     if connection.drainMultipathInfiniteFallback() {
       beginInfiniteFallback(id, reverseFail: false)
     }
-    for event in connection.drainMultipathInbound() {
+    while let event = connection.takeMultipathInbound() {
       let payloadLength = max(0, Int(event.length) - (event.fin ? 1 : 0))
       var bytes: [UInt8] = []
       if payloadLength > 0 {
@@ -704,7 +692,7 @@ public struct MpPipe {
       }
     }
     if var machine = integrity[id] {
-      for failure in connection.drainMultipathChecksumFailures() {
+      while let failure = connection.takeMultipathChecksumFailure() {
         plane.discardHeld(from: failure)
         // RFC 8684 §3.7: request fallback on the sole subflow; the sender
         // must decide whether its outstanding data is contiguous. With
@@ -722,7 +710,7 @@ public struct MpPipe {
           scheduleInterferenceReset(id)
         }
       }
-      for fact in connection.drainMultipathAckFacts() {
+      while let fact = connection.takeMultipathAckFact() {
         switch machine.acknowledgment(hasDataAck: fact.hasDataAck, forData: fact.forData) {
         case .none, .dssConfirmed:
           break
@@ -743,9 +731,9 @@ public struct MpPipe {
       }
       if integrity[id] != nil { integrity[id] = machine }
     } else {
-      _ = connection.drainMultipathAckFacts()
+      while connection.takeMultipathAckFact() != nil {}
     }
-    for rst in connection.drainTcpRst() {
+    while let rst = connection.takeTcpRst() {
       controlEvents.append(.subflowReset(id: id, transient: rst.transient, reason: rst.reason))
       if !rst.transient {
         // Dead at multipath level: stop scheduling onto it. Any pending
@@ -760,8 +748,8 @@ public struct MpPipe {
       pending.removeValue(forKey: id)
       failResets.removeValue(forKey: id)
       removeSubflow(id)
-      _ = connection.drainMultipathSubflowAcked()
-      _ = connection.drainMultipathDataAckCandidates()
+      connection.removeMultipathSubflowAcked { _ in }
+      while connection.takeMultipathDataAckCandidate() != nil {}
       return
     }
     // Send-plane acknowledgment: the subflow's DSS processing already
@@ -770,10 +758,8 @@ public struct MpPipe {
     // own TCP acknowledgments settle the per-chunk half of the
     // both-levels rule. Pipe-owned end to end, same ownership as the
     // receive-window drain above.
-    for dsn in connection.drainMultipathSubflowAcked() {
-      scheduler.chunkAcknowledged(dsn: dsn, subflow: id)
-    }
-    for ack in connection.drainMultipathDataAckCandidates() {
+    connection.removeMultipathSubflowAcked { scheduler.chunkAcknowledged(dsn: $0, subflow: id) }
+    while let ack = connection.takeMultipathDataAckCandidate() {
       if scheduler.dataAck(ack) { connection.acceptMultipathDataAck(ack) }
     }
     if initialSubflow == id {
