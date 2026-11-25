@@ -14,6 +14,22 @@ fi
 bin=$(dirname -- "$swiftc")
 nicecmd=$(command -v nice || true)
 run() { if [[ -n $nicecmd ]]; then "$nicecmd" -n 10 "$@"; else "$@"; fi; }
+# Refuse a QEMU below the machine the harness documents. A boundary measured
+# on an older emulator can be the emulator's missing device or processor, not
+# the implementation's.
+require_qemu() {  # <qemu binary>
+    local qemu=$1 line major minor
+    line=$("$qemu" --version 2>/dev/null | head -n 1)
+    if [[ ! $line =~ QEMU[[:space:]]emulator[[:space:]]version[[:space:]]([0-9]+)\.([0-9]+) ]]; then
+        echo "$qemu does not report a QEMU version" >&2
+        exit 2
+    fi
+    major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]}
+    if ((major < 8 || (major == 8 && minor < 1))); then
+        echo "$qemu is QEMU $major.$minor; Tarwin end-to-end boot validation needs 8.1 or later" >&2
+        exit 2
+    fi
+}
 # Run the compiler. One that a signal ended (a crash, or the source's file
 # system going away under it) has said nothing about the source: it is run
 # once more, and its second ending stands.

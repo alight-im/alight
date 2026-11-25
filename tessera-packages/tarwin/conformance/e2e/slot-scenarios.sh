@@ -49,6 +49,7 @@ output=$(CDPATH= cd -- "$output" && pwd)
 qemu=${QEMU:-qemu-system-$system}
 command -v "$qemu" >/dev/null \
     || { echo "slot-scenarios.sh: no $qemu on PATH" >&2; exit 2; }
+require_qemu "$qemu"
 command -v swtpm >/dev/null \
     || { echo "slot-scenarios.sh: no swtpm on PATH" >&2; exit 2; }
 command -v python3 >/dev/null \
