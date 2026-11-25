@@ -215,6 +215,9 @@ public struct SwiftPMDriver: Sendable {
   ) throws -> Command {
     var arguments = ["build", "--package-path", request.package.path,
                      "-c", request.configuration.swiftPMValue]
+    if let buildSystem = request.buildSystem {
+      arguments += ["--build-system", buildSystem.rawValue]
+    }
     if let product = request.product {
       arguments += ["--product", product]
     } else if let target = request.target {
@@ -261,6 +264,9 @@ public struct SwiftPMDriver: Sendable {
   ) throws -> Command {
     var arguments = ["test", "--package-path", request.package.path,
                      "-c", request.configuration.swiftPMValue]
+    if let buildSystem = request.buildSystem {
+      arguments += ["--build-system", buildSystem.rawValue]
+    }
     if let filter {
       arguments += ["--filter", filter]
     }
@@ -302,6 +308,9 @@ public struct SwiftPMDriver: Sendable {
   ) throws -> Command {
     var arguments = ["run", "--package-path", request.package.path,
                      "-c", request.configuration.swiftPMValue]
+    if let buildSystem = request.buildSystem {
+      arguments += ["--build-system", buildSystem.rawValue]
+    }
     if let executable = request.product ?? request.target {
       arguments.append(executable)
     }
@@ -354,6 +363,9 @@ public struct SwiftPMDriver: Sendable {
       "build", "--show-bin-path", "-c", request.configuration.swiftPMValue,
       "--package-path", request.package.path,
     ]
+    if let buildSystem = request.buildSystem {
+      arguments += ["--build-system", buildSystem.rawValue]
+    }
     if let derivedData = request.derivedData {
       arguments += ["--scratch-path", derivedData.path]
     }

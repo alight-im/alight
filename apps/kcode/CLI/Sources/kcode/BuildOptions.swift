@@ -20,6 +20,9 @@ struct BuildOptions: ParsableArguments {
   @Option(name: .shortAndLong, help: "Debug or Release (default: Debug, or kcode.klist's Configuration).")
   var configuration: String?
 
+  @Option(help: "SwiftPM build system: native, swiftbuild or xcode (default: SwiftPM's default).")
+  var buildSystem: String?
+
   @Option(help: "Where to build for, e.g. 'platform=iOS Simulator,name=iPhone 17'. Default: the host.")
   var destination: String?
 
@@ -53,6 +56,7 @@ struct BuildOptions: ParsableArguments {
     )
     request.product = product
     request.target = target
+    request.buildSystem = try buildSystem.map(BuildSystem.init(argument:))
     request.destination = try destination.map(Destination.init(specifier:))
     request.sdk = sdk
     request.kiosAliasing = kios

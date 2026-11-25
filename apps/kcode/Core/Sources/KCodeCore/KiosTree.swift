@@ -74,8 +74,9 @@ public struct KiosTree: Sendable {
   /// compiles once. Building each package on its own recompiled every
   /// dependency per package, which for a tree this size never finished.
   ///
-  /// `configuration` and `extraSwiftFlags` (raw `swift build` arguments,
-  /// such as `-Xswiftc -O`) apply to the whole graph. Packages named in
+  /// `configuration`, `buildSystem`, `toolchain` and `extraSwiftFlags`
+  /// (raw `swift build` arguments, such as `-Xswiftc -O`) apply to the
+  /// whole graph. Packages named in
   /// `excluding` stay out of it: one graph resolves every dependency once,
   /// so two packages that pin a shared dependency to incompatible versions
   /// (KFoundation's swift-foundation and KwiftData's kwift-db both reach
@@ -91,7 +92,8 @@ public struct KiosTree: Sendable {
   @discardableResult
   public func build(
     into sdk: URL, using driver: SwiftPMDriver, configuration: BuildConfiguration = .debug,
-    toolchain: String? = nil, extraSwiftFlags: [String] = [], excluding: Set<String> = [],
+    buildSystem: BuildSystem? = nil, toolchain: String? = nil,
+    extraSwiftFlags: [String] = [], excluding: Set<String> = [],
     destination: Destination? = nil
   ) async throws -> [String] {
     var modules = sdk.appending(path: "usr/lib/kios", directoryHint: .isDirectory)
@@ -105,6 +107,7 @@ public struct KiosTree: Sendable {
     request.kiosAliasing = false
     request.destination = destination
     request.toolchain = toolchain
+    request.buildSystem = buildSystem
     request.extraSwiftFlags = extraSwiftFlags
     driver.console("Building \(umbrella.packages.count) packages as one graph")
     try await driver.build(request)
