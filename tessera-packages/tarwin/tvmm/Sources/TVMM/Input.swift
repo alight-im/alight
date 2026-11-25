@@ -174,6 +174,11 @@ public struct VirtioInputConfiguration {
     subsel = 0
   }
 
+  var selectors: (select: UInt8, subsel: UInt8) {
+    get { (select, subsel) }
+    set { (select, subsel) = newValue }
+  }
+
   /// Only select and subsel are writable. A multi-byte write may update both,
   /// but touching any other configuration byte is a driver protocol violation.
   public mutating func write(offset: Int, width: Int, value: UInt64) -> Bool {
@@ -186,13 +191,17 @@ public struct VirtioInputConfiguration {
   }
 }
 
-// The host is the VM's input router. Input event batches are atomic at evdev
-// update granularity: drainInputEvents returns either a complete sequence that
-// fits the limit or a shorter complete sequence, never part of one sequence.
-// Empty means no complete input is ready. acceptStatus is atomic for the whole
+// The host is the VM's input router. drainInputEvents returns the next events
+// in the order the router gave them, at most `limit` of them: a driver may
+// post a buffer for each event (Linux does), so one update can span buffers,
+// and its events are never reordered, repeated or dropped between them.
+// Empty means no input is ready. acceptStatus is atomic for the whole
 // batch: false means no event was consumed. schedule runs on the serialized
 // device loop after readiness changes; when waiting, arm a level-triggered
 // host event so existing input or status credit is not missed.
+// stoppedInput is what the host holds for the device while the machine is
+// stopped (events not yet given to the driver), and restoreInput installs
+// it in a host that has given the device nothing.
 public protocol InputHost: AnyObject, PinnedQueueMemory {
   var ram: GuestAperture { get }
   func pin(queue: Int, layout: SplitQueueLayout) -> Bool
@@ -206,6 +215,13 @@ public protocol InputHost: AnyObject, PinnedQueueMemory {
   func schedule(queue: Int, waiting: Bool)
   func inject(message: UInt64, data: UInt32) -> Bool
   func setINTx(asserted: Bool)
+  func stoppedInput() -> [UInt8]
+  func restoreInput(_ bytes: [UInt8]) -> Bool
+}
+
+extension InputHost {
+  public func stoppedInput() -> [UInt8] { [] }
+  public func restoreInput(_ bytes: [UInt8]) -> Bool { bytes.isEmpty }
 }
 
 public struct VirtioInput {
@@ -349,5 +365,43 @@ private final class InputBackend: VirtioPCIBackend {
   }
   func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool {
     configuration.write(offset: offset, width: width, value: value)
+  }
+
+  // What a guest can observe of the device: where its queues stand, the
+  // configuration selectors, and the input its host holds for it.
+  func stoppedState() -> [UInt8]? {
+    var out = StateWriter()
+    out.put(counted: encodeQueues([pumps[0], pumps[1]], master: master))
+    out.put(UInt64(configuration.selectors.select), 1)
+    out.put(UInt64(configuration.selectors.subsel), 1)
+    out.put(counted: host.stoppedInput())
+    return out.bytes
+  }
+  func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
+    var input = StateReader(bytes)
+    let positions = input.counted()
+    let select = UInt8(input.take(1))
+    let subsel = UInt8(input.take(1))
+    let held = input.counted()
+    guard input.finished, pumps.isEmpty,
+      let state = decodeQueues(positions, count: 2, layouts: queues)
+    else { return false }
+    for (queue, position) in state.queues.enumerated() {
+      guard let position else { continue }
+      guard pin(queue: queue, layout: queues[queue]) else {
+        _ = reset()
+        return false
+      }
+      pumps[queue]?.nextAvail = position.nextAvail
+      pumps[queue]?.nextUsed = position.nextUsed
+      pumps[queue]?.broken = position.broken
+    }
+    guard host.restoreInput(held) else {
+      _ = reset()
+      return false
+    }
+    configuration.selectors = (select, subsel)
+    // Buffers the driver posted before the state was taken are filled now.
+    return setBusMaster(state.master)
   }
 }

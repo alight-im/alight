@@ -50,6 +50,11 @@ if /bin/busybox grep -q tvmm.entropy /proc/cmdline; then
   b=/bin/busybox
   $b mount -t sysfs sys /sys
   [ -f /modules/virtio-rng.ko ] && $b insmod /modules/virtio-rng.ko
+  # The machine's TPM is a source too, and a driver built in comes first:
+  # draw from the virtio one.
+  for name in $($b cat /sys/class/misc/hw_random/rng_available 2>/dev/null); do
+    case $name in virtio_rng*) echo "$name" > /sys/class/misc/hw_random/rng_current ;; esac
+  done
   echo "tvmm-guest-source:$($b cat /sys/class/misc/hw_random/rng_current 2>/dev/null):"
   [ -c /dev/hwrng ] || $b mknod /dev/hwrng c 10 183
   first=$($b dd if=/dev/hwrng bs=32 count=1 2>/dev/null | $b hexdump -v -e '1/1 "%02x"')
@@ -174,6 +179,38 @@ if /bin/busybox grep -q tvmm.sockets /proc/cmdline; then
   read -t 120 line
   $b poweroff -f
 fi
+if /bin/busybox grep -q tvmm.window /proc/cmdline; then
+  # The folder window test (tests/TVMMTests/LinuxFolders.swift): the guest
+  # mounts its folders with DAX, which the kernel refuses for a device
+  # without a window, and reads, overwrites, extends and maps files whose
+  # bytes it then has in the host's memory; it reads more files than the
+  # window holds ranges for, so ranges are taken back and given again.
+  b=/bin/busybox
+  [ -f /modules/virtiofs.ko ] && $b insmod /modules/virtiofs.ko
+  $b mkdir -p /rw /ro
+  $b mount -t virtiofs shared /rw -o dax && echo "tvmm-guest-mounted:"
+  $b mount -t virtiofs kept /ro -o dax && echo "tvmm-guest-mounted-kept:"
+  echo "tvmm-guest-options:$($b grep -c 'virtiofs.*dax' /proc/mounts):"
+  echo "tvmm-guest-sum:$($b md5sum < /rw/big | $b cut -d' ' -f1):"
+  # In place, across the end of the file's first range.
+  $b printf 'written-in-place' | $b dd of=/rw/big bs=1 seek=2097145 conv=notrunc 2>/dev/null
+  echo "tvmm-guest-patched:$($b md5sum < /rw/big | $b cut -d' ' -f1):"
+  # Past the end, then read back through the window.
+  echo grown >> /rw/big
+  echo "tvmm-guest-grown:$($b md5sum < /rw/big | $b cut -d' ' -f1):"
+  for name in /rw/more-*; do
+    echo "tvmm-guest-more:${name##*/}:$($b md5sum < "$name" | $b cut -d' ' -f1):"
+  done
+  echo "tvmm-guest-again:$($b md5sum < /rw/big | $b cut -d' ' -f1):"
+  [ -x /bin/map-file ] && echo "tvmm-guest-mapped:$(/bin/map-file /rw/mapped 5000 through-the-mapping):"
+  $b truncate -s 100 /rw/cut
+  echo "tvmm-guest-cut:$($b wc -c < /rw/cut):"
+  echo "tvmm-guest-kept:$($b md5sum < /ro/big | $b cut -d' ' -f1):"
+  echo more >> /ro/big 2>/dev/null || echo "tvmm-guest-refused-write:"
+  $b sync
+  $b umount /rw && $b umount /ro && echo "tvmm-guest-unmounted:"
+  $b poweroff -f
+fi
 if /bin/busybox grep -q tvmm.folders /proc/cmdline; then
   # The folder test (tests/TVMMTests/LinuxFolders.swift): the guest mounts
   # a folder it may change and one it may only read, and reads, writes,
@@ -266,6 +303,69 @@ if /bin/busybox grep -q tvmm.snapshot /proc/cmdline; then
   }
   read -t 60 second && echo "tvmm-guest-second:$first:$second:$(held):"
   /bin/busybox poweroff -f
+fi
+if /bin/busybox grep -q tvmm.tpm /proc/cmdline; then
+  # The TPM test (tests/TVMMTests/LinuxTpm.swift): the kernel finds the
+  # machine's TPM 2.0, whose PCRs hold what the machine measured of this
+  # boot; the guest extends a PCR itself, takes random bytes from the TPM,
+  # and reads the PCRs again after the host's word (a snapshot was taken
+  # and, in the machine restored from it, this carries on).
+  b=/bin/busybox
+  $b mount -t sysfs sys /sys
+  t=/sys/class/tpm/tpm0
+  pcrs() { echo "$($b cat $t/pcr-sha256/0):$($b cat $t/pcr-sha256/8):$($b cat $t/pcr-sha256/9):$($b cat $t/pcr-sha256/16)"; }
+  echo "tvmm-guest-tpm:$($b cat $t/tpm_version_major):$(pcrs):"
+  # TPM2_PCR_Extend of PCR 16 with the digest the command line names, as
+  # one command and its response on one open of the device.
+  digest=$($b sed -n 's/.*tvmm.tpm=\([0-9a-f]*\).*/\1/p' /proc/cmdline)
+  escaped=$(echo "$digest" | $b sed 's/../\\x&/g')
+  exec 3<>/dev/tpm0
+  printf '\200\002\000\000\000\101\000\000\001\202\000\000\000\020\000\000\000\011\100\000\000\011\000\000\000\000\000\000\000\000\001\000\013'"$escaped" >&3
+  answer=$($b dd bs=4096 count=1 <&3 2>/dev/null | $b hexdump -v -e '1/1 "%02x"')
+  exec 3>&-
+  echo "tvmm-guest-tpm-extended:$answer:$(pcrs):"
+  echo tpm-rng-0 > /sys/class/misc/hw_random/rng_current
+  [ -c /dev/hwrng ] || $b mknod /dev/hwrng c 10 183
+  first=$($b dd if=/dev/hwrng bs=32 count=1 2>/dev/null | $b hexdump -v -e '1/1 "%02x"')
+  second=$($b dd if=/dev/hwrng bs=32 count=1 2>/dev/null | $b hexdump -v -e '1/1 "%02x"')
+  echo "tvmm-guest-tpm-random:$($b cat /sys/class/misc/hw_random/rng_current):$first:$second:"
+  read -t 120 line
+  echo "tvmm-guest-tpm-kept:$(pcrs):"
+  $b poweroff -f
+fi
+if /bin/busybox grep -q tvmm.input /proc/cmdline; then
+  # The input test (tests/TVMMTests/LinuxInput.swift): the kernel's
+  # virtio-input driver takes the machine's input devices, and input-watch
+  # prints what they are and every update that reaches them.
+  b=/bin/busybox
+  $b mount -t sysfs sys /sys
+  [ -f /modules/virtio_input.ko ] && $b insmod /modules/virtio_input.ko
+  /bin/input-watch
+  $b poweroff -f
+fi
+if /bin/busybox grep -q tvmm.hotplug /proc/cmdline; then
+  # The processor hot-plug test (tests/TVMMTests/LinuxHotplug.swift): each
+  # processor the machine can have and does not have yet is waited for,
+  # brought online when the kernel has found it, and run on.
+  b=/bin/busybox
+  $b mount -t sysfs sys /sys
+  cpus=/sys/devices/system/cpu
+  possible=$($b cat $cpus/possible)
+  echo "tvmm-guest-hotplug-possible:$possible:"
+  n=$($b grep -c ^processor /proc/cpuinfo)
+  while [ $n -le ${possible#*-} ]; do
+    echo "tvmm-guest-hotplug-waiting:$n:$($b cat $cpus/online):"
+    i=0
+    while [ ! -d $cpus/cpu$n ] && [ $i -lt 600 ]; do
+      $b usleep 100000
+      i=$((i + 1))
+    done
+    echo 1 > $cpus/cpu$n/online
+    echo "tvmm-guest-hotplug-ran:$n:$($b taskset $($b printf %x $((1 << n))) $b cat $cpus/online):"
+    n=$((n + 1))
+  done
+  echo "tvmm-guest-hotplug-done:$($b grep -c ^processor /proc/cpuinfo):"
+  $b poweroff -f
 fi
 echo "tvmm-guest-cpus:$(/bin/busybox grep -c ^processor /proc/cpuinfo):"
 echo "tvmm-guest-ready"

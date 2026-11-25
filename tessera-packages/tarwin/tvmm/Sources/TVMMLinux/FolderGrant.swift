@@ -13,12 +13,37 @@ public struct HostMachineFolder: Sendable, Equatable {
   public var tag: String
   public var path: String
   public var writable: Bool
+  /// How much of the guest's address space the folder's DAX window takes
+  /// (§24.3, VM-060): the guest reads and writes the files it maps there
+  /// in the host's memory, with no copy of its own. A multiple of 2 MiB;
+  /// zero for a device without a window.
+  public var windowBytes: UInt64
 
-  public init(tag: String, path: String, writable: Bool = true) {
+  public static let defaultWindowBytes: UInt64 = 256 << 20
+
+  public init(
+    tag: String, path: String, writable: Bool = true,
+    windowBytes: UInt64 = HostMachineFolder.defaultWindowBytes
+  ) {
     self.tag = tag
     self.path = path
     self.writable = writable
+    self.windowBytes = windowBytes
   }
+}
+
+/// A folder device's DAX window on its host: the memory the window is, and
+/// its place in the guest.
+struct FolderWindow {
+  let length: UInt64
+  /// Show a file's range at an offset of the window, or (`descriptor`
+  /// nil) nothing.
+  let show:
+    (_ descriptor: Int32?, _ fileOffset: UInt64, _ writable: Bool, _ offset: UInt64,
+      _ length: UInt64) -> Bool
+  /// Map the window in the guest at an address, or (nil) take it out.
+  /// False when the guest does not have it mapped afterwards.
+  let place: (_ address: UInt64?) -> Bool
 }
 
 @_silgen_name("getdents64")
@@ -422,11 +447,32 @@ final class HostFolderVolume: TvmmFolderVolume {
 final class FolderPort: DeviceHost, FileSystemHost {
   private let service: TvmmFolderService
   var device: VirtioFS?
-  var fuseInitFlags: UInt32 { service.initFlags }
+  /// With a window the device also takes the driver's map alignment
+  /// (FUSE_MAP_ALIGNMENT).
+  var fuseInitFlags: UInt32 { service.initFlags | (window == nil ? 0 : 1 << 26) }
+
+  // The DAX window (VM-060). A file the guest maps is opened once, for as
+  // long as a range of the window shows it; the guest names it by its
+  // node, and the device by the number given here.
+  private struct WindowFile {
+    let identity: TvmmFolderIdentity
+    let descriptor: Int32
+    let writable: Bool
+  }
+  private let window: FolderWindow?
+  private var windowFiles: [UInt64: WindowFile] = [:]
+  private var windowNumbers: [TvmmFolderIdentity: UInt64] = [:]
+  private var nextWindowFile: UInt64 = 1
+  /// What the window shows, as the device last had it installed.
+  private var shown: [DaxExtent] = []
+  private var placed = false
+
+  /// Mappings are of whole pages of the host's.
+  var daxMapAlignment: UInt16? { window == nil ? nil : 12 }
 
   /// Nil unless `folder.path` is a directory this process can reach.
   init?(
-    folder: HostMachineFolder, memory: GuestRam, lane: Lane,
+    folder: HostMachineFolder, memory: GuestRam, lane: Lane, window: FolderWindow? = nil,
     deliver: @escaping (UInt64, UInt32) -> Bool
   ) {
     guard let volume = HostFolderVolume(path: folder.path) else { return nil }
@@ -435,16 +481,21 @@ final class FolderPort: DeviceHost, FileSystemHost {
     grant.nodeLimit = volume.nodeLimit
     grant.handleLimit = volume.handleLimit
     service = TvmmFolderService(volume: volume, grant: grant)
+    self.window = window
     super.init(memory: memory, lane: lane, deliver: deliver)
   }
 
   /// Let go of everything the guest held, and of the device.
   func stop() {
+    if placed { _ = window?.place(nil) }
+    placed = false
+    clearWindow()
     service.resetSession()
     device = nil
   }
 
   func reset() -> Bool {
+    clearWindow()
     service.resetSession()
     return true
   }
@@ -454,12 +505,129 @@ final class FolderPort: DeviceHost, FileSystemHost {
   }
 
   func resetFuseSession() -> FuseSessionResetAnswer {
+    clearWindow()
     service.resetSession()
     return .completed
   }
 
   func fuseRequest(_ request: FuseRequest, writableCapacity: UInt64) -> FuseHostAnswer {
-    service.request(request, writableCapacity: writableCapacity)
+    let answer = service.request(request, writableCapacity: writableCapacity)
+    // DESTROY ends the session, and with it what its window showed.
+    if request.opcode == 38, case .reply = answer { clearWindow() }
+    return answer
+  }
+
+  // MARK: The window
+
+  /// The window shows nothing and no file is held for it.
+  private func clearWindow() {
+    guard let window else { return }
+    if !shown.isEmpty { _ = window.show(nil, 0, false, 0, window.length) }
+    shown = []
+    for file in windowFiles.values { service.closeWindowFile(UInt64(file.descriptor)) }
+    windowFiles.removeAll()
+    windowNumbers.removeAll()
+  }
+
+  /// Files no range shows are let go.
+  private func closeUnshown() {
+    guard !windowFiles.isEmpty else { return }
+    let used = Set(shown.map(\.file))
+    for (number, file) in windowFiles where !used.contains(number) {
+      service.closeWindowFile(UInt64(file.descriptor))
+      windowFiles[number] = nil
+      windowNumbers[file.identity] = nil
+    }
+  }
+
+  /// The file a node is, opened for the window. A Linux guest maps by node
+  /// alone (its handle is all ones), and maps whole 2 MiB ranges whatever
+  /// the file's length: a file may be mapped as far as a file can reach.
+  func resolveDaxFile(nodeid: UInt64, handle: UInt64, write: Bool) -> FuseDaxResolution {
+    guard window != nil else { return .error(38) }
+    let reach = UInt64(Int64.max) & ~4095
+    if let identity = service.identity(ofNode: nodeid), let number = windowNumbers[identity],
+      let known = windowFiles[number]
+    {
+      return .file(FuseDaxFile(file: number, size: reach, writable: known.writable))
+    }
+    // A file resolved earlier whose mapping was then refused is not held
+    // on to.
+    closeUnshown()
+    // The file is opened for writing where the grant and the file allow
+    // it, whichever access is asked for first: a range the guest reads
+    // through now it may ask to write through later.
+    var writable = service.grant.writable
+    var opened = service.openWindowFile(node: nodeid, write: writable)
+    if case .failure = opened, writable {
+      writable = false
+      opened = service.openWindowFile(node: nodeid, write: false)
+    }
+    switch opened {
+    case .failure(let error): return .error(error.errno)
+    case .success(let file):
+      let number = nextWindowFile
+      nextWindowFile += 1
+      windowFiles[number] = WindowFile(
+        identity: file.identity, descriptor: Int32(truncatingIfNeeded: file.handle),
+        writable: writable)
+      windowNumbers[file.identity] = number
+      return .file(FuseDaxFile(file: number, size: reach, writable: writable))
+    }
+  }
+
+  /// Have the window show `extents`: only the ranges whose file, place in
+  /// it or access changed are touched, so a range the guest keeps is never
+  /// without its file. When one cannot be shown the window is as it was.
+  func installDaxExtents(_ extents: [DaxExtent]) -> Bool {
+    guard let window else { return false }
+    func apply(_ changes: [DaxWindowChange]) -> Int {
+      for (index, change) in changes.enumerated() {
+        let length = change.end - change.start
+        if let number = change.file {
+          guard let file = windowFiles[number],
+            window.show(
+              file.descriptor, change.offset, change.writable && file.writable, change.start,
+              length)
+          else { return index }
+        } else if !window.show(nil, 0, false, change.start, length) {
+          return index
+        }
+      }
+      return changes.count
+    }
+    let changes = DaxWindow.changes(from: shown, to: extents)
+    let done = apply(changes)
+    guard done == changes.count else {
+      // Put back what the changed ranges showed before; one that was not
+      // reached is shown what it shows already.
+      _ = apply(DaxWindow.changes(from: extents, to: shown))
+      closeUnshown()
+      return false
+    }
+    shown = extents
+    closeUnshown()
+    return true
+  }
+
+  // The guest reaches the window's bytes here only while the window is
+  // not mapped in it: the file itself is read and written.
+  func readDaxByte(file: UInt64, offset: UInt64) -> UInt8 {
+    guard let file = windowFiles[file], offset <= UInt64(Int64.max) else { return 0 }
+    var byte: UInt8 = 0
+    return pread(file.descriptor, &byte, 1, off_t(offset)) == 1 ? byte : 0
+  }
+
+  func writeDaxByte(file: UInt64, offset: UInt64, value: UInt8) {
+    guard let file = windowFiles[file], file.writable, offset <= UInt64(Int64.max) else { return }
+    var byte = value
+    _ = pwrite(file.descriptor, &byte, 1, off_t(offset))
+  }
+
+  func daxWindowPlaced(at address: UInt64?) {
+    guard let window else { return }
+    if placed { _ = window.place(nil) }
+    placed = address != nil && window.place(address)
   }
 
   func schedule(queue: Int, waiting: Bool) {

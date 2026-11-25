@@ -92,6 +92,100 @@ private func tables(_ acpi: TvmmX64Acpi) throws -> [String: (Int, Int)] {
   }
 }
 
+/// A machine with a TPM (VM-061) has a `TPM2` table that says the TPM is
+/// reached through its memory-mapped TIS window, and a device in the
+/// namespace whose resources are that window; a machine without has
+/// neither, and its other tables are where they were.
+@Test func x64AcpiNamesTheTpmAndItsWindow() throws {
+  let power = try #require(TvmmX64PowerControl(sleepControlPort: 0x600, resetPort: 0x604))
+  let tpm = GuestAperture(base: 0xfed4_0000, length: 0x5000)
+  func compose(_ tpm: GuestAperture?) throws -> TvmmX64Acpi {
+    try #require(
+      TvmmX64Acpi.compose(
+        base: tablesBase, capacity: 0x2_0000, topology: try x64Topology(cpus: 2, boot: 2),
+        ecam: ecam, pciMemory: window, power: power, tpm: tpm))
+  }
+  let with = try compose(tpm)
+  let found = try tables(with)
+  let (at, length) = try #require(found["TPM2"])
+  #expect(with.bytes[at..<at + length].reduce(0, &+) == 0)
+  // No control area, and the start method of a memory-mapped TIS TPM.
+  #expect(le(with.bytes, at + 40, 8) == 0 && le(with.bytes, at + 48, 4) == 6)
+  let (dsdtAt, dsdtLength) = try #require(found["DSDT"])
+  let dsdt = Array(with.bytes[dsdtAt..<dsdtAt + dsdtLength])
+  #expect(dsdt.reduce(0, &+) == 0)
+  let identifier = Array("MSFT0101".utf8)
+  let named = try #require(
+    dsdt.indices.first {
+      $0 + identifier.count <= dsdt.count && Array(dsdt[$0..<$0 + identifier.count]) == identifier
+    })
+  // The fixed 32-bit memory range after the identifier is the window.
+  let range = try #require(
+    dsdt.indices.first { $0 > named && $0 + 12 <= dsdt.count && dsdt[$0] == 0x86 && dsdt[$0 + 1] == 9 })
+  #expect(le(dsdt, range + 4, 4) == tpm.base && le(dsdt, range + 8, 4) == tpm.length)
+
+  let without = try compose(nil)
+  let plain = try tables(without)
+  #expect(plain["TPM2"] == nil && plain.count == found.count - 1)
+  let (plainAt, plainLength) = try #require(plain["DSDT"])
+  let plainDsdt = Array(without.bytes[plainAt..<plainAt + plainLength])
+  #expect(
+    !plainDsdt.indices.contains {
+      $0 + identifier.count <= plainDsdt.count
+        && Array(plainDsdt[$0..<$0 + identifier.count]) == identifier
+    })
+  // A window that does not end below 4 GiB cannot be described.
+  #expect(
+    TvmmX64Acpi.compose(
+      base: tablesBase, capacity: 0x2_0000, topology: try x64Topology(cpus: 2, boot: 2),
+      ecam: ecam, pciMemory: window, power: power,
+      tpm: .init(base: 0xffff_f000, length: 0x5000)) == nil)
+}
+
+/// The bridge's resources name the 64-bit window when the machine has one
+/// (VM-060): a guest places 64-bit BARs only where the bridge says it
+/// forwards them.
+@Test func x64AcpiBridgeNamesItsSixtyFourBitWindow() throws {
+  let power = try #require(TvmmX64PowerControl(sleepControlPort: 0x600, resetPort: 0x604))
+  let high = GuestAperture(base: 0xf8_0000_0000, length: 32 << 30)
+  func bridgeRanges(_ pciWindow: GuestAperture?) throws -> [(base: UInt64, length: UInt64)] {
+    let acpi = try #require(
+      TvmmX64Acpi.compose(
+        base: tablesBase, capacity: 0x2_0000, topology: try x64Topology(cpus: 2, boot: 2),
+        ecam: ecam, pciMemory: window, pciWindow: pciWindow, power: power))
+    let (at, length) = try #require(try tables(acpi)["DSDT"])
+    #expect(acpi.bytes[at..<at + length].reduce(0, &+) == 0)
+    // The resource template is the buffer that ends with the end tag:
+    // walk its large descriptors from the bus-number one.
+    let bytes = Array(acpi.bytes[at..<at + length])
+    var cursor = try #require(
+      bytes.indices.first { $0 + 6 <= bytes.count && Array(bytes[$0..<$0 + 5]) == [0x88, 0x0d, 0, 2, 0x0c] })
+    var ranges: [(UInt64, UInt64)] = []
+    while bytes[cursor] != 0x79 {
+      let size = Int(le(bytes, cursor + 1, 2))
+      if bytes[cursor] == 0x87, bytes[cursor + 3] == 0 {
+        ranges.append((le(bytes, cursor + 10, 4), le(bytes, cursor + 22, 4)))
+      } else if bytes[cursor] == 0x8a, bytes[cursor + 3] == 0 {
+        #expect(le(bytes, cursor + 22, 8) == le(bytes, cursor + 14, 8) + le(bytes, cursor + 38, 8) - 1)
+        ranges.append((le(bytes, cursor + 14, 8), le(bytes, cursor + 38, 8)))
+      }
+      cursor += 3 + size
+    }
+    return ranges
+  }
+  let plain = try bridgeRanges(nil)
+  #expect(plain.count == 1 && plain[0].base == window.base && plain[0].length == window.length)
+  let windowed = try bridgeRanges(high)
+  #expect(windowed.count == 2 && windowed[0].base == window.base)
+  #expect(windowed[1].base == high.base && windowed[1].length == high.length)
+  // A window below 4 GiB is not one.
+  #expect(
+    TvmmX64Acpi.compose(
+      base: tablesBase, capacity: 0x2_0000, topology: try x64Topology(cpus: 2, boot: 2),
+      ecam: ecam, pciMemory: window, pciWindow: .init(base: 1 << 31, length: 1 << 20),
+      power: power) == nil)
+}
+
 @Test func x64AcpiDescribesTheProcessorsTheTopologyNames() throws {
   let topology = try x64Topology(cpus: 4, boot: 2)
   let power = try #require(TvmmX64PowerControl(sleepControlPort: 0x600, resetPort: 0x604))

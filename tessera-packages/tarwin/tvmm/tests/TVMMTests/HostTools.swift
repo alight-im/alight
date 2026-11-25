@@ -59,6 +59,16 @@ func runTakesFoldersByTagAndRefusesWhatIsNotOne() throws {
       base + ["--share", "work=/shared/w", "--share-ro", "media=/srv/a=b"])
   else { Issue.record("expected run"); return }
   #expect(plain.shares.isEmpty)
+  // The folders' window size is the backend's unless given; it is given
+  // in whole 2 MiB.
+  #expect(plain.shareWindowMiB == nil)
+  guard case .run(let sized) = try parseCommandLine(base + ["--share-window-mib", "64"]),
+    case .run(let none) = try parseCommandLine(base + ["--share-window-mib", "0"])
+  else { Issue.record("expected run"); return }
+  #expect(sized.shareWindowMiB == 64 && none.shareWindowMiB == 0)
+  for bad in ["3", "x", "-2"] {
+    #expect(throws: UsageError.self) { try parseCommandLine(base + ["--share-window-mib", bad]) }
+  }
   #expect(
     shared.shares == [
       RunSpec.Share(tag: "work", directory: URL(fileURLWithPath: "/shared/w"), writable: true),
@@ -77,6 +87,22 @@ func runTakesFoldersByTagAndRefusesWhatIsNotOne() throws {
 }
 
 @Test
+func runTakesTheProcessorsAMachineCanHaveNoFewerThanItStartsWith() throws {
+  let base = ["run", "--instance", "i", "--vcpus", "2", "--memory-mib", "512", "--dir", "/d",
+    "--kernel", "/k"]
+  guard case .run(let plain) = try parseCommandLine(base),
+    case .run(let more) = try parseCommandLine(base + ["--max-vcpus", "6"]),
+    case .run(let same) = try parseCommandLine(base + ["--max-vcpus", "2"])
+  else { Issue.record("expected run"); return }
+  #expect(plain.maximumVcpus == nil)
+  #expect(more.vcpus == 2 && more.maximumVcpus == 6)
+  #expect(same.maximumVcpus == 2)
+  for refused in ["1", "0", "many"] {
+    #expect(throws: UsageError.self) { try parseCommandLine(base + ["--max-vcpus", refused]) }
+  }
+}
+
+@Test
 func runTakesASnapshotDirectoryAndASnapshotToStartFrom() throws {
   let base = ["run", "--instance", "i", "--vcpus", "2", "--memory-mib", "512", "--dir", "/d",
     "--kernel", "/k"]
@@ -90,6 +116,21 @@ func runTakesASnapshotDirectoryAndASnapshotToStartFrom() throws {
     return
   }
   #expect(plain.sockets == nil && socketed.sockets?.path == "/v")
+  guard case .run(let typed) = try parseCommandLine(base + ["--input", "/i"]),
+    case .run(let some) = try parseCommandLine(
+      base + ["--input", "/i", "--input-devices", "tablet,keyboard"])
+  else {
+    Issue.record("not a run")
+    return
+  }
+  #expect(plain.input == nil && typed.input?.path == "/i" && typed.inputDevices == nil)
+  #expect(some.inputDevices == ["tablet", "keyboard"])
+  // The devices need their socket, and each is one the machine can have, once.
+  for extra in [["--input-devices", "keyboard"], ["--input", "/i", "--input-devices", "wheel"],
+    ["--input", "/i", "--input-devices", "touch,touch"], ["--input", "/i", "--input-devices", ""]]
+  {
+    #expect(throws: UsageError.self) { try parseCommandLine(base + extra) }
+  }
   #expect(kept.snapshots?.path == "/s" && kept.restore == nil)
   #expect(restored.snapshots?.path == "/s" && restored.restore == 7)
   // A snapshot to start from needs the directory it is in, and a number.

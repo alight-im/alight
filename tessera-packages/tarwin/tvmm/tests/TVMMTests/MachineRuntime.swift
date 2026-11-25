@@ -420,6 +420,53 @@ private func runtimeNanoseconds() -> UInt64 {
   #expect(late <= max(early * 2, 250_000))
 }
 
+/// VM-061: a machine with a TPM answers accesses to the TPM's window from
+/// it; one without has nothing there, and a TPM whose window would lie in
+/// the machine's RAM is not a machine.
+@Test func runtimeAnswersTheTpmWindowFromTheMachinesTpm() throws {
+  final class NoEntropy: VirtualTPMEntropySource {
+    func randomBytes(_ count: Int) -> [UInt8]? { nil }
+  }
+  let topology = try #require(runtimeTopology())
+  let ram = GuestAperture(base: 0x4000_0000, length: 0x200_0000)
+  let ecam = GuestAperture(base: 0x1000_0000, length: 1 << 20)
+  let pci = GuestAperture(base: 0xc000_0000, length: 1 << 24)
+  let model = try #require(
+    VirtualTPM(entropy: NoEntropy(), platformAuthorization: [], indexes: []))
+  func runtime(ram: GuestAperture, tpm: Bool, cpu: RuntimeCpu) throws -> TvmmMachineRuntime? {
+    TvmmMachineRuntime(
+      topology: topology, ram: ram, ecam: ecam, pciMemory: pci, executable: [ram],
+      bridge: try #require(VirtioPCIBridge(aperture: pci)), bootCpus: [cpu],
+      tpm: tpm ? TvmmTpmWindow(tpm: model) : nil)
+  }
+  let base = TvmmTpmWindow.aperture.base
+  let cpu = RuntimeCpu()
+  let with = try #require(try runtime(ram: ram, tpm: true, cpu: cpu))
+  // The locality is taken by a write and seen taken by a read.
+  let take = try #require(mmioExit(address: base, width: 1, write: true, data: 0x02))
+  let access = try #require(mmioExit(address: base, width: 1, write: false, register: 4))
+  #expect(with.service(exit: access, cpuIndex: 0) == .resume)
+  #expect(with.service(exit: take, cpuIndex: 0) == .resume)
+  #expect(with.service(exit: access, cpuIndex: 0) == .resume)
+  #expect(cpu.mmioReads.count == 2 && cpu.mmioReads[0].register == 4)
+  #expect(cpu.mmioReads[0].value & 0x20 == 0 && cpu.mmioReads[1].value & 0x20 != 0)
+  // The same bytes through the window itself.
+  #expect(with.tpm?.read(offset: 0, width: 1) == cpu.mmioReads[1].value)
+
+  let bare = RuntimeCpu()
+  let without = try #require(try runtime(ram: ram, tpm: false, cpu: bare))
+  #expect(
+    without.service(exit: access, cpuIndex: 0)
+      == .fault(.unmappedMmio(address: base, width: 1, write: false)))
+  #expect(
+    without.service(exit: take, cpuIndex: 0)
+      == .fault(.unmappedMmio(address: base, width: 1, write: true)))
+
+  let over = GuestAperture(base: base - 0x1000, length: 0x10_0000)
+  #expect(try runtime(ram: over, tpm: true, cpu: RuntimeCpu()) == nil)
+  #expect(try runtime(ram: over, tpm: false, cpu: RuntimeCpu()) != nil)
+}
+
 // MARK: - Native hypervisor backend
 
 /// The kernel's side of the §23.3 vCPU contract, as far as a VMM can observe

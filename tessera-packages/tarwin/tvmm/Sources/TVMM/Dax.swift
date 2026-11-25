@@ -176,3 +176,81 @@ public struct DaxWindow {
     return nil
   }
 }
+
+/// What a window shows over one range after a change of its extents: a
+/// file's bytes, or nothing.
+public struct DaxWindowChange: Equatable {
+  public let start: UInt64
+  public let end: UInt64
+  /// The file and where in it `start` is, or nil where the window now shows
+  /// nothing.
+  public let file: UInt64?
+  public let offset: UInt64
+  public let writable: Bool
+}
+
+extension DaxWindow {
+  /// The ranges of a window whose translation differs between two sets of
+  /// extents, each sorted and disjoint, in order and with what the later set
+  /// has there. A range both sets translate alike is in none of them, so a
+  /// host that applies the changes never disturbs a mapping the guest keeps:
+  /// replacing one range costs the host that range, however many others the
+  /// window holds.
+  public static func changes(from old: [DaxExtent], to new: [DaxExtent]) -> [DaxWindowChange] {
+    var result: [DaxWindowChange] = []
+    func emit(_ start: UInt64, _ end: UInt64, _ extent: DaxExtent?) {
+      guard start < end else { return }
+      let offset = extent.map { $0.offset + (start - $0.start) } ?? 0
+      if let last = result.last, last.end == start, last.file == extent?.file,
+        last.writable == (extent?.writable ?? false),
+        extent == nil || last.offset + (start - last.start) == offset
+      {
+        result[result.count - 1] = DaxWindowChange(
+          start: last.start, end: end, file: last.file, offset: last.offset,
+          writable: last.writable)
+      } else {
+        result.append(
+          DaxWindowChange(
+            start: start, end: end, file: extent?.file, offset: offset,
+            writable: extent?.writable ?? false))
+      }
+    }
+    var o = 0
+    var n = 0
+    var at: UInt64 = 0
+    while o < old.count || n < new.count {
+      // Extents wholly behind the cursor are done with.
+      if o < old.count, old[o].end <= at {
+        o += 1
+        continue
+      }
+      if n < new.count, new[n].end <= at {
+        n += 1
+        continue
+      }
+      let before = o < old.count ? old[o] : nil
+      let after = n < new.count ? new[n] : nil
+      let inOld = before.map { $0.start <= at } ?? false
+      let inNew = after.map { $0.start <= at } ?? false
+      // The cursor's piece ends where either set next begins or ends.
+      var end = UInt64.max
+      if let before { end = min(end, inOld ? before.end : before.start) }
+      if let after { end = min(end, inNew ? after.end : after.start) }
+      switch (inOld, inNew) {
+      case (false, false): break
+      case (true, false): emit(at, end, nil)
+      case (false, true): emit(at, end, after)
+      case (true, true):
+        let was = before!
+        let now = after!
+        if was.file != now.file || was.writable != now.writable
+          || was.offset + (at - was.start) != now.offset + (at - now.start)
+        {
+          emit(at, end, now)
+        }
+      }
+      at = end
+    }
+    return result
+  }
+}

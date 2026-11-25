@@ -75,6 +75,27 @@ public struct VirtualTPMNVIndex {
 
   var type: UInt32 { (attributes >> 4) & 0xf }
 
+  /// What a stopped machine's record holds of the index: what the guest
+  /// can change of it.
+  func encodeState(into out: inout StateWriter) {
+    out.put(UInt64(index), 4)
+    out.put(UInt64(attributes), 4)
+    out.put(counted: data)
+  }
+
+  /// Take the recorded attributes and contents; false when they are not
+  /// ones this index can have.
+  mutating func restoreState(attributes recorded: UInt32, data recordedData: [UInt8]) -> Bool {
+    guard
+      let checked = VirtualTPMNVIndex(
+        index: index, attributes: recorded, data: recordedData, authorization: authorization),
+      checked.type == type, recordedData.count == data.count
+    else { return false }
+    attributes = recorded
+    data = recordedData
+    return true
+  }
+
   func authorizationMatches(_ password: [UInt8]) -> Bool {
     tpmEqualSecret(password, authorization)
   }
@@ -500,6 +521,54 @@ public struct VirtualTPM {
     index.increment()
     nv[index.index] = index
     return Self.success(tag: 0x8002, body: [], sessions: true)
+  }
+
+  /// The state a stopped machine's record holds (§24.4): the PCRs, those a
+  /// Shutdown(STATE) saved, the NV indexes' attributes and contents, and
+  /// where the TPM is between Startup and Shutdown. The inventory of
+  /// indexes and the platform authorization are the machine's configuration
+  /// and are not in it.
+  func encodeState(into out: inout StateWriter) {
+    out.put(initialized)
+    out.put(tested)
+    out.put(UInt64(pcrUpdateCounter), 4)
+    for pcr in pcrs { out.bytes += pcr }
+    out.put(savedPcrs != nil)
+    for pcr in savedPcrs ?? [] { out.bytes += pcr }
+    out.put(UInt64(nv.count), 1)
+    for key in nv.keys.sorted() { nv[key]!.encodeState(into: &out) }
+  }
+
+  /// Take a recorded state whole, or leave the TPM as it was: false for a
+  /// record of a TPM with other indexes than this one's.
+  mutating func restoreState(from reader: inout StateReader) -> Bool {
+    func bank(_ reader: inout StateReader) -> [[UInt8]] {
+      (0..<Self.pcrCount).map { _ in (0..<32).map { _ in UInt8(reader.take(1)) } }
+    }
+    let wasInitialized = reader.flag()
+    let wasTested = reader.flag()
+    let counter = UInt32(reader.take(4))
+    let recorded = bank(&reader)
+    let saved = reader.flag() ? bank(&reader) : nil
+    guard Int(reader.take(1)) == nv.count, !reader.failed else { return false }
+    var indexes = nv
+    for _ in 0..<nv.count {
+      let key = UInt32(reader.take(4))
+      let attributes = UInt32(reader.take(4))
+      let data = reader.counted()
+      guard !reader.failed, var index = indexes[key],
+        index.restoreState(attributes: attributes, data: data)
+      else { return false }
+      indexes[key] = index
+    }
+    guard !reader.failed else { return false }
+    initialized = wasInitialized
+    tested = wasTested
+    pcrUpdateCounter = counter
+    pcrs = recorded
+    savedPcrs = saved
+    nv = indexes
+    return true
   }
 
   /// Execute one complete TPM command buffer. The result is always one complete
