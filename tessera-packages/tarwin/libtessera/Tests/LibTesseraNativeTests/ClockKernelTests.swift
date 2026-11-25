@@ -208,11 +208,13 @@ private var clockISAs: [CallISA] { [.aarch64, .x64, .rv64] }
     let page = try world.mapped()
     world.time.advance(4_000)
 
-    // Nobody set UTC: the page cannot answer and the kernel says so.
+    // Nobody set UTC: the page itself answers BadState; only the details
+    // call, which has no shared-page form, enters the kernel for the same answer.
     #expect(page.read(.realtime) == nil)
     #expect(code { _ = try application.timeRead(.realtime, page: page) } == .badState)
+    #expect(application.gate.entries == 0)
     #expect(code { _ = try application.timeRealtimeDetails() } == .badState)
-    #expect(application.gate.entries == 2)
+    #expect(application.gate.entries == 1)
 
     try service.clockStep(world.clock, utc: epoch, errorBound: 250, source: .trusted)
     // The timers were told once, with the page already showing the new UTC.
@@ -427,13 +429,13 @@ private var clockISAs: [CallISA] { [.aarch64, .x64, .rv64] }
     world.time.advance(2_000)
 
     #expect(world.suspend())
-    // While the system suspends the page answers nothing, so each read
-    // enters the kernel, which answers nothing either.
+    // While the system suspends the page answers nothing; the read reports
+    // the same BadState without asking the kernel what it already knows.
     for clock in [Clock.monotonic, .boottime, .realtime] {
       #expect(page.read(clock) == nil)
       #expect(code { _ = try application.timeRead(clock, page: page) } == .badState)
     }
-    #expect(application.gate.entries == 3)
+    #expect(application.gate.entries == 0)
     #expect(
       code { try service.clockStep(world.clock, utc: epoch, errorBound: 0, source: .trusted) }
         == .badState)
@@ -445,7 +447,7 @@ private var clockISAs: [CallISA] { [.aarch64, .x64, .rv64] }
     #expect(try application.timeRead(.monotonic, page: page) == 2_050)
     #expect(try application.timeRead(.boottime, page: page) == 702_050)
     #expect(try application.timeRead(.realtime, page: page) == epoch + 702_050)
-    #expect(application.gate.entries == 3)
+    #expect(application.gate.entries == 0)
   }
 }
 

@@ -80,13 +80,19 @@ extension LibTessera {
     try call(TarwinCall.timeRead, UInt64(clock.rawValue)).first
   }
 
-  /// `Time.read` with no system call whenever the time page can answer;
-  /// the kernel is asked only for CPU clocks and for a page it is rewriting.
+  /// `Time.read` of a page clock with no system call. The page's three
+  /// clocks never fall back into the kernel: when the page cannot answer,
+  /// the call has no time to return and `BadState` is the clock's
+  /// unavailable-state error. CPU clocks are not on the page and still use
+  /// the kernel.
   @inline(__always)
   public mutating func timeRead<C: CounterSource>(_ clock: Clock, page: TimePage<C>)
     throws(TesseraError) -> UInt64
   {
-    if let now = page.read(clock) { return now }
+    guard clock.rawValue > Clock.realtime.rawValue else {
+      guard let now = page.read(clock) else { throw TesseraError(.badState) }
+      return now
+    }
     return try timeRead(clock)
   }
 
