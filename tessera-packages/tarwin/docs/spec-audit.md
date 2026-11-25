@@ -13002,7 +13002,62 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   command encoder or family backend names buffers yet, so `beginUse`
   has no caller outside tests; no hardware driver uses the table.
 
-  The status stays Partial.
+- Folded at 12061 (the specification's own change of 11887 with the
+  implementation of the same landing and the citation cleanup of
+  11919; read clause by clause, the sources cited run in their
+  packages' suites, not rerun here beyond `DeviceSpaceTests`), §22.5
+  to §22.12, which this landing added to the specification.
+  - §22.5 rule 4 and §22.11 rule 2 (no compiler in a driver; no
+    source text, intermediate IR or unverified machine code):
+    `tarwin-gpu/Sources/TarwinGPU/Program.swift:9`-`:10` names
+    `intermediate` and `unverifiedMachineCode` as admission refusals,
+    `:154`-`:155` refuses them and source text, and `:115` has the
+    family code identify the compiler backend whose binaries the
+    device executes.
+  - §22.8 rules 3 to 5 (the ring geometry, the position discipline,
+    the bidirectional-control composition): the geometry guard of
+    `UserQueue.swift:15`-`:16` is exactly power-of-two 64 to 65,536
+    with 64- or 128-byte slots and `:23` lays slots from byte 128;
+    `initializeMemoryImage` (`:166`) zeroes the image before either
+    endpoint is published, with geometry from the trusted registration
+    and never the image; `validatePair` (`:137`-`:163`) refuses one
+    allocation's overlapping storage as two rings and binds both to
+    the same client, context, device and live slot epoch; the
+    completion direction requires bidirectional device access (`:251`)
+    and the submission direction a doorbell grant of the same process
+    and live epoch. The position discipline itself is the transport
+    endpoints', and the one endpoint implementation of the contract is
+    the paravirtual guest driver's: `drivers/tvgpu/Sources/TvGpuGuest/Ring.swift:17`-`:24`
+    is byte 0 the producer position, byte 64 the consumer position,
+    byte 128 the slots, release after the copy and acquire before it,
+    and `:44`-`:45` latches a position outside the capacity window as
+    corruption rather than consuming it. No hardware driver endpoint
+    exists.
+  - §22.9 rules 4 and 5 (the deadline is one value; a compositor
+    release distinct from GPU completion): `kmetal-driver`'s
+    `Presentation.swift` holds a frame through GPU completion into
+    `.released` (`:29`, `:97`-`:98`, `:254`-`:259`) and makes the
+    drawable reusable only then, which the MosaicDisplay profile
+    entries above already record on the kernel side.
+  - §22.11 rule 1 (explicit video sessions): `VideoSession.swift:18`-`:36`
+    binds codec, profile, level, resolution range, reference-frame
+    capacity, output format and protectedness as exact session facts.
+  - §22.10: recovery scope, quarantine and fresh epochs are
+    `Recovery.swift` (already in this entry from GP-042's fold);
+    output protection `OutputProtection.swift`; the counter,
+    capture and debugging rules `Observability.swift`; completion
+    ordering `CompletionOrder.swift`, whose lane faults noncanonical
+    evidence (`:46`, `:81`, `:203`).
+  - **Gaps that stand:** §22.5 rules 1 to 3 are duties of a hardware
+    driver, and there is still no hardware family driver — the only
+    endpoints are the paravirtual guest's and the portable software
+    device — so the validation-on-private-copies and no-trust-in-client
+    rules have no conformer beyond `kmetal-driver`'s own tables;
+    §22.7 rule 6's registration over the trusted aperture and
+    resizable-BAR window is `DeviceMemory.swift` on the kernel side
+    (GP-054's fold above) with no driver caller; nothing of §22.12's
+    W4 exit runs end to end, and no kernel image registers the queue,
+    doorbell or fence providers. The status stays Partial.
 
 ### §23 The hypervisor — Partial
 
