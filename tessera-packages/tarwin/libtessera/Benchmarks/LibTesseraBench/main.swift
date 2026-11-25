@@ -182,10 +182,12 @@ word.deallocate()
 
 let powerPage = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
 powerPage.initializeMemory(as: UInt8.self, repeating: 0)
+powerPage.storeBytes(of: UInt32(50).littleEndian, toByteOffset: 0, as: UInt32.self)
+powerPage.storeBytes(of: UInt64(2).littleEndian, toByteOffset: 64, as: UInt64.self)
 if let reader = PowerPage(page: UnsafeRawBufferPointer(powerPage)) {
   var percent: UInt64 = 0
   measure("power read from the shared page", iterations: iterations) { _ in
-    percent &+= UInt64(reader.read()?.batteryPercent ?? 0)
+    percent &+= UInt64((try? tessera.powerRead(page: reader))?.batteryPercent ?? 0)
   }
 }
 powerPage.deallocate()
