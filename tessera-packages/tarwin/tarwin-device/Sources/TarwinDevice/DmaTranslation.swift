@@ -14,11 +14,11 @@ public enum DmaLeaf: Equatable, Sendable {
 }
 
 /// One translation unit as the kernel's DMA path drives it (Tarwin §19.4
-/// rule 1): the operations the four backends (`Smmuv3Unit`, `VtdScalableUnit`,
-/// `AmdViUnit`, `RiscvIommuUnit`) have in common, with the unit's registers
-/// and table memory behind them. A value is a handle onto the unit, used
-/// under the lock that serializes the unit; no function sleeps or allocates
-/// outside the unit's own table memory.
+/// rule 1): the operations the backends (`Smmuv3Unit`, `VtdLegacyUnit`,
+/// `VtdScalableUnit`, `AmdViUnit`, `RiscvIommuUnit`) have in common, with
+/// the unit's registers and table memory behind them. A value is a handle
+/// onto the unit, used under the lock that serializes the unit; no function
+/// sleeps or allocates outside the unit's own table memory.
 public protocol DmaTranslation {
   /// One group's address space in the unit.
   associatedtype Domain: ~Copyable
@@ -125,6 +125,76 @@ public struct Smmuv3Translation<R: Smmuv3Registers, M: Smmuv3Memory>: DmaTransla
   {
     unit.invalidateDeviceCache(
       stream: requester, address: address, span: span, registers: &registers, memory: &memory)
+  }
+}
+
+/// A legacy VT-d unit as a `DmaTranslation`: second-level domains of 39-bit
+/// input and 4 KiB pages, reached through the unit's root table. The legacy
+/// profile offers no device address-translation cache, so every device-cache
+/// operation is refused rather than silently omitted.
+public struct VtdLegacyTranslation<R: VtdRegisters, M: VtdTableMemory>: DmaTranslation {
+  public let unit: VtdLegacyUnit
+  public let rootTable: UInt64
+  public let physicalBits: UInt8
+  public var registers: R
+  public var memory: M
+
+  public init(unit: VtdLegacyUnit, rootTable: UInt64, physicalBits: UInt8, registers: R, memory: M) {
+    self.unit = unit
+    self.rootTable = rootTable
+    self.physicalBits = physicalBits
+    self.registers = registers
+    self.memory = memory
+  }
+
+  public var aperture: DeviceRange { DeviceRange(base: 4096, length: (1 << 39) - 4096) }
+  public var pageBytes: UInt64 { 4096 }
+  public var domainLimit: UInt16 { unit.maxDomain }
+  public var deviceCaches: Bool { false }
+
+  public mutating func makeDomain(id: UInt16) -> VtdDomain? {
+    VtdDomain(id: id, physicalBits: physicalBits, memory: &memory)
+  }
+  public mutating func bind(
+    _ domain: borrowing VtdDomain, requester: UInt32, deviceCache: Bool
+  ) -> VtdBinding? {
+    guard !deviceCache, let source = UInt16(exactly: requester) else { return nil }
+    return domain.bind(rootTable: rootTable, requester: source, unit: unit, memory: &memory)
+  }
+  /// Legacy units cache context entries. Publishing a binding therefore ends
+  /// in the same synchronous context and translation invalidation pair that
+  /// retirement uses; both operations are idempotent, so a timed-out attempt
+  /// is retried exactly as written.
+  public mutating func activate(_ binding: inout VtdBinding) -> Bool {
+    unit.flushContexts(registers: &registers) && unit.flushTranslations(registers: &registers)
+  }
+  public mutating func retire(_ binding: inout VtdBinding) -> Bool {
+    binding.retire(
+      requesterStoppedAndDrained: true, unit: unit, memory: &memory, registers: &registers)
+  }
+  public mutating func leaf(_ domain: borrowing VtdDomain, iova: UInt64) -> DmaLeaf {
+    domain.leaf(iova: iova, memory: &memory)
+  }
+  /// Legacy second-level entries carry read and write separately, so a
+  /// device-write page needs no read authority.
+  public mutating func mapPage(
+    _ domain: borrowing VtdDomain, iova: UInt64, frame: UInt64, access: DmaAccess,
+    memoryReadable: Bool
+  ) -> Bool {
+    domain.mapPage(iova: iova, frame: frame, access: access, memory: &memory)
+  }
+  public mutating func detach(_ domain: borrowing VtdDomain, iova: UInt64, frame: UInt64) -> Bool {
+    domain.detach(iova: iova, frame: frame, memory: &memory)
+  }
+  public mutating func drainDetached(_ domain: borrowing VtdDomain, iova: UInt64, frame: UInt64)
+    -> Bool
+  {
+    domain.drainDetached(iova: iova, frame: frame, unit: unit, memory: &memory, registers: &registers)
+  }
+  public mutating func invalidateDeviceCache(requester: UInt32, address: UInt64, span: UInt8)
+    -> Bool
+  {
+    false
   }
 }
 
