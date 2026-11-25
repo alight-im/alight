@@ -306,11 +306,12 @@ import Testing
     (_, checkpoint, _) = partial(fixture, staging)
     download = resumed(staging, checkpoint)
     transport = ModelTransport(fixture)
+    let other = Digest256(w0: 1, w1: 2, w2: 3, w3: 4)
     let step = download.advance(
       transport: &transport, authority: ModelAuthority(), running: fixture.running,
-      holding: fixture.targetRoot, chunk: 512)
+      holding: other, chunk: 512)
     #expect(step != .complete && !download.isComplete)
-    #expect(transport.asked.first == .delta(from: fixture.targetRoot))
+    #expect(transport.asked.first == .delta(from: other))
     #expect(transport.delivered(.delta) == 0)
 
     // Unchanged, the same record continues where it stopped.
