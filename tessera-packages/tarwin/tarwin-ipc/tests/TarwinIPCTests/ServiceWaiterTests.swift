@@ -264,6 +264,36 @@ final class ServiceWaiterTests: XCTestCase {
     XCTAssertEqual(cpu.charging, 2)
   }
 
+  /// The production scheduler's fused reply-and-wait is what the IPC
+  /// boundary publishes: its native result is converted at the composition
+  /// edge, and the returned receiver is immediately consumable by the next
+  /// direct call although the server never became runnable in between.
+  func testProductionSchedulerReplyAndWaitFeedsTheNextDirectCall() {
+    var cpu = BootstrapCPU(now: 0, identity: 1)
+    XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.background))
+    XCTAssertTrue(cpu.create(id: 2, qos: SchedClass.interactive))
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 1)
+    let service: UInt64 = 77
+    guard let waiting = cpu.waitForService(service, now: 0)
+    else { return XCTFail("server was not parked") }
+    XCTAssertTrue(cpu.wake(2, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 2)
+    guard let loan = cpu.call(service, waiting: waiting, now: 1, deliver: { true })
+    else { return XCTFail("parked server was not called") }
+    XCTAssertEqual(cpu.running, 1)
+
+    let ended = cpu.replyAndWaitResult(loan, now: 2, deliver: { true })
+    guard case .parked(let receiver) = ended
+    else { return XCTFail("production scheduler did not leave the server parked") }
+    XCTAssertEqual(receiver.service, service)
+    XCTAssertEqual(receiver.thread, 1)
+    XCTAssertEqual(cpu.running, 2)
+
+    XCTAssertNotNil(cpu.call(service, waiting: receiver, now: 3, deliver: { true }))
+    XCTAssertEqual(cpu.running, 1)
+  }
+
   func testSubmitUsesDirectPathWithoutQueueing() {
     let fixture = WaiterFixture()
     var cpu = cpuWithServerAndClient()

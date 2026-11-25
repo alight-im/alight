@@ -175,7 +175,7 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   }
 
   /// Publish `wait`, the receiver a replying server was parked as
-  /// (`DirectSwitchCPU.replyAndWait`), as `receive` publishes the one it
+  /// (`DirectSwitchCPU.replyAndWaitResult`), as `receive` publishes the one it
   /// parks. `canAdopt` held before the reply and the locks were not
   /// released since.
   public mutating func adopt(_ wait: CPU.Receiver, service: ServiceEnd, into area: ServiceArea) {

@@ -8275,6 +8275,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   9247 (only the tests' harness parks the server) is as it was. The
   status stays Mechanism.
 
+- Read at 11170 (IP-085; `ServiceWaiterTests` run here, 3 passed),
+  §16.4 rules 1 and 2. The scheduler half of the gap of 9247 is closed
+  at the IPC package boundary: `TarwinSched.BootstrapCPU` now has the
+  fused transition (`BootstrapCPU.replyAndWait`), while the IPC protocol
+  names its requirement `replyAndWaitResult` because the scheduler's
+  native result cannot be IPC's enum without making the lower layer
+  depend on this package. `SchedulerBridge`
+  (`tarwin-ipc/Sources/TarwinIPCChannels/SchedulerBridge.swift`) is the
+  one conversion point, and
+  `ServiceWaiterTests.testProductionSchedulerReplyAndWaitFeedsTheNextDirectCall`
+  proves that the converted receiver is immediately consumable by the
+  next direct call although the server never became runnable in between.
+  A scheduler without the operation still has the boundary's ordinary
+  reply fallback. **Gaps that stand:** the composition gaps above are
+  unchanged (`TarwinIPCKernel` is not linked into the kernel image), and
+  no production server loop outside the package tests and benchmark is
+  yet shown calling LibTessera's waiting reply form.
+
 ### §17 Time and timers — Partial
 
 - §17.1: clocks `tarwin-time/Sources/TarwinTime/OneShotTimers.swift:2`; slew
