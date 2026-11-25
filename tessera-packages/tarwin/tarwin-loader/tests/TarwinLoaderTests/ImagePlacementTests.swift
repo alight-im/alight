@@ -22,6 +22,50 @@ final class ImagePlacementTests: XCTestCase {
     }
   }
 
+  func testAnImagesReservationCoversItsSegmentsAndIsPlaceable() throws {
+    var bytes = try NativeExecutableSegmentTests.signedFixture()
+    let requirement: (inout [UInt8]) -> ImageReservationRequirement? = { bytes in
+      bytes.withUnsafeBytes { file in
+        inspectELF(
+          file, target: ElfMachine.aarch64, addressLimit: 1 << 32, finalized: false,
+          requiresEntry: true
+        ).flatMap { imageReservationRequirement($0, file: file, machine: ElfMachine.aarch64) }
+      }
+    }
+    let need = try XCTUnwrap(requirement(&bytes))
+    // Every loadable byte lies inside the reservation, which is whole pages
+    // and one the image window can place.
+    var end: UInt64 = 0
+    bytes.withUnsafeBytes { file in
+      let count = Int(file.loadUnaligned(fromByteOffset: 56, as: UInt16.self))
+      for at in stride(from: 64, to: 64 + count * 56, by: 56)
+      where file.loadUnaligned(fromByteOffset: at, as: UInt32.self) == 1 {
+        end = max(
+          end,
+          file.loadUnaligned(fromByteOffset: at + 16, as: UInt64.self)
+            + file.loadUnaligned(fromByteOffset: at + 40, as: UInt64.self))
+      }
+    }
+    XCTAssertGreaterThan(end, 0)
+    XCTAssertGreaterThanOrEqual(need.bytes, end)
+    XCTAssertEqual(need.bytes % page, 0)
+    XCTAssertEqual(need.alignment % page, 0)
+    XCTAssertNotNil(
+      ImagePlacementSpace(
+        machine: ElfMachine.aarch64, span: need.bytes, alignment: need.alignment, occupied: none))
+    // A file cut short of its program headers has no reservation.
+    XCTAssertNil(
+      bytes.withUnsafeBytes { file in
+        inspectELF(
+          file, target: ElfMachine.aarch64, addressLimit: 1 << 32, finalized: false,
+          requiresEntry: true
+        ).flatMap {
+          imageReservationRequirement(
+            $0, file: UnsafeRawBufferPointer(rebasing: file[..<64]), machine: ElfMachine.aarch64)
+        }
+      })
+  }
+
   func testExactlyEnoughAfterFragmentationAndOneStartTooFew() throws {
     // Leave one run of three pages and one long run. Two-page images
     // lose one legal start per run; counting free pages would admit too many.

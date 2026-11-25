@@ -2697,12 +2697,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     page index and export index built once (`ImageCatalogBuild.swift`),
     and judged again only after the revocation list, trust store,
     developer mode or day changed (tests and scale `ImageCatalogTests`).
+    The installer's `ProcessImageProvider` over the catalog is
+    `CatalogImageProvider`
+    (`loader-memory/Sources/TarwinLoaderMemory/CatalogImageProvider.swift`,
+    LD-145): it opens the module in the catalog, judges and builds a
+    not yet judged image outside the catalog's lock, waits for another
+    load's judgement, pins what the process needs in one block, and
+    draws the image's base among the free positions of the image window
+    with the kernel's random words (section 13.9); a refusal or a
+    shortage leaves nothing pinned, and a shortage records nothing
+    against the image (tests `CatalogImageProviderTests`, scale
+    `CatalogImageProviderBenchmarks`).
     **Gap:**
-    nothing implements its `ProcessImageProvider` outside tests: no
-    kernel composition asks the catalog, runs the judgement and draws
-    the image's placement, so the hosted loader still loads the group its caller
+    no kernel image conforms to `ImageLoadKernel`, through which the
+    provider gets the catalog's lock, pinned memory, random words, the
+    judgement against the trust state and the binder, so the hosted
+    loader still loads the group its caller
     hands it (`Loader.swift:159`, `loadGroup`) and resolves through a
-    closure.
+    closure; the provider is generic and the loader-memory embedded
+    check compiles it without specializing it.
     `planEagerImageLoadOrder` (`ImageDependencyPlan.swift:80`), which
     orders a group known in advance, has no caller.
     The binding itself is `ImageModuleTable` (`ImageModuleTable.swift`,
