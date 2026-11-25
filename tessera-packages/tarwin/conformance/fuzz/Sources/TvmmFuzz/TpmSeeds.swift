@@ -73,8 +73,9 @@ extension TvmmTpmFuzz {
     ]
     var seeds: [[UInt8]] = [
       script(0, boot),
-      // Through the window, the locality given up after every command.
-      script(S.window, [S.delivery(7)] + boot),
+      // Through the window: once with the locality kept and the FIFO
+      // re-armed after every response, and once with the locality given up.
+      script(S.window, [S.delivery(6)] + boot),
       script(S.window | S.platformPassword | S.slotPassword, [S.delivery(7)] + boot + [S.shutdown(1)]),
       // Capabilities read in pages, from the middle, past the end and of
       // kinds outside the profile.
