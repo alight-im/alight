@@ -4,9 +4,9 @@ import TarwinObject
 import TarwinSyscall
 
 private struct DatagramDestination {
-  let buffers: NetScatter, source: UnsafeMutableRawBufferPointer?
+  let buffers: NetScatterStore, source: UnsafeMutableRawBufferPointer?
   func copy(_ message: UdpMessage, interface: UInt32) -> (bytes: UInt64, flags: UInt64) {
-    var dest = buffers
+    var dest = buffers.scatter
     let n = min(dest.capacity, message.bytes.count)
     dest.copy(message.bytes.prefix(n))
     if let source {
@@ -45,7 +45,7 @@ public struct DatagramReceive: ~Copyable {
       flags & ~3 == 0
     else { return .unsupported }
     guard caller.exit == nil, permitted else { return .denied }
-    guard let dest = NetScatter(buffers, limit: maxVectors),
+    guard let dest = NetScatterStore(buffers, limit: maxVectors),
       call == TarwinCall.endpointReceiveFrom
         ? (source?.count == 32 && source?.baseAddress != nil) : source == nil
     else { return .invalid }
@@ -76,7 +76,7 @@ public struct DatagramReceive: ~Copyable {
     var targets: [DatagramDestination] = []
     var left = maxVectors
     for (i, v) in buffers.enumerated() {
-      guard let dest = NetScatter(v, limit: left) else { return .invalid }
+      guard let dest = NetScatterStore(v, limit: left) else { return .invalid }
       left -= v.count
       targets.append(
         DatagramDestination(
