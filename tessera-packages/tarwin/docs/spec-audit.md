@@ -9468,6 +9468,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`tarwin-panic/Sources/TarwinPanic/PanicCause.swift:234`) that "in
     kernel memory it panics" has a cause for: nothing reads the error
     record to tell a memory error from another machine check.
+- Folded at 11796 (AA-068, the change of 11752; read,
+  `MachineCheckTests` run here, 5 passed), §18.5. aarch64 now has the
+  exception-delivered decoder the entry above says was missing:
+  `ArmSErrorSyndrome` accepts only well-formed SError evidence and
+  distinguishes implementation-defined, reserved, corrected and every
+  architected uncorrected asynchronous error type
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/MachineCheck.swift:49`
+  to `:82`); `armMemoryErrorException` separately recognizes the
+  synchronous external-abort and parity/ECC fault statuses, their
+  table-walk levels, instruction fetches and whether the vector came
+  from user execution, while refusing ordinary memory faults and other
+  vectors (`:124` to `:186`). The tests cover every architected AET,
+  malformed evidence and the synchronous forms. **Gaps that stand:**
+  this is a pure decoder. Nothing outside `MachineCheck.swift` and its
+  tests names `armMemoryErrorException` or `ArmSErrorSyndrome`; the
+  linked kernel's machine-check disposition still takes the generic
+  `kernelFault` panic path, and no source joins the decode to
+  `armMemoryErrorAction`, ownership lookup, per-page counting,
+  termination, retirement or the `uncorrectableMemoryError` panic. The
+  §18.5 composition gaps above are unchanged.
 - §18.1 in the linked kernel at 5274 (IM-028, IM-029; read at 5284,
   not run). The entry of 5046 said the linked kernel has "no machine
   that supplies its interrupt hardware"; for the processor's own timer
