@@ -77,13 +77,17 @@ public enum TrainDownloadRefusal: Equatable, Sendable {
 public enum TrainDownloadStep: Equatable, Sendable {
   /// Every artifact is staged and has the digest the manifest signs.
   case complete
-  /// The transfer stopped; the next step asks for `artifact` from `offset`.
+  /// The transfer stopped, or the step took the bytes it was allowed; the
+  /// next step asks for `artifact` from `offset`.
   case interrupted(TrainArtifact, offset: UInt64)
   case refused(TrainDownloadRefusal)
 }
 
 /// The largest detached manifest signature a download accepts.
 public let trainSignatureCapacity = 8192
+
+/// The bytes of a download's checkpoint (`TrainDownload.checkpoint(into:)`).
+public let trainDownloadCheckpointBytes = 224
 
 /// One train's download into caller-provided staging memory.
 ///
@@ -92,6 +96,11 @@ public let trainSignatureCapacity = 8192
 /// train that would be refused for its age is never downloaded. Progress
 /// lives in this value: after an interruption `advance` continues from the
 /// byte it stopped at and never asks for a byte it already holds.
+///
+/// A download outlives the process that began it when its staging memory
+/// does (a file of the data volume, mapped): `checkpoint(into:)` writes the
+/// progress beside it, and `init(staging:resuming:authority:)` continues
+/// from there after the update service restarted or the device rebooted.
 public struct TrainDownload {
   let staging: UnsafeMutableRawBufferPointer
   var artifact: TrainArtifact = .manifest
@@ -99,6 +108,11 @@ public struct TrainDownload {
   var signatureSize = 0
   var hash = SHA256()
   var done = false
+  /// The bytes the step under way may still take.
+  var allowance = UInt64.max
+  /// Continued from a checkpoint, and not yet held to the system the next
+  /// step runs on.
+  var unconfirmed = false
   /// The root the slot held when this download chose its edition.
   var held = Digest256.zero
   /// The edition being downloaded; nil until a step chooses it.
@@ -149,6 +163,134 @@ public struct TrainDownload {
     hash = SHA256()
     done = false
     edition = nil
+    unconfirmed = false
+  }
+
+  private static let checkpointMagic: UInt64 = 0x5043_4454  // "TDCP"
+  private static let checkpointRevision: UInt64 = 1
+
+  /// Write the download's progress into the first
+  /// `trainDownloadCheckpointBytes` of `bytes`; false, with nothing written,
+  /// when there is less room. The service stores the record beside the
+  /// staging memory after the staged bytes it speaks of are stored, between
+  /// steps (`advance(…budget:)` bounds a step). The cost does not depend on
+  /// how much has been downloaded.
+  public func checkpoint(into bytes: UnsafeMutableRawBufferPointer) -> Bool {
+    guard bytes.count >= trainDownloadCheckpointBytes else { return false }
+    let delta: Bool
+    if case .delta = edition { delta = true } else { delta = false }
+    putLittle(bytes, at: 0, count: 4, value: Self.checkpointMagic)
+    putLittle(bytes, at: 4, count: 1, value: Self.checkpointRevision)
+    putLittle(bytes, at: 5, count: 1, value: UInt64(artifact.rawValue))
+    putLittle(bytes, at: 6, count: 1, value: delta ? 1 : 0)
+    putLittle(bytes, at: 7, count: 1, value: done ? 1 : 0)
+    putLittle(bytes, at: 8, count: 8, value: received)
+    putLittle(bytes, at: 16, count: 8, value: UInt64(signatureSize))
+    held.write(into: bytes, at: 24)
+    hash.save(into: bytes, at: 56)
+    let staged = UnsafeRawBufferPointer(rebasing: staging[0..<trainManifestBytes])
+    (manifest == nil ? Digest256.zero : SHA256.hash(staged)).write(into: bytes, at: 160)
+    SHA256.hash(UnsafeRawBufferPointer(rebasing: bytes[0..<192])).write(into: bytes, at: 192)
+    return true
+  }
+
+  /// Continue the download whose progress `checkpoint` records and whose
+  /// bytes `staging` still holds. Nil when `staging` cannot hold a manifest
+  /// and its signature.
+  ///
+  /// Nothing in the record or the staging memory is trusted. The staged
+  /// manifest is authenticated again, and the sizes that bound the rest are
+  /// its signed ones. The bytes of the artifact under way are not read
+  /// again: its hash continues from the record, and the artifact is held to
+  /// the signed digest when it ends, so a record that is not what was
+  /// written costs that artifact's transfer and nothing else. Staged bytes
+  /// that are no longer what was downloaded are found by `installTrain`,
+  /// which checks every staged artifact against the manifest itself before
+  /// it changes anything; `stagedBytesRefused` then has them fetched
+  /// again. A record that is damaged,
+  /// of another revision, of a download that had not authenticated its
+  /// manifest, or not of the manifest staged gives a download that starts
+  /// with the manifest. The first step holds what was continued to the
+  /// system it runs on, and starts again when the train is no longer newer
+  /// than what runs, is for the slot the system now runs from, or extends a
+  /// snapshot the inactive slot no longer holds.
+  public init?<A: TrainAuthority>(
+    staging: UnsafeMutableRawBufferPointer, resuming checkpoint: UnsafeRawBufferPointer,
+    authority: borrowing A
+  ) {
+    self.init(staging: staging)
+    guard checkpoint.count >= trainDownloadCheckpointBytes,
+      littleWord(checkpoint, at: 0, count: 4) == Self.checkpointMagic,
+      littleWord(checkpoint, at: 4, count: 1) == Self.checkpointRevision,
+      SHA256.hash(UnsafeRawBufferPointer(rebasing: checkpoint[0..<192]))
+        == Digest256(checkpoint, at: 192),
+      let stage = TrainArtifact(rawValue: UInt8(littleWord(checkpoint, at: 5, count: 1))),
+      stage == .bootSet || stage == .bootSetSignature || stage == .delta
+    else { return }
+    let size = littleWord(checkpoint, at: 16, count: 8)
+    guard size > 0, size <= UInt64(trainSignatureCapacity) else { return }
+    let bytes = UnsafeRawBufferPointer(rebasing: staging[0..<trainManifestBytes])
+    let signature = UnsafeRawBufferPointer(
+      rebasing: staging[trainManifestBytes..<(trainManifestBytes + Int(size))])
+    guard SHA256.hash(bytes) == Digest256(checkpoint, at: 160),
+      authority.manifestAuthentic(bytes, signature: signature),
+      let decoded = TrainManifest(decoding: bytes)
+    else { return }
+    let room = UInt64(staging.count - bootSetOffset)
+    guard decoded.bootSetSize <= room,
+      decoded.bootSetSignatureSize <= room - decoded.bootSetSize,
+      decoded.deltaSize <= room - decoded.bootSetSize - decoded.bootSetSignatureSize
+    else { return }
+    let root = Digest256(checkpoint, at: 24)
+    let delta = littleWord(checkpoint, at: 6, count: 1) == 1
+    let finished = littleWord(checkpoint, at: 7, count: 1) == 1
+    let taken = littleWord(checkpoint, at: 8, count: 8)
+    let limit: UInt64
+    switch stage {
+    case .bootSet: limit = decoded.bootSetSize
+    case .bootSetSignature: limit = decoded.bootSetSignatureSize
+    default: limit = decoded.deltaSize
+    }
+    let state = SHA256(restoring: checkpoint, at: 56)
+    // The edition is the one the manifest was accepted for, and the hash is
+    // of exactly the bytes the record says were taken.
+    guard decoded.baseRoot == (delta ? root : .zero), !(delta && root.isZero),
+      taken <= limit, state.count == taken,
+      !finished || (stage == .delta && taken == limit)
+    else { return }
+    signatureSize = Int(size)
+    manifest = decoded
+    held = root
+    edition = delta ? .delta(from: root) : .wholeImage
+    artifact = stage
+    received = taken
+    hash = state
+    done = finished
+    unconfirmed = true
+  }
+
+  /// Take up what the installation of this completed download refused
+  /// (`applyDownloadedTrain`). True when the refusal is of the staged bytes,
+  /// which are then not what was downloaded: the next step fetches the
+  /// system image again when it was the one refused, the boot set and what
+  /// follows it when that was, and everything when the manifest was. False,
+  /// with the download as it is, for a refusal of the train itself, which
+  /// fetching it again would not change.
+  public mutating func stagedBytesRefused(_ refusal: TrainInstallRefusal) -> Bool {
+    guard done else { return false }
+    switch refusal {
+    case .deltaCorrupt:
+      begin(.delta)
+    case .bootSetCorrupt:
+      begin(.bootSet)
+    case .manifestMalformed, .manifestSignature:
+      restart()
+      return true
+    default:
+      return false
+    }
+    done = false
+    return true
   }
 
   private mutating func begin(_ next: TrainArtifact) {
@@ -164,7 +306,8 @@ public struct TrainDownload {
     _ transport: inout T, base: Int, limit: UInt64, chunk: Int, exact: Bool
   ) -> TrainDownloadStep? {
     while received < limit {
-      let want = Int(min(UInt64(chunk), limit - received))
+      guard allowance > 0 else { return .interrupted(artifact, offset: received) }
+      let want = Int(min(UInt64(chunk), limit - received, allowance))
       let start = base + Int(received)
       let room = UnsafeMutableRawBufferPointer(rebasing: staging[start..<(start + want)])
       guard let count = transport.read(artifact, at: received, into: room) else {
@@ -176,6 +319,7 @@ public struct TrainDownload {
       }
       hash.update(UnsafeRawBufferPointer(rebasing: room[0..<count]))
       received += UInt64(count)
+      allowance -= UInt64(count)
     }
     return nil
   }
@@ -190,14 +334,20 @@ public struct TrainDownload {
   /// whose delta extends any other snapshot is refused before the boot set
   /// or the delta is fetched. A step with another root than the download
   /// began with starts the download again.
+  ///
+  /// `budget` is the most bytes the step takes from the transport before it
+  /// returns `.interrupted` with the transfer still sound, so that the
+  /// service can store what was staged and a checkpoint of it
+  /// (`checkpoint(into:)`) at intervals of its choosing.
   public mutating func advance<T: TrainTransport, A: TrainAuthority>(
     transport: inout T, authority: borrowing A, running: RunningSystem, holding: Digest256?,
-    chunk: Int
+    chunk: Int, budget: UInt64 = .max
   ) -> TrainDownloadStep {
     let slot = otherSlot(running.slot)
     return advance(
       transport: &transport, authority: authority, slot: slot, after: running.train,
-      holding: holding ?? .zero, replaceable: running.imageSlot != slot, chunk: chunk)
+      holding: holding ?? .zero, replaceable: running.imageSlot != slot, chunk: chunk,
+      budget: budget)
   }
 
   /// Continue the download of the train recovery reinstalls or repairs
@@ -206,19 +356,33 @@ public struct TrainDownload {
   /// `slot`, with its whole system image. Everything else is as for an
   /// update.
   public mutating func advance<T: TrainTransport, A: TrainAuthority>(
-    transport: inout T, authority: borrowing A, restoring slot: BootSlot, chunk: Int
+    transport: inout T, authority: borrowing A, restoring slot: BootSlot, chunk: Int,
+    budget: UInt64 = .max
   ) -> TrainDownloadStep {
     advance(
       transport: &transport, authority: authority, slot: slot, after: nil, holding: .zero,
-      replaceable: true, chunk: chunk)
+      replaceable: true, chunk: chunk, budget: budget)
   }
 
   private mutating func advance<T: TrainTransport, A: TrainAuthority>(
     transport: inout T, authority: borrowing A, slot: BootSlot, after: TarwinTrainVersion?,
-    holding: Digest256, replaceable: Bool, chunk: Int
+    holding: Digest256, replaceable: Bool, chunk: Int, budget: UInt64
   ) -> TrainDownloadStep {
-    guard chunk > 0 else { return .refused(.transportFault(artifact)) }
+    guard chunk > 0, budget > 0 else { return .refused(.transportFault(artifact)) }
+    allowance = budget
     if edition != nil, holding != held { restart() }
+    if unconfirmed {
+      // What a checkpoint continued was accepted for the system as it was
+      // then. When it would not be accepted now, the download starts again
+      // and the manifest is judged as any other.
+      unconfirmed = false
+      if let manifest {
+        let stale = after.map { !$0.precedes(manifest.train) } ?? false
+        if stale || manifest.slot != slot || (edition == .wholeImage && !replaceable) {
+          restart()
+        }
+      }
+    }
     if done { return .complete }
     if edition == nil {
       held = holding

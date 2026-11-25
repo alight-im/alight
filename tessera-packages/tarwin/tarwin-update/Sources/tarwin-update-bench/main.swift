@@ -610,6 +610,45 @@ for megabytes in [8, 256] {
     precondition(step == .complete && download.edition == .wholeImage)
     return UInt64(download.staged(.delta).count)
   }
+  // The service restarted with all but the last byte staged (UP-051): the
+  // checkpoint and the download continued from it authenticate the manifest
+  // and take the artifact's hash as the record states it, so one costs the
+  // same whatever has been downloaded.
+  do {
+    var transport = BenchTransport(
+      manifest: encoded, signature: [UInt8](repeating: 1, count: 64), payload: whole,
+      bootSetSize: half, bootSetSignature: detached)
+    var download = TrainDownload(staging: staging)!
+    let all = UInt64(trainManifestBytes + 64 + detached.count + 2 * half)
+    let step = download.advance(
+      transport: &transport, authority: BenchDownloadAuthority(), running: running,
+      holding: nil, chunk: 65536, budget: all - 1)
+    precondition(step == .interrupted(.delta, offset: UInt64(half - 1)))
+    let record = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: trainDownloadCheckpointBytes, alignment: 8)
+    measure(
+      "download checkpoint and continuation with \(megabytes) MiB staged", units: 1000,
+      unit: "restart"
+    ) {
+      var last: UInt64 = 0
+      for _ in 0..<1000 {
+        precondition(download.checkpoint(into: record))
+        var next = TrainDownload(
+          staging: staging, resuming: UnsafeRawBufferPointer(record),
+          authority: BenchDownloadAuthority())!
+        var rest = BenchTransport(
+          manifest: encoded, signature: [UInt8](repeating: 1, count: 64), payload: whole,
+          bootSetSize: half, bootSetSignature: detached)
+        let step = next.advance(
+          transport: &rest, authority: BenchDownloadAuthority(), running: running,
+          holding: nil, chunk: 65536)
+        precondition(step == .complete)
+        last = UInt64(next.staged(.delta).count)
+      }
+      return last
+    }
+    record.deallocate()
+  }
   // The same train published by an HTTP server (UP-040): one range request
   // for each read on one connection, so the cost per byte is the copy and
   // the hash plus a response head for each 64 KiB, at either size.
