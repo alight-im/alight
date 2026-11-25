@@ -1,6 +1,7 @@
-# Panic, watchdog and recovery decisions proposed for the train log
+# Panic, watchdog and recovery implementation decisions
 
-Tarwin.md §30. Format per Appendix B.
+Choices made where Tarwin.md §30 is silent, in the format of Appendix B.
+The same rows are in [`../docs/decisions.md`](../docs/decisions.md).
 
 | Id | Decision | Reason |
 | --- | --- | --- |
