@@ -42,9 +42,17 @@ struct DestinationTests {
     #expect(flags != (try Destination(specifier: "generic/platform=iOS").swiftPMFlags))
   }
 
+  @Test func nonIOSFamilyTripleAddsNoExtras() throws {
+    let destination = try Destination(specifier: "platform=tvOS")
+    #expect(destination.swiftPMFlags == ["--triple", "arm64-apple-tvos27.0"])
+    // tvOS is not an iOS runtime: no cross-import overlays, no C++ runtime.
+    #expect(destination.iOSFamilySwiftPMFlags.isEmpty)
+  }
+
   @Test func explicitArchitectureIsPartOfTheTriple() throws {
     let simulator = try Destination(specifier: "platform=iOS Simulator,arch=x86_64")
     #expect(simulator.swiftPMFlags == ["--triple", "x86_64-apple-ios27.0-simulator"])
+    #expect(simulator.iOSFamilySwiftPMFlags.contains("-enable-cross-import-overlays"))
     let mac = try Destination(specifier: "platform=macOS,arch=x86_64")
     #expect(mac.swiftPMFlags == ["--triple", "x86_64-apple-macosx27.0"])
     #expect(mac.iOSFamilySwiftPMFlags.isEmpty)
