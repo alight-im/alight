@@ -73,6 +73,10 @@ enum AML {
   static func method(_ name: String, arguments: UInt8 = 0, _ body: [Code]) -> Code {
     [0x14] + package(path(name) + [arguments] + body.flatMap { $0 })
   }
+  static func powerResource(_ name: String, systemLevel: UInt8, order: UInt16) -> Code {
+    [0x5b, 0x84]
+      + package(path(name) + [systemLevel, UInt8(order & 0xff), UInt8(order >> 8)])
+  }
   static func region(_ name: String, space: UInt8, base: UInt64, length: UInt64) -> Code {
     [0x5b, 0x80] + path(name) + [space] + integer(base) + integer(length)
   }
