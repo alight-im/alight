@@ -20,9 +20,10 @@ private struct Records {
     let text = recordText([0x41, 0xc3, 0xa9])
     let uuid = [UInt8](repeating: 1, count: 16)
     let candidate = le(32, 8) + le(2, 2) + recordText([0x61]) + recordText([0x62])
+    let defaultCandidate = le(64, 8) + le(0, 2)
     tables = [
       slot + le(3, 8), slot + tag, slot + [0, 0] + uuid + tag + text + text,
-      slot + le(0x0010, 2), slot + tag + le(1, 2) + candidate,
+      slot + le(0x0010, 2), slot + tag + le(2, 2) + candidate + defaultCandidate,
       slot + le(128, 8), le(0, 4), le(15, 8) + text,
     ]
     counts = [2, 1, 1, 1, 1, 1, 1, 1]
@@ -62,6 +63,50 @@ final class BootLoaderLoaderRecordTests: XCTestCase {
       bytes[identifierAt..<(identifierAt + 2)] = le(UInt64(id), 2)[...]
       XCTAssertNotNil(readRecords(bytes), "assigned runtime id \(String(id, radix: 16))")
     }
+  }
+
+  func testDispatchRecordRequiresFeaturelessDefaultMember() {
+    var records = Records()
+    let slot = le(8, 8)
+    let tag = le(0x1234_5678, 4)
+    let preferred = le(32, 8) + le(1, 2) + recordText([0x61])
+    let fallback = le(64, 8) + le(0, 2)
+
+    records.tables[4] = slot + tag + le(1, 2) + preferred
+    XCTAssertNil(
+      readRecords(records.serialized()),
+      "a dispatch set with only feature-bearing candidates has no defined fallback")
+
+    records.tables[4] = slot + tag + le(2, 2) + preferred + fallback
+    XCTAssertNotNil(readRecords(records.serialized()))
+  }
+
+  func testDamagedRecordsAreReadAsTheKernelLoaderReadsThem() {
+    let slot = le(8, 8)
+    let tag = le(0x1234_5678, 4)
+    let preferred = le(32, 8) + le(1, 2) + recordText([0x61])
+    var withoutDefault = Records()
+    withoutDefault.tables[4] = slot + tag + le(1, 2) + preferred
+    var defaultFirst = Records()
+    defaultFirst.tables[4] = slot + tag + le(2, 2) + le(64, 8) + le(0, 2) + preferred
+    var accepted = 0
+    for records in [Records(), withoutDefault, defaultFirst] {
+      let valid = records.serialized()
+      XCTAssertTrue(loaderRecordsAreReadAsTheKernelLoaderReadsThem(valid))
+      var bytes = valid
+      for index in valid.indices {
+        for damaged in [valid[index] ^ 1, valid[index] ^ 0x80, valid[index] == 0 ? 2 : 0] {
+          bytes[index] = damaged
+          XCTAssertTrue(
+            loaderRecordsAreReadAsTheKernelLoaderReadsThem(bytes), "byte \(index) = \(damaged)")
+          if readRecords(bytes) != nil { accepted += 1 }
+        }
+        bytes[index] = valid[index]
+      }
+    }
+    // Some damage leaves the records acceptable, so agreement was tested on
+    // acceptance as well as on refusal.
+    XCTAssertGreaterThan(accepted, 0)
   }
 
   func testKernelInstallationRequiresKernelProfileAndRelativeOnlyRecords() throws {

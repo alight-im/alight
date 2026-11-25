@@ -3208,6 +3208,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     member with the copy). None touches a kernel image, which has no
     dispatch set and no initializer section. Recorded as drift between
     two implementations of §7.1 that no test compares.
+    Since BO-085 the copy has the three checks (`ELF64.swift:153`,
+    `LoaderRecords.swift:170` to `:180` and `ELFSections.swift:45` of
+    `tarboot/Sources/Tarboot/BootLoader/`; `LoaderRecords.swift` and
+    `ELFSections.swift` are byte for byte the loader's again), and
+    `tarboot/tests/TarbootTests/LoaderParityTests.swift`, with one test
+    each in `BootLoader-ELFTests.swift` and
+    `BootLoader-LoaderRecordTests.swift`, compares the copy with
+    `TarwinLoader` over real and damaged images, records, notes,
+    signature envelopes and certificates. Removing any one of the three
+    checks from the copy fails those tests (tried for each). The copy
+    remains a copy.
   - §7.6: stands as cited (`KernelPositions`,
     `tarboot/Sources/Tarboot/Placement.swift:58`; the physical draw is
     `physicalBase`, `:100`, uniform over every aligned start of

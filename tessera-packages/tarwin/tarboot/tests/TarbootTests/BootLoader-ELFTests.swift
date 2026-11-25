@@ -213,6 +213,51 @@ final class ELFTests: XCTestCase {
     XCTAssertNil(image.inspect(ElfMachine.x64))
   }
 
+  func testInitializerSectionIsPartOfTheTesseraInventory() {
+    // A boot set image with initializers carries `.tirinit`; tarboot admits
+    // it as the kernel loader does, and still refuses a name that is not one
+    // of the inventory's.
+    var image = ImageFixture(ElfMachine.x64, finalizer: false)
+    image.addSections()
+    image.bytes[1364..<1372] = Array(".tirinit".utf8)[...]
+    XCTAssertNotNil(image.inspect(ElfMachine.x64))
+    image.bytes[1364..<1372] = Array(".xirinit".utf8)[...]
+    XCTAssertNil(image.inspect(ElfMachine.x64))
+  }
+
+  func testDamagedSectionsAndNotesAreReadAsTheKernelLoaderReadsThem() {
+    var plain = ImageFixture(ElfMachine.x64, finalizer: true)
+    plain.addSections()
+    var initializers = plain
+    initializers.bytes[1364..<1372] = Array(".tirinit".utf8)[...]
+    var accepted = 0
+    for fixture in [plain, initializers] {
+      XCTAssertTrue(imageIsReadAsTheKernelLoaderReadsIt(fixture.bytes, machine: ElfMachine.x64))
+      var image = fixture
+      for index in fixture.bytes.indices {
+        let byte = fixture.bytes[index]
+        for damaged in [byte ^ 1, byte ^ 0x80, byte == 0 ? 8 : 0] {
+          image.bytes[index] = damaged
+          XCTAssertTrue(
+            imageIsReadAsTheKernelLoaderReadsIt(image.bytes, machine: ElfMachine.x64),
+            "byte \(index) = \(damaged)")
+          if image.inspect(ElfMachine.x64, requiresEntry: false) != nil { accepted += 1 }
+        }
+        image.bytes[index] = byte
+      }
+    }
+    XCTAssertGreaterThan(accepted, 0)
+  }
+
+  func testRejectsNoteProgramHeaderWithAnImageAddress() {
+    // Notes are file bytes outside every loaded page, so their program
+    // header names no address in the image.
+    var image = ImageFixture(ElfMachine.x64, finalizer: false)
+    XCTAssertNotNil(image.inspect(ElfMachine.x64))
+    image.put(0x8000, at: 136, width: 8)
+    XCTAssertNil(image.inspect(ElfMachine.x64))
+  }
+
   func testNotesAndEntryOnSupportedMachines() throws {
     for machine in [ElfMachine.aarch64, ElfMachine.x64, ElfMachine.rv64] {
       var image = ImageFixture(machine, finalizer: false)
