@@ -1,6 +1,6 @@
 import TarwinObject
 
-/// Ember operation classes whose use is independently entitled. The bit
+/// KMetal operation classes whose use is independently entitled. The bit
 /// positions in the upper half of Tarwin's effective entitlement word are
 /// kernel-internal and follow the order of Ember.md section 32's table.
 public enum GpuOperationClass {

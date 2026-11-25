@@ -1,14 +1,14 @@
-import Ember
-import EmberTvGpu
+import TarwinKMetal
+import TarwinKMetalTvGpu
 import TarwinGPU
 import TvGpuGuest
 import XCTest
 
-/// Ember on the paravirtual GPU: a client using the Ember API, the
+/// KMetal on the paravirtual GPU: a client using the KMetal API, the
 /// `tessera.tvgpu` queue pair as the only connection, the device model
 /// executing copied commands, and the host compositor path producing the
 /// pixels that are checked.
-final class EmberParavirtualPresentationTests: XCTestCase {
+final class KMetalParavirtualPresentationTests: XCTestCase {
   func testFramesReachTheHostCompositorWithSeparateCompletionAndRelease() {
     withParavirtualGpu { queue, lane, context, textures, memory, grant in
       var interrupt = CountingInterrupt()
@@ -65,7 +65,7 @@ final class EmberParavirtualPresentationTests: XCTestCase {
       guard
         let texture = textures.create(
           context: context, binding: sourceBinding, width: 4, height: 4,
-          usage: EmberTextureUsage.presentSource),
+          usage: KMetalTextureUsage.presentSource),
         case .submitted(let second) = queue.present(
           .texture(texture), deadline: 40, now: 7, context: context, textures: &textures)
       else { return XCTFail("texture present refused") }
@@ -225,14 +225,14 @@ final class EmberParavirtualPresentationTests: XCTestCase {
         var recovery = GpuDeviceRecovery(adapter: adapter, members: members)
       else { return XCTFail() }
       var drained = Drained()
-      var staleTexture: EmberTexture?
+      var staleTexture: KMetalTexture?
 
       withParavirtualGpu(epoch: 7) { queue, lane, context, textures, memory, _ in
         XCTAssertTrue(recovery.enroll(context: 0, epoch: context.epoch))
         guard
           let texture = textures.create(
             context: context, binding: sourceBinding, width: 4, height: 4,
-            usage: EmberTextureUsage.presentSource),
+            usage: KMetalTextureUsage.presentSource),
           case .submitted(let frame) = queue.present(
             .clear(0xff11_2233), deadline: 20, now: 1, context: context, textures: &textures)
         else { return XCTFail() }
@@ -263,7 +263,7 @@ final class EmberParavirtualPresentationTests: XCTestCase {
         XCTAssertNil(
           textures.create(
             context: context, binding: 5, width: 4, height: 4,
-            usage: EmberTextureUsage.presentSource), "an ended epoch created an object")
+            usage: KMetalTextureUsage.presentSource), "an ended epoch created an object")
         drained.deviceQuiet = true
         XCTAssertTrue(queue.retire(textures: &textures, drained: { drained.deviceQuiet }))
       }
@@ -321,13 +321,13 @@ final class EmberParavirtualPresentationTests: XCTestCase {
       let newGrant = MosaicGrant(
         client: testProcess, context: 44, compositor: testCompositor, epoch: 8,
         surface: testSurface, width: 4, height: 4, chargedBytes: 64),
-      let backend = EmberTvGpuPresentation(
+      let backend = KMetalTvGpuPresentation(
         grant: oldGrant, endpoint: guest, commandScratch: memory.scratch[0],
         receiptScratch: memory.scratch[1], doorbell: CountingBell()),
-      let context = EmberContext(
+      let context = KMetalContext(
         process: testProcess, adapter: testAdapter, id: 44, epoch: 7,
-        operations: EmberOperation.render),
-      var queue = EmberPresentationQueue(context: context, backend: backend),
+        operations: KMetalOperation.render),
+      var queue = KMetalPresentationQueue(context: context, backend: backend),
       let device = TvGpuDeviceEndpoint(
         openingCommandMemory: memory.commandRing, receiptMemory: memory.receiptRing,
         negotiation: new),
@@ -338,9 +338,9 @@ final class EmberParavirtualPresentationTests: XCTestCase {
         identity: TvGpuLaneIdentity(adapter: testAdapter, queue: 41)!,
         commandScratch: memory.scratch[2], completionScratch: memory.scratch[3])
     else { return XCTFail("setup rejected") }
-    var slots = [EmberTextureSlot](repeating: EmberTextureSlot(), count: 1)
+    var slots = [KMetalTextureSlot](repeating: KMetalTextureSlot(), count: 1)
     slots.withUnsafeMutableBufferPointer { slots in
-      guard var textures = EmberTextureTable(slots: slots),
+      guard var textures = KMetalTextureTable(slots: slots),
         case .submitted = queue.present(
           .clear(0xffff_ffff), deadline: 20, now: 1, context: context, textures: &textures)
       else { return XCTFail() }

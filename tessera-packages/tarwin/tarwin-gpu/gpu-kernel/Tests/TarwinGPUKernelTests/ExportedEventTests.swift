@@ -1,4 +1,4 @@
-import Ember
+import TarwinKMetal
 import Foundation
 import TarwinABI
 import TarwinCallKernel
@@ -8,9 +8,9 @@ import TarwinObject
 import TarwinSyscall
 import XCTest
 
-/// The fence of an exported Ember event as the driver's completion handling
+/// The fence of an exported KMetal event as the driver's completion handling
 /// holds it: the kernel's `Fence.signal`, by its call number.
-private struct KernelEventFence: EmberEventFence {
+private struct KernelEventFence: KMetalEventFence {
   var calls: FenceCalls<Fences>
   let name: UInt64
   mutating func signal(_ value: UInt64) -> Bool {
@@ -20,30 +20,30 @@ private struct KernelEventFence: EmberEventFence {
 
 /// A family backend that reports what the test tells it the device did.
 private final class Device {
-  var events: [EmberBackendEvent] = []
+  var events: [KMetalBackendEvent] = []
   var serial: UInt64 = 0
 }
-private struct DeviceBackend: EmberPresentationBackend {
+private struct DeviceBackend: KMetalPresentationBackend {
   let device: Device
   var width: UInt32 { 4 }
   var height: UInt32 { 4 }
   mutating func submit(
-    process: UInt64, epoch: UInt64, now: UInt64, deadline: UInt64, source: EmberBackendSource
-  ) -> EmberBackendSubmission {
+    process: UInt64, epoch: UInt64, now: UInt64, deadline: UInt64, source: KMetalBackendSource
+  ) -> KMetalBackendSubmission {
     device.serial += 1
     return .accepted(serial: device.serial)
   }
-  mutating func poll() -> EmberBackendEvent {
+  mutating func poll() -> KMetalBackendEvent {
     device.events.isEmpty ? .none : device.events.removeFirst()
   }
   mutating func revoke() {}
 }
 
-private typealias Queue = EmberPresentationQueue<
-  EmberExportedPresentation<DeviceBackend, KernelEventFence>
+private typealias Queue = KMetalPresentationQueue<
+  KMetalExportedPresentation<DeviceBackend, KernelEventFence>
 >
 
-/// Ember's shared event exported as a Tarwin fence (Ember.md sections 11 and
+/// KMetal's shared event exported as a Tarwin fence (Ember.md sections 11 and
 /// 12 over Tarwin section 22.2): the queue's completions are the only thing
 /// that moves the fence a client in another process waits on.
 final class ExportedEventTests: XCTestCase {
@@ -54,7 +54,7 @@ final class ExportedEventTests: XCTestCase {
     initial: UInt64 = 0,
     _ body: (
       Host, inout FenceKernel, _ slot: UInt64, _ word: () -> UInt64, _ client: @escaping (UInt64) -> Running<UInt64>,
-      inout Queue, inout EmberTextureTable, borrowing EmberContext, Device
+      inout Queue, inout KMetalTextureTable, borrowing KMetalContext, Device
     ) -> Void
   ) {
     let host = Host(slots: 4)
@@ -80,14 +80,14 @@ final class ExportedEventTests: XCTestCase {
 
     let device = Device()
     let fence = KernelEventFence(calls: driver.fenceCalls, name: made.first)
-    var slots = [EmberTextureSlot](repeating: EmberTextureSlot(), count: 2)
+    var slots = [KMetalTextureSlot](repeating: KMetalTextureSlot(), count: 2)
     slots.withUnsafeMutableBufferPointer { slots in
-      guard var textures = EmberTextureTable(slots: slots),
-        let context = EmberContext(
-          process: 5, adapter: 31, id: 44, epoch: 7, operations: EmberOperation.render),
+      guard var textures = KMetalTextureTable(slots: slots),
+        let context = KMetalContext(
+          process: 5, adapter: 31, id: 44, epoch: 7, operations: KMetalOperation.render),
         var queue = Queue(
           context: context,
-          exporting: EmberExportedPresentation(
+          exporting: KMetalExportedPresentation(
             base: DeviceBackend(device: device), fence: fence, value: initial))
       else { return XCTFail("queue rejected") }
       body(

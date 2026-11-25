@@ -36,7 +36,7 @@ final class TvGpuRingTests: XCTestCase {
         start: storage.baseAddress!.advanced(by: 64), count: storage.count - 64)
       if case .some = TvGpuSpscRing.initialize(memory: slice, capacity: 64, slotBytes: 64, role: .producer) { XCTFail() }
       guard case .some = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: 64, role: .producer) else {
-        XCTFail("valid minimum Ember geometry rejected")
+        XCTFail("valid minimum KMetal geometry rejected")
         return
       }
       for byte in 128..<ringBytes {

@@ -68,8 +68,8 @@ machine itself (below); tvmm does not trap the page for a guest yet.
 `sh conformance/check-gpu-guest.sh` boots the conformance guest on the aarch64, x64
 and rv64 QEMU machines and runs the §22 GPU cases there (memory charging, the
 device-local aperture, fences, address spaces, the user-mode queue pair, presentation
-deadlines) and Ember presenting through the paravirtual GPU, with waiters, the queue's
-device end and Ember's device model on processors of their own. This is emulator
+deadlines) and the KMetal driver contract presenting through the paravirtual GPU, with waiters, the queue's
+device end and the paravirtual GPU's device model on processors of their own. This is emulator
 evidence with no address space and no GPU hardware. The same script then runs
 `gpu.doorbell-revocation` on all three machines: the image (at EL2, in HS-mode on a
 hart whose hypervisor extension the plan turns on, or as the host of an SVM guest on

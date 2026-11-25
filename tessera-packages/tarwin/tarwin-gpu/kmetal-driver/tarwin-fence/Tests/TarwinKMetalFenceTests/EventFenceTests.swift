@@ -1,5 +1,5 @@
-import Ember
-import EmberTarwin
+import TarwinKMetal
+import TarwinKMetalFence
 import LibTesseraNative
 import LibTesseraTarwin
 import TarwinABI
@@ -74,18 +74,18 @@ private final class Timeline: FenceCallContext, FenceDriverCallContext, CallProv
   }
 }
 
-private struct Frames: EmberPresentationBackend {
+private struct Frames: KMetalPresentationBackend {
   var width: UInt32 { 4 }
   var height: UInt32 { 4 }
-  var events: [EmberBackendEvent] = []
+  var events: [KMetalBackendEvent] = []
   var serial: UInt64 = 0
   mutating func submit(
-    process: UInt64, epoch: UInt64, now: UInt64, deadline: UInt64, source: EmberBackendSource
-  ) -> EmberBackendSubmission {
+    process: UInt64, epoch: UInt64, now: UInt64, deadline: UInt64, source: KMetalBackendSource
+  ) -> KMetalBackendSubmission {
     serial += 1
     return .accepted(serial: serial)
   }
-  mutating func poll() -> EmberBackendEvent { events.isEmpty ? .none : events.removeFirst() }
+  mutating func poll() -> KMetalBackendEvent { events.isEmpty ? .none : events.removeFirst() }
   mutating func revoke() {}
 }
 
@@ -93,7 +93,7 @@ private typealias Kernel = CallProviderRouter<
   CallProviderRouter<FenceCalls<Timeline>, FenceDriverCalls<Timeline>>, Timeline
 >
 
-final class EmberTarwinFenceTests: XCTestCase {
+final class KMetalTarwinFenceTests: XCTestCase {
   private func tessera(_ timeline: Timeline, _ isa: CallISA) -> LibTessera<ProviderGate<Kernel>> {
     LibTessera(
       gate: ProviderGate(
@@ -107,7 +107,7 @@ final class EmberTarwinFenceTests: XCTestCase {
   func testAQueuesCompletionsReachTheKernelsFenceThroughLibTessera() throws {
     for isa in [CallISA.aarch64, .x64, .rv64] {
       let timeline = Timeline()
-      var fence = try EmberTarwinFence(
+      var fence = try KMetalTarwinFence(
         tessera: tessera(timeline, isa), slot: Handle(raw: 0x21), memory: Handle(raw: 0x22),
         offset: 16, initialValue: 300)
       XCTAssertEqual(timeline.made, [[0x21, 0x22, 16, 300]])
@@ -119,13 +119,13 @@ final class EmberTarwinFenceTests: XCTestCase {
       XCTAssertThrowsError(try client.fenceSignal(waitOnly, value: 301))
       XCTAssertThrowsError(try client.handleDuplicate(waitOnly, rights: [.wait, .signal]))
 
-      var slots = [EmberTextureSlot](repeating: EmberTextureSlot(), count: 2)
+      var slots = [KMetalTextureSlot](repeating: KMetalTextureSlot(), count: 2)
       try slots.withUnsafeMutableBufferPointer { slots in
-        guard var textures = EmberTextureTable(slots: slots),
-          let context = EmberContext(
-            process: 5, adapter: 31, id: 44, epoch: 7, operations: EmberOperation.render),
-          var queue = EmberPresentationQueue(
-            context: context, exporting: EmberExportedPresentation(base: Frames(), fence: fence))
+        guard var textures = KMetalTextureTable(slots: slots),
+          let context = KMetalContext(
+            process: 5, adapter: 31, id: 44, epoch: 7, operations: KMetalOperation.render),
+          var queue = KMetalPresentationQueue(
+            context: context, exporting: KMetalExportedPresentation(base: Frames(), fence: fence))
         else { return XCTFail("queue rejected") }
         guard
           case .submitted(let frame) = queue.present(

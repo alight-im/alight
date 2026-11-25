@@ -161,7 +161,7 @@ aarch64 machine with a virtio block function below a PCI Express root port
 and behind the SMMUv3: the driver instance is failed ten times under load
 and the kernel's teardown, function-level reset and replay keep the client
 from seeing any of it. `sh conformance/check-gpu-guest.sh` does the same for the
-§22 GPU cases and Ember on the paravirtual GPU, and `sh
+§22 GPU cases and the KMetal driver contract on the paravirtual GPU, and `sh
 conformance/check-power-guest.sh` for the Power suite: `power.10000-cycles`,
 10,000 suspend-to-idle cycles through `TarwinPower`'s suspend path on each
 machine's own processors, wake timer and interrupt controller; `power.wake`,
