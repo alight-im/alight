@@ -4,7 +4,7 @@ import TarwinBoot
 import TarwinSecurity
 
 // tarboot as a raw payload for SoC boot chains (Tarwin.md sections 5.2 and
-// 6.2; decisions BO-051, BO-053, BO-054, BO-055, BO-068, BO-080, BO-081).
+// 6.2; decisions BO-051, BO-053, BO-054, BO-055, BO-068, BO-080, BO-081, BO-082).
 //
 // Order: console; chain declarations; memory; root of trust and entropy;
 // every CPU; platform admission; protected slot selection; signature;
@@ -202,6 +202,17 @@ public func payloadMain(
     { inMemory = true }
     if !inMemory { halt(console, "the panic record region is not memory") }
   }
+  // Section 6.6, decision BO-082: the framebuffer the chain left configured,
+  // described to the kernel only when the map keeps it out of usable memory.
+  var framebuffer: SoCFramebuffer?
+  if let declared = socFramebuffer(tree),
+    socFramebufferIsKeptFromMemory(
+      declared.aperture,
+      banks: UnsafeBufferPointer(rebasing: banks[..<inventory.bankCount]),
+      reservations: UnsafeBufferPointer(rebasing: reservations[..<inventory.reservationCount]))
+  {
+    framebuffer = declared
+  }
   var memoryBytes: UInt64 = 0
   for index in 0..<inventory.bankCount { memoryBytes += banks[index].length }
 
@@ -251,6 +262,13 @@ public func payloadMain(
     info.panicRecord = previousPanicRecordAddress(
       region: panicRecord.base,
       firstByte: PhysicalBytes(base: panicRecord.base, count: 1).byteAt(0))
+  }
+  if let framebuffer {
+    info.framebuffer = framebuffer.base
+    info.width = UInt32(framebuffer.mode.width)
+    info.height = UInt32(framebuffer.mode.height)
+    info.stride = UInt32(framebuffer.mode.stride)
+    info.format = framebuffer.mode.format
   }
   // The kernel receives a copy of the chain's tree in loader memory, with
   // room behind it for the boot set's device-tree overlays (section 6.3).

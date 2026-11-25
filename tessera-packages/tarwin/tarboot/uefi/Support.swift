@@ -131,22 +131,6 @@ func sameSignerClass(_ a: BootSignerClass, _ b: BootSignerClass) -> Bool {
   }
 }
 
-/// Bytes of installed RAM the firmware memory map describes: every region
-/// that is memory (not a device window, not reserved or unusable address
-/// space, not persistent memory).
-func installedMemoryBytes(_ regions: UnsafeBufferPointer<FirmwareRegion>) -> UInt64 {
-  var total: UInt64 = 0
-  for region in regions {
-    switch region.type {
-    case 1...7, 9, 10:
-      let (sum, overflow) = total.addingReportingOverflow(region.length)
-      total = overflow ? UInt64.max : sum
-    default: break
-    }
-  }
-  return total
-}
-
 /// The first section 5.2 requirement the observed facts miss, for the line
 /// printed after TARWIN-B0004. Admission itself is `admitTarwinPlatform`.
 func platformShortfall(_ facts: PlatformFacts) -> StaticString {

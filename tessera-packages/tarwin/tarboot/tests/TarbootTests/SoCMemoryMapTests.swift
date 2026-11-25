@@ -692,3 +692,190 @@ private func panicRecordTree(
       == nil)
   #expect(untouched.allSatisfy { $0 == 0xaa })
 }
+
+// Decision BO-082: the framebuffer a SoC boot chain left configured.
+
+private struct FramebufferNode {
+  var name = "framebuffer@50000000"
+  var compatible = "vendor,panel-fb\0simple-framebuffer\0"
+  var reg: [UInt32] = [0, 0x5000_0000, 0, 0x20_0000]
+  var width: UInt32? = 640
+  var height: UInt32? = 480
+  var stride: UInt32? = 2560
+  var format: String? = "a8r8g8b8"
+  var status: String?
+}
+
+private func framebufferTree(
+  root: [FramebufferNode] = [], chosen: [FramebufferNode] = [],
+  chosenCells: UInt32? = 2, chosenRanges: [UInt8]? = []
+) -> TestBytes {
+  var tree = FdtBuilder()
+  func node(_ node: FramebufferNode) {
+    tree.beginNode(node.name)
+    tree.property("compatible", value: Array(node.compatible.utf8))
+    tree.property32("reg", values: node.reg)
+    if let width = node.width { tree.property32("width", values: [width]) }
+    if let height = node.height { tree.property32("height", values: [height]) }
+    if let stride = node.stride { tree.property32("stride", values: [stride]) }
+    if let format = node.format { tree.property("format", value: Array((format + "\0").utf8)) }
+    if let status = node.status { tree.property("status", value: Array((status + "\0").utf8)) }
+    // A child's properties are not the framebuffer's.
+    tree.beginNode("port")
+    tree.property32("width", values: [1])
+    tree.endNode()
+    tree.endNode()
+  }
+  tree.beginNode("")
+  tree.property32("#address-cells", values: [2])
+  tree.property32("#size-cells", values: [2])
+  tree.beginNode("memory@40000000")
+  tree.property("device_type", value: Array("memory\0".utf8))
+  tree.property32("reg", values: [0, 0x4000_0000, 0, 0x1000_0000])
+  tree.endNode()
+  tree.beginNode("chosen")
+  if let chosenCells {
+    tree.property32("#address-cells", values: [chosenCells])
+    tree.property32("#size-cells", values: [chosenCells])
+  }
+  if let chosenRanges { tree.property("ranges", value: chosenRanges) }
+  for item in chosen { node(item) }
+  tree.endNode()
+  for item in root { node(item) }
+  tree.endNode()
+  return TestBytes(bytes: tree.finish())
+}
+
+@Test func soCFramebufferIsTheFirstUsableOneTheChainDeclares() throws {
+  #expect(socFramebuffer(framebufferTree()) == nil)
+
+  // Under /chosen and at the root, with the stride a kernel indexes pixels by.
+  for tree in [
+    framebufferTree(chosen: [FramebufferNode()]), framebufferTree(root: [FramebufferNode()]),
+  ] {
+    let found = try #require(socFramebuffer(tree))
+    #expect(found.base == 0x5000_0000)
+    #expect(found.aperture == SoCMemorySpan(base: 0x5000_0000, length: 0x20_0000))
+    #expect(found.mode.width == 640 && found.mode.height == 480)
+    #expect(found.mode.stride * 4 == 2560)
+    #expect(found.mode.byteCount == 2560 * 480)
+  }
+
+  // The two byte orders are told apart; alpha or padding in the top byte
+  // makes no difference.
+  func format(_ name: String) -> UInt32? {
+    var node = FramebufferNode()
+    node.format = name
+    return socFramebuffer(framebufferTree(chosen: [node]))?.mode.format
+  }
+  let blueFirst = try #require(format("a8r8g8b8"))
+  let redFirst = try #require(format("a8b8g8r8"))
+  #expect(blueFirst != redFirst)
+  #expect(format("x8r8g8b8") == blueFirst && format("x8b8g8r8") == redFirst)
+  #expect(blueFirst == graphicsOutputPixelFormat(1, red: 0, green: 0, blue: 0))
+  #expect(redFirst == graphicsOutputPixelFormat(0, red: 0, green: 0, blue: 0))
+
+  // One-cell addresses under /chosen.
+  var narrow = FramebufferNode()
+  narrow.reg = [0x5000_0000, 0x20_0000]
+  #expect(socFramebuffer(framebufferTree(chosen: [narrow], chosenCells: 1))?.base == 0x5000_0000)
+
+  // A node the block cannot state is passed over for the next one.
+  var unusable: [FramebufferNode] = []
+  func add(_ change: (inout FramebufferNode) -> Void) {
+    var node = FramebufferNode()
+    change(&node)
+    unusable.append(node)
+  }
+  add { $0.format = "r5g6b5" }
+  add { $0.format = nil }
+  add { $0.status = "disabled" }
+  add { $0.compatible = "vendor,panel-fb\0" }
+  add { $0.stride = 2559 }
+  add { $0.stride = 2556 }
+  add { $0.width = nil }
+  add { $0.height = 0 }
+  add { $0.reg = [0, 0x5000_0000, 0, 2560 * 480 - 4] }
+  add { $0.reg = [0, 0x5000_0002, 0, 0x20_0000] }
+  add { $0.reg = [0, 0, 0, 0x20_0000] }
+  add { $0.reg = [0xffff_ffff, 0xffff_f000, 0, 0x20_0000] }
+  add { $0.reg = [0, 0x5000_0000] }
+  for node in unusable {
+    #expect(socFramebuffer(framebufferTree(chosen: [node])) == nil)
+    #expect(socFramebuffer(framebufferTree(root: [node])) == nil)
+  }
+  var second = FramebufferNode()
+  second.name = "framebuffer@60000000"
+  second.reg = [0, 0x6000_0000, 0, 0x20_0000]
+  #expect(socFramebuffer(framebufferTree(chosen: unusable + [second]))?.base == 0x6000_0000)
+  #expect(
+    socFramebuffer(framebufferTree(root: [second], chosen: [FramebufferNode()]))?.base
+      == 0x5000_0000)
+
+  // /chosen must map its children one to one.
+  #expect(socFramebuffer(framebufferTree(chosen: [FramebufferNode()], chosenRanges: nil)) == nil)
+  #expect(
+    socFramebuffer(
+      framebufferTree(chosen: [FramebufferNode()], chosenRanges: [UInt8](repeating: 0, count: 24)))
+      == nil)
+  // Without cells of its own /chosen has the defaults: two address cells, one size cell.
+  #expect(socFramebuffer(framebufferTree(chosen: [FramebufferNode()], chosenCells: nil)) == nil)
+  var defaults = FramebufferNode()
+  defaults.reg = [0, 0x5000_0000, 0x20_0000]
+  #expect(
+    socFramebuffer(framebufferTree(chosen: [defaults], chosenCells: nil))?.aperture
+      == SoCMemorySpan(base: 0x5000_0000, length: 0x20_0000))
+
+  var damaged = framebufferTree(chosen: [FramebufferNode()])
+  damaged.bytes[0] ^= 0xff
+  #expect(socFramebuffer(damaged) == nil)
+}
+
+@Test func soCFramebufferIsDescribedOnlyWhenTheMapKeepsItFromUsableMemory() {
+  let banks = [
+    SoCMemorySpan(base: 0x4000_0000, length: 0x1000_0000),
+    SoCMemorySpan(base: 0x8000_0000, length: 0x1000_0000),
+  ]
+  let reservations = [
+    SoCMemorySpan(base: 0x4800_0000, length: 0x20_0000),
+    SoCMemorySpan(base: 0x8000_0000, length: 0x10_0000),
+  ]
+  func kept(_ base: UInt64, _ length: UInt64) -> Bool {
+    banks.withUnsafeBufferPointer { banks in
+      reservations.withUnsafeBufferPointer { reservations in
+        socFramebufferIsKeptFromMemory(
+          SoCMemorySpan(base: base, length: length), banks: banks, reservations: reservations)
+      }
+    }
+  }
+  // Device memory outside every bank.
+  #expect(kept(0x5000_0000, 0x20_0000))
+  #expect(kept(0x1000, 0x1000))
+  // Reserved memory, whole or in part.
+  #expect(kept(0x4800_0000, 0x20_0000))
+  #expect(kept(0x4810_0000, 0x1000))
+  // Reaching out of a bank from a reservation at its start.
+  #expect(kept(0x7ff0_0000, 0x20_0000))
+  // Usable memory, or any byte of it.
+  #expect(!kept(0x4400_0000, 0x20_0000))
+  #expect(!kept(0x4800_0000, 0x20_1000))
+  #expect(!kept(0x47ff_f000, 0x2000))
+  #expect(!kept(0x3ff0_0000, 0x20_0000))
+  #expect(!kept(0x8000_0000, 0x20_0000))
+  #expect(!kept(0x5000_0000, 0))
+  #expect(!kept(UInt64.max - 4095, 0x2000))
+}
+
+@Test func graphicsOutputModesAreHandedOverOnlyAsOneOfTheTwoLinearLayouts() {
+  let redFirst = graphicsOutputPixelFormat(0, red: 0, green: 0, blue: 0)
+  let blueFirst = graphicsOutputPixelFormat(1, red: 0, green: 0, blue: 0)
+  #expect(redFirst != nil && blueFirst != nil && redFirst != blueFirst)
+  // A bit-mask mode with the masks of a linear layout is that layout.
+  #expect(graphicsOutputPixelFormat(2, red: 0xff, green: 0xff00, blue: 0xff_0000) == redFirst)
+  #expect(graphicsOutputPixelFormat(2, red: 0xff_0000, green: 0xff00, blue: 0xff) == blueFirst)
+  // Other masks (16-bit and 10-bit channels) and a mode without an aperture are not.
+  #expect(graphicsOutputPixelFormat(2, red: 0xf800, green: 0x07e0, blue: 0x001f) == nil)
+  #expect(graphicsOutputPixelFormat(2, red: 0x3ff0_0000, green: 0xf_fc00, blue: 0x3ff) == nil)
+  #expect(graphicsOutputPixelFormat(2, red: 0xff, green: 0xff_0000, blue: 0xff00) == nil)
+  #expect(graphicsOutputPixelFormat(3, red: 0xff, green: 0xff00, blue: 0xff_0000) == nil)
+}

@@ -87,6 +87,11 @@ at() { printf '0x%x' $((ram + $1)); }
 root_base=$(at 0x22100000) revocations_base=$(at 0x22101000)
 panic_record=panic-record=u64:$(at 0x2c000000),0x100000
 [ "${TARBOOT_PANIC_RECORD:-}" != none ] || panic_record=
+# The display the chain left configured (BO-082): 640 by 480 pixels, blue in
+# the low byte, in reserved memory. `unreserved` declares it in memory the
+# tree leaves usable, which must not be described to the kernel.
+framebuffer=framebuffer=${TARBOOT_FRAMEBUFFER:-reserved}:$(at 0x2d000000),640,480,2560/a8r8g8b8
+[ "${TARBOOT_FRAMEBUFFER:-}" != none ] || framebuffer=
 sets= loads=
 place() { # property, archive, signature, archive address, signature address
   sets="$sets tarwin,$1=u64:$4,$(size "$2"),$5,$(size "$3")"
@@ -112,6 +117,7 @@ $chain tree "$work/virt.dtb" "$work/soc.dtb" "$arch" \
   ${TARBOOT_RECOVERY_KEY:+tarwin,recovery-key=flag} \
   ${TARBOOT_PANIC_RESET:+tarboot-test,panic-reset=flag} \
   $panic_record \
+  $framebuffer \
   tarwin,devicetree-specification=cells:0,4 \
   tarwin,boot-storage=cells:1,1,4,64,0 \
   tarwin,utc=u64:"$utc" \
