@@ -188,6 +188,14 @@ struct TcpPayload {
   }
 }
 
+/// The window scale (RFC 7323 section 2) a receive buffer of `bytes` needs
+/// for its whole size to be offered.
+func tcpWindowShift(_ bytes: Int) -> UInt8 {
+  var shift: UInt8 = 0
+  while (65535 << shift) < bytes { shift += 1 }
+  return shift
+}
+
 /// Byte length of the padded timestamps option (RFC 7323 appendix A).
 let tcpTimestampOptionLength = 12
 
