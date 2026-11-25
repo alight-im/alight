@@ -6,7 +6,7 @@ struct FrameworkAliasesTests {
   @Test func wellKnownAliases() {
     #expect(FrameworkAliases.alias(for: "SwiftUI")?.kiosModule == "KwiftUI")
     #expect(FrameworkAliases.alias(for: "SwiftData")?.kiosModule == "KwiftData")
-    #expect(FrameworkAliases.alias(for: "CloudKit")?.kiosModule == "KloudKit")
+    #expect(FrameworkAliases.alias(for: "CloudKit")?.kiosModule == "KCloudKit")
     #expect(FrameworkAliases.alias(for: "UIKit")?.kiosModule == "KUIKit")
     #expect(FrameworkAliases.alias(for: "os")?.kiosModule == "Kos")
     #expect(FrameworkAliases.alias(for: "WebKit")?.kiosModule == "KWebKit")
