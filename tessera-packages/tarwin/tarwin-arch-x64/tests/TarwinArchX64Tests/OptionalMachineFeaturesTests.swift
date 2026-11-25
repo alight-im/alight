@@ -1,0 +1,113 @@
+import Testing
+import TarwinArchX64
+
+@Test func avx10EvidenceRequiresCoherentVersionAndVectorLengthRows() {
+  let edx = UInt64(1) << 19
+  let widths = (UInt64(1) << 16) | (UInt64(1) << 17) | (UInt64(1) << 18)
+  let complete = X64AVX10MachineEvidence(cpuid7Subleaf1EDX: edx, cpuid24Subleaf0EBX: widths | 2)
+  #expect(complete.foundation)
+  #expect(complete.version == 2)
+  #expect(complete.vector128 && complete.vector256 && complete.vector512)
+  #expect(complete.usableInstructions && complete.requiresEagerState)
+
+  // A presence bit without a usable version/vector-length leaf is malformed
+  // evidence and cannot expose instructions or require a wider context.
+  #expect(!X64AVX10MachineEvidence(cpuid7Subleaf1EDX: edx, cpuid24Subleaf0EBX: widths).usableInstructions)
+  #expect(!X64AVX10MachineEvidence(cpuid7Subleaf1EDX: edx, cpuid24Subleaf0EBX: 2).usableInstructions)
+
+  // Leaf-24 bits without the architecture enumeration are unrelated data.
+  let absent = X64AVX10MachineEvidence(cpuid7Subleaf1EDX: 0, cpuid24Subleaf0EBX: widths | 2)
+  #expect(!absent.foundation && absent.version == 0 && !absent.vector512)
+}
+
+@Test func avx10AloneRequiresTheSharedZMMStateImage() {
+  let xcr0 = x64XSaveEagerAVX512Mask
+  let evidence = X64AVX512MachineEvidence(cpuid7EBX: 0, xcr0ValidLow32: xcr0, avx10Foundation: true)
+  #expect(!evidence.foundation)
+  #expect(evidence.requiresEagerState && evidence.usableEagerState)
+
+  let enabled = x64XCR0AVX512MachineValue(current: x64XSaveOrdinaryComponentMask, evidence: evidence)
+  #expect(enabled == x64XSaveEagerAVX512Mask)
+
+  // If the CPU's XCR0-valid rows omit even one shared component, neither
+  // AVX-512 nor AVX10 may be exposed on that evidence.
+  let missingHi16 = X64AVX512MachineEvidence(
+    cpuid7EBX: 0, xcr0ValidLow32: xcr0 & ~(UInt64(1) << 7), avx10Foundation: true)
+  #expect(missingHi16.requiresEagerState && !missingHi16.usableEagerState)
+  #expect(x64XCR0AVX512MachineValue(current: x64XSaveOrdinaryComponentMask, evidence: missingHi16) == nil)
+}
+
+@Test func optionalMachineEvidenceDecomposesEveryArchitecturalLeaf() {
+  let avx10Row = UInt64(1) | (UInt64(1) << 18)
+  let evidence = X64OptionalMachineFeatureEvidence(
+    cpuid7EBX: UInt64(1) << 16,
+    cpuid7EDX: (UInt64(1) << 22) | (UInt64(1) << 24) | (UInt64(1) << 25),
+    cpuid7Subleaf1EAX: (UInt64(1) << 6) | (UInt64(1) << 17),
+    cpuid7Subleaf1EDX: (UInt64(1) << 19) | (UInt64(1) << 21),
+    xsaveSubleaf0EAX: x64XSaveEagerAVX512Mask | x64XSaveAMXComponentMask
+      | x64XSaveAPXComponentMask,
+    xsaveSubleaf1EAX: UInt64(1) << 4,
+    avx10Subleaf0EBX: avx10Row)
+
+  #expect(evidence.avx512.foundation && evidence.avx512.usableEagerState)
+  #expect(evidence.avx10.version == 1 && evidence.avx10.vector512)
+  #expect(evidence.requiresEagerZMMState && evidence.usableEagerZMMState)
+  #expect(evidence.amx.usableLazyAMX && evidence.amx.bf16 && evidence.amx.int8)
+  #expect(evidence.apx.usableEagerState)
+  #expect(evidence.lass && evidence.fred)
+
+  // Each independently controlled unit disappears with its own evidence
+  // rather than being inferred from another optional unit.
+  let plain = X64OptionalMachineFeatureEvidence(
+    cpuid7EBX: 0, cpuid7EDX: 0, cpuid7Subleaf1EAX: 0, cpuid7Subleaf1EDX: 0,
+    xsaveSubleaf0EAX: x64XSaveOrdinaryComponentMask, xsaveSubleaf1EAX: 0,
+    avx10Subleaf0EBX: avx10Row)
+  #expect(!plain.requiresEagerZMMState)
+  #expect(!plain.amx.usableLazyAMX)
+  #expect(!plain.apx.usableEagerState)
+  #expect(!plain.lass && !plain.fred)
+}
+
+@Test func machineWideOptionalEvidenceIsTheExactIntersection() {
+  func evidence(
+    avx512F: Bool, amxTile: Bool, apx: Bool, lass: Bool, fred: Bool,
+    version: UInt64, widths: UInt64
+  ) -> X64OptionalMachineFeatureEvidence {
+    X64OptionalMachineFeatureEvidence(
+      cpuid7EBX: avx512F ? UInt64(1) << 16 : 0,
+      cpuid7EDX: amxTile ? UInt64(1) << 24 : 0,
+      cpuid7Subleaf1EAX: (lass ? UInt64(1) << 6 : 0) | (fred ? UInt64(1) << 17 : 0),
+      cpuid7Subleaf1EDX: (apx ? UInt64(1) << 21 : 0) | UInt64(1) << 19,
+      xsaveSubleaf0EAX: x64XSaveEagerAVX512Mask | x64XSaveAMXComponentMask
+        | x64XSaveAPXComponentMask,
+      xsaveSubleaf1EAX: UInt64(1) << 4,
+      avx10Subleaf0EBX: version | widths)
+  }
+
+  let wide512 = (UInt64(1) << 17) | (UInt64(1) << 18)
+  let wide256 = UInt64(1) << 17
+  let first = evidence(
+    avx512F: true, amxTile: true, apx: true, lass: true, fred: true,
+    version: 2, widths: wide512)
+  let second = evidence(
+    avx512F: false, amxTile: true, apx: false, lass: true, fred: false,
+    version: 1, widths: wide256)
+  let common = first.intersected(with: second)
+
+  #expect(!common.avx512.foundation)
+  #expect(common.amx.usableLazyAMX)
+  #expect(!common.apx.usableEagerState)
+  #expect(common.lass && !common.fred)
+  #expect(common.avx10.version == 1)
+  #expect(common.avx10.vector256 && !common.avx10.vector512)
+  #expect(common.avx10.usableInstructions && common.usableEagerZMMState)
+
+  // A CPU with malformed AVX10 leaf-24 evidence removes the machine-wide
+  // feature even when its presence bit is set.
+  let malformed = X64OptionalMachineFeatureEvidence(
+    cpuid7EBX: 0, cpuid7EDX: 0, cpuid7Subleaf1EAX: 0,
+    cpuid7Subleaf1EDX: UInt64(1) << 19,
+    xsaveSubleaf0EAX: x64XSaveEagerAVX512Mask, xsaveSubleaf1EAX: 0,
+    avx10Subleaf0EBX: 0)
+  #expect(!first.intersected(with: malformed).avx10.usableInstructions)
+}
