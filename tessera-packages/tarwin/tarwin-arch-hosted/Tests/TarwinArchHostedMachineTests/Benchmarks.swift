@@ -43,6 +43,32 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("raise+deliver+complete", small: try measure(lines: 8), large: try measure(lines: HostedMachine.maximumLineCount))
   }
 
+  /// Section 8.3: a delivery on the CPU's exception stack, with the thread
+  /// work a handler asked for, at one CPU and at many.
+  func testExceptionStackDeliveryDoesNotGrowWithCPUCount() throws {
+    try XCTSkipUnless(HostedMachine.exceptionStacksSupported)
+    func measure(cpus: Int, stacks: Bool) throws -> Double {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      if stacks { XCTAssertTrue(machine.installExceptionStacks()) }
+      machine.setInterruptHandler { _ in machine.requestThreadWork() }
+      machine.setThreadWorkHandler { _ in _ = machine.takeThreadWork() }
+      let last = cpus - 1
+      return machine.run(cpu: last) {
+        machine.restoreInterrupts(0)
+        return nanosPerOperation(20_000) {
+          machine.sendReschedule(to: last)
+          machine.pollInterrupts()
+        }
+      }!
+    }
+    let plain = try measure(cpus: 1, stacks: false)
+    print("benchmark deliver on the interrupted stack: \(Int(plain)) ns/op")
+    assertFlat(
+      "deliver on the exception stack + thread work",
+      small: try measure(cpus: 1, stacks: true),
+      large: try measure(cpus: HostedMachine.maximumCPUCount, stacks: true))
+  }
+
   func testIdlePollAndMaskDoNotGrowWithMachineSize() throws {
     func measure(cpus: Int, lines: Int) throws -> (Double, Double) {
       let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus, lineCount: lines))

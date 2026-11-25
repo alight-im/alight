@@ -197,9 +197,17 @@ extension HostedMachine {
   /// be a different CPU. The interrupt mask belongs to the CPU and is
   /// carried across unchanged, as a hardware switch leaves it. False,
   /// without switching, when the caller executes for no CPU of this
-  /// machine or `target` is running, finished or the caller itself.
+  /// machine, `target` is running, finished or the caller itself, or the
+  /// caller is on its CPU's exception stack (section 8.3), which nothing
+  /// may be parked on: such a switch is thread work (`requestThreadWork`).
   public func switchContext(to target: HostedMachineContext) -> Bool {
     let record = hostedThreadRecord()
+    if let cpu = record.cpu, record.machine === self, cpu.exceptionStack.depth > 0 {
+      // The exception stack is the CPU's, not the thread's: a context
+      // parked on it would be overwritten by the CPU's next entry.
+      cpu.exceptionStack.refusedSwitches &+= 1
+      return false
+    }
     guard let current = currentContext, let cpu = record.cpu, target !== current, target.claim()
     else { return false }
     // Suspended before the CPU is handed over: the target may switch

@@ -74,6 +74,24 @@ the code it would run on hardware in its host tests:
   `KernelRwLockBackend`), so kcore's locks work unchanged.
 - `HostedKernelStack` (guard page below, measured depth) and
   `HostedMachineContext` with `switchContext(to:)` (section 8.3).
+- Exception stacks (section 8.3, `ExceptionStacks.swift`, decision AH-073):
+  `installExceptionStacks` gives every CPU a stack of its own, with a guard
+  page below and a shadow stack beside it, while all CPUs are offline. The
+  interrupt handler and the exception handler then run on the stack of the
+  CPU that takes the entry (`exceptionStack(ofCPU:)`, whose measured depth
+  is held to the stack rule), and what nests stays on it
+  (`isOnExceptionStack`). The thread moves its own stack pointer
+  (`CHostedStack`, arm64 and x86-64), so it stays the same host thread.
+  Nothing switches threads up there: `switchContext(to:)` is refused. A
+  handler calls `requestThreadWork()` instead, and when the CPU's outermost
+  entry returns to user code or to kernel code that had interrupts
+  unmasked, the function given to `setThreadWorkHandler` runs on the
+  interrupted thread's own stack with interrupts masked, takes the request
+  (`takeThreadWork()`) and may sleep or switch; the thread may come back on
+  another CPU. Kernel code interrupted with interrupts masked gets none and
+  the request stays set, as the hardware ports have it (AA-046, AX-049,
+  AR-053). A machine without exception stacks handles where it was
+  interrupted, as before.
 - `HostedSchedulerMachine`: the scheduler's machine boundary (sections
   11.3 and 12.10). Each thread has a frame with its floating-point and
   vector registers, saved eagerly at every switch; SVE, SME and AMX state
