@@ -517,6 +517,24 @@ the code it would run on hardware in its host tests:
   nothing, decodes nothing and can send nothing.
   `HostedPCIConfigurationAccess` has the members of tarwin-device's
   `PciEnumerationAccess`.
+- Power domains and reset lines of board devices (sections 19.2, 19.6
+  and 26.3, `PlatformPower.swift`): a `HostedPowerController` is a
+  register block the kernel maps, with a request, state, reset, flags,
+  parent and rise-time register per domain (layout in decision AH-072).
+  A domain is up once it is requested, the domain above it is up and its
+  rise time has passed on the machine's counter; domains with
+  `onAtBoot` are up when the kernel is entered. `gate(_:domain:)` puts a
+  device's registers behind a domain: while the domain is down or its
+  reset line is held, loads read all ones and stores are dropped
+  (`unansweredAccessCount`), and `onStateLost` tells the device model
+  when a power cycle (`.power`, also for requested domains below) or a
+  reset (`.reset`) took what it held. A board states the controller in
+  `HostedFirmwareDescription.powerController` and a device's domain in
+  `HostedFirmwareDevice.powerDomain`: the device tree gets a
+  `tessera,hosted-power-controller` node and `power-domains`/`resets`
+  properties, the ACPI namespace an operation region and `_PS0`, `_PS3`,
+  `_PSC` and `_RST` methods that drive the same registers (tables are
+  refused when two devices would share a domain's methods).
 - PCI Express isolation (sections 10.9, 19.2 and 19.4 item 4,
   `PCIExpressIsolation.swift`): functions have extended configuration
   space. A port states the access control services it implements

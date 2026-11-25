@@ -124,6 +124,33 @@ enum HostedAML {
     package([0x12], [UInt8(count)] + elements, into: &out)
   }
 
+  /// A length that is not a package's own: the bits of a field.
+  static func length(_ value: Int, into out: inout [UInt8]) {
+    if value <= 0x3F {
+      out.append(UInt8(value))
+      return
+    }
+    let following = value <= 0xFFF ? 1 : value <= 0xF_FFFF ? 2 : 3
+    out.append(UInt8(following << 6 | value & 0xF))
+    var rest = value >> 4
+    for _ in 0..<following {
+      out.append(UInt8(rest & 0xFF))
+      rest >>= 8
+    }
+  }
+
+  /// `Method (name, 0, NotSerialized) { body }`.
+  static func method(_ name: String, _ body: [UInt8], into out: inout [UInt8]) {
+    package([0x14], Array(name.utf8) + [0x00] + body, into: &out)
+  }
+
+  /// `Store (value, name)`.
+  static func store(_ value: UInt64, to name: String, into out: inout [UInt8]) {
+    out.append(0x70)
+    integer(value, into: &out)
+    out.append(contentsOf: name.utf8)
+  }
+
   /// A four-character name: `letter`, then `index` in three digits of base
   /// 36. Nil past the last such name.
   static func indexedName(_ letter: UInt8, _ index: Int) -> String? {
@@ -221,6 +248,13 @@ extension HostedMachine {
   ///   states), and a `PRP0001` device a board device, in the board's
   ///   order (`_UID` its position, `compatible` in `_DSD`, registers and
   ///   interrupt in `_CRS`, `_STA`).
+  /// - For a board with a power controller, the DSDT has its registers as
+  ///   an operation region (`PWRC`) with a request, a state and a reset
+  ///   field a domain, and each device in a domain has `_PS0` (which asks
+  ///   for the domains above it, top first, then its own), `_PS3` (which
+  ///   lets its own go), `_PSC` (0 once the domain is up, 3 until then)
+  ///   and `_RST` (which pulls its reset line). The methods return at
+  ///   once: the kernel reads `_PSC` until the state it asked for is there.
   ///
   /// - SRAT and SLIT, on a machine given memory nodes: the node of each
   ///   CPU and of each range of the board's memory, and the distances.
@@ -233,7 +267,9 @@ extension HostedMachine {
   /// what the SPCR here can name; configuration spaces or an event timer
   /// that overlap one another, memory or a device's registers; configuration
   /// spaces that give a bus of a segment twice; an event timer of another
-  /// machine; more than 255 compatible strings or idle states; or a
+  /// machine; a power domain with a device in it that another device is
+  /// in or below, which `_PS3` could not let go without taking the other
+  /// device's power; more than 255 compatible strings or idle states; or a
   /// namespace too large for AML.
   public func acpiTables(
     _ board: HostedFirmwareDescription, at address: UInt64,
@@ -243,7 +279,7 @@ extension HostedMachine {
     guard !board.memory.isEmpty, let memory = disjoint(board.memory),
       let reserved = disjoint(board.reserved), reserved.allSatisfy({ contains(memory, $0) }),
       let registers = disjoint(board.devices.map(\.registers)),
-      disjoint(memory + registers) != nil,
+      let power = firmwarePower(board), disjoint(memory + registers + power) != nil,
       board.bootCPU >= 0, board.bootCPU < cpuCount, isTreeText(board.model),
       board.chassis.map({ isTreeText($0) }) ?? true,
       board.console.map({ $0 >= 0 && $0 < board.devices.count && board.devices[$0].enabled }) ?? true
@@ -264,7 +300,7 @@ extension HostedMachine {
       guard eventTimer.timer.machine === self, let range = eventTimer.decoded else { return nil }
       decoded.append(range)
     }
-    guard disjoint(memory + registers + decoded) != nil else { return nil }
+    guard disjoint(memory + registers + power + decoded) != nil else { return nil }
     // A bus of a segment has one configuration space.
     let ordered = configurationSpaces.sorted {
       ($0.segment, $0.firstBus) < ($1.segment, $1.firstBus)
@@ -367,9 +403,72 @@ extension HostedMachine {
       HostedAML.elements(3 + count, lpi, into: &body)
       HostedAML.package([0x5B, 0x82], body, into: &scope)
     }
+    if let power = board.powerController {
+      let domains = power.controller.domains
+      // A domain a device's `_PS3` lets go feeds that device alone.
+      var owned = Set<Int>()
+      for device in board.devices {
+        if let domain = device.powerDomain {
+          guard owned.insert(domain).inserted else { return nil }
+        }
+      }
+      for domain in owned {
+        var above = domains[domain].parent
+        while let current = above {
+          guard !owned.contains(current) else { return nil }
+          above = domains[current].parent
+        }
+      }
+      // OperationRegion (PWRC, SystemMemory, base, bytes).
+      scope.append(contentsOf: [0x5B, 0x80])
+      scope.append(contentsOf: "PWRC".utf8)
+      scope.append(0x00)
+      HostedAML.integer(power.base, into: &scope)
+      HostedAML.integer(power.controller.registerBytes, into: &scope)
+      // Field (PWRC, DWordAcc, NoLock, Preserve): the registers a domain.
+      var fields: [UInt8] = Array("PWRC".utf8) + [0x03]
+      fields.append(0x00)
+      HostedAML.length(Int(HostedPowerController.firstDomainOffset) * 8, into: &fields)
+      for index in domains.indices {
+        for letter: UInt8 in [0x50, 0x53, 0x52] {
+          guard let name = HostedAML.indexedName(letter, index) else { return nil }
+          fields.append(contentsOf: name.utf8)
+          HostedAML.length(32, into: &fields)
+        }
+        fields.append(0x00)
+        HostedAML.length(Int(HostedPowerController.domainBytes) * 8 - 96, into: &fields)
+      }
+      guard fields.count <= HostedAML.maximumBytes - 4 else { return nil }
+      HostedAML.package([0x5B, 0x81], fields, into: &scope)
+    }
     for (index, device) in board.devices.enumerated() {
       guard let name = HostedAML.indexedName(0x44, index) else { return nil }
       var body: [UInt8] = Array(name.utf8)
+      if let domain = device.powerDomain, let power = board.powerController,
+        let request = HostedAML.indexedName(0x50, domain),
+        let state = HostedAML.indexedName(0x53, domain),
+        let reset = HostedAML.indexedName(0x52, domain)
+      {
+        var chain: [Int] = []
+        var above: Int? = domain
+        while let current = above {
+          chain.append(current)
+          above = power.controller.domains[current].parent
+        }
+        var on: [UInt8] = []
+        for current in chain.reversed() {
+          guard let name = HostedAML.indexedName(0x50, current) else { return nil }
+          HostedAML.store(1, to: name, into: &on)
+        }
+        HostedAML.method("_PS0", on, into: &body)
+        var off: [UInt8] = []
+        HostedAML.store(0, to: request, into: &off)
+        HostedAML.method("_PS3", off, into: &body)
+        HostedAML.method("_PSC", [0xA4] + Array(state.utf8), into: &body)
+        var pull: [UInt8] = []
+        HostedAML.store(2, to: reset, into: &pull)
+        HostedAML.method("_RST", pull, into: &body)
+      }
       HostedAML.name("_HID", into: &body)
       HostedAML.string("PRP0001", into: &body)
       HostedAML.name("_UID", into: &body)
