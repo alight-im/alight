@@ -109,3 +109,13 @@ output chunkings, from one byte at a time to 4 MiB, and require identical traces
 | `touchpad*` codec (`touchpadCodecCreate`, `...Destroy`, `...EncodeImage`, `...DecodeImage`, `touchpadGetInfoWithCompressedBuffer`) | Implemented with the platform's C shapes: key and delta frames, the model carried across frames, every argument rule, tight capacities and damaged input match the platform (`TouchpadParityTests`). |
 | `cosl_*` / `cosmix_*` context-model codecs (model training, codec files, encode, decode) | Implemented; match the platform, including every argument check and in-place codec-file writes (`ContextModelCodecParityTests`, `PrivateExportAcceptanceParityTests`). |
 | `zero_coder_encode` / `zero_coder_decode` | Implemented; match the platform, including the 9-byte capacity rule (`ZeroCoderParityTests`, `PrivateExportAcceptanceParityTests`). |
+
+## Benchmark
+
+`KCompressionBenchmark run` times every operation above (groups `buffer`, `stream-4K`, `stream-64K`,
+`codec`, `filter`, `yzip`, `cosl`, `cosmix`, `touchpad`) on 4 KiB to 16 MiB inputs and prints one CSV
+line per cell. It builds and runs on every platform: its clock is the standard library's
+`ContinuousClock`, and its reference side is the system's compression library where the system has
+one and KCompression itself everywhere else (or with `--reference kcompression`), in which case a
+cell reports KCompression's absolute speed in both columns. The `filter` group needs the system's
+Swift overlay and is left out where there is none.

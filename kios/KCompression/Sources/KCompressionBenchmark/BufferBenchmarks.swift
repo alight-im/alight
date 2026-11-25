@@ -60,7 +60,10 @@ struct BufferBenchmarks {
     /// Whether the platform's encoder survives `input`: some of its encoders trap on some inputs
     /// (LZ24 at high levels on large text), so it is first run in a child process
     /// (`KCompressionBenchmark probe VALUE KIND SIZE`).
+    ///
+    /// KCompression's encoders never trap, so when it is the reference no child is started.
     func platformEncodeSurvives(_ value: UInt32, _ input: BenchmarkCorpus.Input) -> Bool {
+        guard platform.isSystemLibrary else { return true }
         let child = Process()
         child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
         child.arguments = ["probe", String(value), input.kind.rawValue, String(input.bytes.count)]

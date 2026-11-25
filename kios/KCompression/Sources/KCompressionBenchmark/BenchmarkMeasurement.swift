@@ -1,6 +1,6 @@
 import Foundation
 
-/// Paired timing of the platform and KCompression on one cell.
+/// Paired timing of the reference and KCompression on one cell.
 ///
 /// Each sample runs the operation enough times in a row to last at least a
 /// millisecond. Samples alternate between the two implementations, so drift
@@ -18,13 +18,14 @@ struct BenchmarkMeasurement {
         let ours: Double
     }
 
-    @inline(__always) static func now() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
+    private static let clock = ContinuousClock()
 
     private static func seconds(_ repeats: Int, _ operation: () -> Int) -> (Double, Int) {
         var checksum = 0
-        let start = now()
+        let start = clock.now
         for _ in 0..<repeats { checksum &+= operation() }
-        return (Double(now() - start) / 1e9 / Double(repeats), checksum)
+        let elapsed = (clock.now - start).components
+        return ((Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18) / Double(repeats), checksum)
     }
 
     private static func median(_ values: [Double]) -> Double {
