@@ -96,7 +96,7 @@ and production snapshot restore are not established.
 
 **Driver API:** DeviceKit's twelve-month compatibility window is unchanged; hardware compatibility and recovery testing are pending.
 
-**Boot protocol:** Revision 1 handoff uses Appendix A.1 TBIB; producer train requires the 52-train acceptance check. Firmware handoff and cross-train soft reboot are not verified.
+**Boot protocol:** Revision 1 handoff uses Appendix A.1 TBIB; producer train requires the 52-train acceptance check. `tarboot` names a panic record region in the memory map (type 9) where the platform keeps one, a SoC chain's `tarwin,panic-record` reservation or on UEFI 1 MiB it remembers in a boot-services-only variable, and states a committed previous record at offset 208 (BO-081). Firmware handoff and cross-train soft reboot are not verified.
 
 **Android bridge:** Host-to-guest input on the app-bound window channel now has a canonical complete-evdev-update payload with keyboard, pointer, absolute-tablet and type-B multitouch constructors. Input ordering is strict and exactly-once: host send failure and guest injection backpressure retain the frame for retry, while replay, gaps, malformed partial updates and closed-window input are rejected. Compositor/Binder integration and a running Android image remain open.
 

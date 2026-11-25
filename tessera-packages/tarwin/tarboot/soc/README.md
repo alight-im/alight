@@ -51,7 +51,12 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   a chain stage that has firmware switch landing pads and shadow stacks on
   for supervisor mode first (`TARBOOT_INTEGRITY=in-force` of `run.sh`); the
   test kernel has to be entered with both enforced, and with neither on the
-  boots before (decision BO-079).
+  boots before (decision BO-079). The chain reserves a panic record region
+  (`TARBOOT_PANIC_RECORD=none` of `run.sh` leaves it out); a last pair of
+  boots has the test kernel commit a record there and reset the machine
+  (`TARBOOT_PANIC_RESET=1`), and the boot after has to be handed that record
+  intact, then one without the region has to be handed none (decision
+  BO-081).
 
 - `qemu/slots.sh <work directory>`: section 6.5 on the machine. Boots sets
   for slot A, slot B and recovery through refusals and the restarts they
@@ -70,4 +75,6 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
 
 What the chain must provide is listed in decisions BO-051 (boot sets and
 devices in the tree), BO-053 (platform declarations) and BO-054 (TPM NV
-indices).
+indices). What it may provide: the memory it keeps across a warm reset for
+the kernel's panic record, as the `/reserved-memory` child compatible with
+`tarwin,panic-record` (decision BO-081).

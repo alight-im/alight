@@ -2283,6 +2283,31 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     appear in attestations") and §4.2 ("early console (UART or firmware
     framebuffer, debug images only)") depend on bits 1 and 2; the attestation statement takes them
     as arguments (section 25) that nothing fills from the block.
+  - §6.6 ("the address of the previous kernel's panic record, if there
+    is one"; A.1 offset 208 and map type 9; §28.4 rule 2, "a reserved
+    RAM region preserved across warm reset"; BO-081). `tarboot` now
+    gives the region and states the record. The raw payload takes the
+    region the chain declares, the `/reserved-memory` child compatible
+    with `tarwin,panic-record` (`socPanicRecordRegion`,
+    `tarboot/Sources/Tarboot/PanicRecordRegion.swift`), types exactly
+    those pages 9 (`writeSoCMemoryMap`) and stops on a declaration it
+    cannot use (`tarboot/soc/Boot.swift`). The UEFI application keeps
+    1 MiB itself, the same pages at every boot through a
+    boot-services-only variable
+    (`FirmwareBootServices.reservePanicRecord`, `FirmwareExit.swift`).
+    Offset 208 is the region's address when its first byte is the
+    commit byte, else zero. Host tests
+    `soCPanicRecordRegionIsTheOneTheChainDeclares`,
+    `soCMemoryMapGivesThePanicRecordRegionItsOwnType`,
+    `measuredKernelHandoffNamesThePanicRecordRegionAndThePreviousRecord`,
+    `uefiPanicRecordRegionIsRememberedOrPlacedInTheLargestFreeExtent`;
+    on QEMU `soc/qemu/boot.sh` has the test kernel commit a record and
+    reset, and requires the next boot to be handed it intact, and
+    `uefi/qemu/boot.sh` requires the same region on a boot that
+    continues with the previous one's variables. **Gap:** no QEMU run
+    carries a committed record across a reset on UEFI, and the
+    firmware's persistent error store of §28.4 rule 2 is not
+    `tarboot`'s to fill.
   - §6.6, who reads the block. The linked kernel reads the train, the
     eight entropy words, the two kernel bases, the memory map, the
     device tree and the boot set's extent

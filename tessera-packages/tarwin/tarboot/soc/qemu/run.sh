@@ -21,6 +21,9 @@
 # (integrity-stage.S); otherwise tarboot finds them off and grantable.
 # TARBOOT_DEVELOPER_MODE=1 has the chain declare developer mode.
 # TARBOOT_RECOVERY_KEY=1 has it declare the recovery key combination held.
+# The chain keeps 1 MiB across a warm reset as the panic record region;
+# TARBOOT_PANIC_RECORD=none has it keep none, and TARBOOT_PANIC_RESET=1 asks
+# the boot-path test kernel to commit a record there and reset the machine.
 #
 # The machine runs, across any restarts tarboot asks for, until the kernel
 # powers it off, tarboot stops, or <seconds> pass. Prints the serial console.
@@ -82,6 +85,8 @@ size() { wc -c < "$1" | tr -d ' '; }
 # Everything is loaded at fixed offsets from the start of RAM.
 at() { printf '0x%x' $((ram + $1)); }
 root_base=$(at 0x22100000) revocations_base=$(at 0x22101000)
+panic_record=panic-record=u64:$(at 0x2c000000),0x100000
+[ "${TARBOOT_PANIC_RECORD:-}" != none ] || panic_record=
 sets= loads=
 place() { # property, archive, signature, archive address, signature address
   sets="$sets tarwin,$1=u64:$4,$(size "$2"),$5,$(size "$3")"
@@ -105,6 +110,8 @@ $chain tree "$work/virt.dtb" "$work/soc.dtb" "$arch" \
   tarwin,verified-boot=flag tarwin,iommu-covers-all=flag \
   ${TARBOOT_DEVELOPER_MODE:+tarwin,developer-mode=flag} \
   ${TARBOOT_RECOVERY_KEY:+tarwin,recovery-key=flag} \
+  ${TARBOOT_PANIC_RESET:+tarboot-test,panic-reset=flag} \
+  $panic_record \
   tarwin,devicetree-specification=cells:0,4 \
   tarwin,boot-storage=cells:1,1,4,64,0 \
   tarwin,utc=u64:"$utc" \

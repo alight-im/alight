@@ -328,6 +328,105 @@ public enum FirmwareExit {
       return nil
     }
 
+    /// The panic record region of this machine, held for this boot.
+    public struct PanicRecordPages {
+      public let region: KernelPhysicalAllocation
+      /// The region's address when the previous kernel left a committed
+      /// record in it, zero otherwise: offset 208 of the boot information
+      /// block.
+      public let previousRecord: UInt64
+    }
+
+    /// Claim the machine's panic record region (sections 6.6 and 28.4,
+    /// decision BO-081).
+    ///
+    /// The region's address is remembered in a non-volatile variable only
+    /// boot services can reach. When the remembered pages can be claimed
+    /// again they are the region the previous kernel wrote to, and are left
+    /// as they are. Otherwise a new region is claimed, cleared and
+    /// remembered. Nil when the machine offers neither: the kernel is then
+    /// told of no region. Call before any other loader allocation, so
+    /// nothing of this boot is put where the previous record lies.
+    @unsafe public func reservePanicRecord(
+      map: UnsafeMutableRawBufferPointer,
+      into regions: inout UnsafeMutableBufferPointer<FirmwareRegion>
+    ) -> PanicRecordPages? {
+      typealias SetVariable =
+        @convention(c) (
+          UnsafePointer<UInt16>, UnsafeRawPointer, UInt32, UInt, UnsafeRawPointer
+        ) -> UInt
+      guard let allocate, let release,
+        let runtime = system.load(fromByteOffset: 88, as: UnsafeRawPointer?.self),
+        Self.valid(runtime, signature: 0x5652_4553_544e_5552, minimum: 96),
+        let get = runtime.load(fromByteOffset: 72, as: GetVariable?.self),
+        let set = runtime.load(fromByteOffset: 88, as: SetVariable?.self)
+      else { return nil }
+      let count = UInt(uefiPanicRecordBytes >> 12)
+      // "TarwinPanicRecord" under tarboot's own vendor GUID
+      // 3c6d2f0e-9a41-4d6b-b7c5-54617277696e.
+      var name = InlineArray<18, UInt16>(repeating: 0)
+      let text: StaticString = "TarwinPanicRecord"
+      for i in 0..<text.utf8CodeUnitCount { name[i] = UInt16(text.utf8Start[i]) }
+      var vendor = (UInt64(0x4d6b_9a41_3c6d_2f0e), UInt64(0x6e69_7772_6154_c5b7))
+      var value: UInt64 = 0
+      var attributes: UInt32 = 0
+      var size: UInt = 8
+      let status = withUnsafeBytes(of: &name) { units in
+        withUnsafeBytes(of: &vendor) { guid in
+          get(
+            units.baseAddress!.assumingMemoryBound(to: UInt16.self), guid.baseAddress!,
+            &attributes, &size, &value)
+        }
+      }
+      if let remembered = rememberedPanicRecordBase(
+        status: status, attributes: attributes, size: size, value: value)
+      {
+        var actual = remembered
+        if allocate(2, 2, count, &actual) == 0 {  // AllocateAddress, EfiLoaderData
+          if actual == remembered,
+            let first = UnsafeRawPointer(bitPattern: UInt(remembered))
+          {
+            return PanicRecordPages(
+              region: KernelPhysicalAllocation(base: remembered, length: uefiPanicRecordBytes),
+              previousRecord: previousPanicRecordAddress(
+                region: remembered, firstByte: first.load(as: UInt8.self)))
+          }
+          _ = release(actual, count)
+        }
+      }
+      guard let (n, _) = snapshot(map: map, into: &regions),
+        let base = freshPanicRecordBase(UnsafeBufferPointer(rebasing: regions[..<n])),
+        let memory = UnsafeMutableRawPointer(bitPattern: UInt(base))
+      else { return nil }
+      var actual = base
+      guard allocate(2, 2, count, &actual) == 0 else { return nil }
+      guard actual == base else {
+        _ = release(actual, count)
+        return nil
+      }
+      UnsafeMutableRawBufferPointer(start: memory, count: Int(uefiPanicRecordBytes))
+        .initializeMemory(as: UInt8.self, repeating: 0)
+      var stored = base
+      let kept = withUnsafeBytes(of: &name) { units in
+        withUnsafeBytes(of: &vendor) { guid in
+          withUnsafeBytes(of: &stored) { bytes in
+            // NON_VOLATILE | BOOTSERVICE_ACCESS.
+            set(
+              units.baseAddress!.assumingMemoryBound(to: UInt16.self), guid.baseAddress!, 3, 8,
+              bytes.baseAddress!)
+          }
+        }
+      }
+      guard kept == 0 else {
+        // A region the next boot cannot find again would only lose records.
+        _ = release(base, count)
+        return nil
+      }
+      return PanicRecordPages(
+        region: KernelPhysicalAllocation(base: base, length: uefiPanicRecordBytes),
+        previousRecord: 0)
+    }
+
     /// Snapshot a linear GOP mode, not authority to map the aperture.
     @unsafe public func display() -> FirmwareDisplay? {
       guard let locate else { return nil }
