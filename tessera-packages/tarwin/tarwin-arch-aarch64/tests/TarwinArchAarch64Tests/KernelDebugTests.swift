@@ -52,6 +52,57 @@ private func modelWatchpointMatches(
   }
 }
 
+@Test func debugProcessorSetUsesOnlyResourcesEveryCPUImplements() throws {
+  func evidence(version: UInt64, breakpoints: Int, watchpoints: Int) -> ArmDebugFeatures {
+    ArmDebugFeatures(
+      rawValue: version | UInt64(breakpoints - 1) << 12 | UInt64(watchpoints - 1) << 20)
+  }
+
+  var machine = ArmDebugProcessorSetFeatures()
+  #expect(!machine.supportsKernelDebug)
+  #expect(machine.sessionFeatures == nil)
+  machine.insert(evidence(version: 7, breakpoints: 4, watchpoints: 3))
+  machine.insert(evidence(version: 6, breakpoints: 2, watchpoints: 6))
+  machine.insert(evidence(version: 8, breakpoints: 6, watchpoints: 2))
+  #expect(machine.cpuCount == 3)
+  #expect(machine.supportsKernelDebug)
+
+  let common = try #require(machine.sessionFeatures)
+  var session = ArmKernelDebugSet(features: common)
+  var breakpointOutcomes: [Bool] = []
+  for index in UInt64(0)..<3 {
+    breakpointOutcomes.append(session.insert(
+      try #require(ArmKernelBreakpoint(address: 0x4000 + index * 4))))
+  }
+  #expect(breakpointOutcomes == [true, true, false])
+  var watchpointOutcomes: [Bool] = []
+  for index in UInt64(0)..<3 {
+    watchpointOutcomes.append(session.insert(
+      try #require(ArmKernelWatchpoint(
+        address: 0x8000 + index * 64, length: 64, access: .any))))
+  }
+  #expect(watchpointOutcomes == [true, true, false])
+}
+
+@Test func debugProcessorSetFailsClosedWhenAnyCPULacksArmv8Debug() {
+  func evidence(version: UInt64) -> ArmDebugFeatures {
+    ArmDebugFeatures(rawValue: version | 3 << 12 | 3 << 20)
+  }
+
+  var machine = ArmDebugProcessorSetFeatures()
+  machine.insert(evidence(version: 8))
+  #expect(machine.supportsKernelDebug)
+  machine.insert(evidence(version: 5))
+  #expect(!machine.supportsKernelDebug)
+  #expect(machine.sessionFeatures == nil)
+
+  // Another capable CPU cannot erase evidence already admitted for the
+  // machine: debug registers would still be absent or reserved there.
+  machine.insert(evidence(version: 9))
+  #expect(!machine.supportsKernelDebug)
+  #expect(machine.sessionFeatures == nil)
+}
+
 @Test func monitorControlEnablesKernelDebugOnlyWhenAsked() {
   let idle = ArmDebugMonitorControl(stepping: false, matching: false).rawValue
   let step = ArmDebugMonitorControl(stepping: true, matching: false).rawValue
@@ -306,6 +357,24 @@ private func withFrame(
     #expect(state == 1 << 21 | 1 << 29)
     #expect(resumable)
   }
+}
+
+// Folding one CPU into machine-wide debug evidence is constant work; the
+// debug session must not get slower as the machine inventory grows.
+@Test func debugProcessorSetInsertionCostIsIndependentOfHistory() {
+  var machine = ArmDebugProcessorSetFeatures()
+  let evidence = ArmDebugFeatures(rawValue: 6 | 3 << 12 | 3 << 20)
+  let clock = ContinuousClock()
+  func inserts(_ count: Int) -> Duration {
+    clock.measure {
+      for _ in 0..<count { machine.insert(evidence) }
+    }
+  }
+  let early = inserts(2_000)
+  _ = inserts(1_000_000)
+  let late = inserts(2_000)
+  print("debug processor evidence insert: \(early / 2_000) early, \(late / 2_000) after 1,000,000")
+  #expect(late < early * 8 + .milliseconds(5))
 }
 
 // An edit of the session's set and a trap classification cost a walk of at

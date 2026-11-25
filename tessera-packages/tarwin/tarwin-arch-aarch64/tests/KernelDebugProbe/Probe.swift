@@ -182,8 +182,11 @@ func main() -> UInt64 {
 
   // A known debug state, however a power-down state left it: both locks
   // are set explicitly so reset proves it clears them in the needed order.
-  let features = ArmKernelDebugUnit.features()
-  guard features.breakpointCount >= 2, features.watchpointCount >= 2 else { return 0x02 }
+  var machineDebug = ArmDebugProcessorSetFeatures()
+  machineDebug.insert(ArmKernelDebugUnit.features())
+  guard let features = machineDebug.sessionFeatures,
+    features.breakpointCount >= 2, features.watchpointCount >= 2
+  else { return 0x02 }
   setDebugLocks()
   ArmKernelDebugUnit.reset()
   guard debugStateIsIdle(features) else { return 0x03 }
