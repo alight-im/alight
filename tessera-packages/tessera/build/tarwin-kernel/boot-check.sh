@@ -50,7 +50,8 @@
 # the boot after the reset finished the probe again and published what it
 # read in the previous record's tails (Tarwin §28.1, §28.2, §28.4): log
 # entries, the newest of them the diagnostic the record names as its cause,
-# and context-switch and interrupt trace records. The tails were written
+# and context-switch, interrupt and wake-up trace records. The tails were
+# written
 # from the live rings by the panicking kernel, preserved across the warm
 # reset and parsed back.
 #
@@ -135,9 +136,10 @@ record=$("$nm" "$elf" | sed -n 's/^\([0-9a-f]*\) . __tarwin_boot_record$/\1/p')
 word=$(printf '0x%x' $((0x$physical + 0x$record + 4088)))
 previous=$(printf '0x%x' $((0x$physical + 0x$record + 4072)))
 tails=$(printf '0x%x' $((0x$physical + 0x$record + 4064)))
+wakes=$(printf '0x%x' $((0x$physical + 0x$record + 4056)))
 
 # shellcheck disable=SC2086
-(sleep "${BOOT_SECONDS:-5}"; echo "xp /1gx $word"; echo "xp /1gx $previous"; echo "xp /1gx $tails"; sleep 1; echo quit) |
+(sleep "${BOOT_SECONDS:-5}"; echo "xp /1gx $word"; echo "xp /1gx $previous"; echo "xp /1gx $tails"; echo "xp /1gx $wakes"; sleep 1; echo quit) |
     "$qemu" $machine -m 128M -smp "$processors" -display none -serial null -monitor stdio \
         -d int -D "$log" > "$monitor" 2>&1 || true
 value=$(sed -n 's/^[0-9a-f]*: 0x\([0-9a-f]*\).*/\1/p' "$monitor" | tr -d '\r' | sed -n 1p)
@@ -158,9 +160,12 @@ if [ "$mode" = observe ]; then
     echo "previous panic tails ${held:-unreadable}"
     named=$(printf '%s' "$held" | cut -c1-4); interrupts=$(printf '%s' "$held" | cut -c5-8)
     switches=$(printf '%s' "$held" | cut -c9-12); entries=$(printf '%s' "$held" | cut -c13-16)
+    woken=$(sed -n 's/^[0-9a-f]*: 0x\([0-9a-f]*\).*/\1/p' "$monitor" | tr -d '\r' | sed -n 4p)
+    echo "previous panic wake records ${woken:-unreadable}"
     [ "$value" = 54415257494e0008 ] && [ "$code" = 502d4e4957524154 ] && [ "$faults" != 0 ] &&
         [ "$named" = 0001 ] && [ $((0x${interrupts:-0})) -ge 2 ] &&
-        [ $((0x${switches:-0})) -ge 2 ] && [ $((0x${entries:-0})) -ge 2 ] || {
+        [ $((0x${switches:-0})) -ge 2 ] && [ $((0x${entries:-0})) -ge 2 ] &&
+        [ $((0x${woken:-0})) -ge 1 ] || {
         echo "boot-check: $arch did not find its log and trace in the panic record" >&2; exit 1; }
     echo "boot-check: $arch panicked and found its log and trace tails in the panic record"
     exit 0

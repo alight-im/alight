@@ -76,7 +76,9 @@ func establishPanicPath(
   storage: BootStorage, placed: BootProcessorStorage, entryStorage: UInt64, entryBytes: Int,
   processors: Int
 ) -> Bool {
-  guard MemoryLayout<BootRecord>.size <= previousPanicTailsOffset else { return false }
+  // The published words of the observation tails start at the wake count,
+  // the lowest of them (Observation.swift).
+  guard MemoryLayout<BootRecord>.size <= previousPanicWakesOffset else { return false }
   let info = record.pointee.info
   var state = PanicComposition()
   state.counterFrequency = archCounterFrequency(info: info, layout: layout)
