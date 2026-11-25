@@ -121,7 +121,7 @@ public final class HostedAddressSpace: @unchecked Sendable {
     machine.memoryErrors.unregister(
       space: identity, pages.map { (user: $0.key << shift, host: $0.value.host) })
     if !devicePages.isEmpty {
-      machine.userDevices.mappedPages.wrappingSubAcqRel(UInt64(devicePages.count))
+      _ = machine.userDevices.mappedPages.wrappingSubAcqRel(UInt64(devicePages.count))
       for page in devicePages.values { page.range.window.close() }
     }
   }

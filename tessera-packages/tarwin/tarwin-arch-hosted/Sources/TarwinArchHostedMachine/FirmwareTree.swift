@@ -202,8 +202,9 @@ struct HostedTreeWriter {
   }
 }
 
-/// An idle state as the tree states it, so equal states are one node.
-private struct HostedTreeIdleState: Hashable {
+/// An idle state as the tree states it: one node a power state.
+private struct HostedTreeIdleState {
+  let powerState: UInt32
   let entry: UInt32
   let exit: UInt32
   let wake: UInt32
@@ -310,29 +311,31 @@ extension HostedMachine {
 
     // Idle states: equal states of different CPUs are one node. The wait
     // every CPU has is not a node; the kernel's table begins with it.
+    // A node is a power state of the firmware (`idleFirmware`).
     var idleNodes: [HostedTreeIdleState] = []
-    var idleIndex: [HostedTreeIdleState: Int] = [:]
+    var idleIndex: [UInt32: Int] = [:]
     var idleOfCPU = [[UInt32]](repeating: [], count: cpuCount)
     let firstIdleHandle = nextHandle
     for index in 0..<cpuCount {
       let cpu = cpus[index]
-      let states = cpu.monitor.withLock { cpu.idle.states }
+      let (states, powerStates) = cpu.monitor.withLock { (cpu.idle.states, cpu.idle.powerStates) }
       for (position, state) in states.enumerated() {
-        if position == 0, state == .architectural { continue }
+        let powerState = powerStates[position]
+        if powerState == 0 { continue }
         guard let entry = microseconds(state.entryLatency),
           let exit = microseconds(state.exitLatency), let wake = microseconds(state.wakeLatency),
           let residency = microseconds(state.minResidency)
         else { return nil }
-        let node = HostedTreeIdleState(
-          entry: entry, exit: exit, wake: wake, residency: residency,
-          timerStops: state.localTimerStops, losesContext: state.losesContext)
         let found: Int
-        if let known = idleIndex[node] {
+        if let known = idleIndex[powerState] {
           found = known
         } else {
           found = idleNodes.count
-          idleIndex[node] = found
-          idleNodes.append(node)
+          idleIndex[powerState] = found
+          idleNodes.append(
+            HostedTreeIdleState(
+              powerState: powerState, entry: entry, exit: exit, wake: wake, residency: residency,
+              timerStops: state.localTimerStops, losesContext: state.losesContext))
         }
         idleOfCPU[index].append(firstIdleHandle + UInt32(found))
       }
@@ -458,8 +461,7 @@ extension HostedMachine {
         tree.property("phandle", cell: firstIdleHandle + UInt32(index))
         // The original PSCI format: a state identifier, and bit 16 for a
         // state that powers the CPU down.
-        tree.property(
-          "arm,psci-suspend-param", cell: UInt32(index + 1) | (state.losesContext ? 1 << 16 : 0))
+        tree.property("arm,psci-suspend-param", cell: state.powerState)
         tree.property("entry-latency-us", cell: state.entry)
         tree.property("exit-latency-us", cell: state.exit)
         tree.property("wakeup-latency-us", cell: state.wake)

@@ -298,6 +298,19 @@ the code it would run on hardware in its host tests:
   or a protected alias is open. `enterSelectedIdleState` enters the state
   the scheduler chose through `enterIdle(state:)`; `idleResidency` reads
   the machine's own per-state counts.
+- Entering an idle state (sections 12.7 and 26.1, `IdleEntry.swift`): a
+  kernel enters a state the way its firmware tables say, not by its place
+  in a table. `idleEntry(cpu:index:)` is that statement (the wait, or the
+  firmware call with the power state the tree and `_LPI` give), and
+  `enterIdle(by:)` makes the call on the calling CPU: stayed (with or
+  without its context), woken at once, refused this once, or rejected. A
+  power state is one state on every CPU and for the machine's life. The
+  firmware rejects a parameter that is not a state of the calling CPU,
+  can be made not to take a state its tables describe
+  (`setIdleFirmwareRejects`) or to deny calls (`denyIdleFirmwareCalls`),
+  and counts its calls (`idleFirmwareCalls`). MONITOR/MWAIT and port
+  reads are not the hosted machine's. `HostedIdleEntryPort` is
+  tarwin-power's `IdleEntryPort` over these types.
 - CPU frequency (sections 12.6, 12.7 and 26.4): `installClusters` groups
   CPUs into clusters with the operating points firmware describes
   (frequency, capacity, power: the fields of tarwin-sched's
@@ -711,7 +724,8 @@ the code it would run on hardware in its host tests:
 Higher layers' boundaries (`SchedulerMachine`, `SchedulerCounterSource`,
 `UserCopyPrimitive`, `TPMFIFORegisters`, `ErstPlatform`, `PlatformWatchdog`,
 `PlatformTimerBus`, `FirmwareTableMemory`,
-`PerformanceRequestPort`, the hardware members of `PanicPlatform`,
+`PerformanceRequestPort`, `IdleEntryPort` (over the port's own entry and stay
+enums, which the conformance converts), the hardware members of `PanicPlatform`,
 `SuspendPlatform` and `SoftRebootPlatform`) are matched member for member without importing them,
 so the conformance is an empty extension in the higher package
 (`CounterHardware` takes a wrapper that converts its selection and its

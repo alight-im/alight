@@ -163,8 +163,8 @@ final class OperatingPointTests: XCTestCase {
     let seen = KernelAtomicUInt64(0)
     machine.setInterruptHandler { interrupt in
       if case .line(let line) = interrupt.source {
-        seen.wrappingAddAcquire(1)
-        machine.completeLine(line, sequence: interrupt.sequence)
+        _ = seen.wrappingAddAcquire(1)
+        _ = machine.completeLine(line, sequence: interrupt.sequence)
       }
     }
     XCTAssertTrue(machine.enableLine(1, target: 4))

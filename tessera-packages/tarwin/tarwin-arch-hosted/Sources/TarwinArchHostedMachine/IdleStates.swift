@@ -116,6 +116,13 @@ public enum HostedIdleResult: Equatable, Sendable {
 /// by the CPU's monitor: the table may be installed from any thread.
 struct HostedCPUIdleState {
   var states = [HostedIdleState.architectural]
+  /// The power state firmware knows each state by; zero for the wait.
+  var powerStates: [UInt32] = [0]
+  /// The states firmware does not take although its tables describe them,
+  /// a bit a state, and the calls it has yet to deny.
+  var firmwareRejects: UInt64 = 0
+  var firmwareDenials: UInt64 = 0
+  var firmwareCalls = HostedIdleFirmwareCalls()
   var ticks: [UInt64] = [0]
   var entries: [UInt64] = [0]
   var contextLosses: UInt64 = 0
@@ -144,12 +151,16 @@ extension HostedMachine {
   public func installIdleStates(_ states: [HostedIdleState], cpus range: Range<Int>) -> Bool {
     guard let first = states.first, states.count <= Self.maximumIdleStateCount,
       !first.localTimerStops, !first.losesContext,
-      range.lowerBound >= 0, range.upperBound <= cpuCount
+      range.lowerBound >= 0, range.upperBound <= cpuCount,
+      let powerStates = idleFirmware.powerStates(of: states)
     else { return false }
     for index in range {
       let cpu = cpus[index]
       cpu.monitor.lock()
       cpu.idle.states = states
+      cpu.idle.powerStates = powerStates
+      cpu.idle.firmwareRejects = 0
+      cpu.idle.firmwareDenials = 0
       cpu.idle.table &+= 1
       cpu.idle.ticks = [UInt64](repeating: 0, count: states.count)
       cpu.idle.entries = [UInt64](repeating: 0, count: states.count)
@@ -225,7 +236,15 @@ extension HostedMachine {
       cpu.monitor.unlock()
       return .refused(.noSuchState)
     }
-    let state = cpu.idle.states[index]
+    return stay(of: cpu, in: cpu.idle.states[index], index: index, counted: true)
+  }
+
+  /// One stay of `cpu`, the calling CPU, in `state`. Called with the CPU's
+  /// monitor held, which it releases. `index` is what the stay reports and,
+  /// when `counted`, the row of the CPU's residency counts it is added to.
+  func stay(
+    of cpu: HostedCPU, in state: HostedIdleState, index: Int, counted: Bool
+  ) -> HostedIdleResult {
     let table = cpu.idle.table
     if state.losesContext {
       var refusal: HostedIdleRefusal?
@@ -289,7 +308,7 @@ extension HostedMachine {
       endRest(cpu)
       cpu.idle.current = nil
       cpu.idle.wakeStamp = nil
-      if cpu.idle.table == table {
+      if counted, cpu.idle.table == table {
         let (sum, overflow) = cpu.idle.ticks[index].addingReportingOverflow(resumedAt - enteredAt)
         cpu.idle.ticks[index] = overflow ? .max : sum
         cpu.idle.entries[index] &+= 1
