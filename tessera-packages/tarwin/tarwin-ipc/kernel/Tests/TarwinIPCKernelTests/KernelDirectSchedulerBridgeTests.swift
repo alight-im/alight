@@ -1,4 +1,5 @@
 import TarwinSched
+import TarwinSchedKernel
 import XCTest
 
 @testable import TarwinIPCKernel
@@ -28,5 +29,11 @@ final class KernelDirectSchedulerBridgeTests: XCTestCase {
     case .failed, .replied:
       XCTFail("a fused reply-and-receive must keep the server parked")
     }
+  }
+
+  func testDirectOperationEndBecomesTheServiceResumeItNames() {
+    XCTAssertEqual(kernelServiceResume(.resumed), .resumed)
+    XCTAssertEqual(kernelServiceResume(.deadline), .timeout)
+    XCTAssertEqual(kernelServiceResume(.cancelled), .cancelled)
   }
 }

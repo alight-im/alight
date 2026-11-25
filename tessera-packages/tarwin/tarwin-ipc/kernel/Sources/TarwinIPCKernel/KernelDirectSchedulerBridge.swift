@@ -38,3 +38,39 @@ func kernelDirectReplyWait(
     return .parked(receiver)
   }
 }
+
+extension KernelScheduler {
+  /// `ServiceCallMachine.onCPU` over the production scheduler's direct
+  /// operation. `.max` is IPC's no-deadline word and arms no timer. A finite
+  /// deadline uses the scheduler's ordinary tolerance choice for the
+  /// caller's class. The body receives the processor index in the unsigned
+  /// shape the IPC machine boundary uses.
+  ///
+  /// `direct` refuses only when the composition enters it nested, asks for
+  /// a timed wait from idle, or gives a processor too few timer slots for
+  /// its threads. All three break the kernel composition's invariant, so
+  /// they are the scheduler's timer-refusal fault rather than an IPC error.
+  @_semantics("tarwin.context.any")
+  public func serviceOnCPU<R>(
+    deadline: UInt64, _ body: (inout KernelDirectCPU<Platform>, UInt32) -> R
+  ) -> (R, ServiceResume) {
+    let outcome = direct(deadline: deadline == .max ? nil : deadline) { queue in
+      body(&queue, UInt32(queue.cpu))
+    }
+    guard let (result, end) = outcome else { Platform.fault(.timerRefused) }
+    return (result, kernelServiceResume(end))
+  }
+}
+
+/// Why a thread returned from the scheduler's direct operation, as IPC's
+/// service machine reports it.
+func kernelServiceResume(_ end: KernelDirectEnd) -> ServiceResume {
+  switch end {
+  case .resumed:
+    return .resumed
+  case .deadline:
+    return .timeout
+  case .cancelled:
+    return .cancelled
+  }
+}

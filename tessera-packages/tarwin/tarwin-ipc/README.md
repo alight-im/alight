@@ -301,7 +301,10 @@ and the service notification. `KernelDirectSchedulerBridge` states that the
 production scheduler's `KernelDirectCPU` is the IPC boundary's
 `DirectSwitchCPU`; its fused reply-and-wait outcome is converted at that one
 composition edge, so a kernel uses the audited direct switch rather than a
-parallel implementation (IP-088).
+parallel implementation (IP-088). `KernelScheduler.serviceOnCPU` is the
+matching `ServiceCallMachine.onCPU` adapter: it enters the scheduler's
+direct operation, translates IPC's no-deadline word and reports the
+scheduler's reason for resuming as IPC's `ServiceResume` (IP-089).
 
 ```sh
 cd kernel
