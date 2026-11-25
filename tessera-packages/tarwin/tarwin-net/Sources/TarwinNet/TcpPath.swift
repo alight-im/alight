@@ -154,6 +154,35 @@ public struct TcpPath: Equatable {
   }
 }
 
+/// One segment as a connection hands it to its transmit path: the bytes it
+/// wrote and what the transmit path must know to send them. A view like
+/// `PacketBytes`, valid for the length of the call it is given to.
+public struct TcpEmission {
+  /// The headers and any payload the connection owns.
+  public let wire: PacketBytes
+  /// Not zero when the segment is a train for the interface to cut into
+  /// segments of this many payload bytes; its checksum field is then the
+  /// seed the interface completes.
+  public let segmentBytes: Int
+  /// The range of a pinned source that follows `wire` as the payload.
+  public let reference: TcpReference?
+  /// The checksum field holds the folded sum of the pseudo header and the
+  /// TCP header, not complemented: the publisher adds the sum of the
+  /// referenced payload and complements. False when the checksum is
+  /// complete or is the interface's to complete.
+  public let referenceChecksumPartial: Bool
+
+  public init(
+    _ wire: PacketBytes, segmentBytes: Int = 0, reference: TcpReference? = nil,
+    referenceChecksumPartial: Bool = false
+  ) {
+    self.wire = wire
+    self.segmentBytes = segmentBytes
+    self.reference = reference
+    self.referenceChecksumPartial = referenceChecksumPartial
+  }
+}
+
 /// The payload of one segment where it already lies: the bytes of a write,
 /// or a run of a ring, which is in two pieces when the ring's end falls
 /// inside it. A view like `PacketBytes`: whoever made it keeps the bytes
