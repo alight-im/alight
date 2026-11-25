@@ -324,6 +324,33 @@ final class PressureTests: XCTestCase {
     XCTAssertTrue(host.pressureLog.terminated.isEmpty)
   }
 
+  // MARK: Compressed-memory aging and background compaction (section 13.6)
+
+  func testAnAgingEpochRecompressesAColdReclaimPathBlock() {
+    let host = Host(objects: 8, pages: 8, pagesPerObject: 8)
+    let pressure = Pressure(host, warning: 1 << 20, critical: 0, relief: 1)
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.write(object, offset: 0, [0x5150]), 0)
+
+    XCTAssertEqual(pressure.step().pressure.work, .reclaimed(.compress))
+    let ordinary = pressure.step()
+    XCTAssertFalse(ordinary.aged)
+    XCTAssertNil(ordinary.compaction)
+
+    pressure.value.kickAgingEpoch()
+    pressure.value.kickAgingEpoch()
+    let maintenance = pressure.step()
+    XCTAssertTrue(maintenance.aged)
+    XCTAssertEqual(maintenance.compaction, .recompressed)
+    XCTAssertTrue(maintenance.maintenancePending)
+    XCTAssertFalse(maintenance.rests)
+    let drained = pressure.step()
+    XCTAssertTrue(drained.aged)
+    XCTAssertFalse(drained.maintenancePending)
+    XCTAssertEqual(client.read(object, offset: 0, count: 1), [0x5150])
+  }
+
   // MARK: Waiting allocations (section 14.5)
 
   /// Run `attempt` as a Sleepable allocation on another thread while this
