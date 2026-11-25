@@ -88,6 +88,10 @@ final class Host: @unchecked Sendable {
   private(set) var reports: [(reporter: UInt64, thread: UInt64, address: UInt64, recorded: Int)] = []
   /// What the signed note of every process answers for `tessera.debug.crash`.
   var crashReportsEntitled = true
+  /// The cause of each exception message offered, in order.
+  var offeredCauses: [ExceptionCause] = []
+  /// Where `Debug.break` reports the calling thread to be.
+  var callerAddress: UInt64 = 0x40_2000
   /// The page `System.info` answers from, once a test publishes one.
   var publishedInfo: PublishedSystemInfo?
   /// False when a reporter's channel cannot take a report.
@@ -664,7 +668,11 @@ extension Host.Machine: ExceptionMachine {
   ) -> Bool {
     let koid = handler.pointee.koid
     let address = message.faultingAddress
-    host.record { $0.offers.append((lane, exchange, koid, address)) }
+    let cause = message.cause
+    host.record {
+      $0.offers.append((lane, exchange, koid, address))
+      $0.offeredCauses.append(cause)
+    }
     return host.onOffer?(lane, exchange, koid) ?? true
   }
   func recordCrash(_ message: borrowing ExceptionMessage) {
@@ -732,4 +740,18 @@ extension Host.Machine: TaskUsageMachine {
     ofThread thread: UnsafePointer<ObjectHeader>, of process: UnsafeMutablePointer<ProcessCallState>
   ) -> UInt64 { host.cpuTime(of: thread.pointee.koid) }
   func cpuTime(ofJob job: UnsafePointer<ObjectHeader>) -> UInt64 { host.cpuTime(of: job.pointee.koid) }
+}
+
+extension Host.Machine: DebugBreakMachine {
+  func withCallerState(
+    _ body: (UInt64, UnsafeBufferPointer<UInt64>, UnsafeBufferPointer<UInt64>) -> Void
+  ) {
+    var address: UInt64 = 0
+    host.record { address = $0.callerAddress }
+    let registers: [UInt64] = [address, 7, 9]
+    let frames: [UInt64] = [address, 0x40_0010]
+    registers.withUnsafeBufferPointer { registers in
+      frames.withUnsafeBufferPointer { frames in body(address, registers, frames) }
+    }
+  }
 }
