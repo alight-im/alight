@@ -50,6 +50,8 @@ public enum AMLError: Error, Equatable, Sendable {
   case divideByZero
   /// The host refused a read or write of an operation region.
   case regionRefused(String)
+  /// The host could not perform a wait firmware asked for.
+  case waitRefused
   /// The table is not a definition block or its checksum is wrong.
   case notADefinitionBlock
   /// The firmware executed `Fatal`.
@@ -88,6 +90,9 @@ public protocol AMLHost {
   /// On a write it holds what firmware stored; what it holds afterwards is
   /// what firmware reads back. False refuses.
   func transact(_ transaction: AMLTransaction, buffer: inout [UInt8]) -> Bool
+  /// Waits `microseconds` for firmware's `Stall` or `Sleep`. False refuses:
+  /// the interpreter must not continue as if time had passed when it has not.
+  func wait(microseconds: UInt64) -> Bool
 }
 
 extension AMLHost {
@@ -99,6 +104,7 @@ extension AMLHost {
     region: String, connection: [UInt8], first: Int, count: Int, value: UInt64
   ) -> Bool { false }
   public func transact(_ transaction: AMLTransaction, buffer: inout [UInt8]) -> Bool { false }
+  public func wait(microseconds: UInt64) -> Bool { false }
 }
 
 /// Operation-region address spaces whose fields are not plain storage.
@@ -189,6 +195,10 @@ public enum AMLLimits {
   public static let notifications = 256
   /// The resource descriptor of a field's `Connection`.
   public static let connectionBytes = 4096
+  /// Most time one load or evaluation may spend in `Stall` and `Sleep`.
+  /// Firmware controls those operands, so time needs a budget just as the
+  /// term count does; the host still performs every accepted wait for real.
+  public static let waitMicroseconds: UInt64 = 5_000_000
 }
 
 struct AMLField {

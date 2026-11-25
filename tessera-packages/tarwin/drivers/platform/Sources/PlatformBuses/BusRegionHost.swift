@@ -44,6 +44,9 @@ public final class BusRegionHost: AMLHost {
 
   public init(inner: any AMLHost = AMLIsolatedHost()) { self.inner = inner }
 
+  /// Waits are not bus transactions: they belong to the machine host below.
+  public func wait(microseconds: UInt64) -> Bool { inner.wait(microseconds: microseconds) }
+
   /// Serves pins of the GPIO controller at namespace path `path`.
   public func attachGPIO(_ path: String, _ controller: any GPIOController) {
     gpio[Self.key(path)] = controller
