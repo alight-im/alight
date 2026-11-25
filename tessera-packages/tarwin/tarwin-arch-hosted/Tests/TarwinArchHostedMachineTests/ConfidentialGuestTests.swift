@@ -48,10 +48,10 @@ final class ConfidentialGuestTests: XCTestCase {
 
   private func makeGuest(
     _ program: (_ shared: UInt64, _ device: UInt64) -> [HostedGuestInstruction],
-    dataPages: Int = 2, cpus: Int = 1
+    dataPages: Int = 2, cpus: Int = 1, portIO: Bool = false
   ) throws -> Guest {
     let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus, lineCount: 0))
-    let unit = try XCTUnwrap(HostedVirtualizationUnit(machine: machine))
+    let unit = try XCTUnwrap(HostedVirtualizationUnit(machine: machine, portIO: portIO))
     let limit = UInt64(1) << UInt64(unit.guestAddressBits - 1)
     let page = UInt64(unit.pageBytes)
     let frames = GuestPages(1 + dataPages)
@@ -221,6 +221,39 @@ final class ConfidentialGuestTests: XCTestCase {
       XCTAssertFalse(guest.cpu.setRegister(3, 0), "a write takes nothing back")
       XCTAssertTrue(guest.cpu.skipInstruction())
       XCTAssertEqual(guest.enter(), .systemRegister(id: 13, isWrite: false, register: 4))
+      XCTAssertNil(guest.cpu.register(4), "a read does not show what it replaces")
+      XCTAssertTrue(guest.cpu.setRegister(4, 99))
+      XCTAssertTrue(guest.cpu.skipInstruction())
+      XCTAssertEqual(guest.enter(), .hypercall(1))
+      XCTAssertEqual(guest.cpu.register(0), 99)
+    }
+  }
+
+  func testPortIOTrapsDiscloseOneRegisterEachWay() throws {
+    let guest = try makeGuest(
+      { _, _ in
+        [
+          .move(register: 3, value: 55),
+          .move(register: 4, value: 66),
+          .writePort(port: 0x3F8, register: 3, width: 2),
+          .readPort(port: 0x3F9, register: 4, width: 4),
+          .add(register: 0, value: 0),
+          .store(register: 4, base: 0, offset: self.dataAddress, width: 8),
+          .load(register: 0, base: 0, offset: self.dataAddress, width: 8),
+          .hypercall(1),
+        ]
+      }, portIO: true)
+    guest.machine.run(cpu: 0) {
+      XCTAssertEqual(
+        guest.enter(),
+        .portIO(HostedPortIOAccess(port: 0x3F8, isWrite: true, width: 2, register: 3, value: 55)))
+      XCTAssertEqual(guest.cpu.register(3), 55)
+      XCTAssertNil(guest.cpu.register(4))
+      XCTAssertFalse(guest.cpu.setRegister(3, 0), "a write takes nothing back")
+      XCTAssertTrue(guest.cpu.skipInstruction())
+      XCTAssertEqual(
+        guest.enter(),
+        .portIO(HostedPortIOAccess(port: 0x3F9, isWrite: false, width: 4, register: 4, value: 0)))
       XCTAssertNil(guest.cpu.register(4), "a read does not show what it replaces")
       XCTAssertTrue(guest.cpu.setRegister(4, 99))
       XCTAssertTrue(guest.cpu.skipInstruction())

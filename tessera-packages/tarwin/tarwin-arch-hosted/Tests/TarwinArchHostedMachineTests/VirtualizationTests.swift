@@ -38,10 +38,11 @@ final class VirtualizationTests: XCTestCase {
 
   private func makeGuest(
     _ program: [HostedGuestInstruction], dataPages: Int = 2, cpus: Int = 1, lines: Int = 0,
-    counter: HostedCounterKind = .host, broadcast: Bool = true
+    counter: HostedCounterKind = .host, broadcast: Bool = true, portIO: Bool = false
   ) throws -> Guest {
     let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus, lineCount: lines, counter: counter))
-    let unit = try XCTUnwrap(HostedVirtualizationUnit(machine: machine, broadcast: broadcast))
+    let unit = try XCTUnwrap(
+      HostedVirtualizationUnit(machine: machine, broadcast: broadcast, portIO: portIO))
     let memory = GuestPages(1 + dataPages)
     HostedGuestInstruction.assemble(program, into: memory.page(0))
     let space = unit.makeSpace()
@@ -65,6 +66,8 @@ final class VirtualizationTests: XCTestCase {
       .acknowledgeInterrupt(register: 1), .endInterrupt(register: 1), .returnFromInterrupt,
       .breakpoint, .shutdown, .reset, .sampleBuffers(register: 6), .samplePredictor(register: 7),
       .attest(challenge: 1, report: 2), .enterGuest,
+      .readPort(port: 0x3F8, register: 8, width: 1),
+      .writePort(port: 0xCF9, register: 9, width: 4),
     ]
     for instruction in all {
       let (first, second) = instruction.encoded
@@ -73,6 +76,8 @@ final class VirtualizationTests: XCTestCase {
     XCTAssertNil(HostedGuestInstruction(0, 0))
     XCTAssertNil(HostedGuestInstruction(3 | 3 << 24, 0), "a width no load has")
     XCTAssertNil(HostedGuestInstruction(1 | 31 << 8, 0), "a register no guest has")
+    XCTAssertNil(HostedGuestInstruction(25, UInt64(8) << 16), "a width no port access has")
+    XCTAssertNil(HostedGuestInstruction(26, UInt64(1) << 24), "port metadata beyond its fields")
   }
 
   func testGuestRunsThroughStageTwoUntilItCallsTheHypervisor() throws {
@@ -142,6 +147,44 @@ final class VirtualizationTests: XCTestCase {
       XCTAssertTrue(guest.cpu.skipInstruction())
       XCTAssertEqual(guest.unit.enter(guest.cpu, space: guest.space, identifier: 1), .shutdown)
       XCTAssertEqual(guest.memory.word(1), 0xABCD)
+    }
+  }
+
+  func testPortIOLeavesTheGuestWithDirectionWidthAndData() throws {
+    let guest = try makeGuest(
+      [
+        .move(register: 1, value: 0x1234_5678_9ABC_DEF0),
+        .writePort(port: 0x3F8, register: 1, width: 2),
+        .readPort(port: 0x3F9, register: 2, width: 4),
+        .shutdown,
+      ], portIO: true)
+    XCTAssertTrue(guest.unit.hasPortIO)
+    guest.machine.run(cpu: 0) {
+      XCTAssertEqual(
+        guest.unit.enter(guest.cpu, space: guest.space, identifier: 1),
+        .portIO(
+          HostedPortIOAccess(
+            port: 0x3F8, isWrite: true, width: 2, register: 1, value: 0xDEF0)))
+      XCTAssertEqual(guest.cpu.programCounter, codeAddress + size, "left at the port write")
+      XCTAssertTrue(guest.cpu.skipInstruction())
+      XCTAssertEqual(
+        guest.unit.enter(guest.cpu, space: guest.space, identifier: 1),
+        .portIO(
+          HostedPortIOAccess(port: 0x3F9, isWrite: false, width: 4, register: 2, value: 0)))
+      XCTAssertTrue(guest.cpu.setRegister(2, 0xA5A5_5A5A))
+      XCTAssertTrue(guest.cpu.skipInstruction())
+      XCTAssertEqual(guest.unit.enter(guest.cpu, space: guest.space, identifier: 1), .shutdown)
+    }
+  }
+
+  func testPortIOIsNoInstructionWhereTheArchitectureHasNone() throws {
+    let guest = try makeGuest([.writePort(port: 0x80, register: 1, width: 1)])
+    XCTAssertFalse(guest.unit.hasPortIO)
+    guest.machine.run(cpu: 0) {
+      XCTAssertEqual(
+        guest.unit.enter(guest.cpu, space: guest.space, identifier: 1),
+        .exception(.undefinedInstruction))
+      XCTAssertEqual(guest.cpu.instructionCount, 0)
     }
   }
 
