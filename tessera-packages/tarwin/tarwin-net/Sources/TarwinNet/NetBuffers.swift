@@ -14,21 +14,24 @@ struct NetScatter {
     self.capacity = capacity
   }
   mutating func copy(_ bytes: ArraySlice<UInt8>) {
-    bytes.withUnsafeBytes { source in
-      var i = 0
-      while i < source.count {
-        while index < buffers.count && offset == buffers[index].count {
-          index += 1
-          offset = 0
-        }
-        precondition(index < buffers.count)
-        let b = buffers[index]
-        let n = min(source.count - i, b.count - offset)
-        b.baseAddress!.advanced(by: offset).copyMemory(
-          from: source.baseAddress!.advanced(by: i), byteCount: n)
-        i += n
-        offset += n
+    bytes.withUnsafeBytes { copy(PacketBytes($0)) }
+  }
+  /// Copy `bytes` to the destinations in order; they have room for it.
+  mutating func copy(_ bytes: PacketBytes) {
+    let source = bytes.base
+    var i = 0
+    while i < source.count {
+      while index < buffers.count && offset == buffers[index].count {
+        index += 1
+        offset = 0
       }
+      precondition(index < buffers.count)
+      let b = buffers[index]
+      let n = min(source.count - i, b.count - offset)
+      b.baseAddress!.advanced(by: offset).copyMemory(
+        from: source.baseAddress!.advanced(by: i), byteCount: n)
+      i += n
+      offset += n
     }
   }
 }

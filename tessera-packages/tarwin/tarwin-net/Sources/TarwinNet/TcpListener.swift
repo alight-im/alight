@@ -15,6 +15,21 @@ struct TcpPeerSyn {
   /// The SYN's MP_JOIN body when present — a new subflow for an existing
   /// session rather than a new connection.
   let mpJoinSynBody: [UInt8]?
+  init(_ p: TcpArrival) {
+    sequence = p.sequence
+    window = p.window
+    mss = p.options.mss
+    scale = p.options.scale
+    timestamp = p.options.timestamp
+    sack = p.options.sackPermitted
+    ace = aceValue(ae: p.ae, cwr: p.flags & 0x80 != 0, ece: p.flags & 0x40 != 0)
+    mark = p.ecn
+    mpSynBody = p.multipath(0).map { packetCopy($0) }
+    mpJoinSynBody = p.multipath(1).map { packetCopy($0) }
+    payload = packetCopy(p.payload)
+    fastOpenCookieRequest = p.options.fastOpenCookieRequest
+    fastOpenCookie = p.fastOpenCookie.map { packetCopy($0) }
+  }
   init(_ p: TcpSegment) {
     sequence = p.sequence
     window = p.window

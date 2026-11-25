@@ -1719,8 +1719,8 @@ public final class NetWorker {
     }
     var out: [UInt8] = []
     _ = pump.withConnectionAccess(connection) { c in
-      _ = c.read(upTo: limit) { slice in
-        out.append(contentsOf: slice)
+      _ = c.read(upTo: limit) { (piece: PacketBytes) in
+        out.append(contentsOf: piece.base)
         return true
       }
     }
@@ -1746,7 +1746,7 @@ public final class NetWorker {
     if let session { return pump.peekSession(session, upTo: limit) }
     var out: [UInt8] = []
     _ = pump.withConnectionAccess(connection) { c in
-      _ = c.peek(upTo: limit) { slice in out.append(contentsOf: slice) }
+      _ = c.peek(upTo: limit) { (piece: PacketBytes) in out.append(contentsOf: piece.base) }
     }
     return out
   }
