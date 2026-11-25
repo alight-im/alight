@@ -901,10 +901,13 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
 
   // MARK: Configuration space
 
-  func configurationLoad(
+  /// A configuration load that says whether a function completed it. Nil is
+  /// the absent or not-yet-ready answer (no completion or configuration
+  /// request retry); the all-ones bit pattern remains available as the value
+  /// of a register that genuinely reads that way.
+  func configurationLoadIfPresent(
     bus: UInt8, device: UInt8, function: UInt8, register: Int, width: Int
-  ) -> UInt64 {
-    let ones: UInt64 = width >= 8 ? .max : (1 << (8 * UInt64(width))) - 1
+  ) -> UInt64? {
     let now = now()
     lock.lock()
     defer { lock.unlock() }
@@ -912,16 +915,27 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
       let target = find(bus: bus, device: device, function: function, now: now)
     else {
       unclaimed &+= 1
-      return ones
+      return nil
     }
     guard now >= target.readyAt else {
       premature &+= 1
-      return ones
+      return nil
     }
     guard register + width <= target.config.count else { return 0 }
     var value: UInt64 = 0
     for index in 0..<width { value |= UInt64(target.config[register + index]) << (8 * UInt64(index)) }
     return value
+  }
+
+  func configurationLoad(
+    bus: UInt8, device: UInt8, function: UInt8, register: Int, width: Int
+  ) -> UInt64 {
+    if let value = configurationLoadIfPresent(
+      bus: bus, device: device, function: function, register: register, width: width)
+    {
+      return value
+    }
+    return width >= 8 ? .max : (1 << (8 * UInt64(width))) - 1
   }
 
   func configurationStore(

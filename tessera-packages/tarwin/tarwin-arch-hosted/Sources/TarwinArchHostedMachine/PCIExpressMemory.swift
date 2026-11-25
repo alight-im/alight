@@ -275,6 +275,16 @@ public final class HostedPCIConfigurationWindow: HostedDeviceRegisters, Sendable
       width: width)
   }
 
+  /// The value of a completed configuration load, or nil when no function
+  /// answered. Unlike `load`, this distinguishes no completion from a real
+  /// all-ones register value, which reset sequencing needs.
+  public func loadIfPresent(offset: UInt64, width: Int) -> UInt64? {
+    guard let place = place(offset) else { return nil }
+    return bridge.configurationLoadIfPresent(
+      bus: place.bus, device: place.device, function: place.function, register: place.register,
+      width: width)
+  }
+
   public func store(offset: UInt64, width: Int, value: UInt64) {
     guard let place = place(offset) else { return }
     bridge.configurationStore(
