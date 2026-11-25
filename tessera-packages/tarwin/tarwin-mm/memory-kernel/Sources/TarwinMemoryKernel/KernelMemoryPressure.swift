@@ -1,0 +1,710 @@
+import KCore
+import Synchronization
+import TarwinMM
+import TarwinSync
+
+/// What the memory-pressure thread needs of the machine beyond what the
+/// Memory calls need: the pieces of the kernel that are not tarwin-mm's
+/// (Tarwin section 36.1).
+public protocol MemoryPressureHost: MemoryCallMachine {
+  /// Queue the System channel event `memoryPressure` with this level for the
+  /// process `koid` names (Tarwin section 13.10 rule 2). false when the
+  /// event could not be queued; the pass is repeated then.
+  @_semantics("tarwin.context.sleepable")
+  func deliverMemoryPressure(_ state: MemoryPressureState, toProcess koid: UInt64) -> Bool
+
+  /// Terminate the process `koid` names for jetsam and return once its
+  /// memory has been released (its address space torn down and the memory
+  /// space settled). false: the process had already ended for another
+  /// reason. Called by the pressure thread holding its own turn and no
+  /// other lock; it must not read or acknowledge jetsam events.
+  @_semantics("tarwin.context.sleepable")
+  func terminateForMemory(_ koid: UInt64, reason: JetsamReason) -> Bool
+
+  /// Whether the calling thread must stop waiting for reclamation (it is
+  /// being terminated).
+  @_semantics("tarwin.context.any")
+  func reclamationWaitInterrupted() -> Bool
+
+  /// Tarwin section 13.10 rule 5: free memory is at or below the critical
+  /// threshold, nothing is left to reclaim and only system-critical
+  /// processes remain. Panics with the diagnostic.
+  @_semantics("tarwin.context.any")
+  func panicOnlySystemCriticalProcessesRemain() -> Never
+}
+
+/// One process as the pressure thread knows it.
+@safe
+public struct PressureProcessRecord: ~Copyable {
+  static var free: UInt8 { 0 }
+  static var live: UInt8 { 1 }
+  static var retired: UInt8 { 2 }
+  // Under the gate.
+  var state: UInt8 = 0
+  /// Distinguishes this slot's tenants.
+  var generation: UInt32 = 1
+  var koid: UInt64 = 0
+  var band: UInt8 = 0
+  var bytes: UInt64 = 0
+  /// Membership in the chain of records the pressure thread has not looked
+  /// at since they last changed, and the free chain.
+  var changed = false
+  var next = -1
+  // The pressure thread's, under its turn.
+  /// The process's place in the victim index while it is jetsam-eligible.
+  var victim: PressureVictimToken?
+  /// Jetsam terminated the process (or found it already gone); it is never
+  /// a candidate again and waits only for `retire`.
+  var ended = false
+  /// Membership in the list of processes over the footprint limit whose
+  /// termination waits for room in the jetsam event ledger.
+  var limitQueued = false
+  var limitPrevious = -1
+  var limitNext = -1
+  @_semantics("tarwin.context.any")
+  public init() {}
+}
+
+/// Names one admitted process to `KernelMemoryPressure`.
+public struct PressureProcessToken: Equatable, Sendable {
+  let slot: Int
+  let generation: UInt32
+}
+
+/// The state only the pressure thread changes, and the reclamation tickets.
+/// The caller allocates one, pinned, and hands it to `KernelMemoryPressure`.
+public struct KernelMemoryPressureState: ~Copyable {
+  var service: MemoryPressureService
+  var victims: PressureVictimIndex
+  var events: JetsamEventLedger
+  var tickets = ReclamationTickets()
+  var limitHead = -1
+
+  /// `victimSlots` holds one slot for each process record handed to
+  /// `KernelMemoryPressure`; `events` is the jetsam evidence kept until its
+  /// reader acknowledges it. Both are the caller's for the life of the
+  /// kernel and reached through nothing else.
+  public init(
+    thresholds: MemoryPressureThresholds,
+    victimSlots: UnsafeMutableBufferPointer<PressureVictimSlot>,
+    events: UnsafeMutableBufferPointer<JetsamEvent>
+  ) {
+    service = MemoryPressureService(thresholds: thresholds)
+    victims = unsafe PressureVictimIndex(slots: victimSlots)
+    self.events = unsafe JetsamEventLedger(entries: events)
+  }
+}
+
+/// What one step of the pressure thread did.
+public struct KernelMemoryPressureStep: Equatable, Sendable {
+  /// Process records looked at because they changed.
+  public let settled: Int
+  /// Processes terminated for exceeding the footprint limit (Tarwin section
+  /// 13.10 rule 4).
+  public let overLimit: Int
+  public let pressure: MemoryPressureStepReport
+
+  /// Whether the thread has nothing to do until it is woken.
+  public var rests: Bool { pressure.rests && settled == 0 }
+}
+
+/// The kernel's memory-pressure thread over `KernelMemorySpace` (Tarwin
+/// sections 13.10 and 14.5; decision MM-224): the processes jetsam chooses
+/// among, the footprint limit, the pressure levels processes are told, the
+/// reclamation steps and the allocations that wait for them.
+///
+/// Processes. The task layer admits each process with its jetsam band and
+/// states band and footprint changes as they happen, from any context: a
+/// change is a store under a spin lock and a link into a chain. The pressure
+/// thread applies the chain to the victim index at the start of each step,
+/// so the index has one writer and a change costs its caller nothing that
+/// grows with the number of processes.
+///
+/// The thread. `run` is its body. A step holds the thread's turn (a sleeping
+/// mutex): it applies the changed records, terminates a process found over
+/// the footprint limit, then runs one `MemoryPressureService.step`. The
+/// readers of jetsam events take the same turn.
+///
+/// Waiting. The thread sleeps on a wake count that every `kick` advances; a
+/// kick that arrives during a step is seen when the step ends. Allocations
+/// wait on a count that every answer advances.
+///
+/// Storage is the caller's, pinned for the life of the kernel; the value
+/// itself is pinned and reached through a pointer. Nothing here allocates.
+@safe
+public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @unchecked Sendable {
+  let memory: UnsafeMutablePointer<KernelMemorySpace<Lock>>
+  let state: UnsafeMutablePointer<KernelMemoryPressureState>
+  let device: SwapDeviceClass
+  let coldThreshold: UInt8
+
+  private let backend: Lock
+  private let turn: KCore.KernelMutex<Lock>
+  private let gate = KernelSpinLock()
+  private let records: MemorySlab<PressureProcessRecord>
+  private let freeHead = Atomic<Int>(-1)
+  private let changedHead = Atomic<Int>(-1)
+  private let admitted = Atomic<Int>(0)
+  private let limit = Atomic<UInt64>(.max)
+  private let wakes = KernelAtomicUInt64(0)
+  private let answers = KernelAtomicUInt64(0)
+
+  /// `memory` and `state` are pinned and outlive this value; `state` and
+  /// `records` are reached through nothing else. `state` was made with one
+  /// victim slot for each of `records`. `device` and `coldThreshold` are
+  /// what every reclamation step is given (`KernelMemorySpace.reclaimStep`).
+  /// nil when `records` is empty.
+  // Invariant: The caller's promise above, taken once.
+  @_semantics("tarwin.context.any")
+  public init?(
+    memory: UnsafeMutablePointer<KernelMemorySpace<Lock>>,
+    state: UnsafeMutablePointer<KernelMemoryPressureState>,
+    records: UnsafeMutableBufferPointer<PressureProcessRecord>,
+    device: SwapDeviceClass, coldThreshold: UInt8, backend: Lock
+  ) {
+    guard let slab = unsafe MemorySlab(records) else { return nil }
+    unsafe self.memory = memory
+    unsafe self.state = state
+    self.device = device
+    self.coldThreshold = coldThreshold
+    self.backend = backend
+    turn = KCore.KernelMutex(backend: backend)
+    self.records = slab
+    for index in 0..<slab.count {
+      var record = PressureProcessRecord()
+      record.next = index + 1 < slab.count ? index + 1 : -1
+      slab.initialize(index, to: record)
+    }
+    freeHead.store(0, ordering: .relaxed)
+  }
+
+  /// Processes admitted and not yet retired.
+  public var processCount: Int { admitted.load(ordering: .relaxed) }
+
+  // MARK: Processes
+
+  /// Link a record into the chain the pressure thread applies. Under the
+  /// gate.
+  @_semantics("tarwin.context.any")
+  private func noteChanged(_ slot: Int) {
+    guard !records[slot].changed else { return }
+    records[slot].changed = true
+    records[slot].next = changedHead.load(ordering: .relaxed)
+    changedHead.store(slot, ordering: .releasing)
+  }
+
+  @_semantics("tarwin.context.any")
+  private func isLive(_ token: PressureProcessToken) -> Bool {
+    UInt(bitPattern: token.slot) < UInt(bitPattern: records.count)
+      && records[token.slot].state == PressureProcessRecord.live
+      && records[token.slot].generation == token.generation
+  }
+
+  /// A process exists: `koid` is its kernel object identifier, `band` its
+  /// jetsam band (0 cached … 5 foreground, 6 system-critical, which is
+  /// never a victim) and `bytes` its footprint. nil when every record is
+  /// in use or `koid` is zero. The process is a candidate from the pressure
+  /// thread's next step.
+  @_semantics("tarwin.context.any")
+  public func admit(koid: UInt64, band: UInt8, bytes: UInt64) -> PressureProcessToken? {
+    guard koid != 0, band <= 6 else { return nil }
+    gate.lock()
+    let slot = freeHead.load(ordering: .relaxed)
+    guard slot != -1 else {
+      gate.unlock()
+      // Records of processes that have ended come back when the thread
+      // next runs.
+      kick()
+      return nil
+    }
+    freeHead.store(records[slot].next, ordering: .relaxed)
+    records[slot].state = PressureProcessRecord.live
+    records[slot].koid = koid
+    records[slot].band = band
+    records[slot].bytes = bytes
+    records[slot].next = -1
+    let token = PressureProcessToken(slot: slot, generation: records[slot].generation)
+    noteChanged(slot)
+    gate.unlock()
+    admitted.wrappingAdd(1, ordering: .relaxed)
+    if exceedsFootprint(band, bytes: bytes, limit: limit.load(ordering: .relaxed)) { kick() }
+    return token
+  }
+
+  /// The process's jetsam band is now `band`. false when the token names no
+  /// admitted process or the band does not exist.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func setBand(_ token: PressureProcessToken, to band: UInt8) -> Bool {
+    guard band <= 6 else { return false }
+    gate.lock()
+    guard isLive(token) else {
+      gate.unlock()
+      return false
+    }
+    let bytes = records[token.slot].bytes
+    if records[token.slot].band != band {
+      records[token.slot].band = band
+      noteChanged(token.slot)
+    }
+    gate.unlock()
+    if exceedsFootprint(band, bytes: bytes, limit: limit.load(ordering: .relaxed)) { kick() }
+    return true
+  }
+
+  /// The process's footprint (Tarwin section 13.13, every term) is now
+  /// `bytes`. The pressure thread is woken only when that is over the
+  /// limit. false when the token names no admitted process.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func setFootprint(_ token: PressureProcessToken, to bytes: UInt64) -> Bool {
+    gate.lock()
+    guard isLive(token) else {
+      gate.unlock()
+      return false
+    }
+    let band = records[token.slot].band
+    if records[token.slot].bytes != bytes {
+      records[token.slot].bytes = bytes
+      noteChanged(token.slot)
+    }
+    gate.unlock()
+    if exceedsFootprint(band, bytes: bytes, limit: limit.load(ordering: .relaxed)) { kick() }
+    return true
+  }
+
+  /// The process has ended, for whatever reason. Its record is free again
+  /// once the pressure thread has taken it out of the victim index. false
+  /// when the token names no admitted process.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func retire(_ token: PressureProcessToken) -> Bool {
+    gate.lock()
+    guard isLive(token) else {
+      gate.unlock()
+      return false
+    }
+    records[token.slot].state = PressureProcessRecord.retired
+    noteChanged(token.slot)
+    gate.unlock()
+    admitted.wrappingSubtract(1, ordering: .relaxed)
+    kick()
+    return true
+  }
+
+  /// What the pressure thread was last told of the process: nil when the
+  /// token names no admitted process.
+  @_semantics("tarwin.context.any")
+  public func stated(_ token: PressureProcessToken) -> PressureCandidate? {
+    gate.lock()
+    defer { gate.unlock() }
+    guard isLive(token) else { return nil }
+    return PressureCandidate(
+      koid: records[token.slot].koid, band: records[token.slot].band,
+      bytes: records[token.slot].bytes)
+  }
+
+  // MARK: The footprint limit
+
+  /// The footprint limit of this device class (Tarwin section 13.10 rule
+  /// 4), which system policy sets; `UInt64.max` is no limit. Processes
+  /// already over a lowered limit are found as their footprints next change.
+  @_semantics("tarwin.context.any")
+  public func setFootprintLimit(_ bytes: UInt64) {
+    limit.store(bytes, ordering: .relaxed)
+  }
+
+  public var footprintLimit: UInt64 { limit.load(ordering: .relaxed) }
+
+  // MARK: Waking
+
+  /// Wake the pressure thread: free memory crossed a threshold, or the
+  /// period for a new reading elapsed. Callable from any context.
+  // Invariant: The address is that of this value's own word; the value is
+  // pinned (the type's contract), and the backend uses the address as a
+  // wait-queue key.
+  @_semantics("tarwin.context.any")
+  public func kick() {
+    _ = wakes.wrappingAddSeqCst(1)
+    _ = unsafe backend.wake(wordAddress: wakes.waitQueueAddress, count: UInt32.max)
+  }
+
+  // MARK: Waiting allocations (section 14.5)
+
+  /// Taken before an allocation attempt (`ReclamationTickets.mark`).
+  // Invariant: `state` is the pinned state the initializer was promised;
+  // the gate makes the access to its tickets exclusive.
+  @_semantics("tarwin.context.any")
+  public func reclamationMark() -> UInt64 {
+    gate.lock()
+    defer { gate.unlock() }
+    return unsafe state.pointee.tickets.mark()
+  }
+
+  /// A failed attempt asks for reclamation and wakes the pressure thread.
+  // Invariant: As for `reclamationMark`.
+  @_semantics("tarwin.context.any")
+  public func requestReclamation(since mark: UInt64) -> ReclamationTicket {
+    gate.lock()
+    let ticket = unsafe state.pointee.tickets.request(since: mark)
+    gate.unlock()
+    kick()
+    return ticket
+  }
+
+  /// Block the calling thread until the ticket has an outcome.
+  // Invariant: As for `reclamationMark`; the wait word is this pinned
+  // value's own.
+  @_semantics("tarwin.context.sleepable")
+  public func waitForReclamation<Host: MemoryPressureHost>(
+    _ ticket: ReclamationTicket, host: Host
+  ) -> ReclamationWaitOutcome {
+    while true {
+      // Read before the outcome: an answer given after this read changes
+      // the word, so the wait below does not sleep through it.
+      let seen = answers.loadSeqCst()
+      gate.lock()
+      let outcome = unsafe state.pointee.tickets.outcome(ticket)
+      gate.unlock()
+      if let outcome { return outcome }
+      if host.reclamationWaitInterrupted() { return .interrupted }
+      _ = unsafe backend.wait64(wordAddress: answers.waitQueueAddress, expected: seen)
+    }
+  }
+
+  // Invariant: As for `reclamationMark`.
+  @_semantics("tarwin.context.any")
+  fileprivate func reclamationRequests() -> UInt64 {
+    gate.lock()
+    defer { gate.unlock() }
+    return unsafe state.pointee.tickets.requested
+  }
+
+  // Invariant: As for `reclamationMark`; the wake word is this pinned
+  // value's own.
+  @_semantics("tarwin.context.any")
+  fileprivate func answerReclamation(through: UInt64, freed: Bool) {
+    gate.lock()
+    let changed = unsafe state.pointee.tickets.answer(through: through, freed: freed)
+    gate.unlock()
+    guard changed else { return }
+    _ = answers.wrappingAddSeqCst(1)
+    _ = unsafe backend.wake(wordAddress: answers.waitQueueAddress, count: UInt32.max)
+  }
+
+  // MARK: Jetsam events
+
+  /// The jetsam event with this serial, while its reader has not
+  /// acknowledged it. nil also when the caller is not a thread that may
+  /// sleep.
+  // Invariant: `state` is the pinned state the initializer was promised;
+  // the turn makes the access to its ledger exclusive.
+  @_semantics("tarwin.context.sleepable")
+  public func jetsamEvent(_ serial: UInt64) -> JetsamEvent? {
+    guard turn.lock() else { return nil }
+    defer { turn.unlock() }
+    return unsafe state.pointee.events.event(serial)
+  }
+
+  /// The oldest event not yet acknowledged, where the reader resumes.
+  // Invariant: As for `jetsamEvent`.
+  @_semantics("tarwin.context.sleepable")
+  public func oldestJetsamSerial() -> UInt64? {
+    guard turn.lock() else { return nil }
+    defer { turn.unlock() }
+    return unsafe state.pointee.events.oldestSerial()
+  }
+
+  /// The reader has taken every event up to and including `serial`. Returns
+  /// the number released; a termination that waited for room in the ledger
+  /// proceeds.
+  // Invariant: As for `jetsamEvent`.
+  @_semantics("tarwin.context.sleepable")
+  @discardableResult
+  public func acknowledgeJetsam(through serial: UInt64) -> Int {
+    guard turn.lock() else { return 0 }
+    let released = unsafe state.pointee.events.acknowledge(through: serial)
+    turn.unlock()
+    if released > 0 { kick() }
+    return released
+  }
+
+  // MARK: The thread
+
+  // Invariant: `state` is the pinned state the initializer was promised,
+  // under the turn.
+  @_semantics("tarwin.context.any")
+  private func unlinkLimit(_ slot: Int) {
+    guard records[slot].limitQueued else { return }
+    let previous = records[slot].limitPrevious
+    let next = records[slot].limitNext
+    if previous == -1 { unsafe state.pointee.limitHead = next } else { records[previous].limitNext = next }
+    if next != -1 { records[next].limitPrevious = previous }
+    records[slot].limitQueued = false
+    records[slot].limitPrevious = -1
+    records[slot].limitNext = -1
+  }
+
+  // Invariant: As for `unlinkLimit`.
+  @_semantics("tarwin.context.any")
+  private func linkLimit(_ slot: Int) {
+    let head = unsafe state.pointee.limitHead
+    records[slot].limitQueued = true
+    records[slot].limitPrevious = -1
+    records[slot].limitNext = head
+    if head != -1 { records[head].limitPrevious = slot }
+    unsafe state.pointee.limitHead = slot
+  }
+
+  /// Bring the victim index to what one record now says and enforce the
+  /// footprint limit on it. Returns whether the process was terminated for
+  /// its footprint. Under the turn.
+  // Invariant: `state` is the pinned state the initializer was promised,
+  // under the turn; a record's thread-owned fields are read and written
+  // only here.
+  @_semantics("tarwin.context.sleepable")
+  private func settle<Host: MemoryPressureHost>(_ slot: Int, host: Host) -> Bool {
+    gate.lock()
+    let recordState = records[slot].state
+    let candidate = PressureCandidate(
+      koid: records[slot].koid, band: records[slot].band, bytes: records[slot].bytes)
+    gate.unlock()
+    unlinkLimit(slot)
+
+    if recordState == PressureProcessRecord.retired {
+      if let token = records[slot].victim { unsafe state.pointee.victims.remove(token) }
+      records[slot].victim = nil
+      records[slot].ended = false
+      gate.lock()
+      // A record changed while it was being retired cannot exist: `retire`
+      // is the last thing its token does.
+      records[slot].state = PressureProcessRecord.free
+      records[slot].generation &+= 1
+      records[slot].changed = false
+      records[slot].next = freeHead.load(ordering: .relaxed)
+      freeHead.store(slot, ordering: .relaxed)
+      gate.unlock()
+      return false
+    }
+    guard recordState == PressureProcessRecord.live, !records[slot].ended else { return false }
+
+    if candidate.band < 6 {
+      if let token = records[slot].victim {
+        if unsafe !state.pointee.victims.update(token, band: candidate.band, bytes: candidate.bytes) {
+          // Only jetsam takes a process out of the index behind its
+          // record: the process was chosen as a victim.
+          records[slot].victim = nil
+          records[slot].ended = true
+          return false
+        }
+      } else {
+        records[slot].victim = unsafe state.pointee.victims.insert(
+          koid: candidate.koid, band: candidate.band, bytes: candidate.bytes)
+      }
+    } else if let token = records[slot].victim {
+      unsafe state.pointee.victims.remove(token)
+      records[slot].victim = nil
+    }
+
+    let outcome = unsafe enforceFootprintLimit(
+      candidate, limit: limit.load(ordering: .relaxed), events: &state.pointee.events
+    ) { victim in host.terminateForMemory(victim.koid, reason: .footprintLimit) }
+    switch outcome {
+    case .withinLimit:
+      return false
+    case .terminated, .terminationDidNotApply:
+      if let token = records[slot].victim { unsafe state.pointee.victims.remove(token) }
+      records[slot].victim = nil
+      records[slot].ended = true
+      if case .terminated = outcome { return true }
+      return false
+    case .eventRecordingFailed:
+      // Section 13.10 rule 4 requires the event, so the termination waits
+      // for the reader to make room (`acknowledgeJetsam`).
+      linkLimit(slot)
+      return false
+    }
+  }
+
+  /// One iteration of the pressure thread: apply the processes that
+  /// changed, terminate those over the footprint limit, then signal,
+  /// reclaim once or jetsam once, and answer the allocations that were
+  /// waiting. nil when the caller is not a thread that may sleep.
+  ///
+  /// The work besides signalling is the records that changed since the last
+  /// step; it does not grow with the number of processes.
+  // Invariant: `state` is the pinned state the initializer was promised,
+  // under the turn; its service, index and ledger are separate fields, so
+  // the three accesses the service's step is given do not overlap.
+  @_semantics("tarwin.context.sleepable")
+  public func step<Host: MemoryPressureHost>(host: Host) -> KernelMemoryPressureStep?
+  where Host.MemoryLock == Lock {
+    guard turn.lock() else { return nil }
+    defer { turn.unlock() }
+    var settled = 0
+    var overLimit = 0
+
+    // Terminations that waited for room in the event ledger.
+    while true {
+      let slot = unsafe state.pointee.limitHead
+      guard slot != -1 else { break }
+      gate.lock()
+      let koid = records[slot].koid
+      let band = records[slot].band
+      let waits = records[slot].state == PressureProcessRecord.live && !records[slot].changed
+      gate.unlock()
+      guard waits, band < 6 else {
+        // The record changed (it is on the changed chain, which settles
+        // it below) or its process left the victims: it waits no longer.
+        unlinkLimit(slot)
+        continue
+      }
+      guard unsafe state.pointee.events.canRecord(koid: koid, band: band) else { break }
+      settled += 1
+      if settle(slot, host: host) { overLimit += 1 }
+    }
+
+    // The records that changed, detached at once: one changed again while
+    // the chain is walked joins the next step's chain.
+    gate.lock()
+    var slot = changedHead.load(ordering: .relaxed)
+    changedHead.store(-1, ordering: .relaxed)
+    gate.unlock()
+    while slot != -1 {
+      gate.lock()
+      let next = records[slot].next
+      records[slot].changed = false
+      records[slot].next = -1
+      gate.unlock()
+      settled += 1
+      if settle(slot, host: host) { overLimit += 1 }
+      slot = next
+    }
+
+    var machine = PressureStepMachine(pressure: self, host: host)
+    let report = unsafe state.pointee.service.step(
+      machine: &machine, victims: &state.pointee.victims, events: &state.pointee.events)
+    if overLimit > 0 && !report.freed {
+      // The memory of a process terminated for its footprint is free:
+      // waiting allocations try again.
+      answerReclamation(through: 0, freed: true)
+    }
+    return KernelMemoryPressureStep(settled: settled, overLimit: overLimit, pressure: report)
+  }
+
+  /// The body of the pressure thread (Tarwin section 14.5: jetsam "runs in
+  /// its own kernel thread"). It never returns. The thread sleeps when a
+  /// step had nothing to free and nothing changed, until `kick`.
+  // Invariant: The wait word is this pinned value's own.
+  @_semantics("tarwin.context.sleepable")
+  public func run<Host: MemoryPressureHost>(host: Host) -> Never where Host.MemoryLock == Lock {
+    while true {
+      // Read before the step: a kick during the step changes the word, so
+      // the wait below does not sleep through it.
+      let seen = wakes.loadSeqCst()
+      guard let report = step(host: host) else {
+        preconditionFailure("the memory-pressure thread is not a thread that may sleep")
+      }
+      if report.pressure.work == .misconfigured { host.panicOnlySystemCriticalProcessesRemain() }
+      if report.rests {
+        _ = unsafe backend.wait64(wordAddress: wakes.waitQueueAddress, expected: seen)
+      }
+    }
+  }
+
+  // MARK: What the service's step reads
+
+  /// Free ordinary memory in bytes. Without the memory lock (the caller is
+  /// not a thread that may sleep) nothing is known, which is not pressure.
+  // Invariant: `memory` is the pinned memory space the initializer was
+  // promised.
+  @_semantics("tarwin.context.sleepable")
+  fileprivate func freeMemory() -> UInt64 {
+    let free: UInt64? = unsafe memory.pointee.serialized {
+      let pages = unsafe UInt64(memory.pointee.memory.objects.freeOrdinaryPages())
+      let size = unsafe UInt64(memory.pointee.memory.objects.pageSize)
+      return pages.multipliedReportingOverflow(by: size).partialValue
+    }
+    return free ?? .max
+  }
+
+  // Invariant: As for `freeMemory`.
+  @_semantics("tarwin.context.sleepable")
+  fileprivate func reclaim<Host: MemoryPressureHost>(host: Host) -> ReclaimMechanism?
+  where Host.MemoryLock == Lock {
+    let step = unsafe memory.pointee.reclaimStep(
+      device: device, coldThreshold: coldThreshold, translations: host.translations)
+    // A page that was compressed, swapped or purged changed the footprint
+    // of the processes that map it.
+    unsafe memory.pointee.takeFootprintChanges { slot, map, bytes in
+      host.memoryFootprintChanged(slot: slot, addressSpace: map, bytes: bytes)
+    }
+    return step
+  }
+}
+
+/// `MemoryPressureService.step`'s view of the kernel for one step.
+@safe
+private struct PressureStepMachine<Lock: KernelSleepLockBackend, Host: MemoryPressureHost>:
+  MemoryPressureMachine
+where Host.MemoryLock == Lock {
+  let pressure: UnsafePointer<KernelMemoryPressure<Lock>>
+  let host: Host
+
+  // Invariant: `pressure` is the kernel's pinned value, which holds atomic
+  // words and so is always passed by its own address: the address taken
+  // here is that pinned address, and the step that made this machine holds
+  // the borrow for as long as the machine lives.
+  @_semantics("tarwin.context.any")
+  init(pressure: borrowing KernelMemoryPressure<Lock>, host: Host) {
+    unsafe self.pressure = withUnsafePointer(to: pressure) { unsafe $0 }
+    self.host = host
+  }
+
+  // Invariant (each method below): `pressure` is the pinned value whose
+  // step made this machine and outlives it.
+  mutating func freeMemory() -> UInt64 { unsafe pressure.pointee.freeMemory() }
+  mutating func reclaim() -> ReclaimMechanism? { unsafe pressure.pointee.reclaim(host: host) }
+  mutating func deliver(_ state: MemoryPressureState, to koid: UInt64) -> Bool {
+    host.deliverMemoryPressure(state, toProcess: koid)
+  }
+  mutating func terminate(_ victim: PressureCandidate) -> Bool {
+    host.terminateForMemory(victim.koid, reason: .memoryPressure)
+  }
+  mutating func reclamationRequests() -> UInt64 { unsafe pressure.pointee.reclamationRequests() }
+  mutating func answerReclamation(through: UInt64, freed: Bool) {
+    unsafe pressure.pointee.answerReclamation(through: through, freed: freed)
+  }
+  /// The kernel's `run` parks; the service's own `run` is not used.
+  mutating func park() {}
+  mutating func panicMisconfigured() -> Never { host.panicOnlySystemCriticalProcessesRemain() }
+}
+
+/// A Sleepable allocation's wait (Tarwin section 14.5) over the kernel's
+/// pressure thread: what `allocate(in:machine:attempt:)` and
+/// `allocateWaitingForReclamation` are given.
+@safe
+public struct KernelReclamationWait<Lock: KernelSleepLockBackend, Host: MemoryPressureHost>:
+  ReclamationWaitMachine
+where Host.MemoryLock == Lock {
+  let pressure: UnsafePointer<KernelMemoryPressure<Lock>>
+  public let host: Host
+
+  /// `pressure` is the kernel's pinned pressure state.
+  // Invariant: The caller's promise above, taken once.
+  @_semantics("tarwin.context.any")
+  public init(pressure: UnsafePointer<KernelMemoryPressure<Lock>>, host: Host) {
+    unsafe self.pressure = pressure
+    self.host = host
+  }
+
+  // Invariant (each method below): `pressure` is pinned for the life of
+  // the kernel by the initializer's contract.
+  public mutating func reclamationMark() -> UInt64 { unsafe pressure.pointee.reclamationMark() }
+  public mutating func requestReclamation(since mark: UInt64) -> ReclamationTicket {
+    unsafe pressure.pointee.requestReclamation(since: mark)
+  }
+  public mutating func waitForReclamation(_ ticket: ReclamationTicket) -> ReclamationWaitOutcome {
+    unsafe pressure.pointee.waitForReclamation(ticket, host: host)
+  }
+}
