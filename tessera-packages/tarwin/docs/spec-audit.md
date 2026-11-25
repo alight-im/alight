@@ -1129,8 +1129,30 @@ guest's machine now passes on name invalidation and signal changes;
 no resource is created at boot, two entitlements are checked nowhere,
 and the linked kernel still names no part of the section. No status
 word changed and no text of the specification was changed.
-Main stood at 10362 when this was written; the changes of 10345 to
-10362 are not read yet.
+Main stood at 10362 when that was written.
+Audited at main sequence 10423 (round 64). Between 10345 and 10423
+three changes touch the kernel tree besides this audit's own (10365):
+10401 (PD-098 to PD-108, the IPP over USB printer driver, the USB DFU
+driver and their families; folded into section 19), 10408 (NET-071 and
+NET-072, the inline peer SYN and the half-open table; section 21) and
+10412 (PW-108, wake patterns on the network worker's receive path;
+section 26, its tests run). The round's substance is section 25
+(Security), last re-read at 3633, re-read clause by clause, caller by
+caller, at 10377. Changed: the linked kernel now admits its boot
+processor for section 25.8 on aarch64 and x64 and refuses an
+unsupported one, through the architecture packages' tables and not the
+security package's, with firmware never asked on aarch64 and nothing
+admitted on rv64; the enforcing packages read entitlement bits through
+machine boundaries that only test hosts implement; the hosted kernel
+takes entitlements from the signed note. New findings in the hosted
+kernel: `tessera.driver` yields every entitlement bit to the memory
+calls, the network entitlements come from a grant and not from the
+image, and the wake entitlement is set only by a test. Standing: no
+kernel composition names the protected data, the trust store, the
+keyring or the boot information's security byte. Run: five tests of
+`tarwin-security` and the suite of `tarwin-power/net-wake`. No status
+word changed and no text of the specification was changed.
+Main stood at 10423 when this was written.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -9959,6 +9981,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   Both run against a model of a port in the tests; neither was run
   over the hosted machine's PCI hierarchy or on a target. It changes
   no status.
+- Folded at 10423 (PD-098 to PD-108, the change of 10401; read, not
+  run). DeviceKit.md section 15 names the `Printer` family ("IPP over
+  USB (generic driver); network printers need no driver", line 579) and
+  the firmware-update family without their interfaces; the change
+  defines both beside their first drivers (`drivers/usb-printer`,
+  targets `PrinterDevice`, `UsbPrinter`; `drivers/usb-dfu`, targets
+  `FirmwareUpdateDevice`, `UsbDfu`) and extends the `UsbDevice` ring
+  (PD-105, `drivers/usb/Sources/UsbDeviceRing/`). PD-104 matches class
+  7 subclass 1 and drives only protocol 4, which is what "IPP over USB
+  (generic driver)" asks. Caller by caller: outside the two packages
+  only `drivers/usb/Sources/UsbDeviceRing/Session.swift` names them,
+  and no composition under `tessera/build` loads either driver. The
+  family interfaces are decisions where DeviceKit.md is silent, so
+  nothing in the specification was changed.
 
 ### §20 Storage — Partial
 
@@ -11066,6 +11102,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`TcpPeerSyn`) and the events drained for the session are still
     copied to arrays". So the receive path is not yet free of arrays.
     No protocol behavior of §21 changes and no status changes.
+- Folded at 10423 (NET-071 and NET-072, the change of 10408; read, not
+  run). §21.2's TCP: what a listener keeps of a peer's SYN is one
+  inline value (`TcpPeerSyn`, `TcpOptionBytes` of forty bytes,
+  `tarwin-net/Sources/TarwinNet/TcpPeerSyn.swift`), its SYN/ACK is
+  written through a writer whole or not at all, and half-open
+  handshakes are held by `TcpHalfOpenTable` in words the owner supplies
+  (`TcpHalfOpens.swift`), both in the kernel profile
+  (`check-kernel-profile.sh`). Where the answer's options pass forty
+  bytes NET-071 drops the AccECN option first, then the Fast Open
+  cookie; the specification and the RFCs name no order, so this is a
+  decision, not a deviation. NET-072 changes behavior a peer can see:
+  a SYN with a valid Fast Open cookie has its data accepted only when
+  the listener can hand the connection on at once, and is otherwise
+  answered as an ordinary SYN (RFC 7413 section 4.2 permits it). The
+  listener still uses the growing form in `LegacyArrayForms.swift`
+  until an owner supplies storage and the key, and no source outside
+  `tarwin-net` names either type. No finding; the status stays Partial.
 
 ### §22 GPU and accelerator support — Partial
 
@@ -12894,6 +12947,230 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     role (`tarwin-security/Sources/TarwinSecurity/CompileService.swift`)
     is named outside that file only by `ExecutableMappings.swift` and
     `Trust.swift` of the same module.
+- Re-read clause by clause, caller by caller, at 10377 (sources only:
+  the 2,137 `.swift`, `.S`, `.c` and `.h` files of `tarwin` and
+  `tessera/build` outside tests, fuzz targets, probes, benchmarks and
+  `conformance/`). The status stays Partial. What changed since 3633,
+  what stands, and what is new:
+  - §25.8, changed: the statement of 3633 above that "no boot path
+    admits a CPU against the mitigation table" no longer holds for two
+    targets of the linked kernel. On aarch64 `archInstallTraps` admits
+    the boot processor with `armSpeculationAdmission(midr:pfr0:mmfr1:
+    isar2:firmware:)` and writes the answer into the per-CPU exception
+    word (`tessera/build/tarwin-kernel/Sources/TarwinKernel/
+    ArchAarch64.swift:145`, `:154`); on x64 it reads the evidence,
+    admits with `x64SpeculationAdmission` and applies the plan
+    (`ArchX64.swift:148-153`, `:163`); a refused processor does not
+    come up (IM-015). This is §25.8's "a CPU model with no entry is
+    treated as unsupported" in a running kernel for the first time
+    (`tessera/build/tarwin-kernel/README.md:91-96`: QEMU's emulated x64
+    processors enumerate no IBRS, are refused, and `boot-check.sh x64`
+    passes only on a host processor). Four limits remain:
+    1. The table consulted is the architecture package's
+       (`ArmSpeculationModelTable`, `tarwin-arch-aarch64/Sources/
+       TarwinArchAarch64/Speculation.swift:204-227`), not the security
+       package's: `bootSpeculationAdmission` and `CpuMitigationTable`
+       (SE-051, `tarwin-security/Sources/TarwinSecurity/
+       SpeculationAdmission.swift`) still have no caller outside
+       `tarwin-security`, and no source of `TarwinKernel` imports
+       `TarwinSecurity` although `build-kernel.sh:144` compiles it into
+       the image. §25.8 says "The mitigation set per CPU model is a
+       table in the kernel, updated with trains": two tables exist and
+       the one a train's security module carries is not the one
+       consulted.
+    2. aarch64 passes `firmware: .notSupported` unconditionally
+       (`ArchAarch64.swift:145`), so firmware is never asked: a core
+       without FEAT_CSV2_3, FEAT_ECBHB or FEAT_CLRBHB and without a
+       table row is refused even where its firmware implements
+       `SMCCC_ARCH_WORKAROUND_3` (`Speculation.swift:222-226` of the
+       architecture package). Fail-closed, so not a breach of §25.8,
+       but the firmware branch of the admission is unreachable from the
+       kernel.
+    3. Only the boot processor is admitted: the linked kernel starts no
+       secondary processor (`tessera/build/tarwin-kernel/README.md:112-115`), so
+       "per CPU model" over a heterogeneous machine is unexercised.
+    4. rv64 admits nothing: `archInstallTraps` of `ArchRv64.swift:
+       99-111` calls no admission, and `rvSpeculationAdmission` and
+       `publishRv64EntrySpeculation` (`tarwin-arch-rv64/Sources/
+       TarwinArchRv64/Speculation.swift:179`, `:195`) have no caller
+       outside their package. The rv64 kernel therefore comes up on
+       any core.
+  - §25.8, stands: "Process to process: indirect-branch prediction
+    barrier on context switch between different security domains" is
+    still decided only inside the architecture packages
+    (`armProcessPredictionBarrierRequired(fromJob:toJob:)`,
+    `tarwin-arch-aarch64/.../Speculation.swift:11`; the rv64 and x64
+    forms at `Speculation.swift:11` of each; the hosted form at
+    `tarwin-arch-hosted/.../Speculation.swift:139`, `:261`). No source
+    outside them passes a job: the linked kernel switches with the
+    plain `switchArmMachineContext(save:restore:)` and
+    `switchRv64MachineContext`, and the launch of `tessera.init` is not
+    wired (`tessera/build/tarwin-kernel/README.md:112-115`), so no
+    process runs and the row has no subject yet. "core scheduling so SMT siblings only run
+    threads of the same security domain" is `SchedulerCoreTopologyBuild`
+    in `tarwin-sched/Sources/TarwinSched/CoreTopology.swift`, called by
+    no source. "Guest to host" stands as the section 23 entry has it
+    (`X64GuestSpeculationControl` named only in `tarwin-arch-x64`).
+    "Within kernel: array index masking on user-controlled indices" has
+    the users it had (`speculationSafeIndex` in `Keyring.swift`,
+    `ProtectedRecordTables.swift`, `ProtectedRecords.swift`), none
+    outside `tarwin-security`.
+  - §25.2 and §25.2.1, stands with moved evidence: `KernelProtectedData`
+    is constructed only inside `HostedProtectedData` (`tarwin-security/
+    hosted/Sources/TarwinSecurityHosted/ProtectedData.swift:86`) and is
+    held as a field by `ProcessImageMemoryInstaller` (`tarwin-loader/
+    loader-memory/Sources/TarwinLoaderMemory/ProcessImageInstall.swift:
+    208`, `:233`; LD-143, the section 7 entry). Neither
+    `tessera/build/tarwin-kernel` nor `tessera/build/tarwin-hosted`
+    names `KernelProtectedData`, `HostedProtectedData`, `GatedWriter`
+    or `HostedCodeSigning`, so "The protected data is: page tables;
+    credential, entitlement, and code-signing state; the handle-table
+    roots; and the trust store" has no kernel composition behind it.
+    `UserCopyGate` is named only by its own file; the protection keys
+    are where the fold of 5046 left them (POE still unused,
+    `tarwin-security/ports/Sources/TarwinSecurityPorts/Aarch64.swift:
+    12`); x64 supervisor shadow stacks are still not activated
+    (`tarwin_x64_activate_shadow_stack` only in `tarwin-arch-x64`;
+    `tessera/build/tarwin-kernel/README.md:123-124`, `:131-133`).
+    "Stack protection | Canaries on functions with stack buffers": 85
+    build scripts under `tarwin` and `tessera/build` now pass
+    `-disable-stack-protector` (64 at 3633); `build-kernel.sh` is not
+    one of them, and `installKernelStackGuard` is named only by
+    `tarwin-security/stack-protector/StackProtectorRuntime.swift`.
+  - Corrected: older text of this entry (the fold of LD-127) says the
+    hosted kernel "still uses `HostedImageLoader(space:cache:)`". It no
+    longer names `HostedImageLoader`. It admits an image with
+    `TarwindAppTrust.admit` (`tessera/build/tarwin-hosted/Sources/
+    TarwindSigning/Admission.swift`, one pinned hosted debug key) and
+    then `HostedVerifiedImage.admit(bytes, requiresEntry: true)`
+    (`Sources/TarwindKernel/LaunchImage.swift:120-129`).
+    `HostedImageLoader.init(space:cache:codeSigning:)`
+    (`tarwin-loader/hosted/TarwinLoaderHosted/Sources/TarwinLoaderHosted/
+    Loader.swift:128`) and `HostedCodeSigning` (`CodeSigning.swift:13`)
+    are constructed by no source.
+  - §25.3: rule 1 to 3's decision `signerPermitted`
+    (`tarwin-security/Sources/TarwinSecurity/Trust.swift:21`) is called
+    by the compile service (`CompileService.swift:64`, `:323`) and now
+    by `tarwin-probe/Sources/TarwinProbeSecurity/
+    SignatureVerification.swift:77`; the loader keeps its own admission
+    (the section 7 entry). Rule 4 has the evidence the section 7 and 9
+    entries record (`Revocation.swift`, `RevocationWire.swift`, the
+    loader's `RevocationAdmission.swift` and `ImageCatalog.swift`,
+    LD-144; the train's `revocations` in `TarwinUpdateAuthority/
+    PlatformTrainAuthority.swift:91-245`). The compile-service role is
+    still named only inside `tarwin-security`. Unchanged: no kernel
+    composition verifies an image against the trust store of §25.3's
+    table; the hosted kernel's one debug key is the "Developer |
+    Images on devices in developer mode" row at most.
+  - §25.4, changed in three ways, none of which closes a gap:
+    1. The enforcing packages now read the caller's entitlement word
+       through a machine boundary instead of a stored constant:
+       memory through `MemoryCallMachine.entitlements(of:)`
+       (`tarwin-mm/memory-kernel/Sources/TarwinMemoryKernel/
+       MemoryCallMachine.swift:15`, `KernelMemoryContext.swift:58-59`;
+       the `tessera.driver` checks are at `tarwin-mm/calls/Sources/
+       TarwinMMCalls/MemoryCalls.swift:320`, `:1081`; the file
+       `tarwin-mm/Sources/TarwinMM/MemoryCalls.swift` cited earlier in
+       this entry no longer exists), power through
+       `PowerCallMachine.holdsPowerEntitlement` (`tarwin-power/
+       power-kernel/Sources/TarwinPowerKernel/KernelPowerSpace.swift:
+       29`, `KernelPowerContext.swift:57-64`), timers through
+       `TimerCallMachine.wakeEntitled` (`tarwin-ipc/kernel/Sources/
+       TarwinIPCKernel/KernelTimerContext.swift:14`, `:114`), `Deadline`
+       and the GPU through the object layer's
+       `effectiveEntitlements(tree:)` (`tarwin-syscall/providers/
+       Sources/TarwinCallKernel/ThreadSpace.swift:378`,
+       `ThreadSpawn.swift:113`; `tarwin-gpu/Sources/TarwinGPU/
+       Context.swift:191`, `:230`). Every conformer of the three machine
+       protocols is a test host (`tarwin-mm/memory-kernel/Tests/
+       TarwinMemoryKernelTests/Host.swift:578`, `tarwin-power/
+       power-kernel/Tests/TarwinPowerKernelTests/Host.swift:430`,
+       `tarwin-ipc/kernel/Tests/TarwinIPCKernelTests/Host.swift:396`).
+    2. `launchExecutable` (`tarwin-loader/loader-memory/Sources/
+       TarwinLoaderMemory/ImageProcessLaunch.swift:272`) has a caller,
+       `ProcessImageMemoryInstaller` (`ProcessImageInstall.swift:385`),
+       which records the process's entitlements in protected data
+       (`loader-kernel/.../ImageInstance.swift:189`, `:197`). Process
+       creation intersects them with the request
+       (`tarwin-syscall/providers/Sources/TarwinCallKernel/
+       ProcessCreation.swift:192`) through `ProcessLaunchMachine`
+       (`:53`), whose conformers are two test hosts
+       (`providers/Tests/TarwinCallKernelTests/Host.swift:719`,
+       `libtessera/Tests/LibTesseraNativeTests/TaskKernelTests.swift:
+       799`). No kernel composition holds the installer.
+    3. The hosted kernel takes a child's entitlements from the image's
+       signed note, intersected with the parent's
+       (`tessera/build/tarwin-hosted/Sources/TarwindKernel/
+       LaunchExecution.swift:218-220`), by name, without
+       `kernelEntitlementTranslation`.
+    The eight decisions of `tarwin-security` (`deadlineSchedulingPermitted`,
+    `virtualMachineCreationPermitted`,
+    `extendedMemoryFootprintLimitPermitted`,
+    `driverMemoryOperationPermitted`, `wakeSourcePermitted`,
+    `systemWakeLockPermitted`, `networkEndpointCreationPermitted`,
+    `emberEntitlementGranted`) are still named only by their defining
+    files; the enforcing packages test the bit themselves. Gaps (1) to
+    (3) of the entry read at 2494 stand.
+  - §25.4, new findings in the hosted kernel (the one composition where
+    a process holds entitlements at all):
+    1. `tessera.driver` grants every entitlement bit to the memory
+       calls: `guard let entitlements = process.launchEntitlements else
+       { return .max }; return entitlements.contains("tessera.driver")
+       ? .max : 0` (`Sources/TarwindKernel/MemoryObjects.swift:154-155`).
+       §25.4 gives `tessera.driver` "Physical-range objects, DMA,
+       interrupts (drivers)" and `tessera.memory.extended-limit` its
+       own row ("A higher memory footprint limit"); a driver image
+       there also passes any check on the extended-limit bit, and an
+       image holding only `tessera.memory.extended-limit` gets no bit
+       at all.
+    2. The network entitlements do not come from the image:
+       `process.networkEntitlements` (`EndpointRegistration.swift:
+       16-21`) is set through a grant (`Grants.swift:63`), although
+       §25.4's first sentence says "Entitlements are named authority
+       recorded in the signed entitlement note (section 7.1)" and the
+       same kernel reads the note for the launch.
+    3. `tessera.power.wake` is a flag (`Storage.swift:60`,
+       `TimerIntegration.swift:71`) that only a test sets
+       (`Tests/TarwindKernelTests/TimerTests.swift:149`), so no hosted
+       process can arm a wake timer.
+    4. A kernel-created process (`launchEntitlements == nil`,
+       `Storage.swift:43`) is unrestricted, which is the bootstrap
+       process and conforms; `tessera.process.launch`
+       (`LaunchExecution.swift:126-127`) is LibTessera's, not a row of
+       §25.4, and §25.4's last sentence ("LibTessera's services check
+       further entitlements of their own") covers it since the hosted
+       kernel plays the launcher.
+  - §25.4, `tessera.hypervisor`: `admitGuest` takes the answer as two
+    flags (`tarwin-hv/Sources/TarwinHV/Guest.swift:80-102`,
+    `hasEntitlement`, `hasResource`) and no source computes either from
+    a process; with no `Hypervisor` resource created at boot (the
+    section 9 entry) both are unreachable.
+  - §25.5 to §25.7, stands: the bootloader sets the boot information's
+    security byte (debug image, developer mode, standard installation:
+    `tarboot/.../KernelPlacement.swift:169`,
+    `SoCKernelBootPreparation.swift:348`, `UEFIKernelBoot.swift:451`)
+    and `tarwin-boot/Sources/TarwinBoot/BootInfo.swift:105` validates
+    it, but no composition under `tessera/build` reads it, so §25.5's
+    "standard installation" and §25.3's developer-mode rule are decided
+    by nothing that runs. `TarwinSecurityService` has no importer
+    outside its package. `KernelKeyring` (`Keyring.swift:62`) now has
+    users that take it as a parameter (`VolumeKeys.swift:192`,
+    `DeviceSignature.swift:15`, `trfs/Sources/TRFSKeys/VolumeKey.swift:
+    39`, `:62`: §25.7's "the file-system keys TRFS derives") and is
+    still constructed by no source; the call table has no call for
+    keys, attestation or sealing and the object layer no key kind (open
+    question 25 stands).
+  - §25.1 and §25.9: no user or group identity and no superuser is
+    named in `tarwin-object`, `tarwin-task` or `tarwin-syscall`, as
+    §25.1 rule 1 requires; §25.9's sandbox is the resource set, whose
+    state the section 9 entry of 10344 holds.
+  - Run for this entry (`nice -n 10 swift test -j 2 --filter
+    'EntitlementParityTests|EntitlementOperation|SpeculationAdmission|
+    Trust'` in `tarwin-security`): the five tests the filter selects
+    pass, among them the parity of the signed names with the object
+    layer's bits. Not run: the kernel image and its boot check (QEMU
+    here is 6.2, and the x64 admission needs a host processor), the
+    hosted kernel's suites.
 
 ### §26 Power and thermal management — Mechanism
 
@@ -13543,6 +13820,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   what `tarwin-power/Sources/TarwinPower/SuspendCycleSuite.swift` and
   `conformance/guest/Sources/GuestCases/Power.swift:225` hold; the
   change adds no decision row and no finding.
+- Folded at 10423 (PW-108, the change of 10412; read and run). §26.2:
+  "Wake sources are registered by drivers and gated by policy". PW-105
+  and PW-106 left the receive path that feeds a device's
+  `PacketWakeWatch` unnamed; the nested package `tarwin-power/net-wake`
+  names it: `NetWorker.beginPacketWake(sleep:watch:gate:kick:match:
+  woke:)` attaches the watch at the worker's ingress packet-filter site
+  and opens it, `endPacketWake` closes it and detaches
+  (`tarwin-power/net-wake/Sources/TarwinPowerNetWake/PacketWakeTap.swift:
+  46`, `:76`). The tap always passes the packet, sits behind the
+  interface's own filters and exists only for the length of a sleep.
+  Caller by caller: nothing outside the package's own test calls either
+  function (the sleep path that PW-108 says calls them is not written),
+  and no composition under `tessera/build` names the package. The
+  finding of 9032 (who matches) therefore moves one step: the mechanism
+  reaches the network worker, not yet a sleep. The status stays
+  Mechanism.
 
 ### §27 Probes — Partial
 
