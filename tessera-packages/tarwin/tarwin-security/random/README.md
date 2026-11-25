@@ -46,6 +46,16 @@ old keys; retire those children rather than rekeying them in place. The
 provider cannot detect a restore while a key callback or guest is running.
 The trusted leaf must not retain or log either view. The platform owns
 architectural installation/restoration and clearing any transient state.
+
+ArmProcessKeySigner is the loader-facing use of that IA borrow: it implements
+TarwinLoader's StoragePointerSigner for one pinned process load, rechecking
+the owning process, root, job gate and live generation for every pointer. The
+architecture leaf is only a C primitive over the lent IA pair; the security
+ports package supplies `tarwin_security_aarch64_sign_process_ia`, which masks
+interrupts, installs process IA, executes PACIA, restores kernel IA and erases
+transient key copies before returning. The signer neither copies the bank nor
+authorizes the image, its relocations or the process launch.
+
 After all CPUs and readers retire the child, consume the owner to scrub the
 bank with volatile stores before releasing the backing. This package neither
 supplies entropy provenance nor authorizes a launch or a user return.
