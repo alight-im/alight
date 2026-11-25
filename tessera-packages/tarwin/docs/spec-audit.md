@@ -9697,6 +9697,45 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   group, register apertures, wired interrupt count, power states and wake
   capability; `RegistryEvent` distinguishes orderly from surprise removal
   and `change(deviceRoot:after:)` refuses a reader without `DeviceRoot`.
+- Folded at 11892 (DV-122, the change of 11852; read; the three focused
+  tests run here, one passed each), §9.4's DeviceRoot row ("create
+  `DeviceSlot`s and grant them to drivers") with §19.1–2.
+  `deviceRootCreateSlot` is the same generated number, 68096, in the
+  kernel and LibTessera tables
+  (`tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift:210`,
+  `libtessera/app/Backend/Tarwin/CallNumbers.swift:210`). The provider
+  has the fixed three-word shape and no tail arguments
+  (`tarwin-device/Sources/TarwinDevice/DeviceRootCalls.swift:21` to
+  `:41`). Its kernel context proves the resource handle through the
+  caller's table, accepts it only when the device space recognizes the
+  kernel-registered DeviceRoot authority, proves the driver handle as a
+  Process with Manage, creates the node slot through the existing
+  group-isolation path, notifies the machine and installs the new handle
+  in the manager caller's table
+  (`tarwin-device/kernel/Sources/TarwinDeviceKernel/KernelDeviceContext.swift:190`
+  to `:259`). The native manager proxy carries root, node and driver in
+  that order and treats a successful answer with handle zero as
+  malformed (`devicekit/tarwin/Sources/NativeDriverKit/NativeDeviceAccess.swift:64`
+  to `:80`). `DeviceSpaceTests.testDeviceRootCreateSlotCallUsesTheKernelAuthorityPath`
+  enters through the provider, uses the created slot and refuses another
+  resource (`tarwin-device/kernel/Tests/TarwinDeviceKernelTests/DeviceSpaceTests.swift:228`
+  to `:242`);
+  `NativeDeviceAccessTests.testDeviceRootCreateSlotCarriesRootNodeAndDriver`
+  checks the user-side wire order. **Gaps that stand:** outside that
+  test nothing constructs a `DeviceRootCalls` provider, and neither the
+  linked kernel nor the conformance guest routes the number; the
+  hardware behind the passing test is the test board. The dispatched
+  test proves only the success path and one wrong-resource refusal.
+  Wrong types, dead names, unknown/unassignable nodes, failed isolation
+  and a group already assigned are covered only through the lower
+  direct-context test (`DeviceSpaceTests.swift:244` to `:284`), not
+  through the new provider; no test found covers a driver Process handle
+  without Manage or exhaustion of the slot/handle pools on either path.
+  Enumeration/change-reading and
+  any further grant surface still have no calls, as open question 14
+  below says; transferring the created handle to the driver is the
+  ordinary channel mechanism, so no complete manager-to-driver grant is
+  yet exercised in a kernel.
 - §19.2: write filter `PciConfigWriteFilter.swift:13`; power and reset
   `PowerReset.swift:6`; firmware calls `FirmwareCall.swift:6`. Every row of
   the table has a call provider: `MmioCalls.swift` (`mmioRanges`, `map`),
