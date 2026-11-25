@@ -337,8 +337,14 @@ public func payloadMain(
     let revocations = RevocationWireList(physical(chain.revocations)),
     let train = LoaderTrainVersion(
       year: payloadTrain.year, month: payloadTrain.month, week: payloadTrain.week),
-    let features = arenaState.pointee.bytes(max(baselineCPUFeatureSetByteCount(payloadMachine), 1)),
-    let featureBytes = writeBaselineCPUFeatureSet(payloadMachine, into: features),
+    let features = arenaState.pointee.bytes(max(
+      admittedCPUFeatureSetByteCount(
+        machine: payloadMachine,
+        commonOptionalFeatures: platform.commonOptionalFeatures), 1)),
+    let featureBytes = writeAdmittedCPUFeatureSet(
+      machine: payloadMachine,
+      commonOptionalFeatures: platform.commonOptionalFeatures,
+      into: features),
     let driverName = arenaState.pointee.array(UnsafeRawBufferPointer.self, 1)
   else { halt(console, "boot inputs unavailable") }
   let archivePages = SoCMemorySpan(
