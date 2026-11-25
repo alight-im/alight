@@ -1,0 +1,497 @@
+import TarwinDeviceKit
+import UsbSimulation
+
+// USB to serial bridge chips for tests: the Silicon Labs CP210x (AN571),
+// FTDI's FT232R and FT232H (AN232B-04, AN232B-05) and WCH's CH340, each
+// written from its maker's description of the requests and sharing nothing
+// with the driver. A chip works out for itself what line the host's
+// requests gave it, and records what the host did that the chip does not
+// allow in `protocolErrors`.
+
+/// What is common to the simulated chips: one UART and what a test does
+/// to its far end.
+open class SimulatedSerialBridge: SimulatedUsbDevice {
+  /// The line as the chip's registers have it.
+  public struct Line: Equatable, Sendable {
+    /// The rate the chip's clock and divisor really give.
+    public var bitsPerSecond: UInt32 = 0
+    public var dataBits: UInt8 = 0
+    /// 0 none, 1 odd, 2 even, 3 mark, 4 space.
+    public var parity: UInt8 = 0
+    /// In halves of a bit: 2, 3 or 4.
+    public var stopHalves: UInt8 = 0
+    public var dataTerminalReady = false
+    public var requestToSend = false
+    public init() {}
+  }
+
+  /// The far end's lines into the chip.
+  public struct Inputs: Equatable, Sendable {
+    public var dataSetReady = false
+    public var ring = false
+    public var carrier = false
+    public init(dataSetReady: Bool = false, ring: Bool = false, carrier: Bool = false) {
+      self.dataSetReady = dataSetReady
+      self.ring = ring
+      self.carrier = carrier
+    }
+  }
+
+  public internal(set) var line = Line()
+  /// The chip was told to work as a UART.
+  public internal(set) var enabled = false
+  /// Bytes the host sent, in order, and how many the host had sent when
+  /// each change of the line arrived.
+  public internal(set) var sent: [UInt8] = []
+  public internal(set) var lineChangedAfter: [Int] = []
+  public internal(set) var inputs = Inputs()
+  /// Answer the next transfer on this endpoint with a stall.
+  public var stallNext: Set<UInt8> = []
+  /// The chip's buffer is full: it takes nothing from the host.
+  public var holdsOutput = false
+
+  var incoming: [UInt8] = []
+  var incomingHead = 0
+
+  /// Bytes arrive on the line.
+  public func receive(_ bytes: [UInt8]) { incoming += bytes }
+  public var bytesWaiting: Int { incoming.count - incomingHead }
+
+  /// The far end moves its lines.
+  public func setInputs(_ inputs: Inputs) {
+    guard inputs != self.inputs else { return }
+    self.inputs = inputs
+    inputsChanged()
+  }
+  func inputsChanged() {}
+
+  func lineChanged() { lineChangedAfter.append(sent.count) }
+
+  func take(_ count: Int) -> [UInt8] {
+    let count = min(count, bytesWaiting)
+    let bytes = Array(incoming[incomingHead..<incomingHead + count])
+    incomingHead += count
+    if incomingHead == incoming.count {
+      incoming.removeAll(keepingCapacity: true)
+      incomingHead = 0
+    }
+    return bytes
+  }
+
+  open override func reset() {
+    super.reset()
+    line = Line()
+    enabled = false
+  }
+}
+
+/// A CP2102 (one port) or CP2105 (two): every port is an interface, and
+/// requests name it in the index.
+public final class SimulatedCP210x: SimulatedSerialBridge {
+  /// The second port of a CP2105, when there is one.
+  public private(set) var second: (line: Line, enabled: Bool, sent: [UInt8])?
+  private var secondIncoming: [UInt8] = []
+
+  public init(ports: Int = 1) {
+    var interfaces: [SimulatedInterface] = []
+    for port in 0..<UInt8(max(1, min(ports, 2))) {
+      interfaces.append(
+        SimulatedInterface(
+          number: port, classCode: 0xff,
+          endpoints: [
+            SimulatedEndpoint(address: 0x81 + port, attributes: 2, maxPacket: 64, interval: 0),
+            SimulatedEndpoint(address: 0x01 + port, attributes: 2, maxPacket: 64, interval: 0),
+          ]))
+    }
+    super.init(speed: .full, configurations: [SimulatedConfiguration(interfaces: interfaces)])
+    vendor = 0x10c4
+    product = ports > 1 ? 0xea70 : 0xea60
+    if ports > 1 { second = (Line(), false, []) }
+  }
+
+  /// Bytes arrive on the second port's line.
+  public func receiveOnSecond(_ bytes: [UInt8]) { secondIncoming += bytes }
+
+  public override func reset() {
+    super.reset()
+    if second != nil { second = (Line(), false, []) }
+  }
+
+  public override func classRequest(_ setup: SimulatedSetup, _ data: [UInt8]) -> SimulatedResponse? {
+    // Vendor requests to an interface (AN571, section 5).
+    guard setup.requestType & 0x7f == 0x41 else {
+      noteProtocolError("a request that is not a vendor request to an interface")
+      return .stall
+    }
+    guard setup.index == 0 || (setup.index == 1 && second != nil) else {
+      noteProtocolError("a request to an interface the chip does not have")
+      return .stall
+    }
+    let input = setup.requestType & 0x80 != 0
+    var port = setup.index == 0 ? line : second!.line
+    var on = setup.index == 0 ? enabled : second!.enabled
+    defer {
+      if setup.index == 0 {
+        if port != line {
+          line = port
+          lineChanged()
+        }
+        enabled = on
+      } else {
+        second!.line = port
+        second!.enabled = on
+      }
+    }
+    switch setup.request {
+    case 0x00 where !input:  // IFC_ENABLE
+      guard setup.value <= 1 else {
+        noteProtocolError("IFC_ENABLE with a value it does not have")
+        return .stall
+      }
+      on = setup.value == 1
+      return .ack
+    case 0x1e where !input:  // SET_BAUDRATE
+      guard data.count == 4 else {
+        noteProtocolError("a baud rate of \(data.count) bytes")
+        return .stall
+      }
+      let rate = UInt32(data[0]) | UInt32(data[1]) << 8 | UInt32(data[2]) << 16 | UInt32(data[3]) << 24
+      // The chip's range; a rate outside it is refused, which is no fault
+      // of the host's.
+      guard (300...3_000_000).contains(rate) else { return .stall }
+      port.bitsPerSecond = rate
+      return .ack
+    case 0x03 where !input:  // SET_LINE_CTL
+      let stop = setup.value & 0xf
+      let parity = setup.value >> 4 & 0xf
+      let word = setup.value >> 8
+      guard stop <= 2, parity <= 4, (5...8).contains(word) else {
+        noteProtocolError("a line control the chip does not define")
+        return .stall
+      }
+      port.stopHalves = UInt8(stop) + 2
+      port.parity = UInt8(parity)
+      port.dataBits = UInt8(word)
+      return .ack
+    case 0x07 where !input:  // SET_MHS
+      guard setup.value & ~0x0303 == 0 else {
+        noteProtocolError("a modem handshake with reserved bits")
+        return .stall
+      }
+      if setup.value & 0x0100 != 0 { port.dataTerminalReady = setup.value & 1 != 0 }
+      if setup.value & 0x0200 != 0 { port.requestToSend = setup.value & 2 != 0 }
+      return .ack
+    case 0x08 where input:  // GET_MDMSTS
+      var status: UInt8 = (port.dataTerminalReady ? 1 : 0) | (port.requestToSend ? 2 : 0)
+      if setup.index == 0 {
+        status |= (inputs.dataSetReady ? 0x20 : 0) | (inputs.ring ? 0x40 : 0)
+          | (inputs.carrier ? 0x80 : 0)
+      }
+      return .data([status])
+    default:
+      noteProtocolError("request \(setup.request), which this model of the chip does not have")
+      return .stall
+    }
+  }
+
+  public override func output(endpoint: UInt8, data: [UInt8], stream: UInt16) -> SimulatedResponse {
+    if stallNext.remove(endpoint) != nil { return .stall }
+    if holdsOutput { return .nak }
+    switch endpoint {
+    case 0x01:
+      guard enabled else {
+        noteProtocolError("bytes sent to a port that was not enabled")
+        return .stall
+      }
+      sent += data
+    case 0x02 where second != nil:
+      guard second!.enabled else {
+        noteProtocolError("bytes sent to a port that was not enabled")
+        return .stall
+      }
+      second!.sent += data
+    default: return .stall
+    }
+    return .ack
+  }
+
+  public override func input(endpoint: UInt8, length: Int, stream: UInt16) -> SimulatedResponse {
+    if stallNext.remove(endpoint) != nil { return .stall }
+    switch endpoint {
+    case 0x81:
+      guard enabled, bytesWaiting > 0 else { return .nak }
+      return .data(take(length))
+    case 0x82 where second != nil:
+      guard second!.enabled, !secondIncoming.isEmpty else { return .nak }
+      let count = min(length, secondIncoming.count)
+      defer { secondIncoming.removeFirst(count) }
+      return .data(Array(secondIncoming[..<count]))
+    default: return .stall
+    }
+  }
+}
+
+/// An FT232R (full speed) or FT232H (high speed).
+public final class SimulatedFTDI: SimulatedSerialBridge {
+  public let highSpeed: Bool
+  /// bcdDevice, by which hosts tell the chips apart.
+  public var release: UInt16
+  /// Errors the UART saw since it last told: bit 1 overrun, 2 parity,
+  /// 3 framing, 4 break.
+  public var lineErrors: UInt8 = 0 { didSet { if lineErrors != 0 { statusOwed = true } } }
+  public private(set) var flowControl: UInt16 = 0
+  public private(set) var resets232 = 0
+  private var statusOwed = false
+  private let packet: Int
+
+  public init(highSpeed: Bool = false) {
+    self.highSpeed = highSpeed
+    release = highSpeed ? 0x0900 : 0x0600
+    packet = highSpeed ? 512 : 64
+    super.init(
+      speed: highSpeed ? .high : .full,
+      configurations: [
+        SimulatedConfiguration(interfaces: [
+          SimulatedInterface(
+            number: 0, classCode: 0xff, subclass: 0xff, interfaceProtocol: 0xff,
+            endpoints: [
+              SimulatedEndpoint(address: 0x81, attributes: 2, maxPacket: UInt16(packet), interval: 0),
+              SimulatedEndpoint(address: 0x02, attributes: 2, maxPacket: UInt16(packet), interval: 0),
+            ])
+        ])
+      ])
+    vendor = 0x0403
+    product = highSpeed ? 0x6014 : 0x6001
+    // The UART runs from power-on.
+    enabled = true
+  }
+
+  public override func deviceDescriptor() -> [UInt8] {
+    var bytes = super.deviceDescriptor()
+    bytes[12] = UInt8(release & 0xff)
+    bytes[13] = UInt8(release >> 8)
+    return bytes
+  }
+
+  public override func reset() {
+    super.reset()
+    enabled = true
+  }
+
+  override func inputsChanged() { statusOwed = true }
+
+  public override func classRequest(_ setup: SimulatedSetup, _ data: [UInt8]) -> SimulatedResponse? {
+    // Vendor requests to the device; the port is the index's low byte.
+    guard setup.requestType == 0x40 else {
+      noteProtocolError("a request that is not a vendor request to the device")
+      return .stall
+    }
+    let before = line
+    defer { if line != before { lineChanged() } }
+    switch setup.request {
+    case 0:  // Reset
+      guard setup.value <= 2 else {
+        noteProtocolError("a reset of something the chip does not have")
+        return .stall
+      }
+      resets232 += 1
+      return .ack
+    case 1:  // Modem control: levels below, which to change above
+      guard setup.value & ~0x0303 == 0 else {
+        noteProtocolError("a modem control with reserved bits")
+        return .stall
+      }
+      if setup.value & 0x0100 != 0 { line.dataTerminalReady = setup.value & 1 != 0 }
+      if setup.value & 0x0200 != 0 { line.requestToSend = setup.value & 2 != 0 }
+      return .ack
+    case 2:  // Flow control
+      flowControl = setup.index & 0xff00
+      return .ack
+    case 3:  // Baud rate (AN232B-05)
+      let high = highSpeed ? UInt32(setup.index >> 8) : UInt32(setup.index)
+      guard high & ~(highSpeed ? 0b11 : 0b1) == 0 else {
+        noteProtocolError("a divisor with bits the chip does not have")
+        return .stall
+      }
+      let divisor = UInt32(setup.value) | (high & 1) << 16
+      let whole = divisor & 0x3fff
+      // The code of the fraction, in eighths.
+      let eighths: [UInt32] = [0, 4, 2, 1, 3, 5, 6, 7]
+      var scaled = whole * 8 + eighths[Int(divisor >> 14 & 7)]
+      if divisor == 0 { scaled = 8 } else if divisor == 1 { scaled = 12 }
+      guard scaled >= 8, scaled < 16 ? scaled == 8 || scaled == 12 : true else {
+        noteProtocolError("a divisor between one and two that is not one and a half")
+        return .stall
+      }
+      // 3 MHz, or with bit 17 the high speed chip's 12 MHz.
+      let clock: UInt32 = high & 2 != 0 ? 12_000_000 : 3_000_000
+      line.bitsPerSecond = clock * 8 / scaled
+      return .ack
+    case 4:  // Data characteristics
+      let bits = setup.value & 0xff
+      let parity = setup.value >> 8 & 7
+      let stop = setup.value >> 11 & 3
+      guard bits == 7 || bits == 8, parity <= 4, stop <= 2, setup.value >> 15 == 0 else {
+        noteProtocolError("data characteristics the chip does not have")
+        return .stall
+      }
+      line.dataBits = UInt8(bits)
+      line.parity = UInt8(parity)
+      line.stopHalves = UInt8(stop) + 2
+      return .ack
+    case 9:  // Latency timer
+      return .ack
+    default:
+      noteProtocolError("request \(setup.request), which this model of the chip does not have")
+      return .stall
+    }
+  }
+
+  public override func output(endpoint: UInt8, data: [UInt8], stream: UInt16) -> SimulatedResponse {
+    guard endpoint == 0x02 else { return .stall }
+    if stallNext.remove(endpoint) != nil { return .stall }
+    if holdsOutput { return .nak }
+    sent += data
+    return .ack
+  }
+
+  public override func input(endpoint: UInt8, length: Int, stream: UInt16) -> SimulatedResponse {
+    guard endpoint == 0x81 else { return .stall }
+    if stallNext.remove(endpoint) != nil { return .stall }
+    guard bytesWaiting > 0 || statusOwed, length >= 2 else { return .nak }
+    // Every packet starts with the modem status and the line status
+    // (AN232B-04); the errors are told once.
+    var bytes: [UInt8] = []
+    repeat {
+      let modem: UInt8 =
+        0x01 | (inputs.dataSetReady ? 0x20 : 0) | (inputs.ring ? 0x40 : 0)
+        | (inputs.carrier ? 0x80 : 0)
+      bytes += [modem, 0x60 | lineErrors]
+      lineErrors = 0
+      bytes += take(min(packet - 2, length - bytes.count))
+    } while bytesWaiting > 0 && length - bytes.count > 2 && bytes.count % packet == 0
+    statusOwed = false
+    return .data(bytes)
+  }
+}
+
+/// A CH340: registers written by vendor requests to the device, and the
+/// input lines on an interrupt endpoint.
+public final class SimulatedCH340: SimulatedSerialBridge {
+  private var statusOwed = false
+
+  public init() {
+    super.init(
+      speed: .full,
+      configurations: [
+        SimulatedConfiguration(interfaces: [
+          SimulatedInterface(
+            number: 0, classCode: 0xff, subclass: 1, interfaceProtocol: 2,
+            endpoints: [
+              SimulatedEndpoint(address: 0x82, attributes: 2, maxPacket: 32, interval: 0),
+              SimulatedEndpoint(address: 0x02, attributes: 2, maxPacket: 32, interval: 0),
+              SimulatedEndpoint(address: 0x81, attributes: 3, maxPacket: 8, interval: 1),
+            ])
+        ])
+      ])
+    vendor = 0x1a86
+    product = 0x7523
+    deviceClass = 0xff
+  }
+
+  override func inputsChanged() { statusOwed = true }
+
+  /// The input lines as the chip's status register has them: a line that
+  /// is up reads as zero.
+  private var status: UInt8 {
+    ~((inputs.dataSetReady ? 0x02 : 0) | (inputs.ring ? 0x04 : 0) | (inputs.carrier ? 0x08 : 0))
+      & 0x0f
+  }
+
+  public override func classRequest(_ setup: SimulatedSetup, _ data: [UInt8]) -> SimulatedResponse? {
+    guard setup.requestType & 0x7f == 0x40 else {
+      noteProtocolError("a request that is not a vendor request to the device")
+      return .stall
+    }
+    let input = setup.requestType & 0x80 != 0
+    let before = line
+    defer { if line != before { lineChanged() } }
+    switch setup.request {
+    case 0x5f where input:  // The chip's version
+      return .data([0x31, 0x00])
+    case 0xa1 where !input:  // Serial mode
+      enabled = true
+      return .ack
+    case 0x95 where input:  // Read registers
+      guard setup.value == 0x0706 else {
+        noteProtocolError("a read of registers this model of the chip does not have")
+        return .stall
+      }
+      return .data([status, 0])
+    case 0x9a where !input:  // Write two registers: the value names them
+      guard enabled else {
+        noteProtocolError("a register written before serial mode")
+        return .stall
+      }
+      switch setup.value {
+      case 0x1312:
+        // Prescaler register: bits 0 and 1 the prescaler, bit 2 the
+        // undivided clock. Divisor register: 256 less the divisor.
+        let prescaler = Int(setup.index & 3)
+        let undivided = Int(setup.index >> 2 & 1)
+        let divisor = 256 - UInt32(setup.index >> 8)
+        guard divisor >= 2, undivided == 0 || divisor >= 9 else {
+          noteProtocolError("a divisor the chip cannot count")
+          return .stall
+        }
+        line.bitsPerSecond = 48_000_000 / ((1 << UInt32(12 - 3 * prescaler - undivided)) * divisor)
+      case 0x2518:
+        let control = setup.index
+        guard control & 0xc0 == 0xc0 else {
+          noteProtocolError("the receiver or the transmitter left off")
+          return .stall
+        }
+        line.dataBits = 5 + UInt8(control & 3)
+        line.stopHalves = control & 0x04 != 0 ? 4 : 2
+        line.parity = control & 0x08 == 0 ? 0 : [1, 2, 3, 4][Int(control >> 4 & 3)]
+      default:
+        noteProtocolError("registers this model of the chip does not have")
+        return .stall
+      }
+      return .ack
+    case 0xa4 where !input:  // Modem control, inverted
+      line.dataTerminalReady = setup.value & 0x20 == 0
+      line.requestToSend = setup.value & 0x40 == 0
+      return .ack
+    default:
+      noteProtocolError("request \(setup.request), which this model of the chip does not have")
+      return .stall
+    }
+  }
+
+  public override func output(endpoint: UInt8, data: [UInt8], stream: UInt16) -> SimulatedResponse {
+    guard endpoint == 0x02 else { return .stall }
+    if stallNext.remove(endpoint) != nil { return .stall }
+    guard enabled, line.bitsPerSecond != 0 else {
+      noteProtocolError("bytes sent before the chip was set up")
+      return .stall
+    }
+    if holdsOutput { return .nak }
+    sent += data
+    return .ack
+  }
+
+  public override func input(endpoint: UInt8, length: Int, stream: UInt16) -> SimulatedResponse {
+    if stallNext.remove(endpoint) != nil { return .stall }
+    switch endpoint {
+    case 0x81:
+      guard statusOwed else { return .nak }
+      statusOwed = false
+      return .data([0x08, 0, status, 0, 0, 0, 0, 0])
+    case 0x82:
+      guard enabled, bytesWaiting > 0 else { return .nak }
+      return .data(take(length))
+    default: return .stall
+    }
+  }
+}

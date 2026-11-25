@@ -1,0 +1,350 @@
+import SerialPort
+import TarwinDeviceKit
+
+// USB to serial bridge chips that are not CDC ACM: a vendor's interface
+// with a bulk pair, and the vendor's own control requests for the line.
+// Written from the chips' published interface descriptions: Silicon Labs
+// AN571 (CP210x), FTDI AN232B-05 and the D2XX request set (FT232B, FT232R,
+// FT232H, FT-X), and WCH's CH340/CH341 register description.
+//
+// The bytes travel exactly as an ACM function's do (`UsbSerialDriver`);
+// what differs is told here: which requests set the line, how the chip
+// says what its input lines do, and, for FTDI, the two status bytes that
+// lead every packet from the device.
+
+/// The chip family a function speaks.
+public enum UsbSerialDialect: Equatable, Sendable {
+  /// CDC ACM (PSTN 1.2): the class's own requests.
+  case acm
+  /// Silicon Labs CP2101 to CP2108. Requests go to the interface, so each
+  /// port of a multi-port chip is a function of its own.
+  case cp210x
+  /// FTDI's single-port chips. `highSpeed` chips divide a 120 MHz clock.
+  case ftdi(highSpeed: Bool)
+  /// WCH CH340 and CH341 in serial mode.
+  case ch34x
+}
+
+/// One control request of a line change.
+struct UsbSerialControl: Equatable {
+  var requestType: UInt8
+  var request: UInt8
+  var value: UInt16 = 0
+  var index: UInt16 = 0
+  var output: [UInt8] = []
+  var inputLength = 0
+}
+
+/// A bridge chip by its identity.
+public struct UsbSerialBridge: Equatable, Sendable {
+  public let vendor: UInt16
+  public let product: UInt16
+  public let family: Family
+
+  public enum Family: Equatable, Sendable { case cp210x, ftdi, ch34x }
+
+  /// Whether the chip's requests are addressed to the device: its driver
+  /// is the device node's, where an interface's session may not send them.
+  public var ownsDevice: Bool { family != .cp210x }
+
+  /// The chips this driver knows, by the identities their makers gave
+  /// them. A product that carries its own identity on such a chip needs
+  /// an entry (or a vendor's driver).
+  public static let known: [UsbSerialBridge] = [
+    UsbSerialBridge(vendor: 0x10c4, product: 0xea60, family: .cp210x),  // CP2102, CP2104
+    UsbSerialBridge(vendor: 0x10c4, product: 0xea70, family: .cp210x),  // CP2105
+    UsbSerialBridge(vendor: 0x10c4, product: 0xea71, family: .cp210x),  // CP2108
+    UsbSerialBridge(vendor: 0x0403, product: 0x6001, family: .ftdi),  // FT232B, FT232R
+    UsbSerialBridge(vendor: 0x0403, product: 0x6014, family: .ftdi),  // FT232H
+    UsbSerialBridge(vendor: 0x0403, product: 0x6015, family: .ftdi),  // FT-X
+    UsbSerialBridge(vendor: 0x1a86, product: 0x7523, family: .ch34x),  // CH340
+    UsbSerialBridge(vendor: 0x1a86, product: 0x7522, family: .ch34x),  // CH340K
+    UsbSerialBridge(vendor: 0x1a86, product: 0x5523, family: .ch34x),  // CH341, serial mode
+  ]
+
+  public static func known(vendor: UInt16, product: UInt16) -> UsbSerialBridge? {
+    known.first { $0.vendor == vendor && $0.product == product }
+  }
+
+  /// The dialect of this chip as `device` describes itself; nil for a
+  /// release of the chip this driver does not speak to.
+  func dialect(of device: UsbDeviceDescriptor) -> UsbSerialDialect? {
+    switch family {
+    case .cp210x: return .cp210x
+    case .ch34x: return .ch34x
+    case .ftdi:
+      // bcdDevice names the chip generation (AN232B-05 and the data
+      // sheets): 4.00 FT232B, 6.00 FT232R, 9.00 FT232H, 10.00 FT-X. The
+      // older FT8U232AM divides differently, and the multi-port chips
+      // (5.00, 7.00, 8.00) are several ports behind one device.
+      switch device.deviceVersion {
+      case 0x0400, 0x0600, 0x1000: return .ftdi(highSpeed: false)
+      case 0x0900: return .ftdi(highSpeed: true)
+      default: return nil
+      }
+    }
+  }
+}
+
+extension UsbSerialFunction {
+  /// The line a bridge is given at bring-up: a chip has no coding to tell.
+  static let initialCoding = SerialLineCoding(
+    bitsPerSecond: 9600, dataBits: 8, parity: .none, stopBits: .one)
+
+  /// The function of a bridge chip: the vendor's interface `interface`
+  /// with a bulk pair. Nil when the interface is not one, or the chip is
+  /// a release this driver does not speak to.
+  public init?(
+    bridge: UsbSerialBridge, device: UsbDeviceDescriptor,
+    configuration: UsbConfigurationDescription, interface: UInt8
+  ) {
+    guard let dialect = bridge.dialect(of: device),
+      let setting = configuration.interfaces.first(where: {
+        $0.number == interface && $0.alternateSetting == 0
+      }), setting.interfaceClass == 0xff,
+      let input = setting.endpoints.first(where: { $0.isInput && $0.transferType == .bulk }),
+      let output = setting.endpoints.first(where: { !$0.isInput && $0.transferType == .bulk }),
+      input.maxPacketBytes > 0, output.maxPacketBytes > 0
+    else { return nil }
+    // An FTDI packet is two status bytes and then data.
+    if case .ftdi = dialect, input.maxPacketBytes <= 2 { return nil }
+    self.init(
+      dialect: dialect, controlInterface: interface, dataInterface: interface, dataSetting: 0,
+      // Only the CH34x says what its input lines do on an interrupt
+      // endpoint.
+      notification: dialect == .ch34x
+        ? setting.endpoints.first {
+          $0.isInput && $0.transferType == .interrupt && $0.maxPacketBytes >= 4
+        } : nil, bulkIn: input, bulkOut: output, capabilities: 0)
+  }
+
+  // MARK: Requests
+
+  /// The requests that bring a bridge up with `coding` and both lines
+  /// down. Nil for ACM, which is asked what it has instead.
+  func bringUp(_ coding: SerialLineCoding) -> [UsbSerialControl]? {
+    guard let line = codingRequests(coding) else { return nil }
+    switch dialect {
+    case .acm: return nil
+    case .cp210x:
+      // IFC_ENABLE.
+      return [UsbSerialControl(requestType: 0x41, request: 0x00, value: 1, index: port)] + line
+        + lineRequests([])
+    case .ftdi:
+      // Reset, then no flow control.
+      return [UsbSerialControl(requestType: 0x40, request: 0, value: 0, index: 0)] + line + [
+        UsbSerialControl(requestType: 0x40, request: 2, value: 0, index: 0)
+      ] + lineRequests([])
+    case .ch34x:
+      // The chip's version, which starts it listening, then serial mode.
+      return [
+        UsbSerialControl(requestType: 0xc0, request: 0x5f, inputLength: 2),
+        UsbSerialControl(requestType: 0x40, request: 0xa1),
+      ] + line + lineRequests([])
+    }
+  }
+
+  private var port: UInt16 { UInt16(controlInterface) }
+
+  /// The requests that set `coding`; nil when the chip has no such line.
+  func codingRequests(_ coding: SerialLineCoding) -> [UsbSerialControl]? {
+    guard coding.isValid else { return nil }
+    let rate = coding.bitsPerSecond
+    switch dialect {
+    case .acm:
+      return [
+        UsbSerialControl(
+          requestType: 0x21, request: 0x20, index: port,
+          output: [
+            UInt8(rate & 0xff), UInt8(rate >> 8 & 0xff), UInt8(rate >> 16 & 0xff),
+            UInt8(rate >> 24), coding.stopBits.rawValue, coding.parity.rawValue, coding.dataBits,
+          ])
+      ]
+    case .cp210x:
+      // SET_BAUDRATE takes the rate itself; SET_LINE_CTL has the stop
+      // bits in bits 0 to 3, the parity in 4 to 7 and the word length
+      // above (AN571, 5.4 and 5.31). The codes are the family's own.
+      return [
+        UsbSerialControl(
+          requestType: 0x41, request: 0x1e, index: port,
+          output: [
+            UInt8(rate & 0xff), UInt8(rate >> 8 & 0xff), UInt8(rate >> 16 & 0xff),
+            UInt8(rate >> 24),
+          ]),
+        UsbSerialControl(
+          requestType: 0x41, request: 0x03,
+          value: UInt16(coding.stopBits.rawValue) | UInt16(coding.parity.rawValue) << 4
+            | UInt16(coding.dataBits) << 8, index: port),
+      ]
+    case .ftdi(let highSpeed):
+      // The chip frames seven or eight bits.
+      guard coding.dataBits >= 7,
+        let divisor = Self.ftdiDivisor(bitsPerSecond: rate, highSpeed: highSpeed)
+      else { return nil }
+      // The single-port chips take the divisor's bit 16 in the index; the
+      // FT232H takes bits 16 and up in the index's high byte.
+      let index = highSpeed ? UInt16(divisor >> 16) << 8 : UInt16(divisor >> 16)
+      return [
+        UsbSerialControl(
+          requestType: 0x40, request: 3, value: UInt16(divisor & 0xffff), index: index),
+        UsbSerialControl(
+          requestType: 0x40, request: 4,
+          value: UInt16(coding.dataBits) | UInt16(coding.parity.rawValue) << 8
+            | UInt16(coding.stopBits.rawValue) << 11, index: 0),
+      ]
+    case .ch34x:
+      guard coding.stopBits != .onePointFive,
+        let divisor = Self.ch34xDivisor(bitsPerSecond: rate)
+      else { return nil }
+      // The line control register: receive and transmit on, then framing.
+      var control: UInt16 = 0xc0 | UInt16(coding.dataBits - 5)
+      if coding.stopBits == .two { control |= 0x04 }
+      switch coding.parity {
+      case .none: break
+      case .odd: control |= 0x08
+      case .even: control |= 0x18
+      case .mark: control |= 0x28
+      case .space: control |= 0x38
+      }
+      return [
+        // Registers 0x12 and 0x13, prescaler and divisor; bit 7 makes the
+        // chip take them at once.
+        UsbSerialControl(requestType: 0x40, request: 0x9a, value: 0x1312, index: divisor | 0x80),
+        UsbSerialControl(requestType: 0x40, request: 0x9a, value: 0x2518, index: control),
+      ]
+    }
+  }
+
+  /// The requests that put DTR and RTS at `lines`.
+  func lineRequests(_ lines: SerialControlLines) -> [UsbSerialControl] {
+    let bits = UInt16(lines.rawValue & 0b11)
+    switch dialect {
+    case .acm: return [UsbSerialControl(requestType: 0x21, request: 0x22, value: bits, index: port)]
+    case .cp210x:
+      // SET_MHS: the levels, and above them which of the two to change.
+      return [UsbSerialControl(requestType: 0x41, request: 0x07, value: 0x0300 | bits, index: port)]
+    case .ftdi:
+      return [UsbSerialControl(requestType: 0x40, request: 1, value: 0x0300 | bits, index: 0)]
+    case .ch34x:
+      // DTR is bit 5 and RTS bit 6, and the chip takes them inverted.
+      let levels: UInt16 = (lines.contains(.dataTerminalReady) ? 0x20 : 0)
+        | (lines.contains(.requestToSend) ? 0x40 : 0)
+      return [UsbSerialControl(requestType: 0x40, request: 0xa4, value: ~levels)]
+    }
+  }
+
+  // MARK: Rates
+
+  /// How far a chip's rate may be from the one asked for, in thousandths:
+  /// an asynchronous line tolerates about three percent between its ends.
+  static let rateTolerance: UInt64 = 30
+
+  static func close(_ actual: UInt64, to wanted: UInt32) -> Bool {
+    let wanted = UInt64(wanted)
+    let apart = actual > wanted ? actual - wanted : wanted - actual
+    return apart * 1000 <= wanted * rateTolerance
+  }
+
+  /// The divisor an FTDI chip is given for a rate, as its baud rate
+  /// request takes it (AN232B-05): bits 0 to 13 the whole divisor, bits 14
+  /// to 16 a code for the eighths, bit 17 the FT232H's 120 MHz clock. Nil
+  /// when no divisor comes close enough.
+  static func ftdiDivisor(bitsPerSecond rate: UInt32, highSpeed: Bool) -> UInt32? {
+    guard rate > 0 else { return nil }
+    // The codes of 0/8 to 7/8.
+    let eighths: [UInt32] = [0, 3, 2, 4, 1, 5, 6, 7]
+    // The clock a divisor of one gives, times eight: 3 MHz, or 12 MHz
+    // from the high speed chips' 120 MHz clock, which they use for every
+    // rate it reaches.
+    let fast = highSpeed && rate >= 1200
+    let clock: UInt64 = fast ? 96_000_000 : 24_000_000
+    var scaled = (clock + UInt64(rate) / 2) / UInt64(rate)
+    // Below one, only 1 and 1.5 are divisors (the fastest rates).
+    if scaled < 8 { scaled = 8 }
+    if scaled > 8, scaled < 16 { scaled = scaled < 10 ? 8 : scaled < 14 ? 12 : 16 }
+    guard scaled >> 3 <= 0x3fff, close(clock / scaled, to: rate) else { return nil }
+    var divisor = UInt32(scaled >> 3) | eighths[Int(scaled & 7)] << 14
+    // The chip's two special values: 0 is a divisor of 1, 1 is 1.5.
+    if scaled == 8 { divisor = 0 } else if scaled == 12 { divisor = 1 }
+    return fast ? divisor | 1 << 17 : divisor
+  }
+
+  /// The CH34x's rate registers for a rate, as one word: the divisor
+  /// register (256 less the divisor) above the prescaler register (bits 0
+  /// and 1 the prescaler, bit 2 the undivided clock). The rate is 48 MHz
+  /// over 2^(12 - 3 * prescaler - bit 2) over the divisor. Nil when no
+  /// setting comes close enough.
+  static func ch34xDivisor(bitsPerSecond rate: UInt32) -> UInt16? {
+    guard rate > 0 else { return nil }
+    var best: (apart: UInt64, word: UInt16)?
+    for prescaler in 0...3 {
+      for undivided in 0...1 {
+        let step = UInt64(1) << UInt64(12 - 3 * prescaler - undivided)
+        let ideal = (48_000_000 + step * UInt64(rate) / 2) / (step * UInt64(rate))
+        // With the undivided clock the chip takes divisors from 9 only.
+        let range: ClosedRange<UInt64> = undivided == 1 ? 9...255 : 2...256
+        let divisor = min(max(ideal, range.lowerBound), range.upperBound)
+        let actual = 48_000_000 / (step * divisor)
+        let apart = actual > UInt64(rate) ? actual - UInt64(rate) : UInt64(rate) - actual
+        // Of equally near settings the divided clock is kept: the
+        // receiver samples more often.
+        if best == nil || apart < best!.apart {
+          best = (apart, UInt16(256 - divisor) << 8 | UInt16(undivided << 2 | prescaler))
+        }
+      }
+    }
+    guard let best, best.apart * 1000 <= UInt64(rate) * rateTolerance else { return nil }
+    return best.word
+  }
+
+  // MARK: What the chip tells
+
+  /// What a chip said of its input lines.
+  struct LineReport: Equatable {
+    var levels: SerialSignals = []
+    var ring = false
+    var occurred: SerialSignals = []
+  }
+
+  /// Takes the status bytes off an FTDI transfer: every packet of the
+  /// endpoint starts with the modem status and the line status
+  /// (AN232B-04). Returns the data, and what the last packet said of the
+  /// lines with every error any packet reported.
+  func ftdiReceived(_ transfer: [UInt8]) -> (bytes: [UInt8], report: LineReport?) {
+    let packet = Int(bulkIn.maxPacketBytes)
+    var bytes: [UInt8] = []
+    bytes.reserveCapacity(transfer.count)
+    var report: LineReport?
+    var at = 0
+    while at + 2 <= transfer.count {
+      let end = min(transfer.count, at + packet)
+      var told = report ?? LineReport()
+      // Modem status: bit 5 DSR, bit 6 RI, bit 7 the carrier.
+      told.levels = []
+      if transfer[at] & 0x20 != 0 { told.levels.insert(.dataSetReady) }
+      if transfer[at] & 0x80 != 0 { told.levels.insert(.carrierDetect) }
+      told.ring = transfer[at] & 0x40 != 0
+      // Line status: overrun, parity, framing, break.
+      if transfer[at + 1] & 0x02 != 0 { told.occurred.insert(.overrun) }
+      if transfer[at + 1] & 0x04 != 0 { told.occurred.insert(.parityError) }
+      if transfer[at + 1] & 0x08 != 0 { told.occurred.insert(.framingError) }
+      if transfer[at + 1] & 0x10 != 0 { told.occurred.insert(.breakReceived) }
+      report = told
+      bytes += transfer[at + 2..<end]
+      at = end
+    }
+    return (bytes, report)
+  }
+
+  /// What a packet of the CH34x's interrupt endpoint says: its third byte
+  /// has DSR in bit 1, RI in bit 2 and the carrier in bit 3, all inverted.
+  func ch34xStatus(_ packet: [UInt8]) -> LineReport? {
+    guard packet.count >= 4 else { return nil }
+    let lines = ~packet[2]
+    var report = LineReport()
+    if lines & 0x02 != 0 { report.levels.insert(.dataSetReady) }
+    if lines & 0x08 != 0 { report.levels.insert(.carrierDetect) }
+    report.ring = lines & 0x04 != 0
+    return report
+  }
+}
