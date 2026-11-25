@@ -192,6 +192,21 @@ for the memory manager's and loader's half of process creation. That a killed
 job which was already empty signals TERMINATED is marked as a known issue:
 `JobControlCalls` kills through `JobTree.kill(_:)`, which spends the job's
 one publication with no observer (`../docs/spec-audit.md` section 31).
+`TaskServicesKernelTests` runs `Thread.spawn` in its kernel-stack form,
+`Crash.setReporter` and `System.info` on the same kernel task context
+(`ThreadSpawnCalls`, `CrashReporterCalls` and `SystemInfoCalls`; LT-044). A
+spawned thread gets the stack, guard and name the caller asked for, starts
+once and is handed back with a handle the caller can wait on, or with none
+when detached; a refused spawn (no address room, no memory, a job at its
+thread limit, a process that is ending) leaves no thread, handle or
+reservation behind. A fatal fault raised in the kernel is written to the
+channel the process registered before the crash is recorded, a later
+registration replaces the earlier one, and a channel without `write`, a
+handle that is no channel and a process without the entitlement are
+refused. Every topic of `System.info` is read back from the page the kernel
+published at boot, the session topic is the calling process's own, and a
+short buffer is answered with the size it needs. The test stands in for the
+memory manager's reservation and for the writer of the crash report.
 
 `SubmissionRingTests` writes operations with `SubmissionRing` and has the
 kernel's reader (`TarwinIPC.PortSubmissions`) and interpreter
@@ -307,5 +322,5 @@ and with 64, a probe ring record read from a ring of 64 slots and of
 65,536, and a trace event of a disabled category and one written to a ring
 of 64 slots and of 65,536).
 
-Choices made where the specification is silent are LT-001 to LT-043 in
+Choices made where the specification is silent are LT-001 to LT-044 in
 `../docs/decisions.md`.
