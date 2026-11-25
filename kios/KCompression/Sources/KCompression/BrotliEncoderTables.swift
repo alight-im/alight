@@ -1,5 +1,5 @@
-/// Constant tables of the brotli 1.0.9 encoder (`entropy_encode_static.h`, `fast_log.c`,
-/// `common/context.c`), transcribed verbatim.
+/// Constant tables of the brotli 1.0.9 encoder: static entropy codes, base-2 logarithms and
+/// context lookups.
 enum BrotliEncoderTables {
     /// Code-length code depths of the static code-length code.
     static let codeLengthDepth: [UInt8] = [

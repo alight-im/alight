@@ -7,7 +7,7 @@
 /// `LZMA_RUN` before. `LZMA_OK` and `LZMA_BUF_ERROR` report OK,
 /// `LZMA_STREAM_END` reports END and anything else ERROR.
 ///
-/// This type is a resumable port of that encoder chain, so it consumes and
+/// This type is that encoder chain in resumable form, so it consumes and
 /// produces exactly what the platform does on every call:
 ///
 /// - `lzma_code`: after the first finishing call, a call whose input size

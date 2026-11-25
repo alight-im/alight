@@ -1,5 +1,5 @@
 /// Encodes Microsoft Plain LZ77 ([MS-XCA] section 2.3) byte-for-byte like libcompression's
-/// algorithm value `0xC10` (`_smb_lz77_encode_buffer`).
+/// algorithm value `0xC10`.
 ///
 /// ## Format
 ///
@@ -34,7 +34,7 @@
 /// - A capacity below 18 returns 0, even for an empty source (which otherwise encodes as the
 ///   4-byte flag word `FF FF FF FF`).
 /// - After every item the output plus 14 bytes must fit, else the call returns 0.
-/// - Like Apple (`_smb_encode_buffer` passes 32-bit sizes), the source count and the capacity
+/// - As on the platform, which works with 32-bit sizes, the source count and the capacity
 ///   are taken modulo 2^32.
 enum PlainLZ77BufferEncoder {
     /// Encodes `count` bytes from `source` into `destination`, writing at most `capacity` bytes,

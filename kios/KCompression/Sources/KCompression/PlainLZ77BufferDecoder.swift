@@ -1,5 +1,5 @@
 /// Decodes Microsoft "Plain LZ77" ([MS-XCA] sections 2.3–2.4) exactly like libcompression's
-/// algorithm value `0xC10` (`_smb_lz77_decode_buffer`).
+/// algorithm value `0xC10`.
 ///
 /// ## Format
 ///

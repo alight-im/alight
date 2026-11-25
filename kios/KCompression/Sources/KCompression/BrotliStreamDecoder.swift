@@ -1,10 +1,10 @@
-/// The brotli 1.0.9 stream decoder Apple's libcompression embeds (`dec/decode.c`,
-/// `BrotliDecoderDecompressStream` with `BROTLI_DECODER_PARAM_LARGE_WINDOW`), ported state for
-/// state so that every call consumes, produces and reports exactly what the platform does: input
+/// A stream decoder that follows brotli 1.0.9, the version the platform uses
+/// (`BrotliDecoderDecompressStream` with `BROTLI_DECODER_PARAM_LARGE_WINDOW`), state for
+/// state, so that every call consumes, produces and reports exactly what the platform does: input
 /// that cannot complete a read is parked in an internal buffer, unused whole bytes are returned to
 /// the caller, and decoded bytes leave the ring buffer only at the points brotli flushes it.
 ///
-/// Only the decoder's "safe" paths are ported; brotli's fast paths reach the same states.
+/// Only the decoder's "safe" paths exist here; brotli's fast paths reach the same states.
 ///
 /// The state is a value mutated in place by its owner, `BrotliStreamDecoder`, which reaches it
 /// once per call; it is never copied, and the owner frees its buffers with `deallocate()`.
@@ -48,7 +48,7 @@ struct BrotliDecoderState {
     private static let codeLengthPrefixLength = [2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4]
     private static let codeLengthPrefixValue = [0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5]
 
-    // MARK: Bit reader (`bit_reader.h`)
+    // MARK: Bit reader
 
     private var value: UInt64 = 0
     private var bitPosition = 64
@@ -137,7 +137,7 @@ struct BrotliDecoderState {
         return takeBits(n)
     }
 
-    /// `SafeReadBits`/`SafeReadBits32` of decode.c: zero bits always succeed.
+    /// `SafeReadBits`/`SafeReadBits32`: zero bits always succeed.
     private mutating func safeReadBitsAllowingZero(_ n: Int) -> UInt32? {
         n == 0 ? 0 : safeReadBits(n)
     }
@@ -184,7 +184,7 @@ struct BrotliDecoderState {
         readerNext += num
     }
 
-    // MARK: Huffman tables (`huffman.c`)
+    // MARK: Huffman tables
 
     /// A table entry: code length (or second-level table bits) and symbol (or table offset).
     private struct HuffmanCode {
@@ -425,7 +425,7 @@ struct BrotliDecoderState {
         return Int(entry.pointee.value)
     }
 
-    // MARK: Decoder state (`state.h`)
+    // MARK: Decoder state
 
     private var state = State.uninited
     private var failed = false

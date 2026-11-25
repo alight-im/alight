@@ -46,7 +46,7 @@ struct BrotliMetaBlockSplit {
     var distanceHistograms: [BrotliHistogram] = []
 }
 
-/// Entropy estimates of the brotli encoder (`bit_cost.h`, `fast_log.h`).
+/// Entropy estimates of the brotli encoder.
 enum BrotliEntropy {
     @inline(__always)
     static func fastLog2(_ v: Int) -> Double {
@@ -81,7 +81,7 @@ enum BrotliEntropy {
     }
 }
 
-/// Greedy block splitting of qualities 4-9 (brotli 1.0.9 `metablock.c`, `metablock_inc.h`):
+/// Greedy block splitting of qualities 4-9, as brotli 1.0.9 does it:
 /// blocks grow symbol by symbol and are split, merged with the previous block, or merged with the
 /// block before it by comparing entropies.
 struct BrotliGreedyBlockSplitter {

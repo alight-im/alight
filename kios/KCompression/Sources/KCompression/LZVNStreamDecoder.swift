@@ -1,7 +1,7 @@
 import Foundation
 
-/// The platform's incremental LZVN decoder (`lzvnStreamDecode`), reproduced from libcompression
-/// so each call consumes, produces and reports what the platform does.
+/// An incremental LZVN decoder in which each call consumes, produces and reports what the
+/// platform's stream API does for 0x900 and 0x901.
 ///
 /// Input is copied into a 256 KiB input buffer (slid down once 128 KiB of it are consumed) and
 /// decoded by `LZVNOpcodeDecoder` into the 256 KiB output buffer right after it (slid down, keeping

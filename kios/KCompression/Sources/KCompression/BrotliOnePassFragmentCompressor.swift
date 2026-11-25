@@ -1,5 +1,5 @@
 /// Quality 0: one-pass fragment compression with an adaptive command code carried from block to
-/// block (brotli 1.0.9 `compress_fragment.c`).
+/// block, as brotli 1.0.9 does it.
 struct BrotliOnePassFragmentCompressor {
     typealias Storage = BrotliEncoderBitStorage
     typealias Codes = BrotliPrefixCodeStorage

@@ -1,5 +1,5 @@
-/// The platform's incremental raw-DEFLATE decoder (`zlib_stream_process`, decode side), reproduced
-/// from libcompression so each call consumes, produces and reports what the platform does. It is
+/// An incremental raw-DEFLATE decoder in which each call consumes, produces and reports what
+/// the platform's stream API does. It is
 /// not zlib's `inflate`: input is staged in a 64 KiB buffer, output goes into a 128 KiB window
 /// (keeping 64 KiB of history) no faster than the caller's buffer takes it, and each round runs a
 /// fast decoder that stops 64 bits short of the staged input, then a careful decoder over all of

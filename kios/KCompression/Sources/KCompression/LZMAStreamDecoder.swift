@@ -71,7 +71,7 @@ final class LZMAStreamDecoder {
     }
 }
 
-/// liblzma 5.4.3's .lzma decoder (`alone_decoder.c`) in picky mode. The dictionary size must
+/// A .lzma decoder that behaves as liblzma 5.4.3's in picky mode. The dictionary size must
 /// be 2^n or 2^n + 2^(n-1) (or all ones), and a known uncompressed size must be below 256 GiB.
 final class LZMAAloneDecoder: LZMAChainDecoder {
     private enum Sequence {
@@ -140,7 +140,7 @@ final class LZMAAloneDecoder: LZMAChainDecoder {
     }
 }
 
-/// liblzma 5.4.3's lzip decoder (`lzip_decoder.c`) for a single member: version 0 or 1, LZMA1
+/// An lzip decoder that behaves as liblzma 5.4.3's for a single member: version 0 or 1, LZMA1
 /// with lc=3, lp=0, pb=2 and an end-of-payload marker, then a CRC-32, size and member-size footer.
 final class LZipMemberDecoder: LZMAChainDecoder {
     private enum Sequence {

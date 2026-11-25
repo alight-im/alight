@@ -1,4 +1,4 @@
-/// The encoder's input window (brotli 1.0.9 `ringbuffer.h`): `size` bytes addressed by `mask`,
+/// The encoder's input window, laid out as in brotli 1.0.9: `size` bytes addressed by `mask`,
 /// followed by a copy of the first `tailSize` bytes so matches can run past the wrap point, with
 /// two bytes before and seven zero bytes after for unaligned hashing loads.
 final class BrotliEncoderRingBuffer {

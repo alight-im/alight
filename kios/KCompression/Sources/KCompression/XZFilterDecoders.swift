@@ -42,8 +42,8 @@ enum XZBranchArchitecture {
     }
 }
 
-/// liblzma's branch-call-jump filter decoder (`simple_coder.c` with the per-architecture
-/// converters), which converts absolute branch targets back to relative ones.
+/// The branch-call-jump filter decoder with its per-architecture converters, behaving as
+/// liblzma's, which converts absolute branch targets back to relative ones.
 ///
 /// It buffers the bytes at the end of each chunk that might begin an instruction, exactly as
 /// liblzma does, so output appears at the same points.
@@ -370,7 +370,7 @@ final class XZBranchConverterDecoder: LZMAChainDecoder {
     }
 }
 
-/// liblzma's delta filter decoder (`delta_decoder.c`): adds each byte to the one `distance`
+/// The delta filter decoder, behaving as liblzma's: adds each byte to the one `distance`
 /// bytes before it, in place on the next decoder's output.
 final class XZDeltaDecoder: LZMAChainDecoder {
     private let next: LZMAChainDecoder

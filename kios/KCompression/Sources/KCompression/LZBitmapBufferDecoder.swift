@@ -1,4 +1,4 @@
-/// A byte-exact port of libcompression's LZBITMAP buffer decoder
+/// The platform's LZBITMAP buffer decoder
 /// (`compression_decode_buffer` with `COMPRESSION_LZBITMAP`, algorithm values
 /// 0x700, 0x701 and 0x702, which all decode the same way), including its
 /// behaviour on truncated and corrupted input.
@@ -193,7 +193,7 @@ enum LZBitmapBufferDecoder {
             return true
         }
 
-        /// `_lzbitmap_decode_rle_unsafe`: a nibble of 15 repeats the nibble
+        /// Run-length coded modes: a nibble of 15 repeats the nibble
         /// before it 3 times plus the following count nibbles, which continue
         /// while a count is 15. Its 16-byte stores are reproduced exactly
         /// because later blocks can read what they leave behind. A first

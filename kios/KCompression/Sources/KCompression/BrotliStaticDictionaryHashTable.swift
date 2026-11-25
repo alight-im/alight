@@ -1,5 +1,5 @@
 /// The encoder's hash table over the 4-byte prefixes of static-dictionary words
-/// (brotli 1.0.9 `dictionary_hash.c`): two slots per 14-bit `Hash14` bucket.
+/// of brotli 1.0.9: two slots per 14-bit `Hash14` bucket.
 enum BrotliStaticDictionaryHashTable {
     /// Word index within its length class for each slot.
     static let words: [UInt16] = [

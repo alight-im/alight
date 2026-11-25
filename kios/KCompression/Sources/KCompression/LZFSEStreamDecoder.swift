@@ -1,10 +1,9 @@
 import Foundation
 
-/// The platform's incremental LZFSE decoder (`lzfseStreamDecode` driving `lzfseDecode`),
-/// reproduced from libcompression so each call consumes, produces and reports what the platform
-/// does. `lzfseDecode` is the open-source `lzfse_decode` state machine (`lzfse_decode_base.c`,
-/// `lzfse_fse.h`) with the platform's LZVN decoder for `bvxn` blocks, whose undefined opcodes and
-/// bad distances fail the stream, and a literal limit per variant (15000 for 0x891).
+/// An incremental LZFSE decoder (`lzfseStreamDecode` driving `lzfseDecode`) in which each call
+/// consumes, produces and reports what the platform's stream API does. `lzfseDecode` is the
+/// LZFSE block state machine with the platform's LZVN decoding for `bvxn` blocks, whose undefined
+/// opcodes and bad distances fail the stream, and a literal limit per variant (15000 for 0x891).
 ///
 /// `decodeBuffer` runs the same `lzfseDecode` once over a whole buffer, as `lzfse_decode_buffer`
 /// does for `compression_decode_buffer`.

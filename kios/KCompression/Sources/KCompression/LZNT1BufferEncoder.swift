@@ -1,5 +1,5 @@
 /// Encodes Microsoft LZNT1 ([MS-XCA] section 2.5) byte-for-byte like libcompression's
-/// algorithm value `0xC00` (`_smb_lznt1_encode_buffer`).
+/// algorithm value `0xC00`.
 ///
 /// ## Algorithm
 ///
@@ -36,7 +36,7 @@
 ///   chunk is stored verbatim (header `0x3000 | (length - 1)`), which needs `length + 2` bytes
 ///   of room or the call returns 0.
 /// - The terminator is written only when it fits, so the result may end without it.
-/// - Like Apple (`_smb_encode_buffer` passes 32-bit sizes), the source count and the capacity
+/// - As on the platform, which works with 32-bit sizes, the source count and the capacity
 ///   are taken modulo 2^32.
 enum LZNT1BufferEncoder {
     /// Encodes `count` bytes from `source` into `destination`, writing at most `capacity` bytes,
@@ -46,7 +46,7 @@ enum LZNT1BufferEncoder {
         into destination: UnsafeMutablePointer<UInt8>, capacity: Int
     ) -> Int {
         guard count >= 0, capacity >= 0 else { return 0 }
-        // `_smb_encode_buffer` passes both sizes as 32-bit values.
+        // The platform takes both sizes as 32-bit values.
         let sourceCount = Int(UInt32(truncatingIfNeeded: count))
         let capacity = Int(UInt32(truncatingIfNeeded: capacity))
         return withUnsafeTemporaryAllocation(of: UInt32.self, capacity: 8192) { table in

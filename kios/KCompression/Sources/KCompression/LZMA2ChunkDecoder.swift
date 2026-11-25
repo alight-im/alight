@@ -1,4 +1,4 @@
-/// liblzma 5.4.3's LZMA2 decoder (`lzma2_decoder.c`): parses chunk headers and hands LZMA
+/// The LZMA2 decoder, behaving as liblzma 5.4.3's: parses chunk headers and hands LZMA
 /// chunks to `LZMA1Decoder` and stored chunks straight to the dictionary.
 final class LZMA2ChunkDecoder: LZMADictionaryCoder {
     private enum Sequence {

@@ -1,4 +1,4 @@
-/// A port of zlib's deflate for one-shot raw streams (window bits 15,
+/// zlib's deflate algorithm for one-shot raw streams (window bits 15,
 /// memory level 8, default strategy), byte-identical to the platform's
 /// ZLIB levels 0-9 (algorithm values 0x200-0x209).
 ///

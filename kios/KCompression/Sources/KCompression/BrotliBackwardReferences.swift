@@ -1,5 +1,5 @@
 /// Greedy backward-reference search with one-step lazy matching, used by qualities 2-9
-/// (brotli 1.0.9 `backward_references_inc.h`).
+/// of brotli 1.0.9.
 enum BrotliBackwardReferences {
     /// The distance code of `distance`, preferring the last-distance short codes (`ComputeDistanceCode`).
     static func distanceCode(_ distance: Int, maxDistance: Int, cache: [Int]) -> Int {

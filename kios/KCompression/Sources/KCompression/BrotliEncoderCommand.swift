@@ -1,4 +1,4 @@
-/// An insert-and-copy command of the brotli encoder (brotli 1.0.9 `command.h`).
+/// An insert-and-copy command of the brotli 1.0.9 encoder.
 struct BrotliCommand {
     var insertLength: UInt32
     /// The copy length in the low 25 bits; the high 7 bits hold the signed difference between

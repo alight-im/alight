@@ -1,4 +1,4 @@
-/// liblzma 5.4.3's LZMA1 decoder (`lzma_decoder.c`), reproducing exactly how much input it takes
+/// An LZMA1 decoder that behaves as liblzma 5.4.3's, reproducing exactly how much input it takes
 /// and how much output it makes on every call.
 ///
 /// liblzma decodes bit by bit and normalizes the range coder lazily, before each bit, so it takes
@@ -359,7 +359,7 @@ final class LZMA1Decoder: LZMADictionaryCoder {
 /// Thrown when a symbol needs an input byte that has not arrived yet.
 struct LZMAInputExhausted: Error {}
 
-/// The range decoder (`range_decoder.h`) reading one symbol's bits, with an optional undo log
+/// The range decoder reading one symbol's bits, with an optional undo log
 /// of the probabilities it adapts.
 struct LZMARangeCursor {
     var range: UInt32

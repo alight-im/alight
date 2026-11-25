@@ -1,5 +1,5 @@
 /// Quality 1: two-pass fragment compression, collecting commands and literals for each 128 KiB
-/// block before choosing its codes (brotli 1.0.9 `compress_fragment_two_pass.c`).
+/// block before choosing its codes, as brotli 1.0.9 does it.
 enum BrotliTwoPassFragmentCompressor {
     typealias Storage = BrotliEncoderBitStorage
     typealias Codes = BrotliPrefixCodeStorage

@@ -1,5 +1,5 @@
 /// Decodes Microsoft LZNT1 ([MS-XCA] section 2.5) exactly like libcompression's
-/// `COMPRESSION_LZNT1`-style algorithm value `0xC00` (`_smb_lznt1_decode_buffer`).
+/// `COMPRESSION_LZNT1`-style algorithm value `0xC00`.
 ///
 /// ## Format
 ///

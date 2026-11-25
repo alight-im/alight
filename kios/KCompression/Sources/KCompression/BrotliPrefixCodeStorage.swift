@@ -1,4 +1,4 @@
-/// Writing prefix codes into the bit stream (brotli 1.0.9 `brotli_bit_stream.c`): simple and
+/// Writing prefix codes into the bit stream as brotli 1.0.9 does: simple and
 /// complex code descriptions, the fast length-limited builder used by the fast qualities, and
 /// context maps.
 enum BrotliPrefixCodeStorage {
