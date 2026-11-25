@@ -37,22 +37,64 @@ struct LZBitmapEncoder {
     /// Writes stop this far before the end of the output buffer.
     static let capacityReserve = 0x1f
 
+    /// The memory one encode call works in. Everything is reached through pointers so the row
+    /// loop reads and writes it without array checks; `encode` owns it and releases it.
+    private struct Workspace {
+        /// The latest 16-bit position seen for each hash. Level 2 also keeps the
+        /// one before it, in the entry after the hash's own.
+        let table: UnsafeMutablePointer<UInt16>
+        /// The hashes of the 128 positions of the batch of rows being coded.
+        let hashes: UnsafeMutablePointer<Int32>
+        /// The packed cost, rank and distance of each of a row's candidates at level 2.
+        let candidates: UnsafeMutablePointer<Int>
+        /// One block's row codes, how often each code occurs, its literal bytes and its distance bytes.
+        let codes: UnsafeMutablePointer<UInt16>
+        let histogram: UnsafeMutablePointer<Int32>
+        let literals: UnsafeMutablePointer<UInt8>
+        let distances: UnsafeMutablePointer<UInt8>
+
+        static let codeValues = 768
+
+        init(parameters: Parameters) {
+            let tableCount = (1 << parameters.hashBits) + 8
+            let rows = parameters.blockSize / 8 + 16
+            table = .allocate(capacity: tableCount)
+            table.initialize(repeating: 8, count: tableCount)
+            hashes = .allocate(capacity: 128)
+            hashes.initialize(repeating: 0, count: 128)
+            candidates = .allocate(capacity: 16)
+            candidates.initialize(repeating: 0, count: 16)
+            codes = .allocate(capacity: rows)
+            codes.initialize(repeating: 0, count: rows)
+            histogram = .allocate(capacity: Self.codeValues)
+            histogram.initialize(repeating: 0, count: Self.codeValues)
+            literals = .allocate(capacity: rows * 8)
+            literals.initialize(repeating: 0, count: rows * 8)
+            distances = .allocate(capacity: rows * 2)
+            distances.initialize(repeating: 0, count: rows * 2)
+        }
+
+        func deallocate() {
+            table.deallocate()
+            hashes.deallocate()
+            candidates.deallocate()
+            codes.deallocate()
+            histogram.deallocate()
+            literals.deallocate()
+            distances.deallocate()
+        }
+    }
+
     private let parameters: Parameters
     private let input: UnsafeBufferPointer<UInt8>
     private let base: UnsafeRawPointer
-    /// The latest 16-bit position seen for each hash. Level 2 also keeps the
-    /// one before it, in the entry after the hash's own.
-    private var table: [UInt16]
-    /// Working storage for one row's candidate distances, their masks and their costs.
-    private var candidates = [Int](repeating: 0, count: 16)
-    private var masks = [Int](repeating: 0, count: 16)
-    private var keys = [Int](repeating: 0, count: 16)
+    private let workspace: Workspace
 
-    private init(parameters: Parameters, input: UnsafeBufferPointer<UInt8>, base: UnsafeRawPointer) {
+    private init(parameters: Parameters, input: UnsafeBufferPointer<UInt8>, base: UnsafeRawPointer, workspace: Workspace) {
         self.parameters = parameters
         self.input = input
         self.base = base
-        table = [UInt16](repeating: 8, count: (1 << parameters.hashBits) + 8)
+        self.workspace = workspace
     }
 
     /// Encodes `input` into `output` and returns the bytes written, or 0 when
@@ -65,9 +107,11 @@ struct LZBitmapEncoder {
         let end = output.count - capacityReserve
         var stream: [UInt8] = [0x5a, 0x42, 0x4d, parameters.flags]
         var encoder: LZBitmapEncoder?
-        if let base = input.baseAddress {
-            encoder = LZBitmapEncoder(parameters: parameters, input: input, base: UnsafeRawPointer(base))
+        if let base = input.baseAddress, input.count >= shortestCodedBlock {
+            encoder = LZBitmapEncoder(
+                parameters: parameters, input: input, base: UnsafeRawPointer(base), workspace: Workspace(parameters: parameters))
         }
+        defer { encoder?.workspace.deallocate() }
         var start = 0
         while true {
             let length = min(input.count - start, parameters.blockSize)
@@ -94,196 +138,269 @@ struct LZBitmapEncoder {
 
     // MARK: Rows
 
+    /// The eight bytes at `position`, the first in the low byte.
     @inline(__always) private func load64(_ position: Int) -> UInt64 {
-        base.loadUnaligned(fromByteOffset: position, as: UInt64.self)
+        base.loadUnaligned(fromByteOffset: position, as: UInt64.self).littleEndian
     }
 
-    private func hash(_ position: Int) -> Int {
-        let word = base.loadUnaligned(fromByteOffset: position, as: UInt32.self).littleEndian
-        return Int((word &* 0x9e37_79b1) >> UInt32(32 - parameters.hashBits))
+    /// Hashes the 128 positions from `position`: the four bytes at each, as a little-endian
+    /// word, times 0x9E3779B1, keeping the top `hashBits` bits. Four positions share one load.
+    @inline(__always) private func hashBatch(at position: Int, into hashes: UnsafeMutablePointer<Int32>) {
+        let shift = UInt32(truncatingIfNeeded: 32 &- parameters.hashBits)
+        for group in 0..<32 {
+            let bytes = load64(position &+ 4 &* group)
+            let words = SIMD4<UInt32>(
+                UInt32(truncatingIfNeeded: bytes), UInt32(truncatingIfNeeded: bytes >> 8),
+                UInt32(truncatingIfNeeded: bytes >> 16), UInt32(truncatingIfNeeded: bytes >> 24))
+            let hashed = (words &* 0x9e37_79b1) &>> shift
+            for lane in 0..<4 { hashes[4 &* group &+ lane] = Int32(truncatingIfNeeded: hashed[lane]) }
+        }
     }
 
-    /// Bit k is set when byte k of `difference` is not zero.
-    @inline(__always) private static func nonzeroBytes(_ difference: UInt64) -> Int {
-        var bits = difference | difference >> 4
-        bits &= 0x0f0f_0f0f_0f0f_0f0f
-        bits |= bits >> 2
-        bits &= 0x0303_0303_0303_0303
-        bits |= bits >> 1
-        bits &= 0x0101_0101_0101_0101
-        return Int((bits &* 0x0102_0408_1020_4080) >> 56)
+    private static let highBits: UInt64 = 0x8080_8080_8080_8080
+
+    /// The top bit of byte k is set when byte k of `difference` is not zero; every other bit is clear.
+    @inline(__always) private static func nonzeroByteMarks(_ difference: UInt64) -> UInt64 {
+        let low = difference & ~highBits
+        return ((low &+ ~highBits) | difference) & highBits
     }
 
-    /// Bytes of the eight at `position` that differ from `distance` back.
-    @inline(__always) private func rowMask(_ position: Int, _ distance: Int) -> Int {
-        Self.nonzeroBytes(load64(position).littleEndian ^ load64(position - distance).littleEndian)
+    /// Gathers the marks of `nonzeroByteMarks` into one byte: bit k for byte k.
+    @inline(__always) private static func mask(ofMarks marks: UInt64) -> Int {
+        Int(((marks >> 7) &* 0x0102_0408_1020_4080) >> 56)
     }
 
-    /// This row's mask in the low byte, the next row's in the high byte; a
-    /// distance under eight overlaps the row and counts as all literals.
-    @inline(__always) private func pairMask(_ position: Int, _ distance: Int) -> Int {
-        guard distance >= 8 else { return 0xffff }
-        return rowMask(position, distance) | rowMask(position + 8, distance) << 8
+    @inline(__always) private func insert(_ hash: Int32, _ position: Int, level: Int) {
+        let entry = workspace.table + Int(hash)
+        if level == 2 { entry[1] = entry[0] }
+        entry[0] = UInt16(truncatingIfNeeded: position)
     }
 
-    @inline(__always) private mutating func insert(_ hash: Int, _ position: Int) {
-        if parameters.level == 2 { table[hash + 1] = table[hash] }
-        table[hash] = UInt16(truncatingIfNeeded: position)
+    /// Enters the eight positions of the row at `position`, whose hashes start at `hashes`,
+    /// in the order 1, 2, 3, 5, 6, 7, 4, 0.
+    @inline(__always) private func insertRow(_ hashes: UnsafePointer<Int32>, at position: Int, level: Int) {
+        insert(hashes[1], position &+ 1, level: level)
+        insert(hashes[2], position &+ 2, level: level)
+        insert(hashes[3], position &+ 3, level: level)
+        insert(hashes[5], position &+ 5, level: level)
+        insert(hashes[6], position &+ 6, level: level)
+        insert(hashes[7], position &+ 7, level: level)
+        insert(hashes[4], position &+ 4, level: level)
+        insert(hashes[0], position, level: level)
     }
 
-    /// Enters the eight positions of the row at `position`, whose hashes start at `first` in
-    /// `hashes`, in the order 1, 2, 3, 5, 6, 7, 4, 0.
-    @inline(__always) private mutating func insertRow(_ hashes: [Int], _ first: Int, at position: Int) {
-        insert(hashes[first + 1], position + 1)
-        insert(hashes[first + 2], position + 2)
-        insert(hashes[first + 3], position + 3)
-        insert(hashes[first + 5], position + 5)
-        insert(hashes[first + 6], position + 6)
-        insert(hashes[first + 7], position + 7)
-        insert(hashes[first + 4], position + 4)
-        insert(hashes[first], position)
-    }
-
-    /// Sets candidate `rank` (and `rank + 8`) to the distances from `position` back to the two
-    /// positions the table holds for `hash`.
-    @inline(__always) private mutating func setCandidates(_ rank: Int, _ hash: Int, at position: Int) {
-        candidates[rank] = (position - Int(table[hash])) & 0xffff
-        candidates[rank + 8] = (position - Int(table[hash + 1])) & 0xffff
-    }
-
+    /// One block's rows, held in the encoder's workspace.
     private struct BlockRows {
-        var codes: [Int] = []
-        var literals: [UInt8] = []
-        var distances: [UInt8] = []
-        var histogram = [Int](repeating: 0, count: 768)
-
-        /// A row code: the literal mask, plus 256 times the bytes of a new distance.
-        mutating func append(_ code: Int) {
-            codes.append(code)
-            histogram[code] += 1
-        }
+        /// A row code is the literal mask, plus 256 times the bytes of a new distance.
+        let codes: UnsafeBufferPointer<UInt16>
+        let literals: UnsafeBufferPointer<UInt8>
+        let distances: UnsafeBufferPointer<UInt8>
     }
 
-    /// The cost of coding a row with `mask` (this row's literals in the low byte, the next
-    /// row's in the high byte) after `distanceBytes` bytes of a new distance.
-    @inline(__always) private func cost(_ mask: Int, distanceBytes: Int) -> Int {
-        let literals = (mask & 0xff).nonzeroBitCount + distanceBytes
-        return parameters.level == 0 ? literals : 4 * literals + (mask >> 8).nonzeroBitCount
+    /// The cost of each literal byte of a row (lanes 0-7) and of the row after it (lanes 8-15).
+    /// Level 0 counts the row's literals; the other levels count them four times and add the
+    /// next row's.
+    @inline(__always) private static func literalWeights(level: Int) -> SIMD16<UInt8> {
+        let row: UInt8 = level == 0 ? 1 : 4
+        let next: UInt8 = level == 0 ? 0 : 1
+        return SIMD16(row, row, row, row, row, row, row, row, next, next, next, next, next, next, next, next)
     }
 
-    /// The candidate a row switches to, as (distance, mask, distance bytes),
-    /// or nil to keep the current distance. The row's hashes start at `first` in `hashes`.
-    private mutating func chooseDistance(
-        at position: Int, hashes: [Int], first: Int, currentMask: Int
-    ) -> (distance: Int, mask: Int, size: Int)? {
-        // Candidates come from the table as it stood before this row was entered: the latest
-        // position of each hash, then (level 2) the one before it.
-        let count = parameters.level == 2 ? 16 : 8
-        // Ranked by the row's byte offsets 0, 4, 2, 3, 1, 5, 6, 7.
-        setCandidates(0, hashes[first], at: position)
-        setCandidates(1, hashes[first + 4], at: position + 4)
-        setCandidates(2, hashes[first + 2], at: position + 2)
-        setCandidates(3, hashes[first + 3], at: position + 3)
-        setCandidates(4, hashes[first + 1], at: position + 1)
-        setCandidates(5, hashes[first + 5], at: position + 5)
-        setCandidates(6, hashes[first + 6], at: position + 6)
-        setCandidates(7, hashes[first + 7], at: position + 7)
-        insertRow(hashes, first, at: position)
-        var exact = false
-        for index in 0..<count {
-            let candidate = candidates[index]
-            let mask = pairMask(position, candidate)
-            masks[index] = mask
-            keys[index] = cost(mask, distanceBytes: candidate > 255 ? 2 : 1)
-            if mask == 0 { exact = true }
-        }
-        let currentCost = cost(currentMask, distanceBytes: 0)
-        var chosen: Int?
-        if parameters.level == 2 && exact {
-            // With a candidate that matches both rows exactly, the first
-            // cheapest wins, and an exact match keeps a four-point lead.
-            var best = currentCost
-            var lead = 0
-            for index in 0..<count where best > keys[index] - lead {
-                best = keys[index] - lead
-                lead = masks[index] == 0 ? 4 : 0
-                chosen = index
+    /// The cost of the literals that coding the 16 bytes `rows` at `position` with `distance`
+    /// takes. A distance under eight overlaps the row and counts as all literals in both rows.
+    @inline(__always) private func literalCost(
+        _ rows: SIMD16<UInt8>, at position: Int, distance: Int, weights: SIMD16<UInt8>, allLiterals: Int
+    ) -> Int {
+        let earlier = base.loadUnaligned(fromByteOffset: position &- distance, as: SIMD16<UInt8>.self)
+        // Every lane holds at most four, so each half's byte sum fits the top byte of a product.
+        let differing = unsafeBitCast(weights.replacing(with: 0, where: rows .== earlier), to: SIMD2<UInt64>.self)
+        let ones: UInt64 = 0x0101_0101_0101_0101
+        let cost = Int(truncatingIfNeeded: ((differing[0] &* ones) >> 56) &+ ((differing[1] &* ones) >> 56))
+        return distance < 8 ? allLiterals : cost
+    }
+
+    /// The mask of the bytes of `row`, the eight at `position`, that differ from `distance` back.
+    @inline(__always) private func rowMask(_ row: UInt64, at position: Int, distance: Int) -> Int {
+        guard distance >= 8 else { return 0xff }
+        return Self.mask(ofMarks: Self.nonzeroByteMarks(row ^ load64(position &- distance)))
+    }
+
+    /// The distance a row switches to, or -1 to keep the current distance, whose cost for this
+    /// row is `currentCost`. The row's hashes start at `hashes`; `rows` holds the row's bytes and
+    /// the next row's.
+    ///
+    /// Candidates come from the table as it stood before this row was entered: the latest
+    /// position of each hash, then (level 2) the one before it, each in the order of the row's
+    /// byte offsets 0, 4, 2, 3, 1, 5, 6, 7. A candidate costs its literals and the bytes of its
+    /// distance.
+    @inline(__always) private func chooseDistance<Level: LZBitmapLevel>(
+        _: Level.Type, at position: Int, hashes: UnsafePointer<Int32>, rows: SIMD16<UInt8>, currentCost: Int,
+        weights: SIMD16<UInt8>, allLiterals: Int
+    ) -> Int {
+        let table = workspace.table
+        let byteCost = Level.level == 0 ? 1 : 4
+        // The least (cost, rank, distance) so far, packed so that the first candidate of least
+        // cost compares lowest.
+        var least = Int.max
+        var anyExact = false
+        var rank = 0
+        let keys = workspace.candidates
+        for depth in 0..<(Level.level == 2 ? 2 : 1) {
+            var offsets: UInt64 = 0x0706_0501_0302_0400
+            for _ in 0..<8 {
+                let offset = Int(truncatingIfNeeded: offsets & 7)
+                offsets >>= 8
+                let entry = Int(table[Int(hashes[offset]) &+ depth])
+                let distance = (position &+ offset &- entry) & 0xffff
+                let literals = literalCost(
+                    rows, at: position, distance: distance, weights: weights, allLiterals: allLiterals)
+                let cost = literals &+ (distance > 255 ? 2 &* byteCost : byteCost)
+                let key = cost << 20 | rank << 16 | distance
+                least = min(least, key)
+                if Level.level == 2 {
+                    keys[rank] = key
+                    anyExact = anyExact || literals == 0
+                }
+                rank &+= 1
             }
-        } else {
-            // The first candidate of least cost, when it beats the current distance.
-            var least = 0
-            for index in 1..<count where keys[index] < keys[least] { least = index }
-            if currentCost > keys[least] { chosen = least }
         }
-        guard let index = chosen else { return nil }
-        let distance = candidates[index]
-        return (distance, masks[index] & 0xff, distance > 255 ? 2 : 1)
+        insertRow(hashes, at: position, level: Level.level)
+        guard anyExact else {
+            // The first candidate of least cost, when it beats the current distance.
+            return currentCost > least >> 20 ? least & 0xffff : -1
+        }
+        // With a candidate that matches both rows exactly (level 2 only), the first cheapest wins
+        // and an exact match keeps a four-point lead: the best cost so far less that lead, starting
+        // from the current distance's cost.
+        var best = currentCost
+        var lead = 0
+        var choice = -1
+        for rank in 0..<16 {
+            let cost = keys[rank] >> 20
+            let distance = keys[rank] & 0xffff
+            if best > cost &- lead {
+                best = cost &- lead
+                // No literals: the cost is that of the distance bytes alone.
+                lead = cost == (distance > 255 ? 2 &* byteCost : byteCost) ? 4 : 0
+                choice = distance
+            }
+        }
+        return choice
     }
 
-    /// Codes the rows of one block, or returns nil once the literals would
+    /// Codes the rows of one block into the workspace, or returns nil once the literals would
     /// overrun `end` (the block is then stored).
-    private mutating func codeRows(start: Int, length: Int, offset: Int, end: Int) -> BlockRows? {
-        var rows = BlockRows()
+    private func codeRows(start: Int, length: Int, offset: Int, end: Int) -> BlockRows? {
+        // One copy of the row loop per level, so that each has its costs and table depth fixed.
+        switch parameters.level {
+        case 0: codeRows(Level0.self, start: start, length: length, offset: offset, end: end)
+        case 1: codeRows(Level1.self, start: start, length: length, offset: offset, end: end)
+        default: codeRows(Level2.self, start: start, length: length, offset: offset, end: end)
+        }
+    }
+
+    private func codeRows<Level: LZBitmapLevel>(
+        _: Level.Type, start: Int, length: Int, offset: Int, end: Int
+    ) -> BlockRows? {
+        let level = Level.level
+        let codes = workspace.codes
+        let histogram = workspace.histogram
+        let literals = workspace.literals
+        let distances = workspace.distances
+        let hashes = workspace.hashes
+        histogram.update(repeating: 0, count: Workspace.codeValues)
+        var codeCount = 0
+        var literalCount = 0
+        var distanceCount = 0
         var distance = 8
+        let weights = Self.literalWeights(level: level)
+        let allLiterals = Int(weights.wrappedSum())
         let mainEnd = min(start + length, input.count - 16)
         var position = start
-        var hashes = [Int](repeating: 0, count: 128)
         while position + 0x80 <= mainEnd {
-            guard offset + 0x8f + rows.literals.count <= end else { return nil }
-            for index in 0..<128 { hashes[index] = hash(position + index) }
+            guard offset + 0x8f + literalCount <= end else { return nil }
+            hashBatch(at: position, into: hashes)
             let batchStart = position
             for _ in 0..<16 {
+                let row = load64(position)
                 if position == 0 {
-                    rows.append(0xff)
-                    rows.literals += input[0..<8]
+                    codes[codeCount] = 0xff
+                    codeCount += 1
+                    histogram[0xff] += 1
+                    literals.update(from: base.assumingMemoryBound(to: UInt8.self), count: 8)
+                    literalCount += 8
                     position = 8
                     continue
                 }
-                let first = position - batchStart
-                if load64(position) == load64(position - distance) {
-                    rows.append(0)
-                    insertRow(hashes, first, at: position)
+                let rowHashes = UnsafePointer(hashes + (position - batchStart))
+                if row == load64(position - distance) {
+                    codes[codeCount] = 0
+                    codeCount += 1
+                    histogram[0] += 1
+                    insertRow(rowHashes, at: position, level: level)
                     position += 8
                     continue
                 }
-                let currentMask = pairMask(position, distance)
-                var mask = currentMask & 0xff
-                var size = 0
-                if let choice = chooseDistance(at: position, hashes: hashes, first: first, currentMask: currentMask) {
-                    distance = choice.distance
-                    mask = choice.mask
-                    size = choice.size
-                    rows.distances.append(UInt8(truncatingIfNeeded: distance))
-                    if size == 2 { rows.distances.append(UInt8(truncatingIfNeeded: distance >> 8)) }
+                let rows = base.loadUnaligned(fromByteOffset: position, as: SIMD16<UInt8>.self)
+                // Keeping the distance costs no distance bytes.
+                let currentCost = literalCost(
+                    rows, at: position, distance: distance, weights: weights, allLiterals: allLiterals)
+                let choice = chooseDistance(
+                    Level.self, at: position, hashes: rowHashes, rows: rows, currentCost: currentCost, weights: weights,
+                    allLiterals: allLiterals)
+                // Both distance bytes and all eight row bytes are stored whatever the row takes, and
+                // the counts advance past the ones it does take: the workspace has the room.
+                let switches = choice >= 0
+                distance = switches ? choice : distance
+                let size = switches ? (distance > 255 ? 2 : 1) : 0
+                distances[distanceCount] = UInt8(truncatingIfNeeded: distance)
+                distances[distanceCount &+ 1] = UInt8(truncatingIfNeeded: distance >> 8)
+                distanceCount &+= size
+                let mask = rowMask(row, at: position, distance: distance)
+                var shifted = row
+                var remaining = mask
+                for _ in 0..<8 {
+                    literals[literalCount] = UInt8(truncatingIfNeeded: shifted)
+                    literalCount &+= remaining & 1
+                    shifted >>= 8
+                    remaining >>= 1
                 }
-                for k in 0..<8 where mask >> k & 1 != 0 { rows.literals.append(input[position + k]) }
-                rows.append(mask | size << 8)
+                let code = mask | size << 8
+                codes[codeCount] = UInt16(truncatingIfNeeded: code)
+                codeCount += 1
+                histogram[code] += 1
                 position += 8
             }
         }
         let tailEnd = start + ((length + 63) & ~63)
-        guard offset + 15 + rows.literals.count + (tailEnd - position) <= end else { return nil }
+        guard offset + 15 + literalCount + (tailEnd - position) <= end else { return nil }
         while position < tailEnd {
             var mask = 0
             for k in 0..<8 {
                 let at = position + k
                 if at < input.count && input[at] != input[at - distance] {
-                    rows.literals.append(input[at])
+                    literals[literalCount] = input[at]
+                    literalCount += 1
                     mask |= 1 << k
                 }
             }
-            rows.append(mask)
+            codes[codeCount] = UInt16(truncatingIfNeeded: mask)
+            codeCount += 1
+            histogram[mask] += 1
             position += 8
         }
-        return rows
+        return BlockRows(
+            codes: UnsafeBufferPointer(start: codes, count: codeCount),
+            literals: UnsafeBufferPointer(start: literals, count: literalCount),
+            distances: UnsafeBufferPointer(start: distances, count: distanceCount))
     }
 
     // MARK: Blocks
 
     /// The block's slot codes as (count << 16 | code), most frequent first as
     /// the platform's partial quickselect leaves them; unused slots are 0.
-    private func slots(_ histogram: [Int]) -> [Int] {
-        var entries = histogram.indices.filter { histogram[$0] > 0 }.map { histogram[$0] << 16 | $0 }
+    private func slots(_ histogram: UnsafePointer<Int32>) -> [Int] {
+        var entries = (0..<Workspace.codeValues).filter { histogram[$0] > 0 }.map { Int(histogram[$0]) << 16 | $0 }
         let wanted = parameters.slotCount
         guard wanted < entries.count else {
             return entries + [Int](repeating: 0, count: wanted - entries.count)
@@ -318,40 +435,47 @@ struct LZBitmapEncoder {
     /// Runs are found in windows of 14 values.
     static func runLengthCoded(_ values: [UInt8]) -> [UInt8] {
         let count = values.count
+        // Values past the end read as a pattern that never forms a run.
         let source = values + [UInt8]((0..<16).map { $0 & 1 == 0 ? 172 : 206 })
-        var output = [UInt8]()
-        var index = 0
-        while index < count {
-            var run: Int?
-            for offset in 0..<14
-            where source[index + offset] == source[index + offset + 1]
-                && source[index + offset + 1] == source[index + offset + 2]
-                && source[index + offset + 2] == source[index + offset + 3] {
-                run = offset
-                break
+        // A window adds at most its 14 values, and a run adds fewer values than it takes.
+        return [UInt8](unsafeUninitializedCapacity: count + 32) { output, written in
+            var index = 0
+            source.withUnsafeBytes { bytes in
+                while index < count {
+                    var offset = 0
+                    while offset < 14 {
+                        let four = bytes.loadUnaligned(fromByteOffset: index &+ offset, as: UInt32.self)
+                        if four == (four & 0xff) &* 0x0101_0101 { break }
+                        offset &+= 1
+                    }
+                    guard offset < 14 else {
+                        for at in 0..<14 { output[written &+ at] = bytes[index &+ at] }
+                        written &+= 14
+                        index &+= 14
+                        continue
+                    }
+                    for at in 0...offset { output[written &+ at] = bytes[index &+ at] }
+                    written &+= offset &+ 1
+                    index &+= offset &+ 4
+                    output[written] = 15
+                    written &+= 1
+                    while true {
+                        var repeats = 0
+                        while repeats < 15 && bytes[index &- 1 &+ repeats] == bytes[index &+ repeats] { repeats &+= 1 }
+                        output[written] = UInt8(repeats)
+                        written &+= 1
+                        index &+= repeats
+                        if repeats != 15 { break }
+                    }
+                }
             }
-            guard let offset = run else {
-                output += source[index..<(index + 14)]
-                index += 14
-                continue
-            }
-            output += source[index...(index + offset)]
-            index += offset + 4
-            output.append(15)
-            while true {
-                var repeats = 0
-                while repeats < 15 && source[index - 1 + repeats] == source[index + repeats] { repeats += 1 }
-                output.append(UInt8(repeats))
-                index += repeats
-                if repeats != 15 { break }
-            }
+            if index > count { written -= index - count }
         }
-        return index > count ? Array(output.dropLast(index - count)) : output
     }
 
     /// One compressed block (header included) starting at output `offset`, or
     /// nil when the block is to be stored.
-    private mutating func codedBlock(at offset: Int, start: Int, length: Int, end: Int) -> [UInt8]? {
+    private func codedBlock(at offset: Int, start: Int, length: Int, end: Int) -> [UInt8]? {
         guard length >= Self.shortestCodedBlock, offset + 15 <= end,
             let rows = codeRows(start: start, length: length, offset: offset, end: end)
         else { return nil }
@@ -362,7 +486,7 @@ struct LZBitmapEncoder {
         var slotBits = [UInt8](repeating: 0, count: 17)
         // The mode of each row code that has a slot; 0 marks a code without one.
         var modeOfCode = [UInt8](repeating: 0, count: 768)
-        for (slot, entry) in slots(rows.histogram).enumerated() {
+        for (slot, entry) in slots(workspace.histogram).enumerated() {
             guard entry >= 0x10000 else { break }
             let code = entry & 0xffff
             for bit in 0..<10 where code >> bit & 1 != 0 {
@@ -371,17 +495,20 @@ struct LZBitmapEncoder {
             }
             modeOfCode[code] = UInt8(slot + Self.firstSlotMode)
         }
-        var modes = [UInt8]()
-        var escapes = [UInt8]()
-        for code in rows.codes.prefix(rowCount) {
-            let mode = modeOfCode[code]
-            if mode != 0 {
-                modes.append(mode)
-            } else {
-                modes.append(UInt8(code >> 8))
-                escapes.append(UInt8(code & 0xff))
+        // Every row's low code byte is stored, and the count advances past the ones that escape.
+        var escapes = [UInt8](repeating: 0, count: rowCount + 1)
+        var escapeCount = 0
+        var modes = [UInt8](unsafeUninitializedCapacity: rowCount) { modes, count in
+            for row in 0..<rowCount {
+                let code = Int(rows.codes[row])
+                let mode = modeOfCode[code]
+                modes[row] = mode != 0 ? mode : UInt8(truncatingIfNeeded: code >> 8)
+                escapes[escapeCount] = UInt8(truncatingIfNeeded: code)
+                escapeCount &+= mode != 0 ? 0 : 1
             }
+            count = rowCount
         }
+        escapes.removeSubrange(escapeCount...)
         guard written + escapes.count <= end else { return nil }
         written += escapes.count
         guard written + rowCount / 2 <= end else { return nil }
@@ -405,4 +532,22 @@ struct LZBitmapEncoder {
         block += slotBits
         return block
     }
+}
+
+/// A compression level as a type, so that each level gets its own copy of the row loop with
+/// its costs and table depth fixed.
+private protocol LZBitmapLevel {
+    static var level: Int { get }
+}
+
+private enum Level0: LZBitmapLevel {
+    static var level: Int { 0 }
+}
+
+private enum Level1: LZBitmapLevel {
+    static var level: Int { 1 }
+}
+
+private enum Level2: LZBitmapLevel {
+    static var level: Int { 2 }
 }
