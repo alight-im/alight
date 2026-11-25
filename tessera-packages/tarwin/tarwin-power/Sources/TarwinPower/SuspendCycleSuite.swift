@@ -107,6 +107,10 @@ public enum SuspendCycleFailure: UInt8, Equatable, Sendable {
   case recoveryStuck = 9
   /// The self-wake alarm was not due, or not present, after the cycle.
   case alarmLost = 10
+  /// The self-wake came due before admission on every attempt the plan
+  /// allows: the machine never got from planning the cycle to its sleep
+  /// within the plan's interval.
+  case wakeDueBeforeSleep = 11
 }
 
 /// What the Power suite runs. All durations are Boot-time nanoseconds and are
@@ -149,6 +153,10 @@ public struct SuspendCycleTally: Equatable, Sendable {
   /// True when a recovery never finished: the run stopped there because the
   /// machine is not in a state another cycle may start from.
   public internal(set) var aborted = false
+  /// Cycles planned again because their self-wake came due before the
+  /// machine could be admitted to the sleep: the kernel rightly did not
+  /// sleep past a due wake, so no suspend happened to judge.
+  public internal(set) var replanned: UInt64 = 0
   public init() {}
 
   mutating func fail(_ failure: SuspendCycleFailure, cycle: UInt64) {
@@ -203,7 +211,11 @@ private struct CountingPlatform<Platform: SuspendPlatform & ~Copyable>: SuspendP
 /// every device that was suspended was resumed; and the alarm is due. The
 /// platform's timer tables are part of each admission, so a wake timer of
 /// theirs earlier than the self-wake fails the cycle as an early wake and
-/// one that refuses the sleep fails it as not admitted. A cycle
+/// one that refuses the sleep fails it as not admitted. A cycle whose own
+/// self-wake came due before admission (the processor was taken away for
+/// longer than the plan's interval between the two) never slept: it is
+/// planned again with a new alarm, at most `recoveryAttempts` times, and
+/// counted in `replanned`; after that it fails as `wakeDueBeforeSleep`. A cycle
 /// that fails any check counts as failed and the run continues, so the tally
 /// is the evidence; only a recovery that never finishes stops the run.
 ///
@@ -220,8 +232,18 @@ public func runSuspendCycles<Platform: SuspendPlatform & ~Copyable>(
   withUnsafeMutablePointer(to: &platform) { base in
     var counting = CountingPlatform(base)
     var cycle: UInt64 = 0
+    var replans: UInt32 = 0
     while cycle < plan.cycles {
-      defer { cycle += 1 }
+      var replan = false
+      defer {
+        if replan {
+          replans += 1
+          tally.replanned &+= 1
+        } else {
+          replans = 0
+          cycle += 1
+        }
+      }
       let before = counting.bootNow()
       let (deadline, overflow) = before.addingReportingOverflow(plan.sleepInterval)
       guard !overflow else {
@@ -250,7 +272,13 @@ public func runSuspendCycles<Platform: SuspendPlatform & ~Copyable>(
           expired: { _ in })
       else {
         _ = alarms.cancel(alarm)
-        tally.fail(.notAdmitted, cycle: cycle)
+        if counting.bootNow() < deadline {
+          tally.fail(.notAdmitted, cycle: cycle)
+        } else if replans < plan.recoveryAttempts {
+          replan = true
+        } else {
+          tally.fail(.wakeDueBeforeSleep, cycle: cycle)
+        }
         continue
       }
       var failure: SuspendCycleFailure?
