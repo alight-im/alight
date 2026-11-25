@@ -1,8 +1,11 @@
 #if arch(arm64)
+  import TarwinMM
+  import TarwinMMPorts
   import TarwinArchAarch64
   import TarwinBoot
   import TarwinImage
   import TarwinPanic
+  import TarwinPanicEntry
 
   /// Stage-one descriptors of the EL2&0 host regime under the 16 KiB granule
   /// and the direct permission layout. Every descriptor is the architecture
@@ -57,9 +60,10 @@
     }
     guard let features else { return nil }
     // Tarwin §5.1: a machine whose processors do not all meet the mandatory
-    // column is not supported. This composition starts no other processor,
-    // so the one running here is the whole set; a composition that starts
-    // more folds each of them into the set before it is put to work.
+    // column is not supported. Every processor runs this for itself before
+    // it is put to work (the boot processor before it turns translation on,
+    // a started one in `kernelSecondaryStart`), and one that fails it never
+    // comes online, which refuses the boot (IM-039).
     var machine = ArmProcessorSetFeatures()
     machine.insert(features)
     guard machine.supportsTarwin else { return nil }
@@ -257,28 +261,20 @@
     return nil
   }
 
-  /// The interrupt controller as far as this processor's timer needs it:
-  /// the distributor enabled with affinity routing, this processor's
-  /// redistributor awake, its CPU interface initialized with Tarwin's
-  /// priorities, and the EL2 physical timer's interrupt enabled, disarmed.
-  func archStartTimer(info: BootInfo, layout: KernelStartupLayout) -> Bool {
-    guard
-      let record = UnsafeMutablePointer<BootRecord>(bitPattern: UInt(bootStorage().record)),
-      let found = interruptControllerRegisters(info: info, layout: layout),
-      found.redistributorBytes >= 2 * 65536,
-      let distributorAt = mapDeviceRegisters(record, physical: found.distributor, bytes: 65536),
-      let framesAt = mapDeviceRegisters(
-        record, physical: found.redistributors, bytes: found.redistributorBytes),
-      let distributor = ArmGICDistributorMMIO(base: distributorAt)
-    else { return false }
-
+  /// This processor's part of the interrupt controller: its redistributor
+  /// awake, its CPU interface initialized with Tarwin's priorities and the
+  /// kernel's interprocessor interrupts (§18.3) deliverable to it. The
+  /// redistributor frame and the priorities in force, or nil.
+  private func startProcessorInterrupts(
+    framesAt: UInt64, bytes: UInt64
+  ) -> (frame: UInt64, policy: ArmGICPseudoNMIPolicy)? {
     // This processor's redistributor: the frame whose affinity is its own.
     let affinity = armProcessorAffinity()
     let own = UInt32(truncatingIfNeeded: affinity & 0xff_ffff | (affinity >> 32 & 0xff) << 24)
     var offset: UInt64 = 0
     var frameAt: UInt64 = 0
-    while offset + 2 * 65536 <= found.redistributorBytes {
-      guard let frame = ArmGICRedistributorMMIO(rdBase: framesAt + offset) else { return false }
+    while offset + 2 * 65536 <= bytes {
+      guard let frame = ArmGICRedistributorMMIO(rdBase: framesAt + offset) else { return nil }
       let typer = ArmGICRedistributorTyper(rawValue: frame.read64(.typer))
       if UInt32(truncatingIfNeeded: typer.rawValue >> 32) == own {
         frameAt = framesAt + offset
@@ -288,20 +284,13 @@
       offset += typer.supportsVirtualLPIs ? 4 * 65536 : 2 * 65536
     }
     guard frameAt != 0, let redistributor = ArmGICRedistributorMMIO(rdBase: frameAt) else {
-      return false
-    }
-
-    distributor.write32(.control, ArmGICDistributorControl.tarwinBase)
-    var polls = 0
-    while !distributor.waitForRegisterWriteComplete() {
-      polls += 1
-      guard polls < controllerPolls else { return false }
+      return nil
     }
     redistributor.wakeWrite()
-    polls = 0
+    var polls = 0
     while !redistributor.wakeReadComplete() {
       polls += 1
-      guard polls < controllerPolls else { return false }
+      guard polls < controllerPolls else { return nil }
     }
 
     // The system-register interface, before any other ICC register is read.
@@ -312,11 +301,62 @@
       let policy = armGICTarwinPseudoNMIPolicy(space: space),
       ArmGICCPUInterface.initializeForTarwin(policy: policy),
       archSetTimer(nil),
+      redistributor.installKernelIPIs(policy: policy, registerWritePolls: UInt32(controllerPolls))
+    else { return nil }
+    return (frameAt, policy)
+  }
+
+  /// The interrupt controller as far as the boot processor needs it: the
+  /// distributor enabled with affinity routing, this processor's part
+  /// (`startProcessorInterrupts`), and the EL2 physical timer's interrupt
+  /// enabled, disarmed. The redistributor frames are kept for the
+  /// processors started later.
+  func archStartTimer(info: BootInfo, layout: KernelStartupLayout) -> Bool {
+    guard
+      let record = UnsafeMutablePointer<BootRecord>(bitPattern: UInt(bootStorage().record)),
+      let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory)),
+      let found = interruptControllerRegisters(info: info, layout: layout),
+      found.redistributorBytes >= 2 * 65536,
+      let distributorAt = mapDeviceRegisters(record, physical: found.distributor, bytes: 65536),
+      let framesAt = mapDeviceRegisters(
+        record, physical: found.redistributors, bytes: found.redistributorBytes),
+      let distributor = ArmGICDistributorMMIO(base: distributorAt)
+    else { return false }
+    distributor.write32(.control, ArmGICDistributorControl.tarwinBase)
+    var polls = 0
+    while !distributor.waitForRegisterWriteComplete() {
+      polls += 1
+      guard polls < controllerPolls else { return false }
+    }
+    memory.pointee.processors.controllerFrames = framesAt
+    memory.pointee.processors.controllerFrameBytes = found.redistributorBytes
+    memory.pointee.processors.rangeSelectors =
+      ArmGICDistributorTyper(rawValue: distributor.read32(.typer)).rangeSelectorSupport ? 1 : 0
+    return startProcessorTimer(framesAt: framesAt, bytes: found.redistributorBytes)
+  }
+
+  /// This processor's interrupt interface, with its timer's private
+  /// interrupt enabled at the ordinary priority.
+  private func startProcessorTimer(framesAt: UInt64, bytes: UInt64) -> Bool {
+    guard let own = startProcessorInterrupts(framesAt: framesAt, bytes: bytes),
+      let redistributor = ArmGICRedistributorMMIO(rdBase: own.frame),
       redistributor.assignPrivateToGroup1(timerInterruptID),
-      redistributor.writePrivatePriority(timerInterruptID, policy.ordinaryPriority),
+      redistributor.writePrivatePriority(timerInterruptID, own.policy.ordinaryPriority),
       redistributor.setPrivateEnabled(timerInterruptID, enabled: true)
     else { return false }
     return true
+  }
+
+  /// Make processor `index` look at its run queue: the reschedule
+  /// interrupt (§18.3), one write to this processor's interface.
+  func archRequestReschedule(_ index: Int) -> Bool {
+    guard let record = bootRecord(),
+      let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory)),
+      index >= 0, index < memory.pointee.processors.count
+    else { return false }
+    return armSendKernelIPI(
+      .reschedule, to: ArmGICAffinity(mpidr: memory.pointee.processors.hardwareIDs[index]),
+      rangeSelectorsSupported: memory.pointee.processors.rangeSelectors != 0)
   }
 
   /// Program the EL2 physical timer's comparator in counter units; nil
@@ -333,7 +373,9 @@
     return true
   }
 
+  @_semantics("tarwin.context.any")
   func archMaskInterrupts() -> UInt64 { armMaskArchitectedExceptions() }
+  @_semantics("tarwin.context.any")
   func archRestoreInterrupts(_ token: UInt64) { armRestoreArchitectedExceptionMask(token) }
   /// Clears PSTATE.I and leaves the other exception masks as they are.
   func archUnmaskInterrupts() {
@@ -349,13 +391,232 @@
     bootstrapAtPhysicalPlacement(handoff: handoff)
   }
 
-  /// A secondary processor's entry. This composition starts none (PSCI
-  /// CPU_ON is never issued by it), so a processor arriving here was not
-  /// started by this kernel and stays offline.
-  @_cdecl("tarwin_kernel_secondary_bootstrap")
-  public func kernelSecondaryBootstrap(_ context: UInt64, _ affinity: UInt64, _ handoff: UInt64) {
+  // MARK: Processors (Processors.swift)
+
+  @_extern(c, "tarwin_aarch64_secondary_entry") private func secondaryEntry()
+  @_extern(c, "tarwin_aarch64_pac_key_storage") private func pacKeyStorage()
+  @_extern(c, "tarwin_aarch64_enable_translation_start_address")
+  private func enableRoutineStart() -> UInt64
+  @_extern(c, "tarwin_aarch64_enable_translation_end_address")
+  private func enableRoutineEnd() -> UInt64
+
+  private typealias Symbol = @convention(c) () -> Void
+  private func address(_ symbol: Symbol) -> UInt64 {
+    UInt64(UInt(bitPattern: unsafeBitCast(symbol, to: UnsafeRawPointer.self)))
+  }
+  private typealias SecondaryStart = @convention(c) (UInt64) -> Void
+  private func address(_ entry: SecondaryStart) -> UInt64 {
+    UInt64(UInt(bitPattern: unsafeBitCast(entry, to: UnsafeRawPointer.self)))
+  }
+
+  /// Words of a start page past the architecture package's handoff. The
+  /// first twelve are what `tarwin_kernel_secondary_bootstrap`
+  /// (TarwinKernelAsm/Platform.S) loads with translation off; the rest are
+  /// read by `kernelSecondaryStart` through the direct map.
+  private enum StartWord {
+    static let first = ArmSecondaryEntryLayout.size / 8
+    static let hypervisorControl = first
+    static let coprocessorControl = first + 1
+    static let hasTranslationControl2 = first + 2
+    static let translationControl2 = first + 3
+    static let transitionRoot = first + 4
+    static let kernelRoot = first + 5
+    static let translationControl = first + 6
+    static let memoryAttributes = first + 7
+    static let systemControl = first + 8
+    static let continuation = first + 9
+    static let stackTop = first + 10
+    static let argument = first + 11
+    static let index = first + 12
+    static let affinity = first + 13
+    static let controlBlock = first + 14
+    static let exceptionStackTop = first + 15
+    static let controllerFrames = first + 16
+    static let controllerFrameBytes = first + 17
+  }
+
+  /// The control block this processor's exceptions use.
+  @_semantics("tarwin.context.any")
+  func archControlBlock() -> UInt64 { armPerCPUBase() }
+
+  /// The processors the device tree names, the boot processor first. The
+  /// table keeps the boot processor alone when the tree names none this
+  /// kernel can start: more than the composition holds, one that is not
+  /// started through PSCI, no PSCI over the secure-monitor conduit, or a
+  /// list that omits the processor running this.
+  func archEnumerateProcessors(
+    info: BootInfo, layout: KernelStartupLayout, into table: inout KernelProcessorTable
+  ) {
+    let boot = armPSCIAffinityID(rawMPIDR: armProcessorAffinity())
+    table.count = 1
+    table.hardwareIDs[0] = boot
+    guard let tree = deviceTree(info: info, layout: layout), treeSupportsEL2PSCI(tree) else {
+      return
+    }
+    var scratch = InlineArray<64, FirmwareProcessor>(repeating: .empty)
+    withUnsafeMutableBytes(of: &scratch) { bytes in
+      let storage = bytes.bindMemory(to: FirmwareProcessor.self)
+      guard let found = treeProcessors(tree, family: .arm64, into: storage), found > 1,
+        found <= composedProcessorLimit
+      else { return }
+      var holdsBoot = false
+      for index in 0..<found {
+        guard storage[index].usesPSCI else { return }
+        if storage[index].hardwareID == boot { holdsBoot = true }
+      }
+      guard holdsBoot else { return }
+      var next = 1
+      for index in 0..<found where storage[index].hardwareID != boot {
+        table.hardwareIDs[next] = storage[index].hardwareID
+        next += 1
+      }
+      table.count = found
+    }
+  }
+
+  /// The pages of the architecture package's enable routine, as loaded.
+  private func enableRoutinePages(
+    _ record: UnsafeMutablePointer<BootRecord>
+  ) -> (start: UInt64, bytes: UInt64) {
+    let info = record.pointee.info
+    let toPhysical = info.kernelPhysical &- info.kernelVirtual
+    let start = (enableRoutineStart() &+ toPhysical) & ~UInt64(16383)
+    let end = ((enableRoutineEnd() &+ toPhysical) + 16383) & ~UInt64(16383)
+    return (start, end - start)
+  }
+
+  /// A processor being started turns translation on in the architecture
+  /// package's enable routine, whose next instruction is fetched through
+  /// the lower half: map that routine's pages there, at their physical
+  /// addresses, for as long as processors are being started.
+  func archBeginProcessorStart(
+    _ record: UnsafeMutablePointer<BootRecord>, layout: KernelStartupLayout
+  ) -> Bool {
+    guard ArmPSCIClient() != nil,
+      let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory))
+    else { return false }
+    let pages = enableRoutinePages(record)
+    let lowRoot = record.pointee.lowRoot
+    let token = archMaskInterrupts()
+    let mapped = withKernelTables(record, layout: layout) { tables in
+      tables.map(
+        root: lowRoot, virtual: pages.start, physical: pages.start, bytes: pages.bytes,
+        protection: .code,
+        tableFrame: {
+          let table = memory.pointee.frames.allocate(cpu: 0, order: 0)
+          return table.ok ? table.address : nil
+        })
+    }
+    archRestoreInterrupts(token)
+    return mapped == true
+  }
+
+  /// Every processor runs in the upper half: nothing below it stays mapped.
+  func archEndProcessorStart(
+    _ record: UnsafeMutablePointer<BootRecord>, layout: KernelStartupLayout
+  ) -> Bool {
+    let pages = enableRoutinePages(record)
+    let lowRoot = record.pointee.lowRoot
+    let token = archMaskInterrupts()
+    let cleared = withKernelTables(record, layout: layout) { tables in
+      tables.clearRoot(lowRoot, covering: pages.start, bytes: pages.bytes)
+    }
+    let invalidated = archInvalidateAllTranslations()
+    archRestoreInterrupts(token)
+    return cleared == true && invalidated
+  }
+
+  /// Fill the processor's start page with this processor's translation
+  /// regime and ask firmware to start it at the architecture package's
+  /// secondary entry. True means firmware accepted, not that it is online.
+  func archStartProcessor(
+    _ record: UnsafeMutablePointer<BootRecord>, layout: KernelStartupLayout,
+    _ placement: ProcessorPlacement
+  ) -> Bool {
+    let info = record.pointee.info
+    let toPhysical = info.kernelPhysical &- info.kernelVirtual
+    let page = layout.architecture.pageBytes
+    let keys = address(pacKeyStorage) &+ toPhysical
+    // The entry's stack, used with translation off, is the page's tail.
+    let stackTop = placement.startPagePhysical + page
+    guard let (features, _) = processorFeatures(),
+      let configuration = ArmEL2TranslationConfiguration(
+        physicalAddressBits: features.physicalAddressBits, asidBits: features.asidBits,
+        layout: .direct, machineWideFeatures: ArmOptionalProcessorFeatures(rawValue: 0)),
+      let kernelRoot = armKernelRootTTBR1Value(physicalRoot: record.pointee.root),
+      let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory)),
+      let words = UnsafeMutablePointer<UInt64>(bitPattern: UInt(placement.startPage)),
+      ArmSecondaryEntryLayout.validate(
+        handoffPhysical: placement.startPagePhysical, stackTopPhysical: stackTop,
+        keysPhysical: keys, reserved1: 0),
+      let client = ArmPSCIClient()
+    else { return false }
+    words[ArmSecondaryEntryLayout.stackTop / 8] = stackTop
+    words[ArmSecondaryEntryLayout.context / 8] = placement.startPagePhysical
+    words[ArmSecondaryEntryLayout.keys / 8] = keys
+    words[ArmSecondaryEntryLayout.reserved1 / 8] = 0
+    words[StartWord.hypervisorControl] = armReadHypervisorControl()
+    words[StartWord.coprocessorControl] = armReadEL2CoprocessorControl()
+    words[StartWord.hasTranslationControl2] = configuration.translationControl2 == nil ? 0 : 1
+    words[StartWord.translationControl2] = configuration.translationControl2 ?? 0
+    words[StartWord.transitionRoot] = record.pointee.lowRoot
+    words[StartWord.kernelRoot] = kernelRoot
+    words[StartWord.translationControl] = configuration.translationControl
+    words[StartWord.memoryAttributes] = configuration.memoryAttributes
+    words[StartWord.systemControl] = armReadEL2SystemControl()
+    words[StartWord.continuation] = address(kernelSecondaryStart)
+    words[StartWord.stackTop] = placement.threadStackTop
+    words[StartWord.argument] = placement.startPage
+    words[StartWord.index] = UInt64(placement.index)
+    words[StartWord.affinity] = placement.hardwareID
+    words[StartWord.controlBlock] = placement.controlBlock
+    words[StartWord.exceptionStackTop] = placement.exceptionStackTop
+    words[StartWord.controllerFrames] = memory.pointee.processors.controllerFrames
+    words[StartWord.controllerFrameBytes] = memory.pointee.processors.controllerFrameBytes
+    return client.startCPU(
+      affinity: placement.hardwareID,
+      bootAffinity: armPSCIAffinityID(rawMPIDR: armProcessorAffinity()),
+      physicalEntry: address(secondaryEntry) &+ toPhysical,
+      context: placement.startPagePhysical)
+  }
+
+  /// A started processor's first code in the upper half, on its idle
+  /// stack, with interrupts masked: `start` is its start page. It is the
+  /// processor firmware was asked for, running the regime the boot
+  /// processor runs, or it stops here and never comes online.
+  @_cdecl("tarwin_kernel_secondary_start")
+  public func kernelSecondaryStart(_ start: UInt64) {
+    guard let words = UnsafeMutablePointer<UInt64>(bitPattern: UInt(start)),
+      armPSCIAffinityID(rawMPIDR: armProcessorAffinity()) == words[StartWord.affinity],
+      let (features, _) = processorFeatures(),
+      features.translationGranule16,
+      let configuration = ArmEL2TranslationConfiguration(
+        physicalAddressBits: features.physicalAddressBits, asidBits: features.asidBits,
+        layout: .direct, machineWideFeatures: ArmOptionalProcessorFeatures(rawValue: 0)),
+      configuration.translationControl == words[StartWord.translationControl],
+      armReadEL2TranslationControl() == words[StartWord.translationControl],
+      armReadHypervisorControl() == words[StartWord.hypervisorControl],
+      armReadEL2SystemControl() == words[StartWord.systemControl],
+      ArmControlFlowSCTLR.kernelControlFlowEnabled(in: armReadEL2SystemControl()),
+      archInstallTraps(
+        block: words[StartWord.controlBlock],
+        exceptionStackTop: words[StartWord.exceptionStackTop],
+        threadStackTop: words[StartWord.stackTop], shadowStack: 0, shadowStackTop: 0),
+      startProcessorTimer(
+        framesAt: words[StartWord.controllerFrames],
+        bytes: words[StartWord.controllerFrameBytes]),
+      reportProcessorOnline(Int(words[StartWord.index]))
+    else { archHalt() }
+    // This code becomes the idle thread of the processor's own run queue.
+    // A queue that cannot start leaves the processor stopped; the boot
+    // processor's wait for its first thread then refuses the boot.
+    runProcessorScheduler()
     archHalt()
   }
+
+  /// Ask every other processor to stop (the panic path, Panic.swift).
+  @_semantics("tarwin.context.any")
+  func archRequestStop() { armBroadcastStopIPI() }
 
   /// Thread work the exception exit runs on the interrupted thread's stack.
   @_cdecl("tarwin_aarch64_thread_work")
@@ -363,8 +624,9 @@
     runThreadWork()
   }
 
-  /// The one interrupt this composition enables is the EL2 physical
-  /// timer's; no user thread exists, so every other exception is a kernel
+  /// The interrupts this composition enables are, on every processor, the
+  /// EL2 physical timer's and the reschedule and stop requests; no user
+  /// thread exists, so every other exception is a kernel
   /// fault. Classify it the way the architecture package defines and resume
   /// only an expected copy fault.
   ///
@@ -396,6 +658,18 @@
     case .interrupt:
       // A spurious acknowledgement names no interrupt and is not finished.
       guard let interrupt = ArmGICGroup1InterruptIO.acknowledge() else { return }
+      if ArmKernelIPI(acknowledged: interrupt) == .stop {
+        // Another processor is panicking (§30.1): this one records itself
+        // and stays here. Without a panic behind it the request is void.
+        tarwinPanicStop(2, UnsafeRawPointer(frame))
+        ArmGICGroup1InterruptIO.finish(interrupt)
+        return
+      }
+      if ArmKernelIPI(acknowledged: interrupt) == .reschedule {
+        rescheduleInterrupt(number: UInt64(interrupt))
+        ArmGICGroup1InterruptIO.finish(interrupt)
+        return
+      }
       guard interrupt == timerInterruptID else {
         panicOnKernelFault(
           frame: frame, pc: link.pointee, address: UInt64(interrupt), syndrome: syndrome)
@@ -443,5 +717,46 @@
   /// interface of a kernel that runs at EL2.
   func archReset() {
     _ = firmwareCall(UInt64(ArmPSCIFunctionID.systemReset.rawValue), 0, 0, 0)
+  }
+
+  // MARK: The heap's large range (HeapStage.swift)
+
+  /// The page leaves of the range allocations above 64 KiB are placed in,
+  /// changed in place by the memory package's aarch64 port (Tarwin §14.4).
+  typealias ArchLargeRange = ArmKernelLargeRange
+
+  /// Find the leaves of `[base, base + bytes)` under the kernel's root and
+  /// keep the port's view of them at `storage`. Nil unless every page of the
+  /// range has a page leaf in tables inside the direct map.
+  func archEstablishLargeRange(
+    _ storage: UnsafeMutablePointer<ArchLargeRange>, root: UInt64, layout: KernelStartupLayout,
+    base: UInt64, bytes: UInt64
+  ) -> LargeMappingPlatform? {
+    guard let features = processorFeatures()?.features,
+      let tables = KernelLargeRangeTables(
+        format: Aarch64KernelLeafFormat(), store: KernelEntryStore(context: nil, store: heapLeafStore), root: root,
+        directMapBase: UInt(layout.directMapBase), physicalBase: 0,
+        physicalEnd: layout.directMapBytes, base: base, length: bytes),
+      let range = ArmKernelLargeRange(tables: tables, asidBits: features.asidBits)
+    else { return nil }
+    storage.initialize(to: range)
+    return armLargeMappingPlatform(storage)
+  }
+
+  /// Whether every change the heap asked for was taken by the tables and
+  /// the processor.
+  func archLargeRangeIntact(_ range: UnsafeMutablePointer<ArchLargeRange>) -> Bool {
+    range.pointee.refusedInvalidations == 0 && range.pointee.tables.refusedChanges == 0
+  }
+
+  func archLargeRangePageBytes(_ range: UnsafeMutablePointer<ArchLargeRange>) -> UInt64 {
+    range.pointee.tables.pageBytes
+  }
+
+  /// Whether the kernel's tables translate the page at `address`.
+  func archLargePageReachable(_ range: UnsafeMutablePointer<ArchLargeRange>, _ address: UInt64)
+    -> Bool?
+  {
+    range.pointee.tables.isReachable(address)
   }
 #endif

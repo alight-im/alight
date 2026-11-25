@@ -7,6 +7,7 @@ import TarwinImage
 //     --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>]
 //     [--device-tree <file>]
 //     [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>]
+//     [--machine-clint <address>]
 //
 // Stages a kernel image the way tarboot hands it off (Tarwin §6.6, §7.6) and
 // writes the result as one flat memory image to be placed at `--load`:
@@ -37,10 +38,14 @@ import TarwinImage
 // map's panic-record extent (§28.4). The staged image does not cover it, so
 // an emulator that reloads the image on reset leaves it as the kernel wrote it.
 //
-// --machine-entry (rv64) enters in M-mode with no supervisor firmware. With
-// --machine-reset the staging code also answers the SBI system-reset call
-// by writing a SiFive test finisher's reset command at that address; every
-// other SBI call is answered "not supported".
+// --machine-entry (rv64) enters in M-mode with no supervisor firmware: the
+// staging code is then the machine-mode stand-in of MachineFirmware.swift.
+// Every hart of the machine enters it; hart 0 goes on to the kernel. With
+// --machine-reset it answers the SBI system-reset call by writing a SiFive
+// test finisher's reset command at that address. With --machine-clint it
+// answers SBI HSM: the other harts wait, stopped, for the kernel's
+// `hart_start`, which wakes one through its `msip` in the CLINT at that
+// address. Every other SBI call is answered "not supported".
 //
 // It exists so that a linked kernel can be booted under an emulator without
 // firmware. Everything the kernel validates is produced by the code tarboot
@@ -73,7 +78,7 @@ while let argument = arguments.next() {
 }
 guard positional.count == 3 else {
   fail(
-    "usage: tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image> --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>] [--device-tree <file>] [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>]"
+    "usage: tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image> --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>] [--device-tree <file>] [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>] [--machine-clint <address>]"
   )
 }
 let architecture: KernelImageArchitecture
@@ -83,7 +88,7 @@ case "x64": architecture = .x64
 case "rv64": architecture = .rv64
 default: fail("unknown architecture \(positional[0])")
 }
-for key in options.keys where !["load", "ram", "seed", "firmware-table", "device-tree", "machine-entry", "panic-record", "machine-reset"]
+for key in options.keys where !["load", "ram", "seed", "firmware-table", "device-tree", "machine-entry", "panic-record", "machine-reset", "machine-clint"]
   .contains(key) {
   fail("unknown option --\(key)")
 }
@@ -110,6 +115,13 @@ if let text = options["machine-reset"] {
     address != 0, address % 4096 == 0, address < 1 << 31
   else { fail("--machine-reset needs rv64 --machine-entry and a page-aligned address below 2 GiB") }
   machineReset = address
+}
+var machineClint: UInt64?
+if let text = options["machine-clint"] {
+  guard architecture == .rv64, options["machine-entry"] != nil, let address = number(text),
+    address & 0xfff == 0, address < 1 << 31
+  else { fail("--machine-clint needs rv64 --machine-entry and a page-aligned address below 2 GiB") }
+  machineClint = address
 }
 
 // The 64-byte seed: given, or fresh from the host.
@@ -262,75 +274,29 @@ image.append(contentsOf: staged.memory)
 let block = load + page
 switch architecture {
 case .rv64:
-  var words: [UInt32] = []
-  let t0: UInt32 = 5
-  func addi(_ rd: UInt32, _ rs: UInt32, _ value: Int32) -> UInt32 {
-    (UInt32(bitPattern: value) & 0xfff) << 20 | rs << 15 | rd << 7 | 0x13
+  // The supervisor's entry: a1 = the block, then one jump to the kernel
+  // entry; a0 stays the hart identifier the environment supplied.
+  func supervisorEntry(_ code: inout RvCode) {
+    let here = UInt64(code.byteCount)
+    let displacement = Int64(bitPattern: staged.entry &- (load + here + 8))
+    let high = UInt32(truncatingIfNeeded: (displacement + 0x800) >> 12) & 0xfffff
+    let low = UInt32(truncatingIfNeeded: displacement) & 0xfff
+    // auipc a1, <page>; addi a1, a1, -here; auipc t0, hi; jalr x0, lo(t0)
+    code.word(UInt32(page >> 12) << 12 | RvCode.a1 << 7 | 0x17)
+    code.addi(RvCode.a1, RvCode.a1, -Int32(here))
+    code.word(high << 12 | RvCode.t0 << 7 | 0x17)
+    code.word(low << 20 | RvCode.t0 << 15 | 0x67)
   }
-  func csr(_ number: UInt32, _ operation: UInt32) -> UInt32 {
-    number << 20 | t0 << 15 | operation << 12 | 0x73
-  }
+  let words: [UInt32]
   if options["machine-entry"] != nil {
-    // Entered in M-mode with no supervisor firmware (a0 = hart): open
-    // physical memory protection, delegate traps, enable the supervisor's
-    // landing pads, shadow stacks, cache-block operations and timer
-    // comparator (menvcfg),
-    // then drop to S-mode with floating point and vectors on.
-    // A reset leaves satp as it was; the kernel is entered untranslated.
-    words.append(0x1800_1073)  // csrw satp, zero
-    words += [addi(t0, 0, -1), csr(0x3b0, 1)]  // pmpaddr0
-    words += [addi(t0, 0, 0x1f), csr(0x3a0, 1)]  // pmpcfg0
-    words += [0x4b << 12 | t0 << 7 | 0x37, addi(t0, t0, 0x1ff), csr(0x302, 1)]  // medeleg
-    words += [addi(t0, 0, 0x222), csr(0x303, 1)]  // mideleg
-    words += [addi(t0, 0, 0xfc), csr(0x30a, 2)]  // menvcfg: LPE, SSE, CBIE, CBCFE, CBZE
-    // menvcfg.STCE: the supervisor owns its timer comparator (Sstc).
-    words += [addi(t0, 0, 1), 63 << 20 | t0 << 15 | 1 << 12 | t0 << 7 | 0x13, csr(0x30a, 2)]
-    words += [0x2 << 12 | t0 << 7 | 0x37, addi(t0, t0, -0x800), csr(0x300, 3)]  // mstatus.MPP = 0
-    words += [0x7 << 12 | t0 << 7 | 0x37, addi(t0, t0, -0x200), csr(0x300, 2)]  // MPP = S, FS, VS
-    words += [addi(t0, 0, -1), csr(0x306, 1)]  // mcounteren
-    words += [addi(t0, 0, -1), csr(0x30c, 1)]  // mstateen0: supervisor state CSRs
-    if let machineReset {
-      // mtvec = the handler below, at a fixed place in this page.
-      let handlerAt = 0x800
-      words += [t0 << 7 | 0x17, addi(t0, t0, Int32(handlerAt - words.count * 4))]
-      words.append(csr(0x305, 1))
-      // An ecall from S-mode whose extension (a7) is SRST writes the reset
-      // command to the finisher; any other is answered SBI_ERR_NOT_SUPPORTED.
-      // t0 is kept in mscratch.
-      let handler: [UInt32] = [
-        0x3402_92f3,  // csrrw t0, mscratch, t0
-        0x3420_22f3,  // csrr t0, mcause
-        0xff72_8293,  // addi t0, t0, -9
-        0x0202_9063,  // bnez t0, park
-        0x5352_52b7,  // lui t0, 0x53525
-        0x3542_8293,  // addi t0, t0, 0x354
-        0x0058_9e63,  // bne a7, t0, refuse
-        UInt32(machineReset >> 12) << 12 | t0 << 7 | 0x37,  // lui t0, finisher
-        0x0000_7537,  // lui a0, 0x7
-        0x7775_0513,  // addi a0, a0, 0x777
-        0x00a2_a023,  // sw a0, 0(t0)
-        0x1050_0073,  // park: wfi
-        0xffdf_f06f,  // j park
-        0x3410_22f3,  // refuse: csrr t0, mepc
-        0x0042_8293,  // addi t0, t0, 4
-        0x3412_9073,  // csrw mepc, t0
-        0xffe0_0513,  // li a0, -2
-        0x3402_92f3,  // csrrw t0, mscratch, t0
-        0x3020_0073,  // mret
-      ]
-      for (index, word) in handler.enumerated() { put32(word, at: handlerAt + index * 4) }
-    }
-    words += [t0 << 7 | 0x17, addi(t0, t0, 16), csr(0x341, 1), 0x3020_0073]  // mepc; mret
+    // Entered in M-mode with no supervisor firmware: MachineFirmware.swift.
+    words = MachineFirmware(reset: machineReset, clint: machineClint)
+      .assemble(supervisorEntry: supervisorEntry)
+  } else {
+    var code = RvCode()
+    supervisorEntry(&code)
+    words = code.resolved()
   }
-  // auipc a1, <page>; addi a1, a1, -here; auipc t0, hi; jalr x0, lo(t0)
-  let here = UInt64(words.count * 4)
-  let displacement = Int64(bitPattern: staged.entry &- (load + here + 8))
-  let high = UInt32(truncatingIfNeeded: (displacement + 0x800) >> 12) & 0xfffff
-  let low = UInt32(truncatingIfNeeded: displacement) & 0xfff
-  words.append(UInt32(page >> 12) << 12 | 11 << 7 | 0x17)
-  words.append(addi(11, 11, -Int32(here)))
-  words.append(high << 12 | t0 << 7 | 0x17)
-  words.append(low << 20 | t0 << 15 | 0x67)
   for (index, word) in words.enumerated() { put32(word, at: index * 4) }
 case .aarch64:
   // ldr x0, block; ldr x1, entry; br x1

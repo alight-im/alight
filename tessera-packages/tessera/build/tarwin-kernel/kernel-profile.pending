@@ -3,7 +3,9 @@
 # main when the check joined the kernel build. Their diagnostics are counted
 # and reported by every build; a diagnostic in any file not listed here
 # fails it. Paths are relative to tessera-packages. Remove a line when its
-# file is clean; never add one.
+# file is clean. A line is added only by the request that brings a module
+# into the image, for the diagnostics that module already had on main
+# (IM-038); never for a file of a module the image already holds.
 #
 # ArchAarch64.swift: the exception dispatch declares @AnyContext (the entry
 # assembly enters it with interrupts masked), and what it calls in
@@ -35,6 +37,11 @@ tarwin/tarwin-mm/Sources/TarwinMM/KernelAllocator.swift
 tarwin/tarwin-mm/Sources/TarwinMM/KernelHeap.swift
 tarwin/tarwin-mm/Sources/TarwinMM/MemoryObject.swift
 tarwin/tarwin-mm/Sources/TarwinMM/ZstdEntropy.swift
+tarwin/tarwin-mm/ports/Sources/TarwinMMPorts/HeapTagsAarch64.swift
+tarwin/tarwin-mm/ports/Sources/TarwinMMPorts/KernelLargeRange.swift
+tarwin/tarwin-mm/ports/Sources/TarwinMMPorts/KernelLargeRangeAarch64.swift
+tarwin/tarwin-mm/ports/Sources/TarwinMMPorts/KernelLargeRangeRv64.swift
+tarwin/tarwin-mm/ports/Sources/TarwinMMPorts/KernelLargeRangeX64.swift
 tarwin/tarwin-net/Sources/TarwinNet/EndpointAccept.swift
 tarwin/tarwin-net/Sources/TarwinNet/EndpointCalls.swift
 tarwin/tarwin-net/Sources/TarwinNet/EndpointShutdown.swift

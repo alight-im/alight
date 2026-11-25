@@ -23,6 +23,9 @@ struct BootRecord {
   var memory: UInt64
   /// What the panic path needs of this boot (Panic.swift).
   var panic: PanicComposition
+  /// Firmware's identifier of the processor the boot chain entered the
+  /// kernel on, where the architecture is handed one (the hart on rv64).
+  var bootProcessor: UInt64 = 0
   /// Address of the boot processor's scheduling state (`KernelScheduler`),
   /// zero until the scheduler stage establishes it.
   var scheduler: UInt64 = 0
@@ -47,9 +50,14 @@ enum BootStage: UInt8 {
   /// The kernel heap serves the section 14 entry points and its quarantine
   /// has an owner thread; the heap answered the startup check.
   case heap = 6
+  /// Every processor firmware describes has been started, runs on its own
+  /// stacks and control block with its security features on, and reported
+  /// itself online (one processor where the architecture's start is not
+  /// composed).
+  case processors = 7
   /// Preemption-probe build only: two threads that never yield have each
   /// been preempted by the timer repeatedly.
-  case preempted = 7
+  case preempted = 8
 }
 
 /// Offset in the record page of the word that publishes the stage reached

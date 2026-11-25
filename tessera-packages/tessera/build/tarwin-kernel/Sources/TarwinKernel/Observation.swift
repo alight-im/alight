@@ -62,23 +62,34 @@ private func observationPages(
   return UnsafeMutableRawBufferPointer(start: base, count: count)
 }
 
+/// Storage the trace rings of `processors` need, for the metadata carve.
+func traceStorageBytes(processors: Int) -> Int? {
+  guard processors > 0,
+    let bytes = KernelTraceRings.storageBytes(cpus: UInt64(processors), capacity: traceCapacity),
+    bytes <= UInt64(Int32.max)
+  else { return nil }
+  return Int(bytes)
+}
+
 /// Give the kernel its log and trace rings. Called by the scheduler stage
 /// once its clock exists, with interrupts masked. False refuses the boot.
 func startObservation(
   _ record: UnsafeMutablePointer<BootRecord>, memory: UnsafeMutablePointer<KernelMemory>,
   layout: KernelStartupLayout
 ) -> Bool {
-  let processors = UInt64(composedProcessorCount)
+  let processors = UInt64(memory.pointee.processorCount)
   guard MemoryLayout<KernelObservation>.stride <= 4096,
     let logBytes = KernelLog.storageBytes(capacity: logCapacity),
-    let traceBytes = KernelTraceRings.storageBytes(cpus: processors, capacity: traceCapacity),
     let home = observationPages(memory, layout: layout, bytes: 4096),
     let logStorage = observationPages(memory, layout: layout, bytes: logBytes),
-    let traceStorage = observationPages(memory, layout: layout, bytes: traceBytes),
+    let traceBase = UnsafeMutableRawPointer(bitPattern: UInt(memory.pointee.traceStorage)),
     let state = home.baseAddress?.bindMemory(to: KernelObservation.self, capacity: 1),
     let log = KernelLog(
       storage: logStorage, capacity: logCapacity, filter: KernelLogFilter(defaultLevel: .info)),
-    let trace = KernelTraceRings(storage: traceStorage, cpus: processors, capacity: traceCapacity)
+    let trace = KernelTraceRings(
+      storage: UnsafeMutableRawBufferPointer(
+        start: traceBase, count: memory.pointee.traceStorageBytes),
+      cpus: processors, capacity: traceCapacity)
   else { return false }
   state.initialize(to: KernelObservation(log: log, trace: trace))
   guard state.pointee.log.setUnattended(true, cpu: 0), state.pointee.trace.setUnattended(true)
@@ -94,23 +105,31 @@ func startObservation(
   return true
 }
 
-/// Log a message held in the image from processor 0, the one composed.
+/// The processor running this code, for an entry or a record. A kernel
+/// thread stays on its processor (Scheduler.swift), so the answer holds
+/// while the entry is written.
+private func observingProcessor() -> UInt64 { UInt64(currentProcessorIndex()) }
+
+/// Log a message held in the image from the processor running this code.
 func kernelLog(_ category: KernelCategory, _ level: KernelLogLevel, _ message: StaticString) {
   guard let observation = kernelObservation() else { return }
   _ = observation.pointee.log.log(
-    category, level, cpu: 0, at: { schedulerMonotonicNow() }, message)
+    category, level, cpu: observingProcessor(), at: { schedulerMonotonicNow() }, message)
 }
 
 /// Log a section 35 diagnostic under its own category and level.
 func kernelLog(_ report: TarwinDiagnosticReport) {
   guard let observation = kernelObservation() else { return }
-  _ = observation.pointee.log.report(report, cpu: 0, at: { schedulerMonotonicNow() })
+  _ = observation.pointee.log.report(
+    report, cpu: observingProcessor(), at: { schedulerMonotonicNow() })
 }
 
 /// The processor stops running thread `previous` and runs `next`.
 func traceContextSwitch(previous: UInt64, next: UInt64) {
   guard let observation = kernelObservation() else { return }
-  _ = observation.pointee.trace.emit(.contextSwitch, cpu: 0, at: { schedulerMonotonicNow() }) {
+  _ = observation.pointee.trace.emit(
+    .contextSwitch, cpu: observingProcessor(), at: { schedulerMonotonicNow() }
+  ) {
     .contextSwitch(previousThread: previous, nextThread: next)
   }
 }
@@ -118,7 +137,9 @@ func traceContextSwitch(previous: UInt64, next: UInt64) {
 /// Interrupt `number` is entered or left.
 func traceInterrupt(number: UInt64, _ phase: KernelEventPhase) {
   guard let observation = kernelObservation() else { return }
-  _ = observation.pointee.trace.emit(.interrupt, cpu: 0, at: { schedulerMonotonicNow() }) {
+  _ = observation.pointee.trace.emit(
+    .interrupt, cpu: observingProcessor(), at: { schedulerMonotonicNow() }
+  ) {
     .interrupt(number: number, phase: phase)
   }
 }
