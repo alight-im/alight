@@ -1544,6 +1544,45 @@ conformance guest and every QEMU probe. No status word changed and no
 text of the specification was changed. Main stood at 12438 in this
 workspace when the round was written.
 
+Audited at main sequence 12537 (round 76). The round folds the Tarwin
+changes of 12439 to 12537 and re-reads section 16 (Inter-process
+communication), last re-read clause by clause at 4400, against the
+current sources. Folded: 12451 (QE-018, the stock x64 firmware control;
+sections 6 and 34),
+12459 (the GPU kernel and donation modules held to the kernel profile;
+section 8), 12460 with 12483 and 12512 (memory conformance coverage and
+probe wiring in the host-suite registry; section 34), 12468 (the
+aarch64 page-table-entry validator refusing the kernel-unproduced block
+translation hint; section 25), 12471 (IM-044, secondary processors and
+machine-wide evidence before the heap, with aarch64 MTE activated
+before the first tagged allocation; sections 5, 13 and 14), 12482
+(PD-121, ACPI wake-routing facts; sections 19 and 26), 12492 (DV-126,
+reference-counted peer-DMA consent reservations; section 19), 12500
+(QE-019, the QEMU machine floor; sections 6 and 34), 12515 (tiny kernel
+stacks excluded from backtrace walks; sections 28 and 30), 12519 (the
+central record of NET-082; section 21), 12526 and 12537 (the
+conformance guest and IPC embedded checks compiling `TarwinSchedKernel`;
+sections 8, 16 and 34), and 12530 (FZ-035, the `gpu-doorbells` fuzz
+target; sections 22 and 34). 12465 is outside the kernel tree. No
+specification text changed (`Tarwin.md` compared with 12438 by hash).
+Central decisions: 2,269 distinct identifiers at 12537, against 2,265
+at 12438. **Decision-record defect:** the change of 12451 dropped the
+central rows FZ-034 and TS-149 while adding QE-018; NET-082's row was
+also absent after it until 12519 recorded it again. FZ-034 and TS-149
+remain absent centrally and in every package decision file, while the
+changes of 12392 and 12401 and this audit's citations still name them;
+their text is recoverable from the central record at 12438. This audit
+does not edit `docs/decisions.md`. Run here, each filtered with
+`nice -n 10 swift test -j 2`: `TarwinIPCKernelTests.ServiceContextTests`
+(21 passed; the build emitted StrictMemorySafety warnings in
+`KernelServiceContext.swift`, recorded in section 8) and
+`TarwinSecurityTests.PageTableEntryValidationTests` (10 passed). Not
+run: the kernel image, the conformance guest, the end-to-end harness,
+every fuzz target and every QEMU probe. The section-16 evidence is in
+section 16's entry; no status word changed and no text of the
+specification was changed. Main stood at 12537 in this workspace when
+the round was written.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -2565,6 +2604,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   run here; QEMU 6.2 on this machine is no evidence for Zkr, and no
   kernel composition admits the source yet.
 
+- Folded at 12537 (IM-044, the change of 12471; read, no image run),
+  §5.1's rule "features count as present only if every core has them".
+  The linked kernel now starts secondary processors before establishing
+  its heap: each aarch64 processor publishes its own optional-feature
+  and address-width evidence before coming online
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:760`),
+  and `archPrepareMemoryTagging` intersects the optional words and takes
+  the narrowest ASID and physical-address widths only after every
+  processor has published (`:819` to `:842`). This closes the boot
+  processor's-evidence-only defect for the aarch64 composition's MTE
+  decision in the sources. x64 and rv64 still have no equivalent machine
+  evidence (`ArchX64.swift:537` to `:541`, `ArchRv64.swift:769` to
+  `:771` answer success without reading anything), and x64 still starts
+  only its boot processor. **Gaps:** this is composition code read here,
+  not an image boot or an MTE machine run; QEMU on this machine is 6.2
+  while the boot harness now requires 8.1 (QE-019), so the path was not
+  executed.
+
 ### §6 Boot — Partial
 
 - §6.2: UEFI path `tarboot/Sources/Tarboot/UEFIKernelBoot.swift`; SoC path
@@ -3259,6 +3316,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   line does not claim that firmware exit or kernel entry succeeded, and
   the harness still requires the kernel's own stage word. No gap of §6
   is closed.
+
+- Folded at 12537 (QE-018 and QE-019, the changes of 12451 and 12500;
+  read, the harness not run), §6.2 with §34's end-to-end boot evidence.
+  The x64 `tarboot-uefi` control now boots QEMU's stock
+  `edk2-x86_64-code.fd`, while only the `secure-uefi` chain uses
+  `edk2-x86_64-secure-code.fd` (`conformance/e2e/run.sh:546` to `:549`,
+  `:733` to `:737`), so the control no longer measures the wrong
+  firmware path. Every end-to-end boot path first requires QEMU 8.1 or
+  later and refuses an older or unparseable emulator as a harness
+  environment error (`conformance/e2e/toolchain.sh:22` to `:30`), rather
+  than recording a missing emulated feature as Tarwin's boundary. This
+  machine has QEMU 6.2, so no boot was run here and every boot-chain gap
+  stands.
 
 ### §7 Images and the loader — Mechanism
 
@@ -4559,6 +4629,28 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and no recovery boot image was built. This is checking evidence for the
   recovery composition, not a change to the linked kernel's own profile
   gaps.
+
+- Folded at 12537 (the changes of 12459, 12526 and 12537; read, the
+  embedded scripts not run), §8.1. The audit entry of 12459 above already
+  records what that change wrote: `tarwin-gpu/gpu-kernel/check-embedded.sh`
+  and `tarwin-gpu/gpu-donation/check-embedded.sh` now run
+  `tarwin-kernel-check` over their own modules, compile them with strict
+  memory safety and `-no-allocations`, reject unwind tables and reject
+  floating-point or vector registers in the aarch64 object; the scripts
+  were read here and say so. Two composition facts narrow but do not close
+  the surrounding gap: the conformance guest now compiles
+  `TarwinSchedKernel` because `TarwinIPCKernel` needs it
+  (`conformance/guest/build.sh`), and
+  `tarwin-ipc/kernel/check-embedded.sh` now compiles that module too,
+  but `TarwinIPCKernel` itself is still only compiled, not passed to
+  `tarwin-kernel-check`. **New host evidence:** building the filtered
+  `ServiceContextTests` here emitted strict-memory-safety warnings in
+  `tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelServiceContext.swift`
+  for unmarked unsafe constructs (the tests then passed), so even the
+  first half of the profile is not clean there. Checked again at 12537:
+  the whole-link general-register check still runs only for aarch64
+  (`tessera/build/tarwin-kernel/build-kernel.sh:412` to `:417`); the
+  x64 and rv64 regression recorded above stands.
 
 ### §9 Objects, handles and rights — Mechanism
 
@@ -7923,6 +8015,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   kernel's own) and differ in where it is said. Open question 39 stays
   resolved.
 
+- Folded at 12537 (IM-044, the change of 12471; read, no image run),
+  §14.3 ("On CPUs with MTE, the kernel heap is tagged with random tags")
+  with §5.1 and §6.7. The statement above that "tagging is not composed"
+  is out of date for the linked aarch64 kernel's sources. The startup
+  thread now starts secondary processors before the heap
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Scheduler.swift:688`
+  to `:695`); `archPrepareMemoryTagging` waits for every online
+  processor's feature evidence, intersects it, draws one nonzero IRG seed
+  per processor from a separate boot-entropy stream, enables MTE by a
+  remote call on every processor and only then permits heap establishment
+  (`ArchAarch64.swift:788` to `:900`). `establishKernelHeap` passes
+  `armHeapTagPlatform()` and the machine-wide tag policy when that gate is
+  set and maps the backing with tagged normal-memory leaves
+  (`HeapStage.swift:184` to `:220`). **Gaps:** this is read from the
+  sources, not executed in an image or on an MTE machine; x64 and rv64
+  still have no feature intersection and no tagging because the clause is
+  aarch64-specific there; the quarantine, guard-page and per-CPU-cache
+  composition gaps of §14.4 are unaffected. Status unchanged.
+
 ### §15 Synchronization — Mechanism
 
 - §15.1: `kcore/Sources/KCore/{Locks,RwLock,SeqLock,SleepLocks,InterruptLocks}.swift`;
@@ -8927,6 +9038,75 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and converts resumed/deadline/cancelled into `ServiceResume` (`:66` to
   `:75`). **Gaps:** no linked kernel composes this edge with a service
   call, and the target round-trip budget remains unmeasured.
+
+- Re-read clause by clause, caller by caller, at 12537 (last full
+  re-read 4400; `TarwinIPCKernelTests.ServiceContextTests` run here, 21
+  passed, including the IP-087 snapshot test). §16 remains Mechanism.
+  - §16.1: the 64 KiB/64-handle wire limits, bounded queues, `ShouldWait`
+    and `WRITABLE` are still the portable channel mechanisms recorded
+    above. The conformance guest's System calls image now constructs
+    `KernelChannelSpace` and serves `Channel.create`, `write`, `read` and
+    `peek` through `KernelChannelContext`
+    (`conformance/guest/Sources/GuestCases/Syscalls.swift:294` to `:310`,
+    `:1004` to `:1052`), correcting the older statement that the guest
+    runs only the portable state machines. It deliberately uses four
+    messages and 512 bytes a direction for the limit fixture (`:163` to
+    `:166`), so it is not evidence for the default queue. The default
+    1,024 messages is still read by the limit case only; the hosted
+    kernel and the native space take creator-chosen depths. No kernel
+    composition creates a process channel.
+  - §16.1 copy-on-write: **the precapture defect recorded after IP-086
+    is closed in the IPC package by IP-087.** For an eligible payload
+    `KernelServiceContext` now validates the range, reads only the
+    three-word header and passes `nil` as the byte span to
+    `withCaptured`, with the logical byte count and copy-on-write address
+    carried separately (`KernelServiceContext.swift:413` to `:455`;
+    reply `:689` to `:732`, `:956` to `:987`). The filtered
+    `ServiceContextTests` passed here, including
+    `testLargeAlignedCallsAndRepliesAreSnapshottedWithoutAPayloadPrecapture`.
+    **Standing:** no source outside `tarwin-mm/calls` and tests names
+    `MemoryChannelTransfers` or `MemoryMessageCaptures`, so no kernel
+    memory manager is composed as the snapshot owner; the conformance
+    guest has no memory manager under its user block and copies every
+    message. The transfer is therefore mechanism evidence only.
+  - §16.2: event and event-pair signal mechanism stands; composition is
+    still absent outside the object/call providers and their harnesses.
+  - §16.3: the conformance guest now also constructs `KernelPortSpace`,
+    `KernelObserverSpace` and `KernelTimerSpace` and its
+    `CallGuestMachine` conforms to `TimerCallMachine` (therefore to
+    `PortCallMachine`) for the port, observer and timer calls
+    (`Syscalls.swift:263` to `:293`, `:541`). That narrows the old
+    "tests only" wording for those protocols. It does not close the
+    kernel gap: `TarwinIPCKernel` is still absent from the linked
+    kernel's module list (`tessera/build/tarwin-kernel/build-kernel.sh:169`
+    to `:172` lists the portable IPC modules only), no file under the
+    linked kernel's `Sources` imports any IPC module, and nothing in a
+    product kernel registers the port or timer providers.
+  - §16.4: `KernelServiceSpace`, `KernelServiceContext`, direct handle
+    transit, the fused reply-and-receive form and the production
+    scheduler edge of IP-088/IP-089 are present as package mechanisms.
+    `KernelScheduler.serviceOnCPU` now adapts the production scheduler's
+    direct operation (`KernelDirectSchedulerBridge.swift:43` to `:75`).
+    **Gaps unchanged:** no source outside tests composes a
+    `KernelServiceSpace` or conforms to `ServiceCallMachine`; the
+    conformance guest does not compose `Channel.call`, `Service.receive`
+    or `Service.reply`; and the direct message area remains kernel memory
+    copied into and out of rather than the no-kernel-copy per-thread area
+    the clause names (open question 28). LibTessera's
+    `serviceReplyAndReceive` exists, but no production server loop calls
+    it (its only non-test caller found is the benchmark), and
+    `channelRequest` still has no caller outside LibTessera tests.
+  - §16.4 rule 4: the Linux comparator and workload exist as recorded,
+    but no reference-device Tarwin measurement exists. Rule 5's automatic
+    RIDL use remains absent because no generated RIDL client or service
+    package calls the transport.
+  - §16.5: reply/deadline/close state machines and asynchronous call
+    routing are package mechanisms; no kernel timer calls `expireCalls`
+    in composition and no booted kernel has pending user calls. The
+    strict-memory-safety warnings emitted while building these tests are
+    recorded in section 8; they do not invalidate the passed state-machine
+    tests, but they mean the package is not yet clean under the kernel
+    profile's first rule.
 
 ### §17 Time and timers — Partial
 
@@ -15269,6 +15449,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   translations, but changes no kernel composition.
 
 
+- Folded at 12537 (the change of 12468; `PageTableEntryValidationTests`
+  run here, 10 passed), §25.2.1's fail-closed validation of protected
+  page-table writes. The aarch64 decoder of
+  `tarwin-security/Sources/TarwinSecurity/PageTableEntryValidation.swift`
+  now rejects bit 16 of a level-2 block descriptor together with the
+  reserved low output-address bits (`:84` to `:93`): the bit can be
+  FEAT_BBM's translation hint on hardware that has the extension, but the
+  decoder is given no feature evidence and the kernel never produces it.
+  The filtered test passed, including
+  `testReservedAndUnproducedEncodingsAreRefused`, and its benchmark sample
+  did not grow from 10k to 1M entries on this shared host. **Gaps:**
+  this narrows one validator input only; the gated writer itself, the
+  protected-data composition and the target evidence gaps of the section
+  stand.
+
 ### §26 Power and thermal management — Mechanism
 
 - §26.1: `tarwin-power/Sources/TarwinPower/SystemSleep.swift:3`; the state
@@ -20438,6 +20633,30 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   exempt because it is how a pair is first recorded (`run.sh:155` to
   `:168`). **Scope:** harness hygiene, not a passing boot; recorded
   partial-composition boundaries and unrun-suite gaps stand.
+
+- Folded at 12537 (the changes of 12460, 12483, 12512 and 12530; registry
+  and fuzz target read, no host suite or fuzz run), the section's registry
+  coverage. The registry now holds 295 entries (115 script entries), up
+  from 274/104 at 12438. The memory additions are in it: `fuzz.memory` is
+  a regular fuzz suite with both required variants, `memory.kernel` is
+  host-only, aarch64 user translations joins the MTE block behind the
+  QEMU-version minimum, the rv64 user-translation and large-range-guards
+  probes sit beside entropy in the speculation/entropy section, and x64's
+  large-range-guards probes are in their architecture section
+  (`conformance/Sources/HostSuites/Registry.swift:63`, `:312` to `:354`,
+  `:1125` to `:1130`, `:1163` to `:1184`, `:1285` to `:1290`). The change
+  of 12512 adds a machine check against two script names producing the
+  same native image or boundary head (not merely the same probe name), so
+  independently named but duplicate probes can no longer bypass wiring.
+  The new `gpu-doorbells` fuzz target is also registered; FZ-035 records
+  that it judges the doorbell decision, page-set construction and grant
+  hook as total functions rather than depending on a crash oracle. Count
+  regression holds: the x86 memory-protection and hosted
+  system-call-fixture script suites still share one native image with
+  `probe.x64.guarded-control-flow` (`Registry.swift:229` to `:276`,
+  `:1023` to `:1043`), so generated schedule words can still silently
+  drop every such probe. No count check or ordering validator exists.
+  None of the added suites was run here.
 
 ### §35 Diagnostics — Partial
 
