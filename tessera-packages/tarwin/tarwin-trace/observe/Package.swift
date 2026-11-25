@@ -17,6 +17,7 @@ let package = Package(
   platforms: [.macOS("26.0")],
   products: [
     .library(name: "TarwinObserve", targets: ["TarwinObserve"]),
+    .library(name: "TarwinObserveEntries", targets: ["TarwinObserveEntries"]),
     .library(name: "TarwinObserveSites", targets: ["TarwinObserveSites"]),
     .library(name: "TarwinObserveNet", targets: ["TarwinObserveNet"]),
   ],
@@ -43,6 +44,13 @@ let package = Package(
       dependencies: [
         .product(name: "TarwinTrace", package: "tarwin-trace"),
         .product(name: "TarwinProbe", package: "tarwin-probe"),
+      ]),
+    .target(
+      name: "TarwinObserveEntries",
+      dependencies: [
+        "TarwinObserve",
+        .product(name: "TarwinProbe", package: "tarwin-probe"),
+        .product(name: "TarwinProbeEntries", package: "tarwin-probe"),
       ]),
     .target(
       name: "TarwinObserveSites",
@@ -87,9 +95,10 @@ let package = Package(
     .testTarget(
       name: "TarwinObserveTests",
       dependencies: [
-        "TarwinObserve",
+        "TarwinObserve", "TarwinObserveEntries",
         .product(name: "TarwinTrace", package: "tarwin-trace"),
         .product(name: "TarwinProbe", package: "tarwin-probe"),
+        .product(name: "TarwinProbeEntries", package: "tarwin-probe"),
       ],
       path: "tests/TarwinObserveTests"),
     .testTarget(
