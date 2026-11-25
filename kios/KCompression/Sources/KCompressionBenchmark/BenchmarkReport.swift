@@ -38,7 +38,8 @@ enum BenchmarkReport {
             let worst = group.map(\.ratio).min()!
             let mean = exp(group.map { log($0.ratio) }.reduce(0, +) / Double(group.count))
             let parts = key.split(separator: "|")
-            lines.append(String(format: "| %@ | %@ | %@ | %d | %.2fx | %.2fx |", String(parts[0]), String(parts[1]), String(parts[2]), group.count, worst, mean))
+            let ratios = String(format: "%.2fx | %.2fx", worst, mean)
+            lines.append("| \(parts[0]) | \(parts[1]) | \(parts[2]) | \(group.count) | \(ratios) |")
         }
         lines.append("")
         lines.append("### Every cell (median MB/s of uncompressed data)")
@@ -48,9 +49,9 @@ enum BenchmarkReport {
         for cell in cells {
             let ours = cell.oursSeconds > 0 ? String(format: "%.1f", cell.ourThroughput) : "n/a"
             let ratio = cell.oursSeconds > 0 ? String(format: "%.2fx", cell.ratio) : cell.note
-            lines.append(String(
-                format: "| %@ | %@ | %@ | %@ | %.1f | %@ | %@ | %@ |", cell.group, cell.algorithm, cell.operation,
-                cell.input, cell.platformThroughput, ours, ratio, cell.exact))
+            let platform = String(format: "%.1f", cell.platformThroughput)
+            lines.append(
+                "| \(cell.group) | \(cell.algorithm) | \(cell.operation) | \(cell.input) | \(platform) | \(ours) | \(ratio) | \(cell.exact) |")
         }
         return lines.joined(separator: "\n") + "\n"
     }

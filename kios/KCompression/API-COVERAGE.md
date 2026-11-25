@@ -117,5 +117,7 @@ output chunkings, from one byte at a time to 4 MiB, and require identical traces
 line per cell. It builds and runs on every platform: its clock is the standard library's
 `ContinuousClock`, and its reference side is the system's compression library where the system has
 one and KCompression itself everywhere else (or with `--reference kcompression`), in which case a
-cell reports KCompression's absolute speed in both columns. The `filter` group needs the system's
-Swift overlay and is left out where there is none.
+cell reports KCompression's absolute speed in both columns. The `filter` group follows the same
+rule: its reference is the system's Swift filters when the system library is the reference and
+KCompression's own filters otherwise. Each result line is written to standard output as its cell
+completes, without relying on the C library's buffering mode.
