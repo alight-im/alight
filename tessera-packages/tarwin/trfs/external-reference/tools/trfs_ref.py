@@ -73,13 +73,18 @@ class Image:
             raise Damage("image is not a positive number of TRFS sectors")
         self.data = data
         self.sectors = len(data) // SECTOR
+        # The first use authentication proves for a sector.  Reusing a file
+        # page is required (a clone shares immutable pages), and index nodes
+        # are shared between retained roots; reusing a sector across those
+        # roles is an overwritten or type-confused committed sector.
+        self.uses = {}
 
     def sector(self, index):
         if not 0 <= index < self.sectors:
             raise Damage(f"sector {index} outside image")
         return self.data[index * SECTOR:(index + 1) * SECTOR]
 
-    def deref(self, ref, before=None, what="reference"):
+    def deref(self, ref, before=None, what="reference", use=None):
         index, digest = ref
         if index < 2 or index >= self.sectors or digest == bytes(32):
             raise Damage(f"{what}: empty or out-of-range reference")
@@ -88,6 +93,10 @@ class Image:
         sector = self.sector(index)
         if hashlib.sha256(sector).digest() != digest:
             raise Damage(f"{what}: sector {index} hash mismatch")
+        if use is not None:
+            earlier = self.uses.setdefault(index, use)
+            if earlier != use:
+                raise Damage(f"{what}: sector {index} is already used as {earlier}")
         return index, sector
 
 
@@ -141,7 +150,7 @@ def parse_record(image, index, sector, before):
         raise Damage(f"record {index}: nonzero name padding")
     index_ref = parse_ref(sector, 4056)
     if not empty_ref(index_ref):
-        image.deref(index_ref, before=index, what=f"record {index} index")
+        image.deref(index_ref, before=index, what=f"record {index} index", use="index node")
     if not empty_ref(previous):
         # The walk itself authenticates the predecessor; only its ordering is here.
         if previous[0] >= index:
@@ -160,14 +169,15 @@ def parse_record(image, index, sector, before):
         if subtype == 3:
             if not 1 <= value <= SECTOR or empty_ref(blob):
                 raise Damage(f"record {index}: malformed link inode")
-            blob_index, target_sector = image.deref(blob, before=index, what=f"record {index} link target")
+            blob_index, target_sector = image.deref(
+                blob, before=index, what=f"record {index} link target", use="link target")
             del blob_index
             if any(target_sector[value:]) or not valid_link_target(target_sector[:value]):
                 raise Damage(f"record {index}: invalid link target")
     elif tag == 3:
         if subtype != 0 or value != 0 or name_length != 0 or empty_ref(blob):
             raise Damage(f"record {index}: malformed page mapping")
-        image.deref(blob, before=index, what=f"record {index} page")
+        image.deref(blob, before=index, what=f"record {index} page", use="file page")
     elif tag == 4:
         if value != 0 or subtype != 0 or name_length != 0 or not empty_ref(blob):
             raise Damage(f"record {index}: malformed truncate barrier")
@@ -189,7 +199,7 @@ def chain(image, head, tail):
     ref = head
     before = tail
     while not empty_ref(ref):
-        index, sector = image.deref(ref, before=before, what="metadata chain")
+        index, sector = image.deref(ref, before=before, what="metadata chain", use="metadata record")
         record = parse_record(image, index, sector, before)
         result.append(record)
         ref = record["previous"]
@@ -329,7 +339,7 @@ def replay(records):
 
 
 def parse_index_node(image, ref, level, tail):
-    index, sector = image.deref(ref, what="index node")
+    index, sector = image.deref(ref, what="index node", use="index node")
     if index >= tail:
         raise Damage(f"index node {index}: outside committed tail")
     if sector[:8] != INDEX_MAGIC or sector[9] != 0 or any(sector[14:32]):
@@ -390,13 +400,17 @@ def leaf_entries(image, index, sector, count, used, tail):
             elif subtype == 3:
                 if not 1 <= value <= SECTOR:
                     raise Damage(f"index leaf {index}: bad link length")
-                image.deref(parse_ref(payload, 0), before=index, what=f"index leaf {index} link target")
+                image.deref(
+                    parse_ref(payload, 0), before=index,
+                    what=f"index leaf {index} link target", use="link target")
             else:
                 raise Damage(f"index leaf {index}: bad inode subtype")
         elif tag == 3:
             if subtype != 0 or name_length != 0 or value != 0:
                 raise Damage(f"index leaf {index}: malformed page entry")
-            image.deref(parse_ref(payload, 0), before=index, what=f"index leaf {index} page")
+            image.deref(
+                parse_ref(payload, 0), before=index,
+                what=f"index leaf {index} page", use="file page")
         else:
             first = u64(payload, 0)
             if key != 0 or subtype != 0 or name_length != 0 or obj <= 1 or value == 0:
@@ -472,7 +486,7 @@ def read_index(image, root, tail):
         if entries:
             raise Damage("empty index root with entries")
         return entries
-    root_index, root_sector = image.deref(root, what="index root")
+    root_index, root_sector = image.deref(root, what="index root", use="index node")
     del root_sector
     if root_index >= tail:
         raise Damage("index root outside committed tail")

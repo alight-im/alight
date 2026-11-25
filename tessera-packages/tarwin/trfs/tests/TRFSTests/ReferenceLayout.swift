@@ -40,6 +40,65 @@ final class ReferenceLayoutTests: XCTestCase {
     bytes.map { String(format: "%02x", $0) }.joined()
   }
 
+  private func put64(_ value: UInt64, into sector: inout [UInt8], at offset: Int) {
+    for byte in 0..<8 { sector[offset + byte] = UInt8(truncatingIfNeeded: value >> UInt64(byte * 8)) }
+  }
+
+  private func putRef(index: Int, digest: [UInt8], into sector: inout [UInt8], at offset: Int) {
+    put64(UInt64(index), into: &sector, at: offset)
+    sector.replaceSubrange((offset + 8)..<(offset + 40), with: digest)
+  }
+
+  private func record(
+    object: UInt64, key: UInt64, value: UInt64, tag: UInt8, subtype: UInt8,
+    previous: (index: Int, digest: [UInt8])? = nil,
+    blob: (index: Int, digest: [UInt8])? = nil
+  ) -> [UInt8] {
+    var sector = [UInt8](repeating: 0, count: 4096)
+    sector.replaceSubrange(0..<8, with: [0x54, 0x52, 0x46, 0x4e, 0, 0, 1, 0])
+    put64(object, into: &sector, at: 8)
+    put64(key, into: &sector, at: 16)
+    put64(value, into: &sector, at: 24)
+    if let previous { putRef(index: previous.index, digest: previous.digest, into: &sector, at: 32) }
+    if let blob { putRef(index: blob.index, digest: blob.digest, into: &sector, at: 72) }
+    sector[112] = tag
+    sector[113] = subtype
+    return sector
+  }
+
+  private func anchor(
+    generation: UInt64, tail: UInt64, sectors: UInt64, head: (index: Int, digest: [UInt8])
+  ) -> [UInt8] {
+    var sector = [UInt8](repeating: 0, count: 4096)
+    sector.replaceSubrange(0..<8, with: [0x54, 0x52, 0x46, 0x53, 0, 0, 1, 0])
+    put64(generation, into: &sector, at: 8)
+    put64(tail, into: &sector, at: 16)
+    put64(sectors, into: &sector, at: 24)
+    putRef(index: head.index, digest: head.digest, into: &sector, at: 32)
+    let digest = TestSHA256.hash(Array(sector[0..<4064]))
+    sector.replaceSubrange(4064..<4096, with: digest)
+    return sector
+  }
+
+  /// A minimal chain volume whose file has one page. `pageSector` chooses
+  /// what the page reference names; the control uses a real data sector and
+  /// the malformed image uses the file's own metadata-record sector.
+  private func syntheticChainImage(pageSector: Int) -> (image: Data, root: [UInt8]) {
+    var sectors = [[UInt8]](repeating: [UInt8](repeating: 0, count: 4096), count: 6)
+    for byte in 0..<4096 { sectors[3][byte] = UInt8(truncatingIfNeeded: byte &* 5 &+ 3) }
+    let inode = record(object: 2, key: 0, value: 4096, tag: 2, subtype: 1)
+    sectors[2] = inode
+    let inodeDigest = TestSHA256.hash(inode)
+    let dataDigest = TestSHA256.hash(sectors[pageSector])
+    let head = record(
+      object: 2, key: 0, value: 0, tag: 3, subtype: 0,
+      previous: (2, inodeDigest), blob: (pageSector, dataDigest))
+    sectors[4] = head
+    let headDigest = TestSHA256.hash(head)
+    sectors[1] = anchor(generation: 3, tail: 6, sectors: 6, head: (4, headDigest))
+    return (sectors.reduce(into: Data()) { $0.append(contentsOf: $1) }, headDigest)
+  }
+
   private func runChecker(
     python: String, script: String, image: URL, expect: URL, root: String
   ) throws -> (Int32, String) {
@@ -134,5 +193,37 @@ final class ReferenceLayoutTests: XCTestCase {
     try corrupted.write(to: corruptedURL)
     let corrupt = try runChecker(python: python, script: script, image: corruptedURL, expect: expectURL, root: rootHex)
     XCTAssertNotEqual(corrupt.0, 0, "a corrupted chain sector must not authenticate")
+  }
+
+  func testPythonFormatReferenceRejectsMetadataReuseAsFileData() throws {
+    let python = try XCTUnwrap(python(), "python3 is required for the independent format checker")
+    let temporary = FileManager.default.temporaryDirectory
+      .appendingPathComponent("trfs-layout-reuse-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    let expectURL = temporary.appendingPathComponent("expect.json")
+    try Data("[]".utf8).write(to: expectURL)
+    let package = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let script = package.appendingPathComponent("external-reference/tools/xts_ref.py").path
+
+    // A real data sector makes the same minimal chain valid, so the reused
+    // metadata sector below is the behavior under test rather than the shape
+    // of the synthetic image.
+    let control = syntheticChainImage(pageSector: 3)
+    let controlURL = temporary.appendingPathComponent("control.img")
+    try control.image.write(to: controlURL)
+    let accepted = try runChecker(
+      python: python, script: script, image: controlURL, expect: expectURL, root: hex(control.root))
+    XCTAssertEqual(accepted.0, 0, accepted.1)
+
+    let confused = syntheticChainImage(pageSector: 2)
+    let confusedURL = temporary.appendingPathComponent("confused.img")
+    try confused.image.write(to: confusedURL)
+    let refused = try runChecker(
+      python: python, script: script, image: confusedURL, expect: expectURL, root: hex(confused.root))
+    XCTAssertNotEqual(
+      refused.0, 0,
+      "a sector already committed as a metadata record must not also authenticate as file data")
   }
 }
