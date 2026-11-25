@@ -203,3 +203,56 @@ private func flushRequest(_ type: UInt32 = 0) -> [UInt8] {
   #expect(VirtioPmem.transfer(segments: spans, host: host, flushActive: &active) == .complete(4))
   #expect(host.beginCalls == 1 && host.finishCalls == 1)
 }
+
+@Test func pmemStoppedStateRestoresAQuiescedQueueOnly() throws {
+  func enable(_ device: VirtioPmem) throws -> VirtioPCIBridge {
+    let base: UInt64 = 0xc000_0000
+    let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+    try #require(bridge.install(device.function, slot: 0))
+    func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+      bridge.write(address: base + at, width: width, value: value)
+    }
+    try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+    try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+    try #require(put(20, 1, 1) && put(20, 1, 3) && put(8, 4, 1) && put(12, 4, 1))
+    try #require(put(20, 1, 11))
+    try #require(put(22, 2, 0) && put(32, 8, 0) && put(40, 8, 64) && put(48, 8, 128))
+    try #require(put(28, 2, 1) && put(20, 1, 15))
+    return bridge
+  }
+
+  let host = PmemPort()
+  let device = try #require(VirtioPmem(queueSize: 4, vectors: 2, pageSize: 4096, host: host))
+  _ = try enable(device)
+  #expect(host.pinCount == 1)
+  let state = try #require(device.function.stoppedState())
+
+  let restoredHost = PmemPort()
+  let restored = try #require(
+    VirtioPmem(queueSize: 4, vectors: 2, pageSize: 4096, host: restoredHost))
+  #expect(restored.function.restoreStoppedState(state))
+  #expect(restoredHost.pinCount == 1)
+  #expect(restoredHost.master)
+  #expect(restored.function.stoppedState() == state)
+
+  // A flush the backing has not completed is host operation state, not queue
+  // state, so a machine in that condition has no complete stopped record yet.
+  let activeHost = PmemPort()
+  let activeDevice = try #require(
+    VirtioPmem(queueSize: 4, vectors: 2, pageSize: 4096, host: activeHost))
+  let base: UInt64 = 0xc000_0000
+  let activeBridge = try enable(activeDevice)
+  activeHost.put(0, 1024, 8)
+  activeHost.put(8, 4, 4)
+  activeHost.put(12, 1, 2)
+  activeHost.put(14, 1, 2)
+  activeHost.put(16, 1040, 8)
+  activeHost.put(24, 4, 4)
+  activeHost.put(28, 2, 2)
+  for (index, byte) in flushRequest().enumerated() { activeHost.bytes[1024 + index] = byte }
+  activeHost.put(66, 1, 2)
+  #expect(activeHost.pinCount == 1)
+  #expect(activeBridge.write(address: base + 4096, width: 2, value: 0))
+  #expect(activeHost.beginCalls == 1)
+  #expect(activeDevice.function.stoppedState() == nil)
+}
