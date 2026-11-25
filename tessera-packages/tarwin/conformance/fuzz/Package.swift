@@ -22,6 +22,7 @@ let package = Package(
     .library(name: "UsbFuzz", targets: ["UsbFuzz"]),
     .library(name: "NvmeFuzz", targets: ["NvmeFuzz"]),
     .library(name: "TvmmFuzz", targets: ["TvmmFuzz"]),
+    .library(name: "GpuFuzz", targets: ["GpuFuzz"]),
     .library(name: "FuzzTargets", targets: ["FuzzTargets"]),
     .executable(name: "tarwin-fuzz", targets: ["tarwin-fuzz"]),
   ],
@@ -48,6 +49,7 @@ let package = Package(
     .package(path: "../../drivers/usb-storage"),
     .package(path: "../../tvmm"),
     .package(path: "../../tarwin-probe"),
+    .package(path: "../../tarwin-gpu"),
     .package(path: "../../tarwin-probe/compiler"),
   ],
   targets: [
@@ -113,9 +115,12 @@ let package = Package(
         .product(name: "TarwinIPC", package: "tarwin-ipc")]),
     .target(name: "TvmmFuzz",
       dependencies: ["FuzzCore", .product(name: "TVMM", package: "tvmm")]),
+    .target(name: "GpuFuzz",
+      dependencies: ["FuzzCore", .product(name: "TarwinGPU", package: "tarwin-gpu"),
+        .product(name: "TarwinObject", package: "tarwin-object")]),
     .target(name: "FuzzTargets",
       dependencies: ["FuzzCore", "ImageFuzz", "SyscallEntryFuzz", "NetFuzz", "FileSystemFuzz",
-        "HypervisorFuzz", "RingPeerFuzz", "HardeningFuzz", "PanicFuzz", "ProbeFuzz", "BootFuzz", "UpdateFuzz", "FirmwareFuzz", "InputFuzz", "VirtioFuzz", "UsbFuzz", "NvmeFuzz", "TvmmFuzz"]),
+        "HypervisorFuzz", "RingPeerFuzz", "HardeningFuzz", "PanicFuzz", "ProbeFuzz", "BootFuzz", "UpdateFuzz", "FirmwareFuzz", "InputFuzz", "VirtioFuzz", "UsbFuzz", "NvmeFuzz", "TvmmFuzz", "GpuFuzz"]),
     .executableTarget(name: "tarwin-fuzz", dependencies: ["FuzzCore", "FuzzTargets"]),
     .testTarget(name: "FuzzCoreTests", dependencies: ["FuzzCore"], path: "tests/FuzzCoreTests"),
     .testTarget(
@@ -153,6 +158,8 @@ let package = Package(
       path: "tests/UsbFuzzTests"),
     .testTarget(name: "TvmmFuzzTests", dependencies: ["FuzzCore", "TvmmFuzz"],
       path: "tests/TvmmFuzzTests"),
+    .testTarget(name: "GpuFuzzTests", dependencies: ["FuzzCore", "GpuFuzz"],
+      path: "tests/GpuFuzzTests"),
     .testTarget(name: "UpdateFuzzTests", dependencies: ["FuzzCore", "UpdateFuzz"],
       path: "tests/UpdateFuzzTests"),
   ])
