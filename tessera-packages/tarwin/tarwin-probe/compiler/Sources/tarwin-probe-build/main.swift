@@ -87,4 +87,6 @@ case .failure(.refused(let findings)):
       .joined(separator: "\n"))
 case .failure(.rejected(let failure)): fail("rejected by the analysis: \(failure)")
 case .failure(.link(let refusal)): fail("cannot link: \(refusal)")
+case .failure(.evidence), .failure(.signing):
+  fail("internal error: unsigned text construction reached the signing pipeline")
 }
