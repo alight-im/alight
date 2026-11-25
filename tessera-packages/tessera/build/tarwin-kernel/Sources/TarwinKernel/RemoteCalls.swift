@@ -42,6 +42,9 @@ import TarwinTrace
     /// Shootdown-probe build: have this processor's first thread read the
     /// byte at the argument.
     case probeRead = 2
+    /// aarch64: program this processor's memory-tagging controls and seed
+    /// its allocation-tag generator before the tagged heap exists.
+    case enableMemoryTagging = 3
   }
 
   /// How long every processor has to run a routine it was sent.
@@ -64,6 +67,10 @@ import TarwinTrace
     #if TARWIN_KERNEL_SHOOTDOWN_PROBE
       case .probeRead:
         shootdownProbeRequest(argument)
+    #endif
+    #if arch(arm64)
+      case .enableMemoryTagging:
+        archServeMemoryTagging()
     #endif
     default:
       schedulerFault(31)
