@@ -3,7 +3,7 @@ import TarwinObject
 import TarwinSched
 import XCTest
 
-private func presentationEmber(_ index: UInt32) -> UInt64 {
+private func presentationKMetal(_ index: UInt32) -> UInt64 {
   guard let bit = TarwinEntitlement.ember(index) else { fatalError("bad entitlement") }
   return bit
 }
@@ -34,7 +34,7 @@ private func withPresentationContext(
 
 final class PresentationTests: XCTestCase {
   func testOnlyDriverWorkersReceiveTheFrameDeadline() {
-    let render = presentationEmber(0)
+    let render = presentationKMetal(0)
     accounting(entitlements: render, executableEntitlements: render) { client, _, tree, _, _, _ in
       withPresentationContext(
         operations: GpuOperationClass.render, epoch: 4, client: client, tree: tree
@@ -116,7 +116,7 @@ final class PresentationTests: XCTestCase {
   }
 
   func testRestartCannotChargeOrFinishAReplacementFrame() {
-    let render = presentationEmber(0)
+    let render = presentationKMetal(0)
     accounting(entitlements: render, executableEntitlements: render) { client, _, tree, _, _, _ in
       var bytes = [UInt64](repeating: 0, count: 1)
       bytes.withUnsafeMutableBufferPointer { slab in
@@ -172,8 +172,8 @@ final class PresentationTests: XCTestCase {
   }
 
   func testLowLatencyPresentationUsesLiveEntitlementsAndExactContext() {
-    let render = presentationEmber(0)
-    let lowLatency = presentationEmber(5)
+    let render = presentationKMetal(0)
+    let lowLatency = presentationKMetal(5)
     let both = render | lowLatency
     let lowOperations = GpuOperationClass.render | GpuOperationClass.lowLatencyPresent
 

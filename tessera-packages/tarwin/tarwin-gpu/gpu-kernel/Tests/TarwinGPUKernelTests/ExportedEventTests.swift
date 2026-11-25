@@ -43,8 +43,7 @@ private typealias Queue = KMetalPresentationQueue<
   KMetalExportedPresentation<DeviceBackend, KernelEventFence>
 >
 
-/// KMetal's shared event exported as a Tarwin fence (Ember.md sections 11 and
-/// 12 over Tarwin section 22.2): the queue's completions are the only thing
+/// KMetal's shared event exported as a Tarwin fence (Tarwin.md sections 22.2 and 22.9): the queue's completions are the only thing
 /// that moves the fence a client in another process waits on.
 final class ExportedEventTests: XCTestCase {
   /// A driver with a fence at `initial` over word 1 of its memory, a client

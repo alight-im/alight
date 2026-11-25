@@ -17,7 +17,7 @@ final class TvGpuRingTests: XCTestCase {
     (0..<count).map { seed &+ UInt8($0) }
   }
 
-  func testLayoutRequiresEmberGeometryAndAlignedStorage() {
+  func testLayoutRequiresKMetalGeometryAndAlignedStorage() {
     let ringBytes = 128 + 64 * 64
     memory(ringBytes) { storage in
       storage.baseAddress!.initializeMemory(as: UInt8.self, repeating: 0xaa, count: storage.count)

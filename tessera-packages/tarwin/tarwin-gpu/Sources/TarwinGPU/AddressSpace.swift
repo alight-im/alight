@@ -291,8 +291,8 @@ public struct GpuAddressSpace: ~Copyable {
     return translation
   }
 
-  /// Admit an object range into a shared-virtual space (Ember.md section
-  /// 8.1). The device translates through the process's page tables, so the
+  /// Admit an object range into a shared-virtual space (Tarwin.md sections
+  /// 13.12 and 22.7). The device translates through the process's page tables, so the
   /// GPU address is not chosen: it is the CPU address of the process's own
   /// mapping of the allocation's Memory object, plus `allocationOffset`.
   /// Shared virtual addressing does not replace object admission: a command

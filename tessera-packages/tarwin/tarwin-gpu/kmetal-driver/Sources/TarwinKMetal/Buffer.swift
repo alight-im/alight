@@ -1,5 +1,5 @@
-/// How the device may reach a buffer through its GPU translation (Ember.md
-/// section 7 rule 5). The direction is the device's, not the CPU's.
+/// How the device may reach a buffer through its GPU translation (Tarwin.md
+/// section 22.7 rule 3). The direction is the device's, not the CPU's.
 public enum KMetalBufferAccess {
   public static let deviceRead: UInt64 = 1 << 0
   public static let deviceWrite: UInt64 = 1 << 1
@@ -42,7 +42,7 @@ public struct KMetalBufferSlot {
 
 public struct KMetalBufferDescription: Equatable {
   /// The local object binding the driver established for this context
-  /// (Ember.md section 5); it is not a handle, pointer or physical address.
+  /// (Tarwin.md section 22); it is not a handle, pointer or physical address.
   public let binding: UInt64
   /// The buffer's first GPU address in its address space.
   public let address: UInt64
@@ -74,12 +74,12 @@ public enum KMetalBufferRelease: Equatable {
   case refused
 }
 
-/// The buffers of one driver-managed GPU address space (Ember.md sections 3,
+/// The buffers of one driver-managed GPU address space (Tarwin.md section 22,
 /// 8 and 9; Tarwin.md section 22.1 rule 3).
 ///
 /// A buffer is a linear byte range. Its GPU address comes from the driver's
 /// allocator of the space, which records the buffer as the range's owner, so
-/// a command can name memory either way Ember.md section 5 allows: as a
+/// a command can name memory either way Tarwin.md section 22 allows: as a
 /// local object with an offset (`range(of:offset:bytes:access:context:)`),
 /// or as a GPU virtual address (`range(at:bytes:access:context:space:)`).
 /// Both answer only for whole ranges inside one live buffer of the asking
@@ -195,7 +195,7 @@ public struct KMetalBufferTable: ~Copyable {
   }
 
   /// Validate the range a command names as a GPU virtual address of `space`
-  /// (Ember.md section 8: every virtual address is validated against the
+  /// (Tarwin.md section 22.7: every virtual address is validated against the
   /// context's live bindings before execution). nil when no one buffer of
   /// `context` holds all of it with that access.
   public func range(
@@ -237,7 +237,7 @@ public struct KMetalBufferTable: ~Copyable {
   }
 
   /// Close the client's reference and release the memory when it can be
-  /// (Ember.md section 3). From the first call on the buffer names nothing
+  /// (Tarwin.md section 22). From the first call on the buffer names nothing
   /// in new work, whatever the answer. The memory goes, and the addresses
   /// return to `space`, once no submitted work names the buffer, `drained`
   /// says its CPU and DMA mappings are gone, and `invalidated` says the

@@ -1,4 +1,4 @@
-/// Operation classes a context can be created for (Ember.md section 32).
+/// Operation classes a context can be created for (Tarwin.md section 22).
 /// The values are the bits Tarwin's GPU package uses for the same classes.
 public enum KMetalOperation {
   public static let render: UInt64 = 1 << 0
@@ -11,7 +11,7 @@ public enum KMetalOperation {
   public static let all: UInt64 = (1 << 7) - 1
 }
 
-/// What the driver told the client about its epoch (Ember.md sections 15
+/// What the driver told the client about its epoch (Tarwin.md section 22
 /// and 27).
 public enum KMetalEpochIndication: Equatable {
   case reset
@@ -26,7 +26,7 @@ public enum KMetalContextState: Equatable {
   case lost
 }
 
-/// The client's view of one context (Ember.md section 4): one process, one
+/// The client's view of one context (Tarwin.md section 22): one process, one
 /// adapter, one device epoch and the operation classes it was admitted for.
 /// The driver's context ticket is the identity; this value carries no
 /// authority of its own, since the driver validates every command again.

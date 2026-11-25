@@ -20,7 +20,7 @@ public protocol GpuSharedVirtualHardware: ~Copyable {
 /// Why a shared-virtual GPU address space was not made. In every case the
 /// device is left without a PASID for the process, and the driver builds a
 /// driver-managed address space with its own admitted mappings instead
-/// (Ember.md §8.1: shared virtual addressing is never fallen back to or
+/// (Tarwin.md sections 13.12 and 22.7: shared virtual addressing is never fallen back to or
 /// from silently).
 public enum GpuSharedVirtualRefusal: Equatable, Error {
   /// The context, device, epoch or record storage is not usable.
