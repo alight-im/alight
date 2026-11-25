@@ -8,6 +8,8 @@ import XCTest
   import Darwin
 #endif
 
+import Synchronization
+
 /// The presentation transport is on the frame path. Once its fixed slots are
 /// allocated, a command/receipt round trip must cost the same after arbitrary
 /// history: monotonic positions and slot reuse must never trigger a scan,
@@ -122,6 +124,39 @@ final class TvGpuTransportScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThanOrEqual(
       second, first * 3,
       "doorbell access minimum batch cost grew from \(first) to \(second) ns")
+  }
+
+  /// The client-side doorbell edge is one store on the command submission
+  /// path; repeated submissions must not make it scan or allocate.
+  func testClientDoorbellStoreCostDoesNotGrowAtScale() {
+    let raw = UnsafeMutableRawPointer.allocate(byteCount: 64, alignment: 64)
+    defer { raw.deallocate() }
+    let word = raw.assumingMemoryBound(to: Atomic<UInt32>.self)
+    word.initialize(to: Atomic(1))
+    defer { word.deinitialize(count: 1) }
+    guard var store = TvGpuDoorbellStore(page: raw) else {
+      return XCTFail("aligned doorbell page rejected")
+    }
+    let iterations = 200_000
+    let batch = 25_000
+    var batchTimes: [UInt64] = []
+    var start = Self.nanoseconds()
+    for iteration in 0..<iterations {
+      store.ring()
+      if (iteration + 1) % batch == 0 {
+        let end = Self.nanoseconds()
+        batchTimes.append(end - start)
+        start = end
+      }
+    }
+    XCTAssertEqual(word.pointee.load(ordering: .acquiring), 0)
+    let half = batchTimes.count / 2
+    guard let first = batchTimes[..<half].min(), let second = batchTimes[half...].min()
+    else { return XCTFail("benchmark produced no comparable batches") }
+    print("tvgpu client doorbell-store batch times (ns per \(batch)): \(batchTimes)")
+    XCTAssertLessThanOrEqual(
+      second, first * 3,
+      "client doorbell-store minimum batch cost grew from \(first) to \(second) ns")
   }
 
   func testNegotiationCostDoesNotGrowAtScale() {
