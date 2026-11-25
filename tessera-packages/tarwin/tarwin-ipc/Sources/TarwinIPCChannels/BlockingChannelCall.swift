@@ -193,7 +193,7 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU & ~Copyable> {
     invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
     notify: (UnsafePointer<ObjectHeader>) -> Void, direct: Bool = true
   ) -> BlockingCallStart {
-    guard caller != 0, message.bytes.count >= 24 else { return .failed(code: 1) }
+    guard caller != 0, message.byteCount >= 24 else { return .failed(code: 1) }
     let transaction = blockingCallWord(message.bytes)
     guard serviceRequestTransactionValid(message.bytes, transaction: transaction),
       queued.caller(service: service.service, transaction: transaction) == nil,

@@ -38,6 +38,7 @@ final class Host: @unchecked Sendable {
   let manualClock = Atomic<UInt64>(0)
   /// Whether the calling process holds `tessera.power.wake`.
   let wakeEntitled = Atomic<Bool>(false)
+  let snapshotBox = HostSnapshotBox()
   /// What the timer space asked the CPUs to program: (shard, deadline).
   private(set) var timerPrograms: [(shard: Int, deadline: UInt64)] = []
   let threadCount: Int
@@ -65,6 +66,20 @@ final class Host: @unchecked Sendable {
   private var ringPins: [UInt64: (memory: UInt64, range: Range<UInt64>)] = [:]
   private var nextRingPin: UInt64 = 1
   private(set) var ringUnpins = 0
+  private let captureLock = NSLock()
+  private var capturedPayloads: [Int] = []
+  /// Byte counts the memory owner was asked to capture immutably; -1 marks a
+  /// capture whose byte payload was deliberately left in user memory.
+  func payloadCaptures() -> [Int] {
+    captureLock.lock()
+    defer { captureLock.unlock() }
+    return capturedPayloads
+  }
+  fileprivate func notePayloadCapture(_ bytes: Range<UInt64>?) {
+    captureLock.lock()
+    capturedPayloads.append(bytes?.count ?? -1)
+    captureLock.unlock()
+  }
   /// What the ring backend's calls saw: (process, call number).
   private(set) var ringCalls: [(process: UInt64, call: UInt64)] = []
 
@@ -582,6 +597,7 @@ struct Memory: ChannelUserInput, ChannelUserOutput {
     names: Range<UInt64>, bytes: Range<UInt64>?,
     _ body: (UnsafeBufferPointer<UInt64>, UnsafeRawBufferPointer?) -> CallResult
   ) -> CallResult? {
+    host.notePayloadCapture(bytes)
     let captured = Array(raw(names).bindMemory(to: UInt64.self))
     let data = bytes.map { Array(raw($0)) }
     return captured.withUnsafeBufferPointer { handles in
@@ -634,5 +650,49 @@ func waitUntil(_ condition: () -> Bool, file: StaticString = #filePath, line: UI
   while !condition() {
     guard Date() < limit else { return XCTFail("never happened", file: file, line: line) }
     usleep(200)
+  }
+}
+
+/// Test copy-on-write transfers over the host's user memory. Capturing is a
+/// snapshot copy here; the kernel-facing behavior under test is which bytes
+/// the memory owner is asked to copy before this boundary is even invoked.
+final class HostSnapshotBox: @unchecked Sendable {
+  var next: UInt64 = 1
+  var snapshots: [UInt64: [UInt8]] = [:]
+}
+
+struct HostSnapshotTransfers: ChannelPageTransfers {
+  let host: Host
+  let box: HostSnapshotBox
+  init(host: Host) {
+    self.host = host
+    box = host.snapshotBox
+  }
+  var pageSize: UInt64 { 4096 }
+
+  mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
+    let upper = Host.userBase + UInt64(host.wordCount * 8)
+    guard address >= Host.userBase, address <= upper, byteCount >= 0,
+      UInt64(byteCount) <= upper - address
+    else { return .invalidUser }
+    let start = UnsafeRawPointer(host.words) + Int(address - Host.userBase)
+    let token = box.next
+    box.next += 1
+    box.snapshots[token] = Array(UnsafeRawBufferPointer(start: start, count: byteCount))
+    return .captured(token)
+  }
+
+  mutating func readCopyOnWrite(
+    _ token: UInt64, byteCount: Int, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard let snapshot = box.snapshots[token], snapshot.count == byteCount,
+      output.count >= byteCount
+    else { return false }
+    for index in 0..<byteCount { output[index] = snapshot[index] }
+    return true
+  }
+
+  mutating func releaseCopyOnWrite(_ token: UInt64) {
+    box.snapshots.removeValue(forKey: token)
   }
 }
