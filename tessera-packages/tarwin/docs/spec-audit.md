@@ -1324,6 +1324,107 @@ beside 4,096 locks/zones. Not run: every probe and script under QEMU, the
 kernel image, the hosted kernel, the e2e suite, the new fuzz target and
 the conformance guest. No status word changed and no text of the
 specification was changed. Main stood at 11421 when this was written.
+Audited at main sequence 12009 (round 71). The round folds the Tarwin
+changes of 11422 to 12009 and re-read the specification's diff over the
+same range. The specification gained exactly one change: sections 22.5
+to 22.12 (11887, GP-067), which make Tarwin.md section 22 itself the
+normative KMetal driver contract — the binding and validation rules
+(22.5), contexts, objects and entitlements (22.6), resources and address
+spaces (22.7), the user-mode queue transport (22.8), timelines and
+presentation (22.9), faults, recovery and observability (22.10), video
+and accelerators (22.11) and the `tessera.tvgpu` paravirtual profile
+(22.12). This answers open question 45(c): the rules
+`tarwin-gpu/kmetal-driver` had cited from the superseded `Ember.md`
+(context epochs, drain-gated destruction, the presentation queue's
+completion and release) are now stated here, and 11919 removed the last
+`Ember.md` citations from the driver sources — none remain in any
+package source or markdown under `tessera-packages/tarwin/` outside the
+historical records of `TARWIN-CHANGES.md`, `docs/decisions.md` and this
+file (checked by search). The driver sources already cite the new
+subsections by number (`AddressSpace.swift` 22.7, `Doorbell.swift` 22.8,
+`Program.swift` 22.5 and 22.11, `Observability.swift` 22.6 and 22.10,
+`SharedVirtual.swift` 22.7, `kmetal-driver`'s `Context.swift` 22.6 and
+22.10); a clause-by-clause read of 22.5 to 22.12 against them is not yet
+done and no status word of section 22 changes for it. New evidence
+includes VM-064 (section 24, the virtual TPM), IP-086 with the
+copy-on-write synchronous service messages of 11465 and their precopy
+removal of 11967 (section 16), MM-226 and MM-227 with the hosted
+pressure composition of 11925 and the memory-lock single ownership of
+12006 (section 13), TS-143 to TS-147 with the kernel scheduler's
+synchronous calls and TS-148 (sections 12 and 26), the preemption-window
+measurement of 11824 and the critical-section accounting of 11932
+(section 12), IM-043 with the x64 remote-function-call and shootdown
+composition of 11808 and 11917 and the restored image decision log of
+11979 (section 18), DV-121 with the legacy VT-d adapter and DV-122 with
+the `DeviceRoot.createSlot` call (section 19), AH-078 with the hosted
+PCI enumeration port (sections 5 and 19), BO-087 with tarboot's per-core
+feature admission (section 6), UP-054 with the power-cut-safe download
+records and the malformed and duplicate content-range refusals of 11935
+and 11974 (section 29), PW-107's replanned suspend, PW-112's polling
+calls and PW-113's frequency-ceiling call (section 26), SE-064 with the
+AArch64 process-key signer, its benchmark of 11986 and the hardware
+probe of 11978 (section 25), AA-069's MTE probe and AA-070's
+machine-check recovery join of 11752 and 11936 (sections 5 and 18),
+GP-067 itself with the driver-contract implementation of 11887 and the
+KMetal conformance registration of 11820 (section 22), LT-048 with the
+System.info and Power shared-page reads of 11754 and 11947 (section
+31), VM-065's precise-time clock and VM-066's pmem stopped state
+(section 24), ST-071's Background floor (section 20), ST-074 and ST-075
+with the independent TRFS reader of 11765, 11875 and 11940 (section 20),
+the System calls guest of 11804 and the e2e firmware, slot-scenario,
+boot-configuration and shootdown-probe work of 11750, 11809, 11934 and
+11987 (sections 6 and 34), the printer family and its USB IPP driver of
+11802 and 11803 (section 19), the keyring-signed probe builds of 11879
+and 11998 with the central compile decisions of 11918 (section 27), the
+IPv6-fragment, input-driver and hardening-negative fuzzing of 11864,
+11869, 11927 and 11977 with the firmware-inventory fuzzing of 11823
+(section 34), the ring-allocation conversion of 11964 (section 21) and
+the codec-policy compressed stores of 11959 (section 13). The entries
+written into this file by 11762, 11807, 11815, 11852, 11925, 11945 and
+11959 were read against their current sources and stand; the four
+audit-evidence entries of 11796, 11821, 11861 and 11933 are this file's
+own. 11943 moved the observability decisions OB-032 to OB-087 and 11918
+the probe decisions PR-046 to PR-051 into the central record; they are
+centralizations of package rows, not new decisions.
+**The central decision record was cut again.** Between 11964 and 11967
+the file lost 79 rows: the landing of
+11967 ("Avoid synchronous IPC copy-on-write precopies", request 12659,
+landed "merged"; its own entry names no decisions file) carried central
+`decisions.md` from 2,304 rows to 2,225. 62 of the 79 survive as
+byte-identical rows of their packages' own decision files (PN-001 to
+PN-061 in `tarwin-panic/decisions.md`, EX-190 in
+`tarwin-syscall/decisions.md`; both compared row by row), so their
+loss from the central file is de-duplication in effect if not in
+intent. 17 are lost everywhere (checked by search over every
+`decisions.md` of the tree): AA-069, AA-070, AH-075, AH-076, AH-077,
+AH-078, DV-120, DV-121, DV-122, GP-067, IP-086, LD-146, LD-147,
+SE-063, TS-148, VM-064 and VM-065 — most of them the rows of changes
+this same window landed (AA-069 was added to the central file by 11838
+itself, confirmed at 11837 against 11838). The text of every one is
+recoverable from the central file at 11964 (`cairn cat tessera
+tessera-packages/tarwin/docs/decisions.md --at 11964`); citations of
+them in `TARWIN-CHANGES.md`, package READMEs and this file now dangle.
+The defect is the implementation owner's to repair; this audit does not
+edit `docs/decisions.md`. The decision identifiers cited in this round's
+fold are the decisions as made and as the sources and READMEs record
+them, whether or not their central row currently exists. Two
+decision-record defects of round 70 stand: central PW-110 and PW-111
+still cite banks `0x10600`/`0x10610` where the implementation assigns
+`0x10900`/`0x10910`, and the package rows (which cite the right banks)
+still say the frequency ceiling and polling CPUs "have none yet" though
+PW-112 and PW-113 now number them; the four long-standing duplicate
+identifiers (AR-045, EX-106, SY-001, SY-005) remain. §38 was recounted
+by script: 2,228 distinct central identifiers in 2,233 rows at 12009,
+against 2,297 distinct in 2,302 rows at 11964; the window also added
+the ten rows FZ-032, IM-037 to IM-042, IP-087, MM-227 and PR-052. Run with
+`nice -n 10 swift test -j 2
+--filter DeviceSpaceTests` from `tarwin-device/kernel`: 11 tests
+passed, the createSlot authority path among them. Not run:
+every probe and script under QEMU, the kernel image, the hosted kernel,
+the e2e suite, the fuzz targets and the conformance guest. No status
+word changed. The one text of the specification that changed is section
+22's, cited above; this audit made no change to it. Main stood at 12009
+when this was written.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -21059,7 +21160,13 @@ is the later reading.
    documents gain the Tarwin side of the contract, or `Tarwin.md`
    section 22 states the rules still cited from `Ember.md` (context
    epochs, drain-gated destruction, the presentation queue's
-   completion and release).
+   completion and release). **(c) is resolved at 11887** (GP-067):
+   sections 22.5 to 22.12 state the Tarwin side of the contract —
+   context epochs in 22.6 rule 2, drain-gated destruction in 22.6
+   rule 1 and 22.7 rule 2, the presentation queue's completion and
+   release in 22.9 rules 4 and 5 — and at 11919 no source or document
+   under `tessera-packages/tarwin/` cites `Ember.md` outside the
+   historical records. (a) and (b) stand as written.
 
 46. Whether a filter probe may use maps and rings. §27.3's table
    gives the packet filter and the endpoint filter the effect
