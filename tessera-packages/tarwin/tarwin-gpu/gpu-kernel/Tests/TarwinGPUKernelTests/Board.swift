@@ -42,6 +42,10 @@ final class Board: @unchecked Sendable {
   var doorbellUnmapsPending = false
   /// What the footprint's owner answers the next charges instead.
   var memoryChargeRefusal: DeviceMemoryCharge? = nil
+  /// The state of the kernel's random generator, and whether it has no word
+  /// ready.
+  var addressSeed: UInt64 = 0x1234_5678_9abc_def0
+  var addressWordsDry = false
   /// The device memory mappings that exist in address spaces, by name.
   var memoryMaps: [UInt64: BoardMemoryMap] = [:]
   var nextMemoryAddress: UInt64 = 0x7000_0000_0000

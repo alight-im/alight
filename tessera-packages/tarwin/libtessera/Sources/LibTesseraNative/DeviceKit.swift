@@ -324,4 +324,25 @@ extension LibTessera {
   ) throws(TesseraError) {
     _ = try call(TarwinCall.mmioRangeUnmapMemory, range.raw, mapping)
   }
+
+  /// `DeviceSlot.reserveAddresses` (sections 13.9 and 22.1 rule 3): the
+  /// kernel reserves `length` bytes of the `client` process's GPU region for
+  /// one address space this slot's driver makes for it, at a position the
+  /// kernel draws, and answers its base. No other GPU address space of that
+  /// process shares an address with it. `Busy` when the kernel's generator
+  /// has no word ready; ask again.
+  public mutating func deviceSlotReserveAddresses(
+    _ slot: Handle, client: Handle, length: UInt64
+  ) throws(TesseraError) -> UInt64 {
+    guard length != 0 else { throw TesseraError(.invalidArgument) }
+    return try call(TarwinCall.deviceSlotReserveAddresses, slot.raw, client.raw, length).first
+  }
+
+  /// `DeviceSlot.releaseAddresses`: gives back the reservation that begins
+  /// at `base`, once the address space in it has retired every translation.
+  public mutating func deviceSlotReleaseAddresses(
+    _ slot: Handle, client: Handle, base: UInt64
+  ) throws(TesseraError) {
+    _ = try call(TarwinCall.deviceSlotReleaseAddresses, slot.raw, client.raw, base)
+  }
 }

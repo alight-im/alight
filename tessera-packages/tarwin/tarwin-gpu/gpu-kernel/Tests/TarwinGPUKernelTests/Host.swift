@@ -38,6 +38,7 @@ final class Host: @unchecked Sendable {
   let fences: UnsafeMutablePointer<KernelFenceSpace>
   let doorbells: UnsafeMutablePointer<KernelDoorbellSpace>
   let deviceMemory: UnsafeMutablePointer<KernelDeviceMemorySpace>
+  let addresses: UnsafeMutablePointer<KernelAddressReservationSpace>
   /// The footprint of every process: the kernel's ledger over the job tree.
   let footprints: UnsafeMutablePointer<KernelGpuFootprints>
   /// Memory objects: each a header and a run of words the Memory owner pins.
@@ -82,8 +83,10 @@ final class Host: @unchecked Sendable {
     slots slotPool: Int, devices deviceLimit: Int = 64, events: Int = 8, threads: Int = 8,
     cpus: Int = 8, userWords: Int = 64, jobs: Int = 4, processes: Int = 8, fences fencePool: Int = 8,
     waiters: Int = 4, doorbells doorbellPool: Int = 8, deviceMemory memoryPool: Int = 16,
-    rootFootprint: UInt64 = .max
+    rootFootprint: UInt64 = .max, addressTables: Int = 4, addressesPerProcess: Int = 8,
+    addressGrants: Int = 16, addressGranule: UInt64 = 1 << 21
   ) {
+    addresses = .allocate(capacity: 1)
     footprints = .allocate(capacity: 1)
     doorbells = .allocate(capacity: 1)
     deviceMemory = .allocate(capacity: 1)
@@ -202,6 +205,16 @@ final class Host: @unchecked Sendable {
         devices: UnsafePointer(devices),
         records: slab(DeviceMemorySpaceRecord.self, memoryPool),
         index: slab(Int.self, memoryBuckets * 4))!)
+    var addressBuckets = 1
+    while addressBuckets < addressGrants * 2 { addressBuckets *= 2 }
+    addresses.initialize(
+      to: KernelAddressReservationSpace(
+        devices: UnsafePointer(devices), tasks: tasks, pageBytes: 4096,
+        granuleBytes: addressGranule,
+        tables: slab(AddressReservationTable.self, addressTables),
+        records: slab(GpuAddressReservationRecord.self, addressTables * addressesPerProcess),
+        grants: slab(AddressReservationGrant.self, addressGrants),
+        index: slab(Int.self, addressBuckets * 4))!)
   }
 
   /// A Memory object of `words` words; the caller installs its handle.
@@ -398,7 +411,9 @@ final class Host: @unchecked Sendable {
     }
   }
 
-  struct Machine: DoorbellCallMachine, FenceCallMachine, DeviceMemoryCallMachine {
+  struct Machine: DoorbellCallMachine, FenceCallMachine, DeviceMemoryCallMachine,
+    AddressReservationCallMachine
+  {
     let host: Host
     let threadSlot: Int
     let cpuSlot: Int
@@ -539,6 +554,17 @@ final class Host: @unchecked Sendable {
         return true
       }
     }
+    // The kernel's generator: a sequence the board steps, or nothing ready.
+    func addressReservationWord() -> UInt64? {
+      host.board.note { state -> UInt64? in
+        guard !state.addressWordsDry else { return nil }
+        state.addressSeed &+= 0x9e37_79b9_7f4a_7c15
+        var word = state.addressSeed
+        word = (word ^ (word >> 30)) &* 0xbf58_476d_1ce4_e5b9
+        word = (word ^ (word >> 27)) &* 0x94d0_49bb_1331_11eb
+        return word ^ (word >> 31)
+      }
+    }
     // The device memory half: the footprints are the kernel's ledger over
     // the job tree, the board is the address spaces.
     func chargeDeviceMemory(client: UnsafePointer<ObjectHeader>, bytes: UInt64) -> DeviceMemoryCharge {
@@ -593,6 +619,7 @@ final class Host: @unchecked Sendable {
     func exitCurrentThread(code: Int64) { XCTFail("a device call exited its thread") }
     func terminated(process: UnsafeMutablePointer<ProcessCallState>) {
       host.footprints.pointee.terminated(process.pointee.header)
+      host.addresses.pointee.withdraw(client: process.pointee.header, machine: self)
     }
     func prepareThread(
       _ thread: UnsafePointer<ObjectHeader>, launch: ThreadLaunch,
@@ -669,6 +696,7 @@ struct HostTeardown: GroupTeardown {
   mutating func revokeMaps(group: UInt64) -> Bool {
     let doorbells = machine.host.doorbells.pointee.revoke(group: group, machine: machine)
     let memory = machine.host.deviceMemory.pointee.revoke(group: group, machine: machine)
+    machine.host.addresses.pointee.revoke(group: group, machine: machine)
     return doorbells && memory && board.revokeMaps(group: group)
   }
   mutating func retireDma(group: UInt64) -> Bool { board.retireDma(group: group) }

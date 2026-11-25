@@ -75,3 +75,8 @@ MmioRange.unmapMemory
 @0x10600
 Launch.next
 Launch.complete
+# §13.9, §22.1 rule 3, Appendix A.2: where a process GPU address space sits,
+# drawn by the kernel for the driver that makes it (decision GP-064)
+@0x10700
+DeviceSlot.reserveAddresses
+DeviceSlot.releaseAddresses

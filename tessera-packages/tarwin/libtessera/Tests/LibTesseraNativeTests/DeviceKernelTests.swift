@@ -232,7 +232,9 @@ private final class Timeline: FenceCallContext {
 
 /// What a GPU driver's kernel context is asked by the providers of the
 /// driver calls (decision GP-060): the words as the kernel decoded them.
-private final class GpuDriverKernel: FenceDriverCallContext, DeviceMemoryCallContext {
+private final class GpuDriverKernel: FenceDriverCallContext, DeviceMemoryCallContext,
+  AddressReservationCallContext
+{
   var asked: [[UInt64]] = []
   var answer = CallResult()
   func take(_ words: UInt64...) -> CallResult {
@@ -253,6 +255,44 @@ private final class GpuDriverKernel: FenceDriverCallContext, DeviceMemoryCallCon
     take(range, memory, client, writable ? 1 : 0)
   }
   func unmapMemory(range: UInt64, mapping: UInt64) -> CallResult { take(range, mapping) }
+  func reserveAddresses(slot: UInt64, client: UInt64, bytes: UInt64) -> CallResult {
+    take(slot, client, bytes)
+  }
+  func releaseAddresses(slot: UInt64, client: UInt64, base: UInt64) -> CallResult {
+    take(slot, client, base)
+  }
+}
+
+@Test func aDriversAddressPlacementCallsReachTheKernelsProvider() throws {
+  for isa in everyDeviceISA {
+    let kernel = GpuDriverKernel()
+    var tessera = LibTessera(
+      gate: ProviderGate(isa: isa, provider: AddressReservationCalls(kernel)))
+    let slot = Handle(raw: 0x21), client = Handle(raw: 0x24)
+    kernel.answer = CallResult(first: 0x4000_0020_0000)
+    #expect(
+      try tessera.deviceSlotReserveAddresses(slot, client: client, length: 0x40_0000)
+        == 0x4000_0020_0000)
+    kernel.answer = CallResult()
+    try tessera.deviceSlotReleaseAddresses(slot, client: client, base: 0x4000_0020_0000)
+    #expect(kernel.asked == [[0x21, 0x24, 0x40_0000], [0x21, 0x24, 0x4000_0020_0000]])
+
+    // The kernel's refusals come back as the Devices errors they are, and
+    // a length that cannot exist is not sent.
+    kernel.asked = []
+    #expect(throws: TesseraError(.invalidArgument)) {
+      _ = try tessera.deviceSlotReserveAddresses(slot, client: client, length: 0)
+    }
+    #expect(kernel.asked.isEmpty)
+    kernel.answer = CallResult(status: syscallStatus(22, 5))
+    #expect(throws: TesseraError(.busy, subsystem: .devices)) {
+      _ = try tessera.deviceSlotReserveAddresses(slot, client: client, length: 0x20_0000)
+    }
+    kernel.answer = CallResult(status: syscallStatus(70, 5))
+    #expect(throws: TesseraError(.deviceLost, subsystem: .devices)) {
+      try tessera.deviceSlotReleaseAddresses(slot, client: client, base: 0x4000_0020_0000)
+    }
+  }
 }
 
 @Test func aDriversFenceAndDeviceMemoryCallsReachTheKernelsProviders() throws {
