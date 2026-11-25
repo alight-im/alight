@@ -11,8 +11,7 @@ public enum KMetalOperation {
   public static let all: UInt64 = (1 << 7) - 1
 }
 
-/// What the driver told the client about its epoch (Tarwin.md section 22
-/// and 27).
+/// What the driver told the client about its epoch (Tarwin.md sections 22.6 and 22.10).
 public enum KMetalEpochIndication: Equatable {
   case reset
   case deviceLost

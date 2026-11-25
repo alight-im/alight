@@ -103,8 +103,7 @@ public enum KMetalPresentationEvent: Equatable {
   case queueLost
 }
 
-/// A serial presentation queue for one drawable (Tarwin.md section 22
-/// and 21). One frame is in flight at a time: it is the client's until
+/// A serial presentation queue for one drawable (Tarwin.md sections 22.8 and 22.9). One frame is in flight at a time: it is the client's until
 /// submitted, the GPU's until it completes, the compositor's until it is
 /// released, and only then the client's again.
 ///

@@ -2,8 +2,7 @@ import TarwinKMetal
 import LibTesseraNative
 import LibTesseraTarwin
 
-/// The Tarwin fence of an exported KMetal shared event (Tarwin.md section 22
-/// and 12; Tarwin section 22.2), held by the driver whose completion
+/// The Tarwin fence of an exported KMetal shared event (Tarwin.md sections 22.2 and 22.9), held by the driver whose completion
 /// handling signals it.
 ///
 /// The fence's value is one word of memory the driver shares with its
