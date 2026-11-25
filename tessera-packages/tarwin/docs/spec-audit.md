@@ -4569,6 +4569,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     creation of resources, two object types and two entitlement
     checks has package code with host tests, and no linked kernel
     runs any of it.
+  - Narrowed by EX-188 and EX-189: `workInterval` (30) now has a
+    maker and a checker in `tarwin-syscall/work-intervals`.
+    `KernelWorkIntervalSpace` creates the object behind a handle whose
+    maximum rights are duplicate, transfer, write, manage and inspect;
+    `KernelWorkIntervalContext` resolves the type before the rights
+    for create's callers, join, leave, begin and complete; destruction
+    empties the group before the slot waits out the handle-read epoch.
+    The scheduler side charges one accounting slice through the thread
+    index and reports the group's boost. The behavioral tests run the
+    native call context, the rights refusals, epoch/state refusals,
+    charging, destruction and pool exhaustion; the benchmark compares
+    the operations among 16 and 4,096 standing intervals. **Gaps that
+    stand:** `ring` (29) is still no object a handle of its own type
+    names; no kernel composition constructs `KernelWorkIntervalSpace`
+    or conforms to `WorkIntervalMachine`; and the scheduler's
+    frequency hook is not yet driven from the space outside tests, so
+    this is still Mechanism rather than a running kernel path.
 
 ### §10 System calls — Mechanism
 

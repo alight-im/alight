@@ -194,7 +194,12 @@ public enum TarwinCall {
     public static let launchNext: UInt64 = 67073
     public static let deviceSlotReleaseAddresses: UInt64 = 67328
     public static let deviceSlotReserveAddresses: UInt64 = 67329
+    public static let workIntervalBegin: UInt64 = 67584
+    public static let workIntervalComplete: UInt64 = 67585
+    public static let workIntervalCreate: UInt64 = 67586
+    public static let workIntervalJoin: UInt64 = 67587
+    public static let workIntervalLeave: UInt64 = 67588
     public static func isAssigned(_ number: UInt64) -> Bool {
-        (number >= 1 && number <= 135) || (number >= 65536 && number <= 65559) || (number >= 65792 && number <= 65806) || (number >= 66048 && number <= 66049) || (number >= 66304 && number <= 66308) || (number >= 66560 && number <= 66562) || (number >= 66816 && number <= 66821) || (number >= 67072 && number <= 67073) || (number >= 67328 && number <= 67329)
+        (number >= 1 && number <= 135) || (number >= 65536 && number <= 65559) || (number >= 65792 && number <= 65806) || (number >= 66048 && number <= 66049) || (number >= 66304 && number <= 66308) || (number >= 66560 && number <= 66562) || (number >= 66816 && number <= 66821) || (number >= 67072 && number <= 67073) || (number >= 67328 && number <= 67329) || (number >= 67584 && number <= 67588)
     }
 }
