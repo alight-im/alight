@@ -11,12 +11,20 @@ public struct KernelSchedulerThread {
   /// and the processor whose timer queue holds it.
   var sleepTimer: TimerKey?
   var sleepCPU: Int
+  /// The timer is the deadline of a direct operation (`direct`), not of a
+  /// sleep: when it fires the platform is asked to end the wait.
+  var directWait: Bool
+  /// Why the thread runs again after a direct operation that gave its
+  /// processor away.
+  var directEnd: KernelDirectEnd
 
   @_semantics("tarwin.context.any")
   public init() {
     resident = 0
     sleepTimer = nil
     sleepCPU = 0
+    directWait = false
+    directEnd = .resumed
   }
 }
 
@@ -165,6 +173,22 @@ public protocol KernelSchedulerPlatform {
   @_semantics("tarwin.context.any")
   static func fireTimerObjects(on cpu: Int, at now: SystemTime)
 
+  /// The deadline of a direct operation passed while `thread` was off its
+  /// processor (section 16.4): it is parked for a service, or its scheduling
+  /// context is lent. Called on the processor the thread gave away, with
+  /// interrupts masked and no scheduler lock held, so the owner of the wait
+  /// may take its own locks. It ends the wait through `queue`, with
+  /// `withdraw(_:now:end:)` or `revoke(_:now:end:)` and `.deadline`; when it
+  /// does neither, the thread waits on with no deadline.
+  @_semantics("tarwin.context.any")
+  static func directWaitExpired(_ thread: UInt64, on queue: inout KernelDirectCPU<Self>)
+
+  /// Have this processor take `KernelScheduler.interruptThreadWork` as soon
+  /// as it can be interrupted: a class changed in its run queue at a point
+  /// where the caller could not switch threads (section 12.2 rule 3).
+  @_semantics("tarwin.context.any")
+  static func requestThreadWork()
+
   /// Stop the kernel on a broken invariant.
   @_semantics("tarwin.context.any")
   static func fault(_ fault: KernelSchedulerFault) -> Never
@@ -179,6 +203,15 @@ extension KernelSchedulerPlatform {
 
   @_semantics("tarwin.context.any")
   public static func fireTimerObjects(on cpu: Int, at now: SystemTime) {}
+
+  @_semantics("tarwin.context.any")
+  public static func directWaitExpired(_ thread: UInt64, on queue: inout KernelDirectCPU<Self>) {}
+
+  /// The reschedule interrupt, sent to this processor itself.
+  @_semantics("tarwin.context.any")
+  public static func requestThreadWork() {
+    guard sendReschedule(to: currentCPU()) else { fault(.rescheduleRefused) }
+  }
 
   // Invariant: An empty buffer; nothing is read through it.
   @_semantics("tarwin.context.any")
@@ -324,6 +357,11 @@ public struct KernelSchedulerProcessor {
   /// Threads this processor pulled when it became idle.
   public internal(set) var pulls: UInt64 = 0
   /// Section 12.9: the window in which this processor cannot be preempted.
+  /// The processor is inside the body of a direct operation, and it holds
+  /// the scheduler lock for an operation that may be asked for again inside
+  /// itself (`KernelScheduler.held`).
+  var inDirect = false
+  var holdsLock = false
   var budget = PreemptionBudgetMonitor()
   var disabledSince: UInt64 = 0
   /// The longest such window under the scheduler lock, in nanoseconds, how
@@ -348,6 +386,18 @@ public struct KernelSchedulerCounters {
 
   @_semantics("tarwin.context.any")
   init() {}
+}
+
+/// Why a thread that gave its processor away in a direct operation runs
+/// again.
+public enum KernelDirectEnd: UInt8, Equatable, Sendable {
+  /// It never left, or the scheduler runs it again: it was switched to, or
+  /// took its scheduling context back.
+  case resumed
+  /// Its wait was ended because the operation's deadline passed.
+  case deadline
+  /// Its wait was ended because the thread is being stopped.
+  case cancelled
 }
 
 /// How a sleep to a deadline ended.

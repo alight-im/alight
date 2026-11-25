@@ -146,6 +146,14 @@ func word(_ thread: UInt64, _ field: Int) -> UnsafeMutablePointer<UInt64> {
     bitPattern: UInt(wordsAddress() + thread * 128) + UInt(field) * 8)!
 }
 
+/// The processor an event names, as the index the probe counts by.
+func eventProcessor(_ identity: UInt64) -> UInt64? {
+  guard let index = KernelScheduler<ProbePlatform>.processorIndex(ofEventCPU: identity),
+    index < cpuCount
+  else { return nil }
+  return UInt64(index)
+}
+
 /// The architecture boundary of one processor's run queue. The registers
 /// themselves are switched by `ProbePlatform.switchThread` once the
 /// scheduler operation is complete; this records what the scheduler asked
@@ -193,11 +201,15 @@ struct ProbeMachine: SchedulerMachine {
       // to the woken thread then is the wake-up's own.
       if to != 0, to == woken, at == wokenAt { word(to, Field.ranAtOnce).pointee &+= 1 }
       woken = 0
-      if to != 0, to < threadLimit, cpu < UInt64(cpuCount) {
-        word(to, Field.ranOn).pointee |= 1 << cpu
+      if to != 0, to < threadLimit, let index = eventProcessor(cpu) {
+        word(to, Field.ranOn).pointee |= 1 << index
       }
     case .migration(let thread, let from, let to, _):
       guard thread < threadLimit else { return }
+      guard let from = eventProcessor(from), let to = eventProcessor(to) else {
+        consistent = false
+        return
+      }
       if from == to || word(thread, Field.resident).pointee != from { consistent = false }
       word(thread, Field.resident).pointee = to
       word(thread, Field.migrations).pointee &+= 1

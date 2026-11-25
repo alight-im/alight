@@ -802,6 +802,23 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     return true
   }
 
+  /// Deliver a reply, return directly to the caller's saved context and
+  /// leave the server thread parked as a receiver of the service it served.
+  @_semantics("tarwin.context.any")
+  public mutating func replyAndWait(
+    _ loan: BootstrapCPU.Donation, now: UInt64, deliver: () -> Bool
+  ) -> BootstrapCPU.ReplyWait {
+    guard kernelFPDepth == 0 else { return .failed }
+    let old = cpu.running
+    let oldCharging = cpu.charging
+    let ended = cpu.replyAndWait(loan, now: now, deliver: deliver)
+    if case .failed = ended { return .failed }
+    // As in `reply`: the executing job just changed with the loan.
+    let next = cpu.enforcesCoreIsolation ? cpu.select(now: now) : cpu.running
+    _ = performSwitch(from: old, charging: oldCharging, to: next, at: now)
+    return ended
+  }
+
   /// Revoke a loan; a blocked receiver returns the now-runnable caller.
   @discardableResult
   @_semantics("tarwin.context.any")
@@ -822,6 +839,26 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     _ = dispatch(now: now)
     return true
   }
+
+  /// `propagateQoS` without the selection: the thread's class is changed in
+  /// the run queue and the running thread stays. For a composition that
+  /// cannot switch where it stands (it holds another lock, or changes
+  /// another processor's queue) and has the processor select afterwards.
+  @_semantics("tarwin.context.any")
+  public mutating func inheritClass(_ id: UInt64, _ inherited: UInt8?, now: UInt64) -> Bool {
+    cpu.propagateQoS(id, to: inherited, now: now)
+  }
+
+  /// `withdraw` without the selection: the receiver is runnable again and
+  /// the running thread stays, for the same compositions as `inheritClass`.
+  @_semantics("tarwin.context.any")
+  public mutating func makeReceiverReady(_ receiver: BootstrapCPU.Receiver, now: UInt64) -> Bool {
+    cpu.withdraw(receiver, now: now)
+  }
+
+  /// The class a resident thread was given by its owner.
+  @_semantics("tarwin.context.any")
+  public mutating func ownClass(of id: UInt64) -> UInt8? { cpu.ownClass(of: id) }
 
   /// Zero-execution origin for the first cluster frequency window.
   @_semantics("tarwin.context.any")

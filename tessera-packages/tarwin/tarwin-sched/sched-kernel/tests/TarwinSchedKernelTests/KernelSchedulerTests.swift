@@ -216,6 +216,32 @@ final class KernelSchedulerTests: XCTestCase {
     XCTAssertEqual(result.withLock { $0 }, [true, true, true, true, true, true])
   }
 
+  /// Section 12.9: a window in which a processor could not be preempted for
+  /// longer than the bound is counted on that processor and handed to the
+  /// platform with the time it took; both reports name the same windows.
+  func testAWindowOverTheBoundIsCountedAndReported() {
+    let world = HostWorld(cpus: 1)
+    let lost: UInt64 = 5_000_000
+    let result = Mutex<(before: UInt64, after: UInt64, reported: [PreemptionWindow])>((0, 0, []))
+    world.boot { world in
+      let scheduler = world.scheduler!
+      let before = world.countedOverBudget
+      let seen = world.windowsOverBudget.count
+      world.stall.store(lost, ordering: .relaxed)
+      _ = scheduler.create(thread: 2, qos: SchedClass.background)
+      _ = scheduler.remove(2)
+      let after = world.countedOverBudget
+      result.withLock { $0 = (before, after, Array(world.windowsOverBudget.dropFirst(seen))) }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let (before, after, reported) = result.withLock { $0 }
+    XCTAssertGreaterThan(after, before)
+    XCTAssertEqual(UInt64(reported.count), after - before)
+    XCTAssertTrue(reported.contains { $0.exitedAt - $0.enteredAt >= lost })
+    XCTAssertTrue(reported.allSatisfy { $0.status == .exceeded })
+  }
+
   /// Threads that park and wake each other across processors all complete:
   /// no wake is lost and no thread runs on two processors.
   func testParkAndWakeAcrossProcessorsLoseNothing() {
