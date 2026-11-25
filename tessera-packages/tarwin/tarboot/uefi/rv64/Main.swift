@@ -239,6 +239,7 @@ func boot(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> UInt {
         return sameSignerClass(kernelSigner, signer)
       },
       standardInstallation: { bootIsStandardInstallation(signer: signer) },
+      kernelInstalled: { console.line("tarboot: kernel measured and installed") },
       refusedBootSet: { charge in
         guard charge == .restart else { return }
         console.reason("the boot set was refused; restarting to select again")

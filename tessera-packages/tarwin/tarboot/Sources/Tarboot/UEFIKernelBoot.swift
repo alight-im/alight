@@ -222,7 +222,11 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
   /// exit and must sample the live machine at that point. `refusedBootSet`
   /// is told how a refused boot set was charged to its slot
   /// (`chargeRefusedBootSet`) while boot services still run; on `.restart`
-  /// the application resets the machine so selection runs again. `enterKernel` is the
+  /// the application resets the machine so selection runs again.
+  /// `kernelInstalled` runs once the authenticated, measured kernel has been
+  /// installed at its randomized placement and before the handoff allocations
+  /// and firmware exit; it exists so the application can report that fact on
+  /// a console that is gone after the exit. `enterKernel` is the
   /// narrow nonreturning architecture boundary, normally one of
   /// `transferAArch64MeasuredKernel`, `transferX64MeasuredKernel` or
   /// `transferRV64MeasuredKernel` with fresh live entry evidence.
@@ -263,6 +267,7 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     processVScale: UInt8?,
     kernelAdmission: (UnsafeRawBufferPointer, ImageNotes) -> Bool,
     standardInstallation: () -> Bool = { false },
+    kernelInstalled: () -> Void,
     refusedBootSet: (RefusedBootSetCharge) -> Void,
     processorHold: () -> SecondaryProcessorHold?,
     enterKernel: (PreparedMeasuredKernelHandoff) -> Bool
@@ -422,6 +427,11 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
       return uefiPreparationFailure(preparation)
     }
     guard let kernelReservation = ownedKernel else { return .kernelReservationUnavailable }
+
+    // The console is still firmware's here. Let the application say exactly
+    // what preparation proved before the handoff allocations and firmware
+    // exit, after which tarboot can report nothing more.
+    kernelInstalled()
 
     guard let handoffPagesCount = uefiHandoffPageCount(regionCapacity: regions.count),
       eventLogPages > 0, eventLogPages <= UInt.max >> 12,

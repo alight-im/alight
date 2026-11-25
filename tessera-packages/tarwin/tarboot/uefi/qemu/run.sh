@@ -194,7 +194,7 @@ waited=0 status=0
 while kill -0 $machine_pid 2>/dev/null && [ $waited -lt "$seconds" ] &&
   ! grep -q '^tarboot: stopped' "$work/console"; do
   if [ -n "${TARBOOT_INSPECT:-}" ] && [ $((waited % 3)) = 0 ] &&
-    grep -q '^tarboot: platform admitted' "$work/console" &&
+    grep -q '^tarboot: kernel measured and installed' "$work/console" &&
     $TARBOOT_INSPECT "$work/monitor" >/dev/null 2>&1
   then
     sleep "${TARBOOT_SETTLE:-5}"
