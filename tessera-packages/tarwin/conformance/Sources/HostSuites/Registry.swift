@@ -1277,6 +1277,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     additionalSuites: ["platform"],
     requirements: [.qemu]),
   HostSuiteEntry(
+    script: "probe.rv64.speculation-entry", suite: "security",
+    path: "tarwin-arch-rv64/tests/SpeculationEntryProbe/run.sh",
+    relatedCases: ["security.speculation-cpu-model"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
     script: "probe.trace.aarch64-counters", suite: "probes",
     path: "tarwin-trace/counters/tests/Aarch64CounterProbe/run.sh",
     relatedCases: ["trace.counters-ownership", "trace.counter-callchains"],
