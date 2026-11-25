@@ -7,4 +7,4 @@ set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 exec nice -n 10 sh "$here/guest/run-plan.sh" "loader guest" \
     loader.relocations loader.image-integrity loader.page-integrity \
-    loader.expiry-revocation loader.train-target
+    loader.expiry-revocation loader.train-target loader.trust-state

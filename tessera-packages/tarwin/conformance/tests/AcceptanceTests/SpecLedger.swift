@@ -224,7 +224,7 @@ private func budget(named name: String) -> Budget? {
     ],
     "Loader and code signing": [
       "loader.relocations", "loader.image-integrity", "loader.page-integrity",
-      "loader.expiry-revocation", "loader.train-target",
+      "loader.expiry-revocation", "loader.train-target", "loader.trust-state",
     ],
     "Security": [
       "security.control-flow", "security.shadow-stack", "security.user-memory",

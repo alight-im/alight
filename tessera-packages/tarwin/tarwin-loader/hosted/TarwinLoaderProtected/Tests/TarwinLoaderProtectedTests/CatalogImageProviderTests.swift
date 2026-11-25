@@ -27,6 +27,8 @@ final class CatalogKernelState {
   var onWait: () -> Bool = { false }
   var waits = 0
   var noBinder = false
+  /// The kernel has no memory to judge an image with.
+  var judgeWithoutMemory = false
   /// Judged for any name that is not a framework of the kernel.
   var anyImage: InstallImage?
   private var generator = SystemRandomNumberGenerator()
@@ -85,11 +87,12 @@ struct CatalogKernel: ImageLoadKernel {
   }
 
   mutating func judge(_ file: UnsafeRawBufferPointer, name: UnsafeRawBufferPointer)
-    -> LoaderExecutionAdmission
+    -> LoaderExecutionAdmission?
   {
     XCTAssertFalse(state.locked, "an image was judged under the catalog's lock")
     let name = String(decoding: name, as: UTF8.self)
     state.judged.append(name)
+    if state.judgeWithoutMemory { return nil }
     guard let image = state.kernel.frameworks[name] ?? state.anyImage else {
       return .refused(.invalid)
     }
@@ -313,6 +316,27 @@ final class CatalogImageProviderTests: XCTestCase {
     }
     XCTAssertTrue(state.catalog.pointee.validate())
     XCTAssertTrue(state.kernel.cache.validate())
+  }
+
+  func testAJudgementWithoutMemoryRecordsNothingAgainstTheImage() throws {
+    let state = try CatalogKernelState(InstallKernel())
+    try state.framework("Kit", variant: 1)
+    let executable = try state.kernel.executable(imports: [("Kit", "value")])
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let process = try CatalogProcess(state, in: protected)
+      state.judgeWithoutMemory = true
+      XCTAssertNotEqual(process.launch(executable).load, .loaded(first: 0, count: 2))
+      XCTAssertEqual(process.installer.provider.lastShortage, .memory)
+      XCTAssertTrue(process.isEmpty)
+      XCTAssertTrue(state.live.isEmpty)
+      // With memory again the image is judged, and loads.
+      state.judgeWithoutMemory = false
+      XCTAssertEqual(process.launch(executable).load, .loaded(first: 0, count: 2))
+      XCTAssertEqual(state.judged, ["Kit", "Kit"])
+      process.unload()
+    }
+    XCTAssertTrue(state.catalog.pointee.validate())
   }
 
   func testARefusedFrameworkIsJudgedOnceAndPinsNothing() throws {
