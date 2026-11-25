@@ -4125,7 +4125,8 @@ extension TcpConnection {
     _ range: TcpReference, sink: TcpReferenceSink, at now: UInt64, emit: ([UInt8]) -> Bool
   ) -> Bool {
     writeReferenced(
-      range, sink: sink, at: now, emit: { (segment: TcpEmission) in emit(packetCopy(segment.wire)) })
+      range, release: { sink.released.append(($0, $1)) }, at: now,
+      emit: { (segment: TcpEmission) in emit(packetCopy(segment.wire)) })
   }
   mutating func sendTcpRst(
     transient: Bool, reason: UInt8, at now: UInt64, emit: ([UInt8]) -> Bool
