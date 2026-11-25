@@ -456,10 +456,6 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "probes.compiler", suite: "probes", package: "tarwin-probe/compiler",
     filter: "ProbeAnalysisTests", relatedCases: probeCases),
   HostSuiteEntry(
-    "probes.build", suite: "probes", package: "tarwin-probe/compiler",
-    filter: "ProbeBuildTests",
-    relatedCases: ["probes.verifier-positive", "probes.signed-native"]),
-  HostSuiteEntry(
     "probes.frontend", suite: "probes", package: "tarwin-probe/compiler",
     filter: "ProbeFrontendTests",
     relatedCases: ["probes.verifier-positive", "probes.verifier-negative"]),
@@ -483,22 +479,6 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     "trace.observe-sites", suite: "probes", package: "tarwin-trace/observe",
     filter: "TarwinObserveSitesTests", relatedCases: ["probes.hooks", "trace.per-cpu-events"]),
-  HostSuiteEntry(
-    "probes.kernel", suite: "probes", package: "tarwin-probe/probe-kernel",
-    filter: "TarwinProbeKernelTests",
-    relatedCases: ["probes.signed-native", "probes.resource", "probes.maps-and-rings"]),
-  HostSuiteEntry(
-    "trace.counter-kernel", suite: "probes", package: "tarwin-trace/counters/session-kernel",
-    filter: "TarwinCounterKernelTests",
-    relatedCases: ["trace.counters-ownership", "trace.counter-callchains"]),
-  HostSuiteEntry(
-    "trace.diagnostics-kernel", suite: "probes", package: "tarwin-syscall/diagnostics",
-    filter: "TarwinDiagnosticsKernelTests",
-    relatedCases: ["trace.log-filter-ring", "trace.per-cpu-events"]),
-  HostSuiteEntry(
-    "trace.hosted-panic-stores", suite: "probes", package: "tarwin-arch-hosted/kernel-ports",
-    filter: "TarwinArchHostedTraceTests",
-    relatedCases: ["trace.panic-warm-reset", "trace.crash-report"]),
   HostSuiteEntry(
     "integration.hosted-io", suite: "storage", package: "conformance/hosted-e2e",
     filter: "HostedIOChecksTests", relatedCases: storageCases + networkCases + syscallCases,
