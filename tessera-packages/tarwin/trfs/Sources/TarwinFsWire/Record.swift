@@ -180,7 +180,7 @@ extension FsRecord {
 
 /// Private volume protocol statuses. The kernel maps them to its own errors;
 /// a server does not choose a subsystem, an object handle or a memory address.
-public enum FsStatus: UInt16 {
+public enum FsStatus: UInt16, Sendable {
   case ok = 0
   case notFound, denied, invalid, io, noSpace, unsupported, busy, exists, notDirectory, notEmpty,
     readOnly
