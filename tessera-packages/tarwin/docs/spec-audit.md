@@ -1110,8 +1110,27 @@ linked kernel, the recovery kernel has the gap of rule 4 too, rules 2
 and 3 have callers in the update service that the entry did not name,
 and the Driver API window exists twice. No status word changed and no
 text of the specification was changed.
-Main stood at 10293 when this was written; the changes of 10242 to
-10293 are not read yet.
+One change landed under `tessera-packages/tarwin/` between 10242 and
+10344 besides this audit's own at 10298 (each entry of the log read
+with `cairn entry`), folded at 10344: the publication of a train
+(UP-052, the change of 10277; sections 29 and 6; `TrainPublishTests`
+of `tarwin-update` run here, 14 tests in 15 cases passed). **One
+finding of that change was reproduced here:** a train published into
+a directory that holds an earlier publication leaves that
+publication's `FROM-<root>/` editions in place, and a device that
+holds such a root is then refused with a corrupt boot set every time
+it asks (section 29). No change touched the roadmap folder.
+`decisions.md` has 2,075 identifiers at 10344 (section 38). At 10344
+section 9, last re-read at 3607, was re-read clause by clause, caller
+by caller: eight more kernel spaces make object headers, three of the
+five object types that nothing created now have a maker, eight of the
+ten resource kinds are checked where six were, and the conformance
+guest's machine now passes on name invalidation and signal changes;
+no resource is created at boot, two entitlements are checked nowhere,
+and the linked kernel still names no part of the section. No status
+word changed and no text of the specification was changed.
+Main stood at 10362 when this was written; the changes of 10345 to
+10362 are not read yet.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -2173,6 +2192,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   host). Gap: no recovery boot set is built, no image contains a program
   that calls `reinstallSlot`, and no release tool publishes the whole
   image and the per-slot manifests it reads.
+  At 10344 the last of the three has a tool: `tarwin-train-publish`
+  writes the whole image and a manifest for each slot (UP-052, section
+  29's entry of that date). Nothing runs it, and the first two stand
+  as written here.
 - §6.2 rule 3, read at 2453: recovery by key combination, failed-boot
   counter or request `tarboot/Sources/Tarboot/FirmwareInput.swift` and
   `UEFIKernelBoot.swift:291` (Ctrl-R, `isTarbootRecoveryKey`,
@@ -4099,6 +4122,167 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   whose only conformer outside tests is the conformance guest's, an
   empty function (`conformance/guest/Sources/GuestCases/Syscalls.swift:242`);
   `TarwinIPCKernel` is not in the linked kernel's module list.
+- Re-read clause by clause at 10344, caller by caller, last re-read at
+  3607 (searches of the Swift sources of `tessera-packages/tarwin` and
+  `tessera-packages/tessera/build` outside tests, benchmarks, the
+  coverage tool and `conformance/`; files without a folder are in
+  `tarwin-object/Sources/TarwinObject/`). The linked kernel
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel`, twelve files)
+  still names none of `ObjectHeader`, `HandleTable`, `KoidSource` or
+  `ResourceDirectory`, and no source outside tests constructs any
+  `Kernel…Space`: the kernel call context is composed by tests, by
+  LibTessera's target probe and by the conformance guest only.
+  - §9.1. The header is as recorded (`ObjectHeader.swift:28` to `:39`),
+    and a name of up to 64 bytes beside it (`:40` to `:50`), which the
+    section's list does not have and LibTessera's `Object.setName`
+    needs. Makers of headers since 3607, each in a kernel space over
+    the call context: memory objects
+    (`tarwin-mm/memory-kernel/Sources/TarwinMemoryKernel/KernelMemorySpace.swift:272`),
+    timers (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelTimerSpace.swift:372`),
+    nodes, files and watches (`trfs/kernel/Sources/TRFSKernel/KernelFileSpace.swift:303`),
+    streams (`tarwin-syscall/streams/Sources/TarwinStreamKernel/KernelStreamSpace.swift:571`,
+    `:574`), wake locks
+    (`tarwin-power/power-kernel/Sources/TarwinPowerKernel/KernelPowerSpace.swift:538`),
+    probes (`tarwin-probe/probe-kernel/Sources/TarwinProbeKernel/KernelProbeSpace.swift:253`),
+    performance sessions
+    (`tarwin-trace/counters/session-kernel/Sources/TarwinCounterKernel/KernelCounterSpace.swift:131`),
+    and interrupts, IOMMU domains and DMA buffers
+    (`tarwin-device/kernel/Sources/TarwinDeviceKernel/KernelDeviceSpace.swift:620`,
+    `:633`, `:1031`, `:1301`). **Gap ("unique for the boot") stands:**
+    `KoidSource()` is constructed by the hosted kernel
+    (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Kernel.swift:27`)
+    and a driver test tool; every space takes a pointer to one from
+    its composer, and uniqueness across spaces is the composer's to
+    give by passing the same one. The source itself never reuses a
+    value and refuses at the last one (`ObjectHeader.swift:11` to
+    `:18`). **Gap ("its signal state and observers") stands:** the
+    header has the signal word and no observers (§9.6 below). **Gap
+    ("destruction cancels in-flight operations") stands in part:**
+    `ObjectOperationCancellationSet` is still named by no source but
+    its own file. What exists is cancellation when a name is closed,
+    in `KernelPortSpace.invalidated` (the entry of 5363), and that
+    entry's statement that the conformance guest's machine answers it
+    with an empty function is out of date: `CallGuestMachine` passes
+    it to the port space and passes signal changes to the observer
+    space (`conformance/guest/Sources/GuestCases/Syscalls.swift:377`,
+    `:471`, `:474`), so on the three targets the guest's cases run
+    both. No kernel does.
+  - §9.2. Of the five types the entry of 3607 found named by nothing,
+    three now have a maker and a checker: `stream` (14, since EX-156),
+    `wakeLock` (15, `KernelPowerSpace.swift:538`) and
+    `performanceSession` (31, `KernelCounterSpace.swift:131`, checked
+    at `KernelCounterContext.swift:103`). **Gap, stands for two:**
+    `TarwinKind.ring` (29) and `.workInterval` (30) are named by no
+    source but `ObjectKind.swift`, and no source passes 29 or 30 as a
+    literal kind. The rings of a port exist
+    (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelRingObjects.swift`,
+    reached through the port's handle) and work intervals exist in
+    the scheduler (`tarwin-sched/Sources/TarwinSched/WorkInterval.swift`);
+    neither is an object a handle of its own type names, which is
+    what the table's rows 29 and 30 state. Of the types the same
+    entry found checked and never made, `Probe`, `Interrupt`,
+    `DmaBuffer` and `IommuDomain` now have makers (above). **Gap,
+    stands for three:** no source makes a `VirtualMachine` (24),
+    `VirtualCpu` (25) or `Resource` (27) header. The first two are
+    resolved on handles
+    (`tarwin-hv/Sources/TarwinHVCalls/MachineCalls.swift:272`, `:289`)
+    and created by a context protocol (`createVirtualMachine`, `:36`)
+    with no conformer outside tests; the third is §9.4's gap.
+  - §9.3 rule 1. Unchanged: the expression `Handle.swift:39` and
+    `HandleTable.swift:299`; the hosted kernel still passes the
+    process counter as the salt (`Kernel.swift:245`,
+    `LaunchExecution.swift:38`, `:231`), and the kernel call context
+    takes it with the prepared image
+    (`tarwin-syscall/providers/Sources/TarwinCallKernel/ProcessCreation.swift:21`,
+    `:190`), which nothing prepares outside tests. The conformance
+    guest's tables have constant salts (for example
+    `conformance/guest/Sources/GuestCases/Gpu.swift:120`), which is a
+    harness and not a process creation. The **gap** ("chosen randomly
+    when the process is created") stands for every composition that
+    runs.
+  - §9.3 rules 2 to 4. As recorded: `pinWithinEpoch(name, kind:need:)`
+    with the three errors told apart, now also in the spaces listed
+    under §9.1 (for example
+    `tarwin-syscall/providers/Sources/TarwinCallKernel/ResourceProof.swift:29`
+    to `:34`); the ceiling `Handle.swift:2` and `JobTree.swift:42`,
+    the default and the narrowing `JobTree.swift:79`; lookups in a
+    read epoch.
+  - §9.4. Eight of the ten kinds are now checked through
+    `ResourceDirectory.authorizes` (`Resource.swift:95`), where the
+    entry of 3607 counted six: `Launch`
+    (`TarwinCallKernel/ProcessCreation.swift:85`, through
+    `proveResource`, `ResourceProof.swift:22`), `DeviceRoot`
+    (`KernelDeviceSpace.swift:459`), `Namespace`
+    (`trfs/kernel/Sources/TRFSKernel/KernelFileSpace.swift:251`),
+    `Power` (`tarwin-power/Sources/TarwinPowerPolicy/Authority.swift:11`),
+    `Clock` (`tarwin-syscall/providers/Sources/TarwinTimeKernel/KernelTimeContext.swift:67`),
+    `Debug` (`tarwin-trace/Sources/TarwinTrace/ObjectAuthority.swift:22`,
+    and for a system-wide performance session,
+    `KernelCounterContext.swift:84`), `Probe`
+    (`tarwin-probe/probe-kernel/Sources/TarwinProbeKernel/KernelProbeContext.swift:36`)
+    and `Network` (`tarwin-net/Sources/TarwinNet/ApplicationPolicy.swift:10`).
+    **Gap:** `Security` and `Hypervisor` are checked by nothing. The
+    hypervisor's admission takes "has the resource" as a Boolean
+    (`admitGuest`, `tarwin-hv/Sources/TarwinHV/Guest.swift:78`), and
+    `admitGuest` has no caller outside tests but its own overload
+    (`:96`). **Gap ("Resources are
+    created by the kernel at boot and given to `tessera.init`")
+    stands whole:** `ResourceDirectory(slots:)` is called by no source
+    outside tests, `KernelTaskSpace.bind(resources:)`
+    (`TarwinCallKernel/TaskSpace.swift:221`) has no caller, no source
+    makes a header of kind 27, and the protected copy's
+    `createResource` and `sealResources`
+    (`tarwin-security/security-kernel/Sources/TarwinSecurityKernel/ProtectedData.swift:284`,
+    `:292`) are called only by the hosted wrapper of the same names.
+    So each of the eight checks answers `AccessDenied` in every
+    composition that is not a test: the privileged calls are refused
+    to everyone, which is safe and is not the section. "They never
+    reach applications" rests on `maximumRights` having `Transfer`
+    and no `Duplicate` (`Resource.swift:45`), so a resource moves and
+    is never copied; nothing but `tessera.init`'s own conduct keeps
+    it from being sent to an application, and no `tessera.init`
+    exists to hold one.
+  - §9.5. The intersection is `ProcessExecution.effectiveEntitlements`
+    (`ProcessExecution.swift:264`) with `permitsEntitlement` (`:271`).
+    Checked at a call: real-time scheduling
+    (`TarwinCallKernel/ThreadSpace.swift:378`, `ThreadSpawn.swift:113`),
+    the network endpoints (`tarwin-net/Sources/TarwinNet/EndpointCalls.swift:13`),
+    the driver memory calls
+    (`tarwin-mm/calls/Sources/TarwinMMCalls/MemoryCalls.swift:320`,
+    `:1081`), the GPU entitlements
+    (`tarwin-gpu/Sources/TarwinGPU/Context.swift:191`) and, since
+    TW-038, the two power entitlements
+    (`tarwin-power/power-kernel/Sources/TarwinPowerKernel/KernelPowerContext.swift:61`,
+    `:62`). **Gap, stands:** `TarwinEntitlement.tirDynamic` and
+    `.hypervisor` are named by no source but `Entitlements.swift`
+    (the first also in `jobCeiling`, which only removes it):
+    "dynamic code (`tessera.tir.dynamic`)" and "virtualization
+    (`tessera.hypervisor`)" are enforced at no system call.
+    `virtualMachineCreationPermitted`
+    (`tarwin-security/Sources/TarwinSecurity/EntitlementOperations.swift:21`)
+    still has no caller, and the sealed dynamic-code rule of
+    `tarwin-security` (`Trust.swift:59`) is asked only by the compile
+    service's own function, not by a call that maps executable
+    memory.
+  - §9.6. Unchanged in kind. Observers are in a table keyed by the
+    object, not in the object: `KernelObserverSpace` for the kernel
+    call context (constructed by no source outside tests and the
+    conformance guest) and `SignalRegistry` for the hosted kernel
+    (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Kernel.swift:109`);
+    `SignalObserverSet` of `tarwin-object` is still constructed only
+    by the coverage tool and one conformance case. "Kept in the object" against "found from
+    the koid" is a difference a caller cannot see, and it is still in
+    no row of [decisions](decisions.md). The second provider of call
+    80, `ObjectWaitAsyncCalls`
+    (`tarwin-syscall/providers/Sources/TarwinObjectCalls/ObjectWaitAsyncCalls.swift:36`),
+    still has no conformer of `ObjectWaitAsyncContext` but its test's
+    fixture: it is a provider nothing composes, beside the one in use
+    (`WaitAsyncCalls`).
+  - Nothing in the section's text was found wrong or out of date; no
+    text was changed. Status stays Mechanism: every rule but the
+    creation of resources, two object types and two entitlement
+    checks has package code with host tests, and no linked kernel
+    runs any of it.
 
 ### §10 System calls — Mechanism
 
@@ -15122,6 +15306,117 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `tarwin-update/decisions.md` only; §1.4 rule 1 names
     `docs/decisions.md`. `DownloadCheckpointTests` was run here (see
     the header).
+- Folded at 10344 (UP-052, the change of 10277; read, and
+  `TrainPublishTests` run here: 14 tests in 15 cases passed), §29.1
+  ("A train is published with a boot set for each of the slots A and
+  B"; "asks for a train by the root of the snapshot the inactive slot
+  holds, takes the train's whole system image when no delta from that
+  snapshot is published"). Until now only test fixtures and the
+  soft-reboot probe signed a train. `publishTrain`
+  (`tarwin-update/Sources/TarwinTrainPublish/TrainPublish.swift:229`,
+  hosted) takes the release's system volume, the volumes of earlier
+  trains, the two boot sets, the change log, the system-call table
+  digest and a manifest of the previous train, and writes into a
+  `TrainPublishSink` (`:28`) the objects under the names the device
+  side asks for: `BOOT-A.TIR`, `BOOT-B.TIR` and their signatures, and
+  per edition `IMAGE-A.TDL`, `IMAGE-B.TDL`, `TRAIN-A.SIG`,
+  `TRAIN-B.SIG`, `TRAIN-A.MAN`, `TRAIN-B.MAN`, the whole image at the
+  top and a delta from each base under `FROM-<root>/`. The names
+  were compared here with `trainObjectName` and the request line of
+  `HttpTrainSource` (`Sources/TarwinUpdate/HttpTrainSource.swift:50`
+  to `:59`, `:197` to `:209`): they agree, and the boot set of every
+  edition is asked for at the prefix. The command is
+  `tarwin-train-publish` (`Sources/tarwin-train-publish/main.swift`),
+  over `VolumeImageFile` and `TrainDirectory`
+  (`TrainPublishFiles.swift:10`, `:59`).
+  - What it holds a train to before it writes, read at the lines:
+    the change log records the train (§33.6, `:234` to `:240`); a
+    train with one before it needs that train's manifest (`:247` to
+    `:252`); each base is a volume whose every sector past the anchors
+    equals the image's (`:278` to `:293`); each boot set, signed,
+    authenticates through `PlatformTrainAuthority` for its slot, names
+    the image's root and carries a kernel image signed by the same
+    signer (`:310` to `:333`); the two sets have one kernel image and
+    one security version (`:335`). §29.2's "Each train records whether
+    its kernel and LibTessera's system-call table differ from the
+    previous train's" is computed from the previous manifest and never
+    passed in (`:338` to `:341`), which closes, for the publisher, the
+    half of the 2573 gap that asked where the record comes from.
+    Manifests are written after their signatures and after everything
+    they name (`:440` to `:447`).
+  - Cost: one pass over each base and one over each edition's
+    sectors, two sectors of scratch, nothing held
+    (`tarwin-update-bench`, "train publication, whole image and one
+    delta", at three image sizes; not run here).
+  - **Finding, reproduced here: a publication over an earlier one
+    leaves that one's editions, and a device that asks for one is
+    refused for good.** `publishTrain` and `TrainDirectory` remove
+    nothing: `begin` replaces an object of the same name and no call
+    lists or deletes what the directory already holds. A server has
+    one prefix (`HttpTrainSource.init(…prefix:…)`, `:86`), so the
+    next train is published over the last. When the last publication
+    had a delta from a root R and the next has none (R's volume was
+    not given as a base), `FROM-R/TRAIN-A.MAN` and its signature stay:
+    an authentic manifest of the earlier train that names boot sets
+    the new publication replaced. A device whose inactive slot holds R
+    asks for that manifest first, accepts it (it is signed, newer than
+    what runs, for its slot, with the base it holds), fetches
+    `BOOT-<slot>.TIR` at the prefix and ends
+    `.refused(.corrupt(.bootSet))`; the download begins the boot set
+    again on the next step, with the same end. It never takes the
+    whole image, which §29.1 gives it "when no delta from that
+    snapshot is published", because a delta from that snapshot is
+    still published. Run here with a test added to
+    `TrainPublishTests.swift` in the workspace and removed again (not
+    pushed): `ReleaseWorld.publish()` with the base, the release's
+    boot sets rebuilt with another security version,
+    `publish(bases: [])` into the same sink, then
+    `update(running: .a, inactive:)` with the base volume. The
+    requests were `FROM-<root>/TRAIN-B.MAN`, `TRAIN-B.SIG`, then
+    `BOOT-B.TIR`, and the step was
+    `refused(corrupt(bootSet))`. The same holds while a publication
+    is being written over an earlier one: the boot sets are replaced
+    first (`:353` to `:358`) and every manifest of the earlier train
+    names the old ones until its own turn. UP-052's "a manifest a
+    device can read names objects that are all there" and "safe to
+    serve while it is being written without a second staging
+    protocol" are therefore true of an empty directory only. The
+    test of a second publication
+    (`aDirectoryPublishedFromImageFilesServesTheSameObjects`)
+    publishes the same train with the same base twice. The cause is
+    the layout, in which editions of different trains share one
+    name space and the boot sets are outside the edition that names
+    them: either a publication removes the editions it does not
+    write, manifests first, or each train's objects are under a name
+    of the train. Not fixed here (`tarwin-update` is another
+    owner's).
+  - Not in the specification, chosen by UP-052 and by UP-036, UP-040
+    and UP-043 before it: the object names and the directory layout;
+    that a base must be an append-only ancestor of the image; that
+    `kernelChanged` is true for a train with none before it; the
+    order in which objects become visible. §29.1 says "published"
+    and no more, so none of these contradicts it. No text was
+    changed.
+  - `firmwareChanged` and `tarbootChanged` are the operator's
+    (`--firmware`, `--tarboot`, `main.swift:117`), not computed as
+    `kernelChanged` is, and a publication has no object that carries
+    firmware or `tarboot`: §29.3's "when the train updates firmware
+    or `tarboot`" has a record in the manifest
+    (`TrainManifest.swift:134`) and a path (`UpdatePath.swift:71`)
+    and nothing that delivers or installs either. A train whose
+    `tarboot` changed and whose flag was not given is entered by a
+    soft reboot under the old `tarboot`'s measurement.
+  - **Gaps that stand.** `publishTrain` is called by its command, the
+    benchmark and the tests; no build script, release step or CI job
+    names `tarwin-train-publish` (searched `tessera-packages/tarwin`
+    and `tessera-packages/tessera`), so no train of this tree has
+    been published, and no server exists for a device to ask. The
+    signing key reaches the command as a file of three 32-byte seeds
+    (`main.swift:86`): where a release key is kept and who may read
+    it is stated nowhere (§25.5 names the key and not its custody).
+    The device side is unchanged: no process runs the update service
+    and no kernel hands it a block device or a network endpoint (the
+    entries above). The status stays Mechanism.
 
 ### §30 Panics, watchdogs and recovery — Partial
 
@@ -17723,6 +18018,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   2,074: DV-117 and DV-118 (10211) and MM-221 and MM-222 (10233) were
   added and none of the 2,070 lost (compared by script with the file
   at 10157, `cairn cat --at 10157`).
+  At 10344 it has 2,075: UP-052 (10277, a push that landed "merged",
+  authored on 10174) was added and none of the 2,074 lost (compared by
+  script with the file at 10241, `cairn cat --at 10241`).
 
 ## Boundary protocols and what conforms to them
 
