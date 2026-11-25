@@ -563,6 +563,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "ipc.kernel", suite: "objects-ipc", package: "tarwin-ipc/kernel",
     filter: "TarwinIPCKernelTests", relatedCases: ipcCases),
   HostSuiteEntry(
+    "ipc.ring-memory", suite: "objects-ipc", package: "tarwin-ipc/ring-memory",
+    filter: "TarwinIPCMemoryTests", relatedCases: ["ipc.ring"]),
+  HostSuiteEntry(
     "loader.protected", suite: "loader-signing",
     package: "tarwin-loader/hosted/TarwinLoaderProtected", filter: "TarwinLoaderProtectedTests",
     relatedCases: ["loader.page-integrity", "loader.image-integrity"]),
