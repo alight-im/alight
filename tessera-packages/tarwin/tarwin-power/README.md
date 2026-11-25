@@ -529,10 +529,11 @@ The power service reaches the same space through its `Power` resource
 
     PowerServiceCalls(
       context: KernelPowerServiceContext(
-        calls: calls, space: power, thermal: thermal, resources: resources))
+        calls: calls, space: power, thermal: thermal, policy: policy,
+        resources: resources))
 
-for `TarwinCall.powerWakeLocks`, `TarwinCall.powerRevokeWakeLock` and the
-four thermal calls below.
+for `TarwinCall.powerWakeLocks`, `TarwinCall.powerRevokeWakeLock`, the
+four thermal calls below and the two polling calls after them.
 `Power.wakeLocks(power, version, cursor, address, bytes)` writes the locks
 holding power, oldest first, as 112-byte version-1 records (identifier,
 process, kind, scope, device, deadline, reason), at most 16 a call, and
@@ -573,6 +574,35 @@ state read and a registration with its removal level from 16 to 4,096
 zones. Nothing composes the space into a kernel yet, and no `Thermal`
 driver exists to feed the service.
 
+The polling calls (§10.5 rule 2, bank `0x10920`, PW-112) are over
+`KernelPowerPolicySpace`, the kernel's owner of the `Power` resource's
+policy. The composition pins one `KernelPowerPolicyState` holding the
+`PowerResourcePolicy` (one polling-allowance slot per CPU, a power-of-two
+bucket count at least that) and makes the space over it; its transition
+machinery admits and finishes sleep and shutdown cycles through
+`withPolicy`, the grant path of the polling CPUs consults the policy
+there, `processExited` is called for every process that exits and
+`cpuOffline` for every CPU that goes offline. Its machine answers
+`powerSystemService` (whether a process is a live system service) and
+effectuates the grants: `powerPollingGranted` is `grantRingPolling` and
+`powerPollingRevoked` the directory's revocation, both under the
+power-policy lock, the polling directory's lock inside it.
+
+- `Power.allowPolling(power, process, cpu)`: allow the system service
+  `process` a dedicated polling CPU. A repeated grant of the same pair
+  succeeds unchanged; a process that is not a system service is
+  `AccessDenied`, a CPU already allowed is `Busy` with the holder in the
+  detail, a process holding another CPU is `BadState` with that CPU in the
+  detail (one process polls on one CPU), and process zero or a CPU the
+  machine does not have is `InvalidArgument`.
+- `Power.withdrawPolling(power, process)`: end the allowance; `NotFound`
+  when the process holds none.
+
+`swift test --filter PowerPollingCallTests` runs both through the real
+handle tables and resource directory, the withdrawal-on-exit and
+CPU-offline paths and the consult the polling grant makes of the policy;
+its benchmark holds a grant and a withdrawal level from 16 to 4,096 CPUs.
+
 The other operations the service has no call for yet (sleep and shutdown,
-the frequency ceiling, polling CPUs, wake sources, energy accounts) are the
+the frequency ceiling, wake sources, energy accounts) are the
 rest of spec-audit open question 9.
