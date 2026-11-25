@@ -1451,6 +1451,24 @@ LibTessera clock test `thePageAndTheKernelAgreeWhileTheTimeServiceMovesTheClock`
 recovery profile checker and every QEMU probe. Main stood at 12129 in
 this workspace when the round was written.
 
+Audited at main sequence 12229 (round 73). The round folds the Tarwin
+changes of 12130 to 12229: LibTessera's DeviceRoot calls, the tvgpu
+client doorbell object, the rv64 hardware-entropy execution probe, the
+independent TRFS writer and directory-move corpus, hosted guest port-I/O
+and cancellation, the restoration of AH-077, the IPC scheduler-edge
+adapter, the closed tvmm TPM fuzz findings, bounded time-page backoff,
+the KMetal paravirtual-conformance name, probe filter map reads and the
+e2e ledger preflight. No specification text changed in this interval.
+Central decisions now have 2,244 distinct identifiers in 2,248 rows;
+AH-077 was restored and seven rows were added, but GP-067 remains the
+ambiguous replacement row recorded below and GP-063, IM-037 to IM-042
+and the other rows named there are still absent centrally. Targeted
+tests were run with the same capped command shape: the direct-bridge,
+DeviceRoot, time-page and client-doorbell filters passed as named in
+their entries. Nothing here changes a section
+status: all are package, host-harness or probe evidence, while the
+linked-kernel and end-to-end composition gaps stand.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -2459,6 +2477,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   snapshot does not capture their leaves; the target admission is
   host-test evidence, with no target boot run here. The heterogeneous
   core and composition gaps of the section stand.
+
+- Folded at 12229 (12156; read, probe not run), §5.2 row "Random".
+  `tarwin-arch-rv64/tests/EntropyProbe` executes the exact
+  `tarwin_rv64_seed_csr` object of `Entry.S` on QEMU `virt` through
+  OpenSBI with Zkr: supervisor delegation, bounded WAIT/BIST polling,
+  four ES16 halfwords making one 64-bit seed image, malformed/dead raw
+  boundaries, and proof that a read-only seed access is illegal because
+  the wipe-on-read word needs the read-write form. It reports NOT RUN
+  when QEMU lacks Zkr and is registered as `probe.rv64.entropy`
+  (`conformance/Sources/HostSuites/Registry.swift:1286`). **Gaps:** not
+  run here; QEMU 6.2 on this machine is no evidence for Zkr, and no
+  kernel composition admits the source yet.
 
 ### §6 Boot — Partial
 
@@ -8761,6 +8791,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   immediately above is unchanged. The round-trip budget remains
   unproven on target.
 
+- Folded at 12229 (12188; `KernelDirectSchedulerBridgeTests` run here, 2 passed), §16.4
+  with §12.5. The direct bridge is now a usable scheduler edge:
+  `KernelScheduler.serviceOnCPU` (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelDirectSchedulerBridge.swift:43`
+  to `:63`) enters the production scheduler's direct operation, maps
+  IPC's no-deadline word to no timer, gives the body the unsigned CPU
+  number, faults on the scheduler's composition-invariant timer refusal,
+  and converts resumed/deadline/cancelled into `ServiceResume` (`:66` to
+  `:75`). **Gaps:** no linked kernel composes this edge with a service
+  call, and the target round-trip budget remains unmeasured.
+
 ### §17 Time and timers — Partial
 
 - §17.1: clocks `tarwin-time/Sources/TarwinTime/OneShotTimers.swift:2`; slew
@@ -9291,6 +9331,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   **Gaps:** the page's publisher and the time-service composition gaps
   of this section stand; this is the client half of the rule, not a
   kernel that maps or maintains the page in every process.
+
+- Folded at 12229 (LT-050, 12214; `aReaderNeverSeesATornPageWhileTheClockIsSlewed` run
+  here, passed),
+  §17.1 with §10.4. A time-page read losing the publication race retries
+  with bounded exponential backoff measured only in counter reads, never
+  a kernel trap; a genuinely unavailable even sequence gives up after
+  four immediate observations and the loop after 128 attempts
+  (`libtessera/Sources/LibTesseraNative/Time.swift:83` to `:125`).
+  `Time.read(clock:page:)` still answers `BadState` rather than falling
+  back (`:137` to `:145`). **Gaps:** publisher, process mapping and
+  time-service composition gaps stand.
 
 ### §18 Interrupts, exceptions and traps — Partial
 
@@ -11379,6 +11430,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   kernel package, and open question 14 remains only about whether the
   private wire should become normative text.
 
+- Folded at 12229 (DV-124, 12132; `deviceRootCallsCarryTheirWordsAndDecodeTheirRecords`
+  run here, passed),
+  §19.1 with §31's DeviceKit row and §10.1. `LibTesseraNative` now
+  exposes the complete DeviceRoot wire as typed calls:
+  `deviceRootCreateSlot`, `deviceRootChange`, `deviceRootSnapshotNode`
+  and `deviceRootChangeEvent` (`libtessera/Sources/LibTesseraNative/DeviceKit.swift`;
+  record decoding at `:207` to `:255`). Record calls use fixed word
+  buffers, require the exact revision, bound apertures by sixteen, treat
+  group zero as no group and make malformed kind/version data `BadState`.
+  **Gaps:** DeviceKit and a booted driver manager still do not consume
+  them, and no kernel image composes the registry provider.
+
 ### §20 Storage — Partial
 
 - §20.1: operations `tarwin-block/Sources/TarwinBlockWire/Records.swift:7`.
@@ -11841,6 +11904,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   state the check. **Scope:** this is the second reader agreeing with
   the writer's move-rule invariant, not a running kernel file service;
   the format-reference conformance row and linked-kernel TRFS gaps stand.
+
+- Folded at 12229 (ST-077, 12160 and 12187; read, corpus not generated),
+  §20. `trfs_write.py` is a dependency-free second writer written from
+  TRFS.md: Python dictionaries hold live state and the whole
+  copy-on-write index is rebuilt in each transaction, sharing no code or
+  scaling design with the Swift writer. The fixed corpus now includes
+  file and directory renames (including the moved directory's parent
+  edge), clone sharing, truncation, unlink, reserved extents and a wide
+  internal-index image; the independent reader validates it and
+  `IndependentWriterTests` mounts both pinned images through Swift
+  (`trfs/external-reference/README.md`). **Scope:** implementation
+  diversity inside this repository, not the missing third-party format
+  authority; no conformance row ran here.
 
 ### §21 Networking — Partial
 
@@ -13217,6 +13293,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   composition gap only inside the paravirtual guest package. No host
   compositor, kernel image or W4 end-to-end run uses it yet.
 
+- Folded at 12229 (GP-068 and GP-069, 12140 and 12218;
+  `testClientDoorbellStoreWritesOnlyTheNotificationWord` run here, passed), §22.12. `TvGpuDoorbellStore`
+  (`drivers/tvgpu/Sources/TvGpuGuest/DoorbellStore.swift:1` to `:34`) is
+  the move-only client doorbell object: one release-ordered aligned
+  32-bit zero store at offset zero, no read of a page whose conforming
+  accesses trap, alignment validation only, and destruction before
+  unmapping owned by the driver service. The conformance case and
+  host-suite relations are now `device.kmetal-paravirtual-gpu`
+  (`conformance/guest/Sources/GuestCases/Gpu.swift:2310`,
+  `conformance/Sources/HostSuites/Registry.swift:397`); the signed-note
+  entitlement prefix is unchanged. **Gaps:** no real user-mode queue in
+  a kernel system and no passing W4 end-to-end run yet.
+
 ### §23 The hypervisor — Partial
 
 - §23.1: creation is refused without the entitlement or the resource
@@ -13678,6 +13767,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   the hosted model's mechanism only. The hardware x64 implementations
   and the guest-capability composition gaps of §23 stand; no target
   hypervisor run used the scaling here.
+
+- Folded at 12229 (12163 and 12223; read, tests not run), §23.3. The
+  hosted unit now models x64 port-I/O exits when constructed with the
+  feature: reads carry port, width and target register and writes the
+  exact low-width value; without the feature the instruction is
+  undefined (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/Virtualization.swift:347`
+  to `:379`, `:1198` to `:1213`). `HostedGuestCPU.requestExit` is an
+  atomic latch: outside a run it cancels the next entry before its first
+  instruction; during one it is consumed once and reported `.canceled`
+  instead of the exit being taken (`:394` to `:398`, `:516` to `:522`,
+  `:908` to `:912`). **Gaps:** hosted-model semantics only; hardware x64
+  exits, tarwin-hv capability composition and target runs stand open.
 
 ### §24 The reference virtual machine monitor — Partial
 
@@ -14440,6 +14541,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   device remains unsnapshottable; the conservative refusal is recorded,
   not conformance for audio workloads.
 
+- Folded at 12229 (12204; read, fuzz target not run), §24.2 and §34.1.
+  The tvmm TPM fuzz oracle is clean in the harness: the seven fixed
+  device/FIFO findings (guest-initiated Startup after Shutdown, PCR and
+  NV answers beyond their stated types, unwritten-index reads, a lost
+  command after a fully read response, and retained bytes of an aborted
+  command) are out of the open-finding table and known-issue set, their
+  scripts remain regression corpus, and the hostile-guest test requires
+  a failure-free run (`TARWIN-CHANGES.md:522`). **Gap:** not fresh
+  passing evidence here and no §24 composition change.
+
 ### §25 Security — Partial
 
 - §25.2: gated writer `tarwin-security/Sources/TarwinSecurity/GatedWriter.swift:2`;
@@ -15029,6 +15140,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   evidence not run here: it executes LDG/STG, bulk tag erasure and the
   packed 512-byte tag-image round trip through real tagged-memory
   translations, but changes no kernel composition.
+
 
 ### §26 Power and thermal management — Mechanism
 
@@ -16202,6 +16314,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     device's. The conformance guest has no overhead case (the entry
     of 6700).
   The status stays Partial.
+
+- Folded at 12229 (PR-053, 12221; read, tests not run), §27.3 with
+  §27.2's closing rule. Packet and endpoint filters may read declared array, per-CPU
+  and hash maps because lookup mutates no map or kernel state; stores
+  and ring emission remain forbidden. Runtime and verifier make the same
+  distinction: `.lookup` is `mapRead`, mutation is `mapAccess`, and
+  `effectAllowed` admits read context and map reads for every hook
+  (`tarwin-probe/Sources/TarwinProbe/Profile.swift:38` to `:46`,
+  `ElementMap.swift:25`, `HashMap.swift:70`, `Helpers.swift:308`).
+  **Gaps:** no probe suite ran here; signed-probe attachment and kernel
+  composition gaps of §27 stand.
 
 ### §28 Observability and debugging — Partial
 
@@ -19092,6 +19215,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   every other standing LibTessera composition gap of this section is
   unchanged.
 
+- Folded at 12229 (LT-050 and DV-124), §31's Time and DeviceKit rows.
+  Time gains the bounded backoff and `BadState` behavior recorded in
+  §17; DeviceKit gains the four typed DeviceRoot calls recorded in §19.
+  Both remain native-backend mechanisms: no booted process composition
+  yet supplies the time page or a DeviceRoot resource through the rows'
+  owning services, so the section's status is unchanged.
+
 ### §32 Limits — Partial
 
 - Enforced in source: handles (`tarwin-object/Sources/TarwinObject/Handle.swift:2`),
@@ -20174,6 +20304,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   this round; QEMU here is 6.2 where several probes require newer CPU
   features or machine support.
 
+- Folded at 12229 (QE-015; read, suite not run), §34.1's boundary
+  ledger. `conformance/e2e/run.sh` now builds the evaluator and, before
+  building or booting any guest, enumerates every pair it is about to
+  boot and requires `boundaries.tsv` to record each; `--record` is
+  exempt because it is how a pair is first recorded (`run.sh:155` to
+  `:168`). **Scope:** harness hygiene, not a passing boot; recorded
+  partial-composition boundaries and unrun-suite gaps stand.
+
 ### §35 Diagnostics — Partial
 
 - Every code is catalogued with its response
@@ -20597,6 +20735,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and VM-064 also remain absent centrally. The central file at 11964
   still carries the recoverable text. The defects are the implementation
   owners' to repair; this audit does not edit `docs/decisions.md`.
+
+- **Recounted by script at 12229.** `docs/decisions.md` has 2,244
+  distinct identifiers in 2,248 rows; the same four long-standing
+  duplicates remain. Compared with 12129, eight identifiers were added
+  (AH-077, DV-124, GP-068, GP-069, LT-050, PR-053, QE-015 and ST-077)
+  and none was removed. The restoration at 12181 recovered AH-077 but
+  not the rest of the cut rows: GP-063, IM-037 to IM-042, AA-069,
+  AA-070, AH-076, AH-078, LD-146, LD-147, SE-063, TS-148, VM-064 and
+  EX-190 remain absent centrally. GP-067 is still only the tvgpu
+  device-service row, so the original KMetal-contract decision of 11887
+  remains displaced and citations of GP-067 remain ambiguous. The 61 PN
+  rows remain package-local. These remain implementation owners' record
+  defects; this audit does not edit `docs/decisions.md`.
 
 ## Boundary protocols and what conforms to them
 
