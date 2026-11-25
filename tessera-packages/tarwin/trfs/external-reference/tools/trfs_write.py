@@ -428,13 +428,40 @@ class Writer:
         final = record_spec(parent, 0, 0, 1, name=name)
         self.commit([], post, final)
 
+    def _require_directory(self, state, obj):
+        if obj == 1:
+            return
+        if state.inodes.get(obj, {}).get("subtype") != 2:
+            raise WriteError("object is not a directory")
+
+    def _directory_parent(self, state, obj):
+        for parent, table in state.dirents.items():
+            for entry in table.values():
+                if entry["child"] == obj:
+                    return parent
+        return 0
+
     def move(self, parent, source, destination_parent, destination):
+        self._require_directory(self.state, parent)
+        self._require_directory(self.state, destination_parent)
         post = self.state.copy()
         source_table = post.dirents.setdefault(parent, {})
         child = dirent_take(source_table, source)
         kind = post.inodes[child]["subtype"]
         if kind == 2:
-            raise WriteError("the reference writer moves only files and links")
+            # A directory is a tree node.  Walk the destination's live parent
+            # lineage before publishing so a move cannot make the moved
+            # directory its own ancestor.
+            current = destination_parent
+            while current != 1:
+                if current == child:
+                    raise WriteError("directory move would create a cycle")
+                above = self._directory_parent(self.state, current)
+                if above == 0:
+                    break
+                if above == current:
+                    raise WriteError("directory parent chain cycles")
+                current = above
         destination_table = post.dirents.setdefault(destination_parent, {})
         dirent_insert(destination_table, destination, child)
         pre = [("record", record_spec(parent, 0, 0, 1, name=source))]
@@ -531,6 +558,8 @@ def scenario_namespace():
     writer.write_page(obsolete, 0, bytes((i * 3 + 1) & 0xff for i in range(4096)))
     writer.unlink(1, b"obsolete")
     writer.reserve_extent(clone, 2)
+    archive = writer.create(1, b"archive", "directory")
+    writer.move(1, b"docs", archive, b"documents")
     return writer
 
 

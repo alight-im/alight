@@ -101,7 +101,8 @@ final class IndependentWriterTests: XCTestCase {
     let image = try Data(contentsOf: directory.appendingPathComponent(information.name))
 
     try withMountedVolume(image, root: information.root) { volume, root in
-      guard case .directory(let docs) = lookup(volume, 1, "docs", root),
+      guard case .directory(let archive) = lookup(volume, 1, "archive", root),
+        case .directory(let docs) = lookup(volume, archive, "documents", root),
         case .file(let paper) = lookup(volume, docs, "paper.bin", root),
         case .file(let copy) = lookup(volume, 1, "copy.bin", root),
         case .symlink(let latest) = lookup(volume, 1, "latest", root)
@@ -109,6 +110,8 @@ final class IndependentWriterTests: XCTestCase {
         XCTFail("the corpus namespace does not have the independently written objects")
         return
       }
+      XCTAssertEqual(lookup(volume, 1, "docs", root), .absent)
+      XCTAssertEqual(volume.parent(ofDirectory: docs, in: root), archive)
       XCTAssertEqual(lookup(volume, docs, "report.bin", root), .absent)
       XCTAssertEqual(lookup(volume, 1, "obsolete", root), .absent)
       XCTAssertEqual(volume.readLink(latest, in: root), Array("docs/paper.bin".utf8))
