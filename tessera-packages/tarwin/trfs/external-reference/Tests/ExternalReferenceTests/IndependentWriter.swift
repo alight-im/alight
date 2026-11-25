@@ -1,0 +1,178 @@
+import Foundation
+import XCTest
+
+@testable import TRFS
+
+/// Mounts the images written by tools/trfs_write.py, the dependency-free
+/// second TRFS writer, and checks their observable namespace and file bytes.
+final class IndependentWriterTests: XCTestCase {
+  var tmp: URL!
+
+  override func setUpWithError() throws {
+    tmp = FileManager.default.temporaryDirectory.appendingPathComponent("trfs-write-\(UUID())")
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+  }
+  override func tearDownWithError() throws { try? FileManager.default.removeItem(at: tmp) }
+
+  struct Image {
+    let name, root: String
+    let generation, tail, records, indexLevel: Int
+  }
+
+  func corpus(_ directory: URL) throws -> [String: Image] {
+    let reference = try Reference()
+    let output = try reference.run(["write-corpus", "--output", directory.path])
+    let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
+    let images = try XCTUnwrap(object["images"] as? [[String: Any]])
+    var result = [String: Image]()
+    for row in images {
+      let name = try XCTUnwrap(row["name"] as? String)
+      result[name] = Image(
+        name: name,
+        root: try XCTUnwrap(row["root"] as? String),
+        generation: try XCTUnwrap(row["generation"] as? Int),
+        tail: try XCTUnwrap(row["tail"] as? Int),
+        records: try XCTUnwrap(row["records"] as? Int),
+        indexLevel: try XCTUnwrap(row["index_level"] as? Int))
+    }
+    return result
+  }
+
+  func digest(_ hexadecimal: String) throws -> TrfsDigest {
+    let raw = bytes(hex: hexadecimal)
+    return try raw.withUnsafeBytes { bytes in try XCTUnwrap(TrfsDigest(bytes)) }
+  }
+
+  func disk(_ image: Data) throws -> PlainDisk {
+    let disk = PlainDisk(blocks: image.count / 4096)
+    for sector in 0..<image.count / 4096 {
+      image[sector * 4096..<(sector + 1) * 4096].withUnsafeBytes { input in
+        XCTAssertTrue(disk.write(UInt64(sector), from: input))
+      }
+    }
+    return disk
+  }
+
+  func withMountedVolume<R>(
+    _ image: Data, root: String,
+    _ body: (borrowing TrfsVolume<PlainDisk>, TrfsSnapshot) throws -> R
+  ) throws -> R {
+    let disk = try disk(image)
+    let pages = Pages()
+    var volume = TrfsVolume(media: disk, scratch: pages.p[2])!
+    let expected = try digest(root)
+    XCTAssertTrue(volume.mount(expected: expected), "the independently written image mounts at its pinned root")
+    let snapshot = try XCTUnwrap(volume.snapshot)
+    let result = try body(volume, snapshot)
+    withExtendedLifetime(pages) {}
+    return result
+  }
+
+  func lookup(_ volume: borrowing TrfsVolume<PlainDisk>, _ parent: UInt64, _ name: String, _ root: TrfsSnapshot)
+    -> TrfsLookup
+  {
+    volume.lookup(parent, name: Array(name.utf8), in: root)
+  }
+
+  func readPage(_ volume: borrowing TrfsVolume<PlainDisk>, _ file: UInt64, _ index: UInt64, _ root: TrfsSnapshot)
+    throws -> [UInt8]
+  {
+    let pages = Pages()
+    let count = try XCTUnwrap(volume.readPage(file, index: index, in: root, into: pages.p[0]))
+    return Array(pages.p[0].prefix(count))
+  }
+
+  func namespacePage() -> [UInt8] {
+    (0..<4096).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ 3) }
+  }
+
+  func namespaceTail() -> [UInt8] {
+    (0..<1000).map { UInt8(truncatingIfNeeded: $0 &* 13 &+ 1) }
+  }
+
+  func widePage(seed: Int) -> [UInt8] {
+    (0..<4096).map { UInt8(truncatingIfNeeded: $0 &* 11 &+ seed &* 17 &+ $0 / 23) }
+  }
+
+  func testIndependentNamespaceImageMountsAndReadsInSwift() throws {
+    let directory = tmp.appendingPathComponent("corpus")
+    let images = try corpus(directory)
+    let information = try XCTUnwrap(images["namespace.img"])
+    let image = try Data(contentsOf: directory.appendingPathComponent(information.name))
+
+    try withMountedVolume(image, root: information.root) { volume, root in
+      guard case .directory(let docs) = lookup(volume, 1, "docs", root),
+        case .file(let paper) = lookup(volume, docs, "paper.bin", root),
+        case .file(let copy) = lookup(volume, 1, "copy.bin", root),
+        case .symlink(let latest) = lookup(volume, 1, "latest", root)
+      else {
+        XCTFail("the corpus namespace does not have the independently written objects")
+        return
+      }
+      XCTAssertEqual(lookup(volume, docs, "report.bin", root), .absent)
+      XCTAssertEqual(lookup(volume, 1, "obsolete", root), .absent)
+      XCTAssertEqual(volume.readLink(latest, in: root), Array("docs/paper.bin".utf8))
+
+      XCTAssertEqual(volume.length(paper, in: root), 9192)
+      XCTAssertEqual(try readPage(volume, paper, 0, root), namespacePage())
+      XCTAssertEqual(try readPage(volume, paper, 1, root), [UInt8](repeating: 0, count: 4096))
+      XCTAssertEqual(try readPage(volume, paper, 2, root), namespaceTail())
+
+      XCTAssertEqual(volume.length(copy, in: root), 5000)
+      XCTAssertEqual(try readPage(volume, copy, 0, root), namespacePage())
+      XCTAssertEqual(try readPage(volume, copy, 1, root), [UInt8](repeating: 0, count: 904))
+      guard case .extent(let extent) = volume.extent(of: copy, in: root) else {
+        XCTFail("the reserved extent is visible to the writable mount")
+        return
+      }
+      XCTAssertEqual(extent.sectors, 2)
+    }
+
+    var wrong = bytes(hex: information.root)
+    wrong[0] ^= 1
+    let wrongDigest = try wrong.withUnsafeBytes { bytes in try XCTUnwrap(TrfsDigest(bytes)) }
+    let disk = try disk(image)
+    let pages = Pages()
+    var pinned = TrfsVolume(media: disk, scratch: pages.p[2])!
+    XCTAssertFalse(pinned.mount(expected: wrongDigest), "another root digest cannot authorize the image")
+  }
+
+  func testIndependentWideImageUsesItsMultiLevelIndex() throws {
+    let directory = tmp.appendingPathComponent("corpus")
+    let images = try corpus(directory)
+    let information = try XCTUnwrap(images["wide.img"])
+    XCTAssertGreaterThan(information.indexLevel, 0, "the wide corpus image has an internal index root")
+    let image = try Data(contentsOf: directory.appendingPathComponent(information.name))
+
+    try withMountedVolume(image, root: information.root) { volume, root in
+      guard case .directory(let data) = lookup(volume, 1, "data", root),
+        case .file(let wide) = lookup(volume, data, "wide.bin", root)
+      else {
+        XCTFail("the wide corpus file is missing")
+        return
+      }
+      XCTAssertEqual(volume.length(wide, in: root), 90 * 4096)
+      XCTAssertEqual(try readPage(volume, wide, 0, root), widePage(seed: 1))
+      XCTAssertEqual(try readPage(volume, wide, 49, root), widePage(seed: 50))
+      XCTAssertEqual(try readPage(volume, wide, 50, root), widePage(seed: 150))
+      XCTAssertEqual(try readPage(volume, wide, 89, root), widePage(seed: 189))
+    }
+  }
+
+  func testIndependentCorpusIsDeterministic() throws {
+    let firstDirectory = tmp.appendingPathComponent("first")
+    let secondDirectory = tmp.appendingPathComponent("second")
+    let first = try corpus(firstDirectory)
+    let second = try corpus(secondDirectory)
+    XCTAssertEqual(first.count, second.count)
+    for (name, information) in first {
+      XCTAssertEqual(second[name]?.root, information.root)
+      XCTAssertEqual(second[name]?.generation, information.generation)
+      XCTAssertEqual(second[name]?.tail, information.tail)
+      XCTAssertEqual(second[name]?.records, information.records)
+      let a = try Data(contentsOf: firstDirectory.appendingPathComponent(name))
+      let b = try Data(contentsOf: secondDirectory.appendingPathComponent(name))
+      XCTAssertEqual(a, b, "the independent writer emits byte-identical corpus images")
+    }
+  }
+}
