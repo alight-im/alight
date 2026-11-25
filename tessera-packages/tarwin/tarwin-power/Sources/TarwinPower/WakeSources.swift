@@ -52,6 +52,26 @@ public struct WakePattern: Equatable {
     }
   }
 
+  /// The same fixed copy from readers, for a wire record already staged in
+  /// kernel scratch. `count` is the whole compared extent and must be in
+  /// `1...maximumBytes`; the readers are asked exactly those indices.
+  public init?(
+    offset: Int, count: Int, dataByte: (Int) -> UInt8, maskByte: (Int) -> UInt8
+  ) {
+    guard Self.valid(offset: offset, count: count, maskCount: count) else { return nil }
+    var significant = false
+    for i in 0..<count where maskByte(i) != 0 { significant = true }
+    guard significant else { return nil }
+    self.offset = offset
+    byteCount = count
+    data = InlineArray<128, UInt8>(repeating: 0)
+    mask = InlineArray<128, UInt8>(repeating: 0)
+    for i in 0..<count {
+      data[i] = dataByte(i)
+      mask[i] = maskByte(i)
+    }
+  }
+
   public static func == (_ lhs: WakePattern, _ rhs: WakePattern) -> Bool {
     guard lhs.offset == rhs.offset, lhs.byteCount == rhs.byteCount else { return false }
     for i in 0..<lhs.byteCount {
@@ -84,6 +104,17 @@ public struct WakePattern: Equatable {
       if ((byteAt(offset + i) ^ data[i]) & mask[i]) != 0 { return false }
     }
     return true
+  }
+
+  /// One significant byte of the pattern, or nil outside it. The service's
+  /// wire export copies through these readers; matching itself never does.
+  public func dataByte(at index: Int) -> UInt8? {
+    index >= 0 && index < byteCount ? data[index] : nil
+  }
+
+  /// The mask byte of `dataByte(at:)`.
+  public func maskByte(at index: Int) -> UInt8? {
+    index >= 0 && index < byteCount ? mask[index] : nil
   }
 }
 
@@ -126,6 +157,14 @@ public struct WakeEvent: Equatable {
     self.device = device
     self.cause = cause
   }
+}
+
+/// How one wake-source change ended. `armed` is transient: the registration
+/// is part of a suspend whose platform disarm has not drained.
+public enum WakeSourceChange: Equatable, Sendable {
+  case done
+  case notFound
+  case armed
 }
 
 public struct WakeSourceSlot {
@@ -371,39 +410,62 @@ public struct WakeSourceRegistry: ~Copyable {
   /// event. The caller therefore receives false and retries after resume;
   /// mandatory process teardown uses the deferred path in `dropProcess`.
   public mutating func unregister(owner: UInt64, id: UInt64) -> Bool {
-    guard let slot = liveSlot(id), slots[slot].source?.owner == owner,
-      slots[slot].armedToken == 0
-    else { return false }
+    unregisterChange(owner: owner, id: id) == .done
+  }
+
+  /// `unregister` with the reason a refusal happened.
+  public mutating func unregisterChange(owner: UInt64, id: UInt64) -> WakeSourceChange {
+    guard let slot = liveSlot(id), slots[slot].source?.owner == owner else { return .notFound }
+    guard slots[slot].armedToken == 0 else { return .armed }
     retireSlot(slot)
-    return true
+    return .done
   }
 
   /// Enable or disable future arming. A currently armed registration is part
   /// of the suspend contract and cannot be reconfigured until the platform is
   /// disarmed during resume; the serialized power service defers that change.
   public mutating func setEnabled(owner: UInt64, id: UInt64, enabled: Bool) -> Bool {
-    guard let slot = liveSlot(id), var source = slots[slot].source, source.owner == owner,
-      slots[slot].armedToken == 0
-    else { return false }
+    setEnabledChange(owner: owner, id: id, enabled: enabled) == .done
+  }
+
+  /// `setEnabled` with the reason a refusal happened.
+  public mutating func setEnabledChange(owner: UInt64, id: UInt64, enabled: Bool)
+    -> WakeSourceChange
+  {
+    guard let slot = liveSlot(id), var source = slots[slot].source, source.owner == owner
+    else { return .notFound }
+    guard slots[slot].armedToken == 0 else { return .armed }
     source.enabled = enabled
     slots[slot].source = source
-    return true
+    return .done
   }
 
   /// Select or deselect a source for future sleeps on behalf of the power
   /// service. Like `setEnabled`, it is refused while the source is armed.
   public mutating func setSelected(id: UInt64, selected: Bool) -> Bool {
-    guard let slot = liveSlot(id), var source = slots[slot].source,
-      slots[slot].armedToken == 0
-    else { return false }
+    setSelectedChange(id: id, selected: selected) == .done
+  }
+
+  /// `setSelected` with the reason a refusal happened.
+  public mutating func setSelectedChange(id: UInt64, selected: Bool) -> WakeSourceChange {
+    guard let slot = liveSlot(id), var source = slots[slot].source else { return .notFound }
+    guard slots[slot].armedToken == 0 else { return .armed }
     source.selected = selected
     slots[slot].source = source
-    return true
+    return .done
   }
 
   public func source(id: UInt64) -> WakeSource? {
     guard let slot = liveSlot(id) else { return nil }
     return slots[slot].source
+  }
+
+  /// Whether a live registration is armed for a suspend token. The caller
+  /// uses this only inside the registry's serialization; the answer can
+  /// change with the platform's disarm pass.
+  public func isArmed(id: UInt64) -> Bool {
+    guard let slot = liveSlot(id) else { return false }
+    return slots[slot].armedToken != 0
   }
 
   /// Visit every live registration exactly once. Suspend arming and audit
@@ -416,6 +478,30 @@ public struct WakeSourceRegistry: ~Copyable {
       if let source = slots[slot].source { yield(source) }
       slot = slots[slot].activeNext
     }
+  }
+
+  /// One page of live registrations, oldest first. The answer is the cursor
+  /// of the next page (zero when the list ended with this one), or nil when
+  /// `cursor` names a registration that no longer exists, so its place in
+  /// the list is gone and the reader starts again. A page follows the links
+  /// of what it yields and of nothing else: its cost is its own length
+  /// whatever the table holds.
+  public func sources(after cursor: UInt64, limit: Int, _ yield: (WakeSource) -> Void) -> UInt64? {
+    var slot = activeHead
+    if cursor != 0 {
+      guard let at = liveSlot(cursor) else { return nil }
+      slot = slots[at].activeNext
+    }
+    var last = cursor
+    var yielded = 0
+    while slot >= 0, yielded < limit {
+      guard let source = slots[slot].source else { break }
+      yield(source)
+      last = source.id
+      yielded += 1
+      slot = slots[slot].activeNext
+    }
+    return slot >= 0 ? last : 0
   }
 
   /// Process teardown rescinds every registration owned by that process. It

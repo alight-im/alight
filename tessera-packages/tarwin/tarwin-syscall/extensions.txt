@@ -111,6 +111,16 @@ Power.withdrawPolling
 # Power numbers never move (PW-113)
 @0x10930
 Power.setFrequencyCeiling
+# §26.2, DeviceKit.md section 16.4: wake-event declarations, their
+# registration view and the power service's wake selection, a bank of its
+# own so the earlier Power numbers never move (PW-114)
+@0x10940
+Power.wakeSources
+Power.registerWakeSource
+Power.unregisterWakeSource
+Power.setWakeSourceEnabled
+Power.selectWakeSource
+Power.readWakeSourcePattern
 # §9.4, §19.1–2: the DeviceKit manager's DeviceRoot resource. A bank of its
 # own so every existing private number stays where it is (decision DV-122).
 @0x10a00
