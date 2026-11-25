@@ -119,9 +119,12 @@ For each architecture `run.sh`:
      firmware starts tarboot's platform stand-in
      (`tarboot/uefi/qemu/platform`), which reports the UEFI and ACPI versions
      section 5.2 asks for and has firmware itself verify, load and start the
-     application. x64 has no stand-in (no QEMU processor passes section 5.1
-     behind it), so there firmware starts the application itself. rv64 has
-     no stand-in either, and QEMU ships no EDK II with Secure Boot for its
+     application. On x64 the harness extends the copy of tarboot's own
+     stand-in build script and runner admission gate to PE32+; the stand-in
+     source and compile line remain tarboot's. tarboot offers it for aarch64
+     only because no QEMU processor passes section 5.1 behind it, while the
+     host-processor chain may. rv64 has no stand-in, and QEMU ships no EDK II
+     with Secure Boot for its
      RISC-V machine: `SECURE_FIRMWARE_RV64` and `SECURE_FIRMWARE_RV64_VARS`
      name one, and without them the boot is not started
      (`secure-firmware-unavailable`).
@@ -236,11 +239,16 @@ interrupt controller a device tree names
 `interruptControllerRegisters`); a UEFI handoff carries ACPI tables and no
 device tree, so `startScheduler` returns and the kernel halts. What stands
 in is the firmware's reported versions (the stand-in) and the early members
-of the set. On x64 there is no stand-in, and the application, verified and
-started by firmware enforcing Secure Boot, refuses the CPU as it does under
-`tarboot-uefi` (`TARWIN-B0004`, no CET shadow stacks): reached
-`boot-services`, stopped before `firmware-admission`
-(`mandatory-hardware-missing`). rv64 stops at the composition (below).
+of the set. On x64 the harness boots the same unmodified stand-in in the
+secure chain, so firmware enforcing Secure Boot verifies and starts it and it
+has firmware verify and start the application. When tarboot appears without
+the stand-in's console report, the harness fails rather than mistaking a
+direct start for this chain. A host processor without the
+section 5.1 hardware is still refused as under `tarboot-uefi` (`TARWIN-B0004`,
+no CET shadow stacks): reached `boot-services`, stopped before
+`firmware-admission` (`mandatory-hardware-missing`); on a processor that meets
+the section the admission is the one the chain validates. rv64 stops at the
+composition (below).
 
 **tarboot's raw payload (`soc-chain`):** on aarch64 this is the furthest
 boot through the whole chain. The payload is entered at EL2 after the played
