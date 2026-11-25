@@ -110,6 +110,26 @@ private final class CallWorld {
   let scratch: UnsafeMutableBufferPointer<UInt64>
   private var storage: [UnsafeMutableRawPointer] = []
 
+  /// The published page `System.info` answers from (LibTessera 20.3).
+  var systemInfo: PublishedSystemInfo?
+  /// The thread regions the machine reserved for `Thread.spawn`, the ones it
+  /// took back, and every launch the kernel had the machine prepare.
+  var regions: [ThreadStackRegion] = []
+  var regionsReleased = 0
+  var launches: [(thread: UInt64, launch: ThreadLaunch)] = []
+
+  /// The user block. Its first `dataBytes` are the process's data mapping;
+  /// the rest is the part of the address space the machine reserves thread
+  /// regions from. A region's stack and control block are charged to
+  /// `stackMemory`, the memory the image has for stacks it builds; a guard
+  /// costs none.
+  static let dataBytes: UInt64 = 8192
+  static let regionArena: UInt64 = 256 * 1024
+  static let stackMemory: UInt64 = 64 * 1024
+  static let defaultStackBytes: UInt64 = 16 * 1024
+  static let pageBytes: UInt64 = 4096
+  var dataRange: Range<UInt64> { userBase..<userBase + CallWorld.dataBytes }
+
   static let threads = 2
   static let cells = 12
   static let events = 8
@@ -135,10 +155,11 @@ private final class CallWorld {
   }
 
   init?(frequency: UInt64 = 1_000_000_000) {
-    let user = UnsafeMutableRawPointer.allocate(byteCount: 8192, alignment: 4096)
-    user.initializeMemory(as: UInt8.self, repeating: 0, count: 8192)
+    let block = Int(CallWorld.dataBytes + CallWorld.regionArena)
+    let user = UnsafeMutableRawPointer.allocate(byteCount: block, alignment: 4096)
+    user.initializeMemory(as: UInt8.self, repeating: 0, count: block)
     userBase = UInt64(UInt(bitPattern: user))
-    userBytes = 8192
+    userBytes = UInt64(block)
     scratch = .allocate(capacity: 16)
     scratch.initialize(repeating: 0)
     space = .allocate(capacity: 1)
@@ -299,6 +320,31 @@ private final class CallWorld {
         powerResource: resourceHeaders[1].koid)
     else { return nil }
     clockSpace = started
+    // What a kernel publishes once at boot: the image's own machine and the
+    // limits this composition was given.
+    let infoPage = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: PublishedSystemInfo.byteCount, alignment: 8)
+    storage.append(infoPage.baseAddress!)
+    systemInfo = PublishedSystemInfo(
+      page: infoPage,
+      version: SystemVersionFacts(
+        osCalVer: 2_026_111, libTesseraAbi: 2_026_111, buildId: 0x7461_7277_696e_0001,
+        debugImage: true, certified: false),
+      machine: SystemMachineFacts(
+        arch: CallWorld.architecture, pageSize: UInt32(CallWorld.pageBytes), cpuCount: 1,
+        performanceCpuCount: 1, memoryTotal: UInt64(block), cacheLineSize: 64, features: 0,
+        model: 0),
+      kernelVersion: (26, 11, 1),
+      device: SystemDeviceFacts(
+        deviceClass: 0, dynamicPlatform: 0, formFactor: 0, certified: false, attested: false),
+      limits: SystemLimitFacts(
+        maxHandles: UInt32(CallWorld.cells), maxChannelMessageBytes: UInt32(queueBytes),
+        maxChannelHandles: 64, maxChannelQueueMessages: UInt32(messages),
+        maxChannelQueueBytes: UInt64(queueBytes), maxPortUserPackets: UInt32(capacity),
+        defaultStackSize: UInt32(CallWorld.defaultStackBytes), maxPathBytes: 0, maxNameBytes: 64,
+        maxFileSize: 0, maxMappingBytes: UInt64(block), maxThreads: UInt32(CallWorld.threads),
+        maxProcessesInJob: UInt32(processes), maxStreamBuffers: 0, maxLogMessageBytes: 0))
+    if systemInfo == nil { return nil }
     process = launch(in: tasks.pointee.rootJob, entitlements: 0)
     if process == nil { return nil }
   }
@@ -318,10 +364,81 @@ private final class CallWorld {
     return made
   }
 
+  /// The wire value of this machine's architecture (LibTessera 20.3).
+  static var architecture: UInt32 {
+    #if arch(arm64)
+      return 0
+    #elseif arch(x86_64)
+      return 1
+    #else
+      return 2
+    #endif
+  }
+
+  /// The memory side of `Thread.spawn`: the lowest free run of the arena
+  /// that holds the guard, the stack and the control block, with the stack
+  /// and the block zero-filled.
+  func reserve(
+    thread: UInt64, process: UInt64, guardBytes: UInt64, stackBytes: UInt64, controlBytes: UInt64
+  ) -> ThreadRegion {
+    let low = userBase + CallWorld.dataBytes
+    let high = userBase + userBytes
+    let (partial, first) = guardBytes.addingReportingOverflow(stackBytes)
+    let (total, second) = partial.addingReportingOverflow(controlBytes)
+    guard !first, !second, total != 0, total <= high - low else { return .invalidArgument }
+    var base = low
+    var moved = true
+    while moved {
+      moved = false
+      for region in regions where region.base < base + total && base < region.end {
+        base = region.end
+        moved = true
+        if base > high - total { return .invalidArgument }
+      }
+    }
+    var charged = stackBytes + controlBytes
+    for region in regions { charged += region.stackBytes + region.controlBytes }
+    guard charged <= CallWorld.stackMemory else { return .outOfMemory }
+    UnsafeMutableRawPointer(bitPattern: UInt(base + guardBytes))!.initializeMemory(
+      as: UInt8.self, repeating: 0, count: Int(stackBytes + controlBytes))
+    regions.append(
+      ThreadStackRegion(
+        thread: thread, process: process, base: base, guardBytes: guardBytes,
+        stackBytes: stackBytes, controlBytes: controlBytes))
+    return .reserved(base: base)
+  }
+  /// The thread's region goes back: it was not created, or it has stopped
+  /// and nothing uses its stacks.
+  func releaseRegion(thread: UInt64) {
+    guard let index = regions.firstIndex(where: { $0.thread == thread }) else { return }
+    regions.remove(at: index)
+    regionsReleased += 1
+  }
+  func releaseRegions(process: UInt64) {
+    while let index = regions.firstIndex(where: { $0.process == process }) {
+      regions.remove(at: index)
+      regionsReleased += 1
+    }
+  }
+
   func release() {
     for pointer in storage { pointer.deallocate() }
     storage.removeAll()
   }
+}
+
+/// A reservation of the address space for a thread whose stack the kernel
+/// builds: the guard, then the stack, then the thread control block.
+private struct ThreadStackRegion {
+  var thread: UInt64
+  var process: UInt64
+  var base: UInt64
+  var guardBytes: UInt64
+  var stackBytes: UInt64
+  var controlBytes: UInt64
+  var stack: Range<UInt64> { base + guardBytes..<base + guardBytes + stackBytes }
+  var control: Range<UInt64> { stack.upperBound..<stack.upperBound + controlBytes }
+  var end: UInt64 { control.upperBound }
 }
 
 private struct GuestUserCopy: UserCopyPrimitive {
@@ -375,8 +492,22 @@ private struct GuestWaitWord: PinnedWaitWord {
 }
 
 private struct CallGuestMachine: ThreadControlMachine, TaskUsageMachine, TimerCallMachine,
-  TimeCallMachine
+  TimeCallMachine, ThreadSpawnMachine, SystemInfoMachine
 {
+  var systemInfo: PublishedSystemInfo { world.systemInfo! }
+  var pageBytes: UInt64 { CallWorld.pageBytes }
+  var defaultStackBytes: UInt64 { CallWorld.defaultStackBytes }
+  func reserveThreadRegion(
+    for thread: UInt64, guardBytes: UInt64, stackBytes: UInt64, controlBytes: UInt64,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> ThreadRegion {
+    world.reserve(
+      thread: thread, process: process.pointee.koid, guardBytes: guardBytes,
+      stackBytes: stackBytes, controlBytes: controlBytes)
+  }
+  func releaseThreadRegion(for thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
+    world.releaseRegion(thread: thread)
+  }
   let world: CallWorld
   let threadSlot: Int
   /// The process of the thread that made the call, where there is one.
@@ -520,23 +651,38 @@ private struct CallGuestMachine: ThreadControlMachine, TaskUsageMachine, TimerCa
     world.runningThread[threadSlot] = 0
     world.runningProcess[threadSlot] = 0
     world.tasks.pointee.threadStopped(thread, of: process, code: code, machine: self)
+    world.releaseRegion(thread: thread)
   }
-  func terminated(process: UnsafeMutablePointer<ProcessCallState>) { world.ended += 1 }
+  func terminated(process: UnsafeMutablePointer<ProcessCallState>) {
+    world.ended += 1
+    world.releaseRegions(process: process.pointee.koid)
+  }
   /// The memory package's side of Thread.create: the stack lies in the
   /// process's writable mapping, the guard below it is inaccessible and the
   /// control block is mapped. The image's one writable user mapping is the
-  /// user block.
+  /// data mapping at the start of the user block. A stack the kernel built
+  /// (Thread.spawn) is found by its thread instead: the launch must be the
+  /// region the machine reserved for it.
   func prepareThread(
     _ thread: UnsafePointer<ObjectHeader>, launch: ThreadLaunch,
     of process: UnsafeMutablePointer<ProcessCallState>
   ) -> ThreadPreparation {
-    let mapped = userRange
-    guard mapped.contains(launch.stackBase),
-      launch.stackSize <= mapped.upperBound - launch.stackBase,
-      launch.stackBase >= ThreadLaunch.minimumGuardBytes,
-      !mapped.overlaps(launch.stackBase - ThreadLaunch.minimumGuardBytes..<launch.stackBase),
-      mapped.contains(launch.threadControlBlock)
-    else { return .invalidArgument }
+    let koid = thread.pointee.koid
+    if let region = world.regions.first(where: { $0.thread == koid }) {
+      guard launch.stackBase == region.stack.lowerBound, launch.stackSize == region.stackBytes,
+        region.guardBytes >= ThreadLaunch.minimumGuardBytes,
+        region.control.contains(launch.threadControlBlock)
+      else { return .invalidArgument }
+    } else {
+      let mapped = world.dataRange
+      guard mapped.contains(launch.stackBase),
+        launch.stackSize <= mapped.upperBound - launch.stackBase,
+        launch.stackBase >= ThreadLaunch.minimumGuardBytes,
+        !mapped.overlaps(launch.stackBase - ThreadLaunch.minimumGuardBytes..<launch.stackBase),
+        mapped.contains(launch.threadControlBlock)
+      else { return .invalidArgument }
+    }
+    world.launches.append((koid, launch))
     world.prepared += 1
     return .ready
   }
@@ -755,9 +901,12 @@ private typealias ThreadProviders = Pair<
 
 /// The composition: each provider owns its call numbers, and the adapter
 /// around them copies an argument block that did not fit in registers.
+/// `System.info` and the fused `Thread.spawn`, over the task space.
+private typealias SystemProviders = Pair<SystemInfoCalls<TaskContext>, ThreadSpawnCalls<TaskContext>>
+
 private typealias Composition = UserCopyProvider<
   Pair<
-    ObjectProviders,
+    Pair<SystemProviders, ObjectProviders>,
     Pair<
       ProcessProviders,
       Pair<ThreadProviders, Pair<IPCProviders, Pair<ChannelProviders, TimeProviders>>>
@@ -876,9 +1025,11 @@ private struct Calls {
     let clocks: TimeProviders = Pair(
       first: TimeCalls(clock: time),
       second: Pair(first: TimeDetailsCalls(context: time), second: ClockCalls(context: time)))
+    let system: SystemProviders = Pair(
+      first: SystemInfoCalls(context: tasks), second: ThreadSpawnCalls(context: tasks))
     return UserCopyProvider(
       domain: Pair(
-        first: objects,
+        first: Pair(first: system, second: objects),
         second: Pair(
           first: processes,
           second: Pair(
@@ -1498,6 +1649,36 @@ extension Calls {
     call(TarwinCall.threadCreate, entry, 7, stack ?? user, size, block ?? user + 6144)
   }
 
+  /// Thread.spawn, with its options and the thread's name in user memory.
+  /// `nameAt` and `nameCount` replace where the options say the name is.
+  func spawn(
+    entry: UInt64 = 0x40_0000, argument: UInt64 = 7, stack: UInt64 = 0, guardSize: UInt64 = 0,
+    qos: UInt32 = 2, flags: UInt32 = 0, name: [UInt8] = Array("worker".utf8),
+    nameAt: UInt64? = nil, nameCount: UInt64? = nil, options: UInt64? = nil
+  ) -> CallResult {
+    let at: UInt64 = 2560
+    let text = self.text(name)
+    setWord(at, stack)
+    setWord(at + 8, guardSize)
+    setWord32(at + 16, qos)
+    setWord32(at + 20, flags)
+    setWord(at + 24, nameAt ?? text.address)
+    setWord(at + 32, nameCount ?? text.count)
+    return call(TarwinCall.threadSpawn, entry, argument, options ?? user + at)
+  }
+
+  /// `count` bytes of user memory at `offset` all hold `byte`.
+  func filled(_ offset: UInt64, _ count: UInt64, with byte: UInt8) -> Bool {
+    let bytes = UnsafeRawBufferPointer(
+      start: UnsafeRawPointer(bitPattern: UInt(user + offset)), count: Int(count))
+    for each in bytes where each != byte { return false }
+    return true
+  }
+  func fill(_ offset: UInt64, _ count: UInt64, with byte: UInt8) {
+    UnsafeMutableRawPointer(bitPattern: UInt(user + offset))!.initializeMemory(
+      as: UInt8.self, repeating: byte, count: Int(count))
+  }
+
   /// A thread that was created and not started.
   func created() -> (name: UInt64, koid: UInt64)? {
     let made = create()
@@ -1526,7 +1707,10 @@ extension Calls {
       world.runningThread[slot] = 0
       world.runningProcess[slot] = 0
     }
-    return world.tasks.pointee.threadStopped(thread, of: process, code: code, machine: machine)
+    let stopped = world.tasks.pointee.threadStopped(
+      thread, of: process, code: code, machine: machine)
+    world.releaseRegion(thread: thread)
+    return stopped
   }
 
   /// This process's object signals TERMINATED.
@@ -1535,11 +1719,11 @@ extension Calls {
 
   /// A job policy in user memory that states a process limit and inherits
   /// the rest; its address.
-  func policy(processes: UInt32, reserved: UInt64 = 0) -> UInt64 {
+  func policy(processes: UInt32, reserved: UInt64 = 0, maxQos: UInt64 = 5) -> UInt64 {
     setWord(512, UInt64(processes))
     setWord(520, 0)
     setWord(528, 0)
-    setWord(536, 5 << 32)
+    setWord(536, maxQos << 32)
     setWord(544, 0)
     setWord(552, 0)
     setWord(560, 0)
@@ -1591,9 +1775,107 @@ private func signalled(_ object: UnsafePointer<ObjectHeader>, _ signal: UInt32) 
   object.pointee.signals & signal != 0
 }
 
+/// Where the scenarios have `System.info` and `Object.info` write a record.
+private let recordAt: UInt64 = 4352
+
 private func taskCallExecuted(_ shared: Calls, _ number: UInt64) -> Bool? {
   let threadKind = UInt64(TarwinKind.thread)
   switch number {
+  case TarwinCall.systemInfo:
+    // Every topic is the record the kernel published at boot, whole and
+    // nothing past it; the Session topic is the caller's own.
+    return scene { k in
+      guard let published = k.world.systemInfo, let other = k.member() else { return false }
+      let at = recordAt
+      var topic: UInt32 = 0
+      while topic < 6 {
+        let size = systemInfoTopicSize(topic)
+        for room in [size, size + 8] {
+          k.fill(at, size + 16, with: 0xc3)
+          let answer = k.call(number, UInt64(topic), 1, k.user + at, room)
+          guard k.ok(answer), answer.first == size, k.filled(at + size, 16, with: 0xc3) else {
+            return false
+          }
+          if topic < 5 {
+            var expected = [UInt8](repeating: 0, count: Int(size))
+            guard expected.withUnsafeMutableBytes({ published.copy(topic: topic, into: $0) }) else {
+              return false
+            }
+            for index in expected.indices
+            where expected[index]
+              != UnsafeRawPointer(bitPattern: UInt(k.user + at) + UInt(index))!.load(as: UInt8.self)
+            {
+              return false
+            }
+          }
+        }
+        topic += 1
+      }
+      // What the records say is what the rest of the kernel does: the
+      // machine's architecture and page size, the stack a thread is given
+      // when it asks for none, and each process's own identity.
+      guard k.ok(k.call(number, 1, 1, k.user + at, 64)),
+        k.word32(at) == CallWorld.architecture, UInt64(k.word32(at + 4)) == CallWorld.pageBytes,
+        k.ok(k.call(number, 4, 1, k.user + at, 96))
+      else { return false }
+      let defaultStack = UInt64(k.word32(at + 28))
+      guard k.ok(k.spawn(flags: 1)), let region = k.world.regions.first,
+        region.stackBytes == defaultStack,
+        k.ok(k.call(number, 5, 1, k.user + at, 32)), k.word(at + 8) == k.koid,
+        k.ok(other.call(number, 5, 1, k.user + at, 32)), k.word(at + 8) == other.koid,
+        other.koid != k.koid
+      else { return false }
+      return true
+    }
+  case TarwinCall.threadSpawn:
+    // The kernel builds the stack: a guard, a zero-filled stack and control
+    // block in the process's address space, and a thread that is named,
+    // runnable and in the class asked for when the call returns.
+    return scene { k in
+      let before = k.handles
+      k.fill(CallWorld.dataBytes, CallWorld.regionArena, with: 0xa5)
+      let made = k.spawn(argument: 9, qos: 3)
+      guard k.ok(made), made.first != 0, let named = k.info(made.first),
+        named.kind == threadKind, k.handles == before + 1, k.named(made.first, "worker"),
+        k.world.started == [named.koid], k.gate(named.koid) == .dispatch,
+        k.world.regions.count == 1, let region = k.world.regions.first,
+        region.thread == named.koid, let launch = k.world.launches.last?.launch,
+        k.world.launches.count == 1
+      else { return false }
+      let page = CallWorld.pageBytes
+      guard region.base >= k.user + CallWorld.dataBytes, region.end <= k.userEnd,
+        region.guardBytes >= ThreadLaunch.minimumGuardBytes, region.stackBytes != 0,
+        region.base % page == 0, region.guardBytes % page == 0, region.stackBytes % page == 0,
+        launch.entry == 0x40_0000, launch.argument == 9,
+        launch.stackBase == region.stack.lowerBound, launch.stackSize == region.stackBytes,
+        region.control.contains(launch.threadControlBlock),
+        k.filled(
+          region.stack.lowerBound - k.user, region.stackBytes + region.controlBytes, with: 0),
+        k.ok(
+          k.call(
+            TarwinCall.objectInfo, made.first, threadKind, 1, k.user + recordAt, 256)),
+        k.word(recordAt) == named.koid, k.word32(recordAt + 20) == 3
+      else { return false }
+      // A detached thread with a stack and a guard of its own choosing: no
+      // handle, both sizes rounded up to pages, a region apart from the
+      // first one.
+      let detached = k.spawn(stack: 5000, guardSize: 100_000, qos: 1, flags: 1)
+      guard k.ok(detached), detached.first == 0, k.handles == before + 1,
+        k.world.threadSpace.pointee.threadCount == 2, k.world.regions.count == 2,
+        k.world.started.count == 2, let second = k.world.regions.last,
+        second.thread == k.world.started[1], second.stackBytes >= 5000,
+        second.stackBytes < 5000 + page, second.stackBytes % page == 0,
+        second.guardBytes >= 100_000, second.guardBytes % page == 0,
+        second.base >= region.end || second.end <= region.base, second.end <= k.userEnd
+      else { return false }
+      // The region is the thread's: it goes back when the thread has
+      // stopped, and the other thread keeps its own.
+      guard k.ok(k.call(TarwinCall.threadKill, made.first)), k.leave(named.koid),
+        k.world.regions.count == 1, k.world.regions[0].thread == second.thread,
+        k.world.regionsReleased == 1
+      else { return false }
+      return k.close([made.first])
+    }
   case TarwinCall.threadCreate:
     // The thread exists, with its stacks made, and does not run.
     return scene { k in
@@ -1820,6 +2102,91 @@ private func taskCallRejected(_ shared: Calls, _ number: UInt64) -> Bool? {
   let noName: UInt64 = 0x7fff_fff0
   let wide: UInt64 = 1 << 32
   switch number {
+  case TarwinCall.systemInfo:
+    return scene { k in
+      let at = recordAt
+      let address = k.user + at
+      k.fill(at, 128, with: 0xc3)
+      // A topic or a version there is none of, and a buffer outside the
+      // process.
+      guard k.refused(k.call(number, 6, 1, address, 96), 1),
+        k.refused(k.call(number, wide | 1, 1, address, 96), 1),
+        k.refused(k.call(number, 1, 0, address, 96), 1),
+        k.refused(k.call(number, 1, 2, address, 96), 1),
+        k.refused(k.call(number, 1, wide | 1, address, 96), 1),
+        k.refused(k.call(number, 1, 1, 0, 64), 1),
+        k.refused(k.call(number, 1, 1, k.userEnd, 64), 1),
+        k.refused(k.call(number, 1, 1, k.userEnd - 8, 64), 1),
+        k.refused(k.call(number, 1, 1, k.user - 8, 64), 1)
+      else { return false }
+      // A buffer too small for the record is told the size and gets none of
+      // it.
+      var topic: UInt32 = 0
+      while topic < 6 {
+        let size = systemInfoTopicSize(topic)
+        let short = k.call(number, UInt64(topic), 1, address, size - 1)
+        let none = k.call(number, UInt64(topic), 1, address, 0)
+        guard k.refused(short, 7), short.detail == size, k.refused(none, 7), none.detail == size
+        else { return false }
+        topic += 1
+      }
+      return k.filled(at, 128, with: 0xc3)
+    }
+  case TarwinCall.threadSpawn:
+    return scene { k in
+      guard let job = k.job(processes: 1),
+        k.ok(
+          k.call(TarwinCall.jobSetPolicy, job.name, k.policy(processes: 1, maxQos: 2))),
+        let capped = k.member(in: job.object),
+        let entitled = k.member(entitlements: TarwinEntitlement.schedulingRealtime)
+      else { return false }
+      let before = k.handles
+      /// Nothing was made: no thread, no handle, no region kept.
+      func nothing() -> Bool {
+        k.settle()
+        return k.handles == before && k.world.regions.isEmpty && k.world.started.isEmpty
+          && k.world.threadSpace.pointee.threadCount == 0
+      }
+      // No entry; options that are not the process's memory; a class or a
+      // flag there is none of; a name that is too long, not the process's
+      // memory or not UTF-8.
+      guard k.refused(k.spawn(entry: 0), 1), k.refused(k.spawn(options: 0), 1),
+        k.refused(k.spawn(options: k.userEnd), 1), k.refused(k.spawn(options: k.userEnd - 8), 1),
+        k.refused(k.spawn(options: k.user - 40), 1), k.refused(k.spawn(qos: 6), 1),
+        k.refused(k.spawn(flags: 2), 1), k.refused(k.spawn(nameCount: 65), 1),
+        k.refused(k.spawn(nameAt: k.userEnd), 1), k.refused(k.spawn(nameAt: k.user - 8), 1),
+        k.refused(k.spawn(name: [0x77, 0xff, 0xfe]), 1), nothing()
+      else { return false }
+      // A stack or a guard the address space cannot hold, sizes that do not
+      // add up, and a stack that fits the address space but not what is
+      // free of it.
+      let arena = CallWorld.regionArena
+      guard k.refused(k.spawn(stack: k.world.userBytes), 1),
+        k.refused(k.spawn(guardSize: k.world.userBytes), 1),
+        k.refused(k.spawn(stack: .max), 1), k.refused(k.spawn(guardSize: .max), 1),
+        k.refused(k.spawn(stack: .max - 4096, guardSize: 8192), 1),
+        k.refused(k.spawn(stack: arena - ThreadLaunch.minimumGuardBytes), 1), nothing(),
+        k.world.launches.isEmpty
+      else { return false }
+      // More stack than the machine has memory for.
+      guard k.refused(k.spawn(stack: CallWorld.stackMemory), 30), nothing() else { return false }
+      // The deadline class is for a process entitled to real-time
+      // scheduling, and even that one's new thread holds no reservation to
+      // run under; a class above the job's ceiling.
+      guard k.refused(k.spawn(qos: 5), 5), entitled.refused(entitled.spawn(qos: 5), 10),
+        capped.refused(capped.spawn(qos: 3), 4), nothing(), k.world.launches.isEmpty
+      else { return false }
+      // One thread more than the job allows a process: its region is given
+      // back.
+      let released = k.world.regionsReleased
+      guard k.ok(k.spawn()), k.ok(k.spawn(flags: 1)), k.refused(k.spawn(), 32) else {
+        return false
+      }
+      k.settle()
+      return k.handles == before + 1 && k.world.regions.count == 2
+        && k.world.regionsReleased == released + 1
+        && k.world.threadSpace.pointee.threadCount == 2 && k.world.started.count == 2
+    }
   case TarwinCall.threadCreate:
     return scene { k in
       let before = k.handles

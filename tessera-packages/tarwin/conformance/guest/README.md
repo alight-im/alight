@@ -564,6 +564,28 @@ values, a slew or a leap before UTC was set, a leap starting in the past or
 while another is pending are refused and leave UTC, the reported details and
 the timers' notification as they were.
 
+`System.info` and `Thread.spawn` (`SystemInfoCalls`, `ThreadSpawnCalls`) are
+composed over the same task context. The image publishes its System.info
+page once, as a kernel's boot does, with the facts of the machine it is: its
+architecture, its page size, the stack a spawned thread gets when it asks for
+none and the limits its pools were sized to. The scenarios read every topic
+back against that page, and check that what it says is what the kernel does
+(the default stack of a spawned thread is the published one, a Session
+record is the calling process's own). For `Thread.spawn` the machine
+reserves the thread's region (guard, stack, control block) first-fit from
+the part of the user block past the process's data mapping and charges the
+stack and control block to the memory the image has for stacks; the guard
+costs none. The scenarios check the region the kernel asked for (a guard no
+smaller than the minimum, page-rounded sizes, a zero-filled stack, the
+launch state on that stack), the named, running thread in the class asked
+for, a detached thread that returns no handle, the region's return when the
+thread stops, and every refusal: bad options and names, a region the
+address space or the stack memory cannot hold, the deadline class with and
+without the real-time entitlement, a class above the job's ceiling and a
+thread over the job's limit, each leaving no thread, handle or region
+behind. `Process.create` and `Process.start` need an executable Node object
+and stay uncomposed.
+
 The channel scenarios check what §16.1 says through the calls alone: a write
 wakes a thread asleep on the other end and moves its handles (the sender's
 name is gone, the receiver's names the same object with the same rights),
