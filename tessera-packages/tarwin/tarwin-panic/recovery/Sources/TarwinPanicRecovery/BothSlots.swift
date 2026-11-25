@@ -103,13 +103,14 @@ private struct OneSlotTransport<S: SlotTrainSource>: TrainTransport {
 
   mutating func ask(for edition: TrainEdition) { whole = edition == .wholeImage }
 
+  // Invariant: the train source is asked only inside the artifact and staging buffer bounds it reported.
   mutating func read(
     _ artifact: TrainArtifact, at offset: UInt64, into buffer: UnsafeMutableRawBufferPointer
   ) -> Int? {
     // An edition that is not published has a manifest that ends at offset
     // zero; the boot set's objects are the same in every edition.
     if !whole, artifact != .bootSet, artifact != .bootSetSignature { return 0 }
-    return source.read(artifact, for: slot, at: offset, into: buffer)
+    return unsafe source.read(artifact, for: slot, at: offset, into: buffer)
   }
 }
 

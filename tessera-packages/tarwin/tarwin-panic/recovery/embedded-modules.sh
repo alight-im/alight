@@ -31,9 +31,14 @@ compile_module() { # module, source directory under the kernel packages, further
     module=$1
     path=$2
     shift 2
+    strict=
+    case $module in
+        TarwinPanic|TarwinPanicRecovery) strict="-strict-memory-safety -warnings-as-errors" ;;
+    esac
     # shellcheck disable=SC2086
     nice -n 10 "$compiler" \
         -target "$target" -wmo -Osize -no-allocations -parse-as-library \
+        $strict \
         -enable-experimental-feature Embedded \
         -enable-experimental-feature Extern \
         -enable-experimental-feature RawLayout \

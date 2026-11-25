@@ -85,16 +85,17 @@ public struct SerialRecoveryLink<Port: SerialPort, Wait: SerialLinkWait>: Recove
     self.wait = wait
   }
 
+  // Invariant: the serial port owns its registers and each byte is written only inside the caller-provided buffer.
   public mutating func receive(into buffer: UnsafeMutableRawBufferPointer) -> Bool {
     var filled = 0
     while filled < buffer.count {
       switch port.take() {
       case .byte(let byte):
-        buffer[filled] = byte
+        unsafe buffer[filled] = byte
         filled += 1
       case .byteAfterOverrun(let byte):
         overruns &+= 1
-        buffer[filled] = byte
+        unsafe buffer[filled] = byte
         filled += 1
       case .damaged:
         damagedBytes &+= 1
@@ -105,10 +106,11 @@ public struct SerialRecoveryLink<Port: SerialPort, Wait: SerialLinkWait>: Recove
     return true
   }
 
+  // Invariant: the serial port owns its registers and each byte is written only inside the caller-provided buffer.
   public mutating func send(_ bytes: UnsafeRawBufferPointer) -> Bool {
     var sent = 0
     while sent < bytes.count {
-      if port.offer(bytes[sent]) {
+      if unsafe port.offer(bytes[sent]) {
         sent += 1
       } else {
         guard wait.idle() else { return false }

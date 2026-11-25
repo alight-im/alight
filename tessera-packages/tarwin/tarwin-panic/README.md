@@ -414,10 +414,10 @@ it joins and `RecoveryProgram` composed over a device's parts as
 no-allocation Embedded Swift for the three targets and links the result;
 that composition (`recovery/EmbeddedComposition`) leaves every device
 part as an undefined symbol and has never run; the probe is the
-composition that runs. The recovery sources do not yet carry Swift's
-strict-memory-safety `unsafe` markings, so the profile check examines the
-`unsafe` expressions written there but does not yet compile the module with
-`-strict-memory-safety`.
+composition that runs. The panic and recovery sources carry Swift's
+strict-memory-safety `unsafe` markings, and both their embedded objects and
+their kernel-profile lowerings compile with `-strict-memory-safety` and
+warnings as errors.
 
 The probe runs on emulators only. On x64 and rv64 the Watchdog Action Table
 is the probe's own, written as a firmware for the device would, not one a

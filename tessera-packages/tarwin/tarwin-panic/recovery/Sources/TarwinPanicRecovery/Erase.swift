@@ -36,11 +36,12 @@ public enum EraseResult: Equatable, Sendable {
 /// destroy the keys, remove the enrollment and discard the user data, in
 /// that order. A device on which no credential is enrolled has none to
 /// confirm and is erased (decision PN-023).
+// Invariant: the credential buffer is valid for this call and is never retained by the device.
 public func eraseDevice<D: EraseDevice>(
   session: inout RecoverySession, credential: UnsafeRawBufferPointer, device: inout D
 ) -> EraseResult {
   guard session.pendingEraseStep == nil else { return .refused(.busy) }
-  let verdict = device.checkCredential(credential)
+  let verdict = unsafe device.checkCredential(credential)
   guard session.credentialChecked(verdict) else { return .notConfirmed(verdict) }
   if case .failure(let refusal) = session.beginErase() { return .refused(refusal) }
   return continueErase(session: &session, device: &device)

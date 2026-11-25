@@ -75,6 +75,7 @@ public struct RecoveryProgram<M: RecoveryMachine, L: RecoveryLink>: ~Copyable {
   /// holds at least `recoveryProgramFrameBytes` and `staging` a manifest and
   /// its signature. `staging` holds one train while it is authenticated;
   /// `frame` bounds the payload of every frame in either direction.
+  // Invariant: staging and frame memory is caller-owned, valid for its count and non-overlapping, and every bounded payload range is checked before use.
   public init?(
     bootSlot: TarwinPanic.BootSlot, image: KernelImageKind, machine: consuming M,
     link: consuming L, staging: UnsafeMutableRawBufferPointer,
@@ -83,15 +84,15 @@ public struct RecoveryProgram<M: RecoveryMachine, L: RecoveryLink>: ~Copyable {
     guard let session = RecoverySession(bootSlot: bootSlot, image: image),
       frame.count >= recoveryProgramFrameBytes,
       UInt64(frame.count) <= UInt64(UInt32.max),
-      let download = TrainDownload(staging: staging)
+      let download = unsafe TrainDownload(staging: staging)
     else { return nil }
     self.session = session
     self.download = download
     self.machine = machine
     self.link = link
     let split = frame.count - controlAreaBytes
-    data = FrameArea(memory: UnsafeMutableRawBufferPointer(rebasing: frame[0..<split]))
-    control = FrameArea(memory: UnsafeMutableRawBufferPointer(rebasing: frame[split...]))
+    data = unsafe FrameArea(memory: UnsafeMutableRawBufferPointer(rebasing: frame[0..<split]))
+    control = unsafe FrameArea(memory: UnsafeMutableRawBufferPointer(rebasing: frame[split...]))
   }
 
   /// The erase step that is due, when an erase is unfinished.
@@ -128,9 +129,10 @@ public struct RecoveryProgram<M: RecoveryMachine, L: RecoveryLink>: ~Copyable {
 
   /// Erase the device after the secure element confirms `credential`
   /// (`eraseDevice`).
+  // Invariant: staging and frame memory is caller-owned, valid for its count and non-overlapping, and every bounded payload range is checked before use.
   public mutating func erase(credential: UnsafeRawBufferPointer) -> EraseResult {
     var element = machine.element
-    let result = eraseDevice(session: &session, credential: credential, device: &element)
+    let result = unsafe eraseDevice(session: &session, credential: credential, device: &element)
     machine.element = element
     return result
   }
@@ -144,13 +146,14 @@ public struct RecoveryProgram<M: RecoveryMachine, L: RecoveryLink>: ~Copyable {
   }
 
   /// Export the permitted diagnostics to `sink` (`exportDiagnostics`).
+  // Invariant: staging and frame memory is caller-owned, valid for its count and non-overlapping, and every bounded payload range is checked before use.
   public mutating func export<K: DiagnosticSink>(
     to sink: inout K, scratch: UnsafeMutableRawBufferPointer
   ) -> DiagnosticExportReport {
     var source = machine.diagnostics
     var bootSets = machine.bootSets
     var slots = machine.slots
-    let report = exportDiagnostics(
+    let report = unsafe exportDiagnostics(
       session: session, source: &source, sink: &sink, authority: machine.authority,
       bootSets: &bootSets, slots: &slots, scratch: scratch)
     machine.diagnostics = source
@@ -165,30 +168,31 @@ public struct RecoveryProgram<M: RecoveryMachine, L: RecoveryLink>: ~Copyable {
   ///
   /// Bytes that are not a frame are passed over until one begins. A frame
   /// that cannot be acted on is answered `rejected` and changes nothing.
+  // Invariant: staging and frame memory is caller-owned, valid for its count and non-overlapping, and every bounded payload range is checked before use.
   public mutating func serve() -> RecoveryServed {
-    guard link.receive(into: data.header) else { return .linkLost }
-    var header = readRecoveryFrameHeader(UnsafeRawBufferPointer(data.header))
+    guard unsafe link.receive(into: data.header) else { return .linkLost }
+    var header = unsafe readRecoveryFrameHeader(UnsafeRawBufferPointer(data.header))
     while header == nil {
-      let bytes = data.header
-      for index in 1..<bytes.count { bytes[index - 1] = bytes[index] }
+      let bytes = unsafe data.header
+      for index in 1..<bytes.count { unsafe bytes[index - 1] = unsafe bytes[index] }
       guard
-        link.receive(
+        unsafe link.receive(
           into: UnsafeMutableRawBufferPointer(rebasing: bytes[(bytes.count - 1)...]))
       else { return .linkLost }
-      header = readRecoveryFrameHeader(UnsafeRawBufferPointer(bytes))
+      header = unsafe readRecoveryFrameHeader(UnsafeRawBufferPointer(bytes))
     }
     guard let header else { return .linkLost }
     guard header.wellFormed else { return reject(.malformed) }
     guard UInt64(header.payloadBytes) <= UInt64(data.capacity) else { return reject(.tooLong) }
     let count = Int(header.payloadBytes)
-    let payload = UnsafeMutableRawBufferPointer(rebasing: data.payload[0..<count])
-    guard link.receive(into: payload) else { return .linkLost }
+    let payload = unsafe UnsafeMutableRawBufferPointer(rebasing: data.payload[0..<count])
+    guard unsafe link.receive(into: payload) else { return .linkLost }
     let sound =
-      recoveryFrameChecksum(
+      unsafe recoveryFrameChecksum(
         header: UnsafeRawBufferPointer(data.header), payload: UnsafeRawBufferPointer(payload))
       == header.checksum
     guard let kind = RecoveryFrameKind(rawValue: header.kind) else {
-      scrub(payload)
+      unsafe scrub(payload)
       return reject(sound ? .unknownKind : .checksum)
     }
     let request: Bool
@@ -198,7 +202,7 @@ public struct RecoveryProgram<M: RecoveryMachine, L: RecoveryLink>: ~Copyable {
     }
     guard sound, !request || kind == .erase || count == 0 else {
       // Whatever it was, it may have been a credential.
-      scrub(payload)
+      unsafe scrub(payload)
       return reject(sound ? .malformed : .checksum)
     }
 
@@ -208,44 +212,46 @@ public struct RecoveryProgram<M: RecoveryMachine, L: RecoveryLink>: ~Copyable {
     case .recover:
       return answer(kind, .recoverAnswer, encode(recoverBothSlots()))
     case .erase:
-      let result = erase(credential: UnsafeRawBufferPointer(payload))
-      scrub(payload)
+      let result = unsafe erase(credential: UnsafeRawBufferPointer(payload))
+      unsafe scrub(payload)
       return answer(kind, .eraseAnswer, encode(result))
     case .continueErase:
       return answer(kind, .eraseAnswer, encode(resumeErase()))
     case .export:
       var sink = HostSink(link: link, data: data, control: control)
-      let report = export(to: &sink, scratch: data.payload)
+      let report = unsafe export(to: &sink, scratch: data.payload)
       link = sink.link
-      let out = data.payload
-      out[0] = report.exported
-      out[1] = report.absent
-      out[2] = report.withheld
-      out[3] = report.failed
+      let out = unsafe data.payload
+      unsafe out[0] = report.exported
+      unsafe out[1] = report.absent
+      unsafe out[2] = report.withheld
+      unsafe out[3] = report.failed
       return answer(kind, .exportAnswer, recoveryExportAnswerBytes)
     case .restart:
       // A device restarted in the middle of an erase would look erased to
       // nothing that asks and hold user data blocks still.
       let refused = session.pendingEraseStep != nil
-      data.payload[0] = refused ? 1 : 0
+      unsafe data.payload[0] = refused ? 1 : 0
       guard data.send(.restartAnswer, 1, on: &link) else { return .linkLost }
       return refused ? .answered(kind) : .restart
     case .trainData, .trainUnavailable, .artifactVerdict:
-      scrub(payload)
+      unsafe scrub(payload)
       return reject(.unexpected)
     case .statusAnswer, .recoverAnswer, .eraseAnswer, .exportAnswer, .restartAnswer, .rejected,
       .trainRead, .artifactBegin, .artifactData, .artifactEnd, .artifactAbandon:
-      scrub(payload)
+      unsafe scrub(payload)
       return reject(.unknownKind)
     }
   }
 
+  // Invariant: staging and frame memory is caller-owned, valid for its count and non-overlapping, and every bounded payload range is checked before use.
   private func scrub(_ bytes: UnsafeMutableRawBufferPointer) {
-    for index in 0..<bytes.count { bytes[index] = 0 }
+    for index in 0..<bytes.count { unsafe bytes[index] = 0 }
   }
 
+  // Invariant: staging and frame memory is caller-owned, valid for its count and non-overlapping, and every bounded payload range is checked before use.
   private mutating func reject(_ why: RecoveryRejection) -> RecoveryServed {
-    data.payload[0] = why.rawValue
+    unsafe data.payload[0] = why.rawValue
     return data.send(.rejected, 1, on: &link) ? .rejected(why) : .linkLost
   }
 
@@ -264,16 +270,17 @@ public struct RecoveryProgram<M: RecoveryMachine, L: RecoveryLink>: ~Copyable {
   //      3  u8   bit 0: a recovery of the slots is waiting for its train
   //      4  u32  the longest payload the device accepts and sends
   //      8  the slot-state artifact (`writeSlotStateArtifact`)
+  // Invariant: staging and frame memory is caller-owned, valid for its count and non-overlapping, and every bounded payload range is checked before use.
   private mutating func statusAnswer() -> Int {
-    let out = data.payload
-    out[0] = 1
-    out[1] = session.image.rawValue
-    out[2] = session.pendingEraseStep?.rawValue ?? 0xff
-    out[3] = recovery == DeviceRecovery() ? 0 : 1
-    put32(out, 4, UInt32(data.capacity))
+    let out = unsafe data.payload
+    unsafe out[0] = 1
+    unsafe out[1] = session.image.rawValue
+    unsafe out[2] = session.pendingEraseStep?.rawValue ?? 0xff
+    unsafe out[3] = recovery == DeviceRecovery() ? 0 : 1
+    unsafe put32(out, 4, UInt32(data.capacity))
     var bootSets = machine.bootSets
     var slots = machine.slots
-    _ = writeSlotStateArtifact(
+    _ = unsafe writeSlotStateArtifact(
       authority: machine.authority, bootSets: &bootSets, slots: &slots,
       into: UnsafeMutableRawBufferPointer(rebasing: out[8..<recoveryStatusAnswerBytes]))
     machine.bootSets = bootSets
@@ -298,48 +305,50 @@ public struct RecoveryProgram<M: RecoveryMachine, L: RecoveryLink>: ~Copyable {
   //      4  u64  the offset the fetch continues from
   //   refused:
   //      1  why (class, code)
+  // Invariant: staging and frame memory is caller-owned, valid for its count and non-overlapping, and every bounded payload range is checked before use.
   private func encode(_ result: DeviceRecoveryResult) -> Int {
-    let out = data.payload
-    for index in 0..<recoveryRecoverAnswerBytes { out[index] = 0 }
+    let out = unsafe data.payload
+    for index in 0..<recoveryRecoverAnswerBytes { unsafe out[index] = 0 }
     switch result {
     case .finished(let a, let b, let next, let rebuilt):
-      out[1] = next?.rawValue ?? 0xff
-      out[2] = rebuilt ? 1 : 0
+      unsafe out[1] = next?.rawValue ?? 0xff
+      unsafe out[2] = rebuilt ? 1 : 0
       encode(a, at: 4)
       encode(b, at: 12)
     case .interrupted(let slot, let artifact, let offset):
-      out[0] = 1
-      out[1] = slot.rawValue
-      out[2] = artifact.rawValue
-      put64(out, 4, offset)
+      unsafe out[0] = 1
+      unsafe out[1] = slot.rawValue
+      unsafe out[2] = artifact.rawValue
+      unsafe put64(out, 4, offset)
     case .refused(let refusal):
-      out[0] = 2
-      out[1] = 1
-      out[2] = recoveryCode(refusal)
+      unsafe out[0] = 2
+      unsafe out[1] = 1
+      unsafe out[2] = recoveryCode(refusal)
     }
     return recoveryRecoverAnswerBytes
   }
 
+  // Invariant: staging and frame memory is caller-owned, valid for its count and non-overlapping, and every bounded payload range is checked before use.
   private func encode(_ outcome: SlotRecoveryOutcome, at offset: Int) {
-    let out = data.payload
+    let out = unsafe data.payload
     switch outcome {
-    case .repaired: out[offset] = 0
+    case .repaired: unsafe out[offset] = 0
     case .restored(let rewrote):
-      out[offset] = 1
-      out[offset + 1] = (rewrote.systemImage ? 1 : 0) | (rewrote.bootSet ? 2 : 0)
+      unsafe out[offset] = 1
+      unsafe out[offset + 1] = (rewrote.systemImage ? 1 : 0) | (rewrote.bootSet ? 2 : 0)
     case .unrecovered(let why):
-      out[offset] = 2
+      unsafe out[offset] = 2
       let repair = recoveryReason(why.repair)
-      out[offset + 2] = repair.class
-      out[offset + 3] = repair.code
+      unsafe out[offset + 2] = repair.class
+      unsafe out[offset + 3] = repair.code
       let restore: RecoveryReason
       switch why.restore {
       case .refused(let refusal): restore = recoveryReason(refusal)
       case .train(let refusal): restore = recoveryReason(refusal)
       }
-      out[offset + 4] = restore.class
-      out[offset + 5] = restore.code
-      out[offset + 6] = restore.artifact
+      unsafe out[offset + 4] = restore.class
+      unsafe out[offset + 5] = restore.code
+      unsafe out[offset + 6] = restore.artifact
     }
   }
 
@@ -348,24 +357,25 @@ public struct RecoveryProgram<M: RecoveryMachine, L: RecoveryLink>: ~Copyable {
   //              3 a step failed
   //      1  u8   not confirmed: 1 rejected, 2 locked out; refused: the
   //              session's refusal; a step failed: the `EraseStep`
+  // Invariant: staging and frame memory is caller-owned, valid for its count and non-overlapping, and every bounded payload range is checked before use.
   private func encode(_ result: EraseResult) -> Int {
-    let out = data.payload
-    for index in 0..<recoveryEraseAnswerBytes { out[index] = 0 }
+    let out = unsafe data.payload
+    for index in 0..<recoveryEraseAnswerBytes { unsafe out[index] = 0 }
     switch result {
     case .erased: break
     case .notConfirmed(let verdict):
-      out[0] = 1
+      unsafe out[0] = 1
       switch verdict {
-      case .rejected: out[1] = 1
-      case .lockedOut: out[1] = 2
-      case .confirmed, .notEnrolled: out[1] = 0
+      case .rejected: unsafe out[1] = 1
+      case .lockedOut: unsafe out[1] = 2
+      case .confirmed, .notEnrolled: unsafe out[1] = 0
       }
     case .refused(let refusal):
-      out[0] = 2
-      out[1] = recoveryCode(refusal)
+      unsafe out[0] = 2
+      unsafe out[1] = recoveryCode(refusal)
     case .stopped(let step):
-      out[0] = 3
-      out[1] = step.rawValue
+      unsafe out[0] = 3
+      unsafe out[1] = step.rawValue
     }
     return recoveryEraseAnswerBytes
   }
