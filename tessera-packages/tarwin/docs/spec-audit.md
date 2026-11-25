@@ -1070,6 +1070,24 @@ board's power domains and reset lines (AH-072, section 19;
 `PlatformPowerTests` run here, 12 passed), which made it 2,067. Every
 other statement of this round is of 9959. Main stood at 10061 when
 this was written; the changes of 10048 to 10061 are not read yet.
+Corrected at 10155: the 502 answers above were this audit's own
+shell, whose `CAIRN_SERVER` named a host that does not serve, and not
+Cairn's server; with the server of the workspace's configuration the
+log reads. It confirms the round: the changes under
+`tessera-packages/tarwin/` between 9599 and 10155 are DV-116 at 9599,
+AX-060 at 9637, AX-061 at 9638, AA-065 at 9653, GP-062 at 9660, the
+restoring of three cut entries of `TARWIN-CHANGES.md` at 9673 (no
+behaviour), AH-071 at 9970, AH-072 at 10020, LT-043 at 10086, BO-082
+and BO-083 with TW-051 at 10111, and this audit at 9934 and 10153.
+The change of 10111 is the one this audit dated 9663, the sequence
+it was written on (the row of the corrections table and open
+question 42): it wrote its own lines of section 6 and Appendix A.1's
+row of `Tarwin.md`, the only change under the roadmap folder since
+9598 (each file there compared with `cairn cat --at 9598`). LT-043
+is folded at 10157 (sections 16 and 31; `ServiceKernelTests` of
+`libtessera` run here, 14 passed). `decisions.md` has 2,070
+identifiers at 10157. Every change under `tessera-packages/tarwin/`
+up to 10157 is read.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -7140,6 +7158,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     LibTessera's native backend does not send the form (no source
     under `libtessera/Sources` or `tessera-packages/libtessera/app/Backend/Tarwin`
     names it). The status stays Mechanism.
+
+- Folded at 10157 (LT-043, the change of 10086; read;
+  `ServiceKernelTests` run here, 14 passed), §16.4 rules 1 and 2.
+  One of the gaps of 9247 above is closed: LibTessera's native
+  backend sends the waiting form of `Service.reply`
+  (`serviceReplyAndReceive`,
+  `libtessera/Sources/LibTesseraNative/Channels.swift:213`), with one
+  byte buffer and one handle buffer that are both the reply and the
+  room for the next request, and returns `ServiceNext` (`:251`): the
+  next request, or the error the wait ended with once the reply was
+  accepted, so an accepted reply never looks like a failed one. The
+  tests run it and the plain synchronous calls on the kernel's own
+  `KernelServiceContext` for the three call conventions, where
+  before they ran on a scripted channel. **Gaps that stand:** no
+  server calls it (its only caller outside the package's tests is
+  `libtessera/Benchmarks/LibTesseraBench/main.swift:270`; nothing
+  under `tessera-packages/libtessera` names it), and the other gap of
+  9247 (only the tests' harness parks the server) is as it was. The
+  status stays Mechanism.
 
 ### §17 Time and timers — Partial
 
@@ -16136,6 +16173,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   LibTessera's tests do not yet enter that provider and keep their
   own decoding (LT-040); see the section 27 entry of the same date.
 
+- Folded at 10157 (LT-043; see section 16 for what it does), §31's
+  row "Channels and IPC (section 10) | Channels, wire format v1
+  unchanged, and synchronous calls (section 16)": the waiting reply
+  of IP-082 has its LibTessera method. LT-043 gives as its reason
+  that "Section 31 requires a typed call for every kernel operation";
+  the section's text is the table of mechanisms and the sentence
+  that every LibTessera guarantee is enforced by the kernel, and has
+  no such requirement in those words (the LibTessera owner's to
+  cite from LibTessera.md instead). It changes no status.
+
 ### §32 Limits — Partial
 
 - Enforced in source: handles (`tarwin-object/Sources/TarwinObject/Handle.swift:2`),
@@ -17414,7 +17461,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   recount of 9598 names: on that evidence none was lost. At 10008
   the file has 2,066: AH-071 was added and none of the 2,065 lost
   (compared by script with this workspace's copy at 9959). At 10047
-  it has 2,067: AH-072 was added and none lost.
+  it has 2,067: AH-072 was added and none lost. Checked at 10155
+  against the file as main had it at 9598 (`cairn cat --at 9598`,
+  which the server does answer; see the header): 2,060 there, these
+  seven added since, none lost. At 10157 it has 2,070: LT-043 (10086),
+  BO-082 and BO-083 (10111) were added and none lost.
 
 ## Boundary protocols and what conforms to them
 
