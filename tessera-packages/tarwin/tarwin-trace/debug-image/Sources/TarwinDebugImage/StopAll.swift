@@ -239,7 +239,11 @@ public struct DebugStopBoard: ~Copyable {
 
   /// Ends the stop that processor `cpu` asked for. `restore` receives that
   /// processor's register set as the debugger left it. Returns once every
-  /// held processor has left `park`, or `wait` gives up; false then.
+  /// held processor has left `park`, or `wait` gives up; false then. It
+  /// also returns, true, when another processor has begun to stop the
+  /// machine again (one that ran into a breakpoint as soon as it left):
+  /// processors are then being held for that stop, and the caller is one
+  /// of those it waits for.
   public func resumeAll(
     from cpu: UInt32, restore: (UInt32, UInt8) -> Void = { _, _ in }, wait: () -> Bool
   ) -> Bool {
@@ -256,6 +260,7 @@ public struct DebugStopBoard: ~Copyable {
     // A step asked of a processor that had not taken it yet is withdrawn.
     stepping.store(0, ordering: .releasing)
     while parked.load(ordering: .acquiring) != 0 {
+      if generation.load(ordering: .acquiring) != stop + 1 { return true }
       if !wait() { return false }
     }
     return true

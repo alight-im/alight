@@ -211,6 +211,109 @@ private final class StopMachine: @unchecked Sendable {
   machine.shutDown()
 }
 
+/// Three processors of which the second, once it leaves a stop, stops the
+/// machine itself, as one that runs into a breakpoint does.
+private final class RestoppingMachine: @unchecked Sendable {
+  let board: DebugStopBoard
+  let region: UnsafeMutableRawPointer
+  let released = Atomic<Bool>(false)
+  let secondStop = Atomic<UInt32>(0)
+  let finished = Atomic<UInt32>(0)
+
+  init() {
+    let bytes = DebugStopBoard.regionBytes(cpus: 3, registerBytes: 8)!
+    region = UnsafeMutableRawPointer.allocate(byteCount: Int(bytes), alignment: 8)
+    board = DebugStopBoard(region: region, bytes: bytes, cpus: 3, registerBytes: 8)!
+  }
+
+  /// Held for the next stop, until that stop ends.
+  func heldOnce(_ cpu: UInt32) {
+    var left = false
+    while !left {
+      left =
+        board.hold(
+          cpu: cpu, registers: { _ in 0 },
+          restore: { offset, _ in
+            // Still counted as held until the resuming processor waits.
+            while offset == 0, !released.load(ordering: .acquiring) { sched_yield() }
+          }, relax: { sched_yield() }) != .notStopped
+      sched_yield()
+    }
+  }
+
+  func start() {
+    Thread { [self] in
+      heldOnce(1)
+      let stopped = board.stopAll(
+        from: 1, registers: { _ in 1 }, signal: { _ in },
+        wait: {
+          sched_yield()
+          return true
+        })
+      secondStop.store(stopped ? 1 : 2, ordering: .releasing)
+      _ = board.resumeAll(
+        from: 1,
+        wait: {
+          sched_yield()
+          return true
+        })
+      finished.add(1, ordering: .sequentiallyConsistent)
+    }.start()
+    Thread { [self] in
+      heldOnce(2)
+      heldOnce(2)
+      finished.add(1, ordering: .sequentiallyConsistent)
+    }.start()
+  }
+}
+
+/// A processor that leaves a stop into a breakpoint stops the machine again
+/// at once. The processor that resumed the machine is then one of those the
+/// new stop waits for: its resume must end, not wait for a count of held
+/// processors that the new stop keeps above zero.
+@Test func aResumeEndsWhenAnotherProcessorStopsTheMachineAgain() {
+  let machine = RestoppingMachine()
+  defer { machine.region.deallocate() }
+  machine.start()
+  let stopped = machine.board.stopAll(
+    from: 0, registers: { _ in 0 }, signal: { _ in },
+    wait: {
+      sched_yield()
+      return true
+    })
+  #expect(stopped)
+  var waits = 0
+  let resumed = machine.board.resumeAll(
+    from: 0,
+    wait: {
+      waits += 1
+      guard waits == 1 else { return false }
+      machine.released.store(true, ordering: .releasing)
+      // Until processor 1 is stopping the machine and processor 2 is held
+      // for it.
+      let deadline = stopNanoseconds() + 20_000_000_000
+      while stopNanoseconds() < deadline,
+        !(machine.board.stopped && machine.board.parkedProcessors == 1
+          && machine.board.registerByte(cpu: 2, offset: 0) != nil)
+      { sched_yield() }
+      return true
+    })
+  #expect(resumed)
+  #expect(waits == 1)
+  // The resuming processor is held for the new stop like any other.
+  var held = DebugHold.notStopped
+  let deadline = stopNanoseconds() + 20_000_000_000
+  while held == .notStopped, stopNanoseconds() < deadline {
+    held = machine.board.hold(
+      cpu: 0, registers: { _ in 0 }, restore: { _, _ in }, relax: { sched_yield() })
+  }
+  #expect(held == .resumed)
+  while machine.finished.load(ordering: .acquiring) != 2 { sched_yield() }
+  #expect(machine.secondStop.load(ordering: .acquiring) == 1)
+  let quiet = !machine.board.stopped && machine.board.parkedProcessors == 0
+  #expect(quiet)
+}
+
 @Test func aBoardRefusesMemoryThatCannotHoldItsProcessors() {
   #expect(DebugStopBoard.regionBytes(cpus: 0, registerBytes: 16) == nil)
   #expect(DebugStopBoard.regionBytes(cpus: 4, registerBytes: 0) == nil)
