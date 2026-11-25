@@ -161,6 +161,14 @@ extension TvmmIommuFuzz {
     // said FAILED.
     all.append(script(0, 0, [S.bringUp(16), S.post(), S.fault(), S.attach(0, 0)]))
     all.append(script(0, 0, [S.bringUp(), S.post(), S.other(3, 0x8f), S.fault(), S.attach(0, 0)]))
+    // Faults kept for a driver that says DRIVER_OK late are its first
+    // events, in order; a late DRIVER_OK with nothing kept.
+    all.append(
+      script(0, 0, [
+        S.bringUp(16), S.post(), S.post(), S.fault(), S.fault(reason: 1, flags: 1, endpoint: 1),
+        S.other(3, 15), S.fault(), S.post(), S.attach(0, 0),
+      ]))
+    all.append(script(0, 0, [S.bringUp(17), S.other(3, 15), S.post(), S.fault(), S.attach(0, 0)]))
     return all
   }
 }

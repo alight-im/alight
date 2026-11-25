@@ -5,10 +5,7 @@ import Testing
 /// Defects in `tarwin-hv` this harness found and that package has not
 /// fixed; `README.md` has one row for each. A failure outside this set, or
 /// one of these no longer occurring, fails the tests below.
-private let openFindings: Set<String> = [
-  "entry-injects-blocked-nmi", "entry-invalid-interruptibility", "guest-record-misaligned",
-  "wrote-outside-save-area",
-]
+private let openFindings: Set<String> = []
 
 @Test func aGuestRunsAndEveryKindOfExitIsReached() {
   let engine = FuzzEngine<VMXGuestFuzz>(seed: 1)
@@ -36,7 +33,4 @@ private let openFindings: Set<String> = [
     }
   }
   #expect(engine.corpusEntryCount > VMXGuestFuzz.seeds().count)
-  withKnownIssue("open findings in tarwin-hv") {
-    #expect(engine.failures.isDisjoint(with: openFindings))
-  }
 }

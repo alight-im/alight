@@ -4,9 +4,7 @@ import TvmmFuzz
 
 /// Failures the package under test is known to have; see "Open findings"
 /// in the README. Everything else must hold.
-private let known: Set<String> = [
-  "advertised-write-size-refused", "advertised-read-size-refused",
-]
+private let known: Set<String> = []
 
 @Test func seedGuestsAreJudgedFromInitToTheWindow() {
   let engine = FuzzEngine<TvmmFsFuzz>(seed: 1)
@@ -22,7 +20,7 @@ private let known: Set<String> = [
     "frame:mapping-unsupported:complete", "frame:mapping-invalid-range:complete",
     "frame:mapping-invalid-overlap:complete", "window-read:mapped", "window-read:unmapped",
     "window-write:mapped", "window-write:read-only", "window-write:unmapped", "limit:write",
-    "limit:read",
+    "limit:read", "frame:malformed-init-shape:invalid",
   ] {
     #expect(engine.knownEdges.contains(edge), "\(edge)")
   }
@@ -39,7 +37,4 @@ private let known: Set<String> = [
     Issue.record("counterexample \(fuzzHex(input)) -> \(TvmmFsFuzz.evaluate(input).failures.sorted())")
   }
   #expect(engine.corpusEntryCount > seeded)
-  withKnownIssue("open findings in tvmm") {
-    #expect(engine.failures.isDisjoint(with: known))
-  }
 }
