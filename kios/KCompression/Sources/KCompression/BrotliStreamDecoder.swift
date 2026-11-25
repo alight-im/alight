@@ -425,6 +425,83 @@ struct BrotliDecoderState {
         return Int(entry.pointee.value)
     }
 
+    // MARK: Bit cursor
+
+    /// The bit reader held in local variables while commands are decoded, so the accumulator stays
+    /// in registers across the bytes stored to the ring buffer.
+    ///
+    /// Every method needs at least `fastInputSlack` bytes of input left when a step starts; a step
+    /// fills at most twice. With that much input a read cannot run short, and it takes exactly the
+    /// bits the checked readers take.
+    private struct BitCursor {
+        var value: UInt64
+        var bitPosition: Int
+        var next: UnsafePointer<UInt8>
+        var available: Int
+
+        /// Whether a step may use the unchecked reads.
+        @inline(__always)
+        var hasSlack: Bool { available >= BrotliDecoderState.fastInputSlack }
+
+        /// Pulls every byte the accumulator has room for, leaving at least 57 bits.
+        @inline(__always)
+        mutating func fill() {
+            let bytes = bitPosition >> 3
+            if bytes == 0 { return }
+            let word = UInt64(littleEndian: UnsafeRawPointer(next).loadUnaligned(as: UInt64.self))
+            if bytes >= 8 {
+                value = word
+            } else {
+                let shift = UInt64(truncatingIfNeeded: 8 &* bytes)
+                value = (value &>> shift) | (word &<< (64 &- shift))
+            }
+            bitPosition &-= 8 &* bytes
+            next += bytes
+            available &-= bytes
+        }
+
+        /// Fills when fewer than 32 bits are left.
+        @inline(__always)
+        mutating func fillIfLow() {
+            if bitPosition > 32 { fill() }
+        }
+
+        /// Reads `n` bits, at most 32; at least `n` must be in the accumulator.
+        @inline(__always)
+        mutating func bits(_ n: Int) -> UInt32 {
+            let bits = UInt32(truncatingIfNeeded: value &>> UInt64(truncatingIfNeeded: bitPosition)) & BrotliDecoderState.mask(n)
+            bitPosition &+= n
+            return bits
+        }
+
+        /// Reads one symbol; at least 15 bits must be in the accumulator.
+        @inline(__always)
+        mutating func symbol(_ table: UnsafePointer<HuffmanCode>) -> Int {
+            let bits = UInt32(truncatingIfNeeded: value &>> UInt64(truncatingIfNeeded: bitPosition))
+            var entry = table + Int(bits & 0xFF)
+            var length = Int(entry.pointee.bits)
+            if length > BrotliDecoderState.huffmanTableBits {
+                let extra = length &- BrotliDecoderState.huffmanTableBits
+                bitPosition &+= BrotliDecoderState.huffmanTableBits
+                entry += Int(entry.pointee.value) + Int((bits &>> 8) & BrotliDecoderState.mask(extra))
+                length = Int(entry.pointee.bits)
+            }
+            bitPosition &+= length
+            return Int(entry.pointee.value)
+        }
+    }
+
+    private func loadCursor() -> BitCursor {
+        BitCursor(value: value, bitPosition: bitPosition, next: readerNext, available: readerAvailable)
+    }
+
+    private mutating func storeCursor(_ cursor: BitCursor) {
+        value = cursor.value
+        bitPosition = cursor.bitPosition
+        readerNext = cursor.next
+        readerAvailable = cursor.available
+    }
+
     // MARK: Decoder state
 
     private var state = State.uninited
@@ -1323,6 +1400,20 @@ struct BrotliDecoderState {
         case .commandPostWrapCopy: step = .postWrapCopy
         default: return .failure
         }
+        // The reader lives in `cursor` for the whole call. A step with enough input left reads
+        // through it unchecked; any other step hands it back to the state, runs the checked
+        // reader and takes it again.
+        var cursor = loadCursor()
+        defer { storeCursor(cursor) }
+        let commandTable = BrotliDecoderTables.commands
+        let commandTrees = commandGroup.trees
+        let literalTrees = literalGroup.trees
+        let distanceTrees = distanceGroup.trees
+        let literalContextMap = contextMap
+        let distanceMap = distanceContextMap
+        let distanceBits = distanceExtraBits
+        let distanceBase = distanceOffset
+        let ringSize = ringBufferSize
         commands: while true {
             switch step {
             case .begin:
@@ -1332,15 +1423,35 @@ struct BrotliDecoderState {
                     break commands
                 }
                 if blockLength[1] == 0 {
-                    guard decodeCommandBlockSwitch() else {
+                    storeCursor(cursor)
+                    let switched = decodeCommandBlockSwitch()
+                    cursor = loadCursor()
+                    guard switched else {
                         result = .needsMoreInput
                         break commands
                     }
                     continue commands
                 }
-                guard safeReadCommand(&i) else {
-                    result = .needsMoreInput
-                    break commands
+                if cursor.hasSlack {
+                    cursor.fill()
+                    let v = commandTable[cursor.symbol(commandTrees[commandTree])]
+                    distanceCode = Int(v.distanceCode)
+                    distanceContext = Int(v.context)
+                    distanceTreeIndex = Int(distanceMap[distanceContextMapSliceOffset + distanceContext])
+                    cursor.fill()
+                    let insertExtra = cursor.bits(Int(v.insertExtraBits))
+                    let copyExtra = cursor.bits(Int(v.copyExtraBits))
+                    copyLength = Int(copyExtra) + Int(v.copyOffset)
+                    blockLength[1] -= 1
+                    i = Int(v.insertOffset) + Int(insertExtra)
+                } else {
+                    storeCursor(cursor)
+                    let read = safeReadCommand(&i)
+                    cursor = loadCursor()
+                    guard read else {
+                        result = .needsMoreInput
+                        break commands
+                    }
                 }
                 if i == 0 {
                     step = .postDecodeLiterals
@@ -1353,13 +1464,39 @@ struct BrotliDecoderState {
                 if trivialLiteralContext {
                     repeat {
                         if blockLength[0] == 0 {
-                            guard decodeLiteralBlockSwitch() else {
+                            storeCursor(cursor)
+                            let switched = decodeLiteralBlockSwitch()
+                            cursor = loadCursor()
+                            guard switched else {
                                 result = .needsMoreInput
                                 break commands
                             }
                             if !trivialLiteralContext { continue commands }
                         }
-                        guard let literal = safeReadSymbol(literalGroup.trees[literalTree]) else {
+                        // As many literals as the command, the block and the ring buffer allow,
+                        // while the input keeps its slack.
+                        let run = min(i, blockLength[0], ringSize - position)
+                        if run > 0 && cursor.hasSlack {
+                            let tree = UnsafePointer(literalTrees[literalTree])
+                            var done = 0
+                            repeat {
+                                cursor.fillIfLow()
+                                ring[position + done] = UInt8(truncatingIfNeeded: cursor.symbol(tree))
+                                done += 1
+                            } while done < run && cursor.hasSlack
+                            position += done
+                            blockLength[0] -= done
+                            i -= done
+                            if position == ringSize {
+                                state = .commandInnerWrite
+                                break commands
+                            }
+                            continue
+                        }
+                        storeCursor(cursor)
+                        let symbol = safeReadSymbol(literalTrees[literalTree])
+                        cursor = loadCursor()
+                        guard let literal = symbol else {
                             result = .needsMoreInput
                             break commands
                         }
@@ -1379,16 +1516,45 @@ struct BrotliDecoderState {
                     let lut = BrotliDecoderTables.contextLookup
                     repeat {
                         if blockLength[0] == 0 {
-                            guard decodeLiteralBlockSwitch() else {
+                            storeCursor(cursor)
+                            let switched = decodeLiteralBlockSwitch()
+                            cursor = loadCursor()
+                            guard switched else {
                                 result = .needsMoreInput
                                 break commands
                             }
                             if trivialLiteralContext { continue commands }
                         }
+                        let run = min(i, blockLength[0], ringSize - position)
+                        if run > 0 && cursor.hasSlack {
+                            let lookup = contextLookupOffset
+                            let slice = contextMapSliceOffset
+                            var done = 0
+                            repeat {
+                                let context = Int(lut[lookup + Int(p1)] | lut[lookup + 256 + Int(p2)])
+                                let tree = UnsafePointer(literalTrees[Int(literalContextMap[slice + context])])
+                                cursor.fillIfLow()
+                                p2 = p1
+                                p1 = UInt8(truncatingIfNeeded: cursor.symbol(tree))
+                                ring[position + done] = p1
+                                done += 1
+                            } while done < run && cursor.hasSlack
+                            position += done
+                            blockLength[0] -= done
+                            i -= done
+                            if position == ringSize {
+                                state = .commandInnerWrite
+                                break commands
+                            }
+                            continue
+                        }
                         let context = Int(lut[contextLookupOffset + Int(p1)] | lut[contextLookupOffset + 256 + Int(p2)])
-                        let tree = literalGroup.trees[Int(contextMap[contextMapSliceOffset + context])]
+                        let tree = literalTrees[Int(literalContextMap[contextMapSliceOffset + context])]
                         p2 = p1
-                        guard let literal = safeReadSymbol(tree) else {
+                        storeCursor(cursor)
+                        let symbol = safeReadSymbol(tree)
+                        cursor = loadCursor()
+                        guard let literal = symbol else {
                             result = .needsMoreInput
                             break commands
                         }
@@ -1417,14 +1583,46 @@ struct BrotliDecoderState {
                     distanceCode = distanceRing[distanceRingIndex & 3]
                 } else {
                     if blockLength[2] == 0 {
-                        guard decodeDistanceBlockSwitch() else {
+                        storeCursor(cursor)
+                        let switched = decodeDistanceBlockSwitch()
+                        cursor = loadCursor()
+                        guard switched else {
                             result = .needsMoreInput
                             break commands
                         }
                     }
-                    guard safeReadDistance() else {
-                        result = .needsMoreInput
-                        break commands
+                    var unchecked = cursor.hasSlack
+                    if unchecked {
+                        let before = cursor
+                        cursor.fill()
+                        let code = cursor.symbol(distanceTrees[distanceTreeIndex])
+                        let extraBits = code & ~0xF == 0 ? 0 : Int(distanceBits[code])
+                        if extraBits > 32 {
+                            // More extra bits than one unchecked read holds: the checked reader
+                            // takes the whole distance.
+                            cursor = before
+                            unchecked = false
+                        } else {
+                            blockLength[2] -= 1
+                            distanceContext = 0
+                            if code & ~0xF == 0 {
+                                distanceCode = code
+                                takeDistanceFromRing()
+                            } else {
+                                cursor.fill()
+                                let bits = cursor.bits(extraBits)
+                                distanceCode = Int(Int32(bitPattern: distanceBase[code] &+ (bits << UInt32(distancePostfixBits))))
+                            }
+                        }
+                    }
+                    if !unchecked {
+                        storeCursor(cursor)
+                        let read = safeReadDistance()
+                        cursor = loadCursor()
+                        guard read else {
+                            result = .needsMoreInput
+                            break commands
+                        }
                     }
                 }
                 if maxDistance != maxBackwardDistance {
@@ -1478,7 +1676,21 @@ struct BrotliDecoderState {
                         step = .postWrapCopy
                         continue commands
                     }
-                    (ring + position).update(from: ring + srcStart, count: i)
+                    // Neither range reaches the end of the ring and they do not overlap, so short
+                    // copies move whole 16-byte pieces: what they write past the copy lies
+                    // within 16 bytes ahead of the new position, which no distance can reach,
+                    // and inside the slack past `ringBufferSize`.
+                    let destination = UnsafeMutableRawPointer(ring + position)
+                    let source = UnsafeRawPointer(ring + srcStart)
+                    if i <= 32 {
+                        destination.storeBytes(of: source.loadUnaligned(as: SIMD16<UInt8>.self), as: SIMD16<UInt8>.self)
+                        if i > 16 {
+                            (destination + 16).storeBytes(
+                                of: (source + 16).loadUnaligned(as: SIMD16<UInt8>.self), as: SIMD16<UInt8>.self)
+                        }
+                    } else {
+                        destination.copyMemory(from: source, byteCount: i)
+                    }
                     position += i
                 }
                 if metaBlockRemainingLength <= 0 {
