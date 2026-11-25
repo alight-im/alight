@@ -4008,23 +4008,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `TarwinGPUKernel` and `TarwinGPUDonation` (5 files of `tarwin-gpu`),
     `TarwinPowerKernel` (`power-kernel/Sources/TarwinPowerKernel/PowerSlab.swift`),
     `TarwinMM` (`RecordTable.swift`) and `TarwinMMPorts` (two files of
-    `tarwin-mm/ports`). **Gap:** `tarwin-kernel-check` is run by twelve
-    scripts and, of these, on `TarwinMM` alone: the scripts are
-    those of kcore, the three architecture packages, `tarwin-time`,
-    `tarwin-sched`, `tarwin-sync`, `tarwin-object`, `tarwin-syscall`
-    (which also holds `TarwinCallKernel`, `TarwinUserCopy` and
-    `TarwinWaitDonation`, `tests/check-kernel-profile.sh:93` to `:117`),
-    `tarwin-mm`, and `tarwin-panic` twice (`tests/` and
-    `faults/check-kernel-profile.sh`, the latter for
-    `TarwinPanicFaults`). The native kernel packages have a
-    `check-embedded.sh` each (`tarwin-ipc/kernel`, `tarwin-device/kernel`,
-    `trfs/kernel`, `tarwin-gpu/gpu-kernel`, `tarwin-power/power-kernel`,
-    `tarwin-loader/loader-kernel`, `tarwin-security/security-kernel`),
-    which compiles the module for the three ISAs with `-no-allocations`
-    and checks no context (so does `tarwin-mm/ports/check-embedded.sh`
-    for `TarwinMMPorts`): the declarations of those seven modules are
-    stated and unchecked, so an `@AnyContext` function of theirs that calls a sleepable one is
-    refused by nothing. The packages with no context declaration in any
+    `tarwin-mm/ports`). **Gap narrowed, not closed:**
+    `tarwin-kernel-check` is no longer run on `TarwinMM` alone.
+    `tarwin-gpu/gpu-kernel/check-embedded.sh` and
+    `tarwin-gpu/gpu-donation/check-embedded.sh` build it and hold
+    `TarwinGPUKernel` and `TarwinGPUDonation` to strict memory safety,
+    context and recursion discipline, stated unsafe invariants,
+    allocation-free object builds, rejection of unwind tables and
+    rejection of floating-point/vector registers in the aarch64 object.
+    `TarwinMM` and the core modules of the pre-existing profile
+    scripts keep their earlier coverage. Of the native kernel
+    packages named here, `tarwin-ipc/kernel`, `tarwin-device/kernel`,
+    `trfs/kernel`, `tarwin-power/power-kernel`,
+    `tarwin-loader/loader-kernel` and `tarwin-security/security-kernel`
+    still have compile-only `check-embedded.sh` scripts which check no
+    context (so does `tarwin-mm/ports/check-embedded.sh` for
+    `TarwinMMPorts`): the declarations of those modules are stated
+    and unchecked, so an `@AnyContext` function of theirs that calls a
+    sleepable one is refused by nothing. The packages with no context declaration in any
     source are now `tarwin-boot`, `tarwin-loader`, `tarwin-security`,
     `tarwin-block`, `tarwin-net`, `tarwin-hv`, `tarwin-probe`,
     `tarwin-trace`, `tarwin-image`, `tarwin-update` and `tarwin-task`,
@@ -4044,7 +4045,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `tarwin-mm`, `tarwin-mm/ports` and `tarwin-security/ports`. The
     `// Invariant:` rule (`TARWIN-K0003`) is checked only where
     `tarwin-kernel-check` runs (above), so the native kernel packages
-    write `unsafe` and are not held to the comment. **Unchanged:**
+    whose scripts do not run it write `unsafe` and are not held to the
+    comment. **Unchanged:**
     `build-kernel.sh` compiles the image's modules without
     `-strict-memory-safety` (its flags are at `:89`) and runs no
     `tarwin-kernel-check`, so in the linked kernel rules 1 and 3 hold
