@@ -3,8 +3,10 @@
 /// or stop path; callers must hold that ownership for the view's whole use.
 ///
 /// Synchronous dispatch may update only x0...x3 as call results. The rest of
-/// the interrupted state is immutable here so a dispatcher cannot accidentally
+/// the interrupted state is immutable to dispatch so it cannot accidentally
 /// resume user execution with registers it did not deliberately reconstruct.
+/// The separately named debugger writes are for a kernel debugger that has
+/// stopped the frame (section 28.5); they keep the frame resumable.
 @safe
 public struct ArmTrapFrame: ~Copyable {
   private let bytes: UnsafeMutableRawBufferPointer
@@ -103,6 +105,68 @@ public struct ArmTrapFrame: ~Copyable {
   public func vectorHalf(_ index: Int) -> UInt64? {
     guard index >= 0, index < 64 else { return nil }
     return loadWord(ArmTrapLayout.vectors + index * 8)
+  }
+
+  /// Whether the frame interrupted the kernel itself (EL2).
+  @_semantics("tarwin.context.any")
+  public var isKernelException: Bool { savedProgramState & 0xc == 0x8 }
+
+  /// The program-state bits a kernel debugger may change in a stopped
+  /// frame: the condition flags and the software-step bit, and for a frame
+  /// that interrupted the kernel also the four exception masks. The
+  /// exception level, stack selection, execution state and every control
+  /// bit stay as the interrupted code had them.
+  @_semantics("tarwin.context.any")
+  public var debuggerProgramStateMask: UInt64 {
+    let flags: UInt64 = 0xf << 28
+    let step: UInt64 = 1 << 21
+    let masks: UInt64 = 0xf << 6
+    return isKernelException ? flags | step | masks : flags | step
+  }
+
+  /// Write one of x0...x30 on behalf of a kernel debugger that has stopped
+  /// this frame (section 28.5). Unlike dispatch, a debugger may change any
+  /// integer register of the code it stopped.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func setDebuggerRegister(_ index: Int, _ value: UInt64) -> Bool {
+    guard index >= 0, index < 31 else { return false }
+    storeWord(index * 8, value)
+    return true
+  }
+
+  /// Move the stopped code's stack pointer. The vector exit loads it, so
+  /// only an aligned stack is accepted.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func setDebuggerStackPointer(_ value: UInt64) -> Bool {
+    guard value & 15 == 0 else { return false }
+    storeWord(ArmTrapLayout.sp, value)
+    return true
+  }
+
+  /// Move the stopped code's program counter to another A64 instruction.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func setDebuggerProgramCounter(_ value: UInt64) -> Bool {
+    guard value & 3 == 0 else { return false }
+    storeWord(ArmTrapLayout.elr, value)
+    return true
+  }
+
+  /// Replace the debugger-writable program-state bits with those of `value`,
+  /// the debugger's 32-bit view of the saved state. Refused when `value`
+  /// differs from the saved state anywhere else, so a debugger cannot move
+  /// the frame to another exception level or drop a control the kernel set.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func setDebuggerProgramState(_ value: UInt32) -> Bool {
+    let saved = savedProgramState
+    let mask = debuggerProgramStateMask
+    let requested = UInt64(value)
+    guard (requested ^ saved) & 0xffff_ffff & ~mask == 0 else { return false }
+    storeWord(ArmTrapLayout.spsr, (saved & ~mask) | (requested & mask))
+    return true
   }
 
   /// The low exception-level bits of SPSR. Zero is EL0t.

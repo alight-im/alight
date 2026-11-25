@@ -59,6 +59,14 @@ for symbol in \
   tarwin_aarch64_rndrrs_checked \
   tarwin_aarch64_smccc_call \
   tarwin_aarch64_cache_clean_poc \
+  tarwin_aarch64_read_id_aa64dfr0 \
+  tarwin_aarch64_read_mdscr \
+  tarwin_aarch64_write_mdscr \
+  tarwin_aarch64_debug_unlock \
+  tarwin_aarch64_read_dbgbvr tarwin_aarch64_write_dbgbvr \
+  tarwin_aarch64_read_dbgbcr tarwin_aarch64_write_dbgbcr \
+  tarwin_aarch64_read_dbgwvr tarwin_aarch64_write_dbgwvr \
+  tarwin_aarch64_read_dbgwcr tarwin_aarch64_write_dbgwcr \
   tarwin_aarch64_read_cpacr \
   tarwin_aarch64_write_cpacr \
   tarwin_aarch64_read_zcr \
