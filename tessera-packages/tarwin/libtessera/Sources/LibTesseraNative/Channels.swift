@@ -193,6 +193,66 @@ extension LibTessera {
       TarwinCall.serviceReply, channel.raw, transaction, address(response.baseAddress),
       UInt64(response.count), address(handles.baseAddress), UInt64(handles.count))
   }
+
+  /// Answers the call `transaction` and waits for the next one in the same
+  /// kernel entry (the waiting form of `Service.reply`): the reply switches
+  /// straight back to its caller and leaves this thread waiting as a
+  /// receiver, so the next call switches to it without it having run in
+  /// between. A server loop is one `serviceReceive` and then this.
+  ///
+  /// `message` and `handles` are the server's message buffers: the reply is
+  /// their first `responseBytes` bytes and `responseHandles` handles, which
+  /// are moved, and the next request is written over them. The wait has no
+  /// deadline.
+  ///
+  /// Throws only when nothing was replied. Once the reply is accepted the
+  /// result is the next request, or `.ended` with why the wait ended
+  /// without one (`peerClosed`; `bufferTooSmall` with the bytes the request
+  /// needs, which stays queued for a `serviceReceive` with more room): the
+  /// reply went out and must not be sent again.
+  public mutating func serviceReplyAndReceive(
+    _ channel: Handle, transaction: UInt64, message: UnsafeMutableRawBufferPointer,
+    responseBytes: Int,
+    handles: UnsafeMutableBufferPointer<Handle> = UnsafeMutableBufferPointer(start: nil, count: 0),
+    responseHandles: Int = 0
+  ) throws(TesseraError) -> ServiceNext {
+    guard transaction != 0, responseBytes >= MessageHeader.byteCount,
+      responseBytes <= message.count, responseHandles >= 0, responseHandles <= handles.count,
+      let header = MessageHeader(
+        wire: UnsafeRawBufferPointer(rebasing: message[..<responseBytes])),
+      header.transactionId == transaction, header.flags.contains(.response),
+      !header.flags.contains(.event)
+    else { throw TesseraError(.invalidArgument) }
+    guard responseBytes <= MessageEncoder.maximumBytes,
+      responseHandles <= MessageEncoder.maximumHandles
+    else { throw TesseraError(.outOfRange) }
+    // Each count word carries the reply's count below the buffer's room for
+    // the request; the top bit of the last word asks for the wait.
+    let byteRoom = UInt64(min(message.count, MessageEncoder.maximumBytes))
+    let handleRoom = UInt64(min(handles.count, MessageEncoder.maximumHandles))
+    let r = try call(
+      TarwinCall.serviceReply, channel.raw, transaction, address(message.baseAddress),
+      byteRoom << 32 | UInt64(responseBytes), address(handles.baseAddress),
+      1 << 63 | handleRoom << 32 | UInt64(responseHandles))
+    guard r.first != 0 else {
+      return .ended(
+        TesseraError(
+          ErrorCode(rawValue: UInt32(truncatingIfNeeded: r.second)), subsystem: .kernel,
+          detail: r.second >> 32))
+    }
+    return .request(
+      ServiceRequest(
+        transaction: r.first, bytes: Int(r.second >> 32), handles: Int(r.second & 0xFFFF_FFFF)))
+  }
+}
+
+/// What `serviceReplyAndReceive` leaves a server with once its reply went
+/// out.
+public enum ServiceNext: Equatable, Sendable {
+  /// The next call, in the buffers the reply was sent from.
+  case request(ServiceRequest)
+  /// No call was taken; the error says why the wait ended.
+  case ended(TesseraError)
 }
 
 /// One call as `serviceReceive` delivered it.

@@ -7,10 +7,15 @@ import TarwinIPCObservers
 import TarwinSyscall
 import Testing
 
-// Section 16.4: the blocking `Channel.call`. The entry dispatcher and the
-// kernel's provider for the call (`BlockingChannelCalls`) decode the words;
-// the test stands where the channel and the scheduler stand: it takes the
-// request the provider validated, parks the caller and hands back a reply.
+// Section 16.4: what LibTessera does with the outcomes of a blocking
+// `Channel.call` that a test cannot bring about on the kernel at will: a
+// reply that needs more room than was offered and stays queued for a second
+// call, and a reply that is not the response to the request (a server that
+// bypasses LibTessera's own check). The entry dispatcher and the kernel's
+// provider for the call (`BlockingChannelCalls`) decode the words; the test
+// scripts what the channel and the scheduler answer. The call itself, served
+// by a server thread on the kernel's service context, is in
+// `ServiceKernelTests`.
 
 final class BlockingKernel {
   var held: [UInt64: UInt32] = [:]
@@ -142,50 +147,6 @@ private func failure(_ body: () throws -> Void) -> TesseraError? {
     try body()
     return nil
   } catch { return error as? TesseraError }
-}
-
-@Test func aBlockingCallReturnsTheReplyInTheCallersBuffers() throws {
-  for isa in [CallISA.aarch64, .x64, .rv64] {
-    let kernel = BlockingKernel()
-    kernel.held[0x55] = 0
-    kernel.reply = bytes("the reply")
-    kernel.replyHandles = [0x71, 0x72]
-    var tessera = LibTessera(gate: BlockingGate(kernel: kernel, isa: isa))
-    let ids = TransactionIds()
-
-    let first = try call(&tessera, ids, moved: [Handle(raw: 0x91), Handle(raw: 0x92)])
-    #expect(first.bytes == bytes("the reply"))
-    #expect(first.handles.map(\.raw) == [0x71, 0x72])
-    // The kernel took the request the caller built, with the identifier
-    // the caller stamped, and suspended it inside the donation once.
-    let started = try #require(kernel.started.last)
-    #expect(started.channel == 0x55 && started.deadline == 9_000)
-    #expect(started.handles == [0x91, 0x92])
-    let header = try started.request.withUnsafeBytes { try MessageDecoder(bytes: $0).header }
-    #expect(header.transactionId == first.sent && header.ordinal == 0xFEED)
-    #expect(kernel.parks == [true] && kernel.ended == 1)
-
-    // A second call is a different transaction.
-    kernel.wakes = [.resumed]
-    let second = try call(&tessera, ids)
-    #expect(second.sent != first.sent && second.sent != 0)
-    #expect(kernel.started.count == 2)
-  }
-}
-
-@Test func aBlockingCallWaitsAsABlockedThreadWhenNoServerIsParked() throws {
-  for isa in [CallISA.aarch64, .x64, .rv64] {
-    let kernel = BlockingKernel()
-    kernel.held[0x55] = 0
-    kernel.start = { .blocked(transaction: $0, wake: .none) }
-    // The caller's end changes twice before the reply is there.
-    kernel.wakes = [.resumed, .resumed, .resumed]
-    kernel.reply = bytes("late")
-    var tessera = LibTessera(gate: BlockingGate(kernel: kernel, isa: isa))
-    let result = try call(&tessera, TransactionIds())
-    #expect(result.bytes == bytes("late") && result.handles.isEmpty)
-    #expect(kernel.parks == [false, false, false] && kernel.ended == 1)
-  }
 }
 
 @Test func aBlockingCallReportsWhyItEndedWithoutAReply() throws {
