@@ -1153,6 +1153,40 @@ keyring or the boot information's security byte. Run: five tests of
 `tarwin-security` and the suite of `tarwin-power/net-wake`. No status
 word changed and no text of the specification was changed.
 Main stood at 10423 when this was written.
+Audited at main sequence 10557 (round 65). Between 10424 and 10557
+four changes touch the kernel tree besides this audit's own (10483;
+each entry of the log read with `cairn entry`): 10444 (AX-062 and
+AR-067, the x64 and rv64 kernel floating-point lanes; folded into
+section 8, which closes "x64 and rv64 have no lane" there), 10471
+(AH-073, per-CPU exception stacks of the hosted machine; section 8),
+10516 (NET-075, a connection's MPTCP events taken one at a time;
+section 21) and 10503 (QEMU runs of `tarboot` for a panic record across a reset
+on UEFI and for a boot under a platform root, which wrote its own
+lines of section 6; they were read against the two `run.sh` and the
+test kernel and stand, and the file was compared with 10502: nothing
+else changed). NET-073 and NET-074, which landed with the change of
+10408 and which round 64 did not name, are folded into section 21.
+The round's substance is section 27 (Probes), last re-read at 3633,
+re-read clause by clause, caller by caller. Nothing of it is in a
+kernel still: no composition constructs the observer, the dispatcher
+or the attach provider, and the linked kernel names no probe type.
+New: a filter probe is refused every map and ring, for reading as
+for writing, on a reading of §27.3's table that no decision records
+(open question 46); the run-time instruction meter has no source on
+any architecture; the two host tests of the 50 ns figure time the
+closure form, not a native hit. Section 38 was recounted: 2,095
+identifiers, twenty added since 10344, none lost. The x64 and rv64
+floating-point probes are in no entry of the host-suite registry
+(section 34). Run, each filtered with `nice -n 10 swift test -j 2`,
+all passing: `tarwin-probe` (10 tests), `tarwin-probe/probe-kernel`
+`ProbeSpaceTests` (7), `tarwin-probe/compiler` `ProbeAnalysisTests`
+(34), `tarwin-arch-hosted` `ExceptionStackTests` (12),
+`tarwin-arch-x64` and `tarwin-arch-rv64` `KernelFloatingPoint` (5
+and 4), `tarwin-net` `TcpJoinResetTableTests|TcpListenerViewTests`
+(11) and `MpSubflowEventsTests` (10). Not run: every probe and script under QEMU (QEMU on this
+machine is 6.2), the kernel image and the conformance guest. No
+status word changed and no text of the specification was changed.
+Main stood at 10557 when this was written.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -3900,6 +3934,81 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     flag does not occur in `build-kernel.sh`). (d) How many
     diagnostics the pending files carry is printed by a build and was
     not observed here. The status stays Partial.
+
+- Folded at 10557 (AX-062 and AR-067, the change of 10444; read, the
+  host tests run, the two probes not run: QEMU on this machine is
+  6.2), §8.1 rule 2 with §12.10 rule 2, as the entry of 8572 above.
+  **"x64 and rv64 have no lane" in that entry no longer holds.**
+  - x64: `X64KernelFloatingPointLane`
+    (`tarwin-arch-x64/Sources/TarwinArchX64/KernelFloatingPoint.swift:88`,
+    `enter(depth:)` `:166`, `leave(depth:)` `:192`). What a frame
+    holds is decided from the XCR0 the kernel runs under
+    (`X64KernelFloatingPointState`, `:29`, `init?(xcr0:avx512:)`
+    `:51`): 1,024 bytes of components 0 to 2, or with the AVX-512
+    components the size CPUID leaf 0xD gives. rv64:
+    `Rv64KernelFloatingPointLane`
+    (`tarwin-arch-rv64/Sources/TarwinArchRv64/KernelFloatingPoint.swift:55`,
+    `frameBytes(vlenb:)` `:67`, `enter` `:144`, `leave` `:161`): f0
+    to f31, fcsr, v0 to v31 and the vector control registers. Both
+    give the kernel code default control state after the save
+    (`tarwin_x64_fp_kernel_defaults`, `Entry.S:946`;
+    `tarwin_rv64_fp_kernel_defaults`, `Entry.S:919`), each listed in
+    its package's `floating-point.symbols`.
+  - Not in the specification, chosen by AX-062 and AR-067 (and by
+    AA-063 before them): the control state kernel floating-point code
+    runs under, and that APX registers and AMX tiles are not part of
+    an x64 frame. On rv64 the trap entry saves no vector register, so
+    a handler's own frame is all that keeps what it interrupted;
+    AR-067 reads §12.10 rule 2 as already requiring the bracket
+    before the first vector instruction.
+  - By the rows' own account, not executed anywhere: the x64 frame
+    with AVX-512 ("the wide frame has been executed nowhere yet"),
+    and on rv64 the vector half natively (the emulator has no vector
+    extension; the probe's machine-mode firmware performs the vector
+    instructions against a 128-bit register file).
+  - Run here at 10557: `KernelFloatingPoint` of `tarwin-arch-x64` (5
+    tests) and of `tarwin-arch-rv64` (4), all passed.
+  - **Gaps that stand.** No source outside the three packages' tests
+    and probes names a lane (searched every package and
+    `tessera/build` for the three type names): no `SchedulerMachine`
+    of any composition forwards `saveUserFPForKernel` and
+    `restoreUserFPForKernel` to one, and no function of any
+    composition is marked for floating point. The two new probes
+    (`tarwin-arch-x64/tests/KernelFloatingPointProbe/run.sh`,
+    `tarwin-arch-rv64/tests/KernelFloatingPointProbe/run.sh`) are in
+    no entry of the host-suite registry, which has the aarch64 one
+    only (`conformance/Sources/HostSuites/Registry.swift:1014`;
+    section 34). It changes no status.
+- Folded at 10557 (AH-073, the change of 10471; read,
+  `ExceptionStackTests` run here, 12 passed), §8.3 ("Interrupts and
+  exceptions run on per-CPU stacks of the same size"). The hosted
+  machine can now be given per-CPU exception stacks
+  (`HostedMachine.installExceptionStacks`,
+  `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/ExceptionStacks.swift:54`):
+  one stack per CPU with a guard page below and, unless declined, a
+  shadow stack beside it; the interrupt and exception handlers run
+  there, the thread executing for the CPU having moved its own stack
+  pointer (`hosted_call_on_stack`, `Sources/CHostedStack/StackSwitch.c`,
+  arm64 and x86-64 hosts; refused on another host). A context switch
+  on that stack is refused and counted, and work that switches
+  threads is asked for with `requestThreadWork()` (`:117`) and run
+  on the interrupted thread's stack when the outermost entry returns
+  to code that can be preempted, which is the rule of the hardware
+  ports (AA-046, AX-049, AR-053).
+  - Not in the specification, chosen by AH-073: what a machine whose
+    contexts are host threads does for §8.3, that installing the
+    stacks is opt-in, and that code interrupted with interrupts
+    masked gets no thread work.
+  - **What stands.** `installExceptionStacks`, `requestThreadWork`
+    and `setThreadWorkHandler` are named by no source outside the
+    package (searched every package and `tessera/build`), so no
+    hosted composition of the kernel packages handles on these
+    stacks; a machine that was not given them "behaves as before".
+    The default size is the package's, 512 KiB
+    (`HostedKernelStack.defaultMappedBytes`, `KernelStack.swift:30`),
+    not the 32 KiB and 24 KiB of §8.3, so a depth that passes on the
+    host says nothing of the target's stack. The status
+    stays Partial.
 
 ### §9 Objects, handles and rights — Mechanism
 
@@ -11124,6 +11233,34 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   until an owner supplies storage and the key, and no source outside
   `tarwin-net` names either type. No finding; the status stays Partial.
 
+- Folded at 10557 (NET-073 and NET-074, which landed with the change
+  of 10408 and which the entry above did not name; read,
+  `TcpJoinResetTableTests` and `TcpListenerViewTests` run here, 11
+  passed). §21.2's TCP and MPTCP: a join rejection a
+  listener could not send is kept as one inline value and written
+  through a writer when the transmit path takes it (`TcpJoinReset`,
+  `tarwin-net/Sources/TarwinNet/TcpJoinResets.swift:8`), held by
+  `TcpJoinResetTable` (`:58`) in words its owner supplies, in the
+  kernel profile (`check-kernel-profile.sh:14`); the listener takes a
+  segment as a view of its packet and writes each answer into stack
+  space (NET-074), and tells a change of a reserved MPTCP token when
+  it happens instead of queueing it for the pump. Nothing here is a
+  rule of the specification or changes what a peer sees. As with
+  NET-071, the listener reaches the table through the growing form
+  (`TcpJoinResets`, `LegacyArrayForms.swift:4313`) until an owner
+  supplies storage, and no source outside `tarwin-net` names either
+  type. No finding; the status stays Partial.
+- Folded at 10557 (NET-075, the change of 10516; read,
+  `MpSubflowEventsTests` run here, 10 passed). §21.2's MPTCP: what a
+  subflow reports to its session is taken one event at a time
+  (`takeMultipathInbound`, `takeMultipathControl(into:)` and four
+  more, `tarwin-net/Sources/TarwinNet/TcpConnection.swift`), and the
+  pipe consumes them in its loops (`MpPipe.swift`); the forms that
+  return arrays are kept in `LegacyArrayForms.swift` for the tests.
+  It removes arrays from a path the kernel profile must compile and
+  changes nothing a peer or a caller sees. No finding; the status
+  stays Partial.
+
 ### §22 GPU and accelerator support — Partial
 
 - §22.1: `tarwin-gpu/Sources/TarwinGPU/Memory.swift:40`. §22.2:
@@ -14174,6 +14311,120 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   by a run. **What stands:** the importer is a test target and no
   kernel dispatches `Probe.attach` (the entry of 9418 above). The
   status stays Partial.
+
+- Re-read clause by clause, caller by caller, at 10557 (last re-read
+  at 3633). No gap closed in a kernel; one finding is new (the
+  filters' maps, below). No change landed in `tarwin-probe` since
+  PR-050 (9246): its `decisions.md` ends there. Run here, all
+  passing: nine tests of `tarwin-probe` (the effect matrix, the hit
+  and verdict rules, the `Probe` resource authority, the dispatcher's
+  host budget) and `hookSiteCostStaysInsideTheTrivialProbeBudget`,
+  `ProbeSpaceTests` of `tarwin-probe/probe-kernel` (7), and the 34
+  tests of `tarwin-probe/compiler`'s `ProbeAnalysisTests`. Not run:
+  `tests/NativeHitProbe/run.sh`, `conformance/check-probes-guest.sh`
+  and the front end's and linker's tests, which compile for the
+  three targets.
+  - §27.1 ("Probes are how Tarwin is extended at run time: there are
+    no loadable modules"): **stands as a gap in every kernel.** The
+    searches of 3633 and 9247 were repeated in the sources and
+    scripts of every package and of `tessera/build`, outside tests,
+    fuzz targets, probes and the conformance guest.
+    `probeTrapResume` and `signProbeDeviceImage` are named only
+    inside `tarwin-probe`; `attachSignedProbeImage` outside it only
+    by a comment of the observer
+    (`tarwin-trace/observe/Sources/TarwinObserve/Observer.swift:38`);
+    `KernelObserver` is constructed only by tests; `ProbeDispatcher`
+    and `tarwin_probe_current_frame` are used outside the package by
+    the conformance guest and LibTessera's test host only; no source
+    but `libtessera/Package.swift` and its test host takes
+    `TarwinProbeKernel`, and `ProbeCallMachine` has that one
+    conformer besides the package's own test host; `probeAttach` is
+    named by the number tables, LibTessera's caller and tests. The
+    linked kernel's module list has `TarwinProbe` and
+    `TarwinProbeSecurity`
+    (`tessera/build/tarwin-kernel/build-kernel.sh:157`, `:158`; they
+    were `:127`, `:128`) and not `TarwinProbeEntries`,
+    `TarwinProbeKernel` or any module of `tarwin-trace/observe`, and
+    no source under `tessera/build/tarwin-kernel/Sources` names a
+    probe type, so the image keeps nothing of the section.
+  - §27.2 rule 2 ("a verified worst-case instruction count of at
+    most 1,000,000"): the verifier's bound is as before
+    (`Profile.swift:6`). The run-time meter the hook point reads on
+    each side of an entry is `KernelObserverPlatform.retiredInstructions`
+    (`Observer.swift:11`, read at `:116`, `:331`, `:352`). **Gap,
+    not stated by an entry before:** the protocol has no conformer
+    outside the tests of `tarwin-trace/observe`, and no architecture
+    package reads a retired-instruction counter for it (searched for
+    `retiredInstructions` and "retired-instruction" in every
+    package's sources), so on a target the bound is the verifier's
+    alone; the conformance guest says the same of its own meter
+    (the entry of 6700).
+  - §27.2 rule 3 and §27.3, **new finding: a filter probe may touch
+    no map and no ring.** `effectAllowed`
+    (`tarwin-probe/Sources/TarwinProbe/Profile.swift:40`) gives the
+    packet filter its four verdicts, the endpoint filter two, and
+    neither `mapAccess` nor `ringWrite`. It is enforced three times:
+    the verifier refuses a filter's map load, map store, hash helper
+    and ring helper
+    (`compiler/Sources/ProbeAnalysis/Analyze.swift:129`, `:131`,
+    `:168`), the map owners refuse (`ElementMap.swift:24`,
+    `HashMap.swift:68`, `RingMap.swift:29`), and the native helpers
+    fault the hit (`Helpers.swift:306`, `:346`), which for a filter
+    is a dropped packet (PR-034). Reads are refused with writes:
+    `hashLookup` and `mapLoad` go the same way. Tests hold it
+    (`tests/TarwinProbeTests/HookMatrix.swift:27`, `:28`, `:39`,
+    `:40`; `compiler/tests/ProbeAnalysisTests/Cost.swift:63`), and
+    the guest's three filters use no map. This follows the table's
+    "Effect allowed" column to the letter ("Verdict (pass, drop,
+    redirect to an endpoint, mark)") and no decision row records the
+    reading (searched `tarwin-probe/decisions.md` and
+    `docs/decisions.md`). The sentence under the table, "No probe
+    can change kernel state other than its maps, its rings and its
+    verdict", and rule 3 ("State lives in probe maps") except no
+    hook. As implemented a filter can keep no count and consult no
+    table the network service fills, so its verdict is a function of
+    the packet and the context lanes only. Whether the column is the
+    whole of what a filter may do is open question 46. It is recorded
+    as a finding about an unrecorded choice, not as a deviation: the
+    text allows the reading.
+  - §27.3, the eight rows: unchanged in the package (the eleven
+    kinds, `Profile.swift:26` to `:36`). The packet verdicts reach
+    the network worker, which acts on each: `PacketFilterVerdict`
+    (`tarwin-net/Sources/TarwinNet/PacketFilter.swift:27`), redirect
+    and mark at `NetWorker.swift:362`, `:364`, `:434`, with a
+    redirect to something that is not a live endpoint dropped
+    (PR-012). **Standing:** the three rows with no site (tracepoint,
+    function entry and exit, security audit) have none still, and
+    for the other five the sites raise events that only a
+    constructed observer forwards, which no kernel has.
+  - §27.4 rule 1 ("signs it with the device key in the probe role"):
+    as at 9247. No compile service exists on a device and no kernel
+    composition names the keyring (section 25's entry of 10377), so
+    there is no device key for the role; `tarwin-probe-build` does
+    not sign.
+  - §27.4 rule 2 ("requires the `Probe` resource (held by the trace
+    service and the network service)"): the provider's check is as
+    the entry of 9247 has it. **Standing, with section 9's entry of
+    10344:** no resource object is created at boot, so nothing
+    registers a `Probe` resource or hands one to a service, and
+    neither service exists as a process of a booted system. Open
+    question 15 stands.
+  - §27.4 rule 3 ("≤ 50 ns per hook hit on reference devices"):
+    unmeasured on any target. Two host tests carry the figure and
+    were not cited here before:
+    `trivialProbeDispatcherStaysWithinTheFiftyNanosecondBudget`
+    (`tests/TarwinProbeTests/Overhead.swift:24`) times `runProbe`
+    (`Runtime.swift:48`), the closure form that only tests, the fuzz
+    target and the guest's portable cases call, not the native entry
+    through `ProbeDispatcher`; its limit is 50 ns in an optimized
+    build and 150 ns in the debug build `swift test` makes, which is
+    the one that ran here. `hookSiteCostStaysInsideTheTrivialProbeBudget`
+    (`HookPointScaleBenchmarks.swift:32`) times the hook point with
+    closures for the meter and the entry. Both say of themselves
+    that they are regression measurements and not the reference
+    device's. The conformance guest has no overhead case (the entry
+    of 6700).
+  The status stays Partial.
 
 ### §28 Observability and debugging — Partial
 
@@ -17936,6 +18187,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     are in `tarwin-device`'s own test target. No row of §34.1 or
     §34.2 changes status.
 
+  - At 10557 (the changes of 10444 and 10471): the x64 and rv64
+    kernel floating-point probes
+    (`tarwin-arch-x64/tests/KernelFloatingPointProbe/run.sh`,
+    `tarwin-arch-rv64/tests/KernelFloatingPointProbe/run.sh`) are in
+    no entry of the host-suite registry; the aarch64 one is
+    (`conformance/Sources/HostSuites/Registry.swift:1014`, searched
+    by path). Their host tests and `ExceptionStackTests` are in the
+    packages' own test targets, which the registry's `platform.x64`,
+    `platform.rv64` and `platform.arch-hosted-machine` entries run. No row of §34.1 or §34.2 changes
+    status.
+
 ### §35 Diagnostics — Partial
 
 - Every code is catalogued with its response
@@ -18318,6 +18580,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   At 10344 it has 2,075: UP-052 (10277, a push that landed "merged",
   authored on 10174) was added and none of the 2,074 lost (compared by
   script with the file at 10241, `cairn cat --at 10241`).
+  At 10557 it has 2,095: twenty were added and none of the 2,075
+  lost (compared by script with the file at 10344 and at 10423,
+  `cairn cat --at`). Sixteen were there at 10423, which round 64 did
+  not recount: PD-098 to PD-108 (10401), NET-071 to NET-074 (10408)
+  and PW-108 (10412). Four since: AX-062 and AR-067 (10444),
+  AH-073 (10471, a push that landed "merged", authored on 10305)
+  and NET-075 (10516).
+  The identifiers counted are those that begin a row.
 
 ## Boundary protocols and what conforms to them
 
@@ -19188,5 +19458,26 @@ is the later reading.
    section 22 states the rules still cited from `Ember.md` (context
    epochs, drain-gated destruction, the presentation queue's
    completion and release).
+
+46. Whether a filter probe may use maps and rings. §27.3's table
+   gives the packet filter and the endpoint filter the effect
+   "Verdict" and every other hook "Write maps and rings"; the
+   sentence under it has "No probe can change kernel state other
+   than its maps, its rings and its verdict", and §27.2 rule 3 has
+   "State lives in probe maps" for every probe. The implementation
+   reads the column as the whole of what a filter may do: a filter
+   that reads or writes a map or emits to a ring is refused by the
+   verifier and faults at the helper
+   (`tarwin-probe/Sources/TarwinProbe/Profile.swift:40`; section 27's
+   entry of 10557), with no decision row. A filter then decides from
+   the packet and the context lanes alone: it can hold no counter and
+   consult no table the network service fills (an address list, a
+   rate), and can report nothing to user space. If the column lists
+   only what a hook adds to the common effects, filters may use maps
+   and rings and the package is narrower than the rule; if it is the
+   whole list, the two sentences quoted should say "an observing
+   probe". Reading a map changes no kernel state, so even the strict
+   reading of "effect" does not settle whether a filter may read
+   one. No text was changed.
 
 End of the audit.
