@@ -440,4 +440,104 @@ extension KernelDeviceContext: MmioCallContext {
   }
 }
 
-extension KernelDeviceContext: DeviceRootCallContext {}
+extension KernelDeviceContext {
+  /// Resolve the registered DeviceRoot resource `root` in the caller's table.
+  /// The authority value is proof for the device lock; it carries no right bit
+  /// because the resource itself is the authority (Tarwin §9.4).
+  // Invariant: `devices` is the pinned storage the initializer was promised.
+  @_semantics("tarwin.context.any")
+  fileprivate mutating func deviceRootAuthority(
+    _ root: UInt64
+  ) -> (authority: DeviceRootAuthority?, failure: CallResult?) {
+    let devices = unsafe self.devices
+    var authority: DeviceRootAuthority? = nil
+    var failed: CallResult? = nil
+    calls.withRead { reader, lifecycle in
+      switch reader.pinWithinEpoch(root, kind: TarwinKind.resource, need: 0) {
+      case .invalidHandle: failed = failure(2)
+      case .wrongType: failed = failure(3)
+      case .accessDenied: failed = failure(4)
+      case .found(let grant):
+        unsafe authority = devices.pointee.authority(resource: grant.header)
+        unsafe grant.drop { unsafe lifecycle.retire($0) }
+        if authority == nil { failed = failure(4) }
+      }
+    }
+    return (authority, failed)
+  }
+}
+
+extension KernelDeviceContext: DeviceRootCallContext {
+  /// `DeviceRoot.change` (Tarwin §19.1): the manager's snapshot/delta
+  /// summary. The registry lock is held only while the small answer is made.
+  // Invariant: `devices` is the pinned storage the initializer was promised.
+  public mutating func change(root: UInt64, after: UInt64) -> CallResult {
+    settle()
+    let resolved = deviceRootAuthority(root)
+    if let failure = resolved.failure { return failure }
+    guard let authority = resolved.authority else { return failure(4) }
+    let result = unsafe devices.pointee.withRegistry(authority) { registry in
+      DeviceRootChangeQuery(after: after).answer(deviceRoot: true, registry: registry)
+    }
+    settle()
+    return result
+  }
+
+  /// `DeviceRoot.snapshotNode`: copy one fixed node record out of the exact
+  /// revision `change` answered. The record is built under the registry lock
+  /// and copied to user memory after the lock is released.
+  // Invariant: `words` is this frame's kernel storage; the user address only
+  // reaches the call context's fault-recoverable copy.
+  public mutating func snapshotNode(
+    root: UInt64, revision: UInt64, index: UInt64, output: UInt64
+  ) -> CallResult {
+    settle()
+    let resolved = deviceRootAuthority(root)
+    if let failure = resolved.failure { return failure }
+    guard let authority = resolved.authority else { return failure(4) }
+    var words = InlineArray<64, UInt64>(repeating: 0)
+    let query = DeviceRootSnapshotNodeQuery(revision: revision, index: index, output: output)
+    let code = unsafe devices.pointee.withRegistry(authority) { registry in
+      query.encode(deviceRoot: true, registry: registry, into: &words)
+    }
+    guard code == 0 else {
+      settle()
+      return failure(code)
+    }
+    let copied = withUnsafeBytes(of: &words) { bytes in
+      unsafe calls.writeBytes(
+        to: output,
+        from: UnsafeRawBufferPointer(rebasing: bytes[..<DeviceRootRecord.nodeBytes]))
+    }
+    settle()
+    return copied ? CallResult() : failure(1)
+  }
+
+  /// `DeviceRoot.changeEvent`: copy one fixed event record out of the exact
+  /// delta `change` answered, under the same revision discipline as a node.
+  // Invariant: As for `snapshotNode`.
+  public mutating func changeEvent(
+    root: UInt64, revision: UInt64, index: UInt64, output: UInt64
+  ) -> CallResult {
+    settle()
+    let resolved = deviceRootAuthority(root)
+    if let failure = resolved.failure { return failure }
+    guard let authority = resolved.authority else { return failure(4) }
+    var words = InlineArray<66, UInt64>(repeating: 0)
+    let query = DeviceRootChangeEventQuery(revision: revision, index: index, output: output)
+    let code = unsafe devices.pointee.withRegistry(authority) { registry in
+      query.encode(deviceRoot: true, registry: registry, into: &words)
+    }
+    guard code == 0 else {
+      settle()
+      return failure(code)
+    }
+    let copied = withUnsafeBytes(of: &words) { bytes in
+      unsafe calls.writeBytes(
+        to: output,
+        from: UnsafeRawBufferPointer(rebasing: bytes[..<DeviceRootRecord.eventBytes]))
+    }
+    settle()
+    return copied ? CallResult() : failure(1)
+  }
+}

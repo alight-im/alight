@@ -398,7 +398,9 @@ public struct HardwareRegistry: ~Copyable {
     replaced: UnsafeBufferPointer<DeviceLocation>, reason: Unplug
   ) -> Bool {
     freeze()
-    guard !pending, revision < .max, snapshot.count <= limit, replaced.count <= limit else {
+    // `UInt64.max` is the DeviceRoot wire's snapshot-request sentinel, never
+    // a revision a reader can have consumed.
+    guard !pending, revision < .max - 1, snapshot.count <= limit, replaced.count <= limit else {
       return false
     }
     snapshotIndex.clear()

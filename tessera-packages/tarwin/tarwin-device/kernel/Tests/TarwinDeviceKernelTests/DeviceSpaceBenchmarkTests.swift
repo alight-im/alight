@@ -76,6 +76,63 @@ final class DeviceSpaceBenchmarkTests: XCTestCase {
     XCTAssertLessThan(large.life, small.life * 4)
   }
 
+  /// Nanoseconds for one DeviceRoot change summary and one snapshot-node
+  /// record read while the registry holds `population` devices. Both answer
+  /// through the registry's indexes and fixed records; neither may walk the
+  /// population (Tarwin §19.1).
+  private func measureRegistry(population: Int) -> (change: Double, node: Double) {
+    let host = Host(slots: 2, devices: population + 8, userWords: 96)
+    XCTAssertTrue(host.plug((1...population).map { function(UInt16($0), group: UInt64($0)) }))
+    var manager = DeviceKernel(host, host.process(handles: 8))
+    let first = manager.call(TarwinCall.deviceRootChange, [manager.root, DeviceRootRecord.snapshot])
+    XCTAssertEqual(first.status, 0)
+    XCTAssertEqual(first.detail, DeviceRootChangeQuery.snapshot)
+    XCTAssertEqual(first.second, UInt64(population))
+    let index = UInt64(population / 2)
+    let batches = 12
+    let rounds = 2_000
+    var change = UInt64.max
+    var node = UInt64.max
+    for _ in 0..<batches {
+      var start = Self.nanoseconds()
+      for _ in 0..<rounds {
+        guard manager.call(TarwinCall.deviceRootChange, [manager.root, first.first]).status == 0
+        else {
+          XCTFail("the change summary failed")
+          return (.infinity, .infinity)
+        }
+      }
+      change = min(change, Self.nanoseconds() - start)
+      start = Self.nanoseconds()
+      for _ in 0..<rounds {
+        guard
+          manager.call(
+            TarwinCall.deviceRootSnapshotNode, [manager.root, first.first, index, Host.userBase]
+          ).status == 0
+        else {
+          XCTFail("the node read failed")
+          return (.infinity, .infinity)
+        }
+      }
+      node = min(node, Self.nanoseconds() - start)
+    }
+    return (Double(change) / Double(rounds), Double(node) / Double(rounds))
+  }
+
+  func testARegistryReadCostsTheSameHoweverManyDevicesAreEnumerated() {
+    _ = measureRegistry(population: 16)
+    let small = measureRegistry(population: 16)
+    let large = measureRegistry(population: 4_000)
+    print(
+      "KernelDeviceSpace DeviceRoot.change: \(small.change) ns at 16 devices, \(large.change) ns at 4000"
+    )
+    print(
+      "KernelDeviceSpace DeviceRoot.snapshotNode: \(small.node) ns at 16 devices, \(large.node) ns at 4000"
+    )
+    XCTAssertLessThan(large.change, small.change * 4)
+    XCTAssertLessThan(large.node, small.node * 4)
+  }
+
   /// Nanoseconds for one whole transparent restart (Tarwin §19.6): the
   /// lease ends, the data paths keep their requests, the group is torn down,
   /// the replacement's lease replays them; and for one failure declaration,

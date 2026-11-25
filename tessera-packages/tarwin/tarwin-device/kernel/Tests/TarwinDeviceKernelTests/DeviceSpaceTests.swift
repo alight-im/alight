@@ -70,7 +70,8 @@ struct DeviceKernel {
 
   mutating func call(_ number: UInt64, _ arguments: [UInt64]) -> CallResult {
     switch number {
-    case TarwinCall.deviceRootCreateSlot:
+    case TarwinCall.deviceRootCreateSlot, TarwinCall.deviceRootChange,
+      TarwinCall.deviceRootSnapshotNode, TarwinCall.deviceRootChangeEvent:
       return deviceRoot.call(number, arguments)
     case TarwinCall.deviceSlotConfigRead, TarwinCall.deviceSlotConfigWrite:
       return config.call(number, arguments)
@@ -239,6 +240,122 @@ final class DeviceSpaceTests: XCTestCase {
     XCTAssertEqual(
       manager.call(TarwinCall.deviceRootCreateSlot, [manager.other, node, manager.me]).status,
       status(4))
+  }
+
+  func testDeviceRootChangeReadsASnapshotRecordThroughTheKernelAuthorityPath() {
+    let aperture = MmioAperture(
+      range: DeviceRange(base: 0xfe00_0000, length: 0x2000), frameBuffer: true)
+    let host = Host(slots: 2, userWords: 96)
+    XCTAssertTrue(host.plug([function(1, group: 7, mmio: [aperture], wired: 3)]))
+    var manager = DeviceKernel(host, host.process(handles: 16))
+    let node = host.node(1)
+    XCTAssertEqual(manager.deviceRoot.argumentCount(for: TarwinCall.deviceRootChange), 2)
+    XCTAssertEqual(manager.deviceRoot.argumentCount(for: TarwinCall.deviceRootSnapshotNode), 4)
+    XCTAssertEqual(manager.deviceRoot.argumentCount(for: TarwinCall.deviceRootChangeEvent), 4)
+
+    let change = manager.call(
+      TarwinCall.deviceRootChange, [manager.root, DeviceRootRecord.snapshot])
+    XCTAssertEqual(change.status, 0)
+    XCTAssertEqual(change.detail, DeviceRootChangeQuery.snapshot)
+    XCTAssertEqual(change.first, 1)
+    XCTAssertEqual(change.second, 1)
+
+    let output = Host.userBase
+    let made = manager.call(
+      TarwinCall.deviceRootSnapshotNode, [manager.root, change.first, 0, output])
+    XCTAssertEqual(made.status, 0)
+    XCTAssertEqual(host.words[0], DeviceRootRecord.version)
+    XCTAssertEqual(host.words[1], node)
+    XCTAssertEqual(host.words[2], 0)
+    XCTAssertEqual(host.words[3], DeviceRootRecord.locationPci)
+    XCTAssertEqual(host.words[4], 0)
+    XCTAssertEqual(host.words[5], 1)
+    XCTAssertEqual(host.words[6], 1)
+    XCTAssertEqual(host.words[7], 1)
+    XCTAssertEqual(host.words[8], 1)
+    XCTAssertEqual(host.words[10], 7)
+    XCTAssertEqual(host.words[11], 1)
+    XCTAssertEqual(host.words[12], 3)
+    XCTAssertEqual(host.words[13], 0b1001)
+    XCTAssertEqual(host.words[14], 0)
+    XCTAssertEqual(host.words[15], 0)
+    XCTAssertEqual(host.words[16], 0xfe00_0000)
+    XCTAssertEqual(host.words[17], 0x2000)
+    XCTAssertEqual(host.words[18], DeviceRootRecord.apertureFrameBuffer)
+    XCTAssertEqual(host.words[19], 0)
+
+    let unchanged = manager.call(TarwinCall.deviceRootChange, [manager.root, change.first])
+    XCTAssertEqual(unchanged.status, 0)
+    XCTAssertEqual(unchanged.detail, DeviceRootChangeQuery.unchanged)
+    XCTAssertEqual(unchanged.first, change.first)
+    XCTAssertEqual(unchanged.second, 0)
+    XCTAssertEqual(
+      manager.call(TarwinCall.deviceRootChange, [manager.other, DeviceRootRecord.snapshot]).status,
+      status(4))
+    XCTAssertEqual(
+      manager.call(
+        TarwinCall.deviceRootSnapshotNode, [manager.other, change.first, 0, output]
+      ).status, status(4))
+    XCTAssertEqual(
+      manager.call(
+        TarwinCall.deviceRootSnapshotNode, [manager.root, change.first, 1, output]
+      ).status, status(6))
+    XCTAssertEqual(
+      manager.call(
+        TarwinCall.deviceRootSnapshotNode, [manager.root, change.first, 0, output + 1]
+      ).status, status(1))
+  }
+
+  func testDeviceRootChangeEventRecordsAreExactForTheirRevision() {
+    let host = Host(slots: 2, userWords: 96)
+    let first = function(1, group: 7)
+    XCTAssertTrue(host.plug([first]))
+    var manager = DeviceKernel(host, host.process(handles: 16))
+    let removed = host.node(1)
+
+    XCTAssertTrue(host.plug([first, function(2, group: 8)]))
+    let added = host.node(2)
+    let delta = manager.call(TarwinCall.deviceRootChange, [manager.root, 1])
+    XCTAssertEqual(delta.status, 0)
+    XCTAssertEqual(delta.detail, DeviceRootChangeQuery.changes)
+    XCTAssertEqual(delta.first, 2)
+    XCTAssertEqual(delta.second, 1)
+    let output = Host.userBase
+    XCTAssertEqual(
+      manager.call(TarwinCall.deviceRootChangeEvent, [manager.root, delta.first, 0, output]).status,
+      0)
+    XCTAssertEqual(host.words[0], DeviceRootRecord.eventAddition)
+    XCTAssertEqual(host.words[1], 0)
+    XCTAssertEqual(host.words[2], DeviceRootRecord.version)
+    XCTAssertEqual(host.words[3], added)
+    XCTAssertEqual(host.words[7], 2)
+    XCTAssertEqual(host.words[9], 2)
+    XCTAssertEqual(host.words[12], 8)
+
+    // A record read never mixes revisions: once the registry moves, the
+    // manager restarts from `change` instead of receiving a mixed tree.
+    XCTAssertEqual(
+      manager.call(TarwinCall.deviceRootSnapshotNode, [manager.root, 1, 0, output]).status,
+      status(23))
+
+    XCTAssertTrue(host.plug([function(2, group: 8)], reason: .surprise))
+    let removal = manager.call(TarwinCall.deviceRootChange, [manager.root, 2])
+    XCTAssertEqual(removal.status, 0)
+    XCTAssertEqual(removal.detail, DeviceRootChangeQuery.changes)
+    XCTAssertEqual(removal.first, 3)
+    XCTAssertEqual(removal.second, 1)
+    for index in 0..<66 { host.words[index] = 0 }
+    XCTAssertEqual(
+      manager.call(TarwinCall.deviceRootChangeEvent, [manager.root, removal.first, 0, output])
+        .status,
+      0)
+    XCTAssertEqual(host.words[0], DeviceRootRecord.eventSurpriseRemoval)
+    XCTAssertEqual(host.words[1], removed)
+    XCTAssertEqual(host.words[2], 0)
+    XCTAssertEqual(
+      manager.call(TarwinCall.deviceRootChangeEvent, [manager.root, removal.first, 1, output])
+        .status,
+      status(6))
   }
 
   func testOnlyDeviceRootCreatesSlotsAndOnlyOnAssignableNodes() {
