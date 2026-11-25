@@ -207,13 +207,16 @@ private final class DeviceRootKernel: DeviceRootCallContext {
     words[base + 8] = 13
     words[base + 9] = 2
     words[base + 10] = 4
-    words[base + 11] = 1
+    words[base + 11] = 2
     words[base + 12] = 6
     words[base + 13] = 9
     words[base + 14] = DeviceRootRecord.deviceWakeCapable
     words[base + 16] = 0x1000
     words[base + 17] = 0x2000
     words[base + 18] = DeviceRootRecord.apertureFrameBuffer
+    words[base + 19] = 0x4000
+    words[base + 20] = 0x5000
+    words[base + 21] = 0
   }
 
   private func write(_ words: [UInt64], to output: UInt64) -> CallResult {
@@ -266,7 +269,9 @@ private final class DeviceRootKernel: DeviceRootCallContext {
     #expect(node.location == .firmware(41))
     #expect(node.stableHigh == 11 && node.stableLow == 12 && node.identity == 13)
     #expect(node.deviceClass == 2 && node.group == 4)
-    #expect(node.mmio == [DeviceRootAperture(base: 0x1000, length: 0x2000, frameBuffer: true)])
+    #expect(node.mmio.count == 2)
+    #expect(node.mmio[0] == DeviceRootAperture(base: 0x1000, length: 0x2000, frameBuffer: true))
+    #expect(node.mmio[1] == DeviceRootAperture(base: 0x4000, length: 0x5000, frameBuffer: false))
     #expect(node.wiredInterrupts == 6 && node.powerStates == 9 && node.wakeCapable)
 
     let event = try tessera.deviceRootChangeEvent(root, revision: 9, index: 0)

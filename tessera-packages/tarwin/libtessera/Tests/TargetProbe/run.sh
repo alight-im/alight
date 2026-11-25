@@ -35,6 +35,7 @@ tarwin-syscall/providers/Sources/TarwinSyncCalls
 tarwin-syscall/providers/Sources/TarwinKernelCalls
 tarwin-syscall/providers/Sources/TarwinCallKernel
 tarwin-sched/Sources/TarwinSched
+tarwin-sched/sched-kernel/Sources/TarwinSchedKernel
 tarwin-ipc/Sources/TarwinIPCChannels
 tarwin-syscall/channel-calls/Sources/TarwinChannelCalls
 tarwin-ipc/Sources/TarwinIPCObservers
