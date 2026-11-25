@@ -1442,6 +1442,91 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     path: "tarwin-power/power-ports/tests/HaltIdleProbe/run.sh",
     relatedCases: ["power.wake"],
     requirements: [.qemu]),
+  HostSuiteEntry(
+    "drivers.usb-bluetooth", suite: "devices", package: "drivers/usb-bluetooth",
+    filter: "UsbBluetoothTests", relatedCases: deviceCases),
+  HostSuiteEntry(
+    "drivers.usb-ccid", suite: "devices", package: "drivers/usb-ccid",
+    filter: "UsbCcidTests", relatedCases: deviceCases),
+  HostSuiteEntry(
+    "drivers.usb-dfu", suite: "devices", package: "drivers/usb-dfu",
+    filter: "UsbDfuTests", relatedCases: deviceCases),
+  HostSuiteEntry(
+    "drivers.usb-printer", suite: "devices", package: "drivers/usb-printer",
+    filter: "UsbPrinterTests", relatedCases: deviceCases),
+  HostSuiteEntry(
+    "drivers.usb-typec", suite: "devices", package: "drivers/usb-typec",
+    filter: "UsbTypeCTests", relatedCases: deviceCases,
+    additionalSuites: ["power"]),
+  HostSuiteEntry(
+    "drivers.usb-video", suite: "devices", package: "drivers/usb-video",
+    filter: "UsbVideoTests", relatedCases: deviceCases),
+  HostSuiteEntry(
+    "libtessera.namespace", suite: "storage", package: "libtessera/namespace-tests",
+    filter: "LibTesseraNamespaceTests", relatedCases: storageCases + syscallCases + objectCases,
+    additionalSuites: ["system-calls", "objects-ipc"]),
+  HostSuiteEntry(
+    "boot.secure-element", suite: "security", package: "tarboot/tests/SecureElement",
+    filter: "SecureElementTests",
+    relatedCases: ["security.measured-firmware", "security.attestation-challenge", "security.key-isolation"],
+    additionalSuites: ["boot-update"]),
+  HostSuiteEntry(
+    "arch-hosted.trace", suite: "probes", package: "tarwin-arch-hosted/kernel-ports",
+    filter: "TarwinArchHostedTraceTests",
+    relatedCases: ["trace.panic-warm-reset", "trace.crash-report", "trace.debug-dump"],
+    additionalSuites: ["platform"]),
+  HostSuiteEntry(
+    "arch-hosted.time", suite: "scheduling", package: "tarwin-arch-hosted/kernel-ports",
+    filter: "TarwinArchHostedTimeTests", relatedCases: ["trace.monotonic"],
+    additionalSuites: ["probes", "platform"]),
+  HostSuiteEntry(
+    "arch-hosted.security", suite: "security", package: "tarwin-arch-hosted/kernel-ports",
+    filter: "TarwinArchHostedSecurityTests",
+    relatedCases: ["security.gated-writer", "security.user-memory"],
+    additionalSuites: ["platform"]),
+  HostSuiteEntry(
+    "arch-hosted.syscall", suite: "system-calls", package: "tarwin-arch-hosted/kernel-ports",
+    filter: "TarwinArchHostedSyscallTests", relatedCases: syscallCases + ["security.user-memory"],
+    additionalSuites: ["security", "platform"]),
+  HostSuiteEntry(
+    "arch-hosted.boot", suite: "boot-update", package: "tarwin-arch-hosted/kernel-ports",
+    filter: "TarwinArchHostedBootTests",
+    relatedCases: ["security.measured-firmware", "security.attestation-challenge"],
+    additionalSuites: ["security", "platform"]),
+  HostSuiteEntry(
+    "arch-hosted.device", suite: "devices", package: "tarwin-arch-hosted/kernel-ports",
+    filter: "TarwinArchHostedDeviceTests",
+    relatedCases: ["platform.driver-boundary", "device.interrupts"],
+    additionalSuites: ["platform"]),
+  HostSuiteEntry(
+    "power.net-wake", suite: "power", package: "tarwin-power/net-wake",
+    filter: "TarwinPowerNetWakeTests", relatedCases: ["power.wake", "net.filters"],
+    additionalSuites: ["network"]),
+  HostSuiteEntry(
+    "probes.build", suite: "probes", package: "tarwin-probe/compiler",
+    filter: "ProbeBuildTests", relatedCases: probeCases),
+  HostSuiteEntry(
+    "probes.kernel", suite: "probes", package: "tarwin-probe/probe-kernel",
+    filter: "TarwinProbeKernelTests", relatedCases: probeCases + syscallCases,
+    additionalSuites: ["system-calls"]),
+  HostSuiteEntry(
+    "syscall.diagnostics", suite: "probes", package: "tarwin-syscall/diagnostics",
+    filter: "TarwinDiagnosticsKernelTests",
+    relatedCases: ["trace.log-filter-ring", "trace.per-cpu-events", "trace.user-ring"] + syscallCases,
+    additionalSuites: ["system-calls"]),
+  HostSuiteEntry(
+    "syscall.launch", suite: "system-calls", package: "tarwin-syscall/launch",
+    filter: "TarwinLaunchKernelTests", relatedCases: syscallCases + ipcCases + objectCases,
+    additionalSuites: ["objects-ipc"]),
+  HostSuiteEntry(
+    "syscall.work-intervals", suite: "scheduling", package: "tarwin-syscall/work-intervals",
+    filter: "TarwinWorkIntervalKernelTests", relatedCases: ["sched.work-interval"] + syscallCases,
+    additionalSuites: ["system-calls"]),
+  HostSuiteEntry(
+    "trace.counter-kernel", suite: "probes", package: "tarwin-trace/counters/session-kernel",
+    filter: "TarwinCounterKernelTests",
+    relatedCases: ["trace.counters-ownership", "trace.counter-callchains"] + syscallCases,
+    additionalSuites: ["system-calls"]),
 ]
 
 func hostSuiteEntrySuites(_ entry: HostSuiteEntry) -> [String] {
