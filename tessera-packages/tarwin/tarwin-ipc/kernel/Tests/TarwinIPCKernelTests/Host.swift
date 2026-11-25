@@ -38,6 +38,9 @@ final class Host: @unchecked Sendable {
   let manualClock = Atomic<UInt64>(0)
   /// Whether the calling process holds `tessera.power.wake`.
   let wakeEntitled = Atomic<Bool>(false)
+  /// The scheduling class every thread of this machine reports for the timer
+  /// slack cap; -1 while the machine does not know one (TS-148).
+  let schedulingClass = Atomic<Int>(-1)
   let snapshotBox = HostSnapshotBox()
   /// What the timer space asked the CPUs to program: (shard, deadline).
   private(set) var timerPrograms: [(shard: Int, deadline: UInt64)] = []
@@ -419,6 +422,10 @@ final class Host: @unchecked Sendable {
       return manual != 0 ? manual : DispatchTime.now().uptimeNanoseconds
     }
     var wakeEntitled: Bool { host.wakeEntitled.load(ordering: .relaxed) }
+    var callerSchedulingClass: UInt8? {
+      let value = host.schedulingClass.load(ordering: .relaxed)
+      return value < 0 ? nil : UInt8(truncatingIfNeeded: value)
+    }
     func callDeadlineChanged(_ deadline: UInt64) {
       host.record { $0.callPrograms.append(deadline) }
     }
