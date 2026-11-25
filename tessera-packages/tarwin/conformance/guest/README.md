@@ -24,6 +24,7 @@ sh conformance/check-stop-guest.sh
 sh conformance/check-gpu-guest.sh
 sh conformance/check-power-guest.sh
 sh conformance/check-devices-guest.sh
+sh conformance/check-device-restart-guest.sh
 sh conformance/check-boot-guest.sh
 sh conformance/check-syscalls-guest.sh
 ```
@@ -428,9 +429,42 @@ translating before the close of its DmaBuffer returns; and that a retired
 stream is aborted again while the other keeps working. It needs QEMU 8.0 or
 later (the unit's global bypass register). The Memory objects are the case's
 own pages, no driver process runs, and the x64 (VT-d, AMD-Vi) and rv64
-backends have no case: `device.interrupts`, `device.restart-under-load`,
-`device.virtio`, `device.network-ring` and `device.block-ring` are not run on
-target.
+backends have no case: `device.virtio`, `device.network-ring`,
+`device.block-ring` and `device.hotplug-removal` are not run on target.
+
+`device.restart-under-load` (aarch64 only, `check-device-restart-guest.sh`)
+runs §19.6 against a real block device: QEMU's virtio-blk function, modern
+interface only, below a PCI Express root port and behind the SMMUv3, over a
+scratch disk image the script makes. The image first does firmware's part
+(the port's bus numbers and memory window, the function's BARs). A client
+then keeps the block layer's `PortBlockQueue` at its depth with writes of
+generated blocks and reads it checks against its own model of the disk,
+while the instance of the virtio block driver library (`drivers/virtio`)
+serving the queue through an A.4 ring pair is made to fail ten times, at
+points a fixed generator picks, in five ways: with requests published and
+not yet taken, with requests in the device, with requests the device
+finished and the driver had not reported, hung (`DriverFailure.hung`), and
+with a descriptor pointing outside its domain, which the SMMUv3 reports
+(`DriverFailure.dmaFault`). Each time the instance is dropped with
+everything it knew, and the kernel's own path runs:
+`HardwareRegistry.revoke` through `RestartTeardown` keeps the requests
+(`KernelDeviceRestarts`, `DeviceDataPaths`), silences the interrupt pin,
+drops the register mapping, stops bus mastering and retires the stream's
+domain in the unit, and resets the function with `PciFunctionReset` (a
+function-level reset, polled: `revoke` is called again until it is done). A
+replacement gets a new lease, a new domain and a fresh ring pair, starts the
+device from nothing and is handed the kept requests under a new epoch. The
+case shows that the device is reset and cannot reach memory before reuse;
+that nothing completes or is published while no instance serves and that new
+requests are still accepted; that kept requests reach the replacement in
+acceptance order; that an answer under the dead epoch is refused; that each
+restart is reported with its cause and inside the storage budget; and that
+the client sees no error, every operation completes once and every read
+returns what the last acknowledged write stored, including a closing read
+of the whole range. The driver instance is an object of the image, not a
+process: no address space, thread or handle table dies with it, the
+interrupt is polled, and the manager's part of step 2 (launching the
+replacement) is the case's.
 
 `device.interrupts` (aarch64 only, `check-devices-guest.sh`) runs §18.2 rule 1
 on the same machine's GICv3. Each `edu` device's interrupt pin is routed by the

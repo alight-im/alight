@@ -706,6 +706,10 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     path: "conformance/check-devices-guest.sh", relatedCases: ["device.dma-isolation"],
     requirements: [.qemu]),
   HostSuiteEntry(
+    script: "integration.qemu-device-restart-guest", suite: "devices",
+    path: "conformance/check-device-restart-guest.sh",
+    relatedCases: ["device.restart-under-load"], requirements: [.qemu]),
+  HostSuiteEntry(
     script: "integration.qemu-memory-guest", suite: "memory",
     path: "conformance/check-memory-guest.sh",
     relatedCases: [
@@ -769,6 +773,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "device.restart-paths", suite: "devices", package: "tarwin-device/restart-paths",
     filter: "TarwinDeviceRestartPathsTests",
     relatedCases: ["device.restart-under-load", "device.hotplug-removal"]),
+  HostSuiteEntry(
+    "device.memory", suite: "devices", package: "tarwin-device/device-memory",
+    filter: "TarwinDeviceMemoryTests", relatedCases: ["device.dma-isolation"]),
   HostSuiteEntry(
     "gpu.kernel", suite: "gpu", package: "tarwin-gpu/gpu-kernel",
     filter: "TarwinGPUKernelTests", relatedCases: gpuCases),
