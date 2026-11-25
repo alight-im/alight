@@ -107,6 +107,16 @@ grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
 llvm-nm "$out/live-translation-probe.elf" | grep -E ' T probe_boot$' >/dev/null
 llvm-nm "$out/live-translation-probe.elf" | grep -F 'TarwinArchX64' >/dev/null
 
+# The five-level paging probe links the paging-mode switch and its page
+# template; both are in what was measured.
+sh "$here/FiveLevelPagingProbe/build.sh" "$out"
+cat "$root/Sources/TarwinArchX64Asm/stack-depth.annotations" >"$out/five.annotations"
+cat "$here/FiveLevelPagingProbe/stack-depth.annotations" >>"$out/five.annotations"
+"$tool" "$out/five-level-paging-probe.elf" --annotations "$out/five.annotations" | tee "$out/log"
+grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
+llvm-nm "$out/five-level-paging-probe.elf" | grep -E ' T tarwin_x64_enter_five_level$' >/dev/null
+llvm-nm "$out/five-level-paging-probe.elf" | grep -E ' [Tt] tarwin_x64_five_level_switch_64$' >/dev/null
+
 # The MONITOR/MWAIT probe links the idle wait and the kernel's exception
 # path under it; the wait routine is in what was measured.
 sh "$here/MonitorWaitProbe/build.sh" "$out"

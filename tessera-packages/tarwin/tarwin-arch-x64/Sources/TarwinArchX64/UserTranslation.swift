@@ -722,6 +722,35 @@ public struct X64TransitionTranslation: ~Copyable {
     guard usedPages > 1, root.importedUpperHalf else { return nil }
     return X64FinishedTransitionRoot(physical: physicalRoot, la57: la57)
   }
+
+  /// Whether the kernel template's upper half has been imported.
+  @_semantics("tarwin.context.any")
+  public var hasKernelHalf: Bool { root.importedUpperHalf }
+
+  /// Finish a root that carries the boot CPU from four-level to five-level
+  /// paging (`x64EnterFiveLevelTranslation`, decision AX-063). Such a root
+  /// is four-level, identity-maps the published switch page and the code
+  /// that jumps to it, and has no kernel half: the kernel's tables are
+  /// five-level and cannot be shared with it.
+  @_semantics("tarwin.context.any")
+  public consuming func finishFiveLevelHop(switchPage: UInt64) -> X64FinishedHopRoot? {
+    guard !la57, !root.importedUpperHalf, switchPage < UInt64(1) << 32,
+      switchPage & 4095 == 0, mapsIdentityCode(switchPage)
+    else { return nil }
+    return X64FinishedHopRoot(physical: physicalRoot, switchPage: switchPage)
+  }
+}
+
+/// A four-level root in force only between leaving the boot loader's tables
+/// and the moment paging is turned off to select five-level paging.
+public struct X64FinishedHopRoot: ~Copyable {
+  public let physical: UInt64
+  public let switchPage: UInt64
+  @_semantics("tarwin.context.any")
+  fileprivate init(physical: UInt64, switchPage: UInt64) {
+    self.physical = physical
+    self.switchPage = switchPage
+  }
 }
 
 public struct X64FinishedTransitionRoot: ~Copyable {

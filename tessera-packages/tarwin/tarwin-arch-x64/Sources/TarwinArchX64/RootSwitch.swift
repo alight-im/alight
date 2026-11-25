@@ -89,10 +89,21 @@ extension X64FinishedUserRoot {
   /// physical.
   @_semantics("tarwin.context.any")
   public func x64MapEnterTrampoline(into transition: inout X64TransitionTranslation) -> Bool {
-    var page = enterTranslationStart() & ~4095
-    let last = (enterTranslationEnd() - 1) & ~4095
+    x64MapIdentityCode(
+      from: enterTranslationStart(), to: enterTranslationEnd(), into: &transition)
+  }
+
+  /// Identity-map every page holding the code in `start ..< end`, which are
+  /// the addresses it runs at now.
+  @_semantics("tarwin.context.any")
+  func x64MapIdentityCode(
+    from start: UInt64, to end: UInt64, into root: inout X64TransitionTranslation
+  ) -> Bool {
+    guard start < end else { return false }
+    var page = start & ~4095
+    let last = (end - 1) & ~4095
     while page <= last {
-      guard transition.mapsIdentityCode(page) || transition.insertIdentityCode(physical: page)
+      guard root.mapsIdentityCode(page) || root.insertIdentityCode(physical: page)
       else { return false }
       page += 4096
     }
