@@ -21,6 +21,7 @@ let package = Package(
       name: "TarwinIPCObservers",
       dependencies: [
         "TarwinIPC", "TarwinIPCChannels", .product(name: "TarwinObject", package: "tarwin-object"),
+        .product(name: "TarwinSched", package: "tarwin-sched"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
       ]),
