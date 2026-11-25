@@ -80,6 +80,20 @@ private struct Words {
         == .base(window.lowerBound + (UInt64.max % positions) * granule))
   }
 
+  @Test func uniformRankRejectsTheBiasedTail() {
+    #expect(chooseKernelUniformIndex(count: 0, word: 0) == nil)
+    let count: UInt64 = 5
+    let threshold = (0 &- count) % count
+    for word in 0..<threshold {
+      #expect(chooseKernelUniformIndex(count: count, word: word) == .redraw)
+    }
+    #expect(chooseKernelUniformIndex(count: count, word: threshold) != .redraw)
+    // A power-of-two count has no tail: even zero is a valid draw.
+    #expect(chooseKernelUniformIndex(count: 8, word: 0) == .index(0))
+    // One position is certain, whatever the word.
+    #expect(chooseKernelUniformIndex(count: 1, word: UInt64.max) == .index(0))
+  }
+
   @Test func unplaceableRangesAreRefused() {
     let window = kernelStartupWindow(.allocator)
     let size = window.upperBound - window.lowerBound
