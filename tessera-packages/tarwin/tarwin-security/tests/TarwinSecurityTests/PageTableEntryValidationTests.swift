@@ -211,6 +211,13 @@ final class PageTableEntryValidationTests: XCTestCase {
     XCTAssertFalse(allowed(arm(address: 0x4000_0000, block: true), .aarch64, depth: 0, space: .kernel, role: .kernelData))
     XCTAssertFalse(allowed(arm(address: 0x4000_0000, block: true), .aarch64, depth: 2, space: .kernel, role: .kernelData))
     XCTAssertFalse(allowed(arm(address: 0x4202_0000, block: true), .aarch64, depth: 1, space: .kernel, role: .kernelData))
+    // FEAT_BBM's block-translation hint is not one the kernel produces, and
+    // the decoder has no evidence that the CPU defines the bit; the entry is
+    // unproduced here rather than a valid alias of the aligned block.
+    XCTAssertFalse(
+      allowed(
+        arm(address: 0x4200_0000, block: true) | (UInt64(1) << 16), .aarch64,
+        depth: 1, space: .kernel, role: .kernelData))
     // x64: page-size bit in an upper level; misaligned large page.
     XCTAssertFalse(allowed(x64(address: 0x4000_0000, large: true), .x64, depth: 3, space: .kernel, role: .pageTable))
     XCTAssertFalse(allowed(x64(address: 0x4020_2000, large: true), .x64, depth: 1, space: .kernel, role: .kernelData))
