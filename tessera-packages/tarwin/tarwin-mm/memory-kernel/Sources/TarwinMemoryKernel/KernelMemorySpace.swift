@@ -1,0 +1,764 @@
+import KCore
+import Synchronization
+import TarwinABI
+import TarwinCallKernel
+import TarwinMM
+import TarwinMMCalls
+import TarwinObject
+import TarwinSync
+import TarwinSyscall
+
+/// The storage of one user address space, handed to the memory space when
+/// the address space is made and handed back when it has been torn down.
+@safe
+public struct AddressSpaceStorage {
+  public let mappings: UnsafeMutableBufferPointer<MappingRecord>
+  public let reservations: UnsafeMutableBufferPointer<ReservationRecord>
+  public let index: UnsafeMutablePointer<UserAddressSpaceIndex>
+
+  /// Each piece is allocated, pinned and reached through nothing else until
+  /// the memory space hands the value back.
+  // Invariant: The caller's promise above, taken once.
+  @_semantics("tarwin.context.any")
+  public init(
+    mappings: UnsafeMutableBufferPointer<MappingRecord>,
+    reservations: UnsafeMutableBufferPointer<ReservationRecord>,
+    index: UnsafeMutablePointer<UserAddressSpaceIndex>
+  ) {
+    unsafe self.mappings = mappings
+    unsafe self.reservations = reservations
+    unsafe self.index = index
+  }
+}
+
+/// One Memory kernel object's slot: the links of the chains its header
+/// travels (free, awaiting teardown, awaiting a grace period).
+public struct MemoryHeaderRecord: ~Copyable {
+  var next = -1
+  var dead = false
+  @_semantics("tarwin.context.any")
+  public init() {}
+}
+
+/// One address space's slot.
+@safe
+public struct AddressSpaceRecord: ~Copyable {
+  static var free: UInt8 { 0 }
+  static var live: UInt8 { 1 }
+  static var dying: UInt8 { 2 }
+  var state: UInt8 = 0
+  /// Distinguishes this slot's tenants, so the name of an address space
+  /// that is gone never resolves to the one that took its slot.
+  var generation: UInt32 = 1
+  var next = -1
+  var storage: AddressSpaceStorage?
+  @_semantics("tarwin.context.any")
+  public init() {}
+}
+
+/// "This address space maps bytes of this object" (a Memory object mapped
+/// shared, or the object a private or file mapping owns): one record for
+/// each such pair, in two indexes. `pairNext` chains the records of one
+/// (object, address space) bucket, so adding and removing a mapping finds
+/// its record without visiting the other address spaces that map the object.
+/// `objectNext`/`objectPrevious` chain the records of one object bucket, so a
+/// resize visits the address spaces that map that object and no others.
+public struct ObjectMappingRecord {
+  var object: MemoryObjectHandle?
+  var space = -1
+  var bytes: UInt64 = 0
+  var pairNext = -1
+  var objectNext = -1
+  var objectPrevious = -1
+  @_semantics("tarwin.context.any")
+  public init() {}
+}
+
+/// The kernel's Memory objects and user address spaces (Tarwin sections 12.2
+/// and 13), over the native call context: the `ObjectHeader` of every Memory
+/// object, the `MemoryComposition` that binds each to its pages, the address
+/// space of every process, and the lock that serializes them.
+///
+/// Serialization. Every change to the composition and to an address space is
+/// made inside `serialized`, which holds one sleeping mutex (decision
+/// MM-221): a Memory call may wait for a pager or for swap, so the lock is
+/// not a spin lock. The thread that holds it may enter again, so a page fault
+/// taken by a user copy made inside a call resolves under the call's hold.
+///
+/// Teardown. `destroy` and `releaseAddressSpace` only queue, under a spin
+/// lock, so they are callable where a reference is dropped or a process
+/// ends. `settle` does the work under the memory lock: a dead object's
+/// binding is retired and its pages freed once no mapping holds them; a
+/// dead address space is unmapped mapping by mapping, with `Memory.unmap`'s
+/// accounting, and its storage handed back. `reclaim` returns header slots
+/// through the object space's read epoch, so a reader that found a header
+/// still reads a header.
+///
+/// Storage is the caller's, pinned for the life of the space; the space
+/// itself is pinned and reached through a pointer. Nothing here allocates.
+@safe
+public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unchecked Sendable {
+  /// What a Memory object's own header may ever grant.
+  public static var memoryRights: UInt64 { TarwinRights.defaultCreated | TarwinRights.map }
+
+  public let objects: UnsafePointer<KernelObjectSpace>
+  let koids: UnsafePointer<KoidSource>
+  let composition: UnsafeMutablePointer<MemoryComposition>
+  let architecture: MemoryArchitecture
+  let userBits: UInt8
+
+  private let backend: Lock
+  private let mutex: KCore.KernelMutex<Lock>
+  private let owner = Atomic<UInt32>(0)
+  private let depth = Atomic<Int>(0)
+
+  private let records: MemorySlab<MemoryHeaderRecord>
+  private let headers: MemorySlab<ObjectHeader>
+  private let gate = KernelSpinLock()
+  private let freeHead = Atomic<Int>(-1)
+  private let workHead = Atomic<Int>(-1)
+  private let retiredHead = Atomic<Int>(-1)
+  private let graceHead = Atomic<Int>(-1)
+  private let graceTicket = Atomic<UInt64>(0)
+  private let live = Atomic<Int>(0)
+  private let pending = Atomic<Int>(0)
+  private let retired = Atomic<Int>(0)
+
+  private let spaceRecords: MemorySlab<AddressSpaceRecord>
+  private let spaces: MemorySlab<UserAddressSpace>
+  private let spaceFreeHead = Atomic<Int>(-1)
+  private let spaceWorkHead = Atomic<Int>(-1)
+  private let liveSpaces = Atomic<Int>(0)
+  private let pendingSpaces = Atomic<Int>(0)
+
+  private let shares: MemorySlab<ObjectMappingRecord>
+  private let pairHeads: MemorySlab<Int>
+  private let objectHeads: MemorySlab<Int>
+  private let shareFreeHead = Atomic<Int>(-1)
+
+  /// `objects` and `koids` are the kernel's pinned object space and koid
+  /// source. `composition` is the pinned, initialized composition every
+  /// Memory object of this kernel lives in; from here on it is reached only
+  /// through this space. `records` and `headers` are one slot for each
+  /// Memory object that can exist at once (headers uninitialized);
+  /// `spaceRecords` and `spaces` one for each address space (`spaces`
+  /// uninitialized); `shares` one for each (object, address space) pair that
+  /// can be mapped at once, with `pairHeads` and `objectHeads` its
+  /// hash buckets. `backend` is the scheduler's sleep boundary.
+  // Invariant: The caller's promises above, taken once.
+  @_semantics("tarwin.context.any")
+  public init?(
+    objects: UnsafePointer<KernelObjectSpace>, koids: UnsafePointer<KoidSource>,
+    composition: UnsafeMutablePointer<MemoryComposition>,
+    architecture: MemoryArchitecture, userBits: UInt8, backend: Lock,
+    records: UnsafeMutableBufferPointer<MemoryHeaderRecord>,
+    headers: UnsafeMutableBufferPointer<ObjectHeader>,
+    spaceRecords: UnsafeMutableBufferPointer<AddressSpaceRecord>,
+    spaces: UnsafeMutableBufferPointer<UserAddressSpace>,
+    shares: UnsafeMutableBufferPointer<ObjectMappingRecord>,
+    pairHeads: UnsafeMutableBufferPointer<Int>,
+    objectHeads: UnsafeMutableBufferPointer<Int>
+  ) {
+    guard let records = unsafe MemorySlab(records), let headers = unsafe MemorySlab(headers),
+      let spaceRecords = unsafe MemorySlab(spaceRecords), let spaces = unsafe MemorySlab(spaces),
+      let shares = unsafe MemorySlab(shares), let pairHeads = unsafe MemorySlab(pairHeads),
+      let objectHeads = unsafe MemorySlab(objectHeads),
+      records.count == headers.count, spaceRecords.count == spaces.count,
+      spaces.count < Int(UInt32.max), validUserAddressWidth(architecture, userBits: userBits)
+    else { return nil }
+    unsafe self.objects = objects
+    unsafe self.koids = koids
+    unsafe self.composition = composition
+    self.architecture = architecture
+    self.userBits = userBits
+    self.backend = backend
+    self.mutex = KCore.KernelMutex(backend: backend)
+    self.records = records
+    self.headers = headers
+    self.spaceRecords = spaceRecords
+    self.spaces = spaces
+    self.shares = shares
+    self.pairHeads = pairHeads
+    self.objectHeads = objectHeads
+    var slot = records.count - 1
+    while slot >= 0 {
+      records.initialize(slot, to: MemoryHeaderRecord())
+      records[slot].next = freeHead.load(ordering: .relaxed)
+      freeHead.store(slot, ordering: .relaxed)
+      slot -= 1
+    }
+    slot = spaceRecords.count - 1
+    while slot >= 0 {
+      spaceRecords.initialize(slot, to: AddressSpaceRecord())
+      spaceRecords[slot].next = spaceFreeHead.load(ordering: .relaxed)
+      spaceFreeHead.store(slot, ordering: .relaxed)
+      slot -= 1
+    }
+    slot = shares.count - 1
+    while slot >= 0 {
+      shares.initialize(slot, to: ObjectMappingRecord())
+      shares[slot].pairNext = shareFreeHead.load(ordering: .relaxed)
+      shareFreeHead.store(slot, ordering: .relaxed)
+      slot -= 1
+    }
+    for bucket in 0..<pairHeads.count { pairHeads.initialize(bucket, to: -1) }
+    for bucket in 0..<objectHeads.count { objectHeads.initialize(bucket, to: -1) }
+  }
+
+  /// Memory objects whose header is in use, dead ones not yet settled
+  /// included.
+  public var objectCount: Int { live.load(ordering: .relaxed) }
+  /// Dead Memory objects and address spaces `settle` has yet to take down.
+  public var pendingCount: Int {
+    pending.load(ordering: .relaxed) + pendingSpaces.load(ordering: .relaxed)
+  }
+  /// Header slots waiting for a grace period.
+  public var retiredCount: Int { retired.load(ordering: .relaxed) }
+  /// Address spaces in use, dying ones not yet settled included.
+  public var addressSpaceCount: Int { liveSpaces.load(ordering: .relaxed) }
+
+  /// Whether `header` is a Memory object of this space.
+  // Invariant: The address is only located in the slab.
+  @_semantics("tarwin.context.any")
+  public func owns(_ header: UnsafePointer<ObjectHeader>) -> Bool {
+    unsafe headers.slot(of: UnsafeRawPointer(header)) != nil
+  }
+
+  // MARK: The memory lock
+
+  /// Run `body` holding the memory lock. The thread that holds it enters
+  /// again without waiting. nil when the caller is not a thread the
+  /// scheduler can put to sleep; `body` has not run then.
+  @_semantics("tarwin.context.sleepable")
+  public func serialized<R: ~Copyable>(_ body: () -> R) -> R? {
+    guard let token = backend.currentOwnerToken(), KCore.KernelMutex<Lock>.validOwnerToken(token) else {
+      return nil
+    }
+    // Only the holder ever reads its own token here: another thread sees
+    // zero or a different token, whatever it races with.
+    if owner.load(ordering: .acquiring) == token {
+      depth.wrappingAdd(1, ordering: .relaxed)
+      defer { depth.wrappingSubtract(1, ordering: .relaxed) }
+      return body()
+    }
+    guard mutex.lock() else { return nil }
+    owner.store(token, ordering: .releasing)
+    defer {
+      owner.store(0, ordering: .releasing)
+      mutex.unlock()
+    }
+    return body()
+  }
+
+  /// The composition, for code that runs inside `serialized`.
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised; the memory lock makes the access exclusive.
+  public var memory: MemoryComposition {
+    @_semantics("tarwin.context.any")
+    unsafeAddress { unsafe UnsafePointer(composition) }
+    @_semantics("tarwin.context.any")
+    nonmutating unsafeMutableAddress { unsafe composition }
+  }
+
+  // MARK: Memory object headers
+
+  /// A header for a new Memory object owned by `ownerJob`, holding its
+  /// creation reference; nil when every slot is in use.
+  // Invariant: `koids` is the pinned source the initializer was promised;
+  // the slot is the caller's alone until its header is published.
+  @_semantics("tarwin.context.any")
+  func createHeader(ownerJob: UInt64) -> UnsafePointer<ObjectHeader>? {
+    guard
+      let header = unsafe ObjectHeader(
+        source: koids.pointee, ownerJob: ownerJob, kind: TarwinKind.memory,
+        maximumRights: Self.memoryRights)
+    else { return nil }
+    gate.lock()
+    let slot = freeHead.load(ordering: .relaxed)
+    guard slot != -1 else {
+      gate.unlock()
+      return nil
+    }
+    freeHead.store(records[slot].next, ordering: .relaxed)
+    records[slot].next = -1
+    records[slot].dead = false
+    gate.unlock()
+    headers.initialize(slot, to: header)
+    live.wrappingAdd(1, ordering: .relaxed)
+    return unsafe UnsafePointer(headers.address(slot))
+  }
+
+  /// The last reference to `header` is gone. Queues the object's teardown
+  /// and returns true when the header is a Memory object of this space;
+  /// false leaves it to its owner. Never sleeps.
+  // Invariant: The address is only located in the slab.
+  @_semantics("tarwin.context.any")
+  public func destroy(_ header: UnsafePointer<ObjectHeader>) -> Bool {
+    guard let slot = unsafe headers.slot(of: UnsafeRawPointer(header)) else { return false }
+    gate.lock()
+    if !records[slot].dead {
+      records[slot].dead = true
+      records[slot].next = workHead.load(ordering: .relaxed)
+      workHead.store(slot, ordering: .relaxed)
+      pending.wrappingAdd(1, ordering: .releasing)
+    }
+    gate.unlock()
+    return true
+  }
+
+  // MARK: Address spaces
+
+  /// Make an empty address space over `storage` and return its name, the
+  /// value a process is created over (`ProcessCallState.initialMap`). nil
+  /// when every address-space slot is in use or the storage is not one an
+  /// address space accepts; the storage is the caller's again then.
+  // Invariant: The storage is the caller's promise, handed on to the
+  // address space; the slot is this call's alone until it is marked live.
+  @_semantics("tarwin.context.any")
+  public func adoptAddressSpace(_ storage: AddressSpaceStorage) -> UInt64? {
+    guard
+      let made = unsafe UserAddressSpace(
+        mappings: storage.mappings, reservations: storage.reservations, index: storage.index,
+        architecture: architecture, userBits: userBits)
+    else { return nil }
+    gate.lock()
+    let slot = spaceFreeHead.load(ordering: .relaxed)
+    guard slot != -1 else {
+      gate.unlock()
+      return nil
+    }
+    spaceFreeHead.store(spaceRecords[slot].next, ordering: .relaxed)
+    spaceRecords[slot].next = -1
+    gate.unlock()
+    spaces.initialize(slot, to: made)
+    spaceRecords[slot].storage = storage
+    gate.lock()
+    spaceRecords[slot].state = AddressSpaceRecord.live
+    let generation = spaceRecords[slot].generation
+    gate.unlock()
+    liveSpaces.wrappingAdd(1, ordering: .relaxed)
+    return UInt64(generation) << 32 | UInt64(slot + 1)
+  }
+
+  /// The slot of the live address space `map` names: what a
+  /// `KernelAddressTranslations` knows the address space by.
+  @_semantics("tarwin.context.any")
+  public func slot(ofAddressSpace map: UInt64) -> Int? {
+    let low = map & 0xffff_ffff
+    guard low != 0, low <= UInt64(spaceRecords.count) else { return nil }
+    let slot = Int(low) - 1
+    gate.lock()
+    defer { gate.unlock() }
+    guard spaceRecords[slot].state == AddressSpaceRecord.live,
+      UInt64(spaceRecords[slot].generation) == map >> 32
+    else { return nil }
+    return slot
+  }
+
+  /// The process over `map` has ended and none of its threads will run
+  /// again (`CallMachine.terminated`). Queues the address space's teardown;
+  /// false when `map` names no live address space. Never sleeps.
+  @_semantics("tarwin.context.any")
+  public func releaseAddressSpace(_ map: UInt64) -> Bool {
+    let low = map & 0xffff_ffff
+    guard low != 0, low <= UInt64(spaceRecords.count) else { return false }
+    let slot = Int(low) - 1
+    gate.lock()
+    defer { gate.unlock() }
+    guard spaceRecords[slot].state == AddressSpaceRecord.live,
+      UInt64(spaceRecords[slot].generation) == map >> 32
+    else { return false }
+    spaceRecords[slot].state = AddressSpaceRecord.dying
+    spaceRecords[slot].next = spaceWorkHead.load(ordering: .relaxed)
+    spaceWorkHead.store(slot, ordering: .relaxed)
+    pendingSpaces.wrappingAdd(1, ordering: .releasing)
+    return true
+  }
+
+  /// Borrow the address space in `slot`, inside `serialized`.
+  @_semantics("tarwin.context.any")
+  func withAddressSpace<R>(_ slot: Int, _ body: (borrowing UserAddressSpace) -> R) -> R {
+    body(spaces[slot])
+  }
+
+  // MARK: Which address spaces map an object
+
+  private func pairBucket(_ object: MemoryObjectHandle, _ space: Int) -> Int {
+    let mixed = (UInt64(UInt(bitPattern: object.slot)) &* 0x9e37_79b9_7f4a_7c15)
+      ^ (UInt64(UInt(bitPattern: space)) &* 0xc2b2_ae3d_27d4_eb4f)
+    return Int((mixed ^ mixed >> 29) % UInt64(pairHeads.count))
+  }
+
+  private func objectBucket(_ object: MemoryObjectHandle) -> Int {
+    let mixed = UInt64(UInt(bitPattern: object.slot)) &* 0x9e37_79b9_7f4a_7c15
+    return Int((mixed ^ mixed >> 31) % UInt64(objectHeads.count))
+  }
+
+  /// Record `bytes` more of `object` mapped in address space
+  /// `space`; false when no record is free. Inside `serialized`.
+  @_semantics("tarwin.context.any")
+  func noteMapping(_ object: MemoryObjectHandle, space: Int, bytes: UInt64) -> Bool {
+    let pair = pairBucket(object, space)
+    var at = pairHeads[pair]
+    while at != -1 {
+      if shares[at].space == space, shares[at].object == object {
+        shares[at].bytes =
+          shares[at].bytes > UInt64.max - bytes ? UInt64.max : shares[at].bytes + bytes
+        return true
+      }
+      at = shares[at].pairNext
+    }
+    let slot = shareFreeHead.load(ordering: .relaxed)
+    guard slot != -1 else { return false }
+    shareFreeHead.store(shares[slot].pairNext, ordering: .relaxed)
+    shares[slot].object = object
+    shares[slot].space = space
+    shares[slot].bytes = bytes
+    shares[slot].pairNext = pairHeads[pair]
+    pairHeads[pair] = slot
+    let bucket = objectBucket(object)
+    let head = objectHeads[bucket]
+    shares[slot].objectPrevious = -1
+    shares[slot].objectNext = head
+    if head != -1 { shares[head].objectPrevious = slot }
+    objectHeads[bucket] = slot
+    return true
+  }
+
+  /// `bytes` of a mapping of `object` left address space `space`.
+  /// Inside `serialized`.
+  @_semantics("tarwin.context.any")
+  func noteUnmapping(_ object: MemoryObjectHandle, space: Int, bytes: UInt64) {
+    let pair = pairBucket(object, space)
+    var previous = -1
+    var at = pairHeads[pair]
+    while at != -1 {
+      if shares[at].space == space, shares[at].object == object { break }
+      previous = at
+      at = shares[at].pairNext
+    }
+    guard at != -1 else { return }
+    if shares[at].bytes > bytes {
+      shares[at].bytes -= bytes
+      return
+    }
+    if previous == -1 { pairHeads[pair] = shares[at].pairNext } else {
+      shares[previous].pairNext = shares[at].pairNext
+    }
+    let before = shares[at].objectPrevious
+    let after = shares[at].objectNext
+    if before == -1 { objectHeads[objectBucket(object)] = after } else {
+      shares[before].objectNext = after
+    }
+    if after != -1 { shares[after].objectPrevious = before }
+    shares[at] = ObjectMappingRecord()
+    shares[at].pairNext = shareFreeHead.load(ordering: .relaxed)
+    shareFreeHead.store(at, ordering: .relaxed)
+  }
+
+  /// Whether any address space maps part of `[offset, offset + length)` of
+  /// `object`. The work is the address spaces that map the object,
+  /// and in each the object's own mappings. Inside `serialized`.
+  @_semantics("tarwin.context.any")
+  func objectRangeIsMapped(_ object: MemoryObjectHandle, offset: UInt64, length: UInt64) -> Bool {
+    var at = objectHeads[objectBucket(object)]
+    while at != -1 {
+      if shares[at].object == object,
+        spaces[shares[at].space].objectRangeIsMapped(object, offset: offset, length: length)
+      {
+        return true
+      }
+      at = shares[at].objectNext
+    }
+    return false
+  }
+
+  // MARK: Translations
+
+  /// Take translations of the frames behind `pageRange` of `object` out of
+  /// every address space, through every object that shares those frames
+  /// (section 13.6). The work is the address spaces that map those objects
+  /// and, in each, the mappings of the object: never every address space.
+  /// False when some table refused; translations already revoked stay
+  /// revoked, which only costs their owners a fault. Inside `serialized`.
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised, under the memory lock.
+  @_semantics("tarwin.context.any")
+  public func revokeTranslations<T: KernelAddressTranslations>(
+    _ revocation: TranslationRevocation, of object: MemoryObjectHandle, pageRange: Range<Int>,
+    translations: T
+  ) -> Bool {
+    var complete = true
+    let page = UInt64(unsafe composition.pointee.objects.pageSize)
+    let known = unsafe composition.pointee.objects.forEachFrameSharer(of: object, pageRange: pageRange) {
+      sharer, pages in
+      var at = objectHeads[objectBucket(sharer)]
+      while at != -1 {
+        if shares[at].object == sharer {
+          let slot = shares[at].space
+          spaces[slot].forEachMapping(
+            of: sharer, offset: UInt64(pages.lowerBound) * page, length: UInt64(pages.count) * page
+          ) { base, size in
+            let done =
+              revocation == .all
+              ? translations.remove(slot: slot, base: base, size: size)
+              : translations.revokeWrite(slot: slot, base: base, size: size)
+            if !done { complete = false }
+          }
+        }
+        at = shares[at].objectNext
+      }
+    }
+    return known && complete
+  }
+
+  /// Section 13.5: resolve a page fault taken by a thread of the process
+  /// over address space `map`, and publish the translation it needs. The
+  /// trap handler acts on the disposition alone. It takes the memory lock,
+  /// which the faulting thread may already hold (a user copy made inside a
+  /// Memory call), and may wait for a pager or for swap.
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised and its providers' storage is pinned with it; the memory lock
+  // makes the accesses exclusive.
+  @_semantics("tarwin.context.sleepable")
+  public func pageFault<T: KernelAddressTranslations>(
+    _ fault: PageFault, in map: UInt64, translations: T
+  ) -> PageFaultDisposition {
+    // Kernel memory is wired and kernel code reaches user memory through
+    // the copy routines only: nothing to resolve, and no lock to take
+    // where the fault may have been raised.
+    if fault.origin == .kernel {
+      return .kernelPanic(
+        fault.address < UInt64(1) << UInt64(userBits) ? .userAddressOutsideCopy : .kernelAddress)
+    }
+    let failure = PageFaultException(kind: .backingFailure, address: fault.address)
+    let unmapped = PageFaultException(kind: .pageNotMapped, address: fault.address)
+    let disposition: PageFaultDisposition? = serialized {
+      guard let slot = slot(ofAddressSpace: map) else {
+        return fault.origin == .user ? .exception(unmapped) : .copyFault(unmapped)
+      }
+      // A composition that owns no backing cannot supply a page.
+      guard let providers = unsafe composition.pointee.backingProviders else {
+        return fault.origin == .user ? .exception(failure) : .copyFault(failure)
+      }
+      // A write that copies a shared frame gives the page a new frame:
+      // every other translation of the page, in this address space and
+      // the others, still names the old one and goes first.
+      if fault.access == .write, fault.cause != .tagCheck,
+        let info = spaces[slot].queryMapping(fault.address)
+      {
+        let size = UInt64(unsafe composition.pointee.objects.pageSize)
+        let page = Int((fault.address - info.base + info.objectOffset) / size)
+        if unsafe composition.pointee.objects.faultBacking(info.object, page: page) == .copyOnWrite,
+          !revokeTranslations(
+            .all, of: info.object, pageRange: page..<page + 1, translations: translations)
+        {
+          return .tablesRefused
+        }
+      }
+      let outcome = unsafe spaces[slot].handlePageFault(
+        fault, space: composition.pointee.objects, frameScratch: providers.frameScratch,
+        compressedPool: &providers.compressedPool.pointee,
+        ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
+        swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
+        nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
+        unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage)
+      return unsafe translations.settle(slot: slot, outcome, objects: composition.pointee.objects)
+    }
+    // A fault taken where the scheduler cannot put the thread to sleep
+    // (interrupts off, a spin lock held) cannot be resolved there.
+    return disposition
+      ?? (fault.origin == .user ? .exception(failure) : .copyFault(failure))
+  }
+
+  /// Section 13.10.3: one step of reclamation under memory pressure, with
+  /// the translations of each page taken out of every address space before
+  /// its frame is. nil when the composition owns no backing, or the caller
+  /// is not a thread that may sleep; neither is reclamation exhaustion.
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised, under the memory lock.
+  @_semantics("tarwin.context.sleepable")
+  public func reclaimStep<T: KernelAddressTranslations>(
+    device: SwapDeviceClass, coldThreshold: UInt8, translations: T
+  ) -> ReclaimMechanism? {
+    let step: ReclaimMechanism?? = serialized {
+      unsafe composition.pointee.reclaimStep(device: device, coldThreshold: coldThreshold) {
+        object, pages in
+        revokeTranslations(.all, of: object, pageRange: pages, translations: translations)
+      }
+    }
+    return step ?? nil
+  }
+
+  /// The object and page behind `address` in the address space `map`
+  /// names: what a driver pins before a device reads or writes a user
+  /// buffer. nil when no mapping covers the address, `map` names no live
+  /// address space, or the caller is not a thread that may sleep.
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised, under the memory lock.
+  @_semantics("tarwin.context.sleepable")
+  public func mappedPage(at address: UInt64, in map: UInt64) -> (object: MemoryObjectHandle, page: Int)? {
+    let found: (object: MemoryObjectHandle, page: Int)?? = serialized {
+      guard let slot = slot(ofAddressSpace: map), let info = spaces[slot].queryMapping(address)
+      else { return nil }
+      let size = UInt64(unsafe composition.pointee.objects.pageSize)
+      return (info.object, Int((address - info.base + info.objectOffset) / size))
+    }
+    return found ?? nil
+  }
+
+  /// Pin `pageRange` of `object` for a device, as `MemoryComposition.pinObject`
+  /// does, in a kernel that publishes translations. A device may write the
+  /// pinned frames, so a page that shares its frame with a snapshot gets a
+  /// frame of its own; the translations of the frame it leaves go out of
+  /// every address space first, and the next fault publishes the pinned one.
+  /// False when the pin is refused, the tables refuse, or the caller is not
+  /// a thread that may sleep; nothing is pinned then. The work is the pages
+  /// pinned and the address spaces that map the ones copied.
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised, under the memory lock.
+  @_semantics("tarwin.context.sleepable")
+  public func pinObject<T: KernelAddressTranslations>(
+    _ object: MemoryObjectHandle, pageRange: Range<Int>, translations: T
+  ) -> Bool {
+    let pinned: Bool? = serialized {
+      var page = pageRange.lowerBound
+      while page < pageRange.upperBound {
+        if unsafe composition.pointee.objects.faultBacking(object, page: page) == .copyOnWrite,
+          !revokeTranslations(.all, of: object, pageRange: page..<page + 1, translations: translations)
+        {
+          return false
+        }
+        page += 1
+      }
+      return unsafe composition.pointee.pinObject(object, pageRange: pageRange)
+    }
+    return pinned ?? false
+  }
+
+  // MARK: Teardown
+
+  /// Take down what `destroy` and `releaseAddressSpace` queued in the pinned
+  /// space at `space`. Called at the start of every Memory call and by the
+  /// kernel's reclaim thread; it takes the memory lock, so the caller is a
+  /// thread that may sleep. `machine` receives the storage of each address
+  /// space taken down.
+  // Invariant: `space` is the pinned memory space, the caller's promise.
+  @_semantics("tarwin.context.sleepable")
+  public static func settle<M: MemoryCallMachine>(
+    _ space: UnsafePointer<KernelMemorySpace>, machine: M
+  ) where M.MemoryLock == Lock {
+    guard
+      unsafe space.pointee.pending.load(ordering: .acquiring) != 0
+        || space.pointee.pendingSpaces.load(ordering: .acquiring) != 0
+    else { return }
+    _ = unsafe space.pointee.serialized {
+      unsafe space.pointee.settleAddressSpaces(at: space, machine: machine)
+      unsafe space.pointee.settleObjects()
+    }
+  }
+
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised, under the memory lock; a queued header is read after its last
+  // reference went and before its slot is recycled.
+  private func settleObjects() {
+    var any = false
+    while true {
+      gate.lock()
+      let slot = workHead.load(ordering: .relaxed)
+      if slot != -1 { workHead.store(records[slot].next, ordering: .relaxed) }
+      gate.unlock()
+      guard slot != -1 else { break }
+      // The binding stays while mappings or shared slices still need the
+      // pages; it is reclaimed when the last of them goes.
+      unsafe composition.pointee.retireBinding(headers[slot].koid)
+      any = true
+      gate.lock()
+      records[slot].next = retiredHead.load(ordering: .relaxed)
+      retiredHead.store(slot, ordering: .relaxed)
+      gate.unlock()
+      retired.wrappingAdd(1, ordering: .releasing)
+      live.wrappingSubtract(1, ordering: .relaxed)
+      pending.wrappingSubtract(1, ordering: .releasing)
+    }
+    guard any else { return }
+    unsafe composition.pointee.reclaimRetiredBindings {
+      unsafe composition.pointee.destroyObject($0)
+    }
+  }
+
+  // Invariant: The slot was taken off the work chain by this thread, so the
+  // address space and its storage are this thread's alone.
+  private func settleAddressSpaces<M: MemoryCallMachine>(
+    at pointer: UnsafePointer<KernelMemorySpace>, machine: M
+  ) where M.MemoryLock == Lock {
+    while true {
+      gate.lock()
+      let slot = spaceWorkHead.load(ordering: .relaxed)
+      if slot != -1 { spaceWorkHead.store(spaceRecords[slot].next, ordering: .relaxed) }
+      gate.unlock()
+      guard slot != -1 else { return }
+      // No thread of the process runs again: its translations go at once,
+      // so the unmapping below revokes nothing table by table.
+      machine.translations.addressSpaceEnded(slot: slot)
+      let page = spaces[slot].pageSize
+      let teardown = unsafe MemorySyncCalls(AddressSpaceTeardown(space: pointer, slot: slot, machine: machine))
+      guard teardown.unmapEverything(base: page, length: (UInt64(1) << UInt64(userBits)) - page)
+      else {
+        // Nothing was unmapped. Keep the address space queued, so its
+        // mappings go on holding their objects until a later pass.
+        gate.lock()
+        spaceRecords[slot].next = spaceWorkHead.load(ordering: .relaxed)
+        spaceWorkHead.store(slot, ordering: .relaxed)
+        gate.unlock()
+        return
+      }
+      let storage = spaceRecords[slot].storage.take()
+      gate.lock()
+      spaceRecords[slot].state = AddressSpaceRecord.free
+      spaceRecords[slot].generation =
+        spaceRecords[slot].generation == UInt32.max ? 1 : spaceRecords[slot].generation + 1
+      spaceRecords[slot].next = spaceFreeHead.load(ordering: .relaxed)
+      spaceFreeHead.store(slot, ordering: .relaxed)
+      gate.unlock()
+      liveSpaces.wrappingSubtract(1, ordering: .relaxed)
+      pendingSpaces.wrappingSubtract(1, ordering: .releasing)
+      if let storage { machine.addressSpaceReleased(storage, slot: slot) }
+    }
+  }
+
+  /// Return the header slots of settled objects once no reader that could
+  /// have found them is still reading; the number returned. Never sleeps.
+  // Invariant: `objects` is the pinned object space the initializer was
+  // promised; chain links are header slots.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public func reclaim() -> Int {
+    guard retired.load(ordering: .acquiring) != 0 else { return 0 }
+    var freed = 0
+    gate.lock()
+    let ticket = graceTicket.load(ordering: .relaxed)
+    if ticket != 0, unsafe objects.pointee.reclaimer.domain.finishGracePeriod(ticket) {
+      var slot = graceHead.load(ordering: .relaxed)
+      while slot != -1 {
+        let next = records[slot].next
+        records[slot].next = freeHead.load(ordering: .relaxed)
+        freeHead.store(slot, ordering: .relaxed)
+        freed += 1
+        slot = next
+      }
+      graceHead.store(-1, ordering: .relaxed)
+      graceTicket.store(0, ordering: .relaxed)
+    }
+    if graceTicket.load(ordering: .relaxed) == 0, retiredHead.load(ordering: .relaxed) != -1,
+      let next = unsafe objects.pointee.reclaimer.domain.beginGracePeriod()
+    {
+      graceHead.store(retiredHead.load(ordering: .relaxed), ordering: .relaxed)
+      retiredHead.store(-1, ordering: .relaxed)
+      graceTicket.store(next, ordering: .relaxed)
+    }
+    gate.unlock()
+    if freed != 0 { retired.wrappingSubtract(freed, ordering: .relaxed) }
+    return freed
+  }
+}

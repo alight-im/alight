@@ -11,7 +11,11 @@ import TarwinMM
 /// directly constructed pointer), object minting and the caller's address
 /// space. Everything runs inside the memory composition's serialization;
 /// nothing here locks.
-public protocol MemoryCallContext: AnyObject {
+/// A conformer is a class or a value that reaches its state through pinned
+/// storage: no requirement is mutating, and `memory` is written through a
+/// nonmutating accessor, so a kernel that allocates nothing can conform with
+/// a structure of pointers (decision MM-221).
+public protocol MemoryCallContext {
   /// Hold the caller's handle read epoch and pin within it.
   func pinCaller(_ visit: (HandleReadView) -> PinResult) -> PinResult
   /// The caller's effective entitlement bits (TarwinEntitlement.effective).
@@ -97,11 +101,23 @@ public protocol MemoryCallContext: AnyObject {
   /// The serialized memory composition state. Class-bound contexts mutate
   /// the composition in place through this property; the value itself is
   /// noncopyable fixed-composition state, never a copied snapshot.
-  var memory: MemoryComposition { get set }
+  var memory: MemoryComposition { get nonmutating set }
+  /// `bytes` of `object` are about to be mapped into the caller's address
+  /// space: a Memory object mapped shared, or the object a private or file
+  /// mapping owns. A composition with more than one address space records
+  /// here which spaces map an object, so `objectRangeIsMapped` and the
+  /// revocation of an object's translations ask those spaces only. False
+  /// refuses the mapping (the record is full).
+  func mappingAdded(_ object: MemoryObjectHandle, bytes: UInt64) -> Bool
+  /// `bytes` of a mapping of `object` left the caller's address space, or
+  /// a mapping announced with `mappingAdded` was not placed.
+  func mappingRemoved(_ object: MemoryObjectHandle, bytes: UInt64)
 }
 
 extension MemoryCallContext {
   public func drawPlacementEntropy() -> UInt64? { nil }
+  public func mappingAdded(_ object: MemoryObjectHandle, bytes: UInt64) -> Bool { true }
+  public func mappingRemoved(_ object: MemoryObjectHandle, bytes: UInt64) {}
 
   public func revokeWritableTranslations(
     of object: MemoryObjectHandle, offset: UInt64, length: UInt64
@@ -174,6 +190,26 @@ private func putWire64(_ output: UnsafeMutableRawBufferPointer, _ value: UInt64,
   for i in 0..<8 { output[at + i] = UInt8((value >> UInt64(8 * i)) & 0xff) }
 }
 
+/// The number of argument words of a Memory call, or nil for a number that
+/// is not one: what a provider that wraps `MemorySyncCalls` answers before
+/// it has a context to make one with.
+public func memoryCallArgumentCount(_ number: UInt64) -> UInt32? {
+  switch number {
+  case TarwinCall.memoryCreate: return 2
+  case TarwinCall.memoryResize, TarwinCall.memoryUnmap, TarwinCall.memoryCommit,
+    TarwinCall.memoryDecommit:
+    return 2
+  case TarwinCall.memorySlice, TarwinCall.memoryRead, TarwinCall.memoryWrite: return 4
+  case TarwinCall.memoryMap: return 6
+  case TarwinCall.memoryProtect: return 3
+  case TarwinCall.memoryReserve: return 3
+  case TarwinCall.memoryQuery: return 3
+  case TarwinCall.memoryLock, TarwinCall.memoryUnlock: return 1
+  case TarwinCall.memorySetCachePolicy: return 2
+  default: return nil
+  }
+}
+
 /// protect/commit/decommit/reserve/query/lock/unlock/setCachePolicy.
 /// Register layouts follow the spec parameter order with buffers as
 /// (address, length) pairs:
@@ -199,22 +235,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
   public var context: C
   public init(_ context: C) { self.context = context }
 
-  public func argumentCount(for number: UInt64) -> UInt32? {
-    switch number {
-    case TarwinCall.memoryCreate: return 2
-    case TarwinCall.memoryResize, TarwinCall.memoryUnmap, TarwinCall.memoryCommit,
-      TarwinCall.memoryDecommit:
-      return 2
-    case TarwinCall.memorySlice, TarwinCall.memoryRead, TarwinCall.memoryWrite: return 4
-    case TarwinCall.memoryMap: return 6
-    case TarwinCall.memoryProtect: return 3
-    case TarwinCall.memoryReserve: return 3
-    case TarwinCall.memoryQuery: return 3
-    case TarwinCall.memoryLock, TarwinCall.memoryUnlock: return 1
-    case TarwinCall.memorySetCachePolicy: return 2
-    default: return nil
-    }
-  }
+  public func argumentCount(for number: UInt64) -> UInt32? { memoryCallArgumentCount(number) }
 
   public mutating func copyUserWords(
     from address: UInt64, into words: UnsafeMutableBufferPointer<UInt64>
@@ -620,11 +641,16 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       discardNewMapObject(object, backing: backing, queryKoid: queryKoid)
       return memoryCallError(4)
     }
+    guard context.mappingAdded(object, bytes: length) else {
+      discardNewMapObject(object, backing: backing, queryKoid: queryKoid)
+      return memoryCallError(32)
+    }
     guard let base = placeMapping(
       object: object, objectOffset: objectOffset, length: length, protection: protection, readRight: readRight,
       writeRight: writeRight, executeRight: executeRight, fixed: fixed,
       dynamicBase: dynamicBase, guardBelow: guardBelow, guardAbove: guardAbove, options: options)
     else {
+      context.mappingRemoved(object, bytes: length)
       discardNewMapObject(object, backing: backing, queryKoid: queryKoid)
       return memoryCallError(fixed != nil ? 21 : 30)
     }
@@ -632,6 +658,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       object, backing: backing, queryKoid: queryKoid, mappedBytes: length, noCommit: noCommit)
     else {
       rollbackMapping(base: base, length: length)
+      context.mappingRemoved(object, bytes: length)
       discardNewMapObject(object, backing: backing, queryKoid: queryKoid)
       return memoryCallError(90)
     }
@@ -690,12 +717,16 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         fixed: fixed, hint: hint, length: length, guardBelow: guardBelow, guardAbove: guardAbove)
       else { return memoryCallError(30) }
       if !isPrivate {
+        guard context.mappingAdded(object, bytes: length) else { return memoryCallError(32) }
         guard let base = placeMapping(
           object: object, objectOffset: offset, length: length, protection: protection, readRight: readRight,
           writeRight: writeRight, executeRight: executeRight, fixed: fixed,
           dynamicBase: dynamicBase,
           guardBelow: guardBelow, guardAbove: guardAbove, options: UInt32(options))
-        else { return memoryCallError(fixed != nil ? 21 : 30) }
+        else {
+          context.mappingRemoved(object, bytes: length)
+          return memoryCallError(fixed != nil ? 21 : 30)
+        }
         context.memory.noteMapped(koid, bytes: length)
         return CallResult(status: 0, first: base)
       }
@@ -784,6 +815,21 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     })
   }
 
+  /// Unmap every mapping of the caller's address space inside
+  /// `[base, base + length)`, which is whole pages: what the kernel does
+  /// with the address space of a process that has terminated (section 11.5).
+  /// The accounting is `Memory.unmap`'s, so objects only the mappings kept
+  /// are destroyed. False when translations could not be revoked or the
+  /// range is not one `Memory.unmap` accepts; nothing has changed then.
+  public func unmapEverything(base: UInt64, length: UInt64) -> Bool {
+    var words = InlineArray<2, UInt64>(repeating: 0)
+    words[0] = base
+    words[1] = length
+    return withUnsafeBytes(of: &words) {
+      unmap($0.assumingMemoryBound(to: UInt64.self)).status == 0
+    }
+  }
+
   private func unmap(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let base = words[0], length = words[1]
     let pageSize = UInt64(context.memory.objects.pageSize)
@@ -798,10 +844,13 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     }
     let unmapped = context.withCallerSpace {
       $0.unmapAndReleaseRange(base: base, size: length) { object, removed in
+        self.context.mappingRemoved(object, bytes: removed)
         if self.context.memory.isInternalObject(object) {
           self.context.memory.noteInternalUnmapped(object, bytes: removed)
-        } else if let koid = self.context.memory.koid(forObject: object) {
-          self.context.memory.noteUnmapped(koid, bytes: removed)
+        } else {
+          if let koid = self.context.memory.koid(forObject: object) {
+            self.context.memory.noteUnmapped(koid, bytes: removed)
+          }
         }
       }
     }
