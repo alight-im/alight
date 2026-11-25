@@ -502,6 +502,10 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "fuzz.syscall-entry", suite: "system-calls", package: "conformance/fuzz",
     filter: "SyscallEntryFuzzTests", relatedCases: syscallCases + ["syscall.continuous-fuzz"]),
   HostSuiteEntry(
+    "fuzz.memory", suite: "system-calls", package: "conformance/fuzz",
+    filter: "MemoryFuzzTests", relatedCases: memoryCases + ["syscall.continuous-fuzz"],
+    additionalSuites: ["memory"]),
+  HostSuiteEntry(
     "fuzz.image", suite: "loader-signing", package: "conformance/fuzz",
     filter: "ImageFuzzTests", relatedCases: ["loader.image-integrity", "loader.relocations"]),
   HostSuiteEntry(
@@ -804,6 +808,10 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     "memory.calls", suite: "memory", package: "tarwin-mm/calls",
     filter: "TarwinMMCallsTests", relatedCases: memoryCases),
+  HostSuiteEntry(
+    "memory.kernel", suite: "memory", package: "tarwin-mm/memory-kernel",
+    filter: "TarwinMemoryKernelTests", relatedCases: memoryCases + allocatorCases,
+    additionalSuites: ["allocator"]),
   HostSuiteEntry(
     "trace.panic-faults", suite: "probes", package: "tarwin-panic/faults",
     filter: "TarwinPanicFaultsTests", relatedCases: ["trace.panic-warm-reset", "trace.crash-report"]),
@@ -1361,7 +1369,37 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     script: "probe.aarch64.user-translations", suite: "memory",
     path: "tarwin-mm/ports/tests/UserTranslationsProbe/run.sh",
-    relatedCases: ["memory.cow", "memory.file"],
+    relatedCases: ["memory.cow", "memory.file", "memory.large-pages"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.rv64.user-translations", suite: "memory",
+    path: "tarwin-mm/ports/tests/UserTranslationsProbeRv64/run.sh",
+    relatedCases: ["memory.cow", "memory.file", "memory.large-pages"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.x64.user-translations", suite: "memory",
+    path: "tarwin-mm/ports/tests/UserTranslationsProbeX64/run.sh",
+    relatedCases: ["memory.cow", "memory.file", "memory.large-pages"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.large-range-guards", suite: "memory",
+    path: "tarwin-mm/ports/tests/LargeRangeProbe/run.sh",
+    relatedCases: ["allocator.failure"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.rv64.large-range-guards", suite: "memory",
+    path: "tarwin-mm/ports/tests/LargeRangeProbeRv64/run.sh",
+    relatedCases: ["allocator.failure"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.x64.large-range-guards", suite: "memory",
+    path: "tarwin-mm/ports/tests/LargeRangeProbeX64/run.sh",
+    relatedCases: ["allocator.failure"],
     additionalSuites: ["platform"],
     requirements: [.qemu]),
   HostSuiteEntry(
