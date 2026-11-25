@@ -43,28 +43,33 @@ enum LZMeshHuffmanLengths {
             for symbol in 0..<alphabet { weights[symbol] = counts[symbol] }
             weights[511] = .max
             let leaves = order + [511]
-            var children = [Int: (Int, Int)]()
+            // The two children of each node in 256..<created.
+            var lefts = [Int](repeating: 0, count: 1024)
+            var rights = [Int](repeating: 0, count: 1024)
             var leaf = 0
             var next = 256
             var created = 256
+            /// The lighter of the next leaf and the next merged node, the leaf on ties.
+            func take() -> Int {
+                if weights[leaves[leaf]] > weights[next] {
+                    next += 1
+                    return next - 1
+                }
+                leaf += 1
+                return leaves[leaf - 1]
+            }
             while leaf < used {
                 weights[created] = .max
-                var pair = [Int]()
-                for _ in 0..<2 {
-                    if weights[leaves[leaf]] > weights[next] {
-                        pair.append(next)
-                        next += 1
-                    } else {
-                        pair.append(leaves[leaf])
-                        leaf += 1
-                    }
-                }
-                weights[created] = weights[pair[0]] &+ weights[pair[1]]
-                children[created] = (pair[0], pair[1])
+                let first = take()
+                let second = take()
+                weights[created] = weights[first] &+ weights[second]
+                lefts[created] = first
+                rights[created] = second
                 created += 1
             }
             while next + 2 <= created {
-                children[created] = (next, next + 1)
+                lefts[created] = next
+                rights[created] = next + 1
                 created += 1
                 next += 2
             }
@@ -72,12 +77,12 @@ enum LZMeshHuffmanLengths {
             var fits = true
             var node = next
             while node > 255 {
-                guard Int(depth[node]) < limit, let (left, right) = children[node] else {
+                guard Int(depth[node]) < limit, node < created else {
                     fits = false
                     break
                 }
-                depth[left] = depth[node] + 1
-                depth[right] = depth[node] + 1
+                depth[lefts[node]] = depth[node] + 1
+                depth[rights[node]] = depth[node] + 1
                 node -= 1
             }
             if fits { return Array(depth.prefix(alphabet)) }
@@ -131,28 +136,61 @@ struct LZMeshLaneWriter {
         positions[lane] = position + advance
     }
 
-    /// Makes room in `lane` for `entries` more codes of at most 15 bits and the 8-byte window
-    /// of the last one.
-    private mutating func reserve(lane: Int, entries: Int) {
-        let needed = (positions[lane] + 15 * entries) >> 3 + 8
+    /// Makes room in `lane` for `entries` more values of at most `width` bits and the 8-byte
+    /// window of the last one.
+    private mutating func reserve(lane: Int, entries: Int, width: Int = 15) {
+        let needed = (positions[lane] + width * entries) >> 3 + 8
         if needed > lanes[lane].count {
             lanes[lane].append(contentsOf: [UInt8](repeating: 0, count: needed + 64 - lanes[lane].count))
         }
     }
 
     /// One `write` of `entry`, (length << 12) | code, at `position` of the lane at `bytes`.
-    /// `carry` holds the bits of the byte at `position` that are below it, which is what `write`
-    /// reads back from the lane, so that consecutive writes do not wait on the stored bytes.
     @inline(__always) private static func write(
         _ entry: UInt32, to bytes: UnsafeMutableRawPointer, position: inout Int, carry: inout UInt64
     ) {
+        write(entry, advance: Int(entry >> 12), to: bytes, position: &position, carry: &carry)
+    }
+
+    /// One `write` of `value`, advancing by `advance` (at most 32) bits, at `position` of the
+    /// lane at `bytes`. `carry` holds the bits of the byte at `position` that are below it,
+    /// which is what `write` reads back from the lane, so that consecutive writes do not wait
+    /// on the stored bytes.
+    @inline(__always) private static func write(
+        _ value: UInt32, advance: Int, to bytes: UnsafeMutableRawPointer, position: inout Int, carry: inout UInt64
+    ) {
         let byte = position >> 3
-        let word = (UInt64(entry) << UInt64(position & 7)) &+ carry
+        let word = (UInt64(value) << UInt64(position & 7)) &+ carry
         bytes.storeBytes(of: word.littleEndian, toByteOffset: byte, as: UInt64.self)
-        position &+= Int(entry >> 12)
-        // A code moves the position by at most two bytes, so the new partial byte is in `word`.
+        position &+= advance
+        // The position moves by at most four bytes, so the new partial byte is in `word`.
         let moved = UInt64((position >> 3) &- byte) &* 8
         carry = (word >> moved) & ((1 << UInt64(position & 7)) &- 1)
+    }
+
+    /// Writes each of `extras`, (1 << bit count) | bits, to lane i mod 8 as `write` would,
+    /// advancing by its bit count.
+    mutating func writeExtras(_ extras: [UInt32]) {
+        let perLane = (extras.count + 7) >> 3
+        for lane in 0..<min(8, extras.count) {
+            reserve(lane: lane, entries: perLane, width: 32)
+            var position = positions[lane]
+            lanes[lane].withUnsafeMutableBytes { bytes in
+                guard let base = bytes.baseAddress else { return }
+                var carry = UInt64(bytes[position >> 3]) & ((1 << UInt64(position & 7)) - 1)
+                extras.withUnsafeBufferPointer { extras in
+                    var index = lane
+                    while index < extras.count {
+                        let extra = extras[index]
+                        Self.write(
+                            extra, advance: UInt32.bitWidth &- 1 &- extra.leadingZeroBitCount, to: base,
+                            position: &position, carry: &carry)
+                        index &+= 8
+                    }
+                }
+            }
+            positions[lane] = position
+        }
     }
 
     /// Writes the code of every byte of `data`, byte i to lane i mod 8, as `write` would one at a
@@ -344,10 +382,7 @@ struct LZMeshSegmentStreams {
             modes |= mode << (3 * index)
             stored += bytes
         }
-        for (index, extra) in distanceExtras.enumerated() {
-            let bits = UInt32.bitWidth - 1 - extra.leadingZeroBitCount
-            lanes.write(lane: index & 7, value: UInt64(extra), advance: bits)
-        }
+        lanes.writeExtras(distanceExtras)
         let region = lanes.region()
         let offsetA = 9 + stored.count
         let offsetB = offsetA + region.count
