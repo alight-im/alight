@@ -6,6 +6,7 @@ import TarwinSyscall
 
 /// A port's pinned registry entry. Keep the slab and header mapped until
 /// final destruction and the last reader epoch; never rebind either one.
+@safe
 public struct PortObject: ~Copyable {
   public let header: UnsafePointer<ObjectHeader>
   fileprivate var queue: CompletionPort
@@ -13,12 +14,14 @@ public struct PortObject: ~Copyable {
   private var rings: OwnedPortRings?
   public static var initialRights: UInt64 { 0x7cf }
 
+  // Invariant: `header` is pinned port-object storage that outlives this
+  // value and is never rebindable while the port object exists.
   public init?(header: UnsafePointer<ObjectHeader>, storage: UnsafeMutableBufferPointer<PortSlot>) {
-    guard header.pointee.kind == TarwinKind.port,
-      header.pointee.maximumRights == Self.initialRights,
-      let queue = CompletionPort(storage: storage)
+    guard unsafe header.pointee.kind == TarwinKind.port,
+      unsafe header.pointee.maximumRights == Self.initialRights,
+      let queue = unsafe CompletionPort(storage: storage)
     else { return nil }
-    self.header = header
+    unsafe self.header = header
     self.queue = queue
   }
 
@@ -26,7 +29,9 @@ public struct PortObject: ~Copyable {
 
   fileprivate mutating func publish(in table: inout HandleTable) -> CallResult {
     guard !published, !queue.closed else { return portError(23) }
-    switch table.install(header, rights: Self.initialRights) {
+    // Invariant: the object header is the pinned storage this port object
+    // was constructed over; installation only passes that identity through.
+    switch unsafe table.install(header, rights: Self.initialRights) {
     case .installed(let name):
       published = true
       return CallResult(first: name)
@@ -41,7 +46,7 @@ public struct PortObject: ~Copyable {
     -> Bool
   {
     guard !published, !queue.closed, rings == nil,
-      let binding = OwnedPortRings(process: process, words: words)
+      let binding = unsafe OwnedPortRings(process: process, words: words)
     else { return false }
     rings = consume binding
     return true
@@ -56,9 +61,9 @@ public struct PortObject: ~Copyable {
     // Prove that the port can accept a binding before touching memory; a
     // failure must not erase bytes that composition may already have shared.
     guard process != 0, stride == 64, !published, !queue.closed, rings == nil,
-      let mapping = RingMapping(initializing: memory, count: count, stride: stride)
+      let mapping = unsafe RingMapping(initializing: memory, count: count, stride: stride)
     else { return false }
-    return bindFreshRing(process: process, words: mapping.storage)
+    return unsafe bindFreshRing(process: process, words: mapping.storage)
   }
 
   /// Ring-backed creation commits ring initialization and handle publication
@@ -69,7 +74,7 @@ public struct PortObject: ~Copyable {
     process: UInt64, memory: UnsafeMutableRawBufferPointer, count: UInt32, stride: UInt32,
     in table: inout HandleTable
   ) -> CallResult {
-    guard initializeFreshRing(process: process, memory: memory, count: count, stride: stride)
+    guard unsafe initializeFreshRing(process: process, memory: memory, count: count, stride: stride)
     else { return portError(23) }
     return publish(in: &table)
   }
@@ -87,7 +92,7 @@ public struct PortObject: ~Copyable {
     guard rings?.owner == process else { return .error(4) }
     defer { recordReadiness { work.portEvent($0) } }
     return rings!.turn(
-      process: process, port: header.pointee.koid, queue: &queue, table: &table,
+      process: process, port: unsafe header.pointee.koid, queue: &queue, table: &table,
       deadline: deadline, now: now, work: &work)
   }
 
@@ -118,7 +123,7 @@ public struct PortObject: ~Copyable {
     isPolled = true
     var consumed: UInt32 = 0
     let decision = rings!.turn(
-      process: process, port: header.pointee.koid, queue: &queue, table: &table,
+      process: process, port: unsafe header.pointee.koid, queue: &queue, table: &table,
       deadline: .max, now: now, work: &work, consumed: &consumed)
     return RingPollTurn(decision: decision, consumed: consumed)
   }
@@ -139,7 +144,7 @@ public struct PortObject: ~Copyable {
     isPolled = false
     var consumed: UInt32 = 0
     let decision = rings!.turn(
-      process: process, port: header.pointee.koid, queue: &queue, table: &table,
+      process: process, port: unsafe header.pointee.koid, queue: &queue, table: &table,
       deadline: .max, now: now, work: &work, consumed: &consumed)
     return RingPollTurn(decision: decision, consumed: consumed)
   }
@@ -153,8 +158,12 @@ public struct PortObject: ~Copyable {
     case .wrongType: return 3
     case .accessDenied: return 4
     case .found(let grant):
-      let matches = published && !queue.closed && header == grant.header
-      grant.drop { _ in preconditionFailure("lost locked port reference") }
+      // Invariant: both headers are pinned for the lookup; comparing their
+      // addresses only distinguishes the two live object registrations.
+      let matches = unsafe published && !queue.closed && header == grant.header
+      // Invariant: the pin comes from the handle lookup and is still held;
+      // dropping it cannot retire the object synchronously here.
+      unsafe grant.drop { _ in preconditionFailure("lost locked port reference") }
       return matches ? 0 : 2
     }
   }
@@ -166,7 +175,7 @@ public struct PortObject: ~Copyable {
     notify: (PortQueueEvent) -> Void, _ body: (inout CompletionPort) -> R
   ) -> R {
     let result = body(&queue)
-    let id = header.pointee.koid
+    let id = unsafe header.pointee.koid
     if !queue.closed, rings != nil {
       let code = rings!.flush(port: id, queue: &queue, notify: notify)
       if code != 0 { notify(.ringFailed(id, code)) }
@@ -216,11 +225,13 @@ public struct PortObject: ~Copyable {
   // thread that enters the port for it carries it out and takes the
   // completion, so the port reads as READABLE for those who watch it.
   private func recordReadiness(_ notify: (PortQueueEvent) -> Void) {
-    let old = header.pointee.signals
+    // Invariant: the port header is pinned for the lifetime of this object
+    // and its signal word is updated only atomically.
+    let old = unsafe header.pointee.signals
     let new = queue.readable || queue.owesDeferredWork ? old | 1 : old & ~1
     if new != old {
-      _ = header.pointee.updateSignals(clear: 1, set: new & 1)
-      notify(.readiness(header.pointee.koid, new))
+      _ = unsafe header.pointee.updateSignals(clear: 1, set: new & 1)
+      notify(.readiness(unsafe header.pointee.koid, new))
     }
   }
 }
@@ -316,7 +327,10 @@ public struct PortCalls<C: PortNamespace>: CallProvider {
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard let n = argumentCount(for: number) else { return portError(10) }
     guard words.count == Int(n) else { return portError(1) }
-    let name = words[0]
+    // Invariant: the syscall layer pins `words` for exactly this invocation
+    // and `argumentCount` has already proved its arity.
+    let name = unsafe words[0]
+    let tail = n == 2 ? unsafe words[1] : 0
     if number == TarwinCall.portCreate {
       guard name != 0 else { return context.withNewPort { $0.publish(in: &$1) } }
       let range = context.userRange
@@ -326,7 +340,11 @@ public struct PortCalls<C: PortNamespace>: CallProvider {
       var raw = InlineArray<6, UInt64>(repeating: 0)
       guard
         withUnsafeMutableBytes(
-          of: &raw, { context.readWords(from: name, into: $0.bindMemory(to: UInt64.self)) }),
+          of: &raw, {
+            // Invariant: `$0` is the initialized storage of the fixed local
+            // word array and is passed only to the fault-recoverable copy.
+            unsafe context.readWords(from: name, into: $0.bindMemory(to: UInt64.self))
+          }),
         let request = PortRingCreate(
           memory: raw[0], offset: raw[1], length: raw[2],
           count: raw[3], stride: raw[4], flags: raw[5])
@@ -343,13 +361,17 @@ public struct PortCalls<C: PortNamespace>: CallProvider {
       }
       guard preflight.status == 0 else { return preflight }
       let range = context.userRange
-      guard syscallTailInRange(words[1], 64, range.lowerBound, range.upperBound) else {
+      guard syscallTailInRange(tail, 64, range.lowerBound, range.upperBound) else {
         return portError(1)
       }
       var raw = InlineArray<8, UInt64>(repeating: 0)
       guard
         withUnsafeMutableBytes(
-          of: &raw, { context.readWords(from: words[1], into: $0.bindMemory(to: UInt64.self)) })
+          of: &raw, {
+            // Invariant: `$0` is the initialized storage of the fixed local
+            // word array and is passed only to the fault-recoverable copy.
+            unsafe context.readWords(from: tail, into: $0.bindMemory(to: UInt64.self))
+          })
       else { return portError(1) }
       packet.key = raw[0]
       packet.error = UInt32(truncatingIfNeeded: raw[1])
@@ -365,7 +387,7 @@ public struct PortCalls<C: PortNamespace>: CallProvider {
       let post = number == TarwinCall.portPost
       let status = entry.authorize(name, need: post ? 8 : 0, table: table)
       guard status == 0 else { return portError(status) }
-      let id = entry.header.pointee.koid
+      let id = unsafe entry.header.pointee.koid
       if post {
         packet.timestamp = now
         guard
@@ -376,7 +398,7 @@ public struct PortCalls<C: PortNamespace>: CallProvider {
         work.wakeOne(port: id)
         return CallResult()
       }
-      let count = entry.queue.cancelWithSource(key: words[1]) { source, op in
+      let count = entry.queue.cancelWithSource(key: tail) { source, op in
         work.scheduleCancel(port: id, source: source, operation: op)
       }
       return CallResult(first: UInt64(count))
