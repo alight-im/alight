@@ -84,12 +84,13 @@ public struct ProcessImageResources<Machine: ImageDataMachine> {
 }
 
 public enum ProcessImageFound<Machine: ImageDataMachine> {
-  /// The framework that provides the module for this process, with what
-  /// admission (section 7.2 steps 1 and 2) made of it. The resources are the
-  /// installer's until it gives them back, also when admission refused.
+  /// The image admission (section 7.2 steps 1 and 2) admitted for this
+  /// process, with what the process needs of it pinned. The resources are
+  /// the installer's until it gives them back. A provider answers `refused`
+  /// instead when admission refuses the image.
   case found(LoaderExecutionAdmission, ProcessImageResources<Machine>)
-  /// The framework of that name is refused (section 7.2 steps 1 and 2);
-  /// nothing was pinned for it.
+  /// The image is refused (section 7.2 steps 1 and 2); nothing was pinned
+  /// for it.
   case refused(LoaderAdmissionRefusal)
   /// No framework of that name is installed for this process to load.
   case missing
