@@ -1,13 +1,14 @@
 #!/bin/bash
 # Run the section 6 end-to-end validations as one matrix on one snapshot of
 # the tree: the boot-boundary boots of run.sh, tarboot's section 6.2/6.6
-# handoff scenarios, the section 6.3/6.5 slot scenarios, and the soft-reboot
-# probe of section 6.4 rule 3.
+# handoff scenarios, the section 6.3/6.5 slot scenarios, the soft-reboot
+# probe of section 6.4 rule 3, and the recovery boot-set probe of section
+# 6.5 rule 4.
 #
 #   validate-section6.sh <work directory> [--print-plan] [--only=<area>[,<area>...]] [aarch64|x64|rv64]...
 #
-# Areas are `boot-chain`, `handoff`, `slots` and `soft-reboot`. With no
-# architecture or area, everything the matrix names runs. The report is
+# Areas are `boot-chain`, `handoff`, `slots`, `soft-reboot` and `recovery`.
+# With no architecture or area, everything the matrix names runs. The report is
 # <work directory>/section6-validation.tsv: one row per matrix entry, with
 # `passed`, `failed`, `no-verdict` or `implementation-boundary` as its
 # result. A boundary row is the exact place the tree cannot yet run that
@@ -29,7 +30,7 @@ arguments=("$@")
 print_plan=0
 architectures=()
 only=()
-areas=(boot-chain handoff slots soft-reboot)
+areas=(boot-chain handoff slots soft-reboot recovery)
 for argument in "${arguments[@]}"; do
     case "$argument" in
         --print-plan) print_plan=1;;
@@ -71,6 +72,9 @@ slots	uefi	rv64	boundary	tarboot-platform-stand-in-exists-for-aarch64-only
 soft-reboot	probe	aarch64	run	probe-composition-not-production-chain
 soft-reboot	probe	x64	run	probe-composition-not-production-chain
 soft-reboot	probe	rv64	run	probe-composition-not-production-chain
+recovery	soc	aarch64	run	recovery-boot-set-probe
+recovery	soc	rv64	run	recovery-boot-set-probe
+recovery	uefi	x64	boundary	recovery-boot-set-kernel-has-no-x64-entry
 MATRIX
 }
 
@@ -90,6 +94,7 @@ selected_rows() {
             selected_area "$area" && printf '%s\t%s\t%s\t%s\t%s\n' "$area" "$chain" "$row_arch" "$action" "$detail"
         done
     done < <(plan)
+    return 0
 }
 
 if ((print_plan == 1)); then
@@ -103,11 +108,13 @@ fi
 # capability probes only; they build nothing and never substitute harness
 # code for tarboot's test kernel or platform stand-in.
 boundary_current() {  # <detail>
-    local detail=$1 tarboot common entry platform
+    local detail=$1 tarboot common entry platform recovery_build recovery_x64
     tarboot=$here/../../tarboot
     common=$tarboot/soc/qemu/common.sh
     entry=$tarboot/soc/qemu/kernel/Entry.S
     platform=$tarboot/uefi/qemu/platform/build.sh
+    recovery_build=$here/../../tarwin-panic/recovery/RecoveryBootSet/build.sh
+    recovery_x64=$here/../../tarwin-panic/recovery/RecoveryBootSet/x64/Entry.S
     case "$detail" in
         tarboot-boot-path-test-kernel-has-no-x64-entry)
             [[ -f $common && -f $entry ]] || return 2
@@ -118,6 +125,12 @@ boundary_current() {  # <detail>
         tarboot-platform-stand-in-exists-for-aarch64-only)
             [[ -f $platform ]] || return 2
             if grep -Eq '^[[:space:]]*rv64\)' "$platform"; then
+                return 1
+            fi
+            ;;
+        recovery-boot-set-kernel-has-no-x64-entry)
+            [[ -f $recovery_build ]] || return 2
+            if grep -Eq '^[[:space:]]*x64\)' "$recovery_build" || [[ -f $recovery_x64 ]]; then
                 return 1
             fi
             ;;
@@ -178,6 +191,13 @@ run_row() {  # <area> <chain> <architecture> <detail>
         soft-reboot/probe)
             script=soft-reboot.sh
             echo "== soft-reboot probe $arch"
+            code=0
+            run env "TARWIN_E2E_TOOLS=$tools" \
+                bash "$here/$script" "$step/work" "$arch" >"$log" 2>&1 || code=$?
+            ;;
+        recovery/soc)
+            script=recovery-scenarios.sh
+            echo "== recovery boot-set $arch"
             code=0
             run env "TARWIN_E2E_TOOLS=$tools" \
                 bash "$here/$script" "$step/work" "$arch" >"$log" 2>&1 || code=$?

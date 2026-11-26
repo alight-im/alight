@@ -32,15 +32,18 @@ rewritten with `--record` in the same request as the change that moved it.
 
 `validate-section6.sh` is the one-command matrix for the whole boot section.
 It snapshots the tree once, then runs the boundary boots above, the handoff
-scenarios, the slot scenarios and the soft-reboot probe for the selected
-architectures. Its `--only` areas are `boot-chain`, `handoff`, `slots` and
-`soft-reboot`; `--print-plan` prints the matrix rows selected without
+scenarios, the slot scenarios, the soft-reboot probe and the recovery
+boot-set probe for the selected architectures. Its `--only` areas are
+`boot-chain`, `handoff`, `slots`, `soft-reboot` and `recovery`;
+`--print-plan` prints the matrix rows selected without
 starting a machine. Every row ends in `<work>/section6-validation.tsv` as
-`passed`, `failed`, `no-verdict` or `implementation-boundary`. The two
-current matrix boundaries are exact implementation boundaries, not skips:
+`passed`, `failed`, `no-verdict` or `implementation-boundary`. The current
+boundary causes are exact implementation boundaries, not skips:
 the x64 UEFI handoff and slot scenarios cannot be built because tarboot's
-boot-path test kernel has no x64 entry, and the rv64 UEFI scenarios cannot
-be built because tarboot's platform stand-in exists for aarch64 only. The
+boot-path test kernel has no x64 entry, the rv64 UEFI scenarios cannot
+be built because tarboot's platform stand-in exists for aarch64 only, and
+the x64 recovery boot-set probe cannot be built because the recovery kernel
+has no x64 entry. The
 validator exits 1 when a runnable owner suite contradicts the implementation,
 2 when tools, firmware or the tree prevented a verdict, and 0 when every
 runnable validation passed with the boundaries recorded. A boundary is not a
@@ -226,6 +229,23 @@ services or applications take part in the save-and-stop phase. The work
 directory holds the one-state tree snapshot and reusable host-tool builds;
 the owner probe itself streams the consoles and removes its temporary boot
 artifacts.
+
+`recovery-scenarios.sh` runs the tree's recovery boot-set probe for section
+6.5 rule 4 on aarch64 and rv64:
+
+    bash ./recovery-scenarios.sh <work>                 # both machines
+    bash ./recovery-scenarios.sh <work> aarch64         # one machine
+
+The probe is end-to-end evidence of recovery rather than a host-only model:
+tarboot authenticates, measures and enters the signed `BOOT-RECOVERY` set
+through the real boot-chain harness, the same recovery kernel booted as
+slot A serves nobody, and the recovery kernel driven over the machine's
+serial line repairs a damaged slot, restores it from its train, erases only
+after the credential is confirmed, reinstalls both slots and restarts. What
+changed is checked in the machine's memory through QEMU's monitor, not by
+trusting the host tool's output. x64 is an exact implementation boundary:
+the recovery kernel has no x64 entry, so there is no recovery chain to boot.
+The matrix rechecks that capability evidence before recording the boundary.
 
 The guest decides nothing: every verdict is tarboot's (`firmwareBootMode`,
 `meetsFirmwareMinimum`, `locateTables`, `memoryMapSnapshot`,
