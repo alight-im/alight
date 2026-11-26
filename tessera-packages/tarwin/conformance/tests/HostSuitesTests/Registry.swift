@@ -168,7 +168,7 @@ private func tarwinRoot() -> URL {
 @Test func qemuGuestScriptPlanKeysAreTraceable() throws {
   let root = tarwinRoot()
   let catalog = Set(cases())
-  let keyExpression = try NSRegularExpression(pattern: #"\b[a-z][a-z0-9-]*\.[a-z0-9-]+\b"#)
+  let keyExpression = try NSRegularExpression(pattern: #"\b[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)+\b"#)
   for entry in hostSuiteEntries {
     guard case .script(let path) = entry.execution,
       path.hasPrefix("conformance/check-"), path.hasSuffix("-guest.sh")
@@ -199,8 +199,11 @@ private func tarwinRoot() -> URL {
     let traced = Set(entry.relatedCases)
     #expect(!planned.isEmpty, Comment(rawValue: entry.id))
     #expect(
-      planned.isSubset(of: traced),
-      Comment(rawValue: entry.id + ": " + planned.subtracting(traced).sorted().joined(separator: ",")))
+      planned == traced,
+      Comment(
+        rawValue: entry.id + ": untraced "
+          + planned.subtracting(traced).sorted().joined(separator: ",") + "; unrun "
+          + traced.subtracting(planned).sorted().joined(separator: ",")))
   }
 }
 
