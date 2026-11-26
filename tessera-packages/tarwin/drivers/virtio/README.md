@@ -36,8 +36,13 @@ IPv6 TCP/UDP frame whose transport checksum placement can be derived exactly;
 802.1Q/provider tags move that placement by their exact bytes, and IPv6
 hop-by-hop, routing, destination-options, mobility, HIP, Shim6 and AH headers
 are walked by their own length rules. Fragmented, encrypted, unknown or
-truncated chains refuse the offload rather than guessing. The virtio header
-carries NEEDS_CSUM, csum_start and csum_offset. Header bytes are read through
+truncated chains refuse the offload rather than guessing. Even when the
+placement is exact, NEEDS_CSUM is published only after the fixed header bytes
+prove Tarwin's partial-checksum contract: the frame ends exactly at the IP
+packet, the IPv4 header checksum verifies, a UDP length is exact, and the
+transport checksum field is the folded pseudo-header seed virtio finishes.
+The virtio header carries NEEDS_CSUM, csum_start and csum_offset. Header bytes
+are read through
 the frame's logical contiguous or scatter/gather layout in bounded chunks, so
 deriving placement never starts by copying the whole packet. Unsupported
 transmit offload bits are rejected rather than silently dropped. This is the
