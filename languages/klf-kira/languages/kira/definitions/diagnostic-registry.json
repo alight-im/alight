@@ -1,0 +1,1238 @@
+[
+  {
+    "name": "UnexpectedCharacter",
+    "code": 1001
+  },
+  {
+    "name": "UnterminatedString",
+    "code": 1002
+  },
+  {
+    "name": "UnknownEscape",
+    "code": 1003
+  },
+  {
+    "name": "UnterminatedComment",
+    "code": 1004
+  },
+  {
+    "name": "Semicolon",
+    "code": 1005
+  },
+  {
+    "name": "Expected",
+    "code": 2001
+  },
+  {
+    "name": "ExpectedDeclaration",
+    "code": 2002
+  },
+  {
+    "name": "ExpectedAnnotationName",
+    "code": 2003
+  },
+  {
+    "name": "ExpectedFunctionName",
+    "code": 2004
+  },
+  {
+    "name": "ExpectedParameterName",
+    "code": 2005
+  },
+  {
+    "name": "ExpectedTypeName",
+    "code": 2006
+  },
+  {
+    "name": "ExpectedStructName",
+    "code": 2007
+  },
+  {
+    "name": "ExpectedMember",
+    "code": 2009
+  },
+  {
+    "name": "ExpectedMemberName",
+    "code": 2010
+  },
+  {
+    "name": "MissingInitializer",
+    "code": 2011
+  },
+  {
+    "name": "ExpectedLoopVariable",
+    "code": 2012
+  },
+  {
+    "name": "ExpectedBuilderBody",
+    "code": 2065
+  },
+  {
+    "name": "ContentWithoutSlot",
+    "code": 3229
+  },
+  {
+    "name": "SlotChildCount",
+    "code": 3231
+  },
+  {
+    "name": "SlotBuilder",
+    "code": 3242
+  },
+  {
+    "name": "SlotFilledTwice",
+    "code": 3274
+  },
+  {
+    "name": "ExpectedArmVariant",
+    "code": 2014
+  },
+  {
+    "name": "ExpectedPayloadBinding",
+    "code": 2015
+  },
+  {
+    "name": "ExpectedExpression",
+    "code": 2020
+  },
+  {
+    "name": "IntegerTooLarge",
+    "code": 2021
+  },
+  {
+    "name": "ExpectedFieldName",
+    "code": 2022
+  },
+  {
+    "name": "ExpectedLiteralField",
+    "code": 2023
+  },
+  {
+    "name": "ExpectedLiteralEquals",
+    "code": 2024
+  },
+  {
+    "name": "ExpectedEnumName",
+    "code": 2030
+  },
+  {
+    "name": "ExpectedVariantName",
+    "code": 2031
+  },
+  {
+    "name": "BareSelf",
+    "code": 2075
+  },
+  {
+    "name": "ExpectedModuleName",
+    "code": 2016
+  },
+  {
+    "name": "PublicNotTopLevel",
+    "code": 2092
+  },
+  {
+    "name": "PublicWithoutDeclaration",
+    "code": 2093
+  },
+  {
+    "name": "DuplicateFunction",
+    "code": 3003
+  },
+  {
+    "name": "DuplicateType",
+    "code": 3004
+  },
+  {
+    "name": "DuplicateField",
+    "code": 3005
+  },
+  {
+    "name": "DuplicateVariant",
+    "code": 3007
+  },
+  {
+    "name": "DuplicateMain",
+    "code": 3010
+  },
+  {
+    "name": "MissingMain",
+    "code": 3011
+  },
+  {
+    "name": "MainTakesParameters",
+    "code": 3012
+  },
+  {
+    "name": "PluginRequiresHostImports",
+    "code": 3013
+  },
+  {
+    "name": "BindingTypeMismatch",
+    "code": 3020
+  },
+  {
+    "name": "MutatesImmutable",
+    "code": 3021
+  },
+  {
+    "name": "AssignmentTypeMismatch",
+    "code": 3022
+  },
+  {
+    "name": "AssignsUndefined",
+    "code": 3023
+  },
+  {
+    "name": "AssignsImmutableField",
+    "code": 3024
+  },
+  {
+    "name": "AssignsImmutableBinding",
+    "code": 3025
+  },
+  {
+    "name": "ReturnValueMissing",
+    "code": 3030
+  },
+  {
+    "name": "VoidReturnsValue",
+    "code": 3031
+  },
+  {
+    "name": "ReturnTypeMismatch",
+    "code": 3032
+  },
+  {
+    "name": "MissingReturn",
+    "code": 3033
+  },
+  {
+    "name": "ConditionNotBool",
+    "code": 3040
+  },
+  {
+    "name": "JumpOutsideLoop",
+    "code": 3042
+  },
+  {
+    "name": "RangeBoundNotInteger",
+    "code": 3043
+  },
+  {
+    "name": "UnknownType",
+    "code": 3050
+  },
+  {
+    "name": "RecursiveStruct",
+    "code": 3052
+  },
+  {
+    "name": "UndefinedName",
+    "code": 3060
+  },
+  {
+    "name": "UndefinedFunction",
+    "code": 3061
+  },
+  {
+    "name": "ArgumentCount",
+    "code": 3062
+  },
+  {
+    "name": "ArgumentTypeMismatch",
+    "code": 3183
+  },
+  {
+    "name": "UseAfterMove",
+    "code": 3107
+  },
+  {
+    "name": "MoveBorrowed",
+    "code": 3111
+  },
+  {
+    "name": "OwnedArgumentNeedsMove",
+    "code": 3108
+  },
+  {
+    "name": "CopiedArgumentNotTrivial",
+    "code": 3113
+  },
+  {
+    "name": "MoveCapturedVar",
+    "code": 3117
+  },
+  {
+    "name": "ExpectedAliasName",
+    "code": 2032
+  },
+  {
+    "name": "AliasCycle",
+    "code": 3157
+  },
+  {
+    "name": "AliasDuplicate",
+    "code": 3130
+  },
+  {
+    "name": "NotIterable",
+    "code": 3106
+  },
+  {
+    "name": "ExpectedConstructName",
+    "code": 2057
+  },
+  {
+    "name": "ConstructParametersWithoutFamily",
+    "code": 2077
+  },
+  {
+    "name": "ConstructWithTwoFamilies",
+    "code": 2078
+  },
+  {
+    "name": "GenericFamily",
+    "code": 2100
+  },
+  {
+    "name": "UndocumentedPublic",
+    "code": 2103
+  },
+  {
+    "name": "DocWithoutDeclaration",
+    "code": 2101
+  },
+  {
+    "name": "InnerDocNotFirst",
+    "code": 2102
+  },
+  {
+    "name": "UnknownDocFormat",
+    "code": 2104
+  },
+  {
+    "name": "UnresolvedLink",
+    "code": 2106
+  },
+  {
+    "name": "DocExampleFails",
+    "code": 2107
+  },
+  {
+    "name": "DocExampleCompiles",
+    "code": 2108
+  },
+  {
+    "name": "ComputedMemberType",
+    "code": 2066
+  },
+  {
+    "name": "ComputedSetterOnLet",
+    "code": 2097
+  },
+  {
+    "name": "UnknownConstruct",
+    "code": 3200
+  },
+  {
+    "name": "MissingConstructMember",
+    "code": 3234
+  },
+  {
+    "name": "CompilerKnownTraitDeclared",
+    "code": 3288
+  },
+  {
+    "name": "BuiltinArguments",
+    "code": 3080
+  },
+  {
+    "name": "BuiltinArgumentType",
+    "code": 3081
+  },
+  {
+    "name": "DropSignature",
+    "code": 3301
+  },
+  {
+    "name": "NotATrait",
+    "code": 3289
+  },
+  {
+    "name": "ConformanceRepeated",
+    "code": 3290
+  },
+  {
+    "name": "RequirementMissing",
+    "code": 3292
+  },
+  {
+    "name": "AssociatedTypeUnbound",
+    "code": 3291
+  },
+  {
+    "name": "RequirementMismatch",
+    "code": 3293
+  },
+  {
+    "name": "ExtensionMemberOutsideTrait",
+    "code": 3294
+  },
+  {
+    "name": "FamilyClaimsCompilerKnown",
+    "code": 3298
+  },
+  {
+    "name": "SupertraitNotATrait",
+    "code": 3308
+  },
+  {
+    "name": "SupertraitCycle",
+    "code": 3309
+  },
+  {
+    "name": "SupertraitMissing",
+    "code": 3310
+  },
+  {
+    "name": "BoundUnsatisfied",
+    "code": 3315
+  },
+  {
+    "name": "MainThreadDirectCall",
+    "code": 3330
+  },
+  {
+    "name": "MainThreadArguments",
+    "code": 3331
+  },
+  {
+    "name": "MainThreadIndirectCall",
+    "code": 3332
+  },
+  {
+    "name": "MainThreadMutableBorrow",
+    "code": 3333
+  },
+  {
+    "name": "MainThreadSpawnResult",
+    "code": 3334
+  },
+  {
+    "name": "MainThreadCrossing",
+    "code": 3335
+  },
+  {
+    "name": "MainThreadHandleOpaque",
+    "code": 3336
+  },
+  {
+    "name": "MainThreadEntry",
+    "code": 3337
+  },
+  {
+    "name": "ServiceSignature",
+    "code": 3368
+  },
+  {
+    "name": "ServiceBody",
+    "code": 3369
+  },
+  {
+    "name": "UnknownLogLevel",
+    "code": 2094
+  },
+  {
+    "name": "LogMessage",
+    "code": 2095
+  },
+  {
+    "name": "LogFieldName",
+    "code": 2096
+  },
+  {
+    "name": "LogCategoryPath",
+    "code": 2105
+  },
+  {
+    "name": "ExitFunctionSignature",
+    "code": 3393
+  },
+  {
+    "name": "DiscardedFailure",
+    "code": 3394
+  },
+  {
+    "name": "AlternativeBinding",
+    "code": 3395
+  },
+  {
+    "name": "MatchedDropCopy",
+    "code": 3399
+  },
+  {
+    "name": "TypedMemoryUntyped",
+    "code": 3396
+  },
+  {
+    "name": "TypedMemoryShape",
+    "code": 3397
+  },
+  {
+    "name": "DroppedValueCopy",
+    "code": 3398
+  },
+  {
+    "name": "EmptyArrayUninferred",
+    "code": 3104
+  },
+  {
+    "name": "ArrayElementMismatch",
+    "code": 3105
+  },
+  {
+    "name": "TypeOfNoValue",
+    "code": 3362
+  },
+  {
+    "name": "DescriptorMember",
+    "code": 3363
+  },
+  {
+    "name": "NativeStateIneligible",
+    "code": 3214
+  },
+  {
+    "name": "NativeUserDataOperand",
+    "code": 3215
+  },
+  {
+    "name": "NativeRecoverTypeArguments",
+    "code": 3216
+  },
+  {
+    "name": "NativeRecoverOperand",
+    "code": 3217
+  },
+  {
+    "name": "NativeRecoverMismatch",
+    "code": 3218
+  },
+  {
+    "name": "NativeStateFreeOperand",
+    "code": 3219
+  },
+  {
+    "name": "IntrinsicArgumentCount",
+    "code": 3220
+  },
+  {
+    "name": "IntrinsicTypeArguments",
+    "code": 3221
+  },
+  {
+    "name": "NativeStateUserDrop",
+    "code": 3304
+  },
+  {
+    "name": "NativeStateFreeDeprecated",
+    "code": 3360
+  },
+  {
+    "name": "NativeStateCountOperand",
+    "code": 3361
+  },
+  {
+    "name": "CopyParameterMove",
+    "code": 3370
+  },
+  {
+    "name": "NoTests",
+    "code": 3371
+  },
+  {
+    "name": "AmbiguousOverload",
+    "code": 3275
+  },
+  {
+    "name": "InitContentNotLast",
+    "code": 3276
+  },
+  {
+    "name": "ContentParameterChildCount",
+    "code": 3277
+  },
+  {
+    "name": "InitShadowsHeader",
+    "code": 3278
+  },
+  {
+    "name": "MacroUnknown",
+    "code": 5001
+  },
+  {
+    "name": "MacroBadKind",
+    "code": 5006
+  },
+  {
+    "name": "MacroAppliesTo",
+    "code": 5007
+  },
+  {
+    "name": "MacroAppliesToPresence",
+    "code": 5008
+  },
+  {
+    "name": "MacroDepthLimit",
+    "code": 5010
+  },
+  {
+    "name": "MacroNotDerive",
+    "code": 5011
+  },
+  {
+    "name": "MacroExpandSignature",
+    "code": 5012
+  },
+  {
+    "name": "MacroReported",
+    "code": 5021
+  },
+  {
+    "name": "MacroNoSuchField",
+    "code": 5025
+  },
+  {
+    "name": "MacroTwoReplacers",
+    "code": 5028
+  },
+  {
+    "name": "MacroTriggerWithoutReplace",
+    "code": 5029
+  },
+  {
+    "name": "GenericMember",
+    "code": 2047
+  },
+  {
+    "name": "TypeArgumentCount",
+    "code": 3174
+  },
+  {
+    "name": "TypeArgumentsNotInferred",
+    "code": 3316
+  },
+  {
+    "name": "InstantiationWithoutEnd",
+    "code": 3175
+  },
+  {
+    "name": "ConstructCycle",
+    "code": 3205
+  },
+  {
+    "name": "GlobalCycle",
+    "code": 3317
+  },
+  {
+    "name": "AsyncDirectCall",
+    "code": 3354
+  },
+  {
+    "name": "TaskBorrowedTarget",
+    "code": 3353
+  },
+  {
+    "name": "TryNeedsResult",
+    "code": 3138
+  },
+  {
+    "name": "TryOutsideResult",
+    "code": 3137
+  },
+  {
+    "name": "MixedTryFailures",
+    "code": 3141
+  },
+  {
+    "name": "DuplicateHandle",
+    "code": 3142
+  },
+  {
+    "name": "UnknownHandle",
+    "code": 3140
+  },
+  {
+    "name": "MissingHandleCase",
+    "code": 3139
+  },
+  {
+    "name": "AttemptNeedsTry",
+    "code": 3143
+  },
+  {
+    "name": "ChannelConstructorArguments",
+    "code": 3364
+  },
+  {
+    "name": "ChannelPayload",
+    "code": 3365
+  },
+  {
+    "name": "ChannelSendArguments",
+    "code": 3366
+  },
+  {
+    "name": "ChannelOperation",
+    "code": 3367
+  },
+  {
+    "name": "ExpectedDistinctName",
+    "code": 2084
+  },
+  {
+    "name": "ExpectedDistinctRepresentation",
+    "code": 2085
+  },
+  {
+    "name": "InvalidDistinctRepresentation",
+    "code": 3345
+  },
+  {
+    "name": "DistinctCycle",
+    "code": 3346
+  },
+  {
+    "name": "DistinctConstructorArguments",
+    "code": 3347
+  },
+  {
+    "name": "DistinctConstructorType",
+    "code": 3348
+  },
+  {
+    "name": "ExpectedClassName",
+    "code": 2008
+  },
+  {
+    "name": "ClassInheritanceCycle",
+    "code": 3051
+  },
+  {
+    "name": "OperatorOperand",
+    "code": 3070
+  },
+  {
+    "name": "OperatorOperands",
+    "code": 3071
+  },
+  {
+    "name": "NoStructuralEquality",
+    "code": 3390
+  },
+  {
+    "name": "NotOrdered",
+    "code": 3391
+  },
+  {
+    "name": "NotHashable",
+    "code": 3392
+  },
+  {
+    "name": "NoFields",
+    "code": 3090
+  },
+  {
+    "name": "UnknownField",
+    "code": 3091
+  },
+  {
+    "name": "UnknownStruct",
+    "code": 3092
+  },
+  {
+    "name": "FieldRepeated",
+    "code": 3093
+  },
+  {
+    "name": "FieldTypeMismatch",
+    "code": 3094
+  },
+  {
+    "name": "MemberTypeNotInferred",
+    "code": 3383
+  },
+  {
+    "name": "BindingPrefix",
+    "code": 3384
+  },
+  {
+    "name": "MatchArmsDisagree",
+    "code": 3385
+  },
+  {
+    "name": "MatchArmWithoutValue",
+    "code": 3386
+  },
+  {
+    "name": "ArmPatternMismatch",
+    "code": 3387
+  },
+  {
+    "name": "OverrideTypeMismatch",
+    "code": 3059
+  },
+  {
+    "name": "FieldMissing",
+    "code": 3095
+  },
+  {
+    "name": "VariantWithoutEnum",
+    "code": 3119
+  },
+  {
+    "name": "UnknownVariant",
+    "code": 3120
+  },
+  {
+    "name": "PayloadUnexpected",
+    "code": 3121
+  },
+  {
+    "name": "PayloadCount",
+    "code": 3122
+  },
+  {
+    "name": "PayloadTypeMismatch",
+    "code": 3123
+  },
+  {
+    "name": "PayloadMissing",
+    "code": 3124
+  },
+  {
+    "name": "MatchSubjectNotEnum",
+    "code": 3125
+  },
+  {
+    "name": "UnknownArmVariant",
+    "code": 3126
+  },
+  {
+    "name": "ArmRepeated",
+    "code": 3127
+  },
+  {
+    "name": "NothingToBind",
+    "code": 3128
+  },
+  {
+    "name": "MatchNotExhaustive",
+    "code": 3129
+  },
+  {
+    "name": "ConditionalNotBool",
+    "code": 3131
+  },
+  {
+    "name": "ConditionalBranchesDisagree",
+    "code": 3132
+  },
+  {
+    "name": "ConversionArguments",
+    "code": 3210
+  },
+  {
+    "name": "MainInLibrary",
+    "code": 3255
+  },
+  {
+    "name": "NotImported",
+    "code": 3027
+  },
+  {
+    "name": "MissingManifest",
+    "code": 4001
+  },
+  {
+    "name": "MalformedManifest",
+    "code": 4002
+  },
+  {
+    "name": "UnknownPackageMember",
+    "code": 4003
+  },
+  {
+    "name": "PackageMemberType",
+    "code": 4004
+  },
+  {
+    "name": "NoSources",
+    "code": 4010
+  },
+  {
+    "name": "DependencyUnreadable",
+    "code": 4020
+  },
+  {
+    "name": "DependencyCycle",
+    "code": 4021
+  },
+  {
+    "name": "DuplicateDependency",
+    "code": 4022
+  },
+  {
+    "name": "RegistryDependency",
+    "code": 4028
+  },
+  {
+    "name": "GitDependency",
+    "code": 4029
+  },
+  {
+    "name": "UnknownImport",
+    "code": 4033
+  },
+  {
+    "name": "UnknownPlatform",
+    "code": 4045
+  },
+  {
+    "name": "PlatformImportAfterDeclaration",
+    "code": 4046
+  },
+  {
+    "name": "ReceiverOutsideMethod",
+    "code": 3299
+  },
+  {
+    "name": "LiteralOutOfRange",
+    "code": 3350
+  },
+  {
+    "name": "ExpectedForeignBlock",
+    "code": 2048
+  },
+  {
+    "name": "ExpectedForeignFieldName",
+    "code": 2049
+  },
+  {
+    "name": "ExpectedForeignColon",
+    "code": 2050
+  },
+  {
+    "name": "ExpectedForeignValue",
+    "code": 2051
+  },
+  {
+    "name": "ExpectedForeignSeparator",
+    "code": 2052
+  },
+  {
+    "name": "UnknownQualifiedAnnotation",
+    "code": 2053
+  },
+  {
+    "name": "ForeignNoZero",
+    "code": 3186
+  },
+  {
+    "name": "ForeignFormPosition",
+    "code": 3187
+  },
+  {
+    "name": "ForeignTypeShape",
+    "code": 3243
+  },
+  {
+    "name": "ForeignCStringPosition",
+    "code": 3176
+  },
+  {
+    "name": "ForeignAnnotation",
+    "code": 3177
+  },
+  {
+    "name": "ForeignUnknownField",
+    "code": 3178
+  },
+  {
+    "name": "ForeignFieldTwice",
+    "code": 3179
+  },
+  {
+    "name": "ForeignMissingField",
+    "code": 3180
+  },
+  {
+    "name": "ForeignAbi",
+    "code": 3181
+  },
+  {
+    "name": "ForeignSeamType",
+    "code": 3182
+  },
+  {
+    "name": "ForeignNameTaken",
+    "code": 3184
+  },
+  {
+    "name": "ForeignDuplicate",
+    "code": 3185
+  },
+  {
+    "name": "ForeignAddressParameters",
+    "code": 3186
+  },
+  {
+    "name": "ForeignAddressResult",
+    "code": 3187
+  },
+  {
+    "name": "ForeignCallbackShape",
+    "code": 3243
+  },
+  {
+    "name": "ForeignUnionMembers",
+    "code": 3373
+  },
+  {
+    "name": "ForeignMemberType",
+    "code": 3374
+  },
+  {
+    "name": "ForeignPointerOwnership",
+    "code": 3375
+  },
+  {
+    "name": "ForeignPointerFree",
+    "code": 3376
+  },
+  {
+    "name": "ForeignVariadicAlone",
+    "code": 3377
+  },
+  {
+    "name": "ForeignPointerCopy",
+    "code": 3378
+  },
+  {
+    "name": "ForeignCallbackContext",
+    "code": 3379
+  },
+  {
+    "name": "ForeignCallbackCaptures",
+    "code": 3380
+  },
+  {
+    "name": "ForeignBitField",
+    "code": 3381
+  },
+  {
+    "name": "ForeignSyscallArguments",
+    "code": 3382
+  },
+  {
+    "name": "ForeignRetainsUnknown",
+    "code": 3285
+  },
+  {
+    "name": "ForeignRetainsTwice",
+    "code": 3286
+  },
+  {
+    "name": "ForeignRetainsMove",
+    "code": 3287
+  },
+  {
+    "name": "UnknownNativeLibrary",
+    "code": 3372
+  },
+  {
+    "name": "MalformedNativeLibrary",
+    "code": 4034
+  },
+  {
+    "name": "DuplicateNativeLibrary",
+    "code": 4035
+  },
+  {
+    "name": "NativeDeclarationsUnreadable",
+    "code": 4036
+  },
+  {
+    "name": "NativeFileMissing",
+    "code": 4037
+  },
+  {
+    "name": "ShaderBuildFailed",
+    "code": 4038
+  },
+  {
+    "name": "ShaderOutputMissing",
+    "code": 4039
+  },
+  {
+    "name": "KlistUnreadable",
+    "code": 4040
+  },
+  {
+    "name": "KlistMalformed",
+    "code": 4041
+  },
+  {
+    "name": "KlistNoValue",
+    "code": 4042
+  },
+  {
+    "name": "KlistCall",
+    "code": 4043
+  },
+  {
+    "name": "NativeOnFunction",
+    "code": 2098
+  },
+  {
+    "name": "BuiltinShadow",
+    "code": 2099
+  },
+  {
+    "name": "MissingFoundation",
+    "code": 3400
+  },
+  {
+    "name": "UnknownAnnotation",
+    "code": 3402
+  },
+  {
+    "name": "AnnotationNotApplicable",
+    "code": 3403
+  },
+  {
+    "name": "PrivateMember",
+    "code": 3404
+  },
+  {
+    "name": "CrossingArrayLength",
+    "code": 3405
+  },
+  {
+    "name": "PrivateFamilyExtended",
+    "code": 3406
+  },
+  {
+    "name": "UnsafeRequired",
+    "code": 3410
+  },
+  {
+    "name": "WrappedPropertyType",
+    "code": 5034
+  },
+  {
+    "name": "WrapperArgumentLabel",
+    "code": 5035
+  },
+  {
+    "name": "MacroEvaluationFailed",
+    "code": 5030
+  },
+  {
+    "name": "GlobalMutableState",
+    "code": 6001
+  },
+  {
+    "name": "PrefixedName",
+    "code": 6002
+  },
+  {
+    "name": "IntegerCodeComparison",
+    "code": 6003
+  },
+  {
+    "name": "ComparisonChain",
+    "code": 6004
+  },
+  {
+    "name": "CountedWhile",
+    "code": 6005
+  },
+  {
+    "name": "FlagLoop",
+    "code": 6006
+  },
+  {
+    "name": "OwnedEnumFallback",
+    "code": 6007
+  },
+  {
+    "name": "BooleanLiteralComparison",
+    "code": 6008
+  },
+  {
+    "name": "RedundantVoidReturn",
+    "code": 6009
+  },
+  {
+    "name": "FailureFallbackPlaceholder",
+    "code": 6010
+  },
+  {
+    "name": "ConstantAccessor",
+    "code": 6011
+  },
+  {
+    "name": "SilentFailureReturn",
+    "code": 6012
+  },
+  {
+    "name": "OutsideSubset",
+    "code": 9001
+  },
+  {
+    "name": "FrameworkContractUnreadable",
+    "code": 4044
+  },
+  {
+    "name": "CrossingFamilyQuery",
+    "code": 3401
+  },
+  {
+    "name": "AtomicOperand",
+    "code": 3407
+  },
+  {
+    "name": "AtomicOrdering",
+    "code": 3408
+  },
+  {
+    "name": "SystemCallOutsideSystem",
+    "code": 3409
+  },
+  {
+    "name": "MacroNotFound",
+    "code": 5013
+  },
+  {
+    "name": "MacroDeriveUsedBare",
+    "code": 5014
+  },
+  {
+    "name": "MacroProgramUnread",
+    "code": 5036
+  },
+  {
+    "name": "MacroResultUnreadable",
+    "code": 5032
+  },
+  {
+    "name": "MacroEntryMissing",
+    "code": 5033
+  },
+  {
+    "name": "MacroEvaluationTrapped",
+    "code": 5031
+  }
+]

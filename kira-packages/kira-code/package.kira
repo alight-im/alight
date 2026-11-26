@@ -1,0 +1,4 @@
+construct KiraCode extends Package {
+    let version: String = "26.10.4"
+    let kind: PackageKind = .Library
+}

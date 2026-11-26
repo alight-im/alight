@@ -1,0 +1,10 @@
+// `tessicon`: CoreIcon on the command line. Renders a `.tessicon` in an
+// appearance, or one SVG, into a PNG, to look at what the pipeline draws.
+construct Tessicon extends Package {
+    let version: String = "26.10.4"
+    let kind: PackageKind = .App
+    let dependencies: [Dependency] = [
+        Dependency { name: "CoreIcon", path: "../.." },
+        Dependency { name: "ArgumentParser", path: "../../../../kira-packages/argument-parser" }
+    ]
+}

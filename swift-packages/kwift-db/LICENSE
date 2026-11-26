@@ -1,0 +1,275 @@
+SPDX-License-Identifier: LicenseRef-APSL-1.0-Library
+License: APSL-1.0-Library
+
+This project is licensed under the Alight Public Source License 1.0,
+Library tier. Under Section 2 of the license, its tier identifier is
+"APSL-1.0-Library". The full license text follows.
+
+----------------------------------------------------------------------
+
+ALIGHT PUBLIC SOURCE LICENSE
+Version 1.0
+
+Copyright (c) 2026 Priam C., doing business as Alight Labs
+
+0. PREAMBLE
+
+This License lets anyone use, study, modify and share software from
+Alight Labs, subject to the terms below. It has two tiers. The Library
+tier lets anyone build on reusable components in any kind of software.
+The Platform tier requires source sharing for distributed works and
+modified network deployments. It also requires separate licenses for
+certain device distribution and commercial hosting activities.
+
+1. DEFINITIONS
+
+"Licensor" means Priam C., doing business as Alight Labs, or any legal
+entity to which he assigns the copyright in the Software.
+
+"Software" means any work the Licensor publishes under this License.
+
+"Contribution" means code or other material intentionally submitted to
+the Licensor for inclusion in the Software, including the Licensor's
+own material incorporated into the Software.
+
+"Contributor" means the Licensor and any person whose Contribution has
+been accepted into the Software.
+
+"Covered File" means any file of source code in the Software, and any
+file containing a Modification of such a file.
+
+"Modification" means any change to, addition to, or deletion from a
+Covered File, and any new file that contains code copied from a
+Covered File.
+
+"Larger Work" means a work that combines the Software with other
+material that is not a Covered File.
+
+"Library Component" means any part of the Software designated
+"APSL-1.0-Library" under Section 2.
+
+"Platform Component" means any part of the Software designated
+"APSL-1.0-Platform" under Section 2, or not designated at all.
+
+"Distribute" means to make a copy available to any other party, in
+source or object form, by any means.
+
+"Corresponding Source" means the complete source code needed to build,
+install and run the work in object form, including build scripts and
+interface definitions, excluding general-purpose tools that are
+generally available.
+
+"Device" means any physical hardware product capable of running the
+Software, including phones, tablets, computers, televisions and
+wearables.
+
+"Device Distribution" means Distributing a Device with the Software,
+or any work based on it, installed or preinstalled, or installing the
+Software onto a Device on behalf of another party.
+
+"Alight Marks" means the names "Alight", "Alight Labs", "Tessera",
+"Tessera OS", "Harmony", "Tarwin", and any other names, logos and
+trade dress of the Licensor.
+
+2. TIER DESIGNATION
+
+Each Covered File or project states its tier in its license header
+using the identifier "APSL-1.0-Library" or "APSL-1.0-Platform". Where
+no tier is stated, the Platform tier applies.
+
+3. GRANT OF RIGHTS
+
+3.1 Copyright. Subject to this License, each Contributor grants you a
+worldwide, royalty-free, non-exclusive license to use, reproduce,
+modify, display, perform, and Distribute the Software.
+
+3.2 Patents. Each Contributor grants you a worldwide, royalty-free,
+non-exclusive license under any patent claims it controls that are
+necessarily infringed by its Contribution, alone or combined with the
+Software, to make, use, sell, offer for sale, import and otherwise
+transfer that Contribution.
+
+3.3 Patent Retaliation. If you start litigation alleging that the
+Software, or any Contribution, infringes a patent, every license
+granted to you under this License ends on the date that litigation is
+filed.
+
+3.4 Reservation. All rights not expressly granted are reserved. The
+Licensor is not bound by this License with respect to its own works.
+
+4. LIBRARY TIER
+
+4.1 File-Level Copyleft. If you Distribute a Library Component, or a
+Modification of one, you must make the source code of every Covered
+File in it available under APSL-1.0-Library, at no charge, for as long
+as you Distribute it.
+
+4.2 Larger Works. You may combine Library Components with other code
+and Distribute the resulting Larger Work under terms of your choice,
+including proprietary terms, provided you comply with Section 4.1 for
+the Covered Files it contains.
+
+4.3 Runtime Exception. Object code produced from a Library Component
+by compiling, linking (statically or dynamically), inlining, generic
+or template specialization, macro expansion, or code generation, when
+included in a Larger Work, is not itself subject to Section 4.1, and
+places no obligations on the rest of that Larger Work.
+
+4.4 Distribution Channels. You may Distribute Larger Works containing
+Library Components through any channel, including application stores
+whose terms restrict recipients, provided Section 4.1 is satisfied
+for the Covered Files.
+
+5. PLATFORM TIER
+
+5.1 Whole-Work Copyleft. If you Distribute a Platform Component, or
+any work based on one, you must license the entire work under
+APSL-1.0-Platform and provide its Corresponding Source, at no charge,
+to everyone who receives it.
+
+5.2 No Added Restrictions. You may not impose any terms on recipients
+that restrict the rights this License grants for a Platform Component.
+
+5.3 Network Use. If you modify a Platform Component and let users
+interact with it over a network, you must offer those users the
+Corresponding Source of your modified version, at no charge, through
+the same network service or a link presented within it. Compliance
+with this Section does not authorize commercial hosting restricted
+by Section 5.5.
+
+5.4 Installation Information. If you Distribute a Platform Component
+on a Device under a Device License, you must provide the information
+needed to install a modified version on that Device, unless your
+Device License states otherwise.
+
+5.5 Commercial Hosting.
+
+(a) Restricted Services. You must obtain a separate written Commercial
+Hosting License from the Licensor before offering or operating a
+commercial hosted or managed service if providing third parties with
+access to the functionality of a Platform Component over a network
+is a primary purpose of the service or accounts for a substantial
+part of its commercial value to those third parties. This applies
+whether the Platform Component is modified or unmodified.
+
+(b) Indirect Commercialization. A service may be commercial whether
+it generates revenue directly or indirectly, including through
+subscriptions, advertising, bundled services, support agreements,
+infrastructure charges, or other consideration. Providing access
+without a separate charge does not exempt a service that otherwise
+meets the test in Section 5.5(a).
+
+(c) Permitted Use. This Section 5.5 permits personal use,
+non-commercial hosting, and internal business use, including
+self-hosting by a commercial organization. It also permits incidental
+third-party access in connection with your own activities, products,
+services, or projects.
+
+You may allow customers, contractors, suppliers, business partners,
+contributors, and members of the public to inspect, use, or
+collaborate on resources maintained for your own projects. This
+includes public read-only access to your software repositories and
+contractor write access to collaborate on those repositories. Such
+access is incidental when it enables participation in your projects
+and you do not offer the Platform Component's functionality to those
+third parties as a service of the kind described in Section 5.5(a).
+
+(d) Circumvention. Section 5.5(a) applies whether you offer or
+operate the restricted service directly or through affiliates,
+intermediaries, contractors, or third-party infrastructure providers.
+
+(e) Continuing Obligations. Uses permitted under Section 5.5 remain
+subject to all other applicable provisions of this License, including
+the source disclosure obligations under Section 5.3.
+
+6. DEVICE DISTRIBUTION
+
+6.1 License Required. Device Distribution of any Platform Component,
+or any work based on one, requires a separate written Device License
+from the Licensor. This applies whether or not any fee is charged for
+the Device, the Software, or any related product or service.
+
+6.2 Personal Use. Without a Device License, you may install and run
+the Software on any Device you own or lawfully control, for your own
+use.
+
+6.3 Personal Transfers. Without a Device License, you may
+occasionally transfer a Device you own to another person, with the
+Software installed, provided the transfer is not part of any
+business, organization, promotion, or systematic or repeated
+activity.
+
+6.4 Certification. Only Devices certified by the Licensor under a
+Device License may be described or marketed as officially running
+software from Alight Labs or any of the Licensor's branded platforms.
+
+7. TRADEMARKS
+
+7.1 No License. This License grants no rights in the Alight Marks,
+except as needed to describe the origin of the Software and to
+reproduce its notices.
+
+7.2 Modified Versions. If you Distribute a modified version of a
+Platform Component, you must remove the Alight Marks from it, except
+for the uses permitted by Section 7.1 and notices required by
+Section 9. You must not present it as an official Alight Labs product.
+
+8. CONTRIBUTIONS
+
+By submitting a Contribution to the Licensor, you grant the Licensor
+a perpetual, worldwide, irrevocable, royalty-free license to use,
+modify, sublicense and relicense your Contribution under any terms,
+including this License, future versions of it, and separate
+commercial licenses, and you confirm you have the right to grant it.
+
+9. NOTICES
+
+You must keep all copyright, patent, trademark and license notices in
+the Software, and include a copy of this License with every copy you
+Distribute. Modified Covered Files must carry a notice stating that
+you changed them and the date of the change.
+
+10. TERMINATION
+
+10.1 Your rights under this License end automatically if you violate
+it.
+
+10.2 If you cure the violation within 30 days after receiving notice
+of it from the Licensor, and it is your first violation, your rights
+are reinstated.
+
+10.3 Termination does not affect licenses that recipients received
+from you before termination, provided they remain in compliance.
+
+11. DISCLAIMER OF WARRANTY
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT, TO THE EXTENT
+PERMITTED BY APPLICABLE LAW.
+
+12. LIMITATION OF LIABILITY
+
+TO THE EXTENT PERMITTED BY APPLICABLE LAW, NO CONTRIBUTOR WILL BE
+LIABLE FOR ANY DAMAGES ARISING FROM THE SOFTWARE OR THIS LICENSE,
+INCLUDING DIRECT, INDIRECT, INCIDENTAL, SPECIAL OR CONSEQUENTIAL
+DAMAGES.
+
+13. APPLICABLE LAW
+
+13.1 This License is subject to applicable law. Any dispute arising
+under this License may be brought before a court of competent
+jurisdiction.
+
+13.2 Nothing in this License excludes or limits any mandatory
+rights or protections provided by applicable law.
+
+13.3 If any provision of this License is held invalid or
+unenforceable, the remaining provisions remain in full force
+and effect.
+
+14. VERSIONS
+
+The Licensor may publish revised versions of this License. Software
+designated "APSL-1.0" may be used under that version or, if the
+Licensor so states, any later version.

@@ -1,0 +1,50 @@
+construct Idiomatic() extends Corpus {
+    let compare: [String] = ["accept", "diagnostics", "stdout", "exit"]
+    let cases: [CorpusCase] = [
+        CorpusCase {
+            name = "default-numbers-optional-void-and-rendering",
+            sources = ["sources/idiomatic-values.kira"],
+            stdout = "Measurement { amount: 0.3 }\ninfo[idiomatic-values]: measured\n  --> idiomatic-values.kira:75:5\n   = amount: 0.3\n",
+            exit = 42
+        },
+        CorpusCase {
+            name = "reject-dropped-result-statement",
+            sources = ["sources/dropped-result-statement.kira"],
+            accept = false,
+            diagnostics = ["3394:9"]
+        },
+        CorpusCase {
+            name = "warn-boolean-literals-and-final-void-return",
+            sources = ["sources/idiomatic-style-warnings.kira"],
+            diagnostics = ["6009:7", "6008:4", "6008:5", "6008:6"]
+        },
+        CorpusCase {
+            name = "warn-result-fallback-placeholder-but-not-optional",
+            sources = ["sources/typed-fallback-style.kira"],
+            stdout = "\n\n",
+            diagnostics = ["6010:13", "6010:23", "6010:28", "6010:33"]
+        },
+        CorpusCase {
+            name = "warn-literal-constant-functions-only",
+            sources = ["sources/constant-function-style.kira"],
+            diagnostics = ["6011:3", "6011:4", "6011:5"]
+        },
+        CorpusCase {
+            name = "warn-silent-result-failure-not-optional-or-explicit-handler",
+            sources = ["sources/silent-failure-style.kira"],
+            diagnostics = ["6012:13", "6012:40"]
+        },
+        CorpusCase {
+            name = "warn-user-expressions-in-assignment-targets-and-closures",
+            sources = ["sources/idiomatic-deep-expressions.kira"],
+            stdout = "true\n",
+            diagnostics = ["6008:14", "6008:15", "6008:16"]
+        },
+        CorpusCase {
+            name = "warn-prefixed-names-only",
+            sources = ["sources/prefix-leads.kira"],
+            diagnostics = ["6002:5", "6002:6"],
+            exit = 5
+        }
+    ]
+}

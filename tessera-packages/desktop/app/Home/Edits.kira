@@ -1,0 +1,52 @@
+import Foundation
+import HomeLayout
+import LibTessera
+import KiraUI
+
+// What editing Home does to its arrangement: moving an item to another place
+// or page, dropping an application on another to make a folder or into one,
+// taking one out of its folder, taking one off Home and putting it back, and
+// adding, moving and hiding pages. A page given more than it holds passes its
+// last item on to the next. An edit begins by keeping the arrangement it
+// started from, which cancelling puts back.
+
+// Keeps the arrangement as it is now, for cancelling the edit beginning.
+function beginHomeEdit() {
+    // A previous process may have stopped during an edit. Discard its old
+    // snapshot first, so a failed new snapshot cannot restore stale data.
+    if fileExists(HomeStore.before) {
+        match removePath(HomeStore.before) {
+            Ok -> {}
+            Error(failure) -> {
+                log warn("could not discard stale Home edit snapshot", failure)
+                return
+            }
+        }
+    }
+    match writeHomeText(HomeStore.before, arrangementText(loadArrangement())) {
+        Ok -> {}
+        Error(failure) -> log warn("could not keep Home from before the edit", failure)
+    }
+}
+
+// Ends the edit: kept as it is, or put back as it was before it.
+function endHomeEdit(keep: Bool) {
+    if keep {
+        saveArrangement(loadArrangement().settled())
+    } else {
+        match readFile(HomeStore.before) {
+            Ok(contents) -> saveArrangement(parsedArrangement(contents.text))
+            Error(failure) -> log warn("could not put Home back as it was", failure)
+        }
+    }
+    match removePath(HomeStore.before) {
+        Ok -> {}
+        Error(failure) -> log info("no Home from before the edit to remove", failure)
+    }
+}
+
+// Saves `arrangement` as an edit left it, and draws Home again.
+function commitHome(arrangement: borrow HomeArrangement) {
+    saveArrangement(arrangement)
+    redrawAfter(0)
+}

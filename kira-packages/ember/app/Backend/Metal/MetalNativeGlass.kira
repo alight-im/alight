@@ -1,0 +1,126 @@
+import Foundation
+
+// The optional macOS-only native compositor bridge. The portable renderer
+// never links the private backdrop interfaces or captures the screen.
+// A matched root-layer glass surface is rendered as a Metal displacement map
+// underneath the transparent UI framebuffer.
+
+@FFI.Extern { library: kira_mac_glass, symbol: kira_mac_glass_attach, abi: c }
+function nativeMacGlassAttach(window: RawPtr, hostView: RawPtr): Void
+
+// One shared compositor material under the transparent chrome cutouts.
+@FFI.Extern { library: kira_mac_glass, symbol: kira_mac_glass_chrome_enable, abi: c }
+function nativeMacGlassChromeEnable(window: RawPtr): I32
+
+@FFI.Extern { library: kira_mac_glass, symbol: kira_mac_glass_chrome_geometry, abi: c }
+function nativeMacGlassChromeGeometry(leadingWidth: Float, toolbarHeight: Float): Void
+
+@FFI.Extern { library: kira_mac_glass, symbol: kira_mac_glass_begin, abi: c }
+function nativeMacGlassBegin(height: Float): I32
+
+@FFI.Extern { library: kira_mac_glass, symbol: kira_mac_glass_surface, abi: c }
+function nativeMacGlassSurface(
+    x: Float,
+    y: Float,
+    width: Float,
+    height: Float,
+    radius: Float,
+    bend: Float,
+    blur: Float,
+    red: Float,
+    green: Float,
+    blue: Float,
+    opacity: Float
+): I32
+
+@FFI.Extern { library: kira_mac_glass, symbol: kira_mac_glass_end, abi: c }
+function nativeMacGlassEnd(): Void
+
+comptime macro macGlassPlatformAttach {
+    kind { function }
+    expand(input: Syntax) -> Syntax {
+        if Build.platform() == "macos" { return quote { nativeMacGlassAttach(#{input}) } }
+        return quote {}
+    }
+}
+
+comptime macro macGlassPlatformChromeEnable {
+    kind { function }
+    expand(input: Syntax) -> Syntax {
+        if Build.platform() == "macos" { return quote { nativeMacGlassChromeEnable(#{input}) != 0 } }
+        return quote { false }
+    }
+}
+
+comptime macro macGlassPlatformChromeGeometry {
+    kind { function }
+    expand(input: Syntax) -> Syntax {
+        if Build.platform() == "macos" { return quote { nativeMacGlassChromeGeometry(#{input}) } }
+        return quote {}
+    }
+}
+
+comptime macro macGlassPlatformBegin {
+    kind { function }
+    expand(input: Syntax) -> Syntax {
+        if Build.platform() == "macos" { return quote { nativeMacGlassBegin(#{input}) != 0 } }
+        return quote { false }
+    }
+}
+
+comptime macro macGlassPlatformSurface {
+    kind { function }
+    expand(input: Syntax) -> Syntax {
+        if Build.platform() == "macos" { return quote { nativeMacGlassSurface(#{input}) != 0 } }
+        return quote { false }
+    }
+}
+
+comptime macro macGlassPlatformEnd {
+    kind { function }
+    expand(input: Syntax) -> Syntax {
+        if Build.platform() == "macos" { return quote { nativeMacGlassEnd() } }
+        return quote {}
+    }
+}
+
+public function metalNativeGlassAttach(window: RawPtr, hostView: RawPtr) {
+    unsafe { macGlassPlatformAttach!(window, hostView) }
+}
+
+public function metalNativeGlassChromeEnable(window: RawPtr) -> Bool {
+    unsafe { return macGlassPlatformChromeEnable!(window) }
+}
+
+public function metalNativeGlassChromeGeometry(leadingWidth: Number, toolbarHeight: Number) {
+    unsafe { macGlassPlatformChromeGeometry!(Float(leadingWidth), Float(toolbarHeight)) }
+}
+
+public function metalNativeGlassBegin(height: Number) -> Bool {
+    unsafe { return macGlassPlatformBegin!(Float(height)) }
+}
+
+public function metalNativeGlassSurface(
+    x: Number,
+    y: Number,
+    width: Number,
+    height: Number,
+    radius: Number,
+    bend: Number,
+    blur: Number,
+    red: Number,
+    green: Number,
+    blue: Number,
+    opacity: Number
+) -> Bool {
+    unsafe {
+        return macGlassPlatformSurface!(
+            Float(x), Float(y), Float(width), Float(height), Float(radius),
+            Float(bend), Float(blur), Float(red), Float(green), Float(blue), Float(opacity)
+        )
+    }
+}
+
+public function metalNativeGlassEnd() {
+    unsafe { macGlassPlatformEnd!() }
+}

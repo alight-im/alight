@@ -1,0 +1,128 @@
+import Foundation
+import Heap
+
+// The device commands the loader does not export: dynamic rendering through
+// its `KHR` names and the dma-buf export. Vulkan hands each out by name from
+// `vkGetDeviceProcAddr` as a `PFN_vkVoidFunction` C casts to the command's own
+// type; here each type the backend calls through has its own declaration of
+// that symbol, which is the same cast, and Kira calls the answer through the
+// pointer (KLF section 26.4).
+
+@FFI.Callback { abi: c, params: [RawPtr, VkRenderingInfo_ptr], result: Void }
+struct VulkanBeginRenderingCommand {}
+
+@FFI.Callback { abi: c, params: [RawPtr], result: Void }
+struct VulkanEndRenderingCommand {}
+
+@FFI.Callback { abi: c, params: [RawPtr, VkMemoryGetFdInfoKHR_ptr, RawPtr], result: I32 }
+struct VulkanGetMemoryFdCommand {}
+
+@FFI.Callback { abi: c, params: [RawPtr, I32, I32, RawPtr], result: I32 }
+struct VulkanGetMemoryFdPropertiesCommand {}
+
+// The address alone, to learn whether the device has the command at all.
+@FFI.Extern { library: vulkan, symbol: vkGetDeviceProcAddr, abi: c }
+function vulkanDeviceCommandAddress(device: RawPtr, name: CString) -> RawPtr
+
+@FFI.Extern { library: vulkan, symbol: vkGetDeviceProcAddr, abi: c }
+function vulkanBeginRenderingCommand(device: RawPtr, name: CString) -> VulkanBeginRenderingCommand
+
+@FFI.Extern { library: vulkan, symbol: vkGetDeviceProcAddr, abi: c }
+function vulkanEndRenderingCommand(device: RawPtr, name: CString) -> VulkanEndRenderingCommand
+
+@FFI.Extern { library: vulkan, symbol: vkGetDeviceProcAddr, abi: c }
+function vulkanGetMemoryFdCommand(device: RawPtr, name: CString) -> VulkanGetMemoryFdCommand
+
+@FFI.Extern { library: vulkan, symbol: vkGetDeviceProcAddr, abi: c }
+function vulkanGetMemoryFdPropertiesCommand(device: RawPtr, name: CString) -> VulkanGetMemoryFdPropertiesCommand
+
+namespace VulkanDeviceCommand {
+    let beginRendering: String = "vkCmdBeginRenderingKHR"
+    let endRendering: String = "vkCmdEndRenderingKHR"
+    let getMemoryFd: String = "vkGetMemoryFdKHR"
+    let getMemoryFdProperties: String = "vkGetMemoryFdPropertiesKHR"
+}
+
+// VK_ERROR_EXTENSION_NOT_PRESENT, the answer when the device lacks a command.
+namespace VulkanMissingCommand {
+    let result: I32 = I32(-7)
+}
+
+function vulkanHasDeviceCommand(device: RawPtr, name: borrow String) -> Bool {
+    unsafe {
+        return !isNull(vulkanDeviceCommandAddress(device, name))
+    }
+}
+
+// Whether the device resolves both dynamic rendering commands, which every
+// pass begins and ends with.
+public function vulkanHasDynamicRendering(device: RawPtr) -> Bool {
+    return vulkanHasDeviceCommand(device, VulkanDeviceCommand.beginRendering)
+        && vulkanHasDeviceCommand(device, VulkanDeviceCommand.endRendering)
+}
+
+// The device was refused at creation unless it has both commands, so the
+// lookups here always answer one.
+public function vulkanBeginRendering(device: RawPtr, commandBuffer: RawPtr, info: VkRenderingInfo) {
+    unsafe {
+        let begin = vulkanBeginRenderingCommand(device, VulkanDeviceCommand.beginRendering)
+        begin(commandBuffer, info)
+    }
+}
+
+public function vulkanEndRendering(device: RawPtr, commandBuffer: RawPtr) {
+    unsafe {
+        let end = vulkanEndRenderingCommand(device, VulkanDeviceCommand.endRendering)
+        end(commandBuffer)
+    }
+}
+
+// The memory types a dma-buf can be imported as. The loader exports only the
+// core commands, so this one is looked up by name like the others; the
+// device's answer is the `VkResult` as an integer.
+public function vulkanMemoryFdProperties(
+    device: RawPtr,
+    handleType: I32,
+    fd: I32,
+    properties: RawPtr
+) -> I32 {
+    unsafe {
+        if !vulkanHasDeviceCommand(device, VulkanDeviceCommand.getMemoryFdProperties) {
+            return VulkanMissingCommand.result
+        }
+        let query = vulkanGetMemoryFdPropertiesCommand(device, VulkanDeviceCommand.getMemoryFdProperties)
+        return query(device, handleType, fd, properties)
+    }
+}
+
+// Whether the device can hand an allocation's memory out as a dma-buf: only
+// on a Linux kernel, and only when the driver resolves the export command.
+public function vulkanMemoryExportSupported(device: RawPtr) -> Bool {
+    return vulkanKernelDmaBuf() && vulkanHasDeviceCommand(device, VulkanDeviceCommand.getMemoryFd)
+}
+
+// A new dma-buf descriptor for `memory`, owned by the caller, or nothing when
+// the device has no export or the driver refuses this memory.
+public function vulkanGetMemoryFd(device: RawPtr, memory: RawPtr) -> Optional<I32> {
+    unsafe {
+        if !vulkanMemoryExportSupported(device) { return .None }
+        let get = vulkanGetMemoryFdCommand(device, VulkanDeviceCommand.getMemoryFd)
+        let descriptor = boxed<I32>(I32(-1))
+        let info = VkMemoryGetFdInfoKHR {
+            sType: I32(VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR),
+            memory: memory,
+            handleType: I32(VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
+        }
+        if get(device, info, descriptor.pointer()) != I32(VK_SUCCESS) { return .None }
+        return .Some(boxedValue<I32>(descriptor))
+    }
+}
+
+// Whether the kernel under the build shares memory as dma-bufs: Linux's, which
+// Tessera runs on too.
+function vulkanKernelDmaBuf() -> Bool {
+    return match targetPlatform!() {
+        Linux, Tessera -> true
+        else -> false
+    }
+}

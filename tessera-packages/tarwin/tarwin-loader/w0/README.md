@@ -1,0 +1,123 @@
+# Stage-0 QEMU verification
+
+Experimental, verification-only Swift for disposable emulator kernels. This
+is not an audited production crypto library. No keys are generated and no
+private key material is compiled into this module.
+
+Edwards arithmetic follows [public-domain TweetNaCl](https://tweetnacl.cr.yp.to/)
+and RFC 8032. The verifier rejects noncanonical points/scalars, negative zero,
+the identity key and keys outside the prime-order subgroup. SHA-512 uses
+FIPS 180-4. The public-data scalar multiplication is variable-time.
+
+ML-DSA-65 follows FIPS 204 with SHAKE from FIPS 202. The eight polynomials
+(8 KiB) live in caller-provided scratch. The small test fixture is public
+verification data only (key, context, message, signature) from
+[NIST ACVP-Server, ML-DSA sigVer FIPS204, group 3 case 43](https://github.com/usnistgov/ACVP-Server/tree/master/gen-val/json-files/ML-DSA-sigVer-FIPS204).
+
+Run `swift test -c release` here. Passing these host vectors does not
+authenticate an archive or constitute a guest boot.
+
+The EFI harness imports `TarwinW0Verify` after `KCore`, `TarwinBoot`,
+`Tarboot` and `TarwinLoader`. Pass independently established trusted UTC,
+security floor, slot, debug-emulator authorization, train/TIR, address limit
+and real CPU baseline support in `W0Policy`. Missing inputs must not be
+substituted from the signed file. Compile/link this package only in a
+disposable debug harness. Supply an independently provisioned TQE1 pin, the
+detached TSG1, the exact TIRA snapshot and private disjoint scratch (54 BlakeCv,
+2048 Int32, 1024 message bytes) to `authorizeQEMUStage0`. Keep the returned
+ELF slice pinned, DMA-inaccessible and immutable through placement; never
+reopen the ESP. The call neither maps pages nor transfers control.
+
+The W0 archive must have exactly two disjoint uncompressed members,
+`boot.json` and `kernel`. Their individual BLAKE3 digests, the canonical
+debug configuration, rollback floor, both layers' hybrid signatures and
+the kernel's identity, role, train, CPU and relocation-free R/RX subset
+all have to pass. Release mode and non-enrolled machines must not call this
+entry point. This is not a production trust-store or PKI implementation.
+
+The default host suite checks actual tagged AArch64 and x64 archives from
+the platform's Embedded Swift kernel, without executing them. The previous
+signed but untagged AArch64 entry must fail. The public corpus is confined to
+the test target; the captured UTC is an independent test input from that
+run, never a clock to use in the guest. No private key is in the corpus.
+
+## W1 restricted user-set verification
+
+`authorizeQEMUStage1(archive:signature:enrollment:systemEnrollment:policy:contract:hashes:polynomials:message:)`
+is the debug-QEMU verification entry point for AArch64, x64 and RV64. Use the W0 modules, scratch sizes,
+real CPU checks, UTC, slot and TPM floor above. The boot pin covers the
+archive and kernel; the system pin covers each user image. The two TQE1
+public pins and `EarlyRIDLContract` (ABI UUID,
+exact RIDL symbol, canonical interface SHA-256 and function type tag) must
+be installed independently. Do not copy any from the archive or assume a
+platform-dependent symbol RVA or a fixed load address. The verifier requires
+the process-entry tag from Tarwin §11.2 (`0x4d3e7643`) and the corresponding
+BTI, ENDBR64 or labelled LPAD; callers
+cannot substitute the W0 handoff tag or an interoperability fixture's tag.
+The installed contract must also match the published 26.11.1
+`LibTessera.processCurrent` freeze. Matching the unsigned freeze proves
+compatibility only: it does not supply a signing identity or enrollment.
+Use `withProvisionedDebugW1SDK` to authenticate the SDK bytes and the
+machine-specific receipt under the protected system pin and trusted clock.
+
+The accepted TIRA has four disjoint, uncompressed, hash-verified members:
+`boot.json`, `kernel`, `tessera.init` and `LibTessera`. Each native image has
+its own verified TSG1. The userspace subset has one file-backed RX load per
+image, no grants, TLS, runtime lookups or dispatch slots; init has one eager
+function import inside RELRO, and the framework has no entry or imports.
+The result borrows the same immutable member bytes, gives the exact RX
+intervals **as RVAs**, and resolves an import slot to a tagged export RVA.
+`archiveSHA256` covers the complete TIRA (excluding its detached signature);
+`configurationSHA256` covers exactly the authorized `boot.json` member, not
+reserialized JSON. Compare them against the ordered firmware event records.
+`initSHA256` covers the entire signed init ELF, not its archive directory
+entry, BLAKE3 build ID or rounded code range.
+
+The separate debug `authorizeQEMUSystemRoot` profile requires those four
+members **and exactly one** uncompressed `system.trfs.root`. Ordinary W0/W1
+never accept it. The result's `bootSet` borrows the same immutable signed
+archive; `metadataHeadSHA256` copies the 32 nonzero-as-a-whole raw digest
+bytes from its BLAKE3-checked, disjoint fifth member. It is not a sector
+number, a hash of the digest, or authority to mount. The consumer must
+verify the actual nonempty TRFS head and compare SHA-256 of its 4096 bytes
+before measuring it or publishing a read-only system mount.
+
+`SystemRootCorpus` uses independent host-test keys and a W0 test kernel;
+do not boot it. Each malformed archive reconstructed by `RootFixture` has
+its own valid detached signature. The positive root is SHA-256 of I/O's
+TRFS fixture metadata head, not of an empty reference.
+
+`set.addressPlan(for:occupied:nextRandom:)` chooses both image reservations from
+Appendix A.2's image window. Hold exclusive map ownership, pass every
+occupied image reservation in ascending order, and draw from the seeded
+kernel CSPRNG. Commit the returned pair atomically before releasing the
+lock. The planner counts aligned starts after fragmentation and rejects
+entropy below 28 bits, including for the second image after placing init.
+It may refuse a tight pair before drawing if it cannot guarantee enough
+framework positions for every init bias. A result gives the exact library
+RX bounds, slot VA, target VA, per-ISA slot format, and pages
+to seal. None is evidence that a mapping exists or a pointer is signed.
+
+Before entry, the kernel must still verify and install pages from those
+bytes, establish private mapping provenance, authenticate the function
+pointer for the process and seal RELRO, extend PCR 10 with `initSHA256` and
+publish the protected event log. Verification does none of those things.
+On x64 and RV64, `prepareCFIImportPage` reconstructs the private slot page from
+the verified file and writes the raw export address. The checked thunk uses
+the full tag plus IBT or labelled LPAD; this helper does not enable either.
+Seal RELRO read-only/non-executable with no writable aliases before entry.
+Only the AArch64 slot is signed with the process IA key and storage modifier.
+
+`InteropW1` is **host test data, not a boot set for execution**. Its two
+fresh public pins, UUID, ABI hash, entry tag, export and stub bodies are
+test-only. The writer supplied both ELF files, and the platform's
+`stage1BootSet` assembler packed the signed members. The two other sidecars
+cover correctly rehashed, repacked archives with one invalid native
+signature (init Ed25519 or library ML-DSA-65), so a valid detached
+signature alone cannot pass. No production or live-harness key was used.
+
+To also exercise a newly signed fixture on the host, set
+`W0_TEST_ARCHIVE`, `W0_TEST_SIGNATURE`, `W0_TEST_ENROLLMENT` and
+`W0_TEST_UTC` (an independently supplied Unix time) for the test command.
+Set `W0_TEST_MACHINE` and `W0_TEST_ENTRY_HEX` from the expected build
+manifest for other targets (defaults: `aarch64` and `4010`).

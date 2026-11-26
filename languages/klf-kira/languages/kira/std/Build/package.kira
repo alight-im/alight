@@ -1,0 +1,11 @@
+construct Build extends Package {
+    let version: String = "26.11.1"
+    let kind: PackageKind = .Library
+    let moduleRoot: String = "Build"
+    let dependencies: [Dependency] = [
+        Dependency { name: "Kten", path: "../Kten" },
+        Dependency { name: "Archive", path: "../Archive" },
+        Dependency { name: "Elf", path: "../Elf" },
+        Dependency { name: "Network", path: "../Network" }
+    ]
+}

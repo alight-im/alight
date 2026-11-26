@@ -1,0 +1,37 @@
+//! Anthropic: Claude Haiku 5.5 (claude-haiku-5-5)
+//!
+//! The model's constant, with its identity, capabilities and endpoint, as the SDK catalogue declares it.
+import Foundation
+
+/// Anthropic: Claude Haiku 5.5 (claude-haiku-5-5)
+let ClaudeHaiku55: Model = Model {
+    identity: ModelIdentity {
+        provider: .Anthropic,
+        family: .Claude,
+        variant: .Some(.Haiku),
+        version: "5.5"
+    },
+    capabilities: ModelCapabilities {
+        input: [.Text, .Image, .File],
+        output: [.Text],
+        streaming: true,
+        toolCalling: true,
+        structuredOutput: true,
+        reasoning: true,
+        promptCaching: true
+    },
+    remoteIDs: [
+        RemoteModelID {
+            service: .Anthropic,
+            protocol: .Anthropic,
+            region: .Some(.Global),
+            id: "claude-haiku-5-5"
+        },
+        RemoteModelID {
+            service: .AmazonBedrock,
+            protocol: .Bedrock,
+            region: .Some(.Global),
+            id: "anthropic.claude-haiku-5-5"
+        }
+    ]
+}

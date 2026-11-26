@@ -1,0 +1,136 @@
+import Foundation
+import KiraUI
+import FileOperations
+
+// What Inlay holds between folders: what Copy or Cut put aside, and the copy
+// or move under way, which takes one entry each time the window is built so
+// its progress shows and it can be cancelled between entries. A collision
+// stops it until the person answers.
+
+struct Held {
+    var sources: [String] = []
+    var kind: TransferKind = .Copy
+}
+
+struct Work {
+    var held: Held = Held {}
+    var transfer: Transfer? = .None
+    // The name of the entry the destination already has, waiting for an
+    // answer, and the answer once given.
+    var collides: String? = .None
+    var choice: Collision? = .None
+    // The entries that could not be transferred, for the person to see.
+    var failed: [String] = []
+}
+
+namespace WorkSlot {
+    let key: PersistentStateKey = PersistentStateKey { name: "inlay.work" }
+}
+
+function work() -> RawPtr {
+    if !ambientStateHas(WorkSlot.key) {
+        ambientStatePut(WorkSlot.key, nativeUserData(nativeState(Work {})))
+    }
+    return ambientStateGet(WorkSlot.key)
+}
+
+// Puts `sources` aside to copy, or to move with `.Move`, into the folder
+// pasted into next.
+function hold(sources: borrow [String], kind: TransferKind) {
+    unsafe {
+        var state = nativeRecover<Work>(work())
+        state.held = Held { sources: copy sources, kind: kind }
+    }
+}
+
+// What is put aside, and how.
+function held() -> Held {
+    unsafe {
+        return copy nativeRecover<Work>(work()).held
+    }
+}
+
+// Starts copying or moving what is put aside into `folder`. What was cut is
+// put aside no longer: it is on its way.
+function pasteInto(folder: borrow String) {
+    unsafe {
+        var state = nativeRecover<Work>(work())
+        if state.held.sources.count == 0 || state.transfer.isSome() { return }
+        state.transfer = .Some(transferOf(state.held.kind, state.held.sources, folder))
+        state.failed = []
+        match state.held.kind {
+            Move -> state.held = Held {}
+            Copy -> {}
+        }
+        redrawAfter(0)
+    }
+}
+
+// The transfer under way: how far it is, and the collision it waits on.
+function transferShown() -> (Transfer?, String?) {
+    unsafe {
+        let state = nativeRecover<Work>(work())
+        return (copy state.transfer, copy state.collides)
+    }
+}
+
+// The entries the last transfer could not move or copy.
+function transferFailures() -> [String] {
+    unsafe {
+        return copy nativeRecover<Work>(work()).failed
+    }
+}
+
+// Takes the next entry of the transfer under way, unless it waits on a
+// collision, and builds the window again for the one after.
+function advanceTransfer() {
+    unsafe {
+        var state = nativeRecover<Work>(work())
+        var transfer = try state.transfer otherwise return
+        if state.collides.isSome() && state.choice.isNone() { return }
+        let step = transfer.step(copy state.choice)
+        state.choice = .None
+        state.collides = .None
+        match step {
+            Finished -> {
+                state.transfer = .None
+                log info(
+                    "a transfer finished",
+                    arrived: transfer.arrived.count,
+                    kept: transfer.kept.count
+                )
+                return
+            }
+            Collides(name) -> state.collides = .Some(name)
+            Failed(failure) -> {
+                log warn("an entry could not be transferred", failure)
+                state.failed.append(traceText(failure))
+            }
+            Arrived, Skipped -> {}
+        }
+        state.transfer = .Some(transfer)
+        redrawAfter(0)
+    }
+}
+
+// Answers the collision the transfer waits on.
+function answerCollision(choice: Collision) {
+    unsafe {
+        var state = nativeRecover<Work>(work())
+        state.choice = .Some(choice)
+        redrawAfter(0)
+    }
+}
+
+// Stops the transfer: what it had not reached stays where it is.
+function cancelTransfer() {
+    unsafe {
+        var state = nativeRecover<Work>(work())
+        var transfer = try state.transfer otherwise return
+        transfer.cancel()
+        log info("a transfer was cancelled", arrived: transfer.arrived.count, kept: transfer.kept.count)
+        state.transfer = .None
+        state.collides = .None
+        state.choice = .None
+    }
+}

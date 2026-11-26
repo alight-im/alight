@@ -1,0 +1,51 @@
+# Tarwin random
+
+`KernelRandom` combines the 64-byte protected TBIB boot seed, a freshly
+collected 32-byte checked hardware sample, policy and current epoch with
+domain-separated BLAKE3 derive_key. Its ChaCha20 generator uses a fresh key
+for each block: the first half replaces the key, only the second supplies
+output. Do not copy generator storage, log seeds or expose its state.
+
+The platform serializes all access, calls `reseed` with new checked samples
+throughout operation (before the per-sample budget of 32,768 output blocks
+is exhausted), and supplies an independently trusted generation
+on each request. A restore must update that generation before any guest
+CPU resumes. Nil, or a changed generation, disables output until successful
+reseed. Never classify a snapshot-capable VM as physical. Debug QEMU
+may use swtpm with a trusted rotating VM-generation witness or an
+independently enforced non-restorable launch. Only the latter may pass
+`fixedDebugQEMU` from the validated debug TBIB. It contributes no
+entropy. A fixed generator cannot switch ID or mode, even by reseeding.
+Certified mode never accepts a fixed generation or credits swtpm or virtio-rng.
+
+Use `word(generation:)` as the input to the W1 placement sampler. This
+library does not detect hardware, furnish a generation witness or schedule
+the entropy service. Without those platform contracts it does not authorize
+live placement.
+
+The native private Random.fill call takes one user address for a 32-byte
+seed. It returns the matching 128-bit generation in the two scalar results
+(zero only for physical hardware) after fault-checked copy-out. The public
+backend fills arbitrary buffers from private per-thread state; its coherent
+epoch reader is supplied by the platform. An output buffer may be used only
+after success. The provider does not install exception vectors, TLS or a
+shared page.
+
+TarwinProcessKeys issues exactly one five-pair AArch64 PAC bank to a child
+with a pinned initial map before it runs. Reserve the child/root *before*
+signing the imports. Hold the tree/task locks and RNG lock during creation.
+Provide ten aligned words of exclusive kernel memory, never user-, dump- or
+DMA-accessible. A sibling, different root or disabled return gate cannot
+borrow the bank. Only IA is available during private import signing; the
+full bank is available for a runnable thread at its final return gate.
+Both borrows read a trusted live generation under the platform's exclusive
+restore/task gate. A missing or changed generation permanently retires the
+bank, even if the old ID reappears or the RNG is reseeded. On a known
+rotation, retire all affected banks under that gate before any CPU can use
+old keys; retire those children rather than rekeying them in place. The
+provider cannot detect a restore while a key callback or guest is running.
+The trusted leaf must not retain or log either view. The platform owns
+architectural installation/restoration and clearing any transient state.
+After all CPUs and readers retire the child, consume the owner to scrub the
+bank with volatile stores before releasing the backing. This package neither
+supplies entropy provenance nor authorizes a launch or a user return.

@@ -1,0 +1,274 @@
+--- a/hw/acpi/Kconfig
++++ b/hw/acpi/Kconfig
+@@ -63,7 +63,7 @@
+ config ACPI_VMGENID
+     bool
+     default y
+-    depends on PC
++    depends on PC || ARM_VIRT
+ 
+ config ACPI_VMCLOCK
+     bool
+--- a/hw/acpi/vmgenid.c
++++ b/hw/acpi/vmgenid.c
+@@ -12,7 +12,11 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qapi/error.h"
++#include "crypto/random.h"
+ #include "qemu/module.h"
++#include "qemu/error-report.h"
++#include "hw/core/boards.h"
++#include "system/runstate.h"
+ #include "hw/acpi/acpi.h"
+ #include "hw/acpi/aml-build.h"
+ #include "hw/acpi/vmgenid.h"
+@@ -168,9 +172,54 @@
+ /* After restoring an image, we need to update the guest memory and notify
+  * it of a potential change to VM Generation ID
+  */
++static int vmgenid_rotate(VmGenIdState *vms, Error **errp)
++{
++    QemuUUID fresh;
++
++    if (qcrypto_random_bytes(fresh.data, sizeof(fresh.data), errp) < 0) {
++        return -EIO;
++    }
++    fresh.data[6] = (fresh.data[6] & 0x0f) | 0x40;
++    fresh.data[8] = (fresh.data[8] & 0x3f) | 0x80;
++    vms->guid = fresh;
++    return 0;
++}
++
+ static int vmgenid_post_load(void *opaque, int version_id)
+ {
+     VmGenIdState *vms = opaque;
++    if (vms->rotate_on_load) {
++        uint64_t p = vms->pinned_page;
++        MemoryRegion *ram = MACHINE(qdev_get_machine())->ram;
++        MemoryRegionSection s;
++        QemuUUID guid_le;
++
++        if (!runstate_check(RUN_STATE_PAUSED)) {
++            error_report("vmgenid: destination must already be paused");
++            return -EINVAL;
++        }
++        if (ldq_le_p(vms->vmgenid_addr_le) != p + VMGENID_GUID_OFFSET) {
++            error_report("vmgenid: refusing unbound restore slot");
++            return -EINVAL;
++        }
++        s = memory_region_find(get_system_memory(), p, VMGENID_FW_CFG_SIZE);
++        bool direct = s.mr && s.mr == ram && ram->container == get_system_memory() &&
++                      p >= ram->addr && s.offset_within_region == p - ram->addr &&
++                      s.offset_within_address_space == p &&
++                      int128_eq(s.size, int128_make64(VMGENID_FW_CFG_SIZE));
++        if (!direct || vmgenid_rotate(vms, NULL) < 0) {
++            memory_region_unref(s.mr);
++            return -EIO;
++        }
++        guid_le = qemu_uuid_bswap(vms->guid);
++        hwaddr off = s.offset_within_region + VMGENID_GUID_OFFSET;
++        memcpy((uint8_t *)memory_region_get_ram_ptr(ram) + off,
++               guid_le.data, sizeof(guid_le.data));
++        memory_region_set_dirty(ram, off, sizeof(guid_le.data));
++        memory_region_unref(s.mr);
++        /* The stopped ARM fixture polls the page; no interrupt or MMIO. */
++        return 0;
++    }
+     vmgenid_update_guest(vms);
+     return 0;
+ }
+@@ -213,11 +262,24 @@
+ 
+     qemu_register_reset(vmgenid_handle_reset, vms);
+ 
++    if (vms->rotate_on_load) {
++        if (!vms->pinned_page || vms->pinned_page >= (1ULL << 32) ||
++            vms->pinned_page % VMGENID_FW_CFG_SIZE) {
++            error_setg(errp, "vmgenid: need a pinned 4K page below 4G");
++            return;
++        }
++        if (vmgenid_rotate(vms, errp) < 0) {
++            return;
++        }
++    }
++
+     vmgenid_update_guest(vms);
+ }
+ 
+ static const Property vmgenid_device_properties[] = {
+     DEFINE_PROP_UUID(VMGENID_GUID, VmGenIdState, guid),
++    DEFINE_PROP_BOOL("x-rotate-on-load", VmGenIdState, rotate_on_load, false),
++    DEFINE_PROP_UINT64("x-pinned-page", VmGenIdState, pinned_page, 0),
+ };
+ 
+ static void vmgenid_device_class_init(ObjectClass *klass, const void *data)
+@@ -236,11 +298,115 @@
+     .parent        = TYPE_DEVICE,
+     .instance_size = sizeof(VmGenIdState),
+     .class_init    = vmgenid_device_class_init,
++};
++
++/* Test-only virt-11.1 machine aperture; no RAM backing, DMA or IRQ. */
++#define RO_GENID_BASE 0x090d0000ULL
++#define RO_GENID_SIZE 0x4000
++typedef struct {
++    VmGenIdState parent;
++    MemoryRegion mmio;
++    uint64_t serial;
++} RoGenId;
++
++static bool ro_accepts(void *opaque, hwaddr off, unsigned size, bool write,
++                       MemTxAttrs attrs)
++{
++    return !write && size == 8 && !(off & 7) && off < 32;
++}
++
++static uint64_t ro_read(void *opaque, hwaddr off, unsigned size)
++{
++    RoGenId *s = opaque;
++    QemuUUID le = qemu_uuid_bswap(s->parent.guid);
++    switch (off) {
++    case 0:  return 0x314449474d565754ULL; /* TWVMGID1 */
++    case 8:  return s->serial;
++    case 16: return ldq_le_p(le.data);
++    case 24: return ldq_le_p(le.data + 8);
++    default: return 0;
++    }
++}
++
++static const MemoryRegionOps ro_ops = {
++    .endianness = DEVICE_LITTLE_ENDIAN, .read = ro_read,
++    .valid = { .min_access_size = 8, .max_access_size = 8, .accepts = ro_accepts },
++    .impl = { .min_access_size = 8, .max_access_size = 8 },
+ };
+ 
++static int ro_rotate(RoGenId *s, Error **errp)
++{
++    if (s->serial == UINT64_MAX) {
++        error_setg(errp, "generation version exhausted");
++        return -EOVERFLOW;
++    }
++    if (vmgenid_rotate(&s->parent, errp) < 0) {
++        return -EIO;
++    }
++    s->serial++;
++    return 0;
++}
++
++static void ro_reset(void *opaque)
++{
++    ro_rotate(opaque, &error_fatal);
++}
++
++static int ro_post_load(void *opaque, int version)
++{
++    return runstate_check(RUN_STATE_PAUSED) ? ro_rotate(opaque, NULL) : -EINVAL;
++}
++
++static const VMStateDescription ro_state = {
++    .name = TYPE_VMGENID_RO, .version_id = 1, .minimum_version_id = 1,
++    .post_load = ro_post_load,
++    .fields = (const VMStateField[]) { VMSTATE_END_OF_LIST() },
++};
++
++static void ro_realize(DeviceState *dev, Error **errp)
++{
++    static uint8_t register_abi = 1; /* discovery only, not an epoch */
++    RoGenId *s = (RoGenId *)dev;
++    MemoryRegion *sys = get_system_memory();
++    MemoryRegionSection region;
++    if (strcmp(object_get_typename(OBJECT(qdev_get_machine())), "virt-11.1-machine") ||
++        !fw_cfg_find() || fw_cfg_dma_enabled(fw_cfg_find()) ||
++        find_vmgenid_dev() != OBJECT(dev) || s->parent.pinned_page ||
++        s->parent.rotate_on_load) {
++        error_setg(errp, "read-only VMGenID requires virt-11.1, no fw_cfg DMA and no ACPI writer");
++        return;
++    }
++    region = memory_region_find(sys, RO_GENID_BASE, RO_GENID_SIZE);
++    if (region.mr) {
++        memory_region_unref(region.mr);
++        error_setg(errp, "VMGenID aperture overlaps another mapping");
++        return;
++    }
++    if (ro_rotate(s, errp) < 0) {
++        return;
++    }
++    memory_region_init_io(&s->mmio, OBJECT(dev), &ro_ops, s, TYPE_VMGENID_RO, RO_GENID_SIZE);
++    memory_region_add_subregion(sys, RO_GENID_BASE, &s->mmio);
++    fw_cfg_add_file(fw_cfg_find(), "etc/tarwin/vmgenid-ro", &register_abi, 1);
++    qemu_register_reset(ro_reset, s);
++}
++
++static void ro_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    dc->realize = ro_realize;
++    dc->vmsd = &ro_state;
++}
++
++static const TypeInfo ro_info = {
++    .name = TYPE_VMGENID_RO, .parent = TYPE_VMGENID,
++    .instance_size = sizeof(RoGenId), .class_init = ro_class_init,
++};
++
+ static void vmgenid_register_types(void)
+ {
+     type_register_static(&vmgenid_device_info);
++    type_register_static(&ro_info);
+ }
+ 
+ type_init(vmgenid_register_types)
+--- a/hw/arm/virt-acpi-build.c
++++ b/hw/arm/virt-acpi-build.c
+@@ -43,6 +43,7 @@
+ #include "hw/acpi/cxl.h"
+ #include "hw/acpi/memory_hotplug.h"
+ #include "hw/acpi/generic_event_device.h"
++#include "hw/acpi/vmgenid.h"
+ #include "hw/acpi/tpm.h"
+ #include "hw/acpi/hmat.h"
+ #include "hw/arm/smmuv3.h"
+@@ -1473,6 +1474,12 @@
+     }
+ 
+     /* XSDT is pointed to by RSDP */
++    Object *genid = find_vmgenid_dev();
++    if (genid && !object_dynamic_cast(genid, TYPE_VMGENID_RO)) {
++        acpi_add_table(table_offsets, tables_blob);
++        vmgenid_build_acpi(VMGENID(genid), tables_blob, tables->vmgenid,
++                           tables->linker, vms->oem_id);
++    }
+     xsdt = tables_blob->len;
+     build_xsdt(tables_blob, tables->linker, table_offsets, vms->oem_id,
+                vms->oem_table_id);
+@@ -1590,6 +1597,10 @@
+ 
+     fw_cfg_add_file(vms->fw_cfg, ACPI_BUILD_TPMLOG_FILE, tables.tcpalog->data,
+                     acpi_data_len(tables.tcpalog));
++    Object *genid = find_vmgenid_dev();
++    if (genid && !object_dynamic_cast(genid, TYPE_VMGENID_RO)) {
++        vmgenid_add_fw_cfg(VMGENID(genid), vms->fw_cfg, tables.vmgenid);
++    }
+ 
+     if (vms->ras) {
+         assert(vms->acpi_dev);
+--- a/include/hw/acpi/vmgenid.h
++++ b/include/hw/acpi/vmgenid.h
+@@ -7,6 +7,7 @@
+ #include "qom/object.h"
+ 
+ #define TYPE_VMGENID           "vmgenid"
++#define TYPE_VMGENID_RO        "tarwin-virt-vmgenid-ro"
+ #define VMGENID_GUID             "guid"
+ #define VMGENID_GUID_FW_CFG_FILE      "etc/vmgenid_guid"
+ #define VMGENID_ADDR_FW_CFG_FILE      "etc/vmgenid_addr"
+@@ -21,6 +22,8 @@
+ struct VmGenIdState {
+     DeviceState parent_obj;
+     QemuUUID guid;                /* The 128-bit GUID seen by the guest */
++    bool rotate_on_load;
++    uint64_t pinned_page;         /* destination policy, never migrated */
+     uint8_t vmgenid_addr_le[8];   /* Address of the GUID (little-endian) */
+ };
+ 
