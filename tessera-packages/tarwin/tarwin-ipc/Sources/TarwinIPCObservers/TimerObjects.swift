@@ -91,7 +91,7 @@ public struct TimerSlot {
 /// alarm and refuses the sleep while `monotonicWakeSources` is nonzero.
 /// Callbacks enqueue work and never re-enter the table or the ports.
 public struct TimerTable: ~Copyable {
-  private let slots: UnsafeMutableBufferPointer<TimerSlot>
+  private let slots: IPCPinnedSlab<TimerSlot>
   private var freeHead = -1
   /// Heaps 0 and 1 order the armed Monotonic timers by exact deadline and by
   /// window end, 2 and 3 the armed Boot timers the same way, 4 the armed
@@ -105,8 +105,11 @@ public struct TimerTable: ~Copyable {
   /// the kernel does not enter system sleep while there is one (TS-088).
   public private(set) var monotonicWakeSources = 0
 
+  // Invariant: `storage` is pinned storage that outlives this table and is
+  // never touched outside it; each element is already initialized by the
+  // caller as a `TimerSlot`.
   public init(storage: UnsafeMutableBufferPointer<TimerSlot>) {
-    slots = storage
+    unsafe slots = IPCPinnedSlab(storage)
     for i in slots.indices {
       slots[i] = TimerSlot()
       slots[i].freeNext = i + 1 == slots.count ? -1 : i + 1
@@ -410,8 +413,10 @@ public struct TimerTable: ~Copyable {
     case .wrongType: return .wrongType
     case .accessDenied: return .denied
     case .found(let ref):
-      object = ref.header.pointee.koid
-      ref.drop { _ in preconditionFailure("lost locked timer reference") }
+      // Invariant: `ref` pins the object header for exactly this lookup.
+      unsafe object = ref.header.pointee.koid
+      // Invariant: the object reference is still held; dropping it cannot retire the object synchronously here.
+      unsafe ref.drop { _ in preconditionFailure("lost locked timer reference") }
     }
     guard let i = index(of: object) else { return .invalidHandle }
     if let (oldPort, op) = disarm(i) {
@@ -454,8 +459,10 @@ public struct TimerTable: ~Copyable {
     case .wrongType: return .wrongType
     case .accessDenied: return .denied
     case .found(let ref):
-      object = ref.header.pointee.koid
-      ref.drop { _ in preconditionFailure("lost locked timer reference") }
+      // Invariant: `ref` pins the object header for exactly this lookup.
+      unsafe object = ref.header.pointee.koid
+      // Invariant: the object reference is still held; dropping it cannot retire the object synchronously here.
+      unsafe ref.drop { _ in preconditionFailure("lost locked timer reference") }
     }
     guard let i = index(of: object) else { return .invalidHandle }
     var port: UInt64 = 0
@@ -464,8 +471,10 @@ public struct TimerTable: ~Copyable {
     case .wrongType: return .wrongType
     case .accessDenied: return .denied
     case .found(let ref):
-      port = ref.header.pointee.koid
-      ref.drop { _ in preconditionFailure("lost locked port reference") }
+      // Invariant: `ref` pins the port object header for exactly this lookup.
+      unsafe port = ref.header.pointee.koid
+      // Invariant: the object reference is still held; dropping it cannot retire the object synchronously here.
+      unsafe ref.drop { _ in preconditionFailure("lost locked port reference") }
     }
     if let (oldPort, op) = disarm(i) {
       completeCancellation(oldPort, op, at: now, ports: &ports)
