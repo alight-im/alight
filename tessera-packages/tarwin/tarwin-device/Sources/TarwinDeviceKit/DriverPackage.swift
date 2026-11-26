@@ -105,7 +105,7 @@ public enum DriverPackageRejection: Equatable, Sendable {
   case unknownUsedFamily
   /// The named family exists but section 18.4 gives drivers no authority to
   /// consume it. A manifest cannot use `uses` to reach a system-service,
-  /// Ember, kernel-only or application-only family.
+  /// KMetal, kernel-only or application-only family.
   case familyNotDriverUsable
   case sharedModelForbiddenByFamily
   case emptyFirmwarePath

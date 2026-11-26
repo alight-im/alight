@@ -18,13 +18,14 @@ public enum TarwinEntitlement {
   public static let powerWake: UInt64 = 1 << 10
   public static let powerWakeLock: UInt64 = 1 << 11
   public static let specifiedMask: UInt64 = 0xfff
-  public static let emberMask: UInt64 = 0xffff_ffff_0000_0000
-  public static let validMask: UInt64 = specifiedMask | emberMask
+  public static let kmetalMask: UInt64 = 0xffff_ffff_0000_0000
+  public static let validMask: UInt64 = specifiedMask | kmetalMask
 
-  /// Ember entitlements are queried by GPU drivers rather than interpreted by
-  /// the kernel. The upper 32 bits keep them distinct from kernel gates.
+  /// KMetal entitlements are queried by GPU drivers rather than interpreted by
+  /// the kernel's own object gates. The upper 32 bits keep them distinct from
+  /// those gates.
   @_semantics("tarwin.context.any")
-  public static func ember(_ index: UInt32) -> UInt64? {
+  public static func kmetal(_ index: UInt32) -> UInt64? {
     guard index < 32 else { return nil }
     return UInt64(1) << (32 + index)
   }

@@ -37,7 +37,7 @@ func cases() -> [String] {
     "net.filters", "net.vpn", "hv.guest-tessera", "hv.guest-linux", "hv.guest-android",
     "hv.guest-windows", "hv.architecture-suite", "hv.device-assignment", "hv.dirty-log",
     "tvmm.snapshot-restore", "tvmm.migration", "tvmm.hotplug", "tvmm.job-limits",
-    "tvmm.venus", "tvmm.tvgpu-ember", "tvmm.console", "android.per-window-surfaces",
+    "tvmm.venus", "tvmm.tvgpu-kmetal", "tvmm.console", "android.per-window-surfaces",
     "android.grant-isolation",
     "power.10000-cycles", "power.wake", "power.thermal", "boot.ab-fallback", "boot.rollback",
     "boot.recovery", "boot.soft-reboot", "boot.live-update", "probes.verifier-positive",
@@ -66,8 +66,8 @@ func cases() -> [String] {
     "trace.crash-report", "trace.debug-dump", "trace.stop-all", "trace.release-no-debugger",
     "train.hv-version", "train.changelog", "train.decisions", "train.external-contracts",
     "security.attestation-challenge", "security.key-isolation", "device.kmetal-paravirtual-gpu",
-    "tvmm.ember-context-grants", "tvmm.ember-clear-blit", "tvmm.ember-ordered-release",
-    "tvmm.ember-quarantine", "tvmm.mosaic-present-deadline",
+    "tvmm.kmetal-context-grants", "tvmm.kmetal-clear-blit", "tvmm.kmetal-ordered-release",
+    "tvmm.kmetal-quarantine", "tvmm.mosaic-present-deadline",
   ] + limitCases + diagnosticCases + probeHooks + decisionCases
 }
 

@@ -81,8 +81,8 @@ final class SparseTests: XCTestCase {
 
   func testSystemBindingValidationAtomicInstallAndInvalidationOrdering() {
     accounting(
-      entitlements: TarwinEntitlement.ember(0)!,
-      executableEntitlements: TarwinEntitlement.ember(0)!) { client, driver, tree, _, _, _ in
+      entitlements: TarwinEntitlement.kmetal(0)!,
+      executableEntitlements: TarwinEntitlement.kmetal(0)!) { client, driver, tree, _, _, _ in
       guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
         return XCTFail()
       }
@@ -264,8 +264,8 @@ final class SparseTests: XCTestCase {
 
   func testDeviceLocalBindingCompositionAndDrainOrder() {
     accounting(
-      entitlements: TarwinEntitlement.ember(0)!,
-      executableEntitlements: TarwinEntitlement.ember(0)!) { client, driver, tree, _, _, _ in
+      entitlements: TarwinEntitlement.kmetal(0)!,
+      executableEntitlements: TarwinEntitlement.kmetal(0)!) { client, driver, tree, _, _, _ in
       guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
         return XCTFail()
       }
@@ -337,8 +337,8 @@ final class SparseTests: XCTestCase {
 
   func testRandomizedBindUnbindChurnMatchesReferenceState() {
     accounting(
-      entitlements: TarwinEntitlement.ember(0)!,
-      executableEntitlements: TarwinEntitlement.ember(0)!) { client, driver, tree, _, _, _ in
+      entitlements: TarwinEntitlement.kmetal(0)!,
+      executableEntitlements: TarwinEntitlement.kmetal(0)!) { client, driver, tree, _, _, _ in
       guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
         return XCTFail()
       }

@@ -18,7 +18,7 @@ private func nanoseconds() -> UInt64 {
 /// Cheapest batch of `batch` session cycles on the last context slot, with
 /// `open` other sessions held.
 private func cycleCost(open population: Int, batch: Int = 2000, batches: Int = 8) -> UInt64? {
-  guard let performance = TarwinEntitlement.ember(6), let render = TarwinEntitlement.ember(0)
+  guard let performance = TarwinEntitlement.kmetal(6), let render = TarwinEntitlement.kmetal(0)
   else { return nil }
   var best: UInt64?
   counterFixture(entitlements: render | performance, contexts: 1025) {

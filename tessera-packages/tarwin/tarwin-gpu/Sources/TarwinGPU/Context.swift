@@ -34,7 +34,7 @@ public enum GpuOperationClass {
     var bit: UInt64 = 1
     while bit < (1 << 7) {
       if operations & bit != 0 {
-        guard let index = entitlementIndex(bit), let entitlement = TarwinEntitlement.ember(index)
+        guard let index = entitlementIndex(bit), let entitlement = TarwinEntitlement.kmetal(index)
         else { return nil }
         result |= entitlement
       }

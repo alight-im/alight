@@ -304,7 +304,7 @@ inventories, verifies both collections independently, and accepts neither archiv
 The physical adapter records the observed `platform.form-factor` (desktop, laptop, development-board,
 server, phone, tablet, console or other), with the approved machine identity in the capture.
 W10 needs at least one x64 desktop and one Arm laptop or development board; a battery flag is not proof.
-The Ember presentation cases (executed here through the hosted Metal backend) require actual per-client grants, clear/blit, two ordered completions,
+The KMetal presentation cases (executed here through the hosted Metal backend) require actual per-client grants, clear/blit, two ordered completions,
 bounded failure recovery and Mosaic presentation against a WorkInterval deadline. Matching wire
 vectors alone do not prove any of those cases on a reference device.
 
@@ -347,7 +347,7 @@ physical evidence.
 
 | Spec | What each capture must show |
 | --- | --- |
-| §§1–4, 33, 36.1, 38 | Link map and signed service boundary; measured firmware and CPU admission; no ambient authority or fallback. Check train ABI, Driver API and TBIB windows, layers and changelog. For each TW decision cite the linked implementation and evidence for this build; a copy of the decision text is not proof. Bind canonical TRFS, Ember and MosaicDisplay contracts; missing upstream inputs block acceptance. |
+| §§1–4, 33, 36.1, 38 | Link map and signed service boundary; measured firmware and CPU admission; no ambient authority or fallback. Check train ABI, Driver API and TBIB windows, layers and changelog. For each TW decision cite the linked implementation and evidence for this build; a copy of the decision text is not proof. Bind canonical TRFS, KMetal and MosaicDisplay contracts; missing upstream inputs block acceptance. |
 | §§23–24 | Execute mapped guest RAM and failed access after revocation on the selected architecture, including remote CPUs; verify register state, exits, timer and interrupt routing. Check admission/refusal against discovered optional features, assigned DMA/IRQ isolation, actual guest boots, firmware and vTPM; exercise each host service with valid and revoked grants. An instruction fixture or debug console boot cannot satisfy any guest OS or production service gate. |
 | §§27–28 | Exercise each hook and permitted effect with an authenticated native probe, rejected authorization, map bounds, measured overhead, trace clock and counter ownership. Recover a panic record across warm reset, capture a debug dump, stop all CPUs, verify no release debugger. |
 | §32 | For each limit independently: boundary, one beyond, policy override where specified, cleanup, no partial success and concurrent use. The `.log` starts with a strict `tarwin-limit-health` v2 prefix whose exact field population is sealed beside each decimal limit in the definitions archive. It is bound to the collection, architecture, build, rule and unit. A maximum records the accepted boundary count and rejected one-beyond count; the ring range records both accepted ends, both outside rejections and one rejected in-range non-power. It records whether the specified policy/option override was exercised, then `cleanup complete` and `partial-success none`. Concurrent evidence names at least two simultaneous actors, `concurrent-use exercised`, `concurrent-overcommit none` and `concurrent-cleanup complete` before raw output. Malformed structure is NOT VERIFIED; incorrect counts, incomplete cleanup, partial success, concurrent overcommit or absent concurrent exercise are FAIL. |

@@ -3,7 +3,7 @@ import TarwinObject
 import XCTest
 
 private func videoEntitlement(_ index: UInt32) -> UInt64 {
-  guard let bit = TarwinEntitlement.ember(index) else { fatalError("bad entitlement") }
+  guard let bit = TarwinEntitlement.kmetal(index) else { fatalError("bad entitlement") }
   return bit
 }
 

@@ -20,7 +20,7 @@ final class GpuContextScaleBenchmarkTests: XCTestCase {
   }
 
   func testContextLifecycleCostDoesNotGrowWithHistory() {
-    guard let render = TarwinEntitlement.ember(0) else {
+    guard let render = TarwinEntitlement.kmetal(0) else {
       XCTFail("render entitlement bit missing")
       return
     }

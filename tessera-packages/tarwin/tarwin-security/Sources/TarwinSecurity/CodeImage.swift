@@ -81,6 +81,15 @@ public enum KernelEntitlement: UInt64, Sendable {
   case networkRaw = 9
   case powerWake = 10
   case powerWakeLock = 11
+  // KMetal operation classes occupy the upper half of the process entitlement
+  // word, in the operation order Tarwin.md section 25.4 names them (GP-073).
+  case kmetalRender = 32
+  case kmetalCompute = 33
+  case kmetalVideoDecode = 34
+  case kmetalVideoEncode = 35
+  case kmetalProtected = 36
+  case kmetalLowLatencyPresent = 37
+  case kmetalPerformance = 38
 }
 
 public struct KernelEntitlements: Equatable, Sendable {
@@ -92,8 +101,8 @@ public struct KernelEntitlements: Equatable, Sendable {
 }
 
 /// Entitlement queries use the signed image mask after the job ceiling has
-/// been applied. `tessera.ember.*` remains driver-visible policy and is not
-/// represented in this kernel-only mask.
+/// been applied. `tessera.kmetal.*` occupies the upper half of the mask for
+/// the kernel entitlement query GPU drivers use.
 public func entitlementGranted(
   _ entitlement: KernelEntitlement, signedMask: UInt64, jobCeiling: UInt64
 ) -> Bool {

@@ -20,7 +20,7 @@ final class GpuVideoSessionScaleBenchmarkTests: XCTestCase {
   }
 
   func testVideoSessionLifecycleCostDoesNotGrowWithHistory() {
-    guard let decode = TarwinEntitlement.ember(2) else {
+    guard let decode = TarwinEntitlement.kmetal(2) else {
       XCTFail("video decode entitlement bit missing")
       return
     }

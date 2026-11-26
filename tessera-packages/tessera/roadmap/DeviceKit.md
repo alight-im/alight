@@ -649,7 +649,7 @@ Clients reach families through the manager, which checks:
 | --- | --- |
 | Kernel-backed (`Block`, `NetworkInterface`) | The kernel only |
 | System-service families (`Display`, `Input`, `Audio`, `Sensors`, `Camera`, `Bluetooth`, `Wifi`, `Cellular`, `Battery` and the other power families, `Biometric`, `Gnss`, `Nfc`, `Uwb`, `Haptics`) | The one system service the family names |
-| `Gpu`, `Npu`, `VideoEngine` | Any process, through KMetal, with the GPU entitlements (`tessera.ember.*`, Tarwin.md section 25.4) enforced |
+| `Gpu`, `Npu`, `VideoEngine` | Any process, through KMetal, with the GPU entitlements (the exact `tessera.kmetal.*` operation names of Tarwin.md section 25.4) enforced |
 | `Serial`, `UsbDevice` for vendor devices | Applications with the device-access entitlement for the matching vendor and product, after user consent |
 
 ### 18.5 Privacy

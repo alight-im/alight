@@ -21,24 +21,24 @@ final class CanonicalEntitlementsTests: XCTestCase {
     Array(name.utf8).withUnsafeBufferPointer { index.contains(utf8Name: $0) }
   }
 
-  private func ember(
+  private func kmetal(
     _ name: String, signed: CanonicalEntitlementIndex, ceiling: CanonicalEntitlementIndex
   ) -> Bool {
     Array(name.utf8).withUnsafeBufferPointer {
-      emberEntitlementGranted(exactUtf8Name: $0, signed: signed, jobCeiling: ceiling)
+      kmetalEntitlementGranted(exactUtf8Name: $0, signed: signed, jobCeiling: ceiling)
     }
   }
 
   func testCanonicalArrayIndexesExactDecodedNames() {
     withIndex(
-      "[\"tessera.ember.gpu\",\"tessera.network.client\",\"tessera.network.server\"]"
+      "[\"tessera.kmetal.render\",\"tessera.network.client\",\"tessera.network.server\"]"
     ) { optional in
       let grants = optional!
       XCTAssertTrue(contains(grants, "tessera.network.client"))
-      XCTAssertTrue(contains(grants, "tessera.ember.gpu"))
+      XCTAssertTrue(contains(grants, "tessera.kmetal.render"))
       XCTAssertFalse(contains(grants, "tessera.network"))
       XCTAssertFalse(contains(grants, "tessera.network.client.extra"))
-      XCTAssertFalse(contains(grants, "tessera.ember"))
+      XCTAssertFalse(contains(grants, "tessera.kmetal"))
     }
 
     withIndex("[\"a\\u0001b\",\"a\\\"b\"]") { optional in
@@ -101,24 +101,58 @@ final class CanonicalEntitlementsTests: XCTestCase {
       XCTAssertEqual(partial?.contains(entitlement), false, "\(entitlement)")
     }
     // Names the kernel does not enforce set no bit and are not an error.
-    XCTAssertEqual(granted("[\"tessera.camera\",\"tessera.ember.gpu\"]", profile: .app)?.mask, 0)
+    XCTAssertEqual(granted("[\"tessera.camera\",\"tessera.kmetal.unknown\"]", profile: .app)?.mask, 0)
     XCTAssertEqual(granted("[]", profile: .app)?.mask, 0)
+  }
+
+  func testKMetalEntitlementNamesTranslateToTheirOperationBits() {
+    let note =
+      "[\"tessera.kmetal.compute\",\"tessera.kmetal.low-latency-present\","
+      + "\"tessera.kmetal.performance\",\"tessera.kmetal.protected\","
+      + "\"tessera.kmetal.render\",\"tessera.kmetal.video-decode\","
+      + "\"tessera.kmetal.video-encode\"]"
+    let entitlements = granted(note, profile: .app)
+    for entitlement in [
+      KernelEntitlement.kmetalRender, .kmetalCompute, .kmetalVideoDecode,
+      .kmetalVideoEncode, .kmetalProtected, .kmetalLowLatencyPresent, .kmetalPerformance,
+    ] {
+      XCTAssertEqual(entitlements?.contains(entitlement), true, "\(entitlement)")
+    }
+    XCTAssertEqual((entitlements?.mask ?? 0) & 0xffff_ffff_0000_0000, 0x0000_007f_0000_0000)
+    withIndex(note) { XCTAssertEqual(kernelEntitlementMask($0!, profile: .app), entitlements?.mask) }
+
+    // A job ceiling bit intersection removes the operation even when the
+    // signed image carries it.
+    XCTAssertTrue(
+      entitlementGranted(
+        .kmetalRender, signedMask: entitlements?.mask ?? 0,
+        jobCeiling: UInt64(1) << KernelEntitlement.kmetalRender.rawValue))
+    XCTAssertFalse(entitlementGranted(.kmetalRender, signedMask: entitlements?.mask ?? 0, jobCeiling: 0))
+
+    // Unknown or partially matching KMetal names grant no operation bit.
+    XCTAssertEqual(granted("[\"tessera.kmetal\"]", profile: .app)?.mask, 0)
+    XCTAssertEqual(granted("[\"tessera.kmetal.render.extra\"]", profile: .app)?.mask, 0)
+    XCTAssertEqual(granted("[\"tessera.kmetal.unknown\"]", profile: .app)?.mask, 0)
   }
 
   func testEveryGovernedNameIsReadFromOneNoteAmongOthers() {
     // Ungoverned names before, between and after the governed ones.
     let note =
-      "[\"a\",\"tessera.driver\",\"tessera.ember.gpu\",\"tessera.hypervisor\","
-      + "\"tessera.memory.extended-limit\",\"tessera.network.client\","
-      + "\"tessera.network.local\",\"tessera.network.raw\",\"tessera.network.server\","
-      + "\"tessera.network.vpn\",\"tessera.power.wake\",\"tessera.power.wakelock\","
-      + "\"tessera.scheduling.realtime\",\"tessera.thread.realtime\","
-      + "\"tessera.tir.dynamic\",\"z\"]"
+      "[\"a\",\"tessera.driver\",\"tessera.hypervisor\","
+      + "\"tessera.kmetal.compute\",\"tessera.kmetal.low-latency-present\","
+      + "\"tessera.kmetal.performance\",\"tessera.kmetal.protected\","
+      + "\"tessera.kmetal.render\",\"tessera.kmetal.video-decode\","
+      + "\"tessera.kmetal.video-encode\",\"tessera.memory.extended-limit\","
+      + "\"tessera.network.client\",\"tessera.network.local\",\"tessera.network.raw\","
+      + "\"tessera.network.server\",\"tessera.network.vpn\",\"tessera.power.wake\","
+      + "\"tessera.power.wakelock\",\"tessera.scheduling.realtime\","
+      + "\"tessera.thread.realtime\",\"tessera.tir.dynamic\",\"z\"]"
     let entitlements = granted(note, profile: .system)
     for entitlement in [
       KernelEntitlement.dynamicTIR, .networkClient, .networkServer, .networkLocal, .networkVPN,
       .networkRaw, .hypervisor, .realtimeScheduling, .extendedMemoryLimit, .driver,
-      .powerWake, .powerWakeLock,
+      .powerWake, .powerWakeLock, .kmetalRender, .kmetalCompute, .kmetalVideoDecode,
+      .kmetalVideoEncode, .kmetalProtected, .kmetalLowLatencyPresent, .kmetalPerformance,
     ] {
       XCTAssertEqual(entitlements?.contains(entitlement), true, "\(entitlement)")
     }
@@ -127,7 +161,10 @@ final class CanonicalEntitlementsTests: XCTestCase {
     }
     // Each governed name alone, after an ungoverned one, sets exactly one bit.
     for name in [
-      "tessera.driver", "tessera.hypervisor", "tessera.memory.extended-limit",
+      "tessera.driver", "tessera.hypervisor", "tessera.kmetal.compute",
+      "tessera.kmetal.low-latency-present", "tessera.kmetal.performance",
+      "tessera.kmetal.protected", "tessera.kmetal.render", "tessera.kmetal.video-decode",
+      "tessera.kmetal.video-encode", "tessera.memory.extended-limit",
       "tessera.network.client", "tessera.network.local", "tessera.network.raw",
       "tessera.network.server", "tessera.network.vpn", "tessera.power.wake",
       "tessera.power.wakelock", "tessera.scheduling.realtime",
@@ -245,17 +282,18 @@ final class CanonicalEntitlementsTests: XCTestCase {
       translation("[\"tessera.network.raw\",\"a\"]", profile: .app), .malformed)
   }
 
-  func testEmberQueryRequiresExactNameInSignedGrantsAndJobCeiling() {
-    withIndex("[\"tessera.ember.gpu\",\"tessera.ember.npu\"]") { signedOptional in
-      withIndex("[\"tessera.ember.gpu\"]") { ceilingOptional in
+  func testKMetalQueryRequiresExactGovernedNameInSignedGrantsAndJobCeiling() {
+    withIndex("[\"tessera.kmetal.compute\",\"tessera.kmetal.render\"]") { signedOptional in
+      withIndex("[\"tessera.kmetal.render\"]") { ceilingOptional in
         let signed = signedOptional!
         let ceiling = ceilingOptional!
-        XCTAssertTrue(ember("tessera.ember.gpu", signed: signed, ceiling: ceiling))
-        XCTAssertFalse(ember("tessera.ember.npu", signed: signed, ceiling: ceiling))
-        XCTAssertFalse(ember("tessera.ember", signed: signed, ceiling: ceiling))
-        XCTAssertFalse(ember("tessera.ember.", signed: signed, ceiling: ceiling))
-        XCTAssertFalse(ember("tessera.ember.gpu.extra", signed: signed, ceiling: ceiling))
-        XCTAssertFalse(ember("tessera.network.client", signed: signed, ceiling: ceiling))
+        XCTAssertTrue(kmetal("tessera.kmetal.render", signed: signed, ceiling: ceiling))
+        XCTAssertFalse(kmetal("tessera.kmetal.compute", signed: signed, ceiling: ceiling))
+        XCTAssertFalse(kmetal("tessera.kmetal", signed: signed, ceiling: ceiling))
+        XCTAssertFalse(kmetal("tessera.kmetal.", signed: signed, ceiling: ceiling))
+        XCTAssertFalse(kmetal("tessera.kmetal.render.extra", signed: signed, ceiling: ceiling))
+        XCTAssertFalse(kmetal("tessera.kmetal.unknown", signed: signed, ceiling: ceiling))
+        XCTAssertFalse(kmetal("tessera.network.client", signed: signed, ceiling: ceiling))
       }
     }
   }
