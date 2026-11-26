@@ -153,7 +153,12 @@ extension KernelMemoryContext: MemoryCallContext {
     guard size != 0, base <= UInt64.max - size, base % page == 0, size % page == 0 else {
       return false
     }
-    return calls.machine.translations.remove(slot: map, base: base, size: size)
+    return unsafe space.pointee.revokeRangeTranslations(
+      slot: map, base: base, size: size, revocation: .all,
+      translations: calls.machine.translations
+    ) { device, pasid, base, size in
+      calls.machine.invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+    }
   }
 
   // Invariant: As for `withCallerSpace`.
@@ -166,7 +171,10 @@ extension KernelMemoryContext: MemoryCallContext {
     else { return false }
     return unsafe space.pointee.revokeTranslations(
       .write, of: object, pageRange: Int(offset / page)..<Int((offset + length) / page),
-      translations: calls.machine.translations)
+      translations: calls.machine.translations
+    ) { device, pasid, base, size in
+      calls.machine.invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+    }
   }
 
   // The pages lose their frames: no address space keeps a translation of
@@ -175,7 +183,10 @@ extension KernelMemoryContext: MemoryCallContext {
   public func decommitMemoryObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
     guard
       unsafe space.pointee.revokeTranslations(
-        .all, of: object, pageRange: pageRange, translations: calls.machine.translations)
+        .all, of: object, pageRange: pageRange, translations: calls.machine.translations,
+        invalidateDevice: { device, pasid, base, size in
+          calls.machine.invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+        })
     else { return false }
     return memory.decommitObject(object, pageRange: pageRange)
   }
@@ -188,21 +199,26 @@ extension KernelMemoryContext: MemoryCallContext {
     _ object: MemoryObjectHandle, offset: Int, from input: UnsafeRawBufferPointer
   ) -> Bool {
     let size = memory.objects.pageSize
-    if offset >= 0, !input.isEmpty, input.count <= Int.max - offset {
+    let inputCount = input.count
+    if offset >= 0, inputCount != 0, inputCount <= Int.max - offset {
       var page = offset / size
-      let end = (offset + input.count - 1) / size
+      let end = (offset + inputCount - 1) / size
       while page <= end {
         if memory.objects.faultBacking(object, page: page) == .copyOnWrite,
           unsafe !space.pointee.revokeTranslations(
             .all, of: object, pageRange: page..<page + 1,
-            translations: calls.machine.translations)
+            translations: calls.machine.translations,
+            invalidateDevice: { device, pasid, base, size in
+              calls.machine.invalidateDeviceTranslations(
+                device: device, pasid: pasid, base: base, size: size)
+            })
         {
           return false
         }
         page += 1
       }
     }
-    return memory.writeObject(object, offset: offset, from: input)
+    return unsafe memory.writeObject(object, offset: offset, from: input)
   }
 
   public func drawPlacementEntropy() -> UInt64? { calls.machine.placementEntropy() }

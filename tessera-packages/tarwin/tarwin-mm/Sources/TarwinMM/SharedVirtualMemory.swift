@@ -103,6 +103,21 @@ public struct SharedVirtualAddressingTable: ~Copyable {
     self.index = unsafe RecordCell(index)
   }
 
+  /// The table over storage a plain initializer already initialized, as it
+  /// is now. The structure is a stateless veneer — every byte of its state
+  /// is the caller's storage — so a kernel that cannot hold a noncopyable
+  /// value constructs the veneer where it uses one. Constructing the plain
+  /// initializer once and adopting from then on is the same table.
+  // Invariant: as for `init(bindings:index:)`, except that the storage must
+  // already carry the initialization or a live table's state.
+  public init(
+    continuing bindings: UnsafeMutableBufferPointer<SharedVirtualBinding>,
+    index: UnsafeMutablePointer<SharedVirtualAddressingIndex>
+  ) {
+    self.bindings = unsafe RecordTable(bindings)
+    self.index = unsafe RecordCell(index)
+  }
+
   /// SplitMix-style finalizer. Kernel-controlled device, process and PASID
   /// identities are avalanche-mixed before choosing a fixed bucket so ordinary
   /// sequential identities do not form one chain.
@@ -397,6 +412,43 @@ public struct SharedVirtualAddressingTable: ~Copyable {
         visit(bindings[slot].device, bindings[slot].pasid)
       }
       slot = bindings[slot].processWideNext
+    }
+    return count
+  }
+
+  /// Drop every active binding of one process in one chain walk, calling
+  /// `invalidate` for each before its record leaves the indexes. This is
+  /// memory teardown's wholesale form of `unbind`: the process's tables
+  /// are going, so no device translation of them may survive, and the
+  /// records are the memory manager's alone — the device layer keeps its
+  /// own PASID state, which section 22.1 rule 7 orders. `invalidate`
+  /// answers false where the device context is already gone; the record is
+  /// dropped all the same, because the process's memory is being reused
+  /// either way and keeping the record could never make that safe again.
+  /// The count dropped. The work is the process's own bindings.
+  public borrowing func dropAll(
+    process: UInt64, invalidate: (UInt64, UInt32, UInt64) -> Bool
+  ) -> Int {
+    guard !bindings.isEmpty else { return 0 }
+    var count = 0
+    var slot = bindings[processWideBucket(process: process)].processWideBucketHead
+    while slot >= 0 {
+      let next = bindings[slot].processWideNext
+      if bindings[slot].active && bindings[slot].process == process {
+        count += 1
+        _ = invalidate(bindings[slot].device, bindings[slot].pasid, process)
+        unlinkIndexes(slot)
+        let generation = bindings[slot].generation
+        bindings[slot].active = false
+        bindings[slot].device = 0
+        bindings[slot].pasid = 0
+        bindings[slot].process = 0
+        bindings[slot].generation = generation
+        bindings[slot].freeNext = index.pointee.freeHead
+        index.pointee.freeHead = slot
+        index.pointee.activeCount -= 1
+      }
+      slot = next
     }
     return count
   }

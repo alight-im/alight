@@ -567,3 +567,40 @@ import Testing
     #expect(table.forEachActiveBinding(process: 1005) { _, _ in } == 0)
   }
 }
+
+@Test func dropAllRemovesEveryBindingOfAProcessInOneWalk() {
+  var bindingSlots = [SharedVirtualBinding](repeating: SharedVirtualBinding(), count: 8)
+  bindingSlots.withUnsafeMutableBufferPointer { bindingBuffer in
+    var sharedIndex = SharedVirtualAddressingIndex()
+    let table = SharedVirtualAddressingTable(bindings: bindingBuffer, index: &sharedIndex)
+    for triple: (UInt64, UInt32, UInt64) in [
+      (9, 4, 77), (10, 1, 77), (11, 9, 77), (9, 5, 78),
+    ] {
+      guard table.bind(device: triple.0, pasid: triple.1, process: triple.2) != nil else {
+        Issue.record("bind")
+        return
+      }
+    }
+    #expect(sharedIndex.activeCount == 4)
+    var invalidated: [(UInt64, UInt32, UInt64)] = []
+    let dropped = table.dropAll(process: 77) { device, pasid, process in
+      invalidated.append((device, pasid, process))
+      return true
+    }
+    #expect(dropped == 3)
+    #expect(sharedIndex.activeCount == 1)
+    #expect(invalidated.count == 3)
+    for entry in invalidated { #expect(entry.2 == 77) }
+    // Nothing of process 77 is enumerated or bound again as a duplicate;
+    // process 78's binding is untouched.
+    #expect(table.forEachActiveBinding(process: 77) { _, _ in } == 0)
+    #expect(table.forEachActiveBinding(process: 78) { _, _ in } == 1)
+    // A failing invalidation drops the record all the same: the memory is
+    // being reused either way.
+    let again = table.dropAll(process: 78) { _, _, _ in false }
+    #expect(again == 1)
+    #expect(sharedIndex.activeCount == 0)
+    // Freed slots bind again.
+    #expect(table.bind(device: 9, pasid: 4, process: 77) != nil)
+  }
+}

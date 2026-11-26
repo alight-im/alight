@@ -190,7 +190,10 @@ final class FootprintTests: XCTestCase {
     for _ in 0..<8 where host.translation(client.process, base) != nil {
       guard
         let step = host.memory.pointee.reclaimStep(
-          device: .laptop, coldThreshold: .max, translations: host.translations)
+          device: .laptop, coldThreshold: .max, translations: host.translations,
+    invalidateDevice: { device, pasid, base, size in
+      host.machine().invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+    })
       else { return XCTFail("the composition owns no backing") }
       if step == .exhausted { break }
       reclaimed = true
@@ -282,7 +285,10 @@ final class FootprintTests: XCTestCase {
     for _ in 0..<8 where host.translation(client.process, base) != nil {
       guard
         let step = host.memory.pointee.reclaimStep(
-          device: .laptop, coldThreshold: .max, translations: host.translations),
+          device: .laptop, coldThreshold: .max, translations: host.translations,
+    invalidateDevice: { device, pasid, base, size in
+      host.machine().invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+    }),
         step != .exhausted
       else { return false }
     }
@@ -382,7 +388,10 @@ final class FootprintTests: XCTestCase {
           }
         case 8 where !copies:
           _ = host.memory.pointee.reclaimStep(
-            device: .laptop, coldThreshold: .max, translations: host.translations)
+            device: .laptop, coldThreshold: .max, translations: host.translations,
+    invalidateDevice: { device, pasid, base, size in
+      host.machine().invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+    })
         case 9:
           if generator.next() % 2 == 0, !mapped[who].isEmpty {
             let at = mapped[who][Int(generator.next() % UInt64(mapped[who].count))]
