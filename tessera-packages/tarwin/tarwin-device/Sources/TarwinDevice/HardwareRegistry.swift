@@ -56,11 +56,12 @@ public struct MmioApertureList: Equatable {
 
 public struct HardwareDevice: Equatable {
   public let location: DeviceLocation, parent: DeviceLocation?, stable: StableDeviceID
-  public let identity: UInt64, deviceClass: UInt32, group: UInt64?, mmio: MmioApertureList
+  public let identity: UInt64, deviceClass: UInt32, revision: UInt8, group: UInt64?
+  public let mmio: MmioApertureList
   public let wiredInterrupts: UInt16, powerStates: UInt8, wakeCapable: Bool
   public init(
     location: DeviceLocation, parent: DeviceLocation?, stable: StableDeviceID, identity: UInt64,
-    deviceClass: UInt32,
+    deviceClass: UInt32, revision: UInt8 = 0,
     group: UInt64?, mmio: MmioApertureList, wiredInterrupts: UInt16, powerStates: UInt8,
     wakeCapable: Bool
   ) {
@@ -69,6 +70,7 @@ public struct HardwareDevice: Equatable {
     self.stable = stable
     self.identity = identity
     self.deviceClass = deviceClass
+    self.revision = revision
     self.group = group
     self.mmio = mmio
     self.wiredInterrupts = wiredInterrupts
@@ -697,13 +699,13 @@ public struct HardwareRegistry: ~Copyable {
   extension HardwareDevice {
     public init(
       location: DeviceLocation, parent: DeviceLocation?, stable: StableDeviceID, identity: UInt64,
-      deviceClass: UInt32,
+      deviceClass: UInt32, revision: UInt8 = 0,
       group: UInt64?, mmio: [MmioAperture], wiredInterrupts: UInt16, powerStates: UInt8,
       wakeCapable: Bool
     ) {
       self.init(
         location: location, parent: parent, stable: stable, identity: identity,
-        deviceClass: deviceClass, group: group, mmio: MmioApertureList(mmio),
+        deviceClass: deviceClass, revision: revision, group: group, mmio: MmioApertureList(mmio),
         wiredInterrupts: wiredInterrupts, powerStates: powerStates, wakeCapable: wakeCapable)
     }
   }

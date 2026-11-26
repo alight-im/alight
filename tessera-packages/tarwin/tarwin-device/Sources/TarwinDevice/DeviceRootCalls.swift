@@ -4,7 +4,9 @@ import TarwinSyscall
 /// The fixed little-endian records a DeviceKit manager reads through its
 /// DeviceRoot resource (Tarwin §9.4, §19.1). Version 1 is 64 words for one
 /// node; an event is two words of event header followed by that record for
-/// an addition. All unsupported or reserved words are zero.
+/// an addition. Word 15 of a node is its bus revision (the PCI revision ID
+/// for a PCI function, zero where the bus has none). Unsupported or reserved
+/// words are zero.
 public enum DeviceRootRecord {
   public static let version: UInt64 = 1
   public static let nodeWords = 64
@@ -53,7 +55,7 @@ public enum DeviceRootRecord {
     words[base + 12] = UInt64(device.wiredInterrupts)
     words[base + 13] = UInt64(device.powerStates)
     words[base + 14] = device.wakeCapable ? deviceWakeCapable : 0
-    words[base + 15] = 0
+    words[base + 15] = UInt64(device.revision)
     for index in 0..<device.mmio.count {
       let aperture = device.mmio[index]
       let at = base + 16 + index * 3

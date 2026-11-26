@@ -555,10 +555,11 @@ struct BoardFirmware: DeviceFirmwareHardware {
 /// D0 and D3hot.
 func function(
   _ id: UInt16, group: UInt64?, powerStates: UInt8 = 0b1001, mmio: [MmioAperture] = [],
-  wired: UInt16 = 1
+  wired: UInt16 = 1, revision: UInt8 = 0
 ) -> HardwareDevice {
   HardwareDevice(
     location: .pci(segment: 0, requester: id), parent: nil,
     stable: StableDeviceID(high: 1, low: UInt64(id)), identity: UInt64(id), deviceClass: 0,
+    revision: revision,
     group: group, mmio: mmio, wiredInterrupts: wired, powerStates: powerStates, wakeCapable: false)
 }

@@ -246,7 +246,7 @@ final class DeviceSpaceTests: XCTestCase {
     let aperture = MmioAperture(
       range: DeviceRange(base: 0xfe00_0000, length: 0x2000), frameBuffer: true)
     let host = Host(slots: 2, userWords: 96)
-    XCTAssertTrue(host.plug([function(1, group: 7, mmio: [aperture], wired: 3)]))
+    XCTAssertTrue(host.plug([function(1, group: 7, mmio: [aperture], wired: 3, revision: 0x42)]))
     var manager = DeviceKernel(host, host.process(handles: 16))
     let node = host.node(1)
     XCTAssertEqual(manager.deviceRoot.argumentCount(for: TarwinCall.deviceRootChange), 2)
@@ -278,7 +278,7 @@ final class DeviceSpaceTests: XCTestCase {
     XCTAssertEqual(host.words[12], 3)
     XCTAssertEqual(host.words[13], 0b1001)
     XCTAssertEqual(host.words[14], 0)
-    XCTAssertEqual(host.words[15], 0)
+    XCTAssertEqual(host.words[15], 0x42)
     XCTAssertEqual(host.words[16], 0xfe00_0000)
     XCTAssertEqual(host.words[17], 0x2000)
     XCTAssertEqual(host.words[18], DeviceRootRecord.apertureFrameBuffer)
