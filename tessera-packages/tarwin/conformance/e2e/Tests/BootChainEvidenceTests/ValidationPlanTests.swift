@@ -52,10 +52,7 @@ import Testing
 
   /// The validator in a fixture tree at its production relative place, with
   /// just the owner-package files its boundary probes read.
-  private func fixture(
-    x64BootTestKernel: Bool,
-    rv64PlatformStandIn: Bool = false
-  ) throws -> (script: URL, output: URL, cleanup: () throws -> Void) {
+  private func fixture(x64BootTestKernel: Bool) throws -> (script: URL, output: URL, cleanup: () throws -> Void) {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let harness = root.appendingPathComponent("tessera-packages/tarwin/conformance/e2e")
     try FileManager.default.createDirectory(at: harness, withIntermediateDirectories: true)
@@ -74,14 +71,13 @@ import Testing
       at: harness.appendingPathComponent("handoff-scenarios.sh"))
     let tarboot = root.appendingPathComponent("tessera-packages/tarwin/tarboot")
     try write(
-      x64BootTestKernel ? "  x64) triple=x86_64-none-none ;;\n" : "  rv64) triple=riscv64-none-none-eabi ;;\n",
+      x64BootTestKernel ? "  aarch64|x64) triple=x86_64-none-none ;;\n" : "  rv64) triple=riscv64-none-none-eabi ;;\n",
       at: tarboot.appendingPathComponent("soc/qemu/common.sh"))
     try write(
       x64BootTestKernel ? "#if defined(__x86_64__)\n" : "#if defined(__aarch64__)\n",
       at: tarboot.appendingPathComponent("soc/qemu/kernel/Entry.S"))
     try write(
-      "  aarch64) triple=aarch64-none-none-elf ;;\n  x64) triple=x86_64-unknown-none-elf ;;\n"
-        + (rv64PlatformStandIn ? "  rv64) triple=riscv64-unknown-elf ;;\n" : ""),
+      "  aarch64) triple=aarch64-none-none-elf ;;\n  x64) triple=x86_64-unknown-none-elf ;;\n",
       at: tarboot.appendingPathComponent("uefi/qemu/platform/build.sh"))
     try write(
       "  aarch64) target=aarch64-none-none-elf ;;\n  rv64) target=riscv64-none-none-eabi ;;\n",
@@ -226,7 +222,7 @@ import Testing
     #expect(reportRows[0][3] == "implementation-boundary")
 
     try write(
-      "  x64) target=x86_64-none-none ;;\n",
+      "  aarch64|x64) target=x86_64-none-none ;;\n",
       at: script.deletingLastPathComponent()
         .appendingPathComponent("../../tarwin-panic/recovery/RecoveryBootSet/build.sh"))
     let moved = try run(
@@ -244,8 +240,7 @@ import Testing
   }
 
   @Test func theRv64UefiBoundaryTracksThePlatformStandInTargetList() throws {
-    let (script, output, cleanup) = try fixture(
-      x64BootTestKernel: false, rv64PlatformStandIn: false)
+    let (script, output, cleanup) = try fixture(x64BootTestKernel: false)
     defer { try? cleanup() }
     let result = try run(
       script: script,
