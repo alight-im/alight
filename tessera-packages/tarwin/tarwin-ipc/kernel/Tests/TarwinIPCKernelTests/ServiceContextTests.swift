@@ -266,6 +266,17 @@ final class ServiceContextTests: XCTestCase {
     // reply, and the server runs on once the client is done: nothing else.
     XCTAssertEqual(rig.ran(on: 0), [1, 2, 1, 2, 1])
     XCTAssertEqual(rig.services.pointee.queuedCount, 0)
+    // IP-090: the direct message never went through a compact kernel-copy
+    // area. The request arrived in the server thread's control-page area
+    // and the reply in the client thread's, each at its layout offset.
+    for index in 0..<request.count {
+      let at = server * 4096 + KernelServiceAreaLayout.messageBytesOffset + index
+      XCTAssertEqual(rig.areaPages.baseAddress!.load(fromByteOffset: at, as: UInt8.self), request[index])
+    }
+    for index in 0..<answer.count {
+      let at = client * 4096 + KernelServiceAreaLayout.messageBytesOffset + index
+      XCTAssertEqual(rig.areaPages.baseAddress!.load(fromByteOffset: at, as: UInt8.self), answer[index])
+    }
   }
 
   func testLargeAlignedCallsAndRepliesAreSnapshottedWithoutAPayloadPrecapture() {
