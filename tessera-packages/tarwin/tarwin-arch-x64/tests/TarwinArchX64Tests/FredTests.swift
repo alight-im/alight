@@ -114,3 +114,61 @@ import Testing
   #expect(X64FREDMSR.ssp2 + 1 == X64FREDMSR.ssp3)
   #expect(X64FREDMSR.config > X64FREDMSR.stackLevels)
 }
+
+
+@Test func fredConfigurationEncodesEntryRedzoneAndInterruptLevelExactly() {
+  let entry = x64KernelHalfBase(la57: false) + 0x2000
+  guard let config = X64FREDConfiguration(
+    entryPoint: entry, redzone64ByteFrames: 1, interruptStackLevel: 2)
+  else {
+    Issue.record("configuration")
+    return
+  }
+  #expect(config.userEntryPoint == entry)
+  #expect(config.kernelEntryPoint == entry + 256)
+  #expect(config.redzoneBytes == 64)
+  #expect(config.interruptStackLevel == 2)
+  #expect(config.rawValue & 0xfff == 0x440)
+  #expect(X64FREDConfiguration(rawValue: config.rawValue) == config)
+  #expect(X64FREDConfiguration(rawValue: config.rawValue | 1) == nil)
+  #expect(X64FREDConfiguration(rawValue: config.rawValue | (UInt64(1) << 11)) == nil)
+  #expect(X64FREDConfiguration(entryPoint: entry, redzone64ByteFrames: 8, interruptStackLevel: 0) == nil)
+  #expect(X64FREDConfiguration(entryPoint: entry, redzone64ByteFrames: 0, interruptStackLevel: 4) == nil)
+  #expect(X64FREDConfiguration(entryPoint: entry + 1, redzone64ByteFrames: 0, interruptStackLevel: 0) == nil)
+  #expect(X64FREDConfiguration(entryPoint: 0x1000, redzone64ByteFrames: 0, interruptStackLevel: 0) == nil)
+
+  let sv57Only = UInt64(0xff00_0000_0000_2000)
+  #expect(
+    X64FREDConfiguration(
+      entryPoint: sv57Only, redzone64ByteFrames: 0, interruptStackLevel: 0, la57: true) != nil)
+  #expect(
+    X64FREDConfiguration(
+      entryPoint: sv57Only, redzone64ByteFrames: 0, interruptStackLevel: 0, la57: false) == nil)
+}
+
+@Test func fredExceptionStackLevelsReplaceOnlyTheirVectorField() {
+  var levels = X64FREDExceptionStackLevels()
+  #expect(levels.level(vector: 0) == 0)
+  #expect(levels.level(vector: 31) == 0)
+  #expect(levels.level(vector: 32) == nil)
+  guard let debug = levels.setting(vector: 1, level: 1),
+    let nmi = debug.setting(vector: 2, level: 2),
+    let df = nmi.setting(vector: 8, level: 3)
+  else {
+    Issue.record("stack levels")
+    return
+  }
+  levels = df
+  #expect(levels.level(vector: 1) == 1)
+  #expect(levels.level(vector: 2) == 2)
+  #expect(levels.level(vector: 8) == 3)
+  #expect(levels.rawValue == (UInt64(1) << 2) | (UInt64(2) << 4) | (UInt64(3) << 16))
+  #expect(levels.setting(vector: 1, level: 4) == nil)
+  #expect(levels.setting(vector: 32, level: 1) == nil)
+  guard let cleared = levels.setting(vector: 1, level: 0) else {
+    Issue.record("clear level")
+    return
+  }
+  #expect(cleared.level(vector: 1) == 0)
+  #expect(cleared.level(vector: 2) == 2)
+}
