@@ -149,21 +149,20 @@ enum LZFSEBlockCoder {
         literals rawLiterals: [UInt8], literalLengths: [Int], matchLengths: [Int], distances rawDistances: [Int],
         room: Int
     ) -> [UInt8]? {
-        var literals = rawLiterals
-        while literals.count & 3 != 0 { literals.append(0) }
-        var distances = rawDistances
-        var previous = 0
-        for index in distances.indices {
-            if distances[index] == previous { distances[index] = 0 } else { previous = distances[index] }
-        }
+        let paddedLiteralCount = (rawLiterals.count + 3) & ~3
         var lCounts = [Int](repeating: 0, count: 20)
         var mCounts = [Int](repeating: 0, count: 20)
         var dCounts = [Int](repeating: 0, count: 64)
         var literalCounts = [Int](repeating: 0, count: 256)
         for value in literalLengths { lCounts[symbol(lBase, value)] += 1 }
         for value in matchLengths { mCounts[symbol(mBase, value)] += 1 }
-        for value in distances { dCounts[symbol(dBase, value)] += 1 }
-        for byte in literals { literalCounts[Int(byte)] += 1 }
+        var previousDistance = 0
+        for value in rawDistances {
+            dCounts[symbol(dBase, value == previousDistance ? 0 : value)] += 1
+            previousDistance = value
+        }
+        for byte in rawLiterals { literalCounts[Int(byte)] += 1 }
+        literalCounts[0] += paddedLiteralCount - rawLiterals.count
         guard room >= 752 else { return nil }
         let lFrequencies = normalize(lCounts, states: 64)
         let mFrequencies = normalize(mCounts, states: 64)
@@ -171,29 +170,47 @@ enum LZFSEBlockCoder {
         let literalFrequencies = normalize(literalCounts, states: 1024)
 
         var table = [UInt8]()
+        let frequencyCount = lFrequencies.count + mFrequencies.count + dFrequencies.count + literalFrequencies.count
+        table.reserveCapacity((frequencyCount * 14 + 7) / 8)
         var accumulator = 0
         var pending = 0
-        for value in lFrequencies + mFrequencies + dFrequencies + literalFrequencies {
-            let (code, bits) = frequencyCode(value)
-            accumulator |= code << pending
-            pending += bits
-            while pending >= 8 {
-                table.append(UInt8(accumulator & 0xff))
-                accumulator >>= 8
-                pending -= 8
+        func appendFrequencies(_ frequencies: [Int]) {
+            for value in frequencies {
+                let (code, bits) = frequencyCode(value)
+                accumulator |= code << pending
+                pending += bits
+                while pending >= 8 {
+                    table.append(UInt8(accumulator & 0xff))
+                    accumulator >>= 8
+                    pending -= 8
+                }
             }
         }
+        appendFrequencies(lFrequencies)
+        appendFrequencies(mFrequencies)
+        appendFrequencies(dFrequencies)
+        appendFrequencies(literalFrequencies)
         if pending > 0 { table.append(UInt8(accumulator & 0xff)) }
         let headerSize = 32 + table.count
 
         let literalTable = encoderTable(literalFrequencies, states: 1024)
         var literalWriter = BitWriter()
         var literalStates = [0, 0, 0, 0]
-        var index = literals.count
+        var index = paddedLiteralCount
+        if index != rawLiterals.count {
+            guard headerSize + literalWriter.bytes.count + 16 <= room else { return nil }
+            for lane in stride(from: 3, through: 0, by: -1) {
+                let position = index - 4 + lane
+                let byte = position < rawLiterals.count ? rawLiterals[position] : 0
+                literalWriter.encode(&literalStates[lane], literalTable, Int(byte))
+            }
+            literalWriter.flush()
+            index -= 4
+        }
         while index > 0 {
             guard headerSize + literalWriter.bytes.count + 16 <= room else { return nil }
             for lane in stride(from: 3, through: 0, by: -1) {
-                literalWriter.encode(&literalStates[lane], literalTable, Int(literals[index - 4 + lane]))
+                literalWriter.encode(&literalStates[lane], literalTable, Int(rawLiterals[index - 4 + lane]))
             }
             literalWriter.flush()
             index -= 4
@@ -211,7 +228,9 @@ enum LZFSEBlockCoder {
         var lState = 0, mState = 0, dState = 0
         for match in literalLengths.indices.reversed() {
             guard used + matchWriter.bytes.count + 16 <= room else { return nil }
-            let distance = distances[match], length = matchLengths[match], literalCount = literalLengths[match]
+            let rawDistance = rawDistances[match]
+            let distance = rawDistance == (match == 0 ? 0 : rawDistances[match - 1]) ? 0 : rawDistance
+            let length = matchLengths[match], literalCount = literalLengths[match]
             var code = symbol(dBase, distance)
             matchWriter.push(dExtra[code], distance - dBase[code])
             matchWriter.encode(&dState, dTable, code)
@@ -230,7 +249,7 @@ enum LZFSEBlockCoder {
             (0..<count).map { UInt8(truncatingIfNeeded: value >> UInt64(8 * $0)) }
         }
         let rawBytes = literalLengths.reduce(0, +) + matchLengths.reduce(0, +)
-        let fields0 = UInt64(literals.count) | UInt64(literalPayload.count) << 20
+        let fields0 = UInt64(paddedLiteralCount) | UInt64(literalPayload.count) << 20
             | UInt64(literalLengths.count) << 40 | UInt64(literalWriter.count + 7) << 60
         let fields1 = UInt64(literalStates[0]) | UInt64(literalStates[1]) << 10 | UInt64(literalStates[2]) << 20
             | UInt64(literalStates[3]) << 30 | UInt64(matchWriter.bytes.count) << 40
