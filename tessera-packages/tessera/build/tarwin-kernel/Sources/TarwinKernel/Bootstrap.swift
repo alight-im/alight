@@ -157,7 +157,7 @@ func bootstrapAtPhysicalPlacement(handoff: UInt64, bootProcessor: UInt64 = 0) ->
 
   guard archEnableTranslation(root: root, lowRoot: lowRoot),
     let contexts = archPrepareThread(
-      storage, entry: virtualStageEntryAddress(), stackTop: storage.threadStackTop)
+      storage, entry: virtualStageEntryAddress(), stackTop: storage.threadStackTop, shadowEnd: 0)
   else { archHalt() }
   archSwitch(save: contexts.save, restore: contexts.restore)
   archHalt()
@@ -307,8 +307,10 @@ func bootstrapAtVirtualBase() -> Never {
       threadStackTop: placed.threadStackTop, shadowStack: storage.shadowStack,
       shadowStackTop: storage.shadowStackTop),
     let contexts = archPrepareThread(
-      storage, entry: memoryStageEntryAddress(), stackTop: placed.threadStackTop)
+      storage, entry: memoryStageEntryAddress(), stackTop: placed.threadStackTop,
+      shadowEnd: memory.pointee.firstShadowEnd)
   else { archHalt() }
+  record.pointee.firstThreadContext = contexts.restore
   archSwitch(save: contexts.save, restore: contexts.restore)
   archHalt()
 }
