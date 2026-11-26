@@ -52,9 +52,11 @@ memory (`watchdogEntryBytesRequired` says how much). The composition forwards
 its CPU hotplug, idle, scheduler, timer, hard-interrupt and clock-service call
 sites to the `tarwin_watchdog_*` symbols and supplies the machine through
 `tarwin_watchdog_platform_*`: maximum timeout, start, service, stop and the
-debug-image lockup report. A release-image lockup panic goes directly into
-`tarwinPanic`; `tarwin_watchdog_extend` gives the panic sequence one last
-hardware service only when the watchdog had been armed. `check-embedded.sh`
+debug-image lockup report. The timer and hard-interrupt entries take the
+interrupted frame and hand it untouched to the panic capture. A release-image
+lockup panic goes directly into `tarwinPanic`; `tarwin_watchdog_extend` gives
+the panic sequence one last hardware service only when the watchdog had been
+armed. `check-embedded.sh`
 keeps every one of those entries as a link root and fails if anything besides
 the watchdog and panic platform boundaries, the freestanding memory routines
 and the stack protector's symbols remains undefined.
@@ -102,10 +104,13 @@ watchdog policy:
 The run is `Probe.swift`, the same on all three; a machine is the `Machine.swift`
 and `Boot.S` of its directory. Every panic goes through the
 `TarwinPanicEntry` entries, with the probe defining the
-`tarwin_panic_platform_*` symbols. Each CPU's scheduling passes and timer
-interrupts are trace events on its ring, CPU 0's loop is the service that
-drains the log and the rings, and a panic's record takes its log and trace
-tails from them (decision PN-038). Five boots:
+`tarwin_panic_platform_*` symbols. Scheduling, timer interrupts, CPU
+hotplug and watchdog arming and servicing go through the `TarwinWatchdogEntry`
+entries, with the machine defining the `tarwin_watchdog_platform_*` symbols
+(decision PN-063). Each CPU's scheduling passes and timer interrupts are
+trace events on its ring, CPU 0's loop is the service that drains the log
+and the rings, and a panic's record takes its log and trace tails from them
+(decision PN-038). Five boots:
 
 1. 60 s of scheduling: the watchdog is serviced and nothing fires. Then one
    CPU stops taking interrupts; its neighbour's timer interrupt finds the

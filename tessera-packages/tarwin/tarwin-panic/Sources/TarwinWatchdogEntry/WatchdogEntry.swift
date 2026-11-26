@@ -195,7 +195,7 @@ public func tarwinWatchdogNoteScheduled(_ cpu: UInt32, _ now: UInt64) {
 }
 
 @_semantics("tarwin.context.any")
-private func act(on verdict: LockupVerdict) {
+private func act(on verdict: LockupVerdict, context: UnsafeRawPointer) {
   switch verdict {
   case .healthy:
     return
@@ -203,31 +203,35 @@ private func act(on verdict: LockupVerdict) {
     platformLockupReport(
       report.kind.rawValue, report.cpu, report.observer, report.stalledNanoseconds)
   case .panic(let report):
-    tarwinPanic(report.cause)
+    tarwinPanic(report.cause, context: context)
   }
 }
 
 /// The whole of `cpu`'s timer-interrupt watchdog duty: stamp its interrupt
 /// heartbeat, check that it has scheduled, then check its neighbour's
-/// interrupts. On a release image a lockup panics here; on a debug image it
-/// is reported through the platform once per stall.
+/// interrupts. `context` is the interrupted frame the timer handler was
+/// entered with; a release-image lockup panic's capture starts from it. On a
+/// debug image a lockup is reported through the platform once per stall.
 @_cdecl("tarwin_watchdog_timer_interrupt")
 @_semantics("tarwin.context.any")
-// Invariant: the installation, once published, is never moved or freed.
-public func tarwinWatchdogTimerInterrupt(_ cpu: UInt32, _ now: UInt64) {
+// Invariant: the installation, once published, is never moved or freed, and
+// the context is only handed back to the panic entry's capture.
+public func tarwinWatchdogTimerInterrupt(_ cpu: UInt32, _ now: UInt64, _ context: UnsafeRawPointer) {
   guard let installation = unsafe watchdogInstallation else { return }
   let verdict = unsafe installation.pointee.detector.timerInterrupt(cpu: cpu, now: now)
-  act(on: verdict)
+  act(on: verdict, context: context)
 }
 
 /// Hard-lockup check of `cpu` from its own NMI or pseudo-NMI source.
+/// `context` is the interrupted frame that source was entered with.
 @_cdecl("tarwin_watchdog_hard_interrupt")
 @_semantics("tarwin.context.any")
-// Invariant: the installation, once published, is never moved or freed.
-public func tarwinWatchdogHardInterrupt(_ cpu: UInt32, _ now: UInt64) {
+// Invariant: the installation, once published, is never moved or freed, and
+// the context is only handed back to the panic entry's capture.
+public func tarwinWatchdogHardInterrupt(_ cpu: UInt32, _ now: UInt64, _ context: UnsafeRawPointer) {
   guard let installation = unsafe watchdogInstallation else { return }
   let verdict = unsafe installation.pointee.detector.checkHard(cpu: cpu, now: now)
-  act(on: verdict)
+  act(on: verdict, context: context)
 }
 
 /// Stop lockup detection while the system is suspended or the kernel

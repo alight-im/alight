@@ -12,8 +12,13 @@ import XCTest
 @_extern(c, "tarwin_watchdog_cpu_enter_idle") func cpuEnterIdleEntry(_ cpu: UInt32)
 @_extern(c, "tarwin_watchdog_cpu_exit_idle") func cpuExitIdleEntry(_ cpu: UInt32, _ now: UInt64)
 @_extern(c, "tarwin_watchdog_note_scheduled") func noteScheduledEntry(_ cpu: UInt32, _ now: UInt64)
-@_extern(c, "tarwin_watchdog_timer_interrupt") func timerInterruptEntry(_ cpu: UInt32, _ now: UInt64)
-@_extern(c, "tarwin_watchdog_hard_interrupt") func hardInterruptEntry(_ cpu: UInt32, _ now: UInt64)
+@_extern(c, "tarwin_watchdog_timer_interrupt")
+func timerInterruptEntry(_ cpu: UInt32, _ now: UInt64, _ context: UnsafeRawPointer)
+@_extern(c, "tarwin_watchdog_hard_interrupt")
+func hardInterruptEntry(_ cpu: UInt32, _ now: UInt64, _ context: UnsafeRawPointer)
+
+/// One interrupted frame, never dereferenced by the host composition.
+func interruptContext() -> UnsafeRawPointer { UnsafeRawPointer(bitPattern: 0x5150)! }
 @_extern(c, "tarwin_watchdog_pause") func pauseEntry()
 @_extern(c, "tarwin_watchdog_resume_detection") func resumeDetectionEntry(_ now: UInt64)
 @_extern(c, "tarwin_watchdog_arm") func armEntry(_ now: UInt64, _ dispatches: UInt64) -> Bool
@@ -91,6 +96,7 @@ final class PanicProbe: @unchecked Sendable {
   private(set) var published: [[UInt8]] = []
   private(set) var reset = false
   private(set) var halted = false
+  private(set) var capturedContextBits: UInt?
 
   func publish(_ bytes: [UInt8]) {
     lock.lock()
@@ -107,10 +113,15 @@ final class PanicProbe: @unchecked Sendable {
     halted = true
     lock.unlock()
   }
-  func snapshot() -> (published: [[UInt8]], reset: Bool, halted: Bool) {
+  func noteCapture(context: UnsafeRawPointer?) {
+    lock.lock()
+    capturedContextBits = context.map { UInt(bitPattern: $0) } ?? 0
+    lock.unlock()
+  }
+  func snapshot() -> (published: [[UInt8]], reset: Bool, halted: Bool, contextBits: UInt?) {
     lock.lock()
     defer { lock.unlock() }
-    return (published, reset, halted)
+    return (published, reset, halted, capturedContextBits)
   }
 }
 
@@ -123,7 +134,9 @@ nonisolated(unsafe) var panicProbe: PanicProbe!
 @_cdecl("tarwin_panic_platform_relax") func panicMockRelax() {}
 @_cdecl("tarwin_panic_platform_is_online") func panicMockOnline(_ cpu: UInt32) -> Bool { false }
 @_cdecl("tarwin_panic_platform_capture")
-func panicMockCapture(_ cpu: UInt32, _ context: UnsafeRawPointer?) {}
+func panicMockCapture(_ cpu: UInt32, _ context: UnsafeRawPointer?) {
+  panicProbe.noteCapture(context: context)
+}
 @_cdecl("tarwin_panic_platform_extend_watchdog") func panicMockExtend() {}
 @_cdecl("tarwin_panic_platform_publish")
 func panicMockPublish(_ bytes: UnsafePointer<UInt8>, _ count: Int) {
@@ -183,7 +196,7 @@ final class WatchdogEntryTests: XCTestCase {
     XCTAssertEqual(serviceEntry(0, 0), 0)
     XCTAssertEqual(nextServiceTimeEntry(), .max)
     XCTAssertFalse(extendEntry())
-    timerInterruptEntry(0, 1_000)
+    timerInterruptEntry(0, 1_000, interruptContext())
     XCTAssertEqual(watchdogWorld.reportCount(), 0)
   }
 
@@ -192,18 +205,18 @@ final class WatchdogEntryTests: XCTestCase {
     cpuOnlineEntry(0, 0)
     noteScheduledEntry(0, 0)
 
-    timerInterruptEntry(0, 99)
+    timerInterruptEntry(0, 99, interruptContext())
     XCTAssertEqual(watchdogWorld.reportCount(), 0)
-    timerInterruptEntry(0, 100)
+    timerInterruptEntry(0, 100, interruptContext())
     XCTAssertEqual(watchdogWorld.reports.first?.kind, 1)
     XCTAssertEqual(watchdogWorld.reports.first?.cpu, 0)
     XCTAssertEqual(watchdogWorld.reports.first?.observer, 0)
     XCTAssertGreaterThanOrEqual(watchdogWorld.reports.first?.stalled ?? 0, 100)
 
-    timerInterruptEntry(0, 150)
+    timerInterruptEntry(0, 150, interruptContext())
     XCTAssertEqual(watchdogWorld.reportCount(), 1)
     noteScheduledEntry(0, 150)
-    timerInterruptEntry(0, 250)
+    timerInterruptEntry(0, 250, interruptContext())
     XCTAssertEqual(watchdogWorld.reportCount(), 2)
   }
 
@@ -214,7 +227,7 @@ final class WatchdogEntryTests: XCTestCase {
     // Both CPUs still schedule; CPU 1's interrupt heartbeat stays at zero.
     noteScheduledEntry(0, 249)
     noteScheduledEntry(1, 249)
-    timerInterruptEntry(0, 249)
+    timerInterruptEntry(0, 249, interruptContext())
     XCTAssertEqual(watchdogWorld.reports.first?.kind, 2)
     XCTAssertEqual(watchdogWorld.reports.first?.cpu, 1)
     XCTAssertEqual(watchdogWorld.reports.first?.observer, 0)
@@ -224,7 +237,7 @@ final class WatchdogEntryTests: XCTestCase {
     XCTAssertTrue(install())
     cpuOnlineEntry(1, 0)
     noteScheduledEntry(1, 249)
-    hardInterruptEntry(1, 249)
+    hardInterruptEntry(1, 249, interruptContext())
     XCTAssertEqual(watchdogWorld.reports.first?.kind, 2)
     XCTAssertEqual(watchdogWorld.reports.first?.cpu, 1)
     XCTAssertEqual(watchdogWorld.reports.first?.observer, 1)
@@ -235,16 +248,16 @@ final class WatchdogEntryTests: XCTestCase {
     cpuOnlineEntry(0, 0)
     noteScheduledEntry(0, 0)
     cpuEnterIdleEntry(0)
-    timerInterruptEntry(1, 1_000)
+    timerInterruptEntry(1, 1_000, interruptContext())
     XCTAssertEqual(watchdogWorld.reportCount(), 0)
     cpuExitIdleEntry(0, 1_000)
     noteScheduledEntry(0, 1_000)
 
     pauseEntry()
-    timerInterruptEntry(0, 2_000)
+    timerInterruptEntry(0, 2_000, interruptContext())
     XCTAssertEqual(watchdogWorld.reportCount(), 0)
     resumeDetectionEntry(2_000)
-    timerInterruptEntry(0, 2_100)
+    timerInterruptEntry(0, 2_100, interruptContext())
     XCTAssertEqual(watchdogWorld.reportCount(), 1)
   }
 
@@ -299,7 +312,7 @@ final class WatchdogEntryTests: XCTestCase {
     cpuOnlineEntry(0, 0)
     noteScheduledEntry(0, 0)
     Thread.detachNewThread {
-      timerInterruptEntry(0, 100)
+      timerInterruptEntry(0, 100, interruptContext())
     }
     let deadline = Date().addingTimeInterval(10)
     while Date() < deadline, !panicProbe.snapshot().halted {
@@ -317,6 +330,7 @@ final class WatchdogEntryTests: XCTestCase {
     XCTAssertEqual(decoded.cause.code, .lockupDetected)
     XCTAssertEqual(decoded.cause.reason, .softLockup)
     XCTAssertEqual(decoded.cause.cpu, 0)
+    XCTAssertEqual(outcome.contextBits, UInt(bitPattern: interruptContext()))
   }
 
   /// The scheduler's call is a fixed-cost heartbeat, even when every CPU of

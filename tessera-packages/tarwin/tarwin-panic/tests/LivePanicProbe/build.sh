@@ -64,6 +64,8 @@ object TarwinTrace -emit-module -emit-module-path "$out/TarwinTrace.swiftmodule"
   "$trace/KernelEvents.swift" "$trace/PanicTails.swift" "$trace/CrashReport.swift"
 object TarwinPanicEntry -I "$out" -emit-module \
   -emit-module-path "$out/TarwinPanicEntry.swiftmodule" "$root"/Sources/TarwinPanicEntry/*.swift
+object TarwinWatchdogEntry -I "$out" -emit-module \
+  -emit-module-path "$out/TarwinWatchdogEntry.swiftmodule" "$root"/Sources/TarwinWatchdogEntry/*.swift
 # What joins the two: the record of the capture area, the kernel log and
 # the trace rings (the `record` package of this one).
 object TarwinPanicRecord -I "$out" -emit-module \
@@ -86,8 +88,8 @@ llvm-nm --undefined-only "$out/ProtectedFrame.o" | grep -q ' __stack_chk_fail$' 
   echo "the protected frame was compiled without a stack guard check" >&2; exit 1; }
 object LivePanicProbe -I "$out" "$here/Probe.swift" "$here/$arch/Machine.swift"
 
-objects="$out/Boot.o $out/LivePanicProbe.o $out/TarwinPanicEntry.o $out/TarwinPanicRecord.o
-  $out/TarwinPanic.o $out/TarwinSecurity.o $out/ProtectedFrame.o $out/TarwinTrace.o $out/KCore.o"
+objects="$out/Boot.o $out/LivePanicProbe.o $out/TarwinWatchdogEntry.o $out/TarwinPanicEntry.o
+  $out/TarwinPanicRecord.o $out/TarwinPanic.o $out/TarwinSecurity.o $out/ProtectedFrame.o $out/TarwinTrace.o $out/KCore.o"
 
 if [ "$arch" != x64 ]; then
   if [ "$arch" = aarch64 ]; then base=0x10000000000; else base=0x80000000; fi

@@ -19,7 +19,10 @@
 // this file defines the `tarwin_panic_platform_*` symbols for the machine,
 // its interrupt handler calls `tarwinPanic` and `tarwin_panic_stop`, and the
 // stack protector's runtime (tarwin-security) reaches
-// `tarwin_stack_check_failed` through `__stack_chk_fail`.
+// `tarwin_stack_check_failed` through `__stack_chk_fail`. Scheduling and
+// interrupt observations and hardware watchdog servicing run through
+// `TarwinWatchdogEntry`, with the machine defining the
+// `tarwin_watchdog_platform_*` symbols.
 //
 // The machine is booted five times; a ledger in RAM that survives the warm
 // resets says which boot this is.
@@ -58,6 +61,7 @@ import TarwinPanicEntry
 import TarwinPanicRecord
 import TarwinSecurity
 import TarwinTrace
+import TarwinWatchdogEntry
 
 // RAM the image does not occupy. The arena is rebuilt on every boot; the
 // ledger and the panic record region are what a warm reset must preserve.
@@ -83,7 +87,6 @@ enum Command: UInt32 {
 }
 
 struct Machine: ~Copyable {
-  let detector: LockupDetector
   let log: KernelLog
   let trace: KernelTraceRings
   let dispatches = KernelAtomicUInt64(0)
@@ -234,7 +237,12 @@ func capture(_ cpu: UInt32, _ frame: UnsafePointer<UInt64>) {
 }
 
 @_cdecl("tarwin_panic_platform_extend_watchdog")
-func platformExtendWatchdog() { extendWatchdog() }
+func platformExtendWatchdog() { _ = tarwinWatchdogExtend() }
+
+/// Debug images report a lockup rather than panic. This probe is a release
+/// image; the symbol is the composition boundary all the same.
+@_cdecl("tarwin_watchdog_platform_lockup_report")
+func platformLockupReport(_ kind: UInt8, _ cpu: UInt32, _ observer: UInt32, _ stalled: UInt64) {}
 
 // The two steps that touch the log and the record are the record module's
 // (`TarwinPanicRecord`): the report to the kernel log, and the record of
@@ -282,9 +290,7 @@ func timerTick(_ cpu: UInt32, _ frame: UnsafePointer<UInt64>) {
   _ = machine.pointee.trace.emit(
     .interrupt, cpu: UInt64(cpu), at: { time },
     event: { .interrupt(number: timerInterruptNumber, phase: .entry) })
-  if case .panic(let report) = machine.pointee.detector.timerInterrupt(cpu: cpu, now: time) {
-    tarwinPanic(report.cause, context: UnsafeRawPointer(frame))
-  }
+  tarwinWatchdogTimerInterrupt(cpu, time, UnsafeRawPointer(frame))
 }
 
 /// The CPU whose stack holds `frame`.
@@ -501,7 +507,7 @@ func runCPU(_ cpu: UInt32) {
     switch machine.pointee.command(cpu) {
     case .schedule:
       let time = now()
-      machine.pointee.detector.noteScheduled(cpu: cpu, now: time)
+      tarwinWatchdogNoteScheduled(cpu, time)
       _ = machine.pointee.dispatches.wrappingAddRelease(1)
       // The pass is a dispatch: the idle thread gives way to the CPU's own.
       _ = machine.pointee.trace.emit(
@@ -526,7 +532,7 @@ func runCPU(_ cpu: UInt32) {
 
 func bringOnline(_ cpu: UInt32) {
   enableInterruptsOnThisCPU(cpu)
-  machine.pointee.detector.cpuOnline(cpu, now: now())
+  tarwinWatchdogCPUOnline(cpu, now())
   _ = machine.pointee.online.wrappingAddRelease(1)
   startTimer()
   unmaskInterrupts()
@@ -603,7 +609,7 @@ func primary() {
   require(protectedFrame(64) == 0x41, 116)
 
   // The machine's shared state, in pinned memory: the panic entries' state
-  // and capture area, and the lockup detector.
+  // and capture area, and the watchdog entries' detector and servicer.
   guard
     let bytes = panicEntryBytesRequired(
       cpuCount: cpuCount, registerCapacity: registerBytes, frameCapacity: frameLimit),
@@ -613,13 +619,11 @@ func primary() {
         start: UnsafeMutableRawPointer(bitPattern: UInt(arena + 0x1000)), count: bytes),
       cpuCount: cpuCount, registerCapacity: registerBytes, frameCapacity: frameLimit,
       image: .release),
-    let detector = LockupDetector(
-      slots: UnsafeMutableBufferPointer(
-        start: UnsafeMutablePointer<LockupSlot>(bitPattern: UInt(arena + 0x4000)),
-        count: Int(cpuCount)),
-      bitmap: UnsafeMutableBufferPointer(
-        start: UnsafeMutablePointer<KernelAtomicUInt64>(bitPattern: UInt(arena + 0x5000)),
-        count: LockupDetector.bitmapWords(cpuCount: cpuCount)),
+    let watchdogBytes = watchdogEntryBytesRequired(cpuCount: cpuCount),
+    watchdogBytes <= 0x2000,
+    installWatchdogEntry(
+      storage: UnsafeMutableRawBufferPointer(
+        start: UnsafeMutableRawPointer(bitPattern: UInt(arena + 0x4000)), count: watchdogBytes),
       cpuCount: cpuCount, image: .release)
   else { fail(102) }
   // The kernel log and the per-CPU trace rings, with the two event classes
@@ -637,7 +641,7 @@ func primary() {
         start: UnsafeMutableRawPointer(bitPattern: UInt(traceStorage)), count: Int(traceBytes)),
       cpus: UInt64(cpuCount), capacity: ringRecords)
   else { fail(117) }
-  machine.initialize(to: Machine(detector: detector, log: log, trace: trace))
+  machine.initialize(to: Machine(log: log, trace: trace))
   require(
     machine.pointee.trace.gate.set(.contextSwitch, enabled: true)
       && machine.pointee.trace.gate.set(.interrupt, enabled: true), 118)
@@ -651,12 +655,10 @@ func primary() {
   // power-on and the others a panic's reset.
   let indication: Bool? = hardware.takeWatchdogResetIndication()
   require(indication == false, 120)
-  guard var servicer = WatchdogServicer(hardware: hardware) else { fail(104) }
-
   releaseSecondaries()
   bringOnline(0)
   while machine.pointee.online.loadAcquire() < cpuCount { relax() }
-  require(servicer.arm(now: now(), dispatches: machine.pointee.dispatches.loadAcquire()), 105)
+  require(tarwinWatchdogArm(now(), machine.pointee.dispatches.loadAcquire()), 105)
 
   // Healthy for `healthy`, then the failure this boot stages.
   let healthy = stage == 1 ? 60 * second : 2 * second
@@ -669,16 +671,13 @@ func primary() {
     serviceRings()
     let time = now()
     let dispatches = machine.pointee.dispatches.loadAcquire()
-    let outcome = withPanicState { panic, _ in
-      servicer.service(now: time, dispatches: dispatches, panic: panic)
-    }
-    switch outcome {
-    case nil: fail(113)
-    case .serviced:
+    switch tarwinWatchdogService(time, dispatches) {
+    case 0: fail(113)
+    case 1:
       services += 1
       lastService = time
-    case .failed: fail(106)
-    case .notDue, .noSchedulingProgress, .inactive: break
+    case 5: fail(106)
+    default: break
     }
     if let since = staged {
       // The failure must end this boot well before this.
