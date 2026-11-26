@@ -14600,6 +14600,32 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   presentation path, and pixels/exact compositor output on a guest remain
   unconformed. Status unchanged.
 
+- Folded at 13481 (GP-073 and the changes of 13330, 13355, 13394, 13455
+  and 13461; the entitlement and paravirtual tests run here), §25.4 with
+  §22.6, §22.10 rule 3 and §22.12. The seven operation entitlements are the
+  exact `tessera.kmetal.*` names, canonical signed-note translation sets
+  process entitlement bits 32 through 38 in operation order, an exact query
+  requires the name in both the signed set and the job ceiling, and DeviceKit
+  and the paravirtual driver use the KMetal names rather than the superseded
+  Ember spellings. `signedEntitlementNamesGrantExactlyTheObjectLayerAuthority`
+  and `everySignedGrantSurvivesTheObjectLayerIntersection` passed in
+  `tarwin-security`'s parity target; `testKernelValidatedParavirtualPresentationEndToEnd`
+  and the eight `KMetalParavirtualPresentationTests` passed on the host. The
+  booted evidence was run here as
+  `TARWIN_GUEST_ARCHS=aarch64 TARWIN_QEMU_TIMEOUT_SECONDS=600
+  sh conformance/guest/run-plan.sh
+  "kmetal paravirtual gpu" device.kmetal-paravirtual-gpu`: the aarch64 machine
+  executed 1 of 1 cases and every capture passed the adapter parser and the
+  controller's checker. Before that run the guest case was brought up to the
+  exact texture facts of GP-072: one layer, one mip level, one sample, linear
+  BGRA8 and no compression. The build still fell back to the guest heap for
+  TarwinFirmware, VirtioGuest and VirtioBlockService, none of which this case
+  exercises. **Gaps unchanged:** this is the Tarwin-side KMetal contract in a
+  freestanding conformance image, not `kios/KMetal`'s `MTL4Driver`; no KMetal
+  family uses the Tarwin modules, no kernel image registers the queue,
+  doorbell, fence or address-reservation providers, and the W4 exit therefore
+  remains unconformed end to end. Status unchanged.
+
 ### §23 The hypervisor — Partial
 
 - §23.1: creation is refused without the entitlement or the resource
