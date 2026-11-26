@@ -4,12 +4,15 @@
 # away or changed under it (a Cairn workspace is a mounted file system: its
 # daemon restarting unmounts it for a moment, and a sync changes it).
 #
-#   snapshot-tree.sh <destination>
+#   snapshot-tree.sh <destination> [<relative path>...]
 #
-# Copied: the Tarwin packages, the tessera build compositions, and every
-# package those reach through a `path:` dependency in a `Package.swift`,
-# followed until nothing new turns up. Each keeps its path below the
-# repository root, so relative references between them hold in the copy.
+# With no paths, copied: the Tarwin packages, the tessera build compositions,
+# and every package those reach through a `path:` dependency in a
+# `Package.swift`, followed until nothing new turns up. With paths, the copy
+# starts at those files or directories instead (the harness itself is always
+# included) and follows the same package dependencies. Each keeps its path
+# below the repository root, so relative references between them hold in the
+# copy.
 # A destination that already holds a snapshot is brought up to date in place
 # (files keep their modification times, so builds made from it stay valid).
 # Prints the copy's `conformance/e2e` directory. Exits 2 when the tree went
@@ -19,7 +22,12 @@ set -euo pipefail
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../../../.." && pwd)
-destination=${1:?usage: snapshot-tree.sh <destination>}
+if (($# == 0)); then
+    echo "usage: snapshot-tree.sh <destination> [<relative path>...]" >&2
+    exit 2
+fi
+destination=$1
+shift
 mkdir -p "$destination"
 destination=$(CDPATH= cd -- "$destination" && pwd)
 
@@ -28,20 +36,49 @@ gone() {
     exit 2
 }
 
-# The directories to copy, relative to the root; none lies inside another.
-directories=(tessera-packages/tarwin tessera-packages/tessera/build)
-covered() {  # <relative directory>: already inside a directory to copy
+# The files and directories to copy, relative to the root. Dependency
+# discovery below may add directories; an explicit file seed (for a file a
+# build reads outside every package it depends on) is copied as a file.
+seeds=("$@")
+if ((${#seeds[@]} == 0)); then
+    seeds=(tessera-packages/tarwin tessera-packages/tessera/build)
+else
+    seeds+=(tessera-packages/tarwin/conformance/e2e)
+fi
+entries=()
+covered() {  # <relative path>: already inside a directory to copy
     local known
-    for known in "${directories[@]}"; do
-        [[ $1 == "$known" || $1 == "$known"/* ]] && return 0
+    for known in "${entries[@]}"; do
+        [[ $1 == "$known" ]] && return 0
+        [[ -d $root/$known && $1 == "$known"/* ]] && return 0
     done
     return 1
 }
+listed() {  # <relative path>: already queued for dependency scanning
+    local known
+    for known in "${entries[@]}"; do [[ $1 == "$known" ]] && return 0; done
+    return 1
+}
+for seed in "${seeds[@]}"; do
+    seed=${seed%/}
+    case "$seed" in
+        ""|/*|..|../*|*/..|*/../*)
+            echo "snapshot-tree.sh: not a path below the repository root: $seed" >&2
+            exit 2
+            ;;
+    esac
+    [[ -e $root/$seed || -L $root/$seed ]] || {
+        echo "snapshot-tree.sh: no such path in the tree: $seed" >&2
+        exit 2
+    }
+    covered "$seed" || entries+=("$seed")
+done
 index=0
-while ((index < ${#directories[@]})); do
-    directory=${directories[index]}
+while ((index < ${#entries[@]})); do
+    directory=${entries[index]}
     index=$((index + 1))
-    [[ -d $root/$directory ]] || gone
+    [[ -e $root/$directory || -L $root/$directory ]] || gone
+    [[ -d $root/$directory ]] || continue
     while IFS= read -r manifest; do
         base=$(dirname -- "$manifest")
         while IFS= read -r path; do
@@ -49,19 +86,34 @@ while ((index < ${#directories[@]})); do
             dependency=$(CDPATH= cd -- "$base/$path" && pwd)
             [[ $dependency == "$root"/* ]] || continue
             dependency=${dependency#"$root"/}
-            covered "$dependency" || directories+=("$dependency")
+            # Even when a parent directory already covers the dependency's
+            # files, the dependency's own manifest still has to be scanned:
+            # the parent's manifest is not a substitute for a nested package's
+            # dependency closure. Entries nested in a parent are removed from
+            # the copy list below, after scanning.
+            listed "$dependency" || entries+=("$dependency")
         done < <(grep -o 'path:[[:space:]]*"[^"]*"' "$manifest" | sed 's/^[^"]*"//; s/"$//')
-    done < <(find "$root/$directory" -name .build -prune -o -name Package.swift -type f -print) || gone
+    done < <(
+        if [[ -f $root/$directory/Package.swift ]]; then
+            # A package's own manifest is its dependency boundary. Nested test
+            # packages are copied with it, but their unrelated dependencies are
+            # not part of the build merely because they sit inside it.
+            printf '%s\n' "$root/$directory/Package.swift"
+        else
+            find "$root/$directory" -name .build -prune -o -name Package.swift -type f -print
+        fi
+    ) || gone
 done
 
-# A directory found later may hold one found earlier; copy only the outermost.
+# A directory found later may hold an entry found earlier; copy only the
+# outermost entries.
 outermost=()
-for directory in "${directories[@]}"; do
+for entry in "${entries[@]}"; do
     inside=0
-    for other in "${directories[@]}"; do
-        [[ $directory == "$other"/* ]] && inside=1
+    for other in "${entries[@]}"; do
+        [[ -d $root/$other && $entry == "$other"/* ]] && inside=1
     done
-    [[ $inside == 1 ]] || outermost+=("$directory")
+    [[ $inside == 1 ]] || outermost+=("$entry")
 done
 
 # What an earlier snapshot held and this one does not is removed.
@@ -74,15 +126,24 @@ if [[ -f $destination/.snapshot ]]; then
 fi
 rm -f "$destination/.snapshot"
 
-for directory in "${outermost[@]}"; do
-    mkdir -p "$destination/$directory"
-    if command -v rsync >/dev/null; then
-        rsync -a --delete --exclude .build "$root/$directory/" "$destination/$directory/" || gone
+for entry in "${outermost[@]}"; do
+    if [[ -d $root/$entry ]]; then
+        mkdir -p "$destination/$entry"
+        if command -v rsync >/dev/null; then
+            rsync -a --delete --exclude .build "$root/$entry/" "$destination/$entry/" || gone
+        else
+            rm -rf "${destination:?}/$entry"
+            mkdir -p "$destination/$entry"
+            cp -Rp "$root/$entry/." "$destination/$entry/" || gone
+            find "$destination/$entry" -name .build -type d -prune -exec rm -rf {} +
+        fi
     else
-        rm -rf "${destination:?}/$directory"
-        mkdir -p "$destination/$directory"
-        cp -Rp "$root/$directory/." "$destination/$directory/" || gone
-        find "$destination/$directory" -name .build -type d -prune -exec rm -rf {} +
+        mkdir -p "$(dirname -- "$destination/$entry")"
+        if command -v rsync >/dev/null; then
+            rsync -a "$root/$entry" "$destination/$entry" || gone
+        else
+            cp -Rp "$root/$entry" "$destination/$entry" || gone
+        fi
     fi
 done
 [[ -r $here/boundaries.tsv ]] || gone
@@ -94,29 +155,35 @@ undownloaded=$(python3 - "$destination" "${outermost[@]}" <<'PYZERO'
 import os
 import sys
 
-destination, directories = sys.argv[1], sys.argv[2:]
+destination, entries = sys.argv[1], sys.argv[2:]
 found = []
-for directory in directories:
-    for base, _, files in os.walk(os.path.join(destination, directory)):
-        for name in files:
-            path = os.path.join(base, name)
-            if not os.path.isfile(path) or os.path.getsize(path) == 0:
-                continue
-            zero = True
-            with open(path, "rb") as contents:
-                while True:
-                    block = contents.read(1024 * 1024)
-                    if not block:
+
+def zero_file(path):
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        return False
+    with open(path, "rb") as contents:
+        while True:
+            block = contents.read(1024 * 1024)
+            if not block:
+                return True
+            if any(block):
+                return False
+
+for entry in entries:
+    start = os.path.join(destination, entry)
+    if os.path.isfile(start):
+        if zero_file(start):
+            found.append(start)
+    else:
+        for base, _, files in os.walk(start):
+            for name in files:
+                path = os.path.join(base, name)
+                if zero_file(path):
+                    found.append(path)
+                    if len(found) == 5:
                         break
-                    if any(block):
-                        zero = False
-                        break
-            if zero:
-                found.append(path)
-                if len(found) == 5:
-                    break
-        if len(found) == 5:
-            break
+            if len(found) == 5:
+                break
     if len(found) == 5:
         break
 for path in found:

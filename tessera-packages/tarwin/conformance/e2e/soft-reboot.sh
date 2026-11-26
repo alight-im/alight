@@ -53,7 +53,14 @@ for arch in "${architectures[@]}"; do
 done
 
 # The probe builds several kernels before it boots them. Run it on the same
-# one-state snapshot as the other long end-to-end scenarios.
+# one-state snapshot as the other long end-to-end scenarios. Its package
+# dependency closure is small; the two files outside that closure are the
+# system-call table and change log its generator executables read.
+snapshot_paths=(
+    tessera-packages/tarwin/tarwin-update
+    tessera-packages/tarwin/tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift
+    tessera-packages/tarwin/TARWIN-CHANGES.md
+)
 snapshot_scenario_exec soft-reboot.sh "$output" "$output" "${architectures[@]}"
 
 probe=$here/../../tarwin-update/tests/SoftRebootProbe/run.sh

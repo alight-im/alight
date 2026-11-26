@@ -14,6 +14,10 @@ fi
 bin=$(dirname -- "$swiftc")
 nicecmd=$(command -v nice || true)
 run() { if [[ -n $nicecmd ]]; then "$nicecmd" -n 10 "$@"; else "$@"; fi; }
+# A long-running scenario that needs only part of the tree sets this array to
+# the paths its build reads before calling `snapshot_scenario_exec`; empty is
+# the whole end-to-end boot tree.
+snapshot_paths=()
 # Refuse a QEMU below the machine the harness documents. A boundary measured
 # on an older emulator can be the emulator's missing device or processor, not
 # the implementation's.
@@ -32,16 +36,18 @@ require_qemu() {  # <qemu binary>
 }
 # Execute one long-running scenario script from the snapshot of the tree it
 # validates. The caller passes the script's file name, its canonical output
-# directory and the arguments the copy is to run with. A copy re-entered with
-# TARWIN_E2E_ORIGIN falls through; TARWIN_E2E_LIVE_TREE=1 is the operator's
-# explicit escape for a tree already known to be stable.
+# directory and the arguments the copy is to run with; `snapshot_paths` limits
+# what the snapshot copies when the scenario's build does not need the whole
+# boot tree. A copy re-entered with TARWIN_E2E_ORIGIN falls through;
+# TARWIN_E2E_LIVE_TREE=1 is the operator's explicit escape for a tree already
+# known to be stable.
 snapshot_scenario_exec() {  # <script name> <output directory> <arguments for the copy>...
     local script=$1 output=$2 tools copy
     shift 2
     [[ ${TARWIN_E2E_LIVE_TREE:-0} != 1 && -z ${TARWIN_E2E_ORIGIN:-} ]] || return 0
     tools=${TARWIN_E2E_TOOLS:-$output/tools}
     mkdir -p "$tools"
-    copy=$(bash "$here/snapshot-tree.sh" "$tools/tree") || exit 2
+    copy=$(bash "$here/snapshot-tree.sh" "$tools/tree" "${snapshot_paths[@]}") || exit 2
     TARWIN_E2E_ORIGIN=$here exec bash "$copy/$script" "$@"
 }
 # Run the compiler. One that a signal ended (a crash, or the source's file
