@@ -86,6 +86,13 @@ import Testing
       try makeSyscallCoverageCapture(root: root, ref: ref, key: key, collection: id)
     }
     try makeLoaderRelocationCoverageCapture(root: root, ref: ref, collection: id)
+    for key in allocatorBehaviorNames.keys {
+      try writeAllocatorCapture(root: root, ref: ref, key: key, collection: id)
+    }
+    for key in loaderBehaviorNames.keys {
+      try writeLoaderCapture(root: root, ref: ref, key: key, collection: id)
+    }
+    try writeBootCapture(root: root, ref: ref, collection: id)
     for diagnostic in diagnosticDefinitions {
       try makeDiagnosticCoverageCapture(
         root: root, ref: ref, key: diagnostic.key, collection: id)

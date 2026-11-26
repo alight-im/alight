@@ -10,7 +10,7 @@ private func loaderFixture() throws -> (URL, Reference, UUID) {
   return (root, ref, UUID())
 }
 
-private func writeLoaderCapture(
+func writeLoaderCapture(
   root: URL, ref: Reference, key: String, collection: UUID,
   outcome: String = "completed-passed", result: String = "pass", omitRow: Bool = false
 ) throws {
