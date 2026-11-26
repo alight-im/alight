@@ -78,6 +78,253 @@ private func hchacha20(key: UnsafeMutableBufferPointer<UInt8>, nonce: UnsafeMuta
   return output
 }
 
+private func load32Key(_ key: InlineArray<32, UInt8>, _ offset: Int) -> UInt32 {
+  UInt32(key[offset]) | (UInt32(key[offset + 1]) << 8)
+    | (UInt32(key[offset + 2]) << 16) | (UInt32(key[offset + 3]) << 24)
+}
+
+private func load32Block(_ bytes: InlineArray<16, UInt8>, _ offset: Int) -> UInt32 {
+  UInt32(bytes[offset]) | (UInt32(bytes[offset + 1]) << 8)
+    | (UInt32(bytes[offset + 2]) << 16) | (UInt32(bytes[offset + 3]) << 24)
+}
+
+/// Poly1305 over 26-bit limbs. The arithmetic uses only data-independent
+/// integer operations; the final subtraction selects with masks rather than
+/// branching on the secret authenticator state.
+struct Poly1305 {
+  private var h = InlineArray<5, UInt64>(repeating: 0)
+  private var r = InlineArray<5, UInt64>(repeating: 0)
+  private var s = InlineArray<5, UInt64>(repeating: 0)
+  private var pad = InlineArray<4, UInt32>(repeating: 0)
+
+  init(key: InlineArray<32, UInt8>) {
+    let t0 = UInt64(load32Key(key, 0))
+    let t1 = UInt64(load32Key(key, 4))
+    let t2 = UInt64(load32Key(key, 8))
+    let t3 = UInt64(load32Key(key, 12))
+    r[0] = t0 & 0x3ff_ffff
+    r[1] = ((t0 >> 26) | (t1 << 6)) & 0x3ff_ff03
+    r[2] = ((t1 >> 20) | (t2 << 12)) & 0x3ff_c0ff
+    r[3] = ((t2 >> 14) | (t3 << 18)) & 0x3f0_3fff
+    r[4] = (t3 >> 8) & 0x00f_ffff
+    for i in 1..<5 { s[i] = r[i] * 5 }
+    for i in 0..<4 { pad[i] = load32Key(key, 16 + i * 4) }
+  }
+
+  // Invariant: `bytes` is valid for `count` bytes from `offset` for this
+  // call; count never exceeds sixteen because the callers slice fixed blocks.
+  private mutating func absorbBlock(
+    _ bytes: UnsafeRawBufferPointer, offset: Int, count: Int
+  ) {
+    var block = InlineArray<16, UInt8>(repeating: 0)
+    for i in 0..<count { block[i] = unsafe bytes[offset + i] }
+    if count < 16 { block[count] = 1 }
+    absorbPreparedBlock(block, count: count)
+  }
+
+  /// Absorb one prepared block. Full blocks carry the implicit one bit in
+  /// `highBit`; a short block already has its one byte appended by the caller.
+  private mutating func absorbPreparedBlock(
+    _ block: InlineArray<16, UInt8>, count: Int
+  ) {
+    let highBit: UInt64 = count == 16 ? 1 << 24 : 0
+    let t0 = UInt64(load32Block(block, 0))
+    let t1 = UInt64(load32Block(block, 4))
+    let t2 = UInt64(load32Block(block, 8))
+    let t3 = UInt64(load32Block(block, 12))
+    let mask: UInt64 = 0x3ff_ffff
+    h[0] += t0 & mask
+    h[1] += ((t0 >> 26) | (t1 << 6)) & mask
+    h[2] += ((t1 >> 20) | (t2 << 12)) & mask
+    h[3] += ((t2 >> 14) | (t3 << 18)) & mask
+    h[4] += (t3 >> 8) | highBit
+
+    let d0 = h[0] * r[0] + h[1] * s[4] + h[2] * s[3] + h[3] * s[2] + h[4] * s[1]
+    let d1 = h[0] * r[1] + h[1] * r[0] + h[2] * s[4] + h[3] * s[3] + h[4] * s[2]
+    let d2 = h[0] * r[2] + h[1] * r[1] + h[2] * r[0] + h[3] * s[4] + h[4] * s[3]
+    let d3 = h[0] * r[3] + h[1] * r[2] + h[2] * r[1] + h[3] * r[0] + h[4] * s[4]
+    let d4 = h[0] * r[4] + h[1] * r[3] + h[2] * r[2] + h[3] * r[1] + h[4] * r[0]
+
+    var c = d0 >> 26
+    h[0] = d0 & mask
+    var limb = d1 + c
+    c = limb >> 26
+    h[1] = limb & mask
+    limb = d2 + c
+    c = limb >> 26
+    h[2] = limb & mask
+    limb = d3 + c
+    c = limb >> 26
+    h[3] = limb & mask
+    limb = d4 + c
+    c = limb >> 26
+    h[4] = limb & mask
+    h[0] += c * 5
+    c = h[0] >> 26
+    h[0] &= mask
+    h[1] += c
+  }
+
+  mutating func absorb(_ bytes: UnsafeRawBufferPointer) {
+    var offset = 0
+    while offset + 16 <= bytes.count {
+      // Invariant: `bytes` remains valid for its counted extent while this
+      // loop runs; `offset + 16` is within that extent by the loop condition.
+      unsafe absorbBlock(bytes, offset: offset, count: 16)
+      offset += 16
+    }
+    if offset < bytes.count {
+      // Invariant: `bytes` remains valid for its counted extent while this
+      // call runs, and the trailing byte count is within that extent.
+      unsafe absorbBlock(bytes, offset: offset, count: bytes.count - offset)
+    }
+  }
+
+  mutating func absorbAssociated(_ associated: InlineArray<32, UInt8>) {
+    var first = InlineArray<16, UInt8>(repeating: 0)
+    var second = InlineArray<16, UInt8>(repeating: 0)
+    for i in 0..<16 {
+      first[i] = associated[i]
+      second[i] = associated[16 + i]
+    }
+    absorbPreparedBlock(first, count: 16)
+    absorbPreparedBlock(second, count: 16)
+  }
+
+  borrowing func tag() -> InlineArray<16, UInt8> {
+    let mask: UInt64 = 0x3ff_ffff
+    var x = h
+    var c = x[1] >> 26
+    x[1] &= mask
+    x[2] += c
+    c = x[2] >> 26
+    x[2] &= mask
+    x[3] += c
+    c = x[3] >> 26
+    x[3] &= mask
+    x[4] += c
+    c = x[4] >> 26
+    x[4] &= mask
+    x[0] += c * 5
+    c = x[0] >> 26
+    x[0] &= mask
+    x[1] += c
+
+    var g0 = x[0] &+ 5
+    c = g0 >> 26
+    g0 &= mask
+    var g1 = x[1] &+ c
+    c = g1 >> 26
+    g1 &= mask
+    var g2 = x[2] &+ c
+    c = g2 >> 26
+    g2 &= mask
+    var g3 = x[3] &+ c
+    c = g3 >> 26
+    g3 &= mask
+    let g4 = x[4] &+ c &- (1 << 26)
+
+    // If the subtraction borrowed, g4 underflowed to a huge UInt64 and the
+    // original x is the canonical residue; otherwise x + 5 - 2^130 is.
+    let useG = 1 - ((g4 >> 63) & 1)
+    let gmask = UInt64(0) &- useG
+    x[0] = (g0 & gmask) | (x[0] & ~gmask)
+    x[1] = (g1 & gmask) | (x[1] & ~gmask)
+    x[2] = (g2 & gmask) | (x[2] & ~gmask)
+    x[3] = (g3 & gmask) | (x[3] & ~gmask)
+    x[4] = (g4 & gmask) | (x[4] & ~gmask)
+
+    let word0 = (x[0] | (x[1] << 26)) & 0xffff_ffff
+    let word1 = ((x[1] >> 6) | (x[2] << 20)) & 0xffff_ffff
+    let word2 = ((x[2] >> 12) | (x[3] << 14)) & 0xffff_ffff
+    let word3 = ((x[3] >> 18) | (x[4] << 8)) & 0xffff_ffff
+    var carry = word0 + UInt64(pad[0])
+    let out0 = UInt32(carry & 0xffff_ffff)
+    carry = word1 + UInt64(pad[1]) + (carry >> 32)
+    let out1 = UInt32(carry & 0xffff_ffff)
+    carry = word2 + UInt64(pad[2]) + (carry >> 32)
+    let out2 = UInt32(carry & 0xffff_ffff)
+    carry = word3 + UInt64(pad[3]) + (carry >> 32)
+    let out3 = UInt32(carry & 0xffff_ffff)
+
+    var output = InlineArray<16, UInt8>(repeating: 0)
+    output[0] = UInt8(out0 & 255)
+    output[1] = UInt8((out0 >> 8) & 255)
+    output[2] = UInt8((out0 >> 16) & 255)
+    output[3] = UInt8((out0 >> 24) & 255)
+    output[4] = UInt8(out1 & 255)
+    output[5] = UInt8((out1 >> 8) & 255)
+    output[6] = UInt8((out1 >> 16) & 255)
+    output[7] = UInt8((out1 >> 24) & 255)
+    output[8] = UInt8(out2 & 255)
+    output[9] = UInt8((out2 >> 8) & 255)
+    output[10] = UInt8((out2 >> 16) & 255)
+    output[11] = UInt8((out2 >> 24) & 255)
+    output[12] = UInt8(out3 & 255)
+    output[13] = UInt8((out3 >> 8) & 255)
+    output[14] = UInt8((out3 >> 16) & 255)
+    output[15] = UInt8((out3 >> 24) & 255)
+    return output
+  }
+}
+
+private func store64LE(_ value: UInt64, output: inout InlineArray<32, UInt8>, offset: Int) {
+  for i in 0..<8 { output[offset + i] = UInt8((value >> UInt64(i * 8)) & 255) }
+}
+
+/// Fixed-width authenticated metadata for one swap frame. Its fixed length
+/// makes concatenation with the ciphertext unambiguous to Poly1305.
+func swapAuthenticationData(
+  compressedBytes: Int, logicalBytes: Int, tagged: Bool, codec: CompressedCodec
+) -> InlineArray<32, UInt8> {
+  var data = InlineArray<32, UInt8>(repeating: 0)
+  // "TSWAUTH1": swap-frame authentication, first construction.
+  data[0] = 0x54
+  data[1] = 0x53
+  data[2] = 0x57
+  data[3] = 0x41
+  data[4] = 0x55
+  data[5] = 0x54
+  data[6] = 0x48
+  data[7] = 0x31
+  store64LE(UInt64(compressedBytes), output: &data, offset: 8)
+  store64LE(UInt64(logicalBytes), output: &data, offset: 16)
+  data[24] = tagged ? 1 : 0
+  data[25] = codec.rawValue
+  return data
+}
+
+func swapTagsEqual(_ first: InlineArray<16, UInt8>, _ second: InlineArray<16, UInt8>) -> Bool {
+  var difference: UInt8 = 0
+  for i in 0..<16 { difference |= first[i] ^ second[i] }
+  return difference == 0
+}
+
+/// Compute the XChaCha20-Poly1305 authenticator of one ciphertext and its
+/// fixed swap metadata. The Poly1305 key is the first keystream block at
+/// counter zero; the frame itself starts at counter one, as in RFC 8439's
+/// ChaCha20-Poly1305 composition.
+func swapAuthenticationTag(
+  key: borrowing BootSwapKey, nonce: UnsafeMutableBufferPointer<UInt8>,
+  compressedBytes: Int, logicalBytes: Int, tagged: Bool, codec: CompressedCodec,
+  ciphertext: UnsafeRawBufferPointer
+) -> InlineArray<16, UInt8>? {
+  guard compressedBytes == ciphertext.count else { return nil }
+  // Invariant: `nonce` is the caller's 24-byte scratch buffer and stays
+  // valid for this key derivation; the callee reads only within its count.
+  let derivedKey = unsafe key.authenticationKey(nonce: nonce)
+  guard let polyKey = derivedKey else { return nil }
+  var poly = Poly1305(key: polyKey)
+  poly.absorbAssociated(
+    swapAuthenticationData(
+      compressedBytes: compressedBytes, logicalBytes: logicalBytes, tagged: tagged,
+      codec: codec))
+  // Invariant: `ciphertext` is the caller's counted ciphertext extent and
+  // stays valid for this call; absorption reads only within its count.
+  unsafe poly.absorb(ciphertext)
+  return poly.tag()
+}
+
 
 /// Per-boot XChaCha20 swap key. The key bytes live only in caller-owned wired
 /// kernel memory; no operation copies them to output, swap metadata or a log.
@@ -102,6 +349,37 @@ public struct BootSwapKey: ~Copyable {
   private func subkey(_ nonce: UnsafeMutableBufferPointer<UInt8>) -> InlineArray<8, UInt32>? {
     guard nonce.count == 24 else { return nil }
     return unsafe hchacha20(key: key, nonce: nonce)
+  }
+
+  /// The one-time Poly1305 key of this nonce: the first 32 bytes of the
+  /// XChaCha20 keystream at counter zero. Frame encryption starts at counter
+  /// one, so encryption and authentication never share keystream bytes.
+  // Invariant: nonce is the caller's 24-byte buffer for this call, as in
+  // `transform`; no access leaves its count.
+  borrowing func authenticationKey(
+    nonce: UnsafeMutableBufferPointer<UInt8>
+  ) -> InlineArray<32, UInt8>? {
+    guard let subkey = unsafe subkey(nonce), nonce.count == 24 else { return nil }
+    var state = InlineArray<16, UInt32>(repeating: 0)
+    state[0] = 0x6170_7865
+    state[1] = 0x3320_646e
+    state[2] = 0x7962_2d32
+    state[3] = 0x6b20_6574
+    for i in 0..<8 { state[4 + i] = subkey[i] }
+    state[12] = 0
+    state[13] = 0
+    state[14] = unsafe load32(nonce, 16)
+    state[15] = unsafe load32(nonce, 20)
+    let mixed = chachaRounds(state)
+    var output = InlineArray<32, UInt8>(repeating: 0)
+    for i in 0..<8 {
+      let word = mixed[i] &+ state[i]
+      output[i * 4] = UInt8(word & 255)
+      output[i * 4 + 1] = UInt8((word >> 8) & 255)
+      output[i * 4 + 2] = UInt8((word >> 16) & 255)
+      output[i * 4 + 3] = UInt8((word >> 24) & 255)
+    }
+    return output
   }
 
   /// Encrypt or decrypt one bounded segment in place. `counter` is unique for
@@ -183,6 +461,8 @@ public struct SwapSlot {
   fileprivate var logicalBytes = 0
   fileprivate var tagged = false
   fileprivate var codec = CompressedCodec.lz4Reclaim
+  fileprivate var authenticationTag = InlineArray<16, UInt8>(repeating: 0)
+  fileprivate var authenticated = false
   fileprivate var references: UInt32 = 0
   /// Intrusive free-list membership while inactive. Slot allocation must pop
   /// one known-free record rather than scan unrelated active publications.
@@ -237,6 +517,7 @@ public struct SwapLedger: ~Copyable {
     slots[slot].logicalBytes = logicalBytes
     slots[slot].tagged = tagged
     slots[slot].codec = codec
+    slots[slot].authenticated = false
     slots[slot].references = 1
     nextNonce &+= 1
     return slot
@@ -264,6 +545,24 @@ public struct SwapLedger: ~Copyable {
     guard slots.indices.contains(slot), slots[slot].active else { return nil }
     return (slots[slot].compressedBytes, slots[slot].logicalBytes, slots[slot].tagged,
       slots[slot].codec)
+  }
+
+  /// Attach the authenticator computed after encryption. The tag lives in
+  /// the kernel-owned ledger rather than the swap image, so authentication
+  /// costs no bytes in a fixed-stride backing slot and is never mutable file
+  /// metadata.
+  mutating func sealAuthentication(_ slot: Int, tag: InlineArray<16, UInt8>) -> Bool {
+    guard slots.indices.contains(slot), slots[slot].active, slots[slot].references != 0
+    else { return false }
+    slots[slot].authenticationTag = tag
+    slots[slot].authenticated = true
+    return true
+  }
+
+  borrowing func authenticationTag(_ slot: Int) -> InlineArray<16, UInt8>? {
+    guard slots.indices.contains(slot), slots[slot].active, slots[slot].authenticated
+    else { return nil }
+    return slots[slot].authenticationTag
   }
 
   /// Drop one reference. The slot is retired only after the final reference,
@@ -320,7 +619,12 @@ public func swapWriteFrame(
   // compressed bytes and leave the stride tail untouched.
   let frame = unsafe UnsafeMutableBufferPointer(start: output.baseAddress, count: compressed.count)
   guard unsafe swapNonceBytes(nonceValue, output: nonceScratch),
-    unsafe key.transform(input: compressed, output: frame, nonce: nonceScratch, counter: 1)
+    unsafe key.transform(input: compressed, output: frame, nonce: nonceScratch, counter: 1),
+    let tag = unsafe swapAuthenticationTag(
+      key: key, nonce: nonceScratch, compressedBytes: compressed.count,
+      logicalBytes: logicalBytes, tagged: tagged, codec: codec,
+      ciphertext: UnsafeRawBufferPointer(frame)),
+    ledger.sealAuthentication(slot, tag: tag)
   else {
     let retired = ledger.retire(slot)
     precondition(retired, "new swap slot must remain owned")
@@ -346,10 +650,16 @@ public func swapReadFrame(
 ) -> (logicalBytes: Int, tagged: Bool, codec: CompressedCodec)? {
   guard let metadata = ledger.metadata(slot),
     let nonceValue = ledger.nonce(slot),
+    let expectedTag = ledger.authenticationTag(slot),
     metadata.compressedBytes == swapInput.count,
     swapInput.count == output.count, output.count > 0,
     nonceScratch.count == 24,
-    unsafe swapNonceBytes(nonceValue, output: nonceScratch)
+    unsafe swapNonceBytes(nonceValue, output: nonceScratch),
+    let actualTag = unsafe swapAuthenticationTag(
+      key: key, nonce: nonceScratch, compressedBytes: metadata.compressedBytes,
+      logicalBytes: metadata.logicalBytes, tagged: metadata.tagged,
+      codec: metadata.codec, ciphertext: swapInput),
+    swapTagsEqual(expectedTag, actualTag)
   else { return nil }
   unsafe UnsafeMutableRawBufferPointer(start: output.baseAddress, count: output.count).copyMemory(from: swapInput)
   guard unsafe key.apply(bytes: output, nonce: nonceScratch, counter: 1) else { return nil }
