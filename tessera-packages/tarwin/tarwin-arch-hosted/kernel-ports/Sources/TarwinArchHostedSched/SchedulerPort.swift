@@ -36,3 +36,27 @@ extension HostedSchedulerMachine: @retroactive SchedulerMachine {
 // counter is invariant and never goes backwards, exactly what the
 // execution-boundary samples of section 17.1 require of it.
 extension HostedCounterSource: @retroactive SchedulerCounterSource {}
+
+/// A hosted machine's clusters in the shape the scheduler's frequency
+/// control drives (`SchedulerFrequencyHardware`, Tarwin.md section 12.7
+/// rule 1). Every ask reaches the machine: the point is exactly one of the
+/// cluster's operating points or the machine refuses it, the transition
+/// takes the cluster's latency on the machine counter, and the hardware
+/// limit holds under whatever was asked. The answer is the counter instant
+/// the cluster runs at the point, which is the scheduler's Monotonic time
+/// because the hosted counter counts nanoseconds.
+public struct HostedSchedulerFrequencyHardware: Sendable {
+  public let machine: HostedMachine
+  public init(machine: HostedMachine) { self.machine = machine }
+
+  public mutating func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {
+    // Hosted machines are 64-bit, so every UInt32 cluster number is an Int;
+    // the machine itself refuses one it does not have.
+    if case .accepted(let effectiveAt) = machine.requestFrequency(cluster: Int(cluster), hz: hz) {
+      return effectiveAt
+    }
+    return nil
+  }
+}
+
+extension HostedSchedulerFrequencyHardware: SchedulerFrequencyHardware {}
