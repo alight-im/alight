@@ -312,7 +312,13 @@ struct LZMeshLaneWriter {
                 }
             }
         }
-        return (0..<256).map { tables[$0] &+ tables[256 + $0] &+ tables[512 + $0] &+ tables[768 + $0] }
+        return (0..<256).map { index in
+            var count = tables[index]
+            count &+= tables[256 + index]
+            count &+= tables[512 + index]
+            count &+= tables[768 + index]
+            return count
+        }
     }
 
     /// Writes `data` with the platform's sub-stream rules, returning its mode
