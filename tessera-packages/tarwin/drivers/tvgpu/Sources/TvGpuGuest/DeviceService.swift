@@ -114,6 +114,18 @@ public struct TvGpuDeviceServiceLane<Interrupt: TvGpuCompletionInterruptHook & ~
       kind: kind, recoveryPossible: recoveryPossible, interrupt: &interrupt)
   }
 
+  /// Apply adapter power loss to this lane. The doorbell stops first so no
+  /// further client notification can be taken as work evidence; then the
+  /// lane performs terminal exact-failure ownership. Power-on recovery is
+  /// outside this value and must compose a fresh lane epoch.
+  @discardableResult
+  public mutating func powerDown(
+    recoveryPossible: Bool
+  ) -> TvGpuDeviceCompletionPoll {
+    _ = doorbell.stop()
+    return lane.powerDown(recoveryPossible: recoveryPossible, interrupt: &interrupt)
+  }
+
   /// Sample the completed frame for the trusted compositor path.
   public func sample(
     by compositor: UInt64, command: MetalSurfaceCommand

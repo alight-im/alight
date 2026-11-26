@@ -43,6 +43,7 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
   /// slot preserves FIFO ordering without allocation or unbounded history.
   private var followingPending: MosaicReceipt?
   private var resetFailureIssued = false
+  private var powerDownRecorded = false
   private var transportFailed = false
   private let identity: TvGpuLaneIdentity
   private var counters = TvGpuLaneCounters()
@@ -121,6 +122,26 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
 
   public mutating func recordReset() { counters.recordReset() }
   public mutating func recordPowerTransition() { counters.recordPowerTransition() }
+
+  /// Apply the adapter power-down transition to this lane. Profile 1 has no
+  /// save/restore contract for a partially consumed user-mode queue, so the
+  /// honest transition is terminal for this lane epoch: an already published
+  /// or outstanding command receives exact failure ownership, and recovery
+  /// is composition of a fresh lane epoch after power returns. The lane
+  /// counter records that this context observed the transition; the adapter
+  /// owner records the one physical transition separately rather than once
+  /// per lane.
+  @discardableResult
+  public mutating func powerDown<I: TvGpuCompletionInterruptHook & ~Copyable>(
+    recoveryPossible: Bool, interrupt: inout I
+  ) -> TvGpuDeviceCompletionPoll {
+    if !powerDownRecorded {
+      powerDownRecorded = true
+      counters.recordPowerTransition()
+    }
+    return revoke(
+      kind: .powerDown, recoveryPossible: recoveryPossible, interrupt: &interrupt)
+  }
   public mutating func setMemoryPressure(bytes: UInt64) {
     counters.setMemoryPressure(bytes: bytes)
   }
