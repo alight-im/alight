@@ -5,7 +5,7 @@ public enum ProtectedWriteTarget {
   case handleRights
 }
 
-public enum GatedWriteOutcome: Equatable {
+public enum GatedWriteOutcome: Equatable, Sendable {
   case written
   case busy
   case invalid
