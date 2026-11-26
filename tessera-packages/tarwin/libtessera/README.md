@@ -37,7 +37,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `Namespace.swift`, `Files.swift` | Nodes, watches, files; the positional data calls have their contract names `fileReadAt` and `fileWriteAt` (LT-059) |
 | `Grants.swift` | Grants, picker, authorization, settings |
 | `Network.swift` | Endpoints; a datagram's transmit time (section 21.5, LT-024) |
-| `Streams.swift` | Devices and streams |
+| `Streams.swift` | Devices and streams; `SensorKind`, the variable `DeviceInfo` record and its strict borrowing vector walk (LT-061) |
 | `Hypervisor.swift` | The hypervisor domain (sections 23.3 and 33 rule 5): virtual machines, guest memory, dirty log, interrupts, virtual CPUs, register sets, typed exits (LT-025 to LT-028) |
 | `StreamDevice.swift` | The device end of a stream (LT-033): the five train-private calls the Devices service or a driver's runtime makes to create a stream, take its events, return slots, report a gap and answer a reconfiguration; `StreamInfo`; the slot and packet of a stream completion |
 | `DeviceKit.swift` | The kernel side of DeviceKit (sections 19 and 22, LT-030): the fifteen train-private device calls for slots, register ranges, DMA buffers, interrupt completion and fences |
@@ -47,7 +47,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `Performance.swift` | Performance sessions (section 28.3, LT-034): create for a thread or process of the caller or, with the `Debug` resource, the whole machine; start with a `CounterSelection`, read, stop; `PerformanceSample`, the sample record read in place |
 | `Probes.swift` | `Probe.attach` (section 27.4, LT-035, LT-042) for the services holding the `Probe` resource: the image with its detached signature, and one Memory object per declared map; and `ProbeRingReader`, the no-trap reading end of a probe's ring map, over that Memory object |
 | `TraceRing.swift` | A thread's trace ring (section 28.2, LT-037): `ThreadTraceRing` writes the six `Trace` operations as records into the ring with no kernel entry, `TraceEnableMap` is the shared bitmap that says whether a category is recorded, `TraceCategory` a category with its bit |
-| `Diagnostics.swift`, `SystemInfoPage.swift` | Log, trace, crash reporter, debug, `System.info`; the shared read-only page `System.info` is read from with no kernel entry (LT-047) |
+| `Diagnostics.swift`, `SystemInfoPage.swift` | Log, trace, crash reporter, debug, `System.info` (its device record is `DeviceInfoTopic`, LT-061); the shared read-only page `System.info` is read from with no kernel entry (LT-047) |
 
 ## Tests
 
@@ -130,6 +130,10 @@ accepted reconfiguration, the ring `Stream.create` accepts, and what each
 end learns when the other closes. The test answers for the Memory owner
 (whether a buffer is long enough for a slot) and holds the completion
 port's queue, since no kernel composition links the stream space.
+`DeviceInfoWireTests` decodes the variable `Vector<DeviceInfo>` of
+`Device.list` against an independent section 10.3 encoder: every field, an
+empty vector, truncation at every byte, malformed enumerants and UTF-8,
+lying counts, trailing bytes and a sensor subtype a newer train could add.
 
 The Namespace row is run against the kernel's own Node, File and Watch
 objects in a package of its own, `namespace-tests/`
@@ -359,7 +363,8 @@ Both need `swiftc`, `clang`, `ld.lld`, `llvm-objcopy`, `llvm-objdump` and
 
     nice -n 10 swift run -c release -j 2 libtessera-bench
 
-prints the user-side cost per operation (marshalling, wire format, path
+prints the user-side cost per operation (marshalling, wire format, the
+`DeviceInfo` vector walk at 16 and 1024 records, path
 check, entitlement lookup, uncontended lock, shared-page reads, the
 machine's counter and a clock read through the time page, a `System.info`
 record from its shared page, a generation check and a random draw, serving a
@@ -374,5 +379,5 @@ and with 64, a probe ring record read from a ring of 64 slots and of
 65,536, and a trace event of a disabled category and one written to a ring
 of 64 slots and of 65,536).
 
-Choices made where the specification is silent are LT-001 to LT-060 in
+Choices made where the specification is silent are LT-001 to LT-061 in
 `../docs/decisions.md`.
