@@ -71,10 +71,14 @@ public enum KeyEncoder {
     }
 
     let magnitude = number.keyMagnitude
-    guard let exponent = magnitude.exponent, (-32_768...32_767).contains(exponent) else {
+    guard let exponent = magnitude.exponent else {
       throw KwiftDBError.unsupportedKeyValue("number exponent is outside the two-byte key range")
     }
-    let biased = UInt16(exponent + 32_768)
+    let encodedExponent = LegacyNumericKeyCompatibility.isEnabled ? exponent - 1 : exponent
+    guard (-32_768...32_767).contains(encodedExponent) else {
+      throw KwiftDBError.unsupportedKeyValue("number exponent is outside the two-byte key range")
+    }
+    let biased = UInt16(encodedExponent + 32_768)
     var body: [UInt8] = [UInt8(biased >> 8), UInt8(biased & 0xff)]
     body.append(contentsOf: magnitude.digits.map { $0 - 47 })
     body.append(0)
