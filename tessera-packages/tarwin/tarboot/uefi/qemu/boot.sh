@@ -25,8 +25,9 @@
 # Exit status 0 only then. Needs what run.sh needs with Secure Boot: EDK2_CODE,
 # an EDK2_VARS that enforces Secure Boot, and SECURE_BOOT_KEY and
 # SECURE_BOOT_CERT for a key enrolled in its `db` (tarboot refuses a machine
-# whose Secure Boot is off); plus an OpenSSL with ML-DSA (3.5 or later) as
-# `openssl` on PATH or named by OPENSSL.
+# whose Secure Boot is off) — secure-boot-vars.sh makes the three of them out
+# of an aarch64 EDK II variable store that has Secure Boot; plus an OpenSSL
+# with ML-DSA (3.5 or later) as `openssl` on PATH or named by OPENSSL.
 set -eu
 work=${1:?usage: boot.sh <work directory> [<seconds>]}
 seconds=${2:-180}
