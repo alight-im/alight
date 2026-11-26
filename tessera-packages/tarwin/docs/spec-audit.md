@@ -1608,6 +1608,23 @@ host suites, kernel image, conformance guest and end-to-end harness. No
 status word changed and no text of the specification was changed. Main
 stood at 12584 in this workspace when the round was written.
 
+Audited at main sequence 12609 (round 78). The round folds the Tarwin
+changes of 12585 to 12609: 12591 (PD-122, ACPI Time and Alarm
+sleep-reach publication; section 26), 12592 (inline TCP flow keys in
+tarwin-net's demultiplexer; section 21), 12605 (end-to-end validation of
+section 6.3 boot-set slot binding; sections 6 and 34), and 12607
+(AH-078, hosted platform power and reset controls; section 19). 12609 is
+this audit's round-77 record; every other landed entry in the interval
+is outside the kernel tree. No specification text changed. Central
+decisions: 2,273 distinct identifiers in 2,277 rows at 12609; no row
+was added or removed by hash comparison since 12584 except PD-122 and
+AH-078, and the missing FZ-034, TS-149, DV-126 and QE-019 rows remain
+implementation-owner record defects. Not run: the RTC, networking,
+boot-slot, platform-control or any other tests; the kernel image,
+conformance guest, probes, fuzz targets and end-to-end harness. No
+status word changed and no text of the specification was changed. Main
+stood at 12609 in this workspace when the round was written.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -3354,6 +3371,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   than recording a missing emulated feature as Tarwin's boundary. This
   machine has QEMU 6.2, so no boot was run here and every boot-chain gap
   stands.
+
+- Folded at 12609 (the change of 12605; read, the scenario not run),
+  §6.3's rule that a boot set is valid only in the slot its signed
+  configuration names. `conformance/e2e/slot-scenarios.sh` now reuses
+  the correctly signed B set as slot A, then requires exactly three
+  wrong-slot refusals, one `TARWIN-B0003` fallback, a passing kernel
+  entered from slot B and the offline protected state
+  `active=B a=0- b=2- recovery=0 floor=1` (`:103` to `:176`). It checks
+  both the SoC chain's explicit mismatch line and the UEFI chain's
+  generic authenticated-set refusal, while rejecting a signature or
+  rollback diagnostic as evidence that the scenario measured the wrong
+  refusal. This is the first end-to-end slot-binding oracle the audit
+  has found, and it narrows the boot-chain evidence gap. **Gaps:** it
+  was not run here (the harness now requires QEMU 8.1 while this machine
+  has 6.2); it remains harness evidence for tarboot and the recovery
+  chain, not proof that the linked kernel itself implements recovery.
 
 ### §7 Images and the loader — Mechanism
 
@@ -11813,6 +11846,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   although `PeerDmaReservations.swift` remains; this is a decision-record
   defect, not evidence that the implementation disappeared.
 
+- Folded at 12609 (AH-078, the change of 12607; read, the tests not
+  run), §19.6's platform power and reset ordering. The hosted board now
+  has `HostedPlatformDeviceControl`
+  (`tarwin-arch-hosted/kernel-ports/Sources/TarwinArchHostedDevice/PlatformPowerControl.swift`),
+  one adapter conforming to both `DevicePowerHardware` and
+  `DeviceResetHardware`: power requests become the domain request
+  register, reset becomes the pull-once reset register, a power-up
+  completion waits for the hosted rise time rather than instant success,
+  and D1/D2/D3hot are unsupported instead of silently substituted. This
+  lets tarwin-device's own power/reset controllers execute against
+  register-shaped hosted hardware rather than a scripted mock. **Gaps:**
+  it is still a hosted model, no booted kernel composes it behind a real
+  driver, and no target power/reset transition was observed here. The
+  device-power composition and driver-lifecycle gaps stand.
+
 ### §20 Storage — Partial
 
 - §20.1: operations `tarwin-block/Sources/TarwinBlockWire/Records.swift:7`.
@@ -13074,6 +13122,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   storage outside the kernel profile; no NIC driver or linked-kernel
   network stack composes the table. §21's endpoint, interface and
   policy composition gaps stand.
+
+- Folded at 12609 (the change of 12592; read, the networking tests not
+  run), §21's requirement that connection lookup stay constant with the
+  number of unrelated flows. TCP demultiplexing now constructs the inline
+  `TcpFlow` directly from a `TcpPath` and passes it through the receive
+  fast path instead of first building the array-form tuple
+  (`tarwin-net/Sources/TarwinNet/ConnectionTable.swift:29` to `:41`,
+  `:76` to `:107`; `NetPump.swift:818`, `:1590`, `:2731`). Lookup remains
+  one exact hash lookup; the array form is retained only for hosted
+  callers not yet converted. The benchmark target measures the
+  inline-flow path near table capacity (`ConnectionTableBenchmarks.swift`
+  `checkScale`, `connection inline-flow lookup`), but it was not run
+  here. **Gaps:** this is receive-path cost evidence, not a semantic
+  networking implementation; endpoint-grant composition, restart
+  authority, device evidence and the section's target gaps stand.
 
 ### §22 GPU and accelerator support — Partial
 
@@ -16252,6 +16315,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   kernel supplies the cap. This does not answer the specification's silence:
   open question 18 records the choice. The wake-lock, thermal-call and
   composition gaps of this section stand.
+
+- Folded at 12609 (PD-122, the change of 12591; read, `TimeAlarmTests`
+  not run), §26.1/§26.2 wake-source evidence. An ACPI Time and Alarm
+  driver now publishes the defined `_GCP` bits as
+  `acpi.timeAlarmCapabilities`, preserving expiration-status validity and
+  each timer's S4/S5 reach on AC or DC while masking reserved bits; the
+  generic `power.wakeCapable` boolean remains separate
+  (`drivers/rtc/Sources/RealTimeClockDriver/ACPITimeAlarm.swift` and
+  `Driver.swift`). Together with PD-121 this gives the power service
+  machine-declared reach instead of a mere wake boolean. **Gaps:** the
+  fact is driver-publication evidence only; no power service consumes it
+  in a booted composition, no sleep is armed or observed on target, and
+  the power/thermal composition gaps stand.
 
 ### §27 Probes — Partial
 
