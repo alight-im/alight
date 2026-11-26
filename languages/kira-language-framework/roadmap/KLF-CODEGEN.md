@@ -523,7 +523,7 @@ compare when the previous instruction already set the flags; replace `mov 0` for
 2. **Per-pass tests.** Each pass has `.nir` input and expected-output files and a property test through the NIR
    interpreter.
 3. **Encodings.** Every new encoding is checked against LLVM's assembler output (as A10 and A11 do).
-4. **Corpus.** The Swift corpus (`languages/swift/Tests/Corpus`) must produce identical output at every level on
+4. **Corpus.** The Swift corpus (`languages/kwift/Tests/Corpus`) must produce identical output at every level on
    both architectures.
 5. **Determinism.** The same input compiled with 1 and with 8 workers gives identical bytes.
 
