@@ -9,10 +9,14 @@ internal enum Tuning {
   /// The size compaction cuts its output tables at, so a later compaction
   /// rewrites only the tables whose keys it overlaps.
   static let tableBytes = 2_097_152
-  /// Close a sorted-table data block once its entries reach four KiB.
-  static let blockBytes = 4_096
-  /// Keep the most recently checked 4 KiB blocks in the point-read cache.
-  static let cachedBlocks = 2_048
+  /// Close a sorted-table data block once its entries reach thirty-two KiB.
+  /// Blocks are stored compressed, so a larger block costs little on disk and
+  /// shortens the index while giving compression more context.
+  static let blockBytes = 32_768
+  /// Keep the most recently checked blocks in the point-read cache. Decoded
+  /// blocks hold each entry's bytes, so the count scales down as
+  /// ``blockBytes`` scales up to bound the memory the cache can hold.
+  static let cachedBlocks = 256
   /// Allocate ten filter bits for each distinct key in a table.
   static let filterBitsPerKey = 10
   /// Set seven Bloom-filter bits per distinct key.

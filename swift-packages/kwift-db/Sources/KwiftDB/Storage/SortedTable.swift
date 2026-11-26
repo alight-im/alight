@@ -4,20 +4,23 @@ import Foundation
 ///
 /// Opening a table reads only its footer, filter, and index. Data blocks are
 /// fetched on demand and checked against their CRC-32C before entering the
-/// shared fixed-size block cache.
+/// shared fixed-size block cache. `KIRADB01` and `KIRADB02` tables both open;
+/// every new table is written as `KIRADB02`.
 internal final class SortedTable {
   let record: TableRecord
   let size: UInt64
   private let file: StorageFile
   private let filter: BloomFilter
   private let handles: [BlockHandle]
+  private let format: TableCodec.Format
 
-  private init(record: TableRecord, size: UInt64, file: StorageFile, filter: BloomFilter, handles: [BlockHandle]) {
+  private init(record: TableRecord, size: UInt64, file: StorageFile, filter: BloomFilter, handles: [BlockHandle], format: TableCodec.Format) {
     self.record = record
     self.size = size
     self.file = file
     self.filter = filter
     self.handles = handles
+    self.format = format
   }
 
   /// Opens a table and reads the footer, filter, and block index.
@@ -35,8 +38,8 @@ internal final class SortedTable {
       let filterLength = Int(try footer.readBigEndianUInt32())
       let indexOffset = UInt64(try footer.readBigEndianUInt32())
       let indexLength = Int(try footer.readBigEndianUInt32())
-      let magic = try footer.readBytes(count: TableCodec.magic.count)
-      guard footer.isAtEnd, magic == TableCodec.magic else {
+      let format = try TableCodec.format(magic: footer.readBytes(count: TableCodec.magicV2.count))
+      guard footer.isAtEnd else {
         throw KwiftDBError.corruptStorage("table footer magic or length is invalid")
       }
 
@@ -63,7 +66,7 @@ internal final class SortedTable {
           throw KwiftDBError.corruptStorage("table index keys are out of order")
         }
       }
-      return SortedTable(record: record, size: size, file: file, filter: filter, handles: handles)
+      return SortedTable(record: record, size: size, file: file, filter: filter, handles: handles, format: format)
     } catch {
       try? file.close()
       throw error
@@ -79,7 +82,8 @@ internal final class SortedTable {
     entries: [Entry],
     level: Int,
     number: DatabaseUInt,
-    at url: URL
+    at url: URL,
+    format: TableCodec.Format = .v2
   ) throws -> (record: TableRecord, size: UInt64) {
     guard let first = entries.first, let last = entries.last else {
       throw KwiftDBError.io("cannot write an empty sorted table")
@@ -87,19 +91,30 @@ internal final class SortedTable {
     let file = try StorageFile.createNew(at: url)
     do {
       var handles: [BlockHandle] = []
+      var firstKeys: [[UInt8]] = []
       var keys: [[UInt8]] = []
       var block = Data()
+      var blockFirstKey: [UInt8] = []
+      var previousKey: [UInt8] = []
 
       for entry in entries {
-        TableCodec.append(entry, to: &block)
+        if block.isEmpty {
+          blockFirstKey = entry.key
+          previousKey = []
+        }
+        switch format {
+        case .v1: TableCodec.append(entry, to: &block)
+        case .v2: TableCodec.append(entry, sharingPrefixWith: previousKey, to: &block)
+        }
+        previousKey = entry.key
         if keys.last != entry.key { keys.append(entry.key) }
         if block.count >= Tuning.blockBytes {
-          try appendDataBlock(block, lastKey: entry.key, to: file, handles: &handles)
+          try appendDataBlock(block, lastKey: entry.key, firstKey: blockFirstKey, format: format, to: file, handles: &handles, firstKeys: &firstKeys)
           block.removeAll(keepingCapacity: true)
         }
       }
       if !block.isEmpty {
-        try appendDataBlock(block, lastKey: last.key, to: file, handles: &handles)
+        try appendDataBlock(block, lastKey: last.key, firstKey: blockFirstKey, format: format, to: file, handles: &handles, firstKeys: &firstKeys)
       }
 
       let filter = try BloomFilter.build(keys: keys)
@@ -107,7 +122,18 @@ internal final class SortedTable {
       let filterOffset = try file.append(checked(filterBlock))
       let indexOffset = try file.size()
       var indexBlock = Data()
-      for handle in handles { TableCodec.append(handle, to: &indexBlock) }
+      for (number, handle) in handles.enumerated() {
+        let indexKey: [UInt8]
+        switch format {
+        case .v1:
+          indexKey = handle.lastKey
+        case .v2:
+          indexKey = number + 1 < handles.count
+            ? TableCodec.separator(after: handle.lastKey, before: firstKeys[number + 1])
+            : TableCodec.successor(of: handle.lastKey)
+        }
+        TableCodec.append(BlockHandle(lastKey: indexKey, offset: handle.offset, length: handle.length), to: &indexBlock)
+      }
       let storedIndexOffset = try file.append(checked(indexBlock))
       guard storedIndexOffset == indexOffset else {
         throw KwiftDBError.io("sorted-table index offset changed unexpectedly")
@@ -124,7 +150,7 @@ internal final class SortedTable {
       }
       var footer = Data()
       for value in footerValues { BinaryWriter.appendBigEndian(UInt32(value), to: &footer) }
-      footer.append(contentsOf: TableCodec.magic)
+      footer.append(contentsOf: format == .v2 ? TableCodec.magicV2 : TableCodec.magicV1)
       _ = try file.append(footer)
       try file.synchronize()
       let size = try file.size()
@@ -218,7 +244,7 @@ internal final class SortedTable {
   }
 
   private func readEntries(in number: Int, cache: inout KeptBlocks) throws -> [Entry] {
-    try cache.entries(table: record.number, number: number, handle: handles[number], file: file)
+    try cache.entries(table: record.number, number: number, handle: handles[number], file: file, format: format)
   }
 
   /// The index of the first entry in `entries` whose key is not before `key`.
@@ -235,11 +261,16 @@ internal final class SortedTable {
   private static func appendDataBlock(
     _ block: Data,
     lastKey: [UInt8],
+    firstKey: [UInt8],
+    format: TableCodec.Format,
     to file: StorageFile,
-    handles: inout [BlockHandle]
+    handles: inout [BlockHandle],
+    firstKeys: inout [[UInt8]]
   ) throws {
-    let offset = try file.append(checked(block))
-    handles.append(BlockHandle(lastKey: lastKey, offset: offset, length: block.count))
+    let stored = format == .v2 ? BlockCompression.store(block) : block
+    let offset = try file.append(checked(stored))
+    handles.append(BlockHandle(lastKey: lastKey, offset: offset, length: stored.count))
+    firstKeys.append(firstKey)
   }
 
   private static func checked(_ block: Data) -> Data {
