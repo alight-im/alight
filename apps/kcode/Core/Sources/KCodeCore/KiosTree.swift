@@ -130,6 +130,9 @@ public struct KiosTree: Sendable {
     let umbrella = try await umbrellaPackage(using: driver, excluding: excluding)
     var request = BuildRequest(package: umbrella.directory, configuration: configuration)
     request.kiosAliasing = false
+    // The umbrella is generated pipeline state, not a read-only checkout;
+    // its first build has no pins file unless SwiftPM resolves it there.
+    request.automaticallyResolveDependencies = true
     request.destination = destination
     request.toolchain = toolchain
     request.buildSystem = buildSystem
