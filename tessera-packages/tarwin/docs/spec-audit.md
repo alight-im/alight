@@ -21641,8 +21641,11 @@ is the later reading.
    (`Power.energyAccounts`) over `KernelEnergySpace`
    (`PowerEnergyCallTests`), attribution fixed to the koid an account was
    opened with and a paged export settled to one Boot-clock instant a
-   page. No composition opens accounts for real processes yet. Still
-   without a number: sleep, restart and shutdown.
+   page. No composition opens accounts for real processes yet. PW-116
+   adds bank `0x10960`: power-off and restart (`Power.shutdown`) through
+   the composition's pinned `SystemShutdown` controller and device plane,
+   the policy's exclusion decided under the power-policy lock
+   (`PowerShutdownCallTests`). Still without a number: sleep.
 10. Job policy that no call can set. §11.1 lists eight policies of a job.
    The `JobPolicy` of 16-libtessera.md (64 bytes: `maxProcesses`,
    `maxThreads`, `maxHandlesPerProcess`, `memoryLimit`, `cpuShare`,

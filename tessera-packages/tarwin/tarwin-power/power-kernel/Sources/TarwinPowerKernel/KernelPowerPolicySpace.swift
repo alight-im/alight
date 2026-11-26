@@ -101,6 +101,29 @@ public struct KernelPowerPolicySpace: ~Copyable, @unchecked Sendable {
     return result
   }
 
+  /// `Power.shutdown` once authority is proven (Tarwin §26.4, decision
+  /// PW-116). The machine owns where the shutdown controller lives and what
+  /// the device plane's closures are; the policy operation itself runs
+  /// here, under the same lock as every other transition decision, so the
+  /// exclusion of sleep, power-off and restart is the operation the
+  /// controller sees. The hold spans the quiesce: by the time the service
+  /// initiates a shutdown the system is already drained of the work this
+  /// lock serializes, and a rollback is bounded by the plane's resume
+  /// closures.
+  // Invariant: As for `withPolicy`. The machine calls its `run` closure at
+  // most once and does not reenter this space.
+  public func shutdown<M: PowerCallMachine>(
+    _ authority: PowerAuthority, machine: M, kind: ShutdownKind
+  ) -> ShutdownResult {
+    lock.lock()
+    let result = machine.powerShutdown(kind: kind) { controller, sleep, platform, resume in
+      unsafe state.pointee.policy.shutdown(
+        authority, kind, using: &controller, sleep: sleep, platform: platform, resume: resume)
+    }
+    lock.unlock()
+    return result
+  }
+
   /// The process exited: its allowance goes with it, whoever it was. The
   /// kernel calls it for every process; the cost is that process's hash
   /// chain.

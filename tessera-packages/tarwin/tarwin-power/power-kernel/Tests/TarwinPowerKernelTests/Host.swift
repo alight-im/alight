@@ -32,6 +32,7 @@ final class Host: @unchecked Sendable {
   let powerPolicy: UnsafeMutablePointer<KernelPowerPolicySpace>
   let wakeSources: UnsafeMutablePointer<KernelWakeSourceSpace>
   let energy: UnsafeMutablePointer<KernelEnergySpace>
+  let shutdownController: UnsafeMutablePointer<SystemShutdown>
   /// Two real cluster governors standing where a composition keeps them:
   /// serialized with their dispatches and programmed through the machine.
   let frequencyClusters: UnsafeMutableBufferPointer<ClusterGovernor>
@@ -64,6 +65,11 @@ final class Host: @unchecked Sendable {
   var systemServices: Set<UInt64> = []
   var admitWakeSources = true
   var refuseFrequencyActuator = false
+  var refuseShutdownDevice = -1
+  var refusePlatformShutdown = false
+  var unresumableDevice = -1
+  private(set) var shutdownLog: [Int] = []
+  private(set) var platformShutdowns: [ShutdownKind] = []
   private(set) var programmedMaximums: [Int: UInt64] = [:]
   private(set) var pollingGranted: [(process: UInt64, cpu: UInt32)] = []
   private(set) var pollingRevoked: [(process: UInt64, cpu: UInt32)] = []
@@ -133,6 +139,7 @@ final class Host: @unchecked Sendable {
     powerPolicy = .allocate(capacity: 1)
     wakeSources = .allocate(capacity: 1)
     energy = .allocate(capacity: 1)
+    shutdownController = .allocate(capacity: 1)
     let clusters: UnsafeMutableBufferPointer<ClusterGovernor> = .allocate(capacity: clusterCount)
     for index in 0..<clusters.count {
       var governor = ClusterGovernor(limits: Host.frequencyLimits, now: 1_000)
@@ -263,6 +270,19 @@ final class Host: @unchecked Sendable {
           id: 7, accounts: accountSlots, cpus: cpuSlots, counters: counterSlots)!,
         koids: energyKoids))
     energy.initialize(to: KernelEnergySpace(state: energyState))
+
+    let shutdownEdges = slab(PowerEdge.self, 2)
+    shutdownEdges.initializeElement(at: 0, to: PowerEdge(dependent: 0, provider: 1))
+    shutdownEdges.initializeElement(at: 1, to: PowerEdge(dependent: 1, provider: 2))
+    let shutdownScratch = slab(Int.self, suspendScratchCount(nodes: 3, edges: 2)!)
+    shutdownScratch.initialize(repeating: 0)
+    let shutdownOrder = slab(Int.self, 3)
+    shutdownOrder.initialize(repeating: 0)
+    storage.append(UnsafeMutableRawPointer(shutdownController))
+    shutdownController.initialize(
+      to: SystemShutdown(
+        nodes: 3, dependencies: UnsafeBufferPointer(shutdownEdges),
+        scratch: shutdownScratch, order: shutdownOrder)!)
   }
 
   deinit {
@@ -580,6 +600,30 @@ final class Host: @unchecked Sendable {
         return true
       }
       return applied ? .applied : .actuatorRefused
+    }
+
+    /// The test plane: device 0 depends on 1 depends on 2, so a shutdown
+    /// quiesces 0, 1, 2 and a rollback restores 2, 1, 0. The log records a
+    /// sleep of `index` as `index`, a resume as 100 + `index` and the
+    /// platform primitive as 200, so a test sees the exact ordering.
+    func powerShutdown(
+      kind: ShutdownKind,
+      run: (inout SystemShutdown, (Int) -> Bool, (ShutdownKind) -> Bool, (Int) -> Bool)
+        -> ShutdownResult
+    ) -> ShutdownResult {
+      run(&host.shutdownController.pointee, { index in
+        host.record { $0.shutdownLog.append(index) }
+        return host.read { $0.refuseShutdownDevice != index }
+      }, { shutdownKind in
+        host.record {
+          $0.shutdownLog.append(200)
+          $0.platformShutdowns.append(shutdownKind)
+        }
+        return host.read { !$0.refusePlatformShutdown }
+      }, { index in
+        host.record { $0.shutdownLog.append(100 + index) }
+        return host.read { $0.unresumableDevice != index }
+      })
     }
     // The task half: these tests run no thread calls.
     func kick(process: UnsafeMutablePointer<ProcessCallState>) {}
