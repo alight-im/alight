@@ -1,3 +1,4 @@
+import TarwinFsWire
 import XCTest
 
 @testable import TRFS
@@ -202,5 +203,131 @@ final class WatchTests: XCTestCase {
       watch.post(event: TrfsWatchMask.created, node: 5, cookie: 0, name: $0)
     })
     guard case .bytes = watch.read(into: out) else { return XCTFail("later event lost") }
+  }
+
+  private func serverEventBytes(
+    mask: UInt16, object: UInt64, node: UInt64, cookie: UInt16 = 0, name: [UInt8] = []
+  ) -> [UInt8] {
+    var bytes = [UInt8](repeating: 0, count: 24 + name.count + 8)
+    let produced = bytes.withUnsafeMutableBufferPointer { output in
+      name.withUnsafeBufferPointer { name in
+        FsWatchEvent.encode(
+          into: output, mask: mask, node: node, object: object, cookie: cookie, name: name)
+      }
+    }
+    guard let produced else {
+      XCTFail("valid event did not encode")
+      return []
+    }
+    return Array(bytes[..<produced])
+  }
+
+  func testServerWatchEventCodecRoundTripsAStreamAndOverflow() {
+    let first = serverEventBytes(
+      mask: FsWatchEventMask.created, object: 8, node: 42, name: Array("new".utf8))
+    let second = serverEventBytes(
+      mask: FsWatchEventMask.renamed | FsWatchEventMask.deleted, object: 8, node: 43,
+      cookie: 19, name: Array("old".utf8))
+    var overflow = [UInt8](repeating: 0, count: 24)
+    let overflowCount = overflow.withUnsafeMutableBufferPointer {
+      FsWatchEvent.encodeOverflow(into: $0)
+    }
+    XCTAssertEqual(overflowCount, 24)
+    let stream = first + second + overflow
+
+    struct Fact {
+      var mask: UInt16
+      var object: UInt64
+      var node: UInt64
+      var cookie: UInt16
+      var name: [UInt8]
+      var overflow: Bool
+    }
+    var facts: [Fact] = []
+    let walked = stream.withUnsafeBufferPointer { bytes in
+      fsForEachWatchEvent(in: bytes) { event in
+        facts.append(
+          Fact(
+            mask: event.mask, object: event.object, node: event.node, cookie: event.cookie,
+            name: Array(event.name), overflow: event.overflow))
+        return true
+      }
+    }
+    XCTAssertEqual(walked, true)
+    XCTAssertEqual(facts.count, 3)
+    XCTAssertEqual(facts[0].mask, FsWatchEventMask.created)
+    XCTAssertEqual(facts[0].object, 8)
+    XCTAssertEqual(facts[0].node, 42)
+    XCTAssertEqual(facts[0].name, Array("new".utf8))
+    XCTAssertFalse(facts[0].overflow)
+    XCTAssertEqual(facts[1].mask, FsWatchEventMask.renamed | FsWatchEventMask.deleted)
+    XCTAssertEqual(facts[1].cookie, 19)
+    XCTAssertEqual(facts[2].mask, 0)
+    XCTAssertTrue(facts[2].overflow)
+  }
+
+  func testServerWatchEventCodecRejectsMalformedRecords() {
+    let valid = serverEventBytes(
+      mask: FsWatchEventMask.created, object: 8, node: 42, name: Array("new".utf8))
+    func decode(_ bytes: [UInt8]) -> FsWatchEvent? {
+      bytes.withUnsafeBufferPointer { FsWatchEvent(bytes: $0) }
+    }
+    XCTAssertNotNil(decode(valid))
+    XCTAssertNil(decode(Array(valid.dropLast())), "a truncated record is not a shorter event")
+
+    var reserved = valid
+    reserved[2] = 0x20
+    XCTAssertNil(decode(reserved), "undefined mask bits are malformed")
+    var padding = valid
+    padding[24 + 3] = 1
+    XCTAssertNil(decode(padding), "padding is part of the wire contract")
+    var zeroNode = valid
+    for index in 8..<16 { zeroNode[index] = 0 }
+    XCTAssertNil(decode(zeroNode))
+    var zeroObject = valid
+    for index in 16..<24 { zeroObject[index] = 0 }
+    XCTAssertNil(decode(zeroObject))
+    var renamed = serverEventBytes(
+      mask: FsWatchEventMask.renamed, object: 8, node: 42, cookie: 3)
+    XCTAssertNotNil(decode(renamed))
+    renamed[6] = 0
+    renamed[7] = 0
+    XCTAssertNil(decode(renamed), "a rename needs its pairing cookie")
+    var created = valid
+    created[6] = 1
+    XCTAssertNil(decode(created), "no other event carries a cookie")
+
+    for bad in [[UInt8(0)], [UInt8(ascii: "/")], [UInt8(ascii: ".")], [UInt8(ascii: "."), UInt8(ascii: ".")]] {
+      var bytes = serverEventBytes(mask: FsWatchEventMask.created, object: 8, node: 42, name: [65])
+      bytes[4] = UInt8(bad.count)
+      bytes[5] = 0
+      for index in 0..<bad.count { bytes[24 + index] = bad[index] }
+      XCTAssertNil(decode(bytes), "a server event name is one component")
+    }
+
+    // The count field is sixteen bits wide for alignment, but the format's
+    // name-count domain is the same 0...255 as every other name record.
+    var long = [UInt8](repeating: 0, count: 280)
+    long[0] = 24
+    long[1] = 1
+    long[2] = UInt8(FsWatchEventMask.created)
+    long[4] = 0
+    long[5] = 1
+    long[8] = 42
+    long[16] = 8
+    for index in 24..<280 { long[index] = 65 }
+    XCTAssertNil(decode(long))
+
+    var overflow = [UInt8](repeating: 0, count: 24)
+    _ = overflow.withUnsafeMutableBufferPointer { FsWatchEvent.encodeOverflow(into: $0) }
+    XCTAssertNotNil(decode(overflow))
+    overflow[8] = 1
+    XCTAssertNil(decode(overflow), "the overflow record has no event facts")
+
+    let trailing = valid + [0]
+    let walked = trailing.withUnsafeBufferPointer { bytes in
+      fsForEachWatchEvent(in: bytes) { _ in true }
+    }
+    XCTAssertNil(walked, "a partial record is stream damage, not a shorter stream")
   }
 }

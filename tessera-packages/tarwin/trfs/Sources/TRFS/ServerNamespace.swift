@@ -338,8 +338,11 @@ extension ServerVolume {
     }
   }
 
-  /// Watch a node (`TrfsNamespace.watch`). Events are those of changes
-  /// made through the kernel; the wire's `watch` is not asked.
+  /// Watch a node (`TrfsNamespace.watch`). Changes made through the kernel
+  /// are posted by the file space; minting the watch also arms the volume's
+  /// lazy server-originated event subscription (decision ST-078). Arming is
+  /// best-effort here: the subscription is retried by later operations, and
+  /// a server without one still serves every operation of the volume.
   public mutating func watch(
     node: TrfsNodeCapability, mask: UInt32, storage: UnsafeMutableBufferPointer<UInt8>
   ) -> Result<TrfsWatch, TrfsNamespaceError> {
@@ -366,6 +369,7 @@ extension ServerVolume {
       let watch = TrfsWatch(
         volume: volume, mount: epoch, object: node.object, mask: mask, storage: storage)
     else { return .failure(.invalidArgument) }
+    _ = armServerWatch()
     return .success(watch)
   }
 }
