@@ -76,6 +76,7 @@ final class Host: @unchecked Sendable {
   var refuseSleepDevice = -1
   var unresumableSleepDevice = -1
   var refuseSleepArm = false
+  var refuseSleepArmDevice = -1
   var refuseSleepCPUs = false
   var refuseSleepMemory = false
   var refuseSleepDrain = false
@@ -84,6 +85,8 @@ final class Host: @unchecked Sendable {
   private(set) var shutdownLog: [Int] = []
   private(set) var platformShutdowns: [ShutdownKind] = []
   private(set) var sleepLog: [Int] = []
+  private(set) var armedWakeSources: [UInt64] = []
+  private(set) var disarmedWakeSources: [UInt64] = []
   private(set) var sleepAdmissions: [(SleepMode, UInt64, UInt64)] = []
   private(set) var sleepFinishes: [(SleepExit, UInt64)] = []
   private(set) var powerEvents: [PowerStateEvent] = []
@@ -277,12 +280,15 @@ final class Host: @unchecked Sendable {
     while deviceBuckets < sourceLimit { deviceBuckets *= 2 }
     let sourceDevices = slab(Int.self, deviceBuckets)
     sourceDevices.initialize(repeating: -1)
+    let sourceScratch = slab(UInt64.self, sourceLimit)
+    sourceScratch.initialize(repeating: 0)
     let sourceState = UnsafeMutablePointer<KernelWakeSourceState>.allocate(capacity: 1)
     storage.append(UnsafeMutableRawPointer(sourceState))
     sourceState.initialize(
       to: KernelWakeSourceState(
         registry: WakeSourceRegistry(
-          slots: sourceSlots, ownerBuckets: sourceOwners, deviceBuckets: sourceDevices)!))
+          slots: sourceSlots, ownerBuckets: sourceOwners, deviceBuckets: sourceDevices)!,
+        scratch: sourceScratch))
     wakeSources.initialize(to: KernelWakeSourceSpace(state: sourceState))
 
     let accountSlots = slab(EnergyAccountSlot.self, processes)
@@ -685,7 +691,17 @@ final class Host: @unchecked Sendable {
     }
     func powerSleepArmWakeSources(_ mode: SleepMode, token: UInt64) -> Bool {
       host.record { $0.sleepLog.append(200) }
-      return host.read { !$0.refuseSleepArm }
+      guard host.read({ !$0.refuseSleepArm }) else { return false }
+      return host.wakeSources.pointee.armForSleep(
+        token: token,
+        arm: { source, _ in
+          guard host.read({ Int(source.device) != $0.refuseSleepArmDevice }) else { return false }
+          host.record { $0.armedWakeSources.append(source.id) }
+          return true
+        },
+        disarm: { source, _ in
+          host.record { $0.disarmedWakeSources.append(source.id) }
+        })
     }
     func powerSleepSuspendDevice(_ node: Int) -> Bool {
       host.record { $0.sleepLog.append(node) }
@@ -697,7 +713,11 @@ final class Host: @unchecked Sendable {
     }
     func powerSleepDisarmAndDrain(token: UInt64) -> Bool {
       host.record { $0.sleepLog.append(300) }
-      return host.read { !$0.refuseSleepDrain }
+      let disarmed = host.wakeSources.pointee.disarmForSleep(token: token) { source, _ in
+        host.record { $0.disarmedWakeSources.append(source.id) }
+        return host.read { !$0.refuseSleepDrain }
+      }
+      return disarmed && host.read { !$0.refuseSleepDrain }
     }
     func powerSleepParkSecondaryCPUs(_ mode: SleepMode, token: UInt64) -> Bool {
       host.record { $0.sleepLog.append(400) }
