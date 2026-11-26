@@ -24,7 +24,9 @@ func quarantineUntilEveryTranslationIsInvalidated() {
   #expect(space.pin == 0)
   var slot = Assignment()
   #expect(
-    slot.assign(1, 2, false, true, true, true, true, reserve, okStep, okStep, failStep, okStep)
+    slot.assign(
+      1, 2, false, true, true, true, true, reserve, okStep, okStep, failStep, okStep,
+      okStep, failStep, okStep, okStep)
       == HvError.featureUnavailable)
   #expect(slot.state == SlotState.interrupts)
   #expect(slot.release(okStep, failStep, okStep, failStep, okStep) == false)
@@ -33,6 +35,32 @@ func quarantineUntilEveryTranslationIsInvalidated() {
   #expect(!slot.interrupts)
   #expect(slot.release(failStep, failStep, failStep, okStep, okStep) == true)
   #expect(slot.state == SlotState.free)
+}
+
+@Test
+func refusedAssignmentRollsBackBeforeReturning() {
+  var slot = Assignment()
+  var events: [String] = []
+  let answer = slot.assign(
+    1, 2, false, true, true, true, true,
+    { vm, number in events.append("reserve:\(vm):\(number)"); return 9 },
+    { lease in events.append("dma:\(lease)"); return true },
+    { lease in events.append("interrupts:\(lease)"); return true },
+    { lease in events.append("mmio:\(lease)"); return true },
+    { lease in events.append("enable:\(lease)"); return false },
+    { lease in events.append("remove-mmio:\(lease)"); return true },
+    { lease in events.append("unroute:\(lease)"); return true },
+    { lease in events.append("detach-dma:\(lease)"); return true },
+    { lease in events.append("reset:\(lease)"); return true })
+  #expect(answer == .featureUnavailable)
+  #expect(
+    events == [
+      "reserve:1:2", "dma:9", "interrupts:9", "mmio:9", "enable:9",
+      "remove-mmio:9", "unroute:9", "detach-dma:9", "reset:9",
+    ])
+  #expect(slot.state == .free)
+  #expect(slot.lease == 0)
+  #expect(!slot.translations && !slot.interrupts && !slot.apertures)
 }
 
 nonisolated(unsafe) private var words: [UInt64] = [0, 0]
