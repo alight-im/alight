@@ -340,6 +340,42 @@ extension HostedMachine {
     return body(&state.liveExtended[index])
   }
 
+  /// Enables a lazy unit for the thread loaded on the calling CPU, as the
+  /// kernel's first-use trap handler leaves the hardware once it admits the
+  /// use: the unit live with the state a first use has, in the thread's
+  /// switch mask for good. A unit the thread already has is a correct
+  /// no-op, which is what a trap handler through `useExtendedUnit` finds:
+  /// the machine enabled the unit when the trap was taken, so the handler's
+  /// own enable is the confirmation the scheduler's mask waits for. False
+  /// when the caller executes for no CPU, when the loaded thread is not
+  /// `thread` (counted as a frame fault) or when the CPU does not offer the
+  /// unit — the scheduler then refuses the use, and the thread's mask stays
+  /// unchanged.
+  @discardableResult
+  public func enableExtendedUnit(_ unit: HostedExtendedUnit, forThread thread: UInt64) -> Bool {
+    guard let cpu = current() else {
+      frameFault(.noCPU)
+      return false
+    }
+    let state = cpu.frames
+    guard let frame = state.loaded, frame.thread == thread else {
+      frameFault(.notLoaded)
+      return false
+    }
+    guard state.offeredUnits.units & unit.bit != 0 else { return false }
+    if state.enabledUnits & unit.bit == 0 {
+      let index = Int(unit.rawValue)
+      let bits = state.offeredUnits.vectorBits(of: unit)
+      state.liveExtended[index] = [UInt64](repeating: 0, count: unit.wordCount(vectorBits: bits))
+      state.enabledUnits |= unit.bit
+      frameTable.monitor.withLock {
+        frame.usedUnits |= unit.bit
+        frame.unitBits[index] = bits
+      }
+    }
+    return true
+  }
+
   /// First-use traps the calling CPU has taken.
   public var extendedUnitTrapCount: UInt64 { current()?.frames.firstUseTraps ?? 0 }
 
@@ -564,6 +600,60 @@ extension HostedMachine {
     else { return frameFault(.kernelFrame) }
     state.live = saved
     state.kernelFrames[depth] = nil
+  }
+
+  /// Saves the lazy units of `mask` for the loaded thread beside its frame
+  /// and clears them from the calling CPU's live registers, the hardware
+  /// half of the scheduler's outermost kernel floating-point bracket
+  /// (section 12.10 item 3): once it returns, the units hold nothing the
+  /// thread needs, so kernel register use inside the bracket cannot leak
+  /// into user state or be leaked back. Bits naming a unit the thread never
+  /// used save nothing: their live state is already not the thread's.
+  /// When the thread is not loaded on
+  /// the calling CPU its ordinary frame was just saved, which already put
+  /// every used unit beside the frame — the call is the switch-time half of
+  /// the same contract and there is nothing left to save. Counted as a
+  /// frame fault, changing nothing, only when the caller executes for no
+  /// CPU, or the thread is neither loaded nor known to a frame.
+  public func saveExtendedUnits(forThread thread: UInt64, mask: UInt8) {
+    guard let cpu = current() else { return frameFault(.noCPU) }
+    let state = cpu.frames
+    if state.loaded?.thread != thread {
+      let known = frameTable.monitor.withLock { frameTable.frames[thread] != nil }
+      if !known { frameFault(.notLoaded) }
+      return
+    }
+    guard let frame = state.loaded else { return }
+    frameTable.monitor.withLock {
+      for unit in HostedExtendedUnit.allCases where mask & unit.bit != 0 && frame.usedUnits & unit.bit != 0 {
+        let index = Int(unit.rawValue)
+        frame.extended[index] = state.liveExtended[index]
+        state.liveExtended[index] = [UInt64](
+          repeating: 0, count: unit.wordCount(vectorBits: frame.unitBits[index]))
+      }
+    }
+  }
+
+  /// Makes the state `saveExtendedUnits` put beside the thread's frame live
+  /// again on the calling CPU, in the scheduler's strict LIFO order with the
+  /// kernel floating-point frame it accompanies. As on a switch, a unit of
+  /// the mask the thread never used comes up with the state a first use
+  /// has, so nothing of another thread can be read from it.
+  public func restoreExtendedUnits(forThread thread: UInt64, mask: UInt8) {
+    guard let cpu = current() else { return frameFault(.noCPU) }
+    let state = cpu.frames
+    guard let frame = state.loaded, frame.thread == thread else { return frameFault(.notLoaded) }
+    frameTable.monitor.withLock {
+      for unit in HostedExtendedUnit.allCases where mask & unit.bit != 0 && frame.usedUnits & unit.bit != 0 {
+        let index = Int(unit.rawValue)
+        if let saved = frame.extended[index] {
+          state.liveExtended[index] = saved
+        } else {
+          state.liveExtended[index] = [UInt64](
+            repeating: 0, count: unit.wordCount(vectorBits: frame.unitBits[index]))
+        }
+      }
+    }
   }
 
   /// Kernel floating-point frames in use on the calling CPU.
