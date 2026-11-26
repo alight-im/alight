@@ -121,8 +121,9 @@ suite case, chooses the execution or refusal form of each conditional
 virtualization test from the declared machine, emits the exact §32 decimal
 limit definitions, seals them into the same v5 receipt format and blocks the
 train on any missing or failed case. Because the inventory has no battery,
-native-storage or machine-role discovery, it has no form-factor case, no W10
-reference-class check and no §34.2 comparator trials. QEMU results are real
+native-storage or machine-role discovery, it has no form-factor case, no
+native-storage inventory or transport cases, no W10 reference-class check and
+no §34.2 comparator trials. QEMU results are real
 emulator evidence only: they never become physical acceptance, W0/W1 milestone
 evidence, or a performance-gate result. `--qemu` remains the separate
 aarch64-only W0/W1 milestone archive.
