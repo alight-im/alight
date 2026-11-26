@@ -523,6 +523,7 @@ with `Text("s")`, which no function reaches:
 | `encode(Text("s"), Text("next-mutation"))` | replica | `Number(n)`: the next mutation number, from 1 |
 | `encode(Text("s"), Text("pending"), Number(n))` | replica | `{name: Text, arguments: Value}`: mutation `n`, not yet applied |
 | `encode(Text("s"), Text("held"))` | replica | `List` of `{start: Bytes, end: Bytes}`: the ranges the replica holds |
+| `encode(Text("s"), Text("cache-reset"), Text(name))` | replica | `Text(name)`: a one-time cache-reset marker |
 
 The server's version is its store's last sequence (section 5.1).
 
@@ -582,7 +583,9 @@ A `mutate` numbered `n` for a client whose last applied number is `a`:
 - with `n == a + 1`, runs. Its held writes, when it answers `Ok`, and the
   client's applied number `n` are written as one batch. An unknown name
   fails as `NoSuchFunction`;
-- with `n > a + 1`, refuses the session: `mutation out of order`.
+- with `n > a + 1`, first sends a `transition` at the current version with
+  no changes, readiness or results, so the replica knows `a`; then refuses
+  the session: `mutation out of order`.
 
 After every batch, every subscription whose ranges hold a key the batch
 wrote runs again. Then every session whose held ranges, writes or results
@@ -610,7 +613,8 @@ that fails holds no writes. A query's result is its run over the view.
 
 - `subscribe(name, arguments)` gives the query the next query id, from 1.
 - `mutate(name, arguments)` takes the next mutation number, stores the
-  pending mutation, and runs it over the view.
+  pending mutation, and runs it over the view. Pending mutation numbers are
+  always the contiguous suffix ending at the next mutation number minus one.
 - `connect(credentials)` starts a session: it sends `hello`, then
   `subscribe` for every subscription and `mutate` for every pending
   mutation, in number order.
@@ -630,6 +634,13 @@ queries still read released rows offline and before they are ready; a later
 `hold` of the range replaces them with the server's pairs. The cache is never
 trimmed.
 
+Separate from retention, a replica may offer an explicit, named, one-time
+cache reset for disaster recovery. It preserves the sync keys except `held`,
+removes every non-sync key, forgets the held and stale sets, and records the
+reset's marker key so it never runs twice. Such a reset is never implicit:
+calling it is the embedding application's decision, and subscriptions then
+hold the server's rows again.
+
 On `welcome`, a replica that had no client id stores the one given, and it
 stores the identity. The view runs as the caller of the stored client id and
 identity: 0 and `Null` before the first `welcome`. On a
@@ -640,6 +651,12 @@ same batch also removes the keys of the stale ranges outside the held set,
 and the stale set becomes empty; under `KeepReleased` it removes nothing and
 the stale set becomes its ranges outside the held set. Then the replica runs its remaining pending
 mutations again to rebuild the view.
+
+A replica refused with `mutation out of order` after receiving that
+transition renumbers its pending mutations, in order, after the transition's
+`applied`. Those mutations never reached the server that reports `applied`
+— its record may have gone back through a restore — so the next session sends
+them in the order that server can accept.
 
 A replica's subscriptions last for one open replica; queries are subscribed
 again when it is opened again.
