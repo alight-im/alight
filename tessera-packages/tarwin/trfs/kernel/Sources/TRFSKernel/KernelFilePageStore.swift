@@ -5,6 +5,7 @@ import TarwinCallKernel
 import TarwinIPC
 import TarwinKernelCalls
 import TarwinObject
+import TarwinSync
 
 /// The physical frames the file cache keeps its pages in: the memory
 /// manager's, reached through the kernel's own mapping of them.
