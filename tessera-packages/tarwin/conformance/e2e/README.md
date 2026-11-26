@@ -224,7 +224,11 @@ measures the accepted boot set into PCR 12, parks and releases the second
 processor, enters the new kernel through the reserved trampoline, and the
 new kernel validates the handoff. Its exact boundary is that it is a probe
 composition: it is not linked into the composed kernel image, and no real
-services or applications take part in the save-and-stop phase. The work
+services or applications take part in the save-and-stop phase. Before the
+matrix accepts a passing probe it rechecks the composed kernel's module
+list; once a `tarwin-update` module is linked there the row fails as
+`boundary-no-longer-exact` until production-chain validation replaces the
+probe boundary in the same change. The work
 directory holds the one-state tree snapshot and reusable host-tool builds;
 the owner probe itself streams the consoles and removes its temporary boot
 artifacts.

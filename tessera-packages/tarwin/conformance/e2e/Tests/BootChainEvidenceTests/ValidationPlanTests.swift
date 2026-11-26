@@ -29,6 +29,10 @@ import Testing
       (output ?? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)).path,
     ] + arguments
     var processEnvironment = ProcessInfo.processInfo.environment
+    // The matrix fixtures' owner runners build nothing. Keep toolchain
+    // discovery out of the shared compiler queue; a real validation run
+    // inherits the operator's compiler instead.
+    if processEnvironment["EMBEDDED_SWIFTC"] == nil { processEnvironment["EMBEDDED_SWIFTC"] = "/bin/true" }
     for (name, value) in environment { processEnvironment[name] = value }
     process.environment = processEnvironment
     let outputPipe = Pipe()
@@ -69,6 +73,13 @@ import Testing
     try write(
       "#!/bin/bash\nmkdir -p \"$3\"\nprintf '%s\\n' \"$1:$2\" >\"$3/invocation\"\n",
       at: harness.appendingPathComponent("handoff-scenarios.sh"))
+    try write(
+      "#!/bin/bash\nmkdir -p \"$1\"\nprintf '%s\\n' \"${2:-all}\" >\"$1/architecture\"\n",
+      at: harness.appendingPathComponent("soft-reboot.sh"))
+    try write(
+      "#!/bin/sh\n# tarwin-update mention in a comment is not a linked module\nmodules=\"\ntarwin-mm/Sources/TarwinMM\n\"\n",
+      at: root.appendingPathComponent(
+        "tessera-packages/tessera/build/tarwin-kernel/build-kernel.sh"))
     let tarboot = root.appendingPathComponent("tessera-packages/tarwin/tarboot")
     try write(
       x64BootTestKernel ? "  aarch64|x64) triple=x86_64-none-none ;;\n" : "  rv64) triple=riscv64-none-none-eabi ;;\n",
@@ -228,6 +239,44 @@ import Testing
     let moved = try run(
       script: script,
       arguments: ["--only=recovery", "x64"],
+      output: output,
+      environment: ["TARWIN_E2E_LIVE_TREE": "1"])
+    #expect(moved.status == 1)
+    report = try String(
+      contentsOf: output.appendingPathComponent("section6-validation.tsv"), encoding: .utf8)
+    reportRows = rows(report).filter { $0.first?.hasPrefix("#") != true }
+    #expect(reportRows.count == 1)
+    #expect(reportRows[0][3] == "failed")
+    #expect(reportRows[0][4].contains("boundary-no-longer-exact"))
+  }
+
+  @Test func theSoftRebootProbeBoundaryTracksProductionKernelIntegration() throws {
+    let (script, output, cleanup) = try fixture(x64BootTestKernel: false)
+    defer { try? cleanup() }
+    let result = try run(
+      script: script,
+      arguments: ["--only=soft-reboot", "aarch64"],
+      output: output,
+      environment: ["TARWIN_E2E_LIVE_TREE": "1"])
+    #expect(result.status == 0)
+    var report = try String(
+      contentsOf: output.appendingPathComponent("section6-validation.tsv"), encoding: .utf8)
+    var reportRows = rows(report).filter { $0.first?.hasPrefix("#") != true }
+    #expect(reportRows.count == 1)
+    #expect(reportRows[0][0] == "soft-reboot" && reportRows[0][1] == "probe")
+    #expect(reportRows[0][3] == "passed")
+    let invocation = try String(
+      contentsOf: output.appendingPathComponent(
+        "steps/soft-reboot-probe-aarch64/work/architecture"), encoding: .utf8)
+    #expect(invocation.trimmingCharacters(in: .whitespacesAndNewlines) == "aarch64")
+
+    try write(
+      "#!/bin/sh\nmodules=\"\ntarwin-update/Sources/TarwinUpdate\n\"\n",
+      at: script.deletingLastPathComponent()
+        .appendingPathComponent("../../../tessera/build/tarwin-kernel/build-kernel.sh"))
+    let moved = try run(
+      script: script,
+      arguments: ["--only=soft-reboot", "aarch64"],
       output: output,
       environment: ["TARWIN_E2E_LIVE_TREE": "1"])
     #expect(moved.status == 1)
