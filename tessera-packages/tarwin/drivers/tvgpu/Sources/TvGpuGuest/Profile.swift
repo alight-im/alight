@@ -116,6 +116,30 @@ public struct TvGpuQueueNegotiation: Equatable, Sendable {
       commandCapacity: commandCapacity, receiptCapacity: receiptCapacity)
   }
 
+  /// Rebuild a negotiation from facts a trusted device interface already
+  /// validated atomically at acceptance time (the `tessera.tvgpu` device
+  /// interface, decisions GP-074 and GP-075). Every rule of `negotiate` is
+  /// applied again to the exact stored fields; a reconstruction can only
+  /// fail if the stored fields were never a valid acceptance.
+  public static func reconstruct(
+    client: UInt64, context: UInt64, device: UInt64, slotEpoch: UInt64,
+    features: UInt64, commandCapacity: Int, receiptCapacity: Int
+  ) -> Self? {
+    guard client != 0, context != 0, device != 0, slotEpoch != 0,
+      features & ~UInt64(validMask) == 0,
+      features & TvGpuParavirtualFeature.requiredProfile1
+        == TvGpuParavirtualFeature.requiredProfile1,
+      TvGpuTransportLayout.validCapacity(commandCapacity),
+      TvGpuTransportLayout.validCapacity(receiptCapacity)
+    else { return nil }
+    return TvGpuQueueNegotiation(
+      client: client, context: context, device: device, slotEpoch: slotEpoch,
+      features: features, commandCapacity: commandCapacity,
+      receiptCapacity: receiptCapacity)
+  }
+
+  private static var validMask: UInt64 { TvGpuParavirtualFeature.validMask }
+
   /// Exact identity and epoch binding shared by endpoint and lane setup.
   public func binds(grant: MosaicGrant) -> Bool {
     grant.client == client && grant.context == context && grant.epoch == slotEpoch
