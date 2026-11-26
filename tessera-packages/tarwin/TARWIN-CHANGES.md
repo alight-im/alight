@@ -10,6 +10,8 @@ Initial development train; not certified. See [coverage](docs/coverage.md).
 
 **Semantic changes:** None relative to a prior shipping Tarwin train.
 
+**Multiprocessor scheduling-target readout on target:** the three SMP scheduling probes now compose one `SchedulerTargetMeter` per processor, answer `KernelSchedulerPlatform.targetMeter(on:)`, aggregate the meters through `collectTargetMeasuresLocked` and print the section 12.11 distributions at the end of the QEMU run (decision TS-153). The probe has one kernel process, so its switch measurement exercises the within-process distribution and reports zero between-process samples. This is target evidence for the measurement path; the emulator's instruction-counted figures are not reference-device target results.
+
 **IPC large service messages:** Synchronous `Channel.call` requests and `Service.reply` responses that fall back to the channel path now use the §16.1 copy-on-write page transfer for page-aligned payloads of at least 16 KiB, including replies to direct calls, while retaining exact transaction validation, handle transfer, queue backpressure and snapshot release ownership.
 
 **Per-thread synchronous message areas:** `KernelServiceAreaLayout` places the §16.4 fast message area in the thread-control-block page and `KernelServiceAreas` carries byte/name strides, so a composition can pin and map control pages consecutively and deliver directly into user memory without a kernel-buffer copy (decision IP-090).
