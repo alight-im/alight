@@ -22,7 +22,8 @@ internal struct KeptBlocks {
     table: DatabaseUInt,
     number: Int,
     handle: BlockHandle,
-    file: StorageFile
+    file: StorageFile,
+    format: TableCodec.Format
   ) throws -> [Entry] {
     let tablePart = table.remainder(dividingBy: UInt64(Tuning.cachedBlocks))
     let slotIndex = (number % Tuning.cachedBlocks + 61 * Int(tablePart) % Tuning.cachedBlocks)
@@ -45,16 +46,27 @@ internal struct KeptBlocks {
     guard CRC32C.checksum(content) == expected else {
       throw KwiftDBError.corruptStorage("data block checksum mismatch at offset \(handle.offset)")
     }
-    let entries = try Self.decode(Data(content))
+    let block: Data
+    switch format {
+    case .v1: block = Data(content)
+    case .v2: block = try BlockCompression.load(Data(content))
+    }
+    let entries = try Self.decode(block, format: format)
     slots[slotIndex] = Slot(table: table, block: number, entries: entries)
     return entries
   }
 
-  private static func decode(_ bytes: Data) throws -> [Entry] {
+  private static func decode(_ bytes: Data, format: TableCodec.Format) throws -> [Entry] {
     var reader = BinaryReader(bytes)
     var entries: [Entry] = []
     while !reader.isAtEnd {
-      let entry = try TableCodec.readEntry(from: &reader)
+      let entry: Entry
+      switch format {
+      case .v1:
+        entry = try TableCodec.readEntry(from: &reader)
+      case .v2:
+        entry = try TableCodec.readEntry(from: &reader, sharingPrefixWith: entries.last?.key ?? [])
+      }
       if let previous = entries.last,
          !previous.precedes(key: entry.key, sequence: entry.sequence) {
         throw KwiftDBError.corruptStorage("sorted-table data block is out of order")
