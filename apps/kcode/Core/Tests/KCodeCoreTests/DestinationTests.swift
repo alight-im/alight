@@ -51,9 +51,11 @@ struct DestinationTests {
 
   @Test func explicitArchitectureIsPartOfTheTriple() throws {
     let simulator = try Destination(specifier: "platform=iOS Simulator,arch=x86_64")
+    #expect(simulator.targetTriple == "x86_64-apple-ios27.0-simulator")
     #expect(simulator.swiftPMFlags == ["--triple", "x86_64-apple-ios27.0-simulator"])
     #expect(simulator.iOSFamilySwiftPMFlags.contains("-enable-cross-import-overlays"))
     let mac = try Destination(specifier: "platform=macOS,arch=x86_64")
+    #expect(mac.targetTriple == "x86_64-apple-macosx27.0")
     #expect(mac.swiftPMFlags == ["--triple", "x86_64-apple-macosx27.0"])
     #expect(mac.iOSFamilySwiftPMFlags.isEmpty)
   }
@@ -130,6 +132,24 @@ struct DestinationTests {
     }
     #expect(throws: KCodeError.self) {
       try Destination(specifier: "platform=macOS,variant=DriverKit")
+    }
+  }
+
+  @Test func malformedArchitectureThrows() {
+    #expect(throws: KCodeError.self) {
+      try Destination(specifier: "platform=iOS Simulator,arch=../x86_64")
+    }
+    #expect(throws: KCodeError.self) {
+      try Destination(specifier: "platform=iOS Simulator,arch=")
+    }
+  }
+
+  @Test func malformedOSVersionThrows() {
+    #expect(throws: KCodeError.self) {
+      try Destination(specifier: "platform=iOS Simulator,OS=../27")
+    }
+    #expect(throws: KCodeError.self) {
+      try Destination(specifier: "platform=iOS Simulator,OS=27..0")
     }
   }
 
