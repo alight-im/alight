@@ -1,0 +1,120 @@
+import Foundation
+
+/// A parse failure — `tvmm` reports `message` on stderr and exits 2.
+public struct UsageError: Error, Sendable {
+  public let message: String
+  public init(_ message: String) { self.message = message }
+}
+
+/// The `tvmm run` invocation, parsed — the argv contract `TvmmGuestRuntime`
+/// emits in `tessera-cloud-services/Sources/TCSAgent/Agent.swift`:
+///
+///   tvmm run --instance <id> --vcpus <n> --memory-mib <mib> --dir <path>
+///            [--kernel <path>] [--initrd <path>] [--cmdline <s>]
+///            [--ip <addr>] [--volume <img>]... [--rootfs <img>]
+///            [--net nat|none|tap]
+public struct RunSpec: Equatable, Sendable {
+  /// Host attachment for the guest's virtio-net device. `nat` gives the
+  /// guest outbound connectivity through the host's address; `none` leaves
+  /// it isolated; `tap` is accepted for the native backend's contract but
+  /// no hosted backend can honour it yet.
+  public enum Network: String, Sendable { case nat, none, tap }
+
+  public var instance: String
+  public var vcpus: Int
+  public var memoryMiB: UInt64
+  /// The guest's working directory: cloud-init inputs, credentials,
+  /// `security-groups.json`, `network.json`, the `spot-drain` marker.
+  public var directory: URL
+  /// Direct-boot kernel image. Absent → EFI boot off the first volume.
+  public var kernel: URL?
+  public var initialRamdisk: URL?
+  public var commandLine: String?
+  /// The IPAM-assigned address. Recorded into meta-data; the NAT backend
+  /// cannot pin it (that is `--net tap` territory).
+  public var ip: String?
+  /// Guest disks in attach order — boot first, as the runtime emits them.
+  public var volumes: [URL]
+  public var network: Network
+
+  public init(instance: String, vcpus: Int, memoryMiB: UInt64, directory: URL) {
+    self.instance = instance
+    self.vcpus = vcpus
+    self.memoryMiB = memoryMiB
+    self.directory = directory
+    self.volumes = []
+    self.network = .nat
+  }
+}
+
+/// The whole command line. `run` is the only subcommand today; `--help` and
+/// `--version` exit before touching the hypervisor.
+public enum CommandLine: Equatable, Sendable {
+  case run(RunSpec)
+  case help
+  case version
+}
+
+public let usage = """
+  tvmm — Tessera virtual machine monitor (hosted backend)
+
+    tvmm run --instance <id> --vcpus <n> --memory-mib <mib> --dir <path>
+             [--kernel <path>] [--initrd <path>] [--cmdline <s>]
+             [--ip <addr>] [--volume <img>]... [--rootfs <img>]
+             [--net nat|none|tap]
+    tvmm --version
+
+  --dir holds the guest's inputs: user-data and authorized_keys seed
+  cloud-init (a cidata-labelled FAT image is generated as seed.img),
+  security-groups.json and network.json describe resolved policy, and a
+  spot-drain marker is honoured as guest drain once a guest agent lands.
+  """
+
+private func value(_ arguments: [String], _ flag: String) -> String? {
+  guard let i = arguments.firstIndex(of: flag), i + 1 < arguments.count else { return nil }
+  return arguments[i + 1]
+}
+
+private func required(_ arguments: [String], _ flag: String) throws -> String {
+  guard let v = value(arguments, flag) else { throw UsageError("\(flag) is required") }
+  return v
+}
+
+public func parseCommandLine(_ arguments: [String]) throws -> CommandLine {
+  guard let first = arguments.first else { return .help }
+  if first == "--help" || first == "-h" || first == "help" { return .help }
+  if first == "--version" || first == "version" { return .version }
+  guard first == "run" else { throw UsageError("unknown command '\(first)' — try `tvmm --help`") }
+  let args = Array(arguments.dropFirst())
+  var spec = RunSpec(
+    instance: try required(args, "--instance"),
+    vcpus: 0, memoryMiB: 0,
+    directory: URL(fileURLWithPath: try required(args, "--dir")))
+  guard let vcpus = Int(try required(args, "--vcpus")), vcpus > 0 else {
+    throw UsageError("--vcpus must be a positive integer")
+  }
+  spec.vcpus = vcpus
+  guard let mib = UInt64(try required(args, "--memory-mib")), mib > 0 else {
+    throw UsageError("--memory-mib must be a positive integer")
+  }
+  spec.memoryMiB = mib
+  spec.kernel = value(args, "--kernel").map { URL(fileURLWithPath: $0) }
+  spec.initialRamdisk = value(args, "--initrd").map { URL(fileURLWithPath: $0) }
+  spec.commandLine = value(args, "--cmdline")
+  spec.ip = value(args, "--ip")
+  for i in args.indices where args[i] == "--volume" {
+    guard i + 1 < args.count else { throw UsageError("--volume needs a path") }
+    spec.volumes.append(URL(fileURLWithPath: args[i + 1]))
+  }
+  // --rootfs is a vault-pulled root disk; it rides as the first volume.
+  if let rootfs = value(args, "--rootfs") {
+    spec.volumes.insert(URL(fileURLWithPath: rootfs), at: 0)
+  }
+  if let net = value(args, "--net") {
+    guard let mode = RunSpec.Network(rawValue: net) else {
+      throw UsageError("--net must be nat, none or tap (got '\(net)')")
+    }
+    spec.network = mode
+  }
+  return .run(spec)
+}
