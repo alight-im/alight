@@ -699,7 +699,8 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     path: "conformance/check-probes-guest.sh",
     relatedCases: [
       "probes.verifier-positive", "probes.verifier-negative", "probes.hooks",
-      "probes.maps-and-rings", "probes.helper-isolation", "probes.hook.tracepoint",
+      "probes.overhead", "probes.maps-and-rings", "probes.helper-isolation",
+      "probes.hook.tracepoint",
       "probes.hook.function", "probes.hook.scheduler", "probes.hook.syscall",
       "probes.hook.block-file", "probes.hook.packet", "probes.hook.endpoint",
       "probes.hook.audit",

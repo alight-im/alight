@@ -139,7 +139,9 @@ Scheduling suite (fairness, precedence and starvation bounds, deadline
 admission and budgets, inheritance and donation, work intervals,
 heterogeneous placement, kernel floating-point brackets and lazy
 extended-vector state), the three Allocator cases, the seven Memory
-cases, three Probes cases, the five Loader and code signing cases, six
+cases, the Probes cases (verifier positive and negative, hook semantics,
+map and ring behavior, helper isolation, measured native-probe overhead
+and the eight hook types), the five Loader and code signing cases, six
 Trace cases and `boot.ab-fallback` of the Boot and update suite (`sh
 conformance/check-boot-guest.sh`: the §6.5 slot selection, confirmation,
 arming and refusal charge over a protected variable in guest memory that

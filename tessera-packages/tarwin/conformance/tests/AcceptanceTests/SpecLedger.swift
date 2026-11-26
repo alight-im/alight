@@ -251,7 +251,9 @@ private func budget(named name: String) -> Budget? {
       "boot.ab-fallback", "boot.rollback", "boot.recovery", "boot.soft-reboot",
       "boot.live-update",
     ],
-    "Probes": ["probes.verifier-positive", "probes.verifier-negative", "probes.hooks"],
+    "Probes": [
+      "probes.verifier-positive", "probes.verifier-negative", "probes.hooks", "probes.overhead",
+    ],
   ]
   #expect(Set(rows.keys) == Set(mapping.keys))
   var catalog = Set(cases())

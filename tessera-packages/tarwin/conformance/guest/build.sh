@@ -294,6 +294,7 @@ drivers/virtio/Sources/VirtioBlockService" ;;
     probe_image guard packet "$here/probes/guard.swift"
     probe_image route packet "$here/probes/route.swift"
     probe_image deliver endpoint "$here/probes/deliver.swift"
+    probe_image trivial tracepoint "$here/probes/trivial.swift"
     record_image tracepoint tracepoint 5
     record_image entry entry 7
     record_image exit exit 8
