@@ -30,9 +30,9 @@ final class NetTests: XCTestCase {
     XCTAssertTrue(
       frameResult(true, 1518, 26, 8, 0, checksumOffload: true)
         == FrameResult.received(14, offloads: 0, segmentSize: 0))
-    XCTAssertTrue(
-      frameResult(true, 1518, 26, 4, 0, checksumOffload: true)
-        == FrameResult.received(14, offloads: 0, segmentSize: 0))
+    // RSC_INFO belongs to RSC_EXT, which this driver never negotiates;
+    // undefined higher flag bits remain ignored as virtio requires.
+    XCTAssertTrue(frameResult(true, 1518, 26, 4, 0, checksumOffload: true) == FrameResult.invalid)
     XCTAssertTrue(frameResult(true, 1518, 26, 2, 1, checksumOffload: true) == FrameResult.invalid)
     XCTAssertTrue(frameResult(true, 1518, 26, 2, 0) == FrameResult.invalid)
     XCTAssertTrue(frameResult(false, 1518, 0, 0, 0) == FrameResult.sent)
@@ -61,6 +61,74 @@ final class NetTests: XCTestCase {
     XCTAssertFalse(submitFrame(&q, 7, checksumPacket, false, 65553, write, desc, { i, h in }, { idx in }))
     checksumPacket = NetPacket(header: 0x1000, frame: 0x2000, bytes: 14, checksumStart: 60, checksumOffset: 16)
     XCTAssertFalse(submitFrame(&q, 5, checksumPacket, false, 1518, write, desc, { i, h in }, { idx in }))
+  }
+
+
+  func testGuestTsoCompletionBecomesTarwinCoalescedTcpOnlyUnderExactNegotiation() {
+    let both = NetReceiveSegmentationCapabilities(tcp4: true, tcp6: true, ecn: true)
+    XCTAssertEqual(
+      frameResult(
+        true, 65_550, 3_012, 1, 1, checksumOffload: true,
+        receiveSegmentation: both, segmentBytes: 1_400),
+      .received(3_000, offloads: 1 | 2 | 8, segmentSize: 1_400))
+    XCTAssertEqual(
+      frameResult(
+        true, 65_550, 3_012, 1, 4, checksumOffload: true,
+        receiveSegmentation: both, segmentBytes: 1_400),
+      .received(3_000, offloads: 1 | 2 | 8, segmentSize: 1_400))
+    XCTAssertEqual(
+      frameResult(
+        true, 65_550, 3_012, 1, 0x81, checksumOffload: true,
+        receiveSegmentation: both, segmentBytes: 1_400),
+      .received(3_000, offloads: 1 | 2 | 8, segmentSize: 1_400))
+
+    // ECN, the other IP family, missing NEEDS_CSUM, a zero MSS, a non-TCP
+    // GSO type, a merged-buffer report and a caller that did not negotiate
+    // guest checksum are all outside the device contract.
+    XCTAssertEqual(
+      frameResult(
+        true, 65_550, 3_012, 1, 0x81, checksumOffload: true,
+        receiveSegmentation: NetReceiveSegmentationCapabilities(tcp4: true), segmentBytes: 1_400),
+      .invalid)
+    XCTAssertEqual(
+      frameResult(
+        true, 65_550, 3_012, 1, 4, checksumOffload: true,
+        receiveSegmentation: NetReceiveSegmentationCapabilities(tcp4: true), segmentBytes: 1_400),
+      .invalid)
+    XCTAssertEqual(
+      frameResult(
+        true, 65_550, 3_012, 0, 1, checksumOffload: true,
+        receiveSegmentation: both, segmentBytes: 1_400),
+      .invalid)
+    XCTAssertEqual(
+      frameResult(
+        true, 65_550, 3_012, 1, 1, checksumOffload: true,
+        receiveSegmentation: both, segmentBytes: 0),
+      .invalid)
+    XCTAssertEqual(
+      frameResult(
+        true, 65_550, 3_012, 1, 3, checksumOffload: true,
+        receiveSegmentation: both, segmentBytes: 1_400),
+      .invalid)
+    XCTAssertEqual(
+      frameResult(
+        true, 65_550, 3_012, 1, 1, checksumOffload: true,
+        receiveSegmentation: both, segmentBytes: 1_400, bufferCount: 2),
+      .invalid)
+    XCTAssertEqual(
+      frameResult(
+        true, 65_550, 3_012, 1, 1, checksumOffload: false,
+        receiveSegmentation: both, segmentBytes: 1_400),
+      .invalid)
+  }
+
+  func testReceiveHeaderParsesModernLittleEndianFields() {
+    let header = NetReceiveHeader(bytes: [1, 0x81, 54, 0, 0xa0, 5, 34, 0, 16, 0, 1, 0])
+    XCTAssertEqual(
+      header,
+      NetReceiveHeader(
+        flags: 1, gsoType: 0x81, headerBytes: 54, segmentBytes: 1_440, bufferCount: 1))
+    XCTAssertNil(NetReceiveHeader(bytes: Array(repeating: 0, count: 11)))
   }
 
   func testScatterGatherPublishesExactVectorChainAndRejectsWrongShapes() {

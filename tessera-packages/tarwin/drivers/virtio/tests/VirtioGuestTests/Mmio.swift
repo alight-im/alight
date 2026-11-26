@@ -61,6 +61,26 @@ final class MmioTests: XCTestCase {
     let expected = mandatory | virtioNetChecksumFeature | virtioNetHostTso4Feature
     XCTAssertEqual(withChecksum.0, .negotiated(expected))
     XCTAssertEqual(withChecksum.1, expected)
+
+    let guestTso = UInt32(virtioNetGuestTso4Feature | virtioNetGuestEcnFeature)
+    let guestMissingChecksum = negotiate(offeredLow: guestTso)
+    XCTAssertEqual(guestMissingChecksum.0, .negotiated(mandatory))
+    XCTAssertEqual(guestMissingChecksum.1, mandatory)
+
+    let guestOffer = UInt32(
+      virtioNetGuestChecksumFeature | virtioNetGuestTso4Feature | virtioNetGuestTso6Feature
+        | virtioNetGuestEcnFeature)
+    let withGuestChecksum = negotiate(offeredLow: guestOffer)
+    let guestExpected = mandatory | virtioNetGuestChecksumFeature | virtioNetGuestTso4Feature
+      | virtioNetGuestTso6Feature | virtioNetGuestEcnFeature
+    XCTAssertEqual(withGuestChecksum.0, .negotiated(guestExpected))
+    XCTAssertEqual(withGuestChecksum.1, guestExpected)
+
+    let ecnWithoutTso = negotiate(
+      offeredLow: UInt32(virtioNetGuestChecksumFeature | virtioNetGuestEcnFeature))
+    let checksumOnly = mandatory | virtioNetGuestChecksumFeature
+    XCTAssertEqual(ecnWithoutTso.0, .negotiated(checksumOnly))
+    XCTAssertEqual(ecnWithoutTso.1, checksumOnly)
   }
 
   func testReadRequestPublishesHeaderThenDeviceWritableDataAndStatus() {
