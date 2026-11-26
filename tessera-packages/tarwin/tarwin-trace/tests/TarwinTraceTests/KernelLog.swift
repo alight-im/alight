@@ -332,3 +332,87 @@ private func kernelLogListFilter(
   #expect(stores == 3 && timestamps == 3 && messageReads == 3 && head == 3)
   #expect(producer.dropped == 0)
 }
+
+@Test func canonicalLogListWireRoundTripsIntoTheHotPathFilter() {
+  let rules = [
+    KernelLogListEntry(category: .net, level: .debug, action: .sample),
+    KernelLogListEntry(category: .security, level: .error, action: .enable),
+    KernelLogListEntry(category: .security, level: .error, action: .disable),
+    KernelLogListEntry(category: .vm, level: .warning, action: .enable),
+  ]
+  guard let bytes = KernelLogListWireLayout.byteCount(entries: UInt64(rules.count)) else {
+    Issue.record("wire extent")
+    return
+  }
+  var wire = [UInt8](repeating: 0xff, count: Int(bytes) + 8)
+  var writes = 0
+  let encoded = encodeKernelLogListWire(
+    entryCount: UInt64(rules.count), entry: { rules[Int($0)] },
+    write: { index, byte in
+      writes += 1
+      #expect(index < bytes)
+      wire[Int(index)] = byte
+      return true
+    })
+  #expect(encoded && writes == Int(bytes))
+
+  guard let filter = parseKernelLogListWire(length: bytes, byte: { wire[Int($0)] }) else {
+    Issue.record("canonical wire did not compile")
+    return
+  }
+  #expect(filter.records(.net, .debug) && filter.action(.net, .debug) == .sample)
+  #expect(filter.records(.security, .error))
+  #expect(!filter.records(.security, .fault))
+  #expect(filter.records(.vm, .warning))
+  #expect(!filter.records(.boot, .fault))
+  #expect(wire[Int(bytes)..<wire.count].allSatisfy { $0 == 0xff })
+}
+
+@Test func malformedLogListWireInstallsNothing() {
+  let rules = [KernelLogListEntry(category: .probe, level: .warning, action: .enable)]
+  guard let bytes = KernelLogListWireLayout.byteCount(entries: 1) else {
+    Issue.record("wire extent")
+    return
+  }
+  var wire = [UInt8](repeating: 0, count: Int(bytes))
+  #expect(
+    encodeKernelLogListWire(entryCount: 1, entry: { _ in rules[0] }, write: { index, byte in
+      wire[Int(index)] = byte
+      return true
+    }))
+  #expect(parseKernelLogListWire(length: bytes, byte: { wire[Int($0)] }) != nil)
+
+  for damagedIndex in [0, 4, 5, 22, 31, 35] {
+    var damaged = wire
+    damaged[damagedIndex] ^= 1
+    #expect(parseKernelLogListWire(length: bytes, byte: { damaged[Int($0)] }) == nil)
+  }
+  for damagedIndex in [8, 21, 32, 33, 34] {
+    var damaged = wire
+    damaged[damagedIndex] = damagedIndex == 8 ? 120 : 255
+    #expect(parseKernelLogListWire(length: bytes, byte: { damaged[Int($0)] }) == nil)
+  }
+  #expect(parseKernelLogListWire(length: bytes - 1, byte: { wire[Int($0)] }) == nil)
+  #expect(parseKernelLogListWire(length: bytes + 1, byte: { wire[Int($0)] }) == nil)
+  #expect(!encodeKernelLogListWire(entryCount: 1, entry: { _ in nil }, write: { _, _ in true }))
+  #expect(
+    !encodeKernelLogListWire(
+      entryCount: KernelLogListLimits.maximumEntries + 1, entry: { _ in rules[0] },
+      write: { _, _ in true }))
+}
+
+@Test func failedLogListWireWriteCannotBeAPublishedList() {
+  let rule = KernelLogListEntry(category: .boot, level: .info, action: .enable)
+  guard let bytes = KernelLogListWireLayout.byteCount(entries: 1) else {
+    Issue.record("wire extent")
+    return
+  }
+  for failingWrite in 0..<Int(bytes) {
+    var writes = 0
+    #expect(
+      !encodeKernelLogListWire(entryCount: 1, entry: { _ in rule }, write: { _, _ in
+        writes += 1
+        return writes - 1 != failingWrite
+      }))
+  }
+}

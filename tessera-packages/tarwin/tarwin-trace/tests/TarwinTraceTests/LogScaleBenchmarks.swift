@@ -194,3 +194,42 @@ private func benchmarkNanoseconds() -> UInt64 {
   #expect(late <= early * 5)
   #expect(disabled * 4 <= late)
 }
+
+/// Scale benchmark for §28.1 log-list wire installation. Compilation reads a
+/// bounded input once and no more: cost must stay proportional to entries, not
+/// quadratic in list length. The control-plane output is then the fixed matrix
+/// benchmarked above.
+@Test func kernelLogListWireCompilationCostIsLinearInEntries() {
+  let entry = KernelLogListEntry(category: .sched, level: .info, action: .enable)
+  func wire(_ count: UInt64) -> [UInt8] {
+    guard let bytes = KernelLogListWireLayout.byteCount(entries: count) else { return [] }
+    var output = [UInt8](repeating: 0, count: Int(bytes))
+    #expect(
+      encodeKernelLogListWire(entryCount: count, entry: { _ in entry }, write: { index, byte in
+        output[Int(index)] = byte
+        return true
+      }))
+    return output
+  }
+  func cost(_ input: [UInt8], rounds: Int) -> UInt64 {
+    let start = benchmarkNanoseconds()
+    for _ in 0..<rounds {
+      if parseKernelLogListWire(length: UInt64(input.count), byte: { input[Int($0)] }) == nil {
+        Issue.record("canonical log-list wire rejected")
+      }
+    }
+    return benchmarkNanoseconds() - start
+  }
+  let small = wire(128)
+  let large = wire(4_096)
+  #expect(!small.isEmpty && !large.isEmpty)
+  let smallCost = cost(small, rounds: 512) / 512
+  let largeCost = cost(large, rounds: 64) / 64
+  let smallPerEntry = Double(smallCost) / 128
+  let largePerEntry = Double(largeCost) / 4_096
+  print(
+    "kernel log-list wire compile: \(smallPerEntry) ns/entry at 128, \(largePerEntry) ns/entry at 4096"
+  )
+  #expect(largePerEntry <= smallPerEntry * 8)
+  #expect(largePerEntry < 1_000)
+}
