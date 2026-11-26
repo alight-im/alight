@@ -1,31 +1,45 @@
 import Foundation
 import Testing
 
-/// Behavioral tests of the section 6 validation matrix's dry-run plan. The
-/// plan is what the runner executes, so its filtering and row shape are part
-/// of the harness contract; no QEMU machine is started here.
+/// Behavioral tests of the section 6 validation matrix. The dry-run plan is
+/// what the runner executes; the boundary-only rows also let the runner's
+/// report behavior be exercised without starting a QEMU machine.
 @Suite struct ValidationPlanTests {
   private let packageRoot = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()
     .deletingLastPathComponent()
     .deletingLastPathComponent()
 
-  private func run(arguments: [String]) throws -> (status: Int32, output: String, error: String) {
+  private func write(_ text: String, at url: URL) throws {
+    try FileManager.default.createDirectory(
+      at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data(text.utf8).write(to: url)
+  }
+
+  private func run(
+    script: URL? = nil,
+    arguments: [String],
+    output: URL? = nil,
+    environment: [String: String] = [:]
+  ) throws -> (status: Int32, output: String, error: String) {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
     process.arguments = [
-      "bash", packageRoot.appendingPathComponent("validate-section6.sh").path,
-      FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path,
+      "bash", (script ?? packageRoot.appendingPathComponent("validate-section6.sh")).path,
+      (output ?? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)).path,
     ] + arguments
-    let output = Pipe()
+    var processEnvironment = ProcessInfo.processInfo.environment
+    for (name, value) in environment { processEnvironment[name] = value }
+    process.environment = processEnvironment
+    let outputPipe = Pipe()
     let error = Pipe()
-    process.standardOutput = output
+    process.standardOutput = outputPipe
     process.standardError = error
     try process.run()
     process.waitUntilExit()
     return (
       process.terminationStatus,
-      String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self),
+      String(decoding: outputPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self),
       String(decoding: error.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
     )
   }
@@ -34,6 +48,34 @@ import Testing
     output.split(separator: "\n", omittingEmptySubsequences: true).map {
       $0.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
     }
+  }
+
+  /// The validator in a fixture tree at its production relative place, with
+  /// just the tarboot files its boundary probes read.
+  private func fixture(x64BootTestKernel: Bool) throws -> (script: URL, output: URL, cleanup: () throws -> Void) {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let harness = root.appendingPathComponent("tessera-packages/tarwin/conformance/e2e")
+    try FileManager.default.createDirectory(at: harness, withIntermediateDirectories: true)
+    for name in ["validate-section6.sh", "toolchain.sh"] {
+      try FileManager.default.copyItem(
+        at: packageRoot.appendingPathComponent(name),
+        to: harness.appendingPathComponent(name))
+    }
+    let tarboot = root.appendingPathComponent("tessera-packages/tarwin/tarboot")
+    try write(
+      x64BootTestKernel ? "  x64) triple=x86_64-none-none ;;\n" : "  rv64) triple=riscv64-none-none-eabi ;;\n",
+      at: tarboot.appendingPathComponent("soc/qemu/common.sh"))
+    try write(
+      x64BootTestKernel ? "#if defined(__x86_64__)\n" : "#if defined(__aarch64__)\n",
+      at: tarboot.appendingPathComponent("soc/qemu/kernel/Entry.S"))
+    try write(
+      "  aarch64) triple=aarch64-none-none-elf ;;\n",
+      at: tarboot.appendingPathComponent("uefi/qemu/platform/build.sh"))
+    let output = root.appendingPathComponent("validation")
+    let cleanup: () throws -> Void = {
+      try? FileManager.default.removeItem(at: root)
+    }
+    return (harness.appendingPathComponent("validate-section6.sh"), output, cleanup)
   }
 
   @Test func thePlanIsFilteredToSelectedArchitecturesAndWellFormed() throws {
@@ -68,5 +110,41 @@ import Testing
     let empty = try run(arguments: ["--print-plan", "--only="])
     #expect(empty.status != 0)
     #expect(!empty.error.isEmpty)
+  }
+
+  @Test func aBoundaryOnlySelectionWritesItsReportWithoutBooting() throws {
+    let (script, output, cleanup) = try fixture(x64BootTestKernel: false)
+    defer { try? cleanup() }
+    let result = try run(
+      script: script,
+      arguments: ["--only=handoff", "x64"],
+      output: output,
+      environment: ["TARWIN_E2E_LIVE_TREE": "1"])
+    #expect(result.status == 0)
+    let report = try String(
+      contentsOf: output.appendingPathComponent("section6-validation.tsv"), encoding: .utf8)
+    let rows = rows(report).filter { $0.first?.hasPrefix("#") != true }
+    #expect(rows.count == 1)
+    #expect(rows[0].count == 5)
+    #expect(rows[0][0] == "handoff" && rows[0][1] == "uefi" && rows[0][2] == "x64")
+    #expect(rows[0][3] == "implementation-boundary")
+  }
+
+  @Test func evidenceThatABoundaryMovedFailsTheStaleMatrixRow() throws {
+    let (script, output, cleanup) = try fixture(x64BootTestKernel: true)
+    defer { try? cleanup() }
+    let result = try run(
+      script: script,
+      arguments: ["--only=handoff", "x64"],
+      output: output,
+      environment: ["TARWIN_E2E_LIVE_TREE": "1"])
+    #expect(result.status == 1)
+    let report = try String(
+      contentsOf: output.appendingPathComponent("section6-validation.tsv"), encoding: .utf8)
+    let rows = rows(report).filter { $0.first?.hasPrefix("#") != true }
+    #expect(rows.count == 1)
+    #expect(rows[0].count == 5)
+    #expect(rows[0][3] == "failed")
+    #expect(rows[0][4].contains("boundary-no-longer-exact"))
   }
 }
