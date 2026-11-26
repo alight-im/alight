@@ -155,8 +155,10 @@ What is not composed yet:
   waits only for the quarantine: page reclamation and jetsam (§13.10) are
   not composed. Every allocation is charged to the kernel's own job: no
   other job exists yet.
-- Each kernel stack has its shadow-stack storage mapped as plain data:
-  supervisor shadow stacks (GCS, CET, Zicfiss) are not enabled over it.
+- Thread shadow-stack storage carries the mandatory x64 CET and rv64
+  Zicfiss leaf encodings, but x64 supervisor shadow stacks are not
+  activated over it. aarch64 GCS, an optional machine-wide feature, is not
+  composed; there the storage remains ordinary data and unused.
 - The kernel log and trace rings (§28.1, §28.2) have no logger or trace
   service reading them. Trace
   classes are off outside the observation-probe variant. No firmware

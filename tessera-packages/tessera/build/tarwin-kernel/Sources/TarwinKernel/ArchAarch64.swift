@@ -190,6 +190,15 @@
     return physical | 3 | 1 << 2 | 1 << 10 | 1 << 53 | 1 << 54
   }
 
+  /// Kernel shadow storage while GCS is not active. FEAT_GCS is optional
+  /// evidence and its guarded-permission layout is a machine-wide choice
+  /// made with the processor evidence; until that composition selects it,
+  /// the storage remains ordinary kernel data and is never used as a GCS
+  /// stack. x64 and rv64 use their dedicated shadow-stack leaf encodings.
+  func archShadowLeaf(_ physical: UInt64) -> UInt64 {
+    return armKernelPage(physical, access: .data)
+  }
+
   // MARK: Scheduler stage (Scheduler.swift)
 
   func archContextBytes() -> UInt64? { UInt64(ArmMachineContextLayout.size) }

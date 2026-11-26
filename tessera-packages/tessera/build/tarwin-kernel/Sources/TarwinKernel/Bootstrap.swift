@@ -263,7 +263,7 @@ func bootstrapAtVirtualBase() -> Never {
     let memory = establishKernelMemory(
       info: record.pointee.info, handoff: record.pointee.handoff, image: image, layout: layout),
     let placed = placeBootProcessor(
-      memory, tables: &tables, root: record.pointee.root, layout: layout)
+      record, memory: memory, tables: &tables, root: record.pointee.root, layout: layout)
   else { archHalt() }
   record.pointee.usedTablePages = tables.usedPages
   record.pointee.memory = UInt64(UInt(bitPattern: memory))
