@@ -1065,6 +1065,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     additionalSuites: ["platform"],
     requirements: [.qemu]),
   HostSuiteEntry(
+    script: "probe.aarch64.sme-state", suite: "scheduling",
+    path: "tarwin-arch-aarch64/tests/SMEStateProbe/run.sh",
+    relatedCases: ["sched.lazy-extended-vector"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
     script: "probe.aarch64.secondary-entry", suite: "platform",
     path: "tarwin-arch-aarch64/tests/SecondaryEntryProbe/run.sh",
     relatedCases: ["train.kernel-profile"],
