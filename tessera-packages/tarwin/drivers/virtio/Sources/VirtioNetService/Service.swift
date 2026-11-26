@@ -137,20 +137,23 @@ public func prepareNetFrame(
   _ r: borrowing RingRecord, epoch: UInt64, queue: UInt32, direction: NetDirection,
   maximum: UInt32, header: UInt64, receiveChecksum: Bool = false,
   transmitChecksum: Bool = false,
+  transmitSegmentation: NetSegmentationCapabilities = NetSegmentationCapabilities(),
   read: (UInt64, UInt32) -> [UInt8]? = { _, _ in nil },
   readVector: (UInt64) -> NetDmaVector? = { _ in nil },
   grant: (UInt64, UInt32, Bool) -> Bool
 ) -> PendingNetFrame? {
   guard let f = NetFrame(record: r), f.epoch == epoch, f.queue == queue, f.direction == direction,
-    f.bytes <= maximum, maximum <= 65553, direction != .receive || f.bytes == maximum,
+    maximum <= 65553, direction != .receive || f.bytes == maximum,
     header <= UInt64.max - 11
   else { return nil }
+  let segmentationRequested = direction == .transmit && f.offloads & 2 != 0
+  guard f.bytes <= (segmentationRequested ? 65553 : maximum) else { return nil }
 
-  // The only transmit offload this virtio translation can satisfy is a
-  // simple TCP/UDP checksum. Other ring requests are rejected rather than
-  // silently dropped: dropping a checksum bit would emit a partial sum, and
-  // dropping a segmentation bit would emit an oversized frame.
-  guard direction == .transmit || f.offloads == 0, f.offloads & ~1 == 0 else { return nil }
+  // The transmit offloads this virtio translation can satisfy are a transport
+  // checksum and TCP segmentation. Other ring requests are rejected rather
+  // than silently dropped: dropping a checksum bit would emit a partial sum,
+  // and dropping a segmentation bit would emit an oversized frame.
+  guard direction == .transmit || f.offloads == 0, f.offloads & ~3 == 0 else { return nil }
 
   var payloadSegments: [Segment]?
   var vectors: [NetDmaVector] = []
@@ -190,7 +193,8 @@ public func prepareNetFrame(
 
   var checksumStart: UInt16?
   var checksumOffset: UInt16?
-  if direction == .transmit && f.offloads & 1 != 0 {
+  var segmentation: NetSegmentation?
+  if direction == .transmit && (f.offloads & 1 != 0 || segmentationRequested) {
     guard transmitChecksum else { return nil }
     var logicalBytes: LogicalFrameBytes?
     if payloadSegments == nil {
@@ -209,6 +213,34 @@ public func prepareNetFrame(
     else { return nil }
     checksumStart = layout.checksumStart
     checksumOffset = layout.checksumOffset
+
+    if segmentationRequested {
+      let headerBytes64 = UInt32(layout.checksumStart) + UInt32(layout.transportHeaderBytes)
+      let payloadBytes = layout.transportBytes - UInt32(layout.transportHeaderBytes)
+      guard layout.transportProtocol == 6, f.segmentSize <= UInt16.max,
+        payloadBytes > f.segmentSize, headerBytes64 <= UInt16.max
+      else { return nil }
+
+      var gsoType: UInt8
+      if layout.ipVersion == 4 {
+        guard transmitSegmentation.tcp4 else { return nil }
+        gsoType = 1  // VIRTIO_NET_HDR_GSO_TCPV4
+      } else {
+        guard layout.ipVersion == 6, transmitSegmentation.tcp6 else { return nil }
+        gsoType = 4  // VIRTIO_NET_HDR_GSO_TCPV6
+      }
+
+      // Virtio's GSO ECN bit follows the TCP CWR flag in the first segment's
+      // replicated header. CWR is the high bit of the TCP flags byte.
+      let start = Int(layout.checksumStart)
+      guard let flags = bytes.byte(at: start + 13, read: read) else { return nil }
+      if flags & 0x80 != 0 {
+        guard transmitSegmentation.ecn else { return nil }
+        gsoType |= 0x80  // VIRTIO_NET_HDR_GSO_ECN
+      }
+      segmentation = NetSegmentation(
+        gsoType: gsoType, headerBytes: UInt16(headerBytes64), segmentBytes: UInt16(f.segmentSize))
+    }
   }
 
   return PendingNetFrame(
@@ -216,6 +248,6 @@ public func prepareNetFrame(
     packet: NetPacket(
       header: header, frame: payloadSegments == nil ? f.iova : 0, bytes: f.bytes,
       checksumStart: checksumStart, checksumOffset: checksumOffset,
-      payloadSegments: payloadSegments),
+      segmentation: segmentation, payloadSegments: payloadSegments),
     receiveChecksum: receiveChecksum && direction == .receive)
 }

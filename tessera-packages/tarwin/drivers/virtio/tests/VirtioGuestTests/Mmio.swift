@@ -22,6 +22,47 @@ final class MmioTests: XCTestCase {
     XCTAssertTrue(status == 0x83)
   }
 
+
+  func testNetNegotiationRefusesDependentSegmentationWithoutItsRequirement() {
+    func negotiate(offeredLow: UInt32) -> (MmioFeatures, UInt64) {
+      var status: UInt32 = 0
+      var featureSelect: UInt32 = 0
+      var driverSelect: UInt32 = 0
+      var acceptedLow: UInt32 = 0
+      var acceptedHigh: UInt32 = 0
+      let read: (UInt32) -> UInt32 = { reg in
+        if reg == 0 { return 0x7472_6976 }
+        if reg == 4 || reg == 8 { return reg == 4 ? 2 : 1 }
+        if reg == 0x70 { return status }
+        if reg == 0x10 { return featureSelect == 0 ? offeredLow : 3 }
+        return 0
+      }
+      let write: (UInt32, UInt32) -> Void = { reg, value in
+        if reg == 0x70 { status = value == 11 ? 11 : value }
+        if reg == 0x14 { featureSelect = value }
+        if reg == 0x24 { driverSelect = value }
+        if reg == 0x20 {
+          if driverSelect == 0 { acceptedLow = value } else { acceptedHigh = value }
+        }
+      }
+      let result = negotiateMmio(
+        1, NetConfiguration.deviceBits, read, write,
+        deviceBitsForOffered: { NetConfiguration.deviceBits(offered: $0) }, { false })
+      return (result, UInt64(acceptedHigh) << 32 | UInt64(acceptedLow))
+    }
+
+    let mandatory: UInt64 = 0x3_0000_0000
+    let tso4 = UInt32(virtioNetHostTso4Feature)
+    let missingChecksum = negotiate(offeredLow: tso4)
+    XCTAssertEqual(missingChecksum.0, .negotiated(mandatory))
+    XCTAssertEqual(missingChecksum.1, mandatory)
+
+    let withChecksum = negotiate(offeredLow: tso4 | UInt32(virtioNetChecksumFeature))
+    let expected = mandatory | virtioNetChecksumFeature | virtioNetHostTso4Feature
+    XCTAssertEqual(withChecksum.0, .negotiated(expected))
+    XCTAssertEqual(withChecksum.1, expected)
+  }
+
   func testReadRequestPublishesHeaderThenDeviceWritableDataAndStatus() {
     var q = SplitQueue()
     XCTAssertTrue(q.initialize(4))
