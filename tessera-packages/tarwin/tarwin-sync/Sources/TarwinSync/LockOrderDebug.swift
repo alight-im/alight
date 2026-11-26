@@ -121,13 +121,23 @@ public enum LockOrderDebug {
     }
 
     /// Before a classed lock is waited for. Does not return on a violation.
+    /// The result is the validator context the acquisition was recorded in,
+    /// or -1 when nothing validated it. Sleeping locks keep it in their
+    /// waiter nodes so a timeout or cancellation driven by another thread can
+    /// remove the ungranted acquisition from the sleeping thread's stack.
     // Invariant: The report word was stored by `install` from a function of
     // this type before the validator word that made `enter` validate.
     @_semantics("tarwin.context.any")
-    static func acquire(_ lockClass: UInt16) {
-      switch enter(lockClass) {
-      case .entered: return
+    @discardableResult
+    static func acquire(_ lockClass: UInt16) -> Int {
+      // Invariant: `current` returned the installed, pinned validator.
+      guard lockClass != 0, let (validator, context) = unsafe current() else { return -1 }
+      // Invariant: `validator` is that pinned validator.
+      switch unsafe validator.pointee.enter(context: context, class: Int(lockClass)) {
+      case .entered: return context
       case .cycle(let held, let acquiring):
+        // Invariant: The report word was stored by `install` from a function
+        // of this type before the validator word that made `enter` validate.
         let report = unsafe unsafeBitCast(
           report.load(ordering: .acquiring), to: (@convention(c) (Int, Int) -> Void).self)
         report(held, acquiring)
@@ -153,6 +163,23 @@ public enum LockOrderDebug {
     static func release(_ lockClass: UInt16) {
       guard lockClass != 0, let (validator, context) = unsafe current() else { return }
       // A lock taken before the validator was installed is not on the stack.
+      _ = unsafe validator.pointee.leave(context: context, class: Int(lockClass))
+    }
+
+    /// Release an acquisition recorded in `context`, which need not be the
+    /// calling context. This is only for a sleeping lock's ungranted waiter:
+    /// the waiter node remembered where `acquire` was recorded, and the
+    /// cancellation or timeout path removes exactly that acquisition after
+    /// the lock's queue gate proves the waiter was not handed ownership. A
+    /// granted lock is always released by its owning context with `release`.
+    // Invariant: A nonzero validator word is the pinned validator `install`
+    // was promised outlives its use.
+    @_semantics("tarwin.context.any")
+    static func release(_ lockClass: UInt16, context: Int) {
+      guard lockClass != 0, context >= 0,
+        let validator = unsafe UnsafePointer<LockOrderValidator>(
+          bitPattern: Self.validator.load(ordering: .acquiring))
+      else { return }
       _ = unsafe validator.pointee.leave(context: context, class: Int(lockClass))
     }
   #endif
