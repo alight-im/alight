@@ -26,6 +26,15 @@ public protocol MemoryPressureHost: MemoryCallMachine {
   @_semantics("tarwin.context.any")
   func reclamationWaitInterrupted() -> Bool
 
+  /// Collect processor-walked access evidence into the memory object space
+  /// for the aging epoch about to run. Called with the memory lock held, in
+  /// the pressure thread; a composition with translation tables implements
+  /// it as `KernelMemorySpace.collectMemoryAccesses(translations:)`, and one
+  /// without processor-walked user tables answers true. False skips the
+  /// aging epoch rather than letting it age hot memory blind.
+  @_semantics("tarwin.context.sleepable")
+  func collectMemoryAccesses() -> Bool
+
   /// Tarwin section 13.10 rule 5: free memory is at or below the critical
   /// threshold, nothing is left to reclaim and only system-critical
   /// processes remain. Panics with the diagnostic.
@@ -624,7 +633,10 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
     }
     if takeEpoch {
       let maintenance: (Bool, BackgroundCompactionOutcome)? = unsafe memory.pointee.serialized {
-        let didAge = unsafe memory.pointee.memory.ageMemoryColdness()
+        var didAge = false
+        if host.collectMemoryAccesses() {
+          didAge = unsafe memory.pointee.memory.ageMemoryColdness()
+        }
         return (
           didAge,
           didAge

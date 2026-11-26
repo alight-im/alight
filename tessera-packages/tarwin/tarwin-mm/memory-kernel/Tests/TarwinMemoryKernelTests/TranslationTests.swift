@@ -29,6 +29,58 @@ final class TranslationTests: XCTestCase {
       of: value, toByteOffset: Int(leaf.physical - Host.frameBase), as: UInt64.self)
   }
 
+  /// Set the table format's access bit on the leaf that translates
+  /// `physical`, as hardware does when a processor uses that translation.
+  private func markAccessed(_ host: Host, physical: UInt64) -> Bool {
+    for offset in stride(from: 0, to: host.tableFrames.ram.count, by: 8) {
+      var entry = host.tableFrames.ram.load(fromByteOffset: offset, as: UInt64.self)
+      guard entry & 1 != 0, entry & ~UInt64(0xFFF) == physical else { continue }
+      entry |= 0x200
+      host.tableFrames.ram.storeBytes(of: entry, toByteOffset: offset, as: UInt64.self)
+      return true
+    }
+    return false
+  }
+
+  func testAccessAgingUsesHardwareEvidenceInPublishedTables() {
+    let host = Host(objects: 8, pages: 8, pagesPerObject: 8)
+    var client = Client(host)
+    let object = client.create(pages: 2).first
+    XCTAssertEqual(client.map(object, pages: 2, at: base).status, 0)
+    XCTAssertEqual(host.fault(client.process, base, .write), .resume)
+    XCTAssertEqual(host.fault(client.process, base + page, .write), .resume)
+
+    // Publication is itself an access. The first composition-wide scan
+    // collects and clears that evidence for both pages; one epoch then
+    // leaves both at the same age.
+    XCTAssertTrue(host.memory.pointee.collectMemoryAccesses(translations: host.translations))
+    XCTAssertTrue(
+      host.memory.pointee.serialized { host.memory.pointee.memory.ageMemoryColdness() } == true)
+
+    // Hardware then uses only the first page through the already-published
+    // translation. The composition's scan must make that page hot again and
+    // clear the evidence for the next epoch.
+    guard let leaf = host.translation(client.process, base) else {
+      return XCTFail("the first page has no translation")
+    }
+    XCTAssertTrue(markAccessed(host, physical: leaf.physical))
+    XCTAssertTrue(host.memory.pointee.collectMemoryAccesses(translations: host.translations))
+
+    // Three epochs cool the untouched second page further than the used
+    // first page, so coldest-page selection chooses the second page.
+    for _ in 0..<3 {
+      XCTAssertTrue(
+        host.memory.pointee.serialized { host.memory.pointee.memory.ageMemoryColdness() } == true)
+    }
+    var candidatePage = -1
+    _ = host.memory.pointee.serialized {
+      if let candidate = host.memory.pointee.memory.objects.compressionCandidate(coldThreshold: 15) {
+        candidatePage = candidate.page
+      }
+    }
+    XCTAssertEqual(candidatePage, 1)
+  }
+
   func testAFaultPublishesThePageTheObjectHolds() {
     let host = Host()
     var client = Client(host)

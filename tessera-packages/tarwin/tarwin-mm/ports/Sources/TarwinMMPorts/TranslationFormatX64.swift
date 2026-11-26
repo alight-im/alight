@@ -10,7 +10,9 @@
   /// writable leaf, dirty: a leaf is published by the fault that is the
   /// access, and the memory manager counts a page as written from the
   /// moment it is published writable, so the processor's locked update of
-  /// those bits on first use would tell it nothing.
+  /// those bits on first use would tell it nothing. Later uses are the
+  /// aging scan's evidence: it clears accessed once an epoch and hardware
+  /// sets it again (decision MM-233).
   public struct X64TranslationFormat: TranslationFormat {
     public let la57: Bool
     /// Physical address bits of the machine.
@@ -102,6 +104,10 @@
         false
       )
     }
+
+    public func leafAccessed(_ entry: UInt64, depth: Int) -> Bool { entry & 0x20 != 0 }
+
+    public func clearingLeafAccess(_ entry: UInt64, depth: Int) -> UInt64 { entry & ~UInt64(0x20) }
 
     public func replacementNeedsBreak(old: UInt64, new: UInt64, depth: Int) -> Bool {
       guard depth >= 0, depth < levels else { return true }
