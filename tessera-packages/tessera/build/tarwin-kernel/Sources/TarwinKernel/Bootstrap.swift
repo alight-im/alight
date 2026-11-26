@@ -95,10 +95,25 @@ func bootstrapAtPhysicalPlacement(handoff: UInt64, bootProcessor: UInt64 = 0) ->
   guardStream.erase()
 
   let poolBytes = Int(storage.tablesEnd - storage.tables)
+  #if arch(riscv64)
+    // Both rv64 shadow extents live in the image's data: the architecture
+    // entry's first stack, already active when the first context switch
+    // runs, and the composition's lanes that switch moves to. Their leaves
+    // are Zicfiss shadow leaves in both the upper-half and identity image
+    // mappings; large leaves that would cover them are split to pages.
+    let entryShadow = rvEntryShadowRange()
+    let tableEncoding = ArchTables(
+      shadowRanges: (
+        (entryShadow.lowerBound &+ toPhysical)..<(entryShadow.upperBound &+ toPhysical),
+        (storage.shadowStack &+ toPhysical)..<(storage.shadowStackTop &+ toPhysical)
+      ))
+  #else
+    let tableEncoding = ArchTables()
+  #endif
   guard
     let pool = UnsafeMutableRawPointer(bitPattern: UInt(storage.tables &+ toPhysical)),
     var tables = KernelBootTables(
-      encoding: ArchTables(),
+      encoding: tableEncoding,
       storage: UnsafeMutableRawBufferPointer(start: pool, count: poolBytes),
       physical: storage.tables &+ toPhysical),
     let root = tables.allocateTable(),

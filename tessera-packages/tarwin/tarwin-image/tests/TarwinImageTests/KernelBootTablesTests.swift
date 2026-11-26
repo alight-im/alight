@@ -21,6 +21,25 @@ private struct TestEncoding: KernelTableEncoding {
   }
 }
 
+/// An encoding that refuses large leaves intersecting one physical range,
+/// as a supervisor shadow-stack encoding does for memory that must carry a
+/// page-granular leaf.
+private struct LargeLeafRefusingEncoding: KernelTableEncoding {
+  let format: KernelTableFormat
+  let refused: Range<UInt64>
+  func table(_ physical: UInt64) -> UInt64 { physical | 3 }
+  func leaf(_ physical: UInt64, level: Int, protection: KernelImageProtection) -> UInt64 {
+    if level > 0 {
+      let end = physical + format.span(level)
+      if physical < refused.upperBound && refused.lowerBound < end { return 0 }
+    }
+    return physical | 1 | UInt64(protection.rawValue) << 2
+  }
+  func child(_ entry: UInt64, level: Int) -> UInt64? {
+    entry & 2 != 0 ? entry & ~(format.pageBytes - 1) : nil
+  }
+}
+
 private func format(_ architecture: KernelImageArchitecture) -> KernelTableFormat {
   architecture == .aarch64
     ? KernelTableFormat(pageShift: 14, indexBits: 11, levels: 4, largestLeafLevel: 1, rootIndexBits: 1)!
@@ -191,6 +210,36 @@ private let architectures: [KernelImageArchitecture] = [.aarch64, .x64, .rv64]
             == 4 * block - 1; #expect(checked) }
         do { let checked = tables.walk(root: root, virtual: base + 3 * block) == nil; #expect(checked) }
       }
+    }
+  }
+
+  @Test func aRefusedLargeLeafFallsBackToPageLeaves() {
+    let architecture = KernelImageArchitecture.x64
+    let f = format(architecture)
+    let block = f.span(1)
+    let virtual = UInt64(1) << 30
+    let physical = UInt64(1) << 30
+    let encoding = LargeLeafRefusingEncoding(
+      format: f, refused: (physical + block / 2)..<(physical + block / 2 + f.pageBytes))
+    let storage = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: 10 * Int(f.pageBytes), alignment: Int(f.pageBytes))
+    defer { storage.deallocate() }
+    var tables = KernelBootTables(encoding: encoding, storage: storage, physical: 0x4000_0000)!
+    let root = tables.allocateTable()!
+    do {
+      let checked = tables.map(
+        root: root, virtual: virtual, physical: physical, bytes: 4 * block, protection: .data)
+      #expect(checked)
+    }
+    // The first block intersects the refused page, so it is page encoded;
+    // the next block is not and keeps its large leaf.
+    do {
+      let checked = tables.walk(root: root, virtual: virtual + block / 2)?.level == 0
+      #expect(checked)
+    }
+    do {
+      let checked = tables.walk(root: root, virtual: virtual + 2 * block)?.level == 1
+      #expect(checked)
     }
   }
 
