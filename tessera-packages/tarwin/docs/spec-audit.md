@@ -1635,6 +1635,39 @@ guest, fuzz target or end-to-end harness. No status word changed and no
 text of the specification was changed. Main stood at 12654 in this
 workspace when the round was written.
 
+Audited at main sequence 12750 (round 80). The round folds the Tarwin
+changes of 12655 to 12750 and re-reads §17.2's slack path and Appendix
+B's decision rows against current sources. Folded: 12655 (DV-127, PCI
+revision carried through DeviceRoot; section 19), 12656 (coverage text
+only), 12660 (crash and debug calls in the conformance guest; section
+34), 12663 (the shared x64 platform-stand-in extension; section 34),
+12679 (AH-079, hosted PCI power and reset control; section 19), 12697
+(the central record of TS-149), 12698 (LT-053, kernel-seeded random
+draws in the target probe; section 31), 12702 (FZ-034, wake-lock object
+fuzzing; sections 26 and 34), 12712 (DeviceRoot revision decoding in
+LibTessera; sections 19 and 31), 12716 (AX-066, x64 LASS arming;
+section 5), 12717 (PW-115, `Power.energyAccounts`; the entry its own
+change wrote in section 26 was read and stands), 12722 (GP-070, exact
+`tessera.tvgpu` lane failure across power loss; section 22), 12731 (a
+selectable QEMU for the aarch64 LPA2 probe; section 34), 12736 (SE-065,
+gated writes of protected page-table entries; section 25), 12747
+(QE-020, the recorded x64 UEFI slot-scenario boundary; section 34) and
+12749 (`Process.create` and `Process.start` on target; section 34). No
+specification text changed (`Tarwin.md` compared with 12654 by hash).
+Run here, each filtered with `nice -n 10 swift test -j 2`:
+`KernelProtectedPageTableTests` (6 passed), `PowerEnergyCallTests` (6
+passed, with a flat page-scan sample beside 16 and 4,096 accounts) and
+`CPUStartTests` of `tarwin-arch-x64` (5 passed). The power build emitted
+existing-style StrictMemorySafety warnings in `KernelEnergySpace.swift`
+and `KernelThermalSpace.swift`; they are evidence hygiene findings, not
+test failures. Not run: the kernel image, the conformance guest, the
+end-to-end harness, the fuzz targets and every QEMU probe. Central
+decisions are recounted in section 38; the important new defect is that
+the change of 12716 dropped eight central rows, including the rows of
+two changes folded in this same round. No status word changed and no
+text of the specification was changed. Main stood at 12750 in this
+workspace when the round was written.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -2417,6 +2450,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
       limit stands: a machine whose application processors start through
       the ACPI multiprocessor wakeup mailbox stays in the firmware's
       paging mode.
+      At 12716 (AX-066, the change of 12716; `CPUStartTests` run here at
+      12750, 5 passed) the x64 LASS gap above narrows. CPUID.(7,1).EAX
+      bit 6 is decoded in the entry paths and CR4 bit 27 is armed only
+      after execution is upper-half by construction: in the boot CPU's
+      transition-root retirement and in the secondary high-half entry
+      (`tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:583` to `:604`,
+      `:944` to `:971`). The copied application-processor trampoline now
+      publishes that high-half entry as a data word
+      (`tarwin-arch-x64/Sources/TarwinArchX64/CPUStart.swift:118` to
+      `:122`, `:256` to `:260`) because lower-half trampoline code cannot
+      arm LASS for itself. **Gaps:** AX-066 states that positive LASS
+      execution still waits for hardware; the architecture AP trampoline
+      is not probe-booted as itself; and no linked-kernel composition was
+      built here. FRED, TDX, SEV-SNP and the other feature gaps stand.
     - rv64. Used: Sv57 (`AddressSpaceID.swift`, `InitialState.swift`).
       **Gap:** Smmtt is decoded (`ProcessorFeatures.swift:235`) and
       used by nothing; "confidential-computing extensions" and "later
@@ -9729,6 +9776,30 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   of this section stand; this is the client half of the rule, not a
   kernel that maps or maintains the page in every process.
 
+- Re-read at 12750, narrowly, §17.2 rule 1's slack path after 12279
+  and 12401. `TimerCalls` now reads `context.callerSchedulingClass`,
+  derives the class cap through `timerTolerance(forSchedulingClass:)`,
+  and clamps a caller-stated slack with `min` before arming the table
+  (`tarwin-ipc/Sources/TarwinIPCObservers/TimerCalls.swift:128` to
+  `:146`); `KernelTimerContext` forwards the machine's answer
+  (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelTimerContext.swift:127`).
+  The conformance guest does construct a one-shard `KernelTimerSpace`
+  (`conformance/guest/Sources/GuestCases/Syscalls.swift:326` to `:334`)
+  and fires it from its harness timer operation (`:1199` to `:1203`).
+  **Gaps:** the machine hook has a protocol-extension default of nil
+  (`KernelTimerContext.swift:33` to `:36`), and the guest machine does
+  not override it — a search of `Syscalls.swift` finds no
+  `callerSchedulingClass` member — so the on-target timer calls still
+  apply no class cap there; outside tests, no conformer supplying a real
+  thread class was found. The guest's `timerDeadlineChanged` only counts
+  the programming request (`Syscalls.swift:738`) and no architectural
+  timer is programmed from it. No linked kernel composes
+  `KernelTimerSpace` or `TimerCallMachine`. Open question 19 stands:
+  the implementation treats slack zero as an explicit precise request
+  and caps it only downward, while the specification's "or the thread's
+  QoS implies" does not say whether zero means "use the class default"
+  or "precise". The status stays Partial.
+
 ### §18 Interrupts, exceptions and traps — Partial
 
 - §18.1: pseudo-NMI plan
@@ -11851,6 +11922,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   driver, and no target power/reset transition was observed here. The
   device-power composition and driver-lifecycle gaps stand.
 
+- Folded at 12750 (DV-127 of 12655, AH-079 of 12679 and the LibTessera
+  decode of 12712; read, tests not run), §19.1's enumeration facts and
+  §19.6's power/reset ordering. DeviceRoot node word 15 now carries the
+  hardware revision (`tarwin-device/Sources/TarwinDevice/DeviceRootCalls.swift:7`,
+  `:58`): the low eight bits of the PCI class/revision register for a PCI
+  function, zero for a bus with no revision fact; `HardwareDevice` keeps
+  it as a first-class byte (`HardwareRegistry.swift:59`). LibTessera
+  decodes it into `DeviceRootNode.revision`
+  (`libtessera/Sources/LibTesseraNative/DeviceKit.swift:136` to `:145`,
+  `:204`). On the hosted machine, `HostedPCIDeviceControl` is one
+  noncopyable power-plus-reset hardware handle for a PCI function,
+  programming PMCSR power states and the bridge slot/reset controls
+  rather than a scripted mock. **Gaps:** the DeviceKit manager still does
+  not consume the DeviceRoot surface in a running system, these hosted
+  controls are not a booted-kernel or real-device transition, and the
+  central rows DV-127 and AH-079 were dropped again by the later change
+  of 12716 (section 38). The composition and driver-lifecycle gaps stand.
+
 ### §20 Storage — Partial
 
 - §20.1: operations `tarwin-block/Sources/TarwinBlockWire/Records.swift:7`.
@@ -13714,6 +13803,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   composition gap only inside the paravirtual guest package. No host
   compositor, kernel image or W4 end-to-end run uses it yet.
 
+- Folded at 12750 (GP-070, the change of 12722; read, tests not run),
+  §22.5's power-management duty with §22.2 and §22.9's exact timeline
+  ownership in the `tessera.tvgpu` profile. A power loss is terminal for
+  each affected lane epoch: the device service closes the trapped
+  doorbell before lane power loss, fails a release-published but
+  unconsumed command without executing it, fails an uncompleted accepted
+  frame exactly once, keeps completion backpressure and requires a fresh
+  lane epoch after power returns (`drivers/tvgpu/Sources/TvGpuGuest/DeviceService.swift`,
+  `SoftwareDevice.swift`). **Gaps:** this is still the paravirtual
+  guest/software-device mechanism; no hardware family driver uses the
+  rule, no host compositor or kernel image composes the lane, and the
+  W4 end-to-end exit remains unrun. The status stays Partial.
+
 ### §23 The hypervisor — Partial
 
 - §23.1: creation is refused without the entitlement or the resource
@@ -15541,6 +15643,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   this narrows one validator input only; the gated writer itself, the
   protected-data composition and the target evidence gaps of the section
   stand.
+
+- Folded at 12750 (SE-065, the change of 12736; `KernelProtectedPageTableTests`
+  run here, 6 passed), §25.2 and §25.2.1. `KernelProtectedData` now has a
+  caller-chosen whole-page translation-table region after its fixed
+  protected records; `writeProtectedPageTableEntry` opens exactly the
+  containing page's per-CPU alias or key, decodes the hardware entry,
+  asks the memory manager's physical-role lookup and stores only a valid
+  word, and `readPageTableEntry` is the matching read
+  (`tarwin-security/security-kernel/Sources/TarwinSecurityKernel/ProtectedData.swift:330`
+  to `:367`). The tests cover valid/refused stores, independent CPUs,
+  nested-write refusal, alias-close failure, layout and a regionless
+  protected object. **Gaps:** a search outside tests finds no caller of
+  either function, so no memory manager writes page tables through the
+  gate and no target or kernel composition evidence exists. The earlier
+  protected-data composition gaps stand; the status stays Partial.
 
 ### §26 Power and thermal management — Mechanism
 
@@ -20799,6 +20916,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   system-call-fixture script suites continue to share one native image
   with `probe.x64.guarded-control-flow`.
 
+- Folded at 12750 (the changes of 12660, 12663, 12702, 12731, 12747
+  and 12749; registry/boundary files read, no suite run), §34.1's
+  target evidence. `conformance/syscall-boundary.tsv` now records 70
+  valid-index calls, five more than at 12654: `crashSetReporter`,
+  `debugBreak`, `debugIsAttached`, `processCreate` and `processStart`
+  joined the guest's covered rows. The x64 platform-stand-in extension
+  is shared as `conformance/e2e/extend-x64-platform-standin.sh`; the
+  `power-wakelocks` fuzz target is registered; the aarch64 LPA2 probe
+  accepts a selectable QEMU; and QE-020 records the exact x64 UEFI
+  slot-scenario boundary (tarboot's boot-path test kernel has no x64
+  entry) rather than simulating it. **Gaps:** none of these target runs
+  was executed here, the x64 slot scenario is explicitly not evidence of
+  a real chain yet, and a boundary row is coverage evidence rather than
+  a passing section suite. The generated-script-count regression and
+  missing target composition evidence above stand.
+
 ### §35 Diagnostics — Partial
 
 - Every code is catalogued with its response
@@ -21222,6 +21355,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and VM-064 also remain absent centrally. The central file at 11964
   still carries the recoverable text. The defects are the implementation
   owners' to repair; this audit does not edit `docs/decisions.md`.
+
+- **Recounted by script at 12750.** `docs/decisions.md` has 2,275
+  distinct identifiers in 2,279 rows; the same four long-standing
+  duplicates remain (AR-045, EX-106, SY-001 and SY-005). Compared with
+  12654 it added AX-066, FZ-034, GP-070, LT-053, QE-020, SE-065 and
+  TS-149, so the missing FZ-034/TS-149 defect of rounds 76 to 79 is
+  closed. It also lost AH-077, AH-078, LT-051, LT-052, PD-122 and
+  QE-019 since 12654. Comparing row sets change by change isolates the
+  loss to the landing of 12716 (AX-066), which additionally dropped the
+  then-present rows AH-079 and DV-127: eight rows in all. None of the
+  eight is present in any package `decisions.md` at 12750, although
+  their implementations and this audit's citations remain; their text is
+  recoverable from the central file at 12698. DV-126 and the original
+  QEMU-floor QE-019 therefore remain unrecorded, IM-037 to IM-042 are
+  still absent centrally, and GP-067 remains ambiguous. PW-115 is a row
+  of `tarwin-power/decisions.md` only. Counted across package decision
+  files, 173 distinct decisions still have no central row: 19 of
+  `tarwin-object`, all 61 of `tarwin-panic`, PW-112/PW-113/PW-115 of
+  `tarwin-power`, all 20 of `tarwin-sync`, 67 of `tarwin-syscall` and
+  all 3 of `tarwin-task`. These are implementation-owner record defects;
+  this audit does not edit `docs/decisions.md`.
 
 ## Boundary protocols and what conforms to them
 
