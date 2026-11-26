@@ -4,6 +4,19 @@ import TarwinLoaderMemory
 import TarwinMM
 import XCTest
 
+/// Direct writer for the late-TLS benchmark: the pinned host allocations are
+/// the model's user memory, and no per-write bookkeeping is part of the
+/// measured operation.
+private struct BenchmarkTLSWriter: LateTLSUserWriter {
+  mutating func writeUser(address: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
+    guard address <= UInt64(UInt.max), bytes.count > 0,
+      let target = UnsafeMutableRawPointer(bitPattern: UInt(address)), let source = bytes.baseAddress
+    else { return false }
+    target.copyMemory(from: source, byteCount: bytes.count)
+    return true
+  }
+}
+
 /// Opening a framework for a process, installing it (cache hold, placement,
 /// TLS block, binding, mapping) and closing it again costs that image's own pages and records, whatever
 /// the number of images the process already has open (Tarwin.md section
@@ -62,5 +75,64 @@ final class ProcessImageInstallBenchmarks: XCTestCase {
       "framework open+install+close through the installer: \(small / UInt64(operations)) ns beside 4 "
         + "open images, \(large / UInt64(operations)) ns beside 200")
     XCTAssertLessThan(large, small * 4, "the cost grew with the images the process has open")
+  }
+
+  /// Nanoseconds for `operations` late-TLS initializations of one loaded
+  /// image in a process with `threads` existing threads. The copy itself is
+  /// linear in the threads; validation is the ordered O(n log n) pass.
+  private func lateTLSCost(threads: Int, operations: Int) throws -> UInt64 {
+    let kernel = try InstallKernel()
+    try kernel.framework("LateTLSPlugin", variant: 9, tls: true)
+    let executable = try kernel.executable()
+    let protected = try protectedData(images: 8)
+    var best = UInt64.max
+    try protected.machine.run(cpu: 0) {
+      let process = try InstallProcess(kernel, in: protected)
+      guard case .loaded = process.launch(executable).load else { return XCTFail("launch") }
+      XCTAssertTrue(process.layout.pointee.reserveSurplus())
+      for _ in 0..<threads { process.state.addThread() }
+      let made = process.loadLater("LateTLSPlugin")
+      guard case .loaded = made.load else { return XCTFail("late load") }
+      let image = try XCTUnwrap(made.image)
+      let tls = try XCTUnwrap(process.installer.threadLocals(of: image))
+      let pinned = InstallPins()
+      let orderStorage = pinned.buffer(max(threads, 1), 0)
+      let order = UnsafeMutableBufferPointer(start: orderStorage.baseAddress, count: threads)
+      let scratch = pinned.bytes(4096)
+      defer { withExtendedLifetime(pinned) {} }
+      var writer = BenchmarkTLSWriter()
+      for _ in 0..<5 {
+        let start = DispatchTime.now().uptimeNanoseconds
+        var done = 0
+        for _ in 0..<operations {
+          let result = process.state.threadPointers.withUnsafeBufferPointer { threadPointers in
+            ProcessLateTLS.initialize(
+              layout: process.layout.pointee, image: tls, threadPointers: threadPointers,
+              objects: UnsafePointer(kernel.objects), scratch: scratch, orderScratch: order,
+              writer: &writer)
+          }
+          if result == .initialized { done += 1 }
+        }
+        best = min(best, DispatchTime.now().uptimeNanoseconds - start)
+        XCTAssertEqual(done, operations)
+      }
+      process.images.unloadAll(installer: &process.installer)
+      XCTAssertTrue(process.isEmpty)
+    }
+    XCTAssertEqual(kernel.cache.holds, 0)
+    return best
+  }
+
+  func testLateTLSInitializationCostIsOrderedNotQuadraticInTheThreads() throws {
+    let operations = 100
+    _ = try lateTLSCost(threads: 8, operations: operations)
+    let small = try lateTLSCost(threads: 8, operations: operations)
+    let large = try lateTLSCost(threads: 64, operations: operations)
+    print(
+      "late TLS initialization: \(small / UInt64(operations)) ns for 8 threads, "
+        + "\(large / UInt64(operations)) ns for 64")
+    // Eight times the threads may cost their copies plus the log factor of
+    // the ordering pass, not the threads squared (which would be 64 times).
+    XCTAssertLessThan(large, small * 24, "the cost grew quadratically in the process's threads")
   }
 }

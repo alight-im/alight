@@ -180,6 +180,12 @@ struct CatalogKernel: ImageLoadKernel {
       rollback: UnsafeMutableRawBufferPointer(rebasing: scratch[second..<(second + 0x400)]),
       signer: LaunchSigner(), provider: LaunchFeatures())
   }
+
+  mutating func initializeLateTLS(image: ProcessTLSImage, layout: StaticTLSLayout) -> Bool {
+    // The catalog fixture's processes have no already-created threads; there
+    // is no user TLS memory for the kernel fake to write.
+    true
+  }
 }
 
 typealias CatalogInstaller = ProcessImageMemoryInstaller<
