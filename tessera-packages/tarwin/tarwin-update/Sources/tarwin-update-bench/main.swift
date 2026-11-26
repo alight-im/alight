@@ -1,3 +1,7 @@
+import LibTesseraNative
+import LibTesseraTarwin
+import TarwinABI
+import TarwinSyscall
 import Tarboot
 import TarbootSet
 import TarwinArchHostedMachine
@@ -18,6 +22,7 @@ import TarwinUpdateHosted
 import TarwinTaskCore
 import TarwinUpdateProcesses
 import TarwinUpdateLive
+import TarwinUpdateNet
 import TRFS
 
 // Benchmarks for the update path. Each measurement prints the cost per unit
@@ -1781,5 +1786,123 @@ do {
       else { preconditionFailure() }
       return publication.bytes
     }
+  }
+}
+
+// The endpoint train connection (§29.1 over LibTessera.md section 15): the
+// adapter's cost per asynchronous endpoint operation and per open/close. The
+// gate completes synchronously so the measurement is the connection's own
+// call, buffer-list and completion handling, not a network or a scheduler.
+final class BenchEndpointGate: NativeGate {
+  let isa: CallISA = .x64
+  private var nextHandle: UInt64 = 100
+  private var completions: [Completion] = []
+  private var sink: UInt64 = 0
+
+  private func complete(key: UInt64, result0: UInt64 = 0) {
+    var completion = Completion(key: key)
+    completion.result0 = result0
+    completion.words.3 = UInt64(CompletionKind.net.rawValue).littleEndian
+    completions.append(completion)
+  }
+
+  private func buffer(_ word: UInt64) -> Buffer? {
+    guard let pointer = UnsafePointer<Buffer>(bitPattern: UInt(word)) else { return nil }
+    return pointer.pointee
+  }
+
+  func enter(number: UInt64, registers r: CallRegisters) -> CallResult {
+    switch number {
+    case TarwinSyscall.TarwinCall.portCreate, TarwinSyscall.TarwinCall.endpointCreate:
+      nextHandle += 1
+      return CallResult(first: nextHandle)
+    case TarwinSyscall.TarwinCall.endpointConnect:
+      complete(key: r.a3)
+      return CallResult()
+    case TarwinSyscall.TarwinCall.endpointSend:
+      guard let first = buffer(r.a1), first.length != 0,
+        let bytes = UnsafeRawPointer(bitPattern: UInt(first.address))
+      else { return CallResult(status: TesseraError(.invalidArgument).status) }
+      sink = bytes.load(as: UInt8.self) == 0 ? sink &+ 1 : sink
+      complete(key: r.a5, result0: first.length)
+      return CallResult()
+    case TarwinSyscall.TarwinCall.endpointReceive:
+      guard let first = buffer(r.a1), first.length != 0,
+        let bytes = UnsafeMutableRawPointer(bitPattern: UInt(first.address))
+      else { return CallResult(status: TesseraError(.invalidArgument).status) }
+      bytes.fillPattern(sink, count: Int(first.length))
+      sink &+= first.length
+      complete(key: r.a5, result0: first.length)
+      return CallResult()
+    case TarwinSyscall.TarwinCall.portWait:
+      guard !completions.isEmpty, r.a1 != 0 else {
+        return CallResult(status: TesseraError(.timeout).status)
+      }
+      var completion = completions.removeFirst()
+      withUnsafeBytes(of: &completion) { bytes in
+        UnsafeMutableRawPointer(bitPattern: UInt(r.a1))!.copyMemory(
+          from: bytes.baseAddress!, byteCount: bytes.count)
+      }
+      return CallResult(first: 1)
+    case TarwinSyscall.TarwinCall.endpointShutdown, TarwinSyscall.TarwinCall.handleClose:
+      return CallResult()
+    default:
+      return CallResult(status: TesseraError(.unsupported).status)
+    }
+  }
+}
+
+extension UnsafeMutableRawPointer {
+  fileprivate func fillPattern(_ seed: UInt64, count: Int) {
+    for i in 0..<count {
+      storeBytes(
+        of: UInt8(truncatingIfNeeded: seed &+ UInt64(i) &+ UInt64(i >> 3)),
+        toByteOffset: i, as: UInt8.self)
+    }
+  }
+}
+
+do {
+  typealias BenchNetAddress = LibTesseraNative.NetAddress
+  let remote = BenchNetAddress(ipv4: (127, 0, 0, 1), port: 8080)
+  for byteCount in [64, 16_384] {
+    let gate = BenchEndpointGate()
+    let connection = EndpointTrainConnection(gate: gate, remote: remote)
+    precondition(connection.open())
+    let outgoing = [UInt8](repeating: 0x61, count: byteCount)
+    var incoming = [UInt8](repeating: 0, count: byteCount)
+    let operations = 200
+    measure(
+      "endpoint train connection send and receive, \(byteCount)-byte messages",
+      units: operations * 2, unit: "endpoint operation"
+    ) {
+      var total: UInt64 = 0
+      outgoing.withUnsafeBytes { out in
+        incoming.withUnsafeMutableBytes { input in
+          for _ in 0..<operations {
+            guard let sent = connection.send(out), let received = connection.receive(into: input)
+            else { preconditionFailure() }
+            total &+= UInt64(sent) &+ UInt64(received) &+ UInt64(input[0])
+          }
+        }
+      }
+      return total
+    }
+    connection.close()
+  }
+
+  let operations = 200
+  measure(
+    "endpoint train connection open and close", units: operations,
+    unit: "connection"
+  ) {
+    let gate = BenchEndpointGate()
+    let connection = EndpointTrainConnection(gate: gate, remote: remote)
+    var total: UInt64 = 0
+    for _ in 0..<operations {
+      if connection.open() { total &+= 1 }
+      connection.close()
+    }
+    return total
   }
 }

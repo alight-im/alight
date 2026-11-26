@@ -12,12 +12,17 @@ let package = Package(
     .library(name: "TarwinUpdateDrivers", targets: ["TarwinUpdateDrivers"]),
     .library(name: "TarwinUpdateProcesses", targets: ["TarwinUpdateProcesses"]),
     .library(name: "TarwinUpdateLive", targets: ["TarwinUpdateLive"]),
+    .library(name: "TarwinUpdateNet", targets: ["TarwinUpdateNet"]),
   ],
   dependencies: [
     .package(path: "../kcore"), .package(path: "../tarwin-boot"), .package(path: "../trfs"),
     .package(path: "../tarboot"), .package(path: "../tarwin-security"),
     .package(path: "../tarwin-arch-hosted"), .package(path: "../tarwin-device"),
     .package(path: "../tarwin-power"), .package(path: "../tarwin-task"),
+    // The update service's network transport (hosted in user space).
+    .package(path: "../libtessera"),
+    .package(name: "LibTesseraTarwin", path: "../../libtessera/app/Backend/Tarwin"),
+    .package(path: "../tarwin-syscall"),
     // Hosted, for the tests and the benchmark: the linker of a kernel image.
     .package(path: "../tarwin-image"),
   ],
@@ -85,6 +90,14 @@ let package = Package(
         "TarwinUpdate", .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TRFS", package: "trfs"),
       ]),
+    // §29.1: the update service's blocking train connection over a
+    // LibTessera stream endpoint. User-space, unlike the kernel modules.
+    .target(
+      name: "TarwinUpdateNet",
+      dependencies: [
+        "TarwinUpdate", .product(name: "LibTesseraNative", package: "libtessera"),
+        .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
+      ]),
     // Hosted: soft reboot on the hosted machine, and its arrival.
     .target(
       name: "TarwinUpdateHosted",
@@ -123,7 +136,12 @@ let package = Package(
         "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning", "TarwinUpdateHosted",
         "TarwinTrainPublish",
         "TarwinUpdateDevices", "TarwinUpdateDrivers", "TarwinUpdateProcesses", "TarwinUpdateLive",
-        "TarwinKernelImageFixture", .product(name: "Tarboot", package: "tarboot"),
+        "TarwinUpdateNet", "TarwinKernelImageFixture",
+        .product(name: "LibTesseraNative", package: "libtessera"),
+        .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
+        .product(name: "TarwinABI", package: "tarwin-syscall"),
+        .product(name: "TarwinSyscall", package: "tarwin-syscall"),
+        .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarwinImage", package: "tarwin-image"),
         .product(name: "TRFS", package: "trfs"),
         .product(name: "TarwinTaskCore", package: "tarwin-task"),
@@ -170,7 +188,11 @@ let package = Package(
         "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning", "TarwinCallTableSource",
         "TarwinTrainPublish",
         "TarwinUpdateHosted", "TarwinUpdateDevices", "TarwinUpdateDrivers",
-        "TarwinUpdateProcesses", "TarwinUpdateLive",
+        "TarwinUpdateProcesses", "TarwinUpdateLive", "TarwinUpdateNet",
+        .product(name: "LibTesseraNative", package: "libtessera"),
+        .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
+        .product(name: "TarwinABI", package: "tarwin-syscall"),
+        .product(name: "TarwinSyscall", package: "tarwin-syscall"),
         .product(name: "TarwinTaskCore", package: "tarwin-task"),
         .product(name: "TarwinDevice", package: "tarwin-device"),
         .product(name: "TarwinDeviceKit", package: "tarwin-device"),
