@@ -140,7 +140,7 @@ public enum PortDeferredTake {
 /// A provider retains its port until its callback returns. Operation tokens
 /// never cross the ABI and are valid only with the port that issued them.
 public struct CompletionPort: ~Copyable {
-  private let slots: UnsafeMutableBufferPointer<PortSlot>
+  private let slots: IPCPinnedSlab<PortSlot>
   private var free: Int, head = -1, tail = -1
   private var ringHead = -1, ringTail = -1
   private var mapping: UInt?
@@ -157,13 +157,16 @@ public struct CompletionPort: ~Copyable {
   /// A published packet stays readable until the mapped consumer advances.
   public var readable: Bool { !closed && (available > 0 || publishedThrough != consumedThrough) }
 
+  // Invariant: `storage` is pinned, uninitialized storage that outlives this
+  // port and is never touched outside it; every element is initialized here
+  // before `slots` can reach it.
   public init?(storage: UnsafeMutableBufferPointer<PortSlot>) {
     guard (1...65536).contains(storage.count) else { return nil }
-    slots = storage
+    unsafe slots = IPCPinnedSlab(storage)
     free = 0
     for i in storage.indices {
-      storage[i] = PortSlot()
-      storage[i].list = i + 1 < storage.count ? i + 1 : -1
+      unsafe storage[i] = PortSlot()
+      unsafe storage[i].list = i + 1 < storage.count ? i + 1 : -1
     }
   }
 
