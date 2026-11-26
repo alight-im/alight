@@ -16,6 +16,12 @@ public enum X64CR4 {
   public static let cet: UInt64 = 1 << 23
   public static let pks: UInt64 = 1 << 24
   public static let la57: UInt64 = 1 << 12
+  /// Linear Address Space Separation (§5.1, used when present): every
+  /// supervisor data access and instruction fetch in the user half faults.
+  /// STAC lifts it for data exactly as it lifts SMAP, so the user-copy
+  /// primitives are unchanged; the kernel arms it per CPU at the first
+  /// point all execution is upper-half (AX-066).
+  public static let lass: UInt64 = 1 << 27
 
   /// Mandatory controls only. PKS remains an optional accelerator for the
   /// gated writer because §5.1 lists it under "used when present"; absence of

@@ -37,7 +37,8 @@ import Testing
 private func validAPPublication(
   la57: Bool = false
 ) -> (cr0: UInt64, cr3: UInt64, cr4: UInt64, efer: UInt64, cet: UInt64,
-  token: UInt64, stack: UInt64, perCPU: UInt64, entry: UInt64, cpu: UInt64) {
+  token: UInt64, stack: UInt64, perCPU: UInt64, entry: UInt64, cpu: UInt64,
+  secondaryEntry: UInt64) {
   let high: UInt64 = 0xffff_8000_0000_0000
   return (
     cr0: X64CR0.tarwinRequired,
@@ -50,7 +51,8 @@ private func validAPPublication(
     stack: high + 0x6000,
     perCPU: high + 0x4000,
     entry: high + 0x1000,
-    cpu: 7
+    cpu: 7,
+    secondaryEntry: high + 0x1800
   )
 }
 
@@ -65,13 +67,14 @@ private func validAPPublication(
     efer: publication.efer, supervisorCET: publication.cet,
     shadowToken: publication.token, stackTop: publication.stack,
     perCPUBase: publication.perCPU, entry: publication.entry,
-    cpuID: publication.cpu, la57: false))
+    cpuID: publication.cpu, la57: false, secondaryEntry: publication.secondaryEntry))
   #expect(X64APTrampoline.encode(
     into: storage, cr0: publication.cr0, cr3: publication.cr3,
     cr4: publication.cr4, efer: publication.efer,
     supervisorCET: publication.cet, shadowToken: publication.token,
     stackTop: publication.stack, perCPUBase: publication.perCPU,
-    entry: publication.entry, cpuID: publication.cpu, la57: false))
+    entry: publication.entry, cpuID: publication.cpu, la57: false,
+    secondaryEntry: publication.secondaryEntry))
   guard let decoded = X64APTrampoline.decode(UnsafeRawBufferPointer(storage)) else {
     Issue.record("decode failed")
     return
@@ -87,11 +90,13 @@ private func validAPPublication(
   #expect(decoded.entry == publication.entry)
   #expect(decoded.cpuID == publication.cpu)
   #expect(decoded.status == 0)
+  #expect(decoded.secondaryEntry == publication.secondaryEntry)
   #expect(X64APTrampoline.valid(
     cr0: decoded.cr0, cr3: decoded.cr3, cr4: decoded.cr4, efer: decoded.efer,
     supervisorCET: decoded.supervisorCET, shadowToken: decoded.shadowToken,
     stackTop: decoded.stackTop, perCPUBase: decoded.perCPUBase,
-    entry: decoded.entry, cpuID: decoded.cpuID, la57: false))
+    entry: decoded.entry, cpuID: decoded.cpuID, la57: false,
+    secondaryEntry: decoded.secondaryEntry))
 }
 
 @Test func apTrampolineValidationRejectsAnUnsafeOrUnexecutablePublication() {
@@ -109,7 +114,8 @@ private func validAPPublication(
       cr4: cr4 ?? publication.cr4, efer: efer ?? publication.efer,
       supervisorCET: cet ?? publication.cet, shadowToken: token ?? publication.token,
       stackTop: stack ?? publication.stack, perCPUBase: perCPU ?? publication.perCPU,
-      entry: entry ?? publication.entry, cpuID: publication.cpu, la57: la57)
+      entry: entry ?? publication.entry, cpuID: publication.cpu, la57: la57,
+      secondaryEntry: publication.secondaryEntry)
   }
   #expect(!encodes(cr0: publication.cr0 | X64CR0.cacheDisable))
   #expect(!encodes(cr0: publication.cr0 & ~X64CR0.paging))
@@ -127,4 +133,25 @@ private func validAPPublication(
   #expect(!encodes(stack: publication.stack + 8))
   #expect(!encodes(perCPU: publication.perCPU + 32))
   #expect(!encodes(entry: 0x1000))
+}
+
+@Test func apTrampolineValidationRejectsAMissingOrUserHalfSecondaryEntry() {
+  let publication = validAPPublication()
+  let storage = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: X64APTrampoline.bytes, alignment: 4096)
+  defer { storage.deallocate() }
+  storage.initializeMemory(as: UInt8.self, repeating: 0)
+  func encodes(secondaryEntry: UInt64) -> Bool {
+    X64APTrampoline.encode(
+      into: storage, cr0: publication.cr0, cr3: publication.cr3,
+      cr4: publication.cr4, efer: publication.efer,
+      supervisorCET: publication.cet, shadowToken: publication.token,
+      stackTop: publication.stack, perCPUBase: publication.perCPU,
+      entry: publication.entry, cpuID: publication.cpu, la57: false,
+      secondaryEntry: secondaryEntry)
+  }
+  #expect(encodes(secondaryEntry: publication.secondaryEntry))
+  #expect(!encodes(secondaryEntry: 0))
+  #expect(!encodes(secondaryEntry: 0x1000))
+  #expect(!encodes(secondaryEntry: 0x7fff_ffff_ffff))
 }

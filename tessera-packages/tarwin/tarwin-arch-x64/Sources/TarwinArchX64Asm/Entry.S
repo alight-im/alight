@@ -175,6 +175,10 @@ tarwin_x64_ap_gdt:               /* 0x80 */
     .quad 0x00cf9b000000ffff      /* 0x08: flat 32-bit code */
     .quad 0x00cf93000000ffff      /* 0x10: flat data */
     .quad 0x00af9b000000ffff      /* 0x18: flat 64-bit code */
+    .space 0xa0 - (. - tarwin_x64_ap_trampoline_start), 0
+.type tarwin_x64_ap_high_half, @object
+tarwin_x64_ap_high_half:         /* 0xa0 */
+    .quad 0
     .space 0x100 - (. - tarwin_x64_ap_trampoline_start), 0
 
 .equ TARWIN_X64_AP_OFF_MAGIC, tarwin_x64_ap_magic - tarwin_x64_ap_trampoline_start
@@ -395,7 +399,18 @@ tarwin_x64_ap64_common:
 
     movq $1, tarwin_x64_ap_status(%rip)
     mov tarwin_x64_ap_cpu_id(%rip), %rdi
-    jmp *%r8
+    /* Enter the kernel half through the architecture's own secondary
+     * entry when the handoff published one: the trampoline executes in
+     * the low half, where LASS would fault the next fetch, so the control
+     * can be armed only after the first upper-half fetch.  The template
+     * is position-independent, so the kernel-half address arrives as data
+     * in the copied page; a zero field is the legacy handoff and jumps to
+     * the composition entry directly. */
+    mov tarwin_x64_ap_high_half(%rip), %rax
+    test %rax, %rax
+    je 1f
+    jmp *%rax
+1:  jmp *%r8
     ud2
 
     .space 4096 - (. - tarwin_x64_ap_trampoline_start), 0
@@ -409,6 +424,16 @@ tarwin_x64_ap_trampoline_end:
 tarwin_x64_ap_trampoline_address:
     endbr64
     lea tarwin_x64_ap_trampoline_start(%rip), %rax
+    ret
+
+/* Kernel-image virtual address of the secondary CPU's first upper-half
+ * entry, for the high-half handoff word of a copied trampoline. */
+.balign 16
+.globl tarwin_x64_secondary_high_half_entry_address
+.type tarwin_x64_secondary_high_half_entry_address, @function
+tarwin_x64_secondary_high_half_entry_address:
+    endbr64
+    lea tarwin_x64_secondary_high_half_entry(%rip), %rax
     ret
 
 /*
@@ -550,6 +575,34 @@ tarwin_x64_retire_transition_root:
     bt $63, %rdx
     jnc 9f
     mov %rdi, %cr3
+    /* Linear Address Space Separation (section 5.1, used when present).
+     * This is the first point where every fetch and data access of the
+     * running CPU is in the upper half by construction: the kernel root
+     * has no lower half, and the validation above proved this code, the
+     * stack, the return address and the GDT and IDT bases upper-half.
+     * CPUID.(7,1).EAX bit 6 enumerates LASS; CR4 bit 27 arms it.  User
+     * copies keep working exactly because STAC lifts LASS for data
+     * accesses while AC is set; instruction fetches from the user half
+     * stay blocked, which is the mechanism's point. */
+    mov %rbx, %r10
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb 7f
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test %eax, %eax             /* leaf 7 subleaf count above zero */
+    je 7f
+    mov $7, %eax
+    mov $1, %ecx
+    cpuid
+    bt $6, %eax                 /* CPUID.(7,1).EAX bit 6: LASS */
+    jnc 7f
+    mov %cr4, %rax
+    or $0x8000000, %rax         /* CR4 bit 27: LASS */
+    mov %rax, %cr4
+7:  mov %r10, %rbx
     mov $1, %eax
     ret
 9:  xor %eax, %eax
@@ -884,6 +937,41 @@ tarwin_x64_kernel_entry:
     cli
 0:  hlt
     jmp 0b
+
+/* The first upper-half instruction fetch of a secondary CPU.  The copied
+ * trampoline reaches here with the kernel secondary root active, supervisor
+ * CET live, kernel GS published, the APIC id in rdi and the composition's
+ * entry in r8.  Arm LASS where the machine enumerates it — every access of
+ * this CPU is upper-half from the first fetch here, exactly as the boot
+ * CPU's are once tarwin_x64_retire_transition_root has run — then join the
+ * composition.  rbx is the only callee-saved register CPUID owns.
+ */
+.balign 16
+.globl tarwin_x64_secondary_high_half_entry
+.type tarwin_x64_secondary_high_half_entry, @function
+tarwin_x64_secondary_high_half_entry:
+    endbr64
+    mov %rbx, %r9
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb 1f
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test %eax, %eax
+    je 1f
+    mov $7, %eax
+    mov $1, %ecx
+    cpuid
+    bt $6, %eax                 /* CPUID.(7,1).EAX bit 6: LASS */
+    jnc 1f
+    mov %cr4, %rax
+    or $0x8000000, %rax         /* CR4 bit 27: LASS */
+    mov %rax, %cr4
+1:  mov %r9, %rbx
+    jmp *%r8
+    ud2
 
 /* The composition supplies tarwin_kernel_thread_exit.  Initial machine
  * contexts carry their entry in rbx and argument in rbp; the first switch to
