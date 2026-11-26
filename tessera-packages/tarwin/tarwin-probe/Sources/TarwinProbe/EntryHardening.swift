@@ -33,7 +33,10 @@ public func probeEntryLandingPadValid(
     return word == 0xd503_245f || word == 0xd503_233f || word == 0xd503_237f
 
   case .rv64:
-    guard entryOffset & 3 == 0 else { return false }
+    // The code model has the C extension: instructions need only even
+    // alignment, and the compiler places the LPAD at the entry wherever the
+    // entry lies (PR-053).
+    guard entryOffset & 1 == 0 else { return false }
     var word: UInt64 = 0
     var index: UInt64 = 0
     while index < 4 {

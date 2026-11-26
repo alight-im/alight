@@ -20,8 +20,8 @@ private func object(functions: Int) -> [UInt8] {
     builder.parts.append(
       .init(
         name: index == 0 ? ".text.entry" : ".text.f\(index)",
-        bytes: [0xe8, 0, 0, 0, 0] + (last ? [0xc3] : ObjectBuilder.jump),
-        relocations: [(1, 4, functions, -4)] + (last ? [] : [(6, 4, index + 1, -4)])))
+        bytes: ObjectBuilder.endbr + [0xe8, 0, 0, 0, 0] + (last ? [0xc3] : ObjectBuilder.jump.dropFirst(4)),
+        relocations: [(5, 4, functions, -4)] + (last ? [] : [(10, 4, index + 1, -4)])))
     if index > 0 { builder.names.append(.init(name: "f\(index)", part: index)) }
   }
   builder.names.append(.init(name: "tarwin_probe_packet_read", part: nil))
