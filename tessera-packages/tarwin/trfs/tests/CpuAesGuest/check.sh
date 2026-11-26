@@ -1,10 +1,10 @@
 #!/bin/sh
-# The instruction cipher on the processors the host cannot run: compile it
-# and TRFS for every kernel target without a heap, then boot the aarch64 and
-# rv64 images in QEMU, compare it there with the portable cipher, and run a
-# writable encrypted volume on a memory disk under both ciphers. x64 runs in
-# the package's host tests. A missing QEMU fails the check, and so does one
-# without Zkne and Zknd (QEMU before 7.0). QEMU_SYSTEM_AARCH64 and
+# The instruction cipher in its freestanding form: compile it
+# and TRFS for every kernel target without a heap, then boot the x64,
+# aarch64 and rv64 images in QEMU, compare them there with the portable
+# cipher, and run a writable encrypted volume on a memory disk under both
+# ciphers. A missing QEMU fails the check, and so does one without Zkne and
+# Zknd (QEMU before 7.0). QEMU_SYSTEM_X86_64, QEMU_SYSTEM_AARCH64 and
 # QEMU_SYSTEM_RISCV64 name other emulator commands.
 set -eu
 d=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -54,7 +54,10 @@ image() {
   shift 4
   o="$out/$target"
   "$cc" --target="$triple" "$@" -c "$d/$boot" -o "$o/boot.o"
-  cat >"$o/image.ld" <<LD
+  if [ "$boot" = X64Boot.S ]; then
+    cp "$d/X64.ld" "$o/image.ld"
+  else
+    cat >"$o/image.ld" <<LD
 ENTRY(_start)
 SECTIONS {
   . = $base;
@@ -64,6 +67,7 @@ SECTIONS {
   .bss : { *(.bss*) *(.sbss*) *(COMMON) }
 }
 LD
+  fi
   objects=
   for path in $modules; do objects="$objects $o/${path##*/}.o"; done
   # Only what the guest reaches is linked: the kernel packages TRFS is built
@@ -88,7 +92,10 @@ run() {
 build x86_64-unknown-none-elf x86_64-unknown-none-elf
 build aarch64-none-none-elf aarch64-none-elf
 build riscv64-none-none-eabi riscv64-unknown-none-elf -march=rv64gc -mabi=lp64
+image x86_64-unknown-none-elf x86_64-unknown-none-elf X64Boot.S 0x200000
 image aarch64-none-none-elf aarch64-none-elf Aarch64Boot.S 0x40080000
 image riscv64-none-none-eabi riscv64-unknown-none-elf Rv64Boot.S 0x80000000 -march=rv64gc -mabi=lp64
+run x86_64-unknown-none-elf "${QEMU_SYSTEM_X86_64:-qemu-system-x86_64}" -M microvm -cpu max -m 128 \
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04
 run aarch64-none-none-elf "${QEMU_SYSTEM_AARCH64:-qemu-system-aarch64}" -M virt -cpu max -m 128
 run riscv64-none-none-eabi "${QEMU_SYSTEM_RISCV64:-qemu-system-riscv64}" -M virt -cpu rv64,zkne=on,zknd=on -bios none -m 128
