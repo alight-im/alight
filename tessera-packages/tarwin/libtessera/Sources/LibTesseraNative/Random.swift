@@ -20,9 +20,9 @@ public struct ThreadRandom: ~Copyable {
   private var generator = NativeRandom()
   public init() {}
 
-  /// Fills `out` with cryptographically secure bytes. On any failure the
-  /// buffer holds zeros, never partial or stale output.
-  public mutating func fill<G: NativeGate, E: RandomEpochSource>(
+  /// `Random.fill`: fills `out` with cryptographically secure bytes. On any
+  /// failure the buffer holds zeros, never partial or stale output.
+  public mutating func randomFill<G: NativeGate, E: RandomEpochSource>(
     _ out: UnsafeMutableRawBufferPointer, kernel: inout LibTessera<G>, epoch: E
   ) throws(TesseraError) {
     if out.isEmpty { return }

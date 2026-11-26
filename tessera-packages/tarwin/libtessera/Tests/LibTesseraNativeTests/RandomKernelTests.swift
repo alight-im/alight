@@ -126,7 +126,7 @@ private func draw(
 ) -> [UInt8]? {
   var out = [UInt8](repeating: 0xA5, count: count)
   do {
-    try out.withUnsafeMutableBytes { try generator.fill($0, kernel: &tessera, epoch: page) }
+    try out.withUnsafeMutableBytes { try generator.randomFill($0, kernel: &tessera, epoch: page) }
     return out
   } catch {
     #expect(out.allSatisfy { $0 == 0 })
@@ -185,7 +185,7 @@ private func draw(
   @Test func anEmptyDrawAsksNothing() throws {
     try onEveryISA { tessera, _, page in
       var generator = ThreadRandom()
-      try generator.fill(
+      try generator.randomFill(
         UnsafeMutableRawBufferPointer(start: nil, count: 0), kernel: &tessera, epoch: page)
       #expect(tessera.gate.entries == 0)
     }

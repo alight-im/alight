@@ -179,7 +179,9 @@ final class GenerationPublisher: @unchecked Sendable {
     {
       var out = [UInt8](repeating: 0xAA, count: 64)
       do {
-        try out.withUnsafeMutableBytes { try generator.fill($0, kernel: &tessera, epoch: page) }
+        try out.withUnsafeMutableBytes {
+          try generator.randomFill($0, kernel: &tessera, epoch: page)
+        }
         return out
       } catch {
         // A refused draw leaves zeros, never bytes of an old generation.
