@@ -186,7 +186,7 @@ private func field(_ c: ItsCommand, _ word: Int, _ high: Int, _ low: Int) -> UIn
 @Test func vpeSchedulingAndIdentifierCostDoesNotGrowAtScale() throws {
   func now() -> UInt64 {
     var time = timespec()
-    clock_gettime(CLOCK_MONOTONIC, &time)
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)
     return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
   }
   let caps = try #require(

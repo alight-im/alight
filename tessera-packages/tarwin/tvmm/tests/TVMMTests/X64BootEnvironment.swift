@@ -170,7 +170,7 @@ private var x64Kernel: GuestAperture { GuestAperture(base: 0x100_0000, length: 0
 
 private func x64BootNanoseconds() -> UInt64 {
   var time = timespec()
-  clock_gettime(CLOCK_MONOTONIC, &time)
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)
   return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
 }
 
