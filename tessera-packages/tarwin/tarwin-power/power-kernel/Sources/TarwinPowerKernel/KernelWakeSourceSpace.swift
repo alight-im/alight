@@ -3,6 +3,9 @@ import TarwinSync
 
 /// The wake-source registry in storage the composition pins for the
 /// kernel's life. Reached only through the space, under its lock.
+// Invariant: the caller's pinning promise above, taken once; the scratch
+// buffer is read and written only under the space's lock.
+@safe
 public struct KernelWakeSourceState: ~Copyable {
   var registry: WakeSourceRegistry
   /// Pinned rollback storage for `armForSleep`. It is kernel scratch, not a
