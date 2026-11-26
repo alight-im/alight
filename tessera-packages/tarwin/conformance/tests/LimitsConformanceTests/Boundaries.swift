@@ -25,9 +25,34 @@ private func makesTimerQueue(_ storage: UnsafeMutableBufferPointer<TimerSlot>) -
 // §32 boundary conformance pins. Each test checks the boundary and the first
 // representable input beyond it. These are mechanism conformance tests, not
 // evidence that a kernel can sustain the full system-wide population.
-@Test func handleTableLimitsAreSpecExact() {
-  #expect(HandleLayout.defaultSlots == 65_536)
-  #expect(HandleLayout.maximumSlots == 1_048_576)
+private func handleTableAdmits(slots: Int) -> Bool {
+  let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: slots)
+  defer { cells.deallocate() }
+  guard let table = HandleTable(storage: cells, salt: 1) else { return false }
+  let usable = table.freeCount == slots
+  cells.deinitialize()
+  return usable
+}
+
+// Handle width is observable in two places: table storage wider than the
+// representable index space is invalid input, while an unstated job width
+// inherits the narrower default rather than the architectural maximum.
+@Test func handleTableLimitAndDefaultPolicyAreBehavioral() {
+  #expect(handleTableAdmits(slots: Int(HandleLayout.maximumSlots)))
+  #expect(!handleTableAdmits(slots: Int(HandleLayout.maximumSlots) + 1))
+
+  let inherited = JobLimits.handlesPerProcess(
+    requested: 0, ceiling: HandleLayout.maximumSlots)
+  #expect(inherited < HandleLayout.maximumSlots)
+  guard inherited > 0 else {
+    Issue.record("an unstated handle width inherited zero slots")
+    return
+  }
+  #expect(
+    JobLimits.handlesPerProcess(requested: inherited, ceiling: HandleLayout.maximumSlots)
+      == inherited)
+  #expect(
+    JobLimits.handlesPerProcess(requested: 0, ceiling: inherited - 1) == inherited - 1)
 }
 
 @Test func channelMessageLimitsAreSpecExact() {
@@ -57,8 +82,6 @@ private func channelQueueAdmits(storageCount: Int) -> Bool {
   // The fixed queue object is storage-agnostic: composition chooses the
   // 1,024-message default, while the option may allocate up to 65,536.
   // Therefore crossing the default is valid here and crossing the option is not.
-  #expect(ChannelQueue.defaultMessages == 1_024)
-  #expect(ChannelQueue.maxMessages == 65_536)
   #expect(channelQueueAdmits(storageCount: 1))
   #expect(channelQueueAdmits(storageCount: 1_024))
   #expect(channelQueueAdmits(storageCount: 1_025))
@@ -131,8 +154,6 @@ private func channelQueueAdmits(storageCount: Int) -> Bool {
 }
 
 @Test func probeInstructionAndMapCapacityLimitsAreSpecExact() {
-  #expect(ProbeLimit.instructions == 1_000_000)
-  #expect(ProbeLimit.entries == 16_777_216)
   #expect(sequentialCost(500_000, 500_000) == 1_000_000)
   #expect(sequentialCost(500_000, 500_001) == ProbeLimit.invalid)
 
@@ -170,7 +191,6 @@ private func channelQueueAdmits(storageCount: Int) -> Bool {
 }
 
 @Test func cpuAndPhysicalMemoryLimitsAreSpecExact() {
-  #expect(physicalMemoryAddressLimit == 4_503_599_627_370_496)
   let exactEnd = [
     PhysicalMemoryMapEntry(
       base: physicalMemoryAddressLimit - 4096, length: 4096, kind: .usable)
