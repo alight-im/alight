@@ -260,15 +260,55 @@ final class DirectSwitchBenchmarkTests: XCTestCase {
       "\(label) costs \(perTrip) ns, beyond the constant-time bound for the state machine")
   }
 
+  /// Complete round trips through the production scheduler boundary, with
+  /// enough caller-pinned scheduler storage for the unrelated receivers.
+  private func bootstrapRoundTrips(
+    unrelatedCount: Int, iterations: Int
+  ) -> (batches: [UInt64], failures: Int) {
+    // BootstrapCPU's inline tier is 64 threads. The measured service has two;
+    // one extension element keeps even the small case on the same initializer.
+    let extensionCount = max(1, unrelatedCount + 2 - 64)
+    let queueStorage = UnsafeMutableBufferPointer<SchedulerQueueSlot>.allocate(
+      capacity: extensionCount)
+    // The queue owns this storage for its whole lifetime. Keep the queue in
+    // an inner scope so that lifetime is over before the storage is released.
+    let measured = { () -> (batches: [UInt64], failures: Int) in
+      var cpu = BootstrapCPU(now: 0, identity: 1, extending: queueStorage)
+      XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.interactive))
+      XCTAssertTrue(cpu.create(id: 2, qos: SchedClass.background))
+      for index in 0..<unrelatedCount {
+        XCTAssertTrue(cpu.create(id: UInt64(100 + index), qos: SchedClass.utility))
+      }
+      return roundTrips(on: &cpu, unrelatedCount: unrelatedCount, iterations: iterations)
+    }()
+    queueStorage.deinitialize()
+    queueStorage.deallocate()
+    return measured
+  }
+
   /// The complete round trip through the production scheduler boundary.
   func testRoundTripCostDoesNotGrowAtScale() {
-    var cpu = BootstrapCPU(now: 0, identity: 1)
-    XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.interactive))
-    XCTAssertTrue(cpu.create(id: 2, qos: SchedClass.background))
-    for index in 0..<Self.unrelatedCount {
-      XCTAssertTrue(cpu.create(id: UInt64(100 + index), qos: SchedClass.utility))
-    }
-    check(roundTrips(on: &cpu), "direct-switch round trip")
+    check(
+      bootstrapRoundTrips(
+        unrelatedCount: Self.unrelatedCount, iterations: Self.iterations),
+      "direct-switch round trip")
+  }
+
+  /// The production scheduler boundary must not turn direct donation into a
+  /// scan over sleeping receivers either. The measured threads are the only
+  /// runnable ones; the unrelated receivers stay parked in Service.receive.
+  func testRoundTripCostDoesNotGrowWithParkedServiceLoad() {
+    let iterations = 2000
+    let small = bootstrapRoundTrips(unrelatedCount: 16, iterations: iterations)
+    let large = bootstrapRoundTrips(unrelatedCount: 4096, iterations: iterations)
+    check(small, "direct-switch round trip, 16 unrelated receivers", iterations: iterations)
+    check(large, "direct-switch round trip, 4096 unrelated receivers", iterations: iterations)
+    guard let smallBest = small.batches.min(), let largeBest = large.batches.min() else { return }
+    print(
+      "production parked-service scale: small \(smallBest) ns, large \(largeBest) ns per \(Self.batch) round trips")
+    XCTAssertLessThanOrEqual(
+      largeBest, smallBest * 3,
+      "production direct switching cost \(largeBest) ns with 4,096 unrelated receivers against \(smallBest) ns with 16")
   }
 
   /// The IPC state machine's own share of the round trip: the same calls on
