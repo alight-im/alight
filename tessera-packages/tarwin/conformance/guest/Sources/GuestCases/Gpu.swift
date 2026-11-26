@@ -1994,7 +1994,9 @@ private func kmetalOnParavirtualGpu(_ context: inout CaseContext) {
       var queue = KMetalPresentationQueue(context: kmetal, backend: backend),
       var textures = KMetalTextureTable(slots: textureSlots),
       let texture = textures.create(
-        context: kmetal, binding: binding, width: width, height: height,
+        context: kmetal, binding: binding, width: width, height: height, depth: 1, layers: 1,
+        mipLevels: 1, sampleCount: 1, format: KMetalTvGpuTextureProfile.bgra8Unorm,
+        layout: KMetalTvGpuTextureProfile.linear, compression: 0,
         usage: KMetalTextureUsage.presentSource)
     else { return context.fail("the paravirtual GPU could not be set up") }
 
