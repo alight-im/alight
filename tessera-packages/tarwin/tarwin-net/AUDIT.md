@@ -454,7 +454,9 @@ NET-081) and `EndpointGrant` (the object-and-port-credit pair every
 asynchronous endpoint operation holds, generic over its payload with
 the hosted conformances beside their classes, NET-082) and `Pacing`
 (`FlowPacerTable`: rate and next-departure words for the flows the pump
-paces, keyed in owner-supplied storage, NET-084).
+paces, keyed in owner-supplied storage, NET-084) and `TcpStates`
+(`TcpStateTable`: the pump's last rendered state of each live connection,
+keyed in owner-supplied storage, NET-085).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
