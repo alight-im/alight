@@ -23,6 +23,26 @@ enum Published {
   static let generationHeader: UInt64 = 0x314e_4547_0000_0000
   static let generationLow: UInt64 = 0x9e37_79b9_7f4a_7c15
   static let generationHigh: UInt64 = 0xd1b5_4a32_d192_ed03
+  /// The system-information page follows the generation page, as Appendix
+  /// A.2 places it in the shared region.
+  static let systemInfoPageOffset: UInt64 = 0x10_2000
+  static let systemInfoPageBytes = 4096
+  /// The one-CPU probe machine the kernel half describes. `arch` is the
+  /// wire value of the instruction set this half is compiled for.
+  static var machineArch: UInt32 {
+    #if arch(arm64)
+      return 0
+    #elseif arch(x86_64)
+      return 1
+    #else
+      return 2
+    #endif
+  }
+  static let machineMemoryTotal: UInt64 = 128 << 20
+  static let machineCacheLineSize: UInt32 = 64
+  static let kernelVersionMajor: UInt32 = 0
+  static let kernelVersionMinor: UInt32 = 1
+  static let kernelVersionPatch: UInt32 = 0
 }
 
 enum Script {

@@ -472,7 +472,7 @@ func now() -> SystemTime {
 /// process looks for it. The page is written in kernel memory and reaches
 /// the process through the unprivileged accessors, whole, before the
 /// process runs.
-func startClocks() -> SystemClocks {
+func startClocks(process: UnsafeMutablePointer<ProcessCallState>) -> SystemClocks {
   grantCounter()
   let page = UnsafeMutableRawBufferPointer(start: clockPage(), count: Published.timePageBytes)
   guard let clocks = SystemClocks(frequency: counterFrequency(), counter: counter()),
@@ -502,6 +502,52 @@ func startClocks() -> SystemClocks {
     to: imageBase() + Published.generationPageOffset, from: UnsafeRawBufferPointer(generation),
     range: rangeBegin()..<rangeEnd(), primitive: unprivileged())
   else { fail("LIBTESSERA-PROBE-FAILED generation page\n") }
+
+  // The system-information page follows it. The kernel's own publication
+  // type writes the machine-wide topics in the wire layout; this process's
+  // Session, which only its own page carries, continues behind them with
+  // the identity and object identifiers of the process the task space made.
+  let informationStart = generationStart.advanced(by: Published.generationPageBytes)
+  let information = UnsafeMutableRawBufferPointer(
+    start: informationStart, count: Published.systemInfoPageBytes)
+  information.initializeMemory(as: UInt8.self, repeating: 0)
+  let versionFacts = SystemVersionFacts(
+    osCalVer: Published.osCalVer, libTesseraAbi: Published.libTesseraAbi,
+    buildId: Published.buildId, debugImage: true, certified: false)
+  let machineFacts = SystemMachineFacts(
+    arch: Published.machineArch, pageSize: 4096, cpuCount: 1, performanceCpuCount: 1,
+    memoryTotal: Published.machineMemoryTotal, cacheLineSize: Published.machineCacheLineSize,
+    features: 0, model: 0)
+  let deviceFacts = SystemDeviceFacts(
+    deviceClass: 0, dynamicPlatform: 0, formFactor: 0, certified: false, attested: false)
+  let limitFacts = SystemLimitFacts(
+    maxHandles: 65_536, maxChannelMessageBytes: 65_536, maxChannelHandles: 64,
+    maxChannelQueueMessages: 1_024, maxChannelQueueBytes: 4 << 20, maxPortUserPackets: 65_536,
+    defaultStackSize: 1 << 20, maxPathBytes: 4_096, maxNameBytes: 255,
+    maxFileSize: 1 << 46, maxMappingBytes: 1 << 46, maxThreads: 8_192,
+    maxProcessesInJob: 1_024, maxStreamBuffers: 1_024, maxLogMessageBytes: 4_096)
+  guard PublishedSystemInfo(
+    page: information, version: versionFacts, machine: machineFacts,
+    kernelVersion: (
+      major: Published.kernelVersionMajor, minor: Published.kernelVersionMinor,
+      patch: Published.kernelVersionPatch),
+    device: deviceFacts, limits: limitFacts) != nil,
+    PublishedSystemInfo.byteCount + 32 <= information.count
+  else { fail("LIBTESSERA-PROBE-FAILED system information page\n") }
+  let session = PublishedSystemInfo.byteCount
+  information.storeBytes(
+    of: process.pointee.identity.appId.littleEndian, toByteOffset: session, as: UInt64.self)
+  information.storeBytes(
+    of: process.pointee.koid.littleEndian, toByteOffset: session + 8, as: UInt64.self)
+  information.storeBytes(
+    of: process.pointee.job.littleEndian, toByteOffset: session + 16, as: UInt64.self)
+  information.storeBytes(
+    of: (process.pointee.identity.isMain ? 1 : 0 as UInt64).littleEndian,
+    toByteOffset: session + 24, as: UInt64.self)
+  guard copyBytesToUser(
+    to: imageBase() + Published.systemInfoPageOffset, from: UnsafeRawBufferPointer(information),
+    range: rangeBegin()..<rangeEnd(), primitive: unprivileged())
+  else { fail("LIBTESSERA-PROBE-FAILED system information page\n") }
   return clocks
 }
 
@@ -817,7 +863,7 @@ public func kernelStart() -> UInt64 {
   object.initializeElement(at: 0, to: header)
   Layout.state.initialize(
     to: KernelState(
-      clocks: startClocks(), object: object.baseAddress!, space: space.baseAddress!, channels: channels.baseAddress!,
+      clocks: startClocks(process: process), object: object.baseAddress!, space: space.baseAddress!, channels: channels.baseAddress!,
       ports: ports.baseAddress!, tasks: tasks.baseAddress!,
       bounceBytes: UnsafeMutableRawBufferPointer(carve(&cursor, UInt8.self, Layout.channelBytes)),
       bounceNames: carve(&cursor, UInt64.self, Layout.messageHandles), process: process,
