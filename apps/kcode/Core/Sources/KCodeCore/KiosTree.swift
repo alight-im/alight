@@ -21,6 +21,20 @@ public struct KiosTree: Sendable {
   /// The framework packages in the tree, sorted by name.
   public var packages: [URL] { Self.packages(in: url) }
 
+  /// The packages whose target interface trees a built module set stages.
+  /// Besides the built frameworks, open-source Foundation's C shims live in
+  /// the vendored `swift-foundation` package even though that package is a
+  /// dependency rather than a `K*` framework folder.
+  func clangModulePackages(built: [String]) -> [URL] {
+    var result = packages.filter { built.contains($0.lastPathComponent) }
+    let swiftFoundation = url.appending(path: "ThirdParty/swift-foundation", directoryHint: .isDirectory)
+    if FileManager.default.fileExists(
+      atPath: swiftFoundation.appending(path: "Package.swift").path) {
+      result.append(swiftFoundation)
+    }
+    return result
+  }
+
   /// The macro module a SwiftPM compiler-tool executable implements, from
   /// its `<module>-tool` file name (`<module>-tool.exe` on Windows); nil
   /// for every other artifact.
@@ -174,11 +188,19 @@ public struct KiosTree: Sendable {
       }
     }
     let built = umbrella.packages
-    let clangPackages = packages.filter { built.contains($0.lastPathComponent) }
+    let clangPackages = clangModulePackages(built: built)
+    let scratch = driver.derivedData(for: request)
     try KiosClangModules.install(packages: clangPackages, into: modules)
     try KiosClangModules.installGenerated(
       packages: clangPackages,
-      scratchDirectory: driver.derivedData(for: request),
+      scratchDirectory: scratch,
+      productsDirectory: bin,
+      buildSystem: buildSystem,
+      configuration: configuration,
+      destination: destination,
+      into: modules)
+    try KiosClangModules.installFoundationICU(
+      scratchDirectory: scratch,
       productsDirectory: bin,
       buildSystem: buildSystem,
       configuration: configuration,

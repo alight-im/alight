@@ -196,6 +196,52 @@ struct KiosClangModulesTests {
     #expect(!stagedMap.contains(fixture.package.path))
   }
 
+  @Test func foundationICUGeneratedUmbrellaIsCopiedIntoTheModuleSet() throws {
+    let fixture = try Fixture()
+    let scratch = fixture.root.appending(path: "scratch", directoryHint: .isDirectory)
+    let umbrella = scratch.appending(
+      path: "checkouts/swift-foundation-icu/icuSources/include", directoryHint: .isDirectory)
+    let unicode = umbrella.appending(path: "unicode", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: unicode, withIntermediateDirectories: true)
+    try Data("#define U_ICU_TEST 1\n".utf8)
+      .write(to: unicode.appending(path: "utypes.h"))
+    let generatedRoot = scratch.appending(
+      path: "out/Intermediates.noindex/GeneratedModuleMaps", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: generatedRoot, withIntermediateDirectories: true)
+    try Data("""
+      module _FoundationICU {
+      umbrella "\(umbrella.path)"
+      export *
+      }
+
+      """.utf8).write(to: generatedRoot.appending(path: "_FoundationICU.modulemap"))
+
+    let modules = fixture.root.appending(path: "sdk/usr/lib/kios", directoryHint: .isDirectory)
+    try KiosClangModules.installFoundationICU(
+      scratchDirectory: scratch,
+      productsDirectory: scratch.appending(path: "out/Products/Debug", directoryHint: .isDirectory),
+      buildSystem: .swiftbuild,
+      configuration: .debug,
+      destination: nil,
+      into: modules)
+
+    let copiedInclude = modules.appending(
+      path: "ClangModules/_FoundationICU/include", directoryHint: .isDirectory)
+    let copiedMap = copiedInclude.appending(path: "module.modulemap")
+    let stagedMap = try String(contentsOf: copiedMap, encoding: .utf8)
+    #expect(stagedMap.contains("umbrella \".\""))
+    #expect(!stagedMap.contains(scratch.path))
+    #expect(
+      try String(contentsOf: copiedInclude.appending(path: "unicode/utypes.h"), encoding: .utf8)
+        == "#define U_ICU_TEST 1\n")
+
+    let command = try SwiftPMDriver(console: .quiet).buildCommand(
+      for: BuildRequest(package: fixture.package),
+      kiosModules: KiosModuleSet(directories: [modules], modules: []))
+    #expect(command.arguments.contains("-fmodule-map-file=\(copiedMap.path)"))
+    #expect(command.arguments.contains("-I\(copiedInclude.path)"))
+  }
+
   @Test func reinstallRemovesClangModulesNoLongerInTheTree() throws {
     let fixture = try Fixture()
     try fixture.addIncludeTree("COld")
