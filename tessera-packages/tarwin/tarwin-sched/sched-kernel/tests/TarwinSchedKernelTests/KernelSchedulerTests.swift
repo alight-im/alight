@@ -216,6 +216,109 @@ final class KernelSchedulerTests: XCTestCase {
     XCTAssertEqual(result.withLock { $0 }, [true, true, true, true, true, true])
   }
 
+  /// Section 12.4: applying an interval that is about to miss raises its
+  /// Background member above the Normal incumbent at once, and completing
+  /// the interval clears that boost instead of leaving the member latched
+  /// at UserInteractive.
+  func testWorkIntervalBoostPreemptsAndCompletionClearsIt() {
+    final class MemberStorage: @unchecked Sendable {
+      let buffer: UnsafeMutableBufferPointer<UInt64>
+      init() {
+        buffer = .allocate(capacity: 1)
+        buffer.initialize(repeating: 0)
+      }
+      deinit { buffer.deallocate() }
+    }
+
+    let world = HostWorld(cpus: 1)
+    let storage = MemberStorage()
+    let events = Mutex<[String]>([])
+    let outcomes = Mutex<(applied: Bool, cleared: Bool)>((false, false))
+    world.boot { world in
+      let scheduler = world.scheduler!
+      world.spawn(2, qos: SchedClass.background) { world in
+        events.withLock { $0.append("background-first") }
+        scheduler.park()
+        events.withLock { $0.append("background-second") }
+        scheduler.park()
+        events.withLock { $0.append("background-third") }
+        _ = scheduler.wake(1)
+      }
+      world.spawn(3, qos: SchedClass.normal) { world in
+        events.withLock { $0.append("normal-first") }
+        guard var interval = WorkInterval(
+          owner: 1, referenceCapacity: 100, members: storage.buffer)
+        else { fatalError("interval storage refused") }
+        precondition(interval.join(2, by: 1))
+        let base = scheduler.monotonic()
+        guard let first = interval.begin(by: 1, start: base, deadline: base + 100) else {
+          fatalError("first interval refused")
+        }
+        precondition(interval.charge(2, epoch: first, from: base, to: base + 40, capacity: 100))
+        precondition(interval.complete(by: 1, epoch: first, now: base + 40))
+        guard let epoch = interval.begin(by: 1, start: base + 100, deadline: base + 200) else {
+          fatalError("second interval refused")
+        }
+        while scheduler.monotonic() < base + 200 { world.poll() }
+        precondition(world.spin(until: {
+          events.withLock { $0.contains("background-first") }
+        }))
+        // The member is runnable but still Background, so waking it does not
+        // preempt this Normal thread. Applying the interval's boost does:
+        // the operation settles before returning, and the member runs first.
+        precondition(scheduler.wake(2))
+        events.withLock { $0.append("woke-before-boost") }
+        let boostNow = scheduler.monotonic()
+        precondition(interval.boostNeeded(2, now: boostNow))
+        let applied = scheduler.applyWorkIntervalBoosts(interval, now: boostNow)
+        events.withLock { $0.append("normal-after-boost") }
+
+        let completedAt = scheduler.monotonic()
+        precondition(interval.complete(by: 1, epoch: epoch, now: completedAt))
+        precondition(!interval.boostNeeded(2, now: completedAt))
+        let cleared = scheduler.applyWorkIntervalBoosts(interval, now: completedAt)
+        outcomes.withLock { $0 = (applied, cleared) }
+
+        // With the boost cleared, waking the Background member does not
+        // preempt this Normal thread. If it were still boosted, `wake` would
+        // switch to it before returning here.
+        let woke = scheduler.wake(2)
+        events.withLock { $0.append("wake-\(woke)") }
+        events.withLock { $0.append("normal-after-wake") }
+        scheduler.park()
+        events.withLock { $0.append("normal-end") }
+        world.done.signal()
+      }
+      scheduler.park()
+      _ = scheduler.wake(3)
+    }
+    XCTAssertTrue(world.finish())
+    XCTAssertEqual(outcomes.withLock { $0.applied }, true)
+    XCTAssertEqual(outcomes.withLock { $0.cleared }, true)
+    XCTAssertEqual(
+      events.withLock { $0 },
+      [
+        "normal-first", "background-first", "woke-before-boost", "background-second",
+        "normal-after-boost", "wake-true", "normal-after-wake", "background-third", "normal-end",
+      ])
+  }
+
+  /// Removal reports a thread exit to the WorkInterval object owner under
+  /// the scheduler lock, so no interval keeps a member the scheduler can no
+  /// longer boost.
+  func testRemovingAThreadReportsItsWorkIntervalExit() {
+    let world = HostWorld(cpus: 1)
+    world.boot { world in
+      let scheduler = world.scheduler!
+      precondition(scheduler.create(thread: 2, qos: SchedClass.normal))
+      if case .removed = scheduler.remove(2) {} else { fatalError("removal refused") }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    XCTAssertEqual(world.workIntervalExits.first, 2)
+    XCTAssertTrue(world.workIntervalExits.contains(2))
+  }
+
   /// Section 12.9: a window in which a processor could not be preempted for
   /// longer than the bound is counted on that processor and handed to the
   /// platform with the time it took; both reports name the same windows.

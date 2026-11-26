@@ -75,6 +75,18 @@ final class HostWorld: @unchecked Sendable {
   private var plans: [(cpu: Int, plan: IdleGovernorPlan)] = []
   private var requests: [(cluster: UInt32, hz: UInt64)] = []
   private var ceiling = UInt64.max
+  private var intervalExits: [UInt64] = []
+
+  var workIntervalExits: [UInt64] {
+    power.lock()
+    defer { power.unlock() }
+    return intervalExits
+  }
+  func noteWorkIntervalExit(_ thread: UInt64) {
+    power.lock()
+    intervalExits.append(thread)
+    power.unlock()
+  }
 
   var idlePlans: [(cpu: Int, plan: IdleGovernorPlan)] {
     power.lock()
@@ -424,6 +436,10 @@ enum HostPlatform: KernelSchedulerPlatform {
     SchedulerThreadPlacement(
       job: 1, requiredFeatures: 0, demand: 0, jobUsedPpb: 0,
       jobLimitPpb: UInt64(HostContext.current.world.cpus) * 1_000_000_000, entitled: true)
+  }
+
+  static func workIntervalThreadExited(_ thread: UInt64) {
+    HostContext.current.world.noteWorkIntervalExit(thread)
   }
 
   static func preemptionWindowClosed(_ window: PreemptionWindow, on cpu: Int) {

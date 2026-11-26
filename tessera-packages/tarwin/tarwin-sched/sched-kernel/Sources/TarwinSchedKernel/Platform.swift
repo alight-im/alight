@@ -154,6 +154,13 @@ public protocol KernelSchedulerPlatform {
   @_semantics("tarwin.context.any")
   static func placement(of thread: UInt64) -> SchedulerThreadPlacement
 
+  /// The scheduler has taken `thread` out of its run queues for good. A
+  /// composition with WorkInterval objects forwards this to their space's
+  /// `threadExited`, so the thread leaves the interval it was in before any
+  /// later boost application can fail on it. Called under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  static func workIntervalThreadExited(_ thread: UInt64)
+
   /// A window in which the processor could not be preempted has ended
   /// (section 12.9). The trace records it.
   @_semantics("tarwin.context.any")
@@ -195,6 +202,9 @@ public protocol KernelSchedulerPlatform {
 }
 
 extension KernelSchedulerPlatform {
+  @_semantics("tarwin.context.any")
+  public static func workIntervalThreadExited(_ thread: UInt64) {}
+
   @_semantics("tarwin.context.any")
   public static func preemptionWindowClosed(_ window: PreemptionWindow, on cpu: Int) {}
 
