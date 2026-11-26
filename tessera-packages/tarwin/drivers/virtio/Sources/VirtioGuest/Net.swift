@@ -59,33 +59,88 @@ public struct NetPacket: Equatable {
   }
 }
 
-/// Locate the transport checksum in a simple Ethernet/IPv4/IPv6 frame. The
-/// current Tarwin egress composition emits no VLAN tags or IPv6 extension
-/// headers; those shapes return nil rather than guessing a virtio csum_start.
-public func netTransportChecksumOffsets(_ frame: [UInt8]) -> (start: UInt16, offset: UInt16)? {
-  guard frame.count >= 14 else { return nil }
-  let type = UInt16(frame[12]) << 8 | UInt16(frame[13])
+/// Locate the transport checksum in an Ethernet/IPv4/IPv6 frame, including
+/// 802.1Q provider tags and the length-determined IPv6 extension-header
+/// chain. Fragmented, encrypted or otherwise indeterminate shapes return nil
+/// rather than guessing a virtio csum_start. `byteAt` is the frame's logical
+/// byte stream, so a caller with scatter/gather storage does not first copy
+/// the packet into one contiguous array.
+public func netTransportChecksumOffsets(
+  byteCount: Int, byteAt: (Int) -> UInt8?
+) -> (start: UInt16, offset: UInt16)? {
+  func byte(_ at: Int) -> UInt8? {
+    guard at >= 0, at < byteCount else { return nil }
+    return byteAt(at)
+  }
+  func word(_ at: Int) -> UInt16? {
+    guard let high = byte(at), let low = byte(at + 1) else { return nil }
+    return UInt16(high) << 8 | UInt16(low)
+  }
+
+  guard byteCount >= 14, let initialType = word(12) else { return nil }
+
+  // Ethernet II. One or more VLAN/provider tags move the network header by
+  // four bytes each; the encapsulated EtherType is inside the final tag.
+  var type = initialType
+  var network = 14
+  while type == 0x8100 || type == 0x88a8 || type == 0x9100 {
+    guard let encapsulated = word(network + 2) else { return nil }
+    type = encapsulated
+    network += 4
+  }
+
   let start: Int
   let proto: UInt8
   if type == 0x0800 {
-    guard frame.count >= 34, frame[14] >> 4 == 4 else { return nil }
-    let ihl = Int(frame[14] & 15) * 4
-    guard ihl >= 20, 14 + ihl <= frame.count else { return nil }
-    let fragment = UInt16(frame[20]) << 8 | UInt16(frame[21])
-    guard fragment & 0x3fff == 0 else { return nil }
-    start = 14 + ihl
-    proto = frame[23]
+    guard network + 20 <= byteCount, let first = byte(network), first >> 4 == 4,
+      let fragment = word(network + 6), let ipv4Proto = byte(network + 9)
+    else { return nil }
+    let ihl = Int(first & 15) * 4
+    guard ihl >= 20, network + ihl <= byteCount, fragment & 0x3fff == 0 else { return nil }
+    start = network + ihl
+    proto = ipv4Proto
   } else if type == 0x86dd {
-    guard frame.count >= 54, frame[14] >> 4 == 6 else { return nil }
-    start = 54
-    proto = frame[20]
+    guard network + 40 <= byteCount, let first = byte(network), first >> 4 == 6,
+      let firstNext = byte(network + 6)
+    else { return nil }
+    var next = firstNext
+    var cursor = network + 40
+
+    // Hop-by-hop, routing, destination options, mobility, HIP and Shim6 all
+    // carry their length in 8-byte units after the first 8 bytes. AH uses
+    // 32-bit words minus two instead. Fragmentation means there is no one
+    // datagram transport checksum placement the device may complete, while
+    // ESP and unknown headers hide what follows; refuse rather than infer.
+    while next == 0 || next == 43 || next == 44 || next == 51 || next == 60
+      || next == 135 || next == 139 || next == 140
+    {
+      if next == 44 { return nil }
+      guard let following = byte(cursor), let encodedLength = byte(cursor + 1) else { return nil }
+      let length: Int
+      if next == 51 {
+        length = (Int(encodedLength) + 2) * 4
+      } else {
+        length = (Int(encodedLength) + 1) * 8
+      }
+      guard length >= 8, cursor + length <= byteCount else { return nil }
+      next = following
+      cursor += length
+    }
+    start = cursor
+    proto = next
   } else {
     return nil
   }
+
   let offset: Int
   if proto == 6 { offset = 16 } else if proto == 17 { offset = 6 } else { return nil }
-  guard start + offset + 1 < frame.count, start <= 65535, offset <= 65535 else { return nil }
+  guard start + offset + 1 < byteCount, start <= 65535, offset <= 65535 else { return nil }
   return (UInt16(start), UInt16(offset))
+}
+
+/// The contiguous-array form of `netTransportChecksumOffsets(byteCount:byteAt:)`.
+public func netTransportChecksumOffsets(_ frame: [UInt8]) -> (start: UInt16, offset: UInt16)? {
+  netTransportChecksumOffsets(byteCount: frame.count) { frame[$0] }
 }
 
 public func submitFrame(

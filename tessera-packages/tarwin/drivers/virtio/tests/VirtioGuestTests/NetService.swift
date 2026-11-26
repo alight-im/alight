@@ -212,6 +212,85 @@ final class NetServiceTests: XCTestCase {
     XCTAssertNil(prepare(record(), vectors: wrapped))
   }
 
+  private func longExtensionUdpFrame() -> [UInt8] {
+    var frame = [UInt8](repeating: 0, count: 202)
+    frame[12] = 0x86
+    frame[13] = 0xdd
+    frame[14] = 0x60
+    frame[20] = 0  // hop-by-hop options
+    frame[54] = 60  // destination options after hop-by-hop
+    frame[55] = 0  // hop-by-hop: eight bytes
+    frame[62] = 17  // UDP after destination options
+    frame[63] = 14  // destination options: 120 bytes
+    return frame
+  }
+
+  func testTransmitChecksumWalksLongIpv6ExtensionsWithoutAWholeFrameCopy() {
+    let frame = longExtensionUdpFrame()
+    let record = NetFrame(
+      direction: .transmit, queue: 1, id: 11, epoch: 2, iova: 0x2000,
+      bytes: UInt32(frame.count), offloads: 1)!.record()
+    var reads: [(address: UInt64, bytes: UInt32)] = []
+    let pending = prepareNetFrame(
+      record, epoch: 2, queue: 1, direction: .transmit, maximum: 9_000, header: 0x1000,
+      transmitChecksum: true,
+      read: { address, count in
+        reads.append((address, count))
+        guard address >= 0x2000 else { return nil }
+        let offset = Int(address - 0x2000)
+        guard offset <= frame.count, Int(count) <= frame.count - offset else { return nil }
+        return Array(frame[offset..<(offset + Int(count))])
+      },
+      grant: { $0 == 0x2000 && $1 == UInt32(frame.count) && !$2 })!
+
+    XCTAssertEqual(pending.packet.checksumStart, 182)
+    XCTAssertEqual(pending.packet.checksumOffset, 6)
+    // The parse is streamed in header chunks. It must never begin by asking
+    // for the complete frame as one contiguous copy.
+    XCTAssertFalse(reads.isEmpty)
+    XCTAssertTrue(reads.allSatisfy { $0.bytes <= 64 })
+    XCTAssertLessThan(reads.reduce(0) { $0 + Int($1.bytes) }, frame.count)
+  }
+
+  func testScatterTransmitChecksumWalksExtensionsAcrossVectorBoundaries() {
+    let frame = longExtensionUdpFrame()
+    let lengths = [31, 47, 23, 101]
+    var spans: [(base: UInt64, bytes: [UInt8])] = []
+    var vectors: [UInt64: NetDmaVector] = [:]
+    var position = 0
+    for (index, length) in lengths.enumerated() {
+      let base = UInt64(0x3000 + index * 0x1000)
+      spans.append((base, Array(frame[position..<(position + length)])))
+      vectors[UInt64(0x6000 + index * 16)] = NetDmaVector(
+        address: base, bytes: UInt32(length))
+      position += length
+    }
+    let record = NetFrame(
+      direction: .transmit, queue: 1, id: 12, epoch: 2, iova: 0,
+      bytes: UInt32(frame.count), offloads: 1, scatterList: 0x6000,
+      scatterVectors: UInt32(lengths.count))!.record()
+    let pending = prepareNetFrame(
+      record, epoch: 2, queue: 1, direction: .transmit, maximum: 9_000, header: 0x1000,
+      transmitChecksum: true,
+      read: { address, count in
+        for span in spans {
+          guard address >= span.base else { continue }
+          let offset = address - span.base
+          guard offset <= UInt64(span.bytes.count),
+            UInt64(count) <= UInt64(span.bytes.count) - offset
+          else { continue }
+          return Array(span.bytes[Int(offset)..<(Int(offset) + Int(count))])
+        }
+        return nil
+      },
+      readVector: { vectors[$0] },
+      grant: { _, _, deviceWrites in !deviceWrites })!
+
+    XCTAssertEqual(pending.packet.checksumStart, 182)
+    XCTAssertEqual(pending.packet.checksumOffset, 6)
+    XCTAssertEqual(pending.packet.payloadSegments?.count, lengths.count)
+  }
+
   func testScatterChecksumRequiresReadableBytesAcrossEveryCoveredFragment() {
     var frame = [UInt8](repeating: 0, count: 54)
     frame[12] = 8
@@ -239,6 +318,46 @@ final class NetServiceTests: XCTestCase {
         guard address == 0x3000, count <= 20 else { return nil }
         return Array(frame[0..<Int(count)])
       }))
+  }
+
+  /// Checksum-header parsing is a fixed small number of chunk reads for an
+  /// ordinary maximum-size frame: payload length does not make the driver
+  /// copy or scan the packet merely to fill the virtio header.
+  func testChecksumStreamingBenchmarkAtMaximumFrameScale() {
+    let byteCount = 65_553
+    var frame = [UInt8](repeating: 0, count: byteCount)
+    frame[12] = 0x86
+    frame[13] = 0xdd
+    frame[14] = 0x60
+    frame[20] = 6
+    let record = NetFrame(
+      direction: .transmit, queue: 1, id: 13, epoch: 2, iova: 0x2000,
+      bytes: UInt32(byteCount), offloads: 1)!.record()
+    let iterations = 512
+    var observed = 0
+    let start = Self.nanoseconds()
+    for _ in 0..<iterations {
+      guard let pending = prepareNetFrame(
+        record, epoch: 2, queue: 1, direction: .transmit, maximum: UInt32(byteCount),
+        header: 0x1000, transmitChecksum: true,
+        read: { address, count in
+          guard address >= 0x2000 else { return nil }
+          let offset = Int(address - 0x2000)
+          guard offset <= frame.count, Int(count) <= frame.count - offset else { return nil }
+          return Array(frame[offset..<(offset + Int(count))])
+        },
+        grant: { $0 == 0x2000 && $1 == UInt32(byteCount) && !$2 })
+      else {
+        XCTFail("valid maximum-frame checksum request rejected")
+        return
+      }
+      observed += Int(pending.packet.checksumStart ?? 0)
+    }
+    let elapsed = Self.nanoseconds() - start
+    print(
+      "virtio-net checksum streaming benchmark: \(elapsed) ns for \(iterations) maximum-frame parses")
+    XCTAssertEqual(observed, 54 * iterations)
+    XCTAssertLessThan(elapsed, 1_000_000_000)
   }
 
   /// Request-cost regression shape: validating a maximum-size scatter frame

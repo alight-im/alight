@@ -31,13 +31,18 @@ changing generation is not used. Receive NEEDS_CSUM/DATA_VALID reports are
 translated into Tarwin ring checksum-validation metadata; unsupported virtio
 flags are ignored as the specification requires, while any segmentation report
 remains invalid because no receive-segmentation feature is negotiated. A
-transmit checksum request is accepted only for a simple unfragmented IPv4 or
-extension-free IPv6 TCP/UDP frame whose transport checksum placement can be
-derived exactly; the virtio header carries NEEDS_CSUM, csum_start and
-csum_offset. Unsupported transmit offload bits are rejected rather than
-silently dropped. This is the single-pair path: no RSS, segmentation offload,
-VLAN or IPv6-extension checksum offload, guest boot or hardware throughput
-claim.
+transmit checksum request is accepted only for an unfragmented IPv4 or
+IPv6 TCP/UDP frame whose transport checksum placement can be derived exactly;
+802.1Q/provider tags move that placement by their exact bytes, and IPv6
+hop-by-hop, routing, destination-options, mobility, HIP, Shim6 and AH headers
+are walked by their own length rules. Fragmented, encrypted, unknown or
+truncated chains refuse the offload rather than guessing. The virtio header
+carries NEEDS_CSUM, csum_start and csum_offset. Header bytes are read through
+the frame's logical contiguous or scatter/gather layout in bounded chunks, so
+deriving placement never starts by copying the whole packet. Unsupported
+transmit offload bits are rejected rather than silently dropped. This is the
+single-pair path: no RSS, segmentation offload, VLAN insertion or removal,
+guest boot or hardware throughput claim.
 
 Tarwin network-ring scatter/gather transmit records are now translated without
 copies (DV-072). The vector list is authoritative: a scatter record has no
