@@ -1,7 +1,7 @@
 // Modern single-buffer virtio-net. Receive checksum validation and TCP
-// receive segmentation, transmit checksum completion and host TCP segmentation
-// are negotiated; merge, UDP segmentation and HASH_REPORT remain absent. The
-// virtio 1.x base header is twelve bytes.
+// receive segmentation, transmit checksum completion and host TCP/UDP
+// segmentation are negotiated; merge, UDP receive segmentation and HASH_REPORT
+// remain absent. The virtio 1.x base header is twelve bytes.
 public let virtioNetChecksumFeature: UInt64 = 1
 public let virtioNetGuestChecksumFeature: UInt64 = 1 << 1
 public let virtioNetGuestTso4Feature: UInt64 = 1 << 7
@@ -10,24 +10,26 @@ public let virtioNetGuestEcnFeature: UInt64 = 1 << 9
 public let virtioNetHostTso4Feature: UInt64 = 1 << 11
 public let virtioNetHostTso6Feature: UInt64 = 1 << 12
 public let virtioNetHostEcnFeature: UInt64 = 1 << 13
+public let virtioNetHostUsoFeature: UInt64 = 1 << 56
 public let virtioNetGuestHdrLenFeature: UInt64 = 1 << 59
 
 public struct NetConfiguration: Equatable {
-  public static let deviceBits: UInt64 = virtioNetGuestHdrLenFeature | virtioNetHostEcnFeature
-    | virtioNetHostTso6Feature | virtioNetHostTso4Feature | virtioNetGuestEcnFeature
+  public static let deviceBits: UInt64 = virtioNetGuestHdrLenFeature | virtioNetHostUsoFeature
+    | virtioNetHostEcnFeature | virtioNetHostTso6Feature | virtioNetHostTso4Feature | virtioNetGuestEcnFeature
     | virtioNetGuestTso6Feature | virtioNetGuestTso4Feature | (1 << 16) | (1 << 5) | (1 << 3)
     | virtioNetGuestChecksumFeature | virtioNetChecksumFeature
-  // STATUS, MAC, MTU, checksums, TCP segmentation in both directions, exact header lengths
+  // STATUS, MAC, MTU, checksums, TCP segmentation in both directions, UDP transmit segmentation, exact header lengths
   public let mac: [UInt8], linkUp: Bool?, mtu: UInt16?
 
   /// The net feature mask against one concrete offer. Virtio forbids taking
-  /// host TCP segmentation without CSUM, ECN segmentation without a matching
-  /// TSO feature, or guest TCP segmentation without GUEST_CSUM, even when a
-  /// malformed device offers the dependent bit alone.
+  /// host TCP/UDP segmentation without CSUM, ECN segmentation without a
+  /// matching TSO feature, or guest TCP segmentation without GUEST_CSUM, even
+  /// when a malformed device offers the dependent bit alone.
   public static func deviceBits(offered: UInt64) -> UInt64 {
     var bits = deviceBits
     if offered & virtioNetChecksumFeature == 0 {
-      bits &= ~(virtioNetHostTso4Feature | virtioNetHostTso6Feature | virtioNetHostEcnFeature)
+      bits &= ~(virtioNetHostTso4Feature | virtioNetHostTso6Feature | virtioNetHostEcnFeature
+        | virtioNetHostUsoFeature)
     }
     if offered & (virtioNetHostTso4Feature | virtioNetHostTso6Feature) == 0 {
       bits &= ~virtioNetHostEcnFeature
@@ -63,18 +65,21 @@ public struct NetConfiguration: Equatable {
   }
 }
 
-/// TCP segmentation features this driver can use on transmit. They are a
-/// subset of the negotiated virtio feature word; ECN is usable only when the
-/// corresponding host TSO feature and HOST_ECN were negotiated.
+/// Segmentation features this driver can use on transmit. They are a subset
+/// of the negotiated virtio feature word; ECN is usable only when the
+/// corresponding host TSO feature and HOST_ECN were negotiated. Virtio has
+/// one HOST_USO feature for UDP segmentation in both IP families.
 public struct NetSegmentationCapabilities: Equatable, Sendable {
   public let tcp4: Bool
   public let tcp6: Bool
   public let ecn: Bool
+  public let udp: Bool
 
-  public init(tcp4: Bool = false, tcp6: Bool = false, ecn: Bool = false) {
+  public init(tcp4: Bool = false, tcp6: Bool = false, ecn: Bool = false, udp: Bool = false) {
     self.tcp4 = tcp4
     self.tcp6 = tcp6
     self.ecn = ecn
+    self.udp = udp
   }
 
   public init(features: UInt64) {
@@ -82,12 +87,13 @@ public struct NetSegmentationCapabilities: Equatable, Sendable {
     tcp4 = checksum && features & virtioNetHostTso4Feature != 0
     tcp6 = checksum && features & virtioNetHostTso6Feature != 0
     ecn = (tcp4 || tcp6) && features & virtioNetHostEcnFeature != 0
+    udp = checksum && features & virtioNetHostUsoFeature != 0
   }
 }
 
-/// Exact TCP segmentation metadata for one transmit packet. `gsoType` is the
-/// virtio VIRTIO_NET_HDR_GSO_* byte including its ECN bit when required,
-/// `headerBytes` the exact frame bytes through the TCP header, and
+/// Exact TCP or UDP segmentation metadata for one transmit packet. `gsoType`
+/// is the virtio VIRTIO_NET_HDR_GSO_* byte including its ECN bit when required,
+/// `headerBytes` the exact frame bytes through the transport header, and
 /// `segmentBytes` the requested MSS.
 public struct NetSegmentation: Equatable, Sendable {
   public let gsoType: UInt8
@@ -447,7 +453,7 @@ public func submitFrame(
   if let segmentation = packet.segmentation {
     let base = segmentation.gsoType & 0x7f
     guard !receive, packet.checksumStart != nil, segmentation.segmentBytes != 0,
-      segmentation.headerBytes < packet.bytes, base == 1 || base == 4
+      segmentation.headerBytes < packet.bytes, base == 1 || base == 4 || base == 5
     else { return false }
   }
   var parts = [Segment(iova: packet.header, length: 12, deviceWrites: receive)]

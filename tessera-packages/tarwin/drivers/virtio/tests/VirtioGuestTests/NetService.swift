@@ -241,6 +241,64 @@ final class NetServiceTests: XCTestCase {
       NetSegmentation(gsoType: 4, headerBytes: 74, segmentBytes: 1200))
   }
 
+  func testTransmitUdpSegmentationBecomesVirtioUsoForEitherIpFamily() {
+    var frame = [UInt8](repeating: 0, count: 2_994)
+    frame[12] = 8
+    frame[14] = 0x45
+    frame[23] = 17
+    finishIPv4TransportSeed(&frame)
+
+    func prepare(
+      _ bytes: [UInt8], segmentSize: UInt32 = 1_200, offloads: UInt32 = 1 | 4,
+      capabilities: NetSegmentationCapabilities = NetSegmentationCapabilities(udp: true)
+    ) -> PendingNetFrame? {
+      guard let net = NetFrame(
+        direction: .transmit, queue: 1, id: 13, epoch: 2, iova: 0x2000,
+        bytes: UInt32(bytes.count), offloads: offloads, segmentSize: segmentSize)
+      else { return nil }
+      return prepareNetFrame(
+        net.record(), epoch: 2, queue: 1, direction: .transmit, maximum: 1_514,
+        header: 0x1000, transmitChecksum: true, transmitSegmentation: capabilities,
+        read: { address, count in
+          guard address >= 0x2000 else { return nil }
+          let offset = Int(address - 0x2000)
+          guard offset <= bytes.count, Int(count) <= bytes.count - offset else { return nil }
+          return Array(bytes[offset..<(offset + Int(count))])
+        }, grant: { $0 == 0x2000 && $1 == UInt32(bytes.count) && !$2 })
+    }
+
+    let pending = prepare(frame)!
+    XCTAssertEqual(pending.packet.checksumStart, 34)
+    XCTAssertEqual(pending.packet.checksumOffset, 6)
+    XCTAssertEqual(
+      pending.packet.segmentation,
+      NetSegmentation(gsoType: 5, headerBytes: 42, segmentBytes: 1_200))
+
+    var v6 = [UInt8](repeating: 0, count: 3_014)
+    v6[12] = 0x86
+    v6[13] = 0xdd
+    v6[14] = 0x60
+    v6[20] = 17
+    finishIPv6TransportSeed(&v6, transport: 54, transportProtocol: 17)
+    let v6Pending = prepare(v6)!
+    XCTAssertEqual(
+      v6Pending.packet.segmentation,
+      NetSegmentation(gsoType: 5, headerBytes: 62, segmentBytes: 1_200))
+
+    // HOST_USO, the UDP wire bit and the MSS boundary are exact. A TCP bit on
+    // UDP bytes, a UDP bit on TCP bytes, both segmentation bits at once, and
+    // an MSS that cannot make a smaller datagram all refuse publication.
+    XCTAssertNil(prepare(frame, capabilities: NetSegmentationCapabilities()))
+    XCTAssertNil(prepare(frame, offloads: 1 | 2))
+    XCTAssertNil(prepare(frame, offloads: 1 | 2 | 4))
+    XCTAssertNil(prepare(frame, segmentSize: 2_952))
+    var tcp = frame
+    tcp[23] = 6
+    tcp[46] = 0x50
+    finishIPv4TransportSeed(&tcp)
+    XCTAssertNil(prepare(tcp))
+  }
+
   func testTransmitChecksumOffloadRejectsInvalidSeedsAndIpEvidence() {
     var frame = [UInt8](repeating: 0, count: 54)
     frame[12] = 8
@@ -618,6 +676,48 @@ final class NetServiceTests: XCTestCase {
     print(
       "virtio-net TCP segmentation streaming benchmark: \(elapsed) ns for \(iterations) maximum-frame validations")
     XCTAssertEqual(observed, 74 * iterations)
+    XCTAssertLessThan(elapsed, 1_000_000_000)
+  }
+
+  /// UDP segmentation validation has the same fixed-header cost shape as TCP:
+  /// the driver proves the superframe and fills USO metadata without copying
+  /// or scanning payload.
+  func testUdpSegmentationStreamingBenchmarkAtMaximumFrameScale() {
+    let byteCount = 65_553
+    var frame = [UInt8](repeating: 0, count: byteCount)
+    frame[12] = 0x86
+    frame[13] = 0xdd
+    frame[14] = 0x60
+    frame[20] = 17
+    finishIPv6TransportSeed(&frame, transport: 54, transportProtocol: 17)
+    let record = NetFrame(
+      direction: .transmit, queue: 1, id: 15, epoch: 2, iova: 0x2000,
+      bytes: UInt32(byteCount), offloads: 5, segmentSize: 1448)!.record()
+    let iterations = 512
+    var observed = 0
+    let start = Self.nanoseconds()
+    for _ in 0..<iterations {
+      guard let pending = prepareNetFrame(
+        record, epoch: 2, queue: 1, direction: .transmit, maximum: 1514,
+        header: 0x1000, transmitChecksum: true,
+        transmitSegmentation: NetSegmentationCapabilities(udp: true),
+        read: { address, count in
+          guard address >= 0x2000 else { return nil }
+          let offset = Int(address - 0x2000)
+          guard offset <= frame.count, Int(count) <= frame.count - offset else { return nil }
+          return Array(frame[offset..<(offset + Int(count))])
+        },
+        grant: { $0 == 0x2000 && $1 == UInt32(byteCount) && !$2 })
+      else {
+        XCTFail("valid maximum-frame UDP segmentation request rejected")
+        return
+      }
+      observed += Int(pending.packet.segmentation?.headerBytes ?? 0)
+    }
+    let elapsed = Self.nanoseconds() - start
+    print(
+      "virtio-net UDP segmentation streaming benchmark: \(elapsed) ns for \(iterations) maximum-frame validations")
+    XCTAssertEqual(observed, 62 * iterations)
     XCTAssertLessThan(elapsed, 1_000_000_000)
   }
 
