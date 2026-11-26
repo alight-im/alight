@@ -418,6 +418,9 @@ final class KernelSchedulerTests: XCTestCase {
     XCTAssertNil(Scheduler.storageBytes(cpus: 0, threadsPerCPU: 64, timerSlots: 16))
     XCTAssertNil(Scheduler.storageBytes(cpus: 2, threadsPerCPU: 0, timerSlots: 16))
     XCTAssertNil(Scheduler.storageBytes(cpus: 2, threadsPerCPU: 64, timerSlots: 0))
+    XCTAssertNil(
+      Scheduler.storageBytes(
+        cpus: 2, threadsPerCPU: 64, timerSlots: OneShotTimers.maximumSlots + 1))
     let small = Scheduler.storageBytes(cpus: 2, threadsPerCPU: 64, timerSlots: 16)!
     let large = Scheduler.storageBytes(cpus: 2, threadsPerCPU: 4_096, timerSlots: 16)!
     XCTAssertGreaterThan(large, small)
@@ -448,6 +451,26 @@ final class KernelSchedulerTests: XCTestCase {
         })
     }
     XCTAssertNil(composed)
+
+    // The widest count `storageBytes` admits must compose. In particular the
+    // scheduler may not size a timer queue wider than the queue type accepts.
+    let widest = Scheduler.storageBytes(
+      cpus: 1, threadsPerCPU: 64, timerSlots: OneShotTimers.maximumSlots)!
+    let widestMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: widest, alignment: 64)
+    defer { widestMemory.deallocate() }
+    let one = [KernelSchedulerCPU(
+      cluster: 0, features: .max, capacity: 1_000, energy: 1, efficiency: false,
+      isolatedSiblings: false)]
+    let widestComposition = one.withUnsafeBufferPointer { one in
+      Scheduler.compose(
+        in: widestMemory, cpus: one, clocks: &clocks, threadsPerCPU: 64,
+        timerSlots: OneShotTimers.maximumSlots, now: 0,
+        machine: { _ in
+          SchedulerTargetMachine(
+            machine: HostMachine(), clock: HostTargetClock(), meter: meters[0])
+        })
+    }
+    XCTAssertNotNil(widestComposition)
   }
 
   /// Section 12.7 rule 2: an idle processor waits in the state its next
