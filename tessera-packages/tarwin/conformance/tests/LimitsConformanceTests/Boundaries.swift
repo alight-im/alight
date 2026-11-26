@@ -1,3 +1,4 @@
+import TarwinArchHostedMachine
 import TarwinHV
 import TarwinIPC
 import TarwinIPCChannels
@@ -156,6 +157,18 @@ private func channelQueueAdmits(storageCount: Int) -> Bool {
   }
 }
 
+// The NUMA boundary is behavioral machine-description input: a complete
+// 64-node topology is a machine, while the same topology with one more node
+// is refused rather than truncated or partially installed.
+@Test func numaNodeLimitIsEnforcedAsMachineInput() {
+  func topology(nodes count: Int) -> HostedMemoryNodeTopology? {
+    HostedMemoryNodeTopology(
+      nodes: (0..<count).map { HostedMemoryNode(cpus: [$0], memory: []) }, remote: 20)
+  }
+  #expect(topology(nodes: 64) != nil)
+  #expect(topology(nodes: 65) == nil)
+}
+
 @Test func cpuAndPhysicalMemoryLimitsAreSpecExact() {
   #expect(physicalMemoryAddressLimit == 4_503_599_627_370_496)
   let exactEnd = [
@@ -190,6 +203,83 @@ private func channelQueueAdmits(storageCount: Int) -> Bool {
   stackSlots.withUnsafeMutableBufferPointer { slots in
     #expect(kernelStackTableAdmits(4096, slots: slots))
     #expect(!kernelStackTableAdmits(4097, slots: slots))
+  }
+}
+
+// §32's per-process mapping ceiling has two observable sides: storage wider
+// than the ceiling is invalid input, and a provisioned address space that is
+// full refuses another mapping without losing the mappings it already holds.
+@Test func mappingLimitRejectsOversizedStorageAndFullSpacesRefuseCleanly() {
+  var reservationSlots = [ReservationRecord](repeating: ReservationRecord(), count: 4)
+  reservationSlots.withUnsafeMutableBufferPointer { reservations in
+    let oversized = UnsafeMutableBufferPointer<MappingRecord>.allocate(
+      capacity: maximumMappingsPerProcess + 1)
+    defer { oversized.deallocate() }
+    var oversizedIndex = UserAddressSpaceIndex()
+    let oversizedAdmitted =
+      UserAddressSpace(
+        mappings: oversized, reservations: reservations, index: &oversizedIndex,
+        architecture: .x64, userBits: 47) != nil
+    #expect(!oversizedAdmitted)
+  }
+
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 1)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 1)
+  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 1)
+  var memoryIndex = MemoryObjectSpaceIndex()
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+  defer { backing.deallocate() }
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageSlots.withUnsafeMutableBufferPointer { pages in
+        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 4096)
+        guard
+          let memory = MemoryObjectSpace(
+            objects: objects, entries: entries, pages: pages, bytes: bytes,
+            index: &memoryIndex, pageCapacity: 1, pageSize: 4096),
+          let object = memory.create(kind: .anonymous, pages: 1)
+        else {
+          Issue.record("memory object")
+          return
+        }
+        var mappingSlots = [MappingRecord](repeating: MappingRecord(), count: 2)
+        mappingSlots.withUnsafeMutableBufferPointer { mappings in
+          reservationSlots.withUnsafeMutableBufferPointer { reservations in
+            var addressIndex = UserAddressSpaceIndex()
+            guard
+              let space = UserAddressSpace(
+                mappings: mappings, reservations: reservations, index: &addressIndex,
+                architecture: .x64, userBits: 47)
+            else {
+              Issue.record("address space")
+              return
+            }
+            let dynamicBase = UInt64(1) << 42
+            func mapOne(at base: UInt64) -> UInt64? {
+              space.map(
+                space: memory, object: object, objectOffset: 0, size: 4096,
+                fixedBase: nil, dynamicBase: base, protection: .readWrite,
+                writeRight: true, executeRight: false)
+            }
+            guard let first = mapOne(at: dynamicBase),
+              let second = mapOne(at: dynamicBase + 4096)
+            else {
+              Issue.record("provisioned mappings")
+              return
+            }
+            #expect(first != second)
+            #expect(space.lookup(first, write: true, execute: false) != nil)
+            #expect(space.lookup(second, write: true, execute: false) != nil)
+            #expect(mapOne(at: dynamicBase + 8192) == nil)
+            #expect(space.lookup(first, write: true, execute: false) != nil)
+            #expect(space.lookup(second, write: true, execute: false) != nil)
+            let unmapped = space.unmap(base: first)
+            #expect(unmapped)
+            #expect(mapOne(at: dynamicBase + 8192) != nil)
+          }
+        }
+      }
+    }
   }
 }
 
