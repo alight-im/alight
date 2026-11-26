@@ -33,7 +33,7 @@ case "$arch" in
         if [[ $mode == soc ]]; then
             echo "slot-scenarios.sh: section 6.2's SoC chain is aarch64 and rv64; x64 is the UEFI chain" >&2
         else
-            echo "slot-scenarios.sh: tarboot's platform stand-in exists for aarch64 only; x64 cannot pass processor admission on QEMU" >&2
+            echo "slot-scenarios.sh: tarboot's boot-path test kernel has no x64 entry, so the x64 UEFI slot scenarios cannot be built" >&2
         fi
         exit 3;;
     *) echo "$usage" >&2; exit 2;;
