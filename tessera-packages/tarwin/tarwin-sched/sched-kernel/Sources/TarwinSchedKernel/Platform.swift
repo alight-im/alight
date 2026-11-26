@@ -180,6 +180,12 @@ public protocol KernelSchedulerPlatform {
   @_semantics("tarwin.context.any")
   static func fireTimerObjects(on cpu: Int, at now: SystemTime)
 
+  /// The target meter `SchedulerTargetMachine` writes on this processor, or
+  /// nil when the composition does not measure section 12.11 there. The
+  /// meter is read under the same scheduler lock its machine writes it in.
+  @_semantics("tarwin.context.any")
+  static func targetMeter(on cpu: Int) -> SchedulerTargetMeter?
+
   /// The deadline of a direct operation passed while `thread` was off its
   /// processor (section 16.4): it is parked for a service, or its scheduling
   /// context is lent. Called on the processor the thread gave away, with
@@ -213,6 +219,9 @@ extension KernelSchedulerPlatform {
 
   @_semantics("tarwin.context.any")
   public static func fireTimerObjects(on cpu: Int, at now: SystemTime) {}
+
+  @_semantics("tarwin.context.any")
+  public static func targetMeter(on cpu: Int) -> SchedulerTargetMeter? { nil }
 
   @_semantics("tarwin.context.any")
   public static func directWaitExpired(_ thread: UInt64, on queue: inout KernelDirectCPU<Self>) {}
