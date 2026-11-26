@@ -214,6 +214,7 @@ private func budget(named name: String) -> Budget? {
       "sched.fairness", "sched.precedence-starvation", "sched.deadline-admission-budget",
       "sched.inheritance-donation", "sched.work-interval", "sched.heterogeneous-placement",
       "sched.kernel-floating-point", "sched.lazy-extended-vector", "sched.preemption-critical-section",
+      "time.clock-page", "time.timer-deadlines",
     ],
     "Memory": [
       "memory.cow", "memory.file", "memory.compression-swap", "memory.purge-jetsam",
