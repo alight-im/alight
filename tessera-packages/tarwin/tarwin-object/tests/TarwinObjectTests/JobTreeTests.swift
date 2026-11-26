@@ -192,9 +192,13 @@ final class JobTreeTests: XCTestCase {
       let grand = tree.create(header(ids, child, TarwinKind.job), under: child, policy: p)!
       let a = tree.attach(header(ids, grand, TarwinKind.process), to: grand)!
       let b = tree.attach(header(ids, tree.root, TarwinKind.process), to: tree.root)!
-      XCTAssertTrue(tree.setFrozen(true, job: tree.root))
-      XCTAssertTrue(tree.setFrozen(true, job: child))
-      XCTAssertTrue(tree.setFrozen(false, job: tree.root))
+      XCTAssertEqual(tree.frozenTransition(true, job: tree.root), .changed)
+      XCTAssertEqual(tree.frozenTransition(true, job: tree.root), .unchanged)
+      XCTAssertEqual(tree.frozenTransition(true, job: child), .latent)
+      XCTAssertEqual(tree.frozenTransition(false, job: child), .latent)
+      XCTAssertEqual(tree.frozenTransition(true, job: child), .latent)
+      XCTAssertEqual(tree.frozenTransition(false, job: tree.root), .changed)
+      XCTAssertEqual(tree.frozenTransition(false, job: tree.root), .unchanged)
       XCTAssertEqual(tree.returnGate(a), .frozen)
       XCTAssertEqual(tree.returnGate(b), .run)
       var kicks: [ProcessKey] = []

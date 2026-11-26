@@ -81,6 +81,18 @@ extension JobLimits {
   }
 }
 
+/// The effect of an idempotent job-state operation. `unchanged` is still a
+/// successful use of the operation; it only means no standing changed and no
+/// member process needs a scheduler kick.
+public enum JobStateTransition: Equatable, Sendable {
+  case changed
+  /// The job's own bit changed, but an ancestor already imposed the same
+  /// effective state, so no member's current standing changed.
+  case latent
+  case unchanged
+  case refused
+}
+
 public struct JobKey: Equatable {
   fileprivate let slot: Int
   fileprivate let generation: UInt64
@@ -496,6 +508,19 @@ public struct JobTree: ~Copyable {
     return false
   }
 
+  /// Whether a strict ancestor already freezes this job. This is separate
+  /// from the job's own bit because freeze state is inherited only while the
+  /// ancestor remains frozen; a latent child bit still matters after a thaw.
+  @_semantics("tarwin.context.any")
+  private func frozenAbove(_ slot: Int) -> Bool {
+    var current = jobs[slot].parent
+    while let i = current {
+      if jobs[i].frozen { return true }
+      current = jobs[i].parent
+    }
+    return false
+  }
+
   /// Publish the exactly-once transition into Dead. The callback receives the
   /// never-reused job koid under the tree lock; it is a recording callback,
   /// not permission to reenter the tree or perform observer notification in
@@ -751,11 +776,24 @@ public struct JobTree: ~Copyable {
     retireJob(job.slot)
     return true
   }
+  /// Apply the frozen bit. Reapplying the bit already present is a successful
+  /// no-op: the standing of no member changed, so a caller must not pay for a
+  /// subtree walk or kick processes again. A job beneath a killed ancestor is
+  /// refused, as before.
+  @_semantics("tarwin.context.any")
+  public func frozenTransition(_ frozen: Bool, job: JobKey) -> JobStateTransition {
+    guard valid(job), walk(job.slot, { !jobs[$0].killed }) else { return .refused }
+    guard jobs[job.slot].frozen != frozen else { return .unchanged }
+    let inherited = frozenAbove(job.slot)
+    jobs[job.slot].frozen = frozen
+    return inherited ? .latent : .changed
+  }
+
+  /// Compatibility form for object users that need only validity: both a
+  /// transition and a successful idempotent no-op are true.
   @_semantics("tarwin.context.any")
   public func setFrozen(_ frozen: Bool, job: JobKey) -> Bool {
-    guard valid(job), walk(job.slot, { !jobs[$0].killed }) else { return false }
-    jobs[job.slot].frozen = frozen
-    return true
+    frozenTransition(frozen, job: job) != .refused
   }
   /// Whether `kill` has been applied to this job itself (not an ancestor).
   @_semantics("tarwin.context.any")
@@ -780,6 +818,26 @@ public struct JobTree: ~Copyable {
       publishTerminationIfDead($0, terminationReady: terminationReady)
     }
     return true
+  }
+
+  /// The scheduler-facing terminal-bit transition for `kill`: idempotent at
+  /// the call surface but reports `unchanged` when the bit was already set.
+  /// That caller must not walk or kick the member subtree again; a repeated
+  /// kill changes no process's standing. This primitive classifies only the
+  /// control transition; object termination publication remains the normal
+  /// job-death path's responsibility.
+  @_semantics("tarwin.context.any")
+  public func killTransition(_ job: JobKey) -> JobStateTransition {
+    guard valid(job) else { return .refused }
+    guard !jobs[job.slot].killed else { return .unchanged }
+    var inherited = false
+    var ancestor = jobs[job.slot].parent
+    while let slot = ancestor {
+      inherited = inherited || jobs[slot].killed
+      ancestor = jobs[slot].parent
+    }
+    jobs[job.slot].killed = true
+    return inherited ? .latent : .changed
   }
   /// Notify after the last *handle* closes, not after the last kernel
   /// reference. Kill-on-close is a state transition plus scheduler evidence:
