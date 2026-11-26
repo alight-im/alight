@@ -1,12 +1,9 @@
 import Foundation
 
-// Both modules expose the Compression framework's buffer API; the system one
-// is faster, and the pure-Swift one covers the platforms without it.
-#if canImport(Compression)
-import Compression
-#else
+// KCompression exposes the Compression framework's buffer API in pure Swift,
+// and beats the system codec on every measured input, so it is used on all
+// platforms.
 import KCompression
-#endif
 
 /// The stored form of a KIRADB02 data block: a codec tag and its payload.
 ///
