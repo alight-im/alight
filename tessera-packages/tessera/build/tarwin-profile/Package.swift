@@ -3,10 +3,10 @@ import PackageDescription
 
 let package = Package(name: "TarwinProfileCheck", platforms: [.macOS(.v15)],
   products: [.executable(name: "tarwin-profile-check", targets: ["TarwinProfileCheck"])],
-  dependencies: [.package(path: "../../../../languages/swift"), .package(path: "../../../../languages/klf-swift")],
+  dependencies: [.package(path: "../../../../languages/kwift"), .package(path: "../../../../languages/klf-swift")],
   targets: [
     .executableTarget(name: "TarwinProfileCheck", dependencies: [
-      .product(name: "SwiftLanguage", package: "swift"), .product(name: "KLFLanguage", package: "klf-swift"),
+      .product(name: "SwiftLanguage", package: "kwift"), .product(name: "KLFLanguage", package: "klf-swift"),
       .product(name: "TIR", package: "klf-swift")]),
     .testTarget(name: "TarwinProfileCheckTests", dependencies: ["TarwinProfileCheck", .product(name: "TIR", package: "klf-swift")])
   ])
