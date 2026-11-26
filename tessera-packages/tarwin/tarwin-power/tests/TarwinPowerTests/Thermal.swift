@@ -116,7 +116,9 @@ final class ThermalTests: XCTestCase {
     XCTAssertEqual(critical.capPpb(for: SchedClass.background), 200_000_000)
     XCTAssertEqual(critical.capPpb(for: SchedClass.utility), 200_000_000)
     XCTAssertEqual(critical.capPpb(for: SchedClass.initiated), 450_000_000)
-    XCTAssertNil(critical.capPpb(for: SchedClass.normal))
+    // TS-148: Default shares the UserInitiated cap, so unclassified work
+    // cannot escape the step by staying unclassified.
+    XCTAssertEqual(critical.capPpb(for: SchedClass.normal), 450_000_000)
     XCTAssertNil(critical.capPpb(for: SchedClass.interactive))
     XCTAssertNil(critical.capPpb(for: SchedClass.deadline))
   }
