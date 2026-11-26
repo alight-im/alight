@@ -1,9 +1,8 @@
 import Foundation
 
-// KCompression exposes the Compression framework's buffer API in pure Swift,
-// and beats the system codec on every measured input, so it is used on all
-// platforms.
-import KCompression
+// KCode builds alias Compression to the KCompression module, whose pure-Swift
+// codec beats the system framework on every measured input.
+import Compression
 
 /// The stored form of a KIRADB02 data block: a codec tag and its payload.
 ///
