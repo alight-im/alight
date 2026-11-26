@@ -343,7 +343,11 @@ runs in a booted kernel until it closes. The conversion goes file by file
 from the leaves (NET-036); `check-kernel-profile.sh` names the files done
 and compiles them alone, allocation disabled, for the three targets.
 
-Converted: `NetBytes` (packet views, addresses), `TimerQueue` (`TimerHeap`
+Converted: `ApplicationPolicy` (`NetworkAuthority`: proof that the caller
+presented the boot resource directory's Network resource, split from the
+unconverted worker surface, NET-087), `UdpErrors` (the UDP fatal,
+extended-error and path-MTU classification of ICMP errors, NET-088),
+`NetBytes` (packet views, addresses), `TimerQueue` (`TimerHeap`
 in owner-supplied storage), `Sha256` (streaming digest and HMAC), `Ipv4`,
 `Ipv6Chain`, `Datagram` (UDP decode), `Rss`, `Pacing`, `AccEcn`,
 `BbrControl`, `CubicControl`, `PragueControl`, `TcpSegment` (segment and
