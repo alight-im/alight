@@ -75,6 +75,12 @@ public struct Completion: Sendable {
   }
 }
 
+/// Options of `Port.create` (LibTessera.md section 5.1). Version 1 defines
+/// only `none`; ring-backed ports are Tarwin's train-private descriptor form.
+public enum PortOptions: UInt32, Sendable {
+  case none = 0
+}
+
 /// Train-private descriptor for a ring-backed port (Tarwin.md section 10.5):
 /// the Memory object holding the rings, the page-aligned offset and exact
 /// byte length of the ring region, and the entry count (a power of two from
@@ -97,8 +103,8 @@ public struct PortRingDescriptor: Sendable {
 
 extension LibTessera {
   /// A plain port: completions are dequeued by `portWait` in the kernel.
-  public mutating func portCreate() throws(TesseraError) -> Handle {
-    Handle(raw: try call(TarwinCall.portCreate, 0).first)
+  public mutating func portCreate(options: PortOptions = .none) throws(TesseraError) -> Handle {
+    Handle(raw: try call(TarwinCall.portCreate, UInt64(options.rawValue)).first)
   }
 
   /// A port whose submission and completion rings live in `ring.memory`.
