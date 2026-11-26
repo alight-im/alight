@@ -26,29 +26,47 @@ public final class NetRxDriver {
   /// independent — one queue's traffic can never starve another's buffers.
   private let frameBytes: Int
   private let iovaForSlot: (Int) -> UInt64
-  /// Received-but-undelivered completion id per queue: a sync failure
-  /// retains the completion inside the bridge, and the retried record must
-  /// not be re-received — the bridge rightfully rejects a second receive
-  /// of the same id. The driver remembers what it already validated.
-  private var receivedIds: [Int: UInt64] = [:]
+  /// Validated-but-undelivered completion identifiers in the allocation-free
+  /// retry table (NET-091). A sync failure retains the completion inside the
+  /// bridge, and the retried record must not be received again — the bridge
+  /// rightfully rejects a second receive of the same id. The hosted driver
+  /// owns the table's words; a kernel composition sizes and uses it directly.
+  private var retryWords: [UInt64]
   public let queueCount: Int, slotsPerQueue: Int
 
-  public init?(queueCount: Int, slotsPerQueue: Int, frameBytes: Int, iovaForSlot: @escaping (Int) -> UInt64) {
+  public init?(
+    queueCount: Int, slotsPerQueue: Int, frameBytes: Int, iovaForSlot: @escaping (Int) -> UInt64
+  ) {
     guard queueCount > 0, slotsPerQueue > 0, frameBytes >= 1514,
       let bridge = NetRxBridge(
         queueCount: queueCount, slotsPerQueue: slotsPerQueue,
         maximumFrameBytes: UInt32(frameBytes))
     else { return nil }
+    guard
+      let retryWordCount = RxCompletionRetries.storageWords(
+        queues: queueCount, slotsPerQueue: slotsPerQueue)
+    else { return nil }
+    var retryWords = [UInt64](repeating: 0, count: retryWordCount)
+    let formatted = retryWords.withUnsafeMutableBufferPointer {
+      RxCompletionRetries(
+        formatting: $0, queues: queueCount, slotsPerQueue: slotsPerQueue) != nil
+    }
+    guard formatted else { return nil }
     self.bridge = bridge
     self.queueCount = queueCount
     self.slotsPerQueue = slotsPerQueue
     self.frameBytes = frameBytes
     self.iovaForSlot = iovaForSlot
+    self.retryWords = retryWords
     pool = UnsafeMutableRawBufferPointer.allocate(
       byteCount: queueCount * slotsPerQueue * frameBytes, alignment: 4096)
   }
 
   deinit { pool.deallocate() }
+
+  private func withRetries<R>(_ body: (RxCompletionRetries) -> R) -> R {
+    retryWords.withUnsafeMutableBufferPointer { body(RxCompletionRetries(attaching: $0)!) }
+  }
 
   /// Pin token for a pool slot: stable, nonzero, unique across queues.
   private func pin(forSlot slot: Int) -> UInt64 { UInt64(slot + 1) }
@@ -95,8 +113,10 @@ public final class NetRxDriver {
     // A completion already validated but never delivered is a retry of
     // the same record: skip re-receive, which the bridge rejects by design.
     let id: UInt64
-    if let pending = receivedIds[queue], NetFrameDone(record: record)?.id == pending {
-      id = pending
+    if let recordId = NetFrameDone(record: record)?.id,
+      withRetries({ $0.contains(queue, id: recordId) })
+    {
+      id = recordId
     } else {
       guard let found = bridge.receive(record), found.queue == queue else { return .rejected }
       id = found.id
@@ -107,10 +127,10 @@ public final class NetRxDriver {
       frame = (Int(bytes), offloads, segmentSize, pin)
     }
     guard delivered, let frame else {
-      if NetFrameDone(record: record)?.id == id { receivedIds[queue] = id }
+      if NetFrameDone(record: record)?.id == id { _ = withRetries { $0.insert(queue, id: id) } }
       return .syncFailed
     }
-    receivedIds[queue] = nil
+    _ = withRetries { $0.clear(queue, id: id) }
     defer {
       // Repost unconditionally once delivery succeeded: the pin is already
       // reclaimed from the queue, so the buffer must go back or leak out
@@ -138,8 +158,10 @@ public final class NetRxDriver {
   ) -> Completion {
     guard queue >= 0, queue < queueCount else { return .rejected }
     let id: UInt64
-    if let pending = receivedIds[queue], NetFrameDone(record: record)?.id == pending {
-      id = pending
+    if let recordId = NetFrameDone(record: record)?.id,
+      withRetries({ $0.contains(queue, id: recordId) })
+    {
+      id = recordId
     } else {
       guard let found = bridge.receive(record), found.queue == queue else { return .rejected }
       id = found.id
@@ -151,10 +173,10 @@ public final class NetRxDriver {
         frame = (Int(bytes), offloads, segmentSize, pin, tag)
       })
     guard delivered, let frame else {
-      if NetFrameDone(record: record)?.id == id { receivedIds[queue] = id }
+      if NetFrameDone(record: record)?.id == id { _ = withRetries { $0.insert(queue, id: id) } }
       return .syncFailed
     }
-    receivedIds[queue] = nil
+    _ = withRetries { $0.clear(queue, id: id) }
     defer { _ = fill(queue: queue, ring: &ring) }
     let start = Int(frame.pin - 1) * frameBytes
     let bytes = Array(pool[start..<start + frame.bytes])
