@@ -65,7 +65,8 @@ private struct KeyCursor {
     }
     guard body.count >= 3 else { throw KwiftDBError.invalidEncoding("short sortable number") }
     let biased = UInt16(body[0]) << 8 | UInt16(body[1])
-    let exponent = Int(biased) - 32_768
+    let encodedExponent = Int(biased) - 32_768
+    let exponent = LegacyNumericKeyCompatibility.isEnabled ? encodedExponent + 1 : encodedExponent
     let encodedDigits = body.dropFirst(2)
     guard !encodedDigits.isEmpty, encodedDigits.allSatisfy({ 1...10 ~= $0 }) else {
       throw KwiftDBError.invalidEncoding("invalid sortable number digits")
