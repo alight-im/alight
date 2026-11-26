@@ -106,15 +106,18 @@ public enum RingPollPace: Equatable {
 /// is direct, and a step moves one link along a list. The caller serializes
 /// all operations (one lock; it is never held across a ring turn).
 public struct RingPollDirectory: ~Copyable {
-  private let processes: UnsafeMutableBufferPointer<RingPollProcessSlot>
-  private let ports: UnsafeMutableBufferPointer<RingPollPortSlot>
+  private let processes: IPCPinnedSlab<RingPollProcessSlot>
+  private let ports: IPCPinnedSlab<RingPollPortSlot>
   /// CPU index → process slot, or -1.
-  private let cpus: UnsafeMutableBufferPointer<Int32>
+  private let cpus: IPCPinnedSlab<Int32>
   private var freeProcess = -1
   private var freePort = -1
   public private(set) var portCount = 0
   public private(set) var grantCount = 0
 
+  // Invariant: the three buffers are pinned storage that outlives this
+  // directory and is never touched outside it; every element is initialized
+  // here before a slab can reach it.
   public init?(
     processes: UnsafeMutableBufferPointer<RingPollProcessSlot>,
     ports: UnsafeMutableBufferPointer<RingPollPortSlot>,
@@ -123,18 +126,18 @@ public struct RingPollDirectory: ~Copyable {
     guard processes.count != 0, ports.count != 0, cpus.count != 0,
       processes.count <= Int(Int32.max)
     else { return nil }
-    self.processes = processes
-    self.ports = ports
-    self.cpus = cpus
+    unsafe self.processes = IPCPinnedSlab(processes)
+    unsafe self.ports = IPCPinnedSlab(ports)
+    unsafe self.cpus = IPCPinnedSlab(cpus)
     for index in processes.indices {
-      processes[index] = RingPollProcessSlot()
-      processes[index].nextFree = index + 1 == processes.count ? -1 : index + 1
+      unsafe processes[index] = RingPollProcessSlot()
+      unsafe processes[index].nextFree = index + 1 == processes.count ? -1 : index + 1
     }
     for index in ports.indices {
-      ports[index] = RingPollPortSlot()
-      ports[index].nextFree = index + 1 == ports.count ? -1 : index + 1
+      unsafe ports[index] = RingPollPortSlot()
+      unsafe ports[index].nextFree = index + 1 == ports.count ? -1 : index + 1
     }
-    for index in cpus.indices { cpus[index] = -1 }
+    for index in cpus.indices { unsafe cpus[index] = -1 }
     freeProcess = 0
     freePort = 0
   }
