@@ -815,8 +815,19 @@ public final class NetPump {
   ) -> Bool {
     guard let flow = flow(
       local: segment.destination, remote: segment.source, localPort: segment.destinationPort,
-      remotePort: segment.sourcePort), let id = table.find(flow)
+      remotePort: segment.sourcePort)
     else { return false }
+    return input(segment, flow: flow, at: now, admit: admit)
+  }
+
+  /// Inbound demux with the flow already resolved. Wire input parses and
+  /// keys a segment once; the per-segment public entry does the same for
+  /// callers that only have the segment.
+  private func input(
+    _ segment: TcpSegment, flow: TcpFlow, at now: UInt64,
+    admit: (TcpSegment) -> Bool
+  ) -> Bool {
+    guard let id = table.find(flow) else { return false }
     signalObjects.insert(.connection(id))
     if let binding = connectionSession[id] { signalObjects.insert(.session(binding.session)) }
     let result = table.withConnection(id) { conn in
@@ -2735,7 +2746,7 @@ public final class NetPump {
         // the peer's retransmission is what recovers it.
         return .endpointFiltered
       }
-      if input(segment, at: now, admit: permit) {
+      if input(segment, flow: segmentFlow, at: now, admit: permit) {
         // Owed ACKs — the handshake-completing one above all — are offered
         // in this same pass. Immediate obligations have no timer of their
         // own, while a delayed obligation either emits now (second segment)
