@@ -43,7 +43,108 @@ private func scripted(
   }
 }
 
+private func textureTable(
+  operations: UInt64,
+  _ body: (inout KMetalTextureTable, inout KMetalContext) -> Void
+) {
+  var slots = [KMetalTextureSlot](repeating: KMetalTextureSlot(), count: 8)
+  slots.withUnsafeMutableBufferPointer { slots in
+    guard var textures = KMetalTextureTable(slots: slots),
+      var context = KMetalContext(
+        process: 5, adapter: 31, id: 44, epoch: 7, operations: operations)
+    else { return XCTFail("texture setup rejected") }
+    body(&textures, &context)
+  }
+}
+
 final class KMetalPresentationQueueTests: XCTestCase {
+  func testTextureMetadataIsExactAndRequired() {
+    textureTable(operations: KMetalOperation.render) { textures, context in
+      guard
+        let texture = textures.create(
+          context: context, binding: 9, width: 4, height: 8, depth: 2, layers: 3,
+          mipLevels: 4, sampleCount: 2, format: 0x42, layout: 0x17, compression: 0x99,
+          usage: KMetalTextureUsage.renderTarget | KMetalTextureUsage.sharing),
+        let description = textures.resolve(texture, context: context)
+      else { return XCTFail() }
+      XCTAssertEqual(description.width, 4)
+      XCTAssertEqual(description.height, 8)
+      XCTAssertEqual(description.depth, 2)
+      XCTAssertEqual(description.layers, 3)
+      XCTAssertEqual(description.mipLevels, 4)
+      XCTAssertEqual(description.sampleCount, 2)
+      XCTAssertEqual(description.format, 0x42)
+      XCTAssertEqual(description.layout, 0x17)
+      XCTAssertEqual(description.compression, 0x99)
+      XCTAssertTrue(description.permitsUsage(KMetalTextureUsage.renderTarget))
+      XCTAssertTrue(description.permitsUsage(KMetalTextureUsage.sharing))
+      XCTAssertFalse(description.permitsUsage(KMetalTextureUsage.scanout))
+      XCTAssertFalse(description.permitsUsage(0))
+
+      func made(
+        width: UInt32 = 4, height: UInt32 = 8, depth: UInt32 = 2, layers: UInt32 = 3,
+        mipLevels: UInt32 = 4, sampleCount: UInt32 = 2, format: UInt32 = 0x42,
+        layout: UInt32 = 0x17, usage: UInt64 = KMetalTextureUsage.renderTarget
+      ) -> Bool {
+        textures.create(
+          context: context, binding: 10, width: width, height: height, depth: depth,
+          layers: layers, mipLevels: mipLevels, sampleCount: sampleCount, format: format,
+          layout: layout, compression: 0, usage: usage) != nil
+      }
+      XCTAssertFalse(made(width: 0))
+      XCTAssertFalse(made(height: 0))
+      XCTAssertFalse(made(depth: 0))
+      XCTAssertFalse(made(layers: 0))
+      XCTAssertFalse(made(mipLevels: 0))
+      XCTAssertFalse(made(sampleCount: 0))
+      XCTAssertFalse(made(format: 0))
+      XCTAssertFalse(made(layout: 0))
+      XCTAssertFalse(made(usage: 0))
+      XCTAssertFalse(made(usage: 1 << 20))
+      XCTAssertEqual(textures.count, 1, "a refused texture still occupied the table")
+    }
+  }
+
+  func testTextureUsageNeedsItsOwnOperationClassAuthority() {
+    textureTable(operations: KMetalOperation.compute) { textures, context in
+      XCTAssertNotNil(
+        textures.create(
+          context: context, binding: 1, width: 1, height: 1, depth: 1, layers: 1,
+          mipLevels: 1, sampleCount: 1, format: 1, layout: 1, compression: 0,
+          usage: KMetalTextureUsage.sharing))
+      for usage in [
+        KMetalTextureUsage.renderTarget, KMetalTextureUsage.scanout,
+        KMetalTextureUsage.blitSource, KMetalTextureUsage.blitDestination,
+        KMetalTextureUsage.videoReference, KMetalTextureUsage.protected,
+      ] {
+        XCTAssertNil(
+          textures.create(
+            context: context, binding: 2, width: 1, height: 1, depth: 1, layers: 1,
+            mipLevels: 1, sampleCount: 1, format: 1, layout: 1, compression: 0,
+            usage: usage))
+      }
+    }
+    textureTable(operations: KMetalOperation.videoDecode) { textures, context in
+      XCTAssertNotNil(
+        textures.create(
+          context: context, binding: 1, width: 1, height: 1, depth: 1, layers: 1,
+          mipLevels: 1, sampleCount: 1, format: 1, layout: 1, compression: 0,
+          usage: KMetalTextureUsage.videoReference))
+      XCTAssertNil(
+        textures.create(
+          context: context, binding: 2, width: 1, height: 1, depth: 1, layers: 1,
+          mipLevels: 1, sampleCount: 1, format: 1, layout: 1, compression: 0,
+          usage: KMetalTextureUsage.protected))
+    }
+    textureTable(operations: KMetalOperation.protected) { textures, context in
+      XCTAssertNotNil(
+        textures.create(
+          context: context, binding: 1, width: 1, height: 1, depth: 1, layers: 1,
+          mipLevels: 1, sampleCount: 1, format: 1, layout: 1, compression: 0,
+          usage: KMetalTextureUsage.protected))
+    }
+  }
+
   func testQueueCreationNeedsALiveContextWithItsOperationClasses() {
     func creates(_ context: borrowing KMetalContext, lowLatency: Bool = false) -> Bool {
       if let _ = KMetalPresentationQueue(
@@ -88,7 +189,8 @@ final class KMetalPresentationQueueTests: XCTestCase {
     scripted(backend) { queue, context, textures in
       guard
         let texture = textures.create(
-          context: context, binding: 9, width: 4, height: 4,
+          context: context, binding: 9, width: 4, height: 4, depth: 1, layers: 1, mipLevels: 1,
+          sampleCount: 1, format: 1, layout: 1, compression: 0,
           usage: KMetalTextureUsage.presentSource)
       else { return XCTFail() }
       XCTAssertEqual(
@@ -112,21 +214,26 @@ final class KMetalPresentationQueueTests: XCTestCase {
         let other = KMetalContext(
           process: 5, adapter: 31, id: 45, epoch: 7, operations: KMetalOperation.render),
         let foreign = textures.create(
-          context: other, binding: 9, width: 4, height: 4,
+          context: other, binding: 9, width: 4, height: 4, depth: 1, layers: 1, mipLevels: 1,
+          sampleCount: 1, format: 1, layout: 1, compression: 0,
           usage: KMetalTextureUsage.presentSource),
         let small = textures.create(
-          context: context, binding: 10, width: 2, height: 4,
+          context: context, binding: 10, width: 2, height: 4, depth: 1, layers: 1, mipLevels: 1,
+          sampleCount: 1, format: 1, layout: 1, compression: 0,
           usage: KMetalTextureUsage.presentSource),
         let target = textures.create(
-          context: context, binding: 11, width: 4, height: 4,
+          context: context, binding: 11, width: 4, height: 4, depth: 1, layers: 1, mipLevels: 1,
+          sampleCount: 1, format: 1, layout: 1, compression: 0,
           usage: KMetalTextureUsage.renderTarget),
         let good = textures.create(
-          context: context, binding: 12, width: 4, height: 4,
+          context: context, binding: 12, width: 4, height: 4, depth: 1, layers: 1, mipLevels: 1,
+          sampleCount: 1, format: 1, layout: 1, compression: 0,
           usage: KMetalTextureUsage.presentSource | KMetalTextureUsage.renderTarget)
       else { return XCTFail() }
       XCTAssertNil(
         textures.create(
-          context: context, binding: 13, width: 4, height: 4,
+          context: context, binding: 13, width: 4, height: 4, depth: 1, layers: 1, mipLevels: 1,
+          sampleCount: 1, format: 1, layout: 1, compression: 0,
           usage: KMetalTextureUsage.presentSource), "the table exceeded its storage")
       XCTAssertNil(textures.resolve(foreign, context: context))
       for bad in [foreign, small, target] {
@@ -143,7 +250,8 @@ final class KMetalPresentationQueueTests: XCTestCase {
         .refused(.invalidSource), "a destroyed texture was presented")
       guard
         let reused = textures.create(
-          context: context, binding: 14, width: 4, height: 4,
+          context: context, binding: 14, width: 4, height: 4, depth: 1, layers: 1, mipLevels: 1,
+          sampleCount: 1, format: 1, layout: 1, compression: 0,
           usage: KMetalTextureUsage.presentSource)
       else { return XCTFail() }
       XCTAssertNotEqual(reused, small)
@@ -212,7 +320,8 @@ final class KMetalPresentationQueueTests: XCTestCase {
     scripted(backend) { queue, context, textures in
       guard
         let texture = textures.create(
-          context: context, binding: 9, width: 4, height: 4,
+          context: context, binding: 9, width: 4, height: 4, depth: 1, layers: 1, mipLevels: 1,
+          sampleCount: 1, format: 1, layout: 1, compression: 0,
           usage: KMetalTextureUsage.presentSource)
       else { return XCTFail() }
       XCTAssertEqual(
