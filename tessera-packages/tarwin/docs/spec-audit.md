@@ -1625,6 +1625,34 @@ conformance guest, probes, fuzz targets and end-to-end harness. No
 status word changed and no text of the specification was changed. Main
 stood at 12609 in this workspace when the round was written.
 
+Audited at main sequence 12654 (round 79). The round folds the Tarwin
+changes of 12610 to 12654 in this workspace: 12620 (HID report
+delimiter validity; driver mechanism), 12621 (the central record of the
+slot-binding scenario), 12628 (TRFSKernel imports TarwinFsWire directly;
+build hygiene), 12632 (distinct nonzero per-processor MTE seeds and
+TCR2 verification; sections 5 and 14), 12638 (wire TCP input keyed once;
+section 21), 12645 (AA-067, the two-CPU replicated aarch64 kernel-debug
+probe; sections 5, 28 and 34), 12649 (service-kernel unsafe memory
+access marked explicitly; sections 8 and 16), and 12654 (complete ACPI
+time-record validation; section 26). 12617's landed record names the
+IPC embedded gate but lists no file delta in its entry; 12537/12526 had
+already put `TarwinSchedKernel` in those gates. Every other landed entry
+in the interval is outside the kernel tree. No specification text
+changed. Central decisions: 2,274 distinct identifiers in 2,278 rows at
+12654. **Decision-record defect sharpened:** identifier QE-019 meant
+the QEMU-8.1 harness floor at 12537, was absent at 12584, and at 12654
+has reappeared with unrelated slot-binding text. That is identifier
+reuse, not a correction of one decision; the QEMU-floor text is again
+unrecorded. FZ-034, TS-149 and DV-126 remain missing, and the duplicate
+identifiers remain AR-045, EX-106, SY-001 and SY-005. Run here, filtered
+with `nice -n 10 swift test -j 2`: `ServiceContextTests`, 21 passed;
+the recompilation of `KernelServiceContext.swift` after 12649 emitted
+no StrictMemorySafety warning. Not run: the new RTC, HID, networking or
+platform tests, the two-CPU debug probe, any kernel image, conformance
+guest, fuzz target or end-to-end harness. No status word changed and no
+text of the specification was changed. Main stood at 12654 in this
+workspace when the round was written.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -4728,6 +4756,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   This audit's earlier aarch64-only wording for those package-local
   scripts is therefore out of date; the whole-kernel image check remains
   aarch64-only as recorded above. No composition gap closes.
+
+- Folded at 12654 (the change of 12649; `ServiceContextTests` run here,
+  21 passed), §8.1 rule 1. The service kernel now marks the unsafe
+  buffer, pointer, precondition and discard accesses in
+  `KernelServiceContext.swift` with `unsafe` explicitly. Recompiling that
+  file for the filtered test on this machine emitted no StrictMemorySafety
+  warning, so the warning recorded at 12537 is closed for this package.
+  **Standing:** this is source hygiene in one package's host test build,
+  not a completed `tarwin-kernel-check` composition; `TarwinIPCKernel`
+  is still not passed to that checker by its embedded gate, and the
+  whole-kernel general-register check remains aarch64-only.
 
 ### §9 Objects, handles and rights — Mechanism
 
@@ -8110,6 +8149,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   still have no feature intersection and no tagging because the clause is
   aarch64-specific there; the quarantine, guard-page and per-CPU-cache
   composition gaps of §14.4 are unaffected. Status unchanged.
+
+- Folded at 12654 (the change of 12632; read, no image run), the IM-044
+  composition evidence above. `drawHeapTagSeeds` now retries until every
+  processor's seed is both nonzero and distinct (up to eight draws,
+  erasing the entropy stream on refusal), and `archServeMemoryTagging`
+  writes and reads back TCR2_EL2 when the translation configuration has
+  one before validating the rest of the tagged controls
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:788`
+  to `:904`). This removes two activation-evidence holes in the source:
+  duplicate seeds are no longer accepted as independent per-CPU random
+  tags, and a control that failed to take is a boot/integrity refusal
+  rather than silent divergence. **Gaps:** still no booted image or MTE
+  machine execution here, and no evidence for physical hardware beyond
+  QEMU probes.
 
 ### §15 Synchronization — Mechanism
 
@@ -13138,6 +13191,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   networking implementation; endpoint-grant composition, restart
   authority, device evidence and the section's target gaps stand.
 
+- Folded at 12654 (the change of 12638; read, tests not run), §21's
+  constant-cost receive path. Wire TCP input now forms its inline flow
+  key once and reuses that key through the demultiplexer instead of
+  reconstructing equivalent keys at successive lookup points
+  (`tarwin-net/Sources/TarwinNet/NetPump.swift`, especially the receive
+  paths around `:818`, `:1590` and `:2731`). The change is algorithmic
+  hygiene on top of the inline-flow table recorded at 12609, not a new
+  semantic rule. **Gaps:** no benchmark or network test was run here;
+  endpoint composition and target networking evidence stand.
+
 ### §22 GPU and accelerator support — Partial
 
 - §22.1: `tarwin-gpu/Sources/TarwinGPU/Memory.swift:40`. §22.2:
@@ -16329,6 +16392,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   in a booted composition, no sleep is armed or observed on target, and
   the power/thermal composition gaps stand.
 
+- Folded at 12654 (the change of 12654; read, tests not run), §26 wake
+  fact validation. The RTC driver's ACPI Time and Alarm interpreter now
+  validates the complete time record rather than trusting partial
+  firmware-shaped fields, with `TimeAlarmTests` covering the added
+  refusals. This strengthens the input side of the PD-122 capability
+  publication recorded at 12609. **Gaps:** still no power-service
+  consumer, armed sleep or target wake evidence; driver tests were not
+  run here.
+
 ### §27 Probes — Partial
 
 - §27.2: budget `tarwin-probe/compiler/Sources/ProbeAnalysis/Analyze.swift:139`.
@@ -17507,6 +17579,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   per-thread/per-process ring ownership question of open question 36 is
   unanswered; the six trace system calls remain the only composed
   user-trace path. Status unchanged.
+
+- Folded at 12654 (AA-067, the change of 12645; read, the probe not
+  run), §28.5 with §5.1. `tarwin-arch-aarch64/tests/KernelDebugSMPProbe`
+  now starts a second QEMU CPU through the production secondary entry,
+  intersects the two processors' debug-feature decodes and runs one
+  breakpoint and one watchpoint from a single replicated debug set on
+  each CPU; `platform-tests.sh` wires it beside the one-CPU kernel-debug
+  probe. This is real target-probe machinery for §28.5's replicated
+  kernel-debug state rather than only per-CPU host mechanism. **Gaps:**
+  it was not run here, it remains two QEMU CPUs rather than physical or
+  larger SMP evidence, and no linked kernel debug image composes the
+  support. The section's live-debug composition gaps stand.
 
 - Folded at 12645 (request #13357; `KernelDebugSMPProbe` run here),
   §28.5. `tarwin-arch-aarch64/tests/KernelDebugSMPProbe/run.sh` starts a
