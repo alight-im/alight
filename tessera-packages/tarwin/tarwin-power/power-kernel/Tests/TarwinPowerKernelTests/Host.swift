@@ -13,6 +13,7 @@ import TarwinPowerPolicy
 import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
+import TarwinTime
 import XCTest
 
 /// A machine made of host threads around the native call context and the
@@ -33,6 +34,10 @@ final class Host: @unchecked Sendable {
   let wakeSources: UnsafeMutablePointer<KernelWakeSourceSpace>
   let energy: UnsafeMutablePointer<KernelEnergySpace>
   let shutdownController: UnsafeMutablePointer<SystemShutdown>
+  let sleepController: UnsafeMutablePointer<SystemSleep>
+  let sleepGate: UnsafeMutablePointer<WakeGate>
+  let powerState: UnsafeMutablePointer<SystemPowerStateMachine>
+  var maintenanceWake: UInt64 = 0
   /// Two real cluster governors standing where a composition keeps them:
   /// serialized with their dispatches and programmed through the machine.
   let frequencyClusters: UnsafeMutableBufferPointer<ClusterGovernor>
@@ -68,8 +73,21 @@ final class Host: @unchecked Sendable {
   var refuseShutdownDevice = -1
   var refusePlatformShutdown = false
   var unresumableDevice = -1
+  var refuseSleepDevice = -1
+  var unresumableSleepDevice = -1
+  var refuseSleepArm = false
+  var refuseSleepCPUs = false
+  var refuseSleepMemory = false
+  var refuseSleepDrain = false
+  var sleepWakeCause: WakeCause? = .interrupt
+  var sleepTimers = SystemSleepTimers()
   private(set) var shutdownLog: [Int] = []
   private(set) var platformShutdowns: [ShutdownKind] = []
+  private(set) var sleepLog: [Int] = []
+  private(set) var sleepAdmissions: [(SleepMode, UInt64, UInt64)] = []
+  private(set) var sleepFinishes: [(SleepExit, UInt64)] = []
+  private(set) var powerEvents: [PowerStateEvent] = []
+  private(set) var sleepFollowUps: [SleepFollowUp] = []
   private(set) var programmedMaximums: [Int: UInt64] = [:]
   private(set) var pollingGranted: [(process: UInt64, cpu: UInt32)] = []
   private(set) var pollingRevoked: [(process: UInt64, cpu: UInt32)] = []
@@ -122,7 +140,7 @@ final class Host: @unchecked Sendable {
     threads: Int = 8, cpus: Int = 8, userWords: Int = 64, processes: Int = 8,
     policy: WakeLockPolicy = Host.policy(), zones zoneLimit: Int = 8,
     clusters clusterCount: Int = 2, form: MachineForm = .desktop,
-    wakeSources sourceLimit: Int = 8
+    wakeSources sourceLimit: Int = 8, standby: Bool = false
   ) {
     ends = Array(repeating: nil, count: threads)
     blockedTickets = Array(repeating: nil, count: threads)
@@ -140,6 +158,9 @@ final class Host: @unchecked Sendable {
     wakeSources = .allocate(capacity: 1)
     energy = .allocate(capacity: 1)
     shutdownController = .allocate(capacity: 1)
+    sleepController = .allocate(capacity: 1)
+    sleepGate = .allocate(capacity: 1)
+    powerState = .allocate(capacity: 1)
     let clusters: UnsafeMutableBufferPointer<ClusterGovernor> = .allocate(capacity: clusterCount)
     for index in 0..<clusters.count {
       var governor = ClusterGovernor(limits: Host.frequencyLimits, now: 1_000)
@@ -153,6 +174,11 @@ final class Host: @unchecked Sendable {
     page = .allocate(byteCount: 4096, alignment: 4096)
     writer = PowerPageWriter(initializing: page)!
     precondition(writer.publish(Host.sample(), notify: {}))
+    powerState.initialize(
+      to: SystemPowerStateMachine(
+        bootNow: 1_000,
+        standby: standby ? StandbyPolicy(maintenanceBudget: 100, spuriousLimit: 2) : nil))
+    storage.append(UnsafeMutableRawPointer(powerState))
     storage.append(UnsafeMutableRawPointer(frequencyClusters.baseAddress!))
     let jobs = 4
     let events = 8
@@ -195,12 +221,17 @@ final class Host: @unchecked Sendable {
     buckets.initialize(repeating: -1)
     let alarmSlots = slab(WakeAlarmSlot.self, alarmLimit)
     alarmSlots.initialize(repeating: WakeAlarmSlot())
+    var powerAlarms = WakeAlarms(slots: alarmSlots)!
+    if standby {
+      maintenanceWake = powerAlarms.schedulePeriodic(
+        process: 1, port: 1, key: 0, deadline: 1_500, tolerance: 0, period: 1_000)
+    }
     let state = UnsafeMutablePointer<KernelPowerState>.allocate(capacity: 1)
     storage.append(UnsafeMutableRawPointer(state))
     state.initialize(
       to: KernelPowerState(
         locks: WakeLocks(slots: lockSlots, deviceBuckets: buckets)!,
-        alarms: WakeAlarms(slots: alarmSlots)!))
+        alarms: powerAlarms))
     let pool = objectPool ?? lockLimit * 2
     var indexCount = 2
     while indexCount < pool * 2 { indexCount *= 2 }
@@ -283,6 +314,22 @@ final class Host: @unchecked Sendable {
       to: SystemShutdown(
         nodes: 3, dependencies: UnsafeBufferPointer(shutdownEdges),
         scratch: shutdownScratch, order: shutdownOrder)!)
+
+    sleepGate.initialize(to: WakeGate())
+    storage.append(UnsafeMutableRawPointer(sleepGate))
+    let sleepEdges = slab(PowerEdge.self, 2)
+    sleepEdges.initializeElement(at: 0, to: PowerEdge(dependent: 0, provider: 1))
+    sleepEdges.initializeElement(at: 1, to: PowerEdge(dependent: 1, provider: 2))
+    let sleepScratch = slab(Int.self, suspendScratchCount(nodes: 3, edges: 2)!)
+    sleepScratch.initialize(repeating: 0)
+    let sleepOrder = slab(Int.self, 3)
+    sleepOrder.initialize(repeating: 0)
+    storage.append(UnsafeMutableRawPointer(sleepController))
+    sleepController.initialize(
+      to: SystemSleep(
+        nodes: 3, dependencies: UnsafeBufferPointer(sleepEdges),
+        scratch: sleepScratch, order: sleepOrder, gate: UnsafePointer(sleepGate),
+        connectedStandbySupported: standby)!)
   }
 
   deinit {
@@ -625,6 +672,71 @@ final class Host: @unchecked Sendable {
         return host.read { $0.unresumableDevice != index }
       })
     }
+    /// The test sleep plane uses the same dependency chain as shutdown. The
+    /// log records arming as 200, suspending `index` as `index`, CPU/memory
+    /// stages as 400...800 and resuming `index` as 100 + `index`, so a test
+    /// sees dependency order and rollback order exactly.
+    func withPowerSleepController<R>(_ body: (inout SystemSleep) -> R) -> R? {
+      body(&host.sleepController.pointee)
+    }
+    func powerSleepTimersOwed() -> SystemSleepTimers? { host.read { $0.sleepTimers } }
+    func powerSleepMaintenanceWake(for mode: SleepMode) -> UInt64? {
+      mode == .connectedStandby ? host.maintenanceWake : nil
+    }
+    func powerSleepArmWakeSources(_ mode: SleepMode, token: UInt64) -> Bool {
+      host.record { $0.sleepLog.append(200) }
+      return host.read { !$0.refuseSleepArm }
+    }
+    func powerSleepSuspendDevice(_ node: Int) -> Bool {
+      host.record { $0.sleepLog.append(node) }
+      return host.read { $0.refuseSleepDevice != node }
+    }
+    func powerSleepResumeDevice(_ node: Int) -> Bool {
+      host.record { $0.sleepLog.append(100 + node) }
+      return host.read { $0.unresumableSleepDevice != node }
+    }
+    func powerSleepDisarmAndDrain(token: UInt64) -> Bool {
+      host.record { $0.sleepLog.append(300) }
+      return host.read { !$0.refuseSleepDrain }
+    }
+    func powerSleepParkSecondaryCPUs(_ mode: SleepMode, token: UInt64) -> Bool {
+      host.record { $0.sleepLog.append(400) }
+      return host.read { !$0.refuseSleepCPUs }
+    }
+    func powerSleepPrepareMemorySelfRefresh() -> Bool {
+      host.record { $0.sleepLog.append(500) }
+      return host.read { !$0.refuseSleepMemory }
+    }
+    func powerSleepParkBootCPU(_ mode: SleepMode, token: UInt64, wake: TimerWakePlan) {
+      host.record { $0.sleepLog.append(600) }
+      if let cause = host.read({ $0.sleepWakeCause }) {
+        _ = host.sleepGate.pointee.signal(token, cause: cause, kick: {})
+      }
+    }
+    func powerSleepFinishMemorySelfRefresh() { host.record { $0.sleepLog.append(700) } }
+    func powerSleepResumeSecondaryCPUs() { host.record { $0.sleepLog.append(800) } }
+    func powerSleepAdmitted(_ mode: SleepMode, token: UInt64, at now: UInt64) {
+      guard let event = host.powerState.pointee.beginSleep(mode, at: now) else {
+        XCTFail("the power state machine refused an admitted sleep")
+        return
+      }
+      host.record {
+        $0.sleepAdmissions.append((mode, token, now))
+        $0.powerEvents.append(event)
+      }
+    }
+    func powerSleepFinished(_ exit: SleepExit, at now: UInt64) {
+      guard let finished = host.powerState.pointee.finishSleep(exit, at: now) else {
+        XCTFail("the power state machine refused a finished sleep")
+        return
+      }
+      host.record {
+        $0.sleepFinishes.append((exit, now))
+        $0.powerEvents.append(finished.event)
+        $0.sleepFollowUps.append(finished.followUp)
+      }
+    }
+
     // The task half: these tests run no thread calls.
     func kick(process: UnsafeMutablePointer<ProcessCallState>) {}
     func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}

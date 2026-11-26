@@ -9,7 +9,7 @@ import TarwinSyscall
 
 // What the power service asks of the kernel through its `Power` resource
 // (Tarwin §9.4, §26.2; decision PW-110): the train-private calls of the
-// banks at 0x10900, 0x10910, 0x10920, 0x10930, 0x10940 and 0x10950. `Power.wakeLocks`
+// banks at 0x10900, 0x10910, 0x10920, 0x10930, 0x10940, 0x10950, 0x10960 and 0x10970. `Power.wakeLocks`
 // is how "the power service sees who holds what", and `Power.revokeWakeLock`
 // is its revocation under thermal or battery policy. The thermal calls (§26.4;
 // decision PW-111) carry a sensor driver's zones and samples to the kernel's
@@ -22,7 +22,7 @@ import TarwinSyscall
 // declarations, their owner-side enables, the service's wake selection and
 // the service's view of the registry. `Power.energyAccounts` (§26.5;
 // decision PW-115) is the power service's battery-usage read of the kernel's
-// process-energy accounts.
+// process-energy accounts. `Power.shutdown` (§26.4; decision PW-116) drives power-off and restart, and `Power.sleep` (§26.1–3; decision PW-117) drives suspend-to-idle and connected standby.
 
 /// How one call of the power service ended.
 public enum PowerServiceOutcome: Equatable, Sendable {
@@ -47,6 +47,10 @@ public enum PowerServiceOutcome: Equatable, Sendable {
   /// The process a polling grant names already holds another CPU; the value
   /// is that CPU. One process polls on one CPU.
   case processHolds(UInt64)
+  /// A temporary inhibitor — not a fault of the caller — refuses the work.
+  case busy
+  /// The machine or mode the call names is unsupported here.
+  case unsupported
 }
 
 /// Kernel boundary of the power service's calls. The context proves that the
@@ -119,6 +123,17 @@ public protocol PowerServiceContext {
   /// rollback outside the call. A transition already in flight is the
   /// `BadState` error.
   mutating func shutdown(resource: UInt64, kind: ShutdownKind) -> PowerServiceOutcome
+  /// Enter suspend-to-idle (`mode` 0) or connected standby (`mode` 1)
+  /// (§26.1–3; decision PW-117). The answer's first word is the outcome: 0
+  /// a wake interrupt, 1 a wake timer, 2 a matching network packet, 3 the
+  /// power policy woke the machine, 4 wake-source arming failed, 5 a device
+  /// refused, 6 the platform refused before any effect, 7 deep idle returned
+  /// with no latched wake, 8 the rollback or drain has not finished — the
+  /// machine is degraded and the composition's machinery completes it
+  /// outside the call. A temporary inhibitor is `Busy`, a transition already
+  /// in flight or the terminal state after shutdown is `BadState`, and a
+  /// mode or sleep composition the machine does not have is `Unsupported`.
+  mutating func sleep(resource: UInt64, mode: SleepMode) -> PowerServiceOutcome
 }
 
 /// The first result word of `Power.thermalState`: bits 0 to 7 the state (0
@@ -214,6 +229,34 @@ public enum ShutdownKindWire {
   }
 }
 
+/// The wire numbering of `SleepMode` (§26.1).
+public enum SleepModeWire {
+  public static func mode(_ word: UInt64) -> SleepMode? {
+    switch word {
+    case 0: .suspendToIdle
+    case 1: .connectedStandby
+    default: nil
+    }
+  }
+}
+
+/// The first result word of `Power.sleep` (decision PW-117).
+public enum SleepResultWire {
+  public static let recovering: UInt64 = 8
+  public static func word(_ exit: SleepExit) -> UInt64 {
+    switch exit {
+    case .wake(.interrupt): 0
+    case .wake(.timer): 1
+    case .wake(.networkPattern): 2
+    case .wake(.policyChange): 3
+    case .armingFailed: 4
+    case .deviceRefused: 5
+    case .platformRefused: 6
+    case .platformReturned: 7
+    }
+  }
+}
+
 /// The version-1 record of `Power.energyAccounts`, 72 little-endian bytes
 /// (§26.5, decision PW-115): the process's koid, its run time and
 /// unmodelled run time in nanoseconds, the CPU, GPU, display and radio
@@ -271,6 +314,7 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
     case TarwinCall.powerReadWakeSourcePattern: 3
     case TarwinCall.powerEnergyAccounts: 5
     case TarwinCall.powerShutdown: 2
+    case TarwinCall.powerSleep: 2
     default: nil
     }
   }
@@ -293,6 +337,8 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
     case .outOfMemory: error(30)
     case .cpuTaken(let process): error(22, detail: process)
     case .processHolds(let cpu): error(23, detail: cpu)
+    case .busy: error(22)
+    case .unsupported: error(10)
     }
   }
 
@@ -410,6 +456,9 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
     case TarwinCall.powerShutdown:
       guard let kind = unsafe ShutdownKindWire.kind(words[1]) else { return Self.error(1) }
       return unsafe Self.map(context.shutdown(resource: words[0], kind: kind))
+    case TarwinCall.powerSleep:
+      guard let mode = unsafe SleepModeWire.mode(words[1]) else { return Self.error(1) }
+      return unsafe Self.map(context.sleep(resource: words[0], mode: mode))
     default: return Self.error(10)
     }
   }
@@ -425,7 +474,7 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
 ///         wakeSources: wakeSources, energy: energy, resources: resources))
 ///
 /// for the call numbers of the banks at 0x10900, 0x10910, 0x10920,
-/// 0x10930, 0x10940, 0x10950 and 0x10960.
+/// 0x10930, 0x10940, 0x10950, 0x10960 and 0x10970.
 @safe
 public struct KernelPowerServiceContext<M: PowerCallMachine>: PowerServiceContext {
   public var calls: KernelCallContext<M>
@@ -705,6 +754,34 @@ public struct KernelPowerServiceContext<M: PowerCallMachine>: PowerServiceContex
     case .finished(.platformRefused): return .done(first: 2, second: 0)
     case .recovering: return .done(first: 3, second: 0)
     case .busy: return .badState
+    }
+  }
+
+  /// §26.1–3: the service drives suspend-to-idle and connected standby
+  /// through the machine's sleep controller and board operations. The call
+  /// is synchronous through the deep-idle cycle, as shutdown is through the
+  /// quiesce. A `.recovering` answer means the rollback or drain has not
+  /// finished; the composition owns the retries outside the call and the
+  /// machine is degraded until they succeed. A mode the board does not
+  /// support is `Unsupported`, never silently demoted: entering the wrong
+  /// sleep would defeat the drain guarantee the caller asked for.
+  // Invariant: `policy` and `space` are the pinned spaces.
+  public mutating func sleep(resource: UInt64, mode: SleepMode) -> PowerServiceOutcome {
+    let (authority, refused) = provenAuthority(resource)
+    if let refused { return refused }
+    guard let authority else { return .accessDenied }
+    switch unsafe policy.pointee.sleep(
+      authority, machine: calls.machine, mode: mode, power: space)
+    {
+    case .blocked: return .busy
+    case .busy: return .badState
+    case .unsupported: return .unsupported
+    case .recovering: return .done(first: SleepResultWire.recovering, second: 0)
+    case .wake(let cause): return .done(first: SleepResultWire.word(.wake(cause)), second: 0)
+    case .armingFailed: return .done(first: SleepResultWire.word(.armingFailed), second: 0)
+    case .deviceRefused: return .done(first: SleepResultWire.word(.deviceRefused), second: 0)
+    case .platformRefused: return .done(first: SleepResultWire.word(.platformRefused), second: 0)
+    case .platformReturned: return .done(first: SleepResultWire.word(.platformReturned), second: 0)
     }
   }
 

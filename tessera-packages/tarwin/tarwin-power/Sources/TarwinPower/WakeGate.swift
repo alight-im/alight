@@ -1,6 +1,6 @@
 import Synchronization
 
-public enum WakeCause: UInt64 {
+public enum WakeCause: UInt64, Sendable {
   case interrupt = 2
   case timer, networkPattern, policyChange
 }

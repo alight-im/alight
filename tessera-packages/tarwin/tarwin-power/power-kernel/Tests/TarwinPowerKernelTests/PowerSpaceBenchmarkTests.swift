@@ -90,6 +90,40 @@ final class PowerSpaceBenchmarkTests: XCTestCase {
     return (Double(life) / per, Double(admit) / per, Double(wake) / per)
   }
 
+  /// Nanoseconds for one admitted sleep cycle with the fixed three-device
+  /// plane when the wake-lock, wake-alarm and object tables have `capacity`
+  /// slots. Admission and completion must not scan empty capacity.
+  private func measureSleep(capacity: Int) -> Double {
+    let host = Host(locks: capacity, alarms: capacity, objects: capacity + 64)
+    host.recording = false
+    let resources = Resources(host)
+    var service = Service(host, resources)
+    let batches = 8
+    let rounds = 100
+    var best = UInt64.max
+    for _ in 0..<batches {
+      let start = Self.nanoseconds()
+      for _ in 0..<rounds {
+        let result = service.calls.call(TarwinCall.powerSleep, [service.power, 0])
+        guard result.status == 0, result.first == 0 else {
+          XCTFail("the sleep cycle failed")
+          return Double.infinity
+        }
+      }
+      best = min(best, Self.nanoseconds() - start)
+    }
+    return Double(best) / Double(rounds)
+  }
+
+  func testSleepCallDoesNotSlowDownWithEmptyTableCapacity() {
+    let small = measureSleep(capacity: 16)
+    let large = measureSleep(capacity: 4096)
+    print("power sleep ns/cycle with 16 and 4096 table slots: \(small) \(large)")
+    // 256 times the capacity; a scan of empty slots or completed history
+    // would cost far more than this.
+    XCTAssertLessThan(large, small * 6 + 20_000)
+  }
+
   func testPowerCallsDoNotSlowDownWithStandingLocksAndAlarms() {
     let small = measure(population: 16)
     let large = measure(population: 4096)
