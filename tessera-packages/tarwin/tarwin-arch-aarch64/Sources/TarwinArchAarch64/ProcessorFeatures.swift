@@ -146,7 +146,13 @@ public struct ArmProcessorFeatures {
     optionalFeatures = optional
 
     randomNumberGenerator = field(3, 60) == 1
-    rasVersion = UInt8(field(1, 28))
+    let rasField = field(1, 28)
+    // FEAT_RASv1p1 has two architectural encodings: the direct RAS field
+    // value, and the original RAS implementation value qualified by
+    // RAS_frac. Normalize them before cross-core comparison: implementers may
+    // report the same error-record architecture through different encodings
+    // on a heterogeneous machine.
+    rasVersion = UInt8(rasField == 1 && field(2, 12) == 1 ? 2 : rasField)
     let asidEncoding = field(6, 4)
     // ASIDBits has exactly two architected values: 0 for eight-bit ASIDs and
     // 2 for sixteen-bit ASIDs. Reserved encodings must not silently degrade
