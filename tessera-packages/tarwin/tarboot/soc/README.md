@@ -77,7 +77,10 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   Passes when two boots reach the established stage or a later one at
   different virtual bases. Needs QEMU 10.1 or later (`QEMU`), which that kernel requires.
 - `qemu/common.sh`, `qemu/tpm.sh`: what `boot.sh` and `slots.sh` share
-  (building and signing the sets; reaching the TPM between runs).
+  (building and signing the sets; reaching the TPM between runs). With
+  `TARBOOT_ARCH=x64`, common.sh builds no raw payload — x64 is the UEFI
+  chain — but does build the same boot-path test kernel and set members
+  (decision BO-093).
 
 What the chain must provide is listed in decisions BO-051 (boot sets and
 devices in the tree), BO-053 (platform declarations) and BO-054 (TPM NV

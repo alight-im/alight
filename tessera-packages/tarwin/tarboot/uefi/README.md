@@ -48,8 +48,10 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   `TARBOOT_ARCH=rv64`. Started directly, tarboot refuses that
   firmware for its UEFI 2.70 and old ACPI (TARWIN-B0004). On x64 it then
   refuses QEMU's CPU, which has no CET (TARWIN-B0004 again): no emulated
-  x64 CPU meets section 5.1, so the x64 application's path past admission
-  is run by `../tests/X64TransferProbe` instead. On rv64 the EDK II build
+  x64 CPU meets section 5.1. On a host processor through KVM the chain
+  below boots the test kernel; `../tests/X64TransferProbe` additionally
+  proves the processor hold and page-table transfer from outside the guest.
+  On rv64 the EDK II build
   QEMU ships has no Secure Boot and no TPM driver, and tarboot refuses it at
   the first of those facts; the hart survey and the section 6.6 transfer
   are run by `../tests/RV64TransferProbe`.
@@ -62,8 +64,9 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
 - `qemu/boot.sh <work directory>`: packs and signs a complete section 6.3
   boot set and boots it through the unchanged application, behind the
   stand-in with Secure Boot enforcing, to the test kernel of
-  `../soc/qemu/kernel`. Passes when two boots reach `BOOT-TEST PASS` at
-  different placements and a third, with developer mode set in the protected
+  `../soc/qemu/kernel` (which builds for x64 as well; decision BO-093).
+  Passes when two boots reach `BOOT-TEST PASS` at different
+  placements and a third, with developer mode set in the protected
   slot object, reports and measures it and leaves it set (decision BO-077).
   Then the test kernel commits a panic record and resets the machine
   (`TARBOOT_PANIC_RESET=1` of `run.sh`, which names a file in QEMU's firmware

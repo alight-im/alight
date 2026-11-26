@@ -12,4 +12,8 @@ _start:
 #elif defined(__riscv)
 1:      wfi
         j       1b
+#elif defined(__x86_64__)
+        endbr64
+1:      hlt
+        jmp     1b
 #endif
