@@ -479,6 +479,19 @@ extension KernelCallContext: ObjectPropertyContext {
     unsafe withPinned(name, kind: 0, need: need, body)
   }
 
+  /// Resolve one publication of `name` to an object of exactly `kind`,
+  /// carrying every right in `need`, and run `body` with that one object
+  /// pinned. This is the form object operations use when both the type and
+  /// the rights decide the outcome: two separate lookups can observe two
+  /// different objects when another thread closes and reuses the table slot.
+  // Invariant: The header handed to `body` is the pinned one.
+  public mutating func withTypedObject<R>(
+    named name: UInt64, kind: UInt32, need: UInt64,
+    _ body: (UnsafePointer<ObjectHeader>) -> R
+  ) -> ObjectLookup<R> {
+    unsafe withPinned(name, kind: kind, need: need, body)
+  }
+
   /// A topic is per object type and its number is the type's (Tarwin §9.5),
   /// so a topic of another type than the object is unsupported, not a
   /// wrong-type handle. The record itself is the owning package's.

@@ -20,30 +20,21 @@ public struct KernelWorkIntervalContext<M: WorkIntervalMachine> {
     unsafe self.space = space
   }
 
-  /// Resolve a handle of the caller to an object of `kind` carrying `need`
-  /// and run `body` on its pinned header. The type is checked before the
-  /// rights (Tarwin §9.3.2).
+  /// Resolve one publication of the caller's handle to an object of `kind`
+  /// carrying `need` and run `body` on its pinned header. The type is checked
+  /// before the rights (Tarwin §9.3.2) in the same lookup, so a close and
+  /// reuse of the table slot can never splice the type check of one object
+  /// onto the operation of its successor.
   // Invariant: The header handed to `body` is the pinned one.
   private mutating func resolve<R>(
     _ name: UInt64, kind: UInt32, need: UInt64,
     _ body: (UnsafePointer<ObjectHeader>) -> R
   ) -> Resolved<R> {
-    switch unsafe calls.withObject(named: name, need: 0, { unsafe $0.pointee.kind == kind }) {
-    case .invalidHandle: return .refused(.invalidHandle)
-    case .wrongType, .accessDenied, .value(false): return .refused(.wrongType)
-    case .value(true): break
-    }
-    let found: ObjectLookup<R?> = unsafe calls.withObject(named: name, need: need) {
-      unsafe $0.pointee.kind == kind ? body($0) : nil
-    }
-    switch found {
+    switch unsafe calls.withTypedObject(named: name, kind: kind, need: need, body) {
     case .invalidHandle: return .refused(.invalidHandle)
     case .wrongType: return .refused(.wrongType)
     case .accessDenied: return .refused(.accessDenied)
-    case .value(let value):
-      // The name was closed and reused for another type between the looks.
-      guard let value else { return .refused(.wrongType) }
-      return .value(value)
+    case .value(let value): return .value(value)
     }
   }
 
