@@ -41,7 +41,7 @@ starting a machine. Every row ends in `<work>/section6-validation.tsv` as
 boundary causes are exact implementation boundaries, not skips:
 the x64 UEFI handoff and slot scenarios cannot be built because tarboot's
 boot-path test kernel has no x64 entry, the rv64 UEFI scenarios cannot
-be built because tarboot's platform stand-in exists for aarch64 only, the
+be built because tarboot's platform stand-in has no rv64 target, the
 aarch64 UEFI recovery boot-set probe cannot be built because the recovery
 probe has only the raw-payload chain, and the x64 recovery boot-set probe
 cannot be built because the recovery kernel has no x64 entry. The
@@ -146,11 +146,9 @@ For each architecture `run.sh`:
      firmware starts tarboot's platform stand-in
      (`tarboot/uefi/qemu/platform`), which reports the UEFI and ACPI versions
      section 5.2 asks for and has firmware itself verify, load and start the
-     application. On x64 the harness extends the copy of tarboot's own
-     stand-in build script and runner admission gate to PE32+; the stand-in
-     source and compile line remain tarboot's. tarboot offers it for aarch64
-     only because no QEMU processor passes section 5.1 behind it, while the
-     host-processor chain may. rv64 has no stand-in, and QEMU ships no EDK II
+     application. On x64 the same unmodified stand-in builds as a PE32+
+     application; no QEMU-emulated processor passes section 5.1 behind it,
+     while the host-processor chain may. rv64 has no stand-in, and QEMU ships no EDK II
      with Secure Boot for its
      RISC-V machine: `SECURE_FIRMWARE_RV64` and `SECURE_FIRMWARE_RV64_VARS`
      name one, and without them the boot is not started
@@ -191,8 +189,7 @@ uses tarboot's aarch64 platform stand-in because that is the only one the
 tree implements. x64 has no section 6.5 UEFI scenario yet for a deeper
 reason than its admission boundary: tarboot's boot-path test kernel has no
 x64 entry, so there is no kernel with which the scenario can confirm slot
-selection and entry (the stand-in itself can already be compiled for x64 in
-the `secure-uefi` chain). rv64 has the test kernel but no platform stand-in
+selection and entry. rv64 has the test kernel but no platform stand-in
 or Secure Boot EDK II for QEMU's RISC-V machine.
 
 `handoff-scenarios.sh` runs tarboot's own machine scenarios for the rest of
