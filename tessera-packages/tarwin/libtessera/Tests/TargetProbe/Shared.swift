@@ -41,6 +41,8 @@ enum Script {
   /// How often the process asks the kernel for a clock it has; every other
   /// reading comes from the time page.
   static let clockReads: UInt64 = 2
+  /// Two thread generators are seeded: one seed each, however often they draw.
+  static let randomSeeds: UInt64 = 2
 
   static func mix(_ part: UnsafeRawBufferPointer, into digest: inout UInt64) {
     for byte in part { digest = (digest ^ UInt64(byte)) &* 0x0000_0100_0000_01b3 }

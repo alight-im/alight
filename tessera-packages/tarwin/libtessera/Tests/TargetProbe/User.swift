@@ -652,23 +652,73 @@ func clockChecks(_ kernel: inout Kernel, passed: inout UInt64) -> UInt64 {
 }
 
 
+func probeGenerationPage() -> GenerationPage? {
+  GenerationPage(
+    page: UnsafeRawBufferPointer(
+      start: UnsafeRawPointer(bitPattern: UInt(imageAddress() + Published.generationPageOffset)),
+      count: Published.generationPageBytes))
+}
+
 /// Section 31 "Random": the machine's generation comes from the shared
 /// generation page with no system call. The kernel half wrote the page with
 /// the independent constants of `Published`; agreement is the reader's test.
 func generationChecks(_ kernel: inout Kernel) -> UInt64 {
   let entries = kernel.gate.entries
-  guard
-    let page = GenerationPage(
-      page: UnsafeRawBufferPointer(
-        start: UnsafeRawPointer(bitPattern: UInt(imageAddress() + Published.generationPageOffset)),
-        count: Published.generationPageBytes))
-  else { return 8 }
+  guard let page = probeGenerationPage() else { return 8 }
   let expected = RandomEpoch.virtualMachine(
     low: Published.generationLow, high: Published.generationHigh)
   for _ in 0..<1_000 {
     guard page.current() == expected else { return 9 }
   }
   guard kernel.gate.entries == entries else { return 9 }
+  return 0
+}
+
+/// One 48-byte draw. The error is returned rather than thrown so the script
+/// can turn it into its check number.
+func randomDraw(
+  _ generator: inout ThreadRandom, _ kernel: inout Kernel, _ page: GenerationPage,
+  _ out: inout InlineArray<48, UInt8>
+) -> ErrorCode {
+  var answer = ErrorCode.ok
+  withUnsafeMutableBytes(of: &out) { bytes in
+    do throws(TesseraError) {
+      try generator.fill(bytes, kernel: &kernel, epoch: page)
+    } catch {
+      answer = error.code
+    }
+  }
+  return answer
+}
+
+func sameBytes(_ a: InlineArray<48, UInt8>, _ b: InlineArray<48, UInt8>) -> Bool {
+  for index in 0..<48 where a[index] != b[index] { return false }
+  return true
+}
+
+/// A thread generator is seeded through one kernel call and then draws with
+/// none; another thread gets another seed.
+func randomChecks(_ kernel: inout Kernel) -> UInt64 {
+  guard let page = probeGenerationPage() else { return 12 }
+  let entries = kernel.gate.entries
+  var generator = ThreadRandom()
+  var first = InlineArray<48, UInt8>(repeating: 0)
+  var second = InlineArray<48, UInt8>(repeating: 0)
+  guard randomDraw(&generator, &kernel, page, &first) == .ok,
+    kernel.gate.entries == entries + 1
+  else { return 12 }
+  var nonzero = false
+  for index in 0..<48 where first[index] != 0 { nonzero = true }
+  guard nonzero else { return 13 }
+  guard randomDraw(&generator, &kernel, page, &second) == .ok,
+    kernel.gate.entries == entries + 1, !sameBytes(first, second)
+  else { return 13 }
+
+  var another = ThreadRandom()
+  var other = InlineArray<48, UInt8>(repeating: 0)
+  guard randomDraw(&another, &kernel, page, &other) == .ok,
+    kernel.gate.entries == entries + 2, !sameBytes(first, other)
+  else { return 14 }
   return 0
 }
 
@@ -735,9 +785,12 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
   let failedClock = clockChecks(&kernel, passed: &t0)
   guard failedClock == 0 else { stop(failedClock) }
 
-  // 5b. The machine generation, from its shared page without the kernel.
+  // 5b. The machine generation, from its shared page without the kernel,
+  // and per-thread random draws seeded once each through the kernel.
   let failedGeneration = generationChecks(&kernel)
   guard failedGeneration == 0 else { stop(failedGeneration) }
+  let failedRandom = randomChecks(&kernel)
+  guard failedRandom == 0 else { stop(failedRandom) }
 
   // 6. Log.write has seven words: more than six, so LibTessera passes them
   // in the argument block the kernel copies from this process.
