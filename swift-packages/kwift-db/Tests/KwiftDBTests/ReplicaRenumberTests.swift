@@ -31,7 +31,6 @@ struct ReplicaRenumberTests {
     let first = SyncServer(database: try Database(directory: root.appending(path: "first")), functions: Self.functions) { _ in .text("owner") }
     let restored = SyncServer(database: try Database(directory: root.appending(path: "restored")), functions: Self.functions) { _ in .text("owner") }
     let replica = try Replica(directory: root.appending(path: "replica"), functions: Self.functions)
-    _ = try await replica.subscribe(name: "note", arguments: .null)
 
     _ = try await replica.mutate(name: "set-note", arguments: .text("one"))
     _ = try await replica.mutate(name: "set-note", arguments: .text("two"))

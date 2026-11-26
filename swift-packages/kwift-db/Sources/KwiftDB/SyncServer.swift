@@ -277,6 +277,8 @@ public actor SyncServer {
       return
     }
     guard requestNumber == appliedNumber.incremented() else {
+      let version = try await database.version()
+      sessions[connection]?.outbox.append(.transition(version: version, applied: applied, changes: [], ready: [], results: []))
       sessions[connection]?.outbox.append(.refused(reason: "mutation out of order"))
       sessions[connection]?.closed = true
       return

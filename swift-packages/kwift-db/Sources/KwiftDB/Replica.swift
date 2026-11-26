@@ -387,6 +387,41 @@ public actor Replica {
     return version
   }
 
+  /// Removes every cached server row once, preserving the client identity,
+  /// the mutation queue, and the reset markers themselves.
+  ///
+  /// This is for a replica whose whole non-sync keyspace is a cache of the
+  /// server when a key-encoding migration has made the cached keys meaningless.
+  /// The sync prefix is text-only, so the raw sync records survive such a
+  /// migration; opening then restores the pending mutations' numeric-key
+  /// invariant. Held ranges are forgotten with the rows; subscriptions bring
+  /// the rows back from the server. The marker named `name` makes later calls
+  /// no-ops. Never call this for a replica that also owns device-local tables.
+  ///
+  /// Call it before subscribing or connecting. Calling it later clears the
+  /// local query state without producing change events for the removed rows.
+  public func resetServerCacheOnce(named name: String) async throws {
+    await beginTurn()
+    defer { endTurn() }
+    let markerKey = try KeyEncoder.encodeTuple([.text("s"), .text("cache-reset"), .text(name)])
+    guard try await database.readKey(markerKey) == nil else { return }
+    let syncPrefix = try KeyEncoder.encodeTuple([.text("s")])
+    let heldKey = try Self.syncKey(.text("held"))
+    var retained: [KeyValue] = []
+    for pair in try await database.allPairs() where pair.key.starts(with: syncPrefix) && pair.key != heldKey {
+      retained.append(pair)
+    }
+    retained.append(KeyValue(key: markerKey, value: Array(try ValueCodec.encode(.text(name)))))
+    try await database.replaceAll(with: retained)
+    held = []
+    stale = []
+    ready.removeAll(keepingCapacity: true)
+    lastResults.removeAll(keepingCapacity: true)
+    queryRanges.removeAll(keepingCapacity: true)
+    queryFailures.removeAll(keepingCapacity: true)
+    pendingKeys.removeAll(keepingCapacity: true)
+  }
+
   /// Keeps the device's `c` catalog local while translating synced catalogs to
   /// the reserved `sync-remote-catalog` keyspace for recorded functions.
   ///
@@ -510,6 +545,7 @@ public actor Replica {
     if let value = try await readValue(Self.syncKey(.text("held"))) { held = try Self.decodeRanges(value) }
     stale = held
     let prefix = try KeyEncoder.encodeTuple([.text("s"), .text("pending")])
+    var scanned: [(number: DatabaseUInt, mutation: PendingMutation)] = []
     for pair in try await database.scanKeys(from: prefix, to: DocumentCollection.upperBound(after: prefix)) {
       let tuple = try KeyDecoder.decodeTuple(pair.key)
       guard tuple.count == 3, case .number(let number) = tuple[2],
@@ -517,7 +553,38 @@ public actor Replica {
             case .text(let name)? = document["name"], let arguments = document["arguments"] else {
         throw KwiftDBError.corruptStorage("malformed pending sync mutation")
       }
-      pending[try Self.unsigned(number)] = PendingMutation(name: name, arguments: arguments)
+      scanned.append((try Self.unsigned(number), PendingMutation(name: name, arguments: arguments)))
+    }
+    if !scanned.isEmpty {
+      // Pending mutations are the contiguous suffix ending at nextMutation - 1.
+      // A replica whose numeric keys were written with another exponent shift
+      // decodes those suffixes at the wrong numbers; its raw key order is still
+      // the mutation order, so restore the invariant rather than refusing the
+      // server forever. Correctly encoded replicas already satisfy it.
+      var first = nextMutation
+      for _ in scanned {
+        guard !first.isZero else { throw KwiftDBError.corruptStorage("pending mutations precede the first mutation number") }
+        first = first.decremented()
+      }
+      guard !first.isZero else { throw KwiftDBError.corruptStorage("pending mutations precede the first mutation number") }
+      var normalized: [DatabaseUInt: PendingMutation] = [:]
+      var needsRewrite = false
+      for (index, item) in scanned.enumerated() {
+        let expected = first.adding(UInt64(index))
+        if item.number != expected { needsRewrite = true }
+        normalized[expected] = item.mutation
+      }
+      if needsRewrite {
+        var batch = WriteBatch()
+        for item in scanned { batch.delete(try Self.pendingKey(try Number(item.number.description))) }
+        for (number, mutation) in normalized.sorted(by: { $0.key < $1.key }) {
+          batch.put(Array(try ValueCodec.encode(.document(try Document([
+            DocumentField("name", .text(mutation.name)), DocumentField("arguments", mutation.arguments),
+          ])))), for: try Self.pendingKey(try Number(number.description)))
+        }
+        try await database.writeBatch(batch)
+      }
+      pending = normalized
     }
     loaded = true
   }
