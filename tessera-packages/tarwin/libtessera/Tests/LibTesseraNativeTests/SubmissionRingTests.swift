@@ -321,8 +321,8 @@ private func attach(_ words: UnsafeBufferPointer<Atomic<UInt32>>) throws -> Subm
   let list = UInt64(UInt(bitPattern: buffers.baseAddress))
   let batch = UInt64(UInt(bitPattern: messages.baseAddress))
 
-  try ring.fileRead(Handle(raw: 30), offset: 4096, buffers: UnsafeBufferPointer(buffers), key: 1)
-  try ring.fileWrite(Handle(raw: 30), offset: 8192, buffers: UnsafeBufferPointer(buffers), key: 2)
+  try ring.fileReadAt(Handle(raw: 30), offset: 4096, buffers: UnsafeBufferPointer(buffers), key: 1)
+  try ring.fileWriteAt(Handle(raw: 30), offset: 8192, buffers: UnsafeBufferPointer(buffers), key: 2)
   try ring.fileSync(Handle(raw: 30), options: .all, key: 3)
   try ring.endpointSend(Handle(raw: 31), buffers: UnsafeBufferPointer(buffers), key: 4)
   try ring.endpointReceive(Handle(raw: 31), buffers: UnsafeBufferPointer(buffers), key: 5)
@@ -371,7 +371,7 @@ private func attach(_ words: UnsafeBufferPointer<Atomic<UInt32>>) throws -> Subm
   // An empty buffer list, and a number that is no call, never reach the ring.
   let none = UnsafeBufferPointer<Buffer>(start: nil, count: 0)
   #expect(
-    refused { try ring.fileRead(Handle(raw: 30), offset: 0, buffers: none, key: 1) }
+    refused { try ring.fileReadAt(Handle(raw: 30), offset: 0, buffers: none, key: 1) }
       == .invalidArgument)
   #expect(refused { try ring.submit(call: 0, key: 1) } == .invalidArgument)
   #expect(refused { try ring.submit(call: 1 << 24, key: 1) } == .invalidArgument)
