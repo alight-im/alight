@@ -849,6 +849,12 @@ public enum ArmITSCommandOpcode: UInt64, Sendable {
   case invalidateAll = 0x0d
   case moveAll = 0x0e
   case discard = 0x0f
+  case moveVirtualInterrupt = 0x21
+  case moveVirtualPE = 0x22
+  case virtualSynchronize = 0x25
+  case mapVirtualPE = 0x29
+  case mapVirtualEventToInterrupt = 0x2a
+  case invalidateVirtualAll = 0x2d
 }
 
 @_semantics("tarwin.context.any")
@@ -945,6 +951,177 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
   var command = armITSCommand(.synchronize)
   command.word2 |= targetRedistributor & 0x000f_ffff_ffff_0000
   return command
+}
+
+// MARK: - GICv4.1 direct-injection commands
+
+/// The doorbell field value meaning "no per-interrupt doorbell". GICv4.1
+/// uses the vPE's default doorbell instead; 1,023 is a command-field selector
+/// here, not the CPU interface's spurious-interrupt report.
+public let armGICv41NoDoorbell: UInt32 = 1023
+
+@_semantics("tarwin.context.any")
+private func armGICv41AddressField(_ address: UInt64) -> UInt64? {
+  guard address & 0xffff == 0, address < UInt64(1) << 52 else { return nil }
+  return address & 0x000f_ffff_ffff_0000
+}
+
+/// VMAPP, the GICv4.1 form that maps a virtual processing element into one
+/// physical ITS. The table base addresses occupy bits [51:16]
+/// identity-positioned and are 64 KiB aligned; the target is either such a
+/// physical redistributor base or a processor number, according to the ITS's
+/// target evidence. `tableBits` is the vLPI identifier width both tables
+/// cover (the command stores width minus one). `allocate` is the architectural
+/// Alloc transition bit: set for the first ITS that allocates this vPE identifier,
+/// clear for another ITS sharing that allocation. `doorbell` is the vPE's
+/// physical default-doorbell LPI.
+///
+/// The command performs no mapping by itself: memory lifetime, cacheability,
+/// command serialization, multi-ITS membership and the following VSYNC remain
+/// composition invariants.
+@_semantics("tarwin.context.any")
+public func armGICv41MapVPECommand(
+  vpe: UInt16, target: ArmGICITSTarget, pendingTable: UInt64,
+  configurationTable: UInt64, tableBits: UInt8, doorbell: UInt32,
+  allocate: Bool, pendingTableZeroed: Bool
+) -> ArmITSCommand? {
+  guard tableBits >= 14, tableBits <= 32,
+    armGICInterruptClass(doorbell) == .lpi,
+    let targetField = armGICITSTargetField(target),
+    let pendingField = armGICv41AddressField(pendingTable),
+    let configurationField = armGICv41AddressField(configurationTable)
+  else { return nil }
+  var command = armITSCommand(.mapVirtualPE)
+  command.word0 |= configurationField
+  if allocate { command.word0 |= UInt64(1) << 8 }
+  if pendingTableZeroed { command.word0 |= UInt64(1) << 9 }
+  command.word1 |= UInt64(vpe) << 32 | UInt64(doorbell)
+  command.word2 |= UInt64(1) << 63 | targetField
+  command.word3 |= pendingField | UInt64(tableBits - 1)
+  return command
+}
+
+/// VMAPP with Valid clear. `deallocate` is the architectural final-deallocation
+/// transition bit: true only when no other ITS still maps the vPE. A v4.1
+/// unmap is self-synchronizing, so there is deliberately no implicit VSYNC in
+/// this encoding.
+@_semantics("tarwin.context.any")
+public func armGICv41UnmapVPECommand(vpe: UInt16, deallocate: Bool) -> ArmITSCommand {
+  var command = armITSCommand(.mapVirtualPE)
+  if deallocate { command.word0 |= UInt64(1) << 8 }
+  command.word1 |= UInt64(vpe) << 32
+  return command
+}
+
+/// VMAPTI, routing a physical device's (device, event) input directly to
+/// `virtualInterrupt` of `vpe`. In GICv4.1 the doorbell field carries the
+/// architectural no-doorbell selector because notification is the vPE's
+/// default doorbell. The virtual interrupt must itself be an architectural
+/// LPI; whether it fits the vPE table width is checked by the validated
+/// composition wrapper below.
+@_semantics("tarwin.context.any")
+public func armGICv41MapVirtualInterruptCommand(
+  device: UInt32, event: UInt32, vpe: UInt16, virtualInterrupt: UInt32
+) -> ArmITSCommand? {
+  guard armGICInterruptClass(virtualInterrupt) == .lpi else { return nil }
+  var command = armITSCommand(.mapVirtualEventToInterrupt)
+  command.word0 |= UInt64(device) << 32
+  command.word1 |= UInt64(vpe) << 32 | UInt64(event)
+  command.word2 |= UInt64(armGICv41NoDoorbell) << 32 | UInt64(virtualInterrupt)
+  return command
+}
+
+/// VMOVI, moving a direct-injection mapping to another vPE while preserving
+/// its virtual LPI number. Bit 0 of word 2 is the architectural doorbell
+/// field-valid bit; in the v4.1 encoding that field is the no-doorbell
+/// selector above.
+@_semantics("tarwin.context.any")
+public func armGICv41MoveVirtualInterruptCommand(
+  device: UInt32, event: UInt32, vpe: UInt16
+) -> ArmITSCommand {
+  var command = armITSCommand(.moveVirtualInterrupt)
+  command.word0 |= UInt64(device) << 32
+  command.word1 |= UInt64(vpe) << 32 | UInt64(event)
+  command.word2 |= UInt64(armGICv41NoDoorbell) << 32 | 1
+  return command
+}
+
+/// VMOVP, moving a vPE to the redistributor named by `target`. `sequence`
+/// and `itsList` are the architecture's movement-serialization words; whether
+/// a machine needs the multi-ITS list form is discovered from GITS_TYPER.VMOVP.
+/// Bit 63 of word 2 is the command's DB field-present bit, and word 3 carries
+/// the vPE's physical default-doorbell LPI.
+@_semantics("tarwin.context.any")
+public func armGICv41MoveVPECommand(
+  vpe: UInt16, target: ArmGICITSTarget, sequence: UInt16, itsList: UInt16,
+  doorbell: UInt32
+) -> ArmITSCommand? {
+  guard armGICInterruptClass(doorbell) == .lpi,
+    let targetField = armGICITSTargetField(target)
+  else { return nil }
+  var command = armITSCommand(.moveVirtualPE)
+  command.word0 |= UInt64(sequence) << 32
+  command.word1 |= UInt64(vpe) << 32 | UInt64(itsList)
+  command.word2 |= UInt64(1) << 63 | targetField
+  command.word3 |= UInt64(doorbell)
+  return command
+}
+
+/// VSYNC, completion serialization for prior commands affecting `vpe`.
+@_semantics("tarwin.context.any")
+public func armGICv41SynchronizeCommand(vpe: UInt16) -> ArmITSCommand {
+  var command = armITSCommand(.virtualSynchronize)
+  command.word1 |= UInt64(vpe) << 32
+  return command
+}
+
+/// VINVALL, reloading every cached vLPI configuration of `vpe`.
+@_semantics("tarwin.context.any")
+public func armGICv41InvalidateAllCommand(vpe: UInt16) -> ArmITSCommand {
+  var command = armITSCommand(.invalidateVirtualAll)
+  command.word1 |= UInt64(vpe) << 32
+  return command
+}
+
+/// GICR_INVLPIR for one vLPI: V in bit 63, vPEID in bits [47:32] and the
+/// virtual INTID in bits [31:0]. This is the virtual form; the physical-LPI
+/// form leaves V and vPEID zero and is emitted by `invalidateLPI` on the MMIO
+/// redistributor type.
+@_semantics("tarwin.context.any")
+public func armGICv41InvalidateLPIRegisterValue(vpe: UInt16, virtualInterrupt: UInt32) -> UInt64? {
+  guard armGICInterruptClass(virtualInterrupt) == .lpi else { return nil }
+  return UInt64(1) << 63 | UInt64(vpe) << 32 | UInt64(virtualInterrupt)
+}
+
+/// GICR_INVALLR for every vLPI configuration of one vPE.
+@_semantics("tarwin.context.any")
+public func armGICv41InvalidateAllRegisterValue(vpe: UInt16) -> UInt64 {
+  UInt64(1) << 63 | UInt64(vpe) << 32
+}
+
+/// The GICR_VPENDBASER write that makes `vpe` resident on its CPU while the
+/// virtual CPU runs, with the virtual group enables in their architectural
+/// positions.
+@_semantics("tarwin.context.any")
+public func armGICv41VPEPendingBaseResidentValue(vpe: UInt16, group0: Bool, group1: Bool) -> UInt64 {
+  UInt64(1) << 63 | (group0 ? UInt64(1) << 59 : 0) | (group1 ? UInt64(1) << 58 : 0)
+    | UInt64(vpe)
+}
+
+/// The GICR_VPENDBASER write that makes the vPE non-resident. Bit 62 requests
+/// the default doorbell while parked; a preempted but runnable vCPU passes
+/// false so preemption itself does not cost a doorbell interrupt.
+@_semantics("tarwin.context.any")
+public func armGICv41VPEPendingBaseNonResidentValue(requestDoorbell: Bool) -> UInt64 {
+  requestDoorbell ? UInt64(1) << 62 : 0
+}
+
+/// The two completion facts software reads back from GICR_VPENDBASER after a
+/// non-resident write: Dirty clear means the pending-table writeout has
+/// finished, and PendingLast records whether vLPIs remained pending.
+@_semantics("tarwin.context.any")
+public func armGICv41VPEPendingBaseReadbackState(_ rawValue: UInt64) -> (dirty: Bool, pendingLast: Bool) {
+  (rawValue & (UInt64(1) << 60) != 0, rawValue & (UInt64(1) << 61) != 0)
 }
 
 #if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
