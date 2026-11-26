@@ -21,6 +21,19 @@ public struct KiosTree: Sendable {
   /// The framework packages in the tree, sorted by name.
   public var packages: [URL] { Self.packages(in: url) }
 
+  /// The macro module a SwiftPM compiler-tool executable implements, from
+  /// its `<module>-tool` file name (`<module>-tool.exe` on Windows); nil
+  /// for every other artifact.
+  static func compilerToolModuleName(_ fileName: String) -> String? {
+    var name = fileName
+    if name.hasSuffix(".exe") {
+      name.removeLast(".exe".count)
+    }
+    guard name.hasSuffix("-tool") else { return nil }
+    name.removeLast("-tool".count)
+    return name.isEmpty ? nil : name
+  }
+
   /// The `K*` directories inside `directory` that hold a `Package.swift`.
   static func packages(in directory: URL) -> [URL] {
     let entries: [String]
@@ -64,8 +77,9 @@ public struct KiosTree: Sendable {
   }
 
   /// Builds every framework package in the tree and collects its
-  /// `.swiftmodule`s, libraries and C target header modules into
-  /// `<sdk>/usr/lib/kios`, writing an `SDKSettings.klist` at `<sdk>` when
+  /// `.swiftmodule`s, libraries, C target header modules and host
+  /// compiler-plugin tools into `<sdk>/usr/lib/kios`, writing an
+  /// `SDKSettings.klist` at `<sdk>` when
   /// it has none — the output is an SDK `kcode sdk list` and `--sdk` can
   /// use immediately.
   ///
@@ -129,6 +143,38 @@ public struct KiosTree: Sendable {
           try FileManager.default.removeItem(at: destination)
         }
         try FileManager.default.copyItem(at: source.appending(path: entry), to: destination)
+      }
+    }
+    // Macro tools are host programs even in a cross build. SwiftPM places
+    // them with the host products, so collect the target products folder
+    // and, for a cross build, the host products folder too. The modules a
+    // downstream compile sees still come only from the target folder above.
+    var toolBins = [bin]
+    if destination != nil {
+      var hostRequest = request
+      hostRequest.destination = nil
+      let hostBin = try await driver.binPath(for: hostRequest)
+      if hostBin != bin {
+        toolBins.append(hostBin)
+      }
+    }
+    for toolBin in toolBins {
+      let entries: [String]
+      do {
+        entries = try FileManager.default.contentsOfDirectory(atPath: toolBin.path)
+      } catch {
+        driver.console("note: could not list KiOS compiler tools at \(toolBin.path): \(error)")
+        continue
+      }
+      for entry in entries {
+        guard Self.compilerToolModuleName(entry) != nil else { continue }
+        let tool = toolBin.appending(path: entry)
+        guard FileManager.default.isExecutableFile(atPath: tool.path) else { continue }
+        let destination = modules.appending(path: entry)
+        if FileManager.default.fileExists(atPath: destination.path) {
+          try FileManager.default.removeItem(at: destination)
+        }
+        try FileManager.default.copyItem(at: tool, to: destination)
       }
     }
     let built = umbrella.packages
