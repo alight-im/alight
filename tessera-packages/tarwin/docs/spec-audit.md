@@ -20295,8 +20295,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `PowerServiceKernelTests` runs every method through the production
   `PowerServiceCalls` decoder on aarch64, x64 and rv64 argument passing.
   **Gaps:** host evidence only; no power service process or kernel composition
-  consumes this surface, the sleep operation still has no number, and the
-  composition gaps of PW-110 through PW-116 stand.
+  consumes this surface, and the composition gaps of PW-110 through PW-116
+  stand. The sleep operation has since been numbered (PW-117) and exposed by
+  LT-057 below.
 
 - LT-056 adds the user side of the train-private WorkInterval calls of
   section 12.4/EX-188: create, join, leave, begin and complete in
@@ -20306,6 +20307,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `KernelWorkIntervalSpace` on aarch64, x64 and rv64 argument passing.
   **Gaps:** host evidence only; no train composition yet wires the provider
   into the scheduler's production kernel composition.
+
+- LT-057 adds the user side of `Power.sleep` (sections 26.1–3, PW-117):
+  suspend-to-idle and connected standby modes and the nine synchronous sleep
+  outcomes in `libtessera/Sources/LibTesseraNative/PowerService.swift`.
+  `PowerServiceKernelTests.powerSleepReachesTheKernelDecoderWithEveryOutcome`
+  runs both modes through the production `PowerServiceCalls` decoder on
+  aarch64, x64 and rv64 argument passing, checks every outcome word's typed
+  decoding and refuses an unknown outcome as `BadState`. **Gaps:** host
+  evidence only; no power service process consumes the surface, and the
+  kernel-composition gaps of PW-117 stand.
 
 ### §32 Limits — Partial
 

@@ -22,6 +22,7 @@ private func put64(_ value: UInt64, _ bytes: UnsafeMutableRawBufferPointer, _ at
 private final class PowerServiceModel {
   var calls: [(number: UInt64, words: [UInt64])] = []
   var allowOutcome: PowerServiceOutcome = .done(first: 0, second: 0)
+  var sleepOutcome: PowerServiceOutcome = .done(first: 0, second: 0)
 
   func record(_ number: UInt64, _ words: [UInt64]) { calls.append((number, words)) }
   func words(_ number: UInt64) -> [UInt64]? { calls.last { $0.number == number }?.words }
@@ -178,7 +179,7 @@ private struct PowerServiceTestContext: PowerServiceContext {
   }
   mutating func sleep(resource: UInt64, mode: SleepMode) -> PowerServiceOutcome {
     model.record(TarwinCall.powerSleep, [resource, mode == .suspendToIdle ? 0 : 1])
-    return .done(first: 0, second: 0)
+    return model.sleepOutcome
   }
 
   mutating func energyAccounts(resource: UInt64, cursor: UInt64, address: UInt64, bytes: UInt64)
@@ -331,6 +332,30 @@ private func eachPowerService(
     }
     #expect(model.words(TarwinCall.powerEnergyAccounts)?[1] == 1)
     #expect(model.words(TarwinCall.powerEnergyAccounts)?[2] == 9)
+  }
+}
+
+@Test func powerSleepReachesTheKernelDecoderWithEveryOutcome() throws {
+  try eachPowerService { tessera, model in
+    let power = Handle(raw: 0x1043)
+    let outcomes: [PowerSleepOutcome] = [
+      .wakeInterrupt, .wakeTimer, .wakeNetworkPattern, .wakePolicyChange,
+      .armingFailed, .deviceRefused, .platformRefused, .platformReturned, .recovering,
+    ]
+    for (index, outcome) in outcomes.enumerated() {
+      model.sleepOutcome = .done(first: outcome.rawValue, second: 0)
+      let mode: PowerSleepMode = index.isMultiple(of: 2) ? .suspendToIdle : .connectedStandby
+      let reached = try tessera.powerSleep(power, mode: mode)
+      #expect(reached == outcome)
+      #expect(model.words(TarwinCall.powerSleep) == [power.raw, mode.rawValue])
+    }
+
+    model.sleepOutcome = .done(first: 9, second: 0)
+    #expect(refusal { _ = try tessera.powerSleep(power, mode: .suspendToIdle) } == .badState)
+    model.sleepOutcome = .busy
+    #expect(refusal { _ = try tessera.powerSleep(power, mode: .connectedStandby) } == .busy)
+    model.sleepOutcome = .unsupported
+    #expect(refusal { _ = try tessera.powerSleep(power, mode: .connectedStandby) } == .unsupported)
   }
 }
 
