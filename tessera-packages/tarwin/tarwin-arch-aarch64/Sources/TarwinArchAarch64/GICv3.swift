@@ -135,6 +135,35 @@ public struct ArmGICDistributorTyper: Equatable, Sendable {
   }
 }
 
+/// GICD_TYPER2 capability facts. The register exists in the architectural
+/// distributor frame on every GICv3 implementation; bits whose meaning is
+/// implementation-discovery policy are decoded exactly and never treated as
+/// permission to use a feature by themselves.
+public struct ArmGICDistributorTyper2: Equatable, Sendable {
+  public let rawValue: UInt32
+
+  @_semantics("tarwin.context.any")
+  public init(rawValue: UInt32) { self.rawValue = rawValue }
+
+  /// GICD_TYPER2.VIL: when set, VID limits the implemented vPE identifier
+  /// width. When clear the architectural width is the full sixteen bits.
+  @_semantics("tarwin.context.any")
+  public var vpeIdentifierWidthLimited: Bool { rawValue & (1 << 7) != 0 }
+
+  /// Implemented vPE identifier width in bits, or nil for reserved evidence.
+  /// VID occupies bits [4:0] without a shift: its value is width−1. The
+  /// architectural command field is sixteen bits wide, so a limited width
+  /// reported above sixteen is not a larger space; it is malformed discovery
+  /// evidence and must fail closed.
+  @_semantics("tarwin.context.any")
+  public var vpeIdentifierBits: UInt8? {
+    guard vpeIdentifierWidthLimited else { return 16 }
+    let width = UInt8(rawValue & 0x1f) &+ 1
+    guard width <= 16 else { return nil }
+    return width
+  }
+}
+
 public enum ArmGICDistributorControl {
   public static let registerWritePending: UInt32 = 1 << 31
   public static let noActiveSGIRequired: UInt32 = 1 << 8
