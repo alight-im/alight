@@ -308,6 +308,10 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   ) -> Bool {
     parked = nil
     guard let open = channel.serviceOpen(openService), open else { return false }
+    // Deadline and peer death have their own exactly-once owners. If either
+    // has already become observable, this reply is merely late: leave the
+    // donation live so the expiry or close drain can consume it, revoke the
+    // loan and produce the caller's terminal completion exactly once.
     guard deadline == .max || now < deadline else { return false }
     let areaMatches = peer.map { $0.pointee.owns(replyArea.table) } ?? !sender.owns(replyArea.table)
     let free = peer.map { $0.pointee.freeCount } ?? replyArea.transitCapacity
@@ -357,50 +361,10 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
   ) -> Bool {
     var transfers = NoServicePageTransfers()
-    parked = nil
-    guard let open = channel.serviceOpen(openService), open else { return false }
-    // Deadline and peer death have their own exactly-once owners. If either
-    // has already become observable, this reply is merely late: leave the
-    // donation live so the expiry or close drain can consume it, revoke the
-    // loan and produce the caller's terminal completion exactly once.
-    guard deadline == .max || now < deadline else { return false }
-    let areaMatches = peer.map { $0.pointee.owns(replyArea.table) } ?? !sender.owns(replyArea.table)
-    let free = peer.map { $0.pointee.freeCount } ?? replyArea.transitCapacity
-    let inline = areaMatches && message.byteCount <= 128 && message.names.count <= 4
-      && message.byteCount <= replyArea.bytes.count && message.names.count <= replyArea.names.count
-      && free >= message.names.count
-    var next = call
-    guard serviceReplyTransactionValid(message.bytes, transaction: transaction),
-      sender.owns(serverTable), next.reply(transaction, cpu.running, now)
-    else { return false }
-    if wait {
-      let ended = cpu.replyAndWaitResult(
-        loan, now: now,
-        deliver: {
-          publish(
-            message, inline: inline, areaMatches: areaMatches, channel: &channel,
-            sender: &sender, peer: peer, transfers: &transfers,
-            invalidate: invalidate, retire: retire, notify: notify)
-        })
-      switch ended {
-      case .failed: return false
-      case .replied: break
-      case .parked(let receiver): parked = receiver
-      }
-    } else {
-      guard
-        cpu.reply(
-          loan, now: now,
-          deliver: {
-            publish(
-              message, inline: inline, areaMatches: areaMatches, channel: &channel,
-              sender: &sender, peer: peer, transfers: &transfers,
-            invalidate: invalidate, retire: retire, notify: notify)
-          })
-      else { return false }
-    }
-    call = next
-    return true
+    return reply(
+      transaction: transaction, channel: &channel, now: now, cpu: &cpu, message: message,
+      sender: &sender, peer: peer, transfers: &transfers, wait: wait, parked: &parked,
+      invalidate: invalidate, retire: retire, notify: notify)
   }
 
   /// Put the reply where its caller takes it: its message area, or its end
