@@ -226,7 +226,7 @@ extension VirtioGuestFuzz {
   /// Section 3.1.1 as far as FEATURES_OK, judged from the device's side.
   static func judgeNegotiation(
     _ result: MmioFeatures, _ device: TransportDevice, _ layout: TransportLayout,
-    supported: UInt32, _ e: inout FuzzEvaluation
+    supported: UInt64, _ e: inout FuzzEvaluation
   ) {
     let log = device.log
     e.require(device.reads <= device.timeoutBudget + 40, "unbounded-register-polling")
@@ -245,7 +245,8 @@ extension VirtioGuestFuzz {
     e.edge("negotiate:negotiated")
     e.require(features & isolation == isolation, "negotiated-without-isolation")
     e.require(
-      features & ~seen == 0 && features & ~(UInt64(supported) & 0xff_ffff | isolation) == 0,
+      features & ~seen == 0
+        && features & ~((supported & (0xff_ffff | (UInt64.max << 50))) | isolation) == 0,
       "negotiated-unoffered-feature")
     e.require(
       UInt64(device.driverFeatures[0]) | UInt64(device.driverFeatures[1]) << 32 == features,
@@ -301,7 +302,7 @@ extension VirtioGuestFuzz {
     var e = FuzzEvaluation(outcome: "mmio")
     let device = device(&bytes)
     let wanted = bytes.u32()
-    let supported = bytes.u32()
+    let supported = bytes.u64()
     let index = UInt32(bytes.u8() % 6)
     let memory = queueMemory(&bytes)
     let result = negotiateMmio(
@@ -446,7 +447,7 @@ extension VirtioGuestFuzz {
     var e = FuzzEvaluation(outcome: "pci")
     let device = device(&bytes)
     let type = bytes.u16()
-    let supported = bytes.u32()
+    let supported = bytes.u64()
     let index = UInt16(bytes.u8() % 6)
     let memory = queueMemory(&bytes)
     var bars: [UInt64] = []

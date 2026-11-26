@@ -4,7 +4,7 @@ import VirtioFuzz
 
 /// Failures the package under test is known to have; see "Open findings"
 /// in the README. Everything else must hold.
-private let known: Set<String> = ["transmit-header-differs-from-layout"]
+private let known: Set<String> = []
 
 @Test func seedDevicesAreJudgedOnEverySurface() {
   let engine = FuzzEngine<VirtioGuestFuzz>(seed: 1)
@@ -37,7 +37,4 @@ private let known: Set<String> = ["transmit-header-differs-from-layout"]
       "counterexample \(fuzzHex(input)) -> \(VirtioGuestFuzz.evaluate(input).failures.sorted())")
   }
   #expect(engine.corpusEntryCount > seeded)
-  withKnownIssue("open findings in drivers/virtio") {
-    #expect(engine.failures.isDisjoint(with: known))
-  }
 }

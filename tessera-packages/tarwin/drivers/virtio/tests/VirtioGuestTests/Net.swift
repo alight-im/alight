@@ -43,8 +43,9 @@ final class NetTests: XCTestCase {
       header: 0x1000, frame: 0x2000, bytes: 54, checksumStart: 34, checksumOffset: 16)
     XCTAssertTrue(submitFrame(&q, 4, checksumPacket, false, 1518, write, desc, { i, h in }, { idx in }))
     XCTAssertEqual(writtenHeader[0], 1)
-    XCTAssertEqual(UInt16(writtenHeader[8]) | UInt16(writtenHeader[9]) << 8, 34)
-    XCTAssertEqual(UInt16(writtenHeader[10]) | UInt16(writtenHeader[11]) << 8, 16)
+    XCTAssertEqual(UInt16(writtenHeader[6]) | UInt16(writtenHeader[7]) << 8, 34)
+    XCTAssertEqual(UInt16(writtenHeader[8]) | UInt16(writtenHeader[9]) << 8, 16)
+    XCTAssertEqual(UInt16(writtenHeader[10]) | UInt16(writtenHeader[11]) << 8, 0)
     checksumPacket = NetPacket(
       header: 0x1000, frame: 0x2000, bytes: 2994, checksumStart: 34, checksumOffset: 16,
       segmentation: NetSegmentation(gsoType: 0x81, headerBytes: 54, segmentBytes: 1200))
@@ -53,8 +54,9 @@ final class NetTests: XCTestCase {
     XCTAssertEqual(writtenHeader[1], 0x81)
     XCTAssertEqual(UInt16(writtenHeader[2]) | UInt16(writtenHeader[3]) << 8, 54)
     XCTAssertEqual(UInt16(writtenHeader[4]) | UInt16(writtenHeader[5]) << 8, 1200)
-    XCTAssertEqual(UInt16(writtenHeader[8]) | UInt16(writtenHeader[9]) << 8, 34)
-    XCTAssertEqual(UInt16(writtenHeader[10]) | UInt16(writtenHeader[11]) << 8, 16)
+    XCTAssertEqual(UInt16(writtenHeader[6]) | UInt16(writtenHeader[7]) << 8, 34)
+    XCTAssertEqual(UInt16(writtenHeader[8]) | UInt16(writtenHeader[9]) << 8, 16)
+    XCTAssertEqual(UInt16(writtenHeader[10]) | UInt16(writtenHeader[11]) << 8, 0)
     checksumPacket = NetPacket(
       header: 0x1000, frame: 0x2000, bytes: 2994,
       segmentation: NetSegmentation(gsoType: 1, headerBytes: 54, segmentBytes: 1200))
