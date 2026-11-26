@@ -27,6 +27,7 @@ func interruptContext() -> UnsafeRawPointer { UnsafeRawPointer(bitPattern: 0x515
 @_extern(c, "tarwin_watchdog_suspend") func suspendEntry() -> Bool
 @_extern(c, "tarwin_watchdog_resume") func resumeEntry(_ now: UInt64, _ dispatches: UInt64) -> Bool
 @_extern(c, "tarwin_watchdog_extend") func extendEntry() -> Bool
+@_extern(c, "tarwin_watchdog_hardware_present") func hardwarePresentEntry() -> Bool
 
 /// The platform behind the watchdog symbols.
 final class WatchdogWorld: @unchecked Sendable {
@@ -294,10 +295,46 @@ final class WatchdogEntryTests: XCTestCase {
     XCTAssertEqual(nextServiceTimeEntry(), 250)
   }
 
-  func testAPlatformTooSmallForThePolicyRefusesInstallation() {
+  func testAPlatformTooSmallForThePolicyInstallsDetectionWithoutAServicer() {
     watchdogWorld.maximum = 999
-    XCTAssertFalse(install())
-    XCTAssertEqual(serviceEntry(0, 0), 0)
+    XCTAssertTrue(install())
+    XCTAssertFalse(hardwarePresentEntry())
+    // Lockup detection stands on its own (PN-065).
+    cpuOnlineEntry(0, 0)
+    noteScheduledEntry(0, 0)
+    timerInterruptEntry(0, 100, interruptContext())
+    XCTAssertEqual(watchdogWorld.reports.first?.kind, 1)
+    // Nothing is armed, nothing touches the hardware symbols, and the
+    // suspend answer is vacuously true.
+    XCTAssertTrue(watchdogWorld.starts.isEmpty)
+    XCTAssertFalse(armEntry(0, 1))
+    XCTAssertEqual(serviceEntry(1_000, 2), 4)
+    XCTAssertEqual(nextServiceTimeEntry(), .max)
+    XCTAssertFalse(extendEntry())
+    XCTAssertTrue(suspendEntry())
+    XCTAssertTrue(resumeEntry(1_000, 2))
+    XCTAssertEqual(watchdogWorld.services, 0)
+    XCTAssertEqual(watchdogWorld.stops, 0)
+  }
+
+  func testAPlatformWithNoWatchdogHardwareInstallsDetectionWithoutAServicer() {
+    // A zero maximum timeout is the absence of the hardware itself (PN-065).
+    watchdogWorld.maximum = 0
+    XCTAssertTrue(install())
+    XCTAssertFalse(hardwarePresentEntry())
+    cpuOnlineEntry(0, 0)
+    noteScheduledEntry(0, 0)
+    timerInterruptEntry(0, 100, interruptContext())
+    XCTAssertEqual(watchdogWorld.reports.first?.kind, 1)
+    XCTAssertFalse(armEntry(0, 1))
+    XCTAssertEqual(serviceEntry(1_000, 2), 4)
+    XCTAssertTrue(watchdogWorld.starts.isEmpty)
+    XCTAssertEqual(watchdogWorld.services, 0)
+  }
+
+  func testCapableHardwareReportsPresent() {
+    XCTAssertTrue(install())
+    XCTAssertTrue(hardwarePresentEntry())
   }
 
   func testAReleaseLockupPanicsThroughThePanicEntry() {

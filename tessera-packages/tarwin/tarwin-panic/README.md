@@ -51,12 +51,15 @@ runtime and checks its call to `tarwin_stack_check_failed` resolves.
 memory (`watchdogEntryBytesRequired` says how much). The composition forwards
 its CPU hotplug, idle, scheduler, timer, hard-interrupt and clock-service call
 sites to the `tarwin_watchdog_*` symbols and supplies the machine through
-`tarwin_watchdog_platform_*`: maximum timeout, start, service, stop and the
-debug-image lockup report. The timer and hard-interrupt entries take the
+`tarwin_watchdog_platform_*`: maximum timeout (zero when the machine has no
+watchdog hardware), start, service, stop and the debug-image lockup report.
+The timer and hard-interrupt entries take the
 interrupted frame and hand it untouched to the panic capture. A release-image
 lockup panic goes directly into `tarwinPanic`; `tarwin_watchdog_extend` gives
 the panic sequence one last hardware service only when the watchdog had been
-armed. `check-embedded.sh`
+armed. Lockup detection installs whether or not the machine has usable
+watchdog hardware — the two defences of §30.2 stand on their own — and
+`tarwin_watchdog_hardware_present` says which it is (PN-065). `check-embedded.sh`
 keeps every one of those entries as a link root and fails if anything besides
 the watchdog and panic platform boundaries, the freestanding memory routines
 and the stack protector's symbols remains undefined.
