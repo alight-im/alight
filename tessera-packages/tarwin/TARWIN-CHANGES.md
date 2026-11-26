@@ -10,7 +10,7 @@ Initial development train; not certified. See [coverage](docs/coverage.md).
 
 **Semantic changes:** None relative to a prior shipping Tarwin train.
 
-**Late-loaded static TLS:** `TarwinLoaderMemory` now initializes a late-loaded image's static-TLS block in every existing thread before publishing the block (TVISA.md section 19.2, decision LD-149). The copy reads the process's relocated copy-on-write image data and writes user memory only through the kernel's bounded user-copy path; failure unloads the image and leaves the TLS layout unpublished.
+**Late-loaded static TLS:** `TarwinLoaderMemory` now initializes a late-loaded image's static-TLS block in every existing thread before publishing the block (TVISA.md section 19.2, decision LD-149). The copy reads the process's relocated copy-on-write image data and writes user memory only through the kernel's bounded user-copy path; failure unloads the image and leaves the TLS layout unpublished. The initial dependency closure now reserves the 64 KiB late-load surplus automatically before any initializer can run, and rollback preserves that surplus as process-lifetime state (decision LD-150).
 
 **Multiprocessor scheduling-target readout on target:** the three SMP scheduling probes now compose one `SchedulerTargetMeter` per processor, answer `KernelSchedulerPlatform.targetMeter(on:)`, aggregate the meters through `collectTargetMeasuresLocked` and print the section 12.11 distributions at the end of the QEMU run (decision TS-153). The probe has one kernel process, so its switch measurement exercises the within-process distribution and reports zero between-process samples. This is target evidence for the measurement path; the emulator's instruction-counted figures are not reference-device target results.
 

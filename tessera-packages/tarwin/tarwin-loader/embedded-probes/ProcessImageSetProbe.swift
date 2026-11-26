@@ -17,6 +17,7 @@ struct ProcessImageSetProbeInstaller: ProcessImageInstaller {
   mutating func install(_ image: Int, imports: UnsafeBufferPointer<UInt64>)
     -> ProcessImageInstalled?
   { installed }
+  mutating func finishLoad(context: ImageInitializerContext) -> Bool { true }
   mutating func remove(_ image: Int) {}
   mutating func close(_ image: Int) {}
 }

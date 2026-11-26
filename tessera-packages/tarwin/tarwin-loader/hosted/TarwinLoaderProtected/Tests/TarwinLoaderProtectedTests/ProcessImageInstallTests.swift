@@ -598,7 +598,11 @@ final class ProcessImageInstallTests: XCTestCase {
       XCTAssertNotEqual(blocks[0].reservation.blockOffset, blocks[1].reservation.blockOffset)
       process.images.unloadAll(installer: &process.installer)
       XCTAssertTrue(process.isEmpty)
-      XCTAssertEqual(process.layout.pointee.bytesAboveThreadPointer, empty)
+      // The images' blocks are gone with them, while the surplus remains
+      // process-lifetime state once the initial load publishes it, ending
+      // exactly 64 KiB after the layout the process began with.
+      XCTAssertTrue(process.layout.pointee.hasSurplus)
+      XCTAssertEqual(process.layout.pointee.bytesAboveThreadPointer, empty + 65536)
     }
     XCTAssertEqual(kernel.cache.holds, 0)
   }
@@ -635,7 +639,7 @@ final class ProcessImageInstallTests: XCTestCase {
       XCTAssertEqual(process.launch(executable).load, .loaded(first: 0, count: 1))
       // Process creation closes the set of initial images by reserving the
       // late-load surplus. The two threads already exist when the image loads.
-      XCTAssertTrue(process.layout.pointee.reserveSurplus())
+      XCTAssertTrue(process.layout.pointee.hasSurplus)
       let firstThread = process.state.addThread()
       let secondThread = process.state.addThread()
       let before = process.layout.pointee
@@ -690,7 +694,7 @@ final class ProcessImageInstallTests: XCTestCase {
     try protected.machine.run(cpu: 0) {
       let process = try InstallProcess(kernel, in: protected)
       XCTAssertEqual(process.launch(executable).load, .loaded(first: 0, count: 1))
-      XCTAssertTrue(process.layout.pointee.reserveSurplus())
+      XCTAssertTrue(process.layout.pointee.hasSurplus)
       let thread = process.state.addThread()
       let made = process.loadLater("LateKit")
       XCTAssertEqual(made.load, .loaded(first: 1, count: 1))
@@ -720,7 +724,7 @@ final class ProcessImageInstallTests: XCTestCase {
     try protected.machine.run(cpu: 0) {
       let process = try InstallProcess(kernel, in: protected)
       XCTAssertEqual(process.launch(executable).load, .loaded(first: 0, count: 1))
-      XCTAssertTrue(process.layout.pointee.reserveSurplus())
+      XCTAssertTrue(process.layout.pointee.hasSurplus)
       _ = process.state.addThread()
       let before = process.layout.pointee
       let holds = kernel.cache.holds
