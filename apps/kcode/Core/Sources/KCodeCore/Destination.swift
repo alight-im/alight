@@ -106,4 +106,17 @@ public struct Destination: Sendable, Equatable {
       "-Xlinker", "-lc++",
     ]
   }
+
+  /// Compiler flags SwiftPM's native build engine needs for a versioned
+  /// macOS destination. Swift Build plans every compile for `--triple`'s OS
+  /// version; the native engine still plans a package at its own deployment
+  /// target, so a macOS triple is passed to the compiler as well. iOS-family
+  /// triples are excluded because their cross builds also compile host tools,
+  /// which must keep the host target.
+  public var nativeBuildSystemSwiftPMFlags: [String] {
+    guard let triple = targetTriple,
+          triple.contains("-apple-macosx")
+    else { return [] }
+    return ["-Xswiftc", "-target", "-Xswiftc", triple]
+  }
 }
