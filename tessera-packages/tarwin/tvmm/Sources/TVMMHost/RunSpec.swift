@@ -17,7 +17,7 @@ public struct UsageError: Error, Sendable {
 ///            [--net nat|none|tap] [--cpu-features <group>,...|none]
 ///            [--snapshots <dir>] [--restore <id>] [--sockets <dir>]
 ///            [--share <tag>=<dir>]... [--share-ro <tag>=<dir>]...
-///            [--share-window-mib <mib>]
+///            [--share-window-mib <mib>] [--pmem <path>=<mib>]
 ///            [--input <socket>] [--input-devices <kind>,...]
 public struct RunSpec: Equatable, Sendable {
   /// Host attachment for the guest's virtio-net device. `nat` gives the
@@ -83,6 +83,17 @@ public struct RunSpec: Equatable, Sendable {
   public var input: URL?
   /// The kinds of input device the machine has, by name; nil: every kind.
   public var inputDevices: [String]?
+  /// The machine's persistent-memory backing (§24.3 virtio-pmem): a host
+  /// file of exactly this size, directly addressed by the guest.
+  public struct PersistentMemory: Equatable, Sendable {
+    public var file: URL
+    public var sizeMiB: UInt64
+    public init(file: URL, sizeMiB: UInt64) {
+      self.file = file
+      self.sizeMiB = sizeMiB
+    }
+  }
+  public var persistentMemory: PersistentMemory?
 
   /// The kinds of input device a machine can have.
   public static let inputKinds = ["keyboard", "pointer", "tablet", "touch"]
@@ -116,7 +127,7 @@ public let usage = """
              [--net nat|none|tap] [--cpu-features <group>,...|none]
              [--snapshots <dir>] [--restore <id>] [--sockets <dir>]
              [--share <tag>=<dir>]... [--share-ro <tag>=<dir>]...
-             [--share-window-mib <mib>]
+             [--share-window-mib <mib>] [--pmem <path>=<mib>]
              [--input <socket>] [--input-devices <kind>,...]
     tvmm --version
 
@@ -150,6 +161,14 @@ public let usage = """
   the files in the host's memory instead of copies of its own.
   --share-window-mib is how much of the guest's address space each
   window takes, a multiple of 2; 0 gives the devices no window.
+
+  --pmem gives the guest a virtio-pmem device whose directly addressed
+  memory is the host file <path>, <mib> MiB long (KVM backend). A new or
+  empty file is made that size; an existing file must already have exactly
+  that size, so its contents are the memory it last held, and one machine
+  has the file at a time. The memory is part of the machine, but snapshots
+  do not carry it yet, so --pmem and
+  --snapshots do not go together.
 
   --input gives the guest input devices (KVM backend; virtio-input: a keyboard, a
   pointer, an absolute tablet and a multi-touch surface, or those
@@ -265,6 +284,18 @@ public func parseCommandLine(_ arguments: [String]) throws -> CommandLine {
     }
     spec.shareWindowMiB = mib
   }
+  if args.contains("--pmem") {
+    guard let backing = value(args, "--pmem"), let equals = backing.lastIndex(of: "=") else {
+      throw UsageError("--pmem needs <path>=<mib>")
+    }
+    let path = String(backing[..<equals])
+    let size = backing[backing.index(after: equals)...]
+    guard !path.isEmpty, let mib = UInt64(size), mib != 0, mib <= 1 << 20 else {
+      throw UsageError("--pmem size must be 1 to 1,048,576 MiB")
+    }
+    spec.persistentMemory = RunSpec.PersistentMemory(
+      file: URL(fileURLWithPath: path), sizeMiB: mib)
+  }
   spec.input = value(args, "--input").map { URL(fileURLWithPath: $0) }
   if let devices = value(args, "--input-devices") {
     guard spec.input != nil else { throw UsageError("--input-devices needs --input") }
@@ -279,6 +310,9 @@ public func parseCommandLine(_ arguments: [String]) throws -> CommandLine {
   }
   guard spec.shares.isEmpty || spec.snapshots == nil else {
     throw UsageError("a machine with --share takes no snapshots: drop --snapshots")
+  }
+  guard spec.persistentMemory == nil || spec.snapshots == nil else {
+    throw UsageError("a machine with --pmem takes no snapshots: drop --snapshots")
   }
   if let restore = value(args, "--restore") {
     guard let identifier = UInt64(restore), identifier != 0 else {

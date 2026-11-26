@@ -413,6 +413,258 @@ final class MemoryBalloon: DeviceHost, BalloonHost, @unchecked Sendable {
   }
 }
 
+/// Open the regular file behind a virtio-pmem device. A new or empty file
+/// is made exactly `bytes` long; a nonempty existing file must already
+/// have exactly that length, so an invocation can never truncate another
+/// memory's contents away (VM-068).
+enum PersistentMemoryFile {
+  static func openBacking(path: String, bytes: UInt64) -> Int32? {
+    guard bytes != 0, bytes % 4096 == 0, bytes <= UInt64(Int64.max) else { return nil }
+    let descriptor = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+    // One directly addressed memory has one machine at a time; the lock is
+    // released by closing this descriptor.
+    guard descriptor >= 0, flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+      if descriptor >= 0 { close(descriptor) }
+      return nil
+    }
+    var status = stat()
+    guard fstat(descriptor, &status) == 0, status.st_mode & S_IFMT == S_IFREG else {
+      close(descriptor)
+      return nil
+    }
+    if off_t(bytes) == status.st_size { return descriptor }
+    guard status.st_size == 0, ftruncate(descriptor, off_t(bytes)) == 0 else {
+      close(descriptor)
+      return nil
+    }
+    return descriptor
+  }
+}
+
+private enum PmemFlushStage {
+  case idle
+  case requested
+  case running
+  case complete(PmemFlushCompletion)
+}
+
+private struct PmemFlushTarget: @unchecked Sendable {
+  var base: UnsafeMutableRawPointer
+  var length: Int
+  var descriptor: Int32
+
+  func flush() -> Bool {
+    var synced = false
+    while true {
+      if msync(base, length, MS_SYNC) == 0 {
+        synced = true
+        break
+      }
+      if errno != EINTR { break }
+    }
+    var durable = false
+    while true {
+      if fdatasync(descriptor) == 0 {
+        durable = true
+        break
+      }
+      if errno != EINTR { break }
+    }
+    return synced && durable
+  }
+}
+
+private final class PmemResumeBox: @unchecked Sendable {
+  var resume: (() -> Void)?
+}
+
+/// One backing-flush operation at a time, off the machine's device lane.
+/// The worker owns the host operation generation: a request becomes one
+/// completion exactly once, reset waits for and consumes any operation of
+/// the old generation, and destruction stops only after a running operation
+/// has finished (VM-068).
+private final class PmemFlushShared: @unchecked Sendable {
+  var mutex = pthread_mutex_t()
+  var condition = pthread_cond_t()
+  var stage = PmemFlushStage.idle
+  var stopping = false
+
+  init() {
+    pthread_mutex_init(&mutex, nil)
+    pthread_cond_init(&condition, nil)
+  }
+  deinit {
+    pthread_cond_destroy(&condition)
+    pthread_mutex_destroy(&mutex)
+  }
+
+  func isRequested() -> Bool {
+    if case .requested = stage { return true }
+    return false
+  }
+  func isIdle() -> Bool {
+    if case .idle = stage { return true }
+    return false
+  }
+  func isActive() -> Bool {
+    if case .requested = stage { return true }
+    if case .running = stage { return true }
+    return false
+  }
+}
+
+private final class PmemFlushWorker: @unchecked Sendable {
+  private let shared = PmemFlushShared()
+  private var thread: HostThread?
+  private var joined = false
+
+  init?(
+    perform: @escaping @Sendable () -> Bool,
+    completed: @escaping @Sendable () -> Void
+  ) {
+    thread = nil
+    let state = shared
+    let made = HostThread {
+      while true {
+        pthread_mutex_lock(&state.mutex)
+        while !state.stopping && !state.isRequested() {
+          pthread_cond_wait(&state.condition, &state.mutex)
+        }
+        if state.stopping && !state.isRequested() {
+          pthread_mutex_unlock(&state.mutex)
+          return
+        }
+        state.stage = .running
+        pthread_mutex_unlock(&state.mutex)
+
+        let succeeded = perform()
+
+        pthread_mutex_lock(&state.mutex)
+        state.stage = .complete(succeeded ? .success : .failure)
+        pthread_cond_broadcast(&state.condition)
+        pthread_mutex_unlock(&state.mutex)
+        completed()
+      }
+    }
+    guard let made else { return nil }
+    thread = made
+  }
+
+  deinit { stop() }
+
+  func stop() {
+    guard !joined else { return }
+    joined = true
+    pthread_mutex_lock(&shared.mutex)
+    shared.stopping = true
+    pthread_cond_broadcast(&shared.condition)
+    pthread_mutex_unlock(&shared.mutex)
+    thread?.join()
+  }
+
+  func begin() -> Bool {
+    pthread_mutex_lock(&shared.mutex)
+    defer { pthread_mutex_unlock(&shared.mutex) }
+    guard !shared.stopping, shared.isIdle() else { return false }
+    shared.stage = .requested
+    pthread_cond_signal(&shared.condition)
+    return true
+  }
+
+  func finish() -> PmemFlushCompletion? {
+    pthread_mutex_lock(&shared.mutex)
+    defer { pthread_mutex_unlock(&shared.mutex) }
+    guard case .complete(let completion) = shared.stage else { return nil }
+    shared.stage = .idle
+    return completion
+  }
+
+  /// Consume a completed operation when the generation is quiesced. False
+  /// while one is requested or running; the caller retries after the lane
+  /// wakes for the worker's completion.
+  func quiesce() -> Bool {
+    pthread_mutex_lock(&shared.mutex)
+    defer { pthread_mutex_unlock(&shared.mutex) }
+    if shared.isActive() { return false }
+    if case .complete = shared.stage { shared.stage = .idle }
+    return true
+  }
+}
+
+/// The host side of virtio-pmem (§24.3, VM-068). The memory object's pages
+/// are the backing file's shared pages, so the guest writes the file in
+/// place. Flushes run on the worker above rather than stopping every device
+/// behind a large file's writeback; the worker's completion schedules the
+/// retained virtqueue head on the machine lane.
+final class PersistentMemory: DeviceHost, PersistentMemoryHost, @unchecked Sendable {
+  private let descriptor: Int32
+  /// The open backing file, for the memory-object placement that happens
+  /// before the device is composed.
+  var fileDescriptor: Int32 { descriptor }
+  let persistentMemory: GuestAperture
+  var device: VirtioPmem?
+  private let flushes: PmemFlushWorker
+
+  init?(
+    path: String, bytes: UInt64, base: UnsafeMutableRawPointer,
+    aperture: GuestAperture, memory: GuestRam, lane: Lane,
+    deliver: @escaping (UInt64, UInt32) -> Bool
+  ) {
+    guard bytes <= UInt64(Int.max), let descriptor = PersistentMemoryFile.openBacking(
+      path: path, bytes: bytes)
+    else { return nil }
+    self.descriptor = descriptor
+    persistentMemory = aperture
+    let target = PmemFlushTarget(base: base, length: Int(bytes), descriptor: descriptor)
+    let resume = PmemResumeBox()
+    guard
+      let flushes = PmemFlushWorker(
+        perform: { target.flush() },
+        completed: {
+          lane.serialized {
+            lane.wakeAll()
+            resume.resume?()
+          }
+        })
+    else {
+      close(descriptor)
+      return nil
+    }
+    self.flushes = flushes
+    super.init(memory: memory, lane: lane, deliver: deliver)
+    resume.resume = { [weak self] in _ = self?.device?.resume() }
+  }
+
+  deinit {
+    // The worker can be inside fdatasync; it finishes that operation before
+    // the descriptor it names is closed. HostMachine also stops it before
+    // the runtime objects it completes into are torn down.
+    flushes.stop()
+    close(descriptor)
+  }
+
+  func stopFlushes() { flushes.stop() }
+
+  func pin(layout: SplitQueueLayout) -> Bool { true }
+
+  func reset() -> Bool {
+    // Sleeping here yields the lane, so the worker's completion can enter
+    // it, wake this reset and schedule nothing behind it. The loop cannot
+    // miss that wake: the completion enters the lane only after the sleep
+    // has released it.
+    while !flushes.quiesce() { lane.sleep() }
+    return true
+  }
+
+  func beginFlush() -> Bool { flushes.begin() }
+
+  func finishFlush() -> PmemFlushCompletion? { flushes.finish() }
+
+  func schedule() {
+    lane.later { [weak self] in _ = self?.device?.resume() }
+  }
+}
+
 /// The machine's precise-time clock (§24.3 "PTP clock", VM-065): UTC and
 /// monotonic physical time read from the hosting kernel. This composition
 /// offers no alarm clocks and no counter cross-timestamps; a request of one
