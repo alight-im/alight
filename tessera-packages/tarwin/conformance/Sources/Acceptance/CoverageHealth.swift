@@ -4,7 +4,7 @@ struct CoverageHealth: Equatable {
   let healthy: Bool
 }
 
-private func coveragePrefixLines(root: String, ref: Reference, key: String, marker: String) -> [String]? {
+func coveragePrefixLines(root: String, ref: Reference, key: String, marker: String) -> [String]? {
   let url = URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
     .appendingPathComponent(ref.serial).appendingPathComponent(key)
     .appendingPathComponent("tarwin-1.log")
@@ -29,7 +29,7 @@ private func coveragePrefixLines(root: String, ref: Reference, key: String, mark
   return nil
 }
 
-private func commonCoverageFields(
+func commonCoverageFields(
   _ lines: [String], header: String, terminator: String, key: String, ref: Reference,
   collection: UUID
 ) -> [Int: [String]]? {

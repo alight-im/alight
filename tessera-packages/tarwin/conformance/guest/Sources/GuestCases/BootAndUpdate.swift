@@ -233,7 +233,7 @@ private func fallback(_ checks: inout Observations) {
     "arming the active slot is refused and writes nothing")
 }
 
-private func exhaustion(_ checks: inout Observations) {
+private func exhaustion(_ checks: inout Observations) -> Bool {
   // Neither slot was ever confirmed: A is armed afresh, B after it, and
   // nothing comes up.
   var machine = Machine()
@@ -241,7 +241,7 @@ private func exhaustion(_ checks: inout Observations) {
   checks.expect(machine.provision(confirmedA()) && machine.armB() == .armed, "B is armed")
   guard var start = machine.stored else {
     checks.fail("the armed variable is readable")
-    return
+    return false
   }
   // A new installation's other slot: the tries an armed slot gets, unconfirmed.
   start.a = start.b
@@ -304,6 +304,7 @@ private func exhaustion(_ checks: inout Observations) {
     "a confirmed slot whose boot set keeps being refused is left for the other slot")
   checks.expect(
     refused.stored?.a == good?.a, "the slot fallen back to kept its confirmation meanwhile")
+  return true
 }
 
 private func powerLoss(_ checks: inout Observations) {
@@ -415,15 +416,70 @@ private func damage(_ checks: inout Observations) {
     "the undamaged variable selects its armed slot again")
 }
 
-private func abFallback(_ checks: inout Observations) {
+/// The four independently defined behaviour groups of `boot.ab-fallback`.
+/// Each value is the exact outcome vocabulary the controller seals.
+private struct BootABFallbackHealth {
+  var fallback: StaticString = "incomplete"
+  var exhaustion: StaticString = "incomplete"
+  var powerLoss: StaticString = "incomplete"
+  var damage: StaticString = "incomplete"
+}
+
+private func abFallback(_ checks: inout Observations, health: inout BootABFallbackHealth) {
+  var failures = checks.failureCount
   fallback(&checks)
-  exhaustion(&checks)
+  health.fallback = checks.failureCount == failures ? "completed-passed" : "completed-failed"
+
+  failures = checks.failureCount
+  let exhaustionCompleted = exhaustion(&checks)
+  if !exhaustionCompleted {
+    health.exhaustion = checks.failureCount == failures ? "incomplete" : "failed-incomplete"
+  } else {
+    health.exhaustion = checks.failureCount == failures ? "completed-passed" : "completed-failed"
+  }
+
+  failures = checks.failureCount
   powerLoss(&checks)
+  health.powerLoss = checks.failureCount == failures ? "completed-passed" : "completed-failed"
+
+  failures = checks.failureCount
   damage(&checks)
+  health.damage = checks.failureCount == failures ? "completed-passed" : "completed-failed"
+}
+
+private func bootHealthRow(
+  _ capture: inout Capture, _ behaviour: StaticString, _ outcome: StaticString
+) {
+  capture.text("boot-ab-fallback")
+  capture.byte(9)
+  capture.text(behaviour)
+  capture.byte(9)
+  capture.text(outcome)
+  capture.byte(10)
+}
+
+private func measuredABFallback(_ context: inout CaseContext) {
+  let heap = HeapMark()
+  var checks = Observations()
+  var health = BootABFallbackHealth()
+  abFallback(&checks, health: &health)
+  let restored = heap.restored
+  context.capture.text("tarwin-boot-ab-fallback-health\tv1\t26.11.1\n")
+  context.capture.row("collection", context.collection)
+  context.capture.row("key", context.key)
+  context.capture.row("arch", context.architecture)
+  context.capture.row("build", context.build)
+  bootHealthRow(&context.capture, "fallback-countdown-and-confirmation", health.fallback)
+  bootHealthRow(&context.capture, "exhaustion-recovery-and-refusal-charge", health.exhaustion)
+  bootHealthRow(&context.capture, "power-loss-write-atomicity", health.powerLoss)
+  bootHealthRow(&context.capture, "damage-rejection", health.damage)
+  context.capture.text("end\ttarwin-boot-ab-fallback-health\n")
+  checks.report(&context)
+  context.expect(restored, "the heap returned to its starting state")
 }
 
 func bootAndUpdateCases() -> [GuestCase] {
   [
-    GuestCase("boot.ab-fallback") { context in measured(&context, abFallback) }
+    GuestCase("boot.ab-fallback") { context in measuredABFallback(&context) }
   ]
 }
