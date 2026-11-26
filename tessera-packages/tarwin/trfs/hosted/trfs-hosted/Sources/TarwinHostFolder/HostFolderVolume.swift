@@ -7,6 +7,19 @@ import Synchronization
 import TarwinFsWire
 import TarwinReadOnlyFS
 
+#if os(Linux)
+// Glibc's Swift module does not import <sys/xattr.h>. These are ordinary
+// libc symbols on Linux, not private syscall numbers.
+@_silgen_name("fgetxattr")
+private func linuxFGetXattr(_ fd: Int32, _ name: UnsafePointer<CChar>, _ value: UnsafeMutableRawPointer?, _ size: Int) -> Int
+@_silgen_name("fsetxattr")
+private func linuxFSetXattr(_ fd: Int32, _ name: UnsafePointer<CChar>, _ value: UnsafeRawPointer?, _ size: Int, _ flags: Int32) -> Int32
+@_silgen_name("flistxattr")
+private func linuxFListXattr(_ fd: Int32, _ list: UnsafeMutablePointer<CChar>?, _ size: Int) -> Int
+@_silgen_name("fremovexattr")
+private func linuxFRemoveXattr(_ fd: Int32, _ name: UnsafePointer<CChar>) -> Int32
+#endif
+
 /// A Mac folder the user granted through the picker, served to Tarwin as an
 /// A.5 volume. Every path is walked from the granted directory one component
 /// at a time with O_NOFOLLOW, so `..`, `/` and symbolic links never leave it.
@@ -134,6 +147,11 @@ public final class HostFolderVolume: @unchecked Sendable {
   static func status(_ e: Int32) -> FsStatus {
     switch e {
     case ENOENT: return .notFound
+    #if os(macOS)
+    case ENOATTR: return .notFound
+    #else
+    case ENODATA: return .notFound
+    #endif
     case EACCES, EPERM, ELOOP: return .denied
     case ENOSPC, EDQUOT: return .noSpace
     case EEXIST: return .exists
@@ -168,6 +186,62 @@ public final class HostFolderVolume: @unchecked Sendable {
       if n == 0 { return data.count <= maximum ? data : nil }
       data.append(contentsOf: buffer.prefix(n))
       if data.count > maximum { return nil }
+    }
+  }
+
+  // MARK: extended attributes
+
+  private static func validXattrName(_ n: [UInt8]) -> Bool {
+    !n.isEmpty && !n.contains(0)
+  }
+
+  private func openXattrNode(_ path: [[UInt8]]) -> Int32 {
+    guard let st = lstat(path) else { return -1 }
+    let kind = Self.kind(st)
+    guard kind.file || kind.dir else {
+      errno = EPERM
+      return -1
+    }
+    return path.isEmpty ? dup(rootFD) : openFile(path, O_RDONLY)
+  }
+
+  private func xattrGet(_ fd: Int32, _ name: [UInt8], into out: inout [UInt8]) -> Int {
+    Self.cstr(name) { c in
+      #if os(macOS)
+      out.withUnsafeMutableBytes { fgetxattr(fd, c, $0.baseAddress, $0.count, 0, 0) }
+      #else
+      out.withUnsafeMutableBytes { linuxFGetXattr(fd, c, $0.baseAddress, $0.count) }
+      #endif
+    }
+  }
+
+  private func xattrSet(_ fd: Int32, _ name: [UInt8], value: [UInt8]) -> Int32 {
+    Self.cstr(name) { c in
+      value.withUnsafeBytes { bytes in
+        #if os(macOS)
+        fsetxattr(fd, c, bytes.baseAddress, bytes.count, 0, 0)
+        #else
+        linuxFSetXattr(fd, c, bytes.baseAddress, bytes.count, 0)
+        #endif
+      }
+    }
+  }
+
+  private func xattrList(_ fd: Int32, into out: inout [UInt8]) -> Int {
+    #if os(macOS)
+    out.withUnsafeMutableBytes { flistxattr(fd, $0.baseAddress?.assumingMemoryBound(to: CChar.self), $0.count, 0) }
+    #else
+    out.withUnsafeMutableBytes { linuxFListXattr(fd, $0.baseAddress?.assumingMemoryBound(to: CChar.self), $0.count) }
+    #endif
+  }
+
+  private func xattrRemove(_ fd: Int32, _ name: [UInt8]) -> Int32 {
+    Self.cstr(name) { c in
+      #if os(macOS)
+      fremovexattr(fd, c, 0)
+      #else
+      linuxFRemoveXattr(fd, c)
+      #endif
     }
   }
 
@@ -240,7 +314,7 @@ public final class HostFolderVolume: @unchecked Sendable {
       }
       return (.ok, UInt32(bytes.count))
     }
-    let mutating: Set<FsOp> = [.write, .setAttributes, .create, .remove, .rename, .symbolicLink]
+    let mutating: Set<FsOp> = [.write, .setAttributes, .create, .remove, .rename, .symbolicLink, .setXattr, .removeXattr]
     if readOnly && mutating.contains(r.op) { return (.readOnly, 0) }
 
     switch r.op {
@@ -430,6 +504,71 @@ public final class HostFolderVolume: @unchecked Sendable {
       }) else { return (.notFound, 0) }
       guard outcome.0 == .ok else { return (outcome.0, 0) }
       return reply(outcome.1)
+
+    case .getXattr:
+      // Input is the exact attribute name; output is its exact value bytes.
+      guard r.offset == 0, r.outputBytes > 0, let n = name(), Self.validXattrName(n)
+      else { return (.invalid, 0) }
+      let fd = openXattrNode(path)
+      guard fd >= 0 else { return (Self.status(errno), 0) }
+      defer { close(fd) }
+      var probe: [UInt8] = []
+      var size = xattrGet(fd, n, into: &probe)
+      guard size >= 0 else { return (Self.status(errno), 0) }
+      guard size <= Int(r.outputBytes) else { return (.noSpace, 0) }
+      var value = [UInt8](repeating: 0, count: size)
+      if size != 0 {
+        size = xattrGet(fd, n, into: &value)
+        guard size >= 0, size <= value.count else { return (Self.status(errno), 0) }
+        if size != value.count { value.removeLast(value.count - size) }
+      }
+      return reply(value)
+
+    case .setXattr:
+      // Input is `name 0x00 value`; the value is opaque and may itself hold
+      // zero bytes. Offset zero is an unconditional create-or-replace.
+      guard r.output == 0, r.offset == 0, let both = name(),
+        let separator = both.firstIndex(of: 0)
+      else { return (.invalid, 0) }
+      let n = Array(both[..<separator]), value = Array(both[(separator + 1)...])
+      guard Self.validXattrName(n) else { return (.invalid, 0) }
+      let fd = openXattrNode(path)
+      guard fd >= 0 else { return (Self.status(errno), 0) }
+      defer { close(fd) }
+      return xattrSet(fd, n, value: value) == 0 ? (.ok, 0) : (Self.status(errno), 0)
+
+    case .listXattr:
+      // Output is every attribute name, each terminated by zero, sorted for a
+      // stable wire answer. An empty output is an empty list.
+      guard r.input == 0, r.offset == 0, r.outputBytes > 0 else { return (.invalid, 0) }
+      let fd = openXattrNode(path)
+      guard fd >= 0 else { return (Self.status(errno), 0) }
+      defer { close(fd) }
+      var probe: [UInt8] = []
+      var size = xattrList(fd, into: &probe)
+      guard size >= 0 else { return (Self.status(errno), 0) }
+      guard size <= Int(r.outputBytes) else { return (.noSpace, 0) }
+      var packed = [UInt8](repeating: 0, count: size)
+      if size != 0 {
+        size = xattrList(fd, into: &packed)
+        guard size >= 0, size <= packed.count else { return (Self.status(errno), 0) }
+        if size != packed.count { packed.removeLast(packed.count - size) }
+      }
+      var names: [[UInt8]] = []
+      for part in packed.split(separator: 0, omittingEmptySubsequences: true) {
+        names.append(Array(part))
+      }
+      guard names.reduce(0, { $0 + $1.count + 1 }) == packed.count else { return (.invalid, 0) }
+      names.sort { $0.lexicographicallyPrecedes($1) }
+      return reply(names.flatMap { $0 + [0] })
+
+    case .removeXattr:
+      guard r.output == 0, r.offset == 0, let n = name(), Self.validXattrName(n)
+      else { return (.invalid, 0) }
+      let fd = openXattrNode(path)
+      guard fd >= 0 else { return (Self.status(errno), 0) }
+      defer { close(fd) }
+      return xattrRemove(fd, n) == 0 ? (.ok, 0) : (Self.status(errno), 0)
 
     case .statFileSystem:
       guard r.input == 0, r.offset == 0, r.outputBytes >= 64 else { return (.invalid, 0) }

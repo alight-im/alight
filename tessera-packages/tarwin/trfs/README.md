@@ -175,7 +175,8 @@ link delivers those facts through `KernelFileContext.serverEvent` and
 rescan, and a server overflow rescans every Watch of the mount.
 
 Tests: `hosted/trfs-hosted/tests/TRFSHostedTests/ServerVolumeTests.swift`
-drives a real folder through the host-folder server;
+drives a real folder through the host-folder server, whose regular files,
+directories and granted root carry A.5 extended attributes (ST-081);
 `kernel/Tests/TRFSKernelTests/ServerVolumeCallTests.swift` drives the system
 calls against an in-memory server, including server-originated events and
 overflows at the `Watch.read` surface, and
