@@ -90,11 +90,13 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     2>"$out/$target.kcore.log" || { cat "$out/$target.kcore.log" >&2; exit 1; }
   profile "$target" TarwinPanic
   profile "$target" TarwinPanicEntry
+  profile "$target" TarwinWatchdogEntry
   # One program: the entries' calls into TarwinPanic and KCore are checked
   # against the contexts those declare.
-  { sources TarwinPanic; sources TarwinPanicEntry; } | tr '\n' '\0' | xargs -0 "$tool" \
+  { sources TarwinPanic; sources TarwinPanicEntry; sources TarwinWatchdogEntry; } | tr '\n' '\0' | xargs -0 "$tool" \
     --module KCore --sil "$out/$target.kcore.sil" \
     --module TarwinPanic --sil "$out/$target.TarwinPanic.sil" \
-    --module TarwinPanicEntry --sil "$out/$target.TarwinPanicEntry.sil"
+    --module TarwinPanicEntry --sil "$out/$target.TarwinPanicEntry.sil" \
+    --module TarwinWatchdogEntry --sil "$out/$target.TarwinWatchdogEntry.sil"
 done
 echo "TarwinPanic kernel profile holds"

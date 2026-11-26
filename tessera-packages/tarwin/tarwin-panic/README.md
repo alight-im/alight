@@ -17,6 +17,7 @@ context and every `unsafe` states its invariant. Choices the spec leaves open ar
 | Watchdog drivers (§30.2 item 1) | `GenericWatchdog.swift`, `ChipsetWatchdog.swift`, `SoCWatchdog.swift` | The Arm generic watchdog, the chipset watchdog (ACPI WDAT) and the SoC's (DesignWare APB), all over `WatchdogRegisterIO` |
 | Critical services (§30.2 item 3) | `CriticalServices.swift` | The table `tessera.init` registers; a service that is not restarted in time panics |
 | Panic entries (§30.1, §25.2) | `Sources/TarwinPanicEntry/PanicEntry.swift` | The linked kernel's entries: `tarwinPanic(_:context:)`, `tarwin_stack_check_failed` (what the stack protector's `__stack_chk_fail` calls), `tarwin_panic_stop` for the stop interrupt and NMI, `tarwin_panic_in_progress`, and the capture entries, over one installation built in boot-provided memory |
+| Watchdog entries (§30.2, §25.2) | `Sources/TarwinWatchdogEntry/WatchdogEntry.swift` | The linked kernel's fixed symbols for CPU online/offline, idle transitions, scheduler heartbeats, timer and hard-interrupt lockup checks, hardware watchdog service, suspend/resume and the panic path's last service, over one installation built in boot-provided memory |
 | Panic record (§28.4, §30.1) | `record/Sources/TarwinPanicRecord/PanicRecord.swift` (package `record/`) | Joins the capture area to `tarwin-trace`'s record writer, kernel log and trace rings: `reportPanicCause` is a composition's `publish`, `writePanicRecord` its `writeRecord` |
 | Kernel faults (§18.3, §30.1) | `faults/Sources/TarwinPanicFaults/` (package `faults/`) | A kernel fault as each architecture port's trap frame holds it: `cause` is the panic's cause (unexpected fault, tag-check corruption, trap site), `captureKernelFault` the faulting CPU's registers and backtrace |
 | Recovery rules (§30.3) | `Recovery.swift` | What a kernel booted from the recovery boot set may do and in what order: repair, reinstall, erase after credential confirmation, diagnostics export |
@@ -28,9 +29,9 @@ context and every `unsafe` states its invariant. Choices the spec leaves open ar
 ## Boundaries
 
 The kernel composition supplies `PanicPlatform` (interrupt masking, stop
-interrupts, the §28.4 record writer, reset), `WatchdogRegisterIO` (mapped
-register access) and the heartbeats: the scheduler calls
-`LockupDetector.noteScheduled`, the timer interrupt `timerInterrupt`.
+interrupts, the §28.4 record writer, reset) and `WatchdogRegisterIO` (mapped
+register access) when composing the mechanisms directly; the linked kernel uses
+the fixed entry modules instead.
 
 The linked kernel uses the `TarwinPanicEntry` module instead of composing
 `PanicPlatform` itself. Boot calls `installPanicEntry` once with pinned
@@ -45,6 +46,18 @@ the entries the way the kernel links and fails if anything but those
 symbols, the freestanding memory routines and the stack protector's own
 symbols is left undefined, then links tarwin-security's stack-protector
 runtime and checks its call to `tarwin_stack_check_failed` resolves.
+
+`TarwinWatchdogEntry` likewise has one `installWatchdogEntry` in pinned boot
+memory (`watchdogEntryBytesRequired` says how much). The composition forwards
+its CPU hotplug, idle, scheduler, timer, hard-interrupt and clock-service call
+sites to the `tarwin_watchdog_*` symbols and supplies the machine through
+`tarwin_watchdog_platform_*`: maximum timeout, start, service, stop and the
+debug-image lockup report. A release-image lockup panic goes directly into
+`tarwinPanic`; `tarwin_watchdog_extend` gives the panic sequence one last
+hardware service only when the watchdog had been armed. `check-embedded.sh`
+keeps every one of those entries as a link root and fails if anything besides
+the watchdog and panic platform boundaries, the freestanding memory routines
+and the stack protector's symbols remains undefined.
 
 A kernel fault the architecture port classifies as a panic
 (`armExceptionDisposition`, `x64ExceptionDisposition`,

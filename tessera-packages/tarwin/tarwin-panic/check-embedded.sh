@@ -36,7 +36,8 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     compile_one KCore "$root/../kcore/Sources/KCore" "$target" "$stage"
     compile_one TarwinPanic "$root/Sources/TarwinPanic" "$target" "$stage"
     compile_one TarwinPanicEntry "$root/Sources/TarwinPanicEntry" "$target" "$stage"
-    echo "$target: TarwinPanic and TarwinPanicEntry compile in no-allocation Embedded Swift"
+    compile_one TarwinWatchdogEntry "$root/Sources/TarwinWatchdogEntry" "$target" "$stage"
+    echo "$target: TarwinPanic, TarwinPanicEntry and TarwinWatchdogEntry compile in no-allocation Embedded Swift"
 
     # The entries linked the way the kernel links (unreferenced sections
     # dropped), with everything the entry module defines kept: the only
@@ -65,6 +66,46 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     grep -q 'undefined symbol: tarwin_panic_platform_' "$stage/link.log" || {
         cat "$stage/link.log" >&2
         echo "$target: the panic entries did not link up to the platform boundary" >&2; exit 1; }
+
+    # The watchdog entries linked the same way. Their public symbols are the
+    # roots; the only machine symbols they may need are the two platform
+    # boundaries, the freestanding memory routines and the stack protector's.
+    cat >"$stage/watchdog-entries" <<'EOF'
+tarwin_watchdog_cpu_online
+tarwin_watchdog_cpu_offline
+tarwin_watchdog_cpu_enter_idle
+tarwin_watchdog_cpu_exit_idle
+tarwin_watchdog_note_scheduled
+tarwin_watchdog_timer_interrupt
+tarwin_watchdog_hard_interrupt
+tarwin_watchdog_pause
+tarwin_watchdog_resume_detection
+tarwin_watchdog_arm
+tarwin_watchdog_service
+tarwin_watchdog_next_service_time
+tarwin_watchdog_suspend
+tarwin_watchdog_resume
+tarwin_watchdog_extend
+EOF
+    while IFS= read -r symbol; do
+        "$nm" --defined-only "$stage/TarwinWatchdogEntry.o" | grep -Eq "[[:space:]]$symbol$" || {
+            echo "$target: the watchdog entries do not define $symbol" >&2; exit 1; }
+    done <"$stage/watchdog-entries"
+    sed 's/^/--undefined=/' "$stage/watchdog-entries" >"$stage/watchdog-roots"
+    "$linker" --gc-sections -e tarwin_watchdog_timer_interrupt "@$stage/watchdog-roots" --error-limit=0 \
+        "$stage/TarwinWatchdogEntry.o" "$stage/TarwinPanicEntry.o" "$stage/TarwinPanic.o" "$stage/KCore.o"         -o "$stage/watchdog.elf" 2>"$stage/watchdog-link.log" || true
+    sed -n 's/.*undefined symbol: //p' "$stage/watchdog-link.log" | sort -u \
+        | grep -Ev '^(tarwin_(panic|watchdog)_platform_[a-z_]+|mem(set|cpy|move|cmp)|__stack_chk_(fail|guard))$' \
+        >"$stage/watchdog-stray" || true
+    if [ -s "$stage/watchdog-stray" ]; then
+        cat "$stage/watchdog-stray" >&2
+        echo "$target: the watchdog entries need symbols the platform boundaries do not name" >&2
+        exit 1
+    fi
+    grep -q 'undefined symbol: tarwin_watchdog_platform_' "$stage/watchdog-link.log" || {
+        cat "$stage/watchdog-link.log" >&2
+        echo "$target: the watchdog entries did not link up to the platform boundary" >&2; exit 1; }
+    echo "$target: the watchdog entries link with only tarwin_watchdog_platform_* and the panic platform left"
 
     # The stack protector's runtime (tarwin-security) calls
     # `tarwin_stack_check_failed` from `__stack_chk_fail`: linked with the

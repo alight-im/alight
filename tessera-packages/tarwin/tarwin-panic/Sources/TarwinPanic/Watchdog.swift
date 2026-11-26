@@ -109,11 +109,13 @@ public struct WatchdogServicer<Hardware: PlatformWatchdog & ~Copyable>: ~Copyabl
   }
 
   /// Service the watchdog if it is due and the scheduler has made progress.
+  /// `panicActive` is whether the kernel has panicked; a failed kernel never
+  /// has its watchdog fed again.
   @_semantics("tarwin.context.any")
   public mutating func service(
-    now: UInt64, dispatches: UInt64, panic: borrowing PanicState
+    now: UInt64, dispatches: UInt64, panicActive: Bool
   ) -> WatchdogServiceResult {
-    guard armed, !suspended, !panic.isPanicking else { return .inactive }
+    guard armed, !suspended, !panicActive else { return .inactive }
     guard now >= lastService, now - lastService >= policy.serviceIntervalNanoseconds else {
       return .notDue
     }
@@ -122,6 +124,14 @@ public struct WatchdogServicer<Hardware: PlatformWatchdog & ~Copyable>: ~Copyabl
     lastService = now
     lastDispatches = dispatches
     return .serviced
+  }
+
+  /// Service the watchdog if it is due and the scheduler has made progress.
+  @_semantics("tarwin.context.any")
+  public mutating func service(
+    now: UInt64, dispatches: UInt64, panic: borrowing PanicState
+  ) -> WatchdogServiceResult {
+    service(now: now, dispatches: dispatches, panicActive: panic.isPanicking)
   }
 
   /// When the watchdog thread must next run, or nil when nothing is armed.
