@@ -94,6 +94,27 @@ final class KMetalParavirtualPresentationTests: XCTestCase {
     }
   }
 
+  func testATextureOutsideProfileOneNeverReachesTheRing() {
+    withParavirtualGpu { queue, lane, context, textures, memory, grant in
+      guard
+        let wrongFormat = textures.create(
+          context: context, binding: sourceBinding, width: 4, height: 4, depth: 1, layers: 1,
+          mipLevels: 1, sampleCount: 1, format: KMetalTvGpuTextureProfile.bgra8Unorm + 1,
+          layout: KMetalTvGpuTextureProfile.linear, compression: 0,
+          usage: KMetalTextureUsage.presentSource)
+      else { return XCTFail() }
+      XCTAssertEqual(
+        queue.present(
+          .texture(wrongFormat), deadline: 20, now: 1, context: context, textures: &textures),
+        .refused(.invalidSource))
+      var interrupt = CountingInterrupt()
+      XCTAssertEqual(
+        lane.pollCommand(now: 2, resolveRead: sourceGrant(memory, grant), interrupt: &interrupt),
+        .empty)
+      XCTAssertEqual(interrupt.raises, 0)
+    }
+  }
+
   func testTheDoorbellRingsOncePerPublishedCommandOnly() {
     withParavirtualGpu { queue, lane, context, textures, _, _ in
       var interrupt = CountingInterrupt()
