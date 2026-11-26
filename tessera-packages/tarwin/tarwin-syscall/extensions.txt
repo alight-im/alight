@@ -121,6 +121,11 @@ Power.unregisterWakeSource
 Power.setWakeSourceEnabled
 Power.selectWakeSource
 Power.readWakeSourcePattern
+# §26.5: the power service's battery-usage view of the kernel's process
+# energy accounts, a bank of its own so the earlier Power numbers never
+# move (PW-115)
+@0x10950
+Power.energyAccounts
 # §9.4, §19.1–2: the DeviceKit manager's DeviceRoot resource. A bank of its
 # own so every existing private number stays where it is (decision DV-122).
 @0x10a00

@@ -38,11 +38,19 @@ public struct EnergyAccountReport: Equatable {
   public let account: EnergyAccount
   public let processSlot: Int
   public let usage: EnergyUsage
+  /// The row's CPU accounting could not be settled (for example because a
+  /// CPU clock input regressed), so `usage` is what the account held at its
+  /// last boundary rather than an exact sample. Never silently republish
+  /// such a row as zero-energy work.
+  public let unavailable: Bool
 
-  public init(account: EnergyAccount, processSlot: Int, usage: EnergyUsage) {
+  public init(
+    account: EnergyAccount, processSlot: Int, usage: EnergyUsage, unavailable: Bool = false
+  ) {
     self.account = account
     self.processSlot = processSlot
     self.usage = usage
+    self.unavailable = unavailable
   }
 }
 
@@ -204,8 +212,11 @@ public struct EnergyLedger: ~Copyable {
     activeAccountCount -= 1
   }
 
+  /// Open the account of the process the composition keeps at `slot`. A
+  /// slot of 2^24 or more is refused because the paging cursor of
+  /// `accounts(after:limit:at:yield:)` packs a slot in 24 bits.
   public mutating func openProcess(at slot: Int) -> EnergyAccount? {
-    guard accounts.indices.contains(slot), accounts[slot].usage == nil,
+    guard slot < 1 << 24, accounts.indices.contains(slot), accounts[slot].usage == nil,
       accounts[slot].generation != .max
     else { return nil }
     accounts[slot].generation += 1
@@ -373,6 +384,64 @@ public struct EnergyLedger: ~Copyable {
     return EnergyAccountScan(
       activeAccounts: active, sampledAccounts: sampled, unavailableAccounts: unavailable)
   }
+  /// One page of open process accounts, oldest first, each settled to the
+  /// same Boot-time instant, for the power service's battery-usage export
+  /// (decision PW-115). The cursor packs the generation in its high 40 bits
+  /// and the process slot in its low 24, so a slot index of 2^24 or more can
+  /// never be paged and `openProcess` refuses it; zero means the first page.
+  /// The answer is the cursor of the next page, zero when the list ended, and
+  /// nil when the cursor names an account that has closed or been recycled
+  /// since — the reader starts again from zero rather than trust a page that
+  /// skipped rows. A row whose CPU accounting cannot be settled is yielded
+  /// with `unavailable` set and the usage the account last held, never
+  /// dropped: a missing row would be a silently zero-energy process. The walk
+  /// follows the open-account list, so a page's cost is the page's rows and
+  /// their CPUs, never empty capacity or closed history.
+  public mutating func accounts(
+    after cursor: UInt64, limit: Int, at now: UInt64,
+    yield: (EnergyAccountReport) -> Void
+  ) -> UInt64? {
+    var slot = activeHead
+    if cursor != 0 {
+      let cursorSlot = Int(cursor & 0xff_ffff)
+      let cursorGeneration = cursor >> 24
+      guard accounts.indices.contains(cursorSlot),
+        accounts[cursorSlot].generation == cursorGeneration,
+        accounts[cursorSlot].usage != nil
+      else { return nil }
+      slot = accounts[cursorSlot].activeNext
+    }
+    var last = cursor
+    var yielded = 0
+    while slot >= 0, yielded < limit {
+      let current = slot
+      slot = accounts[current].activeNext
+      guard let held = accounts[current].usage else { continue }
+      let generation = accounts[current].generation
+      let account = EnergyAccount(book: book, generation: generation, slot: current)
+      if let usage = sample(account, at: now) {
+        yield(EnergyAccountReport(account: account, processSlot: current, usage: usage))
+      } else {
+        yield(
+          EnergyAccountReport(
+            account: account, processSlot: current, usage: held, unavailable: true))
+      }
+      last = (generation << 24) | UInt64(current)
+      yielded += 1
+    }
+    return slot >= 0 ? last : 0
+  }
+
+  /// Close the open account at `slot`, answering its final summary; nil
+  /// when no account is open there or a CPU interval or driver counter
+  /// still binds it. The token never leaves the kernel, so a caller that
+  /// knows the slot needs no other proof.
+  public mutating func closeProcess(at slot: Int) -> EnergyUsage? {
+    guard accounts.indices.contains(slot), accounts[slot].usage != nil else { return nil }
+    let account = EnergyAccount(book: book, generation: accounts[slot].generation, slot: slot)
+    return close(account)
+  }
+
   /// Archive the returned summary before recycling the process slot. A live
   /// device binding or CPU interval prevents reuse even after process exit.
   /// The inverse counts make that proof direct rather than a scan of every

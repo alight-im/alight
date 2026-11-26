@@ -9,7 +9,7 @@ import TarwinSyscall
 
 // What the power service asks of the kernel through its `Power` resource
 // (Tarwin §9.4, §26.2; decision PW-110): the train-private calls of the
-// banks at 0x10900, 0x10910, 0x10920, 0x10930 and 0x10940. `Power.wakeLocks`
+// banks at 0x10900, 0x10910, 0x10920, 0x10930, 0x10940 and 0x10950. `Power.wakeLocks`
 // is how "the power service sees who holds what", and `Power.revokeWakeLock`
 // is its revocation under thermal or battery policy. The thermal calls (§26.4;
 // decision PW-111) carry a sensor driver's zones and samples to the kernel's
@@ -20,7 +20,9 @@ import TarwinSyscall
 // power policy for one frequency cluster. The wake-source calls (§26.2,
 // DeviceKit.md section 16.4; decision PW-114) carry drivers' wake-event
 // declarations, their owner-side enables, the service's wake selection and
-// the service's view of the registry.
+// the service's view of the registry. `Power.energyAccounts` (§26.5;
+// decision PW-115) is the power service's battery-usage read of the kernel's
+// process-energy accounts.
 
 /// How one call of the power service ended.
 public enum PowerServiceOutcome: Equatable, Sendable {
@@ -104,6 +106,10 @@ public protocol PowerServiceContext {
     -> PowerServiceOutcome
   /// Write the fixed wire record of a network pattern to `address`.
   mutating func readWakeSourcePattern(resource: UInt64, source: UInt64, address: UInt64)
+    -> PowerServiceOutcome
+  /// One page of the open process-energy accounts, oldest first, written as
+  /// version-1 records (§26.5; decision PW-115).
+  mutating func energyAccounts(resource: UInt64, cursor: UInt64, address: UInt64, bytes: UInt64)
     -> PowerServiceOutcome
 }
 
@@ -189,6 +195,22 @@ public enum WakeSourceKindWire {
   }
 }
 
+/// The version-1 record of `Power.energyAccounts`, 72 little-endian bytes
+/// (§26.5, decision PW-115): the process's koid, its run time and
+/// unmodelled run time in nanoseconds, the CPU, GPU, display and radio
+/// energy in microjoules, the count of driver energy reports lost, and
+/// flags (`UInt64`; bit 0: the account's CPU accounting could not be
+/// settled to the scan instant, so the row is what the account last held —
+/// never republish it as exact). Energy the drivers have not reported yet
+/// is part of no row: the scan is what the kernel knows when it answers.
+public enum EnergyAccountListing {
+  public static let version: UInt64 = 1
+  public static let recordBytes = 72
+  /// The most records one call writes: what the kernel builds in its own
+  /// scratch while the energy state is held, before it touches user memory.
+  public static let pageRecords = 16
+}
+
 /// The fixed version-1 record a network wake pattern crosses in, 288
 /// little-endian bytes: version and the pattern's offset and byte count
 /// (`UInt64`), a zero reserved word, then 128 bytes of significant data and
@@ -228,6 +250,7 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
     case TarwinCall.powerSetWakeSourceEnabled: 4
     case TarwinCall.powerSelectWakeSource: 3
     case TarwinCall.powerReadWakeSourcePattern: 3
+    case TarwinCall.powerEnergyAccounts: 5
     default: nil
     }
   }
@@ -356,6 +379,14 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
       else { return Self.error(1) }
       return unsafe Self.map(
         context.wakeLocks(resource: words[0], cursor: words[2], address: words[3], bytes: words[4]))
+    case TarwinCall.powerEnergyAccounts:
+      guard unsafe words[1] == EnergyAccountListing.version,
+        unsafe userBufferInRange(
+          words[3], words[4], context.userRange.lowerBound, context.userRange.upperBound)
+      else { return Self.error(1) }
+      return unsafe Self.map(
+        context.energyAccounts(
+          resource: words[0], cursor: words[2], address: words[3], bytes: words[4]))
     default: return Self.error(10)
     }
   }
@@ -368,10 +399,10 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
 ///     PowerServiceCalls(
 ///       context: KernelPowerServiceContext(
 ///         calls: calls, space: power, thermal: thermal, policy: policy,
-///         wakeSources: wakeSources, resources: resources))
+///         wakeSources: wakeSources, energy: energy, resources: resources))
 ///
 /// for the call numbers of the banks at 0x10900, 0x10910, 0x10920,
-/// 0x10930 and 0x10940.
+/// 0x10930, 0x10940 and 0x10950.
 @safe
 public struct KernelPowerServiceContext<M: PowerCallMachine>: PowerServiceContext {
   public var calls: KernelCallContext<M>
@@ -379,22 +410,25 @@ public struct KernelPowerServiceContext<M: PowerCallMachine>: PowerServiceContex
   public let thermal: UnsafePointer<KernelThermalSpace>
   public let policy: UnsafePointer<KernelPowerPolicySpace>
   public let wakeSources: UnsafePointer<KernelWakeSourceSpace>
+  public let energy: UnsafePointer<KernelEnergySpace>
   public let resources: UnsafePointer<ResourceDirectory>
 
-  /// `space`, `thermal`, `policy`, `wakeSources` and `resources` are pinned
-  /// kernel storage that outlives the call; `space` is built over the object
-  /// space `calls` uses.
+  /// `space`, `thermal`, `policy`, `wakeSources`, `energy` and `resources`
+  /// are pinned kernel storage that outlives the call; `space` is built over
+  /// the object space `calls` uses.
   // Invariant: The caller's promise above, taken once.
   public init(
     calls: KernelCallContext<M>, space: UnsafePointer<KernelPowerSpace>,
     thermal: UnsafePointer<KernelThermalSpace>, policy: UnsafePointer<KernelPowerPolicySpace>,
-    wakeSources: UnsafePointer<KernelWakeSourceSpace>, resources: UnsafePointer<ResourceDirectory>
+    wakeSources: UnsafePointer<KernelWakeSourceSpace>, energy: UnsafePointer<KernelEnergySpace>,
+    resources: UnsafePointer<ResourceDirectory>
   ) {
     self.calls = calls
     unsafe self.space = space
     unsafe self.thermal = thermal
     unsafe self.policy = policy
     unsafe self.wakeSources = wakeSources
+    unsafe self.energy = energy
     unsafe self.resources = resources
   }
 
@@ -818,5 +852,56 @@ public struct KernelPowerServiceContext<M: PowerCallMachine>: PowerServiceContex
       unsafe calls.writeBytes(to: address, from: raw)
     }
     return written ? .done(first: 0, second: 0) : .invalidArgument
+  }
+
+  /// §26.5's battery-usage export. The page is built in kernel scratch with
+  /// the energy lock held — each row settled to one Boot-clock instant
+  /// there — and leaves through the fault-recoverable accessor after it is
+  /// released, so a fault in the caller's buffer never sleeps under that
+  /// lock. Its cost is the page's rows and their accounts' CPUs, never the
+  /// table's capacity or the history of closed accounts.
+  // Invariant: `energy` is the pinned energy space. Every record offset is
+  // inside the scratch: at most `pageRecords` records are yielded.
+  public mutating func energyAccounts(
+    resource: UInt64, cursor: UInt64, address: UInt64, bytes: UInt64
+  ) -> PowerServiceOutcome {
+    if let refused = refusal(resource) { return refused }
+    let size = EnergyAccountListing.recordBytes
+    guard bytes >= UInt64(size) else { return .bufferTooSmall(UInt64(size)) }
+    let room = bytes / UInt64(size)
+    let limit =
+      room < UInt64(EnergyAccountListing.pageRecords) ? Int(room) : EnergyAccountListing.pageRecords
+    let now = calls.machine.bootTime()
+    var page = InlineArray<1152, UInt8>(repeating: 0)
+    var count = 0
+    let next: UInt64? = unsafe energy.pointee.accounts(after: cursor, limit: limit, at: now) {
+      row in
+      let base = count * size
+      func put(_ value: UInt64, _ offset: Int) {
+        for i in 0..<8 {
+          page[base + offset + i] = UInt8(truncatingIfNeeded: value >> UInt64(i * 8))
+        }
+      }
+      put(row.process, 0)
+      put(row.usage.runtimeNs, 8)
+      put(row.usage.unmodelledNs, 16)
+      put(row.usage.cpu.microjoules, 24)
+      put(row.usage.gpu, 32)
+      put(row.usage.display, 40)
+      put(row.usage.radio, 48)
+      put(row.usage.lostReports, 56)
+      put(row.unavailable ? 1 : 0, 64)
+      count += 1
+    }
+    guard let next else { return .badState }
+    if count != 0 {
+      var calls = self.calls
+      let written = withUnsafeBytes(of: &page) { raw in
+        unsafe calls.writeBytes(
+          to: address, from: UnsafeRawBufferPointer(rebasing: raw[0..<(count * size)]))
+      }
+      guard written else { return .invalidArgument }
+    }
+    return .done(first: UInt64(count), second: next)
   }
 }

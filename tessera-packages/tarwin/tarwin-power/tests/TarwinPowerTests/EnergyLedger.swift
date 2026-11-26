@@ -178,4 +178,94 @@ final class EnergyLedgerTests: XCTestCase {
       XCTAssertEqual(rows[1]?.runtimeNs, 0)
     }
   }
+
+  /// The export paging of decision PW-115: oldest first, every open account
+  /// once, a stale cursor refused rather than skipped, and an unsettleable
+  /// row yielded flagged instead of dropped.
+  func testAccountsPageOldestFirstWithStaleCursorRefusalAndFlaggedGaps() throws {
+    var a = [EnergyAccountSlot](repeating: .init(), count: 6)
+    var c = [EnergyCPUSlot](repeating: .init(), count: 2)
+    var d = [EnergyCounterSlot](repeating: .init(), count: 1)
+    try a.withUnsafeMutableBufferPointer { accounts in
+      try c.withUnsafeMutableBufferPointer { cpus in
+        try d.withUnsafeMutableBufferPointer { counters in
+          var l = EnergyLedger(id: 17, accounts: accounts, cpus: cpus, counters: counters)!
+          var tokens: [EnergyAccount] = []
+          for slot in 0..<5 {
+            tokens.append(try XCTUnwrap(l.openProcess(at: slot)))
+          }
+          func rate(_ cpu: Int, _ hz: UInt64) -> UInt32? { hz == 100 ? 10 : nil }
+          XCTAssertTrue(l.switchCPU(0, at: 0, to: tokens[0], frequencyHz: 100, model: rate))
+          XCTAssertTrue(l.switchCPU(0, at: 1_000, to: nil, frequencyHz: 0, model: rate))
+
+          // Two rows a page: 3 pages, each account exactly once, oldest first.
+          var order: [Int] = []
+          var unavailable = 0
+          var cursor: UInt64 = 0
+          var pages = 0
+          repeat {
+            var count = 0
+            guard let next = l.accounts(after: cursor, limit: 2, at: 2_000, yield: { row in
+              order.append(row.processSlot)
+              if row.unavailable { unavailable += 1 }
+              count += 1
+            })
+            else {
+              XCTFail("a live cursor was refused")
+              return
+            }
+            XCTAssertLessThanOrEqual(count, 2)
+            cursor = next
+            pages += 1
+          } while cursor != 0
+          XCTAssertEqual(pages, 3)
+          XCTAssertEqual(order, [0, 1, 2, 3, 4])
+          XCTAssertEqual(unavailable, 0)
+
+          // Closing the account a cursor names makes it stale: the reader
+          // restarts rather than silently skip rows.
+          var page: [Int] = []
+          let first = l.accounts(after: 0, limit: 2, at: 2_000) { page.append($0.processSlot) }
+          XCTAssertEqual(page, [0, 1])
+          XCTAssertNotEqual(first, 0)
+          XCTAssertNotNil(l.closeProcess(at: 1))
+          XCTAssertNil(l.accounts(after: first ?? 0, limit: 2, at: 2_000) { _ in })
+          order.removeAll()
+          XCTAssertNotNil(l.accounts(after: 0, limit: 8, at: 2_000) { order.append($0.processSlot) })
+          XCTAssertEqual(order, [0, 2, 3, 4], "the closed account leaves the export")
+
+          // A CPU interval whose clock input is in the future cannot be
+          // settled: the row is exported with the gap flag, not dropped.
+          XCTAssertTrue(l.switchCPU(0, at: 3_000, to: tokens[0], frequencyHz: 100, model: rate))
+          var flagged = 0
+          var rows = 0
+          XCTAssertNotNil(
+            l.accounts(after: 0, limit: 8, at: 2_500) { row in
+              rows += 1
+              if row.unavailable { flagged += 1 }
+            })
+          XCTAssertEqual(rows, 4)
+          XCTAssertEqual(flagged, 1)
+        }
+      }
+    }
+  }
+
+  /// The paging cursor packs a process slot in 24 bits, so a slot index of
+  /// 2^24 or more is never an account's.
+  func testAccountSlotsBeyondTheCursorPackingAreRefused() throws {
+    var a = [EnergyAccountSlot](repeating: .init(), count: 1)
+    var c = [EnergyCPUSlot](repeating: .init(), count: 1)
+    var d = [EnergyCounterSlot](repeating: .init(), count: 1)
+    try a.withUnsafeMutableBufferPointer { accounts in
+      try c.withUnsafeMutableBufferPointer { cpus in
+        try d.withUnsafeMutableBufferPointer { counters in
+          var l = EnergyLedger(id: 17, accounts: accounts, cpus: cpus, counters: counters)!
+          XCTAssertNil(l.openProcess(at: 1 << 24))
+          XCTAssertNil(l.openProcess(at: -1))
+          XCTAssertNotNil(l.openProcess(at: 0))
+        }
+      }
+    }
+  }
 }
