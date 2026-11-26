@@ -12,7 +12,7 @@ import UpdateFuzz
     "outcome:install:installed", "outcome:install:refused", "outcome:download:complete",
     "outcome:download:stopped", "outcome:download:no-staging", "outcome:volume:mounted",
     "outcome:volume:refused", "outcome:crash:interrupted", "outcome:crash:undisturbed",
-    "outcome:journal:done",
+    "outcome:journal:done", "outcome:http:done",
   ] {
     #expect(reached.contains(outcome), "seeds do not reach \(outcome)")
   }
@@ -42,6 +42,7 @@ import UpdateFuzz
     "journal:record:true", "journal:record:false", "journal:staged:true", "journal:loaded",
     "journal:none", "journal:tombstoned", "journal:cut:", "journal:restart", "journal:faulted",
     "journal:discarded", "journal:slot-skipped",
+    "http:read:delivered", "http:read:sound", "http:read:failed", "http:read:ended",
   ]
   for tamper in 0...15 { prefixes.append("install:refused:tamper\(tamper):") }
   for tamper in [1, 2, 3, 4, 5, 6, 13, 14, 15] { prefixes.append("download:tamper\(tamper):false") }
