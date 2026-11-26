@@ -188,6 +188,27 @@ func launched(_ launch: ImageProcessLaunch) throws -> ImageProcessLaunched {
   return made
 }
 
+/// A binder that succeeds and then leaves a protection plan different from
+/// the one the load mapped. It stands for a binder made for another image or
+/// reservation: the load must undo everything rather than execute under the
+/// wrong permissions.
+struct PlanChangingBinder<Binder: ImageProcessBinder>: ImageProcessBinder {
+  var inner: Binder
+  var machine: UInt16 { inner.machine }
+
+  mutating func bind(
+    _ image: InspectedImage, file: UnsafeRawBufferPointer,
+    memory: UnsafeMutableRawBufferPointer, placement: ImagePlacementReservation,
+    protection: ImageProtectionPlanBuffers
+  ) -> ImageLoadRegistration? {
+    guard let registration = inner.bind(
+      image, file: file, memory: memory, placement: placement, protection: protection)
+    else { return nil }
+    protection.output.initialize(repeating: 0)
+    return registration
+  }
+}
+
 /// Sections 7.2 steps 3 to 5, 11.2 step 1 and 25.4 as one call: the binding
 /// installers are the loader's writes of a load, an executable's process
 /// holds what its image was admitted with, and a launch that stops leaves
@@ -337,6 +358,40 @@ final class ImageProcessLaunchTests: XCTestCase {
       XCTAssertEqual(
         try world.load.word(first, base + relative), base + CodeImageFixture.relativeTargetRVA)
       XCTAssertTrue(protected.kernel.granted(.hypervisor, to: one.prepared.entitlements))
+    }
+  }
+
+  func testAProtectionPlanMismatchUndoesTheWholeLoad() throws {
+    let world = try ImageLaunchWorld()
+    let protected = try protectedData()
+    try protected.machine.run(cpu: 0) {
+      let free = world.load.data.objects.pointee.freeOrdinaryPages()
+      let placement = try world.placement(1 << 20)
+      let base = placement.range.lowerBound
+      let space = try world.load.data.world.process(base: base, pages: 4)
+      let target = world.load.target(space, base: base)
+      var machine = world.load.data.machine
+      let result = try world.withBinder { binder, file in
+        var changing = PlanChangingBinder(inner: binder)
+        return protected.kernel.loadBoundProcess(
+          world.code.inspected, file: file, code: world.code.segment, train: 26,
+          plan: world.plan, protection: world.protection, objects: world.load.data.objects,
+          storage: world.load.storage, target: target, placement: placement,
+          staging: world.load.data.staging, frame: world.load.data.world.frame,
+          machine: &machine, binder: &changing)
+      }
+
+      guard case .planMismatch = result else { return XCTFail("a mismatched plan was kept: \(result)") }
+      XCTAssertTrue(world.load.storage.isUnloaded)
+      XCTAssertEqual(protected.liveProcessCount, 0)
+      XCTAssertEqual(protected.liveImageCount, 0)
+      XCTAssertNil(space.pointee.queryMapping(base + 3 * page))
+      XCTAssertEqual(world.load.data.objects.pointee.freeOrdinaryPages(), free)
+      XCTAssertTrue(world.load.data.staging.allSatisfy { $0 == 0 })
+
+      // The failed load is not sticky: the same storage and process slot take
+      // the correctly bound image afterwards.
+      _ = try launched(world.launch(owner: 7, target, in: protected, placement: placement))
     }
   }
 
