@@ -373,6 +373,7 @@
   /// the way the architecture package defines and resume only an expected
   /// copy fault.
   @_cdecl("tarwin_x64_exception_dispatch")
+  @_semantics("tarwin.context.any")
   public func exceptionDispatch(_ frameBase: UInt64, _ vector: UInt64) {
     guard let frame = UnsafeMutableRawPointer(bitPattern: UInt(frameBase)) else { archHalt() }
     var words = InlineArray<32, UInt64>(repeating: 0)
