@@ -7,7 +7,7 @@ with `dt.*` or `acpi.*` properties and the resources each device was given.
 
 | Piece | What it does |
 |---|---|
-| `deviceTreePlatformNodes` | Reads a flattened device tree: every enabled node with a `compatible`, its register blocks translated through each ancestor's `ranges` to CPU addresses, its interrupt specifiers split by the controller's `#interrupt-cells`, and the power-plane services and lines firmware points at |
+| `deviceTreePlatformNodes` | Reads a flattened device tree: every enabled node with a `compatible`, its register blocks translated through each ancestor's `ranges` to CPU addresses, its interrupt specifiers split by the controller's `#interrupt-cells` and translated through `interrupt-map` nexus nodes, and the power-plane services and lines firmware points at |
 | `AMLNamespace` | Loads DSDT and SSDT definition blocks and evaluates objects: an AML interpreter with operation-region, index and buffer fields |
 | `acpiPlatformNodes` | Walks the namespace as ACPI initialization does (`_INI`, `_STA`) and describes each present device from `_HID`, `_CID`, `_UID`, `_ADR`, `_CRS` and `_PRW` |
 | `acpiResources` | Decodes a resource template into memory blocks, port blocks, interrupts, I2C connections (`I2cSerialBus`) and interrupts that are a GPIO controller's pin (`GpioInt`) |
@@ -17,6 +17,14 @@ A node's identities are ordered most specific first (each `compatible`
 string; `_HID`, then each `_CID`). `PlatformNode.matchRank` and
 `PlatformInventory.candidates(for:)` try a DeviceKit match dictionary against
 each identity in turn and report which one matched.
+
+Device-tree interrupts are carried in the domain of the controller they
+reach. When the parent firmware names is an interrupt nexus, the device's
+specifier is looked up in its `interrupt-map` with `interrupt-map-mask`
+applied, following the row's parent unit address and specifier through any
+further nexus (decision PD-123). A malformed row or one that does not match
+means no interrupt resource, never the untranslated child-domain number;
+rows are indexed so unrelated rows do not cost a lookup anything.
 
 A device on an I2C bus carries `.i2c`: its controller's firmware path, its
 address and the bus speed (ACPI `I2cSerialBus`; in a device tree, `reg`
