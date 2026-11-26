@@ -63,7 +63,10 @@ let package = Package(
     .target(name: "FuzzCore"),
     .target(
       name: "ImageFuzz",
-      dependencies: ["FuzzCore", .product(name: "TarwinLoader", package: "tarwin-loader")]),
+      dependencies: [
+        "FuzzCore", .product(name: "TarwinLoader", package: "tarwin-loader"),
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
+      ]),
     .target(
       name: "SyscallEntryFuzz",
       dependencies: [
