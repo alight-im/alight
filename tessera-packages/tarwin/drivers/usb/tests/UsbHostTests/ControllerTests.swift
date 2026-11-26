@@ -94,7 +94,7 @@ final class ControllerTests: XCTestCase {
     XCTAssertTrue(events.isEmpty)
   }
 
-  func testKeyboardReportsReachTheInputRingWithControllerTime() throws {
+  func testKeyboardReportsReachTheInputRingWithMonotonicTime() throws {
     let (machine, controller, devices) = try bringUp([
       "usb-hub,bus=xhci.0,port=1", "usb-kbd,bus=xhci.0,port=1.1",
     ])
@@ -109,16 +109,25 @@ final class ControllerTests: XCTestCase {
     XCTAssertEqual(driver.device.descriptor.applications.first, HIDUsage(page: 1, id: 6))
 
     var seen: [InputEvent] = []
+    var stamps: [UInt64] = []
+    // A system monotonic clock need not share the controller frame counter's
+    // epoch; the large base makes writing bus time to the ring visible here.
+    let stampBase: UInt64 = 5_000_000_000_000
     for (code, down) in [("a", true), ("a", false), ("shift", true), ("b", true)] {
       try machine.key(code, down: down)
       machine.wait(microseconds: 20_000)
       let (events, completions) = try controller.service().get()
       XCTAssertTrue(events.isEmpty)
       XCTAssertEqual(completions.map(\.tag), [99])
-      for completion in completions { _ = try driver.completed(completion).get() }
+      let observed = stampBase + machine.waited * 1000
+      stamps.append(observed)
+      for completion in completions {
+        _ = try driver.completed(completion, timestampNanoseconds: observed).get()
+      }
       seen += drain(&consumer, &reader)
     }
     XCTAssertEqual(seen.count, 4)
+    XCTAssertEqual(seen.map(\.timestampNanoseconds), stamps)
     XCTAssertTrue(seen.allSatisfy { $0.device == 7 && $0.kind == .input && !$0.followsLoss })
     let descriptor = driver.device.descriptor
     func pressed(_ event: InputEvent) throws -> Set<UInt32> {
@@ -133,23 +142,25 @@ final class ControllerTests: XCTestCase {
     XCTAssertEqual(try pressed(seen[1]), [])
     XCTAssertEqual(try pressed(seen[2]), [0xe1])
     XCTAssertEqual(try pressed(seen[3]), [0xe1, 0x05])
-    // Timestamps are the controller's frame counter: they advance by the
-    // virtual time that passed between the reports.
+    // Timestamps are the monotonic time at which the interrupt path observed
+    // the reports: they advance by the virtual time that passed between them.
     for (earlier, later) in zip(seen, seen.dropFirst()) {
       let gap = later.timestampNanoseconds - earlier.timestampNanoseconds
       XCTAssertGreaterThanOrEqual(gap, 19_000_000)
       XCTAssertLessThanOrEqual(gap, 40_000_000)
     }
 
-    // The frame counter wraps every two seconds; a long idle stretch is
-    // still measured whole.
+    // The controller's frame counter wraps every two seconds; using the
+    // monotonic interrupt clock leaves a long idle stretch measured whole.
     machine.wait(microseconds: 7_000_000)
     try machine.key("b", down: false)
     machine.wait(microseconds: 20_000)
+    let lateObserved = stampBase + machine.waited * 1000
     for completion in try controller.service().get().completions {
-      _ = try driver.completed(completion).get()
+      _ = try driver.completed(completion, timestampNanoseconds: lateObserved).get()
     }
     let late = try XCTUnwrap(drain(&consumer, &reader).first)
+    XCTAssertEqual(late.timestampNanoseconds, lateObserved)
     let idle = late.timestampNanoseconds - seen[3].timestampNanoseconds
     XCTAssertGreaterThanOrEqual(idle, 7_000_000_000)
     XCTAssertLessThanOrEqual(idle, 7_100_000_000)
@@ -176,7 +187,7 @@ final class ControllerTests: XCTestCase {
     try machine.pointer(dx: 9, dy: -4)
     machine.wait(microseconds: 20_000)
     for completion in try controller.service().get().completions {
-      _ = try driver.completed(completion).get()
+      _ = try driver.completed(completion, timestampNanoseconds: machine.waited * 1000).get()
     }
     let event = try XCTUnwrap(drain(&consumer, &reader).first)
     let descriptor = driver.device.descriptor
