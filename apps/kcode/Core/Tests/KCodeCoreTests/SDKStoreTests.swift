@@ -22,6 +22,8 @@ struct SDKStoreTests {
     func addSDK(
       _ directory: String,
       canonicalName: String? = nil,
+      platformName: String = "kios",
+      moduleOverlay: Bool? = nil,
       kiosModules: [String] = []
     ) throws -> URL {
       let url = root.appending(path: directory, directoryHint: .isDirectory)
@@ -30,10 +32,15 @@ struct SDKStoreTests {
       if let canonicalName {
         settings += "    <string key=\"CanonicalName\">\(canonicalName)</string>\n"
       }
+      if let moduleOverlay {
+        settings += moduleOverlay
+          ? "    <true key=\"KiosModuleOverlay\"/>\n"
+          : "    <false key=\"KiosModuleOverlay\"/>\n"
+      }
       settings += """
             <string key="DisplayName">\(directory)</string>
             <string key="ProductVersion">1.0</string>
-            <string key="PlatformName">kios</string>
+            <string key="PlatformName">\(platformName)</string>
         """
       try Data("""
         <?xml version="1.0" encoding="UTF-8"?>
@@ -92,7 +99,7 @@ struct SDKStoreTests {
     #expect(resolved?.origin == .toolchain)
   }
 
-  @Test func sdkJoinsTheModuleSearchAndFlags() throws {
+  @Test func moduleOverlayJoinsTheSearchWithoutReplacingTheSysroot() throws {
     let fixture = try Fixture()
     let url = try fixture.addSDK("KiOS.sdk", canonicalName: "kios", kiosModules: ["KIOKit"])
     let driver = SwiftPMDriver(sdkStore: fixture.store, console: .quiet)
@@ -100,10 +107,39 @@ struct SDKStoreTests {
     var request = BuildRequest(package: URL(fileURLWithPath: "/tmp/p"))
     request.sdk = "kios"
 
-    #expect(try driver.sdk(for: request)?.url == url)
+    let sdk = try driver.sdk(for: request)
+    #expect(sdk?.url == url)
+    #expect(sdk?.isModuleOverlay == true)
     let directories = try driver.kiosModuleDirectories(for: request)
     #expect(directories.map(\.path).contains(url.appending(path: "usr/lib/kios").path))
 
+    let command = try driver.buildCommand(for: request, kiosModules: .none)
+    #expect(!command.arguments.contains("-sdk"))
+    #expect(!command.arguments.contains("-isysroot"))
+    #expect(!command.arguments.contains(url.path))
+
+    request.destination = try Destination(specifier: "platform=macOS,variant=Mac Catalyst")
+    let settings = try driver.buildSettings(
+      for: request,
+      manifest: PackageManifest(name: "P", products: [], targets: [], dependencies: nil))
+    #expect(!settings.contains { $0.0 == "SDKROOT" && $0.1 == url.path })
+    #expect(settings.contains { $0.0 == "PLATFORM_NAME" && $0.1 == "Mac Catalyst" })
+  }
+
+  @Test func sysrootSDKStillSuppliesSDKFlags() throws {
+    let fixture = try Fixture()
+    let url = try fixture.addSDK(
+      "iPhoneOS.sdk", canonicalName: "iphoneos", platformName: "iphoneos",
+      moduleOverlay: false)
+    try FileManager.default.createDirectory(
+      at: url.appending(path: "System", directoryHint: .isDirectory),
+      withIntermediateDirectories: true)
+    let driver = SwiftPMDriver(sdkStore: fixture.store, console: .quiet)
+
+    var request = BuildRequest(package: URL(fileURLWithPath: "/tmp/p"))
+    request.sdk = "iphoneos"
+
+    #expect(try driver.sdk(for: request)?.isModuleOverlay == false)
     let command = try driver.buildCommand(for: request, kiosModules: .none)
     #expect(command.arguments.contains("-sdk"))
     #expect(command.arguments.contains(url.path))
