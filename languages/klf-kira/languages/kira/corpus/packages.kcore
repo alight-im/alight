@@ -1,0 +1,201 @@
+construct Packages() extends Corpus {
+    let compare: [String] = ["accept", "diagnostics", "stdout", "exit"]
+    let cases: [CorpusCase] = [
+        CorpusCase {
+            name = "excluded-platform-dependency",
+            sources = ["packages/platform-dependency"],
+            exit = 42
+        },
+        CorpusCase {
+            name = "app-and-libraries",
+            sources = ["packages/shop"],
+            exit = 254
+        },
+        CorpusCase {
+            name = "nearest-scope-wins",
+            sources = ["packages/scope-nearest"],
+            exit = 65
+        },
+        CorpusCase {
+            name = "file-inside-a-package",
+            sources = ["packages/shop/app/rates.kira"],
+            exit = 254
+        },
+        CorpusCase {
+            name = "foundation-generic-option",
+            sources = ["packages/stdlib"],
+            exit = 49
+        },
+        CorpusCase {
+            name = "package-manifest-defines-any-helpers",
+            sources = ["packages/stdlib/package.kira"],
+            exit = 49
+        },
+        CorpusCase {
+            name = "heap-allocate-free",
+            sources = ["packages/heap"],
+            exit = 75
+        },
+        CorpusCase {
+            name = "version-manager-decisions",
+            sources = ["packages/knvm"],
+            diagnostics = ["6001:11", "6001:12"],
+            stdout = "246 checks, 0 failed\n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "import-is-per-file",
+            sources = ["packages/not-imported"],
+            accept = false,
+            diagnostics = ["3027:4"]
+        },
+        CorpusCase {
+            name = "declared-defaults-in-declaring-file",
+            sources = ["packages/declared-defaults"],
+            exit = 30
+        },
+        CorpusCase {
+            name = "unknown-import",
+            sources = ["packages/unknown-import"],
+            accept = false,
+            diagnostics = ["4033:1"]
+        },
+        CorpusCase {
+            name = "dependency-cycle",
+            sources = ["packages/cycle"],
+            accept = false,
+            diagnostics = ["4021:3"]
+        },
+        CorpusCase {
+            name = "crossing-array-length",
+            sources = ["packages/crossing-array-length"],
+            accept = false,
+            diagnostics = ["3405:4", "3405:8"]
+        },
+        CorpusCase {
+            name = "private-family-extended",
+            sources = ["packages/private-family"],
+            accept = false,
+            diagnostics = ["3406:4"]
+        },
+        CorpusCase {
+            name = "generic-property-wrapper",
+            sources = ["packages/generic-wrapper"],
+            stdout = "3\ntracked Counter.count written\nCounter.count\n"
+        },
+        CorpusCase {
+            name = "generic-property-wrapper-positional",
+            sources = ["packages/generic-wrapper-positional"],
+            stdout = "3\ntracked Counter.count written\nCounter.count\n"
+        },
+        CorpusCase {
+            name = "wrapped-property-type",
+            sources = ["packages/wrapped-property-type"],
+            accept = false,
+            diagnostics = ["5034:9"]
+        },
+        CorpusCase {
+            name = "wrapper-argument-label",
+            sources = ["packages/wrapper-argument-label"],
+            accept = false,
+            diagnostics = ["5035:9"]
+        },
+        CorpusCase {
+            name = "main-in-library",
+            sources = ["packages/library-main"],
+            accept = false,
+            diagnostics = ["3255:2"]
+        },
+        CorpusCase {
+            name = "malformed-manifest",
+            sources = ["packages/malformed"],
+            accept = false,
+            diagnostics = ["4002:2"]
+        },
+        CorpusCase {
+            name = "registry-dependency",
+            sources = ["packages/registry"],
+            accept = false,
+            diagnostics = ["4028:3"]
+        },
+        CorpusCase {
+            name = "no-sources",
+            sources = ["packages/empty"],
+            accept = false,
+            diagnostics = ["4010:1"]
+        },
+        CorpusCase {
+            name = "loose-files",
+            sources = ["sources/main.kira", "sources/loose-helper.kira"],
+            accept = false,
+            diagnostics = ["4001:1"]
+        },
+        CorpusCase {
+            name = "unknown-package-member",
+            sources = ["packages/unknown-member"],
+            accept = false,
+            diagnostics = ["4003:3"]
+        },
+        CorpusCase {
+            name = "package-member-type",
+            sources = ["packages/wrong-type"],
+            accept = false,
+            diagnostics = ["4004:2"]
+        },
+        CorpusCase {
+            name = "construct-without-arguments",
+            sources = ["packages/parentheses"],
+            accept = false,
+            diagnostics = ["4002:1"]
+        },
+        CorpusCase {
+            name = "class-calls-across-units",
+            sources = ["packages/class-across-units"],
+            stdout = "109\nshape square shape \n",
+            exit = 0
+        },
+        CorpusCase {
+            name = "generic-family-member-across-units",
+            sources = ["packages/family-generic-instance"],
+            exit = 42
+        },
+        CorpusCase {
+            name = "extend-imported-type-returns",
+            sources = ["packages/extend-across-units"],
+            exit = 42
+        },
+        CorpusCase {
+            name = "bundled-foundation",
+            sources = ["packages/bundled-foundation"],
+            exit = 42
+        },
+        CorpusCase {
+            name = "bundled-foundation-lone-file",
+            sources = ["packages/bundled-lone/main.kira"],
+            exit = 43
+        },
+        CorpusCase {
+            name = "native-library-without-binary",
+            sources = ["packages/native-malformed"],
+            accept = false,
+            diagnostics = ["4034:3"]
+        },
+        CorpusCase {
+            name = "native-library-twice",
+            sources = ["packages/native-twice"],
+            accept = false,
+            diagnostics = ["4035:4"]
+        },
+        CorpusCase {
+            name = "native-declarations-missing",
+            sources = ["packages/native-declarations-missing"],
+            accept = false,
+            diagnostics = ["4036:3"]
+        },
+        CorpusCase {
+            name = "native-autobind",
+            sources = ["packages/native-autobind"],
+            exit = 41
+        }
+    ]
+}

@@ -1,0 +1,279 @@
+//! Copying and moving entries into a folder, one at a time, so the person can
+//! watch it, answer a collision, and cancel between entries.
+//!
+//! A move within one volume is a rename. A move to another volume copies the
+//! entry whole and only then removes the source, so a move that fails or is
+//! cancelled never loses what it had not finished copying.
+
+import Foundation
+
+/// Whether a transfer copies or moves.
+public enum TransferKind {
+    Copy
+    Move
+}
+
+/// What to do when the destination has an entry of the same name.
+public enum Collision {
+    /// Remove what is there, folder and all, and put the entry in its place.
+    Replace
+    /// Keep both: the entry arrives under the next numbered name.
+    KeepBoth
+    /// Leave this entry where it is.
+    Skip
+}
+
+/// What one step of a transfer did.
+public enum TransferStep {
+    /// The entry arrived; this is its path.
+    Arrived(String)
+    /// The entry was left where it is, as asked.
+    Skipped(String)
+    /// The destination has an entry with this name: the next step needs a
+    /// [`Collision`] choice.
+    Collides(String)
+    /// The entry could not be transferred; the transfer goes on with the next.
+    Failed(ChangeFailure)
+    /// Nothing is left.
+    Finished
+}
+
+/// A copy or move of entries into one folder, done a step at a time.
+public struct Transfer {
+    let kind: TransferKind
+    let destination: String
+    /// The sources not transferred yet, in order.
+    var pending: [String] = []
+    /// The paths entries arrived at.
+    var arrived: [String] = []
+    /// The sources left where they were, skipped or failed.
+    var kept: [String] = []
+}
+
+/// A transfer of `sources` into `destination`.
+public function transferOf(
+    kind: TransferKind,
+    sources: borrow [String],
+    destination: borrow String
+) -> Transfer {
+    return Transfer { kind: kind, destination: copy destination, pending: copy sources }
+}
+
+extend Transfer {
+    /// How many entries the transfer has done, skipped or failed, of all.
+    function progress(borrow self) -> (Number, Number) {
+        let done = arrived.count + kept.count
+        return (done, done + pending.count)
+    }
+
+    /// Transfers the next entry. `choice` answers the collision the last step
+    /// reported, and is not asked for otherwise.
+    function step(borrow mut self, choice: Collision?) -> TransferStep {
+        if pending.count == 0 { return .Finished }
+        let source = copy pending[0]
+        // Moving by rename must obey the same no-link-parent rule as copying
+        // and deleting. Otherwise the fast path can traverse a linked parent.
+        if unsafeBackupPath(source) || unsafeBackupPath(destination)
+            || hasLinkedPathAncestor(source) || hasLinkedPathAncestor(destination) {
+            return self.keep(source, .Failed(.Refused(copy source)))
+        }
+        let destinationKind = match linkStatus(destination) {
+            Ok(status) -> status.kind
+            Error(failure) -> {
+                absorb failure
+                return self.keep(source, .Failed(.Missing(copy destination)))
+            }
+        }
+        if destinationKind != .Directory {
+            return self.keep(source, .Failed(.Refused(copy destination)))
+        }
+        let name = lastPathPart(source)
+        var target = childPath(destination, name)
+        if target.lowercased() == source.lowercased() {
+            // Moving a file to its existing location is a no-op, not a
+            // rename to a numbered copy. Copying to itself duplicates it.
+            if kind == .Move { return self.keep(source, .Skipped(copy source)) }
+            target = childPath(destination, freeName(destination, name))
+        }
+        let sourceFolded = source.lowercased()
+        let destinationFolded = destination.lowercased()
+        if isDirectory(source) && (
+            destinationFolded == sourceFolded || destinationFolded.startsWith(sourceFolded + "/")
+        ) {
+            return self.keep(source, .Failed(.IntoItself(copy source)))
+        }
+        // Check the source *before* accepting Replace: the old destination
+        // must not be deleted when a missing or uncopyable source will fail.
+        let sourceKind = match linkStatus(source) {
+            Ok(status) -> status.kind
+            Error(failure) -> {
+                absorb failure
+                return self.keep(source, .Failed(.Missing(copy source)))
+            }
+        }
+        if kind == .Copy && (sourceKind == .Link || sourceKind == .Other) {
+            return self.keep(source, .Failed(.Refused(copy source)))
+        }
+        if occupiedTarget(target) {
+            match choice {
+                Some(chosen) -> match chosen {
+                    // Preserve the old destination until the new transfer
+                    // actually arrives. Failed copies must never destroy an
+                    // existing document the user chose to replace.
+                    Replace -> return self.replaceOne(source, target)
+                    KeepBoth -> target = childPath(destination, freeName(destination, name))
+                    Skip -> return self.keep(source, .Skipped(copy source))
+                }
+                None -> return .Collides(name)
+            }
+        }
+        match self.transferOne(source, target) {
+            Ok -> {
+                self.pending = rest(self.pending)
+                self.arrived.append(copy target)
+                return .Arrived(target)
+            }
+            Error(failure) -> return self.keep(source, .Failed(failure))
+        }
+    }
+
+    /// A best-effort replacement transaction. The old entry is moved aside
+    /// on the same destination volume, and restored if the transfer fails.
+    /// If rollback itself fails, keep the old bytes at `preserved` for recovery.
+    function replaceOne(
+        borrow mut self,
+        source: borrow String,
+        target: borrow String
+    ) -> TransferStep {
+        let preserved = childPath(
+            destination,
+            freeName(destination, ".tessera-replaced-" + lastPathPart(target))
+        )
+        match renamePath(target, preserved) {
+            Ok -> {}
+            Error(failure) -> {
+                absorb failure
+                return self.keep(source, .Failed(.Refused(copy target)))
+            }
+        }
+        match self.transferOne(source, target) {
+            Ok -> {
+                // The newly arrived item is complete. If cleanup fails,
+                // retain the old version under its recovery name rather
+                // than reporting a failed move that already happened.
+                match removeTree(preserved) {
+                    Ok -> {}
+                    Error(failure) -> {
+                        log warn(
+                            "old replaced item remains under its recovery name",
+                            path: preserved,
+                            error: traceText(failure)
+                        )
+                    }
+                }
+                self.pending = rest(self.pending)
+                self.arrived.append(copy target)
+                return .Arrived(copy target)
+            }
+            Error(failure) -> {
+                // The copy fallback can leave partial output after an I/O
+                // failure. Clear it before putting the original item back.
+                if occupiedTarget(target) {
+                    match removeTree(target) {
+                        Ok -> {}
+                        Error(problem) -> {
+                            absorb problem
+                            return self.keep(source, .Failed(.Refused(copy preserved)))
+                        }
+                    }
+                }
+                match renamePath(preserved, target) {
+                    Ok -> return self.keep(source, .Failed(failure))
+                    Error(problem) -> {
+                        absorb problem
+                        return self.keep(source, .Failed(.Refused(copy preserved)))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stops the transfer: what was not transferred stays where it is.
+    function cancel(borrow mut self) {
+        for source in pending { kept.append(copy source) }
+        pending = []
+    }
+
+    function keep(borrow mut self, source: borrow String, step: TransferStep) -> TransferStep {
+        pending = rest(pending)
+        kept.append(copy source)
+        return step
+    }
+
+    function transferOne(
+        borrow self,
+        source: borrow String,
+        target: borrow String
+    ) -> Result<Void, ChangeFailure> {
+        match kind {
+            Copy -> return copyWhole(source, target)
+            Move -> {
+                if renamed(source, target) { return .Ok }
+                try copyWhole(source, target)
+                return removeTree(source)
+            }
+        }
+    }
+}
+
+// Whether `source` moved to `target` by a rename, which works within one
+// volume; across volumes it is refused and the move copies instead.
+function renamed(source: borrow String, target: borrow String) -> Bool {
+    return match renamePath(source, target) {
+        Ok -> true
+        Error(failure) -> {
+            // Another volume: the move copies, then removes.
+            absorb failure
+            false
+        }
+    }
+}
+
+// Copies `source` to `target`, removing a partial copy when it fails.
+function copyWhole(source: borrow String, target: borrow String) -> Result<Void, ChangeFailure> {
+    // If another entry appeared between collision selection and the copy,
+    // never delete it in partial-copy cleanup.
+    if occupiedTarget(target) { return .Error(.AlreadyExists(copy target)) }
+    match copyTree(source, target) {
+        Ok -> return .Ok
+        Error(failure) -> {
+            match removeTree(target) {
+                Ok -> {}
+                // The partial copy stays; the failure that matters is the copy's.
+                Error(left) -> absorb left
+            }
+            return .Error(failure)
+        }
+    }
+}
+
+function rest(items: borrow [String]) -> [String] {
+    var kept: [String] = []
+    for index in 1..items.count { kept.append(copy items[index]) }
+    return kept
+}
+
+// A dangling symlink still occupies a directory entry. Do not use
+// pathExists, which follows the link and can mistake it for a free name.
+function occupiedTarget(path: borrow String) -> Bool {
+    return match linkStatus(path) {
+        Ok(status) -> {
+            absorb status
+            true
+        }
+        Error(failure) -> match failure {
+            Missing -> false
+            else -> true
+        }
+    }
+}

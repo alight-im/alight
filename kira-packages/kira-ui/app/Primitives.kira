@@ -1,0 +1,581 @@
+import Ember
+import KiraLayout
+import Foundation
+import KCoreAnimation
+
+// The layout and shape primitives everything else is built from: the three
+// stacks, a fixed gap, a rectangle, and the two ways a vector reaches the
+// screen.
+//
+// There is ONE stack per axis. A hug-sized row and a fill-sized row are the same
+// widget under two sizing modifiers, and a leading-aligned column and a centered
+// one are the same widget under two alignments — so a vocabulary carrying
+// `HGroup` beside `HStack`, and `VGroupLeading` beside `VGroup`, is a vocabulary
+// asking every reader to learn which of four names means the row they wanted.
+//
+//     HStack(spacing = .Small) { … }                 a row across its parent
+//     HStack(spacing = .Small) { … }.hugWidth()      a row around its content
+//     VStack(alignment = .Center) { … }.fillHeight() a column down the panel
+
+public namespace IconInk {
+    // How much of its own box a symbol's ink covers before it counts as solid.
+    // Measured on the set: an outline of a compact shape -- a folder, a tag, two
+    // squares -- covers 0.41 to 0.45 of its box, a filled one 0.73 to 0.88. The
+    // line sits between the two, where 0.4 took the compact outlines for solids
+    // and left them a cut lighter than the type beside them.
+    let solidDensity: Number = 0.6
+}
+
+// Where a child sits inside an overlay stack's bounds.
+// SwiftUI's `Visibility`: whether a part of a view is shown, or left to the
+// platform.
+public enum Visibility {
+    Automatic
+    Visible
+    Hidden
+}
+
+public enum StackAlignment {
+    TopLeading
+    Top
+    TopTrailing
+    Leading
+    Center
+    Trailing
+    BottomLeading
+    Bottom
+    BottomTrailing
+}
+
+// Where a row's children sit on the row's cross axis.
+public enum VerticalAlignment {
+    Top
+    Center
+    Bottom
+    Stretch
+    // The line the row's text is written on, matching SwiftUI's
+    // `.firstTextBaseline`. Runs at different sizes share it, and a glyph or a
+    // control beside them hangs from it by its bottom edge — which is how a
+    // symbol sits beside a word rather than merely near it.
+    FirstTextBaseline
+}
+
+// Where a column's children sit on the column's cross axis.
+public enum HorizontalAlignment {
+    Leading
+    Center
+    Trailing
+    Stretch
+}
+
+public function foundationAlignment(alignment: StackAlignment) -> Alignment {
+    match alignment {
+        TopLeading -> return .TopLeading
+        Top -> return .Top
+        TopTrailing -> return .TopTrailing
+        Leading -> return .Leading
+        Center -> return .Center
+        Trailing -> return .Trailing
+        BottomLeading -> return .BottomLeading
+        Bottom -> return .Bottom
+        BottomTrailing -> return .BottomTrailing
+    }
+}
+
+public function foundationVerticalAlignment(alignment: VerticalAlignment) -> CrossAlignment {
+    match alignment {
+        Top -> return .Start
+        Center -> return .Center
+        Bottom -> return .End
+        Stretch -> return .Stretch
+        FirstTextBaseline -> return .Baseline
+    }
+}
+
+public function foundationHorizontalAlignment(alignment: HorizontalAlignment) -> CrossAlignment {
+    match alignment {
+        Leading -> return .Start
+        Center -> return .Center
+        Trailing -> return .End
+        Stretch -> return .Stretch
+    }
+}
+
+// --- Dynamic content helpers ---
+// The `For(x in xs) { ... }` builder sugar appends into a widget's `[Widget]`
+// content, but its iterator must be a real array. `indices(n)` gives the loop a
+// `[Number]` to walk when it needs the position (selection state, row identity)
+// beside the item: `For(i in indices(count)) { Row(i, items[i]) }`.
+public function indices(count: Number) -> [Number] {
+    var out: [Number] = []
+    for i in 0..count {
+        out.append(i)
+    }
+    return out
+}
+
+public construct EmptyView() extends Widget {
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        return CALayerDescription { layout: CALayoutIntent { fixedWidth: 0.0, fixedHeight: 0.0 } }
+    }
+}
+
+// Whether a layer is an `EmptyView`'s: nothing drawn, nothing held, no room
+// taken. A stack leaves such a layer out altogether, the spacing around it
+// included, as SwiftUI's stacks leave out an `EmptyView` — so a slot left at
+// its default really is absent rather than a gap.
+public function describesNothing(layer: borrow CALayerDescription) -> Bool {
+    if layer.sublayers.count > 0 || layer.layout.fixedWidth != 0.0 || layer.layout.fixedHeight != 0.0 {
+        return false
+    }
+    match layer.content {
+        Empty -> return true
+        Text(t) -> return false
+        Solid(s) -> return false
+        Icon(i) -> return false
+        Glass(g) -> return false
+        Gradient(r) -> return false
+        Texture(x) -> return false
+    }
+}
+
+// A layer and everything in it, made deaf to presses: a view on screen that is
+// on its way out, or not yet the one in front.
+extend CALayerDescription {
+    function makeInert(borrow mut self) {
+        hittable = false
+        interactive = false
+        hitKey = 0
+        for i in 0..sublayers.count {
+            sublayers[i].makeInert()
+        }
+    }
+}
+
+// A layer and everything in it, landing on each change at once. For a view a
+// spring already moves frame by frame: an implicit action on top of it would
+// trail the motion it is given, each layer on its own clock.
+extend CALayerDescription {
+    function makeImmediate(borrow mut self) {
+        disablesActions = true
+        for i in 0..sublayers.count {
+            sublayers[i].makeImmediate()
+        }
+    }
+}
+
+// --- Stacks ------------------------------------------------------------------
+
+// A row, as wide as its content, or across its parent's width when anything
+// in it takes more width when offered more: a `Spacer`, a fill.
+public construct HStack(
+    spacing: Spacing = .Default,
+    alignment: VerticalAlignment = .Center,
+) extends Widget {
+    let children: [some Widget]
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        var sublayers = describedChildren(
+            context,
+            modifierContextApply(modifiers, modifierDeltaStackAxis(.Horizontal)),
+            children
+        )
+        var flexible = false
+        for i in 0..sublayers.count {
+            sublayers[i].spaceOutright(spacing)
+            flexible = flexible || sublayers[i].layout.widthFlexible()
+        }
+        return CALayerDescription {
+            layout: CALayoutIntent {
+                axis: .Row,
+                spacing: spacingImplementation(spacing, modifiers),
+                widthFill: flexible,
+                heightFill: false,
+                alignment: Point { x: 0.0, y: verticalAlignmentUnit(alignment) }
+            },
+            sublayers: sublayers
+        }
+    }
+}
+
+// A column down its parent's width. `.fillHeight()` makes it claim the whole
+// height; `.hugWidth()` makes it a group around its content.
+public construct VStack(
+    spacing: Spacing = .Default,
+    alignment: HorizontalAlignment = .Center,
+) extends Widget {
+    let children: [some Widget]
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        var sublayers = describedChildren(
+            context,
+            modifierContextApply(modifiers, modifierDeltaStackAxis(.Vertical)),
+            children
+        )
+        for i in 0..sublayers.count {
+            sublayers[i].spaceOutright(spacing)
+        }
+        return CALayerDescription {
+            layout: CALayoutIntent {
+                axis: .Column,
+                spacing: spacingImplementation(spacing, modifiers),
+                heightFill: false,
+                alignment: Point { x: horizontalAlignmentUnit(alignment), y: 0.0 }
+            },
+            sublayers: sublayers
+        }
+    }
+}
+
+// A sublayer of a stack spaced by `spacing`: one given outright spaces even a
+// sublayer with no spacing of its own, as SwiftUI's stacks do.
+extend CALayerDescription {
+    function spaceOutright(borrow mut self, spacing: borrow Spacing) {
+        match spacing {
+            Default -> {}
+            None, Micro, ExtraSmall, Small, Medium, Large, ExtraLarge, Section, Length -> layout.flush = false
+        }
+    }
+}
+
+// An overlay stack: children draw in declaration order (first at the bottom),
+// each placed by `alignment` within the stack's bounds.
+public construct ZStack(alignment: StackAlignment = .Center) extends Widget {
+    let children: [some Widget]
+
+    // Overlay stack: children share the frame's bounds, in stack order, each
+    // placed within it by `alignment`.
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        return CALayerDescription {
+            layout: CALayoutIntent { alignment: stackAlignmentUnitPoint(alignment) },
+            sublayers: describedChildren(context, modifiers, children)
+        }
+    }
+}
+
+// Where a row's alignment puts a shorter child, as a fraction of the leftover
+// height. A first-text-baseline row centers until layout reads ink metrics.
+public function verticalAlignmentUnit(alignment: VerticalAlignment) -> Number {
+    match alignment {
+        Top -> return 0.0
+        Center -> return 0.5
+        Bottom -> return 1.0
+        Stretch -> return 0.0
+        FirstTextBaseline -> return 0.5
+    }
+}
+
+// Where a column's alignment puts a narrower child, as a fraction of the
+// leftover width.
+public function horizontalAlignmentUnit(alignment: HorizontalAlignment) -> Number {
+    match alignment {
+        Leading -> return 0.0
+        Center -> return 0.5
+        Trailing -> return 1.0
+        Stretch -> return 0.0
+    }
+}
+
+// Where an alignment puts a child in its box, as the unit point layout reads.
+public function stackAlignmentUnitPoint(alignment: StackAlignment) -> Point {
+    match alignment {
+        TopLeading -> return Point { x: 0.0, y: 0.0 }
+        Top -> return Point { x: 0.5, y: 0.0 }
+        TopTrailing -> return Point { x: 1.0, y: 0.0 }
+        Leading -> return Point { x: 0.0, y: 0.5 }
+        Center -> return Point { x: 0.5, y: 0.5 }
+        Trailing -> return Point { x: 1.0, y: 0.5 }
+        BottomLeading -> return Point { x: 0.0, y: 1.0 }
+        Bottom -> return Point { x: 0.5, y: 1.0 }
+        BottomTrailing -> return Point { x: 1.0, y: 1.0 }
+    }
+}
+
+// --- Shapes ------------------------------------------------------------------
+
+// A fixed-size, paint-free box: deterministic spacing inside stacks, where the
+// flexing Spacer would absorb leftover space instead.
+public construct FixedGap(width: Number, height: Number) extends Widget {
+
+    // A paint-free box of a fixed extent.
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        return CALayerDescription {
+            layout: CALayoutIntent {
+                widthFill: false,
+                heightFill: false,
+                fixedWidth: width,
+                fixedHeight: height
+            }
+        }
+    }
+}
+
+// A fixed-size rounded rectangle: filled, stroked, or both. The atom for
+// underlines, swatches, ticks and hairline rules.
+// --- Vectors -----------------------------------------------------------------
+
+// A symbol from the library, drawn at the size the region around it implies and
+// inked by the cascading foreground:
+//
+//     Icon(.sidebar).onClick(toggleSidebar)
+//
+// Nothing about how large or what color is stated here. `.imageScale(...)`
+// names the glyph's size RELATIVE to the size class in effect, and
+// `.foregroundColor(...)` names its ink exactly as it does a run of text's.
+public construct Icon(symbol: Symbol) extends Widget {
+
+    // An image element, as SwiftUI's `Image(systemName:)` is.
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        var described = self.glyphDescription(context, modifiers)
+        described.accessibilityElementOf(
+            AccessibilityNode { role: .Image, traits: AccessibilityTraits.isImage }
+        )
+        return described
+    }
+
+    function glyphDescription(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        // On the bar a symbol is set at the bar's own size and weight, not
+        // those of the type beside it — a toolbar's glyphs and its labels are
+        // two sizes — and inked vibrant, into the glass it stands on.
+        if modifiers.controlPresentation == .Toolbar {
+            let points = iconScaleFactor(modifiers.imageScale) * windowChromeMetrics().symbolSize
+            var ink = vibrantLabel(modifiers)
+            if modifiers.hasForegroundColor || modifiers.hasTextColor {
+                ink = VibrantInk {
+                    color: colorFromFoundation(iconInk(modifiers)),
+                    blend: copy modifiers.textBlend
+                }
+            }
+            return iconLayer(
+                symbolImplementation(symbol, modifiers),
+                symbolEm(points),
+                ink,
+                symbolWeightGrowth(points, windowChromeMetrics().symbolWeight),
+            )
+        }
+        // In a tab bar a symbol is set at the tab title's size, as the kit's
+        // tab bar sets both at 15 points.
+        if modifiers.controlPresentation == .TabBar {
+            return iconDescription(
+                symbolImplementation(symbol, modifiers),
+                symbolEm(modifierTypography(modifiers, .subheadline).size),
+                modifiers
+            )
+        }
+        // Everywhere else a symbol is the size SF's would be beside the same
+        // type.
+        return iconDescription(
+            symbolImplementation(symbol, modifiers),
+            symbolEm(iconScaleSize(modifiers.imageScale, modifiers)),
+            modifiers
+        )
+    }
+}
+
+// Vector artwork the application owns rather than the theme: the document on the
+// canvas, the thumbnail of it in a list.
+//
+// It is sized like a glyph by default, so a swatch in a row follows the size
+// class around it. `points` overrides that with a length, and is the one place a
+// size is a NUMBER rather than a token — because the number is the document's
+// and not the theme's. An icon being authored at 1024 points is the whole
+// subject of the window.
+//
+// `svg` is SVG text (the subset the foundation's rasterizer reads: paths
+// including arcs, circle / rect / line / polyline / polygon, fill and stroke).
+// It is drawn as it was drawn: the weight of the type around it is a symbol's
+// to follow, not artwork's.
+public construct Artwork(
+    svg: String,
+    scale: IconScale = .Medium,
+    points: Number = -1.0
+) extends Widget {
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        var size = iconScaleSize(scale, modifiers)
+        if points >= 0.0 {
+            size = points
+        }
+        return iconLayer(
+            copy svg,
+            size,
+            VibrantInk {
+                color: colorFromFoundation(iconInk(modifiers)),
+                blend: copy modifiers.textBlend
+            },
+            0.0
+        )
+    }
+}
+
+// The size a symbol's ink takes in a glyph `size` em tall. The library is not
+// one shape — a folder is wider than it is tall, a chevron is narrower — so the
+// ink's own height and aspect decide it; where the ink sits inside the canvas it
+// was drawn on is the symbol engine's business, because the engine trims that
+// margin away. Width, then height.
+function inkSize(svg: borrow String, size: Number) -> (Number, Number) {
+    return match symbolInk(svg) {
+        Some(ink) -> (size * (ink.bottom - ink.top) * ink.aspect(), size * (ink.bottom - ink.top))
+        // A symbol that draws nothing still holds a square em, so the layout
+        // around it keeps its place.
+        None -> (size, size)
+    }
+}
+
+// Whether a symbol is drawn SOLID rather than stroked: an outline leaves most of
+// its box empty, a filled shape does not. A symbol that draws nothing has no
+// stems to count as either.
+function drawnSolid(svg: borrow String) -> Bool {
+    return match symbolInk(svg) {
+        Some(ink) -> ink.density >= IconInk.solidDensity
+        None -> true
+    }
+}
+
+public function iconDescription(
+    svg: String,
+    size: Number,
+    modifiers: borrow ModifierContext,
+) -> CALayerDescription {
+    var growth: Number = 0.0
+    // Only a STROKED symbol is thickened. A solid one — a cursor, a filled
+    // marker — has no stems to match against the type beside it, and growing it
+    // just swells the shape until it reads as a blob.
+    if !drawnSolid(svg) {
+        growth = iconWeightGrowth(size, modifiers)
+    }
+    // A text color stated with a blend inks the glyph the same way as the type
+    // beside it.
+    return iconLayer(
+        move svg,
+        size,
+        VibrantInk {
+            color: redactionIsActive(modifiers)
+                ? redactionPlaceholderColor(modifiers)
+                : colorFromFoundation(iconInk(modifiers)),
+            blend: redactionIsActive(modifiers) ? .Normal : copy modifiers.textBlend
+        },
+        growth
+    )
+}
+
+// The color a glyph is inked in.
+//
+// A glyph is ink, so it answers the same explicit override a run of text does.
+// `.foregroundColor(...)` names a role and is what application code should
+// reach for; `.textColor(...)` is the escape hatch for artwork whose color is
+// the document's rather than the theme's — a gizmo's axis, a swatch — and an
+// icon that ignored it had no way to be one of those.
+public function iconInk(modifiers: borrow ModifierContext) -> FoundationColor {
+    var ink = modifierColor(
+        foundationColor(modifierTokens(modifiers).foreground.primary),
+        modifiers
+    )
+    if modifiers.hasForegroundColor {
+        ink = modifierColor(modifierPrimaryColor(modifiers.foregroundColor, modifiers), modifiers)
+    }
+    if modifiers.hasTextColor {
+        ink = modifierColor(foundationColor(modifiers.textColor), modifiers)
+    }
+    return ink
+}
+
+// A glyph `size` em tall, inked with `ink` and grown `growth` points heavier
+// than drawn.
+public function iconLayer(
+    svg: String,
+    size: Number,
+    ink: borrow VibrantInk,
+    growth: Number,
+) -> CALayerDescription {
+    // `size` is the glyph's EM. A symbol is rasterized trimmed to its ink, so
+    // the ink layer is the share of the em this glyph's drawing occupies — the
+    // library's shared canvas makes that knowable — and it stands centered in an
+    // em-tall box, so glyphs of different shapes share a center line and the
+    // words beside or below them share a baseline.
+    let (inkWidth, inkHeight) = inkSize(svg, size)
+    let glyph = CALayerDescription {
+        layout: CALayoutIntent {
+            widthFill: false,
+            heightFill: false,
+            intrinsicWidth: inkWidth,
+            intrinsicHeight: inkHeight
+        },
+        content: .Icon(
+            CAIcon { svg: move svg, tint: ink.color, weightGrowth: growth, blend: ink.blend }
+        )
+    }
+    return CALayerDescription {
+        layout: CALayoutIntent {
+            widthFill: false,
+            heightFill: false,
+            intrinsicWidth: inkWidth,
+            fixedHeight: size,
+            alignment: Point { x: 0.5, y: 0.5 }
+        },
+        sublayers: [glyph]
+    }
+}
+
+// How much heavier than drawn this glyph is.
+//
+// The symbol library is one weight — a hairline outline — and the type around it
+// is not. Beside a semibold headline, an unthickened symbol is a different,
+// lighter object standing near the words rather than a character in the same
+// run: the stems say one thing and the outline says another, and no amount of
+// aligning it fixes that. So the artwork is grown outward until its stroke
+// matches the stems it stands with.
+//
+// The library's stroke is 16 of its 256 units. A regular face's stem is about a
+// twelfth of the cap band, and a heavier one thickens roughly with its weight —
+// the difference, halved (growth applies to both sides of a stroke), is what the
+// glyph has to gain.
+public function iconWeightGrowth(band: Number, modifiers: borrow ModifierContext) -> Number {
+    let drawn = band * 0.0625
+    let wanted = iconCapBand(modifiers) * iconStemRatio(iconTypeWeight(modifiers))
+    if wanted <= drawn {
+        return 0.0
+    }
+    return (wanted - drawn) / 2.0
+}
+
+// A stem, as a fraction of the cap band, at a given weight.
+//
+// 400 is the face's regular cut, and at that weight the answer is what the
+// library already draws — a regular symbol beside regular words needs no
+// thickening at all. Heavier cuts thicken faster than their weight number does,
+// which is why the slope is steeper than one.
+public function iconStemRatio(weight: Number) -> Number {
+    return 0.09 * (1.0 + 1.7 * (weight / 400.0 - 1.0))
+}
+
+// The weight the words beside the glyph are set at, so the band is measured on
+// the type actually in effect.
+public function iconTypeWeight(modifiers: borrow ModifierContext) -> Number {
+    return modifierTextWeight(modifiers)
+}

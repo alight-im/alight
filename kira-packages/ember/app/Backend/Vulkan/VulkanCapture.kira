@@ -1,0 +1,364 @@
+import Foundation
+import Heap
+
+// Record readback while the acquired image still belongs to the application.
+// Consume the staging buffer after its submission fence completes. This is a proof
+// instrument, not a rendering path: a finite capture is what lets a test inspect
+// actual pixels instead of trusting draw counters.
+
+namespace VulkanCapture {
+    let bytesPerPixel: UNumber = 4
+}
+
+// The order a mapped 8-bit image of `format` holds its channels in.
+function vulkanPixelOrder(format: I32) -> PixelOrder {
+    if format == VulkanVocabulary.formatBgra8 {
+        return .Bgra
+    }
+    return .Rgba
+}
+
+// A host-visible buffer a `width` by `height` image is copied into.
+function vulkanCaptureStaging(
+    state: borrow mut VulkanState,
+    label: borrow String,
+    width: UNumber,
+    height: UNumber
+) -> Result<U32, CaptureFailure> {
+    match vulkanCreateBufferHandle(
+        state,
+        VulkanBufferRequest {
+            label: label,
+            usage: VulkanVocabulary.bufferUsageTransferDestination,
+            byteSize: width * height * VulkanCapture.bytesPerPixel
+        }
+    ) {
+        Ok(staging) -> return .Ok(staging)
+        Error(failure) -> {
+            log fault("could not create a capture's staging buffer", failure)
+            return .Error(.StagingRefused)
+        }
+    }
+}
+
+// A staging buffer an image is copied into, and the image's shape.
+struct VulkanStagedImage {
+    let staging: U32
+    let width: UNumber
+    let height: UNumber
+    let format: I32
+}
+
+function vulkanCopyImageToStaging(
+    state: borrow VulkanState,
+    image: RawPtr,
+    staged: borrow VulkanStagedImage
+) {
+    unsafe {
+        vkCmdCopyImageToBuffer(
+            state.commandBuffer,
+            image,
+            VulkanVocabulary.imageLayoutTransferSource,
+            vulkanObject(state, staged.staging),
+            U32(1),
+            VkBufferImageCopy {
+                imageSubresource: VkImageSubresourceLayers {
+                    aspectMask: VulkanVocabulary.aspectColor,
+                    layerCount: U32(1)
+                },
+                imageExtent: VkExtent3D {
+                    width: U32(staged.width),
+                    height: U32(staged.height),
+                    depth: U32(1)
+                }
+            }
+        )
+    }
+}
+
+// The staging buffer's pixels written to `path`, and the buffer released.
+function vulkanWriteStaging(
+    state: borrow mut VulkanState,
+    staged: borrow VulkanStagedImage,
+    path: borrow String
+) -> Result<Void, CaptureFailure> {
+    let mapped = match vulkanObjectMapped(state, staged.staging) {
+        Some(mapped) -> mapped
+        None -> {
+            vulkanReleaseObject(state, staged.staging)
+            return .Error(.MapFailed)
+        }
+    }
+    let pixels = MappedPixels {
+        start: mapped,
+        width: staged.width,
+        height: staged.height,
+        bytesPerRow: staged.width * VulkanCapture.bytesPerPixel,
+        order: vulkanPixelOrder(staged.format)
+    }
+    let written = writeCapture(pixels, path)
+    vulkanReleaseObject(state, staged.staging)
+    return written
+}
+
+// The swapchain image's shape, staged in `staging`.
+function vulkanSwapchainStaged(state: borrow VulkanState, staging: U32) -> VulkanStagedImage {
+    return VulkanStagedImage {
+        staging: staging,
+        width: state.swapchainWidth,
+        height: state.swapchainHeight,
+        format: state.swapchainFormat
+    }
+}
+
+// The copy of the acquired swapchain image into a staging buffer, recorded
+// into the frame in flight. Answers the buffer `vulkanWriteFrameCapture` reads
+// once the frame is submitted.
+public function vulkanRecordFrameCapture(
+    state: borrow mut VulkanState
+) -> Result<U32, CaptureFailure> {
+    if !state.captureSupported || state.swapchainImages.count == 0 {
+        return .Error(.NotReadable)
+    }
+    match vulkanAcquireSwapchainImage(state) {
+        Ok -> {}
+        Error(failure) -> {
+            log fault("no swapchain image to capture", failure)
+            return .Error(.NoImage)
+        }
+    }
+    if state.passActive { vulkanEndPassAndCommitState(state) }
+    let staging = match vulkanCaptureStaging(
+        state,
+        "kira-vulkan-frame-capture",
+        state.swapchainWidth,
+        state.swapchainHeight
+    ) {
+        Ok(staging) -> staging
+        Error(failure) -> return .Error(failure)
+    }
+    let image = state.swapchainImages[Number(state.currentImageIndex)]
+    vulkanTransitionSwapchainImage(state, state.currentImageIndex, .TransferSource)
+    vulkanCopyImageToStaging(state, image, vulkanSwapchainStaged(state, staging))
+    // A headless image is never presented, and a device with no window has no
+    // present layout: it goes back to being drawn into.
+    let resting: VulkanImageLayout = state.headless ? .ColorAttachment : .Present
+    vulkanTransitionSwapchainImage(state, state.currentImageIndex, resting)
+    return .Ok(staging)
+}
+
+// The frame `vulkanRecordFrameCapture` copied out, written to `path` once its
+// submission completes.
+public function vulkanWriteFrameCapture(
+    state: borrow mut VulkanState,
+    staging: U32,
+    path: borrow String
+) -> Result<Void, CaptureFailure> {
+    unsafe {
+        if vulkanResultOf(vkQueueWaitIdle(state.queue)) != .Success {
+            vulkanReleaseObject(state, staging)
+            return .Error(.SubmissionFailed)
+        }
+        if state.tracing.capture {
+            log debug(
+                "writing a frame capture",
+                area: "capture",
+                path: path,
+                staging: staging,
+                width: state.swapchainWidth,
+                height: state.swapchainHeight
+            )
+        }
+        return vulkanWriteStaging(state, vulkanSwapchainStaged(state, staging), path)
+    }
+}
+
+// Opens a headless frame for a capture to record into, with no pass open.
+function vulkanOpenCaptureFrame(state: borrow mut VulkanState) -> Result<Void, CaptureFailure> {
+    match vulkanBeginHeadlessFrame(state) {
+        Ok -> {}
+        Error(failure) -> {
+            log fault("could not begin the frame a texture capture records into", failure)
+            return .Error(.FrameNotBegun)
+        }
+    }
+    if state.passActive { vulkanEndPassAndCommitState(state) }
+    return .Ok
+}
+
+// A staging buffer the size of `texture`, and what its bytes will mean.
+function vulkanStageTexture(
+    state: borrow mut VulkanState,
+    texture: borrow GraphicsTexture
+) -> Result<VulkanStagedImage, CaptureFailure> {
+    let staging = match vulkanCaptureStaging(
+        state,
+        "kira-vulkan-texture-capture",
+        texture.width,
+        texture.height
+    ) {
+        Ok(staging) -> staging
+        Error(failure) -> return .Error(failure)
+    }
+    return .Ok(
+        VulkanStagedImage {
+            staging: staging,
+            width: texture.width,
+            height: texture.height,
+            format: vulkanObjectFormat(state, texture.id.raw)
+        }
+    )
+}
+
+// Reads a render target back and writes it as a PPM, for a headless device
+// that has no swapchain to capture. Ends the frame in flight: the copy is
+// recorded after everything drawn so far, and the submission is waited for
+// before the pixels are read.
+public function vulkanCaptureTexture(
+    context: RawPtr,
+    texture: borrow GraphicsTexture,
+    path: borrow String
+) -> Result<Void, CaptureFailure> {
+    unsafe {
+        if !vulkanRequireDevice(context, "vulkanCaptureTexture") {
+            return .Error(.NoDevice)
+        }
+        var runtime = nativeRecover<GraphicsRuntimeState>(context)
+        if texture.id == 0 || texture.width <= 0 || texture.height <= 0 {
+            return .Error(.NoTexture)
+        }
+        match vulkanOpenCaptureFrame(runtime.vulkan) {
+            Ok -> {}
+            Error(failure) -> return .Error(failure)
+        }
+        let staged = match vulkanStageTexture(runtime.vulkan, texture) {
+            Ok(staged) -> staged
+            Error(failure) -> return .Error(failure)
+        }
+        vulkanTransitionImage(
+            runtime.vulkan,
+            texture.id.raw,
+            .TransferSource,
+            VulkanVocabulary.aspectColor
+        )
+        vulkanCopyImageToStaging(runtime.vulkan, vulkanObject(runtime.vulkan, texture.id.raw), staged)
+        vulkanSubmitHeadlessFrame(context)
+        return vulkanWriteStaging(runtime.vulkan, staged, path)
+    }
+}
+
+// Copies `rows` rows of `texture` from row `top` down into a staging buffer
+// and answers their pixels as red, green, blue and alpha bytes, row after
+// row. Like a capture it ends the frame in flight and waits for the copy, so
+// a caller reads a few rows now and then, not every frame.
+public function vulkanReadTextureRows(
+    context: RawPtr,
+    texture: borrow GraphicsTexture,
+    top: UNumber,
+    rows: UNumber
+) -> Result<[UN8], CaptureFailure> {
+    var picked: [UNumber] = []
+    for row in top..top + rows { picked.append(row) }
+    return vulkanReadTextureSamples(context, texture, picked, 1)
+}
+
+// Every `every`-th pixel of each of `rows` of `texture`, as red, green, blue
+// and alpha bytes, row after row: every row is copied in the one wait.
+public function vulkanReadTextureSamples(
+    context: RawPtr,
+    texture: borrow GraphicsTexture,
+    rows: borrow [UNumber],
+    every: UNumber
+) -> Result<[UN8], CaptureFailure> {
+    unsafe {
+        if !vulkanRequireDevice(context, "vulkanReadTextureSamples") {
+            return .Error(.NoDevice)
+        }
+        var runtime = nativeRecover<GraphicsRuntimeState>(context)
+        if texture.id == 0 || texture.width <= 0 || rows.count == 0 {
+            return .Error(.NoTexture)
+        }
+        for row in rows {
+            if row >= texture.height { return .Error(.NoTexture) }
+        }
+        match vulkanOpenCaptureFrame(runtime.vulkan) {
+            Ok -> {}
+            Error(failure) -> return .Error(failure)
+        }
+        let count = UNumber(rows.count)
+        let staging = match vulkanRowsStaging(runtime.vulkan, texture.width, count) {
+            Ok(staging) -> staging
+            Error(failure) -> return .Error(failure)
+        }
+        vulkanTransitionImage(
+            runtime.vulkan,
+            texture.id.raw,
+            .TransferSource,
+            VulkanVocabulary.aspectColor
+        )
+        let bytesPerRow = texture.width * VulkanCapture.bytesPerPixel
+        var offset: UNumber = 0
+        for row in rows {
+            vkCmdCopyImageToBuffer(
+                runtime.vulkan.commandBuffer,
+                vulkanObject(runtime.vulkan, texture.id.raw),
+                VulkanVocabulary.imageLayoutTransferSource,
+                vulkanObject(runtime.vulkan, staging),
+                U32(1),
+                VkBufferImageCopy {
+                    bufferOffset: U64(offset),
+                    imageSubresource: VkImageSubresourceLayers {
+                        aspectMask: VulkanVocabulary.aspectColor,
+                        layerCount: U32(1)
+                    },
+                    imageOffset: VkOffset3D { x: I32(0), y: I32(row), z: I32(0) },
+                    imageExtent: VkExtent3D { width: U32(texture.width), height: U32(1), depth: U32(1) }
+                }
+            )
+            offset += bytesPerRow
+        }
+        vulkanSubmitHeadlessFrame(context)
+        let mapped = match vulkanObjectMapped(runtime.vulkan, staging) {
+            Some(mapped) -> mapped
+            None -> {
+                vulkanReleaseObject(runtime.vulkan, staging)
+                runtime.vulkan.rowsStaging = U32(0)
+                return .Error(.MapFailed)
+            }
+        }
+        let bytes = mappedRgbaEvery(
+            MappedPixels {
+                start: mapped,
+                width: texture.width,
+                height: count,
+                bytesPerRow: bytesPerRow,
+                order: vulkanPixelOrder(vulkanObjectFormat(runtime.vulkan, texture.id.raw))
+            },
+            every
+        )
+        return .Ok(bytes)
+    }
+}
+
+// The buffer rows are read through, kept from one read to the next: a new one
+// is created, backed and mapped across the guest boundary each time, which
+// under venus took far longer than the copy.
+function vulkanRowsStaging(
+    state: borrow mut VulkanState,
+    width: UNumber,
+    rows: UNumber
+) -> Result<U32, CaptureFailure> {
+    let needed = width * rows * VulkanCapture.bytesPerPixel
+    if state.rowsStaging != U32(0) {
+        if vulkanObjectSize(state, state.rowsStaging) >= needed { return .Ok(state.rowsStaging) }
+        vulkanReleaseObject(state, state.rowsStaging)
+        state.rowsStaging = U32(0)
+    }
+    match vulkanCaptureStaging(state, "kira-vulkan-rows", width, rows) {
+        Ok(staging) -> {
+            state.rowsStaging = staging
+            return .Ok(staging)
+        }
+        Error(failure) -> return .Error(failure)
+    }
+}

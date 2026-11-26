@@ -1,0 +1,252 @@
+import Foundation
+import Ember
+import KiraLayout
+import KCoreAnimation
+
+// An element that is TRANSPORTED when it changes place.
+//
+//     Label(title: "Adjust Info", systemImage: .InfoCircle)
+//         .matchedGeometryEffect(id: adjustInfo)
+//
+// Declared in one place on one frame and somewhere else on the next, it does not
+// disappear from the first and reappear in the second: the same element flies
+// between them. A row that becomes the header of the card that opened from it, a
+// thumbnail that becomes the photograph it opens into, a tab that becomes the
+// panel it selects — one thing moving, rather than two things cross-fading.
+//
+// This is SwiftUI's `matchedGeometryEffect` and Flutter's `Hero`. The name here
+// is SwiftUI's, since the rest of the vocabulary is.
+//
+// # Why it needs a frame
+//
+// A widget is built before it is placed, so on the frame an element arrives
+// somewhere new NOTHING knows where new is yet — not the element, not the view
+// that now contains it. So the flight cannot begin on that frame, and an
+// implementation that tries either guesses the destination or snaps to it.
+//
+// Instead the element is HELD at the place it last came out, drawn in the
+// overlay so it is unaffected by whatever now encloses it, while layout quietly
+// answers where it was going. The frame after, both rectangles are known and the
+// spring runs between them. The hold is one frame — under twenty milliseconds,
+// and it is the frame on which the alternative would be a jump.
+//
+// # It flies in the overlay
+//
+// Because it is between two parents and belongs to neither. Left in the
+// destination it would be clipped by a card that has not finished growing;
+// left in the source it would be clipped by a menu it has already left. The
+// overlay is bounded by nothing, which is the only place a thing in transit can
+// correctly be drawn.
+
+public namespace HeroMotion {
+    // The curve an element travels on. Critically damped — a photograph that
+    // overshoots the frame it is opening into reads as dropped rather than placed.
+    let curve: MotionCurveName = .Reposition
+}
+
+// One element's journey.
+public struct Hero {
+    // Where it last came out, which is where a flight starts from.
+    var fromX: Number = 0.0
+    var fromY: Number = 0.0
+    var fromW: Number = 0.0
+    var fromH: Number = 0.0
+    // The flight itself. `MotionMove` springs to a new place from wherever the
+    // element currently is, which is what makes an interrupted transport
+    // continue rather than restart — an element sent back while it is still
+    // arriving turns round from where it actually is, at the speed it has.
+    var move: MotionMove = MotionMove {}
+    // The size is traveling too: a row becoming a header changes width as well
+    // as position, and interpolating only the origin would fly the element to
+    // the right place at the wrong size.
+    var width: MotionSpringState = MotionSpringState {}
+    var height: MotionSpringState = MotionSpringState {}
+    var currentW: Number = 0.0
+    var currentH: Number = 0.0
+    var flying: Bool = false
+    // Whether this element has ever been placed. Its first appearance is not a
+    // journey — it has nowhere to have come from, and an element that flies in
+    // from the origin on the frame it is created is the bug this prevents.
+    var placed: Bool = false
+}
+
+public function heroSlotKey(id: Number) -> ViewStateKey {
+    return slotKey("kiraui.hero.", id)
+}
+
+// The slot, made the first time it is asked for. A writer recovers it in
+// place after this: a recovered value handed back out of a function is a
+// copy, and what was written to it would be lost.
+public function heroEnsure(id: Number) {
+    let slot = heroSlotKey(id)
+    if !ambientStateHasView(slot) {
+        ambientStatePutView(copy slot, nativeUserData(nativeState(Hero {})))
+    }
+}
+
+// The state as it stands, to read.
+public function heroState(id: Number) -> Hero {
+    unsafe {
+        heroEnsure(id)
+        return nativeRecover<Hero>(ambientStateGetView(heroSlotKey(id)))
+    }
+}
+
+// The hit-region key a hero's view carries, so layout's record of where it came
+// out can be found again by id.
+//
+// Derived from the id rather than minted from the build sequence: a sequence key
+// changes the moment the element is declared somewhere else in the tree, which
+// is precisely the frame a hero needs its identity to survive.
+public function heroKey(id: Number) -> Number {
+    return 700000 + id
+}
+
+// Advance this hero against where layout says its element now is, and answer the
+// rectangle to draw it at.
+//
+// The whole state machine is here, in the order the frames happen:
+//
+//   * never placed        -> take the rectangle as given; nothing is in transit
+//   * placed, not moved   -> take it as given; the common case, and free
+//   * placed, moved       -> begin a flight from where it was
+//   * flying              -> advance, and report the interpolated rectangle
+public function heroAdvance(id: Number, destination: borrow Rect) -> Rect {
+    unsafe {
+        heroEnsure(id)
+        var hero = nativeRecover<Hero>(ambientStateGetView(heroSlotKey(id)))
+
+        if !hero.placed {
+            if destination.width <= 0.0 {
+                // Not laid out yet either. There is nothing to say about where it
+                // is, and the caller draws it in place.
+                return Rect {}
+            }
+            hero.fromX = destination.x
+            hero.fromY = destination.y
+            hero.fromW = destination.width
+            hero.fromH = destination.height
+            hero.currentW = destination.width
+            hero.currentH = destination.height
+            motionMovePlace(hero.move, destination.x, destination.y)
+            hero.placed = true
+            return Rect {
+                x: destination.x,
+                y: destination.y,
+                width: destination.width,
+                height: destination.height
+            }
+        }
+
+        // The destination moved: start, or redirect, a flight toward it.
+        if destination.width > 0.0 {
+            if destination.x != hero.fromX || destination.y != hero.fromY || destination.width != hero.fromW || destination.height != hero.fromH {
+                hero.fromX = destination.x
+                hero.fromY = destination.y
+                hero.fromW = destination.width
+                hero.fromH = destination.height
+                motionMoveTo(
+                    hero.move,
+                    destination.x,
+                    destination.y,
+                    HeroMotion.curve,
+                    prefersReducedMotion()
+                )
+                heroSizeTo(hero, destination.width, destination.height)
+                hero.flying = true
+            }
+        }
+
+        if !hero.flying {
+            return Rect {
+                x: hero.move.currentX,
+                y: hero.move.currentY,
+                width: hero.currentW,
+                height: hero.currentH
+            }
+        }
+
+        let stillMoving = motionMoveAdvance(hero.move, clockDelta())
+        let stillSizing = heroSizeAdvance(hero)
+        if stillMoving || stillSizing {
+            clockStillMoving()
+        } else {
+            hero.flying = false
+        }
+        return Rect {
+            x: hero.move.currentX,
+            y: hero.move.currentY,
+            width: hero.currentW,
+            height: hero.currentH
+        }
+    }
+}
+
+// Points the two extent springs at a new size, from whatever size they are.
+public function heroSizeTo(hero: borrow mut Hero, width: Number, height: Number) {
+    let nowW = motionSpringSample(hero.width, hero.width.elapsed)
+    let nowH = motionSpringSample(hero.height, hero.height.elapsed)
+    var fromW = nowW.value
+    var fromH = nowH.value
+    // The first retarget has no journey behind it to sample, so it starts from
+    // the size the element is currently drawn at rather than from zero.
+    if hero.width.elapsed == 0.0 && nowW.value == 0.0 {
+        fromW = hero.currentW
+        fromH = hero.currentH
+    }
+    let springW = motionCurveFor(HeroMotion.curve, width, prefersReducedMotion())
+    let springH = motionCurveFor(HeroMotion.curve, height, prefersReducedMotion())
+    hero.width = motionSpringStart(move springW, fromW, nowW.velocity)
+    hero.height = motionSpringStart(move springH, fromH, nowH.velocity)
+}
+
+public function heroSizeAdvance(hero: borrow mut Hero) -> Bool {
+    let sampleW = motionSpringAdvance(hero.width, clockDelta())
+    let sampleH = motionSpringAdvance(hero.height, clockDelta())
+    hero.currentW = sampleW.value
+    hero.currentH = sampleH.value
+    let restW = motionSpringSettled(hero.width, sampleW, MotionSpringLimit.epsilon)
+    let restH = motionSpringSettled(hero.height, sampleH, MotionSpringLimit.epsilon)
+    if restW && restH {
+        hero.currentW = hero.width.spring.target
+        hero.currentH = hero.height.spring.target
+        return false
+    }
+    return true
+}
+
+// Whether this element is currently between two places.
+public function heroFlying(id: Number) -> Bool {
+    return heroState(id).flying
+}
+
+// An element that keeps its identity when it changes place.
+//
+// It always lowers with the same key, whatever encloses it, so layout's record
+// of where it came out can be found again by id on the frame after. While it is
+// in transit it is drawn in the overlay at the rectangle the springs report and
+// its slot in the tree is held open at the same size, so neither parent reflows
+// around a hole.
+public construct MatchedGeometry(id: Number) extends Widget {
+    let content: some Widget
+
+    // At rest the element is an ordinary view in place; in flight it is handed to
+    // the overlay (still a FoundationView channel) and leaves its space behind.
+    // The retained flight is a later refinement.
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        var childModifiers = modifierContextForChildren(modifiers)
+        if heroFlying(id) {
+            childModifiers = modifierContextForOverlay(modifiers)
+        }
+        if !heroFlying(id) {
+            return content.describe(context, childModifiers)
+        }
+        // In flight the content still lowers, so it is in the overlay the
+        // flight draws; the space it leaves behind is empty.
+        content.describe(context, childModifiers)
+        return CALayerDescription {}
+    }
+}

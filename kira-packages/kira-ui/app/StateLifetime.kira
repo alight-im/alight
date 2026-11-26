@@ -1,0 +1,238 @@
+import Foundation
+import KCoreAnimation
+
+// How long a view's `@State` lives, as SwiftUI's does: while the view is in
+// the interface. A view taken out of it -- a branch of an `if` no longer
+// taken, a page popped off a navigation stack -- loses what it kept, and put
+// back it starts again from its declared values, as a lock screen lifted
+// away and brought down again must.
+//
+// Every build marks the state of each view it describes present (the
+// compiler gives a view with wrapped state `wrappedStateKeys()`); once the
+// build is over, the state of every view it did not describe goes. State no
+// view ever marked -- an application's own -- is never taken. A view the
+// interface keeps without describing it, as a tab not selected or a page
+// under the top of a stack, is kept by its container: the container records
+// the keys the view marked when it was last described (`stateScopeRecord`),
+// and marks them again each build it holds the view (`stateScopeRetain`).
+
+// When each view's state was last marked, by the build that marked it, and
+// the keys each kept scope held.
+struct StatePresence {
+    var build: Number = 0
+    var scopes: Map<String, KeptScope> = Map()
+    // The scopes recording the keys being marked, innermost last.
+    var recording: [StateRecording] = []
+    // View-identity-bound lifecycle subscriptions. A view that is retained by
+    // a covered navigation page or inactive tab keeps its subscription alive;
+    // a key removed by the sweep runs its disappearance callback exactly once.
+    var lifecycle: Map<String, LifecycleSubscription> = Map()
+    // The ambient view log deliberately records keys only while a container
+    // is retaining a scope. Lifecycle presence must track ordinary builds as
+    // well, including top-level views outside any navigation/tab container.
+    var lifecycleSeen: Map<String, Number> = Map()
+}
+
+struct LifecycleSubscription {
+    let onDisappear: () -> Void
+}
+
+struct LifecycleStateMarker {}
+
+// A modifier's own stable view key joins the same touched view-state log as
+// @State and keyed control state. This guarantees that `stateScopeRetain`
+// keeps lifecycle callbacks for a page kept alive but not described.
+public function lifecycleViewRegister(
+    key: ViewStateKey,
+    onAppear: () -> Void,
+    onDisappear: () -> Void
+) {
+    unsafe {
+        let initial = !ambientStateHasView(key)
+        if initial {
+            ambientStatePutView(copy key, nativeUserData(nativeState(LifecycleStateMarker {})))
+        }
+        ambientStateTouchView(copy key)
+        var presence = nativeRecover<StatePresence>(statePresenceSlot())
+        presence.lifecycle.set(copy key.name, LifecycleSubscription {
+            onDisappear: move onDisappear
+        })
+        presence.lifecycleSeen.set(copy key.name, presence.build)
+        if initial { onAppear() }
+    }
+}
+
+public struct StateLifetimeCounts {
+    var slots: Number = 0
+    var viewSlots: Number = 0
+    var scopes: Number = 0
+    var keptKeys: Number = 0
+    var recordings: Number = 0
+    var touched: Number = 0
+    var viewLog: Number = 0
+    var scopesIssued: Number = 0
+}
+
+public function stateLifetimeCounts() -> StateLifetimeCounts {
+    unsafe {
+        var presence = nativeRecover<StatePresence>(statePresenceSlot())
+        var scopes = 0
+        var keptKeys = 0
+        for entry in presence.scopes.entries() {
+            scopes += 1
+            keptKeys += entry.value.keys.count
+        }
+        return StateLifetimeCounts {
+            slots: ambientStateCountAll(),
+            viewSlots: ambientStateViewCount(),
+            scopes: scopes,
+            keptKeys: keptKeys,
+            recordings: presence.recording.count,
+            touched: ambientStateTouchedCount(),
+            viewLog: ambientStateViewLogCount(),
+            scopesIssued: ambientStateScopeCount()
+        }
+    }
+}
+
+// The build's state lifetime. Holding it keeps the build open; dropping it
+// ends the build, and every view slot the build did not touch goes with it.
+//
+// The guard is the compiler-enforced part: a value with a drop cannot be
+// copied, so a build cannot accidentally sweep twice, and a build that
+// returns early still sweeps because its guard drops on the way out.
+public struct StateBuild: Drop {
+    var open: Bool = true
+
+    // Ends the build where the frame is done with it. A caller that returns
+    // early does not have to remember: `drop` ends it on the way out.
+    function finish(borrow mut self) {
+        if !self.open { return }
+        self.open = false
+        stateBuildSweep()
+    }
+
+    function drop(borrow mut self) {
+        self.finish()
+    }
+}
+
+// The keys a view a container keeps marked when it was last described, and
+// the build that last recorded or retained them.
+struct KeptScope {
+    var keys: [String] = []
+    var build: Number = 0
+}
+
+struct StateRecording {
+    let scope: String
+    // Where the build's view log stood when this scope started recording.
+    let start: Number
+}
+
+// The slot the process's presence lives in, made the first time.
+function statePresenceSlot() -> RawPtr {
+    if !ambientStateHas(StateSlot.statePresence) {
+        ambientStatePut(StateSlot.statePresence, nativeUserData(nativeState(StatePresence {})))
+    }
+    return ambientStateGet(StateSlot.statePresence)
+}
+
+// Starts a build. The returned guard is held for the build; when it drops it
+// sweeps the view state the build did not touch.
+public function stateBuildBegin() -> StateBuild {
+    unsafe {
+        ambientStateBuildBegin()
+        var presence = nativeRecover<StatePresence>(statePresenceSlot())
+        presence.build += 1
+        presence.recording = []
+        return StateBuild {}
+    }
+}
+
+// Ends a build: the state of every view it neither described nor kept goes,
+// and so does every kept scope no container held. Dropping the build's guard
+// calls this.
+function stateBuildSweep() {
+    unsafe {
+        var presence = nativeRecover<StatePresence>(statePresenceSlot())
+        let build = presence.build
+        for entry in presence.scopes.entries() {
+            if entry.value.build != build { presence.scopes.remove(entry.key) }
+        }
+        // The view log is intentionally empty outside a scope recording.
+        // Consult the actual build-local lifecycle marks instead, so ordinary
+        // root views do not disappear immediately after they were described.
+        var removed: [String] = []
+        for entry in presence.lifecycle.entries() {
+            if presence.lifecycleSeen.value(entry.key) != .Some(build) {
+                entry.value.onDisappear()
+                removed.append(copy entry.key)
+            }
+        }
+        for key in removed {
+            presence.lifecycle.remove(copy key)
+            presence.lifecycleSeen.remove(key)
+        }
+        ambientStateBuildEnd()
+    }
+}
+
+// Marks `keys`, a described view's state, present in this build. The mark is
+// also in the build's view log, so a container recording this view keeps it
+// with the keyed control state the view used.
+public function stateMarkPresent(keys: borrow [String]) {
+    if keys.count == 0 { return }
+    for key in keys {
+        ambientStateTouchView(ViewStateKey { name: copy key })
+    }
+}
+
+// Starts recording, under `scope`, the view keys touched while a container
+// describes a view it keeps, until `stateScopeRecorded`.
+public function stateScopeRecord(scope: borrow String) {
+    unsafe {
+        var presence = nativeRecover<StatePresence>(statePresenceSlot())
+        ambientStateRecordBegin()
+        presence.recording.append(
+            StateRecording { scope: copy scope, start: ambientStateViewLogCount() }
+        )
+    }
+}
+
+// Ends the innermost recording: the keys the build touched since it started
+// are the ones the container keeps while it holds the view undescribed.
+public function stateScopeRecorded() {
+    unsafe {
+        var presence = nativeRecover<StatePresence>(statePresenceSlot())
+        let last = presence.recording.count - 1
+        if last < 0 { return }
+        let done = copy presence.recording[last]
+        var open: [StateRecording] = []
+        for index in 0..last { open.append(copy presence.recording[index]) }
+        presence.recording = move open
+        presence.scopes.set(
+            copy done.scope,
+            KeptScope { keys: ambientStateViewKeysSince(done.start), build: presence.build }
+        )
+        ambientStateRecordEnd()
+    }
+}
+
+// Marks again the keys `scope` recorded, for a view its container keeps
+// though it does not describe it in this build. The touch is logged too, so
+// an outer container keeping this one keeps them as well.
+public function stateScopeRetain(scope: borrow String) {
+    unsafe {
+        var presence = nativeRecover<StatePresence>(statePresenceSlot())
+        let build = presence.build
+        let kept = try presence.scopes.value(scope) otherwise return
+        for key in kept.keys {
+            ambientStateTouchView(ViewStateKey { name: copy key })
+            if presence.lifecycle.contains(key) {
+                presence.lifecycleSeen.set(copy key, build)
+            }
+        }
+        presence.scopes.set(copy scope, KeptScope { keys: copy kept.keys, build: build })
+    }
+}

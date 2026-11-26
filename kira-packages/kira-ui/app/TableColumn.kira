@@ -1,0 +1,165 @@
+import Foundation
+
+// SwiftUI's `TableColumnContent`: one column of a `Table`, what its header
+// says and how it is laid out.
+public construct TableColumnContent {
+    @Required function tableColumn() -> TableColumnSpec
+}
+
+// How a column is laid out and what sorts it: its title, its width, how its
+// cells align, the name it is customized under and whether it shows before
+// anyone says, and the comparator a click on its header sorts by, as a
+// `KeyPathComparator` of the table's rows. A column without one does not sort.
+public struct TableColumnSpec {
+    let title: String
+    let width: TableColumnWidth = TableColumnWidth {}
+    let alignment: TableColumnAlignment = .Automatic
+    let customizationID: String = ""
+    let defaultVisibility: Visibility = .Automatic
+    let comparator: Any? = .None
+}
+
+// A column's width, as SwiftUI's `.width(_:)` and `.width(min:ideal:max:)`
+// state it: one fixed width, or a range it takes its share of the table's
+// room within. Without any it shares the room with the other such columns.
+public struct TableColumnWidth {
+    let fixed: Number? = .None
+    let minimum: Number? = .None
+    let ideal: Number? = .None
+    let maximum: Number? = .None
+}
+
+// Where a column's cells set their content, as SwiftUI's
+// `TableColumnAlignment` says. `Numeric` is where numbers read best, the
+// trailing edge; `Automatic` is the leading one.
+public enum TableColumnAlignment {
+    Automatic
+    Leading
+    Center
+    Trailing
+    Numeric
+}
+
+// SwiftUI's `TableColumn`: a titled column of a table of `RowValue`, each
+// cell drawn from the row it stands in.
+//
+//     TableColumn("Given Name", value: \.givenName)
+//     TableColumn("Age", value: \.age) { person in Text(String(person.age)) }
+//     TableColumn("Notes") { person in Text(person.notes) }
+//     TableColumn("Size", sortUsing: KeyPathComparator(\.bytes)) { file in Text(file.size) }
+//
+// A column made from a key path sorts by it: its header is clicked to order
+// the table by the column, again to reverse it.
+public construct TableColumn<RowValue>(
+    spec: TableColumnSpec,
+    cell: (borrow RowValue) -> Any Widget,
+) extends TableColumnContent<RowValue> {
+    // SwiftUI's `TableColumn(_:content:)`: a column drawn by `content`, which
+    // does not sort.
+    init(title: String, content: (borrow RowValue) -> Any Widget) {
+        return TableColumn<RowValue>(spec: TableColumnSpec { title: title }, cell: content)
+    }
+
+    // SwiftUI's `TableColumn(_:value:)`: the text the key path reads, sorted
+    // by it.
+    init(title: String, value: KeyPath<RowValue, String>) {
+        let read = copy value
+        return TableColumn<RowValue>(
+            spec: TableColumnSpec { title: title, comparator: .Some(KeyPathComparator<RowValue>(value)) },
+            cell: { row in
+                return Text(content: read(row))
+            }
+        )
+    }
+
+    // SwiftUI's `TableColumn(_:value:content:)`: a column drawn by `content`
+    // and sorted by the value the key path reads.
+    init<Value>(title: String, value: KeyPath<RowValue, Value>, content: (borrow RowValue) -> Any Widget) {
+        return TableColumn<RowValue>(
+            spec: TableColumnSpec { title: title, comparator: .Some(KeyPathComparator<RowValue>(value)) },
+            cell: content
+        )
+    }
+
+    // SwiftUI's `TableColumn(_:sortUsing:content:)`: a column drawn by
+    // `content` and sorted by `sortUsing`.
+    init(title: String, sortUsing: KeyPathComparator<RowValue>, content: (borrow RowValue) -> Any Widget) {
+        return TableColumn<RowValue>(
+            spec: TableColumnSpec { title: title, comparator: .Some(sortUsing) },
+            cell: content
+        )
+    }
+
+    function tableColumn() -> TableColumnSpec {
+        return copy spec
+    }
+
+    function tableCell(row: borrow RowValue) -> Any Widget {
+        return cell(row)
+    }
+}
+
+extend TableColumn<RowValue> {
+    // SwiftUI's `.width(_:)`: the column at one fixed width.
+    function width(width: Number) -> TableColumn<RowValue> {
+        let spec = self.tableColumn()
+        return TableColumn<RowValue>(
+            spec: TableColumnSpec {
+                title: spec.title, width: TableColumnWidth { fixed: .Some(width) }, alignment: spec.alignment,
+                customizationID: spec.customizationID, defaultVisibility: spec.defaultVisibility, comparator: spec.comparator
+            },
+            cell: copy self.cell
+        )
+    }
+
+    // SwiftUI's `.width(min:ideal:max:)`: the column takes its share of the
+    // table's room within these, each left out when not stated.
+    function width(min: Number? = .None, ideal: Number? = .None, max: Number? = .None) -> TableColumn<RowValue> {
+        let spec = self.tableColumn()
+        return TableColumn<RowValue>(
+            spec: TableColumnSpec {
+                title: spec.title, width: TableColumnWidth { minimum: min, ideal: ideal, maximum: max }, alignment: spec.alignment,
+                customizationID: spec.customizationID, defaultVisibility: spec.defaultVisibility, comparator: spec.comparator
+            },
+            cell: copy self.cell
+        )
+    }
+
+    // SwiftUI's `.alignment(_:)`: where the column's cells set their content.
+    function alignment(alignment: TableColumnAlignment) -> TableColumn<RowValue> {
+        let spec = self.tableColumn()
+        return TableColumn<RowValue>(
+            spec: TableColumnSpec {
+                title: spec.title, width: spec.width, alignment: alignment,
+                customizationID: spec.customizationID, defaultVisibility: spec.defaultVisibility, comparator: spec.comparator
+            },
+            cell: copy self.cell
+        )
+    }
+
+    // SwiftUI's `.customizationID(_:)`: the name the column is kept under
+    // when its table's columns are customized.
+    function customizationID(id: String) -> TableColumn<RowValue> {
+        let spec = self.tableColumn()
+        return TableColumn<RowValue>(
+            spec: TableColumnSpec {
+                title: spec.title, width: spec.width, alignment: spec.alignment,
+                customizationID: id, defaultVisibility: spec.defaultVisibility, comparator: spec.comparator
+            },
+            cell: copy self.cell
+        )
+    }
+
+    // SwiftUI's `.defaultVisibility(_:)`: whether the column shows before its
+    // table's columns are customized. A hidden one is left out.
+    function defaultVisibility(visibility: Visibility) -> TableColumn<RowValue> {
+        let spec = self.tableColumn()
+        return TableColumn<RowValue>(
+            spec: TableColumnSpec {
+                title: spec.title, width: spec.width, alignment: spec.alignment,
+                customizationID: spec.customizationID, defaultVisibility: visibility, comparator: spec.comparator
+            },
+            cell: copy self.cell
+        )
+    }
+}

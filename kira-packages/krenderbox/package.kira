@@ -1,0 +1,5 @@
+construct RenderBox extends Package {
+    let version: String = "26.10.4"
+    let kind: PackageKind = .Library
+    let dependencies: [Dependency] = [Dependency { name: "Ember", path: "../ember" }]
+}

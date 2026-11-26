@@ -1,0 +1,420 @@
+import Foundation
+import KCoreAnimation
+
+// The type a run of text is set in: the named weights, the theme's styles at
+// the size class around them, and the modifiers that choose among them. Of
+// `.font(...)` and `.typography(...)` the innermost names the font; a
+// `.fontWeight(...)` sets the weight of whichever is in effect until a
+// `.font(...)` inside it names its own. A `.fontDesign(...)` sets the face
+// any of them is drawn from.
+
+public enum FontWeight {
+    UltraLight
+    Thin
+    Light
+    Regular
+    Medium
+    SemiBold
+    Bold
+    Heavy
+    Black
+    // A point on the variable font's weight axis, for a label carried between
+    // two of the named weights by the same value that moves everything else.
+    Axis: Number
+}
+
+public function foundationFontWeight(weight: borrow FontWeight) -> Number {
+    match weight {
+        UltraLight -> return 100.0
+        Thin -> return 200.0
+        Light -> return 300.0
+        Regular -> return 400.0
+        // SF Pro's Medium instance sits at 510 on its weight axis, not 500.
+        Medium -> return 510.0
+        SemiBold -> return 600.0
+        Bold -> return 700.0
+        Heavy -> return 800.0
+        Black -> return 900.0
+        Axis(value) -> return value
+    }
+}
+
+// SwiftUI's Font.Design: default, serif, rounded and monospaced. The extra
+// MonospacedDigits variant serves `.monospacedDigit()` (tabular figures),
+// which is not the same thing as selecting a monospaced face.
+public enum FontDesign {
+    Default
+    Serif
+    Rounded
+    Monospaced
+    MonospacedDigits
+}
+
+public function foundationFontDesign(design: borrow FontDesign) -> CAFontDesign {
+    match design {
+        Default -> return .Default
+        Serif -> return .Serif
+        Rounded -> return .Rounded
+        Monospaced -> return .Monospaced
+        MonospacedDigits -> return .MonospacedDigits
+    }
+}
+
+// The weight `amount` of the way from one weight to another, along the axis.
+public function fontWeightBetween(
+    from: borrow FontWeight,
+    to: borrow FontWeight,
+    amount: Number
+) -> FontWeight {
+    let start = foundationFontWeight(from)
+    return .Axis(start + (foundationFontWeight(to) - start) * amount)
+}
+
+public function scaledTypography(
+    font: FontImplementation,
+    modifiers: borrow ModifierContext,
+) -> FontImplementation {
+    // A region's type speaks at its control size's label size, against the
+    // regular size's.
+    let scale = resolvedControlSizeMetrics(modifiers).fontSize / controlSizeMetrics(
+        .Regular
+    ).fontSize * dynamicTypeScale(modifiers.dynamicType.size)
+    return FontImplementation {
+        size: font.size * scale,
+        weight: font.weight,
+        lineHeight: font.lineHeight * scale,
+        tracking: font.tracking
+    }
+}
+
+// A role's font, at the size the region around it is drawn in.
+//
+// The size class scales the WHOLE scale rather than each role separately, so the
+// relationships a theme authored — a header quieter than a label, a title well
+// above both — survive being drawn small. A per-role size per class would let
+// those relationships drift apart between classes, which is the thing a type
+// scale exists to prevent.
+public function typographyImplementation(
+    style: TypographyStyle,
+    modifiers: borrow ModifierContext,
+) -> FontImplementation {
+    return scaledTypography(modifierTypography(modifiers, style), modifiers)
+}
+
+// The size a run of text is set at: the `.font(...)` or `.typography(...)` in
+// effect, else the body style.
+public function modifierTextSize(modifiers: borrow ModifierContext) -> Number {
+    if modifiers.hasFont {
+        return modifiers.fontSize * dynamicTypeScale(modifiers.dynamicType.size)
+    }
+    var style: TypographyStyle = .body
+    if modifiers.hasTypography {
+        style = modifiers.typography
+    }
+    return typographyImplementation(move style, modifiers).size
+}
+
+// The weight a run of text is set at, on the font's weight axis: a
+// `.fontWeight(...)`, else the weight of the font in effect.
+public function modifierTextWeight(modifiers: borrow ModifierContext) -> Number {
+    var base: Number = 400.0
+    if modifiers.hasWeightOverride {
+        base = foundationFontWeight(modifiers.weightOverride)
+    } else if modifiers.hasFont {
+        base = foundationFontWeight(modifiers.fontWeight)
+    } else {
+        var style: TypographyStyle = .body
+        if modifiers.hasTypography {
+            style = modifiers.typography
+        }
+        base = foundationFontWeight(typographyImplementation(move style, modifiers).weight)
+    }
+    if modifiers.bold && base < 700.0 { return 700.0 }
+    return base
+}
+
+// A span of a Text's content set in an ink of its own: bytes `start` up to,
+// not including, `end`. A line of source in its syntax colors is one Text with
+// a run per token, not a row of Texts -- the letters keep the spacing the face
+// gives them across every seam, and the line is one layer, not one per token.
+public struct TextRun {
+    let start: Number
+    let end: Number
+    let foregroundColor: PrimaryColor
+}
+
+public construct Text(content: String, runs: [TextRun] = []) extends Widget {
+
+    // SwiftUI's `Text(_:format:)` for a duration.
+    init(duration: Duration, format: DurationFormat) {
+        return Text(content: duration.formatted(move format))
+    }
+
+    function menuTitle() -> String {
+        return copy content
+    }
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let textSize = modifierTextSize(modifiers) * resolvedTextScale(modifiers)
+        let textWeight = modifierTextWeight(modifiers)
+        let design = foundationFontDesign(modifiers.fontDesign)
+        let letterSpacing = textCharacterSpacing(modifiers)
+        let trackingSpacing = textUsesTracking(modifiers)
+        let widthRatio = fontWidthRatio(modifiers.fontWidth)
+        let lineHeight = coreTextLineHeight(modifiers.lineHeight)
+        // A run with a line break, or with room between its lines, stands on
+        // the lines its breaks make even where nothing narrows it.
+        let multiline = foundationTextBreaks(content) || modifiers.lineSpacing > 0.0
+            || lineHeight != .Variable
+        let measured = multiline ? foundationTextWrappedSize(
+            content,
+            textSize,
+            textWeight,
+            unboundedLength,
+            design,
+            modifiers.lineLimit,
+            modifiers.lineSpacing,
+            coreTruncationMode(modifiers.truncationMode),
+            letterSpacing, trackingSpacing, widthRatio, copy lineHeight
+        ) : foundationTextMeasure(
+            content, textSize, textWeight, design,
+            letterSpacing, trackingSpacing, widthRatio
+        )
+        let ink = foundationTextRunInkEdges(
+            content: content,
+            size: textSize,
+            weight: textWeight,
+            design: design,
+            widthRatio: widthRatio
+        )
+        var described = CALayerDescription {
+            layout: CALayoutIntent {
+                widthFill: false,
+                heightFill: false,
+                intrinsicWidth: measured.width,
+                intrinsicHeight: measured.height + abs(modifiers.baselineOffset),
+                minHeight: modifiers.lineLimitReservesSpace
+                    ? foundationTextResolvedLineHeight(
+                        textSize, textWeight, design, copy lineHeight
+                    ) * modifiers.lineLimitMin
+                        + abs(modifiers.baselineOffset)
+                    : 0.0
+            },
+            content: .Text(
+                CAText {
+                    content: content,
+                    color: colorFromFoundation(
+                        modifierColor(modifierTextColor(modifiers), modifiers)
+                    ),
+                    size: textSize,
+                    weight: textWeight,
+                    design: design,
+                    widthRatio: widthRatio,
+                    inkLeft: ink.left,
+                    inkRight: ink.right,
+                    inkTop: ink.top,
+                    inkBottom: ink.bottom,
+                    wraps: true,
+                    lineLimit: modifiers.lineLimit,
+                    minimumScaleFactor: modifiers.minimumScaleFactor,
+                    baselineOffset: modifiers.baselineOffset,
+                    letterSpacing: letterSpacing,
+                    trackingSpacing: trackingSpacing,
+                    allowsTightening: modifiers.allowsTightening,
+                    truncationMode: coreTruncationMode(modifiers.truncationMode),
+                    lineSpacing: modifiers.lineSpacing,
+                    lineHeight: lineHeight,
+                    underline: modifiers.underline,
+                    underlinePattern: coreTextLinePattern(modifiers.underlinePattern),
+                    underlineColor: textDecorationColor(modifiers.underlineInk, modifiers),
+                    strikethrough: modifiers.strikethrough,
+                    strikethroughPattern: coreTextLinePattern(modifiers.strikethroughPattern),
+                    strikethroughColor: textDecorationColor(modifiers.strikethroughInk, modifiers),
+                    redacted: redactionIsActive(modifiers),
+                    alignment: textAlignmentUnit(modifiers.textAlignment),
+                    spans: textSpans(runs, modifiers),
+                    blend: copy modifiers.textBlend,
+                    labelMetrics: modifiers.controlPresentation == .PhoneTabBar
+                }
+            )
+        }
+        described.accessibilityElementOf(
+            AccessibilityNode {
+                role: .StaticText,
+                label: redactionIsActive(modifiers) ? "Redacted content" : copy content,
+                traits: AccessibilityTraits.isStaticText
+            }
+        )
+        return described
+    }
+}
+
+// The runs as the layer draws them: each ink resolved through the modifiers in
+// effect, as the Text's own is.
+public function textSpans(
+    runs: borrow [TextRun],
+    modifiers: borrow ModifierContext
+) -> [CATextSpan] {
+    var spans: [CATextSpan] = []
+    for run in runs {
+        spans.append(
+            CATextSpan {
+                start: run.start,
+                end: run.end,
+                color: colorFromFoundation(
+                    modifierColor(modifierPrimaryColor(run.foregroundColor, modifiers), modifiers)
+                )
+            }
+        )
+    }
+    return spans
+}
+
+public construct FontLayer(size: Number, weight: FontWeight) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let delta = modifierDeltaFont(size, weight)
+        let resolved = modifierContextApply(modifiers, move delta)
+        return content.describe(context, resolved)
+    }
+}
+
+public construct TypographyLayer(style: TypographyStyle) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let delta = modifierDeltaTypography(style)
+        let resolved = modifierContextApply(modifiers, move delta)
+        return content.describe(context, resolved)
+    }
+}
+
+public construct FontWeightLayer(weight: FontWeight) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let delta = modifierDeltaFontWeight(weight)
+        let resolved = modifierContextApply(modifiers, move delta)
+        return content.describe(context, resolved)
+    }
+}
+
+public construct FontDesignLayer(design: FontDesign) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let delta = modifierDeltaFontDesign(design)
+        let resolved = modifierContextApply(modifiers, move delta)
+        return content.describe(context, resolved)
+    }
+}
+
+// What `.monospacedDigit()` describes: the content with its figures the same
+// width, in whichever face is in effect; the monospaced face stays as it is.
+public construct MonospacedDigitLayer() extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        if modifiers.fontDesign == .Monospaced { return content.describe(context, modifiers) }
+        let delta = modifierDeltaFontDesign(.MonospacedDigits)
+        let resolved = modifierContextApply(modifiers, move delta)
+        return content.describe(context, resolved)
+    }
+}
+
+// SwiftUI's `TextAlignment`: where the lines of a run that wraps sit across
+// its width.
+public enum TextAlignment {
+    Leading
+    Center
+    Trailing
+}
+
+public function textAlignmentUnit(alignment: borrow TextAlignment) -> Number {
+    match alignment {
+        Leading -> return 0.0
+        Center -> return 0.5
+        Trailing -> return 1.0
+    }
+}
+
+public construct TextAlignmentLayer(alignment: TextAlignment) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let delta = modifierDeltaTextAlignment(alignment)
+        let resolved = modifierContextApply(modifiers, move delta)
+        return content.describe(context, resolved)
+    }
+}
+
+// `.lineLimit(_:)` and `.lineSpacing(_:)` on the text inside.
+public construct LineLimitLayer(count: Number) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let resolved = modifierContextApply(modifiers, modifierDeltaLineLimit(count))
+        return content.describe(context, resolved)
+    }
+}
+
+// SwiftUI's closed/partial ranges of line counts. Minimum line counts reserve
+// vertical space; a maximum bounds how much rendered text is shown. A field
+// with a vertical axis reads both values to choose its editable height.
+public struct TextLineLimitRange {
+    let min: Number = 0
+    let max: Number = 0
+    let reservesSpace: Bool = true
+}
+
+public construct LineLimitRangeLayer(range: TextLineLimitRange) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let resolved = modifierContextApply(
+            modifiers,
+            modifierDeltaLineLimit(range.max, range.min, range.reservesSpace)
+        )
+        return content.describe(context, resolved)
+    }
+}
+
+public construct LineSpacingLayer(spacing: Number) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let resolved = modifierContextApply(modifiers, modifierDeltaLineSpacing(spacing))
+        return content.describe(context, resolved)
+    }
+}

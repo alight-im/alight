@@ -1,0 +1,229 @@
+import Foundation
+import KCoreAnimation
+
+// Which color scheme the interface is presenting.
+//
+// An application does not choose this. The person using it chose it, once, in
+// their system settings, and every window they open is expected to already agree
+// with that choice and to follow it when they change their mind — which they do,
+// on a schedule, twice a day. A toolkit that reads the scheme at launch is a
+// toolkit whose windows go the wrong color at sunset.
+//
+// So the platform is asked every time, and the answer is not cached here. The
+// caching belongs behind the call, where the platform's own handle can be held
+// open: a cache on this side has to be written from somewhere, and a write into
+// a recovered state slot copies the value rather than storing it — which is how
+// a correctly-read "light" turned back into the style's declared dark on the
+// very next read.
+//
+// What an application may do is prefer one, as SwiftUI's
+// `preferredColorScheme(_:)` does, for a setting of its own the person chose
+// in it: the window takes that scheme while a view asks for it, and the
+// person's once it no longer does.
+//
+// `KIRA_UI_APPEARANCE=light|dark` overrides everything, for the runs that need a
+// fixed answer: a screenshot comparison, a test.
+
+// What the platform reports.
+public enum PlatformScheme {
+    Light
+    Dark
+    // The platform states no preference, and the style's own scheme holds.
+    Unstated
+}
+
+// The variables the scheme is read from: the run's own override, and the one
+// the free desktops set.
+namespace AppearanceVariable {
+    let requested: String = "KIRA_UI_APPEARANCE"
+    let gtkTheme: String = "GTK_THEME"
+}
+
+public function platformScheme() -> PlatformScheme {
+    let published = publishedScheme()
+    if published != .Unstated { return published }
+    match targetPlatform!() {
+        Linux -> return desktopScheme()
+        MacOS -> return nativeScheme()
+        Ios -> return nativeScheme()
+        Windows -> return nativeScheme()
+        Wasm -> return nativeScheme()
+        Android -> return nativeScheme()
+        Unknown -> return nativeScheme()
+        // A platform that publishes no scheme leaves the style's to hold.
+        else -> return .Unstated
+    }
+}
+
+// The scheme a host that keeps the person's choice itself told this process,
+// as Tessera's does from its Settings service: it holds until the host tells
+// it another. Unstated while none has.
+struct PublishedScheme {
+    var scheme: PlatformScheme = .Unstated
+}
+
+function publishedSchemeEnsure() {
+    if !ambientStateHas(StateSlot.publishedScheme) {
+        ambientStatePut(StateSlot.publishedScheme, nativeUserData(nativeState(PublishedScheme {})))
+    }
+}
+
+function publishedScheme() -> PlatformScheme {
+    unsafe {
+        let previous = enterProcessScope()
+        publishedSchemeEnsure()
+        let published = nativeRecover<PublishedScheme>(ambientStateGet(StateSlot.publishedScheme))
+        let scheme = copy published.scheme
+        ambientScopeEnter(previous)
+        return scheme
+    }
+}
+
+// Tells the toolkit the scheme the person chose, for a host that keeps it
+// where `platformScheme` cannot read it. Every window takes it the next time
+// it is described.
+public function publishPlatformScheme(scheme: PlatformScheme) {
+    unsafe {
+        let previous = enterProcessScope()
+        publishedSchemeEnsure()
+        var published = nativeRecover<PublishedScheme>(ambientStateGet(StateSlot.publishedScheme))
+        published.scheme = scheme
+        ambientScopeEnter(previous)
+    }
+}
+
+// The free desktops publish the scheme over the XDG settings portal, which is
+// a D-Bus conversation rather than a value a process can read. `GTK_THEME` is
+// the one it can, and a name ending in `:dark` is the convention every toolkit
+// that reads it follows.
+function desktopScheme() -> PlatformScheme {
+    if !environmentIsSet(AppearanceVariable.gtkTheme) { return .Unstated }
+    return environmentValue(AppearanceVariable.gtkTheme).contains(":dark") ? .Dark : .Light
+}
+
+// The platforms that keep the scheme behind their own C interfaces: the
+// Windows registry, Apple's preferences and the web's media query.
+function nativeScheme() -> PlatformScheme {
+    var answer: Number = 0
+    unsafe {
+        answer = Number(kira_ui_platform_appearance())
+    }
+    return match answer {
+        1 -> .Light
+        2 -> .Dark
+        else -> .Unstated
+    }
+}
+
+// The scheme `KIRA_UI_APPEARANCE=light|dark` fixes for this run.
+function requestedScheme() -> PlatformScheme {
+    if !environmentIsSet(AppearanceVariable.requested) { return .Unstated }
+    return match environmentValue(AppearanceVariable.requested) {
+        "light" -> .Light
+        "dark" -> .Dark
+        else -> .Unstated
+    }
+}
+
+// The scheme the window presents: the host override, then the scheme the
+// app's views prefer, then the platform's.
+public function interfaceScheme() -> PlatformScheme {
+    let requested = requestedScheme()
+    if requested != .Unstated {
+        return requested
+    }
+    match preferredScheme() {
+        Some(preferred) -> {
+            match preferred {
+                Light -> return .Light
+                Dark -> return .Dark
+            }
+        }
+        None -> return platformScheme()
+    }
+}
+
+// Whether the interface is drawn dark: the scheme it presents, and where none
+// is stated, the one the library's own theme declares, as every widget
+// resolves it. What the toolkit draws for it elsewhere, as a display
+// server's glass, follows this rather than the bare scheme.
+public function interfaceDrawnDark() -> Bool {
+    return modifierAppearance(rootModifierContext()) == .Dark
+}
+
+// The scheme in effect: the scheme the window presents, then what the style
+// itself declared.
+public function resolvedAppearance(declared: Appearance) -> Appearance {
+    match interfaceScheme() {
+        Light -> return .Light
+        Dark -> return .Dark
+        Unstated -> return declared
+    }
+}
+
+// SwiftUI's `ColorScheme`: the two schemes an interface is drawn in.
+public enum ColorScheme {
+    Light
+    Dark
+}
+
+// The scheme the app's views prefer, as the last description asked; none
+// while no view asks. The process presents one scheme, so it lives in the
+// process's own scope.
+struct PreferredScheme {
+    var scheme: Optional<ColorScheme> = .None
+}
+
+function preferredSchemeEnsure() {
+    if !ambientStateHas(StateSlot.preferredColorScheme) {
+        ambientStatePut(
+            StateSlot.preferredColorScheme,
+            nativeUserData(nativeState(PreferredScheme {}))
+        )
+    }
+}
+
+public function preferredScheme() -> Optional<ColorScheme> {
+    unsafe {
+        let previous = enterProcessScope()
+        preferredSchemeEnsure()
+        let preferred = nativeRecover<PreferredScheme>(ambientStateGet(StateSlot.preferredColorScheme))
+        let scheme = copy preferred.scheme
+        ambientScopeEnter(previous)
+        return scheme
+    }
+}
+
+function preferScheme(scheme: Optional<ColorScheme>) {
+    unsafe {
+        let previous = enterProcessScope()
+        preferredSchemeEnsure()
+        var preferred = nativeRecover<PreferredScheme>(ambientStateGet(StateSlot.preferredColorScheme))
+        preferred.scheme = move scheme
+        ambientScopeEnter(previous)
+    }
+}
+
+// Its content, with the window presenting `scheme`, or the person's own when
+// it is none. The window takes the scheme the next time it is described: it
+// is a preference the content states, as SwiftUI's is, not a scheme the
+// content alone is drawn in.
+public construct PreferredColorSchemeLayer(scheme: Optional<ColorScheme>) extends Widget {
+    let content: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        preferScheme(copy scheme)
+        return content.describe(context, modifiers)
+    }
+}
+
+extend Widget {
+    function preferredColorScheme(scheme: Optional<ColorScheme>) -> Any Widget {
+        return PreferredColorSchemeLayer(scheme: scheme) {
+            self
+        }
+    }
+}

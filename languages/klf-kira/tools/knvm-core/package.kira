@@ -1,0 +1,5 @@
+construct KnvmCore extends Package {
+    let version: String = "26.11.1"
+    let kind: PackageKind = .Library
+    let moduleRoot: String = "KnvmCore"
+}

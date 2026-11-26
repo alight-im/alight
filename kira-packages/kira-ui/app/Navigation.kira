@@ -1,0 +1,641 @@
+import Foundation
+import Ember
+import KiraLayout
+import KCoreAnimation
+
+// KiraUI navigation follows SwiftUI's value-driven model:
+//
+//   NavigationPath       the routes the app has gone through
+//   NavigationStack      one-column push navigation
+//   NavigationLink       appends a route
+//   NavigationSplitView  leading navigation plus detail, collapsing when narrow
+//
+// A path holds routes, as SwiftUI's holds `Hashable` values: a link appends
+// its route, and the stack shows the view the route draws (NavigationPath.kira).
+//
+//     NavigationStack {
+//         List {
+//             For(playground in playgrounds) {
+//                 NavigationLink(title: playground.title, value: playground)
+//             }
+//         }
+//     }
+
+// --- The sidebar ------------------------------------------------------------
+
+// Whether the person collapsed the split view's sidebar with its toggle, and
+// how far out it is on its way. It outlives the frame like the path does,
+// because it is the window's state and not any view's.
+public struct SidebarState {
+    var collapsed: Bool = false
+    var slide: MotionSpringState = MotionSpringState {}
+    var shown: Number = 1.0
+    // The last frame the slide was advanced on, so it moves once a frame
+    // however many times it is asked.
+    var advancedOn: Number = -1
+}
+
+// The spring the sidebar slides on, toward out or away.
+public function navigationSidebarSpring(target: Number) -> MotionSpring {
+    let spring = MotionSpring {
+        response: sidebarMetrics().toggleResponse,
+        damping: sidebarMetrics().toggleDamping,
+        target: target
+    }
+    if prefersReducedMotion() {
+        return motionCurveReduced(spring)
+    }
+    return spring
+}
+
+// The slot, made the first time it is asked for: out, and at rest there.
+public function sidebarEnsure() {
+    if !ambientStateHas(StateSlot.sidebar) {
+        ambientStatePut(
+            StateSlot.sidebar,
+            nativeUserData(
+                nativeState(
+                    SidebarState {
+                        slide: motionSpringStart(navigationSidebarSpring(1.0), 1.0, 0.0)
+                    }
+                )
+            )
+        )
+    }
+}
+
+// How far out the sidebar is this frame, from 0 tucked away past the window's
+// leading edge to 1 beside the content. While it slides the content beside
+// it resizes with it, as in a live resize.
+public function sidebarShown(context: borrow BuildContext) -> Number {
+    unsafe {
+        sidebarEnsure()
+        var state = nativeRecover<SidebarState>(ambientStateGet(StateSlot.sidebar))
+        if state.advancedOn != context.frameCount {
+            state.advancedOn = context.frameCount
+            let sample = motionSpringAdvance(state.slide, clockDelta())
+            state.shown = min(max(sample.value, 0.0), 1.0)
+            if motionSpringSettled(state.slide, sample, MotionSpringLimit.epsilon) {
+                state.shown = state.slide.spring.target
+            } else {
+                clockResizing()
+            }
+        }
+        return state.shown
+    }
+}
+
+// Slides the sidebar away, or back out, from wherever it is and at the speed
+// it has.
+public function navigationSidebarToggleAction() -> () -> Void {
+    unsafe {
+        let action: () -> Void = { in
+            unsafe {
+                sidebarEnsure()
+                var state = nativeRecover<SidebarState>(ambientStateGet(StateSlot.sidebar))
+                state.collapsed = !state.collapsed
+                let now = motionSpringSample(state.slide, state.slide.elapsed)
+                state.slide = motionSpringStart(
+                    navigationSidebarSpring(state.collapsed ? 0.0 : 1.0),
+                    now.value,
+                    now.velocity
+                )
+                return
+            }
+        }
+        return action
+    }
+}
+
+// The back button a stack puts on the bar once it has pushed a view: a piece
+// of glass of its own at the leading end of the document's section.
+public function navigationDeclareBack(
+    context: borrow BuildContext,
+    modifiers: borrow ModifierContext
+) -> Number {
+    let button = Button(action: navigationPopAction()) {
+        Icon(symbol: .ChevronBack)
+    }
+    let group = toolbarOpenGroup()
+    chromeAppend(
+        .Back,
+        ToolbarEntry {
+            content: button.describe(context, modifierContextPresenting(modifiers, .Toolbar)),
+            group: group
+        }
+    )
+    return group
+}
+
+// Value-based link, matching SwiftUI's NavigationLink(value:label:). The
+// nearest stack or split view supplies the path through ambient environment.
+public construct NavigationLink(value: Any NavigationRoute) extends Widget {
+    let label: some Widget
+
+    // SwiftUI's `NavigationLink("Settings", value: route)`: a link whose label
+    // is the title it was given. It is a second way to construct the same
+    // declaration, not a second declaration, so both forms lower identically.
+    init(title: String, value: Any NavigationRoute) {
+        return NavigationLink(value: value, label: Text(content: title))
+    }
+
+    // SwiftUI's `NavigationLink("Details") { DetailView() }`: a link to a
+    // view rather than to a value. The view is the route, keyed by the title
+    // that leads to it.
+    init(title: String, destination: some Widget) {
+        return NavigationLink(
+            value: DestinationRoute(title: title, view: destination),
+            label: Text(content: title)
+        )
+    }
+
+    // One element, standing for its label, that goes to its value: a button,
+    // selected in a sidebar while the path starts there.
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        var described = self.styledDescription(context, modifiers)
+        if modifiers.controlPresentation == .Sidebar || modifiers.controlPresentation == .SidebarCell {
+            var node = accessibilityPressable(
+                .Button,
+                navigationSelectAction(copy value),
+                modifiers
+            )
+            let selected = NavigationPath {}.startsWith(value: value)
+            if selected {
+                node.traits = node.traits.union(AccessibilityTraits.isSelected)
+            }
+            described.accessibilityCombined(move node)
+            return described
+        }
+        described.accessibilityCombined(
+            accessibilityPressable(.Button, navigationPushAction(copy value), modifiers)
+        )
+        return described
+    }
+
+    // In a sidebar the link is one of its rows, selected while the path starts
+    // at its value. In a grouped list it is a row that drills in: its label,
+    // then the chevron at the trailing end, pressed anywhere down the row's
+    // height. Anywhere else it is its label, pressed to push the value.
+    function styledDescription(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        if modifiers.controlPresentation == .Sidebar || modifiers.controlPresentation == .SidebarCell {
+            let selected = NavigationPath {}.startsWith(value: value)
+            let showChevron = navigationLinkIndicatorShows(
+                modifiers.navigationLinkIndicatorVisibility, modifiers.controlPresentation
+            )
+            if showChevron {
+                let rowContent = HStack(spacing: .Length(listMetrics().accessorySpacing)) {
+                    label.fillWidth()
+                    Icon(symbol: .ChevronForward)
+                        .imageScale(.Small)
+                        .foregroundColor(.Tertiary)
+                }
+                let row = SidebarRow(selected: selected, action: navigationSelectAction(copy value)) {
+                    rowContent
+                }
+                return row.describe(context, modifiers)
+            }
+            let row = SidebarRow(selected: selected, action: navigationSelectAction(copy value)) {
+                label
+            }
+            return row.describe(context, modifiers)
+        }
+        if modifiers.controlPresentation == .InsetGrouped {
+            let showChevron = navigationLinkIndicatorShows(
+                modifiers.navigationLinkIndicatorVisibility, modifiers.controlPresentation
+            )
+            let face = modifierTypography(modifiers, .body)
+            // The label takes the row up to the chevron, as SwiftUI's does, so
+            // a `LabeledContent` label sets its value against the chevron
+            // rather than sharing the row with a spacer.
+            let row = HStack(spacing: .Length(listMetrics().accessorySpacing), alignment: .Center) {
+                label
+                .fillWidth()
+            }
+            // The chevron is the cell's accessory, as UIKit's disclosure
+            // indicator is: the body's emphasized face at the small symbol
+            // scale (`-[UITableConstants_IOS
+            // _defaultDisclosureImageForTraitCollection:]`), centered down the
+            // row in a box no taller than its ink, so the label alone sets the
+            // row's height.
+            // The press is the whole row's, which the list lights across the
+            // card: the link only says what it does.
+            let key = tapSeqKey()
+            layerActionRegister(key, navigationPushAction(copy value))
+            var described = row.describe(context, modifiers)
+            if showChevron {
+                var chevron = Icon(symbol: .ChevronForward)
+                    .imageScale(.Small)
+                    .font(size: resolvedLength(face.size), weight: .SemiBold)
+                    .foregroundColor(.Tertiary)
+                    .describe(context, modifiers)
+                chevron.layout.fixedHeight = -1.0
+                chevron.layout.heightFill = true
+                described.sublayers.append(move chevron)
+            }
+            described.hittable = !modifiers.disabled
+            described.hitKey = key
+            return described
+        }
+        let metrics = navigationMetrics(context.viewportWidth)
+        if navigationLinkIndicatorShows(
+            modifiers.navigationLinkIndicatorVisibility, modifiers.controlPresentation
+        ) {
+            let target = HStack(spacing: .Length(listMetrics().accessorySpacing)) {
+                label
+                Icon(symbol: .ChevronForward)
+                    .imageScale(.Small)
+                    .foregroundColor(.Tertiary)
+            }.minHeight(resolvedLength(metrics.targetSize))
+            return target.onClick(navigationPushAction(copy value)).describe(context, modifiers)
+        }
+        return label.minHeight(resolvedLength(metrics.targetSize))
+            .onClick(navigationPushAction(copy value)).describe(context, modifiers)
+    }
+}
+
+public construct NavigationBackButton() extends Widget {
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        return Button(title: "Back", action: navigationPopAction()).describe(context, modifiers)
+    }
+}
+
+public construct NavigationBar(title: String = "") extends Widget {
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let path = NavigationPath {}
+        let items = HStack(spacing: .Small, alignment: .Center) {
+            if !path.isEmpty() && !modifiers.navigationBackButtonHidden {
+                NavigationBackButton()
+            }
+            if title.count > 0 {
+                Text(content: title)
+                .typography(.headline)
+            }
+            Spacer()
+        }
+        let bar = items
+        .background(RoundedRectangle())
+        .backgroundStyle(.Surface)
+        .height(resolvedLength(windowChromeMetricsFor(context.viewportWidth).toolbarHeight))
+        return bar.describe(context, modifiers)
+    }
+}
+
+// What a window's content stands on: the Mac's window background on a
+// desktop, the system background an iPhone's and an iPad's screens are.
+public function navigationCanvas(modifiers: borrow ModifierContext) -> FoundationColor {
+    if interfaceMode() == .AdaptiveDesktop {
+        return foundationColor(modifierTokens(modifiers).background.overlay)
+    }
+    return foundationColor(modifierTokens(modifiers).background.canvas)
+}
+
+public function navigationSurface(modifiers: borrow ModifierContext) -> FoundationColor {
+    return foundationColor(modifierTokens(modifiers).background.surface)
+}
+
+// --- Containers -------------------------------------------------------------
+
+// One-column push navigation. The root view is never put in the path and
+// cannot be popped, matching NavigationStack.
+//
+// Each view the stack shows is a page of its own: its canvas under the bar,
+// its title set large, then its content. While the stack moves between two
+// views it shows both -- the one under, dimmed, and the
+// one moving over it, slid across by how far it has gone, its corners rounded.
+// A page is known by how deep in the path it is, so the view that was showing
+// is the same page when it is covered and when it is uncovered again; the
+// pages together are known by the path's generation, so a path replaced by
+// one that starts elsewhere shows new pages rather than reshaping the old.
+public construct NavigationStack(path: NavigationPath = NavigationPath {}) extends Widget {
+    let root: some Widget
+
+    function describe(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext
+    ) -> CALayerDescription {
+        let previous = navigationEnter(false)
+        let columnModifiers = navigationColumnModifiers(
+            modifiers,
+            navigationMetrics(context.viewportWidth)
+        )
+        navigationTransitionAdvance(context)
+        let transition = navigationTransition()
+        var pages: [CALayerDescription] = []
+        if transition.active && !transition.splitSlides {
+            let current = navigationValues()
+            // The view that is staying lowers under the stack's own keys, so its
+            // controls have the keys they will have once nothing moves: the
+            // one on top while it comes in, the one under while the top one
+            // goes off -- the path has already gone back to it, and it answers
+            // a press at once. The other draws its keys from the covered band
+            // and answers nothing.
+            let popping = navigationTransitionPopping(transition)
+            let mark = toolbarMark()
+            navigationStore(copy transition.front)
+            if popping {
+                tapSeqEnterCovered()
+            }
+            let front = self.page(
+                context,
+                modifiers,
+                columnModifiers,
+                transition.front.count,
+                navigationTransitionMetrics().pageCornerRadius
+            )
+            if popping {
+                tapSeqLeaveCovered()
+            }
+            let top = toolbarBeginCovered(mark)
+            if !popping {
+                tapSeqEnterCovered()
+            }
+            navigationStore(copy transition.covered)
+            let under = self.page(
+                context,
+                modifiers,
+                columnModifiers,
+                transition.covered.count,
+                0.0
+            )
+            if !popping {
+                tapSeqLeaveCovered()
+            }
+            let animation = navigationTransitionAnimation(transition, context.frameCount)
+            toolbarEndCovered(move top, mark, transition.shown, copy animation)
+            navigationStore(move current)
+            pages.append(
+                navigationCoveredPage(
+                    move under,
+                    transition.shown,
+                    navigationTransitionFrom(transition),
+                    context.viewportWidth,
+                    popping,
+                    copy animation
+                )
+            )
+            pages.append(
+                navigationMovingPage(
+                    move front,
+                    transition.shown,
+                    navigationTransitionFrom(transition),
+                    context.viewportWidth,
+                    popping,
+                    move animation
+                )
+            )
+        } else {
+            var page = self.page(context, modifiers, columnModifiers, navigationValues().count, 0.0)
+            // The frame a motion lands on puts the page where it rests at once:
+            // its corners square, nothing left for an action to carry.
+            if transition.landedOn == context.frameCount {
+                page.animation = .Timed(immediateTiming())
+            }
+            pages.append(move page)
+        }
+        // The pages under the top keep their state, as SwiftUI's do; a page
+        // popped off keeps nothing.
+        for depth in navigationRootDepth()..navigationValues().count {
+            stateScopeRetain(navigationPageScope(depth))
+        }
+        navigationLeave(previous)
+        // The stack's canvas runs under the window's bar; what it shows starts
+        // below it, under its title set large.
+        chromeSafeAreaHandled()
+        return CALayerDescription {
+            clipsChildren: true,
+            sublayers: [CALayerDescription {
+                key: currentNavigationGeneration() + 1,
+                sublayers: move pages
+            }]
+        }
+    }
+
+    // The scope a page `depth` views deep keeps its views' state under.
+    function navigationPageScope(depth: Number) -> String {
+        return slotKey(
+            "kiraui.navigation.page.",
+            currentNavigationGeneration() * 1000 + depth + 1
+        ).name
+    }
+
+    // The view the path shows, as one page `depth` views deep: its canvas,
+    // rounded by `radius`, and inside the safe area its title and content --
+    // save the page's own scroll view, which runs up under the bar and sets
+    // its content and title below it itself.
+    function page(
+        context: borrow BuildContext,
+        modifiers: borrow ModifierContext,
+        columnModifiers: borrow ModifierContext,
+        depth: Number,
+        radius: Number,
+    ) -> CALayerDescription {
+        // Declare the system Back control before lowering page content to
+        // retain the same key sequence and stable view identity. A destination
+        // can override it only when it lowers, so filter this exact toolbar
+        // group afterwards rather than changing description order.
+        let previousBackPreference = toolbarBeginPageBackButton()
+        let previousTitlePreference = toolbarBeginPageTitleDisplayMode()
+        var backGroup: Number = 0
+        if depth > navigationRootDepth() {
+            backGroup = navigationDeclareBack(context, modifiers)
+        }
+        navigationClearBackground()
+        // The page's scroll views are its own, known by the path and the depth,
+        // and the first of them is the page's: under the bar, with its large
+        // title.
+        let scope = scrollScopeEnter(
+            currentNavigationGeneration() * 1000 + depth + 1,
+            context.safeArea.top
+        )
+        stateScopeRecord(navigationPageScope(depth))
+        let view = navigationPageView(root).describe(insideSafeArea(context), columnModifiers)
+        stateScopeRecorded()
+        let hideBackButton = toolbarEndPageBackButton(
+            move previousBackPreference, columnModifiers.navigationBackButtonHidden
+        )
+        let titleDisplayMode = toolbarEndPageTitleDisplayMode(
+            move previousTitlePreference, columnModifiers.navigationBarTitleDisplayMode
+        )
+        if hideBackButton && backGroup != 0 {
+            toolbarRemoveBackGroup(backGroup)
+        }
+        let carried = scrollScopeLeave(move scope)
+        let canvas = navigationColumnCanvas(modifiers)
+        var column: [CALayerDescription] = []
+        let title = toolbarColumnTitle()
+        if title.count > 0 && navigationBarUsesLargeTitle(titleDisplayMode) {
+            toolbarShowLargeTitle()
+            if !carried {
+                column.append(navigationLargeTitle(move title, context, columnModifiers))
+            }
+        }
+        var content = move view
+        content.layout.flex = 1
+        column.append(move content)
+        var insets = copy context.safeArea
+        if carried {
+            insets.top = 0.0
+        }
+        return CALayerDescription {
+            key: depth + 1,
+            cornerRadius: radius,
+            clipsChildren: true,
+            content: .Solid(
+                CASolid { fill: colorFromFoundation(canvas), cornerRadius: radius, shapeKind: 1 }
+            ),
+            sublayers: [safeAreaInset(
+                CALayerDescription {
+                    layout: CALayoutIntent { axis: .Column },
+                    sublayers: move column
+                },
+                insets
+            )]
+        }
+    }
+}
+
+// What a stack's page shows: the view the route the path ends at draws, or
+// the stack's root while the path is empty.
+function navigationPageView(root: Any Widget) -> Any Widget {
+    match navigationPath().last() {
+        Some(route) -> return route.destination()
+        None -> return root
+    }
+}
+
+// The scroll scope a stacked split view's root page lowers in: apart from
+// every stack page's, whose scopes count up from the stack's generation.
+public let navigationStackedRootScope = 999999
+// The sidebar in an expanded split has a page scroll view just as a compact
+// sidebar does. Its distinct scope preserves its own scroll offset and title
+// collapse independently from any detail pages beside it.
+public let navigationSplitSidebarScope = 999998
+
+// A stacked split view's sidebar as the stack's root page: inside the safe
+// area under its title set large, unless its scroll view carries both up
+// under the bar itself, as a stack page's does.
+public function navigationStackedRoot(
+    sidebar: CALayerDescription,
+    carried: Bool,
+    title: String,
+    context: borrow BuildContext,
+    modifiers: borrow ModifierContext,
+) -> CALayerDescription {
+    var insets = copy context.safeArea
+    if carried {
+        insets.top = 0.0
+    }
+    if carried || title.count == 0
+        || !navigationBarUsesLargeTitle(modifiers.navigationBarTitleDisplayMode) {
+        return safeAreaInset(move sidebar, insets)
+    }
+    var content = move sidebar
+    content.layout.flex = 1
+    return safeAreaInset(
+        CALayerDescription {
+            layout: CALayoutIntent { axis: .Column },
+            sublayers: [navigationLargeTitle(copy title, context, modifiers), move content]
+        },
+        insets
+    )
+}
+
+// The page under a moving one, under a dimming that lifts as it is
+// uncovered, trailing the moving page at a fraction of its speed from a little
+// way toward the leading edge. Nothing on it answers a press while it is being
+// covered or swiped toward; being uncovered by a pop, it is the view the stack
+// has gone back to, and answers at once.
+public function navigationCoveredPage(
+    page: CALayerDescription,
+    progress: Number,
+    from: Number,
+    width: Number,
+    popping: Bool,
+    animation: CALayerAnimation
+) -> CALayerDescription {
+    let metrics = navigationTransitionMetrics()
+    var covered = move page
+    if !popping {
+        covered.makeInert()
+    }
+    covered.layout.offset = Point { x: -(1.0 - progress) * width * metrics.coveredParallax, y: 0.0 }
+    // A page coming back into view enters from where the motion starts.
+    covered.entrance = CAEntrance {
+        active: true,
+        offset: Point { x: (from - progress) * width * metrics.coveredParallax, y: 0.0 }
+    }
+    // The page and its dimming move in the transition's own transaction.
+    covered.animation = move animation
+    covered.sublayers.append(
+        CALayerDescription {
+            opacity: metrics.coveredDim * (1.0 - progress),
+            entrance: CAEntrance { active: true, opacity: metrics.coveredDim * (1.0 - from) },
+            content: .Solid(CASolid { fill: CAColor { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } })
+        }
+    )
+    return covered
+}
+
+// The page moving over another: slid toward the trailing edge by how far it
+// has gone across the stack's width. Going off in a pop it is no longer in the
+// path, and a press passes through it to the view it uncovers. Coming in, it
+// enters from where the motion starts.
+public function navigationMovingPage(
+    page: CALayerDescription,
+    progress: Number,
+    from: Number,
+    width: Number,
+    popping: Bool,
+    animation: CALayerAnimation
+) -> CALayerDescription {
+    var moving = move page
+    if popping {
+        moving.makeInert()
+    }
+    moving.layout.offset = Point { x: progress * width, y: 0.0 }
+    moving.entrance = CAEntrance {
+        active: true,
+        offset: Point { x: (from - progress) * width, y: 0.0 }
+    }
+    moving.animation = move animation
+    return moving
+}
+
+// A stack's title set large under the bar, at the column's margin, in the
+// emphasized large title face.
+public function navigationLargeTitle(
+    title: String,
+    context: borrow BuildContext,
+    modifiers: borrow ModifierContext
+) -> CALayerDescription {
+    let face = modifierTypography(modifiers, .largeTitle)
+    var text = Text(content: move title)
+    .font(size: resolvedLength(face.size), weight: .Bold)
+    .describe(context, modifiers)
+    text.layout.widthFill = false
+    text.layout.heightFill = false
+    return CALayerDescription {
+        layout: CALayoutIntent {
+            heightFill: false,
+            paddingLeading: resolvedContentMargin(modifiers),
+            paddingTrailing: resolvedContentMargin(modifiers),
+            paddingTop: largeTitleMetrics().topInset,
+            paddingBottom: largeTitleMetrics().bottomInset
+        },
+        sublayers: [text]
+    }
+}

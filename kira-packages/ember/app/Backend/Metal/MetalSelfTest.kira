@@ -1,0 +1,555 @@
+import Heap
+
+// Self-test entry points for the Metal backend. Each renders a real frame through
+// the from-scratch Metal path (offscreen, for deterministic readback) and returns a
+// verdict, so the comptime `Test` harness (kik) can assert real Kira-owned Metal
+// rendering rather than a marker. These run on the hybrid runtime at build time.
+//
+// A test that cannot build what it draws reads back no pixel at all, which no
+// expected value matches.
+
+// Runs `test` on a fresh offscreen context inside its own autorelease pool, and
+// frees both whatever the test answered.
+function metalSelfTestRun(test: (RawPtr) -> U32?) -> U32? {
+    unsafe {
+        let pool = metalAutoreleasePoolPush()
+        let ctx = metalContextAlloc()
+        metalContextAttachOffscreen(ctx, MetalSelfTest.targetSide, MetalSelfTest.targetSide, 1)
+        let packed = test(ctx)
+        metalContextFree(ctx)
+        metalAutoreleasePoolPop(pool)
+        return packed
+    }
+}
+
+// The pipeline `source` compiles to, drawing into the BGRA8 target.
+function metalSelfTestPipeline(ctx: RawPtr, source: borrow String, depthEnabled: Bool) -> Number? {
+    let shaderId = match metalCreateShader(ctx, source) {
+        Some(value) -> value
+        None -> return .None
+    }
+    return metalCreateRenderPipeline(
+        ctx,
+        shaderId,
+        MetalRegistry.pixelFormatBGRA8Unorm,
+        depthEnabled
+    )
+}
+
+// Ends the test's pass and reads back the target's center pixel.
+function metalSelfTestCenter(ctx: RawPtr) -> U32? {
+    metalContextEndAndCommit(ctx)
+    return .Some(metalContextReadPixel(ctx, MetalSelfTest.probe, MetalSelfTest.probe))
+}
+
+// Opens the test's pass, cleared to `color`.
+function metalSelfTestClear(ctx: RawPtr, color: RGBAColor) {
+    metalContextBeginClear(ctx, MetalPassStart { clearColor: color })
+}
+
+// Draws `vertexCount` vertices of `vertexBufferId` through `pipelineId`.
+function metalSelfTestDraw(
+    ctx: RawPtr,
+    pipelineId: Number,
+    vertexBufferId: Number,
+    vertexCount: UN32
+) {
+    metalEncoderDraw(
+        ctx,
+        MetalDrawSource { pipelineId: pipelineId, vertexBufferId: .Some(vertexBufferId) },
+        DrawCounts { vertexCount: vertexCount }
+    )
+}
+
+public function metalSelfTestTriangleSource() -> String {
+    return "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut v_main(uint vid [[vertex_id]], constant float2* verts [[buffer(0)]]) { VOut o; o.pos = float4(verts[vid], 0.0, 1.0); return o; }\nfragment float4 f_main() { return float4(1.0, 0.4, 0.1, 1.0); }\n"
+}
+
+public function metalSelfTestTriangleVertices() -> [F32] {
+    return[0.0, 0.7, 0.7, -0.7, -0.7, -0.7]
+}
+
+// Expected center pixel (0xAARRGGBB little-endian read as one U32) for a clear to
+// (0.25, 0.5, 0.75, 1.0): B=191, G=128, R=64, A=255.
+function metalSelfTestClearTest(ctx: RawPtr) -> U32? {
+    metalSelfTestClear(ctx, RGBAColor { r: 0.25, g: 0.5, b: 0.75, a: 1.0 })
+    return metalSelfTestCenter(ctx)
+}
+
+// Render an offscreen clear and return the center pixel.
+public function metalSelfTestClearPixel() -> U32? {
+    return metalSelfTestRun(metalSelfTestClearTest)
+}
+
+// Expected center pixel for the triangle fragment color (1.0, 0.4, 0.1, 1.0):
+// B=26, G=102, R=255, A=255.
+function metalSelfTestTriangleTest(ctx: RawPtr) -> U32? {
+    let pipelineId = match metalSelfTestPipeline(ctx, metalSelfTestTriangleSource(), false) {
+        Some(value) -> value
+        None -> return .None
+    }
+    let vertexBufferId = match metalCreateVertexBuffer(ctx, metalSelfTestTriangleVertices()) {
+        Some(value) -> value
+        None -> return .None
+    }
+    metalSelfTestClear(ctx, RGBAColor { r: 0.05, g: 0.05, b: 0.10, a: 1.0 })
+    metalSelfTestDraw(ctx, pipelineId, vertexBufferId, MetalSelfTest.triangleVertices)
+    return metalSelfTestCenter(ctx)
+}
+
+// Render an offscreen shader-driven triangle and return the center pixel.
+public function metalSelfTestTrianglePixel() -> U32? {
+    return metalSelfTestRun(metalSelfTestTriangleTest)
+}
+
+// The triangle's color minus the clear's, each weighted by one: a blend no
+// preset names, so it reaches Metal only through `BlendState.custom`.
+// R = 255 - 13, G = 102 - 13, B = 26 - 26, A = 255 - 255.
+function metalSelfTestBlendTest(ctx: RawPtr) -> U32? {
+    let shaderId = match metalCreateShader(ctx, metalSelfTestTriangleSource()) {
+        Some(value) -> value
+        None -> return .None
+    }
+    let subtract = BlendComponent { operation: .Subtract, source: .One, destination: .One }
+    let recipe = MetalPipelineRecipe {
+        shaderId: shaderId,
+        blend: BlendState { enabled: true, custom: .Some(uniformBlend(subtract)) }
+    }
+    let pipelineId = match metalCreateRenderPipelineWithEntries(ctx, recipe) {
+        Some(value) -> value
+        None -> return .None
+    }
+    let vertexBufferId = match metalCreateVertexBuffer(ctx, metalSelfTestTriangleVertices()) {
+        Some(value) -> value
+        None -> return .None
+    }
+    metalSelfTestClear(ctx, RGBAColor { r: 0.05, g: 0.05, b: 0.10, a: 1.0 })
+    metalSelfTestDraw(ctx, pipelineId, vertexBufferId, MetalSelfTest.triangleVertices)
+    return metalSelfTestCenter(ctx)
+}
+
+public function metalSelfTestBlendPixel() -> U32? {
+    return metalSelfTestRun(metalSelfTestBlendTest)
+}
+
+public function metalSelfTestBlendOk() -> Bool {
+    return metalSelfTestBlendPixel() == .Some(MetalSelfTest.selfTestBlendExpected)
+}
+
+public function metalSelfTestQuadVertices() -> [F32] {
+    return[-0.7, -0.7, 0.7, -0.7, 0.7, 0.7, -0.7, 0.7]
+}
+
+public function metalSelfTestQuadIndices() -> [U32] {
+    return[0, 1, 2, 0, 2, 3]
+}
+
+function metalSelfTestIndexedTest(ctx: RawPtr) -> U32? {
+    let pipelineId = match metalSelfTestPipeline(ctx, metalSelfTestTriangleSource(), false) {
+        Some(value) -> value
+        None -> return .None
+    }
+    let vertexBufferId = match metalCreateVertexBuffer(ctx, metalSelfTestQuadVertices()) {
+        Some(value) -> value
+        None -> return .None
+    }
+    let indices = metalSelfTestQuadIndices()
+    let indexBufferId = match metalCreateIndexBuffer(ctx, indices) {
+        Some(value) -> value
+        None -> return .None
+    }
+    metalSelfTestClear(ctx, RGBAColor { r: 0.05, g: 0.05, b: 0.10, a: 1.0 })
+    metalEncoderDrawIndexed(
+        ctx,
+        MetalDrawSource { pipelineId: pipelineId, vertexBufferId: .Some(vertexBufferId) },
+        indexBufferId,
+        DrawCounts { indexCount: UN32(indices.count) }
+    )
+    return metalSelfTestCenter(ctx)
+}
+
+// Render an offscreen indexed quad (two triangles) and return the center pixel.
+public function metalSelfTestIndexedPixel() -> U32? {
+    return metalSelfTestRun(metalSelfTestIndexedTest)
+}
+
+// Expected center pixel for a uniform fragment color (0.2, 0.6, 0.9, 1.0):
+// B=229, G=153, R=51, A=255 (Metal rounds 0.9*255=229.5 to 229).
+
+public function metalSelfTestUniformSource() -> String {
+    return "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut v_main(uint vid [[vertex_id]], constant float2* verts [[buffer(0)]]) { VOut o; o.pos = float4(verts[vid], 0.0, 1.0); return o; }\nfragment float4 f_main(constant float4& color [[buffer(0)]]) { return color; }\n"
+}
+
+public function metalSelfTestUniformData() -> [F32] {
+    return[0.2, 0.6, 0.9, 1.0]
+}
+
+// A uniform holding `values`.
+function metalSelfTestUniform(ctx: RawPtr, values: borrow[F32]) -> Number? {
+    let uniformId = match metalCreateUniform(ctx, values.count) {
+        Some(value) -> value
+        None -> return .None
+    }
+    metalUpdateUniform(ctx, uniformId, values)
+    return .Some(uniformId)
+}
+
+function metalSelfTestUniformTest(ctx: RawPtr) -> U32? {
+    let pipelineId = match metalSelfTestPipeline(ctx, metalSelfTestUniformSource(), false) {
+        Some(value) -> value
+        None -> return .None
+    }
+    let vertexBufferId = match metalCreateVertexBuffer(ctx, metalSelfTestTriangleVertices()) {
+        Some(value) -> value
+        None -> return .None
+    }
+    let uniformId = match metalSelfTestUniform(ctx, metalSelfTestUniformData()) {
+        Some(value) -> value
+        None -> return .None
+    }
+    metalSelfTestClear(ctx, RGBAColor { r: 0.0, g: 0.0, b: 0.0, a: 1.0 })
+    metalEncoderBindFragmentUniform(ctx, uniformId, 0)
+    metalSelfTestDraw(ctx, pipelineId, vertexBufferId, MetalSelfTest.triangleVertices)
+    return metalSelfTestCenter(ctx)
+}
+
+// Render an offscreen triangle whose fragment color comes from a uniform buffer,
+// and return the center pixel — proving uniform upload + fragment binding.
+public function metalSelfTestUniformPixel() -> U32? {
+    return metalSelfTestRun(metalSelfTestUniformTest)
+}
+
+// Depth: a near red triangle (z=0.2) then a far blue triangle (z=0.8) drawn AFTER
+// it. With depth testing the far blue fails the less-than test and the center stays
+// red; without depth the later blue would overwrite it. Expected center = red
+// (1,0,0,1): B=0, G=0, R=255, A=255.
+
+public function metalSelfTestDepthSource() -> String {
+    return "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut v_main(uint vid [[vertex_id]], constant packed_float3* verts [[buffer(0)]]) { VOut o; o.pos = float4(float3(verts[vid]), 1.0); return o; }\nfragment float4 f_main(constant float4& color [[buffer(0)]]) { return color; }\n"
+}
+
+public function metalSelfTestNearVertices() -> [F32] {
+    return[0.0, 0.7, 0.2, 0.7, -0.7, 0.2, -0.7, -0.7, 0.2]
+}
+
+public function metalSelfTestFarVertices() -> [F32] {
+    return[0.0, 0.7, 0.8, 0.7, -0.7, 0.8, -0.7, -0.7, 0.8]
+}
+
+// One flat-colored triangle at the depth its vertices carry.
+struct MetalSelfTestLayer {
+    let vertexBufferId: Number
+    let colorId: Number
+}
+
+function metalSelfTestLayer(
+    ctx: RawPtr,
+    vertices: borrow[F32],
+    color: borrow[F32]
+) -> MetalSelfTestLayer? {
+    let vertexBufferId = match metalCreateVertexBuffer(ctx, vertices) {
+        Some(value) -> value
+        None -> return .None
+    }
+    let colorId = match metalSelfTestUniform(ctx, color) {
+        Some(value) -> value
+        None -> return .None
+    }
+    return .Some(MetalSelfTestLayer { vertexBufferId: vertexBufferId, colorId: colorId })
+}
+
+function metalSelfTestDrawLayer(ctx: RawPtr, pipelineId: Number, layer: borrow MetalSelfTestLayer) {
+    metalEncoderBindFragmentUniform(ctx, layer.colorId, 0)
+    metalSelfTestDraw(ctx, pipelineId, layer.vertexBufferId, MetalSelfTest.triangleVertices)
+}
+
+function metalSelfTestDepthTest(ctx: RawPtr) -> U32? {
+    metalContextAttachDepth(ctx)
+    let pipelineId = match metalSelfTestPipeline(ctx, metalSelfTestDepthSource(), true) {
+        Some(value) -> value
+        None -> return .None
+    }
+    let near = match metalSelfTestLayer(ctx, metalSelfTestNearVertices(), [1.0, 0.0, 0.0, 1.0]) {
+        Some(value) -> value
+        None -> return .None
+    }
+    let far = match metalSelfTestLayer(ctx, metalSelfTestFarVertices(), [0.0, 0.0, 1.0, 1.0]) {
+        Some(value) -> value
+        None -> return .None
+    }
+    metalContextBeginClear(
+        ctx,
+        MetalPassStart {
+            clearColor: RGBAColor { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+            depthEnabled: true
+        }
+    )
+    metalSelfTestDrawLayer(ctx, pipelineId, near)
+    metalSelfTestDrawLayer(ctx, pipelineId, far)
+    return metalSelfTestCenter(ctx)
+}
+
+public function metalSelfTestDepthPixel() -> U32? {
+    return metalSelfTestRun(metalSelfTestDepthTest)
+}
+
+// Texture: a 1x1 RGBA8 texture (R=50,G=150,B=250,A=255) sampled in the fragment
+// shader, written to the BGRA8 target -> center pixel B=250,G=150,R=50,A=255.
+
+public function metalSelfTestTextureSource() -> String {
+    return "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut v_main(uint vid [[vertex_id]], constant float2* verts [[buffer(0)]]) { VOut o; o.pos = float4(verts[vid], 0.0, 1.0); return o; }\nfragment float4 f_main(texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) { return tex.sample(smp, float2(0.5, 0.5)); }\n"
+}
+
+public function metalSelfTestTexturePixels() -> [U8] {
+    return[50, 150, 250, 255]
+}
+
+// A 1x1 texture holding the test's one texel.
+function metalSelfTestTexture(ctx: RawPtr) -> Number? {
+    let descriptor = TextureDescriptor { width: 1, height: 1 }
+    let textureId = match metalCreateTexture(ctx, descriptor.width, descriptor.height) {
+        Some(value) -> value
+        None -> return .None
+    }
+    metalUpdateTexture(
+        ctx,
+        metalGraphicsTexture(textureId, descriptor),
+        metalSelfTestTexturePixels()
+    )
+    return .Some(textureId)
+}
+
+function metalSelfTestTextureTest(ctx: RawPtr) -> U32? {
+    let pipelineId = match metalSelfTestPipeline(ctx, metalSelfTestTextureSource(), false) {
+        Some(value) -> value
+        None -> return .None
+    }
+    let vertexBufferId = match metalCreateVertexBuffer(ctx, metalSelfTestTriangleVertices()) {
+        Some(value) -> value
+        None -> return .None
+    }
+    let textureId = match metalSelfTestTexture(ctx) {
+        Some(value) -> value
+        None -> return .None
+    }
+    let samplerId = match metalCreateSampler(
+        ctx,
+        MetalTexture.samplerFilterNearest,
+        MetalTexture.samplerFilterNearest,
+        MetalTexture.samplerAddressClampToEdge
+    ) {
+        Some(value) -> value
+        None -> return .None
+    }
+    metalSelfTestClear(ctx, RGBAColor { r: 0.0, g: 0.0, b: 0.0, a: 1.0 })
+    metalEncoderBindFragmentTexture(ctx, textureId, 0)
+    metalEncoderBindFragmentSampler(ctx, samplerId, 0)
+    metalSelfTestDraw(ctx, pipelineId, vertexBufferId, MetalSelfTest.triangleVertices)
+    return metalSelfTestCenter(ctx)
+}
+
+public function metalSelfTestTexturePixel() -> U32? {
+    return metalSelfTestRun(metalSelfTestTextureTest)
+}
+
+// A bind group holding one uniform, at slot 0.
+function metalSelfTestUniformGroup(ctx: RawPtr, values: borrow[F32]) -> Number? {
+    let uniformId = match metalSelfTestUniform(ctx, values) {
+        Some(value) -> value
+        None -> return .None
+    }
+    let bindGroupId = match metalCreateBindGroup(ctx) {
+        Some(value) -> value
+        None -> return .None
+    }
+    metalBindGroupAddEntry(
+        ctx,
+        bindGroupId,
+        MetalBindEntry { kind: MetalBindGroup.bindEntryKindUniform, slot: 0, resourceId: uniformId }
+    )
+    return .Some(bindGroupId)
+}
+
+// A triangle drawn from `source` with one bind group of `values` applied.
+struct MetalSelfTestGroupDraw {
+    let source: String
+    let values: [F32]
+}
+
+function metalSelfTestGroupTest(ctx: RawPtr, draw: borrow MetalSelfTestGroupDraw) -> U32? {
+    let pipelineId = match metalSelfTestPipeline(ctx, draw.source, false) {
+        Some(value) -> value
+        None -> return .None
+    }
+    let vertexBufferId = match metalCreateVertexBuffer(ctx, metalSelfTestTriangleVertices()) {
+        Some(value) -> value
+        None -> return .None
+    }
+    let bindGroupId = match metalSelfTestUniformGroup(ctx, draw.values) {
+        Some(value) -> value
+        None -> return .None
+    }
+    metalSelfTestClear(ctx, RGBAColor { r: 0.0, g: 0.0, b: 0.0, a: 1.0 })
+    metalEncoderApplyBindGroup(ctx, bindGroupId)
+    metalSelfTestDraw(ctx, pipelineId, vertexBufferId, MetalSelfTest.triangleVertices)
+    return metalSelfTestCenter(ctx)
+}
+
+function metalSelfTestBindGroupTest(ctx: RawPtr) -> U32? {
+    return metalSelfTestGroupTest(
+        ctx,
+        MetalSelfTestGroupDraw {
+            source: metalSelfTestUniformSource(),
+            values: metalSelfTestUniformData()
+        }
+    )
+}
+
+// Bind group: same uniform color path as the uniform test, but bound through a
+// bind-group block (create + add entry + apply) — proving the bind-group glue.
+public function metalSelfTestBindGroupPixel() -> U32? {
+    return metalSelfTestRun(metalSelfTestBindGroupTest)
+}
+
+// Vertex MVP uniform via a bind group: the vertex shader multiplies positions by a
+// 4x4 matrix supplied as a vertex-stage uniform (bind-group slot 0 -> vertex buffer
+// 1). The matrix translates X by +2, moving the whole triangle off-screen, so the
+// center clears to black. If the vertex uniform were not applied the center would be
+// the triangle color — so this proves the vertex-stage uniform path end to end.
+
+public function metalSelfTestVertexUniformSource() -> String {
+    return "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut v_main(uint vid [[vertex_id]], constant float2* verts [[buffer(0)]], constant float4x4& mvp [[buffer(1)]]) { VOut o; o.pos = mvp * float4(verts[vid], 0.0, 1.0); return o; }\nfragment float4 f_main() { return float4(1.0, 0.4, 0.1, 1.0); }\n"
+}
+
+public function metalSelfTestTranslateMatrix() -> [F32] {
+    return[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 1.0]
+}
+
+function metalSelfTestVertexUniformTest(ctx: RawPtr) -> U32? {
+    return metalSelfTestGroupTest(
+        ctx,
+        MetalSelfTestGroupDraw {
+            source: metalSelfTestVertexUniformSource(),
+            values: metalSelfTestTranslateMatrix()
+        }
+    )
+}
+
+public function metalSelfTestVertexUniformPixel() -> U32? {
+    return metalSelfTestRun(metalSelfTestVertexUniformTest)
+}
+
+// Dynamic vertex buffer: a full-screen quad whose vertices are written straight into
+// a persistent shared buffer's `contents` (the UI compositor's hot path — no per-frame
+// Kira array, no upload call), then drawn. The fragment is solid blue (0,0,1,1) so the
+// center reads back B=255,G=0,R=0,A=255.
+
+public function metalSelfTestDynamicSource() -> String {
+    return "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut v_main(uint vid [[vertex_id]], constant float2* verts [[buffer(0)]]) { VOut o; o.pos = float4(verts[vid], 0.0, 1.0); return o; }\nfragment float4 f_main() { return float4(0.0, 0.0, 1.0, 1.0); }\n"
+}
+
+// A full-screen quad's corners, in the order the quad's indices name them.
+public function metalSelfTestFullQuad() -> [F32] {
+    return[-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0]
+}
+
+// A persistent dynamic buffer holding the full-screen quad, filled by writing
+// F32 straight into its shared contents — the same path the UI compositor uses
+// every frame.
+function metalSelfTestDynamicQuad(ctx: RawPtr) -> Number? {
+    unsafe {
+        let quad = metalSelfTestFullQuad()
+        let bufferId = match metalCreateDynamicBuffer(ctx, quad.count) {
+            Some(value) -> value
+            None -> return .None
+        }
+        let contents = metalDynamicBufferContents(ctx, bufferId)
+        // Claim this frame's ring slot and write inside it, exactly as the compositor
+        // does: the pointer addresses the whole ring, not one frame's slot.
+        let base = metalDynamicBufferFrameStart(ctx, bufferId)
+        for (index, value) in quad.enumerated() {
+            metalMemWriteF32(contents, base + index * sizeOf<F32>(), value)
+        }
+        return .Some(bufferId)
+    }
+}
+
+function metalSelfTestDynamicTest(ctx: RawPtr) -> U32? {
+    let pipelineId = match metalSelfTestPipeline(ctx, metalSelfTestDynamicSource(), false) {
+        Some(value) -> value
+        None -> return .None
+    }
+    let bufferId = match metalSelfTestDynamicQuad(ctx) {
+        Some(value) -> value
+        None -> return .None
+    }
+    let indices = metalSelfTestQuadIndices()
+    let indexBufferId = match metalCreateIndexBuffer(ctx, indices) {
+        Some(value) -> value
+        None -> return .None
+    }
+    metalSelfTestClear(ctx, RGBAColor { r: 0.0, g: 0.0, b: 0.0, a: 1.0 })
+    metalEncoderDrawIndexed(
+        ctx,
+        MetalDrawSource { pipelineId: pipelineId, vertexBufferId: .Some(bufferId) },
+        indexBufferId,
+        DrawCounts { indexCount: UN32(indices.count) }
+    )
+    return metalSelfTestCenter(ctx)
+}
+
+public function metalSelfTestDynamicPixel() -> U32? {
+    return metalSelfTestRun(metalSelfTestDynamicTest)
+}
+
+// Verdicts the kik Test harness asserts.
+public function metalSelfTestDynamicOk() -> Bool {
+    return metalSelfTestDynamicPixel() == .Some(MetalSelfTest.selfTestDynamicExpected)
+}
+
+public function metalSelfTestClearOk() -> Bool {
+    return metalSelfTestClearPixel() == .Some(MetalSelfTest.selfTestClearExpected)
+}
+
+public function metalSelfTestVertexUniformOk() -> Bool {
+    return metalSelfTestVertexUniformPixel() == .Some(MetalSelfTest.selfTestVertexUniformExpected)
+}
+
+public function metalSelfTestBindGroupOk() -> Bool {
+    return metalSelfTestBindGroupPixel() == .Some(MetalSelfTest.selfTestUniformExpected)
+}
+
+public function metalSelfTestTextureOk() -> Bool {
+    return metalSelfTestTexturePixel() == .Some(MetalSelfTest.selfTestTextureExpected)
+}
+
+public function metalSelfTestDepthOk() -> Bool {
+    return metalSelfTestDepthPixel() == .Some(MetalSelfTest.selfTestDepthExpected)
+}
+
+public function metalSelfTestUniformOk() -> Bool {
+    return metalSelfTestUniformPixel() == .Some(MetalSelfTest.selfTestUniformExpected)
+}
+
+public function metalSelfTestIndexedOk() -> Bool {
+    return metalSelfTestIndexedPixel() == .Some(MetalSelfTest.selfTestTriangleExpected)
+}
+
+public function metalSelfTestTriangleOk() -> Bool {
+    return metalSelfTestTrianglePixel() == .Some(MetalSelfTest.selfTestTriangleExpected)
+}
+
+public namespace MetalSelfTest {
+    let selfTestClearExpected: U32 = 4282417343
+    let selfTestTriangleExpected: U32 = 4294927898
+    let selfTestBlendExpected: U32 = 15882496
+    let selfTestUniformExpected: U32 = 4281571813
+    let selfTestDepthExpected: U32 = 4294901760
+    let selfTestTextureExpected: U32 = 4281505530
+    let selfTestVertexUniformExpected: U32 = 4278190080
+    let selfTestDynamicExpected: U32 = 4278190335
+    // The offscreen target every test draws into, and the center pixel it reads.
+    let targetSide: Number = 8
+    let probe: Number = 4
+    let triangleVertices: UN32 = 3
+}

@@ -1,0 +1,64 @@
+import Foundation
+import KCoreAnimation
+
+// What lets a layer grow when its stack has room to give, and where a placed
+// layer sits, as SwiftUI's layout decides both. LayerLayout places with them.
+
+// An unsnapped placement in the parent's coordinate space. Rounding here used
+// to shift a deeply nested centered child by a point at *every* half-point tie:
+// each parent rounded independently, and the errors added up. LayoutTree snaps
+// the composed position once, in window coordinates, after all guides resolve.
+function placementOffset(x: Number, y: Number) -> Point {
+    return Point { x: x, y: y }
+}
+
+extend CALayerDescription {
+    // Whether the layer takes more height when its column has more to give.
+    // It expands down, or flexes down the column it is in, or it is a stack
+    // holding a layer that does: a SwiftUI stack is as flexible as the most
+    // flexible view in it, so a VStack around a List grows as the List does.
+    // A scroll surface takes all it is offered either way, as SwiftUI's
+    // ScrollView does, whatever its content measures.
+    function growsDown(inColumn: Bool) -> Bool {
+        let intent = self.layout
+        if intent.fixedHeight >= 0.0 {
+            return false
+        }
+        if intent.expandsHeight || (inColumn && intent.flex > 0) || self.scrollAxis != .None {
+            return true
+        }
+        let column = intent.axis == .Column
+        for child in self.sublayers {
+            if child.growsDown(column) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // `growsDown` across: whether the layer takes more width when its row has
+    // more to give. It expands across, flexes along the row it is in, is a
+    // scroll surface, or is a stack holding a layer that does. A column's own
+    // fill does not count: a SwiftUI VStack of text is as wide as its text.
+    function growsAcross(inRow: Bool) -> Bool {
+        let intent = self.layout
+        if intent.fixedWidth >= 0.0 {
+            return false
+        }
+        // Grid's unsized horizontal axis must suppress inherited flexible
+        // width, not just its immediate cell measurement. Without this guard,
+        // GridRows expands to the entire offered width by recursively finding
+        // `.fillWidth()` inside a cell deliberately marked as unsized.
+        if intent.gridUnsizedHorizontal { return false }
+        if intent.expandsWidth || (inRow && intent.flex > 0) || self.scrollAxis != .None {
+            return true
+        }
+        let row = intent.axis == .Row
+        for child in self.sublayers {
+            if child.growsAcross(row) {
+                return true
+            }
+        }
+        return false
+    }
+}

@@ -1,0 +1,170 @@
+name: Release
+
+# Every language `toolchain.kcore` lists, and knvm, for every host: the newest
+# released klf (`klf setup`) builds a first kira, that kira builds knvm, and
+# `knvm binstall` builds every language as knvm installs one. Each installed
+# tree is packed as `<language>-<version>-<host>.tar.gz`, and knvm with the
+# launcher under every compiler's name as `knvm-<version>-<host>.tar.gz`, each
+# beside a `.sha256`: what `knvm setup` and `knvm <language> install` fetch.
+# A tag `v<version>` publishes; a manual run builds, and publishes when asked.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build, as `26.10.4`"
+        required: true
+        type: string
+      publish:
+        description: "Publish the release after the build succeeds"
+        required: false
+        default: false
+        type: boolean
+      skip_platform:
+        description: "Platform to omit from this run"
+        required: true
+        default: none
+        type: choice
+        options: [none, macos, linux, windows]
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  select-hosts:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - id: select
+        env:
+          SKIP_PLATFORM: ${{ inputs.skip_platform || 'none' }}
+        run: |
+          matrix=$(jq -cn --arg skip "$SKIP_PLATFORM" '
+            {include: [
+              {host: "aarch64-macos", runner: "macos-latest", platform: "macos"},
+              {host: "x86_64-linux-gnu", runner: "ubuntu-latest", platform: "linux"},
+              {host: "aarch64-linux-gnu", runner: "ubuntu-24.04-arm", platform: "linux"},
+              {host: "x86_64-windows-msvc", runner: "windows-latest", platform: "windows"}
+            ] | map(select(.platform != $skip))}')
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+  build:
+    needs: select-hosts
+    name: Build ${{ matrix.host }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select-hosts.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use the Xcode linker on macOS
+        if: runner.os == 'macOS'
+        run: echo "KLF_USE_SYSTEM_LINKER=1" >> "$GITHUB_ENV"
+
+      - name: Install klf
+        run: |
+          temp="$RUNNER_TEMP"
+          if [ "$RUNNER_OS" = Windows ]; then temp=$(cygpath -u "$temp"); fi
+          klf_home="$HOME/.klf"
+          tag=$(gh release view -R kira-lang-com/kira-language-framework --json tagName --jq .tagName)
+          tree="$klf_home/toolchains/klf/release/${tag#v}"
+          mkdir -p "$tree"
+          gh release download "$tag" -R kira-lang-com/kira-language-framework \
+            --pattern "klf-${tag#v}-${{ matrix.host }}.tar.gz" --dir "$temp"
+          tar -xzf "$temp/klf-${tag#v}-${{ matrix.host }}.tar.gz" -C "$tree"
+          "$tree/bin/klf" setup
+          echo "$klf_home/bin" >> "$GITHUB_PATH"
+
+      - name: Bootstrap kira and knvm
+        run: |
+          temp="$RUNNER_TEMP"
+          if [ "$RUNNER_OS" = Windows ]; then temp=$(cygpath -u "$temp"); fi
+          mkdir -p "$temp/bootstrap"
+          klf build languages/kira -o "$temp/bootstrap/kira"
+          "$temp/bootstrap/kira" build tools/knvm -o "$temp/bootstrap/knvm"
+
+      - name: Build every language
+        run: |
+          temp="$RUNNER_TEMP"
+          if [ "$RUNNER_OS" = Windows ]; then temp=$(cygpath -u "$temp"); fi
+          "$temp/bootstrap/knvm" binstall
+
+      - name: Pack
+        run: |
+          temp="$RUNNER_TEMP"
+          if [ "$RUNNER_OS" = Windows ]; then temp=$(cygpath -u "$temp"); fi
+          version="${TAG#v}"
+          out="$temp/out"
+          mkdir -p "$out"
+          pack() { # <name> <tree>
+            local file="$1-$version-${{ matrix.host }}.tar.gz"
+            tar -czf "$out/$file" -C "$2" .
+            (cd "$out" && if command -v sha256sum >/dev/null; then sha256sum "$file"; else shasum -a 256 "$file"; fi > "$file.sha256")
+          }
+          for root in "$HOME"/.klf/toolchains/*/dev/*/; do
+            language=$(basename "$(dirname "$(dirname "$root")")")
+            pack "$language" "$root"
+          done
+          tools="$temp/tools/bin"
+          mkdir -p "$tools"
+          kira="$temp/bootstrap/kira"
+          "$kira" build tools/knvm -o "$tools/knvm"
+          for name in klf $(sed -n 's/^ *binary = "\(.*\)",*$/\1/p' toolchain.kcore); do
+            "$kira" build tools/launcher -o "$tools/$name"
+          done
+          pack knvm "$temp/tools"
+          ls -la "$out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kira-${{ matrix.host }}
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: build
+    if: github.event_name == 'push' || inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kira-*
+          path: dist
+          merge-multiple: true
+
+      - name: The installers, and the version they fetch
+        run: |
+          cp tools/install/install.sh tools/install/install.ps1 dist/
+          echo "${TAG#v}" > dist/version
+
+      - name: Publish the release
+        env:
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            if gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+              test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq '.sha')" = "$GITHUB_SHA"
+              gh release create "$TAG" --verify-tag --title "Kira ${TAG#v}" \
+                --notes "Install with \`curl -fsSL https://github.com/kira-lang-com/kira/releases/latest/download/install.sh | sh\`, or on Windows \`irm https://github.com/kira-lang-com/kira/releases/latest/download/install.ps1 | iex\`."
+            else
+              gh release create "$TAG" --target "$GITHUB_SHA" --title "Kira ${TAG#v}" \
+                --notes "Install with \`curl -fsSL https://github.com/kira-lang-com/kira/releases/latest/download/install.sh | sh\`, or on Windows \`irm https://github.com/kira-lang-com/kira/releases/latest/download/install.ps1 | iex\`."
+            fi
+          fi
+          gh release upload "$TAG" dist/* --clobber
