@@ -132,6 +132,81 @@ final class ThermalFirmwareTests: XCTestCase {
     }
   }
 
+  /// A firmware table's zone and its poll are one boot registration: the
+  /// period becomes Boot-time nanoseconds, the freshness window follows it,
+  /// and a full poll table does not leave the zone half-registered.
+  func testFirmwareZoneRegistrationInstallsThePollAndRollsBackWhenFull() {
+    withThermalZones(3) { zones in
+      withThermalPoll(1) { poll in
+        let table = [
+          ThermalTrip(kind: .passive, millidegrees: 70_000)!,
+          ThermalTrip(kind: .hot, millidegrees: 90_000)!,
+          ThermalTrip(kind: .critical, millidegrees: 105_000)!,
+        ]
+        let zone = table.withUnsafeBufferPointer {
+          poll.registerFirmwareZone(
+            zones: &zones, owner: 7, role: .platform, trips: $0, margins: margins,
+            pollingMilliseconds: 250, missedPolls: 3, firstDue: 100)
+        }
+        XCTAssertNotEqual(zone, 0)
+        XCTAssertEqual(zones.zone(id: zone)?.staleAfter, 750_000_000)
+        XCTAssertEqual(
+          poll.registration(zone: zone),
+          ThermalPollRegistration(zone: zone, owner: 7, period: 250_000_000, due: 100))
+
+        let batch = poll.sampleDue(zones: &zones, now: 100, limit: 1) { sampledZone, owner in
+          XCTAssertEqual(sampledZone, zone)
+          XCTAssertEqual(owner, 7)
+          return 50_000
+        }
+        XCTAssertEqual(batch.recorded, 1)
+        XCTAssertEqual(zones.zone(id: zone)?.millidegrees, 50_000)
+        XCTAssertEqual(zones.zone(id: zone)?.sampledAt, 100)
+        XCTAssertEqual(poll.nextDue, 250_000_100)
+
+        // The one poll slot is occupied. The second zone may not remain in
+        // the zone registry without the poll its firmware period requires.
+        let rejected = table.withUnsafeBufferPointer {
+          poll.registerFirmwareZone(
+            zones: &zones, owner: 7, role: .platform, trips: $0, margins: margins,
+            pollingMilliseconds: 250, missedPolls: 3, firstDue: 100)
+        }
+        XCTAssertEqual(rejected, 0)
+        XCTAssertEqual(zones.count, 1)
+        XCTAssertEqual(poll.count, 1)
+
+        XCTAssertEqual(
+          table.withUnsafeBufferPointer {
+            poll.registerFirmwareZone(
+              zones: &zones, owner: 7, role: .platform, trips: $0, margins: margins,
+              pollingMilliseconds: 250, missedPolls: 0, firstDue: 100)
+          }, 0)
+        XCTAssertEqual(zones.count, 1)
+        XCTAssertEqual(poll.count, 1)
+      }
+    }
+  }
+
+  /// Firmware's zero polling period means the sensor reports by event. The
+  /// zone still has firmware provenance, but no poll entry and no age-out.
+  func testEventDrivenFirmwareZoneHasNoPollEntry() {
+    withThermalZones(1) { zones in
+      withThermalPoll(1) { poll in
+        let table = [ThermalTrip(kind: .critical, millidegrees: 105_000)!]
+        let zone = table.withUnsafeBufferPointer {
+          poll.registerFirmwareZone(
+            zones: &zones, owner: 7, role: .platform, trips: $0, margins: margins,
+            pollingMilliseconds: 0, missedPolls: 3, firstDue: 100)
+        }
+        XCTAssertNotEqual(zone, 0)
+        XCTAssertEqual(zones.zone(id: zone)?.origin, .firmwareTable)
+        XCTAssertEqual(zones.zone(id: zone)?.staleAfter, .max)
+        XCTAssertEqual(poll.count, 0)
+        XCTAssertNil(poll.registration(zone: zone))
+      }
+    }
+  }
+
   func testThrottlePercentReportsTheWithheldShareOfNominal() {
     XCTAssertEqual(thermalThrottlePercent(maximumHz: 3_000, nominalHz: 3_000), 0)
     XCTAssertEqual(thermalThrottlePercent(maximumHz: 4_000, nominalHz: 3_000), 0)
