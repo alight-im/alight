@@ -17,19 +17,20 @@ struct KiosClangModule: Sendable, Equatable {
 /// of a C target it depends on, while nothing in a directory of copied
 /// `.swiftmodule`s alone tells a later compile where that module's map or
 /// headers are. `kcode kios build` therefore copies every
-/// `Sources/<target>/include` tree that has a `module.modulemap` into
-/// `<modules>/ClangModules/<target>/include`, and every compile using that
-/// module directory passes those maps to Clang.
+/// `Sources/<target>/include` tree — or the equivalent non-conventional
+/// `Sources/<target>/Underlying` interface tree of a Swift target — that has
+/// a `module.modulemap` into `<modules>/ClangModules/<target>/include`, and
+/// every compile using that module directory passes those maps to Clang.
 enum KiosClangModules {
   /// The child of a KiOS module directory that carries Clang modules.
   static let directoryName = "ClangModules"
 
-  /// Replaces the Clang modules in `moduleDirectory` with the C target
-  /// include trees declared by `packages`. A target joins the set when its
-  /// conventional `include` directory holds a `module.modulemap`; the whole
-  /// tree is copied so umbrella headers and their relative includes keep
-  /// resolving. Removing the old set first keeps a removed or renamed target
-  /// from being visible forever.
+  /// Replaces the Clang modules in `moduleDirectory` with the target interface
+  /// trees declared by `packages`. A target joins the set when its conventional
+  /// `include` directory or its non-conventional `Underlying` directory holds a
+  /// `module.modulemap`; the whole tree is copied so umbrella headers and their
+  /// relative includes keep resolving. Removing the old set first keeps a
+  /// removed or renamed target from being visible forever.
   static func install(packages: [URL], into moduleDirectory: URL) throws {
     let root = moduleDirectory.appending(path: directoryName, directoryHint: .isDirectory)
     if FileManager.default.fileExists(atPath: root.path) {
@@ -93,22 +94,25 @@ enum KiosClangModules {
     return flags
   }
 
-  /// Every conventional C target include tree in `packages`, validated
-  /// before copying. Symlinks and special files are refused rather than
-  /// reproduced in an SDK.
+  /// Every target interface tree in `packages`, validated before copying.
+  /// Conventional C targets use `include`; a Swift target that needs a Clang
+  /// surface for implementation interfaces keeps it in `Underlying` instead.
+  /// Symlinks and special files are refused rather than reproduced in an SDK.
   private static func includeTrees(in packages: [URL]) throws -> [(name: String, directory: URL)] {
     var includes: [(name: String, directory: URL)] = []
     for package in packages {
       let sources = package.appending(path: "Sources", directoryHint: .isDirectory)
       guard FileManager.default.fileExists(atPath: sources.path) else { continue }
       for target in try FileManager.default.contentsOfDirectory(atPath: sources.path).sorted() {
-        let include = sources
-          .appending(path: target, directoryHint: .isDirectory)
-          .appending(path: "include", directoryHint: .isDirectory)
-        let map = include.appending(path: "module.modulemap")
-        guard FileManager.default.fileExists(atPath: map.path) else { continue }
-        try validateCopyableTree(at: include)
-        includes.append((name: target, directory: include))
+        let targetDirectory = sources.appending(path: target, directoryHint: .isDirectory)
+        for child in ["include", "Underlying"] {
+          let include = targetDirectory.appending(path: child, directoryHint: .isDirectory)
+          let map = include.appending(path: "module.modulemap")
+          guard FileManager.default.fileExists(atPath: map.path) else { continue }
+          try validateCopyableTree(at: include)
+          includes.append((name: target, directory: include))
+          break
+        }
       }
     }
     return includes
