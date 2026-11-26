@@ -497,17 +497,30 @@ final class PCIExpressTests: XCTestCase {
       endpoint = bridge.insert(pciCard(model, table: 4), below: port)
       machine.pollInterrupts()
       XCTAssertEqual(seen.values, [vector], "one message for the event")
-      let status = kernel.read(p, 0x9A, width: 2)
-      XCTAssertEqual(status & 0x148, 0x148, "present, presence changed, link changed")
-      XCTAssertNotEqual(kernel.read(p, 0x92, width: 2) & 0x2000, 0, "link up")
-      kernel.write(p, 0x9A, status, width: 2)
-      XCTAssertEqual(kernel.read(p, 0x9A, width: 2) & 0x148, 0x40, "the changes are acknowledged")
+      var status = kernel.read(p, 0x9A, width: 2)
+      XCTAssertEqual(status & 0x148, 0x48, "present and presence changed; the link is training")
+      XCTAssertEqual(kernel.read(p, 0x92, width: 2) & 0x2000, 0, "no link yet")
+      kernel.write(p, 0x9A, 0x08, width: 2)
+      XCTAssertEqual(kernel.read(p, 0x9A, width: 2) & 0x148, 0x40, "the presence change is acknowledged")
 
-      // The card needs its time before it answers.
+      // The link takes its training time. Its own change is a second event
+      // once the first has been acknowledged.
+      machine.advanceCounter(by: bridge.timing.linkTrainingTicks - 1)
+      XCTAssertEqual(kernel.read(p, 0x92, width: 2) & 0x2000, 0)
+      machine.advanceCounter(by: 1)
+      status = kernel.read(p, 0x9A, width: 2)
+      XCTAssertEqual(status & 0x148, 0x140, "present, with only the link change still latched")
+      XCTAssertNotEqual(kernel.read(p, 0x92, width: 2) & 0x2000, 0, "link up")
+      machine.pollInterrupts()
+      XCTAssertEqual(seen.values, [vector, vector])
+      kernel.write(p, 0x9A, 0x100, width: 2)
+      XCTAssertEqual(kernel.read(p, 0x9A, width: 2) & 0x148, 0x40, "the link change is acknowledged")
+
+      // The card needs the rest of its recovery time before it answers.
       let child = HostedPCIAddress(bus: p.bus + 1, device: 0, function: 0)
       XCTAssertEqual(kernel.read(child, 0), 0xFFFF_FFFF)
       XCTAssertEqual(bridge.prematureAccessCount, 1)
-      machine.advanceCounter(by: PCIKernel.recovery - 1)
+      machine.advanceCounter(by: PCIKernel.recovery - bridge.timing.linkTrainingTicks - 1)
       XCTAssertEqual(kernel.read(child, 0), 0xFFFF_FFFF)
       machine.advanceCounter(by: 1)
       XCTAssertEqual(kernel.read(child, 0), 0x1000_1AF4)
@@ -523,7 +536,7 @@ final class PCIExpressTests: XCTestCase {
       // Pulled out without warning.
       XCTAssertEqual(bridge.remove(below: port), 1)
       machine.pollInterrupts()
-      XCTAssertEqual(seen.values, [vector, vector])
+      XCTAssertEqual(seen.values, [vector, vector, vector])
       XCTAssertEqual(kernel.read(p, 0x9A, width: 2) & 0x148, 0x108, "gone, both changes latched")
       XCTAssertEqual(kernel.read(p, 0x92, width: 2) & 0x2000, 0)
       XCTAssertEqual(kernel.read(child, 0), 0xFFFF_FFFF)
@@ -541,12 +554,29 @@ final class PCIExpressTests: XCTestCase {
       kernel.write(p, 0x98, 0x0020, width: 2)
       XCTAssertNotNil(bridge.insert(pciCard(PCICard()), below: port))
       machine.pollInterrupts()
-      XCTAssertEqual(seen.count, 2)
+      XCTAssertEqual(seen.count, 3)
       // Asking for it while it is latched does.
       kernel.write(p, 0x98, 0x0028, width: 2)
       machine.pollInterrupts()
-      XCTAssertEqual(seen.count, 3)
+      XCTAssertEqual(seen.count, 4)
     }
+  }
+
+  func testAddingAnotherFunctionDoesNotRestartItsCardsLink() throws {
+    let kernel = try PCIKernel()
+    let bridge = kernel.bridge
+    let port = try XCTUnwrap(bridge.addRootPort(device: 5))
+    XCTAssertNotNil(bridge.insert(pciCard(PCICard()), below: port, function: 0))
+    kernel.machine.advanceCounter(by: bridge.timing.linkTrainingTicks / 2)
+    XCTAssertNotNil(bridge.insert(pciCard(PCICard()), below: port, function: 1))
+
+    let address = port.address!
+    kernel.machine.advanceCounter(by: bridge.timing.linkTrainingTicks / 2 - 1)
+    XCTAssertEqual(kernel.read(address, 0x92, width: 2) & 0x2000, 0)
+    kernel.machine.advanceCounter(by: 1)
+    XCTAssertNotEqual(
+      kernel.read(address, 0x92, width: 2) & 0x2000, 0,
+      "the second function is part of the same insertion, not a new card")
   }
 
   func testAPortWithoutMessagesReportsHotPlugOnItsLine() throws {
@@ -721,6 +751,8 @@ final class PCIExpressTests: XCTestCase {
       XCTAssertTrue(endpoint.isPresent)
 
       kernel.write(p, 0x98, 0, width: 2)
+      XCTAssertEqual(kernel.read(p, 0x92, width: 2) & 0x2000, 0, "the link trains again")
+      kernel.machine.advanceCounter(by: bridge.timing.linkTrainingTicks)
       XCTAssertNotEqual(kernel.read(p, 0x92, width: 2) & 0x2000, 0)
       XCTAssertEqual(kernel.read(a, 0), 0xFFFF_FFFF, "not yet")
       kernel.settle()
