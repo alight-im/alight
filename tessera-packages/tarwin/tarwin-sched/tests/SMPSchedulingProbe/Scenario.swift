@@ -163,6 +163,12 @@ struct ProbeMachine: SchedulerMachine {
   var consistent = true
   var switches: UInt64 = 0
   var accounted: UInt64 = 0
+  /// The machine model's lazy-vector traffic. Only the controller first-uses
+  /// SVE, so every nonzero extended-vector mask is exactly that one bit of
+  /// thread 1; anything else is a scheduler contract violation.
+  var vectorEnables: UInt64 = 0
+  var vectorSaves: UInt64 = 0
+  var vectorRestores: UInt64 = 0
   /// The thread this run queue woke last and when, until its next switch.
   var woken: UInt64 = 0
   var wokenAt: UInt64 = 0
@@ -187,6 +193,31 @@ struct ProbeMachine: SchedulerMachine {
   mutating func beginCPUAccounting(executing: UInt64, charging: UInt64) {
     if accounted != 0 || charging != executing { consistent = false }
     accounted = executing
+  }
+  mutating func saveExtendedVectors(thread: UInt64, mask: UInt8) {
+    guard thread == 1, mask == ExtendedVectorUnit.sve.bit else {
+      consistent = false
+      return
+    }
+    vectorSaves &+= 1
+  }
+  mutating func restoreExtendedVectors(thread: UInt64, mask: UInt8) {
+    guard mask != 0 else { return }
+    guard thread == 1, mask == ExtendedVectorUnit.sve.bit else {
+      consistent = false
+      return
+    }
+    vectorRestores &+= 1
+  }
+  mutating func enableExtendedVector(
+    _ unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8
+  ) -> Bool {
+    guard unit == .sve, thread == 1, mask == ExtendedVectorUnit.sve.bit else {
+      consistent = false
+      return false
+    }
+    vectorEnables &+= 1
+    return true
   }
   mutating func schedulerEvent(_ event: SchedulerEvent) {
     switch event {
@@ -580,6 +611,22 @@ func note(_ name: StaticString, _ value: UInt64) {
 func controller() -> Never {
   let frequency = platformCounterFrequency()
 
+  // Lazy extended-vector state across migration (section 12.10 rule 3).
+  // The first use is admitted on the controller's first processor. Leaving
+  // only the next processor in placement and sleeping makes the wake migrate
+  // the controller there; the repeated trap answer must then be
+  // `.alreadyEnabled`, not another first use, and that processor's machine
+  // must restore the one SVE mask bit.
+  let vectorHome = platformCurrentCPU()
+  let vectorTarget = (vectorHome + 1) % cpuCount
+  guard scheduler.extendedVectorFirstUse(.sve, thread: 1) == .enabled else { fail(0x70) }
+  for cpu in 0..<cpuCount { setOnline(cpu, cpu == vectorTarget) }
+  rest(5 * millisecond)
+  for cpu in 0..<cpuCount { setOnline(cpu, true) }
+  guard resident(1) == vectorTarget else { fail(0x71) }
+  guard scheduler.extendedVectorFirstUse(.sve, thread: 1) == .alreadyEnabled else { fail(0x72) }
+  guard scheduler.extendedVectorFirstUse(.sve, thread: 2) == .notRunning else { fail(0x73) }
+
   // Every processor reached its idle loop before the controller existed.
   do {
     var cpu = 1
@@ -827,15 +874,29 @@ func controller() -> Never {
   var longestDisabled: UInt64 = 0
   var windows: UInt64 = 0
   var overBudget: UInt64 = 0
+  var vectorEnables: UInt64 = 0
+  var vectorSaves: UInt64 = 0
+  var vectorRestores: UInt64 = 0
+  var vectorSavesAtHome: UInt64 = 0
+  var vectorRestoresAtTarget: UInt64 = 0
   let mask = scheduler.enter()
   for cpu in 0..<cpuCount {
     guard let machine = scheduler.withRunQueue(cpu, {
-      ($0.machine.machine.consistent, $0.machine.machine.switches)
+      let inner = $0.machine.machine
+      return (
+        inner.consistent, inner.switches, inner.vectorEnables, inner.vectorSaves,
+        inner.vectorRestores
+      )
     }),
       let counts = scheduler.processorCounts(cpu)
     else { fail(0x58) }
     if !machine.0 { consistent = false }
     switches &+= machine.1
+    vectorEnables &+= machine.2
+    vectorSaves &+= machine.3
+    vectorRestores &+= machine.4
+    if cpu == vectorHome { vectorSavesAtHome = machine.3 }
+    if cpu == vectorTarget { vectorRestoresAtTarget = machine.4 }
     reschedules &+= counts.rescheduleInterrupts
     windows &+= counts.disabledWindows
     overBudget &+= counts.disabledWindowsOverBudget
@@ -865,6 +926,14 @@ func controller() -> Never {
     let targetSwitchMean = measuredTargets.switchWithinProcessMean,
     measuredTargets.switchesBetweenProcesses == 0
   else { fail(0x62) }
+  // Exactly one machine enable; the outgoing processor saved the controller's
+  // SVE state for the migration and the destination restored it there.
+  guard vectorEnables == 1, vectorSavesAtHome != 0, vectorRestoresAtTarget != 0
+  else { fail(0x74) }
+  note("vector.first-use.enables", vectorEnables)
+  note("vector.sve.saves", vectorSaves)
+  note("vector.sve.restores", vectorRestores)
+  note("vector.migration.restores-on-target", vectorRestoresAtTarget)
   note("meter.processors", UInt64(cpuCount))
   note("meter.wake.interactive.samples", measuredTargets.interactiveWakeSamples)
   note("meter.wake.interactive.p99.ns", targetWake99)
