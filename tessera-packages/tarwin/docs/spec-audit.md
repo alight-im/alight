@@ -1845,6 +1845,44 @@ record. No test, probe or kernel image was run; this round is a source and
 record audit. No status word changed and no text of the specification was
 changed. Changes 13130 and later remain for the next round.
 
+Audited at main sequence 13194 (round 87). The round folds the Tarwin
+changes of 13130 to 13194 after round 86, excluding this audit's own
+changes at 13140 and 13169. Every landed entry of the interval was
+listed; entries outside the kernel tree were checked by path and title.
+Folded: 13130 (MM-231, process-wide shared-virtual binding enumeration;
+section 13.12), 13131 (GP-072, exact presentation source texture
+profiles; section 22), 13134 (JT-004, repeated job control transitions
+made constant in victim population; section 11), 13136 (PW-117, the
+`Power.sleep` service call; section 26), 13138 (Secure Boot variable-store
+construction for tarboot's UEFI QEMU evidence; sections 6 and 34), 13139
+and 13162 (hosted PCI power-fault recovery and surprise-removal evidence;
+sections 19 and 34), 13150 (AA-074, parameterized aarch64 stage-two TLB
+invalidation widths; sections 18 and 23), 13157 (AX-068, the x64 platform
+entropy fill; section 5), 13161 (TS-152, export of the section 12.11
+scheduler measurements; section 12), 13173 (production direct-switch
+benchmark at parked-service scale; sections 16 and 34), 13177 (VM-070,
+virtio RTC alarms carried through stopped state and restore; section 24),
+13181 (PR-055, signed probe images from `tarwin-probe-build`; section 27)
+and 13190 (validation of every service reply path; section 16). No file of
+the roadmap folder appears in any landed path of the interval, so the
+specification is unchanged. Section 13.12 was re-read narrowly against the
+current memory sources, and the decision record was recounted by script.
+Run here, filtered with `nice -n 10 swift test -j 2` from `tarwin-ipc`:
+`DirectSwitchBenchmarkTests`, 4 tests passed; the production boundary cost
+was flat within noise at 16 and 4,096 unrelated parked receivers (8,263.25
+against 8,359.696 ns per hosted debug round trip) and the IPC state machine
+was likewise flat (3,884.602 against 3,905.622 ns). These are scale and
+mechanism evidence, not the reference-device ≤0.6 µs proof of §16.4 rule 4.
+No other test, probe, kernel image, conformance guest or QEMU script was
+run. Central `docs/decisions.md` has 2,396 rows and 2,392 distinct
+identifiers at 13194, against 2,389 and 2,385 at 13119: AA-074, AX-068,
+GP-072, MM-231, PR-055, TS-152 and VM-070 were added and none removed;
+the four long-standing duplicated identifiers remain. JT-004 and PW-117
+are package-only rows, and PW-117 is in a four-cell row although the
+Appendix B format is three cells; see section 38. No status word changed
+and no text of the specification was changed. Changes 13195 and later
+remain for the next round.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -2886,6 +2924,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   while the boot harness now requires 8.1 (QE-019), so the path was not
   executed.
 
+- Folded at 13157 (AX-068, the change of 13157; read, tests not run),
+  §5.2's hardware entropy source on x64. `x64FillEntropy`
+  (`tarwin-arch-x64/Sources/TarwinArchX64/HardwareEntropy.swift:87`)
+  performs a bounded number of RDSEED draws through `X64ProcessorEntropy`
+  (`:133`), answers `filled`, transiently `starved` or permanently
+  `failed`, zeroes partial output, and applies the SP 800-90B repetition
+  count health test across fills; RDRAND is deliberately not a seed
+  substitute (`:4` to `:21`, `:129` to `:143`). This gives x64 a
+  package-level entropy fill for the fresh entropy §7.6 and §13.9 need.
+  **Gap:** no source outside the package's tests calls `x64FillEntropy`
+  or constructs `X64ProcessorEntropy` (searched at 13194), so the x64
+  kernel's boot and mapping randomness still have no
+  composed hardware entropy fill. Status unchanged.
+
 ### §6 Boot — Partial
 
 - Folded at 13072 (BO-091, the change of 13014; read, not run), §6.6's
@@ -3621,6 +3673,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   was not run here (the harness now requires QEMU 8.1 while this machine
   has 6.2); it remains harness evidence for tarboot and the recovery
   chain, not proof that the linked kernel itself implements recovery.
+
+- Folded at 13138 (the change of 13138; read, not run), evidence for the
+  Secure Boot chain of §6.1 and §6.2 rather than new boot behavior.
+  `tarboot/uefi/qemu/secure-boot-vars.sh:24` to `:43` builds a fresh
+  disposable EDK II variable store, key and certificate from an enforcing
+  aarch64 Secure Boot template and refuses a template whose Secure Boot is
+  off; `boot.sh:25` to `:36` consumes those pieces and `:58` to `:64`
+  checks the security state reported for a release boot set. This makes
+  the existing enforcing-Secure-Boot QEMU evidence reproducible without a
+  machine-specific manual store. It is harness evidence only: tarboot's
+  admission code did not change, the script was not run here, and no new
+  target boot resulted. Status unchanged.
 
 ### §7 Images and the loader — Mechanism
 
@@ -6649,6 +6713,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - No text of the specification was changed; open questions 10 and 27
     stand.
 
+- Folded at 13134 (JT-004, the change of 13134; read, tests not run),
+  §11.1's freeze/thaw and §11.5's job kill as system-call provider
+  behavior. `JobTree.frozenTransition` and `killTransition`
+  (`tarwin-object/Sources/TarwinObject/JobTree.swift:779` to `:840`)
+  distinguish `changed`, `latent`, `unchanged` and `refused`; the provider
+  (`tarwin-syscall/providers/Sources/TarwinObjectCalls/JobControlCalls.swift:158`
+  to `:174`) preserves idempotent success but kicks member processes only
+  for `changed`. `JobControlTests.swift:375` to `:407` is the scale
+  regression guard: with 512 member processes, repeated freeze calls add
+  no kick and therefore do not walk the victim population again. This
+  closes the repeated-control cost defect inside the package/provider
+  mechanism. The larger composition gap stands: no linked kernel composes
+  this job tree and provider, so §11.1 and §11.5 remain Mechanism rather
+  than target-proven. JT-004 is a row of `tarwin-object/decisions.md`
+  only at 13194 (section 38).
+
 ### §12 Scheduling — Mechanism
 
 - TS-136, TS-137, §12.7, §12.8, §17.2 (composition): `tarwin-sched/sched-kernel`
@@ -7376,6 +7456,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   run in this round. §12 stays Mechanism for scheduling generally, but its
   idle-policy targets remain unproven.
 
+- Folded at 13161 (TS-152, the change of 13161; read, tests not run),
+  §12.11's measurement export. `KernelSchedulerPlatform.targetMeter(on:)`
+  (`tarwin-sched/sched-kernel/Sources/TarwinSchedKernel/Platform.swift:183`
+  to `:187`) lets a composition expose the per-processor meter written by
+  `SchedulerTargetMachine`; `collectTargetMeasures` and `targetReport`
+  (`Measurements.swift:3` to `:56`) read one processor or fold every meter
+  into caller-pinned aggregate storage, in locked and unlocked forms.
+  `MeasurementsTests.swift:19` to `:58` exercises per-processor and
+  aggregate reads in the host world. **Gaps:** the platform default still
+  answers nil (`Platform.swift:224`), no non-test platform implements the
+  hook and no kernel composition calls the readout (searched at 13194);
+  the §12.11 targets remain unmeasured on reference devices. Status
+  unchanged.
+
 ### §13 Virtual memory — Mechanism
 
 - Since MM-221 a native composition exists for Memory objects and the
@@ -8022,6 +8116,29 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   thread, nothing outside the tests conforms to `MemoryPressureHost`
   (event delivery, termination, footprint publication and the rule 5
   panic), and no target runs compression or swap. Status unchanged.
+
+- Folded at 13130 (MM-231, the change of 13130; read, tests not run) and
+  §13.12 re-read narrowly against the current source. The clause requires
+  the kernel to bind the process's page tables to the device PASID and to
+  service device page requests "like CPU faults, with the same
+  permissions". `SharedVirtualAddressingTable.serviceFault`
+  (`tarwin-mm/Sources/TarwinMM/SharedVirtualMemory.swift:327` to `:363`)
+  does validate the `(device, PASID, process)` tuple and then resolve the
+  fault through the same `UserAddressSpace.resolveFault` path as a CPU,
+  including backing restoration from compression, swap or a file;
+  `unbind` requires the caller's device-cache invalidation closure before
+  the binding is removed (`:299` to `:325`). The change adds a third fixed
+  index and `forEachActiveBinding` (`:377` to `:402`): every active
+  `(device, PASID)` pair of one process, across devices, at the cost of
+  that process's bucket chain rather than the table, precisely the input
+  memory revocation needs to keep device permissions coincident with CPU
+  permissions. **Gaps:** `forEachActiveBinding` has no caller outside
+  `SharedVirtualMemoryTests` (searched at 13194), so no memory revocation
+  path actually invalidates the device translations; `serviceFault` is
+  called only by those tests and the conformance guest, not by a linked
+  kernel or device composition; and no linked kernel composes shared
+  virtual addressing at all. The clause remains package mechanism plus
+  conformance-guest evidence, not a running kernel path. Status unchanged.
 
 ### §14 Kernel memory allocation — Partial
 
@@ -9568,6 +9685,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   proof; no run was performed here; and the benchmark measures the IPC and
   scheduler-boundary state machines, not a linked-kernel syscall round trip.
 
+- Folded at 13173 and 13190 (both read). The 13173 benchmark extension is
+  evaluated in §34 and was run here: the production direct-switch boundary
+  and the IPC state machine both stayed flat within noise between 16 and
+  4,096 unrelated parked receivers. That is scale evidence for §16.4 rule
+  2's direct-switch mechanism, not the rule 4 reference-device latency
+  proof. The change of 13190 tightens `Service.reply`
+  (`tarwin-ipc/Sources/TarwinIPCChannels/DirectServiceCall.swift:194` to
+  `:388`): inline, transfer-aware channel, reply-and-wait and
+  would-block paths now apply the same transaction, open-service,
+  deadline, server-table, reply-area ownership and capacity validation
+  before the exactly-once reply transition, and channel delivery checks
+  capacity before publication. This narrows the validation divergence
+  between the small-register path of rule 3 and the larger channel path.
+  It remains IPC package evidence: no linked kernel composes the direct
+  service path, no production server loop is driven by it, and peer-death
+  or deadline cancellation under a target kernel is still untested.
+  Status unchanged.
+
 ### §17 Time and timers — Partial
 
 - §17.1: clocks `tarwin-time/Sources/TarwinTime/OneShotTimers.swift:2`; slew
@@ -10723,6 +10858,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     retired" holds, and the crash-report gap (TW-027) is untouched.
     The change adds nothing for aarch64 or rv64. `MachineCheckTests`
     was run here (see the header); the QEMU probe was not.
+
+- Folded at 13150 (AA-074, the change of 13150; read, tests not run),
+  §18.3's TLB maintenance and §23.1's guest address regimes on aarch64.
+  `armStage2TlbiOperand`
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/StageTwoInvalidation.swift:30`
+  to `:50`) now takes the virtual machine's stage-two input address width
+  explicitly, accepts the architectural 25-to-56-bit range, requires page
+  alignment and rejects an IPA outside the width instead of hard-coding
+  the prior 36-bit composition; the executing invalidation carries that
+  width through (`:59` to `:69`). The compatibility spelling remains the
+  36-bit form. **Gap:** searched at 13194, the operand builder is used by
+  architecture and memory-conformance tests only; no hypervisor or kernel
+  invalidation composition calls it. This is a more exact primitive, not a
+  running §18.3/§23.1 path. Status unchanged.
 
 ### §19 Device access and the kernel side of DeviceKit — Partial
 
@@ -12327,6 +12476,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   clocks remain unsupported on this path. Open question 8 already records
   the missing x64 port-resource contract; the ACPI method encoding is a
   further specification/implementation gap, not corrected here.
+
+- Folded at 13139 and 13162 (both read, neither run), host-machine and
+  tarwin-device evidence for §19.6's driver/device removal and restart
+  machinery. The hosted register model now proves recovery from a slot
+  power fault: power stays off while the externally injected fault
+  remains, link training and card recovery run only after it clears, and
+  the latched power-fault event still requires software acknowledgement
+  (`tarwin-arch-hosted/Tests/TarwinArchHostedMachineTests/PCIExpressTests.swift:764`
+  to `:805`). The kernel-port test drives the real `PciHotPlugSlot` state
+  machine: surprise removal is reported, reinsertion returns the slot to
+  `on`, and a power fault reports removal plus `.failed(.power)` while
+  leaving the slot unpowered
+  (`tarwin-arch-hosted/kernel-ports/Tests/TarwinArchHostedDeviceTests/HotPlugTests.swift:145`
+  to `:182`). **Gaps:** these are hosted simulations of the hardware and
+  state machine; no physical PCI hot-plug target, DeviceKit composition or
+  driver-restart client exercised the path, and §19.6's transparent replay
+  remains uncomposed. Status unchanged.
 
 ### §20 Storage — Partial
 
@@ -14242,6 +14408,29 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   rule, no host compositor or kernel image composes the lane, and the
   W4 end-to-end exit remains unrun. The status stays Partial.
 
+- Folded at 13131 (GP-072, the change of 13131; read, tests not run),
+  §22.9 rules 4 and 5 with §22.12's checked presentation profile.
+  `KMetalTextureRequirement`
+  (`tarwin-gpu/kmetal-driver/Sources/TarwinKMetal/Presentation.swift:35`
+  to `:79`) states the exact optional width, height, depth, layer,
+  mip-level, sample-count, format, layout and compression facts a family
+  copy source must have. `KMetalPresentationQueue.present` resolves the
+  source texture, checks its `presentSource` usage and refuses a metadata
+  mismatch before reservation, encoding, doorbell notification or command
+  publication (`:208` to `:250`). The `tessera.tvgpu` backend publishes
+  MosaicDisplay profile 1 as an uncompressed linear BGRA8 two-dimensional
+  texture of one layer, one mip level and one sample
+  (`Sources/TarwinKMetalTvGpu/Backend.swift:6` to `:30`), and its negative
+  test shows that a wrong format reaches no command ring
+  (`Tests/TarwinKMetalTests/ParavirtualPresentation.swift:102` to `:137`).
+  This implements part of §22.12's "unsupported ... features fail
+  negotiation rather than falling back" for copy sources and, with the
+  source retained until copy retirement, protects the ownership separation
+  of §22.9 rule 5. **Gaps:** it is driver-package
+  evidence only; no linked kernel composes the GPU objects or this
+  presentation path, and pixels/exact compositor output on a guest remain
+  unconformed. Status unchanged.
+
 ### §23 The hypervisor — Partial
 
 - §23.1: creation is refused without the entitlement or the resource
@@ -15490,6 +15679,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   snapshots of complete machine state, so a configured or running sound
   device remains unsnapshottable; the conservative refusal is recorded,
   not conformance for audio workloads.
+
+- Folded at 13177 (VM-070, the change of 13177; read, tests not run),
+  §24.4's snapshot/restore of complete machine state for the virtio RTC
+  device. `VirtioRTC.stoppedState`
+  (`tvmm/Sources/TVMM/Rtc.swift:541` to `:556`) now records, after the
+  counted queue positions, each alarm-capable clock's alarm time,
+  enablement and pending expiration. `restoreStoppedState` (`:558` to
+  `:635`) validates the whole record before touching queues or host time,
+  rejects alarm state on clocks that do not offer alarms, recreates host
+  alarm ownership only for recorded enabled alarms, turns an
+  already-expired host answer into pending guest-visible expiration, and
+  fails restore and resets the device if the host cannot represent a
+  required alarm.
+  This is exact device-state migration rather than a divergent second copy.
+  **Gaps:** it covers one device model inside tvmm's stopped-state
+  mechanism; no complete-machine snapshot, restore, live migration or
+  cross-host conformance case was run here, and the rest of §24.4 remains
+  mechanism-level. Status unchanged.
 
 ### §25 Security — Partial
 
@@ -16873,6 +17080,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   consumer, armed sleep or target wake evidence; driver tests were not
   run here.
 
+- Folded at 13136 (PW-117, the change of 13136; read, tests not run),
+  the first wire path for §26.1–3's suspend-to-idle and connected-standby
+  transitions. `Power.sleep(power, mode)` is decoded in
+  `tarwin-power/power-kernel/Sources/TarwinPowerKernel/PowerServiceCalls.swift:135`
+  to `:136` and `:459` to `:461`, with the mode numbering at `:232` to
+  `:241`; `KernelPowerPolicySpace.sleep`
+  (`KernelPowerPolicySpace.swift:129` to `:172`) serializes admission and
+  the deep-idle cycle through the composition's pinned `SystemSleep`
+  controller and machine hooks for wake sources, device dependency order,
+  CPU parking, memory self-refresh and timer evidence. The synchronous
+  first-word outcome distinguishes wake interrupt, wake timer, network
+  packet, policy wake, arming failure, device refusal, platform refusal,
+  missing wake evidence and an unfinished rollback. **Gaps:** at 13194 the
+  only conformer of the machine hooks is the package test host (searched
+  `withPowerSleepController`/`powerSleepArmWakeSources`); the default
+  machine fails closed with nothing armed, no linked kernel or target
+  platform enters either sleep state, and no real drain/wake measurement
+  exists. PW-117 is a package-only decision row at 13194 and its row has
+  four cells rather than Appendix B's three (section 38). Status unchanged.
+
 ### §27 Probes — Partial
 
 - §27.2: budget `tarwin-probe/compiler/Sources/ProbeAnalysis/Analyze.swift:139`.
@@ -17320,6 +17547,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     device's. The conformance guest has no overhead case (the entry
     of 6700).
   The status stays Partial.
+
+- Folded at 13181 (PR-055, the change of 13181; read, tests not run),
+  §27.4 rule 1's requirement that the compile service sign the verified
+  probe with the device key. `buildAndSignProbe`
+  (`tarwin-probe/compiler/Sources/ProbeBuild/Build.swift:188` to `:241`)
+  binds canonical evidence to the exact image bytes and invokes the two
+  device-key operations without exposing private key bytes.
+  `tarwin-probe-build` (`Sources/tarwin-probe-build/main.swift:15` to
+  `:23`, `:139` to `:201`) now has a host/offline composition: a 32-byte
+  development seed enters a temporary keyring, derives the probe-role
+  Ed25519 and ML-DSA-65 halves under context `probe device`, and writes
+  the canonical ELF immediately followed by its detached hybrid
+  signature, the exact byte string `Probe.attach` copies. `BuildSign.swift`
+  parses the image back and verifies both signature halves. **Gaps:** the
+  seed mode is host development evidence, not the production compile
+  service; no kernel composition attaches one of these signed images, and
+  the §27.4 rule 3 hook-hit overhead still has no native target
+  measurement. Status unchanged.
 
 ### §28 Observability and debugging — Partial
 
@@ -21499,6 +21744,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   was run in this audit, no reference-hardware result exists, and the
   generated-suite and composition gaps already recorded stand.
 
+- Folded at 13138, 13139, 13162 and 13173 (harness and test evidence;
+  only the last run here). The Secure Boot variable-store builder makes
+  tarboot's UEFI QEMU evidence reproducible but was not executed. The two
+  hosted PCI changes add power-fault recovery and real-state-machine
+  surprise-removal coverage, also not executed here. The direct-switch
+  scale benchmark was executed in this workspace with `nice -n 10 swift
+  test -j 2 --filter DirectSwitchBenchmarkTests`: 4 tests passed;
+  production parked-service scale was 4,131,625 ns per 500 round trips at
+  16 unrelated receivers and 4,179,848 at 4,096, while the IPC state
+  machine was 1,942,301 and 1,952,811 ns respectively. This is useful
+  scale-invariance evidence under a shared debug host, but it is not a
+  conformance-suite result and does not satisfy §16.4 rule 4's
+  reference-device latency target or §34.1's on-target suite requirement.
+  Section 34 remains Gap: no section's conformance suite passes on
+  aarch64, x64 and rv64.
+
 ### §35 Diagnostics — Partial
 
 - Every code is catalogued with its response
@@ -21983,6 +22244,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   scoped set. The long-standing duplicated identifiers and older missing
   package rows recorded above remain unresolved implementation-owner record
   defects.
+
+- **Recounted by script at 13194.** `docs/decisions.md` has 2,396 rows
+  and 2,392 distinct row-start identifiers, against 2,389 rows and 2,385
+  distinct identifiers at 13119. Added exactly AA-074, AX-068, GP-072,
+  MM-231, PR-055, TS-152 and VM-070; no row was removed. The four
+  long-standing duplicated identifiers remain AR-045, EX-106, SY-001 and
+  SY-005. The scoped package decisions of this round are not all central:
+  JT-004 (`tarwin-object/decisions.md`) and PW-117
+  (`tarwin-power/decisions.md`) have no central row at 13194, while
+  PR-055 and TS-152 do. **Form finding:** PW-117 continues the
+  `tarwin-power` rows PW-109 to PW-117 that have four pipe-separated
+  cells, although Appendix B's table format is exactly `Id | Decision |
+  Reason`; a script count at 13194 also finds 184 central rows whose
+  unescaped pipes produce other than three cells. This audit
+  does not edit `docs/decisions.md` or package decision files. IM-037 to
+  IM-042 remain absent centrally and GP-067 remains ambiguous as recorded
+  above.
 
 ## Boundary protocols and what conforms to them
 
