@@ -17508,6 +17508,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   unanswered; the six trace system calls remain the only composed
   user-trace path. Status unchanged.
 
+- Folded at 12645 (request #13357; `KernelDebugSMPProbe` run here),
+  §28.5. `tarwin-arch-aarch64/tests/KernelDebugSMPProbe/run.sh` starts a
+  second QEMU CPU through `tarwin_aarch64_secondary_entry`, intersects the
+  two CPUs' ID_AA64DFR0 evidence with
+  `ArmDebugProcessorSetFeatures.sessionFeatures`, and runs one hardware
+  breakpoint and one store watchpoint from a single replicated
+  `ArmKernelDebugSet` first on CPU 1 and then on the boot CPU. Each trap
+  arrives through that CPU's vectors and trap frame, the breakpoint report
+  precedes its instruction and the watchpoint report precedes its store,
+  and the matched instruction or access is stepped over; CPU 1 then goes
+  through architectural CPU_OFF. **Gaps:** this is an architecture-package
+  probe, not `tarwin-trace/debug-image` composed in the linked kernel;
+  `KernelDebugSMPProbe` is not in the host-suite registry entry set read
+  here; and network transport, release-image exclusion and physical-CPU
+  evidence still stand. The status stays Partial.
+
 ### §29 Updates and soft reboot — Mechanism
 
 - Package `tarwin-update` (decisions UP-001 to UP-027), host tests
