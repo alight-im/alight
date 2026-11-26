@@ -5,6 +5,7 @@
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
 
 static uint32_t thl_events(uint32_t events) {
@@ -77,6 +78,13 @@ int thl_pidfd_open(int pid) {
 
 int thl_fionread(int fd, int *bytes) {
   return ioctl(fd, FIONREAD, bytes);
+}
+
+int thl_affinity_cpu_count(void) {
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  if (sched_getaffinity(0, sizeof(set), &set) != 0) return -1;
+  return CPU_COUNT(&set);
 }
 
 void thl_set_thread_name(const char *name) {

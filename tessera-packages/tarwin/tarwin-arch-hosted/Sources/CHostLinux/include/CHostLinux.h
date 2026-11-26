@@ -24,6 +24,7 @@ int thl_timerfd_create(void);
 int thl_timerfd_set_absolute(int fd, uint64_t deadline_ns, uint64_t interval_ns);
 int thl_pidfd_open(int pid);
 int thl_fionread(int fd, int *bytes);
+int thl_affinity_cpu_count(void);
 void thl_set_thread_name(const char *name);
 
 #endif
