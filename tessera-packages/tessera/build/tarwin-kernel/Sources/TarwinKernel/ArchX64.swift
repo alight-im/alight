@@ -78,14 +78,21 @@
   /// extended state every machine context saves and restores. A processor
   /// without one of them is refused.
   private func enableProcessorFeatures() -> Bool {
-    guard let basic = cpuid(1, 0), let structured = cpuid(7, 0) else { return false }
+    // Leaf 7 is architectural evidence only when the processor's highest
+    // basic leaf reaches it; an out-of-range CPUID leaf must never be read
+    // as feature evidence.
+    guard let highest = cpuid(0, 0), highest[0] >= 7,
+      let basic = cpuid(1, 0), let structured = cpuid(7, 0)
+    else { return false }
     let xsave = basic[2] & (1 << 26) != 0
     let avx = basic[2] & (1 << 28) != 0
     let smep = structured[1] & (1 << 7) != 0
     let smap = structured[1] & (1 << 20) != 0
     let umip = structured[2] & (1 << 2) != 0
+    let cetShadow = structured[2] & (1 << 7) != 0
+    let cetTracking = structured[3] & (1 << 20) != 0
     let control0 = x64ReadControl0()
-    guard xsave, avx, smep, smap, umip,
+    guard xsave, avx, smep, smap, umip, cetShadow, cetTracking,
       control0 & X64CR0.tarwinRequired == X64CR0.tarwinRequired,
       control0 & X64CR0.tarwinForbidden == 0
     else { return false }
@@ -93,7 +100,7 @@
     x64WriteMSR(X64MSRNumber.efer, x64MSR(X64MSRNumber.efer) | X64EFER.nxe)
     guard x64MSR(X64MSRNumber.efer) & X64EFER.nxe != 0 else { return false }
     let control4 = X64CR4.osfxsr | X64CR4.osxmmexcpt | X64CR4.osxsave | X64CR4.smep
-      | X64CR4.smap | X64CR4.umip
+      | X64CR4.smap | X64CR4.umip | X64CR4.cet
     x64WriteControl4(x64ReadControl4() | control4)
     guard x64ReadControl4() & control4 == control4 else { return false }
     return x64WriteXCR0(X64MachineContextLayout.eagerXSaveMask)
@@ -227,14 +234,52 @@
   func archContextBytes() -> UInt64? { UInt64(X64MachineContextLayout.size) }
   let archContextAlignment = UInt64(X64MachineContextLayout.alignment)
 
-  /// Supervisor shadow stacks are not enabled by this composition, so the
-  /// context carries no restore token; the thread's shadow-stack storage
-  /// is mapped and unused.
+  /// A first, inactive thread context carries the restore token two words
+  /// below the end of its shadow storage. The architecture package's
+  /// context initializer places the thread-entry trampoline at the first
+  /// word below the ordinary stack top; the same continuation is written
+  /// after the restore token. Both shadow writes use WRSS: ordinary stores
+  /// fault through the CET leaf (Tarwin §8.3, §25.2).
   func archInitializeContext(
     _ context: UInt64, stackTop: UInt64, entry: UInt64, argument: UInt64, shadowBase: UInt64,
     shadowEnd: UInt64
   ) -> Bool {
-    unsafe initializeX64MachineContext(
+    guard shadowEnd & 7 == 0, shadowEnd >= shadowBase + 16 else { return false }
+    let token = shadowEnd - 16
+    // Invariant: the caller supplies pinned, private machine-context storage
+    // and the ordinary and shadow stack ranges of one thread not yet running;
+    // the context initializer writes only the storage and ordinary-stack word.
+    guard
+      unsafe initializeX64MachineContext(
+        storage: context, stackTop: stackTop, entry: entry, argument: argument,
+        shadowToken: token),
+      let continuationWord = UnsafePointer<UInt64>(bitPattern: UInt(stackTop - 8))
+    else { return false }
+    // Invariant: the successful architecture context initialization above
+    // has just written its thread-entry continuation at this word of the
+    // thread's pinned, private ordinary stack.
+    let continuation = continuationWord.pointee
+    guard let initial = x64InitialSupervisorShadowStack(
+      tokenAddress: token, threadEntry: continuation),
+      x64WriteShadowStackWord(address: token, value: initial.restoreToken),
+      x64WriteShadowStackWord(address: token + 8, value: initial.returnAddress)
+    else { return false }
+    return true
+  }
+
+  /// The context of the thread already running on this CPU. Its shadow
+  /// stack is active, so constructing a first-thread token in it would
+  /// overwrite live return state; the first switch away records the real
+  /// restore token in this context before the context can ever be restored.
+  func archInitializeRunningContext(
+    _ context: UInt64, stackTop: UInt64, entry: UInt64, argument: UInt64, shadowBase: UInt64,
+    shadowEnd: UInt64
+  ) -> Bool {
+    guard shadowEnd >= shadowBase + 16 else { return false }
+    // Invariant: the caller supplies the pinned, private context and stack
+    // ranges of the thread already running on this CPU; initialization writes
+    // no shadow memory because that shadow stack is live.
+    return unsafe initializeX64MachineContext(
       storage: context, stackTop: stackTop, entry: entry, argument: argument, shadowToken: 0)
   }
 
