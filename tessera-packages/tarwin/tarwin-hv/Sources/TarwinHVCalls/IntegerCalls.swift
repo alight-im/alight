@@ -13,6 +13,13 @@ public protocol RegisterCallContext {
   mutating func retire(_ object: UnsafePointer<ObjectHeader>)
   /// The retained header identifies one vCPU and keeps its backing alive across these operations.
   func integerCount(of cpu: UnsafePointer<ObjectHeader>) -> Int?
+  /// Whether the backing offers register set `set` for this vCPU at all —
+  /// its architecture and wired slots — independent of the caller's buffer,
+  /// so the unsupported-feature refusal precedes all buffer validation and
+  /// pinning. Must agree with the locked transfers below: a backing may not
+  /// offer a set here and then perform it there, nor refuse there a set it
+  /// offered here.
+  func offersRegisterSet(_ cpu: UnsafePointer<ObjectHeader>, set: UInt64) -> Bool
   /// Hold the same lock as run's begin/finish transitions for the entire body.
   mutating func withStateLocked(
     _ cpu: UnsafePointer<ObjectHeader>, _ body: (VirtualCpuState, GuestIntegerRegisters) -> HvError
@@ -137,6 +144,7 @@ public struct IntegerRegisterCalls<C: RegisterCallContext>: CallProvider {
     case GuestRegisterSet.vector: n = X64VectorState.wordCount
     default: return error(10)
     }
+    guard context.offersRegisterSet(cpu, set: set) else { return error(10) }
     let address = args[2]
     let range = context.userRange
     guard args[3] == UInt64(n), address != 0,
