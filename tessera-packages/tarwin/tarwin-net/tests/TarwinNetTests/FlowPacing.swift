@@ -2,6 +2,12 @@ import XCTest
 
 @testable import TarwinNet
 
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
 final class FlowPacingTests: XCTestCase {
   func testDepartureSpacingMatchesRate() {
     // 1 GB/s = 1 byte per ns. 1500-byte packets depart 1500 ns apart.
@@ -87,5 +93,127 @@ final class FlowPacingTests: XCTestCase {
           sourcePort: UInt16(i), destinationPort: 443, transportProtocol: 6))
     }
     XCTAssertGreaterThan(seen.count, 990)
+  }
+
+  func testFlowPacerTableAgreesWithTheInlinePacer() {
+    var words = [UInt64](repeating: 0, count: FlowPacerTable.storageWords(capacity: 4)!)
+    words.withUnsafeMutableBufferPointer { storage in
+      let table = FlowPacerTable(formatting: storage, capacity: 4)!
+      XCTAssertTrue(table.insert(0))
+      XCTAssertTrue(table.insert(7))
+      XCTAssertTrue(table.setRate(0, bytesPerSecond: 1_000_000_000))
+      XCTAssertTrue(table.setRate(7, bytesPerSecond: 1))
+      var zero = FlowPacer(rate: 1_000_000_000)
+      var seven = FlowPacer(rate: 1)
+      for (now, bytes) in [(10_000, 1500), (10_100, 1500), (1_000_000, 1), (1_000_001, 1500)] {
+        XCTAssertEqual(
+          table.schedule(0, bytes: UInt32(bytes), now: UInt64(now)),
+          zero.schedule(bytes: UInt32(bytes), now: UInt64(now)))
+        XCTAssertEqual(
+          table.schedule(7, bytes: UInt32(bytes), now: UInt64(now)),
+          seven.schedule(bytes: UInt32(bytes), now: UInt64(now)))
+      }
+      XCTAssertEqual(table.rate(of: 0), 1_000_000_000)
+      XCTAssertEqual(table.rate(of: 7), 1)
+      // Inserting a flow that already exists is idempotent, never a reset.
+      XCTAssertTrue(table.insert(0))
+      XCTAssertEqual(
+        table.schedule(0, bytes: 1, now: 1_000_002), zero.schedule(bytes: 1, now: 1_000_002))
+      XCTAssertNil(table.schedule(99, bytes: 1, now: 0))
+      XCTAssertFalse(table.setRate(99, bytesPerSecond: 1))
+      XCTAssertTrue(table.remove(7))
+      XCTAssertNil(table.rate(of: 7))
+      XCTAssertFalse(table.remove(7))
+      XCTAssertTrue(table.contains(0))
+    }
+  }
+
+  func testAFullFlowPacerTableRefusesAndMovesKeepingState() {
+    var smallWords = [UInt64](repeating: 0, count: FlowPacerTable.storageWords(capacity: 2)!)
+    var largeWords = [UInt64](repeating: 0, count: FlowPacerTable.storageWords(capacity: 5)!)
+    smallWords.withUnsafeMutableBufferPointer { smallStorage in
+      largeWords.withUnsafeMutableBufferPointer { largeStorage in
+        let small = FlowPacerTable(formatting: smallStorage, capacity: 2)!
+        let large = FlowPacerTable(formatting: largeStorage, capacity: 5)!
+        XCTAssertTrue(small.insert(1))
+        XCTAssertTrue(small.insert(2))
+        XCTAssertTrue(small.setRate(1, bytesPerSecond: 1_000_000_000))
+        let first = small.schedule(1, bytes: 1500, now: 0)
+        XCTAssertFalse(small.insert(3))
+        XCTAssertEqual(small.count, 2)
+        XCTAssertFalse(small.move(into: small))
+        XCTAssertTrue(small.move(into: large))
+        XCTAssertEqual(small.count, 0)
+        XCTAssertEqual(large.count, 2)
+        XCTAssertEqual(large.rate(of: 1), 1_000_000_000)
+        var oracle = FlowPacer(rate: 1_000_000_000)
+        XCTAssertEqual(first, oracle.schedule(bytes: 1500, now: 0))
+        XCTAssertEqual(large.schedule(1, bytes: 1500, now: 1), oracle.schedule(bytes: 1500, now: 1))
+      }
+    }
+    let needed = FlowPacerTable.storageWords(capacity: 2)!
+    var short = [UInt64](repeating: 0, count: needed)
+    short.withUnsafeMutableBufferPointer { storage in
+      let incomplete = UnsafeMutableBufferPointer(rebasing: storage[..<(needed - 1)])
+      XCTAssertNil(FlowPacerTable(formatting: incomplete, capacity: 2))
+      XCTAssertNil(FlowPacerTable(attaching: storage), "never formatted")
+      XCTAssertNotNil(FlowPacerTable(formatting: storage, capacity: 2))
+      XCTAssertNotNil(FlowPacerTable(attaching: storage))
+      XCTAssertNil(FlowPacerTable(attaching: incomplete))
+    }
+    XCTAssertNil(FlowPacerTable.storageWords(capacity: 0))
+  }
+
+  func testHostedFlowPacerMapGrowsKeepingState() {
+    var map = FlowPacerMap()
+    map.setRateEnsured(3, bytesPerSecond: 1_000_000_000)
+    XCTAssertEqual(map.schedule(3, bytes: 1500, now: 0), 0)
+    for key in 0..<UInt64(40) { map.ensure(key) }
+    XCTAssertTrue(map.contains(3))
+    XCTAssertEqual(map.schedule(3, bytes: 1500, now: 1), 1500)
+    var oracle = FlowPacer(rate: 1_000_000_000)
+    XCTAssertEqual(oracle.schedule(bytes: 1500, now: 0), 0)
+    XCTAssertEqual(oracle.schedule(bytes: 1500, now: 1), 1500)
+    XCTAssertTrue(map.remove(3))
+    XCTAssertFalse(map.contains(3))
+  }
+}
+
+/// A pacer lookup/update is one keyed probe, never a scan of unrelated flows.
+final class FlowPacerTableBenchmarkTests: XCTestCase {
+  private static func nanoseconds() -> UInt64 {
+    var time = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &time)
+    return UInt64(time.tv_sec) * 1_000_000_000 + UInt64(time.tv_nsec)
+  }
+
+  func testSchedulingCostDoesNotGrowWithTheFlowsHeld() {
+    func measure(flows: Int) -> UInt64 {
+      var words = [UInt64](repeating: 0, count: FlowPacerTable.storageWords(capacity: flows)!)
+      return words.withUnsafeMutableBufferPointer { storage in
+        let table = FlowPacerTable(formatting: storage, capacity: flows)!
+        for n in 0..<UInt64(flows) {
+          XCTAssertTrue(table.insert(n))
+          XCTAssertTrue(table.setRate(n, bytesPerSecond: 1_000_000_000))
+        }
+        var best = UInt64.max
+        var total: UInt64 = 0
+        for _ in 0..<5 {
+          let start = Self.nanoseconds()
+          for round in 0..<100_000 {
+            total &+= table.schedule(UInt64(round % flows), bytes: 1200, now: UInt64(round)) ?? 0
+          }
+          best = min(best, Self.nanoseconds() - start)
+        }
+        XCTAssertNotEqual(total, 0)
+        XCTAssertEqual(table.count, flows)
+        return best
+      }
+    }
+    let sparse = measure(flows: 64)
+    let dense = measure(flows: 131_072)
+    print("flow-pacer sparse=\(sparse)ns dense=\(dense)ns")
+    XCTAssertLessThanOrEqual(
+      dense, sparse * 12, "pacing grew from \(sparse) to \(dense) ns with the flows held")
   }
 }
