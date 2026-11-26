@@ -89,6 +89,19 @@ func hostRequirementSatisfied(_ requirement: HostSuiteRequirement) -> Bool {
     let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
     return ["qemu-system-aarch64", "qemu-system-x86_64", "qemu-system-riscv64"]
       .allSatisfy { executableInSearchPath($0, path: path) != nil }
+  case .lldb:
+    let environment = ProcessInfo.processInfo.environment
+    let path = environment["PATH"] ?? ""
+    if let override = environment["TARWIN_LLDB"], !override.isEmpty {
+      if override.contains("/") {
+        return FileManager.default.isExecutableFile(atPath: override)
+      }
+      return executableInSearchPath(override, path: path) != nil
+    }
+    return executableInSearchPath("lldb", path: path) != nil
+  case .timeout:
+    let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
+    return executableInSearchPath("timeout", path: path) != nil
   }
 }
 

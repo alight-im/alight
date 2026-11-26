@@ -96,7 +96,9 @@ private func tarwinRoot() -> URL {
     "integration.qemu-gpu-guest",
     "integration.qemu-probes-guest", "integration.qemu-loader-guest",
     "integration.qemu-trace-guest", "integration.qemu-devices-guest",
-    "integration.qemu-device-restart-guest",
+    "integration.qemu-device-restart-guest", "integration.qemu-device-hotplug-guest",
+    "integration.qemu-storage-suite-guest", "integration.qemu-dump-guest",
+    "integration.qemu-stop-guest",
     "integration.qemu-boot-guest", "integration.qemu-syscalls-guest",
   ])
   #expect(scripts.contains { $0.id == "platform.embedded-compile" && $0.suite == "platform" && $0.requirements.isEmpty })
@@ -111,6 +113,52 @@ private func tarwinRoot() -> URL {
   #expect(scripts.contains { $0.suite == "hypervisor" })
   #expect(scripts.contains { $0.suite == "storage" })
   #expect(scripts.contains { $0.suite == "gpu" && $0.requirements.contains(.metal) })
+}
+
+// Every conformance-owned check script is a runner entry. The scripts are
+// integration evidence for whole suites; a newly added check that is merely
+// documented would otherwise never run in `--all`.
+@Test func registryCoversEveryConformanceCheckScript() throws {
+  let conformance = tarwinRoot().appendingPathComponent("conformance")
+  guard
+    let enumerator = FileManager.default.enumerator(
+      at: conformance, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+  else {
+    Issue.record("cannot enumerate conformance scripts")
+    return
+  }
+  var present: Set<String> = []
+  for case let script as URL in enumerator where script.lastPathComponent.hasPrefix("check-")
+    && script.pathExtension == "sh"
+  {
+    present.insert(script.lastPathComponent)
+  }
+  let wired = Set(
+    hostSuiteEntries.compactMap { entry -> String? in
+      guard case .script(let path) = entry.execution, path.hasPrefix("conformance/check-")
+      else { return nil }
+      return URL(fileURLWithPath: path).lastPathComponent
+    })
+  #expect(!present.isEmpty)
+  #expect(present.isSubset(of: wired), Comment(rawValue: present.subtracting(wired).sorted().joined(separator: ",")))
+}
+
+// Host-capability requirements are part of the script contract: without
+// them a missing debugger or timeout utility is misreported as a kernel
+// failure instead of missing harness evidence.
+@Test func scriptToolRequirementsFollowTheToolsEachScriptInvokes() throws {
+  let root = tarwinRoot()
+  for entry in hostSuiteEntries {
+    guard case .script(let path) = entry.execution, path.hasPrefix("conformance/check-")
+    else { continue }
+    let text = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+    let invokesLLDB = text.contains("TARWIN_LLDB") || text.contains("lldb")
+    let invokesTimeout = text.split(separator: "\n").contains { line in
+      !line.hasPrefix("#") && (line.hasPrefix("timeout ") || line.contains(" timeout "))
+    }
+    #expect(invokesLLDB == entry.requirements.contains(.lldb), Comment(rawValue: entry.id))
+    #expect(invokesTimeout == entry.requirements.contains(.timeout), Comment(rawValue: entry.id))
+  }
 }
 
 @Test func portableHostedPagerIntegrationIsNotAppleOnly() throws {
