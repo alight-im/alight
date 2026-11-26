@@ -37,6 +37,12 @@ public protocol TrainPublishSink {
   mutating func abandon()
   /// Make `path` an object with the bytes of `existing`, which was ended.
   mutating func alias(_ path: String, of existing: String) -> Bool
+  /// Withdraw every manifest a device could start a train from and every
+  /// edition directory of an earlier publication. Objects the new train is
+  /// about to replace may stay; what must not stay is a signed manifest of
+  /// one train beside boot sets of another, or a delta edition this
+  /// publication does not carry. False when the sink cannot promise that.
+  mutating func withdrawTrain() -> Bool
 }
 
 /// What a release holds when it publishes a train, besides the system image.
@@ -120,6 +126,10 @@ public enum TrainPublishRefusal: Equatable {
   case manifest
   /// The sink refused this object.
   case write(String)
+  /// The sink could not withdraw the earlier publication's manifests and
+  /// editions, so overwriting it might leave a manifest of one train beside
+  /// objects of another.
+  case withdraw
 }
 
 /// A train as it was published.
@@ -340,8 +350,15 @@ public func publishTrain<System: SectorMedia, Base: SectorMedia, Sink: TrainPubl
       $0.kernelDigest != kernelDigest || $0.systemCallTable != release.systemCallTable
     } ?? true
 
-  // Everything a device would refuse has been refused. The boot sets first:
-  // every edition's manifest names them.
+  // Everything a device would refuse has been refused. Before the first
+  // object is replaced, withdraw every manifest and edition of a publication
+  // already in the sink: a manifest of that train names its boot sets by
+  // digest, and an edition this publication does not carry is absent, not a
+  // stale signed train of another shape. A device that asks meanwhile finds
+  // no train and tries again rather than downloading objects of two trains.
+  guard sink.withdrawTrain() else { return .refused(.withdraw) }
+
+  // The boot sets first: every edition's manifest names them.
   func write(_ path: String, _ bytes: [UInt8]) -> Bool {
     guard sink.begin(path) else { return false }
     guard bytes.withUnsafeBytes({ sink.append($0) }), sink.end() else {

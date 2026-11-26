@@ -1,3 +1,4 @@
+import Foundation
 import LibTesseraNative
 import LibTesseraTarwin
 import TarwinABI
@@ -1699,6 +1700,36 @@ struct BenchPublication: TrainPublishSink {
   mutating func end() -> Bool { true }
   mutating func abandon() {}
   mutating func alias(_ path: String, of existing: String) -> Bool { true }
+  mutating func withdrawTrain() -> Bool { true }
+}
+
+// Withdrawing the publication a directory already holds. An edition cannot
+// be deleted without existing, so this upper bound includes making one file
+// in each edition directory; the point is that the cost stays proportional
+// to the edition directories the publication directory holds.
+for editions in [16, 256] {
+  measure(
+    "train publication withdraw, \(editions) editions", units: editions, unit: "edition"
+  ) {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "tarwin-update-bench-withdraw-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    for index in 0..<editions {
+      let edition = root.appendingPathComponent(
+        String(format: "FROM-%064x", index), isDirectory: true)
+      try! FileManager.default.createDirectory(at: edition, withIntermediateDirectories: true)
+      try! Data([UInt8](repeating: 0, count: 224)).write(
+        to: edition.appendingPathComponent("TRAIN-A.MAN"))
+    }
+    try! Data([UInt8](repeating: 0, count: 224)).write(
+      to: root.appendingPathComponent("TRAIN-A.MAN"))
+    try! Data([UInt8](repeating: 0, count: 224)).write(
+      to: root.appendingPathComponent("TRAIN-B.MAN"))
+    var directory = TrainDirectory(path: root.path)
+    precondition(directory.withdrawTrain())
+    precondition((try! FileManager.default.contentsOfDirectory(atPath: root.path)).isEmpty)
+    return UInt64(editions)
+  }
 }
 do {
   let signer = TrainSigningIdentity(
