@@ -1828,6 +1828,23 @@ not a claim that round 85 folded those changes. No test was run; this round
 is a source audit. No status word changed and no text of the specification
 was changed. Changes 13099 and later remain for the next round.
 
+Audited at main sequence 13119 (round 86). The round folds the Tarwin
+changes of 13099 to 13119 after round 85, excluding this audit's own change
+at 13113. Folded: 13099 (boot-idle and thread shadow-memory composition,
+IM-045 to IM-048; sections 8.3, 12.7 and 25.2), 13106 (the native RTC
+device-slot adapter, PD-124; sections 17.1 and 19), 13114 (the synchronous
+IPC direct-switch benchmark extended to parked-service scale; sections 16.4
+and 34), 13117 (refused hypervisor device assignment rolls back in reverse
+order, HV-032; section 23.5), 13118 (a loader protection-plan mismatch test
+of whole-load rollback; section 7) and 13119 (watchdog entries composed and
+exercised by the live panic probe, PN-063 and PN-064; sections 28.4, 30.2
+and 34). The specification file remains absent from every landed path since
+12853, so it is unchanged in this interval. The scoped decision rows IM-045
+to IM-048, PD-124, HV-032, PN-063 and PN-064 are all present in the central
+record. No test, probe or kernel image was run; this round is a source and
+record audit. No status word changed and no text of the specification was
+changed. Changes 13130 and later remain for the next round.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -4087,6 +4104,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   in the kernel composition; the loader's target-execution evidence gaps
   stand.
 
+- Folded at 13119 (the change of 13118; read, test not run), §7.2 steps 3
+  to 5's failure atomicity. `testAProtectionPlanMismatchUndoesTheWholeLoad`
+  (`tarwin-loader/hosted/TarwinLoaderProtected/Tests/TarwinLoaderProtectedTests/ImageProcessLaunchTests.swift:364`
+  to `:398`) uses a binder that reports success but replaces the protection
+  plan, standing for a binder made for the wrong image or reservation. The
+  expected outcome is `.planMismatch`, with the load storage unloaded, no
+  live process or image record, no reservation mapping left, the frame
+  count restored, staging zeroed and the same storage reusable for a correct
+  launch. **Gaps:** this is hosted rollback evidence for one mismatch class,
+  not target execution evidence and not a proof of every binder or mapping
+  failure path; §7's target loader gaps stand.
+
 ### §8 The Swift kernel profile — Partial
 
 - Folded at 13072 (the changes of 12948 and 13035; read, the image not
@@ -4997,6 +5026,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   not a completed `tarwin-kernel-check` composition; `TarwinIPCKernel`
   is still not passed to that checker by its embedded gate, and the
   whole-kernel general-register check remains aarch64-only.
+
+- Folded at 13119 (IM-045 to IM-048, the change of 13099; read, no kernel
+  image rebuilt or booted), §8.3's per-thread shadow stacks. The kernel
+  composition now maps thread shadow storage through a supervisor
+  shadow-stack leaf where the architecture's mandatory mechanism has one:
+  rv64 uses the Zicfiss write-only leaf
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchRv64.swift:170` to
+  `:174`) and x64 uses CET's Write=0/Dirty=1 leaf
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchX64.swift:223` to
+  `:231`), while aarch64 keeps ordinary data until machine-wide FEAT_GCS
+  evidence selects a guarded-permission layout
+  (`ArchAarch64.swift:194` to `:200`). The memory-stage transition passes
+  the first thread's dynamic shadow end into `archPrepareThread`
+  (`Bootstrap.swift:309` to `:314`); x64 activates supervisor CET in the
+  first never-returning frame on that mapped storage (`:327` to `:341`).
+  Secondary idle contexts are initialized with their own shadow base and end
+  (`Scheduler.swift:581` to `:590`). **Gaps:** this is composition source
+  evidence only; no x64 or rv64 image was rebuilt or booted in this round,
+  aarch64 GCS remains uncomposed, and the x64 user-entry PL0 token
+  publication expressly remains undone. The build-time and target evidence
+  gaps of §8 stand.
 
 ### §9 Objects, handles and rights — Mechanism
 
@@ -7312,6 +7362,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     user thread, no idle state chosen, the plain interrupt mask, no
     lazy vector state, and a thread that cannot end.
 
+- Folded at 13119 (IM-048, the change of 13099; read, not booted), §12.7's
+  idle behavior. The scheduler adopts the memory-stage transition context
+  as the boot processor's idle-thread context rather than initializing a
+  second context for a thread already running
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Scheduler.swift:552`
+  to `:558`); the first switch away fills every resumable field, so no
+  fictitious frame or ordinary store is written into live shadow memory.
+  The idle loop unmasks interrupts and waits for interrupt, with a wake
+  switching at trap exit before the loop runs again (`:569` to `:576`).
+  **Gaps:** frequency selection, idle-state prediction and QoS wake-latency
+  policy are still not evidenced here, and the boot behavior has no target
+  run in this round. §12 stays Mechanism for scheduling generally, but its
+  idle-policy targets remain unproven.
+
 ### §13 Virtual memory — Mechanism
 
 - Since MM-221 a native composition exists for Memory objects and the
@@ -9488,6 +9552,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     recorded in section 8; they do not invalidate the passed state-machine
     tests, but they mean the package is not yet clean under the kernel
     profile's first rule.
+
+- Folded at 13119 (the change of 13114; read, benchmark not run), §16.4.4's
+  direct-switch performance evidence. `DirectSwitchBenchmarkTests`
+  (`tarwin-ipc/tests/TarwinIPCTests/DirectSwitchBenchmarkTests.swift:1` to
+  `:24`) now separates the complete round trip through the production
+  `BootstrapCPU` boundary from the IPC state machine's own share through a
+  switch-only CPU. A measured iteration parks a server, submits a 64-byte
+  tracked direct call and replies 64 bytes; the scale test compares steady
+  batches over repeated round trips, and a second test compares 16 with
+  4,096 unrelated parked receivers (`:264` to `:306`). The stated gates are
+  failure-free execution, final batch within noise of the first, and a
+  shared-host debug ceiling intended only to reject accidental scans.
+  **Gaps:** hosted nanoseconds are not the §16.4.4 reference-device ≤0.6 µs
+  proof; no run was performed here; and the benchmark measures the IPC and
+  scheduler-boundary state machines, not a linked-kernel syscall round trip.
 
 ### §17 Time and timers — Partial
 
@@ -12228,6 +12307,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   linked kernel, or any real PCI Express hot-plug hardware. §19's hardware
   and composition gaps stand.
 
+- Folded at 13119 (PD-124, the change of 13106; read, tests not run),
+  §19.2's device-slot resources and §17.1's UTC source chain.
+  `NativeClockSlot` (`drivers/rtc/Sources/NativeRealTimeClock/NativeClockSlot.swift:90`
+  to `:182`) is the native driver-runtime adapter a user-space RTC driver
+  instantiates. It accepts exactly one slot MMIO range, maps it at offset
+  zero with device-memory attributes for the runtime-supplied page
+  granularity, and closes surplus resource handles rather than half-using a
+  malformed node (`:133` to `:154`). One wired interrupt is bound with
+  `Object.waitAsync` in level mode and completed through the same object
+  (`:156` to `:174`), matching §18.2 rule 1's level-signaled interrupt
+  object. The x64 port path and ACPI Time-and-Alarm firmware path fail
+  closed because the kernel wire contract has no port grant or suitable
+  method encoding (`:176` to `:182`). `NativeClockSlotTests`
+  (`drivers/rtc/tests/NativeRealTimeClockTests/NativeClockSlotTests.swift:31`
+  to `:107`) records the exact object calls for those behaviors. **Gaps:**
+  the adapter is a library, not a composed native driver process; no real
+  RTC hardware or time-service UTC chain was exercised; CMOS and ACPI
+  clocks remain unsupported on this path. Open question 8 already records
+  the missing x64 port-resource contract; the ACPI method encoding is a
+  further specification/implementation gap, not corrected here.
+
 ### §20 Storage — Partial
 
 - §20.1: operations `tarwin-block/Sources/TarwinBlockWire/Records.swift:7`.
@@ -14603,6 +14703,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   the hosted model's mechanism only. The hardware x64 implementations
   and the guest-capability composition gaps of §23 stand; no target
   hypervisor run used the scaling here.
+
+- Folded at 13119 (HV-032, the change of 13117; read, tests not run),
+  §23.5's all-or-nothing device-assignment isolation. `Assignment.assign`
+  (`tarwin-hv/Sources/TarwinHV/Assignment.swift:20` to `:83`) now unwinds a
+  refused installation before answering: MMIO isolation, posted-interrupt
+  routing, nested DMA translation and the lease are removed in reverse
+  order. A teardown step that itself fails stops the sequence at exactly
+  that partial state; the slot remains owned and never active so `release`
+  or final object teardown can continue the same reverse-order teardown
+  (`:37` to `:57`). **Gaps:** the mechanism is host/package evidence, not a
+  device assignment on hardware or a linked-kernel composition; §23.5's
+  nested translation, posted-interrupt and MMIO isolation requirements
+  remain unproven end to end.
 
 ### §24 The reference virtual machine monitor — Partial
 
@@ -19531,6 +19644,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     were composed.
   The status stays Partial.
 
+- Folded at 13119 (PN-063 and PN-064, the change of 13119; read, probe not
+  run), §30.2 and §28.4. `TarwinWatchdogEntry`
+  (`tarwin-panic/Sources/TarwinWatchdogEntry/WatchdogEntry.swift:5` to
+  `:18`) is now the fixed-symbol composition module for the linked kernel's
+  watchdog entries: one lockup detector and one hardware watchdog servicer
+  are installed in caller-pinned storage (`:106` to `:147`), and scheduler,
+  CPU-online/idle, timer-interrupt, hard-interrupt, watchdog-thread,
+  suspend/resume and panic-extension paths are exported as
+  `tarwin_watchdog_*` entries. Timer and hard-interrupt entries take the
+  interrupted frame and hand it untouched to `tarwinPanic` for capture
+  (`:207` to `:237`); `tarwin_watchdog_extend` gives the panic path one
+  final service only while the watchdog was armed and deliberately does not
+  re-arm it (`:323` to `:338`). The live panic probe now drives these same
+  entries rather than parallel test-only detector/servicer objects
+  (`tarwin-panic/tests/LivePanicProbe/Probe.swift:18` to `:25`, `:611` to
+  `:628`). **Gaps:** no probe boot was run here; the probe remains a small
+  test composition rather than the production kernel image; and watchdog
+  platform integration in the linked kernel still needs composition
+  evidence. §30 stays Partial.
+
 ### §31 LibTessera on Tarwin — Partial
 
 - Kernel side present for objects, ports, memory, threads, time, events,
@@ -21334,6 +21467,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   composition evidence remain absent, and nothing in this round changes
   the section's Gap status.
 
+- Folded at 13119 (the changes of 13114, 13117, 13118 and 13119; files
+  read, nothing run), §34's evidence inventory. The direct-switch benchmark
+  now includes repeated-round-trip scale and 16-versus-4,096 parked-receiver
+  comparisons (`tarwin-ipc/tests/TarwinIPCTests/DirectSwitchBenchmarkTests.swift:264`
+  to `:306`); hypervisor assignment has rollback coverage beside HV-032;
+  the loader has a protection-plan mismatch rollback test; and the live
+  panic probe exercises the same `TarwinWatchdogEntry` fixed symbols a
+  composition links rather than a parallel watchdog implementation. These
+  are stronger host/probe harnesses, not passing target conformance. None
+  was run in this audit, no reference-hardware result exists, and the
+  generated-suite and composition gaps already recorded stand.
+
 ### §35 Diagnostics — Partial
 
 - Every code is catalogued with its response
@@ -21809,6 +21954,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   than the KMetal contract it first named, so both citation defects stand.
   These remain implementation-owner record defects; this audit does not
   edit `docs/decisions.md`.
+
+- Folded at 13119 (round 86's scoped rows; read), the central decision
+  record contains IM-045 to IM-048 for boot-idle/thread shadow storage,
+  PD-124 for native RTC slots, HV-032 for refused assignment rollback, and
+  PN-063/PN-064 for watchdog-entry composition and interrupted-frame
+  capture. No row duplication or missing central row was introduced by this
+  scoped set. The long-standing duplicated identifiers and older missing
+  package rows recorded above remain unresolved implementation-owner record
+  defects.
 
 ## Boundary protocols and what conforms to them
 
