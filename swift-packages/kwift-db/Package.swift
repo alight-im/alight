@@ -31,7 +31,6 @@ let package = Package(
     .library(name: "KwiftDBQUIC", targets: ["KwiftDBQUIC"]),
   ],
   dependencies: [
-    .package(path: "../../kios/KCompression"),
     .package(url: "https://github.com/apple/swift-nio.git", from: "2.104.0"),
     .package(url: "https://github.com/apple/swift-nio-quic.git", .upToNextMinor(from: "0.6.0")),
     .package(url: "https://github.com/apple/swift-nio-quic-helpers.git", .upToNextMinor(from: "0.1.1")),
@@ -43,7 +42,6 @@ let package = Package(
     .target(
       name: "KwiftDB",
       dependencies: [
-        .product(name: "KCompression", package: "KCompression"),
         .product(name: "Logging", package: "swift-log"),
       ],
       // The storage engine is optimized in debug builds too: unoptimized, its
