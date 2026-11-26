@@ -33,6 +33,20 @@ public struct CpuCounters<Hardware: CounterHardware & ~Copyable>: ~Copyable {
   var seen: UInt64 = 0
   var thread: UInt64 = 0
   var process: UInt64 = 0
+  /// The probe instruction meter (section 27.2 rule 2): the slot it holds,
+  /// or 255 while the CPU has no meter. The slot is never in `busy` — it
+  /// holds no session — and is passed over for sessions at every claim. A
+  /// hardware counter narrower than 64 bits wraps; `meterLast` and
+  /// `meterTotal` widen it, and only the difference of two readings inside
+  /// one hit is ever compared, so a wrap the widening missed while no hit
+  /// ran corrupts no measurement.
+  var meterSlot: UInt8 = 255
+  var meterWidth: UInt8 = 0
+  var meterLast: UInt64 = 0
+  var meterTotal: UInt64 = 0
+
+  /// The bit of the meter's slot in a claim's busy mask.
+  var meterBit: UInt64 { meterSlot == 255 ? 0 : 1 << UInt64(meterSlot) }
 
   public init(hardware: consuming Hardware, sessions: CounterSessions) {
     self.hardware = hardware
@@ -66,7 +80,7 @@ public struct CpuCounters<Hardware: CounterHardware & ~Copyable>: ~Copyable {
     // session is decided here, and a counter that cannot is passed over
     // for the unit's next choice. Without an overflow interrupt nothing
     // samples, and a narrow counter would wrap unseen.
-    var passed = busy
+    var passed = busy | meterBit
     var chosen: (slot: UInt8, width: UInt8)?
     while chosen == nil, let slot = hardware.claim(selection, busy: passed) {
       guard slot < 64, slot < hardware.slots, passed & (1 << UInt64(slot)) == 0 else { break }
@@ -285,5 +299,60 @@ public struct CpuCounters<Hardware: CounterHardware & ~Copyable>: ~Copyable {
     if sessions.isScheduled(token) { elsewhere() }
     if case .finished(let total) = sessions.finish(token) { return total }
     return nil
+  }
+
+  // MARK: - The probe instruction meter (section 27.2 rule 2)
+
+  /// Claim one counter for the probe instruction meter and start it
+  /// counting retired kernel instructions, free-running, for the rest of
+  /// the boot. The meter's slot is never given to a session again. False
+  /// when the meter is already armed, when the unit cannot count
+  /// instructions or when every counter is already a session's: the
+  /// composition then has no run-time meter and a hit's bound is the
+  /// verifier's alone, which section 27.2 rule 2 does not accept — a
+  /// kernel without a meter does not attach probes.
+  ///
+  /// The meter counts kernel instructions only: no user code runs inside a
+  /// hook hit, and what the hit is measured against is the work the CPU
+  /// retires while the probe and its helpers run, interrupt handlers
+  /// included.
+  @discardableResult
+  public mutating func armInstructionMeter() -> Bool {
+    guard meterSlot == 255,
+      let selection = CounterSelection(event: .instructions, user: false, kernel: true),
+      let slot = hardware.claim(selection, busy: busy)
+    else { return false }
+    hardware.start(slot, value: 0, interrupt: false)
+    meterSlot = slot
+    meterWidth = hardware.width(slot)
+    meterLast = 0
+    meterTotal = 0
+    return true
+  }
+
+  /// Whether this CPU's meter is armed.
+  public var hasInstructionMeter: Bool { meterSlot != 255 }
+
+  /// The CPU's retired-instruction total, widened past the hardware
+  /// counter's width: what an observation platform's `retiredInstructions`
+  /// reads before and after a probe hit. The two readings of one hit are at
+  /// most the hit's bound apart — far inside half the width of even a
+  /// 32-bit counter — so the wrapping difference is exact however long the
+  /// counter ran between hits. Zero while the CPU has no meter, which the
+  /// hit reads as a meter standing still: every hit then measures zero,
+  /// never a false overrun, and the composition that arms no meter must
+  /// not attach probes at all.
+  ///
+  /// Reads of one CPU are strictly sequential even when a hook hit
+  /// interrupts another, so the widening needs no atomicity; the meter is
+  /// never read for another CPU.
+  public mutating func readInstructionMeter() -> UInt64 {
+    guard meterSlot != 255 else { return 0 }
+    let raw = hardware.read(meterSlot)
+    let mask = meterWidth >= 64 ? ~UInt64(0) : (1 << UInt64(meterWidth)) - 1
+    let delta = (raw &- meterLast) & mask
+    meterLast = raw
+    meterTotal &+= delta
+    return meterTotal
   }
 }
