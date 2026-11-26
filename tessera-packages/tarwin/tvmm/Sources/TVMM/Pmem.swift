@@ -33,6 +33,11 @@ public protocol PersistentMemoryHost: AnyObject, PinnedQueueMemory {
 }
 
 public struct VirtioPmem {
+  /// The fixed PCI slot of the device in tvmm's x64 machine composition
+  /// (VM-068). Its presence in a snapshot shape's required devices is what
+  /// names the snapshot's persistent-memory file (VM-069).
+  public static let fixedPCISlot = 27
+
   public let function: VirtioPCIFunction
   public let persistentMemory: GuestAperture
   private let backend: PmemBackend

@@ -148,8 +148,8 @@ public let usage = """
   one before, where the file system can clone a file. --restore <id>
   starts the machine from that snapshot instead of booting; the other
   arguments must be those of the machine it was taken from. A snapshot
-  holds the machine's writable volumes too, and --restore puts each
-  back as it was then, discarding what it holds now.
+  holds the machine's writable volumes and persistent memory too, and
+  --restore puts each back as it was then, discarding what it holds now.
 
   --share gives the guest the host folder <dir> as a virtio-fs device it
   mounts by <tag> (mount -t virtiofs <tag> <where>): the guest reads and
@@ -166,9 +166,8 @@ public let usage = """
   memory is the host file <path>, <mib> MiB long (KVM backend). A new or
   empty file is made that size; an existing file must already have exactly
   that size, so its contents are the memory it last held, and one machine
-  has the file at a time. The memory is part of the machine, but snapshots
-  do not carry it yet, so --pmem and
-  --snapshots do not go together.
+  has the file at a time. The memory is part of the machine: a snapshot
+  carries its contents, and --restore puts them back.
 
   --input gives the guest input devices (KVM backend; virtio-input: a keyboard, a
   pointer, an absolute tablet and a multi-touch surface, or those
@@ -310,9 +309,6 @@ public func parseCommandLine(_ arguments: [String]) throws -> CommandLine {
   }
   guard spec.shares.isEmpty || spec.snapshots == nil else {
     throw UsageError("a machine with --share takes no snapshots: drop --snapshots")
-  }
-  guard spec.persistentMemory == nil || spec.snapshots == nil else {
-    throw UsageError("a machine with --pmem takes no snapshots: drop --snapshots")
   }
   if let restore = value(args, "--restore") {
     guard let identifier = UInt64(restore), identifier != 0 else {

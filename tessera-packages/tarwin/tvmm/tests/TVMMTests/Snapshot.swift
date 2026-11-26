@@ -121,6 +121,9 @@ private final class ModelMachine {
   var memoryReads = 0
   /// What each of the machine's disks holds, and where its snapshots go.
   var disks: [Int: [UInt8]] = [:]
+  /// The directly addressed persistent memory, present when the machine's
+  /// devices include tvmm's fixed virtio-pmem slot.
+  var persistentMemory: [UInt8]?
   var volume: ModelVolume?
   /// A disk that refuses to be read for a snapshot.
   var unreadableDisk: Int?
@@ -133,6 +136,8 @@ private final class ModelMachine {
       disks[index] = [UInt8](repeating: seed &+ UInt8(index), count: 3 * 4096)
     }
     memory = [UInt8](repeating: 0, count: pages << 12)
+    persistentMemory = mask & (UInt64(1) << UInt64(VirtioPmem.fixedPCISlot)) == 0
+      ? nil : [UInt8](repeating: seed &+ 91, count: 2 * 4096)
     self.cpus = (0..<cpus).map { [UInt8](repeating: seed &+ UInt8(truncatingIfNeeded: $0), count: 64 + $0) }
     var bits = mask
     while bits != 0 {
@@ -162,6 +167,10 @@ private final class ModelMachine {
       captureDisk: { [self] index, name in
         guard index != unreadableDisk, let volume, let bytes = disks[index] else { return false }
         return volume.create(name) && volume.write(name, offset: 0, bytes)
+      },
+      capturePersistentMemory: { [self] name in
+        guard let volume, let bytes = persistentMemory else { return false }
+        return volume.create(name) && volume.write(name, offset: 0, bytes)
       })
   }
 
@@ -178,6 +187,14 @@ private final class ModelMachine {
           let bytes = volume.read(name, offset: 0, count: Int(size))
         else { return false }
         disks[index] = bytes
+        return true
+      },
+      applyPersistentMemory: { [self] name in
+        guard let volume, let size = volume.size(name),
+          let bytes = volume.read(name, offset: 0, count: Int(size)),
+          persistentMemory?.count == bytes.count
+        else { return false }
+        persistentMemory = bytes
         return true
       })
   }
@@ -218,7 +235,7 @@ private final class ModelMachine {
 
   func same(_ other: ModelMachine) -> Bool {
     memory == other.memory && cpus == other.cpus && devices == other.devices
-      && disks == other.disks
+      && disks == other.disks && persistentMemory == other.persistentMemory
   }
 }
 
@@ -284,6 +301,47 @@ private func failure<T>(_ result: Result<T, TvmmSnapshotError>) -> TvmmSnapshotE
   #expect(succeeded(store.restore(identifier: 2, shape: again.shape, target: again.target)))
   #expect(again.same(machine))
   #expect(succeeded(store.remove(2)))
+  #expect(volume.files.isEmpty)
+}
+
+/// Persistent memory is machine memory outside the RAM image (VM-069):
+/// every committed snapshot carries the bytes it had at that instant, a
+/// restore puts them back, and losing or refusing the memory leaves no
+/// snapshot at all.
+@Test func snapshotHoldsPersistentMemoryAsItWasWhenItWasTaken() {
+  let volume = ModelVolume()
+  let store = TvmmSnapshotStore(volume: volume)
+  let pmemBit = UInt64(1) << UInt64(VirtioPmem.fixedPCISlot)
+  let machine = ModelMachine(pages: 32, cpus: 1, devices: pmemBit)
+  machine.volume = volume
+
+  machine.persistentMemory = nil
+  #expect(failure(machine.capture(store, 3)) == .machine)
+  #expect(volume.files.isEmpty)
+
+  machine.persistentMemory = [UInt8](repeating: 0x36, count: 2 * 4096)
+  machine.persistentMemory?[17] = 0xa5
+  #expect(succeeded(machine.capture(store, 3)))
+  let first = machine.persistentMemory
+  #expect(volume.size(TvmmSnapshotStore.persistentMemoryName(3)) == UInt64(2 * 4096))
+
+  machine.persistentMemory = [UInt8](repeating: 0x71, count: 2 * 4096)
+  #expect(succeeded(machine.capture(store, 4, parent: 3)))
+  let earlier = machine.blank()
+  #expect(succeeded(store.restore(identifier: 3, shape: earlier.shape, target: earlier.target)))
+  #expect(earlier.persistentMemory == first)
+  let later = machine.blank()
+  #expect(succeeded(store.restore(identifier: 4, shape: later.shape, target: later.target)))
+  #expect(later.same(machine))
+
+  volume.files[TvmmSnapshotStore.persistentMemoryName(3)] = nil
+  let target = machine.blank()
+  let untouched = machine.blank()
+  #expect(failure(store.restore(identifier: 3, shape: target.shape, target: target.target)) == .corrupt)
+  #expect(target.same(untouched))
+
+  #expect(succeeded(store.remove(4)))
+  #expect(succeeded(store.remove(3)))
   #expect(volume.files.isEmpty)
 }
 
