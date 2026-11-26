@@ -274,7 +274,7 @@ func budgets(_ battery: Bool) -> [Budget] {
   for key in ["spec2017.rate", "spec2017.speed"] {
     all.append(Budget(name: key, baseline: "linux", limit: 0.99, lower: false, unit: "spec-score"))
   }
-  all.append(Budget(name: "tirc.corpus", baseline: "linux", limit: 0.95, lower: false, unit: "builds-per-second"))
+  all.append(Budget(name: "swiftpm.tarwin-corpus", baseline: "linux", limit: 0.95, lower: false, unit: "builds-per-second"))
   all.append(
     Budget(
       name: "guest.kernel-build.rate", baseline: "kvm", limit: 0.95, lower: false,
